@@ -22,11 +22,6 @@ use contracts::{
 use model::{Error, Result, binary::Magic};
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
-#[cfg(feature = "table")]
-use {
-    crate::client::shard_key,
-    std::collections::{BTreeMap, btree_map::Entry},
-};
 
 pub const PATH_SHIELD_READ: &str = "/v1/shield/read";
 pub const PATH_SHIELD_EVENT: &str = "/v1/shield/event";
@@ -116,6 +111,14 @@ impl<S> ExtRpcClient<S> {
     pub fn shares_connection(&self, other: &Self) -> bool {
         self.target.shares_connection(&other.target)
     }
+
+    #[cfg(feature = "table")]
+    pub(super) fn fanout(&self, req: &S::Req) -> Result<Vec<S::Resp>>
+    where
+        S: ExtRpcBinding,
+    {
+        S::fanout(&self.target, req)
+    }
 }
 
 pub(super) trait ExtRpcBinding {
@@ -173,15 +176,13 @@ pub(super) trait ExtRpcBinding {
     }
 }
 
-#[allow(unused_macros)]
+#[cfg(feature = "table")]
 macro_rules! fanout_pages {
-    ($svc:ty, $target:expr, $req:expr, $pat:pat => $val:expr, $label:literal) => {
-        <$svc>::fanout($target, $req)?
-            .into_iter()
-            .map(|page| match page {
-                $pat => Ok($val),
-                _ => Err(unexpected_rpc_reply($label)),
-            })
+    ($client:expr, $req:expr, $var:path, $label:literal) => {
+        $client.fanout($req)?.into_iter().map(|page| match page {
+            $var(v) => Ok(v),
+            _ => Err(unexpected_rpc_reply($label)),
+        })
     };
 }
 
@@ -274,6 +275,8 @@ crate::cfg_items! {
         }
     }
     all(feature = "object", feature = "block") => {
+        use crate::client::shard_key;
+        use std::collections::{BTreeMap, btree_map::Entry};
         use contracts::{
             branch_rpc::{
                 BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp, decode_branch_rpc_req,
@@ -315,8 +318,7 @@ crate::cfg_items! {
                 match req {
                     BranchRpcReq::ListBranches { .. } => {
                         let mut by_id = BTreeMap::new();
-                        for items in fanout_pages!(BranchService, &self.target, req, BranchRpcResp::Branches(items) => items, "Branches")
-                        {
+                        for items in fanout_pages!(self, req, BranchRpcResp::Branches, "Branches") {
                             for item in items? {
                                 // Partitioned forks can report different local generations
                                 // and overlay counts, but must agree on identity.
@@ -326,19 +328,12 @@ crate::cfg_items! {
                                     }
                                     Entry::Occupied(slot) => {
                                         let p = slot.get();
-                                        if (
-                                            &p.owner,
-                                            &p.scope,
-                                            &p.parent_branch,
-                                            p.created_at_ms,
-                                            p.status,
-                                        ) != (
-                                            &item.owner,
-                                            &item.scope,
-                                            &item.parent_branch,
-                                            item.created_at_ms,
-                                            item.status,
-                                        ) {
+                                        if p.owner != item.owner
+                                            || p.scope != item.scope
+                                            || p.parent_branch != item.parent_branch
+                                            || p.created_at_ms != item.created_at_ms
+                                            || p.status != item.status
+                                        {
                                             return Err(Error::conflict("conflicting branch identity"));
                                         }
                                     }
@@ -349,8 +344,7 @@ crate::cfg_items! {
                     }
                     BranchRpcReq::ListBlockVolumes => {
                         let mut by_key = BTreeMap::new();
-                        for items in fanout_pages!(BranchService, &self.target, req, BranchRpcResp::BlockVolumes(items) => items, "BlockVolumes")
-                        {
+                        for items in fanout_pages!(self, req, BranchRpcResp::BlockVolumes, "BlockVolumes") {
                             for item in items? {
                                 by_key
                                     .entry((item.volume_id.clone(), item.shard.0))
@@ -450,343 +444,14 @@ crate::cfg_items! {
         }
     }
     feature = "files" => {
-        use contracts::projection_rpc::{
-            ProjectionRpcReq, ProjectionRpcResp, decode_projection_rpc_req, decode_projection_rpc_resp,
-            encode_projection_rpc_req, encode_projection_rpc_resp,
-        };
-        ext_rpc_service!(
-            ProjectionClient,
-            ProjectionService,
-            ProjectionRpcReq,
-            ProjectionRpcResp,
-            encode_projection_rpc_req,
-            decode_projection_rpc_req,
-            encode_projection_rpc_resp,
-            decode_projection_rpc_resp
-        );
-
-        impl ProjectionClient {
-            /// The ready set is a transport optimization only. A positive reply
-            /// requires durable placement at the receiver. Never send a mutation
-            /// while searching for the unique endpoint.
-            fn locate(
-                connections: Vec<Connection>,
-                request: &ProjectionRpcReq,
-            ) -> Result<(Connection, ProjectionRpcResp)> {
-                let path = ProjectionService::rpc_path(request);
-                let bytes = ProjectionService::encode_req(request)?;
-                let mut result = None;
-                for conn in connections {
-                    let response = conn.call_raw_binary(
-                        path,
-                        bytes.clone(),
-                        MAX_EXT_RPC_WIRE_BYTES,
-                        ProjectionService::decode_resp,
-                    )?;
-                    match (request, &response) {
-                        (ProjectionRpcReq::Origin(_), ProjectionRpcResp::Origin(None))
-                        | (ProjectionRpcReq::Inspect(_), ProjectionRpcResp::Inspect(None))
-                        | (ProjectionRpcReq::Get(_), ProjectionRpcResp::Get(None)) => continue,
-                        (ProjectionRpcReq::Origin(id), ProjectionRpcResp::Origin(Some(o)))
-                            if &o.branch.branch_id == id => {}
-                        (ProjectionRpcReq::Get(id), ProjectionRpcResp::Get(Some(p)))
-                            if &p.projection_id == id => {}
-                        (ProjectionRpcReq::Inspect(id), ProjectionRpcResp::Inspect(Some(p)))
-                            if &p.projection.projection_id == id => {}
-                        _ => return Err(unexpected_rpc_reply("projection owner")),
-                    }
-                    if result.replace((conn, response)).is_some() {
-                        return Err(Error::conflict("ambiguous projection owner"));
-                    }
-                }
-                result.ok_or(Error::NotFound)
-            }
-
-            pub fn call(&self, req: &ProjectionRpcReq) -> Result<ProjectionRpcResp> {
-                match req {
-                    ProjectionRpcReq::List => {
-                        let mut by_id = BTreeMap::new();
-                        for items in fanout_pages!(ProjectionService, &self.target, req, ProjectionRpcResp::List(items) => items, "ProjectionList")
-                        {
-                            for item in items? {
-                                if by_id.insert(item.projection_id.clone(), item).is_some() {
-                                    return Err(Error::conflict("multiple projection owners"));
-                                }
-                            }
-                        }
-                        Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
-                    }
-                    ProjectionRpcReq::Origin(_) | ProjectionRpcReq::Inspect(_) => {
-                        Self::locate(self.target.all_group_leaders()?, req).map(|(_, v)| v)
-                    }
-                    ProjectionRpcReq::Get(_) if self.target.is_multi_group() => {
-                        match Self::locate(self.target.all_group_leaders()?, req) {
-                            Ok((_, v)) => Ok(v),
-                            Err(Error::NotFound) => Ok(ProjectionRpcResp::Get(None)),
-                            Err(e) => Err(e),
-                        }
-                    }
-                    ProjectionRpcReq::CreateOverlay(_, proof) => {
-                        let (conn, observed) = Self::locate(
-                            self.target.all_group_leaders()?,
-                            &ProjectionRpcReq::Origin(proof.branch.branch_id.clone()),
-                        )?;
-                        if observed != ProjectionRpcResp::Origin(Some(proof.clone())) {
-                            return Err(Error::conflict("projection origin changed"));
-                        }
-                        ProjectionService::call_on(&conn, req)
-                    }
-                    ProjectionRpcReq::DeleteBound(delete, expected) => {
-                        let (conn, observed) = Self::locate(
-                            self.target.all_group_leaders()?,
-                            &ProjectionRpcReq::Inspect(delete.projection_id.clone()),
-                        )?;
-                        if !matches!(observed, ProjectionRpcResp::Inspect(Some(mount)) if mount.incarnation == *expected)
-                        {
-                            return Err(Error::conflict("projection replaced"));
-                        }
-                        ProjectionService::call_on(&conn, req)
-                    }
-                    other => {
-                        let id = match other {
-                            ProjectionRpcReq::Get(id) => id,
-                            ProjectionRpcReq::Create(r) => &r.spec.projection_id,
-                            ProjectionRpcReq::Delete(r) => &r.projection_id,
-                            _ => unreachable!(),
-                        };
-                        ProjectionService::call_keyed(
-                            &self.target,
-                            &shard_key(&[b"projection", id.as_str().as_bytes()]),
-                            req,
-                        )
-                    }
-                }
-            }
-        }
+        mod projection;
+        pub use projection::{ProjectionClient, ProjectionService};
     }
     feature = "table" => {
+        mod autorag;
         pub mod stack;
+        pub use autorag::{AutoRagClient, AutoRagService};
         pub use contracts::auto_rag::rpc::{PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ};
-        use contracts::auto_rag::{
-            AutoRagDlqPage, AutoRagStatusReply, BUCKET_AUTO_INDEX_POLICY_PREFIX, DLQ_PAGE_SIZE,
-            rpc::{
-                AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp,
-                MAX_AUTORAG_STATUS_BATCH, decode_autorag_rpc_req, decode_autorag_rpc_resp,
-                encode_autorag_rpc_req, encode_autorag_rpc_resp,
-            },
-            validate_policy_id,
-        };
-        ext_rpc_service!(
-            AutoRagClient,
-            AutoRagService,
-            AutoRagRpcReq,
-            AutoRagRpcResp,
-            encode_autorag_rpc_req,
-            decode_autorag_rpc_req,
-            encode_autorag_rpc_resp,
-            decode_autorag_rpc_resp
-        );
-
-        impl AutoRagClient {
-            pub fn call(&self, req: &AutoRagRpcReq) -> Result<AutoRagRpcResp> {
-                match req {
-                    AutoRagRpcReq::ListPolicies => {
-                        let mut by_id = BTreeMap::new();
-                        for items in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::Policies(items) => items, "Policies")
-                        {
-                            for item in items? {
-                                match by_id.entry(item.policy_id.clone()) {
-                                    Entry::Vacant(slot) => {
-                                        slot.insert(item);
-                                    }
-                                    Entry::Occupied(slot) if slot.get() != &item => {
-                                        return Err(Error::conflict(
-                                            "conflicting Auto-RAG policy authorities",
-                                        ));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        Ok(AutoRagRpcResp::Policies(by_id.into_values().collect()))
-                    }
-                    AutoRagRpcReq::GetStatuses { policy_ids } => {
-                        self.get_statuses(policy_ids).map(AutoRagRpcResp::Statuses)
-                    }
-                    AutoRagRpcReq::ListAllDlq { limit, .. } => {
-                        let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
-                        let mut by_cursor = BTreeMap::new();
-                        let mut has_more = false;
-                        for page in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::Dlq(page) => page, "Dlq")
-                        {
-                            let page = page?;
-                            has_more |= page.next_cursor.is_some();
-                            for item in page.entries {
-                                by_cursor.entry(item.cursor()).or_insert(item);
-                                if by_cursor.len() > limit {
-                                    by_cursor.pop_last();
-                                    has_more = true;
-                                }
-                            }
-                        }
-                        // Every group resumes after the last entry emitted by the merged page.
-                        let next_cursor = by_cursor
-                            .last_key_value()
-                            .filter(|_| has_more)
-                            .map(|(key, _)| key.clone());
-                        Ok(AutoRagRpcResp::Dlq(AutoRagDlqPage {
-                            entries: by_cursor.into_values().collect(),
-                            next_cursor,
-                        }))
-                    }
-                    AutoRagRpcReq::QueueStats => {
-                        let mut total = AutoRagQueueStats::default();
-                        for s in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::QueueStats(s) => s, "QueueStats")
-                        {
-                            let s = s?;
-                            total.enqueued_total = total.enqueued_total.saturating_add(s.enqueued_total);
-                            total.dropped_full_total = total
-                                .dropped_full_total
-                                .saturating_add(s.dropped_full_total);
-                            total.processed_events_total = total
-                                .processed_events_total
-                                .saturating_add(s.processed_events_total);
-                            total.failed_events_total = total
-                                .failed_events_total
-                                .saturating_add(s.failed_events_total);
-                            total.queue_len = total.queue_len.saturating_add(s.queue_len);
-                        }
-                        Ok(AutoRagRpcResp::QueueStats(total))
-                    }
-                    AutoRagRpcReq::DrainNow => {
-                        let mut drained = 0usize;
-                        for n in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::Drained(n) => n, "Drained")
-                        {
-                            drained = drained.saturating_add(n?);
-                        }
-                        Ok(AutoRagRpcResp::Drained(drained))
-                    }
-                    AutoRagRpcReq::ReplayDlq {
-                        policy_id: None, ..
-                    } => {
-                        let mut report = AutoRagDlqReplayReport::default();
-                        for r in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::ReplayReport(r) => r, "ReplayReport")
-                        {
-                            let r = r?;
-                            report.attempted = report.attempted.saturating_add(r.attempted);
-                            report.recovered = report.recovered.saturating_add(r.recovered);
-                            report.still_failing = report.still_failing.saturating_add(r.still_failing);
-                            report.replayed_ids.extend(r.replayed_ids);
-                        }
-                        Ok(AutoRagRpcResp::ReplayReport(report))
-                    }
-                    other => AutoRagService::call_keyed(&self.target, &autorag_shard_key(other), req),
-                }
-            }
-
-            fn get_statuses(&self, policy_ids: &[String]) -> Result<Vec<Option<Box<AutoRagStatusReply>>>> {
-                for id in policy_ids {
-                    validate_policy_id(id)?;
-                }
-                let mut statuses = vec![None; policy_ids.len()];
-                let mut by_addr = BTreeMap::new();
-                for (index, id) in policy_ids.iter().enumerate() {
-                    let (addr, conn) = self.target.for_key_with_addr(&autorag_policy_key(id))?;
-                    by_addr
-                        .entry(addr)
-                        .or_insert_with(|| (conn, Vec::new()))
-                        .1
-                        .push((index, id.as_str()));
-                }
-                for (connection, reads) in by_addr.into_values() {
-                    read_statuses_on(&connection, &reads, &mut statuses)?;
-                }
-                Ok(statuses)
-            }
-        }
-
-        fn read_statuses_on(
-            connection: &Connection,
-            mut reads: &[(usize, &str)],
-            statuses: &mut [Option<Box<AutoRagStatusReply>>],
-        ) -> Result<()> {
-            while !reads.is_empty() {
-                let batch = &reads[..reads.len().min(MAX_AUTORAG_STATUS_BATCH)];
-                let req = AutoRagRpcReq::GetStatuses {
-                    policy_ids: batch.iter().map(|(_, id)| (*id).to_owned()).collect(),
-                };
-                let reply = AutoRagService::call_on(connection, &req)?;
-                let page = match reply {
-                    AutoRagRpcResp::Statuses(page) if !page.is_empty() && page.len() <= batch.len() => page,
-                    AutoRagRpcResp::Status(Some(status)) => vec![Some(status)],
-                    _ => return Err(unexpected_rpc_reply("AutoRag status batch")),
-                };
-                let processed = page.len();
-                for (&(index, id), status) in batch.iter().zip(page) {
-                    if status
-                        .as_ref()
-                        .is_some_and(|reply| reply.policy.policy_id != id)
-                    {
-                        return Err(unexpected_rpc_reply("status for requested AutoRag policy"));
-                    }
-                    statuses[index] = status;
-                }
-                reads = &reads[processed..];
-            }
-            Ok(())
-        }
-
-        fn autorag_policy_key(policy_id: &str) -> Vec<u8> {
-            shard_key(&[b"autorag", policy_id.as_bytes()])
-        }
-
-        fn autorag_bucket_key(bucket: &str) -> Vec<u8> {
-            autorag_policy_key(&format!("{BUCKET_AUTO_INDEX_POLICY_PREFIX}{bucket}"))
-        }
-
-        fn autorag_shard_key(req: &AutoRagRpcReq) -> Vec<u8> {
-            match req {
-                AutoRagRpcReq::GetStatus { policy_id }
-                | AutoRagRpcReq::ListPolicyDlq { policy_id, .. }
-                | AutoRagRpcReq::Mutate { policy_id, .. }
-                | AutoRagRpcReq::DeletePolicy { policy_id }
-                | AutoRagRpcReq::ReplayDlq {
-                    policy_id: Some(policy_id),
-                    ..
-                } => autorag_policy_key(policy_id),
-                AutoRagRpcReq::Provider { account, .. } => autorag_policy_key(account),
-                AutoRagRpcReq::UpsertPolicy(p) => autorag_policy_key(&p.policy_id),
-                AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
-                    autorag_policy_key(&policy.policy_id)
-                }
-                AutoRagRpcReq::EnqueueEvent {
-                    event,
-                    dataset_hint_id,
-                } => match dataset_hint_id {
-                    Some(ds) => ds.to_be_bytes().to_vec(),
-                    None => shard_key(&[
-                        b"autorag-event",
-                        if event.subject.is_empty() {
-                            event.source.as_bytes()
-                        } else {
-                            event.subject.as_bytes()
-                        },
-                    ]),
-                },
-                AutoRagRpcReq::GetBucketAutoIndex { bucket }
-                | AutoRagRpcReq::ReconcileBucketAutoIndex { bucket }
-                | AutoRagRpcReq::DeleteBucketAutoIndex { bucket } => autorag_bucket_key(bucket),
-                AutoRagRpcReq::PutBucketAutoIndex(req) => autorag_bucket_key(&req.bucket),
-                AutoRagRpcReq::ListPolicies
-                | AutoRagRpcReq::GetStatuses { .. }
-                | AutoRagRpcReq::ListAllDlq { .. }
-                | AutoRagRpcReq::QueueStats
-                | AutoRagRpcReq::ReplayDlq {
-                    policy_id: None, ..
-                }
-                | AutoRagRpcReq::DrainNow => Vec::new(),
-            }
-        }
     }
 }
 
