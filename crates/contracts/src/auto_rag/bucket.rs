@@ -127,24 +127,56 @@ pub fn is_auto_index_table_conflict(err: &Error) -> bool {
     matches!(err, Error::Conflict(msg) if msg.contains(AUTO_INDEX_TABLE_CONFLICT_CODE))
 }
 
-/// Request payload for `PutBucketAutoIndex` (`PUT /{bucket}?gamja-auto-index`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PutBucketAutoIndexReq {
-    pub bucket: String,
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_table: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sparse_bm25: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_prefixes: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub include_suffixes: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_object_bytes: Option<u64>,
+macro_rules! put_bucket_auto_index_types {
+    ($req:ident : $req_ty:ty; $($opt:ident : $opt_ty:ty),* $(,)?) => {
+        /// Request payload for `PutBucketAutoIndex` (`PUT /{bucket}?gamja-auto-index`).
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct PutBucketAutoIndexReq {
+            pub bucket: String,
+            pub $req: $req_ty,
+            $(#[serde(default, skip_serializing_if = "Option::is_none")] pub $opt: $opt_ty,)*
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PutBucketAutoIndexHttpBody {
+            #[serde(default)]
+            bucket: Option<String>,
+            $req: $req_ty,
+            $(#[serde(default)] $opt: $opt_ty,)*
+        }
+
+        impl PutBucketAutoIndexReq {
+            /// Parse an HTTP PUT body (`bucket` optional) and bind it to the URL `bucket`.
+            pub fn from_http_json(url_bucket: String, body: &[u8]) -> Result<Self> {
+                let parsed: PutBucketAutoIndexHttpBody =
+                    serde_json::from_slice(body).map_err(|err| {
+                        Error::InvalidArgument(format!("invalid JSON body: {err}").into())
+                    })?;
+                if parsed.bucket.as_deref().is_some_and(|b| b != url_bucket) {
+                    return Err(Error::InvalidArgument(
+                        "body bucket does not match URL bucket".into(),
+                    ));
+                }
+                Ok(Self {
+                    bucket: url_bucket,
+                    $req: parsed.$req,
+                    $($opt: parsed.$opt,)*
+                })
+            }
+        }
+    };
+}
+
+put_bucket_auto_index_types! {
+    enabled: bool;
+    target_table: Option<String>,
+    provider_id: Option<String>,
+    sparse_bm25: Option<bool>,
+    include_prefixes: Option<Vec<String>>,
+    include_suffixes: Option<Vec<String>>,
+    max_object_bytes: Option<u64>,
 }
 
 impl PutBucketAutoIndexReq {
