@@ -2210,9 +2210,26 @@ async fn rename_column_preserves_indexes_constraints_and_rejects_check_refs() {
         .code,
         RdbErrorCode::UniqueViolation
     );
+    // Changing a referenced renamed composite key via ON CONFLICT DO UPDATE is rejected (23503);
+    // updating an unreferenced row succeeds.
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO parent_ren (parent_id, org, label) VALUES (1, 't1', 'updated') \
+             ON CONFLICT (parent_id) DO UPDATE SET label = EXCLUDED.label",
+        )
+        .await
+        .code,
+        RdbErrorCode::ForeignKeyViolation
+    );
     h.exec(
         &s,
-        "INSERT INTO parent_ren (parent_id, org, label) VALUES (1, 't1', 'updated') \
+        "INSERT INTO parent_ren (parent_id, org, label) VALUES (3, 't1', 'gamma')",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO parent_ren (parent_id, org, label) VALUES (3, 't1', 'updated') \
          ON CONFLICT (parent_id) DO UPDATE SET label = EXCLUDED.label",
     )
     .await;
@@ -3459,5 +3476,354 @@ async fn add_column_enforces_defaults_nullability_and_atomic_publication_across_
             .map(|r| r.values.clone())
             .collect::<Vec<_>>(),
         vec![vec![I4(1), I4(7)], vec![I4(2), I4(7)]]
+    );
+}
+
+#[tokio::test]
+async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // Base schema: parent with secondary index + unique column, child referencing PK and unique.
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY, label TEXT NOT NULL, ucode TEXT UNIQUE)",
+        "CREATE INDEX idx_p_label ON p (label)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id), uref TEXT REFERENCES p(ucode))",
+        "CREATE INDEX idx_c_pid ON c (pid)",
+        "INSERT INTO p (id, label, ucode) VALUES (1, 'one', 'u1'), (2, 'two', 'u2'), (3, 'three', 'u3')",
+        "INSERT INTO c (id, pid, uref) VALUES (10, 1, 'u1'), (11, NULL, NULL), (12, 3, NULL)",
+        // Composite key target (renamed below).
+        "CREATE TABLE cp_orig (a INT, b INT, val TEXT, PRIMARY KEY (a, b))",
+        "INSERT INTO cp_orig (a, b, val) VALUES (1, 10, 'x'), (1, 20, 'y')",
+        "CREATE TABLE cc (id INT PRIMARY KEY, pa INT, pb INT, FOREIGN KEY (pa, pb) REFERENCES cp_orig (a, b))",
+        "INSERT INTO cc (id, pa, pb) VALUES (1, 1, 10)",
+        // Self-referencing tree.
+        "CREATE TABLE tree (id INT PRIMARY KEY, parent_id INT REFERENCES tree(id))",
+        "INSERT INTO tree (id, parent_id) VALUES (1, NULL), (2, 1), (3, NULL)",
+        "UPDATE tree SET parent_id = 3 WHERE id = 3",
+        // PK-only table for concurrent non-key UPDATE compatibility check.
+        "CREATE TABLE pk_p (id INT PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE pk_c (id INT PRIMARY KEY, pid INT REFERENCES pk_p(id))",
+        "INSERT INTO pk_p (id, name) VALUES (1, 'init')",
+    ] {
+        h.exec(&s, sql).await;
+    }
+
+    // Control: inserting a child referencing a missing key fails 23503.
+    let ctrl = h
+        .err(&s, "INSERT INTO c (id, pid, uref) VALUES (99, 999, NULL)")
+        .await;
+    assert_eq!(
+        (ctrl.code, ctrl.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+
+    // Rename composite parent table and key column; inbound FK enforcement must follow the rename.
+    h.exec(&s, "ALTER TABLE cp_orig RENAME TO cp_ren").await;
+    h.exec(&s, "ALTER TABLE cp_ren RENAME COLUMN a TO a_new")
+        .await;
+
+    // 1. Conflicting DELETE on referenced PK, unique key, renamed composite target, and self-ref.
+    for bad_sql in [
+        "DELETE FROM p WHERE id = 1",
+        "DELETE FROM p WHERE id = 3",
+        "DELETE FROM p WHERE id IN (1, 2)",
+        "UPDATE p SET id = 100 WHERE id = 1",
+        "UPDATE p SET ucode = 'u1_new' WHERE id = 1",
+        "INSERT INTO p (id, label, ucode) VALUES (1, 'one', 'u1') ON CONFLICT (id) DO UPDATE SET ucode = 'u1_alt'",
+        "DELETE FROM cp_ren WHERE a_new = 1 AND b = 10",
+        "UPDATE cp_ren SET b = 99 WHERE a_new = 1 AND b = 10",
+        "DELETE FROM tree WHERE id = 1",
+        "UPDATE tree SET id = 10 WHERE id = 1",
+    ] {
+        let e = h.err(&s, bad_sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::ForeignKeyViolation, "23503"),
+            "expected 23503 for: {bad_sql}"
+        );
+    }
+
+    // Verify parent, child, and index lookups are completely unchanged (no partial writes).
+    async fn assert_intact_after_reject(h: &RdbHarness, s: &RdbSessionContext) {
+        assert_eq!(
+            h.exec(s, "SELECT id, label, ucode FROM p ORDER BY id")
+                .await
+                .rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![I4(1), t("one"), t("u1")],
+                vec![I4(2), t("two"), t("u2")],
+                vec![I4(3), t("three"), t("u3")],
+            ]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id FROM p WHERE label = 'one'").await.rows[0].values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id FROM p WHERE label = 'two'").await.rows[0].values,
+            vec![I4(2)]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id FROM p WHERE ucode = 'u1'").await.rows[0].values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id, pid, uref FROM c WHERE pid = 1 ORDER BY id")
+                .await
+                .rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![I4(10), I4(1), t("u1")]]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id, pid, uref FROM c ORDER BY id")
+                .await
+                .rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![I4(10), I4(1), t("u1")],
+                vec![I4(11), Null, Null],
+                vec![I4(12), I4(3), Null],
+            ]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT a_new, b FROM cp_ren ORDER BY a_new, b")
+                .await
+                .rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![I4(1), I4(10)], vec![I4(1), I4(20)]]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id, parent_id FROM tree ORDER BY id")
+                .await
+                .rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![I4(1), Null], vec![I4(2), I4(1)], vec![I4(3), I4(3)],]
+        );
+    }
+    assert_intact_after_reject(&h, &s).await;
+
+    // Reopen and verify persisted state matches before reopen.
+    let h = h.reopen();
+    assert_intact_after_reject(&h, &s).await;
+
+    // 2. Statement rollback inside explicit BEGIN ... COMMIT preserves prior staged writes.
+    let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(
+        &txs,
+        "INSERT INTO p (id, label, ucode) VALUES (4, 'four', 'u4')",
+    )
+    .await;
+    let e = h.err(&txs, "DELETE FROM p WHERE id IN (1, 4)").await;
+    assert_eq!(
+        (e.code, e.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.engine.commit_tx(&txs, tx_id).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE id IN (1, 4) ORDER BY id")
+            .await
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(1)], vec![I4(4)]]
+    );
+
+    // 3. Valid operations: non-key update, unrelated key delete, NULL ref ignored,
+    //    self-referencing row delete, composite unrelated key delete.
+    h.exec(&s, "UPDATE p SET label = 'one_v2' WHERE id = 1")
+        .await;
+    h.exec(&s, "DELETE FROM p WHERE id = 4").await;
+    h.exec(&s, "DELETE FROM cp_ren WHERE a_new = 1 AND b = 20")
+        .await;
+    h.exec(&s, "DELETE FROM tree WHERE id = 3").await;
+    // Multi-row delete of whole self-referencing hierarchy in one statement succeeds.
+    h.exec(&s, "DELETE FROM tree").await;
+    assert_eq!(h.exec(&s, "SELECT id FROM tree").await.rows.len(), 0);
+
+    // 4. Same-transaction child-first deletion succeeds.
+    let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&txs, "DELETE FROM c WHERE id = 12").await;
+    h.exec(&txs, "DELETE FROM p WHERE id = 3").await;
+    h.engine.commit_tx(&txs, tx_id).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE id = 3").await.rows.len(),
+        0
+    );
+
+    // 5. Delete after removing child succeeds.
+    h.exec(&s, "DELETE FROM c WHERE id = 10").await;
+    h.exec(&s, "DELETE FROM p WHERE id = 1").await;
+    // NULL-only child row (id=11) survives and does not block anything.
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM c").await.rows[0].values,
+        vec![I4(11), Null]
+    );
+
+    // 6. Concurrent delete vs child insert in BOTH orders (ReadCommitted).
+    // Order A: parent DELETE runs first (uncommitted) -> child INSERT fails 40001.
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_del, "DELETE FROM p WHERE id = 2").await;
+    let ce = h
+        .err(
+            &tx_ins,
+            "INSERT INTO c (id, pid, uref) VALUES (20, 2, NULL)",
+        )
+        .await;
+    assert_eq!(
+        (ce.code, ce.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    h.engine.commit_tx(&tx_del, id_del).await.unwrap();
+    // Retry after parent DELETE commits must fail with 23503 (no committed orphan).
+    let fe = h
+        .err(
+            &tx_ins,
+            "INSERT INTO c (id, pid, uref) VALUES (20, 2, NULL)",
+        )
+        .await;
+    assert_eq!(
+        (fe.code, fe.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.engine.rollback_tx(&tx_ins, id_ins).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM c WHERE id = 20")
+            .await
+            .rows
+            .len(),
+        0
+    );
+
+    // Order B: child INSERT runs first (uncommitted) -> parent DELETE fails 40001.
+    h.exec(
+        &s,
+        "INSERT INTO p (id, label, ucode) VALUES (5, 'five', 'u5')",
+    )
+    .await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (21, 5, 'u5')",
+    )
+    .await;
+    let ce = h.err(&tx_del, "DELETE FROM p WHERE id = 5").await;
+    assert_eq!(
+        (ce.code, ce.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    // Retry after child INSERT commits must fail with 23503.
+    let fe = h.err(&tx_del, "DELETE FROM p WHERE id = 5").await;
+    assert_eq!(
+        (fe.code, fe.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE id = 5").await.rows.len(),
+        1
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM c WHERE id = 21")
+            .await
+            .rows
+            .len(),
+        1
+    );
+
+    // Order C: unique non-PK referenced target — child INSERT vs parent DELETE.
+    h.exec(
+        &s,
+        "INSERT INTO p (id, label, ucode) VALUES (6, 'six', 'u6')",
+    )
+    .await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (22, NULL, 'u6')",
+    )
+    .await;
+    let ce = h
+        .err(&tx_del, "UPDATE p SET ucode = 'u6_x' WHERE id = 6")
+        .await;
+    assert_eq!(
+        (ce.code, ce.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    let fe = h
+        .err(&tx_del, "UPDATE p SET ucode = 'u6_x' WHERE id = 6")
+        .await;
+    assert_eq!(
+        (fe.code, fe.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+
+    // Non-key parent UPDATE on PK-only table remains compatible with concurrent child INSERT.
+    let (tx_upd, id_upd) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_upd, "UPDATE pk_p SET name = 'changed' WHERE id = 1")
+        .await;
+    h.exec(&tx_ins, "INSERT INTO pk_c (id, pid) VALUES (1, 1)")
+        .await;
+    h.engine.commit_tx(&tx_upd, id_upd).await.unwrap();
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT name FROM pk_p WHERE id = 1").await.rows[0].values,
+        vec![t("changed")]
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT pid FROM pk_c WHERE id = 1").await.rows[0].values,
+        vec![I4(1)]
+    );
+
+    // Rolled-back parent DELETE releases reservation so waiting/retrying child INSERT succeeds.
+    h.exec(
+        &s,
+        "INSERT INTO p (id, label, ucode) VALUES (7, 'seven', 'u7')",
+    )
+    .await;
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_del, "DELETE FROM p WHERE id = 7").await;
+    assert_eq!(
+        h.err(
+            &tx_ins,
+            "INSERT INTO c (id, pid, uref) VALUES (23, 7, 'u7')"
+        )
+        .await
+        .code,
+        RdbErrorCode::SerializationFailure
+    );
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+    h.exec(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (23, 7, 'u7')",
+    )
+    .await;
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM c WHERE id = 23")
+            .await
+            .rows
+            .len(),
+        1
     );
 }

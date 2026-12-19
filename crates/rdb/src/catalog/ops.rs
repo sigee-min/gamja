@@ -218,6 +218,25 @@ impl RdbCatalog {
         Ok(out)
     }
 
+    /// Return all tables in `db_id` that declare at least one foreign key referencing
+    /// `schema.table` (case-insensitive), including self-referencing tables.
+    pub(crate) fn list_inbound_fk_tables(
+        &self,
+        db_id: u32,
+        schema: &str,
+        table: &str,
+    ) -> RdbResult<Vec<TableMeta>> {
+        Ok(self
+            .list_tables(db_id)?
+            .into_iter()
+            .filter(|t| {
+                t.constraints
+                    .iter()
+                    .any(|c| super::types::fk_targets_table(c, schema, table))
+            })
+            .collect())
+    }
+
     pub(crate) fn update_table_with_dependents(
         &self,
         cluster_id: &str,

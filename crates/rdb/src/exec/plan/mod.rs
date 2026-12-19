@@ -12,7 +12,7 @@ pub(crate) use analyze::is_order_pushdown_type;
 pub(crate) use cap::{StreamCapConfig, expr_is_side_effect_free};
 pub(crate) use execute::{PlanExecSpec, estimate_row_bytes};
 pub(crate) use keyset::order_by_matches_pk;
-pub(crate) use scan::ParentKeyLookup;
+pub(crate) use scan::{ParentKeyLookup, fk_ref_reservation_key, is_pk_or_unique_index_key};
 
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},

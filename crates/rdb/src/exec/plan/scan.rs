@@ -3,12 +3,15 @@
 
 use super::is_order_pushdown_type;
 use crate::{
-    catalog::{DatabaseMeta, IndexMethod, TableMeta},
+    catalog::{DatabaseMeta, IndexMeta, IndexMethod, TableMeta},
     exec::{RdbEngine, transaction::StatementSession},
     expr::cast::cast_value,
     storage::{
         branch_io::{RangeScanSpec, visit_prefix_stream, visit_range_stream},
-        keys::{encode_order_key, index_entry_key, index_prefix, table_row_key, table_row_prefix},
+        keys::{
+            RDB_NS_PREFIX, encode_order_key, index_entry_key, index_prefix, table_row_key,
+            table_row_prefix,
+        },
         tuple::decode_tuple,
     },
 };
@@ -47,6 +50,66 @@ struct TxWriteRange<'a> {
 
 type TxWriteEntry = (Vec<u8>, Option<Vec<u8>>);
 
+enum TableKeyLocator {
+    RowKey(Vec<u8>),
+    UniqueIndexKey(Vec<u8>),
+    NonUniqueIndexPrefix(Vec<u8>),
+    Scan,
+}
+
+/// Canonical in-memory reservation key for non-unique or unindexed FK targets (never persisted).
+pub(crate) fn fk_ref_reservation_key(
+    root_db_id: u32,
+    table_oid: u32,
+    target_indices: &[usize],
+    vals: &[RdbValue],
+) -> Vec<u8> {
+    let mut pairs: Vec<(usize, &RdbValue)> =
+        target_indices.iter().copied().zip(vals.iter()).collect();
+    pairs.sort_by_key(|(idx, _)| *idx);
+    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 12 + pairs.len() * 16);
+    out.extend_from_slice(RDB_NS_PREFIX);
+    out.push(b'f');
+    out.extend_from_slice(&root_db_id.to_be_bytes());
+    out.extend_from_slice(&table_oid.to_be_bytes());
+    out.extend_from_slice(&(pairs.len() as u32).to_be_bytes());
+    for (idx, _) in &pairs {
+        out.extend_from_slice(&(*idx as u32).to_be_bytes());
+    }
+    let ordered: Vec<RdbValue> = pairs.into_iter().map(|(_, v)| v.clone()).collect();
+    out.extend_from_slice(&encode_order_key(&ordered));
+    out
+}
+
+/// Returns `true` when `target_indices` matches the table's PK or a unique B-tree index over
+/// order-pushdown column types, so existing row/unique reservations already cover it.
+pub(crate) fn is_pk_or_unique_index_key(
+    tbl: &TableMeta,
+    indexes: &[IndexMeta],
+    target_indices: &[usize],
+) -> bool {
+    if target_indices.is_empty()
+        || !target_indices
+            .iter()
+            .all(|&ti| is_order_pushdown_type(&tbl.columns[ti].col_type))
+    {
+        return false;
+    }
+    if !tbl.primary_key_cols.is_empty() && key_cols_match(&tbl.primary_key_cols, target_indices) {
+        return true;
+    }
+    indexes.iter().any(|ix| {
+        ix.unique
+            && ix.method == IndexMethod::BTree
+            && ix
+                .columns
+                .iter()
+                .map(|c| tbl.column_index(c))
+                .collect::<Option<Vec<usize>>>()
+                .is_some_and(|cols| key_cols_match(&cols, target_indices))
+    })
+}
+
 impl RdbEngine {
     /// Stream decoded rows of `tbl` via `volume::Snapshot::scan_prefix_iter` merged with active
     /// TX writes (used by bounded `COPY TO STDOUT`, unindexed FK fallback and DDL backfill).
@@ -81,80 +144,103 @@ impl RdbEngine {
         session.check_timeout()
     }
 
-    /// Check whether a parent row exists in `lookup.target_tbl` matching `(target_indices, vals)`
-    /// using `O(1)` PK / unique B-tree index point lookup (0 tuple decodes, 0 TOAST reads!).
-    pub(crate) fn check_parent_key_exists(
+    fn locate_table_key(
         &self,
         session: &StatementSession<'_>,
         lookup: &ParentKeyLookup<'_>,
+        casted_vals: &[RdbValue],
+    ) -> RdbResult<TableKeyLocator> {
+        let ParentKeyLookup {
+            db,
+            root_db_id,
+            target_tbl,
+            target_indices,
+            ..
+        } = *lookup;
+        let all_pushdown = target_indices
+            .iter()
+            .all(|&ti| is_order_pushdown_type(&target_tbl.columns[ti].col_type));
+        if !all_pushdown {
+            return Ok(TableKeyLocator::Scan);
+        }
+        if !target_tbl.primary_key_cols.is_empty()
+            && target_tbl.primary_key_cols.len() == target_indices.len()
+            && let Some(ordered) =
+                reorder_vals_for_key(&target_tbl.primary_key_cols, target_indices, casted_vals)
+        {
+            return Ok(TableKeyLocator::RowKey(table_row_key(
+                root_db_id,
+                target_tbl.table_oid,
+                &encode_order_key(&ordered),
+            )));
+        }
+
+        let target_indexes = self
+            .catalog
+            .list_indexes_for_table(db.db_id, target_tbl.table_oid)?;
+        let mut best_unique: Option<(u32, Vec<u8>)> = None;
+        let mut first_non_unique: Option<Vec<u8>> = None;
+        for ix in target_indexes.iter().filter(|ix| {
+            ix.method == IndexMethod::BTree && ix.columns.len() == target_indices.len()
+        }) {
+            session.check_timeout()?;
+            let Some(ix_cols) = ix
+                .columns
+                .iter()
+                .map(|c| target_tbl.column_index(c))
+                .collect::<Option<Vec<usize>>>()
+            else {
+                continue;
+            };
+            let Some(ordered) = reorder_vals_for_key(&ix_cols, target_indices, casted_vals) else {
+                continue;
+            };
+            let enc = encode_order_key(&ordered);
+            if ix.unique {
+                if best_unique
+                    .as_ref()
+                    .is_none_or(|(best_oid, _)| ix.index_oid < *best_oid)
+                {
+                    let ik =
+                        index_entry_key(root_db_id, target_tbl.table_oid, ix.index_oid, &enc, None);
+                    best_unique = Some((ix.index_oid, ik));
+                }
+            } else if first_non_unique.is_none() {
+                let mut pfx = index_prefix(root_db_id, target_tbl.table_oid, ix.index_oid);
+                pfx.extend_from_slice(&enc);
+                pfx.push(0x00);
+                first_non_unique = Some(pfx);
+            }
+        }
+        if let Some((_, ik)) = best_unique {
+            return Ok(TableKeyLocator::UniqueIndexKey(ik));
+        }
+        if let Some(pfx) = first_non_unique {
+            return Ok(TableKeyLocator::NonUniqueIndexPrefix(pfx));
+        }
+        Ok(TableKeyLocator::Scan)
+    }
+
+    fn table_key_exists(
+        &self,
+        session: &StatementSession<'_>,
+        lookup: &ParentKeyLookup<'_>,
+        casted_vals: &[RdbValue],
+        locator: TableKeyLocator,
     ) -> RdbResult<bool> {
-        session.check_timeout()?;
         let ParentKeyLookup {
             tx_id,
             db,
             root_db_id,
             target_tbl,
             target_indices,
-            vals,
+            ..
         } = *lookup;
-        if target_indices.len() != vals.len() || vals.is_empty() {
-            return Ok(false);
-        }
-        let mut casted_vals = Vec::with_capacity(vals.len());
-        for (&ti, v) in target_indices.iter().zip(vals.iter()) {
-            casted_vals.push(cast_value(v, &target_tbl.columns[ti].col_type)?);
-        }
-        let all_pushdown = target_indices
-            .iter()
-            .all(|&ti| is_order_pushdown_type(&target_tbl.columns[ti].col_type));
-
-        if all_pushdown
-            && !target_tbl.primary_key_cols.is_empty()
-            && target_tbl.primary_key_cols.len() == target_indices.len()
-            && let Some(ordered) =
-                reorder_vals_for_key(&target_tbl.primary_key_cols, target_indices, &casted_vals)
-        {
-            let rk = table_row_key(
-                root_db_id,
-                target_tbl.table_oid,
-                &encode_order_key(&ordered),
-            );
-            return Ok(self
-                .read_kv_in_tx(tx_id, db, root_db_id, &rk, None)?
-                .is_some());
-        }
-
-        if all_pushdown {
-            let target_indexes = self
-                .catalog
-                .list_indexes_for_table(db.db_id, target_tbl.table_oid)?;
-            for ix in target_indexes.iter().filter(|ix| {
-                ix.method == IndexMethod::BTree && ix.columns.len() == target_indices.len()
-            }) {
-                session.check_timeout()?;
-                let Some(ix_cols) = ix
-                    .columns
-                    .iter()
-                    .map(|c| target_tbl.column_index(c))
-                    .collect::<Option<Vec<usize>>>()
-                else {
-                    continue;
-                };
-                let Some(ordered) = reorder_vals_for_key(&ix_cols, target_indices, &casted_vals)
-                else {
-                    continue;
-                };
-                let enc = encode_order_key(&ordered);
-                if ix.unique {
-                    let ik =
-                        index_entry_key(root_db_id, target_tbl.table_oid, ix.index_oid, &enc, None);
-                    return Ok(self
-                        .read_kv_in_tx(tx_id, db, root_db_id, &ik, None)?
-                        .is_some());
-                }
-                let mut pfx = index_prefix(root_db_id, target_tbl.table_oid, ix.index_oid);
-                pfx.extend_from_slice(&enc);
-                pfx.push(0x00);
+        match locator {
+            TableKeyLocator::RowKey(key) | TableKeyLocator::UniqueIndexKey(key) => Ok(self
+                .read_kv_in_tx(tx_id, db, root_db_id, &key, None)?
+                .is_some()),
+            TableKeyLocator::NonUniqueIndexPrefix(pfx) => {
                 let mut found = false;
                 let target = TxScanTarget {
                     tx_id,
@@ -166,23 +252,77 @@ impl RdbEngine {
                     found = true;
                     Ok(ControlFlow::Break(()))
                 })?;
-                return Ok(found);
+                Ok(found)
+            }
+            TableKeyLocator::Scan => {
+                let mut found = false;
+                self.visit_table_rows_stream(session, tx_id, db, target_tbl, None, |_, row| {
+                    if target_indices
+                        .iter()
+                        .zip(casted_vals.iter())
+                        .all(|(&ti, v)| row.get(ti) == Some(v))
+                    {
+                        found = true;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                })?;
+                Ok(found)
             }
         }
+    }
 
-        let mut found = false;
-        self.visit_table_rows_stream(session, tx_id, db, target_tbl, None, |_, row| {
-            if target_indices
-                .iter()
-                .zip(casted_vals.iter())
-                .all(|(&ti, v)| row.get(ti) == Some(v))
-            {
-                found = true;
-                return Ok(ControlFlow::Break(()));
+    /// Check whether a row exists in `lookup.target_tbl` matching `(target_indices, vals)`
+    /// using `O(1)` PK / unique B-tree index point lookup (0 tuple decodes, 0 TOAST reads!).
+    pub(crate) fn check_parent_key_exists(
+        &self,
+        session: &StatementSession<'_>,
+        lookup: &ParentKeyLookup<'_>,
+    ) -> RdbResult<bool> {
+        session.check_timeout()?;
+        if lookup.target_indices.len() != lookup.vals.len() || lookup.vals.is_empty() {
+            return Ok(false);
+        }
+        let mut casted_vals = Vec::with_capacity(lookup.vals.len());
+        for (&ti, v) in lookup.target_indices.iter().zip(lookup.vals.iter()) {
+            casted_vals.push(cast_value(v, &lookup.target_tbl.columns[ti].col_type)?);
+        }
+        let locator = self.locate_table_key(session, lookup, &casted_vals)?;
+        self.table_key_exists(session, lookup, &casted_vals, locator)
+    }
+
+    /// Acquire the caller's reservation on the canonical parent key BEFORE checking whether the
+    /// parent row exists, coordinating child FK writes with concurrent parent removals.
+    pub(crate) fn reserve_and_check_parent_key(
+        &self,
+        session: &StatementSession<'_>,
+        lookup: &ParentKeyLookup<'_>,
+        reserve: impl FnOnce(&[u8]) -> RdbResult<()>,
+    ) -> RdbResult<bool> {
+        session.check_timeout()?;
+        if lookup.target_indices.len() != lookup.vals.len() || lookup.vals.is_empty() {
+            return Ok(false);
+        }
+        let mut casted_vals = Vec::with_capacity(lookup.vals.len());
+        for (&ti, v) in lookup.target_indices.iter().zip(lookup.vals.iter()) {
+            casted_vals.push(cast_value(v, &lookup.target_tbl.columns[ti].col_type)?);
+        }
+        let locator = self.locate_table_key(session, lookup, &casted_vals)?;
+        let fallback;
+        let rkey: &[u8] = match &locator {
+            TableKeyLocator::RowKey(k) | TableKeyLocator::UniqueIndexKey(k) => k.as_slice(),
+            TableKeyLocator::NonUniqueIndexPrefix(_) | TableKeyLocator::Scan => {
+                fallback = fk_ref_reservation_key(
+                    lookup.root_db_id,
+                    lookup.target_tbl.table_oid,
+                    lookup.target_indices,
+                    &casted_vals,
+                );
+                fallback.as_slice()
             }
-            Ok(ControlFlow::Continue(()))
-        })?;
-        Ok(found)
+        };
+        reserve(rkey)?;
+        self.table_key_exists(session, lookup, &casted_vals, locator)
     }
 
     fn visit_merged_in_tx(
@@ -362,11 +502,18 @@ fn merge_step(
     visit(bk, bv)
 }
 
+fn key_cols_match(key_cols: &[usize], target_indices: &[usize]) -> bool {
+    key_cols.len() == target_indices.len() && key_cols.iter().all(|kc| target_indices.contains(kc))
+}
+
 fn reorder_vals_for_key(
     key_cols: &[usize],
     target_indices: &[usize],
     vals: &[RdbValue],
 ) -> Option<Vec<RdbValue>> {
+    if key_cols.len() != target_indices.len() {
+        return None;
+    }
     let mut ordered = Vec::with_capacity(key_cols.len());
     for kc in key_cols {
         let pos = target_indices.iter().position(|ti| ti == kc)?;

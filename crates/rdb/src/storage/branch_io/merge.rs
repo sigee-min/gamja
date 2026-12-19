@@ -264,6 +264,7 @@ impl RdbBranchAdapter<'_> {
             // Direct pages release and claim together. Otherwise count each
             // row only in the claim pass, including skips and tombstones.
             let mut claims = Vec::new();
+            let mut pending_fks = crate::exec::dml::PendingInboundFkChecks::default();
             for (entry, (oid, row)) in delta.entries.iter().zip(&delta.rows) {
                 if entry.main_etag == entry.branch_etag
                     || (progress.strategy == MergeStrategy::PreferMain && is_conflict(entry))
@@ -287,7 +288,7 @@ impl RdbBranchAdapter<'_> {
                         MergeRow::Delete
                     };
                     self.engine
-                        .stage_merge_row(&session, db, table, pk, op)
+                        .stage_merge_row(&session, db, table, pk, op, &mut pending_fks)
                         .map_err(Error::backend)?;
                 }
                 if matches!(phase, Phase::Release(_)) {
@@ -300,9 +301,19 @@ impl RdbBranchAdapter<'_> {
             }
             for (table, pk, values) in claims {
                 self.engine
-                    .stage_merge_row(&session, db, table, pk, MergeRow::Claim(values))
+                    .stage_merge_row(
+                        &session,
+                        db,
+                        table,
+                        pk,
+                        MergeRow::Claim(values),
+                        &mut pending_fks,
+                    )
                     .map_err(Error::backend)?;
             }
+            self.engine
+                .validate_merge_inbound_fks(&session, db, &pending_fks)
+                .map_err(Error::backend)?;
             manager
                 .with_tx_mut(tx_id, |tx| {
                     tx.merge = Some((cut.seq, progress.clone()));

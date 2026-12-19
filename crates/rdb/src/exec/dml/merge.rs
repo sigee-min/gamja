@@ -1,5 +1,6 @@
 use super::{
-    DatabaseMeta, DmlTableCtx, RdbEngine, RdbError, RdbResult, RdbValue, TableMeta, table_row_key,
+    DatabaseMeta, DmlTableCtx, PendingInboundFkChecks, RdbEngine, RdbError, RdbResult, RdbValue,
+    TableMeta, constraints, table_row_key,
 };
 
 pub(crate) enum MergeRow<'a> {
@@ -17,6 +18,7 @@ impl RdbEngine {
         tbl: &TableMeta,
         pk: &[RdbValue],
         row: MergeRow<'_>,
+        pending_fks: &mut PendingInboundFkChecks,
     ) -> RdbResult<()> {
         let tx_id = session
             .tx_id
@@ -25,6 +27,11 @@ impl RdbEngine {
         let indexes = self
             .catalog
             .list_indexes_for_table(db.db_id, tbl.table_oid)?;
+        let inbound_fks = if matches!(row, MergeRow::Claim(_)) {
+            Vec::new()
+        } else {
+            constraints::resolve_inbound_fks(&self.catalog, db.db_id, tbl, &indexes)?
+        };
         let types = tbl
             .columns
             .iter()
@@ -39,6 +46,7 @@ impl RdbEngine {
             col_types: &types,
             missing_values: &missing_values,
             indexes: &indexes,
+            inbound_fks: &inbound_fks,
         };
         let pk = crate::storage::keys::encode_order_key(pk);
         let key = table_row_key(db.db_id, tbl.table_oid, &pk);
@@ -60,7 +68,7 @@ impl RdbEngine {
                 // Leave unrelated rows fully visible until their ordinary page.
                 let mut transfer = false;
                 for (index, _) in
-                    super::constraints::collect_unique_btree_keys(&ctx, &old, &Default::default())?
+                    constraints::collect_unique_btree_keys(&ctx, &old, &Default::default())?
                 {
                     if cut
                         .transferred(&index, &pk)
@@ -74,8 +82,21 @@ impl RdbEngine {
                     return Ok(());
                 }
             }
-            self.delete_row_in_tx(&ctx, &key, &pk, &raw, &old)?;
+            self.delete_row_in_tx(&ctx, &key, &pk, &raw, &old, pending_fks)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn validate_merge_inbound_fks(
+        &self,
+        session: &contracts::rdb::RdbSessionContext,
+        db: &DatabaseMeta,
+        pending_fks: &PendingInboundFkChecks,
+    ) -> RdbResult<()> {
+        let tx_id = session
+            .tx_id
+            .ok_or_else(|| RdbError::internal("missing merge transaction"))?;
+        let statement = self.statement_session(session, true, true)?;
+        self.validate_pending_inbound_fks(&statement, db, db.db_id, tx_id, pending_fks)
     }
 }
