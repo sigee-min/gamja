@@ -329,14 +329,21 @@ impl RdbCatalog {
         Ok(())
     }
 
-    pub(crate) fn drop_table_with_dependents(
+    pub(crate) fn drop_tables_with_dependents(
         &self,
         cluster_id: &str,
-        target: &TableMeta,
+        targets: &[TableMeta],
         dependent_tables: &[(TableMeta, TableMeta)],
         indexes_to_delete: &[IndexMeta],
+        schema: Option<&SchemaMeta>,
     ) -> RdbResult<()> {
-        let total_writes = 1 + dependent_tables.len() + indexes_to_delete.len();
+        let total_writes = targets.len()
+            + dependent_tables.len()
+            + indexes_to_delete.len()
+            + usize::from(schema.is_some());
+        if total_writes == 0 {
+            return Ok(());
+        }
         if total_writes > MAX_TRANSACT_WRITE_ITEMS {
             return Err(RdbError::feature_not_supported(format!(
                 "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
@@ -344,18 +351,20 @@ impl RdbCatalog {
         }
         let tables = self.ensure_tables()?;
         let mut actions = Vec::with_capacity(total_writes);
-        let old_s = target.schema_name.to_ascii_lowercase();
-        let old_t = target.name.to_ascii_lowercase();
-        let old_payload = encode_catalog_record(&CatalogRecord::Table(target.clone()))
-            .map_err(RdbError::from_model_error)?;
-        actions.push(TransactWriteAction::Delete {
-            table_id: tables.tables,
-            key: super::publication::key(
-                &target.db_id.to_string(),
-                Some(&format!("{old_s}.{old_t}")),
-            ),
-            condition: Some(payload_eq_condition(old_payload)),
-        });
+        for target in targets {
+            let old_s = target.schema_name.to_ascii_lowercase();
+            let old_t = target.name.to_ascii_lowercase();
+            let old_payload = encode_catalog_record(&CatalogRecord::Table(target.clone()))
+                .map_err(RdbError::from_model_error)?;
+            actions.push(TransactWriteAction::Delete {
+                table_id: tables.tables,
+                key: super::publication::key(
+                    &target.db_id.to_string(),
+                    Some(&format!("{old_s}.{old_t}")),
+                ),
+                condition: Some(payload_eq_condition(old_payload)),
+            });
+        }
         push_dependent_table_puts(tables.tables, dependent_tables, &mut actions)?;
         for ix in indexes_to_delete {
             let ix_sk = format!(
@@ -369,6 +378,18 @@ impl RdbCatalog {
                 table_id: tables.indexes,
                 key: super::publication::key(&ix.db_id.to_string(), Some(&ix_sk)),
                 condition: Some(payload_eq_condition(ix_payload)),
+            });
+        }
+        if let Some(schema) = schema {
+            let schema_payload = encode_catalog_record(&CatalogRecord::Schema(schema.clone()))
+                .map_err(RdbError::from_model_error)?;
+            actions.push(TransactWriteAction::Delete {
+                table_id: tables.schemas,
+                key: super::publication::key(
+                    &schema.db_id.to_string(),
+                    Some(&schema.name.to_ascii_lowercase()),
+                ),
+                condition: Some(payload_eq_condition(schema_payload)),
             });
         }
         self.client

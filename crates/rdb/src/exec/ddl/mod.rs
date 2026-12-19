@@ -40,7 +40,7 @@ use contracts::{
 };
 use index::CreateIndexParams;
 use model::time::now_ms;
-use std::ops::ControlFlow;
+use std::{collections::HashSet, ops::ControlFlow};
 
 impl RdbEngine {
     pub(super) fn exec_ddl(
@@ -164,7 +164,7 @@ impl RdbEngine {
                 cascade,
             } => {
                 let db = self.catalog.require_database(cluster, &session.database)?;
-                if self.catalog.get_schema(db.db_id, &name)?.is_none() {
+                let Some(schema_meta) = self.catalog.get_schema(db.db_id, &name)? else {
                     if if_exists {
                         return Ok(empty_result(RdbCommandTag::DropSchema, session.tx_id));
                     }
@@ -172,46 +172,45 @@ impl RdbEngine {
                         RdbErrorCode::InvalidSchemaName,
                         format!("schema \"{name}\" does not exist"),
                     ));
-                }
-                let tables: Vec<_> = self
-                    .catalog
-                    .list_tables(db.db_id)?
-                    .into_iter()
+                };
+                let all_tables = self.catalog.list_tables(db.db_id)?;
+                let dropped_tables: Vec<_> = all_tables
+                    .iter()
                     .filter(|t| t.schema_name.eq_ignore_ascii_case(&name))
+                    .cloned()
                     .collect();
+                let all_indexes = self.catalog.list_indexes(db.db_id)?;
                 if cascade {
-                    if !tables.is_empty() {
-                        self.reclaim_table_storage(&db, &tables, true, false, None)?;
-                        for t in tables {
-                            for ix in self.catalog.list_indexes_for_table(db.db_id, t.table_oid)? {
-                                self.catalog.delete_index(
-                                    cluster,
-                                    db.db_id,
-                                    &ix.schema_name,
-                                    &ix.name,
-                                )?;
-                            }
-                            self.catalog.delete_table(
-                                cluster,
-                                db.db_id,
-                                &t.schema_name,
-                                &t.name,
-                            )?;
-                        }
+                    let dropped_oids: HashSet<u32> =
+                        dropped_tables.iter().map(|t| t.table_oid).collect();
+                    let indexes: Vec<_> = all_indexes
+                        .into_iter()
+                        .filter(|ix| dropped_oids.contains(&ix.table_oid))
+                        .collect();
+                    let dependent_updates = plan_drop_fk_dependents(all_tables, &dropped_tables);
+                    self.drop_tables_and_reclaim(
+                        cluster,
+                        &db,
+                        &dropped_tables,
+                        &dependent_updates,
+                        &indexes,
+                        Some(&schema_meta),
+                    )?;
+                } else {
+                    if !dropped_tables.is_empty()
+                        || all_indexes
+                            .iter()
+                            .any(|ix| ix.schema_name.eq_ignore_ascii_case(&name))
+                    {
+                        return Err(RdbError::new(
+                            RdbErrorCode::DependentObjectsStillExist,
+                            format!(
+                                "cannot drop schema \"{name}\" because other objects depend on it"
+                            ),
+                        ));
                     }
-                } else if !tables.is_empty()
-                    || self
-                        .catalog
-                        .list_indexes(db.db_id)?
-                        .iter()
-                        .any(|ix| ix.schema_name.eq_ignore_ascii_case(&name))
-                {
-                    return Err(RdbError::new(
-                        RdbErrorCode::DependentObjectsStillExist,
-                        format!("cannot drop schema \"{name}\" because other objects depend on it"),
-                    ));
+                    self.drop_tables_and_reclaim(cluster, &db, &[], &[], &[], Some(&schema_meta))?;
                 }
-                self.catalog.delete_schema(db.db_id, &name)?;
                 Ok(empty_result(RdbCommandTag::DropSchema, session.tx_id))
             }
             Statement::CreateTable {
@@ -252,47 +251,18 @@ impl RdbEngine {
                         ),
                     ));
                 }
-                let dependent_updates: Vec<(TableMeta, TableMeta)> = dependents
-                    .into_iter()
-                    .filter_map(|dep| {
-                        let mut updated = dep.clone();
-                        let before = updated.constraints.len();
-                        updated
-                            .constraints
-                            .retain(|con| !fk_targets_table(con, &tbl.schema_name, &tbl.name));
-                        if updated.constraints.len() == before {
-                            return None;
-                        }
-                        updated.schema_version = updated.schema_version.saturating_add(1);
-                        Some((dep, updated))
-                    })
-                    .collect();
+                let dependent_updates =
+                    plan_drop_fk_dependents(dependents, std::slice::from_ref(&tbl));
                 let indexes = self
                     .catalog
                     .list_indexes_for_table(db.db_id, tbl.table_oid)?;
-                let total_writes = 1 + dependent_updates.len() + indexes.len();
-                if total_writes > contracts::table::MAX_TRANSACT_WRITE_ITEMS {
-                    return Err(RdbError::feature_not_supported(format!(
-                        "too many dependent catalog objects ({total_writes} > {})",
-                        contracts::table::MAX_TRANSACT_WRITE_ITEMS
-                    )));
-                }
-                // Validate storage before publishing the atomic catalog deletion so a storage
-                // preflight error never leaves catalog metadata mutated, and release the store
-                // commit lock before `transact_write`.
-                self.preflight_table_storage(&db, std::slice::from_ref(&tbl))?;
-                self.catalog.drop_table_with_dependents(
+                self.drop_tables_and_reclaim(
                     cluster,
-                    &tbl,
-                    &dependent_updates,
-                    &indexes,
-                )?;
-                self.reclaim_table_storage(
                     &db,
                     std::slice::from_ref(&tbl),
-                    true,
-                    false,
-                    Some(&indexes),
+                    &dependent_updates,
+                    &indexes,
+                    None,
                 )?;
                 Ok(empty_result(RdbCommandTag::DropTable, session.tx_id))
             }
@@ -506,6 +476,42 @@ impl RdbEngine {
             .into_iter()
             .filter(|t| t.table_oid != tbl.table_oid)
             .collect())
+    }
+
+    fn drop_tables_and_reclaim(
+        &self,
+        cluster: &str,
+        db: &DatabaseMeta,
+        targets: &[TableMeta],
+        dependent_updates: &[(TableMeta, TableMeta)],
+        indexes: &[IndexMeta],
+        schema: Option<&SchemaMeta>,
+    ) -> RdbResult<()> {
+        let total_writes =
+            targets.len() + dependent_updates.len() + indexes.len() + usize::from(schema.is_some());
+        if total_writes > contracts::table::MAX_TRANSACT_WRITE_ITEMS {
+            return Err(RdbError::feature_not_supported(format!(
+                "too many dependent catalog objects ({total_writes} > {})",
+                contracts::table::MAX_TRANSACT_WRITE_ITEMS
+            )));
+        }
+        // Validate storage before publishing the atomic catalog deletion so a storage
+        // preflight error never leaves catalog metadata mutated, and release the store
+        // commit lock before `transact_write`.
+        if !targets.is_empty() {
+            self.preflight_table_storage(db, targets)?;
+        }
+        self.catalog.drop_tables_with_dependents(
+            cluster,
+            targets,
+            dependent_updates,
+            indexes,
+            schema,
+        )?;
+        if !targets.is_empty() {
+            self.reclaim_table_storage(db, targets, true, false, Some(indexes))?;
+        }
+        Ok(())
     }
 
     fn exec_create_database(
@@ -1330,6 +1336,34 @@ enum PendingConstraintCheck {
 struct DependentUpdates {
     tables: Vec<(TableMeta, TableMeta)>,
     indexes: Vec<(IndexMeta, IndexMeta)>,
+}
+
+fn plan_drop_fk_dependents(
+    all_tables: Vec<TableMeta>,
+    dropped_tables: &[TableMeta],
+) -> Vec<(TableMeta, TableMeta)> {
+    if dropped_tables.is_empty() {
+        return Vec::new();
+    }
+    let dropped_oids: HashSet<u32> = dropped_tables.iter().map(|t| t.table_oid).collect();
+    let mut updates = Vec::new();
+    for other in all_tables {
+        if dropped_oids.contains(&other.table_oid) {
+            continue;
+        }
+        let mut updated = other.clone();
+        let before = updated.constraints.len();
+        updated.constraints.retain(|con| {
+            !dropped_tables
+                .iter()
+                .any(|t| fk_targets_table(con, &t.schema_name, &t.name))
+        });
+        if updated.constraints.len() != before {
+            updated.schema_version = updated.schema_version.saturating_add(1);
+            updates.push((other, updated));
+        }
+    }
+    updates
 }
 
 fn format_table_list(tables: &[TableMeta]) -> String {
