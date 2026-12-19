@@ -642,3 +642,512 @@ mod online_gc {
         node.shutdown()
     }
 }
+
+mod dense_partition_order {
+    use super::*;
+    use contracts::{
+        agent::NodeState,
+        controller::{
+            AgentRecord, ClusterMapEpoch, ReplicaGroupRecord, WatchTopologyDeltaReply, binary_codec,
+        },
+        replication::{AuthorityTerm, ReplicaRole},
+        table::{
+            AttributeType, DistanceMetric, ExecutionPath, FusionStrategy, HybridQueryReq,
+            KeyAttribute, KeySchema, PartitionDirectorySnapshot, PartitionId, PartitionRange,
+            QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
+            TableBranchContext, TableId, TableOwnership, TablePort, TableSpec, VectorIndexSpec,
+            VectorQueryReq, VectorSearchPort,
+        },
+    };
+    use transport::{AgentPool, AgentPoolConfig, ClusterMapState, PooledTableClient};
+
+    const G1: u8 = 81;
+    const G2: u8 = 82;
+    const QUERY_VEC: [f32; 2] = [1.0, 0.0];
+    const NEAR_VEC: [f32; 2] = [1.0, 0.0];
+    const FAR_VEC: [f32; 2] = [0.0, 1.0];
+
+    fn spec(name: &str) -> TableSpec {
+        TableSpec {
+            name: name.into(),
+            ownership: TableOwnership::user("root"),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: vec![],
+            gsis: vec![],
+            vector_indexes: vec![VectorIndexSpec {
+                name: "emb_idx".into(),
+                vector_attr: "emb".into(),
+                dimension: 2,
+                metric: DistanceMetric::L2,
+                quantization: QuantizationKind::Float32,
+                nlist: 2,
+            }],
+            sparse_indexes: vec![SparseIndexSpec {
+                name: "bm25_idx".into(),
+                attribute: "body".into(),
+                metric: SparseMetric::Bm25 {
+                    k1_millis: 1200,
+                    b_millis: 750,
+                },
+                tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+            }],
+            payload_indexes: vec![],
+            multi_vector_indexes: vec![],
+            ttl: None,
+            throughput: Default::default(),
+            created_at_ms: 1_700_000_000_000,
+            incarnation: 0,
+            stream_specification: None,
+        }
+    }
+
+    fn publish(pool: &AgentPool, nodes: &[(u8, &AgentNode)]) -> Result<()> {
+        let agents = nodes
+            .iter()
+            .map(|&(id, node)| AgentRecord {
+                node_id: format!("dense-part-{id}"),
+                replica_id: rid(id),
+                pool_id: node.pool_id_hex(),
+                rpc_addr: node.rpc_addr().to_string(),
+                role: ReplicaRole::Primary,
+                node_state: NodeState::Active,
+                last_heartbeat_ms: 1,
+                rack: "rack-a".into(),
+                metrics_addr: None,
+                last_status: None,
+                zone: None,
+                media_class: None,
+                tier_role: None,
+                labels: BTreeMap::new(),
+                primary_affinity: None,
+            })
+            .collect();
+        let replica_groups = nodes
+            .iter()
+            .map(|&(id, _)| ReplicaGroupRecord {
+                group_id: gid(id),
+                leader_replica: rid(id),
+                term: AuthorityTerm(1),
+                members: vec![rid(id)],
+                erasure: None,
+                last_promotion_ms: 1,
+                sub_quorum_fail_closed: false,
+            })
+            .collect();
+        let reply = WatchTopologyDeltaReply {
+            revision: 1,
+            epoch: 1,
+            leader_id: rid(G1),
+            leader_addr: "https://127.0.0.1:7443".into(),
+            delta: None,
+            full_snapshot: Some(ClusterMapEpoch {
+                epoch: 1,
+                revision: 1,
+                min_term: 1,
+                decision_group: Some(gid(G1)),
+                agents,
+                replica_groups,
+                unavailable_replicas: vec![],
+            }),
+            next_snapshot_cursor: None,
+            active_features: None,
+        };
+        let frame = binary_codec::encode_watch_topology_delta_reply(&reply)?;
+        let mut map = ClusterMapState::default();
+        map.apply_watch_reply(binary_codec::decode_watch_topology_delta_reply(&frame)?)?;
+        map.publish_to_pool(pool)
+    }
+
+    fn seed(node: &AgentNode, table_id: TableId, rows: &[(&str, [f32; 2], &str)]) -> Result<()> {
+        let rt = node.table_router().unwrap();
+        for &(pk, vec, body) in rows {
+            rt.put_item(&PutItemReq {
+                table_id,
+                item: BTreeMap::from([
+                    ("pk".into(), AttributeValue::S(pk.into())),
+                    ("emb".into(), AttributeValue::V(vec.to_vec())),
+                    ("body".into(), AttributeValue::S(body.into())),
+                ]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn dir(table_id: TableId, two_partitions: bool) -> Result<PartitionDirectorySnapshot> {
+        let partitions = if two_partitions {
+            let mid = KeyScalar::String("m".into()).encode_order_key()?;
+            vec![
+                PartitionRange {
+                    id: PartitionId(1),
+                    table_id,
+                    start_key: vec![],
+                    end_key: Some(mid.clone()),
+                    group_id: gid(G1),
+                    epoch: 1,
+                },
+                PartitionRange {
+                    id: PartitionId(2),
+                    table_id,
+                    start_key: mid,
+                    end_key: None,
+                    group_id: gid(G2),
+                    epoch: 1,
+                },
+            ]
+        } else {
+            vec![PartitionRange {
+                id: PartitionId(1),
+                table_id,
+                start_key: vec![],
+                end_key: None,
+                group_id: gid(G1),
+                epoch: 1,
+            }]
+        };
+        Ok(PartitionDirectorySnapshot {
+            table_id,
+            epoch: 1,
+            partitions,
+        })
+    }
+
+    fn pk_str(key: &TableKey) -> &str {
+        match &key.pk {
+            KeyScalar::String(s) => s.as_str(),
+            other => panic!("expected string pk, got {other:?}"),
+        }
+    }
+
+    fn vec_req(table_id: TableId, top_k: usize, partition_key: Option<&str>) -> VectorQueryReq {
+        VectorQueryReq {
+            table_id,
+            index_name: "emb_idx".into(),
+            partition_key: partition_key.map(|pk| AttributeValue::S(pk.into())),
+            vector: QUERY_VEC.to_vec(),
+            top_k,
+            nprobe: None,
+            oversample: None,
+            filter: None,
+            consistent_read: false,
+            include_vector: false,
+            include_item: true,
+        }
+    }
+
+    fn dense_hybrid_req(
+        table_id: TableId,
+        top_k: usize,
+        fusion: FusionStrategy,
+        sparse_index: Option<&str>,
+    ) -> HybridQueryReq {
+        HybridQueryReq {
+            table_id,
+            dense_index: Some("emb_idx".into()),
+            dense_vector: Some(QUERY_VEC.to_vec()),
+            sparse_index: sparse_index.map(str::to_owned),
+            sparse_vector: None,
+            text_query: None,
+            fusion,
+            payload_filter: None,
+            top_k,
+            nprobe: None,
+            ef_search: None,
+            consistent_read: false,
+            include_item: true,
+            explain: true,
+        }
+    }
+
+    fn assert_dense_order(
+        client: &PooledTableClient,
+        table_id: TableId,
+        label: &str,
+        expected: &[(&str, f32)],
+    ) -> Result<()> {
+        for top_k in [1, 2] {
+            let want = &expected[..top_k];
+            let vq = client.vector_query(&vec_req(table_id, top_k, None))?;
+            let got_vq: Vec<(&str, f32)> =
+                vq.hits.iter().map(|h| (pk_str(&h.key), h.score)).collect();
+            assert_eq!(got_vq, want, "{label} vector_query top_k={top_k}");
+            assert!(
+                vq.hits.iter().all(|h| h.item.is_some()),
+                "{label} vector_query top_k={top_k} missing hydrated item"
+            );
+
+            for (fname, fusion, sparse_idx) in [
+                (
+                    "linear",
+                    FusionStrategy::WeightedLinear {
+                        dense_weight: 1.0,
+                        sparse_weight: 0.0,
+                    },
+                    None,
+                ),
+                ("rrf", FusionStrategy::Rrf { k: 60 }, None),
+                (
+                    "rrf_with_unused_sparse_index",
+                    FusionStrategy::Rrf { k: 60 },
+                    Some("bm25_idx"),
+                ),
+            ] {
+                let hq =
+                    client.hybrid_query(&dense_hybrid_req(table_id, top_k, fusion, sparse_idx))?;
+                let got_hq: Vec<(&str, f32, Option<u32>, Option<u32>)> = hq
+                    .items
+                    .iter()
+                    .map(|h| (pk_str(&h.key), h.score, h.dense_rank, h.sparse_rank))
+                    .collect();
+                let want_hq: Vec<(&str, f32, Option<u32>, Option<u32>)> = want
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(id, dist))| (id, dist, Some((i as u32) + 1), None))
+                    .collect();
+                assert_eq!(got_hq, want_hq, "{label} hybrid {fname} top_k={top_k}");
+                assert!(
+                    hq.items.iter().all(|h| h.item.is_some()),
+                    "{label} hybrid {fname} top_k={top_k} missing hydrated item"
+                );
+                assert_eq!(
+                    hq.plan.map(|p| p.execution_path),
+                    Some(ExecutionPath::DenseOnly),
+                    "{label} hybrid {fname} top_k={top_k} plan"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_dense_search_preserves_nearest_first_order_across_partitions() -> Result<()> {
+        let d1 = tempfile::tempdir()?;
+        let d2 = tempfile::tempdir()?;
+        let (img1, img2) = (d1.path().join("a.img"), d2.path().join("b.img"));
+        for img in [&img1, &img2] {
+            drop(pool::Pool::create_image(
+                img,
+                32 << 20,
+                volume::Limits::default(),
+            )?);
+        }
+        let node_a = AgentNode::start(base_cfg(&img1, false))?;
+        let node_b = AgentNode::start(base_cfg(&img2, false))?;
+        let pki = test_pki();
+        let (ca, cert, key_pem) = pki.table_gateway_tls();
+        let agent_pool = AgentPool::new(vec![], AgentPoolConfig::mtls(ca, cert, key_pem)?)?;
+        publish(&agent_pool, &[(G1, &node_a), (G2, &node_b)])?;
+        let client = agent_pool.pooled_table();
+
+        // Single-partition control: matches both rows on node_a directly.
+        let ctrl_spec = spec("dense_ctrl");
+        let ctrl_schema = node_a.table_router().unwrap().create_table(&ctrl_spec)?;
+        let ctrl_schema_b = node_b.table_router().unwrap().create_table(&ctrl_spec)?;
+        assert_eq!(ctrl_schema.id, ctrl_schema_b.id);
+        seed(
+            &node_a,
+            ctrl_schema.id,
+            &[("a_near", NEAR_VEC, "alpha"), ("z_far", FAR_VEC, "beta")],
+        )?;
+        client.put_cached_schema(ctrl_schema.clone())?;
+        client.put_cached_directory(dir(ctrl_schema.id, false)?)?;
+        assert_dense_order(
+            &client,
+            ctrl_schema.id,
+            "single_partition_control",
+            &[("a_near", 0.0), ("z_far", 2.0)],
+        )?;
+
+        // Table-driven two-partition matrix: normal, swapped, tie, empty_p2, empty_p1.
+        type Row = (&'static str, [f32; 2], &'static str);
+        type Case = (
+            &'static str,
+            &'static [Row],
+            &'static [Row],
+            &'static [(&'static str, f32)],
+        );
+        let cases: &[Case] = &[
+            (
+                "normal",
+                &[("a_near", NEAR_VEC, "alpha")],
+                &[("z_far", FAR_VEC, "beta")],
+                &[("a_near", 0.0), ("z_far", 2.0)],
+            ),
+            (
+                "swapped",
+                &[("z_far", FAR_VEC, "beta")],
+                &[("a_near", NEAR_VEC, "alpha")],
+                &[("a_near", 0.0), ("z_far", 2.0)],
+            ),
+            (
+                "tie",
+                &[("z_tie", FAR_VEC, "beta")],
+                &[("a_tie", FAR_VEC, "alpha")],
+                &[("a_tie", 2.0), ("z_tie", 2.0)],
+            ),
+            (
+                "empty_p2",
+                &[("a_near", NEAR_VEC, "alpha"), ("z_far", FAR_VEC, "beta")],
+                &[],
+                &[("a_near", 0.0), ("z_far", 2.0)],
+            ),
+            (
+                "empty_p1",
+                &[],
+                &[("a_near", NEAR_VEC, "alpha"), ("z_far", FAR_VEC, "beta")],
+                &[("a_near", 0.0), ("z_far", 2.0)],
+            ),
+        ];
+
+        let mut normal_id = None;
+        for &(label, p1_rows, p2_rows, expected) in cases {
+            let tspec = spec(&format!("dense_{label}"));
+            let sa = node_a.table_router().unwrap().create_table(&tspec)?;
+            let sb = node_b.table_router().unwrap().create_table(&tspec)?;
+            assert_eq!(sa.id, sb.id);
+            seed(&node_a, sa.id, p1_rows)?;
+            seed(&node_b, sb.id, p2_rows)?;
+            client.put_cached_schema(sa.clone())?;
+            client.put_cached_directory(dir(sa.id, true)?)?;
+            assert_dense_order(&client, sa.id, label, expected)?;
+            if label == "normal" {
+                normal_id = Some(sa.id);
+            }
+        }
+
+        // Control: PK routing targets partition 2 directly and returns z_far.
+        let nid = normal_id.unwrap();
+        let routed = client.vector_query(&vec_req(nid, 2, Some("z_far")))?;
+        assert_eq!(
+            routed
+                .hits
+                .iter()
+                .map(|h| (pk_str(&h.key), h.score))
+                .collect::<Vec<_>>(),
+            vec![("z_far", 2.0)]
+        );
+
+        // Control: branch search on main stays nearest-first with raw distances.
+        let rt_a = node_a
+            .table_router()
+            .unwrap()
+            .engine_for_table(ctrl_schema.id)?;
+        let main_ctx = TableBranchContext::default();
+        let bvq = rt_a
+            .engine()
+            .vector_query_branch(&vec_req(ctrl_schema.id, 2, None), Some(&main_ctx))?;
+        assert_eq!(
+            bvq.hits
+                .iter()
+                .map(|h| (pk_str(&h.key), h.score))
+                .collect::<Vec<_>>(),
+            vec![("a_near", 0.0), ("z_far", 2.0)]
+        );
+        let bhq = rt_a.engine().hybrid_query_branch(
+            &dense_hybrid_req(ctrl_schema.id, 2, FusionStrategy::Rrf { k: 60 }, None),
+            Some(&main_ctx),
+        )?;
+        assert_eq!(
+            bhq.items
+                .iter()
+                .map(|h| (pk_str(&h.key), h.score, h.dense_rank, h.sparse_rank))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a_near", 0.0, Some(1), None),
+                ("z_far", 2.0, Some(2), None)
+            ]
+        );
+
+        // Controls: sparse-only and genuine two-leg fusion across two partitions stay unchanged.
+        let fspec = spec("hybrid_controls");
+        let fa = node_a.table_router().unwrap().create_table(&fspec)?;
+        let fb = node_b.table_router().unwrap().create_table(&fspec)?;
+        assert_eq!(fa.id, fb.id);
+        seed(
+            &node_a,
+            fa.id,
+            &[("a_near", NEAR_VEC, "needle needle rare")],
+        )?;
+        seed(&node_b, fb.id, &[("z_far", FAR_VEC, "needle")])?;
+        client.put_cached_schema(fa.clone())?;
+        client.put_cached_directory(dir(fa.id, true)?)?;
+
+        let sparse = client.hybrid_query(&HybridQueryReq {
+            table_id: fa.id,
+            dense_index: None,
+            dense_vector: None,
+            sparse_index: Some("bm25_idx".into()),
+            sparse_vector: None,
+            text_query: Some("needle".into()),
+            fusion: FusionStrategy::WeightedLinear {
+                dense_weight: 0.0,
+                sparse_weight: 1.0,
+            },
+            payload_filter: None,
+            top_k: 2,
+            nprobe: None,
+            ef_search: None,
+            consistent_read: false,
+            include_item: true,
+            explain: true,
+        })?;
+        assert_eq!(sparse.items.len(), 2);
+        assert!(sparse.items[0].score >= sparse.items[1].score);
+        assert!(
+            sparse
+                .items
+                .iter()
+                .all(|h| h.dense_rank.is_none() && h.sparse_rank.is_some())
+        );
+        assert_eq!(
+            sparse.plan.map(|p| p.execution_path),
+            Some(ExecutionPath::SparseWand)
+        );
+
+        for (fusion, want_path) in [
+            (
+                FusionStrategy::WeightedLinear {
+                    dense_weight: 0.6,
+                    sparse_weight: 0.4,
+                },
+                ExecutionPath::HybridLinear,
+            ),
+            (FusionStrategy::Rrf { k: 60 }, ExecutionPath::HybridRrf),
+        ] {
+            let dual = client.hybrid_query(&HybridQueryReq {
+                table_id: fa.id,
+                dense_index: Some("emb_idx".into()),
+                dense_vector: Some(QUERY_VEC.to_vec()),
+                sparse_index: Some("bm25_idx".into()),
+                sparse_vector: None,
+                text_query: Some("needle".into()),
+                fusion,
+                payload_filter: None,
+                top_k: 2,
+                nprobe: None,
+                ef_search: None,
+                consistent_read: false,
+                include_item: true,
+                explain: true,
+            })?;
+            assert_eq!(dual.items.len(), 2);
+            assert!(dual.items[0].score >= dual.items[1].score);
+            assert!(
+                dual.items
+                    .iter()
+                    .all(|h| h.dense_rank.is_some() && h.sparse_rank.is_some())
+            );
+            assert_eq!(dual.plan.map(|p| p.execution_path), Some(want_path));
+        }
+
+        node_b.shutdown()?;
+        node_a.shutdown()
+    }
+}

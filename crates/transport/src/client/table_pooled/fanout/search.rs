@@ -52,8 +52,7 @@ impl PooledTableClient {
             req.table_id,
             req,
             |client, r| client.vector_query(r),
-            // Preserves existing descending + dedup ranking; TableEngine/branch return distance asc.
-            |resps| merge_vector_responses(resps, req.top_k, false, true).0,
+            |resps| merge_vector_responses(resps, req.top_k, true, true).0,
         )
     }
 
@@ -66,7 +65,7 @@ impl PooledTableClient {
                 req.table_id,
                 req,
                 |client, r| client.hybrid_query(r),
-                |resps| merge_hybrid_responses(resps, req.fusion, req.top_k),
+                |resps| merge_hybrid_responses(resps, req),
             );
         }
         self.execute_with_dir_retry(req.table_id, |dir| {

@@ -79,11 +79,21 @@ impl RecordedReads {
     }
 }
 
+#[derive(Default)]
+struct MultiPartStub {
+    dir: Option<PartitionDirectorySnapshot>,
+    vector_resps: Vec<VectorQueryResp>,
+    hybrid_resps: Vec<HybridQueryResp>,
+    dense_leg_resps: Vec<HybridQueryResp>,
+    sparse_leg_resps: Vec<HybridQueryResp>,
+}
+
 struct RecordingBackend {
     mem: Arc<MemTable>,
     schema: TableSchema,
     seeded_item: Item,
     recorded: Mutex<RecordedReads>,
+    multi_part: Mutex<Option<MultiPartStub>>,
 }
 
 impl RecordingBackend {
@@ -193,6 +203,15 @@ impl TableScanPort for RecordingBackend {
 
 impl PartitionDirectoryPort for RecordingBackend {
     fn get_directory(&self, id: TableId) -> model::Result<PartitionDirectorySnapshot> {
+        if let Some(dir) = self
+            .multi_part
+            .lock()
+            .as_ref()
+            .and_then(|s| s.dir.as_ref())
+            .filter(|d| d.table_id == id)
+        {
+            return Ok(dir.clone());
+        }
         self.mem.get_directory(id)
     }
     fn get_table_schema(&self, id: TableId) -> model::Result<TableSchema> {
@@ -209,6 +228,14 @@ impl PartitionDirectoryPort for RecordingBackend {
 impl VectorSearchPort for RecordingBackend {
     fn vector_query(&self, req: &VectorQueryReq) -> model::Result<VectorQueryResp> {
         self.recorded.lock().vector_queries.push(req.clone());
+        if let Some(resp) = self
+            .multi_part
+            .lock()
+            .as_mut()
+            .and_then(|s| s.vector_resps.pop())
+        {
+            return Ok(resp);
+        }
         Ok(VectorQueryResp {
             hits: vec![VectorSearchHit {
                 key: self.hit_key()?,
@@ -226,6 +253,18 @@ impl VectorSearchPort for RecordingBackend {
     }
     fn hybrid_query(&self, req: &HybridQueryReq) -> model::Result<HybridQueryResp> {
         self.recorded.lock().hybrid_queries.push(req.clone());
+        let is_dense = req.dense_vector.is_some();
+        let is_sparse = req.sparse_vector.is_some() || req.text_query.is_some();
+        if let Some(stub) = self.multi_part.lock().as_mut() {
+            let queue = match (is_dense, is_sparse) {
+                (true, false) if !stub.dense_leg_resps.is_empty() => &mut stub.dense_leg_resps,
+                (false, true) if !stub.sparse_leg_resps.is_empty() => &mut stub.sparse_leg_resps,
+                _ => &mut stub.hybrid_resps,
+            };
+            if let Some(resp) = queue.pop() {
+                return Ok(resp);
+            }
+        }
         Ok(HybridQueryResp {
             items: vec![HybridScoredItem {
                 key: self.hit_key()?,
@@ -494,6 +533,7 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         schema,
         seeded_item,
         recorded: Mutex::new(RecordedReads::default()),
+        multi_part: Mutex::new(None),
     });
     let pki = ClusterTestPki::new();
     let (agent_cert, agent_key) = pki.leaf_bytes(PeerRole::Agent, "table-read-opt-agent");
@@ -1098,4 +1138,393 @@ async fn verify_write_condition_expressions(client: &SignedTableClient) {
         .await;
     assert_eq!(read_body("cond-p1").await.as_deref(), Some("v1"));
     assert_eq!(read_body("cond-sib").await, None);
+}
+
+#[tokio::test]
+async fn signed_gateway_hybrid_search_preserves_dense_order_across_partitions() {
+    use contracts::{
+        replication::ReplicaGroupId,
+        table::{ExecutionPath, KeyScalar, PartitionId, QueryPlanInfo},
+    };
+
+    let mem = Arc::new(MemTable::new());
+    let platform = PlatformTableClient::from_unified(mem.clone());
+    platform
+        .ensure_tables(&[
+            auth_sessions_spec(),
+            auth_policies_spec(),
+            auth_resource_policies_spec(),
+            shield_quarantine_spec(),
+        ])
+        .unwrap();
+
+    let mut auth_cfg = Config::new("http://127.0.0.1:44445").unwrap();
+    auth_cfg.network.allow_insecure_loopback = true;
+    let authority = Authority::new(platform, auth_cfg).await.unwrap();
+    let root_key = authority
+        .create_static_key_as_root(CreateStaticKeyRequest {
+            name: "dense-merge-root".into(),
+            description: "multi-partition dense merge test key".into(),
+            namespace: None,
+            role_arn: None,
+            policy_json: Some(
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#.into(),
+            ),
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    authority.quiesce(Duration::from_secs(2)).await.unwrap();
+
+    let schema = user_table_spec().into_schema(TableId(2002));
+    mem.create_table(&schema).unwrap();
+    let seeded_item = Item::from([
+        ("pk".into(), AttributeValue::S("a_near".into())),
+        ("sk".into(), AttributeValue::S("s1".into())),
+        ("body".into(), AttributeValue::S("hello world".into())),
+    ]);
+    for pk in ["a_near", "z_far", "a_tie", "z_tie"] {
+        mem.put_item(&PutItemReq {
+            table_id: schema.id,
+            item: Item::from([
+                ("pk".into(), AttributeValue::S(pk.into())),
+                ("sk".into(), AttributeValue::S("s1".into())),
+                ("body".into(), AttributeValue::S(pk.into())),
+            ]),
+            condition: None,
+            return_values: Default::default(),
+        })
+        .unwrap();
+    }
+
+    let mid = KeyScalar::String("m".into()).encode_order_key().unwrap();
+    let two_part_dir = PartitionDirectorySnapshot {
+        table_id: schema.id,
+        epoch: 1,
+        partitions: vec![
+            PartitionRange {
+                id: PartitionId(1),
+                table_id: schema.id,
+                start_key: vec![],
+                end_key: Some(mid.clone()),
+                group_id: ReplicaGroupId([1; 16]),
+                epoch: 1,
+            },
+            PartitionRange {
+                id: PartitionId(2),
+                table_id: schema.id,
+                start_key: mid,
+                end_key: None,
+                group_id: ReplicaGroupId([1; 16]),
+                epoch: 1,
+            },
+        ],
+    };
+
+    let backend = Arc::new(RecordingBackend {
+        mem: mem.clone(),
+        schema,
+        seeded_item,
+        recorded: Mutex::new(RecordedReads::default()),
+        multi_part: Mutex::new(None),
+    });
+    let pki = ClusterTestPki::new();
+    let (agent_cert, agent_key) = pki.leaf_bytes(PeerRole::Agent, "gw-dense-merge-agent");
+    let tls_dir = tempfile::tempdir().unwrap();
+    let (gw_cert, gw_key) = pki.leaf_bytes(PeerRole::GatewayTable, "gw-dense-merge-gw");
+    model::fs::atomic_write(
+        &tls_dir.path().join("ca.crt"),
+        pki.ca_pem().as_bytes(),
+        None,
+    )
+    .unwrap();
+    model::fs::atomic_write(&tls_dir.path().join("tls.crt"), &gw_cert, None).unwrap();
+    model::fs::atomic_write(&tls_dir.path().join("tls.key"), &gw_key, Some(0o600)).unwrap();
+
+    let server = start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default()
+            .with_table(
+                TableServices::new(backend.clone())
+                    .with_scan(backend.clone())
+                    .with_vector(backend.clone())
+                    .with_directory(backend.clone()),
+            )
+            .with_extension(&BranchRpcExtension::new(backend.clone()))
+            .unwrap(),
+        &agent_cert,
+        &agent_key,
+        pki.ca_pem().as_bytes(),
+    )
+    .unwrap();
+
+    let mut gw_cfg = TableGatewayConfig::default();
+    gw_cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    gw_cfg.base.metrics_bind = None;
+    gw_cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        agent_addr: Some(server.address().to_string()),
+        tls_dir: Some(tls_dir.path().to_path_buf()),
+        ..Default::default()
+    });
+    gw_cfg.auth.public_origin = "http://127.0.0.1:44445".into();
+    gw_cfg.auth.allow_insecure_loopback = true;
+
+    let gw = TableGatewayNode::start(gw_cfg).await.unwrap();
+    let edge = EdgeUnderTest::start(
+        EdgeRole::Data,
+        pki.slot(PeerRole::Edge, "gw-dense-merge-edge"),
+        |up| up.gw_table = UpstreamTarget::new(gw.http_addr().to_string(), "localhost"),
+    )
+    .await;
+    let client = SignedTableClient {
+        addr: edge.addr,
+        creds: Credentials {
+            access_key_id: root_key.access_key,
+            secret_access_key: root_key.secret_access_key,
+            session_token: None,
+            expires_at: None,
+        },
+        http: HttpClient::new(HttpClientConfig::default()).unwrap(),
+    };
+
+    let hitem = |pk: &str, score: f32, dr: Option<u32>, sr: Option<u32>| HybridScoredItem {
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: Some(KeyScalar::String("s1".into())),
+        },
+        item: None,
+        score,
+        dense_rank: dr,
+        sparse_rank: sr,
+    };
+    let hresp = |items: Vec<HybridScoredItem>, path: ExecutionPath| HybridQueryResp {
+        plan: Some(QueryPlanInfo {
+            execution_path: path,
+            estimated_candidates: items.len() as u64,
+            selectivity_bps: 10_000,
+        }),
+        items,
+    };
+
+    // Table-driven dense-only HybridSearch cases across two partitions: normal, swapped, tie, empty.
+    type Case = (
+        &'static str,
+        Vec<HybridScoredItem>,
+        Vec<HybridScoredItem>,
+        &'static [(&'static str, f32)],
+    );
+    let cases: &[Case] = &[
+        (
+            "normal",
+            vec![hitem("a_near", 0.0, Some(1), None)],
+            vec![hitem("z_far", 2.0, Some(1), None)],
+            &[("a_near", 0.0), ("z_far", 2.0)],
+        ),
+        (
+            "swapped",
+            vec![hitem("z_far", 2.0, Some(1), None)],
+            vec![hitem("a_near", 0.0, Some(1), None)],
+            &[("a_near", 0.0), ("z_far", 2.0)],
+        ),
+        (
+            "tie",
+            vec![hitem("z_tie", 2.0, Some(1), None)],
+            vec![hitem("a_tie", 2.0, Some(1), None)],
+            &[("a_tie", 2.0), ("z_tie", 2.0)],
+        ),
+        (
+            "empty_p2",
+            vec![
+                hitem("a_near", 0.0, Some(1), None),
+                hitem("z_far", 2.0, Some(2), None),
+            ],
+            vec![],
+            &[("a_near", 0.0), ("z_far", 2.0)],
+        ),
+    ];
+
+    for (label, p1, p2, expected) in cases {
+        for top_k in [1usize, 2usize] {
+            for (fname, fusion) in [
+                (
+                    "linear",
+                    json!({"Type": "WeightedLinear", "DenseWeight": 1.0, "SparseWeight": 0.0}),
+                ),
+                ("rrf", json!({"Type": "Rrf", "K": 60})),
+            ] {
+                *backend.multi_part.lock() = Some(MultiPartStub {
+                    dir: Some(two_part_dir.clone()),
+                    hybrid_resps: vec![
+                        hresp(p2.clone(), ExecutionPath::DenseOnly),
+                        hresp(p1.clone(), ExecutionPath::DenseOnly),
+                    ],
+                    ..Default::default()
+                });
+                let resp = client
+                    .call_ok(
+                        VEC,
+                        "GamjaVector_20260101.HybridSearch",
+                        json!({
+                            "TableName": TABLE,
+                            "DenseIndex": "emb_idx",
+                            "DenseVector": [1.0, 0.0, 0.0, 0.0],
+                            "Fusion": fusion,
+                            "TopK": top_k,
+                            "IncludeItem": true,
+                            "Explain": true,
+                        }),
+                        &format!("{label} {fname} top_k={top_k}"),
+                    )
+                    .await;
+                let items = resp["Items"].as_array().unwrap();
+                assert_eq!(items.len(), top_k, "{label} {fname} top_k={top_k}");
+                for (i, &(want_pk, want_dist)) in expected[..top_k].iter().enumerate() {
+                    let got_pk = items[i]["Key"]["pk"]["S"].as_str().unwrap();
+                    let got_score = items[i]["Score"].as_f64().unwrap() as f32;
+                    let got_dr = items[i]["DenseRank"].as_u64();
+                    assert_eq!(
+                        (got_pk, got_score, got_dr, items[i].get("SparseRank")),
+                        (want_pk, want_dist, Some((i + 1) as u64), None),
+                        "{label} {fname} top_k={top_k} idx={i}: {resp}"
+                    );
+                    assert_eq!(items[i]["Item"]["body"]["S"].as_str(), Some(want_pk));
+                }
+            }
+        }
+    }
+
+    // Control: QueryVectors stays nearest-first with raw distances across two partitions.
+    let vhit = |pk: &str, score: f32| VectorSearchHit {
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: Some(KeyScalar::String("s1".into())),
+        },
+        item: None,
+        score,
+    };
+    *backend.multi_part.lock() = Some(MultiPartStub {
+        dir: Some(two_part_dir.clone()),
+        vector_resps: vec![
+            VectorQueryResp {
+                hits: vec![vhit("z_far", 2.0)],
+                probed_lists: 1,
+            },
+            VectorQueryResp {
+                hits: vec![vhit("a_near", 0.0)],
+                probed_lists: 1,
+            },
+        ],
+        ..Default::default()
+    });
+    let qv = client
+        .call_ok(
+            VEC,
+            "GamjaVector_20260101.QueryVectors",
+            json!({
+                "TableName": TABLE,
+                "IndexName": "emb_idx",
+                "Vector": [1.0, 0.0, 0.0, 0.0],
+                "TopK": 2,
+                "IncludeItem": true,
+            }),
+            "QueryVectors control",
+        )
+        .await;
+    let hits = qv["Hits"].as_array().unwrap();
+    assert_eq!(hits[0]["Key"]["pk"]["S"], "a_near");
+    assert_eq!(hits[0]["Score"].as_f64().unwrap() as f32, 0.0);
+    assert_eq!(hits[1]["Key"]["pk"]["S"], "z_far");
+    assert_eq!(hits[1]["Score"].as_f64().unwrap() as f32, 2.0);
+
+    // Control: sparse-only HybridSearch preserves descending score order and sparse ranks.
+    *backend.multi_part.lock() = Some(MultiPartStub {
+        dir: Some(two_part_dir.clone()),
+        hybrid_resps: vec![
+            hresp(
+                vec![hitem("z_far", 3.5, None, Some(1))],
+                ExecutionPath::SparseWand,
+            ),
+            hresp(
+                vec![hitem("a_near", 1.5, None, Some(1))],
+                ExecutionPath::SparseWand,
+            ),
+        ],
+        ..Default::default()
+    });
+    let sp = client
+        .call_ok(
+            VEC,
+            "GamjaVector_20260101.HybridSearch",
+            json!({
+                "TableName": TABLE,
+                "SparseIndex": "bm25_idx",
+                "TextQuery": "needle",
+                "Fusion": {"Type": "WeightedLinear", "DenseWeight": 0.0, "SparseWeight": 1.0},
+                "TopK": 2,
+                "IncludeItem": false,
+                "Explain": true,
+            }),
+            "sparse-only control",
+        )
+        .await;
+    let sp_items = sp["Items"].as_array().unwrap();
+    assert_eq!(sp_items[0]["Key"]["pk"]["S"], "z_far");
+    assert_eq!(sp_items[0]["Score"].as_f64().unwrap() as f32, 3.5);
+    assert_eq!(sp_items[1]["Key"]["pk"]["S"], "a_near");
+    assert_eq!(sp_items[1]["Score"].as_f64().unwrap() as f32, 1.5);
+    assert!(sp_items.iter().all(|it| it.get("DenseRank").is_none()));
+
+    // Control: genuine two-leg WeightedLinear fusion uses global normalization across legs.
+    *backend.multi_part.lock() = Some(MultiPartStub {
+        dir: Some(two_part_dir),
+        dense_leg_resps: vec![
+            hresp(
+                vec![hitem("z_far", 2.0, Some(1), None)],
+                ExecutionPath::DenseOnly,
+            ),
+            hresp(
+                vec![hitem("a_near", 0.0, Some(1), None)],
+                ExecutionPath::DenseOnly,
+            ),
+        ],
+        sparse_leg_resps: vec![
+            hresp(
+                vec![hitem("z_far", 1.0, None, Some(1))],
+                ExecutionPath::SparseWand,
+            ),
+            hresp(
+                vec![hitem("a_near", 4.0, None, Some(1))],
+                ExecutionPath::SparseWand,
+            ),
+        ],
+        ..Default::default()
+    });
+    let dual = client
+        .call_ok(
+            VEC,
+            "GamjaVector_20260101.HybridSearch",
+            json!({
+                "TableName": TABLE,
+                "DenseIndex": "emb_idx",
+                "DenseVector": [1.0, 0.0, 0.0, 0.0],
+                "SparseIndex": "bm25_idx",
+                "TextQuery": "needle",
+                "Fusion": {"Type": "WeightedLinear", "DenseWeight": 0.5, "SparseWeight": 0.5},
+                "TopK": 2,
+                "IncludeItem": false,
+                "Explain": true,
+            }),
+            "two-leg linear control",
+        )
+        .await;
+    let dual_items = dual["Items"].as_array().unwrap();
+    assert_eq!(dual_items[0]["Key"]["pk"]["S"], "a_near");
+    assert_eq!(dual_items[0]["Score"].as_f64().unwrap() as f32, 1.0);
+    assert_eq!(dual_items[0]["DenseRank"], 1);
+    assert_eq!(dual_items[0]["SparseRank"], 1);
+    assert_eq!(dual_items[1]["Key"]["pk"]["S"], "z_far");
+    assert_eq!(dual_items[1]["Score"].as_f64().unwrap() as f32, 0.0);
+    assert_eq!(dual_items[1]["DenseRank"], 2);
+    assert_eq!(dual_items[1]["SparseRank"], 2);
+    assert_eq!(dual["Plan"]["ExecutionPath"], "HybridLinear");
 }

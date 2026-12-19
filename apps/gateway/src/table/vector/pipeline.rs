@@ -193,7 +193,7 @@ impl SearchReq {
                     .collect();
                 let merged_count = resps.iter().map(|r| r.items.len()).sum();
                 (
-                    SearchResp::Hybrid(merge_hybrid_responses(resps, req.fusion, req.top_k)),
+                    SearchResp::Hybrid(merge_hybrid_responses(resps, req)),
                     merged_count,
                 )
             }
