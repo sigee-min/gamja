@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Typed SQL column schema type with PostgreSQL OID mapping.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -182,34 +183,39 @@ impl RdbValue {
         }
     }
 
-    /// Format this value in PostgreSQL text representation.
-    pub fn to_pg_text(&self) -> Option<String> {
+    /// Borrow resident PostgreSQL text when available, otherwise allocate it.
+    pub fn to_pg_text_cow(&self) -> Option<Cow<'_, str>> {
         match self {
             Self::Null => None,
-            Self::Bool(b) => Some(if *b { "t" } else { "f" }.into()),
-            Self::Int2(v) => Some(v.to_string()),
-            Self::Int4(v) => Some(v.to_string()),
-            Self::Int8(v) => Some(v.to_string()),
-            Self::Float4(v) => Some(v.to_string()),
-            Self::Float8(v) => Some(v.to_string()),
-            Self::Numeric(s) | Self::Text(s) | Self::Jsonb(s) => Some(s.clone()),
-            Self::Bytea(b) => Some(format!("\\x{}", model::hex::encode(b))),
-            Self::Uuid(u) => Some(format_uuid(*u)),
+            Self::Bool(b) => Some(Cow::Borrowed(if *b { "t" } else { "f" })),
+            Self::Int2(v) => Some(Cow::Owned(v.to_string())),
+            Self::Int4(v) => Some(Cow::Owned(v.to_string())),
+            Self::Int8(v) => Some(Cow::Owned(v.to_string())),
+            Self::Float4(v) => Some(Cow::Owned(v.to_string())),
+            Self::Float8(v) => Some(Cow::Owned(v.to_string())),
+            Self::Numeric(s) | Self::Text(s) | Self::Jsonb(s) => Some(Cow::Borrowed(s.as_str())),
+            Self::Bytea(b) => Some(Cow::Owned(format!("\\x{}", model::hex::encode(b)))),
+            Self::Uuid(u) => Some(Cow::Owned(format_uuid(*u))),
             Self::Timestamp(us) | Self::Timestamptz(us) => {
-                Some(model::time::format_rfc3339_utc_us(*us))
+                Some(Cow::Owned(model::time::format_rfc3339_utc_us(*us)))
             }
             Self::Vector(vec) => {
                 let parts: Vec<String> = vec.iter().map(|v| v.to_string()).collect();
-                Some(format!("[{}]", parts.join(",")))
+                Some(Cow::Owned(format!("[{}]", parts.join(","))))
             }
             Self::Array(elems) => {
-                let parts: Vec<String> = elems
+                let parts: Vec<Cow<'_, str>> = elems
                     .iter()
-                    .map(|v| v.to_pg_text().unwrap_or_else(|| "NULL".into()))
+                    .map(|v| v.to_pg_text_cow().unwrap_or(Cow::Borrowed("NULL")))
                     .collect();
-                Some(format!("{{{}}}", parts.join(",")))
+                Some(Cow::Owned(format!("{{{}}}", parts.join(","))))
             }
         }
+    }
+
+    /// Format this value in PostgreSQL text representation.
+    pub fn to_pg_text(&self) -> Option<String> {
+        self.to_pg_text_cow().map(Cow::into_owned)
     }
 }
 
