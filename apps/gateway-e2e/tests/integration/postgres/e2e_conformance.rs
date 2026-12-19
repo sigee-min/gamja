@@ -561,6 +561,47 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         "text mode must keep raw \\N: {text_out:?}"
     );
 
+    // Unqualified REFERENCES resolve against active pgwire search_path.
+    for sql in [
+        "CREATE SCHEMA tenant",
+        "CREATE TABLE public.p_sp (id INT PRIMARY KEY)",
+        "INSERT INTO public.p_sp VALUES (1)",
+        "CREATE TABLE tenant.p_sp (id INT PRIMARY KEY)",
+        "INSERT INTO tenant.p_sp VALUES (2)",
+        "SET search_path TO tenant",
+        "CREATE TABLE c_sp (id INT PRIMARY KEY, pid INT REFERENCES p_sp(id))",
+        "INSERT INTO c_sp VALUES (10, 2)",
+    ] {
+        let r = prod.simple_query(sql).await;
+        assert_eq!(r.error_sqlstate, None, "unexpected error for {sql}: {r:?}");
+    }
+    assert_eq!(
+        prod.simple_query("INSERT INTO c_sp VALUES (11, 1)")
+            .await
+            .error_sqlstate
+            .as_deref(),
+        Some("23503")
+    );
+    assert_eq!(
+        prod.simple_query("SET search_path TO public")
+            .await
+            .error_sqlstate,
+        None
+    );
+    assert_eq!(
+        prod.simple_query("INSERT INTO tenant.c_sp VALUES (12, 1)")
+            .await
+            .error_sqlstate
+            .as_deref(),
+        Some("23503")
+    );
+    assert_eq!(
+        prod.simple_query("INSERT INTO tenant.c_sp VALUES (13, 2)")
+            .await
+            .error_sqlstate,
+        None
+    );
+
     stack.shutdown().await;
 }
 

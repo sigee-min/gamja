@@ -16,7 +16,7 @@ use crate::{
     mvcc::{
         BeginTxParams, DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, OutboxDelivery, TxManager,
     },
-    sql::{Statement, parse_sql},
+    sql::{Statement, parse_sql_in_schema},
     storage::{RdbStoreRouter, branch_io::read_key, shard_key_for_database},
     vector_idx::VectorIndexRegistry,
 };
@@ -333,7 +333,7 @@ impl RdbEngine {
         if let Some(cap) = result_cap {
             cap.validate()?;
         }
-        let stmt = parse_sql(sql)?;
+        let stmt = parse_sql_in_schema(sql, &session.schema)?;
         match stmt {
             Statement::Empty => Ok(empty_result(RdbCommandTag::Empty, session.tx_id)),
             Statement::Begin {
@@ -514,7 +514,7 @@ impl RdbPort for RdbEngine {
         payload: &'a [u8],
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async move {
-            let stmt = parse_sql(sql)?;
+            let stmt = parse_sql_in_schema(sql, &session.schema)?;
             match stmt {
                 Statement::Copy {
                     schema,
@@ -551,7 +551,7 @@ impl RdbPort for RdbEngine {
         sql: &'a str,
     ) -> RdbFuture<'a, RdbCopyOutResp> {
         Box::pin(async move {
-            let stmt = parse_sql(sql)?;
+            let stmt = parse_sql_in_schema(sql, &session.schema)?;
             match stmt {
                 Statement::Copy {
                     schema,
