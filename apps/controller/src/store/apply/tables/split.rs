@@ -16,15 +16,6 @@ use contracts::{
     table::{PartitionDirectorySnapshot, TableId, directory_epoch_mismatch_message},
 };
 
-pub(in crate::store) struct FlipDirectoryInput {
-    pub(in crate::store) table_id: TableId,
-    pub(in crate::store) expected_epoch: u64,
-    pub(in crate::store) op_id: Option<u64>,
-    pub(in crate::store) directory: PartitionDirectorySnapshot,
-    pub(in crate::store) replica_groups: Vec<ReplicaGroupRecord>,
-    pub(in crate::store) audit: Option<AuditInput>,
-}
-
 fn check_op_id(op: &TableSplitOp, expected: u64) -> ApplyResult<()> {
     if op.op_id != expected {
         return Err(ApplyRejection::conflict(format!(
@@ -287,17 +278,13 @@ pub(in crate::store) fn apply_complete_table_split(
 pub(in crate::store) fn apply_flip_partition_directory(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    input: FlipDirectoryInput,
+    table_id: TableId,
+    expected_epoch: u64,
+    op_id: Option<u64>,
+    directory: PartitionDirectorySnapshot,
+    mut replica_groups: Vec<ReplicaGroupRecord>,
+    audit: Option<AuditInput>,
 ) -> ApplyResult {
-    let FlipDirectoryInput {
-        table_id,
-        expected_epoch,
-        op_id,
-        directory,
-        mut replica_groups,
-        audit,
-    } = input;
-
     ensure_no_pending_schema_publication(tx, table_id)?;
     let current = load_partition_directory(tx, table_id)?;
     if current.epoch != expected_epoch {

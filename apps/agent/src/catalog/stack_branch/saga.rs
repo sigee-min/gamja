@@ -101,7 +101,7 @@ impl StackBranchService {
 
         // Atomically claim the stack name; concurrent duplicates lose here with `StackExists`
         // before publishing any per-stack anchors or member branches.
-        match self.registry.insert_creating(&row, pin_expiry_ms) {
+        match self.registry.claim_create(&row, pin_expiry_ms, Vec::new()) {
             Ok(etag) => row.row_etag = etag,
             Err(StackBranchError::StackExists(name)) => {
                 if let Some(token) = row.creation_token.as_deref()
@@ -411,15 +411,6 @@ impl StackBranchService {
         let Some(row) = self.registry.get(ctx, &req.name)? else {
             return Err(StackBranchError::StackNotFound(req.name));
         };
-        if let Some(expected) = req.expected_stack_id.as_deref()
-            && row.stack.stack_id != expected
-        {
-            return Err(StackBranchError::StackIdMismatch {
-                name: req.name,
-                expected: expected.to_owned(),
-                actual: row.stack.stack_id,
-            });
-        }
         match self.resume_deleting_row_checked(row, req.expected_stack_id.as_deref()) {
             Ok(()) => Ok(()),
             Err(StackBranchError::StackBusy { state }) => {

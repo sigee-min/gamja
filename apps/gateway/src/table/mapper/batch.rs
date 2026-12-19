@@ -268,8 +268,111 @@ pub(super) fn handle_batch_write(
         (indexes, units)
     });
 
-    let unprocessed = execute_batch_write(req, &tables_meta, executor)?;
-    let mut response = encode_unprocessed_writes(&unprocessed, &tables_meta)?;
+    let single_dir = (req.tables.len() == 1)
+        .then(|| executor.directory(req.tables[0].table_id))
+        .transpose()?;
+    let unprocessed = if let Some(dir) = single_dir.filter(|d| d.partitions.len() <= 1) {
+        let tid = req.tables[0].table_id;
+        let port = match dir.partitions.first() {
+            Some(p) => executor.port_for_partition(tid, p.id)?,
+            None => executor.primary_port()?,
+        };
+        port.batch_write(&req)
+            .map_err(DynamoErrorMapper::from_model_error)?
+            .unprocessed
+    } else {
+        let mut grouped: BTreeMap<(TableId, PartitionId), Vec<BatchWriteOp>> = BTreeMap::new();
+        for table_ops in req.tables {
+            let schema = &tables_meta[&table_ops.table_id].1;
+            for op in table_ops.ops {
+                let pk_bytes = match &op {
+                    BatchWriteOp::Put(item) => TableKey::from_item(item, &schema.key_schema)
+                        .map_err(|e| DynamoError::validation(e.to_string()))?
+                        .encode_partition_key()
+                        .map_err(|e| DynamoError::validation(e.to_string()))?,
+                    BatchWriteOp::Delete(key) => key
+                        .encode_partition_key()
+                        .map_err(|e| DynamoError::validation(e.to_string()))?,
+                };
+                let range = executor.route_key(table_ops.table_id, &pk_bytes)?;
+                grouped
+                    .entry((table_ops.table_id, range.id))
+                    .or_default()
+                    .push(op);
+            }
+        }
+        let tasks = grouped
+            .into_iter()
+            .map(|((table_id, pid), ops)| {
+                let port = executor.port_for_partition(table_id, pid)?;
+                Ok((BatchWriteTableOps { table_id, ops }, port))
+            })
+            .collect::<Result<Vec<_>, DynamoError>>()?;
+        let outcomes = fan_out_map(tasks, "batch_write worker panicked", |(entry, port)| {
+            let sub_req = BatchWriteReq {
+                tables: vec![entry],
+            };
+            let result = port.batch_write(&sub_req);
+            (sub_req, result)
+        })?;
+        // Only these two errors prove zero commits on a single partition.
+        // Defer them until we know whether any sibling made progress.
+        let (mut committed, mut validation, mut capacity_err, mut out) =
+            (false, None, None, Vec::new());
+        for (sent, result) in outcomes {
+            match result {
+                Ok(resp) => {
+                    let remaining = resp.unprocessed.iter().map(|t| t.ops.len()).sum::<usize>();
+                    committed |= remaining < sent.tables[0].ops.len();
+                    out.extend(resp.unprocessed);
+                }
+                Err(err @ model::Error::InvalidArgument(_)) => {
+                    validation = Some(err);
+                    out.extend(sent.tables);
+                }
+                Err(err @ model::Error::ResourceExhausted(_)) => {
+                    capacity_err = Some(err);
+                    out.extend(sent.tables);
+                }
+                Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),
+            }
+        }
+        if !committed && let Some(err) = validation.or(capacity_err) {
+            return Err(DynamoErrorMapper::from_model_error(err));
+        }
+        out
+    };
+
+    let mut map = Map::new();
+    for entry in &unprocessed {
+        if entry.ops.is_empty() {
+            continue;
+        }
+        let Some((name, schema)) = tables_meta.get(&entry.table_id) else {
+            continue;
+        };
+        let encoded_ops = entry
+            .ops
+            .iter()
+            .map(|op| {
+                Ok(match op {
+                    BatchWriteOp::Put(item) => serde_json::json!({
+                        "PutRequest": { "Item": Value::Object(encode_item(item)?) }
+                    }),
+                    BatchWriteOp::Delete(key) => serde_json::json!({
+                        "DeleteRequest": { "Key": Value::Object(encode_key(key, &schema.key_schema)) }
+                    }),
+                })
+            })
+            .collect::<Result<Vec<_>, DynamoError>>()?;
+        match map.get_mut(name) {
+            Some(Value::Array(existing)) => existing.extend(encoded_ops),
+            _ => {
+                map.insert(name.clone(), Value::Array(encoded_ops));
+            }
+        }
+    }
+    let mut response = serde_json::json!({ "UnprocessedItems": Value::Object(map) });
     if let Some((indexes, mut units)) = capacity {
         for entry in &unprocessed {
             if let Some(total) = units.get_mut(&entry.table_id) {
@@ -346,123 +449,4 @@ fn decode_batch_write_table_ops(
         }
     }
     Ok((ops, total_bytes))
-}
-
-fn execute_batch_write(
-    req: BatchWriteReq,
-    tables_meta: &TableMetaMap,
-    executor: &dyn PartitionExecutor,
-) -> Result<Vec<BatchWriteTableOps>, DynamoError> {
-    if req.tables.len() == 1 {
-        let tid = req.tables[0].table_id;
-        let dir = executor.directory(tid)?;
-        if dir.partitions.len() <= 1 {
-            let port = match dir.partitions.first() {
-                Some(p) => executor.port_for_partition(tid, p.id)?,
-                None => executor.primary_port()?,
-            };
-            let resp = port
-                .batch_write(&req)
-                .map_err(DynamoErrorMapper::from_model_error)?;
-            return Ok(resp.unprocessed);
-        }
-    }
-
-    let mut grouped: BTreeMap<(TableId, PartitionId), Vec<BatchWriteOp>> = BTreeMap::new();
-    for table_ops in req.tables {
-        let schema = &tables_meta[&table_ops.table_id].1;
-        for op in table_ops.ops {
-            let pk_bytes = match &op {
-                BatchWriteOp::Put(item) => TableKey::from_item(item, &schema.key_schema)
-                    .map_err(|e| DynamoError::validation(e.to_string()))?
-                    .encode_partition_key()
-                    .map_err(|e| DynamoError::validation(e.to_string()))?,
-                BatchWriteOp::Delete(key) => key
-                    .encode_partition_key()
-                    .map_err(|e| DynamoError::validation(e.to_string()))?,
-            };
-            let range = executor.route_key(table_ops.table_id, &pk_bytes)?;
-            grouped
-                .entry((table_ops.table_id, range.id))
-                .or_default()
-                .push(op);
-        }
-    }
-
-    let tasks = grouped
-        .into_iter()
-        .map(|((table_id, pid), ops)| {
-            let port = executor.port_for_partition(table_id, pid)?;
-            Ok((BatchWriteTableOps { table_id, ops }, port))
-        })
-        .collect::<Result<Vec<_>, DynamoError>>()?;
-
-    let outcomes = fan_out_map(tasks, "batch_write worker panicked", |(entry, port)| {
-        let sub_req = BatchWriteReq {
-            tables: vec![entry],
-        };
-        let result = port.batch_write(&sub_req);
-        (sub_req, result)
-    })?;
-
-    // Only these two errors prove zero commits on a single partition.
-    // Defer them until we know whether any sibling made progress.
-    let mut committed = false;
-    let mut validation = None;
-    let mut capacity = None;
-    let mut unprocessed = Vec::new();
-    for (sent, result) in outcomes {
-        match result {
-            Ok(resp) => {
-                let remaining = resp.unprocessed.iter().map(|t| t.ops.len()).sum::<usize>();
-                committed |= remaining < sent.tables[0].ops.len();
-                unprocessed.extend(resp.unprocessed);
-                continue;
-            }
-            Err(err @ model::Error::InvalidArgument(_)) => validation = Some(err),
-            Err(err @ model::Error::ResourceExhausted(_)) => capacity = Some(err),
-            Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),
-        }
-        unprocessed.extend(sent.tables);
-    }
-    if !committed && let Some(err) = validation.or(capacity) {
-        return Err(DynamoErrorMapper::from_model_error(err));
-    }
-    Ok(unprocessed)
-}
-
-fn encode_unprocessed_writes(
-    unprocessed: &[BatchWriteTableOps],
-    tables_meta: &TableMetaMap,
-) -> Result<Value, DynamoError> {
-    let mut map = Map::new();
-    for entry in unprocessed {
-        if entry.ops.is_empty() {
-            continue;
-        }
-        let Some((name, schema)) = tables_meta.get(&entry.table_id) else {
-            continue;
-        };
-        let encoded_ops = entry
-            .ops
-            .iter()
-            .map(|op| {
-                Ok(match op {
-                    BatchWriteOp::Put(item) => serde_json::json!({
-                        "PutRequest": { "Item": Value::Object(encode_item(item)?) }
-                    }),
-                    BatchWriteOp::Delete(key) => serde_json::json!({
-                        "DeleteRequest": { "Key": Value::Object(encode_key(key, &schema.key_schema)) }
-                    }),
-                })
-            })
-            .collect::<Result<Vec<_>, DynamoError>>()?;
-        match map.get_mut(name) {
-            Some(Value::Array(existing)) => existing.extend(encoded_ops),
-            _ => {
-                map.insert(name.clone(), Value::Array(encoded_ops));
-            }
-        }
-    }
-    Ok(serde_json::json!({ "UnprocessedItems": Value::Object(map) }))
 }

@@ -5,7 +5,6 @@ pub(crate) mod gateway_backend;
 pub(crate) mod plane;
 pub mod router;
 pub(crate) mod schema_pin;
-pub mod validate;
 
 pub use gateway_backend::LiveTableBackend;
 pub use router::{GatewayApp, GatewayLimits, GatewayRuntimeConfig, serve_http};

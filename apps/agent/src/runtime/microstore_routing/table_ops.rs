@@ -488,7 +488,13 @@ impl MicroStoreTableRouter {
             )?;
         }
 
-        let rag_interval = auto_rag_interval(self.config.auto_rag_poll_interval);
+        let rag_interval = if self.config.auto_rag_poll_interval.is_zero() {
+            Duration::ZERO
+        } else {
+            self.config
+                .auto_rag_poll_interval
+                .clamp(Duration::from_millis(10), Duration::from_secs(60))
+        };
         if !rag_interval.is_zero() {
             let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
@@ -597,8 +603,16 @@ impl MicroStoreTableRouter {
         let mut iter = self.all_shard_engines().unwrap_or_default().into_iter();
         let Some(first) = iter.next() else {
             let mut rpc_table = rpc_table;
-            (rpc_table.vector_segments, rpc_table.vector_segment_bytes) =
-                self.cached_vector_inventory();
+            let engines = self.engines.lock();
+            (rpc_table.vector_segments, rpc_table.vector_segment_bytes) = self
+                .router
+                .shards()
+                .iter()
+                .filter_map(|shard| engines.get(&shard.shard_id))
+                .map(|rt| rt.metrics().vector_inventory_totals())
+                .fold((0u64, 0u64), |(segs, bytes), (s, b)| {
+                    (segs.saturating_add(s), bytes.saturating_add(b))
+                });
             return rpc_table;
         };
         let mut combined = first.telemetry_snapshot(rpc_table);
@@ -607,32 +621,6 @@ impl MicroStoreTableRouter {
             combined.merge_shard(part);
         }
         combined
-    }
-
-    fn cached_vector_inventory(&self) -> (u64, u64) {
-        let engines = self.engines.lock();
-        self.router
-            .shards()
-            .iter()
-            .filter_map(|shard| engines.get(&shard.shard_id))
-            .map(|rt| rt.metrics().vector_inventory_totals())
-            .fold(
-                (0u64, 0u64),
-                |(segments, bytes), (shard_segments, shard_bytes)| {
-                    (
-                        segments.saturating_add(shard_segments),
-                        bytes.saturating_add(shard_bytes),
-                    )
-                },
-            )
-    }
-}
-
-fn auto_rag_interval(configured: Duration) -> Duration {
-    if configured.is_zero() {
-        Duration::ZERO
-    } else {
-        configured.clamp(Duration::from_millis(10), Duration::from_secs(60))
     }
 }
 

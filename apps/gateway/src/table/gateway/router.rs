@@ -3,7 +3,6 @@
 use super::{
     plane::{classify_table_plane, freshness_for_table_op, plane_rejection_response},
     schema_pin::PinnedSchemaExecutor,
-    validate::{RouteKind, collect_budgeted_body, extract_amz_target, parse_route},
 };
 use crate::table::{
     admission::TableAdmissionController,
@@ -23,11 +22,14 @@ use crate::table::{
 use bytes::{Buf, Bytes};
 use contracts::{RequestId, controller::PeerRole};
 use gateway_kit::{
-    http::{ClusterTlsSlot, HttpServerConfig, request_id, serve_api_http, with_request_id_span},
+    http::{
+        ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length, request_id,
+        serve_api_http, with_request_id_span,
+    },
     plane::{PlaneIsolation, PreAuthPermit},
     security::FrontDoorTransport,
 };
-use http::{Request, Response, StatusCode, header};
+use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use model::{Error, Result, time::Clock};
@@ -43,8 +45,6 @@ pub struct GatewayLimits {
     pub body_read_timeout: Duration,
     pub request_timeout: Duration,
 }
-
-impl GatewayLimits {}
 
 /// Shared gateway request context used by the HTTP/1.1 listener and tests.
 pub struct GatewayApp {
@@ -121,7 +121,7 @@ impl GatewayApp {
 
             let body_bytes = match collect_budgeted_body(
                 body,
-                &parts.headers,
+                parse_content_length(&parts.headers),
                 self.max_body_bytes,
                 self.admission.body_budget(),
                 self.body_read_timeout,
@@ -147,24 +147,29 @@ impl GatewayApp {
                 &parts.headers,
             );
 
-            let route = match parse_route(&parts.method, path) {
-                Ok(r) => r,
-                Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id_str),
-            };
+            if parts.method != Method::POST {
+                return DynamoErrorMapper::to_http_response(
+                    &DynamoError::validation("only HTTP POST is supported"),
+                    &req_id_str,
+                );
+            }
+            if path != "/" {
+                return DynamoErrorMapper::to_http_response(
+                    &DynamoError::not_found(format!("unknown endpoint path '{path}'")),
+                    &req_id_str,
+                );
+            }
 
-            let response = match route {
-                RouteKind::DynamoPost => {
-                    let request = SigV4Request {
-                        method,
-                        path,
-                        query,
-                        headers: &parts.headers,
-                        body: body_bytes.as_bytes(),
-                    };
-                    self.handle_dynamo_post(preauth, request, transport, req_id, &req_id_str)
-                        .await
-                }
+            let request = SigV4Request {
+                method,
+                path,
+                query,
+                headers: &parts.headers,
+                body: body_bytes.as_bytes(),
             };
+            let response = self
+                .handle_dynamo_post(preauth, request, transport, req_id, &req_id_str)
+                .await;
             drop(body_bytes);
             response
         })
@@ -179,9 +184,16 @@ impl GatewayApp {
         request_id: RequestId,
         req_id: &str,
     ) -> Response<Full<Bytes>> {
-        let target = match extract_amz_target(request.headers) {
-            Ok(t) => t,
-            Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
+        let Some(target) = request
+            .headers
+            .get(contracts::headers::amz::TARGET)
+            .and_then(|v| v.to_str().ok())
+            .map(Arc::<str>::from)
+        else {
+            return DynamoErrorMapper::to_http_response(
+                &DynamoError::validation("missing X-Amz-Target header"),
+                req_id,
+            );
         };
         let json_body: Arc<Value> = Arc::new(match transport::parse_json_body(request.body) {
             Ok(v) => v,
@@ -420,48 +432,35 @@ impl GatewayApp {
         is_write: bool,
         auth_ctx: &TableAuthContext<'_>,
     ) -> std::result::Result<String, DynamoError> {
-        let _ = <TargetOp>::PutItem;
         if tables.is_empty() {
             if table_scoped {
                 return Err(DynamoError::validation(
                     "table-scoped request requires at least one TableName",
                 ));
             }
-            let id = self
+            return self
                 .verifier
                 .verify_and_authorize_ctx(request, action, None, is_write, auth_ctx)
-                .await?;
-            return Ok(id.namespace);
+                .await
+                .map(|id| id.namespace);
         }
+        let unscoped = TableAuthContext {
+            branch_ctx: None,
+            ..*auth_ctx
+        };
+        let ctx = if tables.len() > 1 {
+            &unscoped
+        } else {
+            auth_ctx
+        };
         let mut caller_ns = None;
-        if tables.len() > 1 {
-            let unscoped_branch_ctx = TableAuthContext {
-                branch_ctx: None,
-                ..*auth_ctx
-            };
-            for &table in tables {
-                let id = self
-                    .verifier
-                    .verify_and_authorize_ctx(
-                        request,
-                        action,
-                        Some(table),
-                        is_write,
-                        &unscoped_branch_ctx,
-                    )
-                    .await?;
-                caller_ns = Some(id.namespace);
-            }
-            return caller_ns.ok_or_else(|| {
-                DynamoError::validation("table-scoped request requires at least one TableName")
-            });
-        }
         for &table in tables {
-            let id = self
-                .verifier
-                .verify_and_authorize_ctx(request, action, Some(table), is_write, auth_ctx)
-                .await?;
-            caller_ns = Some(id.namespace);
+            caller_ns = Some(
+                self.verifier
+                    .verify_and_authorize_ctx(request, action, Some(table), is_write, ctx)
+                    .await?
+                    .namespace,
+            );
         }
         caller_ns.ok_or_else(|| {
             DynamoError::validation("table-scoped request requires at least one TableName")
@@ -528,9 +527,8 @@ fn json_ok_response(
     resp
 }
 
-const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Serve HTTP/2 + HTTP/1.1 (cluster mTLS when `tls` is set) until `stopping` fires.
+/// Serve HTTP/2 + HTTP/1.1 (cluster mTLS when `tls` is set; allowlist: `Edge`, `GatewayFunction`)
+/// until `stopping` fires.
 pub async fn serve_http(
     listener: TcpListener,
     tls: Option<ClusterTlsSlot>,
@@ -539,32 +537,10 @@ pub async fn serve_http(
     header_timeout: Duration,
     stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-    serve_http_with_drain_timeout(
-        listener,
-        tls,
-        app,
-        max_connections,
-        header_timeout,
-        DEFAULT_DRAIN_TIMEOUT,
-        stopping,
-    )
-    .await
-}
-
-/// Serve HTTP/2 + HTTP/1.1 (mTLS allowlist: `Edge`, `GatewayFunction`) until `stopping` fires.
-pub async fn serve_http_with_drain_timeout(
-    listener: TcpListener,
-    tls: Option<ClusterTlsSlot>,
-    app: Arc<GatewayApp>,
-    max_connections: usize,
-    header_timeout: Duration,
-    drain_timeout: Duration,
-    stopping: watch::Receiver<bool>,
-) -> Result<()> {
     serve_api_http(
         listener,
         tls,
-        HttpServerConfig::api(max_connections, header_timeout, drain_timeout)
+        HttpServerConfig::api(max_connections, header_timeout, Duration::from_secs(5))
             .with_allowed_roles([PeerRole::Edge, PeerRole::GatewayFunction]),
         stopping,
         move |req, _peer| {

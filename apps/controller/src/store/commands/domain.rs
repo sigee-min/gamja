@@ -280,7 +280,13 @@ define_controller_commands! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             source_cert: Option<Box<RenewSourceCert>>,
             audit: Box<AuditInput>,
-        } validate [source_cert] => validate_opt_renew_source_cert(source_cert.as_deref());
+        } validate [source_cert] => match source_cert.as_deref() {
+                None => Ok(()),
+                Some(src) if src.serial == 0 || src.fingerprint == [0; 16] => Err(Error::InvalidArgument(
+                    "renew source certificate serial and fingerprint must be nonzero".into(),
+                )),
+                Some(src) => contracts::controller::validate_node_id(&src.node_id),
+            };
             => |tx, meta, _ctx| pki::apply_renew_cert(tx, meta, *cert_record, source_cert.map(|s| *s), *audit),
 
         // --- Cluster, Agents & Autopilot ---
@@ -372,7 +378,12 @@ define_controller_commands! {
             table_id: TableId,
             expected_schema_version: u64,
             update: TableSchemaUpdate,
-        } validate [table_id, update] => validate_update_table_schema(*table_id, update);
+        } validate [table_id, update] => {
+                table_id.validate()?;
+                match update {
+                    TableSchemaUpdate::SetStreamSpecification(spec) => spec.validate(),
+                }
+            };
             => |tx, meta, _ctx| tables::schema_pub::apply_update_table_schema(
                 tx,
                 meta,
@@ -387,7 +398,15 @@ define_controller_commands! {
             schema_version: u64,
             expected_directory_epoch: u64,
         } validate [table_id, schema_version, expected_directory_epoch] => {
-                validate_complete_schema_pub(*table_id, *schema_version, *expected_directory_epoch)
+                table_id.validate()?;
+                if *schema_version == 0 || *expected_directory_epoch == 0 {
+                    Err(Error::InvalidArgument(
+                        "complete_table_schema_publication requires nonzero schema_version and directory epoch"
+                            .into(),
+                    ))
+                } else {
+                    Ok(())
+                }
             };
             => |tx, meta, _ctx| tables::schema_pub::apply_complete_table_schema_publication(
                 tx,
@@ -436,7 +455,16 @@ define_controller_commands! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             audit: Option<Box<AuditInput>>,
         } validate [table_name, expected_old_table_id, new_table_id] => {
-                validate_swap_table_generation(table_name, *expected_old_table_id, *new_table_id)
+                contracts::table::TableName::validate_str(table_name)?;
+                expected_old_table_id.validate()?;
+                new_table_id.validate()?;
+                if expected_old_table_id == new_table_id {
+                    Err(Error::InvalidArgument(
+                        "swap_table_generation requires distinct old and new table_ids".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
             };
             => |tx, meta, _ctx| table_generations::apply_swap_table_generation(
                 tx,
@@ -475,7 +503,10 @@ define_controller_commands! {
             table_id: TableId,
             op_id: u64,
             groups: Box<[ReplicaGroupRecord; 2]>,
-        } validate [table_id, op_id] => validate_split_op_ref(*table_id, *op_id);
+        } validate [table_id, op_id] => {
+                table_id.validate()?;
+                (*op_id != 0).then_some(()).ok_or_else(|| Error::InvalidArgument("table split op_id must be nonzero".into()))
+            };
             => |tx, meta, _ctx| tables::split::apply_split_transition(
                 tx,
                 meta,
@@ -487,13 +518,19 @@ define_controller_commands! {
         table AbortTableSplit("abort_table_split") {
             table_id: TableId,
             op_id: u64,
-        } validate [table_id, op_id] => validate_split_op_ref(*table_id, *op_id);
+        } validate [table_id, op_id] => {
+                table_id.validate()?;
+                (*op_id != 0).then_some(()).ok_or_else(|| Error::InvalidArgument("table split op_id must be nonzero".into()))
+            };
             => |tx, meta, _ctx| tables::split::apply_split_transition(tx, meta, table_id, op_id, None),
         /// Remove a completed or aborted split operation record after cleanup finishes.
         table CompleteTableSplit("complete_table_split") {
             table_id: TableId,
             op_id: u64,
-        } validate [table_id, op_id] => validate_split_op_ref(*table_id, *op_id);
+        } validate [table_id, op_id] => {
+                table_id.validate()?;
+                (*op_id != 0).then_some(()).ok_or_else(|| Error::InvalidArgument("table split op_id must be nonzero".into()))
+            };
             => |tx, meta, _ctx| tables::split::apply_complete_table_split(tx, meta, table_id, op_id),
         /// Atomically flip a table's partition directory epoch (e.g., after online partition split).
         table FlipPartitionDirectory("flip_partition_directory") {
@@ -506,19 +543,18 @@ define_controller_commands! {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             audit: Option<Box<AuditInput>>,
         } validate [table_id, directory, replica_groups] => {
-                validate_flip_directory(*table_id, directory, replica_groups)
+                table_id.validate()?;
+                validate_directory_and_groups(*table_id, directory, replica_groups, "target table_id")
             };
             => |tx, meta, _ctx| tables::split::apply_flip_partition_directory(
                 tx,
                 meta,
-                tables::split::FlipDirectoryInput {
-                    table_id,
-                    expected_epoch,
-                    op_id: op_id.map(std::num::NonZeroU64::get),
-                    directory: *directory,
-                    replica_groups: replica_groups.into_vec(),
-                    audit: audit.map(|a| *a),
-                },
+                table_id,
+                expected_epoch,
+                op_id.map(std::num::NonZeroU64::get),
+                *directory,
+                replica_groups.into_vec(),
+                audit.map(|a| *a),
             ),
 
         // --- Events, Hooks & Ops ---
@@ -660,14 +696,27 @@ define_controller_commands! {
     tuple_variants {
         /// Irreversibly revoke an issued peer certificate matching the active CA and persisted
         /// issuance record, committing the state transition and audit entry atomically.
-        leaf RevokeCert("revoke_cert")(Box<RevokeCertCmd>) validate [cmd] => validate_revoke_cert(cmd);
+        leaf RevokeCert("revoke_cert")(Box<RevokeCertCmd>) validate [cmd] => {
+                if cmd.issuer_ca_sha256_pin == [0; 32] {
+                    Err(Error::InvalidArgument("issuer CA SHA-256 pin must be nonzero".into()))
+                } else if cmd.serial == 0 {
+                    Err(Error::InvalidArgument("certificate serial must be nonzero".into()))
+                } else if cmd.fingerprint == [0; 16] {
+                    Err(Error::InvalidArgument("certificate fingerprint must be nonzero".into()))
+                } else {
+                    contracts::controller::validate_node_id(&cmd.node_id)
+                }
+            };
             => |tx, meta, _ctx, cmd| pki::apply_revoke_cert(tx, meta, *cmd),
         /// Conditionally clear `sub_quorum_fail_closed` on a Tier 1 replica group when its
         /// persisted `(term, leader_replica, members)` still match the observed snapshot.
         leaf RestoreGroupQuorum("restore_group_quorum")(Box<RestoreGroupQuorumCmd>) validate [cmd] => validate_restore_group_quorum(cmd);
             => |tx, meta, _ctx, cmd| agents::apply_restore_group_quorum(tx, meta, *cmd),
         /// Create a hidden generation or provision the initial active generation of a policy.
-        table CreateGenerationTable("create_generation_table")(Box<CreateGenerationTableCmd>) validate [cmd] => validate_create_generation_table(cmd);
+        table CreateGenerationTable("create_generation_table")(Box<CreateGenerationTableCmd>) validate [cmd] => {
+                cmd.generation.validate()?;
+                validate_table_and_directory(&cmd.schema, &cmd.directory, &cmd.replica_groups)
+            };
             => |tx, meta, _ctx, cmd| rag::create(tx, meta, *cmd),
         /// 1-commit ClusterMap Epoch advancement (`E -> E+1`, `min_term = E+1`) fencing failed nodes
         /// and updating affected replica groups for parallel RPO=0 agent self-promotion.
@@ -727,37 +776,6 @@ fn validate_deduplicated(
     inner.command.validate_payload()
 }
 
-fn validate_opt_renew_source_cert(src: Option<&RenewSourceCert>) -> Result<()> {
-    let Some(src) = src else {
-        return Ok(());
-    };
-    if src.serial == 0 || src.fingerprint == [0; 16] {
-        return Err(Error::InvalidArgument(
-            "renew source certificate serial and fingerprint must be nonzero".into(),
-        ));
-    }
-    contracts::controller::validate_node_id(&src.node_id)
-}
-
-fn validate_revoke_cert(cmd: &RevokeCertCmd) -> Result<()> {
-    if cmd.issuer_ca_sha256_pin == [0; 32] {
-        return Err(Error::InvalidArgument(
-            "issuer CA SHA-256 pin must be nonzero".into(),
-        ));
-    }
-    if cmd.serial == 0 {
-        return Err(Error::InvalidArgument(
-            "certificate serial must be nonzero".into(),
-        ));
-    }
-    if cmd.fingerprint == [0; 16] {
-        return Err(Error::InvalidArgument(
-            "certificate fingerprint must be nonzero".into(),
-        ));
-    }
-    contracts::controller::validate_node_id(&cmd.node_id)
-}
-
 fn validate_restore_group_quorum(cmd: &RestoreGroupQuorumCmd) -> Result<()> {
     cmd.group_id.validate()?;
     cmd.expected_leader.validate()?;
@@ -786,91 +804,30 @@ fn validate_restore_group_quorum(cmd: &RestoreGroupQuorumCmd) -> Result<()> {
     Ok(())
 }
 
+fn validate_directory_and_groups(
+    expected_table_id: TableId,
+    directory: &PartitionDirectorySnapshot,
+    replica_groups: &[ReplicaGroupRecord],
+    mismatch_label: &str,
+) -> Result<()> {
+    directory.validate()?;
+    if directory.table_id != expected_table_id {
+        return Err(Error::InvalidArgument(
+            format!("partition directory table_id mismatches {mismatch_label}").into(),
+        ));
+    }
+    replica_groups
+        .iter()
+        .try_for_each(ReplicaGroupRecord::validate)
+}
+
 fn validate_table_and_directory(
     schema: &TableSchema,
     directory: &PartitionDirectorySnapshot,
     replica_groups: &[ReplicaGroupRecord],
 ) -> Result<()> {
     schema.validate()?;
-    directory.validate()?;
-    if directory.table_id != schema.id {
-        return Err(Error::InvalidArgument(
-            "partition directory table_id mismatches table schema id".into(),
-        ));
-    }
-    replica_groups
-        .iter()
-        .try_for_each(ReplicaGroupRecord::validate)
-}
-
-fn validate_create_generation_table(cmd: &CreateGenerationTableCmd) -> Result<()> {
-    cmd.generation.validate()?;
-    validate_table_and_directory(&cmd.schema, &cmd.directory, &cmd.replica_groups)
-}
-
-fn validate_update_table_schema(table_id: TableId, update: &TableSchemaUpdate) -> Result<()> {
-    table_id.validate()?;
-    match update {
-        TableSchemaUpdate::SetStreamSpecification(spec) => spec.validate(),
-    }
-}
-
-fn validate_complete_schema_pub(
-    table_id: TableId,
-    schema_version: u64,
-    expected_directory_epoch: u64,
-) -> Result<()> {
-    table_id.validate()?;
-    if schema_version == 0 || expected_directory_epoch == 0 {
-        return Err(Error::InvalidArgument(
-            "complete_table_schema_publication requires nonzero schema_version and directory epoch"
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_swap_table_generation(
-    table_name: &str,
-    expected_old_table_id: TableId,
-    new_table_id: TableId,
-) -> Result<()> {
-    contracts::table::TableName::validate_str(table_name)?;
-    expected_old_table_id.validate()?;
-    new_table_id.validate()?;
-    if expected_old_table_id == new_table_id {
-        return Err(Error::InvalidArgument(
-            "swap_table_generation requires distinct old and new table_ids".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_split_op_ref(table_id: TableId, op_id: u64) -> Result<()> {
-    table_id.validate()?;
-    if op_id == 0 {
-        return Err(Error::InvalidArgument(
-            "table split op_id must be nonzero".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_flip_directory(
-    table_id: TableId,
-    directory: &PartitionDirectorySnapshot,
-    replica_groups: &[ReplicaGroupRecord],
-) -> Result<()> {
-    table_id.validate()?;
-    directory.validate()?;
-    if directory.table_id != table_id {
-        return Err(Error::InvalidArgument(
-            "partition directory table_id mismatches target table_id".into(),
-        ));
-    }
-    replica_groups
-        .iter()
-        .try_for_each(ReplicaGroupRecord::validate)
+    validate_directory_and_groups(schema.id, directory, replica_groups, "table schema id")
 }
 
 fn validate_platform_table_id_batch(records: &[PlatformTableIdRecord]) -> Result<()> {

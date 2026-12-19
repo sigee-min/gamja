@@ -234,16 +234,6 @@ impl Tx2pcResolver for MicroStoreTableRouter {
 }
 
 impl MicroStoreTableRouter {
-    fn rdb_router(&self) -> crate::runtime::rdb::MicroStoreRdbRouter {
-        crate::runtime::rdb::MicroStoreRdbRouter {
-            router: self.router.clone(),
-        }
-    }
-
-    fn read_branch(&self, branch: &str) -> Result<Option<BranchReservation>> {
-        self.branch_decision(BranchDecision::Read(branch.to_owned()))
-    }
-
     fn watch_topology(
         &self,
         since_revision: u64,
@@ -662,7 +652,9 @@ impl MicroStoreTableRouter {
         // Decode every local copy before acquiring a durable hold. Repeat
         // inventory under the hold to fence concurrent installations.
         rdb::storage::branch_io::RdbBranchAdapter::inspect_local(
-            &self.rdb_router(),
+            &crate::runtime::rdb::MicroStoreRdbRouter {
+                router: self.router.clone(),
+            },
             None,
             &req.branch_id,
         )?;
@@ -690,7 +682,7 @@ impl MicroStoreTableRouter {
             Ok(row) => row,
             Err(Error::Conflict(_)) => {
                 let row = self
-                    .read_branch(req.branch_id.as_str())?
+                    .branch_decision(BranchDecision::Read(req.branch_id.as_str().to_owned()))?
                     .ok_or_else(|| Error::outcome_unknown("lost branch reservation"))?;
                 // A crash can separate physical removal from publication. The
                 // deletion stamp must still be on its original healthy mount,
@@ -814,7 +806,7 @@ impl BranchWriterPort for MicroStoreTableRouter {
         }
         let live = install.successor(BranchPhase::Live)?;
         let current = self
-            .read_branch(&install.branch)?
+            .branch_decision(BranchDecision::Read(install.branch.clone()))?
             .ok_or_else(|| Error::conflict("missing branch decision"))?;
         if current.phase == BranchPhase::Deleting && current.follows(Some(&live)) {
             return Ok(current);
@@ -1017,7 +1009,10 @@ impl MicroStoreTableRouter {
         let cover = self.branch_cover()?;
         if !self.topology_unchanged_since(req.epoch, req.revision, &cover)?
             || cover.local != req.target
-            || self.read_branch(&req.hold.branch)?.as_ref() != Some(&req.hold)
+            || self
+                .branch_decision(BranchDecision::Read(req.hold.branch.clone()))?
+                .as_ref()
+                != Some(&req.hold)
         {
             return Err(Error::conflict("stale table fork participant"));
         }
@@ -1084,7 +1079,9 @@ impl MicroStoreTableRouter {
         } else {
             let shard = self.router.shard_by_id(p.shard).ok_or(Error::NotFound)?;
             rdb::storage::branch_io::RdbBranchAdapter::inspect_local(
-                &self.rdb_router(),
+                &crate::runtime::rdb::MicroStoreRdbRouter {
+                    router: self.router.clone(),
+                },
                 Some(shard.branch_store().store()),
                 &contracts::branch::BranchId::parse(&row.branch)?,
             )?
@@ -1095,7 +1092,11 @@ impl MicroStoreTableRouter {
 
     fn current_hold(&self, hold: &InventoryHold) -> Result<bool> {
         Ok(match hold {
-            InventoryHold::Branch(row) => self.read_branch(&row.branch)?.as_ref() == Some(row),
+            InventoryHold::Branch(row) => {
+                self.branch_decision(BranchDecision::Read(row.branch.clone()))?
+                    .as_ref()
+                    == Some(row)
+            }
             InventoryHold::Projection(pin) => {
                 ProjectionClaim::lookup(self, &pin.id)?.as_ref() == Some(pin)
             }
@@ -1190,7 +1191,9 @@ impl MicroStoreTableRouter {
                     .mounted_writer()?
                     .ok_or(model::Error::FeatureNotActive)?;
                 let found = rdb::storage::branch_io::RdbBranchAdapter::inspect_quiescent(
-                    &self.rdb_router(),
+                    &crate::runtime::rdb::MicroStoreRdbRouter {
+                        router: self.router.clone(),
+                    },
                     &id,
                 )?;
                 found

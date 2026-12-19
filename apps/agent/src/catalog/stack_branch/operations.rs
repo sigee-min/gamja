@@ -23,12 +23,6 @@ struct Operation {
     restore: bool,
 }
 
-impl Operation {
-    fn restore_pin(&self, i: usize) -> StackBranchResult<BranchId> {
-        BranchId::parse(format!("rollback/{}/{i}", self.request.merge_id)).map_err(internal)
-    }
-}
-
 impl StackBranchPort for StackBranchService {
     fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef> {
         ctx.validate()?;
@@ -90,7 +84,7 @@ impl StackBranchPort for StackBranchService {
         if req.detail && member.service == MemberService::Vector {
             return Err(StackBranchError::UnsupportedService(member.service));
         }
-        let before = self.begin_sample(&ctx, &row)?;
+        let before = self.sample(&ctx, &row, true)?;
         // Bind even transitions to another member to the original stack-wide cut.
         let bind = |index: u32, raw: &str| {
             let mut hash = blake3::Hasher::new();
@@ -182,7 +176,7 @@ impl StackBranchPort for StackBranchService {
             }
             limit /= 2;
         };
-        if self.sample(&ctx, &row)? != before {
+        if self.sample(&ctx, &row, false)? != before {
             return Err(StackBranchError::StaleCut);
         }
         Ok(result)
@@ -544,31 +538,30 @@ impl StackBranchService {
         Ok(())
     }
 
-    /// Settle relevant pool shards before starting a double-collect, never
-    /// between its two observations.
-    fn begin_sample(
+    fn sample(
         &self,
         ctx: &StackAuthContext,
         row: &StackRow,
+        settle: bool,
     ) -> StackBranchResult<blake3::Hash> {
-        for cut in row.shard_cuts.iter().rev() {
-            if row
-                .stack
-                .members
-                .iter()
-                .any(|m| m.shard_id == cut.shard_id && m.service != MemberService::Rdb)
-            {
-                self.healthy_shard_by_id(cut.shard_id)
-                    .map_err(internal)?
-                    .branch_store()
-                    .settle_stack_cut()
-                    .map_err(internal)?;
+        if settle {
+            // Settle relevant pool shards before starting a double-collect, never
+            // between its two observations.
+            for cut in row.shard_cuts.iter().rev() {
+                if row
+                    .stack
+                    .members
+                    .iter()
+                    .any(|m| m.shard_id == cut.shard_id && m.service != MemberService::Rdb)
+                {
+                    self.healthy_shard_by_id(cut.shard_id)
+                        .map_err(internal)?
+                        .branch_store()
+                        .settle_stack_cut()
+                        .map_err(internal)?;
+                }
             }
         }
-        self.sample(ctx, row)
-    }
-
-    fn sample(&self, ctx: &StackAuthContext, row: &StackRow) -> StackBranchResult<blake3::Hash> {
         let current = self
             .registry
             .get(ctx, &row.stack.name)?
@@ -633,7 +626,7 @@ impl StackBranchService {
         row: &StackRow,
         req: &MergeReq,
     ) -> StackBranchResult<MergePreview> {
-        let before = self.begin_sample(ctx, row)?;
+        let before = self.sample(ctx, row, true)?;
         let mut conflicts = Vec::new();
         let mut conflict_count = 0;
         let mut bytes = 32 * 1024usize;
@@ -682,7 +675,7 @@ impl StackBranchService {
                 conflicts.push(group);
             }
         }
-        if self.sample(ctx, row)? != before {
+        if self.sample(ctx, row, false)? != before {
             return Err(StackBranchError::StaleCut);
         }
         Ok(MergePreview {
@@ -778,7 +771,8 @@ impl StackBranchService {
         if member.service != MemberService::Rdb {
             self.verify_member_identity(&row.stack.account, &member)
                 .map_err(internal)?;
-            member.branch_id = op.restore_pin(i)?;
+            member.branch_id = BranchId::parse(format!("rollback/{}/{i}", op.request.merge_id))
+                .map_err(internal)?;
             let (req, present) = self.restore_pin_request(row, &member)?;
             let dataset = row.index.identities[i].dataset();
             let shard = self
@@ -851,7 +845,8 @@ impl StackBranchService {
             }
             self.heartbeat(row)?;
             let mut pin = row.stack.members[i].clone();
-            pin.branch_id = op.restore_pin(i)?;
+            pin.branch_id = BranchId::parse(format!("rollback/{}/{i}", op.request.merge_id))
+                .map_err(internal)?;
             if !self.restore_pin_request(row, &pin)?.1 {
                 continue;
             }

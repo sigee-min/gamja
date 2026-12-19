@@ -203,7 +203,7 @@ impl StackRegistry {
         let Some(table_id) = self.existing_table_id()? else {
             return Ok(None);
         };
-        let item = self.get_consistent(table_id, primary_key(&ctx.account, name))?;
+        let item = self.get_consistent(table_id, key(branch_stack_pk(&ctx.account, name)))?;
         self.hydrate(
             table_id,
             item.filter(|item| in_scope(item, ctx))
@@ -213,14 +213,6 @@ impl StackRegistry {
             decode_row,
         )
         .map(|mut rows| rows.pop())
-    }
-
-    pub(super) fn insert_creating(
-        &self,
-        row: &StackRow,
-        pin_expiry_ms: Option<u64>,
-    ) -> StackBranchResult<u64> {
-        self.claim_create(row, pin_expiry_ms, Vec::new())
     }
 
     pub(super) fn claim_create(
@@ -348,7 +340,7 @@ impl StackRegistry {
         let table_id = self.table_id()?;
         let mut items = vec![TransactWriteAction::Delete {
             table_id,
-            key: primary_key(&stack.account, &stack.name),
+            key: key(branch_stack_pk(&stack.account, &stack.name)),
             condition: Some(write_condition(stack, row.row_etag, row.lease_epoch)),
         }];
         for part in [StackPlanPart::Members, StackPlanPart::Cuts] {
@@ -648,10 +640,6 @@ fn write_condition_for_id(
     }
 }
 
-fn primary_key(account: &str, name: &str) -> TableKey {
-    key(branch_stack_pk(account, name))
-}
-
 fn key(pk: String) -> TableKey {
     TableKey {
         pk: KeyScalar::String(pk),
@@ -661,6 +649,10 @@ fn key(pk: String) -> TableKey {
 
 fn map_table_err(err: Error) -> StackBranchError {
     StackBranchError::Internal(format!("stack registry error: {err}"))
+}
+
+fn encode_point(point: &RestorePoint) -> StackBranchResult<String> {
+    serde_json::to_string(point).map_err(|e| StackBranchError::Internal(e.to_string()))
 }
 
 use contracts::{branch_stack::RestorePoint, table::platform_specs::BRANCH_RESTORE_POINTS_TABLE};
@@ -696,8 +688,7 @@ impl StackRegistry {
         point: &RestorePoint,
     ) -> StackBranchResult<()> {
         let table = self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?;
-        let raw =
-            serde_json::to_string(point).map_err(|e| StackBranchError::Internal(e.to_string()))?;
+        let raw = encode_point(point)?;
         let item = Item::from([
             (
                 attrs::PK.into(),
@@ -848,8 +839,7 @@ impl StackRegistry {
         scope: &str,
         point: &RestorePoint,
     ) -> StackBranchResult<(TableId, TableKey, ConditionExpr)> {
-        let raw =
-            serde_json::to_string(point).map_err(|e| StackBranchError::Internal(e.to_string()))?;
+        let raw = encode_point(point)?;
         Ok((
             self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?,
             point_key(ctx, scope, &point.name),

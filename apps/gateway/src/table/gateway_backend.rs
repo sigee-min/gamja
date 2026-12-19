@@ -68,6 +68,16 @@ impl LiveTableBackend {
         ))
     }
 
+    fn partition_client(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> std::result::Result<Arc<transport::TableClient>, DynamoError> {
+        self.pooled
+            .table_client_for_partition(table_id, partition_id)
+            .map_err(DynamoErrorMapper::from_model_error)
+    }
+
     fn refresh_table_caches(&self, schema: &TableSchema, directory: &PartitionDirectorySnapshot) {
         self.schema_refresh.invalidate(&schema.name);
         self.pooled.invalidate_schema_by_name(&schema.name);
@@ -277,52 +287,50 @@ impl PartitionExecutor for LiveTableBackend {
         }
         let parsed =
             TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
-        let schema = if let Some(cached) = self.pooled.cached_schema_by_name(parsed.as_str()) {
-            if cached.vector_indexes.is_empty()
-                && cached.sparse_indexes.is_empty()
-                && cached.multi_vector_indexes.is_empty()
-            {
-                cached
+        let mut cached_by_name = self.pooled.cached_schema_by_name(parsed.as_str());
+        if let Some(cached) = &cached_by_name
+            && (!cached.vector_indexes.is_empty()
+                || !cached.sparse_indexes.is_empty()
+                || !cached.multi_vector_indexes.is_empty())
+        {
+            // A retired index remains readable during the drain. Resolve the live name
+            // without consulting the cache before the request can pin its schema.
+            let fresh = if let Some(ctrl) = &self.controller {
+                ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))
+                    .map(|reply| {
+                        let _ = self.pooled.ensure_directory_topology(&reply.directory);
+                        let _ = self.pooled.put_cached_directory(reply.directory);
+                        reply.schema
+                    })
             } else {
-                // A retired index remains readable during the drain. Resolve the live name
-                // without consulting the cache before the request can pin its schema.
-                let fresh = if let Some(ctrl) = &self.controller {
-                    ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))
-                        .map(|reply| {
-                            let _ = self.pooled.ensure_directory_topology(&reply.directory);
-                            let _ = self.pooled.put_cached_directory(reply.directory);
-                            reply.schema
-                        })
-                } else {
-                    self.pool
-                        .table_client()
-                        .and_then(|client| client.get_table_schema_by_name(&parsed))
-                }
-                .map_err(DynamoErrorMapper::from_model_error)?;
-                let fresh = Arc::new(fresh);
-                self.pooled
-                    .put_cached_schema_arc(Arc::clone(&fresh))
-                    .map_err(DynamoErrorMapper::from_model_error)?;
-                fresh
+                self.pool
+                    .table_client()
+                    .and_then(|client| client.get_table_schema_by_name(&parsed))
             }
-        } else {
-            match self.schema_refresh.coalesce_miss(parsed.as_str(), || {
+            .map_err(DynamoErrorMapper::from_model_error)?;
+            let fresh = Arc::new(fresh);
+            self.pooled
+                .put_cached_schema_arc(Arc::clone(&fresh))
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            cached_by_name = Some(fresh);
+        }
+        let schema = match cached_by_name {
+            Some(schema) => schema,
+            None => match self.schema_refresh.coalesce_miss(parsed.as_str(), || {
                 self.pooled
                     .schema_by_name(&parsed)
                     .map_err(DynamoErrorMapper::from_model_error)
             })? {
                 RefreshResult::Refreshed(schema) => schema,
-                RefreshResult::Fenced => {
-                    self.pooled.invalidate_schema_by_name(parsed.as_str());
+                other => {
+                    if matches!(other, RefreshResult::Fenced) {
+                        self.pooled.invalidate_schema_by_name(parsed.as_str());
+                    }
                     self.pooled
                         .schema_by_name(&parsed)
                         .map_err(DynamoErrorMapper::from_model_error)?
                 }
-                RefreshResult::NotFoundCooldown | RefreshResult::Bypassed => self
-                    .pooled
-                    .schema_by_name(&parsed)
-                    .map_err(DynamoErrorMapper::from_model_error)?,
-            }
+            },
         };
         if schema.is_platform_managed() {
             return Err(Self::reject_platform_table(table_name));
@@ -372,11 +380,7 @@ impl PartitionExecutor for LiveTableBackend {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
-        let client = self
-            .pooled
-            .table_client_for_partition(table_id, partition_id)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(client)
+        Ok(self.partition_client(table_id, partition_id)?)
     }
 
     fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
@@ -388,11 +392,7 @@ impl PartitionExecutor for LiveTableBackend {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
-        let client = self
-            .pooled
-            .table_client_for_partition(table_id, partition_id)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(client)
+        Ok(self.partition_client(table_id, partition_id)?)
     }
 
     fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
@@ -404,11 +404,7 @@ impl PartitionExecutor for LiveTableBackend {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn StreamConsumerPort>, DynamoError> {
-        let client = self
-            .pooled
-            .table_client_for_partition(table_id, partition_id)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(client)
+        Ok(self.partition_client(table_id, partition_id)?)
     }
 
     fn branch_port(&self) -> Option<&dyn crate::table::branch::TableBranchPort> {
@@ -450,11 +446,7 @@ impl VectorGatewayBackend for LiveTableBackend {
         table_id: TableId,
         partition_id: PartitionId,
     ) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
-        let client = self
-            .pooled
-            .table_client_for_partition(table_id, partition_id)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        Ok(client)
+        Ok(self.partition_client(table_id, partition_id)?)
     }
 
     fn primary_vector_port(&self) -> std::result::Result<Arc<dyn VectorSearchPort>, DynamoError> {
