@@ -874,13 +874,13 @@ fn base_iam_and_fn(code_bucket: &str, code_key: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn triggers_lifecycle_delivery_dlq_replace_crash_resume_and_signed_fencing() -> TestResult {
+async fn triggers_s3_prerequisite_delivery_drift_prune_and_signed_fencing() -> TestResult {
     let h = StackHarness::start_with_seeded_role().await?;
-    let (bucket, s3_key) = h.upload_code(
-        "worker.zip",
-        r#"exports.handler = async (event) => {
-            if (event.Records?.[0]?.s3) {
-                const key = event.Records[0].s3.object.key;
+    let (bucket, s3_key) = h
+        .upload_code(
+            "worker.zip",
+            r#"exports.handler = async (event) => {
+                const key = event.Records?.[0]?.s3?.object?.key ?? "missing";
                 const r = await gamja.fetchInternal("sqs", "/", {
                     method: "POST",
                     headers: { "content-type": "application/x-amz-json-1.0", "x-amz-target": "AmazonSQS.SendMessage" },
@@ -888,32 +888,16 @@ async fn triggers_lifecycle_delivery_dlq_replace_crash_resume_and_signed_fencing
                 });
                 if (!r.ok) throw new Error("sqs send failed: " + r.status);
                 return { delivered: key };
-            }
-            if (event.Records?.[0]?.dynamodb) {
-                for (const rec of event.Records) {
-                    const pk = rec.dynamodb?.Keys?.pk?.S ?? "unknown";
-                    const r = await gamja.fetchInternal("sqs", "/", {
-                        method: "POST",
-                        headers: { "content-type": "application/x-amz-json-1.0", "x-amz-target": "AmazonSQS.SendMessage" },
-                        body: JSON.stringify({ QueueUrl: "/root/shop-sink", MessageBody: JSON.stringify({ pk }) }),
-                    });
-                    if (!r.ok) throw new Error("sqs send failed: " + r.status);
-                }
-                return { count: event.Records.length };
-            }
-            throw new Error("boom-from-handler");
-        };"#,
-    ).await?;
+            };"#,
+        )
+        .await?;
     let fn_block = base_iam_and_fn(&bucket, &s3_key);
-    let infra_spec = format!(
+    let s3_infra = format!(
         "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
          [buckets.events]\nname = \"shop-events\"\ndeletionPolicy = \"delete\"\n\
-         [tables.orders_a]\nname = \"shop-orders-a\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
-         [tables.orders_b]\nname = \"shop-orders-b\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
-         [queues.jobs]\nname = \"shop-jobs\"\n[queues.dlq]\nname = \"shop-dlq\"\n[queues.crash]\nname = \"shop-crash\"\n\
-         [queues.foreign]\nname = \"shop-foreign\"\n[queues.delivered]\nname = \"shop-delivered\"\n[queues.sink]\nname = \"shop-sink\"\n"
+         [queues.jobs]\nname = \"shop-jobs\"\n[queues.foreign]\nname = \"shop-foreign\"\n[queues.delivered]\nname = \"shop-delivered\"\n"
     );
-    assert!(h.apply_spec(&infra_spec).await?.is_success());
+    assert!(h.apply_spec(&s3_infra).await?.is_success());
 
     // 1. S3 permission prerequisite fails closed without touching foreign notification rule; exact permission unlocks delivery, drift repair & prune.
     let foreign_xml = Bytes::from_static(br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>foreign-rule</Id><Queue>arn:aws:sqs:us-east-1:000000000000:shop-foreign</Queue><Event>s3:ObjectRemoved:Delete</Event></QueueConfiguration></NotificationConfiguration>"#);
@@ -927,7 +911,7 @@ async fn triggers_lifecycle_delivery_dlq_replace_crash_resume_and_signed_fencing
     .await?;
     let (rev_init, _) = h.get_notifications("shop-events").await?;
     let s3_only_spec = format!(
-        "{infra_spec}\n[triggers.on-s3]\nfunction = \"worker\"\n[triggers.on-s3.source.s3]\nbucket = \"events\"\nevents = [\"s3:ObjectCreated:Put\"]\nprefix = \"in/\"\n"
+        "{s3_infra}\n[triggers.on-s3]\nfunction = \"worker\"\n[triggers.on-s3.source.s3]\nbucket = \"events\"\nevents = [\"s3:ObjectCreated:Put\"]\nprefix = \"in/\"\n"
     );
     assert!(
         h.apply_spec(&s3_only_spec)
@@ -949,28 +933,7 @@ async fn triggers_lifecycle_delivery_dlq_replace_crash_resume_and_signed_fencing
     h.add_s3_permission("worker", "exact-bucket", "arn:aws:s3:::shop-events", "root")
         .await?;
     let policy_before = h.get_policy("worker").await?;
-
-    // 2. All four trigger kinds, idempotency, updates, OnFailure routing (explicit DLQ + default DLQ), crash-resume.
-    let mk_triggers = |sqs_en: bool, sched_expr: &str, sched_dlq: bool, stream_tbl: &str| {
-        let on_fail = if sched_dlq {
-            "onFailure = \"dlq\"\n"
-        } else {
-            ""
-        };
-        format!(
-            "{infra_spec}\n\
-             [triggers.on-sqs]\nfunction = \"worker\"\nonFailure = \"dlq\"\nbatchSize = 5\nenabled = {sqs_en}\n[triggers.on-sqs.source.sqs]\nqueue = \"jobs\"\n\
-             [triggers.on-s3]\nfunction = \"worker\"\n[triggers.on-s3.source.s3]\nbucket = \"events\"\nevents = [\"s3:ObjectCreated:Put\"]\nprefix = \"in/\"\n\
-             [triggers.on-stream]\nfunction = \"worker\"\nbatchSize = 20\n[triggers.on-stream.source.tableStream]\ntable = \"{stream_tbl}\"\nstartingPosition = \"trimHorizon\"\n\
-             [triggers.on-schedule]\nfunction = \"worker\"\n{on_fail}[triggers.on-schedule.source.schedule]\nexpression = \"{sched_expr}\"\n\
-             [triggers.on-schedule-dlq]\nfunction = \"worker\"\nonFailure = \"dlq\"\n[triggers.on-schedule-dlq.source.schedule]\nexpression = \"rate(2 minutes)\"\n"
-        )
-    };
-    let full_spec = mk_triggers(true, "rate(5 minutes)", false, "orders_a");
-    let r1 = h.apply_spec(&full_spec).await?;
-    assert!(r1.is_success() && r1.applied.len() == 5);
-    assert!(!h.plan_spec(&full_spec).await?.has_changes());
-    assert!(h.apply_spec(&full_spec).await?.applied.is_empty());
+    assert!(h.apply_spec(&s3_only_spec).await?.is_success());
 
     // Live S3 event delivery via agent outbox -> gw-function -> AsyncWorkerPool -> V8 -> SQS.
     s3_call(
@@ -994,207 +957,7 @@ async fn triggers_lifecycle_delivery_dlq_replace_crash_resume_and_signed_fencing
                 .contains("in%2Fphoto.png")
     );
 
-    // Update SQS enabled=false & schedule OnFailure, then revert.
-    let inv = h.state.load(&target()).await?;
-    let sqs_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-sqs")]
-        .id
-        .0
-        .clone();
-    let sched_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-schedule")]
-        .id
-        .0
-        .clone();
-    let sched_dlq_uuid = inv.inventory()
-        [&ResourceAddr::new(ResourceKind::Trigger, "on-schedule-dlq")]
-        .id
-        .0
-        .clone();
-    let stream_addr = ResourceAddr::new(ResourceKind::Trigger, "on-stream");
-    let old_stream_uuid = inv.inventory()[&stream_addr].id.0.clone();
-
-    assert!(
-        h.apply_spec(&mk_triggers(false, "rate(10 minutes)", true, "orders_a"))
-            .await?
-            .is_success()
-    );
-    assert_eq!(h.get_esm(&sqs_uuid).await?["State"], "Disabled");
-    assert_eq!(
-        h.get_esm(&sched_uuid).await?["DestinationConfig"]["OnFailure"]["Destination"],
-        "arn:gamja:sqs:us-east-1:root:shop-dlq"
-    );
-    assert!(h.apply_spec(&full_spec).await?.is_success());
-    assert!(
-        h.get_esm(&sched_uuid)
-            .await?
-            .get("DestinationConfig")
-            .is_none()
-    );
-
-    // OnFailure routes to explicit DLQ or default DLQ via schedule poller.
-    let clock = Arc::new(FixtureClock::new(now_ms()));
-    clock.advance(360_000);
-    let poller = ScheduleEventSourcePoller::with_clock(
-        h.fn_service.clone(),
-        "sched-poller".into(),
-        clock.clone(),
-    );
-    let cancel = CancellationToken::new();
-    for uuid in [&sched_uuid, &sched_dlq_uuid] {
-        let m = h.acquire_esm(uuid, "sched-poller", clock.now_ms()).await?;
-        assert!(matches!(
-            poller.poll_once(&m, &cancel).await,
-            PollOutcome::Processed { .. }
-        ));
-    }
-    let dlq_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let (mut dlq_msgs, mut default_dlq) = (Vec::new(), Vec::new());
-    while (dlq_msgs.is_empty() || default_dlq.is_empty())
-        && tokio::time::Instant::now() < dlq_deadline
-    {
-        if dlq_msgs.is_empty() {
-            dlq_msgs = h.receive_sqs_wait("shop-dlq", 1).await?;
-        }
-        if default_dlq.is_empty() {
-            default_dlq = h.list_dead_letters("worker").await?;
-        }
-        if !dlq_msgs.is_empty() && default_dlq.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    }
-    let dlq_body: Value = serde_json::from_str(dlq_msgs[0]["Body"].as_str().unwrap())?;
-    assert!(
-        dlq_body["requestContext"]["condition"] == "RetriesExhausted"
-            && dlq_body["responsePayload"]["errorMessage"]
-                .as_str()
-                .unwrap()
-                .contains("boom-from-handler")
-    );
-    assert!(
-        default_dlq.len() == 1
-            && default_dlq[0]["request_id"]
-                .as_str()
-                .unwrap()
-                .starts_with(&sched_uuid)
-    );
-
-    // 3. CreateBeforeDelete replace when changing source table without event loss.
-    ddb_call(
-        &h.api,
-        "PutItem",
-        &json!({"TableName": "shop-orders-a", "Item": {"pk": {"S": "a-1"}}}),
-    )
-    .await?;
-    let stream_poller = TableStreamPoller::new(
-        h.fn_service.clone(),
-        function::esm::EsmSupervisorConfig::from_gateway("stream-poller".into(), 4),
-    );
-    assert!(matches!(
-        stream_poller
-            .poll_once(
-                &h.acquire_esm(&old_stream_uuid, "stream-poller", now_ms())
-                    .await?,
-                &cancel
-            )
-            .await,
-        PollOutcome::Processed { .. }
-    ));
-
-    let spec_b = mk_triggers(true, "rate(5 minutes)", false, "orders_b");
-    ddb_call(
-        &h.api,
-        "PutItem",
-        &json!({"TableName": "shop-orders-b", "Item": {"pk": {"S": "b-1"}}}),
-    )
-    .await?;
-    h.log.take();
-    assert!(h.apply_spec(&spec_b).await?.is_success());
-    let reqs = h.log.take();
-    let create_pos = reqs
-        .iter()
-        .position(|(m, p, a)| {
-            m == "POST"
-                && p == "/2015-03-31/event-source-mappings"
-                && matches!(a, Some(Action::Create))
-        })
-        .unwrap();
-    let delete_pos = reqs
-        .iter()
-        .position(|(m, p, a)| {
-            m == "DELETE"
-                && p == &format!("/2015-03-31/event-source-mappings/{old_stream_uuid}")
-                && matches!(a, Some(Action::Delete(id)) if id == &old_stream_uuid)
-        })
-        .unwrap();
-    assert!(create_pos < delete_pos, "CreateBeforeDelete violated");
-    let new_stream_uuid = h.state.load(&target()).await?.inventory()[&stream_addr]
-        .id
-        .0
-        .clone();
-    assert!(new_stream_uuid != old_stream_uuid && h.get_esm(&old_stream_uuid).await.is_err());
-    assert!(matches!(
-        stream_poller
-            .poll_once(
-                &h.acquire_esm(&new_stream_uuid, "stream-poller", now_ms())
-                    .await?,
-                &cancel
-            )
-            .await,
-        PollOutcome::Processed { .. }
-    ));
-    let pks: Vec<String> = h
-        .receive_sqs_wait("shop-sink", 0)
-        .await?
-        .into_iter()
-        .map(|m| {
-            serde_json::from_str::<Value>(m["Body"].as_str().unwrap()).unwrap()["pk"]
-                .as_str()
-                .unwrap()
-                .to_owned()
-        })
-        .collect();
-    assert!(
-        pks.contains(&"a-1".to_owned()) && pks.contains(&"b-1".to_owned()),
-        "{pks:?}"
-    );
-
-    // 4. Crash after CreateEventSourceMapping before journal commit; resume adopts without duplicate.
-    let crash_spec = format!(
-        "{spec_b}\n[triggers.on-crash]\nfunction = \"worker\"\n[triggers.on-crash.source.sqs]\nqueue = \"crash\"\n"
-    );
-    let crash_addr = ResourceAddr::new(ResourceKind::Trigger, "on-crash");
-    let crashing = CrashOnCommit {
-        inner: h.state.clone(),
-        crash_addr: crash_addr.clone(),
-        armed: AtomicBool::new(true),
-    };
-    assert!(
-        apply(
-            &target(),
-            &graph(&crash_spec),
-            &crashing,
-            &h.drivers,
-            &ApplyOptions::default()
-        )
-        .await
-        .is_err()
-    );
-    let created_uuid = h
-        .list_esms("worker")
-        .await?
-        .into_iter()
-        .find(|m| m["EventSourceArn"].as_str().unwrap().contains("shop-crash"))
-        .unwrap()["UUID"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let resumed = h.apply_spec(&crash_spec).await?;
-    assert!(resumed.is_success() && resumed.resumed_pending == 1);
-    assert_eq!(
-        h.state.load(&target()).await?.inventory()[&crash_addr].id.0,
-        created_uuid
-    );
-
-    // 5. Drift repair & prune preserve foreign notification rule and external function policy.
+    // Drift repair & prune preserve foreign notification rule and external function policy.
     s3_call(
         &h.api,
         Method::PUT,
@@ -1203,18 +966,24 @@ async fn triggers_lifecycle_delivery_dlq_replace_crash_resume_and_signed_fencing
         foreign_xml,
     )
     .await?;
-    assert!(h.apply_spec(&crash_spec).await?.is_success());
-    let (_, xml_repaired) = h.get_notifications("shop-events").await?;
+    let (rev_drifted, _) = h.get_notifications("shop-events").await?;
+    assert!(h.apply_spec(&s3_only_spec).await?.is_success());
+    let (rev_repaired, xml_repaired) = h.get_notifications("shop-events").await?;
     assert!(
-        xml_repaired.matches("stack:shop:on-s3").count() == 1
+        rev_repaired == rev_drifted + 1
+            && xml_repaired.matches("stack:shop:on-s3").count() == 1
             && xml_repaired.contains("foreign-rule")
     );
-    assert!(h.apply_spec(&infra_spec).await?.is_success());
-    let (_, xml_pruned) = h.get_notifications("shop-events").await?;
-    assert!(!xml_pruned.contains("stack:shop:on-s3") && xml_pruned.contains("foreign-rule"));
+    assert!(h.apply_spec(&s3_infra).await?.is_success());
+    let (rev_pruned, xml_pruned) = h.get_notifications("shop-events").await?;
+    assert!(
+        rev_pruned == rev_repaired + 1
+            && !xml_pruned.contains("stack:shop:on-s3")
+            && xml_pruned.contains("foreign-rule")
+    );
     assert_eq!(h.get_policy("worker").await?, policy_before);
 
-    // 6. Signed trigger fencing: stale lease, mismatched deps, conflicting retry, destroy-lease guard, S3 foreign-rule conflict.
+    // 2. Signed trigger fencing: stale lease, mismatched deps, conflicting retry, destroy-lease guard, S3 foreign-rule conflict.
     let fn_id = h.state.load(&target()).await?.inventory()
         [&ResourceAddr::new(ResourceKind::Function, "worker")]
         .id
@@ -1466,6 +1235,324 @@ async fn triggers_lifecycle_delivery_dlq_replace_crash_resume_and_signed_fencing
         );
     }
     h.state.release_lease(&target(), &s3_lease).await?;
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn triggers_lifecycle_updates_and_crash_resume() -> TestResult {
+    let h = StackHarness::start_with_seeded_role().await?;
+    let (bucket, s3_key) = h
+        .upload_code(
+            "lifecycle_worker.zip",
+            "exports.handler = async () => ({ ok: true });",
+        )
+        .await?;
+    let fn_block = base_iam_and_fn(&bucket, &s3_key);
+    let infra_spec = format!(
+        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
+         [buckets.events]\nname = \"shop-events\"\ndeletionPolicy = \"delete\"\n\
+         [tables.orders]\nname = \"shop-orders\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+         [queues.jobs]\nname = \"shop-jobs\"\n[queues.dlq]\nname = \"shop-dlq\"\n[queues.crash]\nname = \"shop-crash\"\n"
+    );
+    assert!(h.apply_spec(&infra_spec).await?.is_success());
+    h.add_s3_permission(
+        "worker",
+        "allow-shop-events",
+        "arn:aws:s3:::shop-events",
+        "root",
+    )
+    .await?;
+
+    let mk_triggers = |sqs_en: bool, sched_expr: &str, sched_dlq: bool| {
+        let on_fail = if sched_dlq {
+            "onFailure = \"dlq\"\n"
+        } else {
+            ""
+        };
+        format!(
+            "{infra_spec}\n\
+             [triggers.on-sqs]\nfunction = \"worker\"\nonFailure = \"dlq\"\nbatchSize = 5\nenabled = {sqs_en}\n[triggers.on-sqs.source.sqs]\nqueue = \"jobs\"\n\
+             [triggers.on-s3]\nfunction = \"worker\"\n[triggers.on-s3.source.s3]\nbucket = \"events\"\nevents = [\"s3:ObjectCreated:Put\"]\nprefix = \"in/\"\n\
+             [triggers.on-stream]\nfunction = \"worker\"\nbatchSize = 20\n[triggers.on-stream.source.tableStream]\ntable = \"orders\"\nstartingPosition = \"trimHorizon\"\n\
+             [triggers.on-schedule]\nfunction = \"worker\"\n{on_fail}[triggers.on-schedule.source.schedule]\nexpression = \"{sched_expr}\"\n"
+        )
+    };
+    let full_spec = mk_triggers(true, "rate(5 minutes)", false);
+    let r1 = h.apply_spec(&full_spec).await?;
+    assert!(r1.is_success() && r1.applied.len() == 4);
+    assert_eq!(h.list_esms("worker").await?.len(), 3);
+    let (rev, xml) = h.get_notifications("shop-events").await?;
+    assert!(rev == 1 && xml.contains("stack:shop:on-s3"));
+    assert!(!h.plan_spec(&full_spec).await?.has_changes());
+    assert!(h.apply_spec(&full_spec).await?.applied.is_empty());
+
+    let inv = h.state.load(&target()).await?;
+    let sqs_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-sqs")]
+        .id
+        .0
+        .clone();
+    let sched_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-schedule")]
+        .id
+        .0
+        .clone();
+
+    assert!(
+        h.apply_spec(&mk_triggers(false, "rate(10 minutes)", true))
+            .await?
+            .is_success()
+    );
+    assert_eq!(h.get_esm(&sqs_uuid).await?["State"], "Disabled");
+    assert_eq!(
+        h.get_esm(&sched_uuid).await?["DestinationConfig"]["OnFailure"]["Destination"],
+        "arn:gamja:sqs:us-east-1:root:shop-dlq"
+    );
+    assert!(h.apply_spec(&full_spec).await?.is_success());
+    assert!(
+        h.get_esm(&sched_uuid)
+            .await?
+            .get("DestinationConfig")
+            .is_none()
+    );
+
+    // Crash after CreateEventSourceMapping before journal commit; resume adopts without duplicate.
+    let crash_spec = format!(
+        "{full_spec}\n[triggers.on-crash]\nfunction = \"worker\"\n[triggers.on-crash.source.sqs]\nqueue = \"crash\"\n"
+    );
+    let crash_addr = ResourceAddr::new(ResourceKind::Trigger, "on-crash");
+    let crashing = CrashOnCommit {
+        inner: h.state.clone(),
+        crash_addr: crash_addr.clone(),
+        armed: AtomicBool::new(true),
+    };
+    assert!(
+        apply(
+            &target(),
+            &graph(&crash_spec),
+            &crashing,
+            &h.drivers,
+            &ApplyOptions::default()
+        )
+        .await
+        .is_err()
+    );
+    let pending_rec = h.state.load(&target()).await?;
+    assert!(
+        pending_rec.pending().contains_key(&crash_addr)
+            && !pending_rec.inventory().contains_key(&crash_addr)
+    );
+    let esms_after = h.list_esms("worker").await?;
+    assert_eq!(esms_after.len(), 4);
+    let created_uuid = esms_after
+        .iter()
+        .find(|m| m["EventSourceArn"].as_str().unwrap().contains("shop-crash"))
+        .unwrap()["UUID"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let resumed = h.apply_spec(&crash_spec).await?;
+    assert!(resumed.is_success() && resumed.resumed_pending == 1);
+    let final_rec = h.state.load(&target()).await?;
+    assert!(
+        final_rec.pending().is_empty() && final_rec.inventory()[&crash_addr].id.0 == created_uuid
+    );
+    assert_eq!(h.list_esms("worker").await?.len(), 4);
+
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn triggers_on_failure_dlq_routing() -> TestResult {
+    let h = StackHarness::start_with_seeded_role().await?;
+    let (bucket, s3_key) = h
+        .upload_code(
+            "failing.zip",
+            r#"exports.handler = async () => { throw new Error("boom-from-handler"); };"#,
+        )
+        .await?;
+    let dlq_spec = format!(
+        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{}\n\
+         [queues.dlq]\nname = \"shop-dlq\"\n\
+         [triggers.sched-dlq]\nfunction = \"worker\"\nonFailure = \"dlq\"\n[triggers.sched-dlq.source.schedule]\nexpression = \"rate(1 minute)\"\n\
+         [triggers.sched-default]\nfunction = \"worker\"\n[triggers.sched-default.source.schedule]\nexpression = \"rate(2 minutes)\"\n",
+        base_iam_and_fn(&bucket, &s3_key)
+    );
+    assert!(h.apply_spec(&dlq_spec).await?.is_success());
+    let inv = h.state.load(&target()).await?;
+    let dlq_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-dlq")]
+        .id
+        .0
+        .clone();
+    let default_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-default")]
+        .id
+        .0
+        .clone();
+    let clock = Arc::new(FixtureClock::new(now_ms()));
+    clock.advance(180_000);
+    let poller = ScheduleEventSourcePoller::with_clock(
+        h.fn_service.clone(),
+        "sched-poller".into(),
+        clock.clone(),
+    );
+    let cancel = CancellationToken::new();
+    for uuid in [&default_uuid, &dlq_uuid] {
+        let m = h.acquire_esm(uuid, "sched-poller", clock.now_ms()).await?;
+        assert!(matches!(
+            poller.poll_once(&m, &cancel).await,
+            PollOutcome::Processed { .. }
+        ));
+    }
+    let dlq_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let (mut dlq_msgs, mut default_dlq) = (Vec::new(), Vec::new());
+    while (dlq_msgs.is_empty() || default_dlq.is_empty())
+        && tokio::time::Instant::now() < dlq_deadline
+    {
+        if dlq_msgs.is_empty() {
+            dlq_msgs = h.receive_sqs_wait("shop-dlq", 1).await?;
+        }
+        if default_dlq.is_empty() {
+            default_dlq = h.list_dead_letters("worker").await?;
+        }
+        if !dlq_msgs.is_empty() && default_dlq.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }
+    let dlq_body: Value = serde_json::from_str(dlq_msgs[0]["Body"].as_str().unwrap())?;
+    assert!(
+        dlq_body["requestContext"]["condition"] == "RetriesExhausted"
+            && dlq_body["responsePayload"]["errorMessage"]
+                .as_str()
+                .unwrap()
+                .contains("boom-from-handler")
+    );
+    assert!(
+        default_dlq.len() == 1
+            && default_dlq[0]["request_id"]
+                .as_str()
+                .unwrap()
+                .starts_with(&default_uuid)
+    );
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn triggers_stream_table_create_before_delete_replace() -> TestResult {
+    let h = StackHarness::start_with_seeded_role().await?;
+    let (bucket, s3_key) = h
+        .upload_code(
+            "stream_worker.zip",
+            r#"exports.handler = async (event) => {
+                for (const rec of event.Records ?? []) {
+                    const pk = rec.dynamodb?.Keys?.pk?.S ?? "unknown";
+                    const r = await gamja.fetchInternal("sqs", "/", {
+                        method: "POST",
+                        headers: { "content-type": "application/x-amz-json-1.0", "x-amz-target": "AmazonSQS.SendMessage" },
+                        body: JSON.stringify({ QueueUrl: "/root/shop-sink", MessageBody: JSON.stringify({ pk }) }),
+                    });
+                    if (!r.ok) throw new Error("sqs send failed: " + r.status);
+                }
+                return { count: (event.Records ?? []).length };
+            };"#,
+        )
+        .await?;
+    let fn_block = base_iam_and_fn(&bucket, &s3_key);
+    let stream_spec = |source_table: &str| {
+        format!(
+            "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
+             [tables.orders_a]\nname = \"shop-orders-a\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+             [tables.orders_b]\nname = \"shop-orders-b\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+             [queues.sink]\nname = \"shop-sink\"\n\
+             [triggers.on-stream]\nfunction = \"worker\"\n[triggers.on-stream.source.tableStream]\ntable = \"{source_table}\"\nstartingPosition = \"trimHorizon\"\n"
+        )
+    };
+    assert!(h.apply_spec(&stream_spec("orders_a")).await?.is_success());
+    let stream_addr = ResourceAddr::new(ResourceKind::Trigger, "on-stream");
+    let old_stream_uuid = h.state.load(&target()).await?.inventory()[&stream_addr]
+        .id
+        .0
+        .clone();
+    ddb_call(
+        &h.api,
+        "PutItem",
+        &json!({"TableName": "shop-orders-a", "Item": {"pk": {"S": "a-1"}}}),
+    )
+    .await?;
+    let stream_poller = TableStreamPoller::new(
+        h.fn_service.clone(),
+        function::esm::EsmSupervisorConfig::from_gateway("stream-poller".into(), 4),
+    );
+    let cancel = CancellationToken::new();
+    assert!(matches!(
+        stream_poller
+            .poll_once(
+                &h.acquire_esm(&old_stream_uuid, "stream-poller", now_ms())
+                    .await?,
+                &cancel
+            )
+            .await,
+        PollOutcome::Processed { .. }
+    ));
+
+    let spec_b = stream_spec("orders_b");
+    ddb_call(
+        &h.api,
+        "PutItem",
+        &json!({"TableName": "shop-orders-b", "Item": {"pk": {"S": "b-1"}}}),
+    )
+    .await?;
+    h.log.take();
+    assert!(h.apply_spec(&spec_b).await?.is_success());
+    let reqs = h.log.take();
+    let create_pos = reqs
+        .iter()
+        .position(|(m, p, a)| {
+            m == "POST"
+                && p == "/2015-03-31/event-source-mappings"
+                && matches!(a, Some(Action::Create))
+        })
+        .unwrap();
+    let delete_pos = reqs
+        .iter()
+        .position(|(m, p, a)| {
+            m == "DELETE"
+                && p == &format!("/2015-03-31/event-source-mappings/{old_stream_uuid}")
+                && matches!(a, Some(Action::Delete(id)) if id == &old_stream_uuid)
+        })
+        .unwrap();
+    assert!(create_pos < delete_pos, "CreateBeforeDelete violated");
+    let new_stream_uuid = h.state.load(&target()).await?.inventory()[&stream_addr]
+        .id
+        .0
+        .clone();
+    assert!(new_stream_uuid != old_stream_uuid && h.get_esm(&old_stream_uuid).await.is_err());
+    assert!(matches!(
+        stream_poller
+            .poll_once(
+                &h.acquire_esm(&new_stream_uuid, "stream-poller", now_ms())
+                    .await?,
+                &cancel
+            )
+            .await,
+        PollOutcome::Processed { .. }
+    ));
+    let pks: Vec<String> = h
+        .receive_sqs_wait("shop-sink", 0)
+        .await?
+        .into_iter()
+        .map(|m| {
+            serde_json::from_str::<Value>(m["Body"].as_str().unwrap()).unwrap()["pk"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        pks.contains(&"a-1".to_owned()) && pks.contains(&"b-1".to_owned()),
+        "{pks:?}"
+    );
 
     h.shutdown().await;
     Ok(())
