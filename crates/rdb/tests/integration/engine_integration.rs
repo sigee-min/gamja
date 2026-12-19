@@ -1101,6 +1101,46 @@ async fn order_by_prefers_output_alias_and_allows_unprojected_group_key() {
             vec!["count"],
             vec![vec![I8(2)], vec![I8(1)]],
         ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (t.g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY t.g + 1 ORDER BY (g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY (a.g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT 100 AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) * 2 ASC",
+            vec!["g", "count"],
+            vec![vec![I8(100), I8(1)], vec![I8(100), I8(2)]],
+        ),
+        (
+            "SELECT MIN(x) AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g * 2 DESC",
+            vec!["g", "count"],
+            vec![vec![I4(30), I8(1)], vec![I4(10), I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY SUM(x) + (g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) * 2 DESC LIMIT 1 OFFSET 1",
+            vec!["count"],
+            vec![vec![I8(1)]],
+        ),
     ] {
         let res = h.exec(&s, sql).await;
         let cols: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
@@ -1126,6 +1166,16 @@ async fn order_by_prefers_output_alias_and_allows_unprojected_group_key() {
         (
             "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY g + 1 ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
             "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            vec![vec![I8(1)], vec![I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY (g + 1) * 2 ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k * 2 ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            vec![vec![I8(1)], vec![I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY COALESCE((g + 1) * 2, 100) DESC, x ASC LIMIT 2 OFFSET 1",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY COALESCE(k * 2, 100) DESC, x ASC LIMIT 2 OFFSET 1",
             vec![vec![I8(1)], vec![I8(2)]],
         ),
     ] {
@@ -1167,6 +1217,11 @@ async fn order_by_prefers_output_alias_and_allows_unprojected_group_key() {
         "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY u.g + 1",
         "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY SUM(x) + g",
         "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY b.g + 1",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 2) * 2",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) + g",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (1 + g) * 2",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (u.g + 1) * 2",
+        "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY (b.g + 1) * 2",
     ] {
         let e = h.err(&s, sql).await;
         assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
