@@ -4,6 +4,8 @@
 
 mod checkpoint;
 mod plan;
+mod recovery;
+mod restore;
 use super::cut::PlanIndex;
 use crate::runtime::microstore_routing::{MicroStoreTableRouter, PlatformDiscovery};
 use checkpoint::req_str;
@@ -18,9 +20,8 @@ use contracts::{
         KeyScalar, MAX_QUERY_LIMIT, PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues,
         TableId, TableKey, TableName, TablePort, TransactWriteAction, TransactWriteReq,
         platform_specs::{
-            BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_BY_STATE_INDEX, BRANCH_STACKS_TABLE,
-            StackPlanPart, branch_platform_table_specs, branch_stack_attrs as attrs,
-            branch_stack_pk,
+            BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_TABLE, StackPlanPart,
+            branch_platform_table_specs, branch_stack_attrs as attrs, branch_stack_pk,
         },
     },
 };
@@ -127,16 +128,12 @@ impl StackRegistry {
             .map_err(|e| {
                 StackBranchError::Internal(format!("ensure {BRANCH_STACKS_TABLE}: {e}"))
             })?;
-        let id = reply
+        reply
             .tables
             .into_iter()
             .find(|t| t.name == name)
             .map(|t| t.table_id)
-            .ok_or_else(|| {
-                StackBranchError::Internal(format!("{name} missing from ensure reply"))
-            })?;
-
-        Ok(id)
+            .ok_or_else(|| StackBranchError::Internal(format!("{name} missing from ensure reply")))
     }
 
     fn get_consistent(&self, table_id: TableId, key: TableKey) -> StackBranchResult<Option<Item>> {
@@ -263,22 +260,25 @@ impl StackRegistry {
 
     /// Publish the Latest sample and its checkpoint together before anchoring.
     pub(super) fn publish_cuts(&self, row: &StackRow) -> StackBranchResult<u64> {
-        let table_id = self.table_id()?;
         let etag = next(row.row_etag)?;
         self.write_stack_items(
             vec![
-                TransactWriteAction::Put {
-                    table_id,
-                    item: encode_checkpoint(row, etag),
-                    condition: Some(write_condition(&row.stack, row.row_etag, row.lease_epoch)),
-                },
-                plan::insert(table_id, plan::record(row, StackPlanPart::Cuts)?),
+                self.replace_checkpoint(row)?,
+                plan::insert(self.table_id()?, plan::record(row, StackPlanPart::Cuts)?),
             ],
             StackBranchError::StackBusy {
                 state: row.stack.state,
             },
         )?;
         Ok(etag)
+    }
+
+    fn replace_checkpoint(&self, row: &StackRow) -> StackBranchResult<TransactWriteAction> {
+        Ok(TransactWriteAction::Put {
+            table_id: self.table_id()?,
+            item: encode_checkpoint(row, next(row.row_etag)?),
+            condition: Some(write_condition(&row.stack, row.row_etag, row.lease_epoch)),
+        })
     }
 
     pub(super) fn takeover(&self, row: &mut StackRow, now: u64) -> StackBranchResult<()> {
@@ -437,150 +437,6 @@ impl StackRegistry {
             .discover_platform(&name, &mut self.discovery.lock())
             .map_err(map_table_err)
     }
-
-    /// Queries stuck rows in `state` with `updated_at_ms <= cutoff_ms` via synchronous GSI `by_state`.
-    pub(super) fn query_expired_in_state(
-        &self,
-        table_id: TableId,
-        state: StackState,
-        cutoff_ms: u64,
-        limit: usize,
-        errors: &mut usize,
-    ) -> StackBranchResult<Vec<StackRow>> {
-        let checkpoints = self.due(table_id, state.as_str(), cutoff_ms, limit)?;
-        self.hydrate_recovery(table_id, checkpoints, errors)
-    }
-
-    fn hydrate_recovery(
-        &self,
-        table_id: TableId,
-        mut items: Vec<Item>,
-        errors: &mut usize,
-    ) -> StackBranchResult<Vec<StackRow>> {
-        items.retain(|item| {
-            let valid = matches!(
-                (stored_scope(item), item.get(attrs::STACK_NAME), item.get(attrs::PK)),
-                (Some((account, _)), Some(AttributeValue::S(name)), Some(AttributeValue::S(pk)))
-                    if branch_stack_pk(account, name) == *pk
-                        && stored_owner(item).is_some_and(|owner| owner.account_id() == account)
-            );
-            if !valid {
-                malformed(item, errors);
-            }
-            valid
-        });
-        self.hydrate(
-            table_id,
-            items,
-            |item, _| {
-                malformed(item, errors);
-                Ok(())
-            },
-            decode_row,
-        )
-    }
-
-    pub(super) fn expired_pins(
-        &self,
-        table_id: TableId,
-        now: u64,
-        limit: usize,
-        errors: &mut usize,
-    ) -> StackBranchResult<Vec<StackRow>> {
-        let mut pins = BTreeMap::new();
-        for item in self.due(table_id, RESTORE_PIN, now, limit)? {
-            match (req_str(&item, CHECKPOINT), req_str(&item, attrs::PK)) {
-                (Ok(name), Ok(pk))
-                    if !name.is_empty()
-                        && name.len() <= contracts::table::MAX_PARTITION_KEY_BYTES =>
-                {
-                    pins.insert(name, pk);
-                }
-                _ => malformed(&item, errors),
-            }
-        }
-        let records = self.batch_records(table_id, pins.keys().cloned().map(key).collect())?;
-        let mut expired = Vec::new();
-        for (name, item) in records {
-            // Never follow a stale index entry to a replacement or an active rollback.
-            match (
-                req_str(&item, attrs::STATE).and_then(|s| StackState::parse(&s)),
-                req_str(&item, attrs::STACK_ID),
-            ) {
-                (Ok(StackState::Ready | StackState::Failed), Ok(id))
-                    if pins.get(&name) == Some(&StackPlanPart::Members.pk(&id)) =>
-                {
-                    expired.push(item)
-                }
-                (Err(_), _) | (_, Err(_)) => malformed(&item, errors),
-                _ => {}
-            }
-        }
-        self.hydrate_recovery(table_id, expired, errors)
-    }
-
-    fn due(
-        &self,
-        table_id: TableId,
-        state: &'static str,
-        cutoff_ms: u64,
-        limit: usize,
-    ) -> StackBranchResult<Vec<Item>> {
-        let mut names = BTreeMap::new();
-        names.insert("#st".to_owned(), attrs::STATE.to_owned());
-        let mut values = BTreeMap::new();
-        values.insert(":st".to_owned(), AttributeValue::S(state.to_owned()));
-        values.insert(
-            ":cutoff".to_owned(),
-            AttributeValue::N(cutoff_ms.to_string()),
-        );
-        let start = self.recovery.lock().get(state).cloned();
-        let resp = self
-            .table
-            .query(&QueryReq {
-                table_id,
-                index_name: Some(BRANCH_STACKS_BY_STATE_INDEX.to_owned()),
-                key_condition: KeyCondition {
-                    expression: format!("#st = :st AND {} <= :cutoff", attrs::UPDATED_AT_MS),
-                    expr_attr_names: names,
-                    expr_attr_values: values,
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
-                scan_index_forward: true,
-                limit: limit.max(1),
-                exclusive_start_key: start,
-            })
-            .map_err(map_table_err)?;
-
-        // One page per state per sweep, even when every row lacks scope.
-        // Wrap at the end so earlier leases can become eligible again.
-        {
-            let mut recovery = self.recovery.lock();
-            if let Some(key) = resp.last_evaluated_key {
-                recovery.insert(state, key);
-            } else {
-                recovery.remove(state);
-            }
-        }
-        Ok(resp.items)
-    }
-}
-
-fn malformed(item: &Item, errors: &mut usize) {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    *errors += 1;
-    let mut hash = DefaultHasher::new();
-    if let Some(AttributeValue::S(pk)) = item.get(attrs::PK) {
-        pk.hash(&mut hash);
-    }
-    model::log::warn(
-        "agent.stack",
-        "invalid_recovery_row",
-        &[model::log::Field::u64("key_hash", hash.finish())],
-    );
 }
 
 // The old owner_principal field is an audit label, even if it happens to
@@ -649,273 +505,4 @@ fn key(pk: String) -> TableKey {
 
 fn map_table_err(err: Error) -> StackBranchError {
     StackBranchError::Internal(format!("stack registry error: {err}"))
-}
-
-fn encode_point(point: &RestorePoint) -> StackBranchResult<String> {
-    serde_json::to_string(point).map_err(|e| StackBranchError::Internal(e.to_string()))
-}
-
-use contracts::{branch_stack::RestorePoint, table::platform_specs::BRANCH_RESTORE_POINTS_TABLE};
-
-fn point_key(ctx: &StackAuthContext, scope: &str, name: &str) -> TableKey {
-    TableKey {
-        pk: KeyScalar::String(point_partition(ctx, scope)),
-        sk: Some(KeyScalar::String(name.to_owned())),
-    }
-}
-
-fn owned_in_region(item: &Item, ctx: &StackAuthContext) -> StackBranchResult<bool> {
-    Ok(
-        stored_owner(item).is_some_and(|owner| owner.owns(&ctx.owner))
-            && req_str(item, attrs::REGION)? == ctx.region,
-    )
-}
-
-fn point_partition(ctx: &StackAuthContext, scope: &str) -> String {
-    // Named scopes retain their original keys. A slash cannot occur in a stack name.
-    if scope == "main" {
-        format!("{}/main/{}", ctx.account, ctx.region)
-    } else {
-        branch_stack_pk(&ctx.account, scope)
-    }
-}
-
-impl StackRegistry {
-    pub(super) fn save_point(
-        &self,
-        ctx: &StackAuthContext,
-        scope: &str,
-        point: &RestorePoint,
-    ) -> StackBranchResult<()> {
-        let table = self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?;
-        let raw = encode_point(point)?;
-        let item = Item::from([
-            (
-                attrs::PK.into(),
-                AttributeValue::S(point_partition(ctx, scope)),
-            ),
-            ("name".into(), AttributeValue::S(point.name.clone())),
-            (
-                QUALIFIED_OWNER.into(),
-                AttributeValue::S(ctx.owner.encode()),
-            ),
-            (attrs::REGION.into(), AttributeValue::S(ctx.region.clone())),
-            (
-                "expires_at".into(),
-                AttributeValue::N(point.expires_at.to_string()),
-            ),
-            ("point".into(), AttributeValue::S(raw)),
-        ]);
-        self.write_stack_items(
-            vec![plan::insert(table, item)],
-            StackBranchError::StackExists(point.name.clone()),
-        )
-    }
-
-    pub(super) fn load_point(
-        &self,
-        ctx: &StackAuthContext,
-        scope: &str,
-        name: &str,
-        now: u64,
-    ) -> StackBranchResult<RestorePoint> {
-        let missing = || StackBranchError::StackNotFound(name.to_owned());
-        let table_id = self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?;
-        let item = self
-            .get_consistent(table_id, point_key(ctx, scope, name))?
-            .ok_or_else(missing)?;
-        let point: RestorePoint = serde_json::from_str(&req_str(&item, "point")?)
-            .map_err(|e| StackBranchError::Internal(e.to_string()))?;
-        if point.expires_at <= now || point.name != name || !owned_in_region(&item, ctx)? {
-            return Err(missing());
-        }
-        Ok(point)
-    }
-
-    pub(super) fn points(
-        &self,
-        ctx: &StackAuthContext,
-        scope: &str,
-        page: PageReq,
-        now: u64,
-    ) -> StackBranchResult<Page<RestorePoint>> {
-        let pk = point_partition(ctx, scope);
-        let start = self.decode_cursor(
-            page.cursor.as_deref(),
-            ctx,
-            None,
-            &pk,
-            "invalid restore point cursor",
-        )?;
-        let result = self
-            .table
-            .query(&QueryReq {
-                table_id: self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "pk = :pk".into(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S(pk))]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: page.effective_limit().min(MAX_QUERY_LIMIT),
-                exclusive_start_key: start,
-            })
-            .map_err(map_table_err)?;
-        let mut items = Vec::new();
-        for item in result.items {
-            if !owned_in_region(&item, ctx)? {
-                continue;
-            }
-            let point: RestorePoint = serde_json::from_str(&req_str(&item, "point")?)
-                .map_err(|e| StackBranchError::Internal(e.to_string()))?;
-            if point.expires_at > now && point.name == req_str(&item, "name")? {
-                items.push(point);
-            }
-        }
-        let next_cursor = result
-            .last_evaluated_key
-            .map(|key| self.mint_cursor(ctx, None, key))
-            .transpose()?;
-        Ok(Page { items, next_cursor })
-    }
-
-    /// The point disappears in the transaction that makes its exact backing
-    /// incarnation recoverably Deleting. A rollback claim competes on the same CAS.
-    pub(super) fn retire_point(
-        &self,
-        ctx: &StackAuthContext,
-        scope: &str,
-        point: &RestorePoint,
-        mut row: StackRow,
-        now: u64,
-    ) -> StackBranchResult<StackRow> {
-        if row.stack.stack_id != point.stack_id
-            || row.stack.name != point.stack
-            || point.expires_at <= now / 1000
-        {
-            return Err(StackBranchError::StackNotFound(point.name.clone()));
-        }
-        if row.reader.is_some()
-            || !matches!(row.stack.state, StackState::Ready | StackState::Failed)
-        {
-            return Err(StackBranchError::StackBusy {
-                state: row.stack.state,
-            });
-        }
-        let condition = write_condition(&row.stack, row.row_etag, row.lease_epoch);
-        row.row_etag = next(row.row_etag)?;
-        row.lease_epoch = next(row.lease_epoch)?;
-        row.stack.state = StackState::Deleting;
-        row.stack.updated_at_ms = now;
-        let (table_id, key, point_guard) = self.point_guard(ctx, scope, point)?;
-        self.write_stack_items(
-            vec![
-                TransactWriteAction::Delete {
-                    table_id,
-                    key,
-                    condition: Some(point_guard),
-                },
-                TransactWriteAction::Put {
-                    table_id: self.table_id()?,
-                    item: encode_checkpoint(&row, row.row_etag),
-                    condition: Some(condition),
-                },
-            ],
-            StackBranchError::StackBusy {
-                state: StackState::Deleting,
-            },
-        )?;
-        Ok(row)
-    }
-
-    fn point_guard(
-        &self,
-        ctx: &StackAuthContext,
-        scope: &str,
-        point: &RestorePoint,
-    ) -> StackBranchResult<(TableId, TableKey, ConditionExpr)> {
-        let raw = encode_point(point)?;
-        Ok((
-            self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?,
-            point_key(ctx, scope, &point.name),
-            ConditionExpr {
-                expression: "#point = :point AND #region = :region AND #owner = :owner".into(),
-                expr_attr_names: BTreeMap::from([
-                    ("#point".into(), "point".into()),
-                    ("#owner".into(), QUALIFIED_OWNER.into()),
-                    ("#region".into(), attrs::REGION.into()),
-                ]),
-                expr_attr_values: BTreeMap::from([
-                    (":point".into(), AttributeValue::S(raw)),
-                    (":owner".into(), AttributeValue::S(ctx.owner.encode())),
-                    (":region".into(), AttributeValue::S(ctx.region.clone())),
-                ]),
-            },
-        ))
-    }
-
-    fn replace_checkpoint(&self, row: &StackRow) -> StackBranchResult<TransactWriteAction> {
-        Ok(TransactWriteAction::Put {
-            table_id: self.table_id()?,
-            item: encode_checkpoint(row, next(row.row_etag)?),
-            condition: Some(write_condition(&row.stack, row.row_etag, row.lease_epoch)),
-        })
-    }
-
-    pub(super) fn fork_point(
-        &self,
-        ctx: &StackAuthContext,
-        scope: &str,
-        point: &RestorePoint,
-        mut source: StackRow,
-        destination: &StackRow,
-    ) -> StackBranchResult<()> {
-        let (table_id, key, condition) = self.point_guard(ctx, scope, point)?;
-        source.reader = Some(destination.stack.stack_id.clone());
-        self.claim_create(
-            destination,
-            None,
-            vec![
-                TransactWriteAction::ConditionCheck {
-                    table_id,
-                    key,
-                    condition,
-                },
-                self.replace_checkpoint(&source)?,
-            ],
-        )
-        .map(|_| ())
-    }
-
-    // The source stays pinned across restart until either all child pins
-    // are durable or compensation has removed them all.
-    pub(super) fn finish_create(&self, row: &StackRow) -> StackBranchResult<()> {
-        let Some((name, id)) = &row.source else {
-            return self.cas_update(row, row.row_etag).map(|_| ());
-        };
-        let ctx = StackAuthContext::new(
-            &row.stack.owner_principal,
-            row.stack.qualified_owner()?.clone(),
-            &row.stack.region,
-        );
-        let mut source = self
-            .get(&ctx, name)?
-            .filter(|r| r.stack.stack_id == *id && r.reader.as_ref() == Some(&row.stack.stack_id))
-            .ok_or_else(|| StackBranchError::StackNotFound(name.clone()))?;
-        source.reader = None;
-        self.write_stack_items(
-            vec![
-                self.replace_checkpoint(&source)?,
-                self.replace_checkpoint(row)?,
-            ],
-            StackBranchError::StackBusy {
-                state: StackState::Creating,
-            },
-        )
-    }
 }
