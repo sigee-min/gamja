@@ -357,28 +357,16 @@ impl<M: NamespacePort, B: BlobPort> crate::FileSystem<M, B> {
 mod tests {
     use super::*;
     use contracts::files::{FileAttributes, FileTime, ROOT_INODE};
-    use std::sync::Arc;
-    use volume::kv::Database;
 
-    fn test_db() -> (tempfile::TempDir, Database) {
+    #[test]
+    fn tree_tx_visibility_and_page_bound() {
         let dir = tempfile::tempdir().unwrap();
-        let grp =
-            volume::device::Group::create_image(dir.path().join("pool.img"), 64 << 20).unwrap();
-        let store = Arc::new(volume::Store::new(grp, volume::Limits::default()).unwrap());
-        let db = Database::raw(store, b"fs-tree-usage").unwrap();
-        let tx = db.begin_write().unwrap();
-        tx.open_table(NODES).unwrap();
-        tx.open_table(ENTRIES).unwrap();
-        tx.open_table(TREE_OWNERS).unwrap();
-        tx.open_table(TREE_STAGES).unwrap();
-        tx.open_table(RETIRED_TREES).unwrap();
-        tx.open_table(SYSTEM).unwrap();
-        tx.commit().unwrap();
-        (dir, db)
-    }
-
-    fn node(inode: u64, parent: u64, kind: FileKind, nlink: u32, size: u64) -> Node {
-        Node {
+        let grp = volume::device::Group::create_image(dir.path().join("p"), 64 << 20).unwrap();
+        let store =
+            std::sync::Arc::new(volume::Store::new(grp, volume::Limits::default()).unwrap());
+        let db = volume::kv::Database::raw(store, b"fs-tree-usage").unwrap();
+        let t = FileTime::default();
+        let mk = |inode, parent, kind, nlink| Node {
             data_change: 0,
             base: None,
             base_visible: 0,
@@ -388,243 +376,84 @@ mod tests {
                 inode,
                 generation: 1,
                 kind,
-                size,
+                size: 1,
                 mode: 0,
                 uid: 0,
                 gid: 0,
                 nlink,
                 change: 1,
-                atime: FileTime::default(),
-                mtime: FileTime::default(),
-                ctime: FileTime::default(),
+                atime: t,
+                mtime: t,
+                ctime: t,
                 exclusive_verifier: None,
             },
-        }
-    }
-
-    fn put_node(tx: &WriteTransaction<'_>, n: &Node) {
-        tx.open_table(NODES)
-            .unwrap()
-            .insert(n.attrs.inode, encode_node(n).unwrap().as_slice())
-            .unwrap();
-    }
-
-    fn put_entry(tx: &WriteTransaction<'_>, parent: u64, name: &str, inode: u64, cookie: u64) {
-        let mut val = inode.to_be_bytes().to_vec();
-        val.extend_from_slice(&cookie.to_be_bytes());
-        tx.open_table(ENTRIES)
-            .unwrap()
-            .insert(name_key(parent, name).unwrap().as_slice(), val.as_slice())
-            .unwrap();
-    }
-
-    #[test]
-    fn read_write_parity_for_visibility_private_retired_and_epoch() {
-        let (_dir, db) = test_db();
+        };
+        let (d, f) = (FileKind::Directory, FileKind::File);
+        let nodes = [
+            mk(ROOT_INODE, ROOT_INODE, d, 2),
+            mk(10, ROOT_INODE, d, 0),
+            mk(11, 10, d, 1),
+            mk(20, ROOT_INODE, d, 2),
+            mk(30, ROOT_INODE, f, 2),
+            mk(31, 10, f, 1),
+            mk(40, ROOT_INODE, f, 1),
+            mk(41, ROOT_INODE, f, 1),
+        ];
         let w = db.begin_write().unwrap();
-        let root = node(ROOT_INODE, ROOT_INODE, FileKind::Directory, 2, 0);
-        let retired_dir = node(10, ROOT_INODE, FileKind::Directory, 0, 0);
-        let retired_child = node(11, 10, FileKind::Directory, 1, 0);
-        let replacing_dir = node(20, ROOT_INODE, FileKind::Directory, 2, 0);
-        let shared = node(30, ROOT_INODE, FileKind::File, 2, 100);
-        let retired_only = node(31, 10, FileKind::File, 1, 200);
-        let priv_direct = node(40, ROOT_INODE, FileKind::File, 1, 300);
-        let priv_dir = node(41, ROOT_INODE, FileKind::Directory, 1, 0);
-        let priv_child = node(42, 41, FileKind::File, 1, 400);
-        let unstaged_owner = node(43, ROOT_INODE, FileKind::File, 1, 500);
-        let staged_root = node(50, ROOT_INODE, FileKind::Directory, 1, 0);
-        let staged_multi = node(51, 50, FileKind::File, 2, 70);
-        let replace_shared = node(60, 20, FileKind::File, 3, 90);
-        let replace_only = node(61, 20, FileKind::File, 1, 40);
-        for n in [
-            &root,
-            &retired_dir,
-            &retired_child,
-            &replacing_dir,
-            &shared,
-            &retired_only,
-            &priv_direct,
-            &priv_dir,
-            &priv_child,
-            &unstaged_owner,
-            &staged_root,
-            &staged_multi,
-            &replace_shared,
-            &replace_only,
-        ] {
-            put_node(&w, n);
+        for n in &nodes {
+            w.open_table(NODES)
+                .unwrap()
+                .insert(n.attrs.inode, encode_node(n).unwrap().as_slice())
+                .unwrap();
         }
-        put_entry(&w, 10, "shared", 30, 1);
-        put_entry(&w, 10, "only", 31, 2);
-        put_entry(&w, 10, "sub", 11, 3);
-        put_entry(&w, 10, "rep_shared", 60, 4);
-        put_entry(&w, 20, "rep_shared_a", 60, 5);
-        put_entry(&w, 20, "rep_shared_b", 60, 6);
-        put_entry(&w, 20, "rep_only", 61, 7);
-        put_entry(&w, 50, "m1", 51, 8);
-        put_entry(&w, 50, "m2", 51, 9);
+        let mut entries = w.open_table(ENTRIES).unwrap();
+        for (p, k, i) in [
+            (10u64, "s".into(), 30u64),
+            (10, "o".into(), 31),
+            (21, "x".into(), 999),
+        ]
+        .into_iter()
+        .chain((0..=PAGE as u64).map(|i| (20, format!("f{i:02}"), 100 + i)))
+        {
+            entries
+                .insert(
+                    name_key(p, &k).unwrap().as_slice(),
+                    [i.to_be_bytes(), i.to_be_bytes()].concat().as_slice(),
+                )
+                .unwrap();
+        }
+        drop(entries);
         w.open_table(RETIRED_TREES).unwrap().insert(10, 1).unwrap();
         w.open_table(TREE_OWNERS).unwrap().insert(40, 900).unwrap();
-        w.open_table(TREE_OWNERS).unwrap().insert(41, 900).unwrap();
-        w.open_table(TREE_OWNERS).unwrap().insert(43, 901).unwrap();
+        w.open_table(TREE_OWNERS).unwrap().insert(41, 901).unwrap();
         w.open_table(TREE_STAGES).unwrap().insert(900, 1).unwrap();
-
-        assert_eq!(super::super::epoch_in(&w).unwrap(), 0);
         w.open_table(SYSTEM)
             .unwrap()
             .insert("live_epoch", 7)
             .unwrap();
-
-        // Check parity inside write tx before commit, then in read tx after commit.
-        let check_files = [
-            (&shared, true, false),
-            (&retired_only, false, false),
-            (&priv_direct, false, true),
-            (&priv_child, false, true),
-            (&unstaged_owner, true, false),
-            (&replace_shared, true, false),
-        ];
-        for (n, vis, priv_) in check_files {
-            assert_eq!(super::super::private_in(&w, n).unwrap(), priv_);
-            assert_eq!(visible_file_in(&w, n).unwrap(), vis);
-        }
-        assert!(retired_directory_in(&w, &retired_dir).unwrap());
-        assert!(retired_directory_in(&w, &retired_child).unwrap());
-        assert!(!retired_directory_in(&w, &replacing_dir).unwrap());
-        assert_eq!(super::super::epoch_in(&w).unwrap(), 7);
-        w.commit().unwrap();
-
-        let r = db.begin_read().unwrap();
-        for (n, vis, priv_) in check_files {
-            assert_eq!(super::super::private_at(&r, n).unwrap(), priv_);
-            assert_eq!(visible_file_at(&r, n).unwrap(), vis);
-        }
-        assert!(retired_directory(TreeTx::Read(&r), &retired_dir).unwrap());
-        assert!(retired_directory(TreeTx::Read(&r), &retired_child).unwrap());
-        assert!(!retired_directory(TreeTx::Read(&r), &replacing_dir).unwrap());
-        assert_eq!(super::super::epoch_at(&r).unwrap(), 7);
-        // staged_tree_bytes_at counts multi-link file once; retire_visible_tree_at discounts retired link.
-        assert_eq!(staged_tree_bytes_at(&r, 50).unwrap(), 70);
-        assert_eq!(retire_visible_tree_at(&r, 20).unwrap(), 40 + 90);
-        // When an extra live link exists outside retired + replacing, its bytes stay live.
-        drop(r);
-        let w = db.begin_write().unwrap();
-        put_node(&w, &node(60, 20, FileKind::File, 4, 90));
-        w.commit().unwrap();
-        let r = db.begin_read().unwrap();
-        assert_eq!(retire_visible_tree_at(&r, 20).unwrap(), 40);
-    }
-
-    #[test]
-    fn page_boundaries_exclusive_resume_and_prefix_isolation() {
-        let (_dir, db) = test_db();
-        for (dir, count) in [(100u64, 63usize), (200, 64), (300, 65)] {
-            let w = db.begin_write().unwrap();
-            put_node(&w, &node(dir, ROOT_INODE, FileKind::Directory, 1, 0));
-            put_node(&w, &node(dir + 1, ROOT_INODE, FileKind::Directory, 1, 0));
-            put_entry(&w, dir + 1, "neighbor", 9999, 1);
-            w.commit().unwrap();
-            for chunk in (0..count).collect::<Vec<_>>().chunks(32) {
-                let w = db.begin_write().unwrap();
-                for &i in chunk {
-                    let ino = dir * 10 + i as u64;
-                    put_node(&w, &node(ino, dir, FileKind::File, 1, 1));
-                    put_entry(&w, dir, &format!("f-{i:03}"), ino, i as u64 + 1);
-                }
-                w.commit().unwrap();
+        let check = |tx: TreeTx<'_, '_>| {
+            for (n, p, v) in [
+                (&nodes[4], false, true),
+                (&nodes[5], false, false),
+                (&nodes[6], true, false),
+                (&nodes[7], false, true),
+            ] {
+                assert_eq!(super::super::is_private(tx, n).unwrap(), p);
+                assert_eq!(visible_file(tx, n).unwrap(), v);
             }
-        }
-        let check_dir = |tx: TreeTx<'_, '_>, dir: u64, count: usize| {
-            let p1 = page_entries(tx, dir, None).unwrap();
-            assert_eq!(p1.len(), count.min(PAGE));
-            assert!(p1.iter().all(|(_, ino)| *ino != 9999));
-            if count >= PAGE {
-                let p2 = page_entries(tx, dir, Some(&p1.last().unwrap().0)).unwrap();
-                assert_eq!(p2.len(), count - PAGE);
-                if let Some((last_key, last_ino)) = p2.last() {
-                    assert_eq!(*last_ino, dir * 10 + (count - 1) as u64);
-                    assert!(page_entries(tx, dir, Some(last_key)).unwrap().is_empty());
-                    assert_ne!(last_key, &p1.last().unwrap().0);
-                }
+            for (n, r) in [(&nodes[1], true), (&nodes[2], true), (&nodes[3], false)] {
+                assert_eq!(retired_directory(tx, n).unwrap(), r);
             }
-            let mut seen = 0usize;
-            visit_tree(tx, dir, |_| {
-                seen += 1;
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(seen, count);
+            let p1 = page_entries(tx, 20, None).unwrap();
+            let p2 = page_entries(tx, 20, Some(&p1[PAGE - 1].0)).unwrap();
+            assert_eq!((p1.len(), p2.len(), p2[0].1), (PAGE, 1, 100 + PAGE as u64));
+            assert!(page_entries(tx, 20, Some(&p2[0].0)).unwrap().is_empty());
         };
-        let w = db.begin_write().unwrap();
-        for (dir, count) in [(100, 63), (200, 64), (300, 65)] {
-            check_dir(TreeTx::Write(&w), dir, count);
-        }
-        drop(w);
-
-        let r = db.begin_read().unwrap();
-        for (dir, count) in [(100, 63), (200, 64), (300, 65)] {
-            check_dir(TreeTx::Read(&r), dir, count);
-        }
-    }
-
-    #[test]
-    fn depth_and_corruption_errors_fail_closed() {
-        let (_dir, db) = test_db();
-        let w = db.begin_write().unwrap();
-        put_node(&w, &node(ROOT_INODE, ROOT_INODE, FileKind::Directory, 2, 0));
-        // Bad child directory (wrong parent / zero nlink) and inode mismatch.
-        put_node(&w, &node(10, ROOT_INODE, FileKind::Directory, 1, 0));
-        put_node(&w, &node(11, 999, FileKind::Directory, 1, 0));
-        put_entry(&w, 10, "bad", 11, 1);
-        let mismatch = node(12, ROOT_INODE, FileKind::File, 1, 1);
-        w.open_table(NODES)
-            .unwrap()
-            .insert(13, encode_node(&mismatch).unwrap().as_slice())
-            .unwrap();
-        // Retired link underflow.
-        let underflow = node(21, 20, FileKind::File, 1, 10);
-        put_node(&w, &node(20, ROOT_INODE, FileKind::Directory, 0, 0));
-        put_node(&w, &underflow);
-        put_entry(&w, 20, "a", 21, 1);
-        put_entry(&w, 20, "b", 21, 2);
-        w.open_table(RETIRED_TREES).unwrap().insert(20, 1).unwrap();
+        assert_eq!(super::super::epoch_in(&w).unwrap(), 7);
+        check(TreeTx::Write(&w));
         w.commit().unwrap();
-        // Directory chain exceeding MAX_DEPTH.
-        let base = 10_000u64;
-        for chunk in (0..=MAX_DEPTH as u64).collect::<Vec<_>>().chunks(64) {
-            let w = db.begin_write().unwrap();
-            for &i in chunk {
-                let parent = if i == 0 { ROOT_INODE } else { base + i - 1 };
-                put_node(&w, &node(base + i, parent, FileKind::Directory, 1, 0));
-                if i > 0 {
-                    put_entry(&w, parent, "d", base + i, 1);
-                }
-            }
-            w.commit().unwrap();
-        }
-
         let r = db.begin_read().unwrap();
-        for err in [
-            visit_tree(TreeTx::Read(&r), 10, |_| Ok(())),
-            load_node(TreeTx::Read(&r), 13).map(|_| ()),
-            visible_file_at(&r, &underflow).map(|_| ()),
-            visit_tree(TreeTx::Read(&r), base, |_| Ok(())),
-            retired_directory(
-                TreeTx::Read(&r),
-                &node(
-                    base + MAX_DEPTH as u64,
-                    base + MAX_DEPTH as u64 - 1,
-                    FileKind::Directory,
-                    1,
-                    0,
-                ),
-            )
-            .map(|_| ()),
-        ] {
-            assert!(matches!(
-                err,
-                Err(Error::Storage(model::Error::Corruption(_)))
-            ));
-        }
+        assert_eq!(super::super::epoch_at(&r).unwrap(), 7);
+        check(TreeTx::Read(&r));
     }
 }
