@@ -1,7 +1,13 @@
-use super::{Decoder, Encoder, FRAME_BYTES, MAX_ERROR, STREAM_MAGIC, VERSION};
+use super::{Encoder, STREAM_MAGIC, VERSION};
+#[cfg(any(feature = "object", feature = "block"))]
+use super::{Decoder, FRAME_BYTES, MAX_ERROR};
 use bytes::Bytes;
+#[cfg(any(feature = "object", feature = "block"))]
+use model::Error;
+use model::Result;
+#[cfg(any(feature = "object", feature = "block"))]
 use model::io::trace::{read_failure, read_io_failure};
-use model::{Error, Result};
+#[cfg(any(feature = "object", feature = "block"))]
 use std::io::{Read, Write};
 
 pub(crate) fn prefix() -> Bytes {
@@ -23,6 +29,7 @@ pub(crate) fn data_header(bytes: usize) -> [u8; 5] {
     header
 }
 
+#[cfg(feature = "block")]
 pub(crate) fn fill_frame(
     length: usize,
     read: impl FnOnce(&mut [u8]) -> Result<()>,
@@ -55,6 +62,7 @@ pub(crate) fn terminal(result: Result<()>) -> Bytes {
     b.extend_from_slice(&payload);
     Bytes::from(b)
 }
+#[cfg(any(feature = "object", feature = "block"))]
 pub(crate) fn decode(reader: &mut dyn Read, expected: u64, output: &mut dyn Write) -> Result<()> {
     let mut buffer = None;
     decode_stream(reader, expected, |reader, length, received| {
@@ -72,6 +80,7 @@ pub(crate) fn decode(reader: &mut dyn Read, expected: u64, output: &mut dyn Writ
     })
 }
 
+#[cfg(feature = "files")]
 pub(crate) fn decode_bounded(
     reader: &mut dyn Read,
     max_bytes: u64,
@@ -140,6 +149,7 @@ pub(crate) fn decode_bounded(
     }
 }
 
+#[cfg(any(feature = "object", feature = "block"))]
 fn decode_stream(
     reader: &mut dyn Read,
     expected: u64,
@@ -204,6 +214,7 @@ fn decode_stream(
     }
 }
 
+#[cfg(any(feature = "object", feature = "block"))]
 fn read_stream_exact(
     reader: &mut dyn Read,
     buffer: &mut [u8],
@@ -217,6 +228,7 @@ fn read_stream_exact(
     })
 }
 
+#[cfg(any(feature = "object", feature = "block"))]
 fn incomplete(error: std::io::Error) -> Error {
     Error::OutcomeUnknown(format!("RPC stream incomplete: {}", error.kind()).into())
 }

@@ -418,11 +418,13 @@ impl AgentPool {
 
     /// Deterministically route `key` to its owning `ReplicaGroup` leader connection via BLAKE3
     /// rendezvous hashing. Resolves zero-overhead to [`Self::primary_connection`] in 1-group clusters.
+    #[cfg(feature = "table")]
     pub(crate) fn connection_for_key(&self, key: &[u8]) -> Result<super::Connection> {
         self.connection_and_addr_for_key(key).map(|(_, conn)| conn)
     }
 
     /// Deterministically route `key` and return both the target leader address and its connection.
+    #[cfg(feature = "table")]
     pub(crate) fn connection_and_addr_for_key(
         &self,
         key: &[u8],
@@ -433,6 +435,7 @@ impl AgentPool {
 
     /// Return keep-alive connections for every unique healthy `ReplicaGroup` leader (deduped by
     /// socket address). Resolves zero-overhead to `[primary_connection()]` in 1-group clusters.
+    #[cfg(feature = "table")]
     pub(crate) fn all_group_leader_connections(&self) -> Result<Vec<super::Connection>> {
         self.all_group_leader_endpoints()?
             .into_iter()

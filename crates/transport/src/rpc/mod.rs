@@ -15,9 +15,9 @@ crate::cfg_items! {
     pub mod qos;
     pub mod tcp_mux;
 
-    pub(crate) use runtime::{
-        RpcRequestBody, RpcResponse, RpcResponseBody, block_on_rpc, rpc_runtime, spawn_on_rpc,
-    };
+    #[cfg(feature = "table")]
+    pub(crate) use runtime::spawn_on_rpc;
+    pub(crate) use runtime::{RpcRequestBody, RpcResponse, block_on_rpc, rpc_runtime};
 
     use self::{
         frame::{QosTier, RequestHead},
@@ -251,6 +251,7 @@ crate::cfg_items! {
             )
         }
 
+        #[cfg(feature = "table")]
         pub(crate) async fn send_bytes_async(
             &self,
             path: &str,

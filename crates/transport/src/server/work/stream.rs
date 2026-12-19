@@ -79,6 +79,7 @@ pub(crate) fn stream(
 }
 
 /// Stream up to `max_length` bytes (`0..=max_length`) framed in `GJRPCSTM`.
+#[cfg(feature = "files")]
 pub(crate) fn stream_bounded(
     permit: Work,
     max_length: u64,
@@ -91,17 +92,20 @@ pub(crate) fn stream_bounded(
     stream_response(permit, ReceiverStream::new(receiver))
 }
 
+#[cfg(feature = "block")]
 struct RetainedFrame {
     bytes: Vec<u8>,
     _permit: Arc<Work>,
 }
 
+#[cfg(feature = "block")]
 impl AsRef<[u8]> for RetainedFrame {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
 }
 
+#[cfg(feature = "block")]
 pub(in crate::server) fn single_frame_stream(
     permit: Work,
     length: usize,

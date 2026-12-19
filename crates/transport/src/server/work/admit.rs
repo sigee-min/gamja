@@ -1,12 +1,11 @@
 //! RPC request admission, credit/memory reservation, and bounded inbound body preparation.
 
-use crate::{
-    server::{
-        ServerState,
-        limits::{self, InboundBody},
-    },
-    wire,
+use crate::server::{
+    ServerState,
+    limits::{self, InboundBody},
 };
+#[cfg(feature = "block")]
+use crate::wire;
 use bytes::Bytes;
 use model::{
     Error, Result,
@@ -144,6 +143,7 @@ pub(in crate::server) async fn prepare_message_bytes(
     Ok((PreparedMessage::new(permit), bytes))
 }
 
+#[cfg(feature = "block")]
 pub(in crate::server) async fn prepare_message_class(
     body: InboundBody,
     state: &ServerState,
@@ -152,6 +152,7 @@ pub(in crate::server) async fn prepare_message_class(
     prepare_message_bounded(body, state, class, wire::MAX_MESSAGE).await
 }
 
+#[cfg(any(feature = "table", feature = "block"))]
 pub(in crate::server) async fn prepare_message_bounded(
     body: InboundBody,
     state: &ServerState,

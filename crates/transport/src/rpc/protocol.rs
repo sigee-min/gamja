@@ -1,7 +1,7 @@
 //! Shared `GJRPC01` frame/QoS/credit protocol helpers for TCP Mux.
 
 use super::{
-    RpcResponse, RpcResponseBody,
+    RpcResponse,
     frame::{
         FLAG_ERROR, FLAG_FIN, FLAG_RESPONSE, FrameHeader, MAX_FRAME_BODY, QosTier, RequestHead,
         ResponseHead, STREAM_CHUNK_BYTES,
@@ -485,11 +485,7 @@ pub(crate) fn open_response_stream(
     }
     Ok(ResponseOpen::Streaming {
         tx,
-        response: RpcResponse {
-            status: resp_head.status,
-            headers,
-            body: RpcResponseBody::stream(rx),
-        },
+        response: RpcResponse::streaming(resp_head.status, headers, rx),
     })
 }
 

@@ -82,17 +82,22 @@ crate::cfg_items! {
     use hyper::HeaderMap;
     use std::{
         io::{self, Read},
+        time::Duration,
+    };
+    #[cfg(feature = "table")]
+    use std::{
         pin::Pin,
         task::{Context, Poll},
-        time::Duration,
     };
 
     pub(crate) fn current_rpc_lifetime_token() -> Option<Arc<dyn Any + Send + Sync>> {
         RPC_LIFETIME_TOKEN.try_with(Arc::clone).ok()
     }
 
+    #[cfg(feature = "table")]
     struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
+    #[cfg(feature = "table")]
     impl Drop for AbortOnDrop {
         fn drop(&mut self) {
             self.0.abort();
@@ -100,11 +105,13 @@ crate::cfg_items! {
     }
 
     /// Drops `fut` (field 1) strictly before `_token` (field 2) on completion, abort, or unwind.
+    #[cfg(feature = "table")]
     struct HoldTokenAfter<F, T> {
         fut: Pin<Box<F>>,
         _token: T,
     }
 
+    #[cfg(feature = "table")]
     impl<F: Future, T: Unpin> Future for HoldTokenAfter<F, T> {
         type Output = F::Output;
 
@@ -128,6 +135,7 @@ crate::cfg_items! {
     ///
     /// Dropping the returned future aborts the spawned `RPC_RUNTIME` task. Any token installed via
     /// [`scope_rpc_lifetime`] stays alive until the spawned task drops `fut` and its transport buffers.
+    #[cfg(feature = "table")]
     pub(crate) async fn spawn_on_rpc<F, T>(fut: F) -> Result<T>
     where
         F: Future<Output = Result<T>> + Send + 'static,
@@ -162,16 +170,35 @@ crate::cfg_items! {
 
     pub(crate) struct RpcResponse {
         pub status: u16,
+        #[cfg(feature = "block")]
         pub headers: HeaderMap,
         pub body: RpcResponseBody,
     }
 
     impl RpcResponse {
         pub(crate) fn buffered(status: u16, headers: HeaderMap, bytes: Bytes) -> Self {
+            #[cfg(not(feature = "block"))]
+            let _ = headers;
             Self {
                 status,
+                #[cfg(feature = "block")]
                 headers,
                 body: RpcResponseBody::Buffered { bytes, pos: 0 },
+            }
+        }
+
+        pub(crate) fn streaming(
+            status: u16,
+            headers: HeaderMap,
+            rx: tokio::sync::mpsc::Receiver<Result<Bytes>>,
+        ) -> Self {
+            #[cfg(not(feature = "block"))]
+            let _ = headers;
+            Self {
+                status,
+                #[cfg(feature = "block")]
+                headers,
+                body: RpcResponseBody::stream(rx),
             }
         }
 
@@ -179,6 +206,7 @@ crate::cfg_items! {
             (200..300).contains(&self.status)
         }
 
+        #[cfg(feature = "block")]
         pub(crate) fn headers(&self) -> &HeaderMap {
             &self.headers
         }
@@ -213,6 +241,7 @@ crate::cfg_items! {
             }
         }
 
+        #[cfg(feature = "table")]
         pub(crate) async fn read_all_limited(self, limit: usize) -> Result<Vec<u8>> {
             match self {
                 Self::Buffered { bytes, pos } => {
