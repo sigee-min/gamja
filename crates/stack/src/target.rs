@@ -287,49 +287,83 @@ pub struct BranchMemberEntry {
     pub branch_id: Option<String>,
 }
 
-/// Returns the `onBranch` setting governing `addr` (nested sub-resources inherit their parent's).
-pub(crate) fn resource_on_branch(spec: &StackSpec, addr: &ResourceAddr) -> OnBranch {
+/// Returns `(base_physical, has_override, fifo, on_branch)` for `addr` (nested sub-resources
+/// inherit their parent's `onBranch`). Single source of truth shared by `target` and `validate`.
+pub(crate) fn resource_info<'a>(
+    spec: &'a StackSpec,
+    addr: &'a ResourceAddr,
+) -> (&'a str, bool, bool, OnBranch) {
+    fn meta<'a>(
+        name: Option<&'a str>,
+        logical: &'a str,
+        fifo: bool,
+        on_branch: OnBranch,
+    ) -> (&'a str, bool, bool, OnBranch) {
+        (name.unwrap_or(logical), name.is_some(), fifo, on_branch)
+    }
+    let l = addr.logical.as_str();
     match addr.kind {
         K::Bucket | K::BucketPolicy | K::AutoIndex => spec
             .buckets
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |b| b.on_branch),
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |b| {
+                meta(b.name.as_deref(), l, false, b.on_branch)
+            }),
         K::Table => spec
             .tables
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |t| t.on_branch),
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |t| {
+                meta(t.name.as_deref(), l, false, t.on_branch)
+            }),
         K::RdbDatabase => spec
             .rdb
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |db| db.on_branch),
-        K::RdbRole => addr
-            .logical
-            .split_once(':')
-            .and_then(|(db, _)| spec.rdb.get(db))
-            .map_or(OnBranch::Deploy, |db| db.on_branch),
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |d| {
+                meta(d.name.as_deref(), l, false, d.on_branch)
+            }),
+        K::RdbRole => {
+            let (db, role) = l.split_once(':').unwrap_or(("", l));
+            let on_branch = spec.rdb.get(db).map_or(OnBranch::Deploy, |d| d.on_branch);
+            (role, false, false, on_branch)
+        }
         K::KvCluster => spec
             .kv
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |kv| kv.on_branch),
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |k| {
+                meta(k.name.as_deref(), l, false, k.on_branch)
+            }),
         K::Queue => spec
             .queues
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |q| q.on_branch),
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |q| {
+                meta(q.name.as_deref(), l, q.fifo, q.on_branch)
+            }),
         K::Function => spec
             .functions
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |f| f.on_branch),
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |f| {
+                meta(f.name.as_deref(), l, false, f.on_branch)
+            }),
         K::Trigger => spec
             .triggers
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |t| t.on_branch),
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |t| {
+                meta(t.name.as_deref(), l, false, t.on_branch)
+            }),
         K::IamRole => spec
             .iam
             .roles
-            .get(&addr.logical)
-            .map_or(OnBranch::Deploy, |r| r.on_branch),
-        K::IamPolicy => OnBranch::Deploy,
+            .get(l)
+            .map_or((l, false, false, OnBranch::Deploy), |r| {
+                meta(r.name.as_deref(), l, false, r.on_branch)
+            }),
+        K::IamPolicy => (l, false, false, OnBranch::Deploy),
     }
+}
+
+/// Returns the `onBranch` setting governing `addr` (nested sub-resources inherit their parent's).
+pub(crate) fn resource_on_branch(spec: &StackSpec, addr: &ResourceAddr) -> OnBranch {
+    resource_info(spec, addr).3
 }
 
 /// Collects the canonical, sorted list of [`MemberSpec`]s to include in `StackBranchPort::create`
@@ -433,14 +467,14 @@ impl BranchTarget {
             let Ok(addr) = crate::lower::address(path) else {
                 continue;
             };
-            if resource_on_branch(spec, &addr) == OnBranch::Skip {
+            let (base, _, fifo, on_branch) = resource_info(spec, &addr);
+            if on_branch == OnBranch::Skip {
                 dispositions.insert(addr, ResourceDisposition::Skip);
                 continue;
             }
             if matches!(addr.kind, K::BucketPolicy | K::AutoIndex | K::RdbRole) {
                 continue;
             }
-            let base = base_physical(spec, &addr);
             if addr.kind.is_data_kind() {
                 if let Some(main_item) = main.inventory().get(&addr) {
                     let main_physical = main_item.physical.as_str();
@@ -474,14 +508,12 @@ impl BranchTarget {
                         physicals.insert(addr, main_physical.to_owned());
                     }
                 } else {
-                    let phys = branch_physical_name(addr.kind, &base, branch_name, false);
+                    let phys = branch_physical_name(addr.kind, base, branch_name, false);
                     dispositions.insert(addr.clone(), ResourceDisposition::Deploy);
                     physicals.insert(addr, phys);
                 }
             } else {
-                let fifo =
-                    addr.kind == K::Queue && spec.queues.get(&addr.logical).is_some_and(|q| q.fifo);
-                let phys = branch_physical_name(addr.kind, &base, branch_name, fifo);
+                let phys = branch_physical_name(addr.kind, base, branch_name, fifo);
                 dispositions.insert(addr.clone(), ResourceDisposition::Deploy);
                 physicals.insert(addr, phys);
             }
@@ -560,41 +592,6 @@ impl BranchTarget {
     pub fn branch(&self) -> &BranchName {
         &self.branch
     }
-}
-
-fn base_physical(spec: &StackSpec, addr: &ResourceAddr) -> String {
-    let override_name = match addr.kind {
-        K::Bucket | K::BucketPolicy | K::AutoIndex => spec
-            .buckets
-            .get(&addr.logical)
-            .and_then(|b| b.name.as_deref()),
-        K::Table => spec
-            .tables
-            .get(&addr.logical)
-            .and_then(|t| t.name.as_deref()),
-        K::RdbDatabase => spec.rdb.get(&addr.logical).and_then(|d| d.name.as_deref()),
-        K::RdbRole => addr.logical.split_once(':').map(|(_, r)| r),
-        K::KvCluster => spec.kv.get(&addr.logical).and_then(|k| k.name.as_deref()),
-        K::Queue => spec
-            .queues
-            .get(&addr.logical)
-            .and_then(|q| q.name.as_deref()),
-        K::Function => spec
-            .functions
-            .get(&addr.logical)
-            .and_then(|f| f.name.as_deref()),
-        K::Trigger => spec
-            .triggers
-            .get(&addr.logical)
-            .and_then(|t| t.name.as_deref()),
-        K::IamRole => spec
-            .iam
-            .roles
-            .get(&addr.logical)
-            .and_then(|r| r.name.as_deref()),
-        K::IamPolicy => None,
-    };
-    override_name.unwrap_or(&addr.logical).to_owned()
 }
 
 impl TargetResolver for BranchTarget {

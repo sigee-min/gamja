@@ -1,27 +1,12 @@
 //! Bounded logical usage collection across remote S3 buckets.
 
+use super::super::unmeasured_space;
 use super::RemoteBucketStorage;
 use contracts::{
     containers::Container,
     usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
 use model::{DatasetId, Error, Result};
-
-fn unmeasured_bucket(container: &Container) -> StorageSpaceUsage {
-    StorageSpaceUsage {
-        kind: StorageSpaceKind::Bucket,
-        id: container.name.clone(),
-        name: container.name.clone(),
-        dataset: Some(container.dataset),
-        logical_bytes: None,
-        stored_bytes: None,
-        item_count: None,
-        truncated: true,
-        read_only: container.read_only,
-        owner: None,
-        updated_at_ms: None,
-    }
-}
 
 impl RemoteBucketStorage {
     /// Collect bounded logical usage telemetry across S3 buckets.
@@ -68,10 +53,10 @@ impl RemoteBucketStorage {
             Ok(lease) => lease,
             Err(Error::NotFound | Error::Conflict(_)) => {
                 *saw_stale = true;
-                return unmeasured_bucket(container);
+                return unmeasured_space(StorageSpaceKind::Bucket, container);
             }
             Err(_) => {
-                return unmeasured_bucket(container);
+                return unmeasured_space(StorageSpaceKind::Bucket, container);
             }
         };
         let mut after: Option<String> = None;
@@ -81,10 +66,10 @@ impl RemoteBucketStorage {
         let mut latest_ms: Option<u64> = None;
         let mut truncated = false;
 
-        loop {
+        'scan: loop {
             let Ok(page) = self.objects.list_objects(dataset, "", after.as_deref(), 64) else {
                 if scanned == 0 {
-                    return unmeasured_bucket(container);
+                    return unmeasured_space(StorageSpaceKind::Bucket, container);
                 }
                 truncated = true;
                 break;
@@ -99,19 +84,7 @@ impl RemoteBucketStorage {
                 }
                 if scanned >= max_items {
                     truncated = idx + 1 < page.objects.len() || page.next_cursor.is_some();
-                    return StorageSpaceUsage {
-                        kind: StorageSpaceKind::Bucket,
-                        id: container.name.clone(),
-                        name: container.name.clone(),
-                        dataset: Some(container.dataset),
-                        logical_bytes: Some(logical_bytes),
-                        stored_bytes: None,
-                        item_count: Some(item_count),
-                        truncated,
-                        read_only: container.read_only,
-                        owner: None,
-                        updated_at_ms: latest_ms,
-                    };
+                    break 'scan;
                 }
             }
             match page.next_cursor {

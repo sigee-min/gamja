@@ -307,6 +307,102 @@ fn print_branch_report(
     Ok(())
 }
 
+fn validate_branch(spec: &StackSpec, branch: &BranchName) -> Result<spec::ValidatedStack> {
+    let valid = validate(spec)?;
+    spec::validate_for_branch(&valid, branch).map_err(|errors| {
+        Error::InvalidArgument(
+            format!("invalid branch stack ({:?}): {}", errors[0].kind, errors[0]).into(),
+        )
+    })?;
+    Ok(valid)
+}
+
+async fn print_status(api: Arc<PublicClient>, target: &StackTarget) -> Result<ExitCode> {
+    let (summary, record, _) = StackRegistryClient::public(api, vec![])
+        .get(target)
+        .await
+        .map_err(state_error)?;
+    let inventory: Vec<_> = record
+        .inventory()
+        .iter()
+        .map(|(addr, item)| json!({"addr":addr,"item":item}))
+        .collect();
+    println!(
+        "{}",
+        json!({
+            "target": target,
+            "summary": summary,
+            "inventory": inventory,
+            "pending": record.pending().len(),
+            "lastAppliedDigest": record.applied_digest
+        })
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn load_reviewed_digest(reviewed: Option<&Path>) -> Result<Option<engine::Digest>> {
+    let Some(path) = reviewed else {
+        return Ok(None);
+    };
+    let bytes = fs::read_bounded(path, 64 << 20)?;
+    let saved: engine::Plan =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid plan"))?;
+    if saved.format != PLAN_FORMAT_V1 || saved.has_errors() {
+        return Err(invalid("invalid reviewed plan"));
+    }
+    Ok(Some(saved.plan_digest))
+}
+
+fn check_and_confirm_plan(
+    args: &Args,
+    opts: &mut ApplyOptions,
+    plan: &Plan,
+    account: &str,
+    stack_name: &str,
+    target_label: &str,
+    destroying: bool,
+) -> Result<()> {
+    if opts
+        .expected_plan_digest
+        .as_ref()
+        .is_some_and(|digest| *digest != plan.plan_digest)
+    {
+        return Err(invalid("PlanStale"));
+    }
+    if !args.yes {
+        show(plan);
+        if plan.has_errors() {
+            return Err(invalid("plan contains errors"));
+        }
+        let verb = if destroying {
+            "Destroy"
+        } else if args.takeover {
+            "Take over and apply"
+        } else {
+            "Apply"
+        };
+        confirm(verb, account, stack_name, target_label)?;
+        opts.expected_plan_digest = Some(plan.plan_digest.clone());
+    }
+    Ok(())
+}
+
+async fn maybe_package_code(
+    args: &Args,
+    input: &mut StackSpec,
+    api: &Arc<PublicClient>,
+) -> Result<bool> {
+    if args.action == Action::Deploy && export::has_local_code(input) {
+        let bucket = input
+            .code_bucket
+            .clone()
+            .ok_or_else(|| invalid("deploy requires codeBucket for local code"))?;
+        export::package(input, &args.file, &bucket, api).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 async fn execute_branch(
     args: Args,
     mut input: StackSpec,
@@ -324,38 +420,13 @@ async fn execute_branch(
     let mut validated = if args.action == Status || destroying {
         None
     } else {
-        let valid = validate(&input)?;
-        spec::validate_for_branch(&valid, &branch).map_err(|errors| {
-            Error::InvalidArgument(
-                format!("invalid branch stack ({:?}): {}", errors[0].kind, errors[0]).into(),
-            )
-        })?;
-        Some(valid)
+        Some(validate_branch(&input, &branch)?)
     };
 
     let api = client(context, ca_file)?;
     let target = StackTarget::new(&account, &stack_name, branch.registry_target());
     if args.action == Status {
-        let (summary, record, _) = StackRegistryClient::public(api, vec![])
-            .get(&target)
-            .await
-            .map_err(state_error)?;
-        let inventory: Vec<_> = record
-            .inventory()
-            .iter()
-            .map(|(addr, item)| json!({"addr":addr,"item":item}))
-            .collect();
-        println!(
-            "{}",
-            json!({
-                "target": target,
-                "summary": summary,
-                "inventory": inventory,
-                "pending": record.pending().len(),
-                "lastAppliedDigest": record.applied_digest
-            })
-        );
-        return Ok(ExitCode::SUCCESS);
+        return print_status(api, &target).await;
     }
 
     let mut apply_opts = ApplyOptions {
@@ -382,19 +453,8 @@ async fn execute_branch(
         return Ok(ExitCode::SUCCESS);
     }
 
-    if args.action == Deploy && export::has_local_code(&input) {
-        let bucket = input
-            .code_bucket
-            .clone()
-            .ok_or_else(|| invalid("deploy requires codeBucket for local code"))?;
-        export::package(&mut input, &args.file, &bucket, &api).await?;
-        let valid = validate(&input)?;
-        spec::validate_for_branch(&valid, &branch).map_err(|errors| {
-            Error::InvalidArgument(
-                format!("invalid branch stack ({:?}): {}", errors[0].kind, errors[0]).into(),
-            )
-        })?;
-        validated = Some(valid);
+    if maybe_package_code(&args, &mut input, &api).await? {
+        validated = Some(validate_branch(&input, &branch)?);
     }
     let validated = validated.ok_or_else(|| invalid("missing validated stack"))?;
 
@@ -413,40 +473,21 @@ async fn execute_branch(
         return present(plan, &args);
     }
 
-    if let Some(path) = &args.reviewed {
-        let bytes = fs::read_bounded(path, 64 << 20)?;
-        let saved: engine::Plan =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid plan"))?;
-        if saved.format != PLAN_FORMAT_V1 || saved.has_errors() {
-            return Err(invalid("invalid reviewed plan"));
-        }
-        apply_opts.expected_plan_digest = Some(saved.plan_digest);
-    }
+    apply_opts.expected_plan_digest = load_reviewed_digest(args.reviewed.as_deref())?;
     if !args.yes || args.reviewed.is_some() {
         let preview_client = StackDeployClient::public(api.clone());
         let plan = plan_branch(&preview_client, &validated, &branch, "cli", &resolver_opts)
             .await
             .map_err(deploy_error)?;
-        if apply_opts
-            .expected_plan_digest
-            .as_ref()
-            .is_some_and(|digest| *digest != plan.plan_digest)
-        {
-            return Err(invalid("PlanStale"));
-        }
-        if !args.yes {
-            show(&plan);
-            if plan.has_errors() {
-                return Err(invalid("plan contains errors"));
-            }
-            let verb = if args.takeover {
-                "Take over and apply"
-            } else {
-                "Apply"
-            };
-            confirm(verb, &account, &stack_name, &target.target)?;
-            apply_opts.expected_plan_digest = Some(plan.plan_digest);
-        }
+        check_and_confirm_plan(
+            &args,
+            &mut apply_opts,
+            &plan,
+            &account,
+            &stack_name,
+            &target.target,
+            false,
+        )?;
     }
 
     let endpoint = api.origin().to_owned();
@@ -475,41 +516,21 @@ async fn execute(
     }
     let mut validated = validate(&input)?;
     let api = client(context, ca_file)?;
-    if args.action == Deploy && export::has_local_code(&input) {
-        let bucket = input
-            .code_bucket
-            .clone()
-            .ok_or_else(|| invalid("deploy requires codeBucket for local code"))?;
-        export::package(&mut input, &args.file, &bucket, &api).await?;
+    if maybe_package_code(&args, &mut input, &api).await? {
         validated = validate(&input)?;
     }
     let account = input.account.as_deref().unwrap_or("root");
     let target = StackTarget::new(account, &input.name, "main");
+    if args.action == Status {
+        return print_status(api, &target).await;
+    }
     let destroying = args.action == Destroy;
     let mut compressed = vec![];
-    let graph = if args.action == Status || destroying {
-        let (summary, record, stored) = StackRegistryClient::public(api.clone(), vec![])
+    let graph = if destroying {
+        let (_, _, stored) = StackRegistryClient::public(api.clone(), vec![])
             .get(&target)
             .await
             .map_err(state_error)?;
-        if args.action == Status {
-            let inventory: Vec<_> = record
-                .inventory()
-                .iter()
-                .map(|(addr, item)| json!({"addr":addr,"item":item}))
-                .collect();
-            println!(
-                "{}",
-                json!({
-                    "target": target,
-                    "summary": summary,
-                    "inventory": inventory,
-                    "pending": record.pending().len(),
-                    "lastAppliedDigest": record.applied_digest
-                })
-            );
-            return Ok(ExitCode::SUCCESS);
-        }
         compressed = stored;
         // Prune strictly from the committed inventory, including its policies.
         ResourceGraph::new(vec![]).map_err(Error::backend)?
@@ -550,53 +571,22 @@ async fn execute(
         holder: contracts::request_id::Ulid::try_new()
             .map_err(Error::backend)?
             .to_string(),
+        expected_plan_digest: load_reviewed_digest(args.reviewed.as_deref())?,
         ..Default::default()
     };
-    if let Some(path) = &args.reviewed {
-        let bytes = fs::read_bounded(path, 64 << 20)?;
-        let saved: engine::Plan =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid plan"))?;
-        if saved.format != PLAN_FORMAT_V1 || saved.has_errors() {
-            return Err(invalid("invalid reviewed plan"));
-        }
-        opts.expected_plan_digest = Some(saved.plan_digest);
-    }
     // A stale review must fail even before acquiring a lease. Apply checks again
     // under the fence to cover concurrent changes after this observation.
     if !args.yes || args.reviewed.is_some() {
         let plan = observe().await?;
-        if opts
-            .expected_plan_digest
-            .as_ref()
-            .is_some_and(|digest| *digest != plan.plan_digest)
-        {
-            return Err(invalid("PlanStale"));
-        }
-        if !args.yes {
-            show(&plan);
-            if plan.has_errors() {
-                return Err(invalid("plan contains errors"));
-            }
-            let action = if destroying {
-                "Destroy"
-            } else if args.takeover {
-                "Take over and apply"
-            } else {
-                "Apply"
-            };
-            eprint!(
-                "{action} {account}/{} on main? Type yes to confirm: ",
-                input.name
-            );
-            io::stdout().flush()?;
-            io::stderr().flush()?;
-            let mut reply = String::new();
-            io::stdin().read_line(&mut reply)?;
-            if reply.trim() != "yes" {
-                return Err(invalid("cancelled"));
-            }
-            opts.expected_plan_digest = Some(plan.plan_digest);
-        }
+        check_and_confirm_plan(
+            &args,
+            &mut opts,
+            &plan,
+            account,
+            &input.name,
+            "main",
+            destroying,
+        )?;
     }
     let report = Box::pin(engine::apply(&target, &graph, &state, &drivers, &opts))
         .await

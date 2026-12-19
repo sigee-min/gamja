@@ -74,7 +74,7 @@ fn measure_share_container(
     let mut latest_ms: Option<u64> = None;
     let mut truncated = false;
 
-    while let Some(dir_inode) = queue.pop_front() {
+    'scan: while let Some(dir_inode) = queue.pop_front() {
         if dirs_scanned >= max_dirs {
             truncated = true;
             break;
@@ -123,19 +123,7 @@ fn measure_share_container(
                 }
                 if items_scanned >= max_items {
                     truncated |= idx + 1 < page.entries.len() || !page.eof || !queue.is_empty();
-                    return StorageSpaceUsage {
-                        kind: StorageSpaceKind::Share,
-                        id: container.id.clone(),
-                        name: container.name.clone(),
-                        dataset: Some(container.dataset),
-                        logical_bytes: Some(logical_bytes),
-                        stored_bytes: None,
-                        item_count: Some(item_count),
-                        truncated,
-                        read_only: container.read_only,
-                        owner: None,
-                        updated_at_ms: latest_ms,
-                    };
+                    break 'scan;
                 }
             }
             if page.eof || page.entries.is_empty() {

@@ -297,17 +297,6 @@ fn ownership_error(name: &str, reason: StackBranchOwnershipError) -> DeployError
     }
 }
 
-fn sorted_member_specs(existing: &StackRef) -> Vec<MemberSpec> {
-    let mut actual: Vec<MemberSpec> = existing
-        .members
-        .iter()
-        .map(|m| MemberSpec::new(m.service, &m.resource))
-        .collect();
-    actual.sort();
-    actual.dedup();
-    actual
-}
-
 fn verify_stack_branch(existing: &StackRef, expected: &[MemberSpec]) -> Result<(), DeployError> {
     if existing.state != StackState::Ready {
         return Err(DeployError::BranchNotReady {
@@ -315,7 +304,14 @@ fn verify_stack_branch(existing: &StackRef, expected: &[MemberSpec]) -> Result<(
             state: existing.state,
         });
     }
-    if sorted_member_specs(existing) != expected {
+    let mut actual: Vec<MemberSpec> = existing
+        .members
+        .iter()
+        .map(|m| MemberSpec::new(m.service, &m.resource))
+        .collect();
+    actual.sort();
+    actual.dedup();
+    if actual != expected {
         return Err(DeployError::BranchMemberMismatch {
             name: existing.name.clone(),
         });
@@ -323,84 +319,19 @@ fn verify_stack_branch(existing: &StackRef, expected: &[MemberSpec]) -> Result<(
     Ok(())
 }
 
-fn verify_plan_branch_ownership(
-    sb_name: &str,
-    branch_record: &DeploymentRecord,
-    live: Option<&StackRef>,
-) -> Result<(), DeployError> {
-    match (branch_record.stack_branch(), live) {
-        (None, None) => Ok(()),
-        (None, Some(existing)) => Err(ownership_error(
-            sb_name,
-            if has_deployment_record(branch_record) {
-                StackBranchOwnershipError::MissingRecordedStackId {
-                    live_stack_id: existing.stack_id.clone(),
-                }
-            } else {
-                StackBranchOwnershipError::MissingDeploymentRecord {
-                    live_stack_id: existing.stack_id.clone(),
-                }
-            },
-        )),
-        (Some(StackBranchBinding::PendingCreate { name, .. }), _) => {
-            if name != sb_name {
-                return Err(ownership_error(
-                    sb_name,
-                    StackBranchOwnershipError::BranchNameMismatch {
-                        recorded_name: name.clone(),
-                        expected_name: sb_name.to_owned(),
-                    },
-                ));
-            }
-            Ok(())
-        }
-        (Some(StackBranchBinding::Owned { name, stack_id }), None) => {
-            if name != sb_name {
-                return Err(ownership_error(
-                    sb_name,
-                    StackBranchOwnershipError::BranchNameMismatch {
-                        recorded_name: name.clone(),
-                        expected_name: sb_name.to_owned(),
-                    },
-                ));
-            }
-            Err(ownership_error(
-                sb_name,
-                StackBranchOwnershipError::LiveBranchMissing {
-                    recorded_stack_id: stack_id.clone(),
-                },
-            ))
-        }
-        (Some(StackBranchBinding::Owned { name, stack_id }), Some(existing)) => {
-            if name != sb_name {
-                return Err(ownership_error(
-                    sb_name,
-                    StackBranchOwnershipError::BranchNameMismatch {
-                        recorded_name: name.clone(),
-                        expected_name: sb_name.to_owned(),
-                    },
-                ));
-            }
-            if existing.stack_id != *stack_id {
-                return Err(ownership_error(
-                    sb_name,
-                    StackBranchOwnershipError::StackIdMismatch {
-                        recorded_stack_id: stack_id.clone(),
-                        live_stack_id: existing.stack_id.clone(),
-                    },
-                ));
-            }
-            Ok(())
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnershipMode {
+    Plan,
+    Destroy,
 }
 
-fn verify_destroy_branch_ownership(
+fn verify_branch_ownership(
     sb_name: &str,
-    branch_record: &DeploymentRecord,
+    record: &DeploymentRecord,
     live: Option<&StackRef>,
+    mode: OwnershipMode,
 ) -> Result<Option<String>, DeployError> {
-    if let Some(binding) = branch_record.stack_branch()
+    if let Some(binding) = record.stack_branch()
         && binding.name() != sb_name
     {
         return Err(ownership_error(
@@ -411,31 +342,41 @@ fn verify_destroy_branch_ownership(
             },
         ));
     }
-    let Some(existing) = live else {
-        return Ok(None);
-    };
-    if !has_deployment_record(branch_record) {
-        return Err(ownership_error(
+    match (record.stack_branch(), live) {
+        (None, None) => Ok(None),
+        (None, Some(existing)) => Err(ownership_error(
             sb_name,
-            StackBranchOwnershipError::MissingDeploymentRecord {
-                live_stack_id: existing.stack_id.clone(),
-            },
-        ));
-    }
-    match branch_record.stack_branch() {
-        None => Err(ownership_error(
-            sb_name,
-            StackBranchOwnershipError::MissingRecordedStackId {
-                live_stack_id: existing.stack_id.clone(),
+            if has_deployment_record(record) {
+                StackBranchOwnershipError::MissingRecordedStackId {
+                    live_stack_id: existing.stack_id.clone(),
+                }
+            } else {
+                StackBranchOwnershipError::MissingDeploymentRecord {
+                    live_stack_id: existing.stack_id.clone(),
+                }
             },
         )),
-        Some(StackBranchBinding::PendingCreate { .. }) => Err(ownership_error(
-            sb_name,
-            StackBranchOwnershipError::UnconfirmedCreateIntent {
-                live_stack_id: existing.stack_id.clone(),
-            },
-        )),
-        Some(StackBranchBinding::Owned { stack_id, .. }) => {
+        (Some(StackBranchBinding::PendingCreate { .. }), Some(existing))
+            if mode == OwnershipMode::Destroy =>
+        {
+            Err(ownership_error(
+                sb_name,
+                StackBranchOwnershipError::UnconfirmedCreateIntent {
+                    live_stack_id: existing.stack_id.clone(),
+                },
+            ))
+        }
+        (Some(StackBranchBinding::PendingCreate { .. }), _) => Ok(None),
+        (Some(StackBranchBinding::Owned { stack_id, .. }), None) if mode == OwnershipMode::Plan => {
+            Err(ownership_error(
+                sb_name,
+                StackBranchOwnershipError::LiveBranchMissing {
+                    recorded_stack_id: stack_id.clone(),
+                },
+            ))
+        }
+        (Some(StackBranchBinding::Owned { .. }), None) => Ok(None),
+        (Some(StackBranchBinding::Owned { stack_id, .. }), Some(existing)) => {
             if existing.stack_id != *stack_id {
                 return Err(ownership_error(
                     sb_name,
@@ -448,23 +389,6 @@ fn verify_destroy_branch_ownership(
             Ok(Some(stack_id.clone()))
         }
     }
-}
-
-async fn journal_branch_entry(
-    client: &(impl BranchDeployClient + ?Sized),
-    branch_target: &StackTarget,
-    manager: &str,
-    destroy: bool,
-    entry: JournalEntry,
-) -> Result<(), DeployError> {
-    let lease = client
-        .acquire_deployment_lease(branch_target, manager, destroy)
-        .await?;
-    let outcome = client
-        .journal_deployment(branch_target, &lease, entry)
-        .await;
-    let _ = client.release_deployment_lease(branch_target, &lease).await;
-    outcome.map_err(DeployError::State)
 }
 
 async fn create_and_record_stack_branch(
@@ -524,41 +448,30 @@ async fn create_and_record_stack_branch(
     }
 }
 
-async fn verify_owned_stack_branch(
+async fn check_branch_record(
     client: &(impl BranchDeployClient + ?Sized),
     sb_name: &str,
-    recorded_name: &str,
-    recorded_stack_id: &str,
+    record: &DeploymentRecord,
     members: &[MemberSpec],
-) -> Result<StackRef, DeployError> {
-    if recorded_name != sb_name {
-        return Err(ownership_error(
-            sb_name,
-            StackBranchOwnershipError::BranchNameMismatch {
-                recorded_name: recorded_name.to_owned(),
-                expected_name: sb_name.to_owned(),
-            },
-        ));
+) -> Result<Option<StackRef>, DeployError> {
+    if record.stack_branch().is_none() && members.is_empty() {
+        return Ok(None);
     }
-    let Some(existing) = client.get_stack_branch(sb_name).await? else {
-        return Err(ownership_error(
-            sb_name,
-            StackBranchOwnershipError::LiveBranchMissing {
-                recorded_stack_id: recorded_stack_id.to_owned(),
-            },
-        ));
-    };
-    if existing.stack_id != recorded_stack_id {
-        return Err(ownership_error(
-            sb_name,
-            StackBranchOwnershipError::StackIdMismatch {
-                recorded_stack_id: recorded_stack_id.to_owned(),
-                live_stack_id: existing.stack_id,
-            },
-        ));
+    let live = client.get_stack_branch(sb_name).await?;
+    let owned = verify_branch_ownership(sb_name, record, live.as_ref(), OwnershipMode::Plan)?;
+    if owned.is_some() {
+        let existing = live.ok_or_else(|| {
+            ownership_error(
+                sb_name,
+                StackBranchOwnershipError::LiveBranchMissing {
+                    recorded_stack_id: owned.unwrap_or_default(),
+                },
+            )
+        })?;
+        verify_stack_branch(&existing, members)?;
+        return Ok(Some(existing));
     }
-    verify_stack_branch(&existing, members)?;
-    Ok(existing)
+    Ok(None)
 }
 
 async fn ensure_stack_branch(
@@ -569,136 +482,85 @@ async fn ensure_stack_branch(
     manager: &str,
 ) -> Result<Option<StackRef>, DeployError> {
     let initial = client.load_deployment(branch_target).await?;
-    match initial.stack_branch() {
-        Some(StackBranchBinding::Owned { name, stack_id }) => {
-            return verify_owned_stack_branch(client, sb_name, name, stack_id, &members)
-                .await
-                .map(Some);
+    // Reject an unowned pre-existing branch or mismatched owned branch before acquiring a lease.
+    if !matches!(
+        initial.stack_branch(),
+        Some(StackBranchBinding::PendingCreate { .. })
+    ) {
+        let existing = check_branch_record(client, sb_name, &initial, &members).await?;
+        if existing.is_some() || members.is_empty() {
+            return Ok(existing);
         }
-        None => {
-            if members.is_empty() {
-                return Ok(None);
-            }
-            // Reject an unowned pre-existing branch before acquiring a lease or writing any header.
-            if let Some(existing) = client.get_stack_branch(sb_name).await? {
-                return Err(ownership_error(
-                    sb_name,
-                    if has_deployment_record(&initial) {
-                        StackBranchOwnershipError::MissingRecordedStackId {
-                            live_stack_id: existing.stack_id,
-                        }
-                    } else {
-                        StackBranchOwnershipError::MissingDeploymentRecord {
-                            live_stack_id: existing.stack_id,
-                        }
-                    },
-                ));
-            }
-        }
-        Some(StackBranchBinding::PendingCreate { .. }) => {}
     }
 
     let lease = client
         .acquire_deployment_lease(branch_target, manager, false)
         .await?;
-    let outcome = ensure_stack_branch_leased(client, branch_target, &lease, sb_name, members).await;
+    let outcome = async {
+        let record = client.load_deployment(branch_target).await?;
+        let req = match record.stack_branch() {
+            Some(StackBranchBinding::PendingCreate {
+                name,
+                creation_token,
+                as_of,
+                members: pending_members,
+            }) => {
+                verify_branch_ownership(sb_name, &record, None, OwnershipMode::Plan)?;
+                CreateStackReq {
+                    name: name.clone(),
+                    members: pending_members.clone(),
+                    as_of: *as_of,
+                    creation_token: Some(creation_token.clone()),
+                }
+            }
+            _ => {
+                let existing = check_branch_record(client, sb_name, &record, &members).await?;
+                if existing.is_some() || members.is_empty() {
+                    return Ok(existing);
+                }
+                let creation_token = generate_creation_token()?;
+                let as_of = AsOfPoint::Latest;
+                client
+                    .journal_deployment(
+                        branch_target,
+                        &lease,
+                        JournalEntry::StackBranchPendingCreate {
+                            name: sb_name.to_owned(),
+                            creation_token: creation_token.clone(),
+                            as_of,
+                            members: members.clone(),
+                        },
+                    )
+                    .await?;
+                CreateStackReq {
+                    name: sb_name.to_owned(),
+                    members: members.clone(),
+                    as_of,
+                    creation_token: Some(creation_token),
+                }
+            }
+        };
+        create_and_record_stack_branch(client, branch_target, &lease, req, &members)
+            .await
+            .map(Some)
+    }
+    .await;
     let _ = client.release_deployment_lease(branch_target, &lease).await;
     outcome
 }
 
-async fn ensure_stack_branch_leased(
-    client: &(impl BranchDeployClient + ?Sized),
-    branch_target: &StackTarget,
-    lease: &Lease,
-    sb_name: &str,
-    members: Vec<MemberSpec>,
-) -> Result<Option<StackRef>, DeployError> {
-    let record = client.load_deployment(branch_target).await?;
-    match record.stack_branch() {
-        Some(StackBranchBinding::Owned { name, stack_id }) => {
-            verify_owned_stack_branch(client, sb_name, name, stack_id, &members)
-                .await
-                .map(Some)
-        }
-        None => {
-            if members.is_empty() {
-                return Ok(None);
-            }
-            if let Some(existing) = client.get_stack_branch(sb_name).await? {
-                return Err(ownership_error(
-                    sb_name,
-                    if has_deployment_record(&record) {
-                        StackBranchOwnershipError::MissingRecordedStackId {
-                            live_stack_id: existing.stack_id,
-                        }
-                    } else {
-                        StackBranchOwnershipError::MissingDeploymentRecord {
-                            live_stack_id: existing.stack_id,
-                        }
-                    },
-                ));
-            }
-            let creation_token = generate_creation_token()?;
-            let as_of = AsOfPoint::Latest;
-            client
-                .journal_deployment(
-                    branch_target,
-                    lease,
-                    JournalEntry::StackBranchPendingCreate {
-                        name: sb_name.to_owned(),
-                        creation_token: creation_token.clone(),
-                        as_of,
-                        members: members.clone(),
-                    },
-                )
-                .await?;
-            let req = CreateStackReq {
-                name: sb_name.to_owned(),
-                members: members.clone(),
-                as_of,
-                creation_token: Some(creation_token),
-            };
-            create_and_record_stack_branch(client, branch_target, lease, req, &members)
-                .await
-                .map(Some)
-        }
-        Some(StackBranchBinding::PendingCreate {
-            name: pending_name,
-            creation_token,
-            as_of,
-            members: pending_members,
-        }) => {
-            if pending_name != sb_name {
-                return Err(ownership_error(
-                    sb_name,
-                    StackBranchOwnershipError::BranchNameMismatch {
-                        recorded_name: pending_name.clone(),
-                        expected_name: sb_name.to_owned(),
-                    },
-                ));
-            }
-            let req = CreateStackReq {
-                name: pending_name.clone(),
-                members: pending_members.clone(),
-                as_of: *as_of,
-                creation_token: Some(creation_token.clone()),
-            };
-            create_and_record_stack_branch(client, branch_target, lease, req, &members)
-                .await
-                .map(Some)
-        }
-    }
+fn main_physicals(main: &DeploymentRecord) -> BTreeSet<(crate::engine::ResourceKind, &str)> {
+    main.inventory()
+        .iter()
+        .map(|(addr, item)| (addr.kind, item.physical.as_str()))
+        .collect()
 }
 
 fn assert_no_main_graph_overlap(
     graph: &ResourceGraph,
     main: &DeploymentRecord,
 ) -> Result<(), DeployError> {
-    let main_physicals: BTreeSet<(crate::engine::ResourceKind, &str)> = main
-        .inventory()
-        .iter()
-        .map(|(addr, item)| (addr.kind, item.physical.as_str()))
-        .collect();
+    let physicals = main_physicals(main);
     for node in graph.nodes().values() {
         if node.deletion != DeletionPolicy::Delete {
             return Err(DeployError::Engine(EngineError::Serialization(format!(
@@ -706,7 +568,7 @@ fn assert_no_main_graph_overlap(
                 node.addr
             ))));
         }
-        if main_physicals.contains(&(node.addr.kind, node.physical.as_str())) {
+        if physicals.contains(&(node.addr.kind, node.physical.as_str())) {
             return Err(DeployError::MainInventoryOverlap {
                 addr: node.addr.clone(),
                 physical: node.physical.clone(),
@@ -720,12 +582,8 @@ fn assert_no_main_record_overlap(
     branch: &DeploymentRecord,
     main: &DeploymentRecord,
 ) -> Result<(), DeployError> {
-    let main_physicals: BTreeSet<(crate::engine::ResourceKind, &str)> = main
-        .inventory()
-        .iter()
-        .map(|(addr, item)| (addr.kind, item.physical.as_str()))
-        .collect();
-    let main_ids: BTreeSet<(crate::engine::ResourceKind, &str)> = main
+    let physicals = main_physicals(main);
+    let ids: BTreeSet<(crate::engine::ResourceKind, &str)> = main
         .inventory()
         .iter()
         .map(|(addr, item)| (addr.kind, item.id.as_str()))
@@ -735,8 +593,8 @@ fn assert_no_main_record_overlap(
         .iter()
         .chain(branch.retiring().values().map(|r| (&r.addr, &r.old)))
     {
-        if main_physicals.contains(&(addr.kind, item.physical.as_str()))
-            || main_ids.contains(&(addr.kind, item.id.as_str()))
+        if physicals.contains(&(addr.kind, item.physical.as_str()))
+            || ids.contains(&(addr.kind, item.id.as_str()))
         {
             return Err(DeployError::MainInventoryOverlap {
                 addr: addr.clone(),
@@ -745,7 +603,7 @@ fn assert_no_main_record_overlap(
         }
     }
     for pending in branch.pending().values() {
-        if main_physicals.contains(&(pending.addr.kind, pending.physical.as_str())) {
+        if physicals.contains(&(pending.addr.kind, pending.physical.as_str())) {
             return Err(DeployError::MainInventoryOverlap {
                 addr: pending.addr.clone(),
                 physical: pending.physical.clone(),
@@ -753,6 +611,29 @@ fn assert_no_main_record_overlap(
         }
     }
     Ok(())
+}
+
+async fn prepare_branch(
+    client: &(impl BranchDeployClient + ?Sized),
+    spec: &ValidatedStack,
+    branch: &BranchName,
+    resolver_opts: &ResolverOptions,
+) -> Result<(String, DeploymentRecord, StackTarget, String), DeployError> {
+    validate_local(spec, branch)?;
+    let account = spec
+        .as_spec()
+        .account
+        .as_deref()
+        .unwrap_or("root")
+        .to_owned();
+    let stack_name = resolver_opts
+        .base_stack
+        .as_deref()
+        .unwrap_or(&spec.as_spec().name);
+    let main = load_required_main(client, &account, stack_name).await?;
+    let branch_target = StackTarget::new(&account, stack_name, branch.registry_target());
+    let sb_name = stack_branch_name(stack_name, branch);
+    Ok((account, main, branch_target, sb_name))
 }
 
 /// Computes a read-only plan for a branch target without creating or mutating any stack branch.
@@ -763,24 +644,22 @@ pub async fn plan_branch(
     manager: &str,
     resolver_opts: &ResolverOptions,
 ) -> Result<Plan, DeployError> {
-    validate_local(spec, branch)?;
-    let account = spec.as_spec().account.as_deref().unwrap_or("root");
-    let stack_name = resolver_opts
-        .base_stack
-        .as_deref()
-        .unwrap_or(&spec.as_spec().name);
-    let main = load_required_main(client, account, stack_name).await?;
-    let branch_target = StackTarget::new(account, stack_name, branch.registry_target());
+    let (account, main, branch_target, sb_name) =
+        prepare_branch(client, spec, branch, resolver_opts).await?;
     let branch_record = client.load_deployment(&branch_target).await?;
-    let sb_name = stack_branch_name(stack_name, branch);
     let existing_branch = client.get_stack_branch(&sb_name).await?;
-    verify_plan_branch_ownership(&sb_name, &branch_record, existing_branch.as_ref())?;
+    verify_branch_ownership(
+        &sb_name,
+        &branch_record,
+        existing_branch.as_ref(),
+        OwnershipMode::Plan,
+    )?;
     let resolver = BranchTarget::resolve_with_options(
         spec,
         &main,
         branch,
         client.region(),
-        account,
+        &account,
         existing_branch.as_ref(),
         resolver_opts,
     );
@@ -847,16 +726,9 @@ pub async fn deploy_branch(
     manager: &str,
     resolver_opts: &ResolverOptions,
 ) -> Result<BranchDeployReport, DeployError> {
-    // Validate locally before any remote call.
-    validate_local(spec, branch)?;
-    let account = spec.as_spec().account.as_deref().unwrap_or("root");
-    let stack_name = resolver_opts
-        .base_stack
-        .as_deref()
-        .unwrap_or(&spec.as_spec().name);
-
-    // 1. Require a main deployment.
-    let main = load_required_main(client, account, stack_name).await?;
+    // 1. Validate locally before any remote call and require a main deployment.
+    let (account, main, branch_target, sb_name) =
+        prepare_branch(client, spec, branch, resolver_opts).await?;
 
     // Pre-check branch resolution rules (1, 4, 5) before creating any stack branch.
     let preview = BranchTarget::resolve_with_options(
@@ -864,7 +736,7 @@ pub async fn deploy_branch(
         &main,
         branch,
         client.region(),
-        account,
+        &account,
         None,
         resolver_opts,
     );
@@ -872,9 +744,7 @@ pub async fn deploy_branch(
 
     // 2. Ensure the CoW stack branch over main's supported data members (create-if-absent)
     //    and prove/record ownership by stack_id in the branch deployment record.
-    let branch_target = StackTarget::new(account, stack_name, branch.registry_target());
     let members = collect_branch_members(spec, &main).map_err(EngineError::PlanErrors)?;
-    let sb_name = stack_branch_name(stack_name, branch);
     let stack_branch =
         ensure_stack_branch(client, &branch_target, &sb_name, members, manager).await?;
 
@@ -884,7 +754,7 @@ pub async fn deploy_branch(
         &main,
         branch,
         client.region(),
-        account,
+        &account,
         stack_branch.as_ref(),
         resolver_opts,
     );
@@ -947,8 +817,12 @@ pub async fn destroy_branch(
     assert_no_main_record_overlap(&branch_record, &main_record)?;
 
     // Verify stack-branch ownership by recorded stack_id BEFORE deleting any branch resource.
-    let owned_stack_id =
-        verify_destroy_branch_ownership(&sb_name, &branch_record, live_branch.as_ref())?;
+    let owned_stack_id = verify_branch_ownership(
+        &sb_name,
+        &branch_record,
+        live_branch.as_ref(),
+        OwnershipMode::Destroy,
+    )?;
 
     // 1. Delete every branch-local resource via the shared reconcile engine.
     let has_resources = !branch_record.inventory().is_empty()
@@ -991,14 +865,16 @@ pub async fn destroy_branch(
 
     // 3. Clear the recorded stack-branch binding and delete the deployment record (idempotent).
     if branch_record.stack_branch().is_some() {
-        journal_branch_entry(
-            client,
-            &branch_target,
-            manager,
-            true,
-            JournalEntry::StackBranchCleared,
-        )
-        .await?;
+        let lease = client
+            .acquire_deployment_lease(&branch_target, manager, true)
+            .await?;
+        let outcome = client
+            .journal_deployment(&branch_target, &lease, JournalEntry::StackBranchCleared)
+            .await;
+        let _ = client
+            .release_deployment_lease(&branch_target, &lease)
+            .await;
+        outcome.map_err(DeployError::State)?;
     }
 
     let deployment_deleted = has_deployment_record(&branch_record) || apply.is_some();

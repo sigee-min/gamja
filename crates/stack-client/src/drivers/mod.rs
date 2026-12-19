@@ -66,14 +66,6 @@ struct Data {
     kind: Kind,
 }
 
-struct Publication<'a> {
-    bindings: &'a [DependencyBinding],
-    operation: &'a Digest,
-    action: Action,
-    revision: Option<u64>,
-    request: Wire,
-}
-
 struct Observation {
     id: PhysicalId,
     revision: u64,
@@ -255,17 +247,7 @@ impl Data {
         };
         let recover = action == Action::Recover;
         let response = self
-            .dispatch(
-                node,
-                Publication {
-                    request,
-                    bindings,
-                    operation,
-                    action,
-                    revision,
-                },
-                fence,
-            )
+            .dispatch(node, bindings, operation, action, revision, request, fence)
             .await?;
         if self.is_rdb() {
             return rdb::reply(node, &response.body, recover);
@@ -276,16 +258,13 @@ impl Data {
     async fn dispatch(
         &self,
         node: &ResourceNode,
-        publication: Publication<'_>,
+        bindings: &[DependencyBinding],
+        operation: &Digest,
+        action: Action,
+        revision: Option<u64>,
+        request: Wire,
         fence: &dyn MutationFence,
     ) -> Result<HttpResponse> {
-        let Publication {
-            bindings,
-            operation,
-            action,
-            revision,
-            request,
-        } = publication;
         let target = fence.target();
         let create;
         let payload = if action == Action::Recover && !self.is_rdb() {

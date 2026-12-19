@@ -12,34 +12,21 @@ const DEFAULT_DLQ: &str = "default-dlq";
 const DEFAULT_SQS_BATCH_SIZE: u64 = 10;
 const DEFAULT_STREAM_BATCH_SIZE: u64 = 100;
 
-fn desired_source_kind(node: &ResourceNode) -> Option<&'static str> {
-    let src = &node.desired["source"];
-    ["s3", "sqs", "tableStream", "schedule"]
-        .into_iter()
-        .find(|k| src.get(*k).is_some())
-}
-
 fn is_s3_node(node: &ResourceNode, id: Option<&PhysicalId>) -> bool {
-    if let Some(existing) = id {
-        return existing.0.contains("/stack:");
-    }
-    if node.desired["source"].is_object() {
-        return node.desired["source"].get("s3").is_some();
-    }
-    node.desired["publication"]["kind"] == "s3"
+    id.map_or_else(
+        || {
+            if node.desired["source"].is_object() {
+                node.desired["source"].get("s3").is_some()
+            } else {
+                node.desired["publication"]["kind"] == "s3"
+            }
+        },
+        |existing| existing.0.contains("/stack:"),
+    )
 }
 
 fn owned_rule_id(stack: &str, logical: &str) -> String {
     format!("stack:{stack}:{logical}")
-}
-
-fn s3_physical_id(bucket_id: &str, stack: &str, logical: &str) -> String {
-    format!("{bucket_id}/{}", owned_rule_id(stack, logical))
-}
-
-fn split_s3_id(id: &str) -> Option<(&str, &str)> {
-    let idx = id.find("/stack:")?;
-    Some((&id[..idx], &id[idx + 1..]))
 }
 
 fn verify_s3_id<'a>(
@@ -47,7 +34,10 @@ fn verify_s3_id<'a>(
     node: &ResourceNode,
     fence: &dyn MutationFence,
 ) -> Result<(&'a str, String)> {
-    let (bucket_id, rule_id) = split_s3_id(&id.0).ok_or_else(invalid)?;
+    let (bucket_id, rule_id) =
+        id.0.find("/stack:")
+            .map(|i| (&id.0[..i], &id.0[i + 1..]))
+            .ok_or_else(invalid)?;
     let owned_id = owned_rule_id(&fence.target().stack, &node.addr.logical);
     if rule_id != owned_id {
         return Err(DriverError::Conflict);
@@ -81,14 +71,6 @@ fn owner_generation(head: &Observation) -> Result<u64> {
         .ok_or_else(invalid)
 }
 
-fn queue_binding_id(bindings: &[DependencyBinding], queue_name: &str) -> Option<String> {
-    let needle = format!(":{queue_name}/");
-    bindings
-        .iter()
-        .find(|b| b.addr.kind == ResourceKind::Queue && b.id.0.contains(&needle))
-        .map(|b| b.id.0.clone())
-}
-
 fn req_binding(bindings: &[DependencyBinding], kind: ResourceKind) -> Result<&DependencyBinding> {
     bindings
         .iter()
@@ -96,12 +78,12 @@ fn req_binding(bindings: &[DependencyBinding], kind: ResourceKind) -> Result<&De
         .ok_or_else(invalid)
 }
 
-fn esm_pub_meta(function: Value, source_arn: Option<&str>) -> Value {
-    let mut meta = json!({"kind": "esm", "function": function});
-    if let Some(src) = source_arn {
-        meta["sourceArn"] = json!(src);
-    }
-    meta
+fn queue_binding_id(bindings: &[DependencyBinding], queue_name: &str) -> Option<String> {
+    let needle = format!(":{queue_name}/");
+    bindings
+        .iter()
+        .find(|b| b.addr.kind == ResourceKind::Queue && b.id.0.contains(&needle))
+        .map(|b| b.id.0.clone())
 }
 
 fn probe_node(kind: ResourceKind, physical: &str) -> Result<ResourceNode> {
@@ -116,36 +98,12 @@ fn probe_node(kind: ResourceKind, physical: &str) -> Result<ResourceNode> {
     .map_err(failed)
 }
 
-async fn observe_function_binding(
-    data: &Data,
-    fn_name: &str,
-    review: &Review<'_>,
-    fence: &dyn MutationFence,
-) -> Result<Option<DependencyBinding>> {
-    let Some(fn_addr) = review.record.and_then(|record| {
-        record
-            .inventory()
-            .iter()
-            .find(|(addr, item)| addr.kind == ResourceKind::Function && item.physical.0 == fn_name)
-            .map(|(addr, _)| addr.clone())
-    }) else {
-        return Ok(None);
-    };
-    let probe = ResourceNode::new(
-        fn_addr.clone(),
-        fn_name,
-        Value::Null,
-        vec![],
-        DeletionPolicy::Delete,
-        false,
-    )
-    .map_err(failed)?;
-    Ok(function::observe(data, &probe, None, fence)
-        .await?
-        .map(|row| DependencyBinding {
-            addr: fn_addr,
-            id: row.instance_id.into(),
-        }))
+fn esm_pub_meta(function: Value, source_arn: Option<&str>) -> Value {
+    let mut meta = json!({"kind": "esm", "function": function});
+    if let Some(src) = source_arn {
+        meta["sourceArn"] = json!(src);
+    }
+    meta
 }
 
 fn canonical_stream_arn(raw: &str) -> Result<String> {
@@ -167,8 +125,8 @@ fn parse_esm_source(raw: &str) -> Result<(&'static str, String)> {
 }
 
 fn table_name_from_stream_arn(stream_arn: &str) -> Result<String> {
-    let parsed = parse_arn(stream_arn).map_err(|_| invalid())?;
-    parsed
+    parse_arn(stream_arn)
+        .map_err(|_| invalid())?
         .resource
         .strip_prefix("table/")
         .and_then(|t| t.split('/').next())
@@ -194,6 +152,37 @@ fn fn_name_from_arn(fn_arn: &str) -> Result<String> {
         .filter(|n| !n.is_empty() && !n.contains(':'))
         .map(str::to_owned)
         .ok_or_else(invalid)
+}
+
+async fn observe_function_binding(
+    data: &Data,
+    fn_name: &str,
+    review: &Review<'_>,
+    fence: &dyn MutationFence,
+) -> Result<Option<DependencyBinding>> {
+    let Some(fn_addr) = review.record.and_then(|r| {
+        r.inventory()
+            .iter()
+            .find(|(a, i)| a.kind == ResourceKind::Function && i.physical.0 == fn_name)
+            .map(|(a, _)| a.clone())
+    }) else {
+        return Ok(None);
+    };
+    let probe = ResourceNode::new(
+        fn_addr.clone(),
+        fn_name,
+        Value::Null,
+        vec![],
+        DeletionPolicy::Delete,
+        false,
+    )
+    .map_err(failed)?;
+    Ok(function::observe(data, &probe, None, fence)
+        .await?
+        .map(|row| DependencyBinding {
+            addr: fn_addr,
+            id: row.instance_id.into(),
+        }))
 }
 
 async fn describe_table_stream(
@@ -280,34 +269,21 @@ async fn list_esm_by_pair(
                 )
             })?;
         let page: Value = resp.json().map_err(failed)?;
-        let items = page["EventSourceMappings"].as_array().ok_or_else(invalid)?;
-        for item in items {
-            let (_, item_src) = parse_esm_source(text(&item["EventSourceArn"])?)?;
-            let item_fn = fn_name_from_arn(text(&item["FunctionArn"])?)?;
-            if item_src == source_arn && item_fn == fn_name {
+        for item in page["EventSourceMappings"].as_array().ok_or_else(invalid)? {
+            if parse_esm_source(text(&item["EventSourceArn"])?)?.1 == source_arn
+                && fn_name_from_arn(text(&item["FunctionArn"])?)? == fn_name
+            {
                 return Ok(Some(item.clone()));
             }
         }
-        match page.get("NextMarker").and_then(Value::as_str) {
-            Some(next) if !next.is_empty() => marker = Some(next.to_owned()),
-            _ => return Ok(None),
+        match page
+            .get("NextMarker")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(next) => marker = Some(next.to_owned()),
+            None => return Ok(None),
         }
-    }
-}
-
-fn wire_starting_position(raw: &str) -> Result<&'static str> {
-    match raw {
-        "latest" => Ok("LATEST"),
-        "trimHorizon" => Ok("TRIM_HORIZON"),
-        _ => Err(invalid()),
-    }
-}
-
-fn spec_starting_position(raw: &str) -> Result<&'static str> {
-    match raw {
-        "LATEST" => Ok("latest"),
-        "TRIM_HORIZON" => Ok("trimHorizon"),
-        _ => Err(invalid()),
     }
 }
 
@@ -315,8 +291,6 @@ fn esm_observed(cfg: &Value) -> Result<(String, String, String, Value)> {
     let uuid = text(&cfg["UUID"])?.to_owned();
     let (kind, source_arn) = parse_esm_source(text(&cfg["EventSourceArn"])?)?;
     let fn_name = fn_name_from_arn(text(&cfg["FunctionArn"])?)?;
-    let state = text(&cfg["State"])?;
-    let enabled = state != "Disabled";
     let on_failure = match cfg
         .pointer("/DestinationConfig/OnFailure/Destination")
         .and_then(Value::as_str)
@@ -329,81 +303,24 @@ fn esm_observed(cfg: &Value) -> Result<(String, String, String, Value)> {
         "kind": kind,
         "function": fn_name,
         "sourceArn": source_arn,
-        "enabled": enabled,
+        "enabled": text(&cfg["State"])? != "Disabled",
         "onFailure": on_failure,
     });
     match kind {
-        "sqs" => {
-            fields["batchSize"] = json!(cfg["BatchSize"].as_u64().ok_or_else(invalid)?);
-        }
+        "sqs" => fields["batchSize"] = json!(cfg["BatchSize"].as_u64().ok_or_else(invalid)?),
         "tableStream" => {
             fields["batchSize"] = json!(cfg["BatchSize"].as_u64().ok_or_else(invalid)?);
             fields["table"] = json!(table_name_from_stream_arn(&source_arn)?);
-            fields["startingPosition"] =
-                json!(spec_starting_position(text(&cfg["StartingPosition"])?)?);
+            fields["startingPosition"] = json!(match text(&cfg["StartingPosition"])? {
+                "LATEST" => "latest",
+                "TRIM_HORIZON" => "trimHorizon",
+                _ => return Err(invalid()),
+            });
         }
-        "schedule" => {
-            fields["expression"] = json!(text(&cfg["ScheduleExpression"])?);
-        }
+        "schedule" => fields["expression"] = json!(text(&cfg["ScheduleExpression"])?),
         _ => return Err(invalid()),
     }
     Ok((uuid, source_arn, fn_name, fields))
-}
-
-async fn describe_queue_binding(data: &Data, queue_arn: &str) -> Result<Option<DependencyBinding>> {
-    let qname = queue_name_from_arn(queue_arn)?;
-    Ok(
-        queue::describe(data, &probe_node(ResourceKind::Queue, &qname)?)
-            .await?
-            .map(|q| DependencyBinding {
-                addr: ResourceAddr::new(ResourceKind::Queue, qname),
-                id: q.id,
-            }),
-    )
-}
-
-async fn esm_live_bindings(
-    data: &Data,
-    source_arn: &str,
-    fn_name: &str,
-    on_failure: &str,
-    review: &Review<'_>,
-    fence: &dyn MutationFence,
-) -> Result<Vec<DependencyBinding>> {
-    let mut bindings = Vec::new();
-    if let Some(binding) = observe_function_binding(data, fn_name, review, fence).await? {
-        bindings.push(binding);
-    }
-    match parse_esm_source(source_arn)?.0 {
-        "sqs" => {
-            if let Some(b) = describe_queue_binding(data, source_arn).await? {
-                bindings.push(b);
-            }
-        }
-        "tableStream" => {
-            let tname = table_name_from_stream_arn(source_arn)?;
-            if let Some(t) = table::describe(
-                data,
-                &probe_node(ResourceKind::Table, &tname)?,
-                Some(&fence.target().account),
-            )
-            .await?
-            {
-                bindings.push(DependencyBinding {
-                    addr: ResourceAddr::new(ResourceKind::Table, tname),
-                    id: t.id,
-                });
-            }
-        }
-        "schedule" => {}
-        _ => return Err(invalid()),
-    }
-    if on_failure != DEFAULT_DLQ
-        && let Some(b) = describe_queue_binding(data, on_failure).await?
-    {
-        bindings.push(b);
-    }
-    Ok(bindings)
 }
 
 async fn read_bucket_notifications(
@@ -427,8 +344,7 @@ async fn read_bucket_notifications(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(invalid)?;
-    let cfg = s3_xml::parse_notification_xml(&resp.body)?;
-    Ok((revision, cfg))
+    Ok((revision, s3_xml::parse_notification_xml(&resp.body)?))
 }
 
 async fn review_s3(
@@ -439,10 +355,13 @@ async fn review_s3(
     fence: &dyn MutationFence,
 ) -> Result<Live> {
     let inv_item = review.record.and_then(|r| r.inventory().get(&node.addr));
-    let inv_bucket = inv_item
-        .and_then(|item| item.context.get("bucket"))
-        .and_then(Value::as_str);
-    let bucket_name = s3_bucket_name(node, inv_bucket, id.is_some())?;
+    let bucket_name = s3_bucket_name(
+        node,
+        inv_item
+            .and_then(|item| item.context.get("bucket"))
+            .and_then(Value::as_str),
+        id.is_some(),
+    )?;
     let mut prepared = node.clone();
     let Some(head) =
         bucket::describe(data, &probe_node(ResourceKind::Bucket, &bucket_name)?).await?
@@ -452,15 +371,9 @@ async fn review_s3(
         return Ok(Live::Absent);
     };
     let generation = owner_generation(&head)?;
-    let (stack, logical) = (&fence.target().stack, &node.addr.logical);
-    let owned_id = owned_rule_id(stack, logical);
-    let expected_id = s3_physical_id(&head.id.0, stack, logical);
-    let mut pub_meta = json!({
-        "kind": "s3",
-        "bucket": bucket_name,
-        "bucketId": head.id.0,
-        "bucketGeneration": generation,
-    });
+    let owned_id = owned_rule_id(&fence.target().stack, &node.addr.logical);
+    let expected_id = format!("{}/{owned_id}", head.id.0);
+    let mut pub_meta = json!({"kind": "s3", "bucket": bucket_name, "bucketId": head.id.0, "bucketGeneration": generation});
     if let Some(existing_id) = id {
         if existing_id.0 != expected_id {
             prepared.desired["publication"] = pub_meta;
@@ -487,8 +400,10 @@ async fn review_s3(
         addr: ResourceAddr::new(ResourceKind::Bucket, &bucket_name),
         id: head.id,
     }];
-    let fn_name = fn_name_from_arn(&rule.function_arn)?;
-    if let Some(fn_binding) = observe_function_binding(data, &fn_name, review, fence).await? {
+    if let Some(fn_binding) =
+        observe_function_binding(data, &fn_name_from_arn(&rule.function_arn)?, review, fence)
+            .await?
+    {
         bindings.push(fn_binding);
     }
     Ok(Live::Present {
@@ -507,13 +422,16 @@ async fn review_s3(
     })
 }
 
-async fn review_esm(
+pub(super) async fn review(
     data: &Data,
     node: &ResourceNode,
     id: Option<&PhysicalId>,
     review: &mut Review<'_>,
-    fence: &dyn MutationFence,
 ) -> Result<Live> {
+    let fence = review.fence.ok_or_else(invalid)?;
+    if is_s3_node(node, id) {
+        return review_s3(data, node, id, review, fence).await;
+    }
     let account = &fence.target().account;
     let mut prepared = node.clone();
     let has_desired_source = node.desired["source"].is_object();
@@ -562,15 +480,40 @@ async fn review_esm(
 
     let (uuid, live_source_arn, live_fn_name, observed) = esm_observed(&cfg)?;
     let on_failure = text(&observed["onFailure"])?;
-    let bindings = esm_live_bindings(
-        data,
-        &live_source_arn,
-        &live_fn_name,
-        on_failure,
-        review,
-        fence,
-    )
-    .await?;
+    let mut bindings = Vec::new();
+    if let Some(binding) = observe_function_binding(data, &live_fn_name, review, fence).await? {
+        bindings.push(binding);
+    }
+    for queue_arn in [
+        (parse_esm_source(&live_source_arn)?.0 == "sqs").then_some(live_source_arn.as_str()),
+        (on_failure != DEFAULT_DLQ).then_some(on_failure),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let qname = queue_name_from_arn(queue_arn)?;
+        if let Some(q) = queue::describe(data, &probe_node(ResourceKind::Queue, &qname)?).await? {
+            bindings.push(DependencyBinding {
+                addr: ResourceAddr::new(ResourceKind::Queue, qname),
+                id: q.id,
+            });
+        }
+    }
+    if parse_esm_source(&live_source_arn)?.0 == "tableStream" {
+        let tname = table_name_from_stream_arn(&live_source_arn)?;
+        if let Some(t) = table::describe(
+            data,
+            &probe_node(ResourceKind::Table, &tname)?,
+            Some(account),
+        )
+        .await?
+        {
+            bindings.push(DependencyBinding {
+                addr: ResourceAddr::new(ResourceKind::Table, tname),
+                id: t.id,
+            });
+        }
+    }
     prepared.desired["publication"] = if has_desired_source {
         esm_pub_meta(
             node.desired["function"].clone(),
@@ -588,27 +531,17 @@ async fn review_esm(
     })
 }
 
-pub(super) async fn review(
-    data: &Data,
-    node: &ResourceNode,
-    id: Option<&PhysicalId>,
-    review: &mut Review<'_>,
-) -> Result<Live> {
-    let fence = review.fence.ok_or_else(invalid)?;
-    if is_s3_node(node, id) {
-        review_s3(data, node, id, review, fence).await
-    } else {
-        review_esm(data, node, id, review, fence).await
-    }
-}
-
 pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
     let base = format!("/triggers/{}", node.addr.logical);
     let mut changes = Vec::new();
     let mut push = |p: &str, old: &Value, new: &Value, rep: bool| {
         changes.extend(change(format!("{base}/{p}"), old, new, rep));
     };
-    let Some(desired_kind) = desired_source_kind(node) else {
+    let (d, src) = (&node.desired, &node.desired["source"]);
+    let Some(desired_kind) = ["s3", "sqs", "tableStream", "schedule"]
+        .into_iter()
+        .find(|k| src.get(*k).is_some())
+    else {
         return changes;
     };
     let live_kind = live["kind"].as_str().unwrap_or("");
@@ -616,13 +549,12 @@ pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
         push("source", &json!(live_kind), &json!(desired_kind), true);
         return changes;
     }
-    let (d, src) = (&node.desired, &node.desired["source"]);
     if desired_kind == "s3" {
         let s3 = &src["s3"];
+        let null = Value::Null;
         push("source/s3/bucket", &live["bucket"], &s3["bucket"], true);
         push("function", &live["functionArn"], &d["functionArn"], false);
         push("source/s3/events", &live["events"], &s3["events"], false);
-        let null = Value::Null;
         push(
             "source/s3/prefix",
             &live["prefix"],
@@ -638,8 +570,6 @@ pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
         push("enabled", &live["enabled"], &d["enabled"], false);
         return changes;
     }
-
-    // ESM kinds (sqs, tableStream, schedule)
     push("function", &live["function"], &d["function"], true);
     let batch_or = |def| json!(d.get("batchSize").and_then(Value::as_u64).unwrap_or(def));
     match desired_kind {
@@ -682,12 +612,16 @@ pub(super) fn diff(node: &ResourceNode, live: &Value) -> Vec<FieldChange> {
             );
         }
         "schedule" => {
-            let sc = &src["schedule"];
-            push("source/schedule/arn", &live["sourceArn"], &sc["arn"], true);
+            push(
+                "source/schedule/arn",
+                &live["sourceArn"],
+                &src["schedule"]["arn"],
+                true,
+            );
             push(
                 "source/schedule/expression",
                 &live["expression"],
-                &sc["expression"],
+                &src["schedule"]["expression"],
                 false,
             );
         }
@@ -738,31 +672,29 @@ async fn publish_s3(
             .desired
             .pointer("/publication/bucketGeneration")
             .and_then(Value::as_u64)
-            .is_some_and(|prev| prev != generation)
+            .is_some_and(|p| p != generation)
     {
         return Err(DriverError::Conflict);
     }
     let (revision, mut cfg) = read_bucket_notifications(data, &bucket_name).await?;
     let owned_id = owned_rule_id(&fence.target().stack, &node.addr.logical);
     let function_arn = desired_rule.as_ref().map(|r| r.function_arn.clone());
-    let changed = s3_xml::merge_owned(&mut cfg, &owned_id, desired_rule)?;
-    if !changed && function_arn.is_none() {
+    if !s3_xml::merge_owned(&mut cfg, &owned_id, desired_rule)? && function_arn.is_none() {
         return Ok(head.id.0);
     }
     let body = serde_json::to_vec(&cfg).map_err(failed)?;
     let _guard = fence.publication_guard().await;
-    let action = if is_create {
-        Action::Create
-    } else {
-        Action::Update(head.id.0.clone())
-    };
     let context = MutationContext {
         target: fence.target().clone(),
         lease: fence.lease(),
         kind: Kind::Trigger,
         logical: node.addr.logical.clone(),
         name: bucket_name.clone(),
-        action,
+        action: if is_create {
+            Action::Create
+        } else {
+            Action::Update(head.id.0.clone())
+        },
         expected_revision: Some(revision),
         operation_id: operation.0.clone(),
         dependencies: Dependencies::from([
@@ -777,23 +709,16 @@ async fn publish_s3(
     let bucket_arn = data
         .arn("root", ResourceKind::Bucket, &bucket_name)
         .to_gamja_arn();
-    let response = data
-        .client
-        .stack_resource(&context, req)
-        .await
-        .map_err(|e| match &e {
-            PublicApiError::Response {
-                status: http::StatusCode::BAD_REQUEST,
-                ..
-            } => DriverError::failed(format!(
-                "S3 notification destination validation failed for bucket '{bucket_name}' -> '{}'; \
-                 ensure the function owner has granted s3.amazonaws.com lambda:InvokeFunction for source bucket ARN \
-                 '{bucket_arn}' and source account '{}' via AddPermission, then retry apply",
-                function_arn.as_deref().unwrap_or("<function>"),
-                fence.target().account
-            )),
-            _ => api(e, iam_actions::s3::PUT_BUCKET_NOTIFICATION, bucket_arn),
-        })?;
+    let response = data.client.stack_resource(&context, req).await.map_err(|e| match &e {
+        PublicApiError::Response { status: http::StatusCode::BAD_REQUEST, .. } => DriverError::failed(format!(
+            "S3 notification destination validation failed for bucket '{bucket_name}' -> '{}'; \
+             ensure the function owner has granted s3.amazonaws.com lambda:InvokeFunction for source bucket ARN \
+             '{bucket_arn}' and source account '{}' via AddPermission, then retry apply",
+            function_arn.as_deref().unwrap_or("<function>"),
+            fence.target().account
+        )),
+        _ => api(e, iam_actions::s3::PUT_BUCKET_NOTIFICATION, bucket_arn),
+    })?;
     match stack_rpc::decode::<ServiceReply>(&response.body).map_err(failed)? {
         ServiceReply::Published(actual) if actual == head.id.0 => Ok(actual),
         _ => Err(invalid()),
@@ -807,15 +732,17 @@ async fn resolve_esm_inputs(
     account: &str,
 ) -> Result<(String, String, Dependencies)> {
     let fn_name = text(&node.desired["function"])?.to_owned();
-    let fn_binding = req_binding(bindings, ResourceKind::Function)?;
-    let mut deps = Dependencies::from([("functionId".into(), fn_binding.id.0.clone())]);
+    let mut deps = Dependencies::from([(
+        "functionId".into(),
+        req_binding(bindings, ResourceKind::Function)?.id.0.clone(),
+    )]);
     let source_arn = if let Some(arn) = node
         .desired
         .pointer("/source/sqs/arn")
         .and_then(Value::as_str)
     {
-        let qname = text(&node.desired["source"]["sqs"]["queue"])?;
-        if let Some(id) = queue_binding_id(bindings, qname) {
+        if let Some(id) = queue_binding_id(bindings, text(&node.desired["source"]["sqs"]["queue"])?)
+        {
             deps.insert("sourceId".into(), id);
         }
         arn.to_owned()
@@ -837,13 +764,12 @@ async fn resolve_esm_inputs(
         if live_id != table_binding.id {
             return Err(DriverError::Conflict);
         }
-        let stream_arn = stream_arn.ok_or_else(|| {
+        deps.insert("sourceId".into(), table_binding.id.0.clone());
+        stream_arn.ok_or_else(|| {
             DriverError::failed(format!(
                 "table '{tname}' does not have an active stream enabled"
             ))
-        })?;
-        deps.insert("sourceId".into(), table_binding.id.0.clone());
-        stream_arn
+        })?
     } else {
         return Err(invalid());
     };
@@ -874,8 +800,11 @@ fn esm_body(node: &ResourceNode, create: Option<(&str, &str)>) -> Result<Vec<u8>
         }
     } else if let Some(stream) = src.get("tableStream") {
         if create.is_some() {
-            body["StartingPosition"] =
-                json!(wire_starting_position(text(&stream["startingPosition"])?)?);
+            body["StartingPosition"] = json!(match text(&stream["startingPosition"])? {
+                "latest" => "LATEST",
+                "trimHorizon" => "TRIM_HORIZON",
+                _ => return Err(invalid()),
+            });
         }
         if let Some(b) = batch.or_else(|| create.is_none().then_some(DEFAULT_STREAM_BATCH_SIZE)) {
             body["BatchSize"] = json!(b);
@@ -885,12 +814,12 @@ fn esm_body(node: &ResourceNode, create: Option<(&str, &str)>) -> Result<Vec<u8>
     } else {
         return Err(invalid());
     }
-    let dlq = node
+    if let Some(dest) = node
         .desired
         .get("onFailure")
         .and_then(Value::as_str)
-        .filter(|s| *s != DEFAULT_DLQ);
-    if let Some(dest) = dlq {
+        .filter(|s| *s != DEFAULT_DLQ)
+    {
         body["DestinationConfig"] = json!({"OnFailure": {"Destination": dest}});
     } else if create.is_none() {
         body["DestinationConfig"] = json!({});
@@ -898,7 +827,6 @@ fn esm_body(node: &ResourceNode, create: Option<(&str, &str)>) -> Result<Vec<u8>
     canonical_json_bytes(&body).map_err(failed)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn esm_rpc(
     data: &Data,
     node: &ResourceNode,
@@ -991,22 +919,19 @@ pub(super) async fn create(
     fence: &dyn MutationFence,
 ) -> Result<PhysicalId> {
     if is_s3_node(node, None) {
-        let bucket_binding = req_binding(bindings, ResourceKind::Bucket)?;
         let owned_id = owned_rule_id(&fence.target().stack, &node.addr.logical);
-        let rule = desired_s3_rule(node, owned_id)?;
         let bucket_id = publish_s3(
             data,
             node,
-            Some(&bucket_binding.id.0),
-            Some(rule),
+            Some(&req_binding(bindings, ResourceKind::Bucket)?.id.0),
+            Some(desired_s3_rule(node, owned_id.clone())?),
             operation,
             true,
             fence,
         )
         .await?;
-        return Ok(s3_physical_id(&bucket_id, &fence.target().stack, &node.addr.logical).into());
+        return Ok(format!("{bucket_id}/{owned_id}").into());
     }
-
     let (fn_name, source_arn, deps) =
         resolve_esm_inputs(data, node, bindings, &fence.target().account).await?;
     let body = esm_body(node, Some((&fn_name, &source_arn)))?;
@@ -1037,13 +962,12 @@ pub(super) async fn recover_create(
 ) -> Result<Live> {
     if is_s3_node(node, None) {
         let bucket_name = text(&node.desired["source"]["s3"]["bucket"])?;
-        let bucket_binding = req_binding(bindings, ResourceKind::Bucket)?;
         let Some(head) =
             bucket::describe(data, &probe_node(ResourceKind::Bucket, bucket_name)?).await?
         else {
             return Ok(Live::Absent);
         };
-        if head.id != bucket_binding.id {
+        if head.id != req_binding(bindings, ResourceKind::Bucket)?.id {
             return Err(DriverError::Conflict);
         }
         let (_, cfg) = read_bucket_notifications(data, bucket_name).await?;
@@ -1051,7 +975,7 @@ pub(super) async fn recover_create(
         let expected_rule = desired_s3_rule(node, owned_id.clone())?;
         return match s3_xml::find_owned(&cfg, &owned_id)? {
             Some(live_rule) if *live_rule == expected_rule => Ok(Live::Present {
-                id: s3_physical_id(&head.id.0, &fence.target().stack, &node.addr.logical).into(),
+                id: format!("{}/{owned_id}", head.id.0).into(),
                 observed: Value::Null,
                 bindings: bindings.to_vec(),
                 owned_marker: Some(owned_id),
@@ -1060,7 +984,6 @@ pub(super) async fn recover_create(
             None => Ok(Live::Absent),
         };
     }
-
     let (fn_name, source_arn, deps) =
         resolve_esm_inputs(data, node, bindings, &fence.target().account).await?;
     let Some(found) =
@@ -1112,12 +1035,11 @@ pub(super) async fn update(
 ) -> Result<()> {
     if is_s3_node(node, Some(id)) {
         let (expected_bucket_id, owned_id) = verify_s3_id(id, node, fence)?;
-        let rule = desired_s3_rule(node, owned_id)?;
         publish_s3(
             data,
             node,
             Some(expected_bucket_id),
-            Some(rule),
+            Some(desired_s3_rule(node, owned_id)?),
             operation,
             false,
             fence,
@@ -1125,8 +1047,7 @@ pub(super) async fn update(
         .await?;
         return Ok(());
     }
-
-    let (fn_name, _source_arn, deps) =
+    let (fn_name, _, deps) =
         resolve_esm_inputs(data, node, bindings, &fence.target().account).await?;
     let body = esm_body(node, None)?;
     match esm_rpc(
@@ -1168,7 +1089,6 @@ pub(super) async fn delete(
         publish_s3(data, node, Some(expected_bucket_id), None, op, false, fence).await?;
         return Ok(());
     }
-
     let Some(cfg) = get_esm(data, &id.0, &fence.target().account).await? else {
         return Ok(());
     };

@@ -89,14 +89,6 @@ impl PolicyCtx<'_> {
         }
     }
 
-    fn doc_err(&self, reason: impl Into<String>) -> Vec<PlanError> {
-        vec![self.unrepresentable("*", "*", reason)]
-    }
-
-    fn classify(&self, arn_parts: Option<[&str; 6]>, kind: K, physical: &str) -> MemberMatch {
-        classify_resource_for_target(arn_parts, kind, physical, self.region, self.account)
-    }
-
     fn push_ambiguous(
         &self,
         errors: &mut Vec<PlanError>,
@@ -198,7 +190,13 @@ fn process_statement(
         let mut unbranched_hits: Vec<&MainDataResource> = Vec::new();
 
         for m in ctx.members {
-            match ctx.classify(arn_parts, m.addr.kind, &m.physical) {
+            match classify_resource_for_target(
+                arn_parts,
+                m.addr.kind,
+                &m.physical,
+                ctx.region,
+                ctx.account,
+            ) {
                 MemberMatch::Disjoint => {}
                 MemberMatch::Exact(canon) => exact_hits.push((m, canon)),
                 MemberMatch::Ambiguous => ambiguous_member_kinds.push(m.addr.kind),
@@ -206,7 +204,13 @@ fn process_statement(
         }
         for u in ctx.unbranched_main_data {
             if !matches!(
-                ctx.classify(arn_parts, u.addr.kind, &u.physical),
+                classify_resource_for_target(
+                    arn_parts,
+                    u.addr.kind,
+                    &u.physical,
+                    ctx.region,
+                    ctx.account
+                ),
                 MemberMatch::Disjoint
             ) {
                 unbranched_hits.push(u);
@@ -381,7 +385,6 @@ fn process_statement(
 /// Bind every grant in `policy` (after `ref:` resolution) that reaches a CoW member to its exact
 /// ARN plus `StringEquals gamja:BranchId`, preserving all existing conditions and leaving
 /// branch-local grants untouched.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_branch_iam_policy(
     policy_addr: &ResourceAddr,
     policy: &mut Value,
@@ -402,18 +405,23 @@ pub(crate) fn bind_branch_iam_policy(
         unbranched_main_data,
         has_stack_ref,
     };
+    let doc_err = |reason: String| vec![ctx.unrepresentable("*", "*", reason)];
 
     let doc_obj = policy
         .as_object_mut()
-        .ok_or_else(|| ctx.doc_err("IAM policy must be a JSON object"))?;
+        .ok_or_else(|| doc_err("IAM policy must be a JSON object".into()))?;
     let statements = match doc_obj.get("Statement") {
         Some(Value::Array(list)) if !list.is_empty() => list.clone(),
-        Some(Value::Array(_)) => return Err(ctx.doc_err("IAM policy Statement cannot be empty")),
+        Some(Value::Array(_)) => {
+            return Err(doc_err("IAM policy Statement cannot be empty".into()));
+        }
         Some(stmt @ Value::Object(_)) => vec![stmt.clone()],
         Some(_) => {
-            return Err(ctx.doc_err("IAM policy Statement must be an object or array of objects"));
+            return Err(doc_err(
+                "IAM policy Statement must be an object or array of objects".into(),
+            ));
         }
-        None => return Err(ctx.doc_err("IAM policy requires Statement")),
+        None => return Err(doc_err("IAM policy requires Statement".into())),
     };
 
     let mut errors = Vec::new();
@@ -436,9 +444,9 @@ pub(crate) fn bind_branch_iam_policy(
         serde_json::to_string(&preview_copy)
     };
     let raw = compiled_json
-        .map_err(|err| ctx.doc_err(format!("failed to serialize branch policy: {err}")))?;
+        .map_err(|err| doc_err(format!("failed to serialize branch policy: {err}")))?;
     compile_policy(&raw, PolicyKind::Managed).map_err(|err| {
-        ctx.doc_err(format!(
+        doc_err(format!(
             "rewritten branch policy failed IAM compilation: {err}"
         ))
     })?;
@@ -778,40 +786,24 @@ fn has_glob_or_var(s: &str) -> bool {
     s.contains(['*', '?']) || s.contains("${")
 }
 
-/// Returns `true` if glob `pattern` (no `${`) can match ANY string beginning with `prefix`.
-fn glob_can_match_prefix(pattern: &str, prefix: &str) -> bool {
-    let (p, t) = (pattern.as_bytes(), prefix.as_bytes());
-    if let Some(star) = p.iter().position(|&b| b == b'*') {
-        (0..star.min(t.len())).all(|i| p[i] == b'?' || p[i] == t[i])
-    } else {
-        p.len() >= t.len() && (0..t.len()).all(|i| p[i] == b'?' || p[i] == t[i])
-    }
-}
-
-fn var_pattern_can_match_prefix(pattern: &str, target: &str) -> bool {
-    let cut = pattern
-        .find("${")
-        .into_iter()
-        .chain(pattern.find(['*', '?']))
-        .min()
-        .unwrap_or(pattern.len());
-    let lit = &pattern[..cut];
-    target.starts_with(lit) || lit.starts_with(target)
-}
-
-fn pattern_matches_prefix(pattern: &str, prefix: &str) -> bool {
-    if pattern.contains("${") {
-        var_pattern_can_match_prefix(pattern, prefix)
-    } else {
-        glob_can_match_prefix(pattern, prefix)
-    }
-}
-
 fn pattern_may_overlap(pattern: &str, exact: &str, prefix: &str) -> bool {
     if pattern.contains("${") {
-        var_pattern_can_match_prefix(pattern, exact)
+        let cut = pattern
+            .find("${")
+            .into_iter()
+            .chain(pattern.find(['*', '?']))
+            .min()
+            .unwrap_or(pattern.len());
+        let lit = &pattern[..cut];
+        exact.starts_with(lit) || lit.starts_with(exact)
     } else {
-        glob_match(pattern, exact) || glob_can_match_prefix(pattern, prefix)
+        glob_match(pattern, exact) || {
+            let (p, t) = (pattern.as_bytes(), prefix.as_bytes());
+            match p.iter().position(|&b| b == b'*') {
+                Some(star) => (0..star.min(t.len())).all(|i| p[i] == b'?' || p[i] == t[i]),
+                None => p.len() >= t.len() && (0..t.len()).all(|i| p[i] == b'?' || p[i] == t[i]),
+            }
+        }
     }
 }
 
@@ -931,7 +923,12 @@ fn classify_resource_for_target(
             }
             let cluster = format!("cluster:{physical}");
             let overlaps = pattern_may_overlap(p5, &cluster, &format!("{cluster}/"))
-                || (is_rdb && pattern_matches_prefix(p5, &format!("dbuser:{physical}/")));
+                || (is_rdb
+                    && pattern_may_overlap(
+                        p5,
+                        &format!("dbuser:{physical}/"),
+                        &format!("dbuser:{physical}/"),
+                    ));
             if overlaps {
                 MemberMatch::Ambiguous
             } else {
