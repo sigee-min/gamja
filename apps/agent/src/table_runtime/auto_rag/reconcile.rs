@@ -18,6 +18,13 @@ use std::{cmp::Ordering, collections::VecDeque, sync::Arc};
 
 const RECONCILE_PAGE_SIZE: usize = 256;
 
+enum ReconcileDisposition {
+    NoWork,
+    Failed,
+    IndexedDoc,
+    DeletedOrphan,
+}
+
 impl AutoRagRuntime {
     /// On-demand reconciliation comparing bucket objects `(key, etag)` against indexed documents.
     pub fn reconcile_bucket_auto_index(
@@ -128,9 +135,14 @@ impl AutoRagRuntime {
                 idx_buf.extend(page);
             }
 
-            match (bucket_buf.front(), idx_buf.front()) {
+            let ord = match (bucket_buf.front(), idx_buf.front()) {
                 (None, None) => break,
-                (Some(_), None) => {
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(b_obj), Some((i_key, _))) => b_obj.key.as_str().cmp(i_key.as_str()),
+            };
+            let disposition = match ord {
+                Ordering::Less => {
                     let Some(obj) = bucket_buf.pop_front() else {
                         continue;
                     };
@@ -141,10 +153,9 @@ impl AutoRagRuntime {
                         &obj,
                         active_table_id,
                         active_gen,
-                    )?;
-                    enqueued_missing_or_stale = enqueued_missing_or_stale.saturating_add(1);
+                    )?
                 }
-                (None, Some(_)) => {
+                Ordering::Greater => {
                     let Some((orphan_key, _)) = idx_buf.pop_front() else {
                         continue;
                     };
@@ -154,60 +165,36 @@ impl AutoRagRuntime {
                         &orphan_key,
                         active_table_id,
                         active_gen,
-                    )?;
-                    deleted_orphans = deleted_orphans.saturating_add(1);
+                    )?
                 }
-                (Some(b_obj), Some((i_key, i_etag))) => {
-                    match b_obj.key.as_str().cmp(i_key.as_str()) {
-                        Ordering::Less => {
-                            let Some(obj) = bucket_buf.pop_front() else {
-                                continue;
-                            };
-                            reconcile_put_object(
-                                &policy,
-                                &worker,
-                                reader.as_ref(),
-                                &obj,
-                                active_table_id,
-                                active_gen,
-                            )?;
-                            enqueued_missing_or_stale = enqueued_missing_or_stale.saturating_add(1);
-                        }
-                        Ordering::Greater => {
-                            let Some((orphan_key, _)) = idx_buf.pop_front() else {
-                                continue;
-                            };
-                            reconcile_delete_orphan(
-                                &policy,
-                                &worker,
-                                &orphan_key,
-                                active_table_id,
-                                active_gen,
-                            )?;
-                            deleted_orphans = deleted_orphans.saturating_add(1);
-                        }
-                        Ordering::Equal => {
-                            let stale = worker.has_source()
-                                || i_etag.as_deref() != Some(b_obj.etag.as_str());
-                            let Some(obj) = bucket_buf.pop_front() else {
-                                continue;
-                            };
-                            idx_buf.pop_front();
-                            if stale {
-                                reconcile_put_object(
-                                    &policy,
-                                    &worker,
-                                    reader.as_ref(),
-                                    &obj,
-                                    active_table_id,
-                                    active_gen,
-                                )?;
-                                enqueued_missing_or_stale =
-                                    enqueued_missing_or_stale.saturating_add(1);
-                            }
-                        }
+                Ordering::Equal => {
+                    let (Some(obj), Some((_, i_etag))) =
+                        (bucket_buf.pop_front(), idx_buf.pop_front())
+                    else {
+                        continue;
+                    };
+                    if worker.has_source() || i_etag.as_deref() != Some(obj.etag.as_str()) {
+                        reconcile_put_object(
+                            &policy,
+                            &worker,
+                            reader.as_ref(),
+                            &obj,
+                            active_table_id,
+                            active_gen,
+                        )?
+                    } else {
+                        ReconcileDisposition::NoWork
                     }
                 }
+            };
+            match disposition {
+                ReconcileDisposition::IndexedDoc => {
+                    enqueued_missing_or_stale = enqueued_missing_or_stale.saturating_add(1);
+                }
+                ReconcileDisposition::DeletedOrphan => {
+                    deleted_orphans = deleted_orphans.saturating_add(1);
+                }
+                ReconcileDisposition::NoWork | ReconcileDisposition::Failed => {}
             }
         }
 
@@ -234,7 +221,7 @@ fn reconcile_put_object(
     obj: &AutoRagListedObject,
     table_id: contracts::table::TableId,
     generation: u64,
-) -> Result<()> {
+) -> Result<ReconcileDisposition> {
     let mut evt = AutoRagObjectEvent {
         event_id: super::runtime::synthetic_event_id()?,
         kind: AutoRagEventKind::Put,
@@ -249,15 +236,14 @@ fn reconcile_put_object(
     if !worker.has_source() {
         match reader.read_object(&evt.bucket, &evt.object_key, None, policy.max_object_bytes) {
             Ok(Some(bytes)) => evt.payload = Some(bytes),
-            Ok(None) | Err(Error::NotFound) => return Ok(()),
+            Ok(None) | Err(Error::NotFound) => return Ok(ReconcileDisposition::NoWork),
             Err(err) => {
                 worker.record_policy_failure(policy, &evt, &err)?;
-                return Ok(());
+                return Ok(ReconcileDisposition::Failed);
             }
         }
     }
-    let _ = worker.process_event_for_generation(policy, &evt, Some(table_id), generation, true)?;
-    Ok(())
+    process_and_classify(policy, worker, &evt, table_id, generation)
 }
 
 fn reconcile_delete_orphan(
@@ -266,8 +252,7 @@ fn reconcile_delete_orphan(
     object_key: &str,
     table_id: contracts::table::TableId,
     generation: u64,
-) -> Result<()> {
-    let ts = now_ms();
+) -> Result<ReconcileDisposition> {
     let evt = AutoRagObjectEvent {
         event_id: super::runtime::synthetic_event_id()?,
         kind: AutoRagEventKind::Delete,
@@ -275,10 +260,55 @@ fn reconcile_delete_orphan(
         object_key: object_key.to_owned(),
         etag: None,
         content_type: None,
-        timestamp_ms: ts,
+        timestamp_ms: now_ms(),
         payload: None,
         source_chunks: None,
     };
-    let _ = worker.process_event_for_generation(policy, &evt, Some(table_id), generation, true)?;
-    Ok(())
+    process_and_classify(policy, worker, &evt, table_id, generation)
+}
+
+fn process_and_classify(
+    policy: &contracts::auto_rag::AutoRagPolicy,
+    worker: &table::auto_rag::AutoRagWorker,
+    evt: &AutoRagObjectEvent,
+    table_id: contracts::table::TableId,
+    generation: u64,
+) -> Result<ReconcileDisposition> {
+    let prev = worker.get_index_record_for_generation(
+        &policy.policy_id,
+        generation,
+        &evt.bucket,
+        &evt.object_key,
+    )?;
+    let outcome =
+        worker.process_event_for_generation(policy, evt, Some(table_id), generation, true)?;
+    if !outcome.succeeded {
+        return Ok(ReconcileDisposition::Failed);
+    }
+    if outcome.deleted_chunks > 0 {
+        return Ok(ReconcileDisposition::DeletedOrphan);
+    }
+    if outcome.indexed_chunks > 0 {
+        return Ok(ReconcileDisposition::IndexedDoc);
+    }
+    let after = worker.get_index_record_for_generation(
+        &policy.policy_id,
+        generation,
+        &evt.bucket,
+        &evt.object_key,
+    )?;
+    Ok(match (prev.as_ref(), after.as_ref()) {
+        (Some(_), None) => ReconcileDisposition::DeletedOrphan,
+        (None, Some(_)) => ReconcileDisposition::IndexedDoc,
+        (Some(a), Some(b))
+            if a.derivation != b.derivation
+                || a.committed != b.committed
+                || a.source_etag != b.source_etag
+                || a.source_chunk_hashes != b.source_chunk_hashes
+                || a.chunk_item_keys != b.chunk_item_keys =>
+        {
+            ReconcileDisposition::IndexedDoc
+        }
+        _ => ReconcileDisposition::NoWork,
+    })
 }
