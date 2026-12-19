@@ -4903,6 +4903,15 @@ mod catalog_constraints {
                 assert_eq!(e.sqlstate(), "23502", "{bad_sql}");
             }
         }
+        for tail in [
+            "NOT NULL NULL",
+            "NULL NOT NULL",
+            "DEFAULT 1 NOT NULL DEFAULT 2",
+            "DEFAULT 1 DEFAULT 2",
+        ] {
+            let sql = format!("ALTER TABLE items ADD COLUMN x INT {tail}");
+            assert_eq!(h.err(&s, &sql).await.sqlstate(), "42601", "{tail}");
+        }
         // Foreign key default must reference an existing parent key.
         h.exec(&s, "CREATE TABLE fk_parent (id INT PRIMARY KEY)")
             .await;
@@ -4951,6 +4960,28 @@ mod catalog_constraints {
         assert_eq!(
             h.exec(&s, "SELECT id, nn FROM empty_t").await.rows[0].values,
             vec![I4(1), I4(5)]
+        );
+        h.exec_all(
+            &s,
+            &[
+                "ALTER TABLE empty_t ADD COLUMN dn INT DEFAULT NULL",
+                "ALTER TABLE empty_t ADD COLUMN dn2 INT DEFAULT 3 NOT NULL",
+                "INSERT INTO empty_t (id, nn) VALUES (2, 6)",
+            ],
+        )
+        .await;
+        assert_eq!(
+            h.exec(&s, "SELECT dn, dn2 FROM empty_t WHERE id = 2")
+                .await
+                .rows[0]
+                .values,
+            vec![Null, I4(3)]
+        );
+        assert_eq!(
+            h.err(&s, "INSERT INTO empty_t (id, nn, dn2) VALUES (3, 7, NULL)")
+                .await
+                .sqlstate(),
+            "23502"
         );
         h.exec(&s, "CREATE TABLE empty_t2 (id INT PRIMARY KEY)")
             .await;
@@ -6531,12 +6562,23 @@ mod catalog_constraints {
             let e = h.err(&s, bad).await;
             assert_eq!(e.code, expected_code, "unexpected error for {bad}: {e:?}");
         }
+        for tail in [
+            "NOT NULL NULL",
+            "NULL NOT NULL",
+            "DEFAULT 1 NOT NULL DEFAULT 2",
+            "DEFAULT 1 DEFAULT 2",
+            "DEFAULT NULL NOT NULL NULL",
+        ] {
+            let sql = format!("CREATE TABLE bad_col (id INT PRIMARY KEY, v INT {tail})");
+            assert_eq!(h.err(&s, &sql).await.sqlstate(), "42601", "{tail}");
+        }
         for absent in [
             "bad_c",
             "bad_f",
             "bad_self_nopk",
             "bad_self_col",
             "bad_self_schema",
+            "bad_col",
         ] {
             assert!(
                 h.engine
@@ -6576,6 +6618,18 @@ mod catalog_constraints {
             "23514"
         );
         h.exec(&s, "INSERT INTO bad_c VALUES (1, 'a', 0)").await;
+        h.exec_all(&s, &["CREATE TABLE ok_col (id INT PRIMARY KEY, dn INT DEFAULT NULL, d1 INT DEFAULT 1 NOT NULL, d2 INT NOT NULL DEFAULT (1 + 1))", "INSERT INTO ok_col (id) VALUES (1)"]).await;
+        assert_eq!(
+            h.exec(&s, "SELECT dn, d1, d2 FROM ok_col").await.rows[0].values,
+            vec![Null, I4(1), I4(2)]
+        );
+        for bad in [
+            "INSERT INTO ok_col (id, d1) VALUES (2, NULL)",
+            "INSERT INTO ok_col (id) VALUES (NULL)",
+        ] {
+            h.assert_err_code(&s, bad, RdbErrorCode::NotNullViolation)
+                .await;
+        }
 
         h.exec(
             &s,
