@@ -47,7 +47,7 @@ impl FunctionEventDispatcher for RecordingFunctionDispatcher {
         function_arn: &str,
         source_bucket_arn: &str,
         source_namespace: &str,
-    ) -> std::result::Result<(), String> {
+    ) -> model::Result<()> {
         self.validations.lock().push((
             function_arn.to_owned(),
             source_bucket_arn.to_owned(),
@@ -60,7 +60,10 @@ impl FunctionEventDispatcher for RecordingFunctionDispatcher {
         {
             Ok(())
         } else {
-            Err("permission denied".to_owned())
+            Err(model::Error::invalid_input(
+                "notification",
+                "permission denied",
+            ))
         }
     }
 }
@@ -603,6 +606,278 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     srv.stop().await;
 }
 
+struct TestStackPort {
+    store: Arc<MemNotifStore>,
+    published: parking_lot::Mutex<usize>,
+}
+
+#[async_trait]
+impl s3::bucket::StackPort for TestStackPort {
+    async fn publish(
+        &self,
+        request: auth::SigV4Request<'_>,
+        _check: auth::authz::AuthzRequest<'_>,
+        _resolve: s3::bucket::ResolveBucket,
+        dispatcher: Option<&dyn FunctionEventDispatcher>,
+    ) -> model::Result<contracts::stack_rpc::mutation::ServiceReply> {
+        let cfg: BucketNotificationConfig = serde_json::from_slice(request.body)
+            .map_err(|_| model::Error::invalid_input("notification", "invalid document"))?;
+        s3::notification::validate_destinations(dispatcher, "test-bucket", "root", &cfg).await?;
+        self.store
+            .put_bucket_notification("test-bucket", &cfg)
+            .await?;
+        *self.published.lock() += 1;
+        Ok(contracts::stack_rpc::mutation::ServiceReply::Published(
+            "1:1".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn both_puts_preserve_transient_and_permanent_validation_outcomes() {
+    #[derive(Default)]
+    struct ScriptedDispatcher {
+        outcomes: parking_lot::Mutex<BTreeMap<String, model::Result<()>>>,
+        calls: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl FunctionEventDispatcher for ScriptedDispatcher {
+        async fn validate_s3_trigger(
+            &self,
+            function_arn: &str,
+            _source_bucket_arn: &str,
+            _source_namespace: &str,
+        ) -> model::Result<()> {
+            self.calls.lock().push(function_arn.to_owned());
+            match self.outcomes.lock().get(function_arn) {
+                Some(Ok(())) => Ok(()),
+                Some(Err(err)) => Err(err.duplicate()),
+                None => Err(model::Error::invalid_input(
+                    "notification",
+                    "unexpected function",
+                )),
+            }
+        }
+    }
+
+    let fn_ok = "arn:aws:lambda:us-east-1:root:function:ok";
+    let fn_second = "arn:aws:lambda:us-east-1:root:function:second";
+    let (fn_ok_int, _) = internal_pair(fn_ok, "test-bucket");
+    let (fn_second_int, _) = internal_pair(fn_second, "test-bucket");
+    let disp = Arc::new(ScriptedDispatcher::default());
+    disp.outcomes.lock().insert(fn_ok_int.clone(), Ok(()));
+    let notif_store = Arc::new(MemNotifStore::default());
+    let stack_port = Arc::new(TestStackPort {
+        store: Arc::clone(&notif_store),
+        published: parking_lot::Mutex::new(0),
+    });
+    let srv = Running::start_cfg(Arc::new(MemObjects::new()), Path::new("."), |cfg| {
+        cfg.security.notification_store =
+            Some(Arc::clone(&notif_store) as Arc<dyn NotificationConfigStore>);
+        cfg.security.function_dispatcher =
+            Some(Arc::clone(&disp) as Arc<dyn FunctionEventDispatcher>);
+        cfg.security.stack = Some(Arc::clone(&stack_port) as Arc<dyn s3::bucket::StackPort>);
+    })
+    .await;
+
+    let seed_xml = notification_xml(fn_ok, None);
+    assert_eq!(
+        srv.st("PUT", "/test-bucket?notification", &seed_xml, &[])
+            .await,
+        200
+    );
+    let seeded = srv.get("/test-bucket?notification").await;
+    let seeded_rev = seeded.hdr(contracts::headers::RESOURCE_REVISION).to_owned();
+
+    let pair_xml = format!(
+        "<NotificationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+         <CloudFunctionConfiguration><Id>first</Id><CloudFunction>{fn_ok}</CloudFunction><Event>s3:ObjectCreated:Put</Event></CloudFunctionConfiguration>\
+         <CloudFunctionConfiguration><Id>second</Id><CloudFunction>{fn_second}</CloudFunction><Event>s3:ObjectCreated:Put</Event></CloudFunctionConfiguration>\
+         </NotificationConfiguration>"
+    )
+    .into_bytes();
+    let rule = |id: &str, arn: &str| contracts::s3_events::FunctionNotificationRule {
+        id: Some(id.to_owned()),
+        function_arn: arn.to_owned(),
+        events: vec!["s3:ObjectCreated:Put".to_owned()],
+        prefix: None,
+        suffix: None,
+        bucket_generation: None,
+    };
+    let pair_json = serde_json::to_vec(&BucketNotificationConfig {
+        queue_configurations: vec![],
+        function_configurations: vec![rule("first", &fn_ok_int), rule("second", &fn_second_int)],
+    })
+    .unwrap();
+    let stack_hdr = [(contracts::headers::STACK_MUTATION, "1")];
+
+    let secret = "UPSTREAM-SECRET-BODY";
+    let cases = [
+        (
+            "upstream_503",
+            model::Error::outcome_unknown(secret),
+            (503, "ServiceUnavailable"),
+            (503, "ServiceUnavailable"),
+        ),
+        (
+            "upstream_429",
+            model::Error::resource_exhausted(secret),
+            (503, "SlowDown"),
+            (503, "ServiceUnavailable"),
+        ),
+        (
+            "timeout",
+            model::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, secret)),
+            (500, "InternalError"),
+            (503, "ServiceUnavailable"),
+        ),
+        (
+            "upstream_403_invalid",
+            model::Error::invalid_input("notification", secret),
+            (400, "InvalidArgument"),
+            (400, "InvalidArgument"),
+        ),
+        (
+            "unauthorized",
+            model::Error::Unauthorized,
+            (403, "AccessDenied"),
+            (403, "AccessDenied"),
+        ),
+    ];
+
+    for (name, err, (ord_status, ord_code), (stk_status, stk_code)) in cases {
+        disp.calls.lock().clear();
+        disp.outcomes.lock().insert(fn_second_int.clone(), Err(err));
+        let ord = srv
+            .call("PUT", "/test-bucket?notification", &pair_xml, &[])
+            .await;
+        let stk = srv
+            .call("PUT", "/test-bucket?notification", &pair_json, &stack_hdr)
+            .await;
+        assert_eq!(ord.status, ord_status, "{name} ordinary: {}", ord.text());
+        assert!(
+            ord.text().contains(&format!("<Code>{ord_code}</Code>")),
+            "{name}"
+        );
+        assert!(
+            !ord.text().contains(secret),
+            "{name} leaked upstream detail"
+        );
+        assert_eq!(stk.status, stk_status, "{name} stack: {}", stk.text());
+        assert!(
+            stk.text().contains(&format!("<Code>{stk_code}</Code>")),
+            "{name}"
+        );
+        assert!(
+            !stk.text().contains(secret),
+            "{name} leaked upstream detail"
+        );
+        assert_eq!(
+            *disp.calls.lock(),
+            vec![
+                fn_ok_int.clone(),
+                fn_second_int.clone(),
+                fn_ok_int.clone(),
+                fn_second_int.clone(),
+            ],
+            "{name} should run one DryRun per destination without retries"
+        );
+        let after = srv.get("/test-bucket?notification").await;
+        assert_eq!(after.body, seeded.body, "{name} mutated document");
+        assert_eq!(
+            after.hdr(contracts::headers::RESOURCE_REVISION),
+            seeded_rev,
+            "{name} bumped revision"
+        );
+        assert_eq!(*stack_port.published.lock(), 0, "{name} published");
+    }
+
+    // Malformed input fails permanently on both PUTs without calling DryRun.
+    disp.calls.lock().clear();
+    let bad_ord = srv
+        .call("PUT", "/test-bucket?notification", b"<broken", &[])
+        .await;
+    let bad_stk = srv
+        .call("PUT", "/test-bucket?notification", b"{not-json", &stack_hdr)
+        .await;
+    assert_eq!(bad_ord.status, 400);
+    assert_eq!(bad_stk.status, 400);
+    assert!(disp.calls.lock().is_empty());
+    let after_bad = srv.get("/test-bucket?notification").await;
+    assert_eq!(after_bad.body, seeded.body);
+    assert_eq!(
+        after_bad.hdr(contracts::headers::RESOURCE_REVISION),
+        seeded_rev
+    );
+
+    // Success across both destinations publishes once per PUT.
+    disp.outcomes.lock().insert(fn_second_int.clone(), Ok(()));
+    assert_eq!(
+        srv.st("PUT", "/test-bucket?notification", &pair_xml, &[])
+            .await,
+        200
+    );
+    let rev_after_ord: u64 = srv
+        .get("/test-bucket?notification")
+        .await
+        .hdr(contracts::headers::RESOURCE_REVISION)
+        .parse()
+        .unwrap();
+    let seeded_rev_num: u64 = seeded_rev.parse().unwrap();
+    assert_eq!(rev_after_ord, seeded_rev_num + 1);
+    assert_eq!(
+        srv.st("PUT", "/test-bucket?notification", &pair_json, &stack_hdr)
+            .await,
+        200
+    );
+    assert_eq!(*stack_port.published.lock(), 1);
+    let rev_after_stk: u64 = srv
+        .get("/test-bucket?notification")
+        .await
+        .hdr(contracts::headers::RESOURCE_REVISION)
+        .parse()
+        .unwrap();
+    assert_eq!(rev_after_stk, seeded_rev_num + 2);
+    assert_eq!(
+        *disp.calls.lock(),
+        vec![
+            fn_ok_int.clone(),
+            fn_second_int.clone(),
+            fn_ok_int.clone(),
+            fn_second_int.clone(),
+        ]
+    );
+    srv.stop().await;
+
+    // Missing dispatcher remains fail-closed on both PUTs.
+    let no_disp_store = Arc::new(MemNotifStore::default());
+    let no_disp_stack = Arc::new(TestStackPort {
+        store: Arc::clone(&no_disp_store),
+        published: parking_lot::Mutex::new(0),
+    });
+    let srv_none = Running::start_cfg(Arc::new(MemObjects::new()), Path::new("."), |cfg| {
+        cfg.security.notification_store =
+            Some(Arc::clone(&no_disp_store) as Arc<dyn NotificationConfigStore>);
+        cfg.security.stack = Some(Arc::clone(&no_disp_stack) as Arc<dyn s3::bucket::StackPort>);
+    })
+    .await;
+    assert_eq!(
+        srv_none
+            .st("PUT", "/test-bucket?notification", &pair_xml, &[])
+            .await,
+        400
+    );
+    assert_eq!(
+        srv_none
+            .st("PUT", "/test-bucket?notification", &pair_json, &stack_hdr)
+            .await,
+        400
+    );
+    assert_eq!(*no_disp_stack.published.lock(), 0);
+    srv_none.stop().await;
+}
+
 struct MutableBucketDirectory {
     buckets: parking_lot::Mutex<Vec<contracts::containers::Container>>,
     next_rev: std::sync::atomic::AtomicU64,
@@ -699,7 +974,7 @@ impl FunctionEventDispatcher for SignedGatewayVerifierDispatcher {
         function_arn: &str,
         source_bucket_arn: &str,
         source_namespace: &str,
-    ) -> std::result::Result<(), String> {
+    ) -> model::Result<()> {
         let verified = self.sign_and_verify(
             function_arn,
             "DryRun",
@@ -725,7 +1000,7 @@ impl SignedGatewayVerifierDispatcher {
         source_bucket_arn: &str,
         source_namespace: &str,
         body: &[u8],
-    ) -> std::result::Result<auth::authz::VerifiedServiceInvocation, String> {
+    ) -> model::Result<auth::authz::VerifiedServiceInvocation> {
         let encoded = model::encoding::uri_encode(function_arn.as_bytes());
         let path = format!("/2015-03-31/functions/{encoded}/invocations");
         let claims = auth::authz::ServiceInvocationClaims {
@@ -742,13 +1017,12 @@ impl SignedGatewayVerifierDispatcher {
             &claims,
             body,
             now,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         let mut headers = http::HeaderMap::new();
         for (name, val) in signed {
             headers.insert(
                 http::header::HeaderName::from_static(name),
-                http::HeaderValue::from_str(&val).map_err(|e| e.to_string())?,
+                http::HeaderValue::from_str(&val).map_err(model::Error::backend)?,
             );
         }
         auth::authz::verify_service_invocation_headers(
@@ -760,16 +1034,18 @@ impl SignedGatewayVerifierDispatcher {
             body,
             now,
         )
-        .map_err(|e| e.to_string())
     }
 
     fn authorize_service(
         &self,
         verified: &auth::authz::VerifiedServiceInvocation,
         function_arn: &str,
-    ) -> std::result::Result<(), String> {
+    ) -> model::Result<()> {
         if verified.claims.source_account != self.function_namespace {
-            return Err("cross-namespace invocation denied".to_owned());
+            return Err(model::Error::invalid_input(
+                "notification",
+                "cross-namespace invocation denied",
+            ));
         }
         let mut req = auth::authz::AuthzRequest::new("lambda:InvokeFunction", function_arn);
         req.source_arn = Some(&verified.claims.source_arn);
@@ -779,12 +1055,14 @@ impl SignedGatewayVerifierDispatcher {
         let decision = self
             .authority
             .authorizer()
-            .authorize(&verified.principal, &req)
-            .map_err(|e| e.to_string())?;
+            .authorize(&verified.principal, &req)?;
         if decision.is_allow() {
             Ok(())
         } else {
-            Err("resource policy denied service invocation".to_owned())
+            Err(model::Error::invalid_input(
+                "notification",
+                "resource policy denied service invocation",
+            ))
         }
     }
 }

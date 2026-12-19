@@ -75,7 +75,7 @@ pub trait FunctionEventDispatcher: Send + Sync {
         function_arn: &str,
         source_bucket_arn: &str,
         source_namespace: &str,
-    ) -> std::result::Result<(), String>;
+    ) -> Result<()>;
 }
 
 /// Both PUT routes use the existing signed Function DryRun with the live owner.
@@ -86,13 +86,13 @@ pub async fn validate_destinations(
     cfg: &BucketNotificationConfig,
 ) -> Result<()> {
     let arn = contracts::authz::Arn::s3_bucket(bucket).to_gamja_arn();
-    let invalid = || model::Error::invalid_input("notification", "destination validation failed");
     for rule in &cfg.function_configurations {
         dispatcher
-            .ok_or_else(invalid)?
+            .ok_or_else(|| {
+                model::Error::invalid_input("notification", "destination validation failed")
+            })?
             .validate_s3_trigger(&rule.function_arn, &arn, owner)
-            .await
-            .map_err(|_| invalid())?;
+            .await?;
     }
     Ok(())
 }
@@ -143,6 +143,12 @@ pub(crate) async fn put_bucket_notification_configuration(
     // Destination ARNs are canonicalized (or rejected) by `wire::from_s3s_input`.
     let mut cfg = wire::from_s3s_input(&req.input.notification_configuration)?;
     if !cfg.function_configurations.is_empty() {
+        let invalid_destination = || {
+            s3s::S3Error::with_message(
+                s3s::S3ErrorCode::InvalidArgument,
+                "Unable to validate the following destination configurations",
+            )
+        };
         let verified = match resolve_verified_bucket(gateway, &req.input.bucket).await {
             Ok(v) => v,
             Err(BucketVerificationError::Unverified(reason)) => {
@@ -154,10 +160,7 @@ pub(crate) async fn put_bucket_notification_configuration(
                         model::log::Field::str("reason", &reason),
                     ],
                 );
-                return Err(s3s::S3Error::with_message(
-                    s3s::S3ErrorCode::InvalidArgument,
-                    "Unable to validate the following destination configurations",
-                ));
+                return Err(invalid_destination());
             }
             Err(BucketVerificationError::Backend(err)) => {
                 return Err(verification_backend_error(&req.input.bucket, err));
@@ -170,11 +173,9 @@ pub(crate) async fn put_bucket_notification_configuration(
             &cfg,
         )
         .await
-        .map_err(|_| {
-            s3s::S3Error::with_message(
-                s3s::S3ErrorCode::InvalidArgument,
-                "Unable to validate the following destination configurations",
-            )
+        .map_err(|err| match err {
+            model::Error::InvalidArgument(_) => invalid_destination(),
+            other => crate::object::storage_error(other),
         })?;
         for rule in &mut cfg.function_configurations {
             rule.bucket_generation = Some(verified.bucket_generation.clone());
