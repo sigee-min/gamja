@@ -9,10 +9,10 @@ use crate::{
     MicroStoreShard, Pool,
     approval::{Owner, Runtime},
 };
+use contracts::storage_telemetry::StoreActivity;
 use model::Result;
 use volume::{
     MemoryTelemetry, Snapshot, Store, budget::MemoryLease, device::Stats, telemetry::Counters,
-    transaction::Activity,
 };
 
 /// Read-only point-in-time KV snapshot capability over a storage shard.
@@ -32,7 +32,7 @@ pub trait StoreTelemetryView: Send + Sync {
     fn nonblocking_probe_stats(&self) -> Result<Stats>;
     fn telemetry(&self) -> Counters;
     fn memory_telemetry(&self) -> MemoryTelemetry;
-    fn activity(&self) -> Activity;
+    fn activity(&self) -> StoreActivity;
     fn reusable_free_segments(&self) -> u64;
     fn reserve_memory(&self, bytes: usize) -> Result<MemoryLease>;
 }
@@ -84,7 +84,7 @@ impl StoreTelemetryView for Store {
         Store::memory_telemetry(self)
     }
 
-    fn activity(&self) -> Activity {
+    fn activity(&self) -> StoreActivity {
         Store::activity(self)
     }
 
@@ -148,7 +148,7 @@ macro_rules! forward_read_views {
                 StoreTelemetryView::memory_telemetry($target)
             }
 
-            fn activity(&$this) -> Activity {
+            fn activity(&$this) -> StoreActivity {
                 StoreTelemetryView::activity($target)
             }
 

@@ -11,6 +11,7 @@ use contracts::{
     security_shield::WormLockRecord,
     slab::SlabPort,
     storage::KvDurabilityPort,
+    storage_telemetry::StoreActivity,
 };
 use model::Result;
 use std::{
@@ -20,7 +21,7 @@ use std::{
 };
 use volume::{
     Limits, MemoryTelemetry, Snapshot, Store, Value, block_container::BlockContainer,
-    budget::MemoryLease, device::Stats, telemetry::Counters, transaction::Activity,
+    budget::MemoryLease, device::Stats, telemetry::Counters,
 };
 
 impl MicroStoreShard {
@@ -75,7 +76,7 @@ impl MicroStoreShard {
     }
 
     /// Return store activity counters.
-    pub fn activity(&self) -> Activity {
+    pub fn activity(&self) -> StoreActivity {
         StoreTelemetryView::activity(self)
     }
 

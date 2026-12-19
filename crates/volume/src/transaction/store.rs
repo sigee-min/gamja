@@ -33,15 +33,7 @@ pub struct Store {
     pub(crate) inner: Arc<Inner>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Activity {
-    pub transactions: usize,
-    pub journal_appends: usize,
-    pub journal_waiters: usize,
-    pub read_views: usize,
-    pub write_waiters: usize,
-    pub draining: bool,
-}
+pub use contracts::storage_telemetry::StoreActivity as Activity;
 
 impl Store {
     /// Raw-writer admission contention sentinels: transient `ResourceExhausted` texts that
@@ -80,12 +72,8 @@ impl Store {
     pub fn activity(&self) -> Activity {
         let Ok(state) = self.inner.lock_admission() else {
             return Activity {
-                transactions: 0,
-                journal_appends: 0,
-                journal_waiters: 0,
-                read_views: 0,
-                write_waiters: 0,
                 draining: true,
+                ..Activity::default()
             };
         };
         Activity {

@@ -2,12 +2,97 @@
 //! and `_gamja_ops` (`b"\x82ops/{1m,5m,1h}/..."`) rollups without blocking P0/P1 I/O.
 
 use crate::config::AgentConfig;
+use contracts::storage_telemetry::{IoTelemetryCounters, StoreActivity};
 use model::{Result, time::now_ms};
 use pool::{
     DownsampleReport, MicroStoreRouter, MicroStoreShard, TelemetryRingBuffer, TelemetryRollupStore,
     TelemetrySample,
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+
+/// Pure point-in-time shard telemetry counters before cross-shard reduction or formatting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::runtime) struct ShardTelemetrySample {
+    pub io: IoTelemetryCounters,
+    pub cache: volume::CacheTelemetry,
+    pub activity: StoreActivity,
+    pub reusable_free_segments: u64,
+    pub capacity_bytes: u64,
+    pub committed_bytes: u64,
+}
+
+/// Read one shard's telemetry snapshot without blocking writer locks.
+/// Uses `devices` verbatim when provided to preserve snapshot consistency; otherwise probes via
+/// `nonblocking_probe_stats()` and treats probe errors as missing device samples.
+pub(in crate::runtime) fn read_shard_sample(
+    shard: &MicroStoreShard,
+    devices: Option<&[volume::device::DeviceStats]>,
+    include_reusable: bool,
+) -> ShardTelemetrySample {
+    let owned = if devices.is_none() {
+        shard.nonblocking_probe_stats().ok().map(|s| s.devices)
+    } else {
+        None
+    };
+    let slice = devices.or(owned.as_deref()).unwrap_or(&[]);
+    let (capacity_bytes, committed_bytes) = slice.iter().fold((0u64, 0u64), |(cap, used), dev| {
+        (
+            cap.saturating_add(dev.capacity),
+            used.saturating_add(dev.committed_tail.min(dev.capacity)),
+        )
+    });
+    ShardTelemetrySample {
+        io: shard.telemetry().io,
+        cache: shard.memory_telemetry().cache,
+        activity: shard.activity(),
+        reusable_free_segments: if include_reusable {
+            shard.reusable_free_segments()
+        } else {
+            0
+        },
+        capacity_bytes,
+        committed_bytes,
+    }
+}
+
+/// Pure saturating reduction across shard snapshots.
+/// Preserves the first shard's `io.latency` histogram verbatim and ANDs `activity.draining`.
+pub(in crate::runtime) fn aggregate_shard_samples(
+    samples: &[ShardTelemetrySample],
+) -> ShardTelemetrySample {
+    let Some((first, rest)) = samples.split_first() else {
+        return ShardTelemetrySample::default();
+    };
+    let mut total = *first;
+    for s in rest {
+        let (ti, si) = (&mut total.io, &s.io);
+        ti.reads = ti.reads.saturating_add(si.reads);
+        ti.writes = ti.writes.saturating_add(si.writes);
+        ti.read_bytes = ti.read_bytes.saturating_add(si.read_bytes);
+        ti.write_bytes = ti.write_bytes.saturating_add(si.write_bytes);
+        ti.errors = ti.errors.saturating_add(si.errors);
+        let (tc, sc) = (&mut total.cache, &s.cache);
+        tc.small_entries = tc.small_entries.saturating_add(sc.small_entries);
+        tc.main_entries = tc.main_entries.saturating_add(sc.main_entries);
+        tc.ghost_entries = tc.ghost_entries.saturating_add(sc.ghost_entries);
+        tc.hits_total = tc.hits_total.saturating_add(sc.hits_total);
+        tc.misses_total = tc.misses_total.saturating_add(sc.misses_total);
+        tc.promotions_total = tc.promotions_total.saturating_add(sc.promotions_total);
+        let (ta, sa) = (&mut total.activity, &s.activity);
+        ta.transactions = ta.transactions.saturating_add(sa.transactions);
+        ta.journal_appends = ta.journal_appends.saturating_add(sa.journal_appends);
+        ta.journal_waiters = ta.journal_waiters.saturating_add(sa.journal_waiters);
+        ta.read_views = ta.read_views.saturating_add(sa.read_views);
+        ta.write_waiters = ta.write_waiters.saturating_add(sa.write_waiters);
+        ta.draining &= sa.draining;
+        total.reusable_free_segments = total
+            .reusable_free_segments
+            .saturating_add(s.reusable_free_segments);
+        total.capacity_bytes = total.capacity_bytes.saturating_add(s.capacity_bytes);
+        total.committed_bytes = total.committed_bytes.saturating_add(s.committed_bytes);
+    }
+    total
+}
 
 /// Non-blocking P2 telemetry engine wrapping `TelemetryRingBuffer` + `TelemetryRollupStore`,
 /// aggregating IO, memory, transaction, and disk capacity metrics strictly across `MicroStoreRouter` shards.
@@ -52,49 +137,30 @@ impl AgentTelemetryEngine {
 
     /// Deterministic sampling entry point at caller-provided `now_ms`.
     pub fn sample_at(&self, now_ms: u64) -> Result<DownsampleReport> {
-        let mut reads = 0u64;
-        let mut writes = 0u64;
-        let mut read_bytes = 0u64;
-        let mut write_bytes = 0u64;
-        let mut errors = 0u64;
+        let samples: Vec<ShardTelemetrySample> = self
+            .unique_shards()
+            .into_iter()
+            .map(|shard| read_shard_sample(&shard, None, false))
+            .collect();
+        let totals = aggregate_shard_samples(&samples);
         let mem_used_bytes = self.router.memory_budget().telemetry().used_bytes;
-        let mut cache_hits = 0u64;
-        let mut transactions = 0u64;
-        let mut disk_total_bytes = 0u64;
-        let mut disk_used_bytes = 0u64;
-
-        for shard in self.unique_shards() {
-            let io = shard.telemetry();
-            let mem = shard.memory_telemetry();
-            let activity = shard.activity();
-            reads = reads.saturating_add(io.reads);
-            writes = writes.saturating_add(io.writes);
-            read_bytes = read_bytes.saturating_add(io.read_bytes);
-            write_bytes = write_bytes.saturating_add(io.write_bytes);
-            errors = errors.saturating_add(io.errors);
-            cache_hits = cache_hits.saturating_add(mem.cache.hits_total);
-            transactions = transactions.saturating_add(activity.transactions as u64);
-            if let Ok(stats) = shard.nonblocking_probe_stats() {
-                for dev in stats.devices {
-                    disk_total_bytes = disk_total_bytes.saturating_add(dev.capacity);
-                    disk_used_bytes =
-                        disk_used_bytes.saturating_add(dev.committed_tail.min(dev.capacity));
-                }
-            }
-        }
-        let disk_available_bytes = disk_total_bytes.saturating_sub(disk_used_bytes);
+        let disk_available_bytes = totals.capacity_bytes.saturating_sub(totals.committed_bytes);
 
         let samples = [
-            TelemetrySample::point("agent.io.reads", now_ms, reads),
-            TelemetrySample::point("agent.io.writes", now_ms, writes),
-            TelemetrySample::point("agent.io.read_bytes", now_ms, read_bytes),
-            TelemetrySample::point("agent.io.write_bytes", now_ms, write_bytes),
-            TelemetrySample::point("agent.io.errors", now_ms, errors),
+            TelemetrySample::point("agent.io.reads", now_ms, totals.io.reads),
+            TelemetrySample::point("agent.io.writes", now_ms, totals.io.writes),
+            TelemetrySample::point("agent.io.read_bytes", now_ms, totals.io.read_bytes),
+            TelemetrySample::point("agent.io.write_bytes", now_ms, totals.io.write_bytes),
+            TelemetrySample::point("agent.io.errors", now_ms, totals.io.errors),
             TelemetrySample::point("agent.memory.used_bytes", now_ms, mem_used_bytes),
-            TelemetrySample::point("agent.memory.cache_hits", now_ms, cache_hits),
-            TelemetrySample::point("agent.store.transactions", now_ms, transactions),
-            TelemetrySample::point("agent.disk.total_bytes", now_ms, disk_total_bytes),
-            TelemetrySample::point("agent.disk.used_bytes", now_ms, disk_used_bytes),
+            TelemetrySample::point("agent.memory.cache_hits", now_ms, totals.cache.hits_total),
+            TelemetrySample::point(
+                "agent.store.transactions",
+                now_ms,
+                totals.activity.transactions as u64,
+            ),
+            TelemetrySample::point("agent.disk.total_bytes", now_ms, totals.capacity_bytes),
+            TelemetrySample::point("agent.disk.used_bytes", now_ms, totals.committed_bytes),
             TelemetrySample::point("agent.disk.available_bytes", now_ms, disk_available_bytes),
         ];
         for sample in samples {

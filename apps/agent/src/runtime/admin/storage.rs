@@ -1,9 +1,10 @@
 use super::AgentAdminService;
 use crate::config::encode_hex;
+use crate::runtime::telemetry::{aggregate_shard_samples, read_shard_sample};
 use contracts::agent::{
     AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome, DeviceOpRequest,
-    DeviceTelemetry, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters, MaintenanceKind,
-    NodeState, OnlineGcReport, OnlineGcRequest, StoreActivity,
+    DeviceTelemetry, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, OnlineGcReport,
+    OnlineGcRequest,
 };
 use model::{Error, Result};
 use std::path::Path;
@@ -27,69 +28,23 @@ impl AgentAdminService {
 
     fn build_telemetry_with_stats(&self, stats: volume::device::Stats) -> Result<AgentTelemetry> {
         let primary = self.microstore_router.primary_shard();
-        let mut mem = primary.memory_telemetry();
-        mem.budget = self.microstore_router.memory_budget().telemetry();
-        let mut activity = primary.activity();
-        let mut io_raw = primary.telemetry();
         let gc_snap = self.housekeeping.online_gc_snapshot();
-        let mut reusable_free = primary.reusable_free_segments();
         let repl_status = self.replication.as_ref().map(|r| r.status()).transpose()?;
 
-        let (devices, mut capacity_bytes, mut committed_bytes) =
-            collect_device_telemetry(stats.devices);
         let primary_id = primary.store_id();
+        let mut samples = vec![read_shard_sample(&primary, Some(&stats.devices), true)];
         for shard in self.microstore_router.shards().iter() {
-            if shard.store_id() == primary_id {
-                continue;
-            }
-            let s_io = shard.telemetry();
-            let s_mem = shard.memory_telemetry();
-            let s_act = shard.activity();
-            io_raw.reads = io_raw.reads.saturating_add(s_io.reads);
-            io_raw.writes = io_raw.writes.saturating_add(s_io.writes);
-            io_raw.read_bytes = io_raw.read_bytes.saturating_add(s_io.read_bytes);
-            io_raw.write_bytes = io_raw.write_bytes.saturating_add(s_io.write_bytes);
-            io_raw.errors = io_raw.errors.saturating_add(s_io.errors);
-            mem.cache.small_entries = mem
-                .cache
-                .small_entries
-                .saturating_add(s_mem.cache.small_entries);
-            mem.cache.main_entries = mem
-                .cache
-                .main_entries
-                .saturating_add(s_mem.cache.main_entries);
-            mem.cache.ghost_entries = mem
-                .cache
-                .ghost_entries
-                .saturating_add(s_mem.cache.ghost_entries);
-            mem.cache.hits_total = mem.cache.hits_total.saturating_add(s_mem.cache.hits_total);
-            mem.cache.misses_total = mem
-                .cache
-                .misses_total
-                .saturating_add(s_mem.cache.misses_total);
-            mem.cache.promotions_total = mem
-                .cache
-                .promotions_total
-                .saturating_add(s_mem.cache.promotions_total);
-            activity.transactions = activity.transactions.saturating_add(s_act.transactions);
-            activity.journal_appends = activity
-                .journal_appends
-                .saturating_add(s_act.journal_appends);
-            activity.journal_waiters = activity
-                .journal_waiters
-                .saturating_add(s_act.journal_waiters);
-            activity.read_views = activity.read_views.saturating_add(s_act.read_views);
-            activity.write_waiters = activity.write_waiters.saturating_add(s_act.write_waiters);
-            activity.draining &= s_act.draining;
-            reusable_free = reusable_free.saturating_add(shard.reusable_free_segments());
-            if let Ok(s_stats) = shard.nonblocking_probe_stats() {
-                for dev in s_stats.devices {
-                    capacity_bytes = capacity_bytes.saturating_add(dev.capacity);
-                    committed_bytes =
-                        committed_bytes.saturating_add(dev.committed_tail.min(dev.capacity));
-                }
+            if shard.store_id() != primary_id {
+                samples.push(read_shard_sample(shard, None, true));
             }
         }
+        let totals = aggregate_shard_samples(&samples);
+        let mem = volume::MemoryTelemetry {
+            budget: self.microstore_router.memory_budget().telemetry(),
+            cache: totals.cache,
+        };
+        let devices = collect_device_telemetry(stats.devices);
+
         let all_fenced = self.microstore_router.all_shards_fenced()
             || (self.microstore_router.shards().len() == 1 && stats.fenced)
             || repl_status.as_ref().is_some_and(|r| r.fenced);
@@ -103,6 +58,8 @@ impl AgentAdminService {
             current_state
         };
         let repl_view = self.resolve_replication_view(repl_status.as_ref());
+        let mut activity = totals.activity;
+        activity.draining |= node_state == NodeState::Draining;
 
         let status = AgentStatus {
             replica_id: self.replica_id,
@@ -120,38 +77,23 @@ impl AgentAdminService {
             uptime_secs: self.started.elapsed().as_secs(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             disk: build_disk_gc_stats(
-                capacity_bytes,
-                committed_bytes,
-                reusable_free,
+                totals.capacity_bytes,
+                totals.committed_bytes,
+                totals.reusable_free_segments,
                 stats.append_only,
                 &gc_snap,
             ),
             memory: build_elastic_memory_stats(&mem),
             replication: repl_status,
-            activity: StoreActivity {
-                transactions: activity.transactions,
-                journal_appends: activity.journal_appends,
-                journal_waiters: activity.journal_waiters,
-                read_views: activity.read_views,
-                write_waiters: activity.write_waiters,
-                draining: activity.draining || node_state == NodeState::Draining,
-            },
+            activity,
             rpc_addr: (**self.rpc_addr.load()).clone(),
             metrics_addr: self.metrics_addr.load().as_deref().cloned(),
             in_flight_maintenance: self.maintenance.snapshot(),
         };
-        let io = IoTelemetryCounters {
-            reads: io_raw.reads,
-            writes: io_raw.writes,
-            read_bytes: io_raw.read_bytes,
-            write_bytes: io_raw.write_bytes,
-            errors: io_raw.errors,
-            latency: io_raw.latency,
-        };
         Ok(AgentTelemetry {
             status,
             io_counter_epoch: self.io_counter_epoch,
-            io,
+            io: totals.io,
             devices,
             table: None,
         })
@@ -522,16 +464,10 @@ fn device_state_label(observed_capacity: u64, capacity: u64) -> &'static str {
     }
 }
 
-fn collect_device_telemetry(
-    raw_devices: Vec<volume::device::DeviceStats>,
-) -> (Vec<DeviceTelemetry>, u64, u64) {
-    let mut capacity_bytes = 0u64;
-    let mut committed_bytes = 0u64;
-    let mut devices = Vec::with_capacity(raw_devices.len());
-    for d in raw_devices {
-        capacity_bytes = capacity_bytes.saturating_add(d.capacity);
-        committed_bytes = committed_bytes.saturating_add(d.committed_tail.min(d.capacity));
-        devices.push(DeviceTelemetry {
+fn collect_device_telemetry(raw_devices: Vec<volume::device::DeviceStats>) -> Vec<DeviceTelemetry> {
+    raw_devices
+        .into_iter()
+        .map(|d| DeviceTelemetry {
             id: d.id,
             uuid: encode_hex(&d.uuid),
             path: Some(d.path.to_string_lossy().into_owned()),
@@ -544,9 +480,8 @@ fn collect_device_telemetry(
             pending_bytes: d.append_tail.saturating_sub(d.committed_tail),
             logical_sector_bytes: d.logical_sector,
             physical_sector_bytes: d.physical_sector,
-        });
-    }
-    (devices, capacity_bytes, committed_bytes)
+        })
+        .collect()
 }
 
 fn build_disk_gc_stats(
