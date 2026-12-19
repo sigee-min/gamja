@@ -30,7 +30,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getCatalog: vi.fn(),
     getUserUsage: vi.fn(),
     containerCommand: vi.fn(),
-    getBucketQuotaIlmSummary: vi.fn(),
     getUserEndpoints: vi.fn(),
   };
 });
@@ -134,7 +133,6 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
       objects: [{ key: 'readme.md', size: 256, modified_unix_seconds: 1_700_000_000, version: 'v1' }],
     });
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
-    vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({ bucket: 'ml-data', ilm_rules: [] });
     vi.mocked(api.listUserAutoRag)
       .mockResolvedValueOnce([BM25_STATUS, HYBRID_DLQ_STATUS])
       .mockResolvedValueOnce([

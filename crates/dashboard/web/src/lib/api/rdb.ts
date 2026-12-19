@@ -3,17 +3,10 @@ import type {
   DataSourceCollectionSchema,
   DataSourceContainer,
   DataSourcePageResult,
-  RdbConfigResponse,
   RdbSqlRunnerResult,
   RdbTargetInput,
 } from '../types/rdb';
-import { fetchJson, jsonPost, type RequestOptions } from './client';
-
-export const RDB_MAX_PAGE_LIMIT = 200;
-
-export function getRdbConfig(options?: RequestOptions): Promise<RdbConfigResponse> {
-  return fetchJson<RdbConfigResponse>('/console/api/user/rdb/config', options);
-}
+import { jsonPost, type RequestOptions } from './client';
 
 export async function listRdbContainers(
   target: RdbTargetInput,

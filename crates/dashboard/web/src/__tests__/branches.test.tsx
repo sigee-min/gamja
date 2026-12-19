@@ -4,12 +4,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BranchPanel } from '@/components/admin/BranchPanel';
 import { parseAsOfMs } from '@/lib/asOf';
 import { NotificationProvider } from '@/components/shared/notifications';
-import { TableItemDialogs } from '@/components/user/tables/TableItemDialogs';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import type { BranchRef, MergeReport } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
-import { FULL_CLUSTER_SNAPSHOT, SAMPLE_TABLE, LIVE_SYNC } from './fixtures';
+import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -25,15 +24,9 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getCatalog: vi.fn(),
     getUserUsage: vi.fn(),
     containerCommand: vi.fn(),
-    getBucketQuotaIlmSummary: vi.fn(),
     getUserTables: vi.fn(),
     getUserEndpoints: vi.fn(),
-    queryUserTableItems: vi.fn(),
     putUserTableItem: vi.fn(),
-    updateUserTableItem: vi.fn(),
-    deleteUserTableItem: vi.fn(),
-    userHybridSearchTable: vi.fn(),
-    userMultiVecSearchTable: vi.fn(),
     uploadFile: vi.fn(),
     uploadCommand: vi.fn(),
   };
@@ -726,43 +719,4 @@ describe('Branch as-of validation and creation', () => {
       as_of: { kind: 'timestamp_ms', value: 1_700_000_000_500 },
     });
   });
-
-  it.each(['put', 'update', 'delete'] as const)(
-    'blocks %s on an already-open table dialog after valid-to-invalid transition',
-    async (mode) => {
-      function dialog(options: { asOfMs: number } | null) {
-        return (
-          <TableItemDialogs
-            activeTable={SAMPLE_TABLE}
-            csrfToken="csrf-user"
-            locale="en"
-            branchRequestOptions={options}
-            editorOpen={mode !== 'delete'}
-            onEditorOpenChange={vi.fn()}
-            editorMode={mode === 'update' ? 'update' : 'put'}
-            editingItem={{ pk: 'doc#historical', sk: 'v1', body: 'before' }}
-            itemJson={mode === 'update' ? '{"body":"after"}' : '{"pk":"doc#historical","sk":"v1"}'}
-            onItemJsonChange={vi.fn()}
-            deleteTarget={mode === 'delete' ? { pk: 'doc#historical', sk: 'v1' } : null}
-            onDeleteTargetChange={vi.fn()}
-            onRunQuery={vi.fn().mockResolvedValue(undefined)}
-          />
-        );
-      }
-      const { rerender } = wrap(dialog({ asOfMs: 1700000000500 }));
-      const label =
-        mode === 'delete' ? 'Delete' : mode === 'update' ? 'Apply Patch' : 'Save Item';
-      expect(await screen.findByRole('button', { name: label })).toBeEnabled();
-
-      rerender(dialog(null));
-      const submit = screen.getByRole('button', { name: label });
-      expect(submit).toBeDisabled();
-      if (mode === 'delete') fireEvent.click(submit);
-      else fireEvent.submit(submit.closest('form')!);
-
-      expect(api.putUserTableItem).not.toHaveBeenCalled();
-      expect(api.updateUserTableItem).not.toHaveBeenCalled();
-      expect(api.deleteUserTableItem).not.toHaveBeenCalled();
-    },
-  );
 });

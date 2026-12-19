@@ -1,27 +1,12 @@
 import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
-import type {
-  ReadWriteChartPoint,
-  ReadWriteChartSeries,
-} from '@/components/admin/telemetry/ReadWriteDualChart';
-import type {
-  CapacityWaterfall,
-  ExtendedTelemetrySummary,
-  QosPipeStats,
-  WorkloadMix,
-} from '@/components/admin/types';
+import type { ReadWriteChartPoint, ReadWriteChartSeries } from '@/components/admin/telemetry/ReadWriteDualChart';
+import type { CapacityWaterfall, ExtendedTelemetrySummary, QosPipeStats, WorkloadMix } from '@/components/admin/types';
 import { percent } from '@/lib/format';
-import type {
-  ClusterSnapshot,
-  ClusterTelemetrySummary,
-  Snapshot,
-  TelemetrySample,
-} from '@/lib/types';
+import type { ClusterSnapshot, ClusterTelemetrySummary, Snapshot, TelemetrySample } from '@/lib/types';
 
 /**
- * Overview figures derived only from measured sources. A value that no source
- * reports is `null` (or an empty series) and the view renders it as "Not reported";
- * nothing here is estimated or synthesized. Fallbacks only choose between real
- * sources (telemetry bands → cluster telemetry → agents → node snapshot).
+ * Overview figures derived only from measured sources. Unreported values are `null`
+ * (or empty series) so the view renders "Not reported" without estimating or synthesizing.
  */
 export interface OverviewMetrics {
   totalCap: number | null;
@@ -46,7 +31,6 @@ export interface OverviewMetrics {
   vecQueries: number;
   vecRecall: number | null;
   rwSeries: ReadWriteChartSeries;
-  /** Recent measured points only; empty when fewer than two samples exist. */
   iopsSpark: number[];
   bwSpark: number[];
   latSpark: number[];
@@ -59,313 +43,40 @@ export interface OverviewMetrics {
 }
 
 const SPARK_POINTS = 16;
-
-function isPositive(v: number | null | undefined): v is number {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0;
-}
-
-function isFiniteNonNegative(v: number | null | undefined): v is number {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
-}
-
-function hasIopsMeasurement(sample: TelemetrySample): boolean {
-  return isFiniteNonNegative(sample.read_iops) || isFiniteNonNegative(sample.write_iops);
-}
-
-function latestIopsSample(samples: TelemetrySample[] = []): TelemetrySample | undefined {
-  for (let i = samples.length - 1; i >= 0; i--) {
-    if (hasIopsMeasurement(samples[i])) return samples[i];
-  }
-  return undefined;
-}
-
-function mapSamplesToPoints(samples: TelemetrySample[]): ReadWriteChartPoint[] {
-  return samples
-    .filter(hasIopsMeasurement)
-    .map((s) => ({
-      ts_ms: s.at_ms,
-      read_bps: null,
-      write_bps: null,
-      read_iops: isFiniteNonNegative(s.read_iops) ? s.read_iops : 0,
-      write_iops: isFiniteNonNegative(s.write_iops) ? s.write_iops : 0,
-    }));
-}
-
-/** First strictly positive candidate (denominators, latency), or `null` when unavailable. */
-function firstPositive(...candidates: Array<number | null | undefined>): number | null {
-  for (const v of candidates) {
-    if (isPositive(v)) return v;
-  }
-  return null;
-}
-
-/** First finite non-negative measurement (preserving `0`), or `null` when all sources are absent. */
-function firstFiniteNonNegative(...candidates: Array<number | null | undefined>): number | null {
-  for (const v of candidates) {
-    if (isFiniteNonNegative(v)) return v === 0 ? 0 : v;
-  }
-  return null;
-}
-
-/** Prefer a complete directional total over an incomplete wire rollup. */
-function totalRate(
-  read: number | null,
-  write: number | null,
-  rollup: number | undefined,
-): number | null {
+const isPos = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+const isNonNeg = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const hasIops = (s: TelemetrySample) => isNonNeg(s.read_iops) || isNonNeg(s.write_iops);
+const firstPos = (...xs: Array<number | null | undefined>) => xs.find(isPos) ?? null;
+const firstNonNeg = (...xs: Array<number | null | undefined>) => {
+  const v = xs.find(isNonNeg);
+  return v === undefined ? null : v === 0 ? 0 : v;
+};
+const spark = (values: number[]) => (values.length >= 2 ? values : []);
+const avg = (xs: number[]) => (xs.length > 0 ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+const mapPoints = (samples: TelemetrySample[]): ReadWriteChartPoint[] =>
+  samples.filter(hasIops).map((s) => ({
+    ts_ms: s.at_ms,
+    read_bps: null,
+    write_bps: null,
+    read_iops: isNonNeg(s.read_iops) ? s.read_iops : 0,
+    write_iops: isNonNeg(s.write_iops) ? s.write_iops : 0,
+  }));
+const totalRate = (read: number | null, write: number | null, rollup: number | undefined) => {
   const combined = read !== null || write !== null ? (read ?? 0) + (write ?? 0) : null;
-  return firstFiniteNonNegative(
-    read !== null && write !== null ? combined : null,
-    firstPositive(rollup),
-    combined,
-  );
-}
-
-function sumOrNull<T>(
-  items: readonly T[] | undefined,
-  pick: (item: T) => number | null | undefined,
-): number | null {
-  if (!items || items.length === 0) return null;
+  return firstNonNeg(read !== null && write !== null ? combined : null, firstPos(rollup), combined);
+};
+function sumOrNull<T>(items: readonly T[] | undefined, pick: (item: T) => number | null | undefined): number | null {
+  if (!items?.length) return null;
   let total = 0;
   let count = 0;
   for (const item of items) {
     const v = pick(item);
-    if (isFiniteNonNegative(v)) {
+    if (isNonNeg(v)) {
       total += v;
       count += 1;
     }
   }
   return count > 0 && Number.isFinite(total) ? total : null;
-}
-
-/** A sparkline needs at least two points in its bounded window. */
-function spark(values: number[]): number[] {
-  return values.length >= 2 ? values : [];
-}
-
-function computeCapacityMetrics(
-  snapshot: ClusterSnapshot,
-  ext: ExtendedTelemetrySummary | null,
-  nodeSnap: Snapshot | null,
-) {
-  const bandWaterfall = ext?.capacity_waterfall ?? snapshot.capacity_waterfall;
-  const agentTotalCap = sumOrNull(snapshot.agents, (a) => a.disk.capacity_bytes);
-  const totalCap = firstPositive(
-    ext?.total_capacity_bytes,
-    agentTotalCap,
-    nodeSnap?.volume.capacity_bytes,
-  );
-  // Used capacity is paired with sources that report positive total capacity; measured 0 is preserved.
-  const usedCap =
-    totalCap === null
-      ? null
-      : firstFiniteNonNegative(
-          isPositive(ext?.total_capacity_bytes) ? ext?.used_capacity_bytes : null,
-          isPositive(agentTotalCap)
-            ? sumOrNull(snapshot.agents, (a) => a.disk.committed_bytes)
-            : null,
-          isPositive(nodeSnap?.volume.capacity_bytes) ? nodeSnap?.volume.committed_bytes : null,
-        );
-  const capPct = totalCap !== null && usedCap !== null ? percent(usedCap, totalCap) : null;
-
-  const analysis = nodeSnap?.analysis;
-  const compRatio =
-    nodeSnap?.performance.compression_ratio ??
-    (analysis && analysis.stored_payload_bytes > 0
-      ? analysis.unique_logical_bytes / analysis.stored_payload_bytes
-      : null);
-  const dedupRatio =
-    nodeSnap?.performance.dedup_ratio ??
-    (analysis && analysis.unique_logical_bytes > 0
-      ? analysis.referenced_logical_bytes / analysis.unique_logical_bytes
-      : null);
-
-  const logicalCap = firstPositive(
-    bandWaterfall?.logical,
-    analysis?.referenced_logical_bytes,
-    nodeSnap?.storage_usage_summary?.total_logical_bytes,
-  );
-
-  let waterfall: CapacityWaterfall | null = null;
-  if (bandWaterfall && bandWaterfall.logical > 0) {
-    waterfall = bandWaterfall;
-  } else if (
-    analysis &&
-    analysis.referenced_logical_bytes > 0 &&
-    analysis.unique_logical_bytes > 0 &&
-    analysis.stored_payload_bytes > 0 &&
-    usedCap !== null &&
-    usedCap > 0
-  ) {
-    waterfall = {
-      logical: analysis.referenced_logical_bytes,
-      fastcdc: analysis.unique_logical_bytes,
-      zstd: analysis.stored_payload_bytes,
-      physical: usedCap,
-    };
-  }
-
-  return { totalCap, usedCap, capPct, compRatio, dedupRatio, logicalCap, waterfall };
-}
-
-function computeThroughputAndLatency(
-  snapshot: ClusterSnapshot,
-  ext: ExtendedTelemetrySummary | null,
-  nodeSnap: Snapshot | null,
-) {
-  const bandP99 = ext?.p99_ms ?? snapshot.p99_ms;
-  const bandP50 = ext?.p50_ms ?? snapshot.p50_ms;
-  const bandRwSeries = [ext?.read_write_series, snapshot.read_write_series].find(
-    (series) =>
-      series &&
-      (series['15m'].length > 0 || series['1h'].length > 0 || series['6h'].length > 0),
-  );
-
-  const rwSeries: ReadWriteChartSeries = bandRwSeries ?? {
-    '15m': mapSamplesToPoints(nodeSnap?.history ?? []),
-    '1h': mapSamplesToPoints(nodeSnap?.history_hour ?? []),
-    '6h': mapSamplesToPoints(nodeSnap?.history_six_hours ?? []),
-  };
-  const latestRwPoint =
-    bandRwSeries?.['15m'].at(-1) ?? bandRwSeries?.['1h'].at(-1) ?? bandRwSeries?.['6h'].at(-1);
-  // Keep the original nullable measurements for KPI selection: chart points fill missing IOPS
-  // directions with zero for plotting, but that does not make them measured idle rates.
-  const latestHistorySample =
-    latestRwPoint === undefined
-      ? (latestIopsSample(nodeSnap?.history) ??
-        latestIopsSample(nodeSnap?.history_hour) ??
-        latestIopsSample(nodeSnap?.history_six_hours))
-      : undefined;
-
-  // Rollup rate fields are non-nullable on the wire. Both the provider-derived
-  // summary and the controller can populate zeros without measuring those rates.
-  // Neither node presence nor unrelated samples establish rate availability.
-  // Only non-default rollup rates are candidates; nullable snapshot performance
-  // and reported time-series points can also supply measured zero rates.
-  const readIops = firstFiniteNonNegative(
-    firstPositive(sumOrNull(ext?.nodes, (n) => n.iops_read)),
-    nodeSnap?.performance.read_iops,
-    latestRwPoint?.read_iops,
-    latestHistorySample?.read_iops,
-  );
-  const writeIops = firstFiniteNonNegative(
-    firstPositive(sumOrNull(ext?.nodes, (n) => n.iops_write)),
-    nodeSnap?.performance.write_iops,
-    latestRwPoint?.write_iops,
-    latestHistorySample?.write_iops,
-  );
-  // Totals must include the selected directional fallbacks, not the incomplete
-  // wire rollup (e.g. controller write IOPS with a default-zero read rate).
-  const totalIops = totalRate(readIops, writeIops, ext?.total_iops);
-
-  const readBps = firstFiniteNonNegative(
-    firstPositive(sumOrNull(ext?.nodes, (n) => n.throughput_read_bps)),
-    nodeSnap?.performance.read_bytes_per_second,
-    latestRwPoint?.read_bps,
-  );
-  const writeBps = firstFiniteNonNegative(
-    firstPositive(sumOrNull(ext?.nodes, (n) => n.throughput_write_bps)),
-    nodeSnap?.performance.write_bytes_per_second,
-    latestRwPoint?.write_bps,
-  );
-  const totalBps = totalRate(readBps, writeBps, ext?.total_bandwidth_bps);
-
-  const agentP99s = snapshot.agents.map((a) => a.p99_ms).filter(isPositive);
-  const agentP50s = snapshot.agents.map((a) => a.p50_ms).filter(isPositive);
-
-  const p99Ms = firstPositive(
-    bandP99,
-    ext?.p99_latency_us ? ext.p99_latency_us / 1000 : null,
-    agentP99s.length > 0 ? Math.max(...agentP99s) : null,
-    nodeSnap?.performance.p99_ms,
-  );
-  const p50Ms = firstPositive(
-    bandP50,
-    agentP50s.length > 0 ? agentP50s.reduce((a, b) => a + b, 0) / agentP50s.length : null,
-    nodeSnap?.performance.p50_ms,
-  );
-
-  const qos: QosPipeStats | null = ext?.qos_pipe ?? snapshot.qos_pipe ?? null;
-
-  return {
-    readIops,
-    writeIops,
-    totalIops,
-    readBps,
-    writeBps,
-    totalBps,
-    p50Ms,
-    p99Ms,
-    qos,
-    rwSeries,
-  };
-}
-
-function computeMemoryAndMaintenance(
-  snapshot: ClusterSnapshot,
-  ext: ExtendedTelemetrySummary | null,
-  nodeSnap: Snapshot | null,
-) {
-  const bandElastic = ext?.elastic_memory ?? snapshot.elastic_memory;
-  const bandWorkloadMix = ext?.workload_mix ?? snapshot.workload_mix;
-
-  const s3Hits = snapshot.agents.reduce((acc, a) => acc + a.memory.s3_fifo_hits_total, 0);
-  const s3Misses = snapshot.agents.reduce((acc, a) => acc + a.memory.s3_fifo_misses_total, 0);
-  const s3HitRate = s3Hits + s3Misses > 0 ? (s3Hits / (s3Hits + s3Misses)) * 100 : null;
-
-  const agentMemBudget = sumOrNull(snapshot.agents, (a) => a.memory.budget_bytes);
-  const memBudget = firstPositive(
-    bandElastic?.budget,
-    agentMemBudget,
-    nodeSnap?.memory.budget_bytes,
-  );
-  const memUsed =
-    memBudget === null
-      ? null
-      : firstFiniteNonNegative(
-          isPositive(bandElastic?.budget) ? bandElastic?.used : null,
-          isPositive(agentMemBudget)
-            ? sumOrNull(snapshot.agents, (a) => a.memory.used_bytes)
-            : null,
-          isPositive(nodeSnap?.memory.budget_bytes) ? nodeSnap?.memory.accounted_bytes : null,
-        );
-  const memPct = memBudget !== null && memUsed !== null ? percent(memUsed, memBudget) : null;
-
-  const tm = snapshot.table_telemetry;
-  const vecQueries =
-    tm?.vector_queries_total ??
-    snapshot.tables.reduce((acc, tbl) => acc + (tbl.metrics.vector_queries_total ?? 0), 0);
-  const vecRecall = tm?.vector_recall_ratio ?? null;
-
-  const leasePressures = snapshot.agents
-    .map((a) => a.memory_lease?.pressure_pct)
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-  const deltaOverlayPct =
-    ext?.delta_overlay_pressure_pct ??
-    snapshot.delta_overlay_pressure_pct ??
-    (leasePressures.length > 0
-      ? Math.min(100, leasePressures.reduce((a, b) => a + b, 0) / leasePressures.length)
-      : null);
-
-  const scrubPct = ext?.scrub_pct ?? snapshot.scrub_pct ?? null;
-
-  const workloadMix: WorkloadMix | null =
-    bandWorkloadMix &&
-    bandWorkloadMix.s3 + bandWorkloadMix.table + bandWorkloadMix.csi + bandWorkloadMix.oci_nfs > 0
-      ? bandWorkloadMix
-      : null;
-
-  return {
-    s3HitRate,
-    memBudget,
-    memUsed,
-    memPct,
-    vecQueries,
-    vecRecall,
-    deltaOverlayPct,
-    scrubPct,
-    workloadMix,
-  };
 }
 
 export function computeOverviewMetrics(
@@ -374,39 +85,97 @@ export function computeOverviewMetrics(
   nodeSnap: Snapshot | null,
 ): OverviewMetrics {
   const ext = telemetry as ExtendedTelemetrySummary | null;
-  const capacity = computeCapacityMetrics(snapshot, ext, nodeSnap);
-  const perf = computeThroughputAndLatency(snapshot, ext, nodeSnap);
-  const mem = computeMemoryAndMaintenance(snapshot, ext, nodeSnap);
+  const agents = snapshot.agents;
+  const analysis = nodeSnap?.analysis;
+  const bandWaterfall = ext?.capacity_waterfall ?? snapshot.capacity_waterfall;
+  const agentTotalCap = sumOrNull(agents, (a) => a.disk.capacity_bytes);
+  const totalCap = firstPos(ext?.total_capacity_bytes, agentTotalCap, nodeSnap?.volume.capacity_bytes);
+  const usedCap = totalCap === null
+    ? null
+    : firstNonNeg(
+        isPos(ext?.total_capacity_bytes) ? ext?.used_capacity_bytes : null,
+        isPos(agentTotalCap) ? sumOrNull(agents, (a) => a.disk.committed_bytes) : null,
+        isPos(nodeSnap?.volume.capacity_bytes) ? nodeSnap?.volume.committed_bytes : null,
+      );
+  const waterfall: CapacityWaterfall | null =
+    bandWaterfall && bandWaterfall.logical > 0
+      ? bandWaterfall
+      : analysis && analysis.referenced_logical_bytes > 0 && analysis.unique_logical_bytes > 0 && analysis.stored_payload_bytes > 0 && isPos(usedCap)
+        ? { logical: analysis.referenced_logical_bytes, fastcdc: analysis.unique_logical_bytes, zstd: analysis.stored_payload_bytes, physical: usedCap }
+        : null;
 
-  // Only project the shared recent window; the full history is kept for the chart.
-  const recentPoints = perf.rwSeries['15m'].slice(-SPARK_POINTS);
-  const iopsSpark = spark(recentPoints.map((p) => p.read_iops + p.write_iops));
-  const bwSpark = spark(
-    recentPoints
-      .filter((p) => isFiniteNonNegative(p.read_bps) || isFiniteNonNegative(p.write_bps))
-      .map((p) => (p.read_bps ?? 0) + (p.write_bps ?? 0)),
+  const bandRw = [ext?.read_write_series, snapshot.read_write_series].find(
+    (s) => s && (s['15m'].length > 0 || s['1h'].length > 0 || s['6h'].length > 0),
   );
-  const latSpark = spark(
-    (nodeSnap?.history ?? [])
-      .map((h) => h.p99_ms)
-      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-      .slice(-SPARK_POINTS),
-  );
+  const rwSeries: ReadWriteChartSeries = bandRw ?? {
+    '15m': mapPoints(nodeSnap?.history ?? []),
+    '1h': mapPoints(nodeSnap?.history_hour ?? []),
+    '6h': mapPoints(nodeSnap?.history_six_hours ?? []),
+  };
+  const latestRw = bandRw?.['15m'].at(-1) ?? bandRw?.['1h'].at(-1) ?? bandRw?.['6h'].at(-1);
+  // Keep raw nullable history samples for KPI selection so chart zero-fill does not look like measured idle rates.
+  const latestHist = latestRw === undefined
+    ? ([nodeSnap?.history, nodeSnap?.history_hour, nodeSnap?.history_six_hours]
+        .map((xs) => [...(xs ?? [])].reverse().find(hasIops))
+        .find(Boolean))
+    : undefined;
 
+  // Rollup rates are non-nullable on the wire and may default to 0 without measuring; only positive rollups count.
+  const readIops = firstNonNeg(firstPos(sumOrNull(ext?.nodes, (n) => n.iops_read)), nodeSnap?.performance.read_iops, latestRw?.read_iops, latestHist?.read_iops);
+  const writeIops = firstNonNeg(firstPos(sumOrNull(ext?.nodes, (n) => n.iops_write)), nodeSnap?.performance.write_iops, latestRw?.write_iops, latestHist?.write_iops);
+  const readBps = firstNonNeg(firstPos(sumOrNull(ext?.nodes, (n) => n.throughput_read_bps)), nodeSnap?.performance.read_bytes_per_second, latestRw?.read_bps);
+  const writeBps = firstNonNeg(firstPos(sumOrNull(ext?.nodes, (n) => n.throughput_write_bps)), nodeSnap?.performance.write_bytes_per_second, latestRw?.write_bps);
+
+  const agentP99s = agents.map((a) => a.p99_ms).filter(isPos);
+  const s3Hits = agents.reduce((acc, a) => acc + a.memory.s3_fifo_hits_total, 0);
+  const s3Misses = agents.reduce((acc, a) => acc + a.memory.s3_fifo_misses_total, 0);
+  const bandElastic = ext?.elastic_memory ?? snapshot.elastic_memory;
+  const agentMemBudget = sumOrNull(agents, (a) => a.memory.budget_bytes);
+  const memBudget = firstPos(bandElastic?.budget, agentMemBudget, nodeSnap?.memory.budget_bytes);
+  const memUsed = memBudget === null
+    ? null
+    : firstNonNeg(
+        isPos(bandElastic?.budget) ? bandElastic?.used : null,
+        isPos(agentMemBudget) ? sumOrNull(agents, (a) => a.memory.used_bytes) : null,
+        isPos(nodeSnap?.memory.budget_bytes) ? nodeSnap?.memory.accounted_bytes : null,
+      );
+  const leasePressures = agents.map((a) => a.memory_lease?.pressure_pct).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  const avgLease = avg(leasePressures);
+  const bandMix = ext?.workload_mix ?? snapshot.workload_mix;
   const bandHistogram = ext?.latency_histogram ?? snapshot.latency_histogram;
-  const histogram = bandHistogram && bandHistogram.some((v) => v > 0) ? bandHistogram : null;
-
-  const bandMicroStores = ext?.micro_stores ?? snapshot.micro_stores;
-  const heatmapSlots = buildHeatmapSlots(bandMicroStores ?? [], snapshot.agents);
+  const recent = rwSeries['15m'].slice(-SPARK_POINTS);
 
   return {
-    ...capacity,
-    ...perf,
-    ...mem,
-    iopsSpark,
-    bwSpark,
-    latSpark,
-    histogram,
-    heatmapSlots,
+    totalCap,
+    usedCap,
+    capPct: totalCap !== null && usedCap !== null ? percent(usedCap, totalCap) : null,
+    compRatio: nodeSnap?.performance.compression_ratio ?? (analysis && analysis.stored_payload_bytes > 0 ? analysis.unique_logical_bytes / analysis.stored_payload_bytes : null),
+    dedupRatio: nodeSnap?.performance.dedup_ratio ?? (analysis && analysis.unique_logical_bytes > 0 ? analysis.referenced_logical_bytes / analysis.unique_logical_bytes : null),
+    logicalCap: firstPos(bandWaterfall?.logical, analysis?.referenced_logical_bytes, nodeSnap?.storage_usage_summary?.total_logical_bytes),
+    readIops,
+    writeIops,
+    totalIops: totalRate(readIops, writeIops, ext?.total_iops),
+    readBps,
+    writeBps,
+    totalBps: totalRate(readBps, writeBps, ext?.total_bandwidth_bps),
+    p50Ms: firstPos(ext?.p50_ms ?? snapshot.p50_ms, avg(agents.map((a) => a.p50_ms).filter(isPos)), nodeSnap?.performance.p50_ms),
+    p99Ms: firstPos(ext?.p99_ms ?? snapshot.p99_ms, ext?.p99_latency_us ? ext.p99_latency_us / 1000 : null, agentP99s.length > 0 ? Math.max(...agentP99s) : null, nodeSnap?.performance.p99_ms),
+    qos: ext?.qos_pipe ?? snapshot.qos_pipe ?? null,
+    s3HitRate: s3Hits + s3Misses > 0 ? (s3Hits / (s3Hits + s3Misses)) * 100 : null,
+    memBudget,
+    memUsed,
+    memPct: memBudget !== null && memUsed !== null ? percent(memUsed, memBudget) : null,
+    vecQueries: snapshot.table_telemetry?.vector_queries_total ?? snapshot.tables.reduce((acc, tbl) => acc + (tbl.metrics.vector_queries_total ?? 0), 0),
+    vecRecall: snapshot.table_telemetry?.vector_recall_ratio ?? null,
+    rwSeries,
+    iopsSpark: spark(recent.map((p) => p.read_iops + p.write_iops)),
+    bwSpark: spark(recent.filter((p) => isNonNeg(p.read_bps) || isNonNeg(p.write_bps)).map((p) => (p.read_bps ?? 0) + (p.write_bps ?? 0))),
+    latSpark: spark((nodeSnap?.history ?? []).map((h) => h.p99_ms).filter((v): v is number => typeof v === 'number' && Number.isFinite(v)).slice(-SPARK_POINTS)),
+    histogram: bandHistogram?.some((v) => v > 0) ? bandHistogram : null,
+    heatmapSlots: buildHeatmapSlots(ext?.micro_stores ?? snapshot.micro_stores ?? [], agents),
+    waterfall,
+    deltaOverlayPct: ext?.delta_overlay_pressure_pct ?? snapshot.delta_overlay_pressure_pct ?? (avgLease !== null ? Math.min(100, avgLease) : null),
+    scrubPct: ext?.scrub_pct ?? snapshot.scrub_pct ?? null,
+    workloadMix: bandMix && bandMix.s3 + bandMix.table + bandMix.csi + bandMix.oci_nfs > 0 ? bandMix : null,
   };
 }

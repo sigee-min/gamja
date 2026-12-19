@@ -1,42 +1,29 @@
-import { putUserTableItem } from '@/lib/api/tables';
 import { useState } from 'react';
+import { RdbSqlRunnerPanel } from '@/components/user/rdb/RdbSqlRunnerPanel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import {
-  Sheet,
-  SheetBody,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet';
+import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
 import { buildBranchHeaders, jsonPost, toError } from '@/lib/api/client';
 import { runRdbSqlQuery } from '@/lib/api/rdb';
+import { putUserTableItem } from '@/lib/api/tables';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
-import { RdbSqlRunnerPanel } from '@/components/user/rdb/RdbSqlRunnerPanel';
 import { BrowserError } from './BrowserError';
 import { CellValue, formatCellValue } from './Cell';
-import { page, itemRequest, type Selection, type Cell, type Page } from './source';
+import { itemRequest, page, type Cell, type Page, type Selection } from './source';
 
 function Sql({ selection: { source, collection } }: { selection: Selection }) {
   const [sql, setSql] = useState('');
   const [result, setResult] = useState<RdbSqlRunnerResult | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [running, setRunning] = useState(false);
-  const database = collection.container_id;
   async function run() {
     setRunning(true);
     setError(null);
     setResult(null);
     try {
-      setResult(
-        await runRdbSqlQuery(
-          { ...source.target!, database, schema: collection.namespace, sql },
-          source.csrf,
-        ),
-      );
+      setResult(await runRdbSqlQuery({ ...source.target!, database: collection.container_id, schema: collection.namespace, sql }, source.csrf));
     } catch (e) {
       setError(toError(e));
     } finally {
@@ -46,48 +33,30 @@ function Sql({ selection: { source, collection } }: { selection: Selection }) {
   return (
     <details>
       <summary className="cursor-pointer">Read-only SQL</summary>
-      <RdbSqlRunnerPanel
-        database={database}
-        sql={sql}
-        result={result}
-        running={running}
-        error={error}
-        onChangeSql={setSql}
-        onRun={run}
-      />
+      <RdbSqlRunnerPanel database={collection.container_id} sql={sql} result={result} running={running} error={error} onChangeSql={setSql} onRun={run} />
     </details>
   );
 }
 
 export function Grid({ selection }: { selection: Selection }) {
-  const {
-    source: { service },
-    collection: c,
-  } = selection;
+  const { source: { service }, collection: c } = selection;
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState('');
   const [hidden, hide] = useState<string[]>([]);
   const [selected, select] = useState<Cell[]>();
-  const {
-    data,
-    error,
-    refreshing,
-    navigation: nav,
-    reload,
-  } = useCursorPage(query, (cursor, signal) => page(selection, query, cursor, signal), [query]);
+  const { data, error, refreshing, navigation: nav, reload } = useCursorPage(
+    query,
+    (cursor, signal) => page(selection, query, cursor, signal),
+    [query],
+  );
   const fields = data?.schema.fields ?? [];
   const visible = fields.map((f, i) => ({ ...f, i })).filter((f) => !hidden.includes(f.name));
-  const rows = data?.rows.filter(
-    (row) =>
-      !filter ||
-      row.some((cell) => formatCellValue(cell).toLowerCase().includes(filter.toLowerCase())),
-  );
+  const needle = filter.toLowerCase();
+  const rows = data?.rows.filter((row) => !needle || row.some((cell) => formatCellValue(cell).toLowerCase().includes(needle)));
   const keyLabel = service === 'KV' ? 'MATCH pattern' : 'Partition key';
   return (
     <div className="min-w-0 space-y-3 rounded-xl border border-line bg-surface p-4">
-      <h2 className="break-all font-semibold">
-        {[service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ')}
-      </h2>
+      <h2 className="break-all font-semibold">{[service, c.container_id, c.namespace, c.name].filter(Boolean).join(' / ')}</h2>
       {service === 'RDB' && <Sql selection={selection} />}
       {['Table', 'Vector', 'KV'].includes(service) && (
         <form
@@ -102,18 +71,12 @@ export function Grid({ selection }: { selection: Selection }) {
             setQuery(next);
           }}
         >
-          <Input name="query" aria-label={keyLabel} placeholder={keyLabel + ' (blank to scan)'} />
+          <Input name="query" aria-label={keyLabel} placeholder={`${keyLabel} (blank to scan)`} />
           <Button type="submit">{service === 'KV' ? 'Scan' : 'Query / Scan'}</Button>
         </form>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        <Input
-          className="min-w-32 flex-1"
-          aria-label="Filter this page"
-          placeholder="Filter this page"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
+        <Input className="min-w-32 flex-1" aria-label="Filter this page" placeholder="Filter this page" value={filter} onChange={(e) => setFilter(e.target.value)} />
         <details className="relative">
           <summary className="cursor-pointer">Columns</summary>
           <div className="absolute right-0 z-10 max-h-60 overflow-auto rounded border border-line bg-surface p-3 shadow-md">
@@ -123,20 +86,13 @@ export function Grid({ selection }: { selection: Selection }) {
                   type="checkbox"
                   checked={!hidden.includes(f.name)}
                   disabled={visible.length === 1 && !hidden.includes(f.name)}
-                  onChange={(e) =>
-                    hide(
-                      e.target.checked ? hidden.filter((x) => x !== f.name) : [...hidden, f.name],
-                    )
-                  }
-                />{' '}
-                {f.name}
+                  onChange={(e) => hide(e.target.checked ? hidden.filter((x) => x !== f.name) : [...hidden, f.name])}
+                />{' '}{f.name}
               </label>
             ))}
           </div>
         </details>
-        <Button size="sm" onClick={() => void reload()} loading={refreshing}>
-          Refresh
-        </Button>
+        <Button size="sm" onClick={() => void reload()} loading={refreshing}>Refresh</Button>
       </div>
       {error && <BrowserError error={error} />}
       {error && data && <p>Showing the last successful page.</p>}
@@ -149,67 +105,35 @@ export function Grid({ selection }: { selection: Selection }) {
               <tr>
                 <th className="p-2">Item</th>
                 {visible.map((f) => (
-                  <th key={f.name} className="p-2">
-                    {f.name}
-                    <span className="block font-normal text-muted">{f.data_type}</span>
-                  </th>
+                  <th key={f.name} className="p-2">{f.name}<span className="block font-normal text-muted">{f.data_type}</span></th>
                 ))}
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {rows?.map((row, i) => (
                 <tr key={i} className="hover:bg-soft">
-                  <td>
-                    <Button size="sm" variant="ghost" onClick={() => select(row)}>
-                      View
-                    </Button>
-                  </td>
+                  <td><Button size="sm" variant="ghost" onClick={() => select(row)}>View</Button></td>
                   {visible.map(({ name, i }) => (
-                    <td key={name} className="max-w-72 truncate p-2">
-                      <CellValue value={row[i]} />
-                    </td>
+                    <td key={name} className="max-w-72 truncate p-2"><CellValue value={row[i]} /></td>
                   ))}
                 </tr>
               ))}
             </tbody>
           </table>
-          {!rows?.length && data.schema.paging_supported && (
-            <p className="p-4 text-muted">No matching rows on this page.</p>
-          )}
+          {!rows?.length && data.schema.paging_supported && <p className="p-4 text-muted">No matching rows on this page.</p>}
         </div>
       )}
       <div className="flex items-center justify-end gap-2">
-        <Button size="sm" disabled={!nav.hasPrevious} onClick={nav.previous}>
-          Previous
-        </Button>
+        <Button size="sm" disabled={!nav.hasPrevious} onClick={nav.previous}>Previous</Button>
         Page {nav.page}
-        <Button size="sm" disabled={!nav.canAdvance} onClick={nav.next}>
-          Next
-        </Button>
+        <Button size="sm" disabled={!nav.canAdvance} onClick={nav.next}>Next</Button>
       </div>
-      {selected && (
-        <Detail
-          selection={selection}
-          row={selected}
-          fields={fields}
-          saved={() => {
-            select(undefined);
-            void reload();
-          }}
-          close={() => select(undefined)}
-        />
-      )}
+      {selected && <Detail selection={selection} row={selected} fields={fields} saved={() => { select(undefined); void reload(); }} close={() => select(undefined)} />}
     </div>
   );
 }
 
-function Detail({
-  selection,
-  row,
-  fields,
-  close,
-  saved,
-}: {
+function Detail({ selection, row, fields, close, saved }: {
   selection: Selection;
   row: Cell[];
   fields: Page['schema']['fields'];
@@ -220,53 +144,28 @@ function Detail({
   const [message, setMessage] = useState('');
   const { url, body } = itemRequest(selection, fields, row, cursor);
   const { data, error, refreshing } = useResource(
-    ({ signal }) =>
-      jsonPost<{ item: Cell[] | null }>(url, body, selection.source.csrf, {
-        signal,
-        timeoutMs: 16000,
-        branchName: selection.source.branchName,
-      }),
+    ({ signal }) => jsonPost<{ item: Cell[] | null }>(url, body, selection.source.csrf, { signal, timeoutMs: 16000, branchName: selection.source.branchName }),
     [cursor],
     { key: cursor },
   );
   const kv = selection.source.service === 'KV';
-  const names = kv
-    ? ['type', 'ttl_ms', 'values', 'next_cursor', 'truncated']
-    : fields.map((f) => f.name);
+  const names = kv ? ['type', 'ttl_ms', 'values', 'next_cursor', 'truncated'] : fields.map((f) => f.name);
   const next = kv && data?.item?.[3];
-  const item =
-    data?.item &&
-    Object.fromEntries(
-      data.item.map((cell, i) => [names[i], cell.type === 'null' ? null : cell.value]),
-    );
+  const item = data?.item && Object.fromEntries(data.item.map((cell, i) => [names[i], cell.type === 'null' ? null : cell.value]));
   if (kv && item) item.key = row[0];
   const json = JSON.stringify(item, null, 2);
-  const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
-  const cli =
-    'curl -H ' +
-    Object.entries(buildBranchHeaders(selection.source.branchName))
-      .map(([name, value]) => quote(`${name}: ${value}`) + ' -H ')
-      .join('') +
-    quote('Origin: ' + window.location.origin) +
-    ' --cookie "$CONSOLE_COOKIE" -H "X-CSRF-Token: $CSRF_TOKEN" --json ' +
-    quote(JSON.stringify(body)) +
-    ' ' +
-    quote(window.location.origin + url);
-  async function copy(text: string) {
+  const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+  const cli = `curl -H ${Object.entries(buildBranchHeaders(selection.source.branchName)).map(([n, v]) => `${quote(`${n}: ${v}`)} -H `).join('')}${quote(`Origin: ${window.location.origin}`)} --cookie "$CONSOLE_COOKIE" -H "X-CSRF-Token: $CSRF_TOKEN" --json ${quote(JSON.stringify(body))} ${quote(window.location.origin + url)}`;
+  const copy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setMessage('Copied');
     } catch {
       setMessage('Clipboard unavailable');
     }
-  }
+  };
   return (
-    <Sheet
-      open
-      onOpenChange={(open) => {
-        if (!open) close();
-      }}
-    >
+    <Sheet open onOpenChange={(open) => { if (!open) close(); }}>
       <SheetContent>
         <SheetHeader>
           <SheetTitle>Item details</SheetTitle>
@@ -283,15 +182,9 @@ function Detail({
                 <Button onClick={() => void copy(cli)}>Copy CLI request</Button>
               </div>
               <p role="status">{message}</p>
-              <pre className="whitespace-pre-wrap break-all rounded bg-canvas p-3 text-xs">
-                {json}
-              </pre>
-              {selection.source.branchName && !!item.item && (
-                <BranchEditor selection={selection} value={item.item} saved={saved} />
-              )}
-              {next && next.type === 'string' && (
-                <Button onClick={() => setCursor(next.value)}>More values</Button>
-              )}
+              <pre className="whitespace-pre-wrap break-all rounded bg-canvas p-3 text-xs">{json}</pre>
+              {selection.source.branchName && !!item.item && <BranchEditor selection={selection} value={item.item} saved={saved} />}
+              {next && next.type === 'string' && <Button onClick={() => setCursor(next.value)}>More values</Button>}
             </>
           )}
         </SheetBody>
@@ -300,15 +193,7 @@ function Detail({
   );
 }
 
-function BranchEditor({
-  selection,
-  value,
-  saved,
-}: {
-  selection: Selection;
-  value: unknown;
-  saved: () => void;
-}) {
+function BranchEditor({ selection, value, saved }: { selection: Selection; value: unknown; saved: () => void }) {
   const [error, setError] = useState<Error>();
   const [busy, setBusy] = useState(false);
   const { branchName, csrf } = selection.source;
@@ -320,29 +205,20 @@ function BranchEditor({
         if (!branchName || busy) return;
         setBusy(true);
         try {
-          const item = JSON.parse(String(new FormData(e.currentTarget).get('item')));
-          await putUserTableItem(selection.collection.container_id, item, csrf, { branchName });
+          await putUserTableItem(selection.collection.container_id, JSON.parse(String(new FormData(e.currentTarget).get('item'))), csrf, { branchName });
           saved();
-        } catch (e) {
-          setError(toError(e));
+        } catch (err) {
+          setError(toError(err));
           setBusy(false);
         }
       }}
     >
       <label>
         Branch item (DynamoDB JSON)
-        <textarea
-          className="w-full rounded border border-line bg-canvas p-2 font-mono text-xs"
-          name="item"
-          rows={12}
-          required
-          defaultValue={JSON.stringify(value, null, 2)}
-        />
+        <textarea className="w-full rounded border border-line bg-canvas p-2 font-mono text-xs" name="item" rows={12} required defaultValue={JSON.stringify(value, null, 2)} />
       </label>
       {error && <BrowserError error={error} />}
-      <Button type="submit" disabled={busy}>
-        Save to branch
-      </Button>
+      <Button type="submit" disabled={busy}>Save to branch</Button>
     </form>
   );
 }

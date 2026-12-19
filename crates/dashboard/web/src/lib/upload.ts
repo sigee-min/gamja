@@ -46,15 +46,6 @@ export class UploadPublicationPendingError extends Error {
   }
 }
 
-export interface UploadSessionPhaseInfo {
-  status: UploadSessionStatus;
-  label: string;
-  toneState: 'open' | 'pending' | 'ready' | 'error' | 'degraded';
-  canResume: boolean;
-  canDiscard: boolean;
-  canRefresh: boolean;
-}
-
 export function assertUploadSessionStatus(status: unknown): UploadSessionStatus {
   switch (status) {
     case 'open':
@@ -65,61 +56,6 @@ export function assertUploadSessionStatus(status: unknown): UploadSessionStatus 
       return status;
     default:
       throw new Error(`Unexpected upload session status: ${String(status)}`);
-  }
-}
-
-export function describeUploadSessionPhase(status: UploadSessionStatus): UploadSessionPhaseInfo {
-  const checked = assertUploadSessionStatus(status);
-  switch (checked) {
-    case 'open':
-      return {
-        status: checked,
-        label: 'Open',
-        toneState: 'open',
-        canResume: true,
-        canDiscard: true,
-        canRefresh: false,
-      };
-    case 'completing':
-      return {
-        status: checked,
-        label: 'Publishing',
-        toneState: 'pending',
-        canResume: false,
-        canDiscard: false,
-        canRefresh: true,
-      };
-    case 'done':
-      return {
-        status: checked,
-        label: 'Complete',
-        toneState: 'ready',
-        canResume: false,
-        canDiscard: false,
-        canRefresh: true,
-      };
-    case 'failed':
-      return {
-        status: checked,
-        label: 'Failed',
-        toneState: 'error',
-        canResume: false,
-        canDiscard: true,
-        canRefresh: false,
-      };
-    case 'aborting':
-      return {
-        status: checked,
-        label: 'Discarding',
-        toneState: 'degraded',
-        canResume: false,
-        canDiscard: false,
-        canRefresh: true,
-      };
-    default: {
-      const exhaustive: never = checked;
-      throw new Error(`Unexpected upload session status: ${String(exhaustive)}`);
-    }
   }
 }
 

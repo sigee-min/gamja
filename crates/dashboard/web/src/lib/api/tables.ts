@@ -2,13 +2,10 @@ import type {
   AutoRagReplayResponse,
   AutoRagStatusReply,
   CreateAutoRagPolicyRequest,
-  CreateUserTableRequest,
   HybridSearchRequest,
   HybridSearchResponse,
   MultiVecSearchRequest,
   MultiVecSearchResponse,
-  TableItemsQueryRequest,
-  TableItemsResponse,
   UserTablesResponse,
 } from '../types';
 import { fetchJson, fetchRequiredArray, jsonPost, type RequestOptions } from './client';
@@ -55,28 +52,6 @@ export const multiVecSearchTable = (
 export const getUserTables = (options?: RequestOptions) =>
   fetchJson<UserTablesResponse>('/console/api/user/tables', options);
 
-export const createUserTable = (
-  req: CreateUserTableRequest,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<unknown>('/console/api/user/tables', req, csrf, options);
-
-export const deleteUserTable = (name: string, csrf: string, options?: RequestOptions) =>
-  jsonPost<unknown>(`/console/api/user/tables/${encodeURIComponent(name)}/delete`, {}, csrf, options);
-
-export const queryUserTableItems = (
-  table: string,
-  params: TableItemsQueryRequest,
-  csrf: string,
-  options: RequestOptions = {},
-) =>
-  jsonPost<TableItemsResponse>(
-    `/console/api/user/tables/${encodeURIComponent(table)}/items/query`,
-    { ...params, ...withTableTimeTravel(options) },
-    csrf,
-    options,
-  );
-
 export const putUserTableItem = (
   table: string,
   item: Record<string, unknown>,
@@ -86,64 +61,6 @@ export const putUserTableItem = (
   jsonPost<unknown>(
     `/console/api/user/tables/${encodeURIComponent(table)}/items/put`,
     { item, ...withTableTimeTravel(options) },
-    csrf,
-    options,
-  );
-
-export const updateUserTableItem = (
-  table: string,
-  key: Record<string, unknown>,
-  updates: Record<string, unknown>,
-  csrf: string,
-  options: RequestOptions = {},
-) => {
-  // A bare null explicitly removes a field. A stored null is tagged { NULL: true }.
-  const changes = Object.entries(updates);
-  const set = Object.fromEntries(changes.filter(([, value]) => value !== null));
-  const remove = changes.filter(([, value]) => value === null).map(([name]) => name);
-  return jsonPost<unknown>(
-    `/console/api/user/tables/${encodeURIComponent(table)}/items/update`,
-    { key, set, remove, ...withTableTimeTravel(options) },
-    csrf,
-    options,
-  );
-};
-
-export const deleteUserTableItem = (
-  table: string,
-  key: Record<string, unknown>,
-  csrf: string,
-  options: RequestOptions = {},
-) =>
-  jsonPost<unknown>(
-    `/console/api/user/tables/${encodeURIComponent(table)}/items/delete`,
-    { key, ...withTableTimeTravel(options) },
-    csrf,
-    options,
-  );
-
-export const userHybridSearchTable = (
-  tableName: string,
-  payload: HybridSearchRequest,
-  csrf: string,
-  options: RequestOptions = {},
-): Promise<HybridSearchResponse> =>
-  jsonPost<HybridSearchResponse>(
-    `/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`,
-    payload,
-    csrf,
-    options,
-  );
-
-export const userMultiVecSearchTable = (
-  tableName: string,
-  payload: MultiVecSearchRequest,
-  csrf: string,
-  options: RequestOptions = {},
-): Promise<MultiVecSearchResponse> =>
-  jsonPost<MultiVecSearchResponse>(
-    `/console/api/user/tables/${encodeURIComponent(tableName)}/multivec-search`,
-    payload,
     csrf,
     options,
   );

@@ -1,8 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
-import { ObjectBrowserRows } from '@/components/user/buckets/ObjectBrowserRows';
-import { parseUserHashRoute } from '@/lib/userRouting';
 import AccessDenialsView from '@/views/user/AccessDenialsView';
 
 const api = vi.fn();
@@ -44,62 +42,17 @@ afterEach(() => {
   window.history.replaceState(null, '', '#/');
 });
 
-function objects() {
-  vi.stubGlobal('fetch', api);
-  return render(
-    <NotificationProvider>
-      <table>
-        <tbody>
-          <ObjectBrowserRows
-            rows={[
-              {
-                kind: 'object',
-                name: 'file',
-                obj: { key: 'file', size: 1, version: 'v', modified_unix_seconds: 123 },
-              },
-            ]}
-            emptyMessage="Empty"
-            selectedBucket="docs"
-            loadingObjects={false}
-            objectsError={null}
-            locale="en"
-            onRetry={vi.fn()}
-            onNavigatePrefix={vi.fn()}
-            onCopyObject={vi.fn()}
-            onPresignObject={vi.fn()}
-            onDeleteObject={vi.fn()}
-          />
-        </tbody>
-      </table>
-    </NotificationProvider>,
-  );
-}
-
-it('links the denied object by body ID, suggests only its action and resource, then replays live policy on click', async () => {
-  api
-    .mockResolvedValueOnce(json({ code: 'AccessDenied', request_id: 'body-id' }, 403))
-    .mockResolvedValueOnce(json({}, 404))
-    .mockResolvedValueOnce(json({ ...record, is_owner: true }));
-  const browser = objects();
-  fireEvent.click(screen.getByRole('link', { name: 'Download file' }));
-  expect(await screen.findByText(/Request ID: body-id/)).toBeVisible();
-  fireEvent.click(screen.getByRole('button', { name: 'Access denials' }));
-  expect(parseUserHashRoute()).toBe('denials');
-  expect(window.location.hash).toBe('#/denials?request_id=body-id');
-  browser.unmount();
-  render(
-    <NotificationProvider>
-      <AccessDenialsView csrf="csrf" />
-    </NotificationProvider>,
-  );
+it('shows denial details, suggests only its action and resource, then replays live policy on click', async () => {
+  api.mockResolvedValueOnce(json({ ...record, is_owner: true }));
+  open();
   expect(await screen.findByText(/No statement allows s3:GetObject/)).toBeVisible();
   expect(JSON.parse(screen.getByText(/"Effect"/).textContent!)).toEqual({
     Effect: 'Allow',
     Action: record.action,
     Resource: record.resource,
   });
-  expect(api).toHaveBeenCalledTimes(3);
-  expect(api.mock.calls[2][0]).toBe('/auth/v1/denials/body-id');
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(api.mock.calls[0][0]).toBe('/auth/v1/denials/body-id');
   api.mockResolvedValueOnce(
     json({
       decision: 'allow',
@@ -110,17 +63,10 @@ it('links the denied object by body ID, suggests only its action and resource, t
   fireEvent.click(screen.getByText('Simulate again'));
   expect(await screen.findByText('Allow')).toBeVisible();
   expect(screen.getByText(/may differ.*resource_tags/)).toBeVisible();
-  const [url, options] = api.mock.calls[3];
+  const [url, options] = api.mock.calls[1];
   expect(url).toBe('/auth/v1/denials/body-id/replay');
   expect(options).toMatchObject({ method: 'POST', headers: { 'X-CSRF-Token': 'csrf' } });
   expect(options.body).toBeUndefined();
-});
-it('never uses a response header as a denial link', async () => {
-  api.mockResolvedValueOnce(json({ code: 'AccessDenied' }, 403));
-  objects();
-  fireEvent.click(screen.getByRole('link'));
-  await screen.findByText(/Download failed/);
-  expect(screen.queryByText('Access denials')).toBeNull();
 });
 it.each([false, undefined])('does not probe replay for is_owner %s', async (is_owner) => {
   api.mockResolvedValueOnce(json({ ...record, is_owner }));

@@ -48,12 +48,6 @@ export interface DataSourcePageResult {
   truncated: boolean;
 }
 
-export interface RdbConfigResponse {
-  configured: boolean;
-  region: string;
-  max_page_limit: number;
-}
-
 export interface RdbSqlRunnerColumn {
   name: string;
   data_type: string;

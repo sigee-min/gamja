@@ -4,10 +4,6 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import {
-  BucketListPanel,
-  type BucketListPanelProps,
-} from '@/components/user/buckets/BucketListPanel';
 import { ShareListPanel, type ShareListPanelProps } from '@/components/user/files/ShareListPanel';
 import * as api from '@/lib/api';
 import type { ContainerRecord, ShareInfo, StorageSpaceUsage } from '@/lib/types';
@@ -78,109 +74,7 @@ function nameAt(prefix: string, i: number) {
 
 const inventorySize = 2048;
 
-describe('snapshot-indexed bucket and share row metadata', () => {
-  it('indexes bucket metadata once, preserves kind/name and first-match semantics, and replaces snapshots', async () => {
-    const user = userEvent.setup();
-    const buckets = counted(Array.from({ length: 60 }, (_, i) => nameAt('bucket-', i)));
-    const containers = counted([
-      ...Array.from({ length: inventorySize }, (_, i) => container('bucket', `other-${i}`)),
-      container('share', 'bucket-01', { can_delete: false }),
-      container('bucket', 'bucket-01'),
-      container('bucket', 'bucket-01', { can_delete: false, revision: 'duplicate' }),
-      container('bucket', 'bucket-02', { can_delete: false }),
-    ]);
-    const spaces = counted([
-      ...Array.from({ length: inventorySize }, (_, i) => space('bucket', `other-${i}`)),
-      space('share', 'bucket-01', { logical_bytes: 999 }),
-      space('bucket', 'bucket-01', { logical_bytes: 12, item_count: 0, truncated: true }),
-      space('bucket', 'bucket-01', { logical_bytes: 999, item_count: 99 }),
-      space('bucket', 'bucket-02', { logical_bytes: 0 }),
-      space('bucket', 'bucket-60', { logical_bytes: 60, item_count: 6 }),
-    ]);
-    const props: BucketListPanelProps = {
-      buckets: buckets.snapshot,
-      containers: containers.snapshot,
-      usage: { spaces: spaces.snapshot, summary: null },
-      canCreateBucket: true,
-      s3Endpoint: null,
-      loadingBuckets: false,
-      bucketsError: null,
-      bucketsUpdatedAt: null,
-      usageError: null,
-      csrfToken: 'csrf',
-      locale: 'en',
-      onSelectBucket: vi.fn(),
-      onMountBucket: vi.fn(),
-      onRefresh: vi.fn().mockResolvedValue(undefined),
-    };
-    const { rerender } = render(<BucketListPanel {...props} />, { wrapper: Providers });
-    const assertIndexedOnce = () => {
-      expect(containers.reads()).toBe(containers.snapshot.length);
-      expect(spaces.reads()).toBe(spaces.snapshot.length);
-    };
-    assertIndexedOnce();
-
-    expect(row('bucket-01').getAllByRole('cell')[1]).toHaveTextContent('>= 12 B');
-    expect(row('bucket-01').getAllByRole('cell')[2]).toHaveTextContent('0');
-    expect(row('bucket-01').getByRole('button', { name: 'More actions: bucket-01' })).toBeEnabled();
-    expect(row('bucket-02').getAllByRole('cell')[1]).toHaveTextContent('0 B');
-    expect(row('bucket-02').getAllByRole('cell')[2]).toHaveTextContent('-');
-    expect(row('bucket-02').queryByRole('button', { name: 'More actions: bucket-02' })).toBeNull();
-    expect(row('bucket-03').getAllByRole('cell')[1]).toHaveTextContent('-');
-
-    const pagination = screen.getByRole('navigation', { name: 'Buckets pagination' });
-    await user.click(within(pagination).getByRole('button', { name: 'Next page' }));
-    expect(row('bucket-11').getAllByRole('cell')[1]).toHaveTextContent('-');
-    assertIndexedOnce();
-
-    await user.click(within(pagination).getByRole('combobox'));
-    await user.click(await screen.findByRole('option', { name: '50' }));
-    expect(screen.getAllByRole('row')).toHaveLength(51);
-    await user.click(within(pagination).getByRole('button', { name: 'Next page' }));
-    expect(row('bucket-60').getAllByRole('cell')[1]).toHaveTextContent('60 B');
-    expect(row('bucket-60').getAllByRole('cell')[2]).toHaveTextContent('6');
-    assertIndexedOnce();
-
-    const beforeFilter = buckets.reads();
-    fireEvent.change(screen.getByLabelText('Filter buckets'), {
-      target: { value: '  BUCKET-60  ' },
-    });
-    expect(screen.getAllByRole('row')).toHaveLength(2);
-    expect(buckets.reads() - beforeFilter).toBe(buckets.snapshot.length);
-    const afterFilter = buckets.reads();
-    rerender(<BucketListPanel {...props} bucketsUpdatedAt={123} />);
-    expect(buckets.reads()).toBe(afterFilter);
-    assertIndexedOnce();
-
-    // Independent usage/container refreshes invalidate just the corresponding index.
-    const replacement = counted([container('bucket', 'bucket-60', { revision: 'fresh' })]);
-    rerender(<BucketListPanel {...props} containers={replacement.snapshot} />);
-    expect(replacement.reads()).toBe(1);
-    expect(row('bucket-60').getAllByRole('cell')[1]).toHaveTextContent('60 B');
-    assertIndexedOnce();
-
-    const refreshed = { ...props, containers: replacement.snapshot, usage: null };
-    rerender(<BucketListPanel {...refreshed} />);
-    expect(row('bucket-60').getAllByRole('cell')[1]).toHaveTextContent('-');
-    expect(row('bucket-60').getAllByRole('cell')[2]).toHaveTextContent('-');
-
-    vi.mocked(api.containerCommand).mockResolvedValue({ ok: true });
-    await user.click(row('bucket-60').getByRole('button', { name: 'More actions: bucket-60' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Delete bucket bucket-60' }));
-    await user.click(
-      within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Delete' }),
-    );
-    await waitFor(() =>
-      expect(api.containerCommand).toHaveBeenCalledWith(
-        { operation: 'delete', kind: 'bucket', name: 'bucket-60', revision: 'fresh' },
-        'csrf',
-      ),
-    );
-    expect(replacement.reads()).toBe(1);
-    expect(buckets.reads()).toBe(afterFilter);
-    assertIndexedOnce();
-  });
-
+describe('snapshot-indexed share row metadata', () => {
   it('indexes share metadata across ID and name, preserves order and kind isolation, and refilters new snapshots', async () => {
     const user = userEvent.setup();
     const shares = counted<ShareInfo>(

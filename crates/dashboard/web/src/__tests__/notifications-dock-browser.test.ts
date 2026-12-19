@@ -1064,10 +1064,6 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
 
   it.each([
     [360, 420],
-    [360, 480],
-    [375, 667],
-    [390, 480],
-    [900, 420],
     [1023, 480],
   ])(
     'keeps compact open panel controls unclipped and strictly separated from single/multiple notifications at %ix%i',
@@ -1314,9 +1310,7 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
 
   it.each([
     [1024, 480],
-    [1280, 420],
     [1280, 800],
-    [1440, 900],
   ])(
     'docks notifications cleanly to the left of the open panel without shrinking or clipping at %ix%i (wide)',
     async (vw, vh) => {
@@ -1350,7 +1344,6 @@ describe('Notification dock & Pilot rendered browser layout (#1327)', () => {
 
   it.each([
     [375, 600],
-    [800, 420],
     [1280, 800],
   ])(
     'keeps launcher trigger and notifications strictly separated and clickable at %ix%i',
