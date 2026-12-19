@@ -31,6 +31,71 @@ use types::{
 
 pub const ECR_TARGET_PREFIX: &str = "AmazonEC2ContainerRegistry_V20150921.";
 
+/// Canonical classification of every supported AWS ECR JSON 1.1 operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcrOperation {
+    GetAuthorizationToken,
+    CreateRepository,
+    DescribeRepositories,
+    DeleteRepository,
+    ListImages,
+    DescribeImages,
+    BatchGetImage,
+    BatchDeleteImage,
+    BatchCheckLayerAvailability,
+    PutImage,
+}
+
+impl EcrOperation {
+    /// Parse an `X-Amz-Target` action suffix (without [`ECR_TARGET_PREFIX`]).
+    pub fn parse(action: &str) -> Option<Self> {
+        Some(match action {
+            "GetAuthorizationToken" => Self::GetAuthorizationToken,
+            "CreateRepository" => Self::CreateRepository,
+            "DescribeRepositories" => Self::DescribeRepositories,
+            "DeleteRepository" => Self::DeleteRepository,
+            "ListImages" => Self::ListImages,
+            "DescribeImages" => Self::DescribeImages,
+            "BatchGetImage" => Self::BatchGetImage,
+            "BatchDeleteImage" => Self::BatchDeleteImage,
+            "BatchCheckLayerAvailability" => Self::BatchCheckLayerAvailability,
+            "PutImage" => Self::PutImage,
+            _ => return None,
+        })
+    }
+
+    /// Single source of truth: `(iam_action, is_control_plane, is_write)`.
+    pub const fn classify(self) -> (&'static str, bool, bool) {
+        use contracts::iam_actions::ecr;
+        match self {
+            Self::GetAuthorizationToken => (ecr::GET_AUTHORIZATION_TOKEN, true, false),
+            Self::CreateRepository => (ecr::CREATE_REPOSITORY, true, true),
+            Self::DescribeRepositories => (ecr::DESCRIBE_REPOSITORIES, true, false),
+            Self::DeleteRepository => (ecr::DELETE_REPOSITORY, true, true),
+            Self::ListImages => (ecr::LIST_IMAGES, true, false),
+            Self::DescribeImages => (ecr::DESCRIBE_IMAGES, true, false),
+            Self::BatchGetImage => (ecr::BATCH_GET_IMAGE, false, false),
+            Self::BatchDeleteImage => (ecr::BATCH_DELETE_IMAGE, true, true),
+            Self::BatchCheckLayerAvailability => {
+                (ecr::BATCH_CHECK_LAYER_AVAILABILITY, false, false)
+            }
+            Self::PutImage => (ecr::PUT_IMAGE, false, true),
+        }
+    }
+
+    pub const fn iam_action(self) -> &'static str {
+        self.classify().0
+    }
+
+    pub const fn is_control_plane(self) -> bool {
+        self.classify().1
+    }
+
+    pub const fn is_write(self) -> bool {
+        self.classify().2
+    }
+}
+
 /// Request-scoped ECR context injected by the gateway boundary so `crates/registry`
 /// stays free of `auth`/`gateway-kit` dependencies and hardcoded ARN formatting.
 pub trait EcrRequestContext: Send + Sync {
@@ -127,6 +192,7 @@ struct EcrCall<'a> {
     gateway: &'a Gateway,
     peer: &'a ClientPeer,
     headers: &'a http::HeaderMap,
+    op: EcrOperation,
     operation: &'a str,
     body: &'a [u8],
 }
@@ -157,15 +223,7 @@ impl EcrCall<'_> {
             Err(_) => return Err(EcrError::access_denied("registry access denied")),
         };
         self.permit
-            .handoff(matches!(
-                self.operation,
-                "CreateRepository"
-                    | "DescribeRepositories"
-                    | "DeleteRepository"
-                    | "ListImages"
-                    | "DescribeImages"
-                    | "BatchDeleteImage"
-            ))
+            .handoff(self.op.is_control_plane())
             .map_err(|_| EcrError::limit_exceeded("request capacity exceeded"))?;
         Ok(match self.gateway.state.config.ecr_hook.as_ref() {
             Some(hook) => hook.context(self.headers, &grant.account),
@@ -221,17 +279,23 @@ async fn dispatch(
         .min(max_bytes * 4);
     let _memory = gateway.json_memory_size(charge).await?;
     let bytes = crate::server::manifest_bytes(body, max_bytes).await?;
+    let Some(op) = EcrOperation::parse(action) else {
+        return Err(EcrError::unsupported_operation(format!(
+            "unsupported ECR operation '{action}'"
+        )));
+    };
     let call = EcrCall {
         permit,
         gateway,
         peer,
         headers: &headers,
+        op,
         operation: action,
         body: &bytes,
     };
 
-    match action {
-        "CreateRepository" => {
+    match op {
+        EcrOperation::CreateRepository => {
             let req: CreateRepositoryReq = decode_body(&bytes)?;
             let ctx = call
                 .authorize(Action::Push, &[req.repository_name.as_str()])
@@ -242,7 +306,7 @@ async fn dispatch(
             .await?;
             json_reply(&resp)
         }
-        "DescribeRepositories" => {
+        EcrOperation::DescribeRepositories => {
             let req: DescribeRepositoriesReq = decode_body(&bytes)?;
             let names: Vec<&str> = req
                 .repository_names
@@ -261,7 +325,7 @@ async fn dispatch(
             .await?;
             json_reply(&resp)
         }
-        "DeleteRepository" => {
+        EcrOperation::DeleteRepository => {
             let req: DeleteRepositoryReq = decode_body(&bytes)?;
             let ctx = call
                 .authorize(Action::Delete, &[req.repository_name.as_str()])
@@ -272,14 +336,14 @@ async fn dispatch(
             .await?;
             json_reply(&resp)
         }
-        "ListImages" => {
+        EcrOperation::ListImages => {
             let req: ListImagesReq = decode_body(&bytes)?;
             call.authorize(Action::Pull, &[req.repository_name.as_str()])
                 .await?;
             let resp = run_ecr_work(gateway, move |state| ops::list_images(&state, req)).await?;
             json_reply(&resp)
         }
-        "DescribeImages" => {
+        EcrOperation::DescribeImages => {
             let req: DescribeImagesReq = decode_body(&bytes)?;
             let ctx = call
                 .authorize(Action::Pull, &[req.repository_name.as_str()])
@@ -290,7 +354,7 @@ async fn dispatch(
             .await?;
             json_reply(&resp)
         }
-        "BatchGetImage" => {
+        EcrOperation::BatchGetImage => {
             let req: BatchGetImageReq = decode_body(&bytes)?;
             let ctx = call
                 .authorize(Action::Pull, &[req.repository_name.as_str()])
@@ -301,7 +365,7 @@ async fn dispatch(
             .await?;
             json_reply(&resp)
         }
-        "BatchDeleteImage" => {
+        EcrOperation::BatchDeleteImage => {
             let req: BatchDeleteImageReq = decode_body(&bytes)?;
             call.authorize(Action::Delete, &[req.repository_name.as_str()])
                 .await?;
@@ -309,7 +373,7 @@ async fn dispatch(
                 run_ecr_work(gateway, move |state| ops::batch_delete_image(&state, req)).await?;
             json_reply(&resp)
         }
-        "BatchCheckLayerAvailability" => {
+        EcrOperation::BatchCheckLayerAvailability => {
             let req: BatchCheckLayerAvailabilityReq = decode_body(&bytes)?;
             call.authorize(Action::Pull, &[req.repository_name.as_str()])
                 .await?;
@@ -319,7 +383,7 @@ async fn dispatch(
             .await?;
             json_reply(&resp)
         }
-        "PutImage" => {
+        EcrOperation::PutImage => {
             let req: PutImageReq = decode_body(&bytes)?;
             let ctx = call
                 .authorize(Action::Push, &[req.repository_name.as_str()])
@@ -330,7 +394,7 @@ async fn dispatch(
             .await?;
             json_reply(&resp)
         }
-        "GetAuthorizationToken" => {
+        EcrOperation::GetAuthorizationToken => {
             let req: GetAuthorizationTokenReq = decode_body(&bytes)?;
             let Some(hook) = gateway.state.config.ecr_hook.as_ref() else {
                 return Err(EcrError::access_denied(
@@ -341,13 +405,10 @@ async fn dispatch(
                 .get_authorization_token(peer, &headers, &bytes, req.registry_ids.as_deref())
                 .await?;
             permit
-                .handoff(true)
+                .handoff(op.is_control_plane())
                 .map_err(|_| EcrError::limit_exceeded("request capacity exceeded"))?;
             json_reply(&GetAuthorizationTokenResp { authorization_data })
         }
-        other => Err(EcrError::unsupported_operation(format!(
-            "unsupported ECR operation '{other}'"
-        ))),
     }
 }
 

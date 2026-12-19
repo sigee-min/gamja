@@ -6,6 +6,7 @@
 
 use super::*;
 use bytes::Bytes;
+use gateway_kit::streaming::{ChannelReader, StreamChunk, StreamObserver};
 use model::ObjectCondition;
 use std::io;
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -203,39 +204,20 @@ impl Drop for InflightCharge {
     }
 }
 
-enum StreamMsg {
-    Data(Bytes),
-    Eof,
-    Abort(io::Error),
-}
-
-struct StreamReader {
-    rx: mpsc::Receiver<StreamMsg>,
-    current: Bytes,
-    done: bool,
+struct DigestObserver {
     hash: sha2::Sha256,
     cumulative_start: Option<u64>,
     cumulative_hash: Option<sha2::Sha256>,
     bytes_read: u64,
 }
 
-impl StreamReader {
-    fn new(
-        rx: mpsc::Receiver<StreamMsg>,
-        checkpoint: Option<crate::upload::Sha256Checkpoint>,
-    ) -> Self {
+impl DigestObserver {
+    fn new(checkpoint: Option<crate::upload::Sha256Checkpoint>) -> Self {
         use sha2::Digest;
-        let (cumulative_start, cumulative_hash) = match checkpoint {
-            Some(cp) => match cp.to_hasher() {
-                Some(h) => (Some(cp.total_bytes), Some(h)),
-                None => (None, None),
-            },
-            None => (None, None),
-        };
+        let (cumulative_start, cumulative_hash) = checkpoint
+            .and_then(|cp| cp.to_hasher().map(|h| (cp.total_bytes, h)))
+            .unzip();
         Self {
-            rx,
-            current: Bytes::new(),
-            done: false,
             hash: sha2::Sha256::new(),
             cumulative_start,
             cumulative_hash,
@@ -243,17 +225,19 @@ impl StreamReader {
         }
     }
 
-    fn finish_hash(self) -> (String, u64, Option<(u64, crate::upload::Sha256Checkpoint)>) {
+    fn finish(self) -> (String, u64, Option<(u64, crate::upload::Sha256Checkpoint)>) {
         use sha2::Digest;
-        let cumulative = match (self.cumulative_start, self.cumulative_hash) {
-            (Some(start), Some(hash)) => start.checked_add(self.bytes_read).map(|total| {
-                (
-                    start,
-                    crate::upload::Sha256Checkpoint::from_hasher(total, &hash),
-                )
-            }),
-            _ => None,
-        };
+        let cumulative =
+            self.cumulative_start
+                .zip(self.cumulative_hash)
+                .and_then(|(start, hash)| {
+                    start.checked_add(self.bytes_read).map(|total| {
+                        (
+                            start,
+                            crate::upload::Sha256Checkpoint::from_hasher(total, &hash),
+                        )
+                    })
+                });
         (
             format!("sha256:{}", model::hex::encode(&self.hash.finalize())),
             self.bytes_read,
@@ -262,46 +246,15 @@ impl StreamReader {
     }
 }
 
-impl io::Read for StreamReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.done {
-            return Ok(0);
-        }
-        while self.current.is_empty() {
-            self.current = Bytes::new();
-            match self.rx.blocking_recv() {
-                Some(StreamMsg::Data(chunk)) if !chunk.is_empty() => {
-                    self.current = chunk;
-                }
-                Some(StreamMsg::Data(_)) => continue,
-                Some(StreamMsg::Eof) => {
-                    self.done = true;
-                    return Ok(0);
-                }
-                Some(StreamMsg::Abort(err)) => {
-                    self.done = true;
-                    return Err(err);
-                }
-                None => {
-                    self.done = true;
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "registry upload stream aborted",
-                    ));
-                }
-            }
-        }
-        let take = out.len().min(self.current.len());
-        out[..take].copy_from_slice(&self.current[..take]);
+impl StreamObserver for DigestObserver {
+    fn on_bytes(&mut self, slice: &[u8]) -> io::Result<()> {
         use sha2::Digest;
-        let slice = &out[..take];
         self.hash.update(slice);
         if let Some(cum) = &mut self.cumulative_hash {
             cum.update(slice);
         }
-        self.bytes_read = self.bytes_read.saturating_add(take as u64);
-        let _ = self.current.split_to(take);
-        Ok(take)
+        self.bytes_read = self.bytes_read.saturating_add(slice.len() as u64);
+        Ok(())
     }
 }
 
@@ -313,7 +266,7 @@ struct StagedPutResult {
 }
 
 struct ActiveStream {
-    tx: Option<mpsc::Sender<StreamMsg>>,
+    tx: Option<mpsc::Sender<StreamChunk>>,
     handle: JoinHandle<DomainResult<StagedPutResult>>,
     pending: PendingStage,
 }
@@ -386,7 +339,11 @@ impl ActiveStream {
         let handle = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _memory = memory;
-            let mut reader = StreamReader::new(rx, sha256_state);
+            let mut reader = ChannelReader::new(
+                rx,
+                "registry upload stream aborted",
+                DigestObserver::new(sha256_state),
+            );
             let info = objects.put_object(
                 dataset,
                 &object_key,
@@ -394,7 +351,7 @@ impl ActiveStream {
                 ObjectCondition::Missing,
                 &metadata,
             )?;
-            let (sha256, bytes_read, cumulative_sha256) = reader.finish_hash();
+            let (sha256, bytes_read, cumulative_sha256) = reader.into_observer().finish();
             Ok(StagedPutResult {
                 info: info.into_info(),
                 sha256,
@@ -417,7 +374,7 @@ impl ActiveStream {
         while !data.is_empty() {
             let take = data.len().min(chunk_size);
             let piece = data.split_to(take);
-            if tx.send(StreamMsg::Data(piece)).await.is_err() {
+            if tx.send(StreamChunk::Data(piece)).await.is_err() {
                 return false;
             }
         }
@@ -426,7 +383,7 @@ impl ActiveStream {
 
     async fn abort(mut self, gateway: &Gateway, err: io::Error) {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.try_send(StreamMsg::Abort(err));
+            let _ = tx.try_send(StreamChunk::Abort(err));
             drop(tx);
         }
         let put_res = self.handle.await;
@@ -455,7 +412,7 @@ impl ActiveStream {
 
     async fn finish(mut self, gateway: &Gateway, expected_bytes: u64) -> Result<StagedObject> {
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(StreamMsg::Eof).await;
+            let _ = tx.send(StreamChunk::Eof).await;
             drop(tx);
         }
         let put_res = self.handle.await;

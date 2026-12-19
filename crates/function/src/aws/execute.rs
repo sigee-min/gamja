@@ -195,57 +195,53 @@ where
             OK,
             &service.list_event_invoke_configs(ns, &name, page).await?,
         ),
-        LambdaRoute::EventSourceMapping(esm) => match esm {
-            EsmRoute::Create {
-                source_arn,
-                target,
-                request,
-            } => Response::json(
-                StatusCode::ACCEPTED,
-                &service
-                    .create_event_source_mapping(ns, source_arn, target, request)
-                    .await?,
-            ),
-            EsmRoute::Get(uuid) => {
-                Response::json(OK, &service.get_event_source_mapping(ns, &uuid).await?)
-            }
-            EsmRoute::Update {
-                uuid,
-                target,
-                request,
-            } => Response::json(
-                StatusCode::ACCEPTED,
-                &service
-                    .update_event_source_mapping(ns, &uuid, target, request)
-                    .await?,
-            ),
-            EsmRoute::Delete(uuid) => Response::json(
-                StatusCode::ACCEPTED,
-                &service.delete_event_source_mapping(ns, &uuid).await?,
-            ),
-            EsmRoute::List(filter) => {
-                Response::json(OK, &service.list_event_source_mappings(ns, filter).await?)
-            }
-        },
-        LambdaRoute::Policy(policy) => match policy {
-            PolicyRoute::AddPermission { target, request } => Response::json(
-                CREATED,
-                &service.add_permission(ns, &target, request).await?,
-            ),
-            PolicyRoute::GetPolicy(target) => {
-                Response::json(OK, &service.get_policy(ns, &target).await?)
-            }
-            PolicyRoute::RemovePermission {
-                target,
-                statement_id,
-                revision_id,
-            } => {
-                service
-                    .remove_permission(ns, &target, &statement_id, revision_id.as_deref())
-                    .await?;
-                Ok(Response::empty(NO_CONTENT))
-            }
-        },
+        LambdaRoute::EventSourceMapping(EsmRoute::Create {
+            source_arn,
+            target,
+            request,
+        }) => Response::json(
+            StatusCode::ACCEPTED,
+            &service
+                .create_event_source_mapping(ns, source_arn, target, request)
+                .await?,
+        ),
+        LambdaRoute::EventSourceMapping(EsmRoute::Get(uuid)) => {
+            Response::json(OK, &service.get_event_source_mapping(ns, &uuid).await?)
+        }
+        LambdaRoute::EventSourceMapping(EsmRoute::Update {
+            uuid,
+            target,
+            request,
+        }) => Response::json(
+            StatusCode::ACCEPTED,
+            &service
+                .update_event_source_mapping(ns, &uuid, target, request)
+                .await?,
+        ),
+        LambdaRoute::EventSourceMapping(EsmRoute::Delete(uuid)) => Response::json(
+            StatusCode::ACCEPTED,
+            &service.delete_event_source_mapping(ns, &uuid).await?,
+        ),
+        LambdaRoute::EventSourceMapping(EsmRoute::List(filter)) => {
+            Response::json(OK, &service.list_event_source_mappings(ns, filter).await?)
+        }
+        LambdaRoute::Policy(PolicyRoute::AddPermission { target, request }) => Response::json(
+            CREATED,
+            &service.add_permission(ns, &target, request).await?,
+        ),
+        LambdaRoute::Policy(PolicyRoute::GetPolicy(target)) => {
+            Response::json(OK, &service.get_policy(ns, &target).await?)
+        }
+        LambdaRoute::Policy(PolicyRoute::RemovePermission {
+            target,
+            statement_id,
+            revision_id,
+        }) => {
+            service
+                .remove_permission(ns, &target, &statement_id, revision_id.as_deref())
+                .await?;
+            Ok(Response::empty(NO_CONTENT))
+        }
         LambdaRoute::ListInvocations(request) => {
             Response::json(OK, &service.list_invocations(ns, request).await?)
         }

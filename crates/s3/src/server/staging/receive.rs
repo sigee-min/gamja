@@ -1,7 +1,7 @@
 //! Zero-local-disk streaming HTTP body reception into `PreparingPut`, reserved `PutBuffer`,
 //! streaming part object ingress, or bounded in-memory buffering.
 
-use std::io::{self, Read};
+use std::io;
 
 use bytes::Bytes;
 use contracts::{
@@ -10,6 +10,7 @@ use contracts::{
     upload::{UploadCancelGuard, UploadControl},
 };
 use futures_util::StreamExt;
+use gateway_kit::streaming::{ChannelReader, StreamChunk, StreamObserver};
 use model::{DatasetId, ObjectCondition};
 use s3s::{S3Result, dto::StreamingBlob, stream::ByteStream};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -48,56 +49,20 @@ enum ReceiveSink {
     PartStream(PartStreamTask),
 }
 
-enum PartStreamMsg {
-    Data(Bytes),
-    Eof,
-}
+struct ControlObserver(UploadControl);
 
-struct PartStreamReader {
-    rx: mpsc::Receiver<PartStreamMsg>,
-    current: Bytes,
-    done: bool,
-    control: UploadControl,
-}
+impl StreamObserver for ControlObserver {
+    fn check(&mut self) -> io::Result<()> {
+        self.0.check()
+    }
 
-impl Read for PartStreamReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.control.check()?;
-        if out.is_empty() || self.done {
-            return Ok(0);
-        }
-        while self.current.is_empty() {
-            self.current = Bytes::new();
-            let message = self.rx.blocking_recv();
-            self.control.check()?;
-            match message {
-                Some(PartStreamMsg::Data(chunk)) if !chunk.is_empty() => {
-                    self.current = chunk;
-                }
-                Some(PartStreamMsg::Data(_)) => continue,
-                Some(PartStreamMsg::Eof) => {
-                    self.done = true;
-                    return Ok(0);
-                }
-                None => {
-                    self.done = true;
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "multipart stream aborted",
-                    ));
-                }
-            }
-        }
-        let take = out.len().min(self.current.len());
-        out[..take].copy_from_slice(&self.current[..take]);
-        let _ = self.current.split_to(take);
-        self.control.progress()?;
-        Ok(take)
+    fn on_bytes(&mut self, _bytes: &[u8]) -> io::Result<()> {
+        self.0.progress()
     }
 }
 
 struct PartStreamTask {
-    tx: Option<mpsc::Sender<PartStreamMsg>>,
+    tx: Option<mpsc::Sender<StreamChunk>>,
     handle: JoinHandle<S3Result<model::ObjectInfo>>,
     dataset: DatasetId,
     key: String,
@@ -128,12 +93,11 @@ impl PartStreamTask {
         let handle = crate::server::storage_task(move || {
             let _permit = permit;
             let _slot = slot;
-            let mut reader = PartStreamReader {
+            let mut reader = ChannelReader::new(
                 rx,
-                current: Bytes::new(),
-                done: false,
-                control: worker_control.clone(),
-            };
+                "multipart stream aborted",
+                ControlObserver(worker_control.clone()),
+            );
             worker_control.with_sync(|| {
                 parts
                     .put_object(
@@ -167,7 +131,7 @@ impl PartStreamTask {
             let piece = data.split_to(take);
             if self
                 .control
-                .run(tx.send(PartStreamMsg::Data(piece)))
+                .run(tx.send(StreamChunk::Data(piece)))
                 .await
                 .map_err(|err| upload_error(err.into()))?
                 .is_err()
@@ -191,7 +155,7 @@ impl PartStreamTask {
         if let Some(tx) = self.tx.take() {
             let _ = self
                 .control
-                .run(tx.send(PartStreamMsg::Eof))
+                .run(tx.send(StreamChunk::Eof))
                 .await
                 .map_err(|err| upload_error(err.into()))?;
             drop(tx);

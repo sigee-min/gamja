@@ -20,43 +20,11 @@ std::thread_local! {
     static SYNC_SCOPE: RefCell<Option<RequestScope>> = const { RefCell::new(None) };
 }
 
-enum HeaderSource<'a> {
-    Map(&'a http::HeaderMap),
-    Slice(&'a [(String, String)]),
-}
-
-/// Iterator over values of a single HTTP header name.
-pub enum HeaderValues<'a, 'b> {
-    Map(http::header::ValueIter<'a, http::HeaderValue>),
-    Slice {
-        iter: std::slice::Iter<'a, (String, String)>,
-        name: &'b str,
-    },
-}
-
-impl<'a> Iterator for HeaderValues<'a, '_> {
-    type Item = std::result::Result<&'a str, ()>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Map(iter) => iter.next().map(|value| value.to_str().map_err(|_| ())),
-            Self::Slice { iter, name } => {
-                for (k, v) in iter.by_ref() {
-                    if k.eq_ignore_ascii_case(name) {
-                        return Some(Ok(v.as_str()));
-                    }
-                }
-                None
-            }
-        }
-    }
-}
-
 /// Read-only view of an incoming `hyper` request head inspected by [`HttpMiddleware`].
 pub struct RequestMeta<'a> {
     method: &'a str,
     raw_path: &'a str,
-    headers: HeaderSource<'a>,
+    headers: &'a http::HeaderMap,
 }
 
 impl<'a> RequestMeta<'a> {
@@ -64,16 +32,7 @@ impl<'a> RequestMeta<'a> {
         Self {
             method: request.method().as_str(),
             raw_path: request.uri().path(),
-            headers: HeaderSource::Map(request.headers()),
-        }
-    }
-
-    /// Construct a [`RequestMeta`] from explicit method, raw URI path, and header slice.
-    pub fn from_slice(method: &'a str, raw_path: &'a str, headers: &'a [(String, String)]) -> Self {
-        Self {
-            method,
-            raw_path,
-            headers: HeaderSource::Slice(headers),
+            headers: request.headers(),
         }
     }
 
@@ -86,14 +45,14 @@ impl<'a> RequestMeta<'a> {
     }
 
     /// O(1) lookup of all values for `name` (case-insensitive), yielding `Err(())` for non-UTF-8.
-    pub fn header_values<'b>(&'b self, name: &'b str) -> HeaderValues<'a, 'b> {
-        match self.headers {
-            HeaderSource::Map(map) => HeaderValues::Map(map.get_all(name).iter()),
-            HeaderSource::Slice(slice) => HeaderValues::Slice {
-                iter: slice.iter(),
-                name,
-            },
-        }
+    pub fn header_values<'b>(
+        &'b self,
+        name: &'b str,
+    ) -> impl Iterator<Item = std::result::Result<&'a str, ()>> + use<'a, 'b> {
+        self.headers
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().map_err(|_| ()))
     }
 }
 
@@ -193,7 +152,7 @@ pub fn with_request_scope_sync<R>(scope: Option<RequestScope>, f: impl FnOnce() 
     if scope.is_none() && SYNC_SCOPE.with(|slot| slot.borrow().is_none()) {
         return f();
     }
-    let previous = SYNC_SCOPE.with(|slot| slot.borrow_mut().replace_opt(scope));
+    let previous = SYNC_SCOPE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), scope));
     let _guard = SyncScopeGuard { previous };
     f()
 }
@@ -238,14 +197,4 @@ pub async fn with_request_scope_async<F: Future>(scope: Option<RequestScope>, f:
             f,
         )
         .await
-}
-
-trait OptionReplaceExt<T> {
-    fn replace_opt(&mut self, next: Option<T>) -> Option<T>;
-}
-
-impl<T> OptionReplaceExt<T> for Option<T> {
-    fn replace_opt(&mut self, next: Option<T>) -> Option<T> {
-        std::mem::replace(self, next)
-    }
 }
