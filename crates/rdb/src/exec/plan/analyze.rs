@@ -427,6 +427,13 @@ pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<Rd
         (q, Expr::Column { name, .. }) => (name.as_str(), q),
         _ => return Ok(None),
     };
+    let Some(col_idx) = req.tbl.column_index(col_name) else {
+        return Ok(None);
+    };
+    let nullable = req.tbl.columns[col_idx].nullable;
+    if nullable && first_order.nulls_first.unwrap_or(first_order.desc) {
+        return Ok(None);
+    }
     let matches_col = |ix: &&IndexMeta| {
         matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh)
             && ix
@@ -458,5 +465,6 @@ pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<Rd
         query: qv,
         metric,
         top_k,
+        fallback_if_short: nullable,
     }))
 }

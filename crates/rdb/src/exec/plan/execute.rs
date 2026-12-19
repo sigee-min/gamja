@@ -396,9 +396,10 @@ impl RdbEngine {
                 query,
                 metric,
                 top_k,
+                fallback_if_short,
             } => {
                 let store = self.store_for_database(spec.root_db_id)?;
-                if let Some(hits) = self.vector_indexes.search_top_k(
+                let hits = self.vector_indexes.search_top_k(
                     (spec.db.db_id, *index_oid),
                     &store,
                     self.slab.as_ref(),
@@ -407,7 +408,8 @@ impl RdbEngine {
                         metric: *metric,
                         top_k: *top_k,
                     },
-                )? {
+                )?;
+                let complete = if let Some(hits) = hits {
                     for (pk_bytes, _dist) in hits {
                         spec.session.check_timeout()?;
                         let rk = table_row_key(spec.root_db_id, spec.tbl.table_oid, &pk_bytes);
@@ -424,7 +426,11 @@ impl RdbEngine {
                             break;
                         }
                     }
+                    !*fallback_if_short || acc.rows.len() >= *top_k
                 } else {
+                    false
+                };
+                if !complete {
                     let fallback = RdbAccessPlan::StreamingSeqScan;
                     return self.execute_access_plan(&fallback, spec, outbox);
                 }

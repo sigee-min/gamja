@@ -63,6 +63,7 @@ pub(crate) enum RdbAccessPlan {
         query: Vec<f32>,
         metric: vector::DistanceMetric,
         top_k: usize,
+        fallback_if_short: bool,
     },
     /// Bounded streaming sequential table scan via `volume::Snapshot::scan_prefix_iter`
     /// with inline `WHERE` filtering and optional `OFFSET + LIMIT` early termination.
