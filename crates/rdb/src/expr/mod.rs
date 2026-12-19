@@ -466,18 +466,26 @@ impl Evaluator<'_, '_, '_, '_> {
             )),
             "lower" => self.eval_unary_text(args, |s| RdbValue::Text(s.to_lowercase())),
             "upper" => self.eval_unary_text(args, |s| RdbValue::Text(s.to_uppercase())),
-            "length" | "char_length" | "character_length" => {
+            "char_length" | "character_length" => {
                 self.eval_unary_text(args, |s| RdbValue::Int4(s.chars().count() as i32))
             }
-            "octet_length" => {
+            "length" | "octet_length" => {
+                let is_octet = lname == "octet_length";
                 if args.len() != 1 {
-                    return Err(RdbError::syntax("octet_length requires 1 argument"));
+                    return Err(RdbError::syntax(if is_octet {
+                        "octet_length requires 1 argument"
+                    } else {
+                        "function requires 1 argument"
+                    }));
                 }
                 let v = self.eval(&args[0])?;
                 Ok(match v {
                     RdbValue::Null => RdbValue::Null,
                     RdbValue::Bytea(b) => RdbValue::Int4(b.len() as i32),
-                    other => RdbValue::Int4(other.to_pg_text().unwrap_or_default().len() as i32),
+                    other => {
+                        let s = other.to_pg_text().unwrap_or_default();
+                        RdbValue::Int4(if is_octet { s.len() } else { s.chars().count() } as i32)
+                    }
                 })
             }
             "trim" | "btrim" => self.eval_unary_text(args, |s| RdbValue::Text(s.trim().to_owned())),
@@ -812,4 +820,43 @@ pub(crate) fn prepare_missing_defaults(tbl: &crate::catalog::TableMeta) -> Vec<R
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_and_octet_length_semantics() {
+        let session = RdbSessionContext::default();
+        let params = [RdbValue::Bytea(vec![0x00, 0x7f, 0xff])];
+        let mut outbox = Vec::new();
+        let mut ctx = EvalContext {
+            session: &session,
+            params: &params,
+            region: "",
+            outbox: &mut outbox,
+        };
+        let row = EvalRow::empty();
+        for (arg, wl, wo) in [
+            ("CAST('abc' AS bytea)", RdbValue::Int4(3), RdbValue::Int4(3)),
+            ("CAST('' AS bytea)", RdbValue::Int4(0), RdbValue::Int4(0)),
+            ("$1", RdbValue::Int4(3), RdbValue::Int4(3)),
+            ("NULL", RdbValue::Null, RdbValue::Null),
+            ("'가a'", RdbValue::Int4(2), RdbValue::Int4(4)),
+        ] {
+            for (f, w) in [("length", wl), ("octet_length", wo)] {
+                let expr = crate::sql::parse_expr_str(&format!("{f}({arg})")).unwrap();
+                assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), w, "{f}({arg})");
+            }
+        }
+        for (sql, msg) in [
+            ("length()", "function requires 1 argument"),
+            ("octet_length()", "octet_length requires 1 argument"),
+        ] {
+            let expr = crate::sql::parse_expr_str(sql).unwrap();
+            let err = eval_expr(&expr, &row, &mut ctx).unwrap_err();
+            assert_eq!(err.message, msg, "{sql}");
+        }
+    }
 }
