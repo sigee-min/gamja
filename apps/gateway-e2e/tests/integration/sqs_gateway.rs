@@ -1989,3 +1989,479 @@ async fn receive_message_max_number_of_messages_bounds_json_and_query() {
 
     backend.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn sqs_list_limits_json_and_query_through_gateway() {
+    use contracts::table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, KeyScalar,
+        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+        TableId, TableKey, TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp,
+        UpdateItemReq, UpdateItemResp,
+    };
+
+    struct ControlledTable {
+        inner: Arc<table::engine::TableEngine>,
+        forced_next_key: Mutex<Option<TableKey>>,
+    }
+
+    impl TablePort for ControlledTable {
+        fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+            self.inner.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn get_settled_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+            self.inner.get_settled_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn query_settled(&self, req: &QueryReq) -> model::Result<QueryResp> {
+            let mut resp = self.inner.query_settled(req)?;
+            if let Some(key) = self.forced_next_key.lock().clone() {
+                resp.last_evaluated_key = Some(key);
+            }
+            Ok(resp)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(
+            &self,
+            req: &PrepareTransactReq,
+        ) -> model::Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("create sqs list tempdir");
+    let group = volume::device::Group::create_image(dir.path().join("sqs.img"), 32 << 20)
+        .expect("create sqs list image");
+    let store =
+        Arc::new(volume::Store::new(group, volume::Limits::default()).expect("open sqs store"));
+    let slab = Arc::new(MemSlab::default());
+    let raw_tables = Arc::new(table::engine::TableEngine::new(
+        Arc::clone(&store),
+        slab.clone(),
+    ));
+    let tables = Arc::new(ControlledTable {
+        inner: raw_tables.clone(),
+        forced_next_key: Mutex::new(None),
+    });
+    let clock = model::time::ManualClock::arc(300_000_000);
+    let engine = SqsEngine::open_with_clock(
+        store,
+        slab,
+        tables.clone(),
+        raw_tables,
+        SqsConfig::default(),
+        clock.clone(),
+    );
+    let (authority, ak, sk) = make_sqs_test_authority().await;
+    let app = make_sqs_app(
+        Arc::clone(&engine) as Arc<dyn SqsPort>,
+        authority,
+        PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(32)).unwrap(),
+    );
+
+    let call_json = |op: &'static str, body: serde_json::Value| {
+        let (app, ak, sk) = (Arc::clone(&app), ak.clone(), sk.clone());
+        async move {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let resp = app
+                .handle_http_body(signed_sqs_json_req(op, &bytes, &ak, &sk))
+                .await;
+            let qerr = resp
+                .headers()
+                .get("x-amzn-query-error")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let (st, raw) = resp_bytes(resp).await;
+            (st, qerr, raw)
+        }
+    };
+    let call_query = |path: String, form: String| {
+        let (app, ak, sk) = (Arc::clone(&app), ak.clone(), sk.clone());
+        async move {
+            let resp = app
+                .handle_http_body(signed_sqs_req(&path, None, form.as_bytes(), &ak, &sk))
+                .await;
+            resp_bytes(resp).await
+        }
+    };
+    let assert_invalid =
+        |label: &str, is_json: bool, st: StatusCode, qerr: Option<String>, raw: &[u8]| {
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "{label}: {}",
+                String::from_utf8_lossy(raw)
+            );
+            if is_json {
+                let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+                assert_eq!(v["__type"], "InvalidParameterValue", "{label}: {v}");
+                assert_eq!(
+                    qerr.as_deref(),
+                    Some("InvalidParameterValue;Sender"),
+                    "{label}"
+                );
+            } else {
+                let doc = xmltree::Element::parse(raw).unwrap();
+                assert_eq!(
+                    doc.get_child("Error")
+                        .and_then(|e| e.get_child("Code"))
+                        .and_then(|c| c.get_text())
+                        .as_deref(),
+                    Some("InvalidParameterValue"),
+                    "{label}: {}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+        };
+
+    let (_, _, raw) = call_json("CreateQueue", serde_json::json!({"QueueName": "lw-dlq"})).await;
+    let dlq_url = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["QueueUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, _, raw) = call_json(
+        "GetQueueAttributes",
+        serde_json::json!({"QueueUrl": dlq_url, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let dlq_arn =
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["Attributes"]["QueueArn"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let dlq_canonical_arn = contracts::sqs::canonical_queue_arn(&dlq_arn).unwrap();
+    let redrive =
+        serde_json::json!({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": 2}).to_string();
+    for name in ["lw-src-a", "lw-src-b"] {
+        let (st, _, raw) = call_json(
+            "CreateQueue",
+            serde_json::json!({"QueueName": name, "Attributes": {"RedrivePolicy": redrive}}),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{name}: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+
+    // Two persisted move tasks for the same DLQ source at distinct timestamps.
+    let start_and_wait = |dest_arn: &str| {
+        let dlq_arn = dlq_arn.clone();
+        let dest_arn = dest_arn.to_owned();
+        async move {
+            let (st, _, raw) = call_json(
+                "StartMessageMoveTask",
+                serde_json::json!({"SourceArn": dlq_arn, "DestinationArn": dest_arn}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+            let handle = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["TaskHandle"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            for _ in 0..40 {
+                let (_, _, raw) = call_json(
+                    "ListMessageMoveTasks",
+                    serde_json::json!({"SourceArn": dlq_arn, "MaxResults": 10}),
+                )
+                .await;
+                let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                if v["Results"].as_array().unwrap().iter().any(|t| {
+                    t["TaskHandle"].as_str() == Some(handle.as_str())
+                        && t["Status"].as_str() == Some("COMPLETED")
+                }) {
+                    return handle;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("move task {handle} did not complete");
+        }
+    };
+    let (_, _, raw) = call_json("CreateQueue", serde_json::json!({"QueueName": "lw-dest"})).await;
+    let dest_url = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["QueueUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, _, raw) = call_json(
+        "GetQueueAttributes",
+        serde_json::json!({"QueueUrl": dest_url, "AttributeNames": ["QueueArn"]}),
+    )
+    .await;
+    let dest_arn =
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["Attributes"]["QueueArn"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let h1 = start_and_wait(&dest_arn).await;
+    clock.advance_secs(10);
+    let h2 = start_and_wait(&dest_arn).await;
+    assert!(h2 > h1);
+
+    // ListMessageMoveTasks via JSON and Query: omitted, 1, 2, 10, 0, 11.
+    for (max, expected) in [
+        (None, vec![h2.as_str()]),
+        (Some(1), vec![h2.as_str()]),
+        (Some(2), vec![h2.as_str(), h1.as_str()]),
+        (Some(10), vec![h2.as_str(), h1.as_str()]),
+    ] {
+        let mut body = serde_json::json!({"SourceArn": dlq_arn});
+        let mut form =
+            format!("Action=ListMessageMoveTasks&Version=2012-11-05&SourceArn={dlq_arn}");
+        if let Some(m) = max {
+            body["MaxResults"] = serde_json::json!(m);
+            form.push_str(&format!("&MaxResults={m}"));
+        }
+        let (st, _, raw) = call_json("ListMessageMoveTasks", body).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let got_j: Vec<&str> = v["Results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["TaskHandle"].as_str().unwrap())
+            .collect();
+        assert_eq!(got_j, expected, "JSON move tasks max={max:?}");
+
+        let (st, raw) = call_query("/".into(), form).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+        let doc = xmltree::Element::parse(raw.as_slice()).unwrap();
+        let res = doc.get_child("ListMessageMoveTasksResult").unwrap();
+        let got_q: Vec<String> = res
+            .children
+            .iter()
+            .filter_map(|c| c.as_element())
+            .filter(|e| e.name == "ListMessageMoveTasksResultEntry")
+            .map(|e| {
+                e.get_child("TaskHandle")
+                    .unwrap()
+                    .get_text()
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            got_q.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected,
+            "Query move tasks max={max:?}"
+        );
+    }
+    for bad in [0, 11] {
+        let (st, qerr, raw) = call_json(
+            "ListMessageMoveTasks",
+            serde_json::json!({"SourceArn": dlq_arn, "MaxResults": bad}),
+        )
+        .await;
+        assert_invalid(&format!("move JSON {bad}"), true, st, qerr, &raw);
+        let (st, raw) = call_query(
+            "/".into(),
+            format!("Action=ListMessageMoveTasks&Version=2012-11-05&SourceArn={dlq_arn}&MaxResults={bad}"),
+        )
+        .await;
+        assert_invalid(&format!("move Query {bad}"), false, st, None, &raw);
+    }
+
+    // ListQueues via JSON and Query: pagination, controlled continuation gate, out-of-range.
+    let (st, _, raw) = call_json("ListQueues", serde_json::json!({"MaxResults": 1})).await;
+    assert_eq!(st, StatusCode::OK);
+    let j1: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(j1["QueueUrls"].as_array().unwrap().len(), 1);
+    let jtok = j1["NextToken"].as_str().unwrap().to_owned();
+    let (st, _, raw) = call_json(
+        "ListQueues",
+        serde_json::json!({"MaxResults": 1000, "NextToken": jtok}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let j2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(j2["QueueUrls"].as_array().unwrap().len(), 3);
+    assert!(j2.get("NextToken").is_none());
+
+    *tables.forced_next_key.lock() = Some(TableKey {
+        pk: KeyScalar::String("root".into()),
+        sk: Some(KeyScalar::String("lw-dlq".into())),
+    });
+    let (_, _, raw) = call_json("ListQueues", serde_json::json!({})).await;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&raw)
+            .unwrap()
+            .get("NextToken")
+            .is_none()
+    );
+    let (_, _, raw) = call_json("ListQueues", serde_json::json!({"MaxResults": 1000})).await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["NextToken"].as_str(),
+        Some("lw-dlq")
+    );
+    let (_, raw) = call_query("/".into(), "Action=ListQueues&Version=2012-11-05".into()).await;
+    assert!(
+        xmltree::Element::parse(raw.as_slice())
+            .unwrap()
+            .get_child("ListQueuesResult")
+            .unwrap()
+            .get_child("NextToken")
+            .is_none()
+    );
+    let (_, raw) = call_query(
+        "/".into(),
+        "Action=ListQueues&Version=2012-11-05&MaxResults=1000".into(),
+    )
+    .await;
+    assert_eq!(
+        xmltree::Element::parse(raw.as_slice())
+            .unwrap()
+            .get_child("ListQueuesResult")
+            .unwrap()
+            .get_child("NextToken")
+            .and_then(|e| e.get_text())
+            .as_deref(),
+        Some("lw-dlq")
+    );
+    *tables.forced_next_key.lock() = None;
+
+    for bad in [0, 1001] {
+        let (st, qerr, raw) = call_json("ListQueues", serde_json::json!({"MaxResults": bad})).await;
+        assert_invalid(&format!("list_queues JSON {bad}"), true, st, qerr, &raw);
+        let (st, raw) = call_query(
+            "/".into(),
+            format!("Action=ListQueues&Version=2012-11-05&MaxResults={bad}"),
+        )
+        .await;
+        assert_invalid(&format!("list_queues Query {bad}"), false, st, None, &raw);
+    }
+
+    // ListDeadLetterSourceQueues via JSON and Query: pagination, controlled gate, bounds, bad token.
+    let dlq_path = "/000000000000/lw-dlq".to_owned();
+    let (st, _, raw) = call_json(
+        "ListDeadLetterSourceQueues",
+        serde_json::json!({"QueueUrl": dlq_url, "MaxResults": 1}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let d1: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(d1["queueUrls"].as_array().unwrap().len(), 1);
+    let dtok = d1["NextToken"].as_str().unwrap().to_owned();
+    let (st, _, raw) = call_json(
+        "ListDeadLetterSourceQueues",
+        serde_json::json!({"QueueUrl": dlq_url, "MaxResults": 1000, "NextToken": dtok}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let d2: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(d2["queueUrls"].as_array().unwrap().len(), 1);
+    assert!(d2.get("NextToken").is_none());
+
+    let raw_pos = model::hex::decode_vec(&dtok).unwrap();
+    *tables.forced_next_key.lock() = Some(TableKey {
+        pk: KeyScalar::String(dlq_canonical_arn),
+        sk: Some(KeyScalar::Binary(raw_pos)),
+    });
+    let (_, _, raw) = call_json(
+        "ListDeadLetterSourceQueues",
+        serde_json::json!({"QueueUrl": dlq_url}),
+    )
+    .await;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&raw)
+            .unwrap()
+            .get("NextToken")
+            .is_none()
+    );
+    let (_, _, raw) = call_json(
+        "ListDeadLetterSourceQueues",
+        serde_json::json!({"QueueUrl": dlq_url, "MaxResults": 1000}),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["NextToken"].as_str(),
+        Some(dtok.as_str())
+    );
+    let (_, raw) = call_query(
+        dlq_path.clone(),
+        "Action=ListDeadLetterSourceQueues&Version=2012-11-05".into(),
+    )
+    .await;
+    assert!(
+        xmltree::Element::parse(raw.as_slice())
+            .unwrap()
+            .get_child("ListDeadLetterSourceQueuesResult")
+            .unwrap()
+            .get_child("NextToken")
+            .is_none()
+    );
+    let (_, raw) = call_query(
+        dlq_path.clone(),
+        "Action=ListDeadLetterSourceQueues&Version=2012-11-05&MaxResults=1000".into(),
+    )
+    .await;
+    assert_eq!(
+        xmltree::Element::parse(raw.as_slice())
+            .unwrap()
+            .get_child("ListDeadLetterSourceQueuesResult")
+            .unwrap()
+            .get_child("NextToken")
+            .and_then(|e| e.get_text())
+            .as_deref(),
+        Some(dtok.as_str())
+    );
+    *tables.forced_next_key.lock() = None;
+
+    for bad in [0, 1001] {
+        let (st, qerr, raw) = call_json(
+            "ListDeadLetterSourceQueues",
+            serde_json::json!({"QueueUrl": dlq_url, "MaxResults": bad}),
+        )
+        .await;
+        assert_invalid(&format!("dlq JSON {bad}"), true, st, qerr, &raw);
+        let (st, raw) = call_query(
+            dlq_path.clone(),
+            format!("Action=ListDeadLetterSourceQueues&Version=2012-11-05&MaxResults={bad}"),
+        )
+        .await;
+        assert_invalid(&format!("dlq Query {bad}"), false, st, None, &raw);
+    }
+    let (st, qerr, raw) = call_json(
+        "ListDeadLetterSourceQueues",
+        serde_json::json!({"QueueUrl": dlq_url, "NextToken": "not-hex"}),
+    )
+    .await;
+    assert_invalid("dlq JSON bad token", true, st, qerr, &raw);
+    let (st, raw) = call_query(
+        dlq_path,
+        "Action=ListDeadLetterSourceQueues&Version=2012-11-05&NextToken=not-hex".into(),
+    )
+    .await;
+    assert_invalid("dlq Query bad token", false, st, None, &raw);
+
+    engine.shutdown().await;
+}

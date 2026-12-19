@@ -40,6 +40,20 @@ pub(crate) struct EnsuredSqsTables {
 pub type GenerationIdSource =
     fn() -> Result<contracts::request_id::Ulid, contracts::request_id::RequestIdError>;
 
+pub(crate) fn resolve_list_limit(
+    max_results: Option<u32>,
+    default: u32,
+    max: u32,
+) -> SqsResult<usize> {
+    let limit = max_results.unwrap_or(default);
+    if !(1..=max).contains(&limit) {
+        return Err(SqsError::invalid_param(format!(
+            "MaxResults must be 1..={max}"
+        )));
+    }
+    Ok(limit as usize)
+}
+
 /// Catalog adapter over `_gamja.sqs.queues` and `_gamja.sqs.move_tasks`.
 pub struct SqsCatalog {
     pub(crate) table: Arc<dyn TablePort>,
@@ -370,8 +384,8 @@ impl SqsCatalog {
         next_token: Option<&str>,
         max_results: Option<u32>,
     ) -> SqsResult<(Vec<String>, Option<String>)> {
+        let limit = resolve_list_limit(max_results, 1000, 1000)?;
         let tables = self.ensure_tables()?;
-        let limit = max_results.unwrap_or(1000).clamp(1, 1000) as usize;
         let name_prefix = prefix.filter(|p| !p.is_empty());
         let (expression, expr_attr_values) = if let Some(pfx) = name_prefix {
             (
@@ -417,10 +431,14 @@ impl SqsCatalog {
                 urls.push(rec.queue_url);
             }
         }
-        let next = resp.last_evaluated_key.and_then(|k| match k.sk {
-            Some(KeyScalar::String(s)) => Some(s),
-            _ => None,
-        });
+        let next = if max_results.is_some() {
+            resp.last_evaluated_key.and_then(|k| match k.sk {
+                Some(KeyScalar::String(s)) => Some(s),
+                _ => None,
+            })
+        } else {
+            None
+        };
         Ok((urls, next))
     }
 
@@ -432,8 +450,8 @@ impl SqsCatalog {
     ) -> SqsResult<(Vec<String>, Option<String>)> {
         let dlq_arn = canonical_queue_arn(dlq_arn)?;
         let dlq_arn = dlq_arn.as_str();
+        let limit = resolve_list_limit(max_results, 1000, 1000)?;
         let tables = self.ensure_tables()?;
-        let limit = max_results.unwrap_or(1000).clamp(1, 1000) as usize;
         // The physical position embeds the target ARN and both base keys.
         // Table validates that position against the requested partition and index.
         let invalid = || SqsError::invalid_param("Invalid NextToken");
@@ -483,13 +501,16 @@ impl SqsCatalog {
                 urls.push(rec.queue_url);
             }
         }
-        let next = resp
-            .last_evaluated_key
-            .map(|key| match key.sk {
-                Some(KeyScalar::Binary(position)) => Ok(model::hex::encode(&position)),
-                _ => Err(SqsError::internal("incomplete DLQ continuation")),
-            })
-            .transpose()?;
+        let next = if max_results.is_some() {
+            resp.last_evaluated_key
+                .map(|key| match key.sk {
+                    Some(KeyScalar::Binary(position)) => Ok(model::hex::encode(&position)),
+                    _ => Err(SqsError::internal("incomplete DLQ continuation")),
+                })
+                .transpose()?
+        } else {
+            None
+        };
         Ok((urls, next))
     }
 
