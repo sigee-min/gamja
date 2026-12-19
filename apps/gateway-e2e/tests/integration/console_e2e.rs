@@ -413,6 +413,18 @@ impl ConsoleCluster {
         seed_override: Option<String>,
         configure: impl FnOnce(&mut ConsoleConfig),
     ) -> Result<(ConsoleAdminNode, String)> {
+        self.start_admin_with_auth_sync_gate(node_id, password, seed_override, None, configure)
+            .await
+    }
+
+    pub async fn start_admin_with_auth_sync_gate(
+        &self,
+        node_id: &str,
+        password: &str,
+        seed_override: Option<String>,
+        gate: Option<gamja_console::AuthSyncWorkerGate>,
+        configure: impl FnOnce(&mut ConsoleConfig),
+    ) -> Result<(ConsoleAdminNode, String)> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let origin = format!("https://{}", listener.local_addr()?);
         let mut cfg = self.console_cfg(
@@ -423,7 +435,13 @@ impl ConsoleCluster {
             seed_override,
         )?;
         configure(&mut cfg);
-        let node = ConsoleAdminNode::start_with_listener(cfg, listener).await?;
+        let node = match gate {
+            Some(gate) => {
+                ConsoleAdminNode::start_with_listener_and_auth_sync_gate(cfg, listener, gate)
+                    .await?
+            }
+            None => ConsoleAdminNode::start_with_listener(cfg, listener).await?,
+        };
         Ok((node, origin))
     }
 

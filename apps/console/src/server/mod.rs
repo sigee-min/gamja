@@ -255,6 +255,7 @@ impl ConsoleRuntime {
     /// Both binaries hold their own `Authority`, so quarantine, revocation, and authz epochs
     /// come from the shared controller-backed state through
     /// `gateway_kit::security::spawn_authority_security_sync`, exactly as every gateway does.
+    #[cfg(feature = "user")]
     pub(crate) fn launch(
         core: ConsoleCore,
         config: &ConsoleConfig,
@@ -265,6 +266,33 @@ impl ConsoleRuntime {
             .controller
             .is_some()
             .then(|| core.auth_sync.spawn_sync_loop(DEFAULT_AUTH_SYNC_INTERVAL));
+        Self::launch_with_sync_handle(core, config, router, quiesce, auth_sync)
+    }
+
+    #[cfg(feature = "admin")]
+    pub(crate) fn launch_with_auth_sync_gate(
+        core: ConsoleCore,
+        config: &ConsoleConfig,
+        router: ConsoleHttpServer,
+        quiesce: Vec<QuiesceStep>,
+        gate: Option<crate::auth_ops::sync::AuthSyncWorkerGate>,
+    ) -> Result<Self> {
+        let auth_sync = core.controller.is_some().then(|| match gate {
+            Some(gate) => core
+                .auth_sync
+                .spawn_sync_loop_with_gate(DEFAULT_AUTH_SYNC_INTERVAL, gate),
+            None => core.auth_sync.spawn_sync_loop(DEFAULT_AUTH_SYNC_INTERVAL),
+        });
+        Self::launch_with_sync_handle(core, config, router, quiesce, auth_sync)
+    }
+
+    fn launch_with_sync_handle(
+        core: ConsoleCore,
+        config: &ConsoleConfig,
+        router: ConsoleHttpServer,
+        quiesce: Vec<QuiesceStep>,
+        auth_sync: Option<ExternalAuthSyncHandle>,
+    ) -> Result<Self> {
         let (security_stop, security_stopping) = watch::channel(false);
         let security_task = gateway_kit::security::spawn_authority_security_sync(
             SECURITY_SYNC_COMPONENT,

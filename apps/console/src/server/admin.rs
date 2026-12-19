@@ -190,9 +190,29 @@ impl ConsoleAdminNode {
     /// Start on a caller-owned listening socket, without rebinding. Its local address
     /// replaces `config.base.bind`, so validation uses the actual listener address.
     /// This lets callers configure a public origin from an OS-assigned port before startup.
-    pub async fn start_with_listener(
+    pub async fn start_with_listener(config: ConsoleConfig, listener: TcpListener) -> Result<Self> {
+        Box::pin(Self::start_with_listener_inner(config, listener, None)).await
+    }
+
+    /// Test-only variant that holds the first periodic external-auth sync tick on `gate`.
+    #[doc(hidden)]
+    pub async fn start_with_listener_and_auth_sync_gate(
+        config: ConsoleConfig,
+        listener: TcpListener,
+        gate: crate::auth_ops::sync::AuthSyncWorkerGate,
+    ) -> Result<Self> {
+        Box::pin(Self::start_with_listener_inner(
+            config,
+            listener,
+            Some(gate),
+        ))
+        .await
+    }
+
+    async fn start_with_listener_inner(
         mut config: ConsoleConfig,
         listener: TcpListener,
+        auth_sync_gate: Option<crate::auth_ops::sync::AuthSyncWorkerGate>,
     ) -> Result<Self> {
         config.base.bind = listener.local_addr().map_err(Error::backend)?;
         let (on_tls_reload, reloader, ap_slot) = admin_tls_reload();
@@ -252,7 +272,13 @@ impl ConsoleAdminNode {
             Box::pin(async move { console_ui.quiesce(remaining_drain(deadline)).await })
         })];
         Ok(Self {
-            runtime: ConsoleRuntime::launch(core, &config, router, quiesce)?,
+            runtime: ConsoleRuntime::launch_with_auth_sync_gate(
+                core,
+                &config,
+                router,
+                quiesce,
+                auth_sync_gate,
+            )?,
         })
     }
 

@@ -19,6 +19,52 @@ use zeroize::Zeroizing;
 /// Default interval between periodic Controller external-auth refresh ticks.
 pub const DEFAULT_AUTH_SYNC_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Test-side handle releasing and awaiting the first periodic external-auth sync tick.
+#[cfg(feature = "admin")]
+#[doc(hidden)]
+pub struct AuthSyncGate {
+    release_tx: tokio::sync::watch::Sender<bool>,
+    done_rx: tokio::sync::watch::Receiver<u64>,
+}
+
+/// Worker-side endpoint consumed by `ConsoleAdminNode::start_with_listener_and_auth_sync_gate`.
+#[cfg(feature = "admin")]
+#[doc(hidden)]
+pub struct AuthSyncWorkerGate {
+    release_rx: tokio::sync::watch::Receiver<bool>,
+    done_tx: tokio::sync::watch::Sender<u64>,
+}
+
+#[cfg(feature = "admin")]
+impl AuthSyncGate {
+    pub fn pair() -> (Self, AuthSyncWorkerGate) {
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(0);
+        (
+            Self {
+                release_tx,
+                done_rx,
+            },
+            AuthSyncWorkerGate {
+                release_rx,
+                done_tx,
+            },
+        )
+    }
+
+    pub fn release_first_tick(&self) {
+        let _ = self.release_tx.send(true);
+    }
+
+    pub async fn wait_tick_done(&self, count: u64) -> Result<()> {
+        let mut rx = self.done_rx.clone();
+        rx.wait_for(|&v| v >= count).await.map_err(|_| {
+            Error::ResourceExhausted("auth sync loop exited before completing expected tick".into())
+        })?;
+        Ok(())
+    }
+}
+
 /// Background handle for the periodic external-auth refresh loop; cleanly cancelled on shutdown.
 pub struct ExternalAuthSyncHandle {
     stop_tx: tokio::sync::watch::Sender<bool>,
@@ -175,6 +221,26 @@ impl ExternalAuthSync {
     /// Spawn a periodic background refresh loop syncing Controller external-auth state
     /// into `Authority` while preserving last-known-good state on transient outages.
     pub fn spawn_sync_loop(self: &Arc<Self>, interval: Duration) -> ExternalAuthSyncHandle {
+        self.spawn_sync_loop_inner(interval, None)
+    }
+
+    #[cfg(feature = "admin")]
+    pub(crate) fn spawn_sync_loop_with_gate(
+        self: &Arc<Self>,
+        interval: Duration,
+        gate: AuthSyncWorkerGate,
+    ) -> ExternalAuthSyncHandle {
+        self.spawn_sync_loop_inner(interval, Some((gate.release_rx, gate.done_tx)))
+    }
+
+    fn spawn_sync_loop_inner(
+        self: &Arc<Self>,
+        interval: Duration,
+        mut gate: Option<(
+            tokio::sync::watch::Receiver<bool>,
+            tokio::sync::watch::Sender<u64>,
+        )>,
+    ) -> ExternalAuthSyncHandle {
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let svc = Arc::clone(self);
         let mut schedule = model::JitterSchedule::new_default(interval);
@@ -182,11 +248,20 @@ impl ExternalAuthSync {
             // Initial startup sync runs synchronously; desynchronize the first periodic
             // refresh with a randomized phase, then keep the `±20%` jittered cadence.
             let mut wait = schedule.initial_phase();
+            let mut first = true;
             loop {
+                let wait_tick = async {
+                    if first && let Some((release_rx, _)) = &mut gate {
+                        let _ = release_rx.wait_for(|&released| released).await;
+                    } else {
+                        tokio::time::sleep(wait).await;
+                    }
+                };
                 tokio::select! {
                     biased;
                     _ = transport::wait_for_shutdown_signal(&mut stop_rx) => break,
-                    () = tokio::time::sleep(wait) => {
+                    () = wait_tick => {
+                        first = false;
                         wait = schedule.next_interval();
                         if let Err(err) = svc.sync_from_backend().await {
                             model::log::warn(
@@ -194,6 +269,9 @@ impl ExternalAuthSync {
                                 "periodic external auth sync failed; preserving last-known-good state",
                                 &[model::log::Field::display("error", &err)],
                             );
+                        }
+                        if let Some((_, done_tx)) = &gate {
+                            done_tx.send_modify(|n| *n += 1);
                         }
                     }
                 }
