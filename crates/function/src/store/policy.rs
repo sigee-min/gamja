@@ -8,42 +8,10 @@ use super::{
     rows::not_found,
 };
 use crate::{
-    FunctionError, FunctionResult,
-    aws::validation::Qualifier,
-    ports::FunctionPolicyStore,
-    record::{AliasRecord, FunctionPolicyRecord, FunctionVersionRecord, VersionRef},
+    FunctionError, FunctionResult, ports::FunctionPolicyStore, record::FunctionPolicyRecord,
 };
 
 impl PlatformFunctionMetadataStore {
-    fn check_policy_qualifier_target(
-        &self,
-        key: &FunctionKey,
-        qualifier: &str,
-    ) -> FunctionResult<Option<TransactWriteAction>> {
-        if qualifier.is_empty() {
-            return Ok(None);
-        }
-        match Qualifier::parse(qualifier)? {
-            Qualifier::Version(VersionRef::Latest) => Err(FunctionError::invalid(
-                "We currently do not support adding policies for $LATEST.",
-            )),
-            Qualifier::Version(VersionRef::Published(version)) => {
-                let version_key = key.version(self, version);
-                self.versions
-                    .read::<FunctionVersionRecord>(&self.client, version_key.clone())?
-                    .ok_or_else(|| not_found("Version", &version.to_string()))?;
-                Ok(Some(self.versions.check_exists(version_key)))
-            }
-            Qualifier::Alias(alias) => {
-                let alias_key = key.alias(self, &alias);
-                self.aliases
-                    .read::<AliasRecord>(&self.client, alias_key.clone())?
-                    .ok_or_else(|| not_found("Alias", &alias))?;
-                Ok(Some(self.aliases.check_exists(alias_key)))
-            }
-        }
-    }
-
     pub(super) fn put_function_policy_sync(
         &self,
         key: &FunctionKey,
@@ -75,7 +43,11 @@ impl PlatformFunctionMetadataStore {
                 (None, None) => self.policies.existence(false),
             };
             let mut actions = Vec::with_capacity(2);
-            if let Some(check) = self.check_policy_qualifier_target(key, &record.qualifier)? {
+            if let Some(check) = self.check_qualifier_target(
+                key,
+                &record.qualifier,
+                Some("We currently do not support adding policies for $LATEST."),
+            )? {
                 actions.push(check);
             }
             actions.push(TransactWriteAction::Put {

@@ -18,9 +18,11 @@ impl S3 for Gateway {
         &self,
         req: S3Request<PutObjectInput>,
     ) -> S3Result<S3Response<PutObjectOutput>> {
-        let bucket = req.input.bucket.clone();
-        let key = req.input.key.clone();
-        let size = req.input.content_length;
+        let (bucket, key, size) = (
+            req.input.bucket.clone(),
+            req.input.key.clone(),
+            req.input.content_length,
+        );
         let res = crate::object::write::put(self, req).await?;
         let etag = crate::notification::extract_etag(res.output.e_tag.as_ref());
         crate::notification::emit_object_event(
@@ -50,8 +52,7 @@ impl S3 for Gateway {
         &self,
         req: S3Request<DeleteObjectInput>,
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
-        let bucket = req.input.bucket.clone();
-        let key = req.input.key.clone();
+        let (bucket, key) = (req.input.bucket.clone(), req.input.key.clone());
         let res = crate::object::write::delete(self, req).await?;
         crate::notification::emit_object_event(
             self,
@@ -88,8 +89,7 @@ impl S3 for Gateway {
         &self,
         req: S3Request<CopyObjectInput>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
-        let bucket = req.input.bucket.clone();
-        let key = req.input.key.clone();
+        let (bucket, key) = (req.input.bucket.clone(), req.input.key.clone());
         let res = super::with_publication_kind(
             contracts::s3_events::ObjectCreatedKind::Copy,
             crate::object::copy::copy(self, req),
@@ -157,8 +157,7 @@ impl S3 for Gateway {
         &self,
         req: S3Request<CompleteMultipartUploadInput>,
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
-        let bucket = req.input.bucket.clone();
-        let key = req.input.key.clone();
+        let (bucket, key) = (req.input.bucket.clone(), req.input.key.clone());
         let res = crate::multipart::complete(self, req).await?;
         let etag = crate::notification::extract_etag(res.output.e_tag.as_ref());
         crate::notification::emit_object_event(

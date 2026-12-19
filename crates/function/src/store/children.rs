@@ -64,6 +64,37 @@ impl FunctionKey {
 }
 
 impl PlatformFunctionMetadataStore {
+    pub(super) fn check_qualifier_target(
+        &self,
+        key: &FunctionKey,
+        qualifier: &str,
+        latest_error: Option<&'static str>,
+    ) -> FunctionResult<Option<TransactWriteAction>> {
+        if qualifier.is_empty() && latest_error.is_some() {
+            return Ok(None);
+        }
+        match crate::aws::validation::Qualifier::parse(qualifier)? {
+            crate::aws::validation::Qualifier::Version(VersionRef::Latest) => match latest_error {
+                Some(msg) => Err(FunctionError::invalid(msg)),
+                None => Ok(None),
+            },
+            crate::aws::validation::Qualifier::Version(VersionRef::Published(version)) => {
+                let version_key = key.version(self, version);
+                self.versions
+                    .read::<FunctionVersionRecord>(&self.client, version_key.clone())?
+                    .ok_or_else(|| not_found("Version", &version.to_string()))?;
+                Ok(Some(self.versions.check_exists(version_key)))
+            }
+            crate::aws::validation::Qualifier::Alias(alias) => {
+                let alias_key = key.alias(self, &alias);
+                self.aliases
+                    .read::<AliasRecord>(&self.client, alias_key.clone())?
+                    .ok_or_else(|| not_found("Alias", &alias))?;
+                Ok(Some(self.aliases.check_exists(alias_key)))
+            }
+        }
+    }
+
     pub(super) fn write_alias(
         &self,
         key: &FunctionKey,

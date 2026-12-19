@@ -99,51 +99,46 @@ pub fn decode_function_notifications(
         .function_configurations)
 }
 
+fn map_events(events: &[Event], err: &'static str) -> S3Result<Vec<String>> {
+    if events.is_empty() {
+        return Err(invalid_destination(err));
+    }
+    Ok(events.iter().map(|e| e.as_ref().to_owned()).collect())
+}
+
+fn wire_events(events: &[String]) -> Vec<Event> {
+    events.iter().cloned().map(Event::from).collect()
+}
+
 /// Parse a notification configuration, canonicalizing every destination ARN to `arn:gamja:`.
 pub(super) fn from_s3s_input(
     cfg: &NotificationConfiguration,
 ) -> S3Result<BucketNotificationConfig> {
-    let mut rules = Vec::new();
-    if let Some(ref list) = cfg.queue_configurations {
-        for q in list {
+    let queue_configurations = cfg
+        .queue_configurations
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|q| {
             let (prefix, suffix) = extract_key_filter(q.filter.as_ref());
-            let events = q
-                .events
-                .iter()
-                .map(|e| e.as_ref().to_owned())
-                .collect::<Vec<_>>();
-            if events.is_empty() {
-                return Err(s3s::S3Error::with_message(
-                    s3s::S3ErrorCode::InvalidArgument,
-                    "QueueConfiguration requires at least one Event",
-                ));
-            }
-            rules.push(BucketNotificationRule {
+            Ok(BucketNotificationRule {
                 id: q.id.clone(),
                 queue_arn: canonical_queue_arn(&q.queue_arn)
                     .map_err(|e| invalid_destination(&e.message))?,
-                events,
+                events: map_events(&q.events, "QueueConfiguration requires at least one Event")?,
                 prefix,
                 suffix,
-            });
-        }
-    }
-    let mut fn_rules = Vec::new();
-    if let Some(ref list) = cfg.lambda_function_configurations {
-        for f in list {
+            })
+        })
+        .collect::<S3Result<_>>()?;
+    let function_configurations = cfg
+        .lambda_function_configurations
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|f| {
             let (prefix, suffix) = extract_key_filter(f.filter.as_ref());
-            let events = f
-                .events
-                .iter()
-                .map(|e| e.as_ref().to_owned())
-                .collect::<Vec<_>>();
-            if events.is_empty() {
-                return Err(s3s::S3Error::with_message(
-                    s3s::S3ErrorCode::InvalidArgument,
-                    "LambdaFunctionConfiguration requires at least one Event",
-                ));
-            }
-            fn_rules.push(FunctionNotificationRule {
+            Ok(FunctionNotificationRule {
                 id: f.id.clone(),
                 function_arn: canonical_function_target(&f.lambda_function_arn).ok_or_else(
                     || {
@@ -152,16 +147,19 @@ pub(super) fn from_s3s_input(
                         )
                     },
                 )?,
-                events,
+                events: map_events(
+                    &f.events,
+                    "LambdaFunctionConfiguration requires at least one Event",
+                )?,
                 prefix,
                 suffix,
                 bucket_generation: None,
-            });
-        }
-    }
+            })
+        })
+        .collect::<S3Result<_>>()?;
     Ok(BucketNotificationConfig {
-        queue_configurations: rules,
-        function_configurations: fn_rules,
+        queue_configurations,
+        function_configurations,
     })
 }
 
@@ -169,41 +167,36 @@ pub(super) fn from_s3s_input(
 pub(super) fn to_s3s_output(
     cfg: &BucketNotificationConfig,
 ) -> S3Result<GetBucketNotificationConfigurationOutput> {
-    let queue_configurations = if cfg.queue_configurations.is_empty() {
-        None
-    } else {
-        Some(
-            cfg.queue_configurations
-                .iter()
-                .map(|r| {
-                    Ok(QueueConfiguration {
-                        events: r.events.iter().cloned().map(Event::from).collect(),
-                        filter: build_key_filter(r.prefix.as_ref(), r.suffix.as_ref()),
-                        id: r.id.clone(),
-                        queue_arn: wire_queue_arn(&r.queue_arn)
-                            .map_err(|_| corrupt_stored_destination())?,
-                    })
+    fn non_empty<T>(v: Vec<T>) -> Option<Vec<T>> {
+        (!v.is_empty()).then_some(v)
+    }
+    let queue_configurations = non_empty(
+        cfg.queue_configurations
+            .iter()
+            .map(|r| {
+                Ok(QueueConfiguration {
+                    events: wire_events(&r.events),
+                    filter: build_key_filter(r.prefix.as_ref(), r.suffix.as_ref()),
+                    id: r.id.clone(),
+                    queue_arn: wire_queue_arn(&r.queue_arn)
+                        .map_err(|_| corrupt_stored_destination())?,
                 })
-                .collect::<S3Result<Vec<_>>>()?,
-        )
-    };
-    let lambda_function_configurations = if cfg.function_configurations.is_empty() {
-        None
-    } else {
-        Some(
-            cfg.function_configurations
-                .iter()
-                .map(|r| {
-                    Ok(LambdaFunctionConfiguration {
-                        events: r.events.iter().cloned().map(Event::from).collect(),
-                        filter: build_key_filter(r.prefix.as_ref(), r.suffix.as_ref()),
-                        id: r.id.clone(),
-                        lambda_function_arn: wire_function_target(&r.function_arn)?,
-                    })
+            })
+            .collect::<S3Result<Vec<_>>>()?,
+    );
+    let lambda_function_configurations = non_empty(
+        cfg.function_configurations
+            .iter()
+            .map(|r| {
+                Ok(LambdaFunctionConfiguration {
+                    events: wire_events(&r.events),
+                    filter: build_key_filter(r.prefix.as_ref(), r.suffix.as_ref()),
+                    id: r.id.clone(),
+                    lambda_function_arn: wire_function_target(&r.function_arn)?,
                 })
-                .collect::<S3Result<Vec<_>>>()?,
-        )
-    };
+            })
+            .collect::<S3Result<Vec<_>>>()?,
+    );
     Ok(GetBucketNotificationConfigurationOutput {
         queue_configurations,
         lambda_function_configurations,

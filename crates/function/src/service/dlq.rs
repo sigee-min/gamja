@@ -17,7 +17,7 @@ use crate::{
     },
     invocations::{BoundedInvocationWriter, payload_digest},
     metrics::FunctionMetrics,
-    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime, RuntimePolicyConfig},
+    ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
     record::{
         AsyncInvocationEnvelope, DeadLetterFailure, InvocationRecord, InvocationSource,
         InvocationStatus, MAX_FAILURE_ERROR_MESSAGE_BYTES,
@@ -53,37 +53,6 @@ where
     C: CodeBundleStore,
     R: FunctionRuntime,
 {
-    pub(super) fn build(
-        region: impl Into<String>,
-        policy: RuntimePolicyConfig,
-        metadata: M,
-        bundles: C,
-        runtime: R,
-        async_queue: Arc<dyn crate::ports::AsyncInvocationQueue>,
-    ) -> model::Result<Self> {
-        policy.validate()?;
-        let metadata = Arc::new(metadata);
-        let metrics = Arc::new(FunctionMetrics::new());
-        let invocation_writer = BoundedInvocationWriter::new(
-            Arc::clone(&metadata) as Arc<dyn crate::invocations::InvocationRecordStore>,
-            crate::invocations::DEFAULT_INVOCATION_WRITER_CAPACITY,
-            crate::invocations::DEFAULT_INVOCATION_RECORD_TTL_SECS,
-            Arc::clone(&metrics),
-        );
-        Ok(Self {
-            metadata,
-            bundles,
-            runtime,
-            async_queue,
-            invocation_writer,
-            event_publisher: Arc::new(contracts::events::NoopTraceEventPublisher),
-            metrics,
-            policy,
-            region: region.into(),
-            cleanup_cursor: Default::default(),
-        })
-    }
-
     pub fn metrics(&self) -> &Arc<FunctionMetrics> {
         &self.metrics
     }

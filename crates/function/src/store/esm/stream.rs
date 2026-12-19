@@ -1,6 +1,6 @@
 //! Lease-fenced table stream positions.
 use super::*;
-use crate::store::rows::{ETAG, REVISION};
+use crate::store::rows::{ETAG, REVISION, attr_str};
 use model::time::now_ms;
 
 const NEXT: &str = "next_sequence_number";
@@ -10,13 +10,6 @@ pub(crate) struct Checkpoint {
     pub next: u64,
     revision: String,
     etag: String,
-}
-
-fn attr(item: &Item, name: &str) -> FunctionResult<String> {
-    match item.get(name) {
-        Some(AttributeValue::S(value)) => Ok(value.clone()),
-        _ => Err(service_error(format!("Invalid stream checkpoint {name}"))),
-    }
 }
 
 fn mapping_key(mapping: &EventSourceMappingRecord) -> String {
@@ -70,9 +63,9 @@ impl PlatformFunctionMetadataStore {
                 return Ok(None);
             };
             Ok(Some(Checkpoint {
-                next: attr(&item, NEXT)?.parse().map_err(service_error)?,
-                revision: attr(&item, REVISION)?,
-                etag: attr(&item, ETAG)?,
+                next: attr_str(&item, NEXT)?.parse().map_err(service_error)?,
+                revision: attr_str(&item, REVISION)?.to_owned(),
+                etag: attr_str(&item, ETAG)?.to_owned(),
             }))
         })
         .await
@@ -130,7 +123,7 @@ impl PlatformFunctionMetadataStore {
                 "updated_at_ms".into(),
                 AttributeValue::N(now_ms().to_string()),
             );
-            let etag = attr(&item, ETAG)?;
+            let etag = attr_str(&item, ETAG)?.to_owned();
             (
                 TransactWriteAction::Put {
                     table_id: table.id,
@@ -214,7 +207,7 @@ impl PlatformFunctionMetadataStore {
                 .iter()
                 .map(|item| {
                     Ok(self.esm_checkpoints.delete(
-                        self.esm_checkpoints.key(&pk, &attr(item, "shard_id")?),
+                        self.esm_checkpoints.key(&pk, attr_str(item, "shard_id")?),
                         None,
                     ))
                 })

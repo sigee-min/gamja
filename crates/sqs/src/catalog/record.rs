@@ -79,104 +79,57 @@ impl QueueRecord {
     }
 
     pub(crate) fn to_item(&self) -> SqsResult<Item> {
-        let mut item = BTreeMap::new();
-        item.insert(
-            "storage_key".into(),
-            AttributeValue::S(self.storage_key.clone()),
-        );
-        item.insert("pk".into(), AttributeValue::S(self.pk.clone()));
-        item.insert(
-            "namespace".into(),
-            AttributeValue::S(self.namespace.clone()),
-        );
-        item.insert(
-            "queue_name".into(),
-            AttributeValue::S(self.queue_name.clone()),
-        );
-        item.insert(
-            "queue_arn".into(),
-            AttributeValue::S(self.queue_arn.clone()),
-        );
-        item.insert(
-            "queue_url".into(),
-            AttributeValue::S(self.queue_url.clone()),
-        );
-        item.insert("fifo".into(), AttributeValue::Bool(self.fifo));
-        item.insert(
-            "content_based_dedup".into(),
-            AttributeValue::Bool(self.content_based_dedup),
-        );
-        item.insert(
-            "dedup_scope".into(),
-            AttributeValue::S(self.dedup_scope.clone()),
-        );
-        item.insert(
-            "fifo_throughput_limit".into(),
-            AttributeValue::S(self.fifo_throughput_limit.clone()),
-        );
-        item.insert(
-            "delay_seconds".into(),
-            AttributeValue::N(self.delay_seconds.to_string()),
-        );
-        item.insert(
-            "max_message_size".into(),
-            AttributeValue::N(self.max_message_size.to_string()),
-        );
-        item.insert(
-            "message_retention_period".into(),
-            AttributeValue::N(self.message_retention_period.to_string()),
-        );
-        item.insert(
-            "receive_wait_time_seconds".into(),
-            AttributeValue::N(self.receive_wait_time_seconds.to_string()),
-        );
-        item.insert(
-            "visibility_timeout".into(),
-            AttributeValue::N(self.visibility_timeout.to_string()),
-        );
-        if let Some(ref p) = self.policy {
-            item.insert("policy".into(), AttributeValue::S(p.clone()));
-        }
-        if let Some(ref rp) = self.redrive_policy {
-            item.insert(
-                "redrive_policy".into(),
-                AttributeValue::S(rp.canonical_json()?),
-            );
-            item.insert(
-                "dlq_target_arn".into(),
-                AttributeValue::S(rp.dead_letter_target_arn.clone()),
-            );
-        }
-        if let Some(ref rap) = self.redrive_allow_policy {
-            item.insert(
-                "redrive_allow_policy".into(),
-                AttributeValue::S(rap.canonical_json()?),
-            );
-        }
+        let s = |v: &str| AttributeValue::S(v.to_owned());
+        let n = |v: u64| AttributeValue::N(v.to_string());
+        let b = AttributeValue::Bool;
         let tags_json = serde_json::to_string(&self.tags)
             .map_err(|_| SqsError::internal("serialize queue tags"))?;
-        item.insert("tags_json".into(), AttributeValue::S(tags_json));
-        item.insert(
-            "created_ts".into(),
-            AttributeValue::N(self.created_ts.to_string()),
-        );
-        item.insert(
-            "last_modified_ts".into(),
-            AttributeValue::N(self.last_modified_ts.to_string()),
-        );
-        item.insert(
-            "last_purge_ms".into(),
-            AttributeValue::N(self.last_purge_ms.to_string()),
-        );
-        item.insert("deleting".into(), AttributeValue::Bool(self.deleting));
-        item.insert(
-            "generation".into(),
-            AttributeValue::N(self.generation.to_string()),
-        );
-        item.insert(
-            "revision".into(),
-            AttributeValue::N(self.revision.to_string()),
-        );
+        let mut item = BTreeMap::from([
+            ("storage_key".into(), s(&self.storage_key)),
+            ("pk".into(), s(&self.pk)),
+            ("namespace".into(), s(&self.namespace)),
+            ("queue_name".into(), s(&self.queue_name)),
+            ("queue_arn".into(), s(&self.queue_arn)),
+            ("queue_url".into(), s(&self.queue_url)),
+            ("fifo".into(), b(self.fifo)),
+            ("content_based_dedup".into(), b(self.content_based_dedup)),
+            ("dedup_scope".into(), s(&self.dedup_scope)),
+            (
+                "fifo_throughput_limit".into(),
+                s(&self.fifo_throughput_limit),
+            ),
+            ("delay_seconds".into(), n(self.delay_seconds.into())),
+            ("max_message_size".into(), n(self.max_message_size as u64)),
+            (
+                "message_retention_period".into(),
+                n(self.message_retention_period.into()),
+            ),
+            (
+                "receive_wait_time_seconds".into(),
+                n(self.receive_wait_time_seconds.into()),
+            ),
+            (
+                "visibility_timeout".into(),
+                n(self.visibility_timeout.into()),
+            ),
+            ("tags_json".into(), AttributeValue::S(tags_json)),
+            ("created_ts".into(), n(self.created_ts)),
+            ("last_modified_ts".into(), n(self.last_modified_ts)),
+            ("last_purge_ms".into(), n(self.last_purge_ms)),
+            ("deleting".into(), b(self.deleting)),
+            ("generation".into(), n(self.generation)),
+            ("revision".into(), n(self.revision)),
+        ]);
+        if let Some(ref p) = self.policy {
+            item.insert("policy".into(), s(p));
+        }
+        if let Some(ref rp) = self.redrive_policy {
+            item.insert("redrive_policy".into(), s(&rp.canonical_json()?));
+            item.insert("dlq_target_arn".into(), s(&rp.dead_letter_target_arn));
+        }
+        if let Some(ref rap) = self.redrive_allow_policy {
+            item.insert("redrive_allow_policy".into(), s(&rap.canonical_json()?));
+        }
         Ok(item)
     }
 

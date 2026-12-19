@@ -7,7 +7,7 @@
 //! `receive_attempts` is a strict leaf lock and never acquires any other lock while held.
 
 use contracts::sqs::{SqsError, SqsResult};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
     sync::atomic::{AtomicUsize, Ordering},
@@ -19,8 +19,6 @@ pub const RECEIVE_ATTEMPT_WINDOW_MS: u64 = 300_000;
 pub const DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE: usize = 1024;
 /// AWS SQS maximum length for `ReceiveRequestAttemptId`.
 pub const MAX_RECEIVE_REQUEST_ATTEMPT_ID_LEN: usize = 128;
-
-const ATTEMPT_GATE_STRIPES: usize = 64;
 
 /// Validate `ReceiveRequestAttemptId` consistently across JSON, Query, and internal callers:
 /// only allowed on FIFO queues, 1..=128 printable ASCII graphic characters (`0x21..=0x7E`).
@@ -39,25 +37,6 @@ pub(crate) fn validate_receive_request_attempt_id(fifo: bool, attempt_id: &str) 
         ));
     }
     Ok(())
-}
-
-/// Fixed stripe table serializing concurrent `ReceiveMessage` retries sharing an attempt ID
-/// without per-request allocations.
-pub(crate) struct AttemptGates {
-    stripes: [Mutex<()>; ATTEMPT_GATE_STRIPES],
-}
-
-impl AttemptGates {
-    pub(crate) fn new() -> Self {
-        Self {
-            stripes: std::array::from_fn(|_| Mutex::new(())),
-        }
-    }
-
-    pub(crate) fn lock(&self, attempt_id: &str) -> MutexGuard<'_, ()> {
-        let h = blake3::hash(attempt_id.as_bytes());
-        self.stripes[usize::from(h.as_bytes()[0]) % ATTEMPT_GATE_STRIPES].lock()
-    }
 }
 
 /// Lightweight per-message metadata captured from the original FIFO delivery (no body cached).

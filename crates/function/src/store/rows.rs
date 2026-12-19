@@ -118,14 +118,33 @@ impl StoredRecord for crate::record::EventInvokeConfigRecord {}
 impl StoredRecord for crate::ports::CleanupIntent {}
 impl StoredRecord for crate::esm::record::EventSourceMappingRecord {}
 
+pub(super) fn attr_str<'a>(item: &'a Item, name: &str) -> FunctionResult<&'a str> {
+    match item.get(name) {
+        Some(AttributeValue::S(s)) => Ok(s.as_str()),
+        _ => Err(service_error(format!("missing string attribute '{name}'"))),
+    }
+}
+
+pub(super) fn attr_u64(item: &Item, name: &str) -> FunctionResult<u64> {
+    match item.get(name) {
+        Some(AttributeValue::N(n)) => n
+            .parse::<u64>()
+            .map_err(|e| service_error(format!("invalid numeric attribute '{name}': {e}"))),
+        _ => Err(service_error(format!("missing numeric attribute '{name}'"))),
+    }
+}
+
+pub(super) fn row_image(item: &Item) -> FunctionResult<contracts::stack_rpc::function::Row> {
+    Ok(contracts::stack_rpc::function::Row {
+        payload: attr_str(item, PAYLOAD)?.to_owned(),
+        revision: attr_str(item, REVISION)?.to_owned(),
+        etag: attr_str(item, ETAG)?.to_owned(),
+    })
+}
+
 pub(super) fn decode<T: StoredRecord>(item: Item) -> FunctionResult<Row<T>> {
-    let Some(AttributeValue::S(payload)) = item.get(PAYLOAD) else {
-        return Err(service_error("missing Function record payload"));
-    };
-    let etag = match item.get(ETAG) {
-        Some(AttributeValue::S(etag)) => etag.clone(),
-        _ => return Err(service_error("missing Function row etag")),
-    };
+    let payload = attr_str(&item, PAYLOAD)?;
+    let etag = attr_str(&item, ETAG)?.to_owned();
     let record: T = serde_json::from_str(payload).map_err(service_error)?;
     record.validate_generation(&item)?;
     Ok(Row { record, etag })

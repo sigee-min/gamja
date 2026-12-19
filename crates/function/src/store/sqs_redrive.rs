@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 use contracts::sqs::{
     ChangeMessageVisibilityReq, ClaimMessageByCursorReq, DeleteMessageReq, PeekMessagesReq,
-    SendMessageReq, SendRedrivenMessageReq, SqsErrorCode, SqsMessage, SqsMessageAttributeValue,
-    SqsPort, SqsResult,
+    PeekMessagesResp, SendMessageReq, SendRedrivenMessageReq, SqsErrorCode, SqsMessage,
+    SqsMessageAttributeValue, SqsPort,
 };
 
 use super::service_error;
@@ -23,6 +23,24 @@ const MAX_DLQ_REDRIVE_SCAN_MESSAGES: usize = 10_000;
 const CAPPED_SCAN_MESSAGES: usize = 2_000;
 /// Upper bound per `peek_messages` RPC batch.
 const PEEK_BATCH_SIZE: u32 = 100;
+
+pub(super) async fn peek_dlq_page(
+    sqs: &dyn SqsPort,
+    queue_url: &str,
+    max_messages: u32,
+    cursor: Option<String>,
+) -> FunctionResult<PeekMessagesResp> {
+    sqs.peek_messages(&PeekMessagesReq {
+        queue_url: queue_url.to_owned(),
+        max_number_of_messages: Some(max_messages),
+        cursor,
+    })
+    .await
+    .map_err(|err| match err.code {
+        SqsErrorCode::InvalidParameterValue => FunctionError::invalid("Invalid 'page' token"),
+        _ => service_error(err),
+    })
+}
 
 /// Filtered or capped DLQ redrive: peek for selection, claim exclusively on the source owner,
 /// write durably to the destination owner, then ack or release on source.
@@ -46,19 +64,7 @@ pub(super) async fn redrive_filtered_dead_letters(
 
     while scanned < scan_budget && (redriven_count as usize) < limit {
         let batch_size = (scan_budget - scanned).min(PEEK_BATCH_SIZE as usize) as u32;
-        let resp = sqs
-            .peek_messages(&PeekMessagesReq {
-                queue_url: source_url.to_owned(),
-                max_number_of_messages: Some(batch_size),
-                cursor: cursor.clone(),
-            })
-            .await
-            .map_err(|err| match err.code {
-                SqsErrorCode::InvalidParameterValue => {
-                    FunctionError::invalid("Invalid 'page' token")
-                }
-                _ => service_error(err),
-            })?;
+        let resp = peek_dlq_page(sqs, source_url, batch_size, cursor.clone()).await?;
         scanned += batch_size as usize;
         let batch_len = resp.messages.len();
         for (idx, peeked) in resp.messages.into_iter().enumerate() {
@@ -119,10 +125,49 @@ async fn transfer_claimed_message(
     dest_url: &str,
     msg: &SqsMessage,
 ) -> FunctionResult<()> {
-    let send_req = build_redrive_send_req(source_url, dest_url, msg);
-    if let Err(err) = send_with_claim_renewal(sqs, source_url, &msg.receipt_handle, &send_req).await
-    {
-        release_source_claim(sqs, source_url, &msg.receipt_handle).await;
+    let mut message_system_attributes = BTreeMap::new();
+    if let Some(trace) = msg.attributes.get("AWSTraceHeader") {
+        message_system_attributes.insert(
+            "AWSTraceHeader".into(),
+            SqsMessageAttributeValue {
+                data_type: "String".into(),
+                string_value: Some(trace.clone()),
+                ..Default::default()
+            },
+        );
+    }
+    let send_req = SendRedrivenMessageReq {
+        source_queue_url: source_url.to_owned(),
+        source_message_id: msg.message_id.clone(),
+        message: SendMessageReq {
+            queue_url: dest_url.to_owned(),
+            message_body: msg.body.clone(),
+            delay_seconds: Some(0),
+            message_attributes: msg.message_attributes.clone(),
+            message_system_attributes,
+            message_deduplication_id: None,
+            message_group_id: msg.attributes.get("MessageGroupId").cloned(),
+        },
+    };
+    let send_res = {
+        let send_fut = sqs.send_redriven_message(&send_req);
+        tokio::pin!(send_fut);
+        let mut renew = tokio::time::interval_at(
+            tokio::time::Instant::now() + CLAIM_RENEW_INTERVAL,
+            CLAIM_RENEW_INTERVAL,
+        );
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                res = &mut send_fut => break res,
+                _ = renew.tick() => {
+                    let _ = set_visibility(sqs, source_url, &msg.receipt_handle, CLAIM_VISIBILITY_TIMEOUT_SECS).await;
+                }
+            }
+        }
+    };
+    if let Err(err) = send_res {
+        let _ = set_visibility(sqs, source_url, &msg.receipt_handle, 0).await;
         return Err(service_error(err));
     }
 
@@ -136,80 +181,24 @@ async fn transfer_claimed_message(
         // The destination transfer is durably deduplicated by `(source_queue, message_id)`, so
         // releasing the claim makes retrying the source finalization immediately safe and
         // idempotent while failing closed rather than reporting an unconfirmed move.
-        release_source_claim(sqs, source_url, &msg.receipt_handle).await;
+        let _ = set_visibility(sqs, source_url, &msg.receipt_handle, 0).await;
         return Err(service_error(err));
     }
     Ok(())
 }
 
-async fn release_source_claim(sqs: &dyn SqsPort, source_url: &str, receipt_handle: &str) {
+async fn set_visibility(
+    sqs: &dyn SqsPort,
+    source_url: &str,
+    receipt_handle: &str,
+    visibility_timeout: u32,
+) {
     let _ = sqs
         .change_message_visibility(&ChangeMessageVisibilityReq {
             execution: None,
             queue_url: source_url.to_owned(),
             receipt_handle: receipt_handle.to_owned(),
-            visibility_timeout: 0,
+            visibility_timeout,
         })
         .await;
-}
-
-fn build_redrive_send_req(
-    source_url: &str,
-    dest_url: &str,
-    msg: &SqsMessage,
-) -> SendRedrivenMessageReq {
-    let mut message_system_attributes = BTreeMap::new();
-    if let Some(trace) = msg.attributes.get("AWSTraceHeader") {
-        message_system_attributes.insert(
-            "AWSTraceHeader".into(),
-            SqsMessageAttributeValue {
-                data_type: "String".into(),
-                string_value: Some(trace.clone()),
-                ..Default::default()
-            },
-        );
-    }
-    SendRedrivenMessageReq {
-        source_queue_url: source_url.to_owned(),
-        source_message_id: msg.message_id.clone(),
-        message: SendMessageReq {
-            queue_url: dest_url.to_owned(),
-            message_body: msg.body.clone(),
-            delay_seconds: Some(0),
-            message_attributes: msg.message_attributes.clone(),
-            message_system_attributes,
-            message_deduplication_id: None,
-            message_group_id: msg.attributes.get("MessageGroupId").cloned(),
-        },
-    }
-}
-
-async fn send_with_claim_renewal(
-    sqs: &dyn SqsPort,
-    source_url: &str,
-    receipt_handle: &str,
-    send_req: &SendRedrivenMessageReq,
-) -> SqsResult<()> {
-    let send_fut = sqs.send_redriven_message(send_req);
-    tokio::pin!(send_fut);
-    let mut renew = tokio::time::interval_at(
-        tokio::time::Instant::now() + CLAIM_RENEW_INTERVAL,
-        CLAIM_RENEW_INTERVAL,
-    );
-    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            res = &mut send_fut => return res,
-            _ = renew.tick() => {
-                let _ = sqs
-                    .change_message_visibility(&ChangeMessageVisibilityReq {
-                        execution: None,
-                        queue_url: source_url.to_owned(),
-                        receipt_handle: receipt_handle.to_owned(),
-                        visibility_timeout: CLAIM_VISIBILITY_TIMEOUT_SECS,
-                    })
-                    .await;
-            }
-        }
-    }
 }

@@ -24,7 +24,7 @@ use tokio::{
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
-    rows::{not_found, retry_item_lock},
+    rows::{attr_str, attr_u64, not_found, retry_item_lock},
     service_error,
 };
 use crate::{
@@ -162,90 +162,60 @@ pub(super) fn invocation_sk(started_ms: u64, request_id: &str) -> String {
 }
 
 fn encode_record(record: &InvocationRecord) -> Item {
-    let mut item: Item = BTreeMap::new();
-    item.insert(
-        PK_ATTR.into(),
-        AttributeValue::S(invocation_pk(
-            &record.namespace,
-            &record.function_name,
-            &record.function_instance_id,
-        )),
-    );
-    item.insert(
-        SK_ATTR.into(),
-        AttributeValue::S(invocation_sk(record.started_ms, &record.request_id)),
-    );
-    item.insert(
-        STATUS_ATTR.into(),
-        AttributeValue::S(record.status.as_str().into()),
-    );
-    item.insert(
-        ATTEMPTS_ATTR.into(),
-        AttributeValue::N(record.attempts.to_string()),
-    );
-    item.insert(
-        DURATION_MS_ATTR.into(),
-        AttributeValue::N(record.duration_ms.to_string()),
-    );
-    item.insert(
-        SOURCE_ATTR.into(),
-        AttributeValue::S(record.source.encode_attr()),
-    );
+    let s = AttributeValue::S;
+    let n = |v: u64| AttributeValue::N(v.to_string());
+    let mut item: Item = BTreeMap::from([
+        (
+            PK_ATTR.into(),
+            s(invocation_pk(
+                &record.namespace,
+                &record.function_name,
+                &record.function_instance_id,
+            )),
+        ),
+        (
+            SK_ATTR.into(),
+            s(invocation_sk(record.started_ms, &record.request_id)),
+        ),
+        (STATUS_ATTR.into(), s(record.status.as_str().into())),
+        (ATTEMPTS_ATTR.into(), n(record.attempts.into())),
+        (DURATION_MS_ATTR.into(), n(record.duration_ms)),
+        (SOURCE_ATTR.into(), s(record.source.encode_attr())),
+        (PAYLOAD_DIGEST_ATTR.into(), s(record.payload_digest.clone())),
+        (FUNCTION_INVOCATIONS_TTL_ATTR.into(), n(record.ttl)),
+    ]);
     if let Some(err_type) = &record.error_type {
-        item.insert(ERROR_TYPE_ATTR.into(), AttributeValue::S(err_type.clone()));
+        item.insert(ERROR_TYPE_ATTR.into(), s(err_type.clone()));
     }
-    item.insert(
-        PAYLOAD_DIGEST_ATTR.into(),
-        AttributeValue::S(record.payload_digest.clone()),
-    );
-    item.insert(
-        FUNCTION_INVOCATIONS_TTL_ATTR.into(),
-        AttributeValue::N(record.ttl.to_string()),
-    );
     item
 }
 
 fn decode_record(item: &Item) -> FunctionResult<InvocationRecord> {
-    let get_s = |k: &str| -> FunctionResult<&str> {
-        match item.get(k) {
-            Some(AttributeValue::S(s)) => Ok(s.as_str()),
-            _ => Err(service_error(format!("missing string attribute '{k}'"))),
-        }
-    };
-    let get_u64 = |k: &str| -> FunctionResult<u64> {
-        match item.get(k) {
-            Some(AttributeValue::N(n)) => n
-                .parse::<u64>()
-                .map_err(|e| service_error(format!("invalid numeric attribute '{k}': {e}"))),
-            _ => Err(service_error(format!("missing numeric attribute '{k}'"))),
-        }
-    };
-    let pk = get_s(PK_ATTR)?;
+    let pk = attr_str(item, PK_ATTR)?;
     let mut parts = pk.splitn(3, '/');
     let (Some(namespace), Some(function_name), Some(function_instance_id)) =
         (parts.next(), parts.next(), parts.next())
     else {
         return Err(service_error("malformed invocation pk"));
     };
-    let sk = get_s(SK_ATTR)?;
-    let (started_raw, request_id) = sk
+    let (started_raw, request_id) = attr_str(item, SK_ATTR)?
         .split_once('#')
         .ok_or_else(|| service_error("malformed invocation sk"))?;
     let started_ms = started_raw
         .parse::<u64>()
         .map_err(|e| service_error(format!("invalid invocation started_ms: {e}")))?;
-    let status = InvocationStatus::parse(get_s(STATUS_ATTR)?)
+    let status = InvocationStatus::parse(attr_str(item, STATUS_ATTR)?)
         .ok_or_else(|| service_error("unknown invocation status"))?;
-    let attempts = get_u64(ATTEMPTS_ATTR)? as u32;
-    let duration_ms = get_u64(DURATION_MS_ATTR)?;
-    let source = InvocationSource::decode_attr(get_s(SOURCE_ATTR)?)
+    let attempts = attr_u64(item, ATTEMPTS_ATTR)? as u32;
+    let duration_ms = attr_u64(item, DURATION_MS_ATTR)?;
+    let source = InvocationSource::decode_attr(attr_str(item, SOURCE_ATTR)?)
         .ok_or_else(|| service_error("unknown invocation source"))?;
     let error_type = match item.get(ERROR_TYPE_ATTR) {
         Some(AttributeValue::S(s)) => Some(s.clone()),
         _ => None,
     };
-    let payload_digest = get_s(PAYLOAD_DIGEST_ATTR)?.to_owned();
-    let ttl = get_u64(FUNCTION_INVOCATIONS_TTL_ATTR)?;
+    let payload_digest = attr_str(item, PAYLOAD_DIGEST_ATTR)?.to_owned();
+    let ttl = attr_u64(item, FUNCTION_INVOCATIONS_TTL_ATTR)?;
     Ok(InvocationRecord {
         namespace: namespace.to_owned(),
         function_name: function_name.to_owned(),

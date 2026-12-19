@@ -10,20 +10,18 @@
 //! a different writer, the cell records that foreign floor and no later message of the group is
 //! delivered while an earlier durable message of the group is still unknown to this runtime.
 //!
-//! Lock order: `write_fence` -> (`FifoPublishStripes` | `MsgOpStripes`) -> cell shard -> timing
+//! Lock order: `write_fence` -> (`fifo_publish` | `MsgOpStripes`) -> cell shard -> timing
 //! wheel. Receive, ack, timers, and refill never take a publish stripe.
 
 use super::{
     CellShard, MsgState, QueueRuntime, TentativePopGuard,
-    codec::{CellKvRecord, StoredGroupHeadRecord, decode_cell_record},
+    codec::{CellKvRecord, StoredGroupHeadRecord},
     store::CellDurableStore,
 };
 use contracts::sqs::{SqsError, SqsResult};
-use parking_lot::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const GROUP_HEAD_TAG: &[u8] = b"SQS1\0g\0";
-const FIFO_PUBLISH_STRIPES: usize = 64;
 const PREDECESSOR_SCAN_PAGE: usize = 128;
 
 pub fn group_head_prefix(qhash: &[u8; 8]) -> Vec<u8> {
@@ -55,25 +53,6 @@ pub(crate) struct FifoPublishTicket {
     pub(crate) foreign_floor: Option<u64>,
 }
 
-/// Fixed in-process publish stripes serializing head read, durable commit, and lane append of
-/// one FIFO group so lane append order equals durable commit order inside a runtime.
-pub(crate) struct FifoPublishStripes {
-    stripes: Box<[Mutex<()>]>,
-}
-
-impl FifoPublishStripes {
-    pub(crate) fn new() -> Self {
-        Self {
-            stripes: (0..FIFO_PUBLISH_STRIPES).map(|_| Mutex::new(())).collect(),
-        }
-    }
-
-    pub(crate) fn lock(&self, group: &str) -> MutexGuard<'_, ()> {
-        let h = blake3::hash(group.as_bytes());
-        self.stripes[usize::from(h.as_bytes()[0]) % self.stripes.len()].lock()
-    }
-}
-
 /// Process-unique writer identity distinguishing runtimes that share one queue store.
 pub(crate) fn new_writer_id(queue_pk: &str, now_ms: u64) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -92,14 +71,14 @@ impl CellDurableStore {
         &self,
         key: &[u8],
     ) -> SqsResult<Option<(StoredGroupHeadRecord, Vec<u8>)>> {
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        snap.get_with(key, |slice| match decode_cell_record(slice)? {
-            CellKvRecord::GroupHead(head) => Ok((head, slice.to_vec())),
-            CellKvRecord::Message(_) | CellKvRecord::Dedup(_) => Err(model::Error::corruption(
-                "expected SQS FIFO group head record",
-            )),
-        })
-        .map_err(SqsError::from_model_error)
+        self.get_record_raw(
+            key,
+            "expected SQS FIFO group head record",
+            |rec| match rec {
+                CellKvRecord::GroupHead(head) => Some(head),
+                _ => None,
+            },
+        )
     }
 
     /// Delete every FIFO group head of `qhash` in bounded 256-key batches.

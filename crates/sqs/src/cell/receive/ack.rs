@@ -5,10 +5,10 @@
 
 mod execution;
 use super::super::{
-    CellShard, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
+    CellShard, MsgState, NUM_CELLS, QueueRuntime,
     codec::{MoveClaim, StoredMessageRecord},
     enqueue_ready_in_shard,
-    wheel::{TimerKind, TimerSpec},
+    wheel::TimerKind,
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
@@ -88,7 +88,7 @@ impl QueueRuntime {
                         return Err(if moving {
                             not_inflight()
                         } else {
-                            SqsError::receipt_invalid("The input receipt handle is invalid.")
+                            invalid_receipt()
                         });
                     }
                     return Ok(false);
@@ -162,14 +162,7 @@ impl QueueRuntime {
         }
         idx.visibility_timer_id = Some(self.wheel.lock().schedule(
             idx.visible_at_ms,
-            TimerSpec {
-                queue_pk: self.pk.clone(),
-                queue_generation: self.generation,
-                cell,
-                seq,
-                receipt_gen,
-                kind: TimerKind::VisibilityExpire,
-            },
+            self.timer_spec(cell, seq, receipt_gen, TimerKind::VisibilityExpire),
         ));
         self.wheel_wake.notify_one();
     }
@@ -266,7 +259,7 @@ impl QueueRuntime {
             return Err(if require_timer.is_some() {
                 not_inflight()
             } else {
-                SqsError::receipt_invalid("The input receipt handle is invalid.")
+                invalid_receipt()
             });
         }
         Ok(ReceiptCheck::Current)
@@ -301,19 +294,8 @@ impl QueueRuntime {
                 }
                 MsgState::Inflight => {
                     self.inflight_count.fetch_sub(1, Ordering::Relaxed);
-                    if queue.fifo
-                        && let Some(ref g) = idx.group_id
-                        && let Some(lane) = shard.fifo_groups.get_mut(g)
-                    {
-                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                        if lane.inflight_count == 0
-                            && (!lane.ready.is_empty()
-                                || shard.spill_cursor_seq.is_some()
-                                || shard.delayed_retry_seq.is_some())
-                        {
-                            notify_waiters = true;
-                        }
-                    }
+                    notify_waiters |=
+                        shard.release_fifo_inflight(queue.fifo, idx.group_id.as_deref());
                 }
                 MsgState::Delayed => {
                     self.delayed_count.fetch_sub(1, Ordering::Relaxed);
@@ -364,14 +346,7 @@ impl QueueRuntime {
             let mut wheel = self.wheel.lock();
             idx.visibility_timer_id = Some(wheel.schedule(
                 new_deadline,
-                TimerSpec {
-                    queue_pk: self.pk.clone(),
-                    queue_generation: self.generation,
-                    cell,
-                    seq,
-                    receipt_gen,
-                    kind: TimerKind::VisibilityExpire,
-                },
+                self.timer_spec(cell, seq, receipt_gen, TimerKind::VisibilityExpire),
             ));
             if let Some(tid) = old_timer {
                 wheel.cancel(tid);
@@ -387,12 +362,7 @@ impl QueueRuntime {
         idx.state = MsgState::Ready;
         idx.receipt_gen = idx.receipt_gen.saturating_add(1);
         let group_id = idx.group_id.clone();
-        if queue.fifo
-            && let Some(ref g) = group_id
-            && let Some(lane) = shard.fifo_groups.get_mut(g)
-        {
-            lane.inflight_count = lane.inflight_count.saturating_sub(1);
-        }
+        shard.release_fifo_inflight(queue.fifo, group_id.as_deref());
         if spill {
             shard.msgs.remove(&seq);
             shard.record_spill(seq);
@@ -421,6 +391,10 @@ fn not_inflight() -> SqsError {
     )
 }
 
+fn invalid_receipt() -> SqsError {
+    SqsError::receipt_invalid("The input receipt handle is invalid.")
+}
+
 fn decode_receipt_handle(handle: &str) -> SqsResult<(String, u16, u64, u64)> {
     let mut parts = handle.split(':');
     let (Some(pk_hex), Some(cell_s), Some(seq_s), Some(gen_s), None) = (
@@ -430,23 +404,13 @@ fn decode_receipt_handle(handle: &str) -> SqsResult<(String, u16, u64, u64)> {
         parts.next(),
         parts.next(),
     ) else {
-        return Err(SqsError::receipt_invalid(
-            "The input receipt handle is invalid.",
-        ));
+        return Err(invalid_receipt());
     };
-    let pk_bytes = model::hex::decode_vec(pk_hex)
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let pk = String::from_utf8(pk_bytes)
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let cell = cell_s
-        .parse::<u16>()
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let seq = seq_s
-        .parse::<u64>()
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
-    let receipt_gen = gen_s
-        .parse::<u64>()
-        .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
+    let pk_bytes = model::hex::decode_vec(pk_hex).map_err(|_| invalid_receipt())?;
+    let pk = String::from_utf8(pk_bytes).map_err(|_| invalid_receipt())?;
+    let cell = cell_s.parse::<u16>().map_err(|_| invalid_receipt())?;
+    let seq = seq_s.parse::<u64>().map_err(|_| invalid_receipt())?;
+    let receipt_gen = gen_s.parse::<u64>().map_err(|_| invalid_receipt())?;
     Ok((pk, cell, seq, receipt_gen))
 }
 
@@ -468,16 +432,14 @@ pub(super) fn pop_exact_standard(
         return vec![(stored.seq, receipt_gen, None)];
     }
     let receipt_gen = stored.recovered_ready_gen();
-    shard.msgs.insert(
+    shard.insert_msg(
         stored.seq,
-        MsgIndex {
-            state: MsgState::Inflight,
-            group_id: None,
-            receipt_gen,
-            visibility_timer_id: None,
-            visible_at_ms: stored.visible_at_ms,
-            move_claim,
-        },
+        None,
+        MsgState::Inflight,
+        receipt_gen,
+        None,
+        stored.visible_at_ms,
+        move_claim,
     );
     vec![(stored.seq, receipt_gen, None)]
 }

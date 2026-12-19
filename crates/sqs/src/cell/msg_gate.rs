@@ -40,6 +40,11 @@ impl MsgOpStripes {
         ((mixed ^ (mixed >> 32)) as usize) % MSG_OP_STRIPES
     }
 
+    pub(crate) fn lock_key(&self, key: &str) -> MutexGuard<'_, ()> {
+        let h = blake3::hash(key.as_bytes());
+        self.stripes[usize::from(h.as_bytes()[0]) % MSG_OP_STRIPES].lock()
+    }
+
     pub(crate) fn lock(&self, cell_idx: usize, seq: u64) -> MutexGuard<'_, ()> {
         self.stripes[Self::stripe_idx(cell_idx, seq)].lock()
     }

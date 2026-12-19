@@ -1,7 +1,7 @@
 //! Demand-paged bounded refill of SQS cell working sets from durable KV storage.
 
 use super::{
-    CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
+    CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgState, NUM_CELLS, QueueRuntime,
     codec::{MoveClaim, PayloadStorage},
     enqueue_ready_in_shard,
     store::{CellDurableStore, msg_key, queue_hash},
@@ -85,7 +85,6 @@ impl QueueRuntime {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn recover(
         queue: &QueueRecord,
         durable: CellDurableStore,
@@ -111,6 +110,14 @@ impl QueueRuntime {
         let mut inflight_cnt = 0usize;
         let mut delayed_cnt = 0usize;
         let mut move_claim_cnt = 0usize;
+        let spec = |cell, seq, receipt_gen, kind| TimerSpec {
+            queue_pk: queue.pk.clone(),
+            queue_generation: queue.generation,
+            cell,
+            seq,
+            receipt_gen,
+            kind,
+        };
 
         durable.visit_queue_messages(&qhash, |mut msg| {
             max_seq = max_seq.max(msg.seq);
@@ -148,14 +155,12 @@ impl QueueRuntime {
                 let recovered_gen = msg.receipt_gen.max(1);
                 let tid = wheel.lock().schedule(
                     msg.visible_at_ms,
-                    TimerSpec {
-                        queue_pk: queue.pk.clone(),
-                        queue_generation: queue.generation,
-                        cell: msg.cell,
-                        seq: msg.seq,
-                        receipt_gen: recovered_gen,
-                        kind: TimerKind::VisibilityExpire,
-                    },
+                    spec(
+                        msg.cell,
+                        msg.seq,
+                        recovered_gen,
+                        TimerKind::VisibilityExpire,
+                    ),
                 );
                 if queue.fifo
                     && let Some(ref g) = msg.group_id
@@ -173,16 +178,14 @@ impl QueueRuntime {
                 if msg.move_claim != MoveClaim::None {
                     move_claim_cnt += 1;
                 }
-                shard.msgs.insert(
+                shard.insert_msg(
                     msg.seq,
-                    MsgIndex {
-                        group_id: msg.group_id,
-                        state: MsgState::Inflight,
-                        receipt_gen: recovered_gen,
-                        visibility_timer_id: Some(tid),
-                        visible_at_ms: msg.visible_at_ms,
-                        move_claim: msg.move_claim,
-                    },
+                    msg.group_id,
+                    MsgState::Inflight,
+                    recovered_gen,
+                    Some(tid),
+                    msg.visible_at_ms,
+                    msg.move_claim,
                 );
                 inflight_cnt += 1;
             } else if shard.spill_cursor_seq.is_none() && shard.non_inflight_count() < cap {
@@ -203,28 +206,19 @@ impl QueueRuntime {
                     let recovered_gen = msg.receipt_gen.max(1);
                     let tid = wheel.lock().schedule(
                         msg.visible_at_ms,
-                        TimerSpec {
-                            queue_pk: queue.pk.clone(),
-                            queue_generation: queue.generation,
-                            cell: msg.cell,
-                            seq: msg.seq,
-                            receipt_gen: recovered_gen,
-                            kind: TimerKind::DelayPromote,
-                        },
+                        spec(msg.cell, msg.seq, recovered_gen, TimerKind::DelayPromote),
                     );
                     delayed_cnt += 1;
                     (MsgState::Delayed, recovered_gen, Some(tid))
                 };
-                shard.msgs.insert(
+                shard.insert_msg(
                     msg.seq,
-                    MsgIndex {
-                        group_id: msg.group_id,
-                        state,
-                        receipt_gen,
-                        visibility_timer_id: vis_timer,
-                        visible_at_ms: msg.visible_at_ms,
-                        move_claim: MoveClaim::None,
-                    },
+                    msg.group_id,
+                    state,
+                    receipt_gen,
+                    vis_timer,
+                    msg.visible_at_ms,
+                    MoveClaim::None,
                 );
             } else {
                 shard.spill_cursor_seq = Some(
@@ -258,17 +252,9 @@ impl QueueRuntime {
         for (cell_idx, cell_lock) in cells.iter().enumerate() {
             let mut shard = cell_lock.lock();
             if let Some(deadline) = shard.earliest_spilled_delay_ms {
-                let tid = wheel.lock().schedule(
-                    deadline,
-                    TimerSpec {
-                        queue_pk: queue.pk.clone(),
-                        queue_generation: queue.generation,
-                        cell: cell_idx as u16,
-                        seq: 0,
-                        receipt_gen: 0,
-                        kind: TimerKind::CellRefill,
-                    },
-                );
+                let tid = wheel
+                    .lock()
+                    .schedule(deadline, spec(cell_idx as u16, 0, 0, TimerKind::CellRefill));
                 shard.refill_timer_id = Some(tid);
             }
         }
@@ -292,8 +278,8 @@ impl QueueRuntime {
             max_resident_per_cell: cap,
             next_seq: AtomicU64::new(max_seq.max(max_fifo_seq).saturating_add(1)),
             writer_id: super::fifo_order::new_writer_id(&queue.pk, now),
-            fifo_publish: super::fifo_order::FifoPublishStripes::new(),
-            attempt_gates: super::attempt::AttemptGates::new(),
+            fifo_publish: super::msg_gate::MsgOpStripes::new(),
+            attempt_gates: super::msg_gate::MsgOpStripes::new(),
             receive_attempts: super::attempt::ReceiveAttemptTable::new(max_receive_attempts),
             msg_ops: super::msg_gate::MsgOpStripes::new(),
             rr_cell: AtomicUsize::new(0),
@@ -503,16 +489,14 @@ impl QueueRuntime {
                 }
                 let recovered_gen = msg.recovered_ready_gen();
                 enqueue_ready_in_shard(&mut shard, queue.fifo, msg.seq, msg.group_id.as_deref());
-                shard.msgs.insert(
+                shard.insert_msg(
                     msg.seq,
-                    MsgIndex {
-                        group_id: msg.group_id,
-                        state: MsgState::Ready,
-                        receipt_gen: recovered_gen,
-                        visibility_timer_id: None,
-                        visible_at_ms: msg.visible_at_ms,
-                        move_claim: MoveClaim::None,
-                    },
+                    msg.group_id,
+                    MsgState::Ready,
+                    recovered_gen,
+                    None,
+                    msg.visible_at_ms,
+                    MoveClaim::None,
                 );
                 loaded_ready += 1;
             }
@@ -533,16 +517,14 @@ impl QueueRuntime {
                 }
                 let recovered_gen = msg.receipt_gen.max(1);
                 delay_timers_to_schedule.push((msg.seq, recovered_gen, msg.visible_at_ms));
-                shard.msgs.insert(
+                shard.insert_msg(
                     msg.seq,
-                    MsgIndex {
-                        group_id: msg.group_id,
-                        state: MsgState::Delayed,
-                        receipt_gen: recovered_gen,
-                        visibility_timer_id: None,
-                        visible_at_ms: msg.visible_at_ms,
-                        move_claim: MoveClaim::None,
-                    },
+                    msg.group_id,
+                    MsgState::Delayed,
+                    recovered_gen,
+                    None,
+                    msg.visible_at_ms,
+                    MoveClaim::None,
                 );
             }
 
@@ -582,14 +564,7 @@ impl QueueRuntime {
                 for (seq, receipt_gen, deadline) in delay_timers_to_schedule {
                     let tid = w.schedule(
                         deadline,
-                        TimerSpec {
-                            queue_pk: self.pk.clone(),
-                            queue_generation: self.generation,
-                            cell: cell_idx as u16,
-                            seq,
-                            receipt_gen,
-                            kind: TimerKind::DelayPromote,
-                        },
+                        self.timer_spec(cell_idx as u16, seq, receipt_gen, TimerKind::DelayPromote),
                     );
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
                         idx.visibility_timer_id = Some(tid);
@@ -598,14 +573,7 @@ impl QueueRuntime {
                 if let Some(deadline) = schedule_refill_at {
                     let tid = w.schedule(
                         deadline,
-                        TimerSpec {
-                            queue_pk: self.pk.clone(),
-                            queue_generation: self.generation,
-                            cell: cell_idx as u16,
-                            seq: 0,
-                            receipt_gen: 0,
-                            kind: TimerKind::CellRefill,
-                        },
+                        self.timer_spec(cell_idx as u16, 0, 0, TimerKind::CellRefill),
                     );
                     shard.refill_timer_id = Some(tid);
                     new_refill_tid = Some(tid);
@@ -675,12 +643,7 @@ impl QueueRuntime {
                 timers.push(t);
             }
         }
-        if !timers.is_empty() {
-            let mut w = self.wheel.lock();
-            for tid in timers {
-                w.cancel(tid);
-            }
-        }
+        self.cancel_timers(timers);
     }
 }
 
