@@ -6,8 +6,8 @@ use super::{
     extended::ExtendedState,
     preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
-        CopyDirection, apply_set_statement, apply_startup_params, classify_copy,
-        is_describable_query, split_sql_statements,
+        CopyDirection, apply_parsed_set, apply_startup_params, classify_copy, is_describable_query,
+        split_sql_statements,
     },
     types::encode_pg_value,
 };
@@ -339,7 +339,11 @@ impl PgSession {
             self.in_failed_tx = false;
         }
         match res.command_tag {
-            RdbCommandTag::Set => apply_set_statement(sql, &mut self.session),
+            RdbCommandTag::Set {
+                ref name,
+                ref values,
+                local,
+            } => apply_parsed_set(name, values, local, &mut self.session),
             RdbCommandTag::SetStatementTimeout(Some(ms))
             | RdbCommandTag::CommitWithStatementTimeout(ms) => {
                 self.session

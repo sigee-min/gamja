@@ -16,7 +16,7 @@ use crate::{
     mvcc::{
         BeginTxParams, DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, OutboxDelivery, TxManager,
     },
-    sql::{Statement, parse_sql_in_schema},
+    sql::{Statement, parse_sql_in_schema, parser::parse_sql_with_set_values},
     storage::{RdbStoreRouter, branch_io::read_key, shard_key_for_database},
     vector_idx::VectorIndexRegistry,
 };
@@ -340,7 +340,7 @@ impl RdbEngine {
         if let Some(cap) = result_cap {
             cap.validate()?;
         }
-        let stmt = parse_sql_in_schema(sql, &session.schema)?;
+        let (stmt, set_values) = parse_sql_with_set_values(sql, &session.schema)?;
         match stmt {
             Statement::Empty => Ok(empty_result(RdbCommandTag::Empty, session.tx_id)),
             Statement::Begin {
@@ -407,7 +407,17 @@ impl RdbEngine {
             {
                 self.set_statement_timeout(session, &value, local)
             }
-            Statement::Set { .. } => Ok(empty_result(RdbCommandTag::Set, session.tx_id)),
+            Statement::Set { name, value, local } => {
+                let values = set_values.unwrap_or_else(|| vec![value]);
+                Ok(empty_result(
+                    RdbCommandTag::Set {
+                        name: name.to_ascii_lowercase(),
+                        values,
+                        local,
+                    },
+                    session.tx_id,
+                ))
+            }
             stmt => {
                 self.execute_data_statement(session, stmt, params, result_cap)
                     .await

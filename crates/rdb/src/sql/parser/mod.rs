@@ -16,19 +16,23 @@ pub fn parse_sql(sql: &str) -> RdbResult<Statement> {
     parse_sql_in_schema(sql, "public")
 }
 
-/// Parse one SQL string into a [`Statement`], resolving omitted DDL `REFERENCES`
-/// schemas against `default_schema`.
-pub(crate) fn parse_sql_in_schema(sql: &str, default_schema: &str) -> RdbResult<Statement> {
+/// Parse one SQL string into a [`Statement`] plus the raw value list for `SET`
+/// statements, preserving quoted commas and identifier boundaries without re-splitting.
+pub(crate) fn parse_sql_with_set_values(
+    sql: &str,
+    default_schema: &str,
+) -> RdbResult<(Statement, Option<Vec<String>>)> {
     let tokens = tokenize(sql)?;
     let mut parser = Parser {
         tokens,
         pos: 0,
         default_schema,
+        set_values: None,
     };
     if (parser.peek() == &Token::Eof || parser.consume_if(&Token::Semicolon))
         && parser.peek() == &Token::Eof
     {
-        return Ok(Statement::Empty);
+        return Ok((Statement::Empty, None));
     }
     let stmt = parser.parse_statement()?;
     while parser.consume_if(&Token::Semicolon) {}
@@ -38,7 +42,13 @@ pub(crate) fn parse_sql_in_schema(sql: &str, default_schema: &str) -> RdbResult<
             parser.peek()
         )));
     }
-    Ok(stmt)
+    Ok((stmt, parser.set_values))
+}
+
+/// Parse one SQL string into a [`Statement`], resolving omitted DDL `REFERENCES`
+/// schemas against `default_schema`.
+pub(crate) fn parse_sql_in_schema(sql: &str, default_schema: &str) -> RdbResult<Statement> {
+    parse_sql_with_set_values(sql, default_schema).map(|(stmt, _)| stmt)
 }
 
 /// Parse a standalone SQL expression (for column `DEFAULT` and `CHECK` evaluation).
@@ -48,6 +58,7 @@ pub fn parse_expr_str(raw: &str) -> RdbResult<super::ast::Expr> {
         tokens,
         pos: 0,
         default_schema: "public",
+        set_values: None,
     };
     let e = parser.parse_expr()?;
     if parser.peek() != &Token::Eof {
@@ -60,6 +71,7 @@ pub(super) struct Parser<'a> {
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
     pub(super) default_schema: &'a str,
+    set_values: Option<Vec<String>>,
 }
 
 impl Parser<'_> {
@@ -428,6 +440,7 @@ impl Parser<'_> {
                 break;
             }
         }
+        self.set_values = Some(values.clone());
         Ok(Statement::Set {
             name,
             value: values.join(", "),

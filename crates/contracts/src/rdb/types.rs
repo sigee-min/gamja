@@ -99,7 +99,12 @@ pub enum RdbCommandTag {
     Rollback,
     Savepoint,
     Release,
-    Set,
+    /// Parser-validated `SET` assignment. Only `local: false` updates persistent session state.
+    Set {
+        name: String,
+        values: Vec<String>,
+        local: bool,
+    },
     Show,
     Copy(u64),
     Explain,
@@ -145,7 +150,7 @@ impl RdbCommandTag {
             Self::Rollback => "ROLLBACK".into(),
             Self::Savepoint => "SAVEPOINT".into(),
             Self::Release => "RELEASE".into(),
-            Self::Set | Self::SetStatementTimeout(_) | Self::SetTransaction => "SET".into(),
+            Self::Set { .. } | Self::SetStatementTimeout(_) | Self::SetTransaction => "SET".into(),
             Self::Show => "SHOW".into(),
             Self::Copy(n) => format!("COPY {n}"),
             Self::Explain => "EXPLAIN".into(),
