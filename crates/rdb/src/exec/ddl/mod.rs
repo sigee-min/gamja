@@ -362,11 +362,13 @@ impl RdbEngine {
             } => {
                 let db = self.catalog.require_database(cluster, &session.database)?;
                 let s = schema.unwrap_or_else(|| session.schema.clone());
-                let existing = self.catalog.list_indexes(db.db_id)?.into_iter().find(|ix| {
+                let all_indexes = self.catalog.list_indexes(db.db_id)?;
+                let existing = all_indexes.iter().find(|ix| {
                     ix.schema_name.eq_ignore_ascii_case(&s) && ix.name.eq_ignore_ascii_case(&name)
                 });
                 match existing {
                     Some(ix) => {
+                        self.ensure_index_not_last_unique_backing(db.db_id, ix, &all_indexes)?;
                         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
                         let store = self.store_for_database(root_db_id)?;
                         if matches!(
