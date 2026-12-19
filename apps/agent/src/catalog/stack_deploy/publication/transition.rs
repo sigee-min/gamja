@@ -1,21 +1,11 @@
-//! Pure publication state-transition decisions.
-//! Persistence, RPC dispatch, clock reads, and rollback execution stay in `service.rs`.
-use super::super::{Attempt, Lease, PublicationFailure, Receipt, digest};
-use contracts::{
-    authz::Arn,
-    stack_rpc::{
-        function::{CodeBinding, valid_esm_uuid},
-        mutation::{Action, Effect, Kind, LiveBinding, MutationContext, ServiceReply},
-    },
-    table::{TableOwnership, is_platform_table_name},
+//! Pure publication state-transition decisions; persistence, RPC, clock, and rollback stay in `service.rs`.
+use super::super::{Attempt, PublicationFailure, Receipt};
+use contracts::stack_rpc::{
+    function::valid_esm_uuid,
+    mutation::{Action, Effect, Kind, MutationContext, ServiceReply},
 };
-use model::{ChunkId, Error, Result};
-use sqs::catalog::QueueChange;
-use stack::{
-    engine::{Digest, PhysicalId, PhysicalName, ResourceAddr, ResourceKind, StateError},
-    publication::{Caller, Intent, Mutation},
-};
-use std::ops::ControlFlow;
+use model::{Error, Result};
+use stack::engine::{PhysicalId, StateError};
 
 pub(super) fn unknown(_: StateError) -> Error {
     Error::outcome_unknown("stack publication was not confirmed")
@@ -62,231 +52,70 @@ pub(super) fn publish_reply(result: Attempt<PhysicalId>, allow_sb: bool) -> Resu
     }
 }
 
-pub(super) fn json_payload_digest<T: serde::Serialize>(val: &T) -> Result<[u8; 32]> {
-    Ok(ChunkId::from_bytes(&serde_json::to_vec(val).map_err(Error::backend)?).0)
-}
-
-pub(super) fn check_admission(action: &Action, has_candidate: bool, destroy: bool) -> Result<()> {
-    // Apply can prune. Destroy can recover and retire but cannot create or update.
-    if (*action != Action::Recover && !has_candidate)
-        || (destroy && matches!(action, Action::Create | Action::Update(_)))
-    {
-        return Err(Error::Unauthorized);
-    }
-    Ok(())
-}
-
-pub(super) fn check_lease_window(live: &Lease, public: &Lease, now_ms: u64) -> Result<u64> {
-    if live.holder != public.holder
-        || now_ms >= live.expires_at_ms
-        || now_ms >= public.expires_at_ms
-    {
-        return Err(Error::Unauthorized);
-    }
-    Ok(live.expires_at_ms.min(public.expires_at_ms))
-}
-
-pub(super) fn allow_second_boundary(
-    principal: &Caller<'_>,
+/// Pure `(action, kind, effect, prior_receipt)` transition shared by normal and resumed paths.
+/// `Ok(Some(reply))` settles immediately; `Ok(None)` proceeds to owner verification or commit.
+pub(super) fn prior_outcome(
     c: &MutationContext,
     effect: &Effect,
-) -> bool {
-    (matches!(c.kind, Kind::IamRole | Kind::IamPolicy) && c.action != Action::Recover)
-        || (c.kind == Kind::Table
-            && c.action == Action::Create
-            && !is_platform_table_name(&c.name)
-            && matches!(
-                (principal, effect),
-                (Caller::Gateway { account, .. }, Effect::CreateTable { spec, .. })
-                    if spec.name == c.name
-                        && spec.ownership == TableOwnership::user(*account)
-                        && spec.validate().is_ok()
-            ))
-}
-
-/// Returns `Ok(true)` only when `allow_sb` permits retrying a sole second-boundary expiry.
-pub(super) fn deadline_guard(
-    check: Result<()>,
-    allow_sb: bool,
-    sole_sb_expired: impl FnOnce() -> bool,
-) -> Result<bool> {
-    match check {
-        Ok(()) => Ok(false),
-        Err(_) if allow_sb && sole_sb_expired() => Ok(true),
-        Err(err) => Err(err),
-    }
-}
-
-pub(super) fn build_intent(
-    c: &MutationContext,
-    owns_local_ddl: bool,
-    arn: &str,
-    userid: &str,
-) -> Result<Intent> {
-    let kind = match c.kind {
-        Kind::Table if !is_platform_table_name(&c.name) => ResourceKind::Table,
-        Kind::Queue => ResourceKind::Queue,
-        Kind::KvCluster if c.dependencies.is_empty() => ResourceKind::KvCluster,
-        Kind::RdbDatabase => ResourceKind::RdbDatabase,
-        Kind::RdbRole => ResourceKind::RdbRole,
-        Kind::IamPolicy => ResourceKind::IamPolicy,
-        Kind::IamRole => ResourceKind::IamRole,
-        Kind::Function | Kind::FunctionCode => ResourceKind::Function,
-        Kind::EventSourceMapping => ResourceKind::Trigger,
-        Kind::AutoIndex if c.action != Action::Recover && !owns_local_ddl => {
-            return Err(contracts::auto_rag::auto_index_unsupported_topology());
-        }
-        Kind::AutoIndex => ResourceKind::AutoIndex,
-        Kind::Trigger => ResourceKind::Trigger,
-        Kind::Bucket => ResourceKind::Bucket,
-        Kind::BucketPolicy => ResourceKind::BucketPolicy,
-        _ => return Err(Error::Unauthorized),
+    prior: Option<&Receipt>,
+) -> Result<Option<ServiceReply>> {
+    let bucket_mismatch = |r: &Receipt| {
+        c.kind == Kind::BucketPolicy && c.dependencies.get("bucket") != Some(&r.incarnation.0)
     };
-    Ok(Intent {
-        target: c.target.clone(),
-        address: ResourceAddr::new(kind, &c.logical),
-        name: PhysicalName(c.name.clone()),
-        mutation: match &c.action {
-            Action::Create | Action::Recover => Mutation::Create,
-            Action::Update(id) => Mutation::Update(PhysicalId(id.clone())),
-            Action::Delete(id) => Mutation::Delete(PhysicalId(id.clone())),
-        },
-        operation_id: Digest(c.operation_id.clone()),
-        digest: if matches!(c.kind, Kind::KvCluster | Kind::RdbDatabase | Kind::RdbRole) {
-            digest(&(arn, userid, c.intent_digest()?)).map_err(unknown)?
-        } else {
-            Digest(model::hex::encode(&c.intent_digest()?))
-        },
-    })
-}
-
-/// Single owner for pure `(action, effect, prior_receipt)` decisions.
-/// `Break(reply)` settles the call from existing state; `Continue(prior)`
-/// defers to owner-state verification or fresh publication.
-pub(super) fn prior_outcome<'a>(
-    c: &MutationContext,
-    effect: &Effect,
-    prior: Option<&'a Receipt>,
-) -> Result<ControlFlow<ServiceReply, Option<&'a Receipt>>> {
-    if c.action == Action::Recover {
-        let valid = match (c.kind, effect) {
-            (Kind::EventSourceMapping, Effect::RecoverEsm(uuid)) => valid_esm_uuid(uuid),
-            (Kind::EventSourceMapping, _) => false,
-            (_, Effect::Recover) => true,
-            _ => false,
-        };
-        if !valid {
-            return Err(Error::Unauthorized);
-        }
-        let Some(r) = prior else {
-            return Ok(ControlFlow::Break(ServiceReply::Missing));
-        };
-        if c.kind == Kind::BucketPolicy && c.dependencies.get("bucket") != Some(&r.incarnation.0) {
-            return Err(Error::Unauthorized);
-        }
-        if let Effect::RecoverEsm(uuid) = effect
-            && r.incarnation.0 != *uuid
-        {
-            return Err(changed());
-        }
-        return Ok(ControlFlow::Continue(Some(r)));
-    }
-    if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
-        if matches!(effect, Effect::Recover) {
-            return Err(Error::Unauthorized);
-        }
-        if let Some(r) = prior {
-            if c.kind == Kind::BucketPolicy
-                && c.dependencies.get("bucket") != Some(&r.incarnation.0)
-            {
+    match (&c.action, c.kind, effect, prior) {
+        (Action::Recover, Kind::EventSourceMapping, Effect::RecoverEsm(uuid), prior) => {
+            if !valid_esm_uuid(uuid) {
                 return Err(Error::Unauthorized);
             }
-            return Ok(ControlFlow::Break(ServiceReply::Published(
-                r.incarnation.0.clone(),
-            )));
+            match prior {
+                None => Ok(Some(ServiceReply::Missing)),
+                Some(r) if r.incarnation.0 != *uuid => Err(changed()),
+                Some(_) => Ok(None),
+            }
         }
-    }
-    if is_platform_kind(c.kind) && matches!(effect, Effect::InspectReceipt) {
-        return Ok(ControlFlow::Break(
-            prior.map_or(ServiceReply::Missing, |r| {
+        (Action::Recover, Kind::EventSourceMapping, _, _) => Err(Error::Unauthorized),
+        (Action::Recover, _, Effect::Recover, None) => Ok(Some(ServiceReply::Missing)),
+        (Action::Recover, _, Effect::Recover, Some(r)) if bucket_mismatch(r) => {
+            Err(Error::Unauthorized)
+        }
+        (Action::Recover, _, Effect::Recover, Some(_)) => Ok(None),
+        (Action::Recover, _, _, _) => Err(Error::Unauthorized),
+        (_, Kind::Bucket | Kind::BucketPolicy, Effect::Recover, _) => Err(Error::Unauthorized),
+        (_, Kind::BucketPolicy, _, Some(r)) if bucket_mismatch(r) => Err(Error::Unauthorized),
+        (_, Kind::Bucket | Kind::BucketPolicy, _, Some(r)) => {
+            Ok(Some(ServiceReply::Published(r.incarnation.0.clone())))
+        }
+        (_, kind, Effect::InspectReceipt, prior) if is_platform_kind(kind) => {
+            Ok(Some(prior.map_or(ServiceReply::Missing, |r| {
                 ServiceReply::Published(r.incarnation.0.clone())
-            }),
-        ));
-    }
-    Ok(ControlFlow::Continue(prior))
-}
-
-pub(super) fn recovered_bucket(
-    incarnation: String,
-    revision: u64,
-    generation: u64,
-) -> ServiceReply {
-    ServiceReply::Recovered {
-        incarnation,
-        revision,
-        binding: LiveBinding::Bucket { generation },
-    }
-}
-
-pub(super) fn esm_payload_matches(
-    p: &serde_json::Value,
-    uuid: &str,
-    account: &str,
-    name: &str,
-    source_arn: &str,
-    fn_arn: &str,
-) -> bool {
-    p["uuid"] == uuid
-        && p["namespace"] == account
-        && p["function_name"] == name
-        && p["qualifier"].is_null()
-        && p["event_source_arn"] == source_arn
-        && p["function_arn"] == fn_arn
-}
-
-pub(super) fn recovered_function(
-    c: &MutationContext,
-    region: &str,
-    id: PhysicalId,
-    revision_id: String,
-) -> Result<ServiceReply> {
-    let code_sha256 = match c.function_code()? {
-        CodeBinding::Pinned(digest) => Some(digest.to_owned()),
-        CodeBinding::InlineOrAbsent => None,
-        CodeBinding::Inspect => return Err(Error::Unauthorized),
-    };
-    Ok(ServiceReply::RecoveredFunction {
-        code_sha256,
-        incarnation: id.0,
-        arn: Arn::function(region, &c.target.account, &c.name, None).to_gamja_arn(),
-        revision_id,
-    })
-}
-
-pub(super) fn queue_change(c: &MutationContext, effect: Effect) -> Result<QueueChange> {
-    let rev = || c.expected_revision.ok_or(Error::Unauthorized);
-    match (&c.action, effect) {
-        (Action::Create, Effect::CreateQueue { attributes, tags }) => {
-            Ok(QueueChange::Create { attributes, tags })
+            })))
         }
-        (Action::Update(_), Effect::SetQueueAttributes(attributes)) => {
-            Ok(QueueChange::Attributes {
-                revision: rev()?,
-                attributes,
-            })
+        (Action::Update(_), Kind::Table, Effect::Stream(_), Some(r))
+        | (Action::Delete(_), Kind::Table, Effect::Delete, Some(r)) => {
+            Ok(Some(ServiceReply::Published(r.incarnation.0.clone())))
         }
-        (Action::Delete(_), Effect::Delete) => Ok(QueueChange::Delete { revision: rev()? }),
-        _ => Err(Error::Unauthorized),
+        _ => Ok(None),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::Lease;
     use super::*;
-    use contracts::{stack_rpc::StackTarget, table::decision};
+    use contracts::{
+        stack_rpc::StackTarget,
+        table::{StreamSpecification, TableSchemaUpdate, decision},
+    };
+    use stack::engine::Digest;
     use std::collections::BTreeMap;
 
-    fn ctx(kind: Kind, action: Action, name: &str) -> MutationContext {
+    const ESM_UUID: &str = "12345678-1234-4234-8234-1234567890ab";
+
+    fn ctx(kind: Kind, action: Action, bucket_dep: Option<&str>) -> MutationContext {
+        let mut dependencies = BTreeMap::new();
+        if let Some(id) = bucket_dep {
+            dependencies.insert("bucket".into(), id.into());
+        }
         MutationContext {
             target: StackTarget {
                 account: "acme".into(),
@@ -300,11 +129,11 @@ mod tests {
             },
             kind,
             logical: "res".into(),
-            name: name.into(),
+            name: "res".into(),
             action,
             expected_revision: Some(1),
             operation_id: "00".repeat(32),
-            dependencies: BTreeMap::new(),
+            dependencies,
             payload: [0; 32],
         }
     }
@@ -322,171 +151,193 @@ mod tests {
     }
 
     #[test]
-    fn admission_lease_deadline_and_publish_reply() {
-        for (action, cand, destroy, ok) in [
-            (Action::Recover, false, true, true),
-            (Action::Create, false, false, false),
-            (Action::Create, true, true, false),
-            (Action::Update("id".into()), true, true, false),
-            (Action::Delete("id".into()), true, true, true),
-        ] {
-            assert_eq!(check_admission(&action, cand, destroy).is_ok(), ok);
-        }
-        let live = Lease {
-            holder: "h1".into(),
-            token: "t".into(),
-            expires_at_ms: 150,
-        };
-        let pub_l = Lease {
-            holder: "h1".into(),
-            token: "p".into(),
-            expires_at_ms: 120,
-        };
-        assert_eq!(check_lease_window(&live, &pub_l, 100).unwrap(), 120);
-        assert!(check_lease_window(&live, &pub_l, 120).is_err());
-        assert!(
-            check_lease_window(
-                &live,
-                &Lease {
-                    holder: "h2".into(),
-                    ..pub_l
-                },
-                100
-            )
-            .is_err()
-        );
-
-        assert!(
-            matches!(publish_reply(Ok(PhysicalId("id".into())), false).unwrap(), ServiceReply::Published(id) if id == "id")
-        );
-        assert!(matches!(
-            publish_reply(Err(PublicationFailure::SecondBoundaryExpired), true).unwrap(),
-            ServiceReply::SecondBoundaryExpired
+    fn prior_outcome_table() {
+        let r = receipt("inc-1");
+        let esm_r = receipt(ESM_UUID);
+        let stream = Effect::Stream(TableSchemaUpdate::SetStreamSpecification(
+            StreamSpecification {
+                enabled: false,
+                view_type: None,
+                label_ms: 0,
+            },
         ));
-        assert!(matches!(
-            publish_reply(Err(PublicationFailure::SecondBoundaryExpired), false),
-            Err(Error::Unauthorized)
-        ));
-        assert!(matches!(
-            publish_reply(Err(PublicationFailure::FunctionRejected), true),
-            Err(Error::Conflict(_))
-        ));
-        assert!(matches!(
-            publish_reply(Err(PublicationFailure::Denied), true),
-            Err(Error::Unauthorized)
-        ));
-        assert!(matches!(
-            publish_reply(
-                Err(PublicationFailure::Unconfirmed(StateError::NotEmpty)),
-                true
+        let cases: &[(&str, MutationContext, Effect, Option<&Receipt>, &str)] = &[
+            (
+                "recover-missing",
+                ctx(Kind::Table, Action::Recover, None),
+                Effect::Recover,
+                None,
+                "Missing",
             ),
-            Err(Error::OutcomeUnknown(_))
-        ));
-
-        assert!(!deadline_guard(Ok(()), true, || panic!("unused")).unwrap());
-        assert!(deadline_guard(Err(Error::Unauthorized), true, || true).unwrap());
-        assert!(deadline_guard(Err(Error::Unauthorized), true, || false).is_err());
-        assert!(deadline_guard(Err(Error::Unauthorized), false, || true).is_err());
+            (
+                "recover-bad-effect",
+                ctx(Kind::Table, Action::Recover, None),
+                Effect::Delete,
+                Some(&r),
+                "Unauthorized",
+            ),
+            (
+                "recover-present",
+                ctx(Kind::Table, Action::Recover, None),
+                Effect::Recover,
+                Some(&r),
+                "Continue",
+            ),
+            (
+                "recover-policy-mismatch",
+                ctx(Kind::BucketPolicy, Action::Recover, None),
+                Effect::Recover,
+                Some(&r),
+                "Unauthorized",
+            ),
+            (
+                "recover-esm-bad-effect",
+                ctx(Kind::EventSourceMapping, Action::Recover, None),
+                Effect::Recover,
+                Some(&esm_r),
+                "Unauthorized",
+            ),
+            (
+                "recover-esm-bad-uuid",
+                ctx(Kind::EventSourceMapping, Action::Recover, None),
+                Effect::RecoverEsm("bad/id".into()),
+                Some(&esm_r),
+                "Unauthorized",
+            ),
+            (
+                "recover-esm-missing",
+                ctx(Kind::EventSourceMapping, Action::Recover, None),
+                Effect::RecoverEsm(ESM_UUID.into()),
+                None,
+                "Missing",
+            ),
+            (
+                "recover-esm-changed",
+                ctx(Kind::EventSourceMapping, Action::Recover, None),
+                Effect::RecoverEsm(ESM_UUID.into()),
+                Some(&r),
+                "Conflict",
+            ),
+            (
+                "recover-esm-match",
+                ctx(Kind::EventSourceMapping, Action::Recover, None),
+                Effect::RecoverEsm(ESM_UUID.into()),
+                Some(&esm_r),
+                "Continue",
+            ),
+            (
+                "bucket-reject-recover",
+                ctx(Kind::Bucket, Action::Create, None),
+                Effect::Recover,
+                None,
+                "Unauthorized",
+            ),
+            (
+                "policy-replay-mismatch",
+                ctx(Kind::BucketPolicy, Action::Delete("x".into()), None),
+                Effect::Delete,
+                Some(&r),
+                "Unauthorized",
+            ),
+            (
+                "policy-replay-match",
+                ctx(
+                    Kind::BucketPolicy,
+                    Action::Delete("x".into()),
+                    Some("inc-1"),
+                ),
+                Effect::Delete,
+                Some(&r),
+                "Published",
+            ),
+            (
+                "inspect-platform-missing",
+                ctx(Kind::IamRole, Action::Create, None),
+                Effect::InspectReceipt,
+                None,
+                "Missing",
+            ),
+            (
+                "inspect-platform-hit",
+                ctx(Kind::IamRole, Action::Create, None),
+                Effect::InspectReceipt,
+                Some(&r),
+                "Published",
+            ),
+            (
+                "inspect-non-platform",
+                ctx(Kind::AutoIndex, Action::Create, None),
+                Effect::InspectReceipt,
+                None,
+                "Continue",
+            ),
+            (
+                "table-update-replay",
+                ctx(Kind::Table, Action::Update("x".into()), None),
+                stream,
+                Some(&r),
+                "Published",
+            ),
+            (
+                "table-delete-replay",
+                ctx(Kind::Table, Action::Delete("x".into()), None),
+                Effect::Delete,
+                Some(&r),
+                "Published",
+            ),
+            (
+                "table-mismatch-effect",
+                ctx(Kind::Table, Action::Update("x".into()), None),
+                Effect::Delete,
+                Some(&r),
+                "Continue",
+            ),
+        ];
+        for (name, c, effect, prior, expected) in cases {
+            let got = match prior_outcome(c, effect, *prior) {
+                Ok(None) => "Continue",
+                Ok(Some(ServiceReply::Missing)) => "Missing",
+                Ok(Some(ServiceReply::Published(_))) => "Published",
+                Err(Error::Unauthorized) => "Unauthorized",
+                Err(Error::Conflict(_)) => "Conflict",
+                _ => panic!("{name}: unexpected reply"),
+            };
+            assert_eq!(got, *expected, "{name}");
+        }
     }
 
     #[test]
-    fn prior_outcome_intent_esm_and_queue_contracts() {
-        let r = receipt("inc-1");
-        let rec_tbl = ctx(Kind::Table, Action::Recover, "orders");
-        assert!(matches!(
-            prior_outcome(&rec_tbl, &Effect::Recover, None).unwrap(),
-            ControlFlow::Break(ServiceReply::Missing)
-        ));
-        assert!(prior_outcome(&rec_tbl, &Effect::Delete, Some(&r)).is_err());
-        assert!(
-            matches!(prior_outcome(&rec_tbl, &Effect::Recover, Some(&r)).unwrap(), ControlFlow::Continue(Some(got)) if got.incarnation.0 == "inc-1")
-        );
-
-        let mut pol = ctx(Kind::BucketPolicy, Action::Create, "bkt");
-        assert!(prior_outcome(&pol, &Effect::Recover, None).is_err());
-        assert!(prior_outcome(&pol, &Effect::Delete, Some(&r)).is_err());
-        pol.dependencies.insert("bucket".into(), "inc-1".into());
-        assert!(
-            matches!(prior_outcome(&pol, &Effect::Delete, Some(&r)).unwrap(), ControlFlow::Break(ServiceReply::Published(id)) if id == "inc-1")
-        );
-
-        assert!(matches!(
-            prior_outcome(
-                &ctx(Kind::IamRole, Action::Create, "r"),
-                &Effect::InspectReceipt,
-                None
-            )
-            .unwrap(),
-            ControlFlow::Break(ServiceReply::Missing)
-        ));
-        assert!(
-            matches!(prior_outcome(&ctx(Kind::IamRole, Action::Create, "r"), &Effect::InspectReceipt, Some(&r)).unwrap(), ControlFlow::Break(ServiceReply::Published(id)) if id == "inc-1")
-        );
-        assert!(matches!(
-            prior_outcome(
-                &ctx(Kind::AutoIndex, Action::Create, "b"),
-                &Effect::InspectReceipt,
-                None
-            )
-            .unwrap(),
-            ControlFlow::Continue(None)
-        ));
-
-        let esm = ctx(Kind::EventSourceMapping, Action::Recover, "fn");
-        let uuid = "12345678-1234-4234-8234-1234567890ab";
-        let esm_r = receipt(uuid);
-        assert!(prior_outcome(&esm, &Effect::Recover, Some(&esm_r)).is_err());
-        assert!(prior_outcome(&esm, &Effect::RecoverEsm("bad".into()), Some(&esm_r)).is_err());
-        assert!(matches!(
-            prior_outcome(&esm, &Effect::RecoverEsm(uuid.into()), Some(&r)),
-            Err(Error::Conflict(_))
-        ));
-        assert!(
-            matches!(prior_outcome(&esm, &Effect::RecoverEsm(uuid.into()), Some(&esm_r)).unwrap(), ControlFlow::Continue(Some(got)) if got.incarnation.0 == uuid)
-        );
-
-        assert!(build_intent(&ctx(Kind::AutoIndex, Action::Create, "b"), false, "a", "u").is_err());
-        assert_eq!(
-            build_intent(&ctx(Kind::AutoIndex, Action::Recover, "b"), false, "a", "u")
-                .unwrap()
-                .mutation,
-            Mutation::Create
-        );
-        assert!(
-            build_intent(
-                &ctx(
-                    Kind::Table,
-                    Action::Create,
-                    &contracts::table::platform_specs::auth_policies_spec().name
-                ),
+    fn publish_reply_table() {
+        let cases: [(Attempt<PhysicalId>, bool, &str); 6] = [
+            (Ok(PhysicalId("id".into())), false, "Published"),
+            (
+                Err(PublicationFailure::SecondBoundaryExpired),
                 true,
-                "a",
-                "u"
-            )
-            .is_err()
-        );
-
-        let base = serde_json::json!({ "uuid": "u", "namespace": "acme", "function_name": "fn", "qualifier": null, "event_source_arn": "src", "function_arn": "fn-arn" });
-        assert!(esm_payload_matches(
-            &base, "u", "acme", "fn", "src", "fn-arn"
-        ));
-        assert!(!esm_payload_matches(
-            &base, "x", "acme", "fn", "src", "fn-arn"
-        ));
-        assert!(matches!(
-            queue_change(
-                &ctx(Kind::Queue, Action::Delete("id".into()), "q"),
-                Effect::Delete
-            )
-            .unwrap(),
-            QueueChange::Delete { revision: 1 }
-        ));
-        assert!(
-            queue_change(
-                &ctx(Kind::Queue, Action::Delete("id".into()), "q"),
-                Effect::Recover
-            )
-            .is_err()
-        );
+                "SecondBoundaryExpired",
+            ),
+            (
+                Err(PublicationFailure::SecondBoundaryExpired),
+                false,
+                "Unauthorized",
+            ),
+            (Err(PublicationFailure::FunctionRejected), true, "Conflict"),
+            (Err(PublicationFailure::Denied), true, "Unauthorized"),
+            (
+                Err(PublicationFailure::Unconfirmed(StateError::NotEmpty)),
+                true,
+                "OutcomeUnknown",
+            ),
+        ];
+        for (result, allow_sb, expected) in cases {
+            let got = match publish_reply(result, allow_sb) {
+                Ok(ServiceReply::Published(id)) if id == "id" => "Published",
+                Ok(ServiceReply::SecondBoundaryExpired) => "SecondBoundaryExpired",
+                Err(Error::Unauthorized) => "Unauthorized",
+                Err(Error::Conflict(_)) => "Conflict",
+                Err(Error::OutcomeUnknown(_)) => "OutcomeUnknown",
+                _ => panic!("allow_sb={allow_sb}: unexpected reply"),
+            };
+            assert_eq!(got, expected);
+        }
     }
 }
