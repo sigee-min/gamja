@@ -468,11 +468,11 @@ pub(crate) fn exec_for_key<T>(
 pub(super) fn parse_opt_condition(
     obj: &Map<String, Value>,
 ) -> Result<Option<ConditionExpr>, DynamoError> {
-    let Some(expr) = obj.get("ConditionExpression").and_then(Value::as_str) else {
+    let Some(expression) = opt_str(obj, &["ConditionExpression"])? else {
         return Ok(None);
     };
     Ok(Some(ConditionExpr {
-        expression: expr.to_owned(),
+        expression,
         expr_attr_names: decode_attr_names(obj.get("ExpressionAttributeNames"))?,
         expr_attr_values: decode_attr_values(obj.get("ExpressionAttributeValues"))?,
     }))

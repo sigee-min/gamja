@@ -78,7 +78,7 @@ fn parse_transact_item(
 
     let names = decode_attr_names(inner_obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(inner_obj.get("ExpressionAttributeValues"))?;
-    let cond_expr = inner_obj.get("ConditionExpression").and_then(Value::as_str);
+    let cond_expr = opt_str(inner_obj, &["ConditionExpression"])?;
     let req_key = |err: &'static str| {
         decode_key(
             inner_obj
@@ -91,7 +91,7 @@ fn parse_transact_item(
     let (bytes, action) = match kind.as_str() {
         "ConditionCheck" => {
             let key = req_key("ConditionCheck requires Key")?;
-            let expr = cond_expr.ok_or_else(|| {
+            let expression = cond_expr.ok_or_else(|| {
                 DynamoError::validation("ConditionCheck requires ConditionExpression")
             })?;
             (
@@ -100,7 +100,7 @@ fn parse_transact_item(
                     table_id: schema.id,
                     key,
                     condition: ConditionExpr {
-                        expression: expr.to_owned(),
+                        expression,
                         expr_attr_names: names,
                         expr_attr_values: values,
                     },
@@ -114,8 +114,8 @@ fn parse_transact_item(
                     .ok_or_else(|| DynamoError::validation("Transact Put requires Item"))?,
             )?;
             let b = estimate_item_bytes(&item);
-            let condition = cond_expr.map(|expr| ConditionExpr {
-                expression: expr.to_owned(),
+            let condition = cond_expr.map(|expression| ConditionExpr {
+                expression,
                 expr_attr_names: names,
                 expr_attr_values: values,
             });
@@ -136,8 +136,8 @@ fn parse_transact_item(
                 .ok_or_else(|| {
                     DynamoError::validation("Transact Update requires UpdateExpression")
                 })?;
-            let condition = cond_expr.map(|expr| ConditionExpr {
-                expression: expr.to_owned(),
+            let condition = cond_expr.map(|expression| ConditionExpr {
+                expression,
                 expr_attr_names: names.clone(),
                 expr_attr_values: values.clone(),
             });
@@ -158,8 +158,8 @@ fn parse_transact_item(
         }
         "Delete" => {
             let key = req_key("Transact Delete requires Key")?;
-            let condition = cond_expr.map(|expr| ConditionExpr {
-                expression: expr.to_owned(),
+            let condition = cond_expr.map(|expression| ConditionExpr {
+                expression,
                 expr_attr_names: names,
                 expr_attr_values: values,
             });

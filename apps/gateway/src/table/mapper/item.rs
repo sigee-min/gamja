@@ -204,14 +204,11 @@ pub(super) fn handle_update_item(
         .ok_or_else(|| DynamoError::validation("UpdateItem requires UpdateExpression"))?;
     let names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let values = decode_attr_values(obj.get("ExpressionAttributeValues"))?;
-    let condition = obj
-        .get("ConditionExpression")
-        .and_then(Value::as_str)
-        .map(|expr| ConditionExpr {
-            expression: expr.to_owned(),
-            expr_attr_names: names.clone(),
-            expr_attr_values: values.clone(),
-        });
+    let condition = opt_str(obj, &["ConditionExpression"])?.map(|expression| ConditionExpr {
+        expression,
+        expr_attr_names: names.clone(),
+        expr_attr_values: values.clone(),
+    });
     let update = UpdateExpr {
         expression: update_expr.to_owned(),
         expr_attr_names: names,

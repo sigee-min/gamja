@@ -110,9 +110,20 @@ impl RecordingBackend {
     }
 }
 
+fn map_mem_cond_err(err: model::Error, check: contracts::table::ConditionCheck) -> model::Error {
+    match err {
+        model::Error::Conflict(ref msg) if msg == "conditional check failed" => {
+            contracts::table::TableConflict::Condition(check).into()
+        }
+        other => other,
+    }
+}
+
 impl TablePort for RecordingBackend {
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
-        self.mem.put_item(req)
+        self.mem
+            .put_item(req)
+            .map_err(|e| map_mem_cond_err(e, contracts::table::ConditionCheck::Put))
     }
 
     fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
@@ -123,11 +134,15 @@ impl TablePort for RecordingBackend {
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-        self.mem.update_item(req)
+        self.mem
+            .update_item(req)
+            .map_err(|e| map_mem_cond_err(e, contracts::table::ConditionCheck::Update))
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
-        self.mem.delete_item(req)
+        self.mem
+            .delete_item(req)
+            .map_err(|e| map_mem_cond_err(e, contracts::table::ConditionCheck::Delete))
     }
 
     fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
@@ -165,7 +180,23 @@ impl TablePort for RecordingBackend {
         &self,
         req: &PrepareTransactReq,
     ) -> model::Result<PrepareTransactResp> {
-        self.mem.prepare_transact_item(req)
+        let check = match req.action.as_ref() {
+            contracts::table::TransactWriteAction::ConditionCheck { .. } => {
+                contracts::table::ConditionCheck::TxConditionCheck
+            }
+            contracts::table::TransactWriteAction::Put { .. } => {
+                contracts::table::ConditionCheck::TxPut
+            }
+            contracts::table::TransactWriteAction::Update { .. } => {
+                contracts::table::ConditionCheck::TxUpdate
+            }
+            contracts::table::TransactWriteAction::Delete { .. } => {
+                contracts::table::ConditionCheck::TxDelete
+            }
+        };
+        self.mem
+            .prepare_transact_item(req)
+            .map_err(|e| map_mem_cond_err(e, check))
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
@@ -1079,6 +1110,370 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         );
     }
 
+    verify_write_condition_expressions(&client).await;
+
     gw.shutdown().await.unwrap();
     server.shutdown().unwrap();
+}
+
+async fn verify_write_condition_expressions(client: &SignedTableClient) {
+    let key = |pk: &str| json!({"pk": {"S": pk}, "sk": {"S": "s1"}});
+    let item =
+        |pk: &str, body: &str| json!({"pk": {"S": pk}, "sk": {"S": "s1"}, "body": {"S": body}});
+    let read_body = |pk: &'static str| async move {
+        let (status, resp) = client
+            .call(
+                "dynamodb",
+                "DynamoDB_20120810.GetItem",
+                json!({"TableName": TABLE_NAME, "Key": key(pk), "ConsistentRead": true}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "GetItem({pk}): {resp}");
+        resp.get("Item")
+            .and_then(|it| it.get("body"))
+            .and_then(|v| v.get("S"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let assert_err = |status: StatusCode, resp: &Value, expected_code: &str, label: &str| {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {resp}");
+        assert!(
+            resp["__type"]
+                .as_str()
+                .unwrap_or("")
+                .contains(expected_code),
+            "{label}: expected {expected_code}, got {resp}"
+        );
+    };
+
+    // Seed item via PutItem with omitted ConditionExpression.
+    let (status, resp) = client
+        .call(
+            "dynamodb",
+            "DynamoDB_20120810.PutItem",
+            json!({"TableName": TABLE_NAME, "Item": item("cond-p1", "v0")}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "seed PutItem: {resp}");
+    assert_eq!(read_body("cond-p1").await.as_deref(), Some("v0"));
+
+    let malformed_values = [
+        ("null", json!(null)),
+        ("bool", json!(true)),
+        ("num", json!(42)),
+        ("array", json!(["attribute_exists(pk)"])),
+        ("object", json!({"expr": "attribute_exists(pk)"})),
+    ];
+
+    // Single-item malformed ConditionExpression on PutItem, UpdateItem, DeleteItem.
+    for (kind, bad) in &malformed_values {
+        let cases = [
+            (
+                "PutItem",
+                "DynamoDB_20120810.PutItem",
+                json!({
+                    "TableName": TABLE_NAME,
+                    "Item": item("cond-p1", "mutated"),
+                    "ConditionExpression": bad,
+                }),
+            ),
+            (
+                "UpdateItem",
+                "DynamoDB_20120810.UpdateItem",
+                json!({
+                    "TableName": TABLE_NAME,
+                    "Key": key("cond-p1"),
+                    "UpdateExpression": "SET #b = :v",
+                    "ExpressionAttributeNames": {"#b": "body"},
+                    "ExpressionAttributeValues": {":v": {"S": "mutated"}},
+                    "ConditionExpression": bad,
+                }),
+            ),
+            (
+                "DeleteItem",
+                "DynamoDB_20120810.DeleteItem",
+                json!({
+                    "TableName": TABLE_NAME,
+                    "Key": key("cond-p1"),
+                    "ConditionExpression": bad,
+                }),
+            ),
+        ];
+        for (op, target, payload) in cases {
+            let (status, resp) = client.call("dynamodb", target, payload).await;
+            assert_err(
+                status,
+                &resp,
+                "ValidationException",
+                &format!("{op} malformed ({kind})"),
+            );
+            assert_eq!(
+                read_body("cond-p1").await.as_deref(),
+                Some("v0"),
+                "{op} ({kind}) must not mutate state"
+            );
+        }
+    }
+
+    // Valid single-item condition controls: false -> ConditionalCheckFailedException, true/omitted -> OK.
+    for (op, target, body, expected_body) in [
+        (
+            "PutItem false",
+            "DynamoDB_20120810.PutItem",
+            json!({
+                "TableName": TABLE_NAME,
+                "Item": item("cond-p1", "bad"),
+                "ConditionExpression": "#b = :w",
+                "ExpressionAttributeNames": {"#b": "body"},
+                "ExpressionAttributeValues": {":w": {"S": "wrong"}},
+            }),
+            Some("v0"),
+        ),
+        (
+            "UpdateItem false",
+            "DynamoDB_20120810.UpdateItem",
+            json!({
+                "TableName": TABLE_NAME,
+                "Key": key("cond-p1"),
+                "UpdateExpression": "SET #b = :v",
+                "ConditionExpression": "#b = :w",
+                "ExpressionAttributeNames": {"#b": "body"},
+                "ExpressionAttributeValues": {":v": {"S": "bad"}, ":w": {"S": "wrong"}},
+            }),
+            Some("v0"),
+        ),
+        (
+            "DeleteItem false",
+            "DynamoDB_20120810.DeleteItem",
+            json!({
+                "TableName": TABLE_NAME,
+                "Key": key("cond-p1"),
+                "ConditionExpression": "#b = :w",
+                "ExpressionAttributeNames": {"#b": "body"},
+                "ExpressionAttributeValues": {":w": {"S": "wrong"}},
+            }),
+            Some("v0"),
+        ),
+    ] {
+        let (status, resp) = client.call("dynamodb", target, body).await;
+        assert_err(status, &resp, "ConditionalCheckFailedException", op);
+        assert_eq!(read_body("cond-p1").await.as_deref(), expected_body);
+    }
+
+    for (op, target, body, expected_body) in [
+        (
+            "PutItem true",
+            "DynamoDB_20120810.PutItem",
+            json!({
+                "TableName": TABLE_NAME,
+                "Item": item("cond-p1", "v1"),
+                "ConditionExpression": "#b = :w",
+                "ExpressionAttributeNames": {"#b": "body"},
+                "ExpressionAttributeValues": {":w": {"S": "v0"}},
+            }),
+            Some("v1"),
+        ),
+        (
+            "UpdateItem true",
+            "DynamoDB_20120810.UpdateItem",
+            json!({
+                "TableName": TABLE_NAME,
+                "Key": key("cond-p1"),
+                "UpdateExpression": "SET #b = :v",
+                "ConditionExpression": "#b = :w",
+                "ExpressionAttributeNames": {"#b": "body"},
+                "ExpressionAttributeValues": {":v": {"S": "v2"}, ":w": {"S": "v1"}},
+            }),
+            Some("v2"),
+        ),
+        (
+            "UpdateItem omitted",
+            "DynamoDB_20120810.UpdateItem",
+            json!({
+                "TableName": TABLE_NAME,
+                "Key": key("cond-p1"),
+                "UpdateExpression": "SET #b = :v",
+                "ExpressionAttributeNames": {"#b": "body"},
+                "ExpressionAttributeValues": {":v": {"S": "v3"}},
+            }),
+            Some("v3"),
+        ),
+        (
+            "DeleteItem true",
+            "DynamoDB_20120810.DeleteItem",
+            json!({
+                "TableName": TABLE_NAME,
+                "Key": key("cond-p1"),
+                "ConditionExpression": "#b = :w",
+                "ExpressionAttributeNames": {"#b": "body"},
+                "ExpressionAttributeValues": {":w": {"S": "v3"}},
+            }),
+            None,
+        ),
+        (
+            "PutItem reseed",
+            "DynamoDB_20120810.PutItem",
+            json!({"TableName": TABLE_NAME, "Item": item("cond-p1", "v0")}),
+            Some("v0"),
+        ),
+    ] {
+        let (status, resp) = client.call("dynamodb", target, body).await;
+        assert_eq!(status, StatusCode::OK, "{op}: {resp}");
+        assert_eq!(read_body("cond-p1").await.as_deref(), expected_body);
+    }
+
+    // TransactWriteItems: malformed op after a valid sibling must reject atomically.
+    let valid_sibling =
+        || json!({"Put": {"TableName": TABLE_NAME, "Item": item("cond-sib", "sib")}});
+    let (status, resp) = client
+        .call(
+            "dynamodb",
+            "DynamoDB_20120810.TransactWriteItems",
+            json!({
+                "TransactItems": [
+                    valid_sibling(),
+                    {"ConditionCheck": {"TableName": TABLE_NAME, "Key": key("cond-p1")}},
+                ]
+            }),
+        )
+        .await;
+    assert_err(
+        status,
+        &resp,
+        "ValidationException",
+        "TransactWrite ConditionCheck missing ConditionExpression",
+    );
+    assert_eq!(read_body("cond-sib").await, None);
+    assert_eq!(read_body("cond-p1").await.as_deref(), Some("v0"));
+
+    for (kind, bad) in &malformed_values {
+        let tx_ops = [
+            (
+                "Put",
+                json!({"Put": {"TableName": TABLE_NAME, "Item": item("cond-p1", "bad"), "ConditionExpression": bad}}),
+            ),
+            (
+                "Update",
+                json!({"Update": {
+                    "TableName": TABLE_NAME,
+                    "Key": key("cond-p1"),
+                    "UpdateExpression": "SET #b = :v",
+                    "ExpressionAttributeNames": {"#b": "body"},
+                    "ExpressionAttributeValues": {":v": {"S": "bad"}},
+                    "ConditionExpression": bad,
+                }}),
+            ),
+            (
+                "Delete",
+                json!({"Delete": {"TableName": TABLE_NAME, "Key": key("cond-p1"), "ConditionExpression": bad}}),
+            ),
+            (
+                "ConditionCheck",
+                json!({"ConditionCheck": {"TableName": TABLE_NAME, "Key": key("cond-p1"), "ConditionExpression": bad}}),
+            ),
+        ];
+        for (op, second) in tx_ops {
+            let (status, resp) = client
+                .call(
+                    "dynamodb",
+                    "DynamoDB_20120810.TransactWriteItems",
+                    json!({"TransactItems": [valid_sibling(), second]}),
+                )
+                .await;
+            assert_err(
+                status,
+                &resp,
+                "ValidationException",
+                &format!("TransactWrite {op} malformed ({kind})"),
+            );
+            assert_eq!(read_body("cond-sib").await, None);
+            assert_eq!(read_body("cond-p1").await.as_deref(), Some("v0"));
+        }
+    }
+
+    // Valid TransactWriteItems controls: false -> TransactionCanceledException, omitted/true -> OK.
+    let (status, resp) = client
+        .call(
+            "dynamodb",
+            "DynamoDB_20120810.TransactWriteItems",
+            json!({
+                "TransactItems": [
+                    valid_sibling(),
+                    {"ConditionCheck": {
+                        "TableName": TABLE_NAME,
+                        "Key": key("cond-p1"),
+                        "ConditionExpression": "#b = :w",
+                        "ExpressionAttributeNames": {"#b": "body"},
+                        "ExpressionAttributeValues": {":w": {"S": "wrong"}},
+                    }},
+                ]
+            }),
+        )
+        .await;
+    assert_err(
+        status,
+        &resp,
+        "TransactionCanceledException",
+        "TransactWrite false ConditionCheck",
+    );
+    assert_eq!(read_body("cond-sib").await, None);
+    assert_eq!(read_body("cond-p1").await.as_deref(), Some("v0"));
+
+    let (status, resp) = client
+        .call(
+            "dynamodb",
+            "DynamoDB_20120810.TransactWriteItems",
+            json!({
+                "TransactItems": [
+                    valid_sibling(),
+                    {"ConditionCheck": {
+                        "TableName": TABLE_NAME,
+                        "Key": key("cond-p1"),
+                        "ConditionExpression": "#b = :w",
+                        "ExpressionAttributeNames": {"#b": "body"},
+                        "ExpressionAttributeValues": {":w": {"S": "v0"}},
+                    }},
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "TransactWrite true check + omitted put: {resp}"
+    );
+    assert_eq!(read_body("cond-sib").await.as_deref(), Some("sib"));
+
+    let (status, resp) = client
+        .call(
+            "dynamodb",
+            "DynamoDB_20120810.TransactWriteItems",
+            json!({
+                "TransactItems": [
+                    {"Update": {
+                        "TableName": TABLE_NAME,
+                        "Key": key("cond-p1"),
+                        "UpdateExpression": "SET #b = :v",
+                        "ConditionExpression": "#b = :w",
+                        "ExpressionAttributeNames": {"#b": "body"},
+                        "ExpressionAttributeValues": {":v": {"S": "v1"}, ":w": {"S": "v0"}},
+                    }},
+                    {"Delete": {
+                        "TableName": TABLE_NAME,
+                        "Key": key("cond-sib"),
+                        "ConditionExpression": "#b = :s",
+                        "ExpressionAttributeNames": {"#b": "body"},
+                        "ExpressionAttributeValues": {":s": {"S": "sib"}},
+                    }},
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "TransactWrite true update + delete: {resp}"
+    );
+    assert_eq!(read_body("cond-p1").await.as_deref(), Some("v1"));
+    assert_eq!(read_body("cond-sib").await, None);
 }
