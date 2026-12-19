@@ -42,8 +42,6 @@ struct BoundedSlotWriter<'a> {
     scratch: Vec<u8>,
     base_phys: u64,
     next_phys: u64,
-    #[cfg(test)]
-    peak_scratch_cap: usize,
 }
 
 impl<'a> BoundedSlotWriter<'a> {
@@ -55,8 +53,6 @@ impl<'a> BoundedSlotWriter<'a> {
             scratch: Vec::with_capacity(cap),
             base_phys: 0,
             next_phys: 0,
-            #[cfg(test)]
-            peak_scratch_cap: cap,
         }
     }
 
@@ -88,10 +84,6 @@ impl<'a> BoundedSlotWriter<'a> {
         if bytes.len() <= space {
             self.scratch.extend_from_slice(bytes);
             self.next_phys += bytes.len() as u64;
-            #[cfg(test)]
-            {
-                self.peak_scratch_cap = self.peak_scratch_cap.max(self.scratch.capacity());
-            }
             return Ok(());
         }
         if !self.scratch.is_empty() {
@@ -99,10 +91,6 @@ impl<'a> BoundedSlotWriter<'a> {
                 self.scratch.extend_from_slice(&bytes[..space]);
                 self.next_phys += space as u64;
                 bytes = &bytes[space..];
-            }
-            #[cfg(test)]
-            {
-                self.peak_scratch_cap = self.peak_scratch_cap.max(self.scratch.capacity());
             }
             self.flush()?;
         }
@@ -113,10 +101,6 @@ impl<'a> BoundedSlotWriter<'a> {
         } else if !bytes.is_empty() {
             self.scratch.extend_from_slice(bytes);
             self.next_phys += bytes.len() as u64;
-            #[cfg(test)]
-            {
-                self.peak_scratch_cap = self.peak_scratch_cap.max(self.scratch.capacity());
-            }
         }
         Ok(())
     }
@@ -257,13 +241,8 @@ impl BlockSlabRegion {
     }
 
     pub fn append_batch(&self, items: &[BlockSlabAppendItem<'_>]) -> Result<Vec<u64>> {
-        let (offsets, _peak_scratch) = self.append_batch_inner(items)?;
-        Ok(offsets)
-    }
-
-    fn append_batch_inner(&self, items: &[BlockSlabAppendItem<'_>]) -> Result<(Vec<u64>, usize)> {
         if items.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         }
         let _write_guard = self.write_lock.lock();
         let (mut staged_entries, mut staged_used, next_gen) = {
@@ -355,10 +334,6 @@ impl BlockSlabRegion {
             writer.write_slice(item.data)?;
         }
         writer.flush()?;
-        #[cfg(test)]
-        let peak_scratch_cap = writer.peak_scratch_cap;
-        #[cfg(not(test))]
-        let peak_scratch_cap = 0;
 
         // Data-before-index durability ordering: sync all slot writes before publishing index.
         self.file.sync_data()?;
@@ -367,7 +342,7 @@ impl BlockSlabRegion {
         idx.generation = next_gen;
         idx.entries = staged_entries;
         idx.used_slots = staged_used;
-        Ok((data_offsets, peak_scratch_cap))
+        Ok(data_offsets)
     }
 
     pub fn read_range(

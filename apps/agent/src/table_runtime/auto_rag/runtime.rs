@@ -126,8 +126,6 @@ pub struct AutoRagRuntime {
     pub(super) policy_epoch: AtomicU64,
     backfill_concurrency: AtomicUsize,
     generation_drain_ms: AtomicU64,
-    #[cfg(test)]
-    pub(super) generation_clock_ms: AtomicU64,
     reconcile_interval_ms: AtomicU64,
     pub(super) enqueued_total: AtomicU64,
     pub(super) dropped_full_total: AtomicU64,
@@ -159,8 +157,6 @@ impl AutoRagRuntime {
             policy_epoch: AtomicU64::new(1),
             backfill_concurrency: AtomicUsize::new(DEFAULT_BACKFILL_CONCURRENCY),
             generation_drain_ms: AtomicU64::new(DEFAULT_GENERATION_DRAIN_MS),
-            #[cfg(test)]
-            generation_clock_ms: AtomicU64::new(0),
             reconcile_interval_ms: AtomicU64::new(DEFAULT_RECONCILE_INTERVAL_MS),
             enqueued_total: AtomicU64::new(0),
             dropped_full_total: AtomicU64::new(0),
@@ -213,13 +209,6 @@ impl AutoRagRuntime {
     }
 
     pub(super) fn generation_activation_time(&self) -> u64 {
-        #[cfg(test)]
-        {
-            let timestamp = self.generation_clock_ms.load(Ordering::Relaxed);
-            if timestamp != 0 {
-                return timestamp;
-            }
-        }
         model::time::now_ms()
     }
 

@@ -85,10 +85,6 @@ impl State {
         max_batch: usize,
     ) -> Result<Option<PendingExpiryPersist>> {
         self.next_expiry = None;
-        #[cfg(test)]
-        {
-            self.expiry_scans += 1;
-        }
         let started = Instant::now();
         if self.clients.len() != self.client_deadlines.len() {
             self.rebuild_lease_index();

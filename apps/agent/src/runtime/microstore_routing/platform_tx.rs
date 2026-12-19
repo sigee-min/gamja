@@ -188,21 +188,6 @@ impl MicroStoreTableRouter {
 
 impl DecisionPort for PlatformTx<'_> {
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
-        #[cfg(test)]
-        if let DecisionRequest::Decide {
-            reservation,
-            outcome: Outcome::Commit,
-            ..
-        } = request
-            && let Some(pause) = self.0.decision_routes.after_prepare.get()
-        {
-            let lose_reply = pause(reservation);
-            let reply = self.0.decision(request)?;
-            if lose_reply {
-                return Err(Error::outcome_unknown("test: lost decision reply"));
-            }
-            return Ok(reply);
-        }
         self.0.decision(request)
     }
 }

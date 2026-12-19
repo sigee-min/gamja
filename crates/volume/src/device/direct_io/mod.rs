@@ -75,33 +75,8 @@ pub(crate) fn open_device_file(path: &Path, flags: DirectOpenFlags) -> Result<Fi
     platform::open_device_file(path, flags)
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct BatchFailure {
-    pub index: usize,
-    pub completion: rustix::io::Errno,
-    pub wait_error: Option<rustix::io::Errno>,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static CANCEL_LINKED_SQES: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
-    // Inject a device failure after executing the durable prefix.
-    pub(crate) static FAIL_AT: std::cell::Cell<Option<BatchFailure>> =
-        const { std::cell::Cell::new(None) };
-}
-
 #[forbid(unsafe_code)]
 pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
-    #[cfg(test)]
-    if CANCEL_LINKED_SQES.get() && ops.len() > 1 {
-        let codes = [-rustix::io::Errno::CANCELED.raw_os_error(); MAX_BATCH_OPS];
-        return tests::ring_wait_tests::cancel_after_wait_error(
-            &codes[..ops.len()],
-            0,
-            rustix::io::Errno::IO,
-        );
-    }
     #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
     let _sync = ops
         .iter()
@@ -113,28 +88,6 @@ pub(crate) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
 pub(crate) fn submit_durable_chain(ops: &[DurableWrite<'_>]) -> io::Result<BatchResults> {
     #[cfg(all(feature = "test-diagnostics", target_os = "linux"))]
     let _sync = crate::durability::start(crate::durability::Stage::SyncBatch);
-    #[cfg(test)]
-    if let Some(BatchFailure {
-        index,
-        completion,
-        wait_error,
-    }) = FAIL_AT.get()
-    {
-        let prefix = ops::submit_durable_chain(&ops[..index], platform::write_durable)?;
-        let mut codes = [-rustix::io::Errno::CANCELED.raw_os_error(); MAX_BATCH_OPS];
-        for (idx, code) in codes[..index].iter_mut().enumerate() {
-            *code = prefix.result(idx)? as i32;
-        }
-        codes[index] = -completion.raw_os_error();
-        if let Some(error) = wait_error {
-            return tests::ring_wait_tests::cancel_after_wait_error(
-                &codes[..ops.len()],
-                index,
-                error,
-            );
-        }
-        return Ok(BatchResults::new(codes, ops.len()));
-    }
     ops::submit_durable_chain(ops, platform::write_durable)
 }
 

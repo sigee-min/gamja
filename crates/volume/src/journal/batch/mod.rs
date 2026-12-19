@@ -255,18 +255,7 @@ impl Shard {
                     .same_backing_slice(first_off, planned[idx].0)
             })
         };
-        let fail_injected = {
-            #[cfg(test)]
-            {
-                self.barriers.fail_proof_write.load(Ordering::Acquire)
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
-        };
-
-        let (published, running_cut) = if single_segment && !fail_injected {
+        let (published, running_cut) = if single_segment {
             match self.try_publish_fused(items, &plan, stamp, &mut reply_memories)? {
                 FusedPublish::Applied(result) => result,
                 FusedPublish::Fallback(stamp) => {

@@ -104,8 +104,6 @@ impl<T: AsRef<[u8]>> KeyData<T> {
         match self {
             Self::Inline(bytes) => Ok(bytes.as_ref().to_vec()),
             Self::External { .. } => {
-                #[cfg(test)]
-                EXTERNAL_READ_COPIES.with(|copies| copies.set(copies.get() + 1));
                 let mut bytes = Vec::new();
                 self.read_bytes(reader, &mut bytes)?;
                 Ok(bytes)
@@ -254,9 +252,4 @@ pub(in crate::tree) fn verify_key_order<'a, R: PageRead + ?Sized>(
         std::mem::swap(&mut previous_scratch, &mut current_scratch);
     }
     Ok(())
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static EXTERNAL_READ_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -91,8 +91,6 @@ pub(super) fn decode(
         lease_index: BTreeSet::new(),
         client_deadlines: HashMap::new(),
         io_clients: HashMap::new(),
-        #[cfg(test)]
-        expiry_scans: 0,
         next_client: header.next_client,
         next_token: header.next_token,
         persistence,

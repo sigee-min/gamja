@@ -18,10 +18,6 @@ pub(super) const MIN_CATCHUP_BYTES: u64 = 64 * 1024;
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct RetentionFaults {
-    pub(super) fail_next_unlinks: usize,
-    pub(super) fail_next_dir_syncs: usize,
-    pub(super) unlink_attempts: usize,
-    pub(super) dir_sync_attempts: usize,
     /// Fail the next tail `set_len` calls (the file keeps its full length).
     pub(super) fail_next_tail_cuts: usize,
     /// Fail the next tail `sync_all` calls after a successful `set_len`.
@@ -107,21 +103,7 @@ pub(super) fn segment_target_bytes(max_bytes: u64) -> u64 {
     (max_bytes / 4).clamp(MIN_CATCHUP_BYTES / 2, 4 * 1024 * 1024)
 }
 
-fn unlink_segment_file(path: &Path, pending: &mut PendingDeletions) -> Result<()> {
-    #[cfg(test)]
-    {
-        pending.faults.unlink_attempts = pending.faults.unlink_attempts.saturating_add(1);
-        if pending.faults.fail_next_unlinks > 0 {
-            pending.faults.fail_next_unlinks -= 1;
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "injected catchup segment unlink failure",
-            )));
-        }
-    }
-    #[cfg(not(test))]
-    let _ = pending;
-
+fn unlink_segment_file(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -129,24 +111,7 @@ fn unlink_segment_file(path: &Path, pending: &mut PendingDeletions) -> Result<()
     }
 }
 
-fn check_dir_sync_fault(pending: &mut PendingDeletions) -> Result<()> {
-    #[cfg(test)]
-    {
-        pending.faults.dir_sync_attempts = pending.faults.dir_sync_attempts.saturating_add(1);
-        if pending.faults.fail_next_dir_syncs > 0 {
-            pending.faults.fail_next_dir_syncs -= 1;
-            return Err(Error::Io(std::io::Error::other(
-                "injected catchup retention dir sync failure",
-            )));
-        }
-    }
-    #[cfg(not(test))]
-    let _ = pending;
-    Ok(())
-}
-
 fn sync_retention_dir(dir: &Path, inner_mutex: &Mutex<Inner>) -> Result<()> {
-    check_dir_sync_fault(&mut inner_mutex.lock().pending_deletes)?;
     sync_dir(dir)?;
     inner_mutex.lock().pending_deletes.clear_dir_sync();
     Ok(())
@@ -194,7 +159,7 @@ pub(super) fn evict_excess_segments(
                 break;
             }
             let path = oldest.path.clone();
-            match unlink_segment_file(&path, &mut inner.pending_deletes) {
+            match unlink_segment_file(&path) {
                 Ok(()) => {
                     if let Some(evicted) = inner.segments.pop_front() {
                         inner.retained_bytes =
@@ -320,7 +285,6 @@ fn plan_truncation(inner: &Inner, from_order: u64) -> Result<TruncationPlan> {
 /// success, so a failure keeps it pending for the next truncation replay.
 fn flush_pending_durability(dir: &Path, inner: &mut Inner, syncs: &AtomicU64) -> Result<()> {
     if inner.pending_deletes.needs_dir_sync {
-        check_dir_sync_fault(&mut inner.pending_deletes)?;
         sync_dir(dir)?;
         inner.pending_deletes.clear_dir_sync();
     }
@@ -439,7 +403,7 @@ pub(super) fn truncate_segments_from(
         let Some(path) = inner.segments.back().map(|seg| seg.path.clone()) else {
             break;
         };
-        unlink_segment_file(&path, &mut inner.pending_deletes)?;
+        unlink_segment_file(&path)?;
         if let Some(seg) = inner.segments.pop_back() {
             inner.retained_bytes = inner.retained_bytes.saturating_sub(seg.file_len);
             inner.pending_deletes.record_unlinked(seg.file_len);

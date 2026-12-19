@@ -188,11 +188,6 @@ impl Store {
         // so streaming into `batch` preserves `(device, segment)` order for the 1-page bitmap cache
         // without copying or sorting the full queue.
         for (&seg, &retired_at) in queue.iter() {
-            #[cfg(test)]
-            self.inner
-                .reclaim
-                .eligibility_scan_steps
-                .fetch_add(1, Ordering::Relaxed);
             if min_reader.is_some_and(|g| g <= retired_at) {
                 continue;
             }
@@ -248,16 +243,7 @@ impl Store {
         // beyond its initial queue and pinned queues never trigger full queue scans.
         let starting_eligible = {
             let queue = self.inner.lock_pending_free()?;
-            let (eligible, steps) = queue.count_eligible(min_reader);
-            #[cfg(test)]
-            if steps > 0 {
-                self.inner
-                    .reclaim
-                    .eligibility_scan_steps
-                    .fetch_add(steps, Ordering::Relaxed);
-            }
-            #[cfg(not(test))]
-            let _ = steps;
+            let (eligible, _steps) = queue.count_eligible(min_reader);
             eligible
         };
         if starting_eligible == 0 {

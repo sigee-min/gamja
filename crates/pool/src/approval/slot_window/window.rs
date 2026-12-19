@@ -367,15 +367,6 @@ impl<T> SlotWindow<T> {
             .all(|mask| mask.load(Ordering::Acquire) == 0)
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn occupied_count(&self) -> usize {
-        self.lane_mask
-            .iter()
-            .map(|mask| mask.load(Ordering::Acquire).count_ones() as usize)
-            .sum()
-    }
-
     fn poisoned(&self) -> Error {
         Error::OutcomeUnknown(format!("{} is fenced", self.label).into())
     }

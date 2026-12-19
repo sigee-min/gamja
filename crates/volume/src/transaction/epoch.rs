@@ -144,11 +144,6 @@ impl ViewSlotGuard<'_> {
         self.epoch_slot.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn epoch_slot_index(&self) -> Option<u16> {
-        self.epoch_slot.as_ref().map(|(idx, _)| *idx)
-    }
-
     pub(crate) fn is_epoch_slot_expired(&self) -> bool {
         match self.epoch_slot.as_ref() {
             Some((idx, admission)) => {

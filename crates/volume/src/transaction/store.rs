@@ -189,10 +189,6 @@ impl Store {
                 journal: JournalBackings {
                     segments: std::array::from_fn(|_| OnceLock::new()),
                     init_locks: std::array::from_fn(|_| parking_lot::Mutex::new(())),
-                    #[cfg(test)]
-                    init_after_prepare: parking_lot::Mutex::new(None),
-                    #[cfg(test)]
-                    init_lock_contended: parking_lot::Mutex::new(None),
                     approved_backings: OnceLock::new(),
                     node_admission: OnceLock::new(),
                 },
@@ -221,8 +217,6 @@ impl Store {
                     pending_free_count: AtomicU64::new(0),
                     min_retired_at: AtomicU64::new(0),
                     last_pending_free_segments: AtomicU64::new(0),
-                    #[cfg(test)]
-                    eligibility_scan_steps: AtomicU64::new(0),
                 },
                 logical_key_reads: model::CachePadded::new(AtomicU64::new(0)),
                 read_sample_seq: model::CachePadded::new(AtomicU64::new(0)),

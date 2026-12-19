@@ -32,8 +32,6 @@ use contracts::authz::{
 };
 use model::{Error, Result};
 use std::sync::Arc;
-#[cfg(test)]
-use std::time::Instant;
 
 pub(super) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 const MAX_EXTERNAL_ID_LEN: usize = 1224;
@@ -509,8 +507,6 @@ impl Authority {
                 session_name: Some(issued.session_name),
                 email_verified: issued.email_verified,
             }),
-            #[cfg(test)]
-            cached_at: Instant::now(),
         }))
     }
 

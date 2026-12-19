@@ -342,8 +342,6 @@ impl StackBranchPort for StackBranchService {
         }
         self.registry
             .fork_point(&ctx, &scope.name, &point, source, &child)?;
-        #[cfg(test)]
-        self.crash_at(super::SagaFaultPoint::Claimed)?;
         self.drive_create_saga(child)
     }
 
@@ -684,8 +682,6 @@ impl StackBranchService {
                 conflicts.push(group);
             }
         }
-        #[cfg(test)]
-        self.crash_at(super::SagaFaultPoint::Checked)?;
         if self.sample(ctx, row)? != before {
             return Err(StackBranchError::StaleCut);
         }
@@ -734,11 +730,6 @@ impl StackBranchService {
                 },
                 pass,
                 || {
-                    #[cfg(test)]
-                    if m.service == MemberService::Rdb {
-                        self.crash_at(super::SagaFaultPoint::SqlPage)
-                            .map_err(model::Error::from)?;
-                    }
                     self.ensure_lease_active(row)
                         .map(|_| ())
                         .map_err(model::Error::from)
@@ -886,8 +877,6 @@ impl StackBranchService {
                     Err(e) => return Err(internal(e)),
                 }
             }
-            #[cfg(test)]
-            self.crash_at(super::SagaFaultPoint::RestoreCleanup)?;
         }
         Ok(())
     }
@@ -950,8 +939,6 @@ impl StackBranchService {
                 self.registry.cas_update(&row, row.row_etag)?;
                 return Err(e);
             }
-            #[cfg(test)]
-            self.crash_at(super::SagaFaultPoint::MemberApplied)?;
             self.advance(&mut row, i)?;
         }
         if op.restore {

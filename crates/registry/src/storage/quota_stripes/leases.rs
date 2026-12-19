@@ -151,32 +151,11 @@ pub(crate) fn charge(state: &State, intent: &Intent, bind: bool, base: Vec<Actio
             }
         }
         actions.push(put(state, &key, &value, old)?);
-        #[cfg(test)]
-        {
-            state.tables.quota_writes.fetch_add(
-                actions
-                    .iter()
-                    .filter(|a| matches!(a, Action::Update { .. }))
-                    .count(),
-                Ordering::Relaxed,
-            );
-            let hook = state.tables.before_charge.lock().take();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-        let outcome = state.tables.transact_upload(actions);
-        #[cfg(test)]
-        if matches!(&outcome, Err(model::Error::Conflict(_))) {
-            state.tables.quota_conflicts.fetch_add(1, Ordering::Relaxed);
-        }
-        match outcome {
+        match state.tables.transact_upload(actions) {
             Ok(()) => return Ok(()),
             Err(model::Error::Conflict(_))
                 if intent.bytes > 0 && attempt + 1 < MAX_QUOTA_CAS_RETRIES =>
             {
-                #[cfg(test)]
-                state.tables.quota_retries.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             Err(e) => return Err(e.into()),

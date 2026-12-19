@@ -293,13 +293,8 @@ impl MicroStoreTableRouter {
 
 type DecisionPeer = dyn Fn(ReplicaGroupId) -> Result<TableClient> + Send + Sync;
 
-#[cfg(test)]
-type AfterPrepare = dyn Fn(&Reservation) -> bool + Send + Sync;
-
 #[derive(Default)]
 pub(super) struct DecisionRoutes {
-    #[cfg(test)]
-    pub(super) after_prepare: OnceLock<Box<AfterPrepare>>,
     leader_term: OnceLock<Box<dyn Fn() -> Result<AuthorityTerm> + Send + Sync>>,
     decision_table: OnceLock<TableId>,
     peer: OnceLock<Box<DecisionPeer>>,

@@ -45,14 +45,6 @@ pub struct ReconcileReport {
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SagaFaultPoint<'a> {
-    Claimed,
-    Released,
-    MemberCreated,
-    MemberApplied,
-    KvWriteResolved,
-    SqlPage,
-    Checked,
-    RestoreCleanup,
     AnchorShard(u32),
     AnchorCommitted,
     CreateMember(usize, &'a contracts::branch_stack::StackMember),

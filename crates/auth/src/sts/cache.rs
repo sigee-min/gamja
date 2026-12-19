@@ -10,8 +10,6 @@ use model::{
     time::{Clock, SystemClock},
 };
 use parking_lot::RwLock;
-#[cfg(test)]
-use std::time::Instant;
 use std::{
     collections::{BTreeMap, HashMap},
     mem::size_of,
@@ -67,8 +65,6 @@ pub(crate) struct CachedSigningSession {
     pub(crate) expires_at: Option<u64>,
     pub(crate) principal: String,
     pub(crate) payload: Arc<SigningSessionPayload>,
-    #[cfg(test)]
-    pub(crate) cached_at: Instant,
 }
 
 impl CachedSigningSession {
@@ -97,8 +93,6 @@ impl CachedSigningSession {
                 session_name: None,
                 email_verified: None,
             }),
-            #[cfg(test)]
-            cached_at: Instant::now(),
         }
     }
 
@@ -241,8 +235,6 @@ pub(crate) struct StsSessionCache {
     /// so stale loads cannot land after an invalidation completes. Warm hits do not take
     /// this gate; expired hits recheck under its exclusive write side before removal.
     invalidation_gate: RwLock<()>,
-    #[cfg(test)]
-    ttl_override_ms: AtomicU64,
 }
 
 impl StsSessionCache {
@@ -271,8 +263,6 @@ impl StsSessionCache {
             epoch: AtomicU64::new(0),
             role_epochs: ArcSwap::from_pointee(HashMap::new()),
             invalidation_gate: RwLock::new(()),
-            #[cfg(test)]
-            ttl_override_ms: AtomicU64::new(0),
         }
     }
 
@@ -302,16 +292,6 @@ impl StsSessionCache {
         {
             self.cache.invalidate(access);
             return None;
-        }
-        #[cfg(test)]
-        {
-            let override_ms = self.ttl_override_ms.load(Ordering::Acquire);
-            if override_ms > 0
-                && entry.session.cached_at.elapsed() >= Duration::from_millis(override_ms)
-            {
-                self.cache.invalidate(access);
-                return None;
-            }
         }
         Some(entry.session)
     }

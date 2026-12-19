@@ -342,8 +342,6 @@ impl KvBranchPort for StackBranchService {
         if !derived.is_subset(&roots) {
             return Err(Error::Unauthorized);
         }
-        #[cfg(test)]
-        self.crash_at(super::SagaFaultPoint::KvWriteResolved)?;
         t.runtime
             .engine()
             .transact_kv_branch(t.id, &t.stack, &t.branch, r, || {

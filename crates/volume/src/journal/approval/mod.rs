@@ -196,16 +196,6 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         })
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn register<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
-    where
-        F: AsRef<[Access<R>]>,
-    {
-        check_footprint(footprint.as_ref())?;
-        self.register_canonical(footprint)
-    }
-
     fn register_canonical<R: Ord>(&mut self, footprint: F) -> Result<Receipt>
     where
         F: AsRef<[Access<R>]>,
@@ -271,13 +261,6 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
         Ok(true)
     }
 
-    /// The body is ready. Conflicting predecessors still have to settle.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn prepared(&mut self, receipt: Receipt, decision: D) -> Result<()> {
-        self.prepare(receipt, decision, false)
-    }
-
     fn prepare(&mut self, receipt: Receipt, decision: D, barrier: bool) -> Result<()> {
         let entry = self.entry(receipt)?;
         if !matches!(entry.phase, Phase::Preparing) {
@@ -339,15 +322,6 @@ impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
             batch.push(item);
         }
         batch
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn take_ready(&mut self) -> Option<(Receipt, D)> {
-        match self.next_is_barrier()? {
-            true => self.take_barrier(),
-            false => self.take_mutation_batch(1).into_iter().next(),
-        }
     }
 
     /// The executor releases the footprint after settling the outcome and read view.

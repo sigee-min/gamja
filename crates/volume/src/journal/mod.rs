@@ -98,8 +98,6 @@ struct ShardBarriers {
     payload: AtomicU64,
     proof: AtomicU64,
     proof_reads: AtomicU64,
-    #[cfg(test)]
-    fail_proof_write: AtomicBool,
 }
 
 impl ShardBarriers {
@@ -108,8 +106,6 @@ impl ShardBarriers {
             payload: AtomicU64::new(0),
             proof: AtomicU64::new(0),
             proof_reads: AtomicU64::new(0),
-            #[cfg(test)]
-            fail_proof_write: AtomicBool::new(false),
         }
     }
 }

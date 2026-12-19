@@ -34,8 +34,6 @@ struct JournalWaiter {
     // Identify the owner without retaining the Store that holds the coordinator.
     owner: Weak<Inner>,
     ready: Condvar,
-    #[cfg(test)]
-    before_recheck: Mutex<()>,
 }
 
 struct State {
@@ -43,8 +41,6 @@ struct State {
     waiters: usize,
     fairness: Fairness,
     history: Option<Box<trace::History>>,
-    #[cfg(test)]
-    wakeups: usize,
 }
 
 impl State {
@@ -85,8 +81,6 @@ impl NodeJournalAdmission {
             let signal = Arc::new(JournalWaiter {
                 owner: Arc::downgrade(&store.inner),
                 ready: Condvar::new(),
-                #[cfg(test)]
-                before_recheck: Mutex::new(()),
             });
             let ticket = queue.push_waiter(
                 class,
@@ -118,16 +112,6 @@ impl NodeJournalAdmission {
                 }
                 // Enqueue, check eligibility, and park under the same lock used for signaling.
                 let _waited = signal.ready.wait_for(&mut state, remaining);
-                #[cfg(test)]
-                if !_waited.timed_out() {
-                    state.wakeups += 1;
-                    // Let tests pause this waiter while other permits release their slots.
-                    if signal.before_recheck.try_lock().is_none() {
-                        parking_lot::MutexGuard::unlocked(&mut state, || {
-                            drop(signal.before_recheck.lock());
-                        });
-                    }
-                }
             };
             state.waiters -= 1;
             let waited = start.elapsed();
@@ -274,8 +258,6 @@ impl Store {
                 waiters: 0,
                 fairness,
                 history: tracing.then(|| Box::new(trace::History::default())),
-                #[cfg(test)]
-                wakeups: 0,
             }),
             max_waiters,
             timeout,

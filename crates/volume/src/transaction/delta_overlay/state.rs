@@ -165,8 +165,6 @@ pub(super) struct DeltaOverlayState {
     /// Pre-WAL staging headroom split into newly created `OverlayRun`s on publish, then shrunk to 0.
     pub(super) staging_lease: OverlayLease,
     pub(super) wal: OverlayWal,
-    #[cfg(test)]
-    pub(super) fail_lease_resize_after: usize,
 }
 
 fn insert_merged(map: &mut OverlayMap, charged: &mut usize, k: Arc<[u8]>, v: Option<Arc<[u8]>>) {
@@ -442,13 +440,6 @@ impl DeltaOverlayState {
     }
 
     pub(super) fn resize_post_mutation_lease(&mut self, bytes: usize) -> Result<()> {
-        #[cfg(test)]
-        if self.fail_lease_resize_after > 0 {
-            self.fail_lease_resize_after -= 1;
-            if self.fail_lease_resize_after == 0 {
-                return Err(crate::budget::exhausted());
-            }
-        }
         self.resize_staging_lease(bytes)
     }
 

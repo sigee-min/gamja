@@ -296,10 +296,6 @@ impl Shard {
     }
 
     pub(super) fn write_approval_batch(&self, records: &[RecordData<'_>]) -> std::io::Result<()> {
-        #[cfg(test)]
-        if self.barriers.fail_proof_write.swap(false, Ordering::AcqRel) {
-            return Err(std::io::Error::other("injected proof write failure"));
-        }
         let result = proof::publish_batch(&self.io.log, records);
         if result.is_ok() {
             self.barriers.proof.fetch_add(1, Ordering::Relaxed);

@@ -252,10 +252,7 @@ impl Registry for Console {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use contracts::{
-        table::{BatchGetReq, BatchGetResp, PlatformTableClient, TableKey},
-        test_support::MemTable,
-    };
+    use contracts::{table::PlatformTableClient, test_support::MemTable};
     use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage};
     use parking_lot::Mutex;
     use std::io::{Read, Write};
@@ -298,17 +295,10 @@ pub(crate) mod tests {
         }
     }
 
-    type BatchRead = Box<dyn FnOnce(&MemTable, &BatchGetReq) -> Result<BatchGetResp> + Send>;
-
     #[derive(Default)]
     pub(crate) struct CountingTables {
-        pub(crate) next_batch: Mutex<Option<BatchRead>>,
         inner: Arc<MemTable>,
         pub(crate) fail_write_after: Mutex<Option<usize>>,
-        pub(crate) get_calls: Mutex<Vec<String>>,
-        pub(crate) query_calls: Mutex<usize>,
-        pub(crate) batch_calls: Mutex<Vec<usize>>,
-        pub(crate) batch_keys: Mutex<Vec<TableKey>>,
     }
 
     impl CountingTables {
@@ -331,38 +321,15 @@ pub(crate) mod tests {
 
         pub(crate) fn client(self: &Arc<Self>) -> PlatformTableClient {
             let s_put = Arc::clone(self);
-            let s_get = Arc::clone(self);
             let s_del = Arc::clone(self);
-            let s_q = Arc::clone(self);
-            let s_bg = Arc::clone(self);
             contracts::test_support::HookedTable::new(self.inner.clone())
                 .on_put(move |port, req| {
                     s_put.check_write()?;
                     port.put_item(req)
                 })
-                .on_get(move |port, req| {
-                    s_get.get_calls.lock().push(format!("{:?}", req.key.sk));
-                    port.get_item(req)
-                })
                 .on_delete(move |port, req| {
                     s_del.check_write()?;
                     port.delete_item(req)
-                })
-                .on_query(move |port, req| {
-                    *s_q.query_calls.lock() += 1;
-                    port.query(req)
-                })
-                .on_batch_get(move |port, req| {
-                    let total: usize = req.tables.iter().map(|t| t.keys.len()).sum();
-                    s_bg.batch_calls.lock().push(total);
-                    s_bg.batch_keys
-                        .lock()
-                        .extend(req.tables.iter().flat_map(|t| t.keys.iter().cloned()));
-                    let read = s_bg.next_batch.lock().take();
-                    if let Some(read) = read {
-                        return read(&s_bg.inner, req);
-                    }
-                    port.batch_get(req)
                 })
                 .platform_client(Arc::clone(&self.inner))
         }
