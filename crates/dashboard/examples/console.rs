@@ -1,6 +1,6 @@
 //! Isolated embedded console preview backed by fixture telemetry and in-memory auth state.
 use auth::PlatformTableClient;
-use contracts::test_support::MemTable;
+use contracts_test_support::MemTable;
 use dashboard::{
     Dashboard, Settings,
     model::{Service, Snapshot},

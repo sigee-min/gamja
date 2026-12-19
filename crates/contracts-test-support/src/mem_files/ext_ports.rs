@@ -1,7 +1,7 @@
 //! [`FilesPropertyPort`] and [`FilesTreePort`] implementations for [`MemFiles`].
 
 use super::{MemFiles, State};
-use crate::{
+use contracts::{
     FileProperty,
     files::{
         EntryCondition, FileAttributes, FileKind, FilesError, FilesPropertyPort, FilesResult,

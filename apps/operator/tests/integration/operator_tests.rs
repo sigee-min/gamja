@@ -20,10 +20,8 @@ use crate::support::{
 use auth::{Authority, Config as AuthConfig, test_support::MockOidcIdp};
 use base64::Engine as _;
 use bytes::Bytes;
-use contracts::{
-    table::{PlatformTableClient, TablePort},
-    test_support::MemTable,
-};
+use contracts::table::{PlatformTableClient, TablePort};
+use contracts_test_support::MemTable;
 use gamja_operator::{
     ControllerContext, ControllerSpec, IDLE_EVICTION_SECS, IdentityError, NamespaceCredentials,
     OPERATOR_SERVICE_ACCOUNT, OperatorConfig, OperatorMetrics, OperatorRuntime,

@@ -22,7 +22,7 @@ use std::{
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use contracts::test_support::NoopRdbPort;
+use contracts_test_support::NoopRdbPort;
 struct ChannelBody {
     rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, std::io::Error>>,
     hint: SizeHint,

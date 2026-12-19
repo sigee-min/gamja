@@ -11,8 +11,8 @@ use contracts::{
         TableId, TableKey,
         platform_specs::{shield_events_spec, shield_quarantine_spec},
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use gateway_kit::{
     http::test_support::ClusterTestPki,
     security::{

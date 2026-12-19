@@ -48,7 +48,8 @@ pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 mlua = { workspace = true }
 jsonschema = { workspace = true }
-contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
+contracts-test-support = { path = "../../crates/contracts-test-support", features = ["table"] }
+contracts = { path = "../../crates/contracts", features = ["table"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 id-vault = { path = "../../crates/id-vault", features = ["test-support"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }

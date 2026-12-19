@@ -6,16 +6,14 @@ use crate::support::{
     create_q, create_store, del_msg, make_queue, open_engine, open_store, q_attrs, recv_msgs,
     redrive_attrs, send_fifo, send_msg,
 };
-use contracts::{
-    sqs::{
-        AddPermissionReq, CancelMessageMoveTaskReq, CreateQueueReq, GetQueueUrlReq,
-        ListDeadLetterSourceQueuesReq, ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq,
-        PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq, SendMessageBatchEntry,
-        SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq, SqsErrorCode,
-        SqsMessageAttributeValue, SqsPort, StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
-    },
-    test_support::ContentSlab,
+use contracts::sqs::{
+    AddPermissionReq, CancelMessageMoveTaskReq, CreateQueueReq, GetQueueUrlReq,
+    ListDeadLetterSourceQueuesReq, ListMessageMoveTasksReq, ListQueueTagsReq, ListQueuesReq,
+    PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq, SendMessageBatchEntry,
+    SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq, SqsErrorCode,
+    SqsMessageAttributeValue, SqsPort, StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq,
 };
+use contracts_test_support::ContentSlab;
 use sqs::{
     SqsConfig, SqsEngine,
     cell::{NUM_CELLS, QueueRuntime, store::CellDurableStore, wheel::TimingWheel},

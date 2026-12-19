@@ -23,14 +23,14 @@ use std::{
 };
 
 /// Reusable single-node `K = 4` `AgentNode` fixture supporting process restart on identical data.
-pub(crate) struct K4AgentNode(contracts::test_support::k4::K4<AgentImages>);
+pub(crate) struct K4AgentNode(contracts_test_support::k4::K4<AgentImages>);
 
 struct AgentImages {
     dir: tempfile::TempDir,
     tag: String,
 }
 
-impl contracts::test_support::k4::Fixture for AgentImages {
+impl contracts_test_support::k4::Fixture for AgentImages {
     type Running = AgentNode;
     fn open(&self, _: bool) -> Result<AgentNode> {
         let node = AgentNode::start(k4_agent_cfg(
@@ -43,7 +43,7 @@ impl contracts::test_support::k4::Fixture for AgentImages {
         ))?;
         assert_eq!(
             node.microstore_router().shards().len(),
-            contracts::test_support::k4::SHARDS
+            contracts_test_support::k4::SHARDS
         );
         Ok(node)
     }
@@ -54,7 +54,7 @@ impl contracts::test_support::k4::Fixture for AgentImages {
 
 impl K4AgentNode {
     pub(crate) fn start(tag: &str) -> Result<Self> {
-        contracts::test_support::k4::K4::start(
+        contracts_test_support::k4::K4::start(
             AgentImages {
                 dir: tempfile::tempdir()?,
                 tag: tag.to_owned(),

@@ -13,7 +13,8 @@ autopilot = { path = "../../crates/autopilot" }
 base64.workspace = true
 branch = { path = "../../crates/branch" }
 bytes.workspace = true
-contracts = { path = "../../crates/contracts", features = ["test-support", "files", "rdb", "sqs", "table", "control", "object"] }
+contracts-test-support = { path = "../../crates/contracts-test-support", features = ["object", "rdb", "table"] }
+contracts = { path = "../../crates/contracts", features = ["files", "rdb", "sqs", "table", "control", "object"] }
 dashboard = { path = "../../crates/dashboard" }
 ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"] }
 flate2.workspace = true

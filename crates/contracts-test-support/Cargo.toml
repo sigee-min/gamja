@@ -1,0 +1,25 @@
+[package]
+name = "contracts-test-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+object = ["contracts/object"]
+files = ["object", "contracts/files", "dep:blake3"]
+table = ["contracts/table"]
+sqs = ["table", "contracts/sqs"]
+rdb = ["table", "object", "sqs", "contracts/rdb"]
+control = ["contracts/control"]
+
+[dependencies]
+blake3 = { workspace = true, optional = true }
+bytes.workspace = true
+contracts = { path = "../contracts" }
+model = { path = "../model", features = ["test-support"] }
+parking_lot.workspace = true
+
+[lints]
+workspace = true

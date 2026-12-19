@@ -26,8 +26,8 @@ use contracts::{
             shield_quarantine_spec,
         },
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
 use gamja_gateway::table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::http::test_support::ClusterTestPki;

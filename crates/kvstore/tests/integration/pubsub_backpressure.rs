@@ -10,10 +10,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::{MockClock, RealKvTable};
-use contracts::{
-    table::{AttributeValue, TableId, TablePort},
-    test_support::HookedTable,
-};
+use contracts::table::{AttributeValue, TableId, TablePort};
+use contracts_test_support::HookedTable;
 use kvstore::pubsub::{PubSubBroker, PubSubConfig, PubSubScope, pubsub_pk};
 use kvstore::resp::RespValue;
 use model::Error;

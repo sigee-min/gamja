@@ -233,7 +233,8 @@ aws-sdk-dynamodbstreams.workspace = true
 aws-smithy-runtime-api.workspace = true
 base64.workspace = true
 bytes.workspace = true
-contracts = { path = "../../crates/contracts", features = ["object", "files", "rdb", "sqs", "table", "control", "test-support"] }
+contracts-test-support = { path = "../../crates/contracts-test-support", features = ["files", "object", "rdb", "table"] }
+contracts = { path = "../../crates/contracts", features = ["object", "files", "rdb", "sqs", "table", "control"] }
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gamja-gateway = { path = ".", default-features = false, features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support", "function-events"] }

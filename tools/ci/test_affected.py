@@ -324,7 +324,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(scope["targets"], {"gateway-e2e": ["test:integration"]})
 
     def test_shared_contract_fixtures(self):
-        fixture = "crates/contracts/src/test_support/table_port.rs"
+        fixture = "crates/contracts/src/test_support/mod.rs"
         packages = affected.workspace_packages(self.metadata)
         direct = {p["name"] for p in packages if any(
             d["name"] == "contracts" and "test-support" in d["features"] for d in p["dependencies"]
@@ -334,13 +334,14 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             scope = affected.ci_scope([path], self.metadata)
             self.assertEqual(set(scope["test_packages"]), expected)
             self.assertEqual(scope["clippy_packages"], ["contracts", "workspace-hack"])
-            self.assertEqual(set(scope["sandbox_inputs"]), set(targets.SANDBOX))
+            self.assertEqual(set(scope["sandbox_inputs"]), set(targets.SANDBOX) & expected)
             for package, binary in targets.SANDBOX.items():
-                self.assertIn(binary, scope["targets"][package])
+                if package in expected:
+                    self.assertIn(binary, scope["targets"][package])
             self.assertIn("contracts/test-support", targets.cargo_flags(scope, lint=True))
             self.assertFalse(scope["lint_ui"])
             self.assertIn("lib", scope["targets"]["contracts"])
-            self.assertIn("test:integration", scope["targets"]["gamja-agent"])
+            self.assertIn("test:integration", scope["targets"]["transport"])
             self.assertFalse(scope["fallback"])
 
         old = json.loads(json.dumps(self.metadata))

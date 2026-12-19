@@ -26,8 +26,8 @@ use contracts::{
             shield_quarantine_spec,
         },
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use gateway_kit::{http::test_support::ClusterTestPki, sigv4::GatewaySigV4Authorizer};
 use model::{
     Error,

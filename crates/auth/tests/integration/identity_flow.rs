@@ -676,7 +676,7 @@ async fn stack_iam_publication_reauthorizes_once_and_denies_when_permission_expi
     let services = MultiplexServices::default()
         .with_publications(owner.clone())
         .with_table(transport::TableServices::new(Arc::new(
-            contracts::test_support::MemTable::new(),
+            contracts_test_support::MemTable::new(),
         )));
     let ca_pem = ca_cert.cert_pem.as_bytes();
     let server = start_multiplex_tls(

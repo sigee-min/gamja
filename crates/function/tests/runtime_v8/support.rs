@@ -5,7 +5,8 @@ use auth::{
     sts::assume::AssumedRoleCredentials,
 };
 use bytes::Bytes;
-use contracts::{authz::LAMBDA_SERVICE_PRINCIPAL, test_support::MemTable};
+use contracts::authz::LAMBDA_SERVICE_PRINCIPAL;
+use contracts_test_support::MemTable;
 use function::{
     FunctionResult,
     aws::types::{LogType, SupportedRuntime},

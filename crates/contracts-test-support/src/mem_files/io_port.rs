@@ -1,7 +1,7 @@
 //! Read and write I/O implementation for [`MemFiles`].
 
 use super::{MemFiles, State};
-use crate::{
+use contracts::{
     FileProperty,
     files::{
         EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,

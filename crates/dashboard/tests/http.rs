@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 use auth::PlatformTableClient;
 use auth::http::console::ConsoleUi;
-use contracts::test_support::MemTable;
+use contracts_test_support::MemTable;
 use dashboard::{Dashboard, Settings, model::Snapshot, provider::Provider};
 use model::{Error, Result};
 use std::{

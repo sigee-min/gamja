@@ -27,6 +27,7 @@ url.workspace = true
 v8.workspace = true
 
 [dev-dependencies]
+contracts-test-support = { path = "../contracts-test-support", features = ["object", "sqs", "table"] }
 contracts = { path = "../contracts", features = ["test-support"] }
 pki = { path = "../pki" }
 sqs = { path = "../sqs" }

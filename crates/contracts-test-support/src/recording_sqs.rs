@@ -1,6 +1,6 @@
 //! Outbox sink. Only a configured lookup and single-message sends are expected.
 use super::Fault;
-use crate::sqs::*;
+use contracts::sqs::*;
 use parking_lot::Mutex;
 
 type Accepted = Box<dyn Fn() -> SqsFuture<'static, ()> + Send + Sync>;
@@ -33,7 +33,7 @@ impl RecordingSqs {
 macro_rules! reject_sqs_ops {
     ($($method:ident($req:ty) -> $resp:ty,)+) => {
         $(
-            fn $method<'a>(&'a self, _: &'a $req) -> $crate::sqs::SqsFuture<'a, $resp> {
+            fn $method<'a>(&'a self, _: &'a $req) -> $crate::contracts::sqs::SqsFuture<'a, $resp> {
                 panic!("unexpected SQS operation {}", stringify!($method))
             }
         )+
@@ -44,22 +44,22 @@ macro_rules! reject_sqs_ops {
 macro_rules! reject_sqs_management {
     () => {
         $crate::reject_sqs_ops! {
-            delete_queue($crate::sqs::DeleteQueueReq) -> (),
-            get_queue_attributes($crate::sqs::GetQueueAttributesReq) -> $crate::sqs::GetQueueAttributesResp,
-            list_queues($crate::sqs::ListQueuesReq) -> $crate::sqs::ListQueuesResp,
-            purge_queue($crate::sqs::PurgeQueueReq) -> (),
-            send_message_batch($crate::sqs::SendMessageBatchReq) -> $crate::sqs::SendMessageBatchResp,
-            delete_message_batch($crate::sqs::DeleteMessageBatchReq) -> $crate::sqs::DeleteMessageBatchResp,
-            change_message_visibility_batch($crate::sqs::ChangeMessageVisibilityBatchReq) -> $crate::sqs::ChangeMessageVisibilityBatchResp,
-            add_permission($crate::sqs::AddPermissionReq) -> (),
-            remove_permission($crate::sqs::RemovePermissionReq) -> (),
-            tag_queue($crate::sqs::TagQueueReq) -> (),
-            untag_queue($crate::sqs::UntagQueueReq) -> (),
-            list_queue_tags($crate::sqs::ListQueueTagsReq) -> $crate::sqs::ListQueueTagsResp,
-            list_dead_letter_source_queues($crate::sqs::ListDeadLetterSourceQueuesReq) -> $crate::sqs::ListDeadLetterSourceQueuesResp,
-            cancel_message_move_task($crate::sqs::CancelMessageMoveTaskReq) -> $crate::sqs::CancelMessageMoveTaskResp,
-            list_message_move_tasks($crate::sqs::ListMessageMoveTasksReq) -> $crate::sqs::ListMessageMoveTasksResp,
-            get_queue_authz_info(str) -> $crate::sqs::QueueAuthzInfo,
+            delete_queue($crate::contracts::sqs::DeleteQueueReq) -> (),
+            get_queue_attributes($crate::contracts::sqs::GetQueueAttributesReq) -> $crate::contracts::sqs::GetQueueAttributesResp,
+            list_queues($crate::contracts::sqs::ListQueuesReq) -> $crate::contracts::sqs::ListQueuesResp,
+            purge_queue($crate::contracts::sqs::PurgeQueueReq) -> (),
+            send_message_batch($crate::contracts::sqs::SendMessageBatchReq) -> $crate::contracts::sqs::SendMessageBatchResp,
+            delete_message_batch($crate::contracts::sqs::DeleteMessageBatchReq) -> $crate::contracts::sqs::DeleteMessageBatchResp,
+            change_message_visibility_batch($crate::contracts::sqs::ChangeMessageVisibilityBatchReq) -> $crate::contracts::sqs::ChangeMessageVisibilityBatchResp,
+            add_permission($crate::contracts::sqs::AddPermissionReq) -> (),
+            remove_permission($crate::contracts::sqs::RemovePermissionReq) -> (),
+            tag_queue($crate::contracts::sqs::TagQueueReq) -> (),
+            untag_queue($crate::contracts::sqs::UntagQueueReq) -> (),
+            list_queue_tags($crate::contracts::sqs::ListQueueTagsReq) -> $crate::contracts::sqs::ListQueueTagsResp,
+            list_dead_letter_source_queues($crate::contracts::sqs::ListDeadLetterSourceQueuesReq) -> $crate::contracts::sqs::ListDeadLetterSourceQueuesResp,
+            cancel_message_move_task($crate::contracts::sqs::CancelMessageMoveTaskReq) -> $crate::contracts::sqs::CancelMessageMoveTaskResp,
+            list_message_move_tasks($crate::contracts::sqs::ListMessageMoveTasksReq) -> $crate::contracts::sqs::ListMessageMoveTasksResp,
+            get_queue_authz_info(str) -> $crate::contracts::sqs::QueueAuthzInfo,
         }
     };
 }

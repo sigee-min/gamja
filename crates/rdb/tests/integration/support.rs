@@ -7,8 +7,8 @@ use contracts::{
     slab::SlabPort,
     sqs::SqsPort,
     table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
-    test_support::{MemSlab, RecordingSqs},
 };
+use contracts_test_support::{MemSlab, RecordingSqs};
 use model::Result;
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, SingleStoreRouter};
 use std::{path::Path, sync::Arc};

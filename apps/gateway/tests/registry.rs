@@ -9,8 +9,8 @@ use contracts::{
         TableScanPort,
         platform_specs::{registry_uploads_spec, shield_quarantine_spec},
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use gamja_gateway::registry::{
     RegistryGatewayConfig, RegistryGatewayNode, config::BootstrapSettings,
 };
@@ -50,9 +50,9 @@ fn test_mtls() -> Result<(
     Ok((dir, mtls, client_tls_dir))
 }
 
-fn registry_objects() -> Arc<contracts::test_support::MemObjects> {
+fn registry_objects() -> Arc<contracts_test_support::MemObjects> {
     Arc::new(
-        contracts::test_support::MemObjects::new()
+        contracts_test_support::MemObjects::new()
             .with_export_id([2; 16])
             .with_cloning(true),
     )
@@ -97,7 +97,7 @@ impl Authorizer for AllowAll {
 
 fn spawn_registry_agent(
     mem_tables: &Arc<MemTable>,
-    objs: Arc<contracts::test_support::MemObjects>,
+    objs: Arc<contracts_test_support::MemObjects>,
 ) -> Result<(
     tempfile::TempDir,
     pki::test_support::TestMtls,

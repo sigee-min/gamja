@@ -6,13 +6,11 @@ use crate::{
     static_key::CreateStaticKeyRequest,
     test_support::MockOidcIdp,
 };
-use contracts::{
-    table::{
-        EnsurePlatformTablesRequest, PlatformTableClient, PlatformTableEnsurePort, TableId,
-        TablePort, TransactWriteAction,
-    },
-    test_support::{HookedTable, MemTable},
+use contracts::table::{
+    EnsurePlatformTablesRequest, PlatformTableClient, PlatformTableEnsurePort, TableId, TablePort,
+    TransactWriteAction,
 };
+use contracts_test_support::{HookedTable, MemTable};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

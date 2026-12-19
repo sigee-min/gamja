@@ -14,7 +14,7 @@ fn blob_key(repo: &str, digest: &str) -> String {
 
 fn gateways() -> (State, State) {
     let mut a = test_state();
-    a.objects = Arc::new(contracts::test_support::MemObjects::new());
+    a.objects = Arc::new(contracts_test_support::MemObjects::new());
     let mut b = test_state();
     b.objects = a.objects.clone();
     b.tables = a.tables.clone();

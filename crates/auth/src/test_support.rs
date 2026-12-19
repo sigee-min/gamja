@@ -12,7 +12,8 @@ pub(crate) use internal::{loopback_cfg, mem_tables};
 #[cfg(test)]
 mod internal {
     use crate::Config;
-    use contracts::{table::PlatformTableClient, test_support::MemTable};
+    use contracts::table::PlatformTableClient;
+    use contracts_test_support::MemTable;
     use std::sync::Arc;
 
     pub(crate) fn mem_tables() -> PlatformTableClient {

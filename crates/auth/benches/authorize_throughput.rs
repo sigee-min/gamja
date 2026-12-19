@@ -12,8 +12,8 @@ use contracts::{
     },
     iam_actions::{s3, sts},
     table::PlatformTableClient,
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use model::{Error, Result};
 use serde_json::json;
 use std::{

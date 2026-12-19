@@ -44,7 +44,7 @@ use std::{
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use contracts::test_support::NoopRdbPort;
+use contracts_test_support::NoopRdbPort;
 const DATA_CLUSTER: &str = "arn:aws:rds:us-east-1:000000000000:cluster:default";
 const DATA_SECRET: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres";
 const FULL_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;

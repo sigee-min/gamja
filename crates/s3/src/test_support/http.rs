@@ -16,12 +16,12 @@ pub const SECRET: &str = "test-secret";
 
 pub fn static_directory(
     entries: impl IntoIterator<Item = (&'static str, DatasetId)>,
-) -> Arc<contracts::test_support::MemCatalog> {
+) -> Arc<contracts_test_support::MemCatalog> {
     let containers = entries
         .into_iter()
         .map(|(name, ds)| contracts::containers::Container {
             creation_token: Some(contracts::containers::bucket_creation_token(name, 1, 1)),
-            ..contracts::test_support::MemCatalog::container(
+            ..contracts_test_support::MemCatalog::container(
                 contracts::containers::Kind::Bucket,
                 name,
                 ds.0,
@@ -29,7 +29,7 @@ pub fn static_directory(
             )
         })
         .collect();
-    Arc::new(contracts::test_support::MemCatalog::read_only(containers))
+    Arc::new(contracts_test_support::MemCatalog::read_only(containers))
 }
 
 pub struct Running {

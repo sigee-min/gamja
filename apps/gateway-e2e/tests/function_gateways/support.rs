@@ -16,8 +16,8 @@ use contracts::{
     headers::amz,
     sqs::{CreateQueueReq, ExecutionAdmission, SqsPort},
     table::PlatformTableClient,
-    test_support::{MemObjects, MemSlab, MemTable},
 };
+use contracts_test_support::{MemObjects, MemSlab, MemTable};
 use function::{
     FunctionError, FunctionResult,
     dlq::{DeadLetterQueue, ListDeadLettersResponse, RedriveDeadLettersResponse},

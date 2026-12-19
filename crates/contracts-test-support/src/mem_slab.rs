@@ -1,6 +1,6 @@
 use super::{Fault, Spy};
-use crate::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
 use bytes::Bytes;
+use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, io::Read};
@@ -126,31 +126,38 @@ impl SlabPort for MemSlab {
 #[macro_export]
 macro_rules! reject_slab_writes {
     () => {
-        fn put(&self, _: &[u8]) -> model::Result<$crate::slab::ExtentPtr> {
+        fn put(&self, _: &[u8]) -> $crate::model::Result<$crate::contracts::slab::ExtentPtr> {
             panic!("unexpected put")
         }
         fn put_batch(
             &self,
             _: &[(&[u8], model::cdc::Sketch)],
-        ) -> model::Result<Vec<$crate::slab::ExtentPtr>> {
+        ) -> $crate::model::Result<Vec<$crate::contracts::slab::ExtentPtr>> {
             panic!("unexpected put_batch")
         }
         fn put_stream(
             &self,
             _: &mut dyn std::io::Read,
-        ) -> model::Result<Vec<$crate::slab::ExtentPtr>> {
+        ) -> $crate::model::Result<Vec<$crate::contracts::slab::ExtentPtr>> {
             panic!("unexpected put_stream")
         }
-        fn put_aligned(&self, _: &[u8], _: usize) -> model::Result<Vec<$crate::slab::ExtentPtr>> {
+        fn put_aligned(
+            &self,
+            _: &[u8],
+            _: usize,
+        ) -> $crate::model::Result<Vec<$crate::contracts::slab::ExtentPtr>> {
             panic!("unexpected put_aligned")
         }
-        fn pin(&self, _: &$crate::slab::ExtentPtr) -> model::Result<$crate::slab::ExtentPtr> {
+        fn pin(
+            &self,
+            _: &$crate::contracts::slab::ExtentPtr,
+        ) -> $crate::model::Result<$crate::contracts::slab::ExtentPtr> {
             panic!("unexpected pin")
         }
-        fn release(&self, _: &$crate::slab::ExtentPtr) -> model::Result<()> {
+        fn release(&self, _: &$crate::contracts::slab::ExtentPtr) -> $crate::model::Result<()> {
             panic!("unexpected release")
         }
-        fn compact(&self) -> model::Result<$crate::slab::CompactReport> {
+        fn compact(&self) -> $crate::model::Result<$crate::contracts::slab::CompactReport> {
             panic!("unexpected compaction")
         }
     };

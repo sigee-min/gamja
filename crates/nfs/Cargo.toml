@@ -21,7 +21,7 @@ rustix.workspace = true
 rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
-contracts = { path = "../contracts", features = ["test-support"] }
+contracts-test-support = { path = "../contracts-test-support", features = ["table"] }
 pool = { path = "../pool" }
 tempfile.workspace = true
 nfs-v4.workspace = true

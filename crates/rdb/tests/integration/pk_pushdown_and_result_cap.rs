@@ -18,8 +18,8 @@ use contracts::{
     },
     slab::SlabPort,
     sqs::SqsPort,
-    test_support::{MemSlab, RecordingSqs},
 };
+use contracts_test_support::{MemSlab, RecordingSqs};
 use rdb::{
     RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database,
     storage::{

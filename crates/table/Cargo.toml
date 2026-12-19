@@ -21,7 +21,6 @@ volume = { path = "../volume" }
 [dev-dependencies]
 allocation-counter.workspace = true
 transport = { path = "../transport" }
-contracts = { path = "../contracts", features = ["test-support"] }
 placement = { path = "../placement" }
 replication = { path = "../replication" }
 serde_json.workspace = true

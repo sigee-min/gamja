@@ -10,8 +10,8 @@ use contracts::{
             registry_uploads_spec,
         },
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use http_body_util::{BodyExt, Full, Limited};
 use model::*;
 use registry::{Action, Authorizer, Config, Gateway, PersistentState};
@@ -191,7 +191,7 @@ pub fn pool_tables(p: &pool::Pool) -> PlatformTableClient {
     let p_del = Arc::clone(&pt);
     let p_bw = Arc::clone(&pt);
     let p_tx = Arc::clone(&pt);
-    contracts::test_support::HookedTable::new(pt.inner.clone())
+    contracts_test_support::HookedTable::new(pt.inner.clone())
         .on_put(move |port, req| {
             let _g = p_put.flush_lock.lock();
             let res = port.put_item(req)?;

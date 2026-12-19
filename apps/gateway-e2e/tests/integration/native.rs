@@ -18,8 +18,8 @@ use contracts::{
         TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 
 use model::*;
 use parking_lot::Mutex;
@@ -122,7 +122,7 @@ impl PoolTables {
     }
 }
 
-impl contracts::test_support::TestTablePort for PoolTables {
+impl contracts_test_support::TestTablePort for PoolTables {
     fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
         Some(&self.inner)
     }
@@ -166,8 +166,8 @@ impl contracts::test_support::TestTablePort for PoolTables {
         Ok(res)
     }
 }
-contracts::test_support::impl_table_port!(PoolTables);
-contracts::delegate_table_metadata!(PoolTables, inner);
+contracts_test_support::impl_table_port!(PoolTables);
+contracts_test_support::delegate_table_metadata!(PoolTables, inner);
 struct FailTable {
     inner: Arc<PoolTables>,
     target_table: TableName,
@@ -175,7 +175,7 @@ struct FailTable {
     armed: AtomicBool,
 }
 
-impl contracts::test_support::TestTablePort for FailTable {
+impl contracts_test_support::TestTablePort for FailTable {
     fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
         Some(self.inner.as_ref())
     }
@@ -197,9 +197,9 @@ impl contracts::test_support::TestTablePort for FailTable {
         TablePort::transact_write(self.inner.as_ref(), req)
     }
 }
-contracts::test_support::impl_table_port!(FailTable);
+contracts_test_support::impl_table_port!(FailTable);
 
-contracts::delegate_table_metadata!(FailTable, inner);
+contracts_test_support::delegate_table_metadata!(FailTable, inner);
 
 fn native_state(pool: &pool::Pool) -> PersistentState {
     PersistentState {

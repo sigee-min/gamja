@@ -39,7 +39,7 @@ impl SlowQueryTablePort {
     }
 }
 
-impl contracts::test_support::TestTablePort for SlowQueryTablePort {
+impl contracts_test_support::TestTablePort for SlowQueryTablePort {
     fn unexpected_call(&self) -> model::Error {
         Error::InvalidArgument("unused in test".into())
     }
@@ -74,7 +74,7 @@ impl contracts::test_support::TestTablePort for SlowQueryTablePort {
         Ok(TableMetricsSnapshot::default())
     }
 }
-contracts::test_support::impl_table_port!(SlowQueryTablePort);
+contracts_test_support::impl_table_port!(SlowQueryTablePort);
 
 #[tokio::test]
 async fn psubscribe_64_pattern_burst_activates_under_agent_max_workers_2() {

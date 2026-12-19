@@ -1,12 +1,10 @@
 use crate::support::{IMAGE, Running, list_upload_keys, load_upload_val, path, pool};
-use contracts::{
-    table::{
-        AttributeValue, GetItemReq, KeyCondition, KeyScalar, PlatformTableClient, PutItemReq,
-        QueryReq, ReturnValues, TableId, TableKey,
-        platform_specs::{registry_manifests_spec, registry_tags_spec},
-    },
-    test_support::{MemObjects, MemTable},
+use contracts::table::{
+    AttributeValue, GetItemReq, KeyCondition, KeyScalar, PlatformTableClient, PutItemReq, QueryReq,
+    ReturnValues, TableId, TableKey,
+    platform_specs::{registry_manifests_spec, registry_tags_spec},
 };
+use contracts_test_support::{MemObjects, MemTable};
 use registry::ecr::{
     AuthorizationData, ECR_CONTENT_TYPE, ECR_TARGET_PREFIX, EcrError, EcrHook, EcrRequestContext,
 };
@@ -859,7 +857,7 @@ async fn ecr_image_lookups_propagate_storage_and_corruption_errors() {
     let mem = Arc::new(MemTable::new());
     let fail_get_table = Arc::new(parking_lot::Mutex::new(None));
     let fail = Arc::clone(&fail_get_table);
-    let client = contracts::test_support::HookedTable::new(mem.clone())
+    let client = contracts_test_support::HookedTable::new(mem.clone())
         .on_get(move |port, req| {
             if *fail.lock() == Some(req.table_id) {
                 return Err(model::Error::backend_message(

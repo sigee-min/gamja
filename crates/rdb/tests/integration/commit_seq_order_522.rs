@@ -28,7 +28,7 @@ use volume::{Limits, Store, device::Group};
 
 const SHARD_COUNT: usize = 4;
 
-use contracts::test_support::MemSlab;
+use contracts_test_support::MemSlab;
 
 /// Deterministic bounded handshake coordinating two concurrent commits on the same store.
 ///

@@ -513,7 +513,7 @@ struct LoopbackTable {
     calls: AtomicUsize,
 }
 
-impl contracts::test_support::TestTablePort for LoopbackTable {
+impl contracts_test_support::TestTablePort for LoopbackTable {
     fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(PutItemResp { attributes: None })
@@ -525,7 +525,7 @@ impl contracts::test_support::TestTablePort for LoopbackTable {
         })
     }
 }
-contracts::test_support::impl_table_port!(LoopbackTable);
+contracts_test_support::impl_table_port!(LoopbackTable);
 
 impl PartitionDirectoryPort for LoopbackTable {
     fn get_table_schema(&self, tid: TableId) -> Result<TableSchema> {

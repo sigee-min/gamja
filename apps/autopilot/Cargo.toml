@@ -26,7 +26,7 @@ zeroize.workspace = true
 [dev-dependencies]
 autopilot = { path = "../../crates/autopilot", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["config-test-support"] }
-contracts = { path = "../../crates/contracts", features = ["test-support"] }
+contracts-test-support = { path = "../../crates/contracts-test-support", features = ["control", "table"] }
 http-body-util.workspace = true
 hyper-util = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true

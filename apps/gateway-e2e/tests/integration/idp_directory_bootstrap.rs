@@ -26,8 +26,8 @@ use contracts::{
         AttributeValue, Item, PutItemReq, ReturnValues, ScanReq, TableId, TableName, TablePort,
         TableScanPort, platform_specs::idp_directory_spec,
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use gamja_id::{
     IdVaultNode, NodePhase,
     config::{BootstrapSettings, IdVaultAppConfig},

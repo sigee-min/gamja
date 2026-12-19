@@ -28,7 +28,7 @@ transport = { path = "../transport" }
 zeroize.workspace = true
 
 [dev-dependencies]
-contracts = { path = "../contracts", features = ["test-support"] }
+contracts-test-support = { path = "../contracts-test-support", features = ["table"] }
 
 [lints]
 workspace = true

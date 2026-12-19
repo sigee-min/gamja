@@ -10,7 +10,7 @@ from workspace_hack_host import LINUX_TARGET, MACOS_TARGET, resolve_features
 LAYERS = (
     "model",
     "contracts pki erasure vector streaming stack",
-    "volume placement transport",
+    "volume placement transport contracts-test-support",
     "stack-client branch replication filesystem table rdb",
     "pool auth autopilot gateway-kit dashboard hooks sqs",
     "s3 nfs registry webdav function id-vault kvstore",

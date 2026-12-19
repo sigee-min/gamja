@@ -1,7 +1,7 @@
 //! Thread-safe in-memory [`ObjectService`] and [`ObjectPublication`] fake for tests.
 #![allow(clippy::disallowed_types)]
 
-use crate::{ObjectCloning, ObjectPublication, ObjectService};
+use contracts::{ObjectCloning, ObjectPublication, ObjectService};
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage,
     PublicationRequest, Result,

@@ -52,7 +52,6 @@ placement = { path = "../placement" }
 replication = { path = "../replication" }
 tokio = { workspace = true, features = ["test-util"] }
 auth = { path = "../auth", features = ["scim-admin", "test-support"] }
-contracts = { path = "../contracts", features = ["test-support"] }
 gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
 streaming = { path = "../streaming" }
 table = { path = "../table" }

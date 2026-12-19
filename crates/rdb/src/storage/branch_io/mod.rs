@@ -406,7 +406,7 @@ fn prune_branch_ts_if_no_history(store: &Store, durability: &dyn KvDurabilityPor
 #[test]
 fn signed_reclaim_skips_empty_history_after_retained_key() -> Result<()> {
     use crate::storage::keys::{db_index_prefix, index_entry_key};
-    use contracts::test_support::MemSlab;
+    use contracts_test_support::MemSlab;
 
     let dir = tempfile::tempdir()?;
     let group = volume::device::Group::create_image(dir.path().join("history"), 16 << 20)?;

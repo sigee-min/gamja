@@ -14,6 +14,7 @@ members = [
     "apps/edge",
     "crates/model",
     "crates/contracts",
+    "crates/contracts-test-support",
     "crates/branch",
     "crates/s3",
     "crates/sqs",

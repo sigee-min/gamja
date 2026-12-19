@@ -10,8 +10,8 @@ use contracts::{
         TablePort, TableScanPort,
         platform_specs::{auth_sessions_spec, shield_quarantine_spec},
     },
-    test_support::{MemCatalog, MemFiles, MemTable},
 };
+use contracts_test_support::{MemCatalog, MemFiles, MemTable};
 use gamja_gateway::webdav::{
     RemoteFilesStorage, WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings,
 };

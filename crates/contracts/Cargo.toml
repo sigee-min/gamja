@@ -16,7 +16,7 @@ rdb = ["table", "object", "sqs"]
 control = ["dep:arc-swap"]
 replication = ["control"]
 async-admission = ["dep:tokio"]
-test-support = ["model/test-support", "object", "files", "table"]
+test-support = []
 
 [dependencies]
 arc-swap = { workspace = true, optional = true }

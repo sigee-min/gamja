@@ -6,8 +6,8 @@ use contracts::{
     ObjectService,
     shard::{ReadBody, ReadReply},
     table::PlatformTableClient,
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use futures_util::StreamExt;
 use model::{
     ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage,
