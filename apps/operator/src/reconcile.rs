@@ -210,7 +210,7 @@ pub fn deploy_error(err: DeployError) -> ReconcileError {
         }
         DeployError::Branch(_) => ReconcileError::new(APPLY, err.to_string()),
         DeployError::ApplyFailed(failed) => {
-            if failed.error.contains("AccessDenied") {
+            if failed.access_denied {
                 ReconcileError::from_reason(DENIED)
             } else {
                 ReconcileError::new(APPLY, format!("mutation failed for {}", failed.addr))

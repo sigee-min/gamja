@@ -204,9 +204,7 @@ fn validate(spec: &StackSpec) -> Result<spec::ValidatedStack> {
 
 fn state_error(error: StateError) -> Error {
     match error {
-        StateError::Storage(msg) if msg.starts_with("403") || msg.starts_with("401") => {
-            invalid("AccessDenied")
-        }
+        StateError::Unauthorized(_) | StateError::AccessDenied(_) => invalid("AccessDenied"),
         StateError::ManagedElsewhere { .. } => {
             invalid("ManagedElsewhere (apply --take-over requires confirmation)")
         }
@@ -232,23 +230,29 @@ fn engine_error(error: EngineError) -> Error {
     }
 }
 
+fn apply_failed_error(failed: &engine::FailedChange) -> Error {
+    if failed.access_denied {
+        invalid("AccessDenied")
+    } else {
+        invalid("stack mutation failed")
+    }
+}
+
+fn invalid_branch_stack(errors: &[spec::SpecError]) -> Error {
+    Error::InvalidArgument(
+        format!("invalid branch stack ({:?}): {}", errors[0].kind, errors[0]).into(),
+    )
+}
+
 fn deploy_error(error: DeployError) -> Error {
     match error {
-        DeployError::Validation(errors) => Error::InvalidArgument(
-            format!("invalid branch stack ({:?}): {}", errors[0].kind, errors[0]).into(),
-        ),
+        DeployError::Validation(errors) => invalid_branch_stack(&errors),
         DeployError::Engine(e) => engine_error(e),
         DeployError::State(e) => state_error(e),
         DeployError::Branch(contracts::branch_stack::StackBranchError::Unauthorized(_)) => {
             invalid("AccessDenied")
         }
-        DeployError::ApplyFailed(failed) => {
-            if failed.error.contains("AccessDenied") {
-                invalid("AccessDenied")
-            } else {
-                invalid("stack mutation failed")
-            }
-        }
+        DeployError::ApplyFailed(failed) => apply_failed_error(&failed),
         other => Error::InvalidArgument(other.to_string().into()),
     }
 }
@@ -309,11 +313,7 @@ fn print_branch_report(
 
 fn validate_branch(spec: &StackSpec, branch: &BranchName) -> Result<spec::ValidatedStack> {
     let valid = validate(spec)?;
-    spec::validate_for_branch(&valid, branch).map_err(|errors| {
-        Error::InvalidArgument(
-            format!("invalid branch stack ({:?}): {}", errors[0].kind, errors[0]).into(),
-        )
-    })?;
+    spec::validate_for_branch(&valid, branch).map_err(|errors| invalid_branch_stack(&errors))?;
     Ok(valid)
 }
 
@@ -403,6 +403,16 @@ async fn maybe_package_code(
     Ok(false)
 }
 
+fn new_apply_opts(reviewed: Option<&Path>) -> Result<ApplyOptions> {
+    Ok(ApplyOptions {
+        holder: contracts::request_id::Ulid::try_new()
+            .map_err(Error::backend)?
+            .to_string(),
+        expected_plan_digest: load_reviewed_digest(reviewed)?,
+        ..Default::default()
+    })
+}
+
 async fn execute_branch(
     args: Args,
     mut input: StackSpec,
@@ -429,12 +439,7 @@ async fn execute_branch(
         return print_status(api, &target).await;
     }
 
-    let mut apply_opts = ApplyOptions {
-        holder: contracts::request_id::Ulid::try_new()
-            .map_err(Error::backend)?
-            .to_string(),
-        ..Default::default()
-    };
+    let mut apply_opts = new_apply_opts(None)?;
 
     if destroying {
         if !args.yes {
@@ -567,13 +572,7 @@ async fn execute(
         let plan = observe().await?;
         return present(plan, &args);
     }
-    let mut opts = ApplyOptions {
-        holder: contracts::request_id::Ulid::try_new()
-            .map_err(Error::backend)?
-            .to_string(),
-        expected_plan_digest: load_reviewed_digest(args.reviewed.as_deref())?,
-        ..Default::default()
-    };
+    let mut opts = new_apply_opts(args.reviewed.as_deref())?;
     // A stale review must fail even before acquiring a lease. Apply checks again
     // under the fence to cover concurrent changes after this observation.
     if !args.yes || args.reviewed.is_some() {
@@ -592,11 +591,7 @@ async fn execute(
         .await
         .map_err(engine_error)?;
     if let Some(failure) = report.failed {
-        return Err(if failure.error.contains("AccessDenied") {
-            invalid("AccessDenied")
-        } else {
-            invalid("stack mutation failed")
-        });
+        return Err(apply_failed_error(&failure));
     }
     if destroying {
         state.delete(&target).await.map_err(state_error)?;

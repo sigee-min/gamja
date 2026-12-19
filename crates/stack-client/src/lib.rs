@@ -51,22 +51,6 @@ fn checked_frame(req: &Call<Registry>) -> Result<Vec<u8>> {
 fn storage(e: impl std::fmt::Display) -> StateError {
     StateError::Storage(e.to_string())
 }
-fn non_rpc_response_error(response: &transport::http_client::HttpResponse) -> String {
-    let snippet: String = String::from_utf8_lossy(&response.body)
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(200)
-        .collect();
-    let snippet = snippet.trim();
-    if snippet.is_empty() {
-        response.status.to_string()
-    } else {
-        format!("{}: {snippet}", response.status)
-    }
-}
-fn ttl_ms(ttl: Duration) -> Result<u64> {
-    ttl.as_millis().try_into().map_err(storage)
-}
 fn unit(r: Response<Row>) -> Result<()> {
     match r {
         Response::Unit => Ok(()),
@@ -126,7 +110,12 @@ impl StackRegistryClient {
                     if matches!(req.op, Operation::Commit { .. }) {
                         checked_frame(&req)?;
                     }
-                    transport::ext_rpc::stack::call::<Registry>(&pool, &req).map_err(storage)?
+                    transport::ext_rpc::stack::call::<Registry>(&pool, &req).map_err(
+                        |e| match e {
+                            model::Error::Unauthorized => StateError::AccessDenied(e.to_string()),
+                            other => storage(other),
+                        },
+                    )?
                 })
                 .await
                 .map_err(storage)?
@@ -144,8 +133,24 @@ impl StackRegistryClient {
                 }
                 .map_err(storage)?;
                 let reply: contracts::stack_rpc::Reply<Registry> =
-                    contracts::stack_rpc::decode(&response.body)
-                        .map_err(|_| storage(non_rpc_response_error(&response)))?;
+                    contracts::stack_rpc::decode(&response.body).map_err(|_| {
+                        let snippet: String = String::from_utf8_lossy(&response.body)
+                            .chars()
+                            .map(|ch| if ch.is_control() { ' ' } else { ch })
+                            .take(200)
+                            .collect();
+                        let snippet = snippet.trim();
+                        let msg = if snippet.is_empty() {
+                            response.status.to_string()
+                        } else {
+                            format!("{}: {snippet}", response.status)
+                        };
+                        match response.status.as_u16() {
+                            401 => StateError::Unauthorized(msg),
+                            403 => StateError::AccessDenied(msg),
+                            _ => storage(msg),
+                        }
+                    })?;
                 if response.status.as_u16()
                     != reply.as_ref().err().map_or(200, StateError::http_status)
                 {
@@ -321,7 +326,7 @@ impl StackStatePort for StackRegistryClient {
                     intent,
                     holder: holder.into(),
                     manager: self.manager.clone(),
-                    ttl_ms: ttl_ms(ttl)?,
+                    ttl_ms: ttl.as_millis().try_into().map_err(storage)?,
                     takeover: self.takeover,
                     destroy: self.destroy,
                 },
@@ -336,7 +341,7 @@ impl StackStatePort for StackRegistryClient {
                 t,
                 Operation::RenewLease {
                     lease: l.clone(),
-                    ttl_ms: ttl_ms(ttl)?,
+                    ttl_ms: ttl.as_millis().try_into().map_err(storage)?,
                 },
             )
             .await?,

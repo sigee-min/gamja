@@ -122,34 +122,40 @@ impl fmt::Display for ResourceAddr {
     }
 }
 
+macro_rules! string_newtype_impls {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl $ty {
+                pub fn as_str(&self) -> &str {
+                    &self.0
+                }
+            }
+
+            impl From<&str> for $ty {
+                fn from(s: &str) -> Self {
+                    Self(s.to_owned())
+                }
+            }
+
+            impl From<String> for $ty {
+                fn from(s: String) -> Self {
+                    Self(s)
+                }
+            }
+
+            impl fmt::Display for $ty {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(&self.0)
+                }
+            }
+        )+
+    };
+}
+
 /// Target-resolved physical name of a resource.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PhysicalName(pub String);
-
-impl PhysicalName {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<&str> for PhysicalName {
-    fn from(s: &str) -> Self {
-        Self(s.to_owned())
-    }
-}
-
-impl From<String> for PhysicalName {
-    fn from(s: String) -> Self {
-        Self(s)
-    }
-}
-
-impl fmt::Display for PhysicalName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// Live server-assigned or name-derived physical identifier returned by a driver.
 #[derive(Debug, Clone, Eq, Serialize, Deserialize)]
@@ -186,58 +192,12 @@ impl Ord for PhysicalId {
     }
 }
 
-impl PhysicalId {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<&str> for PhysicalId {
-    fn from(s: &str) -> Self {
-        Self(s.to_owned())
-    }
-}
-
-impl From<String> for PhysicalId {
-    fn from(s: String) -> Self {
-        Self(s)
-    }
-}
-
-impl fmt::Display for PhysicalId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
 /// Lowercase hexadecimal SHA-256 content digest.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Digest(pub String);
 
-impl Digest {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<&str> for Digest {
-    fn from(s: &str) -> Self {
-        Self(s.to_owned())
-    }
-}
-
-impl From<String> for Digest {
-    fn from(s: String) -> Self {
-        Self(s)
-    }
-}
-
-impl fmt::Display for Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+string_newtype_impls!(PhysicalName, PhysicalId, Digest);
 
 // Prune behavior when a managed resource is removed from the desired graph.
 #[derive(
@@ -532,6 +492,8 @@ pub struct AppliedChange {
 pub struct FailedChange {
     pub addr: ResourceAddr,
     pub error: String,
+    #[serde(skip)]
+    pub access_denied: bool,
 }
 
 /// Outcome report returned by [`crate::engine::apply`].

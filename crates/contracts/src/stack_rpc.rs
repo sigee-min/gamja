@@ -6,6 +6,7 @@ pub mod mutation;
 pub mod publication;
 pub mod rdb;
 use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::binary::Magic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
@@ -19,7 +20,6 @@ fn validate_observation(target: &StackTarget, lease: &Lease) -> model::Result<()
 }
 
 fn encode_observation(prefix: &str, read: &impl Serialize) -> model::Result<String> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let body = serde_json::to_vec(read).map_err(model::Error::backend)?;
     Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(body)))
 }
@@ -29,7 +29,6 @@ fn decode_observation<T: DeserializeOwned>(
     raw: &str,
     encode: fn(&T) -> model::Result<String>,
 ) -> model::Result<T> {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use model::Error::Unauthorized;
     let bytes = URL_SAFE_NO_PAD
         .decode(raw.strip_prefix(prefix).ok_or(Unauthorized)?)
@@ -119,6 +118,8 @@ pub enum StackError<A, I> {
     PendingNotEmpty(usize),
     PhysicalOwnershipConflict { addr: A, other: A, id: I },
     Storage(String),
+    Unauthorized(String),
+    AccessDenied(String),
 }
 
 impl<A, I> StackError<A, I> {
@@ -127,6 +128,8 @@ impl<A, I> StackError<A, I> {
         match self {
             Self::SpecTooLarge { .. } => 413,
             Self::Storage(_) => 500,
+            Self::Unauthorized(_) => 401,
+            Self::AccessDenied(_) => 403,
             Self::ManagedElsewhere { .. }
             | Self::OwnedByOther { .. }
             | Self::NotEmpty
@@ -170,7 +173,9 @@ impl<A: fmt::Display, I: fmt::Display> fmt::Display for StackError<A, I> {
             Self::SpecTooLarge { bytes, limit } => {
                 write!(f, "spec is {bytes} bytes (limit {limit})")
             }
-            Self::Storage(msg) => write!(f, "state store error: {msg}"),
+            Self::Storage(msg) | Self::Unauthorized(msg) | Self::AccessDenied(msg) => {
+                write!(f, "state store error: {msg}")
+            }
         }
     }
 }
