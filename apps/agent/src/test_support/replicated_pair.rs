@@ -376,7 +376,7 @@ impl K4ReplicatedAgentPair {
             primary: None,
             follower: None,
         };
-        pair.launch(p_listener, f_listener, term, promote_follower)?;
+        pair.launch(p_listener, f_listener, term, promote_follower, true)?;
         Ok(pair)
     }
 
@@ -396,18 +396,22 @@ impl K4ReplicatedAgentPair {
         follower.replica_id = rid(id);
         follower.catchup_directory = root.join("clog");
         self.primary_cfg.replication.as_mut().unwrap().peers[0].replica_id = rid(id);
-        self.restart(false)
+        self.restart_with_order(false, false)
     }
 
     /// Restart both nodes from their persisted data, optionally promoting the follower.
     pub fn restart(&mut self, swap_roles: bool) -> Result<()> {
+        self.restart_with_order(swap_roles, true)
+    }
+
+    fn restart_with_order(&mut self, swap_roles: bool, concurrent: bool) -> Result<()> {
         assert!(self.primary.is_some() && self.follower.is_some());
         self.stop()?;
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let primary = listeners.next().unwrap();
         let follower = listeners.next().unwrap();
         let term = self.primary_cfg.replication.as_ref().unwrap().term + 1;
-        self.launch(primary, follower, term, swap_roles)
+        self.launch(primary, follower, term, swap_roles, concurrent)
     }
 
     fn launch(
@@ -416,6 +420,7 @@ impl K4ReplicatedAgentPair {
         follower: transport::PreboundListener,
         term: u64,
         swap_roles: bool,
+        concurrent: bool,
     ) -> Result<()> {
         use crate::config::ReplicationRole;
         if swap_roles {
@@ -441,16 +446,50 @@ impl K4ReplicatedAgentPair {
             repl.term = term;
             repl.peers[0].address = peer;
         }
-        self.primary = Some(AgentNode::start_with_listener_and_clock(
-            self.primary_cfg.clone(),
-            primary,
-            self.clock.clone(),
-        )?);
-        self.follower = Some(AgentNode::start_with_listener_and_clock(
-            self.follower_cfg.clone(),
-            follower,
-            self.clock.clone(),
-        )?);
+        if concurrent {
+            // Start both nodes together so the primary never probes or sends background
+            // read fences to a pre-bound follower socket whose server thread has not started.
+            let p_cfg = self.primary_cfg.clone();
+            let f_cfg = self.follower_cfg.clone();
+            let p_clock = self.clock.clone();
+            let f_clock = self.clock.clone();
+            let (p_res, f_res) = std::thread::scope(|scope| {
+                let p_handle = scope.spawn(move || {
+                    AgentNode::start_with_listener_and_clock(p_cfg, primary, p_clock)
+                });
+                let f_res = AgentNode::start_with_listener_and_clock(f_cfg, follower, f_clock);
+                let p_res = p_handle.join().unwrap_or_else(|_| {
+                    Err(model::Error::backend_message("primary start panicked"))
+                });
+                (p_res, f_res)
+            });
+            match (p_res, f_res) {
+                (Ok(p), Ok(f)) => {
+                    self.primary = Some(p);
+                    self.follower = Some(f);
+                }
+                (Err(err), Ok(f)) => {
+                    let _ = f.shutdown();
+                    return Err(err);
+                }
+                (Ok(p), Err(err)) => {
+                    let _ = p.shutdown();
+                    return Err(err);
+                }
+                (Err(err), Err(_)) => return Err(err),
+            }
+        } else {
+            self.primary = Some(AgentNode::start_with_listener_and_clock(
+                self.primary_cfg.clone(),
+                primary,
+                self.clock.clone(),
+            )?);
+            self.follower = Some(AgentNode::start_with_listener_and_clock(
+                self.follower_cfg.clone(),
+                follower,
+                self.clock.clone(),
+            )?);
+        }
         assert_eq!(
             self.primary().microstore_router().shards().len(),
             DEFAULT_TEST_SHARD_COUNT
@@ -467,6 +506,11 @@ impl K4ReplicatedAgentPair {
             self.follower().replication_cluster().unwrap().lane_count(),
             DEFAULT_TEST_SHARD_COUNT
         );
+        // Confirm every shard lane can complete a real quorum read fence against the peer
+        // before handing the pair to callers.
+        for shard in self.primary().microstore_router().shards().iter() {
+            shard.runtime().read_fence()?;
+        }
 
         Ok(())
     }
