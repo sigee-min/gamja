@@ -377,3 +377,80 @@ impl UserOpsService {
             .map_err(map_data_source_error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dashboard::rdb::{DataApiExecuteRequest, RdsDataApiTransport};
+    use std::{io::Read, net::TcpListener, sync::mpsc, time::Duration};
+
+    #[tokio::test]
+    async fn console_maps_real_timeout_to_408_and_transport_error_to_502() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            // Request 1: hold open past client timeout.
+            let (mut sock, _) = listener.accept().expect("accept 1");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf);
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(sock);
+            // Request 2: drop immediately before sending headers (transport error, not timeout).
+            let (sock, _) = listener.accept().expect("accept 2");
+            drop(sock);
+        });
+
+        let mut cfg = HttpRdsDataApiConfig::new(format!("http://{addr}"), "us-east-1");
+        cfg.allow_insecure_http = true;
+        cfg.request_timeout = Duration::from_millis(150);
+        let cli = HttpRdsDataApiClient::new(cfg, RdbSigningCredential::new("AK", "SK", None))
+            .expect("client");
+        let req = DataApiExecuteRequest {
+            request: serde_json::from_value(json!({
+                "resourceArn": "arn:gamja:rdb:us-east-1:ns:cluster:c1",
+                "secretArn": "arn:s",
+                "sql": "SELECT 1"
+            }))
+            .expect("exec req"),
+            result_cap: None,
+        };
+
+        let timeout_err = tokio::time::timeout(Duration::from_secs(5), cli.execute_statement(&req))
+            .await
+            .expect("outer test guard expired before client timeout")
+            .expect_err("delayed execute should time out");
+        let _ = release_tx.send(());
+        match map_data_source_error(timeout_err) {
+            UserApiError::Json {
+                status,
+                body,
+                request_id,
+            } => {
+                assert_eq!(status, 408);
+                assert_eq!(body["code"], "StatementTimeout");
+                assert_eq!(request_id, None);
+            }
+            other => panic!("unexpected error mapping: {other:?}"),
+        }
+
+        let eof_err = tokio::time::timeout(Duration::from_secs(5), cli.execute_statement(&req))
+            .await
+            .expect("outer test guard expired")
+            .expect_err("dropped connection should fail");
+        match map_data_source_error(eof_err) {
+            UserApiError::Json {
+                status,
+                body,
+                request_id,
+            } => {
+                assert_eq!(status, 502);
+                assert_eq!(body["code"], "DatabaseError");
+                assert_eq!(request_id, None);
+            }
+            other => panic!("unexpected error mapping: {other:?}"),
+        }
+
+        srv.join().expect("server");
+    }
+}
