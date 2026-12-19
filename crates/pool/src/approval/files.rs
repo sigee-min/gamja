@@ -28,33 +28,32 @@ struct RuntimeFilesApproval {
 }
 
 impl RuntimeFilesApproval {
-    fn upgrade(&self) -> Result<Arc<Runtime>> {
-        self.runtime.upgrade().ok_or_else(|| {
+    fn healthy_runtime(&self) -> Result<Arc<Runtime>> {
+        let runtime = self.runtime.upgrade().ok_or_else(|| {
             Error::OutcomeUnknown("shared approval runtime is closed; reopen the Pool".into())
-        })
+        })?;
+        runtime.require_healthy()?;
+        Ok(runtime)
     }
 }
 
 impl FilesApproval for RuntimeFilesApproval {
     fn require_healthy(&self) -> Result<()> {
-        self.upgrade()?.require_healthy()
+        self.healthy_runtime().map(drop)
     }
 
     fn capture_inode(&self, inode: u64) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
-        let runtime = self.upgrade()?;
-        runtime.require_healthy()?;
-        files_approval::capture(&runtime.bound.shared.projection, self.dataset, inode)
+        let runtime = self.healthy_runtime()?;
+        files_approval::capture(&runtime.bound.shared.projection, self.dataset, Some(inode))
     }
 
     fn capture_dataset(&self) -> Result<(volume::kv::Snapshot, Option<ApprovedView>)> {
-        let runtime = self.upgrade()?;
-        runtime.require_healthy()?;
-        files_approval::capture_dataset(&runtime.bound.shared.projection, self.dataset)
+        let runtime = self.healthy_runtime()?;
+        files_approval::capture(&runtime.bound.shared.projection, self.dataset, None)
     }
 
     fn pending_dataset_count(&self) -> Result<(volume::kv::Snapshot, u64)> {
-        let runtime = self.upgrade()?;
-        runtime.require_healthy()?;
+        let runtime = self.healthy_runtime()?;
         files_approval::pending_dataset_count(&runtime.bound.shared.projection, self.dataset)
     }
 
@@ -65,8 +64,7 @@ impl FilesApproval for RuntimeFilesApproval {
         body: &[u8],
         check: ApprovedWriteCheck,
     ) -> FsResult<ApprovedWriteOutcome> {
-        let runtime = self.upgrade()?;
-        runtime.require_healthy()?;
+        let runtime = self.healthy_runtime()?;
         files_approval::validate_write(self.dataset, inode, offset, body.len())?;
         let footprint = files_approval::write_footprint(self.dataset, inode, offset, body.len());
         let pending = runtime.admit(footprint, None, body.len())?;
@@ -90,8 +88,7 @@ impl FilesApproval for RuntimeFilesApproval {
     }
 
     fn commit_approved(&self, inode: u64, offset: u64, count: u32) -> FsResult<()> {
-        let runtime = self.upgrade()?;
-        runtime.require_healthy()?;
+        let runtime = self.healthy_runtime()?;
         runtime
             .commit_file(self.dataset, inode, offset, count)?
             .blocking_wait()
@@ -103,24 +100,14 @@ impl FilesApproval for RuntimeFilesApproval {
         scope: CowBarrierScope,
         run: &mut dyn FnMut() -> FsResult<()>,
     ) -> FsResult<()> {
-        let runtime = self.upgrade()?;
-        runtime.require_healthy()?;
-        let footprint = match scope {
-            CowBarrierScope::Inode(inode) => {
-                files_approval::inode_cow_barrier(self.dataset, inode)?
-            }
-            CowBarrierScope::Dataset => files_approval::dataset_cow_barrier(self.dataset),
+        let runtime = self.healthy_runtime()?;
+        let inode = match scope {
+            CowBarrierScope::Inode(inode) => Some(inode),
+            CowBarrierScope::Dataset => None,
         };
-        let _barrier = runtime.enter_barrier(footprint)?;
-        runtime.settle_pending(|| match scope {
-            CowBarrierScope::Inode(inode) => files_approval::has_pending_inode(
-                &runtime.bound.shared.projection,
-                self.dataset,
-                inode,
-            ),
-            CowBarrierScope::Dataset => {
-                files_approval::has_pending_dataset(&runtime.bound.shared.projection, self.dataset)
-            }
+        let _barrier = runtime.enter_barrier(files_approval::cow_barrier(self.dataset, inode)?)?;
+        runtime.settle_pending(|| {
+            files_approval::has_pending(&runtime.bound.shared.projection, self.dataset, inode)
         })?;
         run()
     }
