@@ -636,3 +636,132 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
         fifo_resp.successful[1].sequence_number
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_message_batch_preflights_aggregate_body_size_before_any_send() {
+    let cap = contracts::sqs::DEFAULT_MAX_MESSAGE_SIZE;
+    let open_capped = |dir: &tempfile::TempDir, slab: Arc<ContentSlab>| {
+        let store = open_store(
+            &dir.path().join("sqs-test.img"),
+            64 << 20,
+            Limits::default(),
+        );
+        let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+        let cfg = SqsConfig {
+            max_message_size_cap: cap,
+            ..SqsConfig::default()
+        };
+        open_engine(store, slab, table, cfg)
+    };
+    async fn assert_empty(eng: &SqsEngine, url: &str) {
+        let attrs = q_attrs(eng, url).await;
+        for k in [
+            "ApproximateNumberOfMessages",
+            "ApproximateNumberOfMessagesNotVisible",
+            "ApproximateNumberOfMessagesDelayed",
+        ] {
+            assert_eq!(attrs.get(k).map(String::as_str), Some("0"), "{k}");
+        }
+        assert!(recv_msgs(eng, url, 10, None, None).await.is_empty());
+    }
+
+    let cases = [
+        (
+            "200k-then-100k",
+            vec![("e1", 200 * 1024, None), ("e2", 100 * 1024, None)],
+            Err(SqsErrorCode::BatchRequestTooLong),
+        ),
+        (
+            "100k-then-200k",
+            vec![("e1", 100 * 1024, None), ("e2", 200 * 1024, None)],
+            Err(SqsErrorCode::BatchRequestTooLong),
+        ),
+        (
+            "one-byte-over",
+            vec![("e1", 200 * 1024, None), ("e2", cap - 200 * 1024 + 1, None)],
+            Err(SqsErrorCode::BatchRequestTooLong),
+        ),
+        (
+            "dup-id-precedence",
+            vec![("dup", 200 * 1024, None), ("dup", 100 * 1024, None)],
+            Err(SqsErrorCode::BatchEntryIdsNotDistinct),
+        ),
+        (
+            "exact-cap",
+            vec![("e1", 200 * 1024, None), ("e2", cap - 200 * 1024, None)],
+            Ok((2usize, 0usize)),
+        ),
+        (
+            "valid-size-one-invalid-entry",
+            vec![("ok", 1024, None), ("bad-delay", 1024, Some(901))],
+            Ok((1usize, 1usize)),
+        ),
+    ];
+
+    for (name, specs, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = Arc::new(ContentSlab::default());
+        let eng = open_capped(&dir, slab.clone());
+        let url = create_q(&eng, &format!("preflight-{name}"), BTreeMap::new())
+            .await
+            .queue_url;
+        let entries = specs
+            .into_iter()
+            .map(|(id, len, delay_seconds)| SendMessageBatchEntry {
+                id: id.into(),
+                message_body: "x".repeat(len),
+                delay_seconds,
+                ..Default::default()
+            })
+            .collect();
+
+        let res = eng
+            .send_message_batch(&SendMessageBatchReq {
+                queue_url: url.clone(),
+                entries,
+            })
+            .await;
+
+        match expected {
+            Err(code) => {
+                let err = res.expect_err(name);
+                assert_eq!(err.code, code, "{name}");
+                assert_eq!(err.code.http_status(), 400, "{name}");
+                assert_eq!(err.code.fault_type(), "Sender", "{name}");
+                assert!(err.code.is_sender_fault(), "{name}");
+                if code == SqsErrorCode::BatchRequestTooLong {
+                    assert_eq!(
+                        err.code.aws_code(),
+                        "AWS.SimpleQueueService.BatchRequestTooLong",
+                        "{name}"
+                    );
+                }
+                assert_eq!(slab.stats().0, 0, "{name}: slab puts");
+                assert_empty(&eng, &url).await;
+                eng.shutdown().await;
+                drop(eng);
+                let reopened = open_capped(&dir, slab);
+                assert_empty(&reopened, &url).await;
+                reopened.shutdown().await;
+            }
+            Ok((ok_len, err_len)) => {
+                let resp = res.expect(name);
+                assert_eq!(
+                    (resp.successful.len(), resp.failed.len()),
+                    (ok_len, err_len),
+                    "{name}"
+                );
+                if err_len == 1 {
+                    assert_eq!(resp.failed[0].id, "bad-delay", "{name}");
+                    assert!(resp.failed[0].sender_fault, "{name}");
+                }
+                assert_eq!(
+                    recv_msgs(&eng, &url, 10, None, None).await.len(),
+                    ok_len,
+                    "{name}"
+                );
+                eng.shutdown().await;
+            }
+        }
+    }
+}
