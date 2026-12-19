@@ -111,15 +111,8 @@ fn zadd_atomic(
             return Ok(0);
         }
 
-        publication.publish(engine, pk, &mut meta, &mut actions);
-        if current.is_none() {
-            let idx = schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms)?;
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: idx,
-                condition: None,
-            });
-        }
+        let index_key = is_new.then_some((ks, raw_key));
+        publication.publish_collection(engine, pk, &mut meta, index_key, &mut actions)?;
 
         match engine.transact_write_cond(actions) {
             Ok(()) => return Ok(added),
