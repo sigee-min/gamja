@@ -346,7 +346,7 @@ impl Parser<'_> {
             || self.peek().is_kw("BIGSERIAL")
             || self.peek().is_kw("SMALLSERIAL");
         let col_type = self.parse_column_type()?;
-        let mut nullable = !is_serial;
+        let mut nullability = None;
         let mut default_sql = None;
         let mut is_identity = false;
         let mut is_primary_key = false;
@@ -354,24 +354,36 @@ impl Parser<'_> {
         let mut extra = Vec::new();
 
         loop {
-            if self.consume_kw("NOT") {
+            let next_nullable = if self.consume_kw("NOT") {
                 self.expect_kw("NULL")?;
-                nullable = false;
+                Some(false)
             } else if self.consume_kw("NULL") {
-                nullable = true;
+                Some(true)
+            } else {
+                None
+            };
+            if let Some(next) = next_nullable {
+                if matches!(nullability, Some(prev) if prev != next) {
+                    return Err(RdbError::syntax(format!(
+                        "conflicting NULL/NOT NULL declarations for column \"{name}\""
+                    )));
+                }
+                nullability = Some(next);
             } else if self.consume_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
                 is_primary_key = true;
-                nullable = false;
             } else if self.consume_kw("UNIQUE") {
                 is_unique = true;
             } else if self.consume_kw("DEFAULT") {
-                let raw = self.capture_expr_sql()?;
-                default_sql = Some(raw);
+                if default_sql.is_some() {
+                    return Err(RdbError::syntax(format!(
+                        "multiple default values specified for column \"{name}\""
+                    )));
+                }
+                default_sql = Some(self.capture_expr_sql()?);
             } else if self.consume_kw("GENERATED") {
                 self.parse_generated_identity()?;
                 is_identity = true;
-                nullable = false;
             } else if self.consume_kw("CHECK") {
                 self.expect(&Token::LParen)?;
                 let expr_sql = self.capture_balanced_parens_sql()?;
@@ -402,7 +414,8 @@ impl Parser<'_> {
             ColumnDef {
                 name,
                 col_type,
-                nullable,
+                nullable: !(is_serial || is_identity || is_primary_key)
+                    && nullability.unwrap_or(true),
                 default_sql,
                 is_serial,
                 is_identity,
@@ -669,6 +682,7 @@ impl Parser<'_> {
                     || (!parts.is_empty() && tok.is_kw("NULL"))
                     || tok.is_kw("PRIMARY")
                     || tok.is_kw("UNIQUE")
+                    || tok.is_kw("DEFAULT")
                     || tok.is_kw("CHECK")
                     || tok.is_kw("REFERENCES")
                     || tok.is_kw("GENERATED"))
