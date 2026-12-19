@@ -27,8 +27,7 @@ use crate::{
 };
 use contracts::table::{
     AttributeType, AttributeValue, GlobalSecondaryIndex, Item, KeyScalar, LocalSecondaryIndex,
-    MISSING_SORT_KEY, PARTITION_KEY_TYPE_MISMATCH, PartitionId, Projection, SORT_KEY_TYPE_MISMATCH,
-    TableId, TableKey, TableSchema, UNEXPECTED_SORT_KEY,
+    MISSING_SORT_KEY, PartitionId, Projection, TableId, TableKey, TableSchema, UNEXPECTED_SORT_KEY,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -504,14 +503,18 @@ pub fn validate_key_against_schema(
 ) -> Result<()> {
     key.validate()?;
     if key.pk.kind() != schema.partition_key.kind {
-        return Err(Error::InvalidArgument(PARTITION_KEY_TYPE_MISMATCH.into()));
+        return Err(Error::InvalidArgument(
+            "partition key scalar type does not match table schema".into(),
+        ));
     }
     match (&key.sk, &schema.sort_key) {
         (Some(sk), Some(expected)) if sk.kind() == expected.kind => Ok(()),
         (None, None) => Ok(()),
         (Some(_), None) => Err(Error::InvalidArgument(UNEXPECTED_SORT_KEY.into())),
         (None, Some(_)) => Err(Error::InvalidArgument(MISSING_SORT_KEY.into())),
-        (Some(_), Some(_)) => Err(Error::InvalidArgument(SORT_KEY_TYPE_MISMATCH.into())),
+        (Some(_), Some(_)) => Err(Error::InvalidArgument(
+            "sort key scalar type does not match table schema".into(),
+        )),
     }
 }
 
