@@ -1,11 +1,12 @@
 #[cfg(feature = "scim-admin")]
-use super::types::ScimGroupRecord;
+use super::types::{ScimGroupRecord, ScimTokenIssued, ScimTokenRecord};
 use super::{
     http::validate_scim_id,
     idp_store::TokenSlot,
-    types::{ScimEnrichment, ScimTokenIssued, ScimTokenRecord, ScimUserRecord},
+    types::{ScimEnrichment, ScimUserRecord},
 };
 use crate::{Authority, identity::Identity};
+#[cfg(feature = "scim-admin")]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use std::sync::Arc;
@@ -123,16 +124,7 @@ impl Authority {
             .await
     }
 
-    pub async fn issue_scim_token(
-        &self,
-        cookie: &str,
-        csrf: &str,
-        name: &str,
-    ) -> Result<ScimTokenIssued> {
-        self.issue_or_rotate_scim_token(cookie, csrf, name, None)
-            .await
-    }
-
+    #[cfg(feature = "scim-admin")]
     pub(crate) async fn issue_or_rotate_scim_token(
         &self,
         cookie: &str,

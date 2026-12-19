@@ -86,25 +86,6 @@ impl RdsDataVerifier {
         self.inner.resolve_edge_transport(peer, principal, headers)
     }
 
-    pub async fn verify_and_authorize(
-        &self,
-        request: SigV4Request<'_>,
-        action: &str,
-        resource_arn: &str,
-        secret_arn: Option<&str>,
-        transport: FrontDoorTransport,
-    ) -> Result<RdsDataIdentity, DataApiError> {
-        self.verify_and_authorize_with_freshness(
-            request,
-            action,
-            resource_arn,
-            secret_arn,
-            transport,
-            VerificationFreshness::CachedDataPlane,
-        )
-        .await
-    }
-
     pub async fn verify_and_authorize_with_freshness(
         &self,
         request: SigV4Request<'_>,

@@ -180,10 +180,6 @@ impl TimingWheel {
         self.metrics.snapshot()
     }
 
-    pub fn pending_retry_count(&self) -> usize {
-        self.retry_tokens.len()
-    }
-
     /// Schedule a timer firing at `deadline_ms`, returning a `timer_id` token for O(1) cancellation.
     pub fn schedule(&mut self, deadline_ms: u64, spec: TimerSpec) -> u64 {
         let timer_id = self.next_timer_id;

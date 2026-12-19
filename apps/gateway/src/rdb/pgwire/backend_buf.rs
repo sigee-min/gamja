@@ -51,10 +51,6 @@ impl BackendBuf {
         self.max_pending_bytes
     }
 
-    pub fn is_overflowed(&self) -> bool {
-        self.overflowed
-    }
-
     pub fn should_flush(&self) -> bool {
         self.buf.len() >= FLUSH_HIGH_WATER_BYTES.min(self.max_pending_bytes)
     }

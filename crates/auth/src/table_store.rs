@@ -2,7 +2,7 @@
 
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, EnsurePlatformTableSpec,
-    FilterExpr, GetItemReq, Item, KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT,
+    GetItemReq, Item, KeyCondition, KeyScalar, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT,
     PlatformTableClient, QueryReq, TableId, TableKey, TransactWriteAction, TransactWriteReq,
     UpdateExpr,
     platform_specs::{auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec},
@@ -122,13 +122,6 @@ pub(crate) enum CounterStripeUpdate {
 pub(crate) struct AuthKeyPage {
     pub keys: Vec<String>,
     pub next_cursor: Option<String>,
-}
-
-/// Epoch-indexed metadata entry returned by GSI `by_epoch` incremental sync queries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EpochRecord {
-    pub key: String,
-    pub epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -830,47 +823,6 @@ impl AuthTable {
             }
         }
         Ok((records, next_cursor))
-    }
-
-    /// Incremental sync via GSI `by_epoch` (`epoch_bucket = "all" AND epoch > after_epoch`).
-    pub(crate) fn list_since_epoch(
-        &self,
-        after_epoch: u64,
-        limit: usize,
-    ) -> Result<Vec<EpochRecord>> {
-        let Some(table_id) = self.resolve_ro()? else {
-            return Ok(Vec::new());
-        };
-        let resp = self.client.tables().query(&QueryReq {
-            table_id,
-            index_name: Some("by_epoch".to_owned()),
-            key_condition: KeyCondition {
-                expression: "epoch_bucket = :b AND epoch > :ep".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: attr_map([(":b", attr_s("all")), (":ep", attr_n(after_epoch))]),
-            },
-            filter: Some(FilterExpr {
-                expression: "attribute_type(val, :binary_type)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: attr_map([(":binary_type", attr_s("B"))]),
-            }),
-            projection_expr: Some("full_key, epoch".to_owned()),
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            scan_index_forward: true,
-            limit: limit.clamp(1, MAX_QUERY_LIMIT),
-            exclusive_start_key: None,
-        })?;
-        let mut out = Vec::with_capacity(resp.items.len());
-        for mut item in resp.items {
-            if let Some(AttributeValue::N(ep)) = item.get("epoch")
-                && let Ok(epoch) = ep.parse::<u64>()
-                && let Some(AttributeValue::S(key)) = item.remove("full_key")
-            {
-                out.push(EpochRecord { key, epoch });
-            }
-        }
-        Ok(out)
     }
 }
 

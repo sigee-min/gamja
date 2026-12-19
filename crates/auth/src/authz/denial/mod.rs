@@ -208,11 +208,6 @@ impl crate::Authority {
     pub fn denial_writer(&self) -> &Arc<DenialWriter> {
         &self.denials.writer
     }
-
-    /// Render Prometheus metrics for the access-denial writer (`authz_denials_dropped_total`, etc.).
-    pub fn render_denial_metrics(&self) -> String {
-        self.denials.writer.metrics().render_prometheus()
-    }
 }
 
 /// Construct a denial record from an evaluated authorization denial, taking ownership of the

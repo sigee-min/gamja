@@ -123,6 +123,24 @@ impl SigV4Verifier {
             .await
     }
 
+    async fn verify_ctx(
+        &self,
+        request: SigV4Request<'_>,
+        is_write: bool,
+        ctx: &TableAuthContext<'_>,
+        now_secs: u64,
+    ) -> Result<gateway_kit::sigv4::VerifiedSigV4Session, DynamoError> {
+        self.inner
+            .verify_session_at_with_freshness(
+                request,
+                QuarantineMode::WriteOrConfiguredReads { is_write },
+                now_secs,
+                ctx.freshness,
+            )
+            .await
+            .map_err(map_gateway_error)
+    }
+
     pub async fn verify_and_authorize_ctx_at(
         &self,
         request: SigV4Request<'_>,
@@ -132,16 +150,7 @@ impl SigV4Verifier {
         ctx: &TableAuthContext<'_>,
         now_secs: u64,
     ) -> Result<AuthIdentity, DynamoError> {
-        let verified = self
-            .inner
-            .verify_session_at_with_freshness(
-                request,
-                QuarantineMode::WriteOrConfiguredReads { is_write },
-                now_secs,
-                ctx.freshness,
-            )
-            .await
-            .map_err(map_gateway_error)?;
+        let verified = self.verify_ctx(request, is_write, ctx, now_secs).await?;
 
         let resource_arn = self
             .resolve_target_resource_arn(table_name, verified.namespace(), ctx)
@@ -216,12 +225,7 @@ impl SigV4Verifier {
             .await
             .map_err(map_gateway_error)?;
 
-        let namespace = verified.namespace().to_owned();
-        Ok(AuthIdentity {
-            access_key: verified.access_key,
-            namespace,
-            principal: verified.session.credential.principal,
-        })
+        Ok(into_auth_identity(verified))
     }
 
     /// Verify SigV4 and authorize `action` against an explicit canonical `resource_arn`
@@ -234,17 +238,9 @@ impl SigV4Verifier {
         is_write: bool,
         ctx: &TableAuthContext<'_>,
     ) -> Result<AuthIdentity, DynamoError> {
-        let now_secs = model::time::now_secs();
         let verified = self
-            .inner
-            .verify_session_at_with_freshness(
-                request,
-                QuarantineMode::WriteOrConfiguredReads { is_write },
-                now_secs,
-                ctx.freshness,
-            )
-            .await
-            .map_err(map_gateway_error)?;
+            .verify_ctx(request, is_write, ctx, model::time::now_secs())
+            .await?;
 
         self.inner
             .authorize_session_with_freshness(
@@ -267,12 +263,7 @@ impl SigV4Verifier {
             .await
             .map_err(map_gateway_error)?;
 
-        let namespace = verified.namespace().to_owned();
-        Ok(AuthIdentity {
-            access_key: verified.access_key,
-            namespace,
-            principal: verified.session.credential.principal,
-        })
+        Ok(into_auth_identity(verified))
     }
 
     /// Verify SigV4 authentication without policy evaluation (used to prevent unauthenticated
@@ -283,23 +274,10 @@ impl SigV4Verifier {
         is_write: bool,
         ctx: &TableAuthContext<'_>,
     ) -> Result<AuthIdentity, DynamoError> {
-        let now_secs = model::time::now_secs();
         let verified = self
-            .inner
-            .verify_session_at_with_freshness(
-                request,
-                QuarantineMode::WriteOrConfiguredReads { is_write },
-                now_secs,
-                ctx.freshness,
-            )
-            .await
-            .map_err(map_gateway_error)?;
-        let namespace = verified.namespace().to_owned();
-        Ok(AuthIdentity {
-            access_key: verified.access_key,
-            namespace,
-            principal: verified.session.credential.principal,
-        })
+            .verify_ctx(request, is_write, ctx, model::time::now_secs())
+            .await?;
+        Ok(into_auth_identity(verified))
     }
 
     pub fn table_arn(&self, namespace: &str, table_name: &str) -> String {
@@ -464,6 +442,15 @@ fn map_gateway_error(err: GatewaySigV4Error) -> DynamoError {
                 AUTHZ_BACKEND_ERROR_MSG,
             )
         }
+    }
+}
+
+fn into_auth_identity(verified: gateway_kit::sigv4::VerifiedSigV4Session) -> AuthIdentity {
+    let namespace = verified.namespace().to_owned();
+    AuthIdentity {
+        access_key: verified.access_key,
+        namespace,
+        principal: verified.session.credential.principal,
     }
 }
 

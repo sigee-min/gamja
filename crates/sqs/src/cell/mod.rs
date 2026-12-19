@@ -285,13 +285,6 @@ impl QueueRuntime {
         self.cells.iter().map(|c| c.lock().msgs.len()).sum()
     }
 
-    pub fn resident_non_inflight_count(&self) -> usize {
-        self.cells
-            .iter()
-            .map(|c| c.lock().non_inflight_count())
-            .sum()
-    }
-
     pub fn approximate_counts(&self) -> (usize, usize, usize) {
         (
             self.ready_count.load(Ordering::Relaxed),

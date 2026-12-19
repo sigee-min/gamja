@@ -4,16 +4,16 @@ mod clients;
 mod groups;
 
 use crate::{
-    crypto::{KeyHierarchy, open_aead, seal_aead},
+    crypto::{KeyHierarchy, open_aead},
     idp::{
         crypto_auth::{hash_password, verify_totp_code},
         domain::{canonicalize_email, is_email_allowed},
         types::{
-            EmailDomainPolicy, OAuthClientRecord, PasskeyCredential, TenantRecord, UserRecord,
-            UserStatus, validate_principal_tags,
+            EmailDomainPolicy, OAuthClientRecord, TenantRecord, UserRecord, UserStatus,
+            validate_principal_tags,
         },
     },
-    tables::{VaultStore, decode_payload, encode_json_item, set_ttl},
+    tables::{VaultStore, encode_json_item, set_ttl},
 };
 use auth::Authority;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -261,18 +261,6 @@ impl DirectoryService {
             .get_json(self.store.ids.idp_directory, &pk, SK_META)
     }
 
-    pub fn find_user_by_email(&self, tenant: &str, email: &str) -> Result<Option<UserRecord>> {
-        let (canon, _) = canonicalize_email(email)?;
-        let items = self.store.query_gsi(
-            self.store.ids.idp_directory,
-            "gsi_email",
-            "gsi_email_pk",
-            &contracts::directory::index_key(tenant, &canon),
-            1,
-        )?;
-        items.first().map(decode_payload).transpose()
-    }
-
     fn totp_context(
         &self,
         tenant: &str,
@@ -286,19 +274,6 @@ impl DirectoryService {
             self.keys.tenant_dek(SYSTEM_TENANT)?,
             format!("user-totp\0{tenant}\0{user_id}"),
         ))
-    }
-
-    pub fn set_user_totp_secret(&self, tenant: &str, user_id: &str, secret: &[u8]) -> Result<()> {
-        if secret.is_empty() {
-            return Err(Error::InvalidArgument("empty TOTP secret".into()));
-        }
-        let (dek, aad) = self.totp_context(tenant, user_id)?;
-        let sealed = STANDARD.encode(seal_aead(&dek, aad.as_bytes(), secret, 1)?);
-        self.update_user_cas(tenant, user_id, |user| {
-            user.totp_sealed_b64 = Some(sealed.clone());
-            Ok(())
-        })?;
-        Ok(())
     }
 
     pub(crate) fn verify_user_totp(
@@ -352,21 +327,6 @@ impl DirectoryService {
                 Error::Conflict(_) => Error::Unauthorized,
                 other => other,
             })
-    }
-
-    pub fn add_user_passkey(
-        &self,
-        tenant: &str,
-        user_id: &str,
-        cred: PasskeyCredential,
-    ) -> Result<()> {
-        self.update_user_cas(tenant, user_id, |user| {
-            user.passkeys
-                .retain(|p| p.credential_id_b64 != cred.credential_id_b64);
-            user.passkeys.push(cred.clone());
-            Ok(())
-        })?;
-        Ok(())
     }
 
     /// Atomically read-modify-write a user against the exact previous payload shared with SCIM.

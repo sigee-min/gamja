@@ -258,7 +258,7 @@ pub enum CellKvRecordRef<'a> {
     GroupHead(&'a StoredGroupHeadRecord),
 }
 
-fn seal_cell_record_json<T: Serialize>(rec: &T) -> Result<Vec<u8>> {
+pub fn encode_cell_record_ref(rec: &CellKvRecordRef<'_>) -> Result<Vec<u8>> {
     let payload = serde_json::to_vec(rec)
         .map_err(|e| Error::InvalidArgument(format!("sqs cell encode error: {e}").into()))?;
     seal_versioned_frame(
@@ -270,14 +270,6 @@ fn seal_cell_record_json<T: Serialize>(rec: &T) -> Result<Vec<u8>> {
             w.write_bytes_u32(&payload, MAX_CELL_RECORD_BYTES, "sqs_cell", Endian::Big)
         },
     )
-}
-
-pub fn encode_cell_record(rec: &CellKvRecord) -> Result<Vec<u8>> {
-    seal_cell_record_json(rec)
-}
-
-pub fn encode_cell_record_ref(rec: &CellKvRecordRef<'_>) -> Result<Vec<u8>> {
-    seal_cell_record_json(rec)
 }
 
 pub fn decode_cell_record(bytes: &[u8]) -> Result<CellKvRecord> {

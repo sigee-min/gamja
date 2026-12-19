@@ -10,17 +10,6 @@ struct Registration<'a> {
 }
 
 impl DirectoryService {
-    pub fn upsert_client(
-        &self,
-        client: OAuthClientRecord,
-        raw_secret: Option<&str>,
-    ) -> Result<OAuthClientRecord> {
-        if raw_secret.is_some_and(|s| s.trim().is_empty()) {
-            return Err(Error::InvalidArgument("empty client secret".into()));
-        }
-        self.upsert_client_with_hash(client, raw_secret.map(hash_password).transpose()?)
-    }
-
     pub(crate) fn upsert_client_with_hash(
         &self,
         mut client: OAuthClientRecord,

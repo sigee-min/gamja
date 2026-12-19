@@ -1,8 +1,6 @@
 //! Bounded memory and deadline controls for unauthenticated PostgreSQL v3 handshakes.
 
-use super::codec::{
-    DEFAULT_MAX_PG_FRAME_BYTES, DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES, clamp_max_pg_frame_bytes,
-};
+use super::codec::{DEFAULT_MAX_PG_FRAME_BYTES, DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES};
 use contracts::rdb::{RdbError, RdbResult};
 use gateway_kit::http::BodyByteBudget;
 pub use gateway_kit::{PreAuthLease, PreAuthMemoryBudget};
@@ -89,21 +87,6 @@ impl PgWireLimits {
 
     pub fn with_preauth_memory_budget(mut self, budget: Arc<PreAuthMemoryBudget>) -> Self {
         self.preauth_memory_budget = budget;
-        self
-    }
-
-    pub fn with_max_frame_bytes(mut self, max_frame_bytes: usize) -> Self {
-        self.max_frame_bytes = clamp_max_pg_frame_bytes(max_frame_bytes);
-        self
-    }
-
-    pub fn with_frame_read_timeout(mut self, timeout: Duration) -> Self {
-        self.frame_read_timeout = timeout;
-        self
-    }
-
-    pub fn with_frame_memory_budget(mut self, budget: Arc<BodyByteBudget>) -> Self {
-        self.frame_memory_budget = budget;
         self
     }
 }

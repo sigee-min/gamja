@@ -180,16 +180,6 @@ impl DirectoryService {
         Ok(mem)
     }
 
-    /// Resolve active (non-expired JIT) group memberships and merged group PrincipalTags for a user.
-    pub fn effective_groups_and_tags(
-        &self,
-        tenant: &str,
-        user_id: &str,
-    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
-        let user = self.get_user(tenant, user_id)?.ok_or(Error::NotFound)?;
-        self.resolve_groups(tenant, user_id, &user)
-    }
-
     fn resolve_groups(
         &self,
         tenant: &str,
