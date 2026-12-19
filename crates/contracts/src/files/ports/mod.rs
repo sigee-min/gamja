@@ -307,7 +307,7 @@ crate::forward_files!(Arc<T: ?Sized>, self => &**self;);
 mod tests {
     use super::*;
     use crate::files::{MAX_WRITE_GROUP_OPS, WritePrecondition};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     struct OwnedOnly(AtomicUsize);
     impl FilesWriteIoPort for OwnedOnly {
@@ -332,14 +332,14 @@ mod tests {
             Err(FilesError::ReadOnly)
         }
         fn write_group(&self, ops: &[WriteOp]) -> Result<Vec<usize>, WriteGroupError> {
-            self.0
-                .fetch_add(ops.len(), std::sync::atomic::Ordering::SeqCst);
+            self.0.fetch_add(ops.len(), SeqCst);
             Ok(ops.iter().map(|op| op.data.len()).collect())
         }
     }
 
-    fn mk_ops(n: usize) -> Vec<WriteOp> {
-        (0..n)
+    #[test]
+    fn write_slice_bounds_zero_copy_and_fallback() {
+        let ops: Vec<WriteOp> = (0..=MAX_WRITE_GROUP_OPS)
             .map(|i| WriteOp {
                 inode: 10 + i as u64,
                 offset: i as u64 * 17,
@@ -349,45 +349,32 @@ mod tests {
                     ..Default::default()
                 }),
             })
-            .collect()
-    }
-
-    #[test]
-    fn write_slice_bounds_zero_copy_and_fallback() {
+            .collect();
+        let over = WriteGroupError::failed(FilesError::invalid(
+            "write group exceeds MAX_WRITE_GROUP_OPS",
+        ));
         for n in [0, 1, MAX_WRITE_GROUP_OPS] {
-            let ops = mk_ops(n);
-            let got = WriteSlice::with_ops(&ops, |slices| {
+            let got = WriteSlice::with_ops(&ops[..n], |slices| {
                 assert_eq!(slices.len(), n);
-                for (s, op) in slices.iter().zip(&ops) {
-                    assert_eq!((s.inode, s.offset), (op.inode, op.offset));
-                    assert!(std::ptr::eq(s.data, op.data.as_slice()));
-                    assert_eq!(
-                        s.precondition.map(std::ptr::from_ref),
-                        op.precondition.as_ref().map(std::ptr::from_ref)
-                    );
-                }
+                assert!(slices.iter().zip(&ops[..n]).all(|(s, op)| {
+                    (s.inode, s.offset) == (op.inode, op.offset)
+                        && std::ptr::eq(s.data, op.data.as_slice())
+                        && s.precondition.map(std::ptr::from_ref)
+                            == op.precondition.as_ref().map(std::ptr::from_ref)
+                }));
                 Ok(n)
             });
-            assert_eq!(got.unwrap(), n);
+            assert_eq!(got, Ok(n));
         }
-
-        let oversize = mk_ops(MAX_WRITE_GROUP_OPS + 1);
         let mut called = false;
-        let err = WriteSlice::with_ops(&oversize, |_| {
+        let err = WriteSlice::with_ops(&ops, |_| {
             called = true;
             Ok(())
         })
         .unwrap_err();
-        assert!(!called);
-        assert!(matches!(
-            err,
-            WriteGroupError::Failed {
-                error: FilesError::Invalid { .. }
-            }
-        ));
-
+        assert!(!called && err == over);
         let port = OwnedOnly(AtomicUsize::new(0));
-        let slices17: Vec<_> = oversize
+        let slices: Vec<_> = ops
             .iter()
             .map(|op| WriteSlice {
                 inode: op.inode,
@@ -396,15 +383,9 @@ mod tests {
                 precondition: op.precondition.as_ref(),
             })
             .collect();
-        let err = port.write_group_slices(&slices17).unwrap_err();
-        assert_eq!(port.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(matches!(
-            err,
-            WriteGroupError::Failed {
-                error: FilesError::Invalid { .. }
-            }
-        ));
-        assert_eq!(port.write_group_slices(&slices17[..2]).unwrap(), vec![1, 2]);
-        assert_eq!(port.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(port.write_group_slices(&slices).unwrap_err(), over);
+        assert_eq!(port.0.load(SeqCst), 0);
+        assert_eq!(port.write_group_slices(&slices[..2]), Ok(vec![1, 2]));
+        assert_eq!(port.0.load(SeqCst), 2);
     }
 }
