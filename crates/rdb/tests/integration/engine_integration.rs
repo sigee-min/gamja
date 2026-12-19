@@ -823,6 +823,84 @@ async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
         assert_eq!(rows, expected, "grouped: {sql}");
     }
 
+    // Three-valued BETWEEN / NOT BETWEEN with NULL bounds matches expanded comparisons.
+    for (subj, lo, hi, expected) in [
+        ("5", "NULL", "3", b(false)),
+        ("5", "7", "NULL", b(false)),
+        ("5", "NULL", "7", Null),
+        ("5", "3", "NULL", Null),
+        ("NULL", "3", "7", Null),
+        ("5", "NULL", "NULL", Null),
+        ("5", "5", "10", b(true)),
+        ("10", "5", "10", b(true)),
+    ] {
+        let neg_expected = match &expected {
+            RdbValue::Bool(v) => b(!v),
+            _ => Null,
+        };
+        for (sql, want) in [
+            (
+                format!("SELECT {subj} BETWEEN {lo} AND {hi}"),
+                expected.clone(),
+            ),
+            (
+                format!("SELECT ({subj} >= {lo}) AND ({subj} <= {hi})"),
+                expected,
+            ),
+            (
+                format!("SELECT {subj} NOT BETWEEN {lo} AND {hi}"),
+                neg_expected.clone(),
+            ),
+            (
+                format!("SELECT NOT (({subj} >= {lo}) AND ({subj} <= {hi}))"),
+                neg_expected,
+            ),
+        ] {
+            let rows: Vec<_> = h
+                .exec(&s, &sql)
+                .await
+                .rows
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
+            assert_eq!(rows, vec![vec![want]], "between-null: {sql}");
+        }
+    }
+    for (lo, hi, retained) in [
+        ("NULL", "15", vec![vec![I4(2)], vec![I4(3)]]),
+        ("25", "NULL", vec![vec![I4(1)], vec![I4(3)]]),
+    ] {
+        for (sql, want) in [
+            (
+                format!(
+                    "SELECT id FROM grouped_orders WHERE amount NOT BETWEEN {lo} AND {hi} ORDER BY id"
+                ),
+                retained.clone(),
+            ),
+            (
+                format!(
+                    "SELECT id FROM grouped_orders WHERE NOT ((amount >= {lo}) AND (amount <= {hi})) ORDER BY id"
+                ),
+                retained,
+            ),
+            (
+                format!(
+                    "SELECT id FROM grouped_orders WHERE amount BETWEEN {lo} AND {hi} ORDER BY id"
+                ),
+                vec![],
+            ),
+        ] {
+            let rows: Vec<_> = h
+                .exec(&s, &sql)
+                .await
+                .rows
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
+            assert_eq!(rows, want, "between-where: {sql}");
+        }
+    }
+
     // All-NULL global input preserves SQL 3-valued BETWEEN/IN semantics.
     h.exec(&s, "DELETE FROM orders").await;
     h.exec(
