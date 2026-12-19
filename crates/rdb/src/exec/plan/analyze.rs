@@ -407,7 +407,7 @@ fn resolve_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<usize>> {
 }
 
 pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<RdbAccessPlan>> {
-    let Some(first_order) = req.order_by.first() else {
+    let [first_order] = req.order_by else {
         return Ok(None);
     };
     if first_order.desc {

@@ -821,3 +821,122 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         [RdbValue::Bool(true), RdbValue::Null]
     );
 }
+
+#[tokio::test]
+async fn vector_topk_declines_compound_ordering_and_preserves_tied_pages() {
+    let fix = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    for sql in [
+        "CREATE TABLE docs (id INT PRIMARY KEY, emb VECTOR(2) NOT NULL)",
+        "INSERT INTO docs VALUES (1, '[1,0]'), (2, '[1,0]')",
+        "CREATE INDEX docs_emb_idx ON docs USING hnsw (emb vector_l2_ops)",
+    ] {
+        fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+
+    let query_ids = async |sql: &str| {
+        fix.engine
+            .execute_statement(&s, sql, &[])
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| int8(&row.values[0]))
+            .collect::<Vec<_>>()
+    };
+    let explain = async |sql: &str| {
+        let res = fix
+            .engine
+            .execute_statement(&s, &format!("EXPLAIN {sql}"), &[])
+            .await
+            .unwrap();
+        match &res.rows[0].values[0] {
+            RdbValue::Text(t) => t.clone(),
+            other => panic!("expected EXPLAIN text, got {other:?}"),
+        }
+    };
+
+    // Valid single-key distance ordering still accelerates with VectorTopK.
+    let single_sql = "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 1";
+    let single_plan = explain(single_sql).await;
+    assert!(
+        single_plan.contains("VectorTopK"),
+        "expected VectorTopK for single-key query, got: {single_plan}"
+    );
+    assert!(
+        single_plan.contains("top_k=1"),
+        "expected top_k=1 for single-key query, got: {single_plan}"
+    );
+
+    // Tied distances with opposing secondary tie-breaks must decline VectorTopK
+    // and match their WHERE true forced-scan controls.
+    let asc_sql = "SELECT id FROM docs ORDER BY emb <-> '[1,0]', id ASC LIMIT 1";
+    let asc_ctrl = "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]', id ASC LIMIT 1";
+    let desc_sql = "SELECT id FROM docs ORDER BY emb <-> '[1,0]', id DESC LIMIT 1";
+    let desc_ctrl = "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]', id DESC LIMIT 1";
+    let asc_rows = query_ids(asc_sql).await;
+    let desc_rows = query_ids(desc_sql).await;
+    assert_eq!(
+        asc_rows,
+        query_ids(asc_ctrl).await,
+        "ASC tie-break mismatch vs forced-scan control (DESC returned {desc_rows:?})"
+    );
+    assert_eq!(
+        desc_rows,
+        query_ids(desc_ctrl).await,
+        "DESC tie-break mismatch vs forced-scan control (ASC returned {asc_rows:?})"
+    );
+    assert_eq!(asc_rows, vec![1]);
+    assert_eq!(desc_rows, vec![2]);
+    assert_ne!(asc_rows, desc_rows);
+    for sql in [asc_sql, asc_ctrl, desc_sql, desc_ctrl] {
+        let plan = explain(sql).await;
+        assert!(
+            plan.contains("StreamingSeqScan") && !plan.contains("VectorTopK"),
+            "expected StreamingSeqScan without VectorTopK for `{sql}`, got: {plan}"
+        );
+    }
+
+    // Equal-distance group spanning an OFFSET boundary yields disjoint ordered pages.
+    fix.engine
+        .execute_statement(
+            &s,
+            "INSERT INTO docs VALUES (3, '[1,0]'), (4, '[0,0]')",
+            &[],
+        )
+        .await
+        .unwrap();
+    for (p1_sql, p1_ctrl, p2_sql, p2_ctrl, want_p1, want_p2) in [
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]', id ASC LIMIT 2 OFFSET 0",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]', id ASC LIMIT 2 OFFSET 0",
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]', id ASC LIMIT 2 OFFSET 2",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]', id ASC LIMIT 2 OFFSET 2",
+            vec![1, 2],
+            vec![3, 4],
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]', id DESC LIMIT 2 OFFSET 0",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]', id DESC LIMIT 2 OFFSET 0",
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]', id DESC LIMIT 2 OFFSET 2",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]', id DESC LIMIT 2 OFFSET 2",
+            vec![3, 2],
+            vec![1, 4],
+        ),
+    ] {
+        for sql in [p1_sql, p1_ctrl, p2_sql, p2_ctrl] {
+            let plan = explain(sql).await;
+            assert!(
+                plan.contains("StreamingSeqScan") && !plan.contains("VectorTopK"),
+                "expected StreamingSeqScan without VectorTopK for `{sql}`, got: {plan}"
+            );
+        }
+        let p1 = query_ids(p1_sql).await;
+        let p2 = query_ids(p2_sql).await;
+        assert_eq!(p1, query_ids(p1_ctrl).await);
+        assert_eq!(p2, query_ids(p2_ctrl).await);
+        assert_eq!(p1, want_p1);
+        assert_eq!(p2, want_p2);
+        assert!(p1.iter().all(|id| !p2.contains(id)));
+    }
+}
