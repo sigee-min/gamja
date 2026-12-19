@@ -11,18 +11,6 @@ use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::Full;
 use kvstore::RespValue;
 
-/// Return `true` for RESP handshake commands permitted prior to authentication.
-#[must_use]
-pub fn is_preauth_handshake_command(cmd: &[Bytes]) -> bool {
-    let Some(name) = cmd.first().and_then(|b| std::str::from_utf8(b).ok()) else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("AUTH")
-        || name.eq_ignore_ascii_case("HELLO")
-        || name.eq_ignore_ascii_case("PING")
-        || name.eq_ignore_ascii_case("QUIT")
-}
-
 /// Classify an authenticated RESP command into [`PlaneClass::Control`] or [`PlaneClass::Data`].
 ///
 /// Unknown or malformed commands fail closed into [`PlaneClass::default_unclassified`] (`Data`)

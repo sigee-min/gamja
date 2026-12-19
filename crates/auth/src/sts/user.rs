@@ -260,27 +260,6 @@ impl Authority {
         .await
     }
 
-    /// Use the existing S3 scope for Console bucket notifications, with the same
-    /// mandatory role intersection as the Function session.
-    pub async fn issue_function_notifications_sts(
-        &self,
-        cookie: &str,
-        csrf: &str,
-    ) -> Result<UserStsCredentials> {
-        let _permit = self.enter()?;
-        self.issue_user_sts_inner(
-            IssueUserStsRequest {
-                cookie,
-                csrf,
-                duration_seconds: USER_STS_MIN_DURATION_SECS,
-                scope: UserStsScope::S3,
-                role_session_name: None,
-            },
-            true,
-        )
-        .await
-    }
-
     async fn issue_user_sts_inner(
         &self,
         req: IssueUserStsRequest<'_>,

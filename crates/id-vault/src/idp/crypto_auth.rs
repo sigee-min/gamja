@@ -11,7 +11,6 @@ use base64::{
 use model::{Error, Result, crypto::ct_eq, time::now_secs};
 use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 // Pure-Rust RFC 3174 SHA-1 + RFC 2104 HMAC-SHA1 solely for RFC 6238 TOTP.
 mod sha1_compat {
@@ -174,13 +173,6 @@ pub fn verify_totp_code_at(secret: &[u8], candidate: &str, ts_secs: u64) -> bool
         }
     }
     false
-}
-
-/// Generate a fresh 20-byte CSPRNG TOTP secret.
-pub fn generate_totp_secret() -> Result<Zeroizing<[u8; 20]>> {
-    let mut out = Zeroizing::new([0u8; 20]);
-    getrandom::fill(out.as_mut()).map_err(|_| Error::backend_message("CSPRNG failure"))?;
-    Ok(out)
 }
 
 /// Keep the signed bytes inseparable from the fields used for challenge lookup and verification.

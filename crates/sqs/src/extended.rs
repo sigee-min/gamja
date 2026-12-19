@@ -29,21 +29,4 @@ impl PayloadS3Pointer {
     pub fn to_message_body(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(&(PAYLOAD_S3_POINTER_CLASS, self))
     }
-
-    /// Parse an incoming SQS message body if it follows the `PayloadS3Pointer` convention.
-    pub fn parse_message_body(body: &str) -> Option<Self> {
-        let trimmed = body.trim();
-        if !trimmed.starts_with('[') {
-            return None;
-        }
-        let (class, ptr): (String, PayloadS3Pointer) = serde_json::from_str(trimmed).ok()?;
-        if class == PAYLOAD_S3_POINTER_CLASS
-            && !ptr.s3_bucket_name.is_empty()
-            && !ptr.s3_key.is_empty()
-        {
-            Some(ptr)
-        } else {
-            None
-        }
-    }
 }

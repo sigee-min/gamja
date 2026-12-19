@@ -252,27 +252,6 @@ impl DenialWriter {
         }
     }
 
-    /// Construct a writer without spawning a consumer task (returns the receiver for deterministic
-    /// full-queue and rate-limit boundary verification).
-    pub fn new_unpolled(
-        queue_capacity: usize,
-        max_per_sec: u32,
-        clock: Arc<dyn Clock>,
-    ) -> (Self, mpsc::Receiver<AccessDenialRecord>) {
-        let cap = queue_capacity.max(1);
-        let (tx, rx) = mpsc::channel::<AccessDenialRecord>(cap);
-        let writer = Self {
-            tx: RwLock::new(Some(tx)),
-            limiter: PrincipalRateLimiter::new(max_per_sec),
-            clock,
-            metrics: Arc::new(DenialWriterMetrics::default()),
-            pending: Arc::new(AtomicU64::new(0)),
-            drained: Arc::new(Notify::new()),
-            worker: tokio::sync::Mutex::new(None),
-        };
-        (writer, rx)
-    }
-
     /// Non-blocking enqueue respecting per-principal rate limit and bounded queue capacity.
     pub fn try_enqueue(&self, record: AccessDenialRecord) -> EnqueueOutcome {
         if !self.admit_rate(&record.principal_arn) {

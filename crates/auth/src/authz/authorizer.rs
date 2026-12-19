@@ -32,9 +32,6 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-/// Hook checking whether a federated issuer URL is currently active.
-pub type ActiveIssuerCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-
 pub(crate) type IssuerCheck = Arc<dyn Fn(&str, VerificationFreshness) -> bool + Send + Sync>;
 
 /// Optional hook checking whether a credential has been explicitly revoked.
@@ -111,10 +108,6 @@ impl Authorizer {
         self.clock = clock;
         self.last_security_sync_ms.store(now_ms, Ordering::Release);
         self
-    }
-
-    pub fn with_issuer_check(self, check: ActiveIssuerCheck) -> Self {
-        self.with_fresh_issuer_check(Arc::new(move |issuer, _| check(issuer)))
     }
 
     pub(crate) fn with_fresh_issuer_check(mut self, check: IssuerCheck) -> Self {

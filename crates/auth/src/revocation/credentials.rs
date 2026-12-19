@@ -263,18 +263,6 @@ impl Authority {
     }
 
     /// Synchronously revoke every active `ASIA...` STS session minted by `issuer` for
-    /// `(tenant, user_id)` and bump `auth/revocation_epoch` via CAS (called on `id-vault` user
-    /// suspension after `UserStatus::Suspended` has been durably committed in `_gamja.idp.directory`).
-    pub fn revoke_sts_sessions_for_user(
-        &self,
-        issuer: &str,
-        tenant: &str,
-        user_id: &str,
-    ) -> Result<usize> {
-        self.revoke_sts_sessions_for_user_impl(issuer, tenant, user_id, None)
-    }
-
-    /// Synchronously revoke every active `ASIA...` STS session minted by `issuer` for
     /// `(tenant, user_id)` whose `user_revocation_gen` is strictly below `min_valid_gen`, and
     /// bump `auth/revocation_epoch` via CAS.
     pub fn revoke_stale_sts_sessions_for_user(
@@ -283,16 +271,6 @@ impl Authority {
         tenant: &str,
         user_id: &str,
         min_valid_gen: u64,
-    ) -> Result<usize> {
-        self.revoke_sts_sessions_for_user_impl(issuer, tenant, user_id, Some(min_valid_gen))
-    }
-
-    fn revoke_sts_sessions_for_user_impl(
-        &self,
-        issuer: &str,
-        tenant: &str,
-        user_id: &str,
-        min_valid_gen: Option<u64>,
     ) -> Result<usize> {
         let expected_issuer = issuer.trim_end_matches('/');
         if expected_issuer.is_empty() || tenant.is_empty() || user_id.is_empty() {
@@ -315,7 +293,7 @@ impl Authority {
                     && id.subject == user_id
                     && !id.is_local_idp_client()
                     && id.tenant.as_deref().is_none_or(|value| value == tenant)
-                    && min_valid_gen.is_none_or(|min| issued.user_revocation_gen.unwrap_or(0) < min)
+                    && issued.user_revocation_gen.unwrap_or(0) < min_valid_gen
             },
         );
         self.apply_local_invalidation(LocalInvalidation::All);

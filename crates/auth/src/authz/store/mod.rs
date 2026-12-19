@@ -599,15 +599,6 @@ impl AuthzStore {
         )
     }
 
-    pub fn list_policy_changes_since_epoch(
-        &self,
-        after_epoch: u64,
-        limit: usize,
-    ) -> Result<Vec<(String, u64)>> {
-        let rows = self.authz.list_since_epoch(after_epoch, limit)?;
-        Ok(rows.into_iter().map(|r| (r.key, r.epoch)).collect())
-    }
-
     fn list_prefixed<T: DeserializeOwned>(
         &self,
         store: &AuthTable,

@@ -211,11 +211,6 @@ impl CellDurableStore {
         }
     }
 
-    /// Persist a non-deduplicated SQS message record (Standard queue send or message metadata update).
-    pub fn put_message(&self, live: &LiveGeneration, msg: &StoredMessageRecord) -> SqsResult<()> {
-        self.put_message_ref(live, &StoredMessageRecordRef::from(msg))
-    }
-
     /// Zero-clone persistence of a borrowed SQS message record.
     pub fn put_message_ref(
         &self,
@@ -230,39 +225,12 @@ impl CellDurableStore {
         Ok(())
     }
 
-    /// Atomically commit `msg`, its FIFO deduplication record `drec` under `dkey`, and the
-    /// advanced FIFO group head `head` if and only if `msg_key` does not already exist, `dkey`
-    /// matches `expected_dedup_raw` (`None` = key must be absent, `Some(raw)` = exact CAS match
-    /// against an expired dedup record), and the group head still matches `head.expected_raw`.
-    /// The group head CAS makes durable commit order equal SequenceNumber order per group.
+    /// Zero-clone conditional commit of borrowed message and dedup records, with optional FIFO
+    /// group head CAS.
     ///
     /// Both standalone (`Store::commit_kv_ops_checked`) and replicated
     /// (`KvDurabilityPort::commit_conditional_kv_ops`) paths evaluate the exact same preconditions
-    /// in commit order.
-    ///
-    /// Returns `Ok(true)` when committed, or `Ok(false)` when either precondition failed
-    /// (leaving durable state completely unmodified).
-    pub fn put_message_with_dedup(
-        &self,
-        live: &LiveGeneration,
-        msg: &StoredMessageRecord,
-        dkey: &[u8],
-        drec: &StoredDedupRecord,
-        expected_dedup_raw: Option<&[u8]>,
-        head: &GroupHeadCas<'_>,
-    ) -> SqsResult<bool> {
-        self.put_message_with_dedup_ref(
-            live,
-            &StoredMessageRecordRef::from(msg),
-            dkey,
-            &StoredDedupRecordRef::from(drec),
-            expected_dedup_raw,
-            Some(head),
-        )
-    }
-
-    /// Zero-clone conditional commit of borrowed message and dedup records, with optional FIFO
-    /// group head CAS.
+    /// in commit order. Returns `Ok(true)` when committed, or `Ok(false)` when a precondition failed.
     pub fn put_message_with_dedup_ref(
         &self,
         live: &LiveGeneration,
@@ -408,15 +376,6 @@ impl CellDurableStore {
             &[],
             &[KvOp::Delete(&mkey)],
         )
-    }
-
-    pub fn get_message(
-        &self,
-        qhash: &[u8; 8],
-        cell: u16,
-        seq: u64,
-    ) -> SqsResult<Option<StoredMessageRecord>> {
-        Ok(self.get_message_raw(qhash, cell, seq)?.map(|(m, _)| m))
     }
 
     pub(crate) fn get_record_raw<T>(

@@ -69,18 +69,6 @@ impl ExtendedState {
         }
     }
 
-    pub fn statement_count(&self) -> usize {
-        self.statements.len()
-    }
-
-    pub fn portal_count(&self) -> usize {
-        self.portals.len()
-    }
-
-    pub fn portal_buffered_bytes(&self) -> usize {
-        self.portal_buffered_bytes
-    }
-
     pub fn parse(&mut self, name: String, sql: String, mut param_oids: Vec<u32>) -> RdbResult<()> {
         if param_oids.len() > MAX_POSITIONAL_PARAMS {
             return Err(RdbError::syntax(format!(

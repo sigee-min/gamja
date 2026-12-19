@@ -14,12 +14,12 @@ pub mod types;
 #[cfg(test)]
 mod denial_tests;
 
-pub use authorizer::{ActiveIssuerCheck, Authorizer, CredentialRevokedCheck};
+pub use authorizer::{Authorizer, CredentialRevokedCheck};
 pub use bootstrap::{
     AuthzManifest, BootstrapReport, ManifestNamespace, ManifestPolicy, ManifestResourcePolicy,
     ManifestRole, PolicyDocInput, apply_manifest, bootstrap_from_file,
 };
-pub use cache::{CachedEffectiveSet, EffectiveCacheKey, EffectiveSetCache};
+pub use cache::{EffectiveCacheKey, EffectiveSetCache};
 pub use contracts::authz::parse_json_or_yaml;
 pub use denial::{
     AccessDenialPage, AccessDenialStore, DEFAULT_DENIAL_PAGE_LIMIT,

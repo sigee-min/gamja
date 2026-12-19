@@ -6,7 +6,16 @@
 //! `--no-default-features --features <role>` so each deployment links only its own protocol
 //! crate and rejects any other role at startup.
 
-#[allow(unused_macros)]
+#[cfg(any(
+    feature = "function",
+    feature = "kvstore",
+    feature = "rdb",
+    feature = "registry",
+    feature = "s3",
+    feature = "sqs",
+    feature = "table",
+    feature = "webdav"
+))]
 macro_rules! impl_async_gateway {
     ($node:ty, $config:ty, $service:literal, $label:literal, $addr:ident, |$cfg:ident| $runtime:expr $(, |$this:ident| $exit:expr)? $(,)?) => {
         impl gateway_kit::AsyncGateway for $node {
@@ -47,7 +56,16 @@ macro_rules! impl_async_gateway {
         }
     };
 }
-#[allow(unused_imports)]
+#[cfg(any(
+    feature = "function",
+    feature = "kvstore",
+    feature = "rdb",
+    feature = "registry",
+    feature = "s3",
+    feature = "sqs",
+    feature = "table",
+    feature = "webdav"
+))]
 pub(crate) use impl_async_gateway;
 
 /// Bounded TCP accept/drain loop shared by protocol listeners (`pgwire`, `resp`).

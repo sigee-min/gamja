@@ -5,7 +5,7 @@ mod routes;
 mod store;
 pub(crate) mod verify;
 
-use crate::access_key::{ACCESS_KEY_LEN, AccessKey, AccessKeyKind};
+use crate::access_key::{AccessKey, AccessKeyKind};
 use crate::identity::{Identity, IdentityProvider};
 use contracts::authz::{CompiledPolicy, PolicyKind, compile_policy, validate_namespace};
 use model::{Error, Result};
@@ -14,8 +14,6 @@ use std::fmt;
 use zeroize::Zeroize;
 
 pub(crate) const STATIC_KEY_PREFIX: &str = "auth/v1/static/";
-pub const STATIC_ACCESS_KEY_PREFIX: &str = AccessKeyKind::Static.prefix();
-pub const STATIC_ACCESS_KEY_LEN: usize = ACCESS_KEY_LEN;
 pub const MAX_STATIC_KEY_NAME_BYTES: usize = 64;
 const MAX_STATIC_KEY_RAW_NAME_BYTES: usize = 128;
 pub const MAX_STATIC_KEY_DESCRIPTION_BYTES: usize = 512;

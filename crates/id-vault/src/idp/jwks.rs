@@ -458,26 +458,6 @@ pub fn verify_token_with_audience(
     })
 }
 
-/// Verify an ID assertion against the relying party's original authorization request.
-pub fn verify_id_token(
-    store: &VaultStore,
-    issuer: &str,
-    token: &str,
-    tenant: &str,
-    client_id: &str,
-    nonce: Option<&str>,
-) -> Result<OidcClaims> {
-    let claims = verify_token_with_audience(store, issuer, token, &[client_id])?;
-    if claims.token_use.as_deref() != Some(TOKEN_USE_ID)
-        || claims.tenant != tenant
-        || claims.nonce.as_deref() != nonce
-        || claims.auth_time.is_none()
-    {
-        return Err(Error::Unauthorized);
-    }
-    Ok(claims)
-}
-
 /// Verify a Vault-scoped bearer token (`aud == VAULT_BEARER_AUDIENCE`, `token_use == "vault"`).
 pub fn verify_vault_bearer_token(
     store: &VaultStore,

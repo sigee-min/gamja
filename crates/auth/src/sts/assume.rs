@@ -1,4 +1,4 @@
-//! SigV4-authenticated STS `AssumeRole` (with role chaining & trust checks) and `GetCallerIdentity`.
+//! SigV4-authenticated STS `AssumeRole` (with role chaining & trust checks).
 
 use super::{
     DEFAULT_ACCOUNT_ID, Issued, SigningSession, TemporaryCredentials, ValidatedAssumeRoleInput,
@@ -15,12 +15,11 @@ use http::HeaderMap;
 use model::{Error, Result, crypto::ct_eq};
 use std::collections::BTreeMap;
 
-const STS_SIGV4_REGION: &str = "us-east-1";
 const STS_SIGV4_CLOCK_SKEW_SECS: u64 = 300;
 /// Maximum allowed role-chaining depth (`chain_depth < 2`, yielding at most depth 2).
 pub const MAX_ROLE_CHAIN_DEPTH: u8 = 2;
 
-/// Detailed error returned by [`Authority::verify_sigv4_session_detailed`].
+/// Detailed error returned by SigV4 session verification.
 #[derive(Debug)]
 pub enum SigV4SessionError {
     SigV4(crate::sigv4::SigV4Error),
@@ -61,14 +60,6 @@ pub struct AssumedRoleCredentials {
     pub assumed_role_arn: String,
 }
 
-/// Caller metadata returned by `sts:GetCallerIdentity`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallerIdentity {
-    pub account_id: String,
-    pub arn: String,
-    pub user_id: String,
-}
-
 impl Authority {
     /// Verify a SigV4 request against any allowed AWS service(s) (`sts`, `secretsmanager`, `kms`, etc.)
     /// using the unified `_gamja.auth.sessions` (`ASIA...` STS + `AKIA...` static IAM keys) store.
@@ -80,31 +71,16 @@ impl Authority {
     ) -> Result<(String, SigningSession)> {
         let _permit = self.enter()?;
         let now_secs = self.authorizer.clock().now_secs();
-        self.verify_sigv4_session_at(request, region, allowed_services, now_secs)
-            .await
-    }
-
-    /// Verify a SigV4 request with explicit clock skew and timestamp, returning a typed
-    /// [`SigV4SessionError`] so stateless gateways can map exact AWS protocol errors without
-    /// duplicating credential/token/signature verification logic.
-    pub async fn verify_sigv4_session_detailed(
-        &self,
-        request: SigV4Request<'_>,
-        region: &str,
-        allowed_services: &[&str],
-        max_clock_skew_secs: u64,
-        now_secs: u64,
-    ) -> std::result::Result<(String, SigningSession), SigV4SessionError> {
-        let _permit = self.enter().map_err(SigV4SessionError::Backend)?;
         self.verify_sigv4_session_detailed_inner(
             request,
             region,
             allowed_services,
-            max_clock_skew_secs,
+            STS_SIGV4_CLOCK_SKEW_SECS,
             now_secs,
             VerificationFreshness::CachedDataPlane,
         )
         .await
+        .map_err(Error::from)
     }
 
     /// Verify a query-string presigned SigV4 request (e.g. AWS RDS `rds-db:connect` auth token)
@@ -356,35 +332,6 @@ impl Authority {
         validated.into_assumed_role_credentials(credentials)
     }
 
-    /// Authenticate a SigV4 `service="sts"` request and return the caller's identity metadata.
-    pub async fn get_caller_identity_sigv4(
-        &self,
-        request: SigV4Request<'_>,
-    ) -> Result<CallerIdentity> {
-        let _permit = self.enter()?;
-        let now = self.authorizer.clock().now_secs();
-        self.get_caller_identity_sigv4_at(request, now).await
-    }
-
-    pub(crate) async fn get_caller_identity_sigv4_at(
-        &self,
-        request: SigV4Request<'_>,
-        now_secs: u64,
-    ) -> Result<CallerIdentity> {
-        let (_, session) = self
-            .authenticate_sts_caller_at(
-                request,
-                contracts::iam_actions::sts::GET_CALLER_IDENTITY,
-                now_secs,
-            )
-            .await?;
-        Ok(CallerIdentity {
-            account_id: session.account_id().to_owned(),
-            arn: session.caller_identity_wire_arn()?,
-            user_id: session.user_id().to_owned(),
-        })
-    }
-
     pub(crate) async fn verify_sigv4_session_detailed_inner(
         &self,
         request: SigV4Request<'_>,
@@ -437,38 +384,6 @@ impl Authority {
             _ => return Err(SigV4SessionError::InvalidSecurityToken),
         }
         Ok(session)
-    }
-
-    async fn verify_sigv4_session_at(
-        &self,
-        request: SigV4Request<'_>,
-        region: &str,
-        allowed_services: &[&str],
-        now_secs: u64,
-    ) -> Result<(String, SigningSession)> {
-        self.verify_sigv4_session_detailed_inner(
-            request,
-            region,
-            allowed_services,
-            STS_SIGV4_CLOCK_SKEW_SECS,
-            now_secs,
-            VerificationFreshness::CachedDataPlane,
-        )
-        .await
-        .map_err(Error::from)
-    }
-
-    async fn authenticate_sts_caller_at(
-        &self,
-        request: SigV4Request<'_>,
-        action: &str,
-        now_secs: u64,
-    ) -> Result<(String, SigningSession)> {
-        let (access_key, session) = self
-            .verify_sigv4_session_at(request, STS_SIGV4_REGION, &["sts"], now_secs)
-            .await?;
-        session.check_quarantine(action)?;
-        Ok((access_key, session))
     }
 }
 

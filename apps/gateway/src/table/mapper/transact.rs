@@ -88,71 +88,68 @@ fn parse_transact_item(
         )
     };
 
+    let condition = cond_expr.map(|expression| ConditionExpr {
+        expression,
+        expr_attr_names: names.clone(),
+        expr_attr_values: values.clone(),
+    });
     let (bytes, action) = match kind.as_str() {
-        "ConditionCheck" | "Put" | "Update" | "Delete" => {
-            let condition = cond_expr.map(|expression| ConditionExpr {
-                expression,
-                expr_attr_names: names.clone(),
-                expr_attr_values: values.clone(),
-            });
-            match kind.as_str() {
-                "ConditionCheck" => (
-                    1024,
-                    TransactWriteAction::ConditionCheck {
-                        table_id: schema.id,
-                        key: req_key("ConditionCheck requires Key")?,
-                        condition: condition.ok_or_else(|| {
-                            DynamoError::validation("ConditionCheck requires ConditionExpression")
-                        })?,
-                    },
-                ),
-                "Put" => {
-                    let item =
-                        decode_item(inner_obj.get("Item").ok_or_else(|| {
-                            DynamoError::validation("Transact Put requires Item")
-                        })?)?;
-                    (
-                        estimate_item_bytes(&item),
-                        TransactWriteAction::Put {
-                            table_id: schema.id,
-                            item,
-                            condition,
-                        },
-                    )
-                }
-                "Update" => {
-                    let key = req_key("Transact Update requires Key")?;
-                    let expression = inner_obj
-                        .get("UpdateExpression")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            DynamoError::validation("Transact Update requires UpdateExpression")
-                        })?
-                        .to_owned();
-                    (
-                        1024,
-                        TransactWriteAction::Update {
-                            table_id: schema.id,
-                            key,
-                            update: UpdateExpr {
-                                expression,
-                                expr_attr_names: names,
-                                expr_attr_values: values,
-                            },
-                            condition,
-                        },
-                    )
-                }
-                _ => (
-                    1024,
-                    TransactWriteAction::Delete {
-                        table_id: schema.id,
-                        key: req_key("Transact Delete requires Key")?,
-                        condition,
-                    },
-                ),
-            }
+        "ConditionCheck" => (
+            1024,
+            TransactWriteAction::ConditionCheck {
+                table_id: schema.id,
+                key: req_key("ConditionCheck requires Key")?,
+                condition: condition.ok_or_else(|| {
+                    DynamoError::validation("ConditionCheck requires ConditionExpression")
+                })?,
+            },
+        ),
+        "Put" => {
+            let item = decode_item(
+                inner_obj
+                    .get("Item")
+                    .ok_or_else(|| DynamoError::validation("Transact Put requires Item"))?,
+            )?;
+            (
+                estimate_item_bytes(&item),
+                TransactWriteAction::Put {
+                    table_id: schema.id,
+                    item,
+                    condition,
+                },
+            )
         }
+        "Update" => {
+            let key = req_key("Transact Update requires Key")?;
+            let expression = inner_obj
+                .get("UpdateExpression")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DynamoError::validation("Transact Update requires UpdateExpression")
+                })?
+                .to_owned();
+            (
+                1024,
+                TransactWriteAction::Update {
+                    table_id: schema.id,
+                    key,
+                    update: UpdateExpr {
+                        expression,
+                        expr_attr_names: names,
+                        expr_attr_values: values,
+                    },
+                    condition,
+                },
+            )
+        }
+        "Delete" => (
+            1024,
+            TransactWriteAction::Delete {
+                table_id: schema.id,
+                key: req_key("Transact Delete requires Key")?,
+                condition,
+            },
+        ),
         other => {
             return Err(DynamoError::validation(format!(
                 "unsupported TransactItem '{other}'"

@@ -11,35 +11,13 @@ use crate::{
         },
         oauth::OidcIdp,
         password_guard::PasswordGuard,
-        types::{OAuthClientRecord, TokenResponse, UserRecord, UserStatus},
+        types::{OAuthClientRecord, TokenResponse, UserStatus},
     },
 };
 use auth::authz::{RoleRecord, pure_eval::mint_principal};
 use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
 use model::{Error, Result, time::now_secs};
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Duration};
-use transport::http_client::{
-    HttpClient, HttpClientConfig, HttpClientError, HttpRequest, Method, SsrfSafeResolver, TlsMode,
-};
-
-/// The directory change is committed regardless of webhook delivery.
-#[must_use]
-pub struct Suspension {
-    pub user: UserRecord,
-    pub notification: SuspensionNotification,
-}
-
-/// Safe to report without disclosing the URL, payload, response body or transport diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SuspensionNotification {
-    NotConfigured,
-    SetupFailed,
-    Delivered,
-    Rejected(u16),
-    /// The receiver may already have processed the event.
-    TimedOut,
-    TransportFailed,
-}
+use std::{collections::BTreeMap, net::IpAddr};
 
 /// Maximum age (seconds) for a "recent" interactive session required for sensitive account actions
 /// such as initiating or confirming email address changes.
@@ -370,68 +348,5 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         self.mint_client_credentials_token(tenant, client_id, &hash, scope)
-    }
-
-    /// Suspend user and dispatch outbound SCIM/revocation webhook if configured.
-    pub async fn suspend_user_and_notify(
-        &self,
-        tenant: &str,
-        user_id: &str,
-        webhook_url: Option<&str>,
-    ) -> Result<Suspension> {
-        let user = self
-            .dir
-            .set_user_status(tenant, user_id, UserStatus::Suspended)?;
-        self.audit.ok(tenant, "admin", "idp:SuspendUser", user_id)?;
-        let notification = match webhook_url {
-            None => SuspensionNotification::NotConfigured,
-            Some(url) => {
-                let outcome = self
-                    .send_suspension(tenant, user_id, url)
-                    .await
-                    .unwrap_or(SuspensionNotification::SetupFailed);
-                // Logging must never turn a committed suspension into a retryable failure.
-                use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "idp:SuspendUser webhook={outcome:?}");
-                outcome
-            }
-        };
-        Ok(Suspension { user, notification })
-    }
-
-    async fn send_suspension(
-        &self,
-        tenant: &str,
-        user_id: &str,
-        url: &str,
-    ) -> Result<SuspensionNotification> {
-        contracts::ssrf::validate_external_url(url, self.allow_loopback_webhooks)?;
-        let client = HttpClient::new(HttpClientConfig {
-            https_only: !self.allow_loopback_webhooks,
-            tls: TlsMode::WebPki,
-            connect_timeout: Duration::from_secs(3),
-            request_timeout: Duration::from_secs(5),
-            max_response_bytes: 64 * 1024,
-            resolver: Some(Arc::new(SsrfSafeResolver::new(
-                self.allow_loopback_webhooks,
-            ))),
-            ..HttpClientConfig::default()
-        })?;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "event": "user.suspended",
-            "tenant": tenant,
-            "user_id": user_id,
-            "active": false,
-        }))
-        .map_err(Error::backend)?;
-        let req = HttpRequest::new(Method::POST, url.to_owned())
-            .header("content-type", "application/json")?
-            .body(body);
-        Ok(match client.send(req).await {
-            Ok(resp) if resp.status.is_success() => SuspensionNotification::Delivered,
-            Ok(resp) => SuspensionNotification::Rejected(resp.status.as_u16()),
-            Err(HttpClientError::Timeout) => SuspensionNotification::TimedOut,
-            Err(_) => SuspensionNotification::TransportFailed,
-        })
     }
 }

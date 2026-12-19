@@ -213,19 +213,6 @@ impl CsrfOriginGuard {
         self.verify_origin(headers)
     }
 
-    /// Validate either `Origin` or `Referer` against `public_origin`.
-    pub fn verify_origin_or_referer(&self, headers: &HeaderMap) -> Result<()> {
-        if headers.contains_key("origin") {
-            return self.verify_origin(headers);
-        }
-        let referer = single_header(headers, "referer").ok_or(Error::Unauthorized)?;
-        let parsed = url::Url::parse(referer).map_err(|_| Error::Unauthorized)?;
-        if parsed.origin().ascii_serialization() != self.public_origin {
-            return Err(Error::Unauthorized);
-        }
-        Ok(())
-    }
-
     /// Verify `Origin == public_origin` when `method` is a state mutation.
     pub fn verify_mutation_origin(&self, method: &Method, headers: &HeaderMap) -> Result<()> {
         if Self::is_mutation_method(method) {

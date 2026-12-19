@@ -23,12 +23,6 @@ pub struct EffectiveCacheKey {
     pub resource_bucket: Option<String>,
 }
 
-/// Cached pre-indexed [`EffectiveSet`].
-#[derive(Clone, Debug)]
-pub struct CachedEffectiveSet {
-    pub set: Arc<EffectiveSet>,
-}
-
 #[derive(Clone)]
 pub(super) struct CachedAuthorization {
     pub set: Arc<EffectiveSet>,
@@ -59,15 +53,6 @@ impl EffectiveSetCache {
                 MIN_SUBCACHE_BYTES,
             ),
         }
-    }
-
-    pub fn get_effective(&self, key: &EffectiveCacheKey) -> Option<CachedEffectiveSet> {
-        self.authorization(key)
-            .map(|entry| CachedEffectiveSet { set: entry.set })
-    }
-
-    pub fn insert_effective(&self, key: EffectiveCacheKey, set: Arc<EffectiveSet>) {
-        self.insert_authorization(key, CachedAuthorization { set, owner: None });
     }
 
     pub(super) fn authorization(&self, key: &EffectiveCacheKey) -> Option<CachedAuthorization> {
