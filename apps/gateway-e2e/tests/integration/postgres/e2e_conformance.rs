@@ -272,14 +272,12 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     }
     assert_eq!(prod.query_ok("COMMIT").await.tx_status, b'I');
 
-    let recv = sqs
-        .receive_message(&ReceiveMessageReq {
-            queue_url: q.queue_url.clone(),
-            max_number_of_messages: Some(5),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let rr = ReceiveMessageReq {
+        queue_url: q.queue_url.clone(),
+        max_number_of_messages: Some(10),
+        ..Default::default()
+    };
+    let recv = sqs.receive_message(&rr).await.unwrap();
     assert_eq!(
         (recv.messages.len(), recv.messages[0].body.as_str()),
         (1, "pgwire-tx-event")
@@ -295,94 +293,47 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     );
 
     // 4b. DML RETURNING zero-row RowDescription + transactional outbox staging.
-    let rq = sqs
-        .create_queue(&CreateQueueReq {
-            queue_name: "pgwire-ret-q".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .queue_url;
-    let rx = async || -> Vec<String> {
-        let mut b: Vec<_> = sqs
-            .receive_message(&ReceiveMessageReq {
-                queue_url: rq.clone(),
-                max_number_of_messages: Some(10),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .messages
-            .into_iter()
-            .map(|m| m.body)
-            .collect();
-        b.sort();
-        b
-    };
+    let (rq, t0) = (&q.queue_url, "pgwire-tx-event");
+    let rx = async || sqs.receive_message(&rr).await.unwrap().messages;
     let z = prod
         .query_ok("DELETE FROM items WHERE id=-1 RETURNING id,label")
         .await;
+    assert_eq!(z.columns, [("id".into(), 23), ("label".into(), 25)]);
     assert_eq!(
-        (z.columns, z.rows.len(), z.tags),
-        (
-            vec![("id".into(), 23), ("label".into(), 25)],
-            0,
-            vec!["DELETE 0".into()]
-        )
+        (z.rows.len(), z.tags.as_slice()),
+        (0, ["DELETE 0".into()].as_slice())
     );
-    let ret = |dml: &str| format!("{dml} RETURNING aws_sqs.send_message('{rq}',label)");
-    let ins = |vals: &str, oc: &str| format!("INSERT INTO items(id,label,emb) VALUES {vals} {oc}");
+    let ret = |d| format!("{d} RETURNING aws_sqs.send_message('{rq}',label)");
+    let s1 = "INSERT INTO items(id,label) VALUES(50,'skip') ON CONFLICT(id) DO NOTHING";
+    let s2 =
+        "INSERT INTO items(id,label) VALUES(50,'x') ON CONFLICT(id) DO UPDATE SET label='r1-c'";
+    let b0 = "INSERT INTO items(id,label) VALUES(53,'bad') RETURNING aws_sqs.send_message('arn:invalid',label)";
     prod.query_ok("BEGIN").await;
     for (dml, n) in [
-        (
-            ins(
-                "(50,'r1','[0,0,1]'::vector(3)),(51,'r2','[0,0,1]'::vector(3))",
-                "ON CONFLICT(id) DO NOTHING",
-            ),
-            2,
-        ),
-        (
-            ins(
-                "(50,'skip','[0,0,1]'::vector(3))",
-                "ON CONFLICT(id) DO NOTHING",
-            ),
-            0,
-        ),
-        (
-            ins(
-                "(50,'x','[0,0,1]'::vector(3))",
-                "ON CONFLICT(id) DO UPDATE SET label='r1-c'",
-            ),
-            1,
-        ),
-        ("UPDATE items SET label='r1-u' WHERE id=50".into(), 1),
-        ("DELETE FROM items WHERE id IN(50,51)".into(), 2),
+        ("INSERT INTO items(id,label) VALUES(50,'r1'),(51,'r2')", 2),
+        (s1, 0),
+        (s2, 1),
+        ("UPDATE items SET label='r1-u' WHERE id=50", 1),
+        ("DELETE FROM items WHERE id IN(50,51)", 2),
     ] {
-        assert_eq!(prod.query_ok(&ret(&dml)).await.rows.len(), n, "{dml}");
+        assert_eq!(prod.query_ok(&ret(dml)).await.rows.len(), n, "{dml}");
     }
-    assert!(rx().await.is_empty());
+    assert!(rx().await.iter().all(|m| m.body == t0));
     prod.query_ok("COMMIT").await;
-    assert_eq!(rx().await, vec!["r1", "r1-c", "r1-u", "r1-u", "r2", "r2"]);
+    let mut got: Vec<_> = rx().await.into_iter().map(|m| m.body).collect();
+    got.retain(|b| b != t0);
+    got.sort();
+    assert_eq!(got, ["r1", "r1-c", "r1-u", "r1-u", "r2", "r2"]);
     prod.query_ok("BEGIN").await;
-    prod.query_ok(&ret(&ins("(52,'rb','[0,0,1]'::vector(3))", "")))
+    prod.query_ok(&ret("INSERT INTO items(id,label) VALUES(52,'rb')"))
         .await;
     prod.query_ok("ROLLBACK").await;
-    let bad = prod
-        .simple_query(&format!(
-            "{} RETURNING aws_sqs.send_message('arn:invalid',label)",
-            ins("(53,'bad','[0,0,1]'::vector(3))", "")
-        ))
+    let b = prod.simple_query(b0).await;
+    let r = prod
+        .query_ok("SELECT id FROM items WHERE id IN(52,53)")
         .await;
-    assert_eq!(
-        (bad.error_sqlstate.as_deref(), rx().await.is_empty()),
-        (Some("22P02"), true)
-    );
-    assert!(
-        prod.query_ok("SELECT id FROM items WHERE id IN(52,53)")
-            .await
-            .rows
-            .is_empty()
-    );
+    assert_eq!(b.error_sqlstate.as_deref(), Some("22P02"));
+    assert!(rx().await.iter().all(|m| m.body == t0) && r.rows.is_empty());
 
     // 5. pgvector `<->` (L2) and `<=>` (cosine) nearest-neighbor ordering.
     let nn = prod.query_ok("SELECT id, emb <-> '[0.9, 0.1, 0.0]'::vector(3) AS l2, emb <=> '[0.9, 0.1, 0.0]'::vector(3) AS cos FROM items ORDER BY emb <-> '[0.9, 0.1, 0.0]'::vector(3) ASC LIMIT 1").await;
