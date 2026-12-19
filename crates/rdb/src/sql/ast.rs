@@ -53,11 +53,13 @@ pub enum Statement {
         schema: Option<String>,
         name: String,
         if_exists: bool,
+        cascade: bool,
     },
     TruncateTable {
         schema: Option<String>,
         name: String,
         restart_identity: bool,
+        cascade: bool,
     },
     CreateIndex {
         name: String,

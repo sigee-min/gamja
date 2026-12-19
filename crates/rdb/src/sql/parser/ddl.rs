@@ -156,11 +156,15 @@ impl Parser {
         if self.consume_kw("TABLE") {
             let if_exists = self.parse_if_exists()?;
             let (schema, name) = self.parse_qualified_name()?;
-            let _ = self.consume_kw("CASCADE") || self.consume_kw("RESTRICT");
+            let cascade = self.consume_kw("CASCADE");
+            if !cascade {
+                let _ = self.consume_kw("RESTRICT");
+            }
             return Ok(Statement::DropTable {
                 schema,
                 name,
                 if_exists,
+                cascade,
             });
         }
         if self.consume_kw("INDEX") {
@@ -193,15 +197,24 @@ impl Parser {
         let _ = self.consume_kw("ONLY");
         let (schema, name) = self.parse_qualified_name()?;
         let mut restart_identity = false;
+        let mut cascade = false;
+        let mut seen_identity = false;
+        let mut seen_behavior = false;
         loop {
-            if self.consume_kw("RESTART") {
+            if !seen_identity && self.consume_kw("RESTART") {
                 self.expect_kw("IDENTITY")?;
                 restart_identity = true;
-            } else if self.consume_kw("CONTINUE") {
+                seen_identity = true;
+            } else if !seen_identity && self.consume_kw("CONTINUE") {
                 self.expect_kw("IDENTITY")?;
                 restart_identity = false;
-            } else if self.consume_kw("CASCADE") || self.consume_kw("RESTRICT") {
-                continue;
+                seen_identity = true;
+            } else if !seen_behavior && self.consume_kw("CASCADE") {
+                cascade = true;
+                seen_behavior = true;
+            } else if !seen_behavior && self.consume_kw("RESTRICT") {
+                cascade = false;
+                seen_behavior = true;
             } else {
                 break;
             }
@@ -210,6 +223,7 @@ impl Parser {
             schema,
             name,
             restart_identity,
+            cascade,
         })
     }
 

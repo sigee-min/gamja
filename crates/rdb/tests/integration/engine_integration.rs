@@ -3903,3 +3903,441 @@ async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
         1
     );
 }
+
+#[tokio::test]
+async fn drop_and_truncate_enforce_inbound_foreign_keys_across_reopen() {
+    use contracts::table::{AttributeValue, PutItemReq, platform_specs::rdb_platform_table_specs};
+    use rdb::catalog::{
+        TableConstraint,
+        codec::{CatalogRecord, encode_catalog_record},
+    };
+    use std::collections::BTreeMap;
+
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    let fk_names = |h: &RdbHarness, db_id: u32, schema: &str, table: &str| -> Vec<String> {
+        h.engine
+            .catalog()
+            .get_table(db_id, schema, table)
+            .unwrap()
+            .unwrap()
+            .constraints
+            .into_iter()
+            .filter_map(|c| match c {
+                TableConstraint::ForeignKey { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    };
+    let table_exists = |h: &RdbHarness, db_id: u32, schema: &str, table: &str| -> bool {
+        h.engine
+            .catalog()
+            .get_table(db_id, schema, table)
+            .unwrap()
+            .is_some()
+    };
+
+    // 1. Default and explicit RESTRICT reject DROP/TRUNCATE on populated AND empty children,
+    //    even with IF EXISTS and RESTART IDENTITY, preserving rows, index reads, FK metadata,
+    //    and sequence state before and after reopen.
+    for sql in [
+        "CREATE TABLE p (id SERIAL PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE INDEX idx_p_label ON p (label)",
+        "INSERT INTO p (label) VALUES ('one'), ('two')",
+        "CREATE TABLE c_pop (id INT PRIMARY KEY, pid INT REFERENCES p(id))",
+        "INSERT INTO c_pop (id, pid) VALUES (10, 1)",
+        "CREATE TABLE p_empty (id SERIAL PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE INDEX idx_pe_label ON p_empty (label)",
+        "INSERT INTO p_empty (label) VALUES ('e1')",
+        "CREATE TABLE c_empty (id INT PRIMARY KEY, pid INT REFERENCES p_empty(id))",
+        // Renamed parent + cross-schema child referencing public.p_ren.
+        "CREATE TABLE p_orig (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        "CREATE INDEX idx_pr_label ON p_orig (label)",
+        "INSERT INTO p_orig (id, label) VALUES (1, 'r1')",
+        "CREATE SCHEMA alt",
+        "CREATE TABLE alt.c_cross (id INT PRIMARY KEY, pid INT REFERENCES p_orig(id))",
+        "INSERT INTO alt.c_cross (id, pid) VALUES (1, 1)",
+        // Cross-schema parent referenced from public.
+        "CREATE TABLE alt.p_x (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        "INSERT INTO alt.p_x (id, label) VALUES (5, 'x1')",
+        "CREATE TABLE c_from_pub (id INT PRIMARY KEY, pid INT REFERENCES alt.p_x(id))",
+        // Self-only, unrelated, and unreferenced serial tables.
+        "CREATE TABLE self_t (id SERIAL PRIMARY KEY, parent_id INT REFERENCES self_t(id))",
+        "INSERT INTO self_t (parent_id) VALUES (NULL), (1)",
+        "CREATE TABLE unrelated (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        "INSERT INTO unrelated (id, label) VALUES (1, 'u1')",
+        "CREATE TABLE seq_ctrl (id SERIAL PRIMARY KEY, label TEXT NOT NULL)",
+        "INSERT INTO seq_ctrl (label) VALUES ('a'), ('b')",
+    ] {
+        h.exec(&s, sql).await;
+    }
+    h.exec(&s, "ALTER TABLE p_orig RENAME TO p_ren").await;
+    let db = h
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap();
+
+    let p_fks_before = fk_names(&h, db.db_id, "public", "c_pop");
+    let pe_fks_before = fk_names(&h, db.db_id, "public", "c_empty");
+    let pr_fks_before = fk_names(&h, db.db_id, "alt", "c_cross");
+    let px_fks_before = fk_names(&h, db.db_id, "public", "c_from_pub");
+    assert!(!p_fks_before.is_empty());
+    assert!(!pe_fks_before.is_empty());
+    assert!(!pr_fks_before.is_empty());
+    assert!(!px_fks_before.is_empty());
+
+    // Reject DROP TABLE (default, RESTRICT, IF EXISTS).
+    for drop_sql in [
+        "DROP TABLE p",
+        "DROP TABLE p RESTRICT",
+        "DROP TABLE IF EXISTS p",
+        "DROP TABLE IF EXISTS p RESTRICT",
+        "DROP TABLE p_empty",
+        "DROP TABLE p_empty RESTRICT",
+        "DROP TABLE p_ren",
+        "DROP TABLE p_ren RESTRICT",
+        "DROP TABLE alt.p_x",
+        "DROP TABLE alt.p_x RESTRICT",
+    ] {
+        let e = h.err(&s, drop_sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::DependentObjectsStillExist, "2BP01"),
+            "expected 2BP01 for: {drop_sql}"
+        );
+    }
+
+    // Reject TRUNCATE TABLE (default, RESTRICT, CASCADE, RESTART IDENTITY).
+    for trunc_sql in [
+        "TRUNCATE TABLE p",
+        "TRUNCATE TABLE p RESTRICT",
+        "TRUNCATE TABLE p CASCADE",
+        "TRUNCATE TABLE p RESTART IDENTITY",
+        "TRUNCATE TABLE p RESTART IDENTITY RESTRICT",
+        "TRUNCATE TABLE p RESTART IDENTITY CASCADE",
+        "TRUNCATE TABLE p_empty",
+        "TRUNCATE TABLE p_empty RESTRICT",
+        "TRUNCATE TABLE p_empty CASCADE",
+        "TRUNCATE TABLE p_ren",
+        "TRUNCATE TABLE p_ren RESTRICT",
+        "TRUNCATE TABLE p_ren CASCADE",
+        "TRUNCATE TABLE alt.p_x",
+        "TRUNCATE TABLE alt.p_x RESTRICT",
+        "TRUNCATE TABLE alt.p_x CASCADE",
+    ] {
+        let e = h.err(&s, trunc_sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::FeatureNotSupported, "0A000"),
+            "expected 0A000 for: {trunc_sql}"
+        );
+    }
+
+    // Contradictory options must fail syntax validation.
+    for bad_syntax in [
+        "DROP TABLE p RESTRICT CASCADE",
+        "DROP TABLE p CASCADE RESTRICT",
+        "TRUNCATE TABLE p CASCADE RESTRICT",
+        "TRUNCATE TABLE p RESTRICT CASCADE",
+        "TRUNCATE TABLE p RESTART IDENTITY CONTINUE IDENTITY",
+    ] {
+        assert_eq!(
+            h.err(&s, bad_syntax).await.code,
+            RdbErrorCode::SyntaxError,
+            "expected syntax error for: {bad_syntax}"
+        );
+    }
+
+    // Verify zero mutation before AND after reopen.
+    let assert_rejected_intact = async |h: &RdbHarness| {
+        assert_eq!(
+            h.exec(&s, "SELECT id, label FROM p ORDER BY id")
+                .await
+                .rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![I4(1), t("one")], vec![I4(2), t("two")]]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id FROM p WHERE label = 'two'")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(2)]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id, pid FROM c_pop ORDER BY id")
+                .await
+                .rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![I4(10), I4(1)]]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id FROM p_empty WHERE label = 'e1'")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id FROM p_ren WHERE label = 'r1'")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id, pid FROM alt.c_cross").await.rows[0].values,
+            vec![I4(1), I4(1)]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id, label FROM alt.p_x").await.rows[0].values,
+            vec![I4(5), t("x1")]
+        );
+        assert_eq!(fk_names(h, db.db_id, "public", "c_pop"), p_fks_before);
+        assert_eq!(fk_names(h, db.db_id, "public", "c_empty"), pe_fks_before);
+        assert_eq!(fk_names(h, db.db_id, "alt", "c_cross"), pr_fks_before);
+        assert_eq!(fk_names(h, db.db_id, "public", "c_from_pub"), px_fks_before);
+    };
+    assert_rejected_intact(&h).await;
+    let h = h.reopen();
+    assert_rejected_intact(&h).await;
+
+    // Verify RESTART IDENTITY sequence was NOT reset after rejected TRUNCATE.
+    let next_p = h
+        .exec(&s, "INSERT INTO p (label) VALUES ('three') RETURNING id")
+        .await;
+    assert_eq!(next_p.rows[0].values, vec![I4(3)]);
+    let next_pe = h
+        .exec(&s, "INSERT INTO p_empty (label) VALUES ('e2') RETURNING id")
+        .await;
+    assert_eq!(next_pe.rows[0].values, vec![I4(2)]);
+
+    // 2. Controls: IF EXISTS missing, self-only ref, unrelated table, identity options.
+    for ok_sql in [
+        "DROP TABLE IF EXISTS missing_tbl",
+        "DROP TABLE IF EXISTS missing_tbl RESTRICT",
+        "DROP TABLE IF EXISTS missing_tbl CASCADE",
+        "TRUNCATE TABLE unrelated",
+        "DROP TABLE unrelated",
+        "TRUNCATE TABLE seq_ctrl CONTINUE IDENTITY",
+        "TRUNCATE TABLE seq_ctrl RESTART IDENTITY",
+        "TRUNCATE TABLE self_t RESTRICT",
+    ] {
+        h.exec(&s, ok_sql).await;
+    }
+    let after_restart = h
+        .exec(
+            &s,
+            "INSERT INTO seq_ctrl (label) VALUES ('fresh') RETURNING id",
+        )
+        .await;
+    assert_eq!(after_restart.rows[0].values, vec![I4(1)]);
+    assert_eq!(h.exec(&s, "SELECT id FROM self_t").await.rows.len(), 0);
+    h.exec(&s, "DROP TABLE self_t RESTRICT").await;
+    assert!(!table_exists(&h, db.db_id, "public", "self_t"));
+
+    // 3. Simulated concurrent catalog update (stale cached payload) causes DROP TABLE CASCADE
+    //    to fail 40001 with ZERO reclamation or dependent FK removal.
+    let expected_ver = {
+        let mut bumped = h
+            .engine
+            .catalog()
+            .get_table(db.db_id, "public", "p")
+            .unwrap()
+            .unwrap();
+        bumped.schema_version = bumped.schema_version.saturating_add(10);
+        let expected_ver = bumped.schema_version;
+        let platform = crate::support::new_platform_client(&h.store, &h.slab);
+        let tables_tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[3];
+        let payload = encode_catalog_record(&CatalogRecord::Table(bumped)).unwrap();
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(db.db_id.to_string()));
+        item.insert("table_key".into(), AttributeValue::S("public.p".into()));
+        item.insert("payload".into(), AttributeValue::B(payload));
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tables_tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+        expected_ver
+    };
+    let cas_err = h.err(&s, "DROP TABLE p CASCADE").await;
+    assert_eq!(
+        (cas_err.code, cas_err.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    let h = h.reopen();
+    assert_eq!(
+        h.engine
+            .catalog()
+            .get_table(db.db_id, "public", "p")
+            .unwrap()
+            .unwrap()
+            .schema_version,
+        expected_ver
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE label = 'three'")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(3)]
+    );
+    assert_eq!(fk_names(&h, db.db_id, "public", "c_pop"), p_fks_before);
+
+    // 4. Explicit DROP TABLE CASCADE drops parent & its indexes, removes only dependent FK
+    //    constraints referencing that parent, retains child tables & rows, and survives reopen.
+    h.exec(&s, "DROP TABLE p_ren CASCADE").await;
+    assert!(!table_exists(&h, db.db_id, "public", "p_ren"));
+    assert!(
+        h.exec(
+            &s,
+            "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'idx_pr_label'"
+        )
+        .await
+        .rows
+        .is_empty(),
+        "dropped parent index must be removed from pg_class"
+    );
+    assert!(table_exists(&h, db.db_id, "alt", "c_cross"));
+    assert!(fk_names(&h, db.db_id, "alt", "c_cross").is_empty());
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM alt.c_cross").await.rows[0].values,
+        vec![I4(1), I4(1)]
+    );
+    // Recreating old name does not hijack former child.
+    h.exec(&s, "CREATE TABLE p_ren (id INT PRIMARY KEY)").await;
+    h.exec(&s, "INSERT INTO alt.c_cross (id, pid) VALUES (2, 999)")
+        .await;
+
+    // Multi-FK child referencing both p and alt.p_x: dropping alt.p_x CASCADE preserves FK to p.
+    h.exec(
+        &s,
+        "CREATE TABLE multi_c (id INT PRIMARY KEY, pid INT REFERENCES p(id), xid INT REFERENCES alt.p_x(id))",
+    )
+    .await;
+    h.exec(&s, "DROP TABLE alt.p_x CASCADE").await;
+    let multi_meta = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "multi_c")
+        .unwrap()
+        .unwrap();
+    assert_eq!(multi_meta.constraints.len(), 1);
+    assert!(matches!(
+        &multi_meta.constraints[0],
+        TableConstraint::ForeignKey {
+            ref_schema,
+            ref_table,
+            ..
+        } if ref_schema.eq_ignore_ascii_case("public") && ref_table.eq_ignore_ascii_case("p")
+    ));
+
+    // Concurrent TRUNCATE TABLE p vs DROP TABLE c_pop: multi_c still references p so TRUNCATE
+    // must reject with 0A000 and never partially mutate p or c_pop's drop.
+    let e1 = h.engine.clone();
+    let e2 = h.engine.clone();
+    let s1 = s.clone();
+    let s2 = s.clone();
+    let t1 = tokio::spawn(async move { e1.execute_statement(&s1, "TRUNCATE TABLE p", &[]).await });
+    let t2 = tokio::spawn(async move { e2.execute_statement(&s2, "DROP TABLE c_pop", &[]).await });
+    let (r1, r2) = tokio::join!(t1, t2);
+    assert_eq!(
+        r1.unwrap().unwrap_err().code,
+        RdbErrorCode::FeatureNotSupported
+    );
+    assert!(r2.unwrap().is_ok());
+
+    // Live dependency bypass check: a child inserted directly into _gamja.rdb.tables without
+    // bumping schema_epoch must still block DROP/TRUNCATE on an otherwise unreferenced parent.
+    h.exec(&s, "CREATE TABLE live_p (id INT PRIMARY KEY)").await;
+    h.exec(&s, "INSERT INTO live_p (id) VALUES (1)").await;
+    {
+        let mut fake_child = h
+            .engine
+            .catalog()
+            .get_table(db.db_id, "public", "live_p")
+            .unwrap()
+            .unwrap();
+        fake_child.table_oid = fake_child.table_oid.saturating_add(500);
+        fake_child.name = "live_c_direct".into();
+        fake_child.constraints.push(TableConstraint::ForeignKey {
+            name: "fk_live_direct".into(),
+            columns: vec!["id".into()],
+            ref_schema: "public".into(),
+            ref_table: "live_p".into(),
+            ref_columns: vec!["id".into()],
+        });
+        let platform = crate::support::new_platform_client(&h.store, &h.slab);
+        let tables_tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[3];
+        let payload = encode_catalog_record(&CatalogRecord::Table(fake_child)).unwrap();
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(db.db_id.to_string()));
+        item.insert(
+            "table_key".into(),
+            AttributeValue::S("public.live_c_direct".into()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tables_tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        h.err(&s, "DROP TABLE live_p").await.code,
+        RdbErrorCode::DependentObjectsStillExist
+    );
+    assert_eq!(
+        h.err(&s, "TRUNCATE TABLE live_p").await.code,
+        RdbErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM live_p").await.rows[0].values,
+        vec![I4(1)]
+    );
+
+    let h = h.reopen();
+    assert!(!table_exists(&h, db.db_id, "public", "c_pop"));
+    assert!(!table_exists(&h, db.db_id, "alt", "p_x"));
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM alt.c_cross ORDER BY id")
+            .await
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(1), I4(1)], vec![I4(2), I4(999)]]
+    );
+    // p still has multi_c referencing it, so TRUNCATE p stays rejected after reopen.
+    assert_eq!(
+        h.err(&s, "TRUNCATE TABLE p").await.code,
+        RdbErrorCode::FeatureNotSupported
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE label = 'one'")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(1)]
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM live_p").await.rows[0].values,
+        vec![I4(1)]
+    );
+}
