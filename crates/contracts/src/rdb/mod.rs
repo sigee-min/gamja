@@ -16,8 +16,11 @@ pub use codec::{
     rdb_row_values_iter_encoded_bytes,
 };
 pub use data_api::{
-    AwsArrayValue, AwsField, BatchExecuteStatementResponse, BeginTransactionResponse,
-    RollbackTransactionRequest, RollbackTransactionResponse, SqlParameter, UpdateResult,
+    AMZN_ERROR_TYPE, AwsArrayValue, AwsField, BatchExecuteStatementRequest,
+    BatchExecuteStatementResponse, BeginTransactionRequest, BeginTransactionResponse,
+    ColumnMetadata, CommitTransactionRequest, CommitTransactionResponse, DataApiErrorKind,
+    ExecuteStatementRequest, ExecuteStatementResponse, RollbackTransactionRequest,
+    RollbackTransactionResponse, SqlParameter, UpdateResult, parse_sqlstate_prefix,
 };
 pub use error::{RdbError, RdbErrorCode, RdbResult};
 pub use ports::{RdbFuture, RdbPort};

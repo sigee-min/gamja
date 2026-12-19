@@ -1,8 +1,162 @@
-//! Canonical AWS `RDSDataService` `Field`, `ArrayValue`, and `SqlParameter` wire types
+//! Canonical AWS `RDSDataService` wire payloads, error taxonomy, and `Field` codec
 //! with single-authority union validation and base64 decoding.
 
+use super::error::RdbErrorCode;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize, ser::SerializeMap};
+
+/// Canonical AWS `x-amzn-errortype` HTTP header name.
+pub const AMZN_ERROR_TYPE: &str = "x-amzn-errortype";
+
+macro_rules! data_api_error_kinds {
+    ($($variant:ident => $status:literal),+ $(,)?) => {
+        /// Canonical AWS RDS Data API error exception names (`x-amzn-errortype`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum DataApiErrorKind { $($variant,)+ }
+
+        impl DataApiErrorKind {
+            pub const fn aws_type(self) -> &'static str {
+                match self { $(Self::$variant => stringify!($variant),)+ }
+            }
+
+            pub fn from_aws_type(raw: &str) -> Option<Self> {
+                match raw { $(stringify!($variant) => Some(Self::$variant),)+ _ => None }
+            }
+
+            pub const fn http_status(self) -> u16 {
+                match self { $(Self::$variant => $status,)+ }
+            }
+        }
+    };
+}
+
+data_api_error_kinds! {
+    BadRequestException => 400,
+    AccessDeniedException => 403,
+    NotFoundException => 404,
+    ThrottlingException => 429,
+    StatementTimeoutException => 400,
+    DatabaseErrorException => 400,
+    InternalServerErrorException => 500,
+}
+
+/// Extract a leading `[SQLSTATE]` prefix emitted by [`super::RdbError`]'s `Display` format.
+pub fn parse_sqlstate_prefix(message: &str) -> Option<RdbErrorCode> {
+    let (code, _) = message.strip_prefix('[')?.split_once(']')?;
+    RdbErrorCode::from_sqlstate(code)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `POST /Execute` (`ExecuteStatement`) request payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecuteStatementRequest {
+    pub resource_arn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_arn: Option<String>,
+    pub sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<SqlParameter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_result_metadata: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_after_timeout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_records_as: Option<String>,
+}
+
+/// Official AWS `ColumnMetadata` entry (tolerant of omitted optional fields on read).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ColumnMetadata {
+    pub name: String,
+    pub label: String,
+    pub type_name: String,
+    #[serde(rename = "type")]
+    pub jdbc_type: i32,
+    pub nullable: i32,
+    pub array_base_column_type: i32,
+    pub is_auto_increment: bool,
+    pub is_case_sensitive: bool,
+    pub is_currency: bool,
+    pub is_signed: bool,
+    pub precision: i32,
+    pub scale: i32,
+    pub schema_name: String,
+    pub table_name: String,
+}
+
+/// `POST /Execute` (`ExecuteStatement`) response payload.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExecuteStatementResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column_metadata: Option<Vec<ColumnMetadata>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records: Option<Vec<Vec<AwsField>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatted_records: Option<String>,
+    pub number_of_records_updated: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated_fields: Option<Vec<AwsField>>,
+}
+
+/// `POST /BatchExecute` (`BatchExecuteStatement`) request payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchExecuteStatementRequest {
+    pub resource_arn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_arn: Option<String>,
+    pub sql: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameter_sets: Vec<Vec<SqlParameter>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<String>,
+}
+
+/// `POST /BeginTransaction` request payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeginTransactionRequest {
+    pub resource_arn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+}
+
+/// `POST /CommitTransaction` request payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitTransactionRequest {
+    pub resource_arn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_arn: Option<String>,
+    pub transaction_id: String,
+}
+
+/// `POST /CommitTransaction` response payload.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitTransactionResponse {
+    pub transaction_status: String,
+}
 
 /// Official AWS RDS Data API `Field` tagged JSON union.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
