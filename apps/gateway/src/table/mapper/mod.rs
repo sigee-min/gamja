@@ -488,7 +488,7 @@ pub(crate) fn map_table_error(
     table_id: TableId,
     err: model::Error,
 ) -> DynamoError {
-    if transport::PooledTableClient::is_schema_stale_error(&err) {
+    if contracts::table::is_schema_stale_error(&err) {
         executor.invalidate_table(table_id);
     }
     DynamoErrorMapper::from_model_error(err)

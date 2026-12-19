@@ -382,13 +382,12 @@ pub(super) fn exec_rpc_request(
                         let schema = dir.get_table_schema(*tid)?;
                         let actual = schema.incarnation_fingerprint();
                         if actual != *expected {
-                            return Err(Error::Conflict(
-                            format!(
-                                "table '{}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
-                                schema.name, tid.0
-                            )
-                            .into(),
-                        ));
+                            return Err(contracts::table::schema_incarnation_mismatch(
+                                &schema.name,
+                                *tid,
+                                *expected,
+                                actual,
+                            ));
                         }
                     }
                 }

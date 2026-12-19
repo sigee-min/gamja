@@ -5,7 +5,7 @@ pub use super::number::{
     encode_canonical_number,
 };
 use super::{
-    ensure, invalid,
+    ITEM_MISSING_PARTITION_KEY, ITEM_MISSING_SORT_KEY, ensure, invalid,
     order_key::encode_escaped_bytes,
     schema::{AttributeType, KeySchema},
 };
@@ -449,13 +449,13 @@ impl TableKey {
     pub fn from_item(item: &Item, schema: &KeySchema) -> Result<Self> {
         let pk_val = item
             .get(&schema.partition_key.name)
-            .ok_or(Error::InvalidArgument("item missing partition key".into()))?;
+            .ok_or(invalid(ITEM_MISSING_PARTITION_KEY))?;
         let pk = pk_val.as_key_scalar(schema.partition_key.kind)?;
         let sk = match &schema.sort_key {
             Some(sk_attr) => {
                 let sk_val = item
                     .get(&sk_attr.name)
-                    .ok_or(Error::InvalidArgument("item missing sort key".into()))?;
+                    .ok_or(invalid(ITEM_MISSING_SORT_KEY))?;
                 Some(sk_val.as_key_scalar(sk_attr.kind)?)
             }
             None => None,

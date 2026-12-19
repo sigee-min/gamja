@@ -198,3 +198,110 @@ pub use tkv1::{
     OwnedTableKvOp, TKV1_OP_DELETE, TKV1_OP_PUT, TableKvOp, Tkv1Limits, decode_tkv1_ops,
     decode_tkv1_owned, decode_tkv1_with, encode_tkv1_ops, encode_tkv1_owned, is_auto_rag_kv_key,
 };
+
+pub const ITEM_MISSING_PARTITION_KEY: &str = "item missing partition key";
+pub const ITEM_MISSING_SORT_KEY: &str = "item missing sort key";
+pub const UNEXPECTED_SORT_KEY: &str = "sort key provided for table without sort key";
+pub const MISSING_SORT_KEY: &str = "missing sort key for table with sort key schema";
+pub const VECTOR_INDEX_NOT_FOUND: &str = "vector index not found in table";
+pub const SPARSE_INDEX_NOT_FOUND: &str = "sparse index not found in table";
+pub const MULTI_VECTOR_INDEX_NOT_FOUND: &str = "multi-vector index not found in table";
+
+/// Canonical `Error::Conflict` for a schema incarnation fence mismatch.
+pub fn schema_incarnation_mismatch(
+    name: &str,
+    id: TableId,
+    expected: u64,
+    actual: u64,
+) -> model::Error {
+    model::Error::Conflict(
+        format!(
+            "table '{name}' ({id}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}"
+        )
+        .into(),
+    )
+}
+
+/// Returns `true` when `err` indicates the caller's cached table schema or directory is stale.
+pub fn is_schema_stale_error(err: &model::Error) -> bool {
+    match err {
+        model::Error::NotFound => true,
+        model::Error::InvalidArgument(msg) => {
+            msg.contains("does not match table schema")
+                || msg.contains(UNEXPECTED_SORT_KEY)
+                || msg.contains(MISSING_SORT_KEY)
+                || msg.contains(ITEM_MISSING_PARTITION_KEY)
+                || msg.contains(ITEM_MISSING_SORT_KEY)
+                || msg.contains("index not found in table")
+                || (msg.contains("schema") && msg.contains("mismatch"))
+        }
+        model::Error::Conflict(msg) => msg.contains("schema") && msg.contains("mismatch"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod schema_drift_tests {
+    use super::*;
+    use model::Error::{Conflict, Corruption, InvalidArgument, NotFound, OutcomeUnknown};
+
+    #[test]
+    fn schema_stale_predicate_matches_main() {
+        let (inv, con) = (
+            |s: &'static str| InvalidArgument(s.into()),
+            |s: &'static str| Conflict(s.into()),
+        );
+        for (actual, wire) in [
+            (ITEM_MISSING_PARTITION_KEY, "item missing partition key"),
+            (ITEM_MISSING_SORT_KEY, "item missing sort key"),
+            (
+                UNEXPECTED_SORT_KEY,
+                "sort key provided for table without sort key",
+            ),
+            (
+                MISSING_SORT_KEY,
+                "missing sort key for table with sort key schema",
+            ),
+            (VECTOR_INDEX_NOT_FOUND, "vector index not found in table"),
+            (SPARSE_INDEX_NOT_FOUND, "sparse index not found in table"),
+            (
+                MULTI_VECTOR_INDEX_NOT_FOUND,
+                "multi-vector index not found in table",
+            ),
+        ] {
+            assert_eq!(actual, wire);
+            assert!(is_schema_stale_error(&inv(actual)));
+        }
+        let inc = schema_incarnation_mismatch("orders", TableId(7), 1, 2);
+        assert_eq!(
+            inc.to_string(),
+            "conflict: table 'orders' (7) schema mismatch: expected incarnation 0x0000000000000001, got 0x0000000000000002",
+        );
+        for (err, expected) in [
+            // Positive: one row per predicate branch beyond exact constants above.
+            (NotFound, true),
+            (inc, true),
+            (
+                inv("tuple value count does not match table schema column count"),
+                true,
+            ),
+            (inv("wrapped: item missing partition key"), true),
+            (inv("custom index not found in table"), true),
+            (inv("invalid authz manifest schema: version mismatch"), true),
+            (con("control-plane schema epoch mismatch"), true),
+            // Negative: wrong variant or incomplete match.
+            (
+                con("table 'orders' (7) is not in the authorized schema fence set"),
+                false,
+            ),
+            (con("key mismatch"), false),
+            (con(ITEM_MISSING_PARTITION_KEY), false),
+            (inv("schema updated without conflict"), false),
+            (inv("key mismatch"), false),
+            (OutcomeUnknown("timeout".into()), false),
+            (Corruption("corrupt".into()), false),
+        ] {
+            assert_eq!(is_schema_stale_error(&err), expected, "err={err:?}");
+        }
+    }
+}

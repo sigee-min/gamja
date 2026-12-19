@@ -27,7 +27,7 @@ use crate::{
 };
 use contracts::table::{
     AttributeType, AttributeValue, GlobalSecondaryIndex, Item, KeyScalar, LocalSecondaryIndex,
-    PartitionId, Projection, TableId, TableKey, TableSchema,
+    MISSING_SORT_KEY, PartitionId, Projection, TableId, TableKey, TableSchema, UNEXPECTED_SORT_KEY,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -510,12 +510,8 @@ pub fn validate_key_against_schema(
     match (&key.sk, &schema.sort_key) {
         (Some(sk), Some(expected)) if sk.kind() == expected.kind => Ok(()),
         (None, None) => Ok(()),
-        (Some(_), None) => Err(Error::InvalidArgument(
-            "sort key provided for table without sort key".into(),
-        )),
-        (None, Some(_)) => Err(Error::InvalidArgument(
-            "missing sort key for table with sort key schema".into(),
-        )),
+        (Some(_), None) => Err(Error::InvalidArgument(UNEXPECTED_SORT_KEY.into())),
+        (None, Some(_)) => Err(Error::InvalidArgument(MISSING_SORT_KEY.into())),
         (Some(_), Some(_)) => Err(Error::InvalidArgument(
             "sort key scalar type does not match table schema".into(),
         )),

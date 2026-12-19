@@ -384,12 +384,11 @@ impl TableEngine {
         };
         let actual = schema.incarnation_fingerprint();
         if actual != *expected {
-            return Err(Error::Conflict(
-                format!(
-                    "table '{}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
-                    schema.name, schema.id.0
-                )
-                .into(),
+            return Err(contracts::table::schema_incarnation_mismatch(
+                &schema.name,
+                schema.id,
+                *expected,
+                actual,
             ));
         }
         Ok(())
