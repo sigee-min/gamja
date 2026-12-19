@@ -431,7 +431,7 @@ mod tests {
         AttributeType, KeyAttribute, KeySchema, PartitionDirectorySnapshot, PartitionId,
         PartitionRange, ProvisionedThroughput, TableOwnership,
     };
-    use contracts::test_support::MemTable;
+    use contracts_test_support::MemTable;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
