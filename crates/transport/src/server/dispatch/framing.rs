@@ -89,6 +89,7 @@ impl RpcRequest {
         self.peer.as_deref()
     }
 
+    #[cfg(feature = "object")]
     pub(crate) fn body(&self) -> &InboundBody {
         &self.body
     }

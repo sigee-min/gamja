@@ -3,7 +3,7 @@
 mod admit;
 mod stream;
 
-#[cfg(any(feature = "table", feature = "block"))]
+#[cfg(feature = "table")]
 pub(super) use admit::prepare_message_bounded;
 #[cfg(feature = "block")]
 pub(super) use admit::prepare_message_class;

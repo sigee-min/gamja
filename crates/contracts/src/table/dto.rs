@@ -10,7 +10,7 @@ use super::{
     schema::{MAX_VECTOR_DIMENSION, PartitionId, TableId, validate_dynamo_identifier},
 };
 use crate::{binary_serde::skip_none_in_human_readable as skip_none, serde_defaults::default_true};
-use model::{Error, Result};
+use model::Result;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -40,7 +40,7 @@ impl TransactId {
     #[cfg(feature = "object")]
     pub fn random() -> Result<Self> {
         let mut raw = [0u8; 16];
-        getrandom::fill(&mut raw).map_err(Error::backend)?;
+        getrandom::fill(&mut raw).map_err(model::Error::backend)?;
         if raw == [0; 16] {
             raw[0] = 1;
         }

@@ -14,6 +14,7 @@ impl super::PoolState {
 
 impl AgentPool {
     /// Discovery contacts only. A ready leader may never have hosted the table.
+    #[cfg(feature = "table")]
     pub(crate) fn platform_metadata_candidates(&self) -> Result<Vec<AgentEndpoint>> {
         let state = self.inner.state.load();
         if !state.group_topology_active {
@@ -29,6 +30,7 @@ impl AgentPool {
     }
 
     /// Resolve only an explicitly mapped, ready leader.
+    #[cfg(feature = "table")]
     pub(crate) fn platform_endpoint(&self, group: ReplicaGroupId) -> Result<AgentEndpoint> {
         let state = self.inner.state.load();
         if !state.group_topology_active && state.endpoints.len() == 1 {
@@ -65,6 +67,7 @@ impl AgentPool {
 
     /// Stable across leader changes and unavailable groups. Never elect a
     /// different decision store just because the current leader is down.
+    #[cfg(feature = "table")]
     pub(crate) fn decision_endpoint(&self, group: Option<ReplicaGroupId>) -> Result<AgentEndpoint> {
         let state = self.inner.state.load();
         if !state.group_topology_active && state.endpoints.len() == 1 {
