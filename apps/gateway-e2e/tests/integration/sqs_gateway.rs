@@ -1744,3 +1744,251 @@ async fn sqs_json_checked_strings_and_lists_before_dispatch() {
 
     backend.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn receive_message_max_number_of_messages_bounds_json_and_query() {
+    use http_body_util::BodyExt;
+
+    let backend = Arc::new(RealSqsBackend::new());
+    let (authority, ak, sk) = make_sqs_test_authority().await;
+    let app = make_sqs_app(
+        Arc::clone(&backend) as Arc<dyn SqsPort>,
+        authority,
+        PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(32)).unwrap(),
+    );
+    let json_call = |op: &'static str, body: serde_json::Value| {
+        let (app, ak, sk) = (Arc::clone(&app), ak.clone(), sk.clone());
+        async move {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let resp = app
+                .handle_http_body(signed_sqs_json_req(op, &bytes, &ak, &sk))
+                .await;
+            let status = resp.status();
+            let query_error = resp
+                .headers()
+                .get("x-amzn-query-error")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let raw = resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec();
+            (status, query_error, raw)
+        }
+    };
+    let receive_wire = |is_json: bool,
+                        queue_url: &str,
+                        queue_path: &str,
+                        max_msgs: Option<u32>,
+                        vis_timeout: u32,
+                        wait_secs: u32| {
+        let (app, ak, sk) = (Arc::clone(&app), ak.clone(), sk.clone());
+        let queue_url = queue_url.to_owned();
+        let queue_path = queue_path.to_owned();
+        async move {
+            let req = if is_json {
+                let mut body = serde_json::json!({
+                    "QueueUrl": queue_url,
+                    "VisibilityTimeout": vis_timeout,
+                    "WaitTimeSeconds": wait_secs,
+                    "AttributeNames": ["All"],
+                });
+                if let Some(m) = max_msgs {
+                    body["MaxNumberOfMessages"] = serde_json::json!(m);
+                }
+                let bytes = serde_json::to_vec(&body).unwrap();
+                signed_sqs_json_req("ReceiveMessage", &bytes, &ak, &sk)
+            } else {
+                let mut form = format!(
+                    "Action=ReceiveMessage&Version=2012-11-05&VisibilityTimeout={vis_timeout}&WaitTimeSeconds={wait_secs}&AttributeName.1=All"
+                );
+                if let Some(m) = max_msgs {
+                    form.push_str(&format!("&MaxNumberOfMessages={m}"));
+                }
+                signed_sqs_req(&queue_path, None, form.as_bytes(), &ak, &sk)
+            };
+            let start = std::time::Instant::now();
+            let resp = tokio::time::timeout(Duration::from_secs(2), app.handle_http_body(req))
+                .await
+                .unwrap_or_else(|_| panic!("ReceiveMessage blocked instead of rejecting/returning immediately (json={is_json}, max={max_msgs:?}, wait={wait_secs})"));
+            let elapsed = start.elapsed();
+            let status = resp.status();
+            let query_error = resp
+                .headers()
+                .get("x-amzn-query-error")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let raw = resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec();
+            (status, query_error, raw, elapsed)
+        }
+    };
+    let assert_invalid = |label: &str,
+                          is_json: bool,
+                          status: StatusCode,
+                          query_error: Option<String>,
+                          raw: &[u8]| {
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{label}: {}",
+            String::from_utf8_lossy(raw)
+        );
+        if is_json {
+            let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            assert_eq!(v["__type"], "InvalidParameterValue", "{label}: {v}");
+            assert_eq!(
+                query_error.as_deref(),
+                Some("InvalidParameterValue;Sender"),
+                "{label}"
+            );
+        } else {
+            let doc = xmltree::Element::parse(raw).unwrap();
+            assert_eq!(
+                doc.get_child("Error")
+                    .and_then(|e| e.get_child("Code"))
+                    .and_then(|c| c.get_text())
+                    .as_deref(),
+                Some("InvalidParameterValue"),
+                "{label}: {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    };
+    let count_messages = |is_json: bool, raw: &[u8]| -> usize {
+        if is_json {
+            let v: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            v["Messages"].as_array().map_or(0, Vec::len)
+        } else {
+            let doc = xmltree::Element::parse(raw).unwrap();
+            doc.get_child("ReceiveMessageResult").map_or(0, |r| {
+                r.children
+                    .iter()
+                    .filter(|c| c.as_element().is_some_and(|e| e.name == "Message"))
+                    .count()
+            })
+        }
+    };
+
+    let (st, _, raw) = json_call(
+        "CreateQueue",
+        serde_json::json!({"QueueName": "recv-bound-empty"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let empty_url = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["QueueUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let empty_path = "/000000000000/recv-bound-empty";
+
+    // Empty queue with WaitTimeSeconds=20 must reject immediately without long polling.
+    for (is_json, max_msgs) in [(true, 0), (true, 11), (false, 0), (false, 11)] {
+        let label = format!("empty json={is_json} max={max_msgs}");
+        let (st, qerr, raw, elapsed) =
+            receive_wire(is_json, &empty_url, empty_path, Some(max_msgs), 30, 20).await;
+        assert!(elapsed < Duration::from_secs(2), "{label} took {elapsed:?}");
+        assert_invalid(&label, is_json, st, qerr, &raw);
+    }
+
+    // Populated queue: rejected calls leave the message immediately available with receive count 1.
+    let (st, _, raw) = json_call(
+        "CreateQueue",
+        serde_json::json!({"QueueName": "recv-bound-one"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let one_url = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["QueueUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let one_path = "/000000000000/recv-bound-one";
+    let (st, _, raw) = json_call(
+        "SendMessage",
+        serde_json::json!({"QueueUrl": one_url, "MessageBody": "only-one"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let one_id = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["MessageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for (is_json, max_msgs) in [(true, 0), (true, 11), (false, 0), (false, 11)] {
+        let label = format!("populated json={is_json} max={max_msgs}");
+        let (st, qerr, raw, elapsed) =
+            receive_wire(is_json, &one_url, one_path, Some(max_msgs), 30, 20).await;
+        assert!(elapsed < Duration::from_secs(2), "{label} took {elapsed:?}");
+        assert_invalid(&label, is_json, st, qerr, &raw);
+    }
+
+    let (st, _, raw, _) = receive_wire(true, &one_url, one_path, None, 30, 0).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let msgs = v["Messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "{v}");
+    assert_eq!(msgs[0]["MessageId"], one_id);
+    assert_eq!(msgs[0]["Attributes"]["ApproximateReceiveCount"], "1");
+
+    // Valid controls (omitted, 1, 10) over 11 available messages prove exact counts and the 10 cap.
+    let (st, _, raw) = json_call(
+        "CreateQueue",
+        serde_json::json!({"QueueName": "recv-bound-many"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let many_url = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["QueueUrl"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let many_path = "/000000000000/recv-bound-many";
+    let entries: Vec<_> = (0..10)
+        .map(|i| serde_json::json!({"Id": format!("m{i}"), "MessageBody": format!("body-{i}")}))
+        .collect();
+    let (st, _, raw) = json_call(
+        "SendMessageBatch",
+        serde_json::json!({"QueueUrl": many_url, "Entries": entries}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+    let (st, _, raw) = json_call(
+        "SendMessage",
+        serde_json::json!({"QueueUrl": many_url, "MessageBody": "body-10"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&raw));
+
+    for (is_json, max_msgs, expected) in [
+        (true, None, 1),
+        (false, None, 1),
+        (true, Some(1), 1),
+        (false, Some(1), 1),
+        (true, Some(10), 10),
+        (false, Some(10), 10),
+    ] {
+        let label = format!("valid json={is_json} max={max_msgs:?}");
+        let (st, _, raw, _) = receive_wire(is_json, &many_url, many_path, max_msgs, 0, 0).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{label}: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert_eq!(
+            count_messages(is_json, &raw),
+            expected,
+            "{label}: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+
+    backend.engine.shutdown().await;
+}
