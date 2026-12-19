@@ -3,7 +3,9 @@
 
 use crate::support::RdbHarness;
 use RdbValue::{Int4 as I4, Int8 as I8, Null, Text};
-use contracts::rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue};
+use contracts::rdb::{
+    RdbErrorCode, RdbIsolationLevel, RdbPort, RdbResultCap, RdbSessionContext, RdbValue,
+};
 
 fn t(s: &str) -> RdbValue {
     Text(s.into())
@@ -1151,5 +1153,349 @@ async fn aggregate_argument_counts_are_validated_before_row_evaluation() {
             .map(|r| r.values)
             .collect();
         assert_eq!(grouped, expected_grouped, "{label}: grouped controls");
+    }
+}
+
+async fn explain_plan(h: &RdbHarness, s: &RdbSessionContext, sql: &str) -> String {
+    let res = h.exec(s, &format!("EXPLAIN {sql}")).await;
+    match &res.rows[0].values[0] {
+        Text(plan) => plan.clone(),
+        other => panic!("unexpected EXPLAIN value for {sql}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn vector_topk_preserves_sql_window_distinct_and_grouped_results() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // Small indexed fixture with distinct distances and duplicate group/projected values.
+    h.exec(
+        &s,
+        "CREATE TABLE docs (id INT PRIMARY KEY, grp TEXT, emb VECTOR(2))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO docs VALUES \
+         (1, 'a', '[1.0, 0.0]'), \
+         (2, 'a', '[0.9, 0.0]'), \
+         (3, 'b', '[0.8, 0.0]'), \
+         (4, 'b', '[0.7, 0.0]'), \
+         (5, 'c', '[0.6, 0.0]')",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE INDEX docs_emb_idx ON docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+
+    // Confirm the WHERE true baseline forces the ordinary scan.
+    let baseline_plan = explain_plan(
+        &h,
+        &s,
+        "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 2",
+    )
+    .await;
+    assert!(
+        baseline_plan.contains("StreamingSeqScan"),
+        "expected ordinary baseline plan, got: {baseline_plan}"
+    );
+
+    // Table-driven pagination, DISTINCT, and grouped comparisons against the ordinary scan.
+    let cases = [
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 2",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 2",
+            vec![vec![I4(3)], vec![I4(4)]],
+            "VectorTopK",
+            Some("top_k=4"),
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 0",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 0",
+            vec![vec![I4(1)], vec![I4(2)]],
+            "VectorTopK",
+            Some("top_k=2"),
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 4",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 4",
+            vec![vec![I4(5)]],
+            "VectorTopK",
+            Some("top_k=6"),
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 0",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 0",
+            vec![],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 0 OFFSET 2",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 0 OFFSET 2",
+            vec![],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 10",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 10",
+            vec![],
+            "VectorTopK",
+            Some("top_k=12"),
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET -5",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET -5",
+            vec![vec![I4(1)], vec![I4(2)]],
+            "VectorTopK",
+            Some("top_k=2"),
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT -1",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT -1",
+            vec![],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 9223372036854775807 OFFSET 9223372036854775807",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 9223372036854775807 OFFSET 9223372036854775807",
+            vec![],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]' OFFSET 2",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' OFFSET 2",
+            vec![vec![I4(3)], vec![I4(4)], vec![I4(5)]],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT id FROM docs ORDER BY emb <-> '[1,0]'",
+            "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]'",
+            vec![
+                vec![I4(1)],
+                vec![I4(2)],
+                vec![I4(3)],
+                vec![I4(4)],
+                vec![I4(5)],
+            ],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT DISTINCT grp FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2",
+            "SELECT DISTINCT grp FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2",
+            vec![vec![t("a")], vec![t("b")]],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT DISTINCT grp FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 1",
+            "SELECT DISTINCT grp FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 1",
+            vec![vec![t("b")], vec![t("c")]],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM docs GROUP BY grp ORDER BY MIN(id) LIMIT 2",
+            "SELECT grp, COUNT(*) FROM docs WHERE true GROUP BY grp ORDER BY MIN(id) LIMIT 2",
+            vec![vec![t("a"), I8(2)], vec![t("b"), I8(2)]],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM docs GROUP BY grp ORDER BY grp LIMIT 2 OFFSET 1",
+            "SELECT grp, COUNT(*) FROM docs WHERE true GROUP BY grp ORDER BY grp LIMIT 2 OFFSET 1",
+            vec![vec![t("b"), I8(2)], vec![t("c"), I8(1)]],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT grp, MIN(emb <-> '[1,0]') FROM docs GROUP BY grp ORDER BY MIN(emb <-> '[1,0]') LIMIT 2",
+            "SELECT grp, MIN(emb <-> '[1,0]') FROM docs WHERE true GROUP BY grp ORDER BY MIN(emb <-> '[1,0]') LIMIT 2",
+            vec![
+                vec![t("a"), RdbValue::Float8(0.0)],
+                vec![t("b"), RdbValue::Float8(0.19999998807907104)],
+            ],
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT COUNT(*) FROM docs ORDER BY MIN(emb <-> '[1,0]') LIMIT 1",
+            "SELECT COUNT(*) FROM docs WHERE true ORDER BY MIN(emb <-> '[1,0]') LIMIT 1",
+            vec![vec![I8(5)]],
+            "StreamingSeqScan",
+            None,
+        ),
+    ];
+
+    for (sql, baseline_sql, expected, want_plan, want_detail) in cases {
+        let got: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        let baseline: Vec<_> = h
+            .exec(&s, baseline_sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(got, baseline, "vs baseline: {sql}");
+        assert_eq!(got, expected, "expected rows: {sql}");
+        let plan = explain_plan(&h, &s, sql).await;
+        assert!(
+            plan.contains(want_plan),
+            "plan mismatch for {sql}: expected {want_plan}, got {plan}"
+        );
+        if let Some(detail) = want_detail {
+            assert!(
+                plan.contains(detail),
+                "plan detail mismatch for {sql}: expected {detail}, got {plan}"
+            );
+        }
+    }
+
+    // Transactions must still bypass VectorTopK.
+    let (tx_s, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let tx_plan = explain_plan(
+        &h,
+        &tx_s,
+        "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET 2",
+    )
+    .await;
+    assert!(
+        tx_plan.contains("StreamingSeqScan"),
+        "expected StreamingSeqScan inside tx, got: {tx_plan}"
+    );
+    h.engine.rollback_tx(&tx_s, tx_id).await.unwrap();
+
+    // Large fixture (> 1024 rows) exercising omitted LIMIT (> 64), exact 1024 bound,
+    // > 1024 fallback, and explicit RdbResultCap preservation.
+    const TOTAL_ROWS: i32 = 1030;
+    h.exec(
+        &s,
+        "CREATE TABLE big_docs (id INT PRIMARY KEY, emb VECTOR(2))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE INDEX big_docs_emb_idx ON big_docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+    let mut start = 1;
+    while start <= TOTAL_ROWS {
+        let end = (start + 99).min(TOTAL_ROWS);
+        let values = (start..=end)
+            .map(|i| format!("({i}, '[{i}.0, 0.0]')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        h.exec(&s, &format!("INSERT INTO big_docs VALUES {values}"))
+            .await;
+        start = end + 1;
+    }
+
+    let generous_cap = Some(RdbResultCap {
+        max_rows: Some(2000),
+        max_bytes: Some(4 * 1024 * 1024),
+    });
+    let ids = |rows: &[contracts::rdb::RdbRow]| -> Vec<i32> {
+        rows.iter()
+            .map(|r| match r.values[0] {
+                I4(v) => v,
+                ref other => panic!("expected int4 id, got {other:?}"),
+            })
+            .collect()
+    };
+
+    for (sql, want_ids, want_plan, want_detail) in [
+        (
+            "SELECT id FROM big_docs ORDER BY emb <-> '[0,0]'",
+            (1..=TOTAL_ROWS).collect::<Vec<_>>(),
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT id FROM big_docs ORDER BY emb <-> '[0,0]' LIMIT 1024",
+            (1..=1024).collect::<Vec<_>>(),
+            "VectorTopK",
+            Some("top_k=1024"),
+        ),
+        (
+            "SELECT id FROM big_docs ORDER BY emb <-> '[0,0]' LIMIT 1023 OFFSET 1",
+            (2..=1024).collect::<Vec<_>>(),
+            "VectorTopK",
+            Some("top_k=1024"),
+        ),
+        (
+            "SELECT id FROM big_docs ORDER BY emb <-> '[0,0]' LIMIT 1025",
+            (1..=1025).collect::<Vec<_>>(),
+            "StreamingSeqScan",
+            None,
+        ),
+        (
+            "SELECT id FROM big_docs ORDER BY emb <-> '[0,0]' LIMIT 1024 OFFSET 1",
+            (2..=1025).collect::<Vec<_>>(),
+            "StreamingSeqScan",
+            None,
+        ),
+    ] {
+        let plan = explain_plan(&h, &s, sql).await;
+        assert!(
+            plan.contains(want_plan),
+            "big plan mismatch for {sql}: expected {want_plan}, got {plan}"
+        );
+        if let Some(detail) = want_detail {
+            assert!(
+                plan.contains(detail),
+                "big plan detail mismatch for {sql}: expected {detail}, got {plan}"
+            );
+        }
+        let res = h
+            .engine
+            .execute_statement_capped(&s, sql, &[], generous_cap)
+            .await
+            .expect(sql);
+        assert!(!res.truncated, "unexpected truncation for {sql}");
+        assert_eq!(ids(&res.rows), want_ids, "big rows mismatch for {sql}");
+    }
+
+    // Explicit result caps still truncate both VectorTopK and fallback plans.
+    for (sql, max_rows, want_ids) in [
+        (
+            "SELECT id FROM big_docs ORDER BY emb <-> '[0,0]' LIMIT 1024",
+            100,
+            (1..=100).collect::<Vec<_>>(),
+        ),
+        (
+            "SELECT id FROM big_docs ORDER BY emb <-> '[0,0]' LIMIT 1025",
+            1024,
+            (1..=1024).collect::<Vec<_>>(),
+        ),
+    ] {
+        let res = h
+            .engine
+            .execute_statement_capped(
+                &s,
+                sql,
+                &[],
+                Some(RdbResultCap {
+                    max_rows: Some(max_rows),
+                    max_bytes: None,
+                }),
+            )
+            .await
+            .expect(sql);
+        assert!(res.truncated, "expected truncation for {sql}");
+        assert_eq!(ids(&res.rows), want_ids, "capped rows mismatch for {sql}");
     }
 }

@@ -107,6 +107,7 @@ pub(crate) struct PlanRequest<'a> {
     pub(crate) projection: &'a [SelectItem],
     pub(crate) order_by: &'a [OrderByItem],
     pub(crate) limit: Option<&'a Expr>,
+    pub(crate) offset: Option<&'a Expr>,
     pub(crate) allow_vector_topk: bool,
     pub(crate) session: &'a RdbSessionContext,
     pub(crate) params: &'a [RdbValue],

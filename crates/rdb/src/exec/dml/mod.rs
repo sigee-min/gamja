@@ -183,6 +183,7 @@ impl RdbEngine {
                 projection: &[],
                 order_by: &[],
                 limit: None,
+                offset: None,
                 allow_vector_topk: false,
                 session,
                 params,
