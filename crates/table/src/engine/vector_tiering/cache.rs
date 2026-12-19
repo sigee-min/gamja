@@ -49,10 +49,6 @@ impl<V: Clone> ColdTierCache<V> {
     pub fn cached_bytes(&self) -> usize {
         self.inner.used_bytes()
     }
-
-    pub fn cached_count(&self) -> usize {
-        self.inner.len()
-    }
 }
 
 /// Bounded 16-shard byte-budgeted CLOCK cache for Cold Tier 2 posting lists.

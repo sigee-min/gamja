@@ -23,7 +23,7 @@ pub use format::{ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
 use model::{
     CachePadded, DatasetId, Error, OperationId, Result,
-    cdc::{FastCdcParams, Sketch, chunk_with_super_features, slice_with_super_features},
+    cdc::{FastCdcParams, Sketch, chunk_with_super_features},
 };
 use parking_lot::Mutex;
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
@@ -50,14 +50,6 @@ const STREAM_BATCH_MAX_CHUNKS: usize = 16;
 /// Sum the stored payload lengths of the published extent references (including zero-codec extents).
 pub(crate) fn stored_bytes(ptrs: &[ExtentPtr]) -> u64 {
     ptrs.iter().map(|ptr| u64::from(ptr.stored_len)).sum()
-}
-
-/// Slice an in-memory buffer via canonical `FastCdcParams::DEFAULT` single-pass chunking.
-pub fn slice_bytes<'a>(
-    input: &'a [u8],
-    mut on_chunk: impl FnMut(&'a [u8]) -> Result<()>,
-) -> Result<()> {
-    slice_with_super_features(input, FastCdcParams::DEFAULT, |chunk, _| on_chunk(chunk))
 }
 
 /// Slice a stream via canonical single-pass `FastCDC` + `Sketch` chunking.

@@ -150,21 +150,11 @@ pub fn table_prefix(table_id: TableId) -> Result<Vec<u8>> {
     table_header(table_id, &[], 0)
 }
 
-/// Returns the global metadata prefix `\x82tbl/<0u64_be>/meta/` (reserved outside valid user `TableId`s).
-pub fn global_meta_prefix() -> Vec<u8> {
-    key_header(0, &[META_TAG], TABLE_HEADER_LEN + META_TAG.len())
-}
-
 /// Builds a global metadata key `\x82tbl/<0u64_be>/meta/<suffix>`.
 pub fn global_meta_key(suffix: &[u8]) -> Result<Vec<u8>> {
     let len = TABLE_HEADER_LEN + META_TAG.len() + suffix.len();
     check_key_len(len)?;
     Ok(key_header(0, &[META_TAG, suffix], len))
-}
-
-/// Returns `\x82tbl/<table_id_be>/meta/`.
-pub fn meta_prefix(table_id: TableId) -> Result<Vec<u8>> {
-    table_header(table_id, &[META_TAG], 0)
 }
 
 /// Builds `\x82tbl/<table_id_be>/meta/<suffix>`.

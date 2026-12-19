@@ -65,33 +65,6 @@ impl BranchStore {
         res
     }
 
-    pub fn unpin_history(
-        &self,
-        dataset: DatasetId,
-        generation: u64,
-        kind: HistoryPinKind,
-        id: &BranchId,
-    ) -> Result<()> {
-        let _catalog = lock_catalog();
-        let key = pins::key(generation, HistoryPinScope::Dataset(dataset), kind, id);
-        let snap = self.store.snapshot()?;
-        branch::change_index::require_history_index(&snap)?;
-        let mut ops = Vec::new();
-        if kind == HistoryPinKind::Branch
-            && let Some(value) = snap.get(&key)?
-            && let Some(fork) = fork_key_for_pin(&snap, pins::decode(&key, &value)?)?
-        {
-            ops.push(OwnedKvOp::Delete(fork));
-        }
-        ops.push(OwnedKvOp::Delete(key));
-        commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
-        self.pin_cache.note_pin_deleted();
-        if kind == HistoryPinKind::Branch {
-            self.cleanup_fork_writes()?;
-        }
-        Ok(())
-    }
-
     pub(super) fn commit_catalog_changes(
         &self,
         datasets: &[DatasetId],

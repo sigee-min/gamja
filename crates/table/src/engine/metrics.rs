@@ -1,11 +1,7 @@
 //! Sharded per-table operation counters and vector performance metric snapshots.
 
 use crate::{
-    engine::{
-        TableEngine,
-        codec::TableCounters,
-        vector_tiering::{AtomicVectorPerfMetrics, VectorPerfMetricsSnapshot},
-    },
+    engine::{TableEngine, codec::TableCounters, vector_tiering::VectorPerfMetricsSnapshot},
     keys,
 };
 use contracts::table::{TableId, TableMetricsSnapshot};
@@ -20,11 +16,6 @@ pub(crate) struct AtomicTableOps {
 }
 
 impl TableEngine {
-    /// Returns the vector performance metrics for this engine.
-    pub fn atomic_vector_perf_metrics(&self) -> &Arc<AtomicVectorPerfMetrics> {
-        self.cold_runtime.perf()
-    }
-
     /// Captures a point-in-time snapshot of all vector performance counters, including
     /// active per-index `MicroBatchFusion` counters.
     pub fn vector_perf_metrics(&self) -> VectorPerfMetricsSnapshot {

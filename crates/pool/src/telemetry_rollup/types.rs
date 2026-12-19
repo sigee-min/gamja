@@ -262,10 +262,6 @@ pub fn encode_rollup_key(
     encode_prefixed_key(resolution.prefix(), bucket_start_ms, metric)
 }
 
-pub fn decode_rollup_key(resolution: RollupResolution, key: &[u8]) -> Option<(u64, String)> {
-    decode_rollup_key_ref(resolution, key).map(|(ts, metric)| (ts, metric.to_owned()))
-}
-
 pub(super) fn encode_bucket(bucket: &RollupBucket) -> Result<Vec<u8>> {
     bucket.validate_observation_timestamp()?;
     encode_sealed(

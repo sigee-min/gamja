@@ -92,16 +92,6 @@ impl MicroStoreRouter {
             .is_some_and(|s| s.fence(reason))
     }
 
-    /// Lookup a mounted shard by its [`ReplicaId`].
-    pub fn shard_by_replica(&self, replica_id: ReplicaId) -> Option<Arc<MicroStoreShard>> {
-        self.topology
-            .load()
-            .shards
-            .iter()
-            .find(|s| s.replica_id == replica_id)
-            .cloned()
-    }
-
     /// Snapshot all currently unfenced [`MicroStoreShard`]s.
     pub fn healthy_shards(&self) -> Vec<Arc<MicroStoreShard>> {
         self.topology
@@ -124,29 +114,10 @@ impl MicroStoreRouter {
         self.topology.load().shards.iter().any(|s| s.is_fenced())
     }
 
-    /// Return the number of currently fenced [`MicroStoreShard`]s.
-    pub fn fenced_shard_count(&self) -> usize {
-        self.topology
-            .load()
-            .shards
-            .iter()
-            .filter(|s| s.is_fenced())
-            .count()
-    }
-
     /// Return `true` when every mounted [`MicroStoreShard`] `Store` is draining.
     pub fn all_shards_draining(&self) -> bool {
         let topo = self.topology.load();
         !topo.shards.is_empty() && topo.shards.iter().all(|s| s.store.is_draining())
-    }
-
-    /// Return `true` when any mounted [`MicroStoreShard`] `Store` is draining.
-    pub fn any_shard_draining(&self) -> bool {
-        self.topology
-            .load()
-            .shards
-            .iter()
-            .any(|s| s.store.is_draining())
     }
 
     /// Route a [`DatasetId`] across currently healthy (unfenced) shards, respecting durable pins.

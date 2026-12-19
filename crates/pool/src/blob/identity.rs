@@ -51,24 +51,3 @@ impl OperationAllocator for NativeBlob {
         Ok(operation)
     }
 }
-
-impl NativeBlob {
-    pub(crate) fn advance_operation_floor(
-        tx: &mut volume::Transaction<'_>,
-        operation: OperationId,
-    ) -> Result<()> {
-        const NATIVE: u128 = 1u128 << 127;
-        if operation.0 >= NATIVE {
-            let floor = (operation.0 - NATIVE) + 1;
-            if floor >= NATIVE {
-                return Err(Error::InvalidArgument(
-                    "imported native operation exhausts allocator".into(),
-                ));
-            }
-            if counter(tx)? < floor {
-                tx.put(&keys::operation_counter(), &floor.to_be_bytes())?;
-            }
-        }
-        Ok(())
-    }
-}

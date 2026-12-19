@@ -22,29 +22,6 @@ struct Capture<'a> {
 }
 
 impl BranchStore {
-    /// Establish (or idempotently load) an immutable shard snapshot cut for `stack_id`, pinned
-    /// by a real `\x82branch_pin/<gen>/stk/<stack_id>/_anchor` entry so GC retains historical
-    /// receipts and COW history captures concurrent `main` writes immediately.
-    ///
-    /// Recovery or lease takeover (`lease_epoch > existing.lease_epoch`) preserves the exact
-    /// persisted `(base_generation, base_timestamp_ms)` and never substitutes a later generation.
-    pub fn anchor_snapshot_cut(
-        &self,
-        stack_id: &str,
-        as_of: AsOfPoint,
-        cut_timestamp_ms: Option<u64>,
-        lease_epoch: u64,
-    ) -> Result<ShardSnapshotAnchor> {
-        self.anchor_snapshot_cut_for_datasets(
-            stack_id,
-            as_of,
-            cut_timestamp_ms,
-            lease_epoch,
-            &[],
-            true,
-        )
-    }
-
     /// Anchor the cut via a separate PIT saga pin for each dataset on this shard.
     pub fn anchor_snapshot_cut_for_datasets(
         &self,

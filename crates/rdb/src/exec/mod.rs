@@ -223,32 +223,6 @@ impl RdbEngine {
         &self.vector_indexes
     }
 
-    /// Hydrate all persisted `USING hnsw|spfresh` vector indexes belonging to `cluster`
-    /// from shard `volume::Store` KV + `SlabFabric` extents into memory.
-    pub fn hydrate_vector_indexes(&self, cluster: &str) -> RdbResult<usize> {
-        let mut hydrated = 0usize;
-        for db in self.catalog.list_databases(cluster)? {
-            let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-            for ix in self.catalog.list_indexes(db.db_id)? {
-                if !matches!(
-                    ix.method,
-                    crate::catalog::IndexMethod::Hnsw | crate::catalog::IndexMethod::Spfresh
-                ) {
-                    continue;
-                }
-                let store = self.store_for_database(root_db_id)?;
-                if self.vector_indexes.hydrate_index(
-                    (db.db_id, ix.index_oid),
-                    &store,
-                    self.slab.as_ref(),
-                )? {
-                    hydrated += 1;
-                }
-            }
-        }
-        Ok(hydrated)
-    }
-
     /// Current monotonic MVCC commit sequence (for `AS OF SYSTEM TIME <seq>` queries).
     pub fn current_commit_seq(&self) -> u64 {
         self.tx_manager.current_commit_seq()

@@ -145,15 +145,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Confirm linearizable Primary authority with Tier 1 quorum at `order`.
-    pub fn read_fence_at(&self, order: u64) -> Result<()> {
-        self.require_healthy()?;
-        if let QuorumMode::Primary(coord) = self.quorum_mode()? {
-            coord.read_fence(order)?;
-        }
-        Ok(())
-    }
-
     /// Atomically commit a `TKV1` raw-KV mutation batch.
     pub fn commit_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<()> {
         let _ = self.commit_table_kv_batch_conditional(table_id, encoded_ops)?;

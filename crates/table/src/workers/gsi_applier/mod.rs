@@ -173,12 +173,6 @@ impl<'a> GsiApplier<'a> {
         Ok(())
     }
 
-    /// Atomically materializes a prefix of local GSI updates and advances the durable cursor.
-    /// CDC records are retained independently until the time-based reaper removes them.
-    pub fn apply_local_gsi_batch(&self, table_id: TableId, limit: usize) -> Result<GsiApplyStep> {
-        self.apply_local_at_epoch(table_id, limit, 1)
-    }
-
     pub fn apply_local_at_epoch(
         &self,
         table_id: TableId,

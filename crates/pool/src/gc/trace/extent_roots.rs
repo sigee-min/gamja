@@ -288,18 +288,6 @@ pool_domain_visitor!(
     visit_worm_extent_roots
 );
 
-/// Construct the 5 canonical pool-owned [`ExtentRootVisitor`]s (`Objects`, `Files`, `Block`,
-/// `Branch`, `Worm`) for `store`.
-pub fn default_pool_extent_visitors(store: Arc<Store>) -> Vec<Arc<dyn ExtentRootVisitor>> {
-    vec![
-        Arc::new(ObjectsExtentRootVisitor::new(Arc::clone(&store))),
-        Arc::new(FilesExtentRootVisitor::new(Arc::clone(&store))),
-        Arc::new(BlockExtentRootVisitor::new(Arc::clone(&store))),
-        Arc::new(BranchExtentRootVisitor::new(Arc::clone(&store))),
-        Arc::new(WormExtentRootVisitor::new(store)),
-    ]
-}
-
 /// Trace **100%** of live [`ExtentPtr`] roots on `source`: all 5 built-in pool domains
 /// (`Objects`, `Files`, `Block`, `Branch`, `Worm`) plus every registered external domain
 /// visitor (`Table`, `Rdb`, `Sqs`) scoped to `Some(source.id())`.

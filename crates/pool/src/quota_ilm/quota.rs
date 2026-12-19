@@ -1,8 +1,7 @@
 #[path = "token_bucket.rs"]
 mod token_bucket;
-use crate::MicroStoreRouter;
 pub use contracts::ops::QuotaRule;
-use model::{Error, Result};
+use model::Result;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -177,32 +176,6 @@ impl QuotaEnforcer {
         self.scopes.read().keys().cloned().collect()
     }
 
-    /// Install or update the [`QuotaRule`] for `scope`, preserving existing byte counters
-    /// and unchanged rate-limit buckets.
-    ///
-    /// New and changed rate-limit buckets start full at a 1-second burst (`burst = rate_per_sec`);
-    /// single supported charges larger than `burst` are admitted with refill debt once full so
-    /// writes make finite progress at the configured rate.
-    pub fn set_rule(&self, scope: QuotaScope, rule: QuotaRule, now_ms: u64) -> Result<()> {
-        rule.validate()?;
-        let mut map = self.scopes.write();
-        if let Some(change) = PreparedRule::prepare(rule, map.get(&scope), now_ms)? {
-            change.apply(&mut map, scope);
-            self.rule_count.store(map.len(), Ordering::Release);
-        }
-        Ok(())
-    }
-
-    /// Remove the quota rule for `scope`, returning `true` if a rule was present.
-    pub fn remove_rule(&self, scope: &QuotaScope) -> bool {
-        let mut map = self.scopes.write();
-        let removed = map.remove(scope).is_some();
-        if removed {
-            self.rule_count.store(map.len(), Ordering::Release);
-        }
-        removed
-    }
-
     /// Atomically replace the active rule set with `rules`, preserving existing byte counters
     /// and unchanged rate-limit buckets for retained scopes. Fails closed without mutating
     /// existing rules if any incoming rule fails validation.
@@ -251,20 +224,6 @@ impl QuotaEnforcer {
         Ok(map
             .get(scope)
             .map_or(QuotaUsage::default(), |entry| entry.ledger.lock().usage()))
-    }
-
-    /// Record committed usage delta (positive or negative) for `scope`.
-    pub fn apply_usage_delta(
-        &self,
-        scope: &QuotaScope,
-        logical_delta: i64,
-        physical_delta: i64,
-    ) -> Result<QuotaUsage> {
-        let map = self.scopes.read();
-        let entry = map.get(scope).ok_or(Error::NotFound)?;
-        let mut state = entry.ledger.lock();
-        apply_delta(&mut state, logical_delta, physical_delta);
-        Ok(state.usage())
     }
 
     /// Settle a published write on `scope`: apply its committed usage delta and release the
@@ -436,56 +395,6 @@ impl QuotaEnforcer {
             iops_limit,
             bandwidth_limit,
         })
-    }
-
-    /// Query aggregate `(committed_bytes, total_capacity_bytes)` from a shard's `volume::Store`.
-    pub fn storage_capacity(store: &volume::Store) -> Result<(u64, u64)> {
-        let stats = store.stats()?;
-        let mut committed = 0u64;
-        let mut capacity = 0u64;
-        for dev in &stats.devices {
-            committed = committed.saturating_add(dev.committed_tail);
-            capacity = capacity.saturating_add(dev.capacity);
-        }
-        Ok((committed, capacity))
-    }
-
-    /// Query aggregate `(committed_bytes, total_capacity_bytes)` across all healthy shards in a
-    /// [`MicroStoreRouter`].
-    pub fn router_capacity(router: &MicroStoreRouter) -> Result<(u64, u64)> {
-        let mut committed = 0u64;
-        let mut capacity = 0u64;
-        for shard in router.healthy_shards() {
-            let (c, cap) = Self::storage_capacity(&shard.store)?;
-            committed = committed.saturating_add(c);
-            capacity = capacity.saturating_add(cap);
-        }
-        Ok((committed, capacity))
-    }
-
-    /// Admit a prospective write against both a shard store's availability gate
-    /// (failing closed while fenced or draining) and this enforcer's quota/rate rules.
-    pub fn admit_write_for_store(
-        &self,
-        store: &volume::Store,
-        scope: &QuotaScope,
-        add_logical_bytes: u64,
-        add_physical_bytes: u64,
-        io_bytes: u64,
-        now_ms: u64,
-    ) -> Result<QuotaAdmission> {
-        if store.is_fenced() || store.is_draining() {
-            return Err(Error::ResourceExhausted(
-                "pool storage is fenced or draining".into(),
-            ));
-        }
-        self.admit_write(
-            scope,
-            add_logical_bytes,
-            add_physical_bytes,
-            io_bytes,
-            now_ms,
-        )
     }
 }
 

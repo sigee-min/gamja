@@ -4,8 +4,8 @@ mod run;
 mod state;
 
 use super::{AdaptiveThresholdTier, OnlineGcConfig};
-use crate::{Pool, approval::Runtime, blob::NativeBlob, gc::trace::trace_snapshot_extent_roots};
-use contracts::slab::{ExtentRootRegistry, ExtentRootVisitor, TracedExtentRoot};
+use crate::{Pool, approval::Runtime, blob::NativeBlob};
+use contracts::slab::{ExtentRootRegistry, ExtentRootVisitor};
 use model::{CachePadded, Result};
 use parking_lot::Mutex;
 use state::{EngineState, compute_store_disk_usage_pct};
@@ -101,20 +101,5 @@ impl OnlineGcEngine {
     pub fn with_extent_visitor(self, visitor: Arc<dyn ExtentRootVisitor>) -> Self {
         self.extent_visitors.register(visitor);
         self
-    }
-
-    /// Audit 100% of live [`ExtentPtr`] roots across all pool-owned domains (`Objects`, `Files`,
-    /// `Block`, `Branch`, `Worm`) and all registered external visitors (`Table`, `RDB`, `SQS`).
-    pub fn audit_live_extent_roots(
-        &self,
-        snap: &volume::Snapshot,
-    ) -> Result<Vec<TracedExtentRoot>> {
-        let visitors = self.extent_visitors.snapshot();
-        let mut roots = Vec::new();
-        let _ = trace_snapshot_extent_roots(snap, &visitors, &|| Ok(()), &mut |root| {
-            roots.push(root);
-            Ok(())
-        })?;
-        Ok(roots)
     }
 }

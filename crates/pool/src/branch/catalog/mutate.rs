@@ -116,14 +116,6 @@ impl BranchStore {
         self.create_embedded(req, None)
     }
 
-    pub fn create_branch_for_dataset(
-        &self,
-        req: &CreateBranchReq,
-        dataset: DatasetId,
-    ) -> Result<BranchRef> {
-        self.create_embedded(req, Some(dataset))
-    }
-
     fn create_embedded(
         &self,
         req: &CreateBranchReq,

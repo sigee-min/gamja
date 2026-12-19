@@ -18,8 +18,7 @@ use conflicts::{
 
 pub(crate) use outbox::Committed;
 pub use outbox::{
-    DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, list_persisted_outbox,
-    outbox_entry_id,
+    DEFAULT_OUTBOX_LEASE_MS, OUTBOX_ENTRY_ID_ATTRIBUTE, OutboxDelivery, outbox_entry_id,
 };
 pub use tx_state::{
     BeginTxParams, ReservationMode, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState,

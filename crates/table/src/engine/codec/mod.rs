@@ -25,10 +25,9 @@ use model::Error;
 use model::Result;
 use std::ops::Deref;
 pub use tx_cdc::{
-    PreparedTxRecord, decode_cdc_from_snapshot, decode_cdc_from_snapshot_with_limit,
-    decode_cdc_record, decode_lock_holder, encode_cdc_for_write_tx,
-    encode_cdc_for_write_tx_with_limit, encode_cdc_record, encode_lock_holder, hash_opt_item,
-    key_scalar_from_attr, parse_pk_ord_from_row_key,
+    PreparedTxRecord, decode_cdc_from_snapshot_with_limit, decode_lock_holder,
+    encode_cdc_for_write_tx_with_limit, encode_lock_holder, hash_opt_item,
+    parse_pk_ord_from_row_key,
 };
 use volume::Snapshot;
 
@@ -112,21 +111,11 @@ impl Deref for RawOrSlab<'_> {
     }
 }
 
-/// Encodes an `Item` using `contracts::table` `GJTB01` binary codec without cloning the map.
-pub fn encode_item_bytes(item: &Item) -> Result<Vec<u8>> {
-    encode_item_bytes_with_limit(item, MAX_ITEM_BYTES)
-}
-
 /// Encodes an `Item` using `contracts::table` `GJTB01` binary codec enforcing `max_item_bytes`.
 pub fn encode_item_bytes_with_limit(item: &Item, max_item_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(128);
     encode_item_into_with_limit(item, max_item_bytes, &mut out)?;
     Ok(out)
-}
-
-/// Decodes a `GJTB01`-encoded `Item` under the default 400 KiB limit.
-pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
-    decode_item_bytes_with_limit(bytes, MAX_ITEM_BYTES)
 }
 
 /// Decodes a `GJTB01`-encoded `Item` enforcing `max_item_bytes`.
@@ -417,11 +406,6 @@ pub fn decode_row_from_snapshot_with_limit(
     decode_row_with(raw, slab, max_item_bytes)
 }
 
-/// Reads and decodes a stored row value from an active `TableWriteTx`.
-pub fn decode_row_from_write_tx(tx: &TableWriteTx, raw: &[u8]) -> Result<Item> {
-    decode_row_with(raw, tx.slab_port(), MAX_ITEM_BYTES)
-}
-
 /// Reads and decodes a stored row value from an active `TableWriteTx` enforcing `max_item_bytes`.
 pub fn decode_row_from_write_tx_with_limit(
     tx: &TableWriteTx,
@@ -530,11 +514,6 @@ pub(crate) fn stored_raw_or_slab_bytes(raw: &[u8]) -> Result<usize> {
     }
 }
 
-/// Encodes a projected LSI entry (`0x00 || item` if <= 4 KiB, else `0x02` pointer marker).
-pub fn encode_lsi_value(projected: &Item) -> Result<Vec<u8>> {
-    encode_lsi_value_with_limit(projected, MAX_ITEM_BYTES)
-}
-
 /// Encodes a projected LSI entry enforcing `max_item_bytes` before deciding pointer-only fallback.
 pub fn encode_lsi_value_with_limit(projected: &Item, max_item_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(256);
@@ -545,11 +524,6 @@ pub fn encode_lsi_value_with_limit(projected: &Item, max_item_bytes: usize) -> R
     } else {
         Ok(vec![LSI_TAG_BASE_PTR])
     }
-}
-
-/// Decodes a stored LSI entry; `Ok(None)` indicates a base-row pointer fallback is required.
-pub fn decode_lsi_value(raw: &[u8]) -> Result<Option<Item>> {
-    decode_lsi_value_with_limit(raw, MAX_ITEM_BYTES)
 }
 
 /// Decodes a stored LSI entry enforcing `max_item_bytes`.

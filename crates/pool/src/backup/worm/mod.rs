@@ -12,8 +12,7 @@ pub use capture::{DEFAULT_WORM_FALLBACK_CAPTURE_BYTES, WormCaptureBudget};
 pub use fence::WormRetentionFence;
 pub(crate) use fence::retention_change;
 pub use roots::{
-    WORM_PIN_PREFIX, WORM_RCPT_PREFIX, is_branch_worm_locked, max_worm_pin_generation,
-    visit_worm_live_receipts, worm_pin_count,
+    WORM_PIN_PREFIX, WORM_RCPT_PREFIX, max_worm_pin_generation, visit_worm_live_receipts,
 };
 
 use self::{

@@ -102,21 +102,6 @@ impl ProjectionStore {
         }
     }
 
-    /// Construct with an explicit [`BlobPort`] and [`OperationAllocator`] (useful for testing/spies).
-    pub fn with_blob_port(
-        store: Arc<Store>,
-        blob: Arc<dyn BlobPort + Send + Sync>,
-        allocator: Arc<dyn OperationAllocator + Send + Sync>,
-    ) -> Self {
-        Self {
-            store,
-            blob,
-            allocator,
-            durability: Arc::new(NoopKvDurabilityPort),
-            clock_ms: Arc::new(now_ms),
-        }
-    }
-
     /// Attach a shard-scoped [`KvDurabilityPort`] for Tier-1 fencing and replication.
     pub fn with_durability(mut self, durability: Arc<dyn KvDurabilityPort>) -> Self {
         self.durability = durability;

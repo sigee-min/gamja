@@ -32,17 +32,6 @@ pub(in crate::blob) struct FrameCounters {
 }
 
 impl NativeBlob {
-    pub fn frame_read_stats(&self) -> NativeFrameStats {
-        let c = &self.inner.frame_reads;
-        NativeFrameStats {
-            ranges: c.ranges.load(Ordering::Relaxed),
-            chunks: c.chunks.load(Ordering::Relaxed),
-            logical_bytes: c.logical_bytes.load(Ordering::Relaxed),
-            live_chunk_loans: c.live.load(Ordering::Relaxed),
-            peak_chunk_loans: usize::try_from(c.peak.load()).unwrap_or(usize::MAX),
-        }
-    }
-
     pub(super) fn range_frames(
         &self,
         receipt: &PreparedReceipt,

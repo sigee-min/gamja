@@ -29,17 +29,6 @@ pub fn max_worm_pin_generation(source: &Snapshot) -> Result<Option<u64>> {
     Ok(max_gen)
 }
 
-/// Count active WORM generation pins (`\x82worm_pin/`).
-pub fn worm_pin_count(source: &Snapshot) -> Result<u64> {
-    let mut count = 0u64;
-    scan_prefix_paged(source, WORM_PIN_PREFIX).visit(|key, _| {
-        decode_worm_pin_gen(key)?;
-        count = count.saturating_add(1);
-        Ok(())
-    })?;
-    Ok(count)
-}
-
 /// Emit all `PreparedReceipt`s pinned by active WORM locks (`\x82worm_rcpt/` and `\x82worm_pin/`).
 pub fn visit_worm_live_receipts(
     source: &Snapshot,
@@ -151,14 +140,6 @@ fn has_edge(snap: &Snapshot, id: &str) -> Result<bool> {
             .scan_prefix(&branch_prefix(id), None, 1)?
             .entries
             .is_empty())
-}
-
-/// A snapshot taken before index publication cannot prove absence.
-pub fn is_branch_worm_locked(source: &Snapshot, branch_id: &str) -> Result<bool> {
-    if pending(source)? {
-        return Err(Error::conflict("WORM branch index pending"));
-    }
-    has_edge(source, branch_id)
 }
 
 pub(super) fn list_worm_locks_from_snapshot(snap: &Snapshot) -> Result<Vec<WormLockRecord>> {

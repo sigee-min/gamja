@@ -35,8 +35,6 @@ use model::{Error, Result};
 use std::{num::NonZeroU64, ops::ControlFlow};
 
 const MAX_MEDIAN_RESERVOIR_KEYS: usize = 1024;
-/// Default page ceiling (`4 MiB`) for cursor-paginated partition split export (`SF-76`).
-pub const DEFAULT_SPLIT_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The row owns the acquisition until the importing transaction adopts it.
 struct ScopedSlabPin(Box<Staging>);
@@ -202,12 +200,6 @@ impl TableEngine {
             ));
         }
         Ok(bytes)
-    }
-
-    /// Imports a `GJSPL1` range snapshot page guarded by nonzero monotonic split `op_id`,
-    /// binding target ownership before projecting rows + secondary indexes + reconciliation.
-    pub fn import_range_snapshot_for_op(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        self.import_routed_snapshot(SplitSnapshotHeader::read(bytes)?, op_id, || Ok(()))
     }
 
     /// Consume the same validated header that selected this shard.

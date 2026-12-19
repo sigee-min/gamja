@@ -75,21 +75,6 @@ impl AdaptiveThresholdTier {
         }
     }
 
-    /// Background bandwidth scaling factor applied to `OnlineGcConfig::max_bytes_per_sec`.
-    pub const fn bandwidth_scale_pct(self) -> u64 {
-        match self {
-            Self::Normal => 50,
-            Self::Elevated => 75,
-            Self::High => 100,
-        }
-    }
-
-    /// Effective token-bucket rate in bytes/sec for this pressure tier.
-    pub const fn effective_bandwidth_bytes_per_sec(self, configured_max_bytes_per_sec: u64) -> u64 {
-        let scaled = configured_max_bytes_per_sec.saturating_mul(self.bandwidth_scale_pct()) / 100;
-        if scaled == 0 { 1 } else { scaled }
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Normal => "normal",
