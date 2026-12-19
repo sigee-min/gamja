@@ -21,8 +21,8 @@ pub use meta::{
     decode_vec_delta, decode_vec_delta_into, encode_spfresh_table_key, encode_vec_delta_live,
     encode_vec_delta_tombstone, pk_hash_u64,
 };
-use model::Error;
-use model::Result;
+use model::{Error, Result};
+use std::borrow::Cow;
 use std::ops::Deref;
 pub use tx_cdc::{
     PreparedTxRecord, decode_cdc_from_snapshot_with_limit, decode_lock_holder,
@@ -180,13 +180,10 @@ fn take_slab_multi_ptr(rest: &[u8]) -> Result<(ExtentPtr, &[u8])> {
 
 /// Schedules post-commit [`SlabPort::release_batch`] calls for `ROW_TAG_SLAB` / `ROW_TAG_SLAB_MULTI`.
 pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<()> {
-    let Some(raw) = old_raw else {
-        return Ok(());
-    };
-    let Some((&tag, rest)) = raw.split_first() else {
-        return Ok(());
-    };
-    release_tagged_slab_tx(tx, tag, rest)
+    if let Some((&tag, rest)) = old_raw.and_then(<[u8]>::split_first) {
+        release_tagged_slab_tx(tx, tag, rest)?;
+    }
+    Ok(())
 }
 
 pub(super) fn release_slab_row_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<()> {
@@ -285,38 +282,33 @@ fn decode_slab_payload(slab: &dyn SlabPort, tag: u8, rest: &[u8]) -> Result<RawO
     }
 }
 
-fn encode_slab_payload_into_tx(
+fn encode_slab_payload_tx(
     tx: &mut TableWriteTx,
-    payload_start: usize,
+    payload: &[u8],
     old_raw: Option<&[u8]>,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let payload_len = out.len().saturating_sub(payload_start);
+) -> Result<Vec<u8>> {
     let chunk_cap = SLAB_MULTI_CHUNK_BYTES.min(MAX_CHUNK_BYTES as usize);
-    if payload_len <= chunk_cap {
-        let ptr = tx.slab_put_chunk(&out[payload_start..])?;
+    if payload.len() <= chunk_cap {
+        let ptr = tx.slab_put_chunk(payload)?;
         release_slab_blob_tx(tx, old_raw)?;
-        // Owned staging retains the entire allocation until commit. Drop the payload here.
-        *out = Vec::with_capacity(1 + ptr.encoded_len());
+        let mut out = Vec::with_capacity(1 + ptr.encoded_len());
         out.push(ROW_TAG_SLAB);
-        ptr.encode_into(out)?;
-        return Ok(());
+        ptr.encode_into(&mut out)?;
+        return Ok(out);
     }
-    let ptrs = {
-        let slices: Vec<&[u8]> = out[payload_start..].chunks(chunk_cap).collect();
-        tx.slab_put_chunks(&slices)?
-    };
+    let slices: Vec<&[u8]> = payload.chunks(chunk_cap).collect();
+    let ptrs = tx.slab_put_chunks(&slices)?;
     let count = u16::try_from(ptrs.len())
         .map_err(|_| Error::InvalidArgument("multi-slab chunk count exceeds u16::MAX".into()))?;
     release_slab_blob_tx(tx, old_raw)?;
     let pointer_bytes: usize = ptrs.iter().map(ExtentPtr::encoded_len).sum();
-    *out = Vec::with_capacity(3 + pointer_bytes);
+    let mut out = Vec::with_capacity(3 + pointer_bytes);
     out.push(ROW_TAG_SLAB_MULTI);
     out.extend_from_slice(&count.to_be_bytes());
     for ptr in &ptrs {
-        ptr.encode_into(out)?;
+        ptr.encode_into(&mut out)?;
     }
-    Ok(())
+    Ok(out)
 }
 
 pub(super) fn encode_inline_or_slab_tx(
@@ -351,13 +343,12 @@ impl TaggedPayload {
     }
 
     pub(crate) fn store_tx(self, tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<Vec<u8>> {
-        let Self(mut out) = self;
+        let Self(out) = self;
         if out.len() - 1 < SLAB_SPILL_THRESHOLD_BYTES {
             release_slab_blob_tx(tx, old_raw)?;
-        } else {
-            encode_slab_payload_into_tx(tx, 1, old_raw, &mut out)?;
+            return Ok(out);
         }
-        Ok(out)
+        encode_slab_payload_tx(tx, &out[1..], old_raw)
     }
 }
 
@@ -540,9 +531,9 @@ pub fn decode_lsi_value_with_limit(raw: &[u8], max_item_bytes: usize) -> Result<
 
 /// Stores raw metadata bytes directly when `< 4 KiB` (and not `ROW_TAG_SLAB*`), spilling larger
 /// payloads into `SlabPort` via `ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI`.
-pub(crate) fn encode_raw_or_slab_owned_tx(
+pub(crate) fn encode_raw_or_slab_tx(
     tx: &mut TableWriteTx,
-    mut bytes: Vec<u8>,
+    bytes: Cow<'_, [u8]>,
     old_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     if bytes.len() < SLAB_SPILL_THRESHOLD_BYTES
@@ -552,10 +543,17 @@ pub(crate) fn encode_raw_or_slab_owned_tx(
         )
     {
         release_slab_blob_tx(tx, old_raw)?;
-        return Ok(bytes);
+        return Ok(bytes.into_owned());
     }
-    encode_slab_payload_into_tx(tx, 0, old_raw, &mut bytes)?;
-    Ok(bytes)
+    encode_slab_payload_tx(tx, &bytes, old_raw)
+}
+
+pub(crate) fn encode_raw_or_slab_owned_tx(
+    tx: &mut TableWriteTx,
+    bytes: Vec<u8>,
+    old_raw: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    encode_raw_or_slab_tx(tx, Cow::Owned(bytes), old_raw)
 }
 
 /// Decodes raw metadata or `ROW_TAG_SLAB*`-spilled bytes via [`SlabPort`], zero-copy for inline & single chunks.

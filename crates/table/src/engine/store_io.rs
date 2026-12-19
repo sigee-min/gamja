@@ -4,7 +4,7 @@ use crate::{
     engine::{
         codec::{
             VecIndexManifest, decode_raw_or_slab, encode_raw_or_slab_owned_tx,
-            release_slab_blob_tx, stored_raw_or_slab_bytes,
+            encode_raw_or_slab_tx, release_slab_blob_tx, stored_raw_or_slab_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -237,8 +237,8 @@ pub fn write_posting_list(
     let stored_list = encode_raw_or_slab_owned_tx(tx, encoded, old_list_raw.as_deref())?;
     tx.put_owned(list_key, stored_list)?;
     if !list.raw_vecs.is_empty() {
-        let stored_raw =
-            encode_raw_or_slab_owned_tx(tx, list.raw_vecs.clone(), old_raw_raw.as_deref())?;
+        let raw = std::borrow::Cow::Borrowed(list.raw_vecs.as_slice());
+        let stored_raw = encode_raw_or_slab_tx(tx, raw, old_raw_raw.as_deref())?;
         tx.put_owned(raw_key, stored_raw)?;
     } else if old_raw_raw.is_some() {
         release_slab_blob_tx(tx, old_raw_raw.as_deref())?;
