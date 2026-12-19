@@ -168,7 +168,7 @@ impl Parser<'_> {
             });
         }
         if self.consume_kw("INDEX") {
-            let _ = self.consume_kw("CONCURRENTLY");
+            self.reject_concurrently()?;
             let if_exists = self.parse_if_exists()?;
             let (schema, name) = self.parse_qualified_name()?;
             let _ = self.consume_kw("CASCADE") || self.consume_kw("RESTRICT");
@@ -419,8 +419,17 @@ impl Parser<'_> {
         }
     }
 
+    fn reject_concurrently(&mut self) -> RdbResult<()> {
+        if self.consume_kw("CONCURRENTLY") {
+            return Err(RdbError::feature_not_supported(
+                "INDEX CONCURRENTLY is not supported",
+            ));
+        }
+        Ok(())
+    }
+
     fn parse_create_index(&mut self, unique: bool) -> RdbResult<Statement> {
-        let concurrently = self.consume_kw("CONCURRENTLY");
+        self.reject_concurrently()?;
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.expect_ident()?;
         self.expect_kw("ON")?;
@@ -482,7 +491,6 @@ impl Parser<'_> {
             name,
             if_not_exists,
             unique,
-            concurrently,
             schema,
             table,
             method,
@@ -615,5 +623,41 @@ impl Parser<'_> {
             }
         }
         Ok(parts.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::parse_sql;
+    use crate::sql::ast::Statement;
+    use contracts::rdb::RdbErrorCode;
+
+    #[test]
+    fn rejects_concurrently_on_index_ddl() {
+        for sql in [
+            "CREATE INDEX CONCURRENTLY ix ON t (k)",
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix ON t (k)",
+            "CREATE UNIQUE INDEX CONCURRENTLY ix ON t (k)",
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ix ON t (k)",
+            "CREATE INDEX concurrently ix ON t (k)",
+            "DROP INDEX CONCURRENTLY ix",
+            "DROP INDEX CONCURRENTLY IF EXISTS ix",
+            "DROP INDEX concurrently ix",
+        ] {
+            let err = parse_sql(sql).expect_err(sql);
+            assert_eq!(
+                (err.code, err.sqlstate()),
+                (RdbErrorCode::FeatureNotSupported, "0A000"),
+                "{sql}"
+            );
+        }
+        assert!(matches!(
+            parse_sql("CREATE INDEX ix ON t (k)").unwrap(),
+            Statement::CreateIndex { .. }
+        ));
+        assert!(matches!(
+            parse_sql("DROP INDEX ix").unwrap(),
+            Statement::DropIndex { .. }
+        ));
     }
 }

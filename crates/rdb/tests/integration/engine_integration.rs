@@ -2655,6 +2655,83 @@ async fn drop_index_protects_last_unique_constraint_backing_index() {
 }
 
 #[tokio::test]
+async fn concurrently_index_ddl_is_rejected_before_catalog_mutation() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    let db = h
+        .engine
+        .catalog()
+        .require_database(&s.cluster, &s.database)
+        .unwrap();
+
+    h.exec(&s, "CREATE TABLE t (id INT PRIMARY KEY, k INT)")
+        .await;
+    h.exec(&s, "INSERT INTO t VALUES (1, 10)").await;
+
+    // 1. Rejected CREATE [UNIQUE] INDEX CONCURRENTLY leaves the index name unused.
+    for sql in [
+        "CREATE INDEX CONCURRENTLY ix ON t (k)",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix ON t (k)",
+        "CREATE UNIQUE INDEX CONCURRENTLY ix ON t (k)",
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ix ON t (k)",
+        "CREATE INDEX concurrently ix ON t (k)",
+    ] {
+        let err = h.err(&s, sql).await;
+        assert_eq!(
+            (err.code, err.sqlstate()),
+            (RdbErrorCode::FeatureNotSupported, "0A000"),
+            "{sql}"
+        );
+    }
+    assert!(
+        !h.engine
+            .catalog()
+            .list_indexes(db.db_id)
+            .unwrap()
+            .iter()
+            .any(|ix| ix.name == "ix"),
+        "rejected CREATE INDEX CONCURRENTLY must not create catalog entry"
+    );
+
+    // 2. Ordinary CREATE UNIQUE INDEX succeeds using the unallocated name.
+    h.exec(&s, "CREATE UNIQUE INDEX ix ON t (k)").await;
+
+    // 3. Rejected DROP INDEX CONCURRENTLY preserves the index and its uniqueness constraint.
+    for sql in [
+        "DROP INDEX CONCURRENTLY ix",
+        "DROP INDEX CONCURRENTLY IF EXISTS ix",
+        "DROP INDEX concurrently ix",
+    ] {
+        let err = h.err(&s, sql).await;
+        assert_eq!(
+            (err.code, err.sqlstate()),
+            (RdbErrorCode::FeatureNotSupported, "0A000"),
+            "{sql}"
+        );
+    }
+    assert!(
+        h.engine
+            .catalog()
+            .list_indexes(db.db_id)
+            .unwrap()
+            .iter()
+            .any(|ix| ix.name == "ix"),
+        "rejected DROP INDEX CONCURRENTLY must keep catalog entry"
+    );
+    let dup = h.err(&s, "INSERT INTO t VALUES (2, 10)").await;
+    assert_eq!(
+        (dup.code, dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505")
+    );
+
+    // 4. Ordinary DROP INDEX succeeds and releases uniqueness enforcement.
+    h.exec(&s, "DROP INDEX ix").await;
+    h.exec(&s, "INSERT INTO t VALUES (2, 10)").await;
+    h.exec(&s, "CREATE INDEX ix ON t (k)").await;
+    h.exec(&s, "DROP INDEX ix").await;
+}
+
+#[tokio::test]
 async fn drop_column_rejects_and_preserves_rows_keys_indexes_and_reopen() {
     let h = RdbHarness::new();
     let s = RdbSessionContext::default();
