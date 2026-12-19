@@ -13,6 +13,7 @@ pub mod provider;
 pub mod rdb;
 #[cfg(feature = "admin-ui")]
 mod sampler;
+pub mod usage;
 
 #[cfg(feature = "admin-ui")]
 pub use sampler::{Dashboard, Settings};

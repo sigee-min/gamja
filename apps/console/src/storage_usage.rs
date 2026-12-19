@@ -5,7 +5,7 @@ use crate::{
     registry_view::RemoteRegistryView,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage, collect_share_usage},
 };
-use contracts::usage::{
+use dashboard::usage::{
     MAX_USAGE_SPACES, StorageSpaceUsage, StorageUsageProvider, StorageUsageReport,
     StorageUsageSummary, UsageScope, sort_spaces,
 };

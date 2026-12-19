@@ -2,8 +2,8 @@ use super::{shares::RemoteFileShareStorage, unmeasured_space};
 use contracts::{
     containers::{Container, Directory as ContainerDirectory, Kind as ContainerKind},
     files::{FileKind, FilesPort},
-    usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
+use dashboard::usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage};
 use model::{DatasetId, Result, exec::global_fanout_pool};
 use std::{
     collections::{BTreeSet, VecDeque},

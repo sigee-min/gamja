@@ -12,10 +12,12 @@ use std::{
 pub mod admission;
 #[cfg(feature = "control")]
 pub mod agent;
+#[cfg(feature = "control")]
 pub mod audit;
 pub mod authz;
 #[cfg(feature = "table")]
 pub mod auto_rag;
+#[cfg(feature = "control")]
 pub mod binary_serde;
 #[cfg(feature = "block")]
 pub mod block;
@@ -31,6 +33,7 @@ mod branch_owner;
 pub mod branch_rpc;
 #[cfg(feature = "object")]
 pub mod branch_stack;
+#[cfg(feature = "control")]
 pub mod console;
 pub mod containers;
 #[cfg(feature = "control")]
@@ -54,6 +57,7 @@ mod local;
 pub mod object_condition;
 #[cfg(feature = "object")]
 pub mod object_meta;
+#[cfg(feature = "control")]
 pub mod ops;
 #[cfg(feature = "files")]
 pub use unified_view as projection;
@@ -68,6 +72,7 @@ pub mod puts;
 pub mod quarantine;
 #[cfg(feature = "rdb")]
 pub mod rdb;
+#[cfg(feature = "control")]
 pub mod redact;
 #[cfg(feature = "object")]
 pub mod registry;
@@ -76,6 +81,7 @@ pub mod replication;
 pub mod request_id;
 #[cfg(any(feature = "block", feature = "control"))]
 pub mod routing;
+#[cfg(feature = "control")]
 pub mod rpc_wire;
 #[cfg(feature = "object")]
 pub mod s3_events;
@@ -90,6 +96,7 @@ pub mod shield;
 pub mod sigv4;
 #[cfg(feature = "object")]
 mod sql_value;
+#[cfg(feature = "table")]
 pub mod stream_admission;
 #[cfg(feature = "object")]
 pub mod upload;
@@ -100,6 +107,7 @@ pub mod notification;
 pub mod slab;
 #[cfg(feature = "sqs")]
 pub mod sqs;
+#[cfg(feature = "control")]
 pub mod ssrf;
 #[cfg(feature = "table")]
 pub mod stack_rpc;
@@ -113,7 +121,6 @@ pub mod test_support;
 pub mod unified_view;
 #[cfg(feature = "object")]
 pub mod uploads;
-pub mod usage;
 pub mod validation;
 pub mod yaml;
 

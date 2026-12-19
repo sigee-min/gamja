@@ -51,10 +51,13 @@ use contracts::{
     unified_view::{
         ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
     },
-    usage::{StorageSpaceKind, StorageSpaceUsage, StorageUsageSummary},
 };
-use dashboard::model::{
-    CandidateState, Job, Memory, Notice, Performance, Runtime, Sample, Service, Snapshot, Volume,
+use dashboard::{
+    model::{
+        CandidateState, Job, Memory, Notice, Performance, Runtime, Sample, Service, Snapshot,
+        Volume,
+    },
+    usage::{StorageSpaceKind, StorageSpaceUsage, StorageUsageSummary},
 };
 use gamja_console::wire::{
     AdminOpPreviewReply, AgentCardView, AutoRagReplayReply, AutopilotProxy, ClusterView,

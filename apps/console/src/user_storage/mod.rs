@@ -22,10 +22,8 @@ pub use remote_buckets::RemoteBucketStorage;
 pub use share_usage::collect_share_usage;
 pub use shares::{RemoteFileShareStorage, new_file_share_storage};
 
-use contracts::{
-    containers::Container,
-    usage::{StorageSpaceKind, StorageSpaceUsage},
-};
+use contracts::containers::Container;
+use dashboard::usage::{StorageSpaceKind, StorageSpaceUsage};
 
 pub(super) fn unmeasured_space(kind: StorageSpaceKind, container: &Container) -> StorageSpaceUsage {
     let id = match kind {

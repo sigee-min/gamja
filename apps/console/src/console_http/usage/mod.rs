@@ -8,7 +8,7 @@ mod scan;
 use super::{Bytes, ConsoleHttpHandler, Error, Full, Response, Result, catalog_json};
 use collect::{UsageCollectContext, collect_usage_report, unavailable_usage_report};
 use contracts::authz::Arn;
-use contracts::usage::UsageScope;
+use dashboard::usage::UsageScope;
 use model::time::now_ms;
 use std::collections::BTreeMap;
 

@@ -12,7 +12,7 @@ test-support = []
 [dependencies]
 stack = { path = "../stack" }
 auth = { path = "../auth" }
-contracts = { path = "../contracts", features = ["object", "table", "control"] }
+contracts = { path = "../contracts", features = ["table", "control"] }
 gateway-kit = { path = "../gateway-kit", features = ["authority", "http-mtls"] }
 model = { path = "../model" }
 pki = { path = "../pki" }

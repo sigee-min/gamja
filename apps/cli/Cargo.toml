@@ -11,7 +11,7 @@ stack = { path = "../../crates/stack" }
 stack-client = { path = "../../crates/stack-client" }
 auth = { path = "../../crates/auth" }
 http.workspace = true
-contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
+contracts = { path = "../../crates/contracts", features = ["object", "files", "table", "control"] }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }
@@ -36,7 +36,7 @@ hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 jsonschema.workspace = true
 serde_yaml_ng.workspace = true
-contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
+contracts = { path = "../../crates/contracts", features = ["object", "files", "table", "control"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 replication = { path = "../../crates/replication" }
 base64.workspace = true
