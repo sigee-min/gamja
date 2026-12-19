@@ -56,7 +56,7 @@ pub(super) fn eval_plain_select(
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
-    let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types);
+    let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
     let order_scope = if eval_order_by {
         Some(OrderByScope::new(
             &stmt.order_by,
