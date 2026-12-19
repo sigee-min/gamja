@@ -72,7 +72,13 @@ impl QueueRuntime {
         let max = if exact.is_some() {
             1
         } else {
-            req.max_number_of_messages.unwrap_or(1).clamp(1, 10) as usize
+            let count = req.max_number_of_messages.unwrap_or(1);
+            if !(1..=10).contains(&count) {
+                return Err(SqsError::invalid_param(
+                    "MaxNumberOfMessages must be 1..=10",
+                ));
+            }
+            count as usize
         };
         let vis_timeout = req.visibility_timeout.unwrap_or(queue.visibility_timeout);
         if vis_timeout > contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS {
