@@ -3,9 +3,10 @@
 use super::{PlanRequest, RdbAccessPlan};
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta, VectorOpClass},
+    exec::query::{PageClause, eval_page_clause},
     expr::{
         EvalContext, EvalRow,
-        cast::{cast_value, compare_values, to_i64, to_vector},
+        cast::{cast_value, compare_values, to_vector},
         eval_expr,
     },
     sql::ast::{BinaryOp, Expr},
@@ -374,31 +375,22 @@ pub(super) fn build_key_range(
 const MAX_VECTOR_TOPK: usize = 1024;
 
 fn resolve_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<usize>> {
-    let Some(lim_expr) = req.limit else {
-        return Ok(None);
-    };
-    let mut dummy = Vec::new();
-    let mut eval_i64 = |expr: &Expr| -> RdbResult<i64> {
-        let mut ctx = EvalContext {
-            session: req.session,
-            params: req.params,
-            region: req.region,
-            outbox: &mut dummy,
-        };
-        to_i64(&eval_expr(expr, &EvalRow::empty(), &mut ctx)?)
-    };
-    let raw_limit = eval_i64(lim_expr)?;
-    if raw_limit <= 0 {
-        return Ok(None);
-    }
-    let raw_offset = match req.offset {
-        Some(off_expr) => eval_i64(off_expr)?,
-        None => 0,
-    };
-    let (Ok(limit), Ok(offset)) = (
-        usize::try_from(raw_limit),
-        usize::try_from(raw_offset.max(0)),
-    ) else {
+    let limit = eval_page_clause(
+        PageClause::Limit,
+        req.limit,
+        req.session,
+        req.params,
+        req.region,
+    )?;
+    let offset = eval_page_clause(
+        PageClause::Offset,
+        req.offset,
+        req.session,
+        req.params,
+        req.region,
+    )?
+    .unwrap_or(0);
+    let Some(limit) = limit.filter(|&l| l > 0) else {
         return Ok(None);
     };
     Ok(limit

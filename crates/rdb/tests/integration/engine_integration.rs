@@ -2186,20 +2186,6 @@ mod vector_plans {
                 Some("top_k=12"),
             ),
             (
-                "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET -5",
-                "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET -5",
-                vec![vec![I4(1)], vec![I4(2)]],
-                "VectorTopK",
-                Some("top_k=2"),
-            ),
-            (
-                "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT -1",
-                "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT -1",
-                vec![],
-                "StreamingSeqScan",
-                None,
-            ),
-            (
                 "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 9223372036854775807 OFFSET 9223372036854775807",
                 "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 9223372036854775807 OFFSET 9223372036854775807",
                 vec![],
@@ -2289,6 +2275,26 @@ mod vector_plans {
                     "plan detail mismatch for {sql}: expected {detail}, got {plan}"
                 );
             }
+        }
+
+        for (sql, baseline_sql, code, state) in [
+            (
+                "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET -5",
+                "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET -5",
+                RdbErrorCode::InvalidRowCountInResultOffsetClause,
+                "2201X",
+            ),
+            (
+                "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT -1",
+                "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT -1",
+                RdbErrorCode::InvalidRowCountInLimitClause,
+                "2201W",
+            ),
+        ] {
+            h.assert_err_state(&s, sql, code, state).await;
+            h.assert_err_state(&s, baseline_sql, code, state).await;
+            h.assert_err_state(&s, &format!("EXPLAIN {sql}"), code, state)
+                .await;
         }
 
         // Transactions must still bypass VectorTopK.

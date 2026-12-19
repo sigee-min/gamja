@@ -26,8 +26,8 @@ use agg::{eval_grouped_select, eval_plain_select, sort_projected_rows, stmt_has_
 use contracts::{
     branch::AsOfPoint,
     rdb::{
-        RdbColumnType, RdbCommandTag, RdbError, RdbOutboxMessage, RdbQueryResult, RdbResult,
-        RdbResultCap, RdbRow, RdbSessionContext, RdbValue, apply_rdb_result_cap,
+        RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbOutboxMessage, RdbQueryResult,
+        RdbResult, RdbResultCap, RdbRow, RdbSessionContext, RdbValue, apply_rdb_result_cap,
     },
 };
 use join::{JoinEvalCtx, apply_join};
@@ -155,15 +155,26 @@ impl RdbEngine {
         let can_pushdown_single_table =
             stmt.from.len() == 1 && stmt.joins.is_empty() && !has_aggs && !stmt.distinct;
 
-        let sql_offset = if can_pushdown_single_table {
-            eval_opt_usize(stmt.offset.as_ref(), session, params, &self.config.region)?.unwrap_or(0)
+        let (sql_limit, sql_offset) = if can_pushdown_single_table {
+            (
+                eval_page_clause(
+                    PageClause::Limit,
+                    stmt.limit.as_ref(),
+                    session,
+                    params,
+                    &self.config.region,
+                )?,
+                eval_page_clause(
+                    PageClause::Offset,
+                    stmt.offset.as_ref(),
+                    session,
+                    params,
+                    &self.config.region,
+                )?
+                .unwrap_or(0),
+            )
         } else {
-            0
-        };
-        let sql_limit = if can_pushdown_single_table {
-            eval_opt_usize(stmt.limit.as_ref(), session, params, &self.config.region)?
-        } else {
-            None
+            (None, 0)
         };
 
         let sctx = SelectExecCtx {
@@ -319,18 +330,34 @@ impl RdbEngine {
 
         // 8. OFFSET / LIMIT (skipped when already pushed down into streaming scan).
         if !offset_limit_applied {
-            if let Some(off) =
-                eval_opt_usize(stmt.offset.as_ref(), session, params, &self.config.region)?
-            {
+            let (lim, off) = if can_pushdown_single_table {
+                (sql_limit, (sql_offset > 0).then_some(sql_offset))
+            } else {
+                (
+                    eval_page_clause(
+                        PageClause::Limit,
+                        stmt.limit.as_ref(),
+                        session,
+                        params,
+                        &self.config.region,
+                    )?,
+                    eval_page_clause(
+                        PageClause::Offset,
+                        stmt.offset.as_ref(),
+                        session,
+                        params,
+                        &self.config.region,
+                    )?,
+                )
+            };
+            if let Some(off) = off {
                 if off >= proj_rows.len() {
                     proj_rows.clear();
                 } else {
                     proj_rows.drain(0..off);
                 }
             }
-            if let Some(lim) =
-                eval_opt_usize(stmt.limit.as_ref(), session, params, &self.config.region)?
-            {
+            if let Some(lim) = lim {
                 proj_rows.truncate(lim);
             }
         }
@@ -525,7 +552,16 @@ pub(crate) fn select_allows_vector_topk(stmt: &SelectStmt, session: &RdbSessionC
         && stmt.from[0].as_of_system_time.is_none()
 }
 
-fn eval_opt_usize(
+#[derive(Clone, Copy)]
+pub(crate) enum PageClause {
+    Limit,
+    Offset,
+}
+
+/// Evaluates a `LIMIT` or `OFFSET` expression: `NULL` resolves to `None` (unbounded/zero),
+/// and negative integers are rejected with SQLSTATE `2201W`/`2201X`.
+pub(crate) fn eval_page_clause(
+    clause: PageClause,
     expr: Option<&Expr>,
     session: &RdbSessionContext,
     params: &[RdbValue],
@@ -541,8 +577,26 @@ fn eval_opt_usize(
         region,
         outbox: &mut dummy,
     };
-    let v = to_i64(&eval_expr(e, &EvalRow::empty(), &mut ctx)?)?;
-    Ok(Some(v.max(0) as usize))
+    let val = eval_expr(e, &EvalRow::empty(), &mut ctx)?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    let v = to_i64(&val)?;
+    if v < 0 {
+        return Err(match clause {
+            PageClause::Limit => RdbError::new(
+                RdbErrorCode::InvalidRowCountInLimitClause,
+                "LIMIT must not be negative",
+            ),
+            PageClause::Offset => RdbError::new(
+                RdbErrorCode::InvalidRowCountInResultOffsetClause,
+                "OFFSET must not be negative",
+            ),
+        });
+    }
+    usize::try_from(v)
+        .map(Some)
+        .map_err(|_| RdbError::invalid_text_rep(format!("value out of range for type bigint: {v}")))
 }
 
 pub(super) fn resolve_as_of_clause(

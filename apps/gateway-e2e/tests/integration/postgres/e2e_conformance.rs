@@ -339,6 +339,74 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     let exported = String::from_utf8(copy_out_bytes).unwrap();
     assert!(exported.contains("10\tgamma\n") && exported.contains("11\tdelta\n"));
 
+    // 7b. LIMIT/OFFSET NULL and negative pagination rules (PG 2201W / 2201X) + SQLSTATE round-trip.
+    use contracts::rdb::RdbErrorCode as E;
+    for (c, s) in [
+        (E::InvalidRowCountInLimitClause, "2201W"),
+        (E::InvalidRowCountInResultOffsetClause, "2201X"),
+    ] {
+        assert_eq!((c.sqlstate(), E::from_sqlstate(s)), (s, Some(c)));
+    }
+    let (all, ord, grp) = (
+        Ok(vec!["1", "2", "10", "11"]),
+        "SELECT id FROM items ORDER BY id ASC",
+        "SELECT id FROM items GROUP BY id ORDER BY id ASC",
+    );
+    let vec_q = "SELECT id FROM items ORDER BY emb <-> '[0.9, 0.1, 0.0]'::vector(3) ASC";
+    for (sql, want) in [
+        (format!("{ord} LIMIT NULL"), all.clone()),
+        (format!("{ord} OFFSET NULL"), all.clone()),
+        (format!("{ord} LIMIT 0"), Ok(vec![])),
+        (format!("{ord} LIMIT 1 OFFSET 1"), Ok(vec!["2"])),
+        (format!("{ord} LIMIT -1"), Err("2201W")),
+        (format!("{ord} OFFSET -1"), Err("2201X")),
+        (format!("{ord} LIMIT -1 OFFSET -1"), Err("2201W")),
+        (format!("{grp} LIMIT NULL OFFSET NULL"), all.clone()),
+        (format!("{grp} LIMIT -1"), Err("2201W")),
+        (format!("{grp} OFFSET -1"), Err("2201X")),
+        (format!("{vec_q} LIMIT NULL OFFSET NULL"), all.clone()),
+        (format!("{vec_q} LIMIT 1 OFFSET 0"), Ok(vec!["1"])),
+        (format!("{vec_q} LIMIT -1"), Err("2201W")),
+        (format!("{vec_q} OFFSET -1"), Err("2201X")),
+        (format!("{vec_q} LIMIT 0 OFFSET -1"), Err("2201X")),
+        (format!("EXPLAIN {vec_q} LIMIT -1"), Err("2201W")),
+        (format!("EXPLAIN {vec_q} OFFSET -1"), Err("2201X")),
+        (
+            format!("EXPLAIN {vec_q} LIMIT NULL OFFSET -1"),
+            Err("2201X"),
+        ),
+    ] {
+        let r = prod.simple_query(&sql).await;
+        let got = r.error_sqlstate.as_deref().map_or_else(
+            || Ok(r.rows.iter().filter_map(|x| x[0].as_deref()).collect()),
+            Err,
+        );
+        assert_eq!(got, want, "{sql}");
+    }
+    for (tail, want_plan) in [
+        ("LIMIT NULL OFFSET NULL", "StreamingSeqScan"),
+        ("LIMIT 1", "VectorTopK(oid="),
+    ] {
+        let sql = format!("EXPLAIN {vec_q} {tail}");
+        let plan = prod.query_ok(&sql).await.rows[0][0].clone().unwrap();
+        assert!(plan.contains(want_plan), "{sql}: {plan}");
+    }
+    for (p, want) in [
+        ([None, None], all),
+        ([Some(&b"1"[..]), Some(&b"1"[..])], Ok(vec!["2"])),
+        ([Some(&b"0"[..]), Some(&b"0"[..])], Ok(vec![])),
+        ([Some(&b"-1"[..]), Some(&b"0"[..])], Err("2201W")),
+        ([Some(&b"1"[..]), Some(&b"-1"[..])], Err("2201X")),
+    ] {
+        let q = format!("{ord} LIMIT $1 OFFSET $2");
+        let r = prod.extended_query(&q, &[23, 23], &p, &[0, 0], &[0]).await;
+        let got = r.error_sqlstate.as_deref().map_or_else(
+            || Ok(r.rows.iter().filter_map(|x| x[0].as_deref()).collect()),
+            Err,
+        );
+        assert_eq!(got, want, "param {p:?}");
+    }
+
     // 8. COPY HEADER on import and projected export (empty, header-only, TRUE/bare/FALSE/omitted).
     prod.query_ok("CREATE TABLE copy_hdr (a TEXT, b TEXT)")
         .await;
