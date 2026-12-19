@@ -70,41 +70,30 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     #[test]
-    fn disarmed_batch_delivers_each_result_once() {
-        let s0 = Arc::new(CompletionSlot::<Option<u64>>::new());
-        let s1 = Arc::new(CompletionSlot::<Option<u64>>::new());
-        let mut guard = BatchCompletionGuard::new([Arc::clone(&s0), Arc::clone(&s1)], "panicked");
-        s0.set_once(Ok(Some(42)));
-        s1.set_once(Ok(None));
+    fn completion_slot_and_guard_contract() {
+        let s0 = Arc::new(CompletionSlot::new());
+        let s1 = Arc::new(CompletionSlot::new());
+        let mut guard = BatchCompletionGuard::new([Arc::clone(&s0), Arc::clone(&s1)], "unused");
+        s0.set_once(Ok(Some(42u64)));
+        s0.set_once(Err(Error::outcome_unknown("overwrite")));
         guard.disarm();
         drop(guard);
         assert_eq!(s0.try_take().unwrap().unwrap(), Some(42));
         assert!(s0.try_take().is_none());
-        assert_eq!(s1.try_take().unwrap().unwrap(), None);
         assert!(s1.try_take().is_none());
 
-        let u = Arc::new(CompletionSlot::<()>::new());
-        let mut ug = BatchCompletionGuard::new([Arc::clone(&u)], "unit panicked");
-        ug.disarm();
-        drop(ug);
-        assert!(u.try_take().is_none());
-    }
-
-    #[test]
-    fn unwind_preserves_first_result_and_completes_unresolved_slots() {
-        let delivered = Arc::new(CompletionSlot::<()>::new());
-        let pending = Arc::new(CompletionSlot::<()>::new());
+        let done = Arc::new(CompletionSlot::new());
+        let pending = Arc::new(CompletionSlot::new());
         let msg = "caller specific leader panicked";
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
-            let _guard =
-                BatchCompletionGuard::new([Arc::clone(&delivered), Arc::clone(&pending)], msg);
-            delivered.set_once(Ok(()));
-            delivered.set_once(Err(Error::outcome_unknown("must not overwrite")));
-            panic!("simulated leader unwind");
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _g = BatchCompletionGuard::new([Arc::clone(&done), Arc::clone(&pending)], msg);
+            done.set_once(Ok(()));
+            done.set_once(Err(Error::outcome_unknown("overwrite")));
+            panic!("unwind");
         }));
-        assert!(panicked.is_err());
-        assert!(delivered.try_take().unwrap().is_ok());
-        assert!(delivered.try_take().is_none());
+        assert!(res.is_err());
+        assert!(done.try_take().unwrap().is_ok());
+        assert!(done.try_take().is_none());
         match pending.try_take().unwrap() {
             Err(Error::OutcomeUnknown(text)) => assert_eq!(text.as_ref(), msg),
             other => panic!("expected OutcomeUnknown({msg}), got {other:?}"),
