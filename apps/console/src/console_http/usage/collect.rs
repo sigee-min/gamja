@@ -84,29 +84,30 @@ fn filter_provider_spaces(
     let mut kept = Vec::with_capacity(raw.spaces.len().min(MAX_USAGE_SPACES));
 
     for mut space in raw.spaces {
-        match space.kind {
-            StorageSpaceKind::Bucket => {
-                if !filter_bucket_space(&mut space, ctx) {
-                    continue;
-                }
-                kept.push(space);
-            }
-            StorageSpaceKind::Share => {
-                if !filter_share_space(&mut space, ctx) {
-                    continue;
-                }
-                kept.push(space);
-            }
-            StorageSpaceKind::Registry => {
-                if !filter_registry_space(&mut space, ctx) {
-                    continue;
-                }
-                kept.push(space);
-            }
+        let keep = match space.kind {
+            StorageSpaceKind::Bucket => filter_bucket_space(&mut space, ctx),
+            StorageSpaceKind::Share => filter_share_space(&mut space, ctx),
+            StorageSpaceKind::Registry => filter_registry_space(&mut space, ctx),
+        };
+        if keep {
+            kept.push(space);
         }
     }
 
     Ok((kept, list_cap_hit))
+}
+
+type FilteredScan = (Option<u64>, Option<u64>, bool, Option<u64>);
+
+fn apply_filtered_scan(space: &mut StorageSpaceUsage, result: Option<FilteredScan>) {
+    let (bytes, items, truncated, updated_at_ms) = result.unwrap_or((None, None, true, None));
+    space.logical_bytes = bytes;
+    space.stored_bytes = None;
+    space.item_count = items;
+    space.truncated = truncated;
+    if result.is_some() {
+        space.updated_at_ms = updated_at_ms;
+    }
 }
 
 fn filter_bucket_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<'_>) -> bool {
@@ -129,23 +130,14 @@ fn filter_bucket_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<
                     .access
                     .allows(contracts::iam_actions::s3::DELETE_OBJECT, &arn)
         });
-    if !has_full_bucket_read(ctx.access, &bucket_name) {
+    if !ctx.access.covers_bucket_read(&bucket_name) {
         // Caller only has partial prefix access inside this bucket. Never
         // leak whole-bucket byte counts from unauthorized prefixes.
-        if let Some(cat) = ctx.user_catalog {
-            let (bytes, items, truncated, updated_at_ms) =
-                scan_bucket_filtered(cat, ctx.access, &bucket_name);
-            space.logical_bytes = bytes;
-            space.stored_bytes = None;
-            space.item_count = items;
-            space.truncated = truncated;
-            space.updated_at_ms = updated_at_ms;
-        } else {
-            space.logical_bytes = None;
-            space.stored_bytes = None;
-            space.item_count = None;
-            space.truncated = true;
-        }
+        apply_filtered_scan(
+            space,
+            ctx.user_catalog
+                .map(|cat| scan_bucket_filtered(cat, ctx.access, &bucket_name)),
+        );
     }
     true
 }
@@ -163,21 +155,12 @@ fn filter_share_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<'
                 !ctx.access.allows_share("put", &space.id, "")
                     && !ctx.access.allows_share("delete", &space.id, "")
             });
-    if !has_full_share_read(ctx.access, &space.id) {
-        if let Some(files) = ctx.user_files {
-            let (bytes, items, truncated, updated_at_ms) =
-                scan_share_filtered(files, ctx.access, &space.id);
-            space.logical_bytes = bytes;
-            space.stored_bytes = None;
-            space.item_count = items;
-            space.truncated = truncated;
-            space.updated_at_ms = updated_at_ms;
-        } else {
-            space.logical_bytes = None;
-            space.stored_bytes = None;
-            space.item_count = None;
-            space.truncated = true;
-        }
+    if !ctx.access.covers_share_read(&space.id) {
+        apply_filtered_scan(
+            space,
+            ctx.user_files
+                .map(|files| scan_share_filtered(files, ctx.access, &space.id)),
+        );
     }
     true
 }
@@ -214,14 +197,6 @@ fn all_registry_grants() -> Grants {
         delete: true,
         ..Default::default()
     }
-}
-
-fn has_full_bucket_read(access: &Access, bucket: &str) -> bool {
-    access.covers_bucket_read(bucket)
-}
-
-fn has_full_share_read(access: &Access, share_id: &str) -> bool {
-    access.covers_share_read(share_id)
 }
 
 fn registry_repo_access(ctx: &UsageCollectContext<'_>, repo: &str) -> (bool, bool) {

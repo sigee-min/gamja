@@ -295,46 +295,40 @@ fn acquire_project(
 }
 
 fn build_existing_context(
-    acquired: AcquiredProject,
-) -> Result<(
-    File,
-    PathBuf,
-    StackState,
-    ProjectInventory,
-    EnvFile,
-    PathBuf,
-    ComposeContext,
-)> {
-    let saved = acquired
-        .saved
+    saved: Option<StackState>,
+    abs_state_dir: &Path,
+    compose_dir: PathBuf,
+    project_guard: File,
+) -> Result<(StackState, EnvFile, PathBuf, ComposeContext)> {
+    let saved = saved
         .ok_or_else(|| Error::backend_message("existing stack state missing after acquisition"))?;
-    let env_path = acquired.abs_state_dir.join(ENV_FILE_NAME);
+    let env_path = abs_state_dir.join(ENV_FILE_NAME);
     let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
-    let env_for_compose = state::compose_env_path(&acquired.abs_state_dir, &acquired.compose_dir)?;
-    let owner_override_file = owned_override_path(&acquired.abs_state_dir, &saved)?;
     let ctx = ComposeContext {
-        compose_dir: acquired.compose_dir,
-        env_file: env_for_compose,
+        compose_dir: compose_dir.clone(),
+        env_file: state::compose_env_path(abs_state_dir, &compose_dir)?,
         project: saved.project.clone(),
         profile: saved.profile,
         with: saved.with.clone(),
         cli_image: resolve_cli_image(&env_file),
-        owner_override_file,
-        project_lock: Some(acquired.project_guard.into()),
+        owner_override_file: owned_override_path(abs_state_dir, &saved)?,
+        project_lock: Some(project_guard.into()),
     };
-    Ok((
-        acquired._state_guard,
-        acquired.abs_state_dir,
-        saved,
-        acquired.inventory,
-        env_file,
-        env_path,
-        ctx,
-    ))
+    Ok((saved, env_file, env_path, ctx))
 }
 
 pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary> {
-    let acquired = acquire_project(
+    let AcquiredProject {
+        _state_guard,
+        project_guard,
+        abs_state_dir,
+        compose_dir,
+        project,
+        profile,
+        owner_id,
+        saved,
+        inventory: initial_inventory,
+    } = acquire_project(
         runner,
         args.state_dir.as_deref(),
         args.profile,
@@ -342,14 +336,6 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         args.compose_dir.as_deref(),
         None,
     )?;
-    let _state_guard = acquired._state_guard;
-    let abs_state_dir = acquired.abs_state_dir;
-    let compose_dir = acquired.compose_dir;
-    let project = acquired.project;
-    let profile = acquired.profile;
-    let owner_id = acquired.owner_id;
-    let saved = acquired.saved;
-    let initial_inventory = acquired.inventory;
     let prior_owned_files = saved
         .as_ref()
         .map(|s| s.owned_files.clone())
@@ -377,7 +363,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         with: with.clone(),
         cli_image: DEFAULT_CLI_IMAGE.to_owned(),
         owner_override_file: None,
-        project_lock: Some(acquired.project_guard.into()),
+        project_lock: Some(project_guard.into()),
     };
     // Carry forward recorded identities for existing workloads so later invocations preserve
     // enrolled node IDs even if original interpolation inputs change; resolve only new workloads.
@@ -569,14 +555,19 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
         args.compose_dir.as_deref(),
         Some("no managed Gamja stack found"),
     )?;
-    let (_state_guard, abs_state_dir, saved, inventory, _env_file, env_path, ctx) =
-        build_existing_context(acquired)?;
+    let (saved, _env_file, env_path, ctx) = build_existing_context(
+        acquired.saved,
+        &acquired.abs_state_dir,
+        acquired.compose_dir,
+        acquired.project_guard,
+    )?;
 
     // Refuse `down --purge` without `--volumes` whenever ANY persistent volume is retained:
     // deleting `state.json` and `.env` would strand ordinary volumes (breaking future `up`/`down`
     // ownership checks) as well as destroy `GAMJA_ID_VAULT_UNSEAL_KEY` for `id-vault`.
-    if args.purge && !args.volumes && !inventory.volumes.is_empty() {
-        let vol_names: Vec<&str> = inventory
+    if args.purge && !args.volumes && !acquired.inventory.volumes.is_empty() {
+        let vol_names: Vec<&str> = acquired
+            .inventory
             .volumes
             .iter()
             .map(|v| {
@@ -600,7 +591,7 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
     runner.compose_down(&ctx, &down_profiles, args.volumes)?;
 
     let state_purged = if args.purge {
-        purge_state_dir(&abs_state_dir, &saved)?;
+        purge_state_dir(&acquired.abs_state_dir, &saved)?;
         true
     } else {
         false
@@ -609,7 +600,7 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
     Ok(DownSummary {
         profile: saved.profile.as_str().to_owned(),
         project: saved.project,
-        state_dir: abs_state_dir,
+        state_dir: acquired.abs_state_dir,
         stopped: true,
         volumes_removed: args.volumes,
         state_purged,
@@ -626,8 +617,12 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
         args.compose_dir.as_deref(),
         Some("no local Gamja stack found"),
     )?;
-    let (_state_guard, abs_state_dir, saved, _inventory, env_file, _env_path, ctx) =
-        build_existing_context(acquired)?;
+    let (saved, env_file, _env_path, ctx) = build_existing_context(
+        acquired.saved,
+        &acquired.abs_state_dir,
+        acquired.compose_dir,
+        acquired.project_guard,
+    )?;
 
     let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
     let mut expected_services: Vec<&str> = saved.profile.controller_services().to_vec();
@@ -659,7 +654,7 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
         }
     }
 
-    let default_pw_path = abs_state_dir.join("secrets/admin-password");
+    let default_pw_path = acquired.abs_state_dir.join("secrets/admin-password");
     let admin_pw_path = resolve_admin_password_path(&env_file, &ctx.compose_dir, &default_pw_path);
     let endpoints = derive_endpoints(&env_file, &admin_pw_path);
     let expected_count = expected_services.len();
@@ -668,7 +663,7 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
         mode: "local",
         profile: saved.profile.as_str().to_owned(),
         project: saved.project,
-        state_dir: abs_state_dir,
+        state_dir: acquired.abs_state_dir,
         all_healthy: expected_count > 0 && healthy_count == expected_count,
         healthy_count,
         expected_count,

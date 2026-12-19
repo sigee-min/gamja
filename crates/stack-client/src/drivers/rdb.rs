@@ -2,10 +2,6 @@
 use super::*;
 use stack_rpc::rdb::{Catalog, DeletePolicy, PasswordVersion, Plan, Request as CatalogRequest};
 
-fn text(value: &Value) -> Result<&str> {
-    value.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)
-}
-
 pub(super) fn cluster(node: &ResourceNode) -> Result<&str> {
     text(&node.desired["publication"]["cluster"])
 }
@@ -190,13 +186,11 @@ pub(super) async fn describe(
     let response = data
         .dispatch(
             &prepared,
-            Publication {
-                operation: &operation,
-                bindings: &[],
-                action: Action::Recover,
-                revision: None,
-                request,
-            },
+            &[],
+            &operation,
+            Action::Recover,
+            None,
+            request,
             fence,
         )
         .await?;

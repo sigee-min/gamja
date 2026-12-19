@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     engine::{ResourceKind as K, StackTarget},
-    target::{BranchName, branch_physical_name, resource_on_branch, stack_branch_name},
+    target::{BranchName, branch_physical_name, resource_info, stack_branch_name},
 };
 use contracts::{
     authz::{validate_policy_name, validate_role_name},
@@ -709,7 +709,8 @@ pub fn validate_for_branch(
         let Ok(addr) = crate::lower::address(path) else {
             continue;
         };
-        if resource_on_branch(spec, &addr) == OnBranch::Skip {
+        let (base, has_override, fifo, on_branch) = resource_info(spec, &addr);
+        if on_branch == OnBranch::Skip {
             continue;
         }
         if crate::registry::Key::validate_address(&target, &addr).is_err() {
@@ -722,78 +723,6 @@ pub fn validate_for_branch(
         if matches!(addr.kind, K::BucketPolicy | K::AutoIndex) {
             continue;
         }
-        let (base, has_override, fifo) = match addr.kind {
-            K::Bucket => {
-                let b = &spec.buckets[&addr.logical];
-                (
-                    b.name.as_deref().unwrap_or(&addr.logical),
-                    b.name.is_some(),
-                    false,
-                )
-            }
-            K::Table => {
-                let t = &spec.tables[&addr.logical];
-                (
-                    t.name.as_deref().unwrap_or(&addr.logical),
-                    t.name.is_some(),
-                    false,
-                )
-            }
-            K::RdbDatabase => {
-                let d = &spec.rdb[&addr.logical];
-                (
-                    d.name.as_deref().unwrap_or(&addr.logical),
-                    d.name.is_some(),
-                    false,
-                )
-            }
-            K::RdbRole => {
-                let role = addr.logical.split_once(':').map_or("", |(_, r)| r);
-                (role, false, false)
-            }
-            K::KvCluster => {
-                let k = &spec.kv[&addr.logical];
-                (
-                    k.name.as_deref().unwrap_or(&addr.logical),
-                    k.name.is_some(),
-                    false,
-                )
-            }
-            K::Queue => {
-                let q = &spec.queues[&addr.logical];
-                (
-                    q.name.as_deref().unwrap_or(&addr.logical),
-                    q.name.is_some(),
-                    q.fifo,
-                )
-            }
-            K::Function => {
-                let f = &spec.functions[&addr.logical];
-                (
-                    f.name.as_deref().unwrap_or(&addr.logical),
-                    f.name.is_some(),
-                    false,
-                )
-            }
-            K::Trigger => {
-                let t = &spec.triggers[&addr.logical];
-                (
-                    t.name.as_deref().unwrap_or(&addr.logical),
-                    t.name.is_some(),
-                    false,
-                )
-            }
-            K::IamPolicy => (addr.logical.as_str(), false, false),
-            K::IamRole => {
-                let r = &spec.iam.roles[&addr.logical];
-                (
-                    r.name.as_deref().unwrap_or(&addr.logical),
-                    r.name.is_some(),
-                    false,
-                )
-            }
-            K::BucketPolicy | K::AutoIndex => continue,
-        };
         let suffixed = branch_physical_name(addr.kind, base, branch, fifo);
         if !valid_physical_name(addr.kind, &suffixed, fifo) {
             let err_path = if has_override {

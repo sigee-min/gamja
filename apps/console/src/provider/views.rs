@@ -168,19 +168,12 @@ impl ClusterProvider {
 
         let (tables, table_telemetry) =
             collect_table_observability(&self.pool, Some(controller), &live_io);
-        let analysis_guard = *self.analysis.lock();
-        let usage_report = self.cached_usage()?;
-        let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
-            agents: &agents,
-            live_io: &live_io,
-            analysis: analysis_guard.as_ref(),
-            table_telemetry: table_telemetry.as_ref(),
-            usage: usage_report.as_ref().map(|u| &u.summary),
-            history_15m: &[],
-            history_1h: &[],
-            history_6h: &[],
-            now_ms: snap.captured_at_ms,
-        });
+        let telemetry_bands = self.overview_bands(
+            &agents,
+            &live_io,
+            table_telemetry.as_ref(),
+            snap.captured_at_ms,
+        )?;
 
         Ok(ClusterView {
             mode: "cluster".to_owned(),
@@ -270,19 +263,8 @@ impl ClusterProvider {
             s,
             telemetry.devices,
         )];
-        let analysis_guard = *self.analysis.lock();
-        let usage_report = self.cached_usage()?;
-        let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
-            agents: &agents,
-            live_io: &live_io,
-            analysis: analysis_guard.as_ref(),
-            table_telemetry: table_telemetry.as_ref(),
-            usage: usage_report.as_ref().map(|u| &u.summary),
-            history_15m: &[],
-            history_1h: &[],
-            history_6h: &[],
-            now_ms: now,
-        });
+        let telemetry_bands =
+            self.overview_bands(&agents, &live_io, table_telemetry.as_ref(), now)?;
         Ok(ClusterView {
             mode: "direct".to_owned(),
             cluster_id: "direct-agent".to_owned(),
@@ -307,6 +289,28 @@ impl ClusterProvider {
             telemetry_bands,
         })
     }
+
+    fn overview_bands(
+        &self,
+        agents: &[AgentCardView],
+        live_io: &[contracts::agent::AgentTelemetry],
+        table_telemetry: Option<&TableClusterTelemetry>,
+        now_ms: u64,
+    ) -> Result<OverviewTelemetryBands> {
+        let analysis_guard = *self.analysis.lock();
+        let usage_report = self.cached_usage()?;
+        Ok(build_overview_telemetry_bands(TelemetryInputs {
+            agents,
+            live_io,
+            analysis: analysis_guard.as_ref(),
+            table_telemetry,
+            usage: usage_report.as_ref().map(|u| &u.summary),
+            history_15m: &[],
+            history_1h: &[],
+            history_6h: &[],
+            now_ms,
+        }))
+    }
 }
 
 fn build_agent_card_from_record(
@@ -314,25 +318,12 @@ fn build_agent_card_from_record(
     live: Option<contracts::agent::AgentTelemetry>,
 ) -> AgentCardView {
     let role = format!("{:?}", rec.role).to_ascii_lowercase();
-    if let Some(telemetry) = live {
-        let mut card = agent_card_from_status(
-            rec.replica_id,
-            role,
-            rec.last_heartbeat_ms,
-            telemetry.status,
-            telemetry.devices,
-        );
-        card.node_state = rec.node_state;
-        return card;
-    }
-    if let Some(status) = rec.last_status {
-        let mut card = agent_card_from_status(
-            rec.replica_id,
-            role,
-            rec.last_heartbeat_ms,
-            status,
-            Vec::new(),
-        );
+    let status_and_devices = live
+        .map(|t| (t.status, t.devices))
+        .or_else(|| rec.last_status.map(|s| (s, Vec::new())));
+    if let Some((status, devices)) = status_and_devices {
+        let mut card =
+            agent_card_from_status(rec.replica_id, role, rec.last_heartbeat_ms, status, devices);
         card.node_state = rec.node_state;
         return card;
     }
