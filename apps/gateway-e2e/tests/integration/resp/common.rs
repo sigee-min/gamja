@@ -1,5 +1,5 @@
 //! Shared multi-pod `K >= 4` E2E harness for `gamja-gw-kvstore` (`:6379` TLS RESP2/RESP3 + `:9090` probes).
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use auth::{Authority, test_support::MockOidcIdp};
 use bytes::BytesMut;
@@ -26,7 +26,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
 use serde_json::json;
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -84,16 +84,12 @@ pub struct LiveKvStoreStack {
     public_resp: PublicRespEndpoint,
     pub id_pool: AgentPool,
     pub gw_pool: AgentPool,
-    pub console_pool: AgentPool,
     pub id_authority: Arc<Authority>,
     pub ca_pem: Vec<u8>,
     pub edge_cert_pem: Vec<u8>,
     pub edge_key_pem: Vec<u8>,
     pub wrong_role_cert_pem: Vec<u8>,
     pub wrong_role_key_pem: Vec<u8>,
-    gw_tls_dir: PathBuf,
-    server_cert_path: PathBuf,
-    server_key_path: PathBuf,
 }
 
 impl LiveKvStoreStack {
@@ -291,20 +287,12 @@ impl LiveKvStoreStack {
             public_resp,
             id_pool,
             gw_pool,
-            console_pool: AgentPool::direct(
-                AgentEndpoint::direct(rpc_addr),
-                AgentPoolConfig::mtls(&ca_pem, &cc, &ck).unwrap(),
-            )
-            .unwrap(),
             id_authority,
             ca_pem,
             edge_cert_pem,
             edge_key_pem,
             wrong_role_cert_pem,
             wrong_role_key_pem,
-            gw_tls_dir,
-            server_cert_path,
-            server_key_path,
         };
         stack.sync_all_pods_authz();
         stack
@@ -561,17 +549,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RespTestClient<S> {
     pub async fn write_raw(&mut self, raw: &[u8]) {
         self.stream.write_all(raw).await.unwrap();
         self.stream.flush().await.unwrap();
-    }
-
-    pub async fn read_wire(&mut self, len: usize) -> Vec<u8> {
-        let mut wire = self
-            .read_buf
-            .split_to(len.min(self.read_buf.len()))
-            .to_vec();
-        let buffered = wire.len();
-        wire.resize(len, 0);
-        self.stream.read_exact(&mut wire[buffered..]).await.unwrap();
-        wire
     }
 
     pub async fn read_frame(&mut self) -> Option<RespValue> {

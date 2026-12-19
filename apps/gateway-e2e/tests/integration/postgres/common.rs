@@ -1,6 +1,6 @@
 //! Shared live E2E harness spinning up a real `gamja-agent` + `gamja-gw-rdb` over `:7000` mTLS,
 //! plus pure-Rust PostgreSQL v3 (`pgwire`) and AWS `RDSDataService` SigV4 test clients.
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use auth::{
     Authority,
@@ -46,7 +46,6 @@ pub struct LiveRdbStack {
     pub id_vault_cert_pem: Vec<u8>,
     pub id_vault_key_pem: Vec<u8>,
     gw_tls_dir: PathBuf,
-    id_vault_url: Option<String>,
     vault: Option<FixtureVault>,
     pg_iam_ak: String,
     pg_iam_sk: String,
@@ -313,7 +312,6 @@ impl LiveRdbStack {
             id_vault_cert_pem: ic,
             id_vault_key_pem: ik,
             gw_tls_dir,
-            id_vault_url,
             vault: None,
             pg_iam_ak,
             pg_iam_sk,
@@ -323,35 +321,6 @@ impl LiveRdbStack {
     }
 
     /// Connect to `:5432` as `postgres` using a real AWS `rds-db:connect` IAM SigV4 token over TLS.
-    pub async fn start_console(
-        &self,
-        issuer: &str,
-        endpoint: String,
-    ) -> gamja_console::ConsoleUserNode {
-        let mut cfg = gamja_console::ConsoleConfig {
-            base: gateway_kit::BaseConfig {
-                metrics_bind: None,
-                bootstrap: Some(BootstrapSettings {
-                    agent_addr: Some(self.agent.rpc_addr().to_string()),
-                    tls_dir: Some(self._dir.path().join("console-pki")),
-                    ..Default::default()
-                }),
-                ..gateway_kit::BaseConfig::with_bind("127.0.0.1:0".parse().unwrap())
-            },
-            public_origin: "http://localhost:8080".into(),
-            allow_insecure_loopback: true,
-            rdb_endpoint: Some(endpoint),
-            ..Default::default()
-        };
-        cfg.auth.oidc = Some(
-            serde_json::from_value(serde_json::json!({
-                "issuer":issuer,"client_id":"console","allowed_algorithms":["EdDSA"]
-            }))
-            .unwrap(),
-        );
-        gamja_console::ConsoleUserNode::start(cfg).await.unwrap()
-    }
-
     pub async fn connect_postgres_iam(
         &self,
         database: &str,
@@ -381,46 +350,10 @@ impl LiveRdbStack {
         .expect("authenticated IAM postgres superuser connection")
     }
 
-    /// Start a second independent stateless `gamja-gw-rdb` replica sharing the same backend.
-    pub async fn start_replica_gw(&self) -> RdbGatewayNode {
-        let mut gw_cfg = RdbGatewayConfig {
-            data_api_bind: "127.0.0.1:0".parse().unwrap(),
-            region: "us-east-1".into(),
-            cluster: "default".into(),
-            id_vault_url: self.id_vault_url.clone(),
-            pg_tls: PgTlsSettings {
-                mode: PgTlsMode::EdgeMtls,
-            },
-            ..Default::default()
-        };
-        gw_cfg.base.bind = "127.0.0.1:0".parse().unwrap();
-        gw_cfg.base.metrics_bind = None;
-        gw_cfg.base.bootstrap = Some(BootstrapSettings {
-            agent_addr: Some(self.agent.rpc_addr().to_string()),
-            tls_dir: Some(self.gw_tls_dir.clone()),
-            ..Default::default()
-        });
-        gw_cfg.auth.allow_insecure_loopback = true;
-        RdbGatewayNode::start(gw_cfg).await.unwrap()
-    }
-
     pub fn wrong_role_client_pems(&self) -> (Vec<u8>, Vec<u8>) {
         (
             model::fs::read_bounded(&self.gw_tls_dir.join("tls.crt"), 256 * 1024).unwrap(),
             model::fs::read_bounded(&self.gw_tls_dir.join("tls.key"), 256 * 1024).unwrap(),
-        )
-    }
-
-    pub fn superuser_iam_token(&self, port: u16) -> String {
-        generate_rds_auth_token(
-            &format!("127.0.0.1:{port}"),
-            "us-east-1",
-            "postgres",
-            &self.pg_iam_ak,
-            &self.pg_iam_sk,
-            None,
-            now_secs(),
-            900,
         )
     }
 
@@ -537,32 +470,6 @@ impl PgTestClient<TcpStream> {
 }
 
 impl PgTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
-    pub async fn try_ssl_upgrade(
-        addr: SocketAddr,
-        ca_pem: &[u8],
-        client_auth: Option<(&[u8], &[u8])>,
-    ) -> std::io::Result<()> {
-        let mut tls = Self::ssl_upgrade(addr, ca_pem, client_auth).await?;
-        // A valid StartupMessage must reach database auth only for an Edge TLS peer.
-        let mut startup = BytesMut::new();
-        startup.put_i32(0);
-        startup.put_i32(196_608);
-        startup.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
-        let len = i32::try_from(startup.len()).unwrap();
-        startup[..4].copy_from_slice(&len.to_be_bytes());
-        tls.write_all(&startup).await?;
-        tls.flush().await?;
-        let mut byte = [0u8; 1];
-        let n = tls.read(&mut byte).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "server closed TLS stream",
-            ));
-        }
-        Ok(())
-    }
-
     async fn ssl_upgrade(
         addr: SocketAddr,
         ca_pem: &[u8],
@@ -809,30 +716,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
         self.write_frame(b'C', &c).await;
 
         // Sync
-        self.write_frame(b'S', &[]).await;
-        self.collect_until_ready().await
-    }
-
-    /// Pipeline a parameterless statement Describe with Bind and Execute.
-    /// If Describe errors, the server must discard the remaining frames until Sync.
-    pub async fn describe_statement_pipeline(&mut self, sql: &str) -> PgQueryResp {
-        let mut p = BytesMut::new();
-        p.put_slice(b"describe_stmt\0");
-        p.put_slice(sql.as_bytes());
-        p.put_u8(0);
-        p.put_i16(0);
-        self.write_frame(b'P', &p).await;
-        self.write_frame(b'D', b"Sdescribe_stmt\0").await;
-        let mut b = BytesMut::new();
-        b.put_slice(b"describe_portal\0describe_stmt\0");
-        b.put_i16(0);
-        b.put_i16(0);
-        b.put_i16(0);
-        self.write_frame(b'B', &b).await;
-        let mut e = BytesMut::new();
-        e.put_slice(b"describe_portal\0");
-        e.put_i32(0);
-        self.write_frame(b'E', &e).await;
         self.write_frame(b'S', &[]).await;
         self.collect_until_ready().await
     }

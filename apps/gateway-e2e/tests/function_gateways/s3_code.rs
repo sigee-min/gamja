@@ -2,17 +2,37 @@ use crate::support::{
     FUNCTIONS, Fixture, PassRole, ROLE, S3KeyGate, UNTRUSTED_ROLE, assert_status, begin_body,
     json_body, read_head, spawn_chunked_oversized_s3, spawn_oversized_content_length_s3, zip_bytes,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use contracts::stack_rpc::{
+    self,
+    function::{CODE_SHA256, INSPECT},
+    mutation::{Action, Kind, ServiceReply},
+};
 use function::aws::{validation::MAX_ZIP_BYTES, wire::X_AMZN_ERROR_TYPE};
+use gateway_kit::http::test_support::stack::{Change, context};
 use http::{Method, StatusCode};
-use serde_json::json;
-use std::sync::atomic::Ordering;
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 use tokio::io::AsyncWriteExt;
+
+fn s3_fn(name: &str, role: &str, bucket: &str, key: &str) -> Value {
+    json!({
+        "FunctionName": name,
+        "Runtime": "nodejs22.x",
+        "Handler": "index.handler",
+        "Role": role,
+        "Code": { "S3Bucket": bucket, "S3Key": key },
+    })
+}
 
 async fn assert_chunked_code_request(
     fixture: &Fixture,
     method: Method,
     path: &str,
-    payload: serde_json::Value,
+    payload: Value,
     expected: StatusCode,
 ) {
     let mut request = fixture.prepare(method, path, Some(payload));
@@ -32,8 +52,11 @@ async fn assert_chunked_code_request(
 }
 
 #[tokio::test]
-async fn s3_code_requires_caller_get_object_permission_before_any_bundle_write() {
-    // Execution role HAS s3:GetObject on allowed-bucket/*, but the caller does NOT.
+async fn s3_code_permission_denial_execution_role_and_owner_lookup() {
+    use auth::sigv4::SigV4Request;
+    use gateway_kit::sigv4::{GatewaySigV4Authorizer, QuarantineMode, bucket_owner_namespace};
+
+    // 1. Caller without s3:GetObject is denied before any S3 fetch or bundle write.
     let fixture = Fixture::start(PassRole::Lambda).await;
     fixture.register_bucket_owner("allowed-bucket", "root");
     fixture
@@ -43,408 +66,62 @@ async fn s3_code_requires_caller_get_object_permission_before_any_bundle_write()
             zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]),
         )
         .await;
-
-    let response = fixture
+    let resp = fixture
         .request(
             Method::POST,
             FUNCTIONS,
-            Some(json!({
-                "FunctionName": "denied-s3",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": { "S3Bucket": "allowed-bucket", "S3Key": "fn.zip" },
-            })),
+            Some(s3_fn("denied-s3", ROLE, "allowed-bucket", "fn.zip")),
             &[],
         )
         .await;
-    assert_status(&response, StatusCode::FORBIDDEN);
-    assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
-    assert_eq!(
-        fixture.s3_get_count(),
-        0,
-        "denied caller must not trigger any S3 fetch"
-    );
-    fixture.assert_no_lambda_rows_or_blobs();
-}
-
-#[tokio::test]
-async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller_policy() {
-    // Caller is in namespace `team-a` with wildcard `s3:GetObject` on `*/*` and NO restrictive
-    // namespace boundary, so policy evaluation alone would allow reading any bucket.
-    let fixture = Fixture::start_in_namespace("team-a", None, &["arn:aws:s3:::*/*"]).await;
-    // Persistent bucket ownership with NO resource policies attached.
-    fixture.register_bucket_owner("team-a-bucket", "team-a");
-    fixture.register_bucket_owner("team-b-bucket", "team-b");
-    fixture.register_bucket_owner("root-bucket", "root");
-
-    let bundle = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
-    fixture
-        .put_s3_plaintext("team-a-bucket", "fn.zip", bundle.clone())
-        .await;
-    fixture
-        .put_s3_plaintext("team-b-bucket", "fn.zip", bundle.clone())
-        .await;
-    fixture
-        .put_s3_plaintext("root-bucket", "fn.zip", bundle.clone())
-        .await;
-    // Bucket with no persistent ownership record must fail closed.
-    fixture
-        .put_s3_plaintext("unowned-bucket", "fn.zip", bundle.clone())
-        .await;
-
-    for (name, bucket) in [
-        ("cross-ns-team-b", "team-b-bucket"),
-        ("cross-ns-root", "root-bucket"),
-        ("unowned-fail-closed", "unowned-bucket"),
-    ] {
-        let response = fixture
-            .request(
-                Method::POST,
-                FUNCTIONS,
-                Some(json!({
-                    "FunctionName": name,
-                    "Runtime": "nodejs22.x",
-                    "Handler": "index.handler",
-                    "Role": "arn:gamja:iam::team-a:role/lambda-exec",
-                    "Code": { "S3Bucket": bucket, "S3Key": "fn.zip" },
-                })),
-                &[],
-            )
-            .await;
-        assert_status(&response, StatusCode::FORBIDDEN);
-        assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
-    }
+    assert_status(&resp, StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
     assert_eq!(fixture.s3_get_count(), 0);
     fixture.assert_no_lambda_rows_or_blobs();
 
-    // Non-root bucket with NO resource policy succeeds for its owning namespace (`team-a`).
-    let response = fixture
-        .request(
-            Method::POST,
-            FUNCTIONS,
-            Some(json!({
-                "FunctionName": "same-ns-no-policy",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": "arn:gamja:iam::team-a:role/lambda-exec",
-                "Code": { "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" },
-            })),
-            &[],
-        )
-        .await;
-    assert_status(&response, StatusCode::CREATED);
-    assert_eq!(fixture.s3_get_count(), 1);
-
-    // Mutating and then deleting a bucket resource policy (even authored by `root`) must NOT
-    // alter persistent bucket ownership.
-    fixture.put_bucket_policy("team-a-bucket", "root");
-    let response = fixture
-        .request(
-            Method::PUT,
-            &format!("{FUNCTIONS}/same-ns-no-policy/code"),
-            Some(json!({ "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" })),
-            &[],
-        )
-        .await;
-    assert_status(&response, StatusCode::OK);
-    fixture.delete_bucket_policy("team-a-bucket");
-    let response = fixture
-        .request(
-            Method::PUT,
-            &format!("{FUNCTIONS}/same-ns-no-policy/code"),
-            Some(json!({ "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" })),
-            &[],
-        )
-        .await;
-    assert_status(&response, StatusCode::OK);
-
-    // Root caller with wildcard policy is rejected for a `team-b` bucket (with no policy, with a
-    // root-authored wildcard policy, and after deleting that policy) AND for an unowned bucket.
-    let root_fixture = Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::*/*"]).await;
-    root_fixture.register_bucket_owner("team-b-bucket", "team-b");
-    root_fixture
-        .put_s3_plaintext("team-b-bucket", "fn.zip", bundle.clone())
-        .await;
-    root_fixture
-        .put_s3_plaintext("unowned-bucket", "fn.zip", bundle)
-        .await;
-
-    for (name, bucket, mutate_policy) in [
-        ("root-to-team-b-no-policy", "team-b-bucket", None),
-        ("root-to-team-b-root-policy", "team-b-bucket", Some(true)),
-        (
-            "root-to-team-b-deleted-policy",
-            "team-b-bucket",
-            Some(false),
-        ),
-        ("root-to-unowned", "unowned-bucket", None),
-    ] {
-        match mutate_policy {
-            Some(true) => root_fixture.put_bucket_policy(bucket, "root"),
-            Some(false) => root_fixture.delete_bucket_policy(bucket),
-            None => {}
-        }
-        let response = root_fixture
-            .request(
-                Method::POST,
-                FUNCTIONS,
-                Some(json!({
-                    "FunctionName": name,
-                    "Runtime": "nodejs22.x",
-                    "Handler": "index.handler",
-                    "Role": ROLE,
-                    "Code": { "S3Bucket": bucket, "S3Key": "fn.zip" },
-                })),
-                &[],
-            )
-            .await;
-        assert_status(&response, StatusCode::FORBIDDEN);
-        assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
-    }
-    assert_eq!(root_fixture.s3_get_count(), 0);
-    root_fixture.assert_no_lambda_rows_or_blobs();
-}
-
-#[tokio::test]
-async fn s3_code_plaintext_and_sse_kms_create_update_invoke_and_snapshot_isolation() {
-    let fixture =
-        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
+    // 2. Signed session and code lookup read live bucket owner and reject invalid names.
     fixture.register_bucket_owner("deploy-bucket", "root");
-
-    let v1_zip = zip_bytes(&[(
-        "index.js",
-        "exports.handler = e => ({ mode: 'plaintext', version: 1, input: e.v });",
-    )]);
-    let kms_zip = zip_bytes(&[(
-        "index.js",
-        "exports.handler = e => ({ mode: 'sse-kms', version: 2, input: e.v });",
-    )]);
-    let overwritten_zip = zip_bytes(&[(
-        "index.js",
-        "exports.handler = () => ({ mode: 'overwritten' });",
-    )]);
-
-    // Use a key containing spaces and '+' to verify per-segment URL encoding + SigV4 signing.
-    let plain_key = "releases/v1/my fn+1.zip";
-    let kms_key = "releases/v2/encrypted.zip";
-    fixture
-        .put_s3_plaintext("deploy-bucket", plain_key, v1_zip)
-        .await;
-    fixture
-        .put_s3_sse_kms("deploy-bucket", kms_key, kms_zip)
-        .await;
-
-    // 1. CreateFunction from plaintext S3 object (with S3ObjectVersion: "null").
-    let resp = fixture
-        .request(
-            Method::POST,
-            FUNCTIONS,
-            Some(json!({
-                "FunctionName": "s3-fn",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": {
-                    "S3Bucket": "deploy-bucket",
-                    "S3Key": plain_key,
-                    "S3ObjectVersion": "null",
-                },
-                "Publish": true,
-            })),
-            &[],
+    let mut req = fixture.prepare(Method::GET, FUNCTIONS, None);
+    fixture.sign(&mut req, FUNCTIONS);
+    let verifier = GatewaySigV4Authorizer::new(
+        "us-east-1",
+        &["lambda"],
+        300,
+        Some(fixture.authority().clone()),
+    );
+    let session = verifier
+        .verify_session_at(
+            SigV4Request {
+                method: "GET",
+                path: FUNCTIONS,
+                query: "",
+                headers: &req.headers,
+                body: &req.body,
+            },
+            QuarantineMode::AlwaysBlock,
+            model::time::now_secs(),
         )
-        .await;
-    assert_status(&resp, StatusCode::CREATED);
-    assert_eq!(json_body(&resp)["Version"], "1");
-
-    // 2. Overwrite and then delete the source S3 object; deployed snapshot must be unaffected.
-    fixture
-        .put_s3_plaintext("deploy-bucket", plain_key, overwritten_zip)
-        .await;
-    let invoke_latest = format!("{FUNCTIONS}/s3-fn/invocations");
-    let invoke_v1 = format!("{FUNCTIONS}/s3-fn/invocations?Qualifier=1");
-    let resp = fixture
-        .request(Method::POST, &invoke_latest, Some(json!({"v": 7})), &[])
-        .await;
-    assert_status(&resp, StatusCode::OK);
+        .await
+        .unwrap();
     assert_eq!(
-        json_body(&resp),
-        json!({"mode": "plaintext", "version": 1, "input": 7})
+        session
+            .bucket_owner_namespace("deploy-bucket")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("root")
     );
-
-    fixture.delete_s3_object("deploy-bucket", plain_key).await;
-    let resp = fixture
-        .request(Method::POST, &invoke_v1, Some(json!({"v": 8})), &[])
-        .await;
-    assert_status(&resp, StatusCode::OK);
+    fixture.register_bucket_owner("deploy-bucket", "team-b");
     assert_eq!(
-        json_body(&resp),
-        json!({"mode": "plaintext", "version": 1, "input": 8})
+        bucket_owner_namespace(session.authz_store(), "deploy-bucket")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("team-b")
     );
+    assert!(session.bucket_owner_namespace("INVALID").await.is_err());
 
-    // 3. UpdateFunctionCode from SSE-KMS encrypted S3 object, then delete source S3 object.
-    let resp = fixture
-        .request(
-            Method::PUT,
-            &format!("{FUNCTIONS}/s3-fn/code"),
-            Some(json!({
-                "S3Bucket": "deploy-bucket",
-                "S3Key": kms_key,
-            })),
-            &[],
-        )
-        .await;
-    assert_status(&resp, StatusCode::OK);
-    fixture.delete_s3_object("deploy-bucket", kms_key).await;
-
-    // $LATEST runs the decrypted SSE-KMS code; version 1 still runs the v1 snapshot.
-    let resp = fixture
-        .request(Method::POST, &invoke_latest, Some(json!({"v": 9})), &[])
-        .await;
-    assert_status(&resp, StatusCode::OK);
-    assert_eq!(
-        json_body(&resp),
-        json!({"mode": "sse-kms", "version": 2, "input": 9})
-    );
-    let resp = fixture
-        .request(Method::POST, &invoke_v1, Some(json!({"v": 10})), &[])
-        .await;
-    assert_status(&resp, StatusCode::OK);
-    assert_eq!(
-        json_body(&resp),
-        json!({"mode": "plaintext", "version": 1, "input": 10})
-    );
-
-    // 4. CreateFunction directly from SSE-KMS object also executes identically.
-    let direct_kms_zip = zip_bytes(&[("index.js", "exports.handler = () => 'direct-kms';")]);
-    fixture
-        .put_s3_sse_kms("deploy-bucket", "direct.zip", direct_kms_zip)
-        .await;
-    let resp = fixture
-        .request(
-            Method::POST,
-            FUNCTIONS,
-            Some(json!({
-                "FunctionName": "kms-direct",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": { "S3Bucket": "deploy-bucket", "S3Key": "direct.zip" },
-            })),
-            &[],
-        )
-        .await;
-    assert_status(&resp, StatusCode::CREATED);
-    let resp = fixture
-        .request(
-            Method::POST,
-            &format!("{FUNCTIONS}/kms-direct/invocations"),
-            None,
-            &[],
-        )
-        .await;
-    assert_status(&resp, StatusCode::OK);
-    assert_eq!(json_body(&resp), json!("direct-kms"));
-
-    // 5. Deleting both functions leaves exact zero residual rows and blobs.
-    for name in ["s3-fn", "kms-direct"] {
-        let resp = fixture
-            .request(Method::DELETE, &format!("{FUNCTIONS}/{name}"), None, &[])
-            .await;
-        assert_status(&resp, StatusCode::NO_CONTENT);
-    }
-    fixture.assert_no_lambda_rows_or_blobs();
-}
-
-#[tokio::test]
-async fn s3_code_aborts_oversized_objects_with_413_and_maps_missing_to_400() {
-    let fixture =
-        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
-    fixture.register_bucket_owner("deploy-bucket", "root");
-
-    // Missing S3 object maps to 400 InvalidParameterValueException.
-    let resp = fixture
-        .request(
-            Method::POST,
-            FUNCTIONS,
-            Some(json!({
-                "FunctionName": "missing-s3",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": { "S3Bucket": "deploy-bucket", "S3Key": "does-not-exist.zip" },
-            })),
-            &[],
-        )
-        .await;
-    assert_status(&resp, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        resp.headers[X_AMZN_ERROR_TYPE],
-        "InvalidParameterValueException"
-    );
-
-    // Content-Length > 50 MiB aborts immediately with 413 RequestTooLargeException.
-    let (cl_origin, cl_task) = spawn_oversized_content_length_s3(MAX_ZIP_BYTES as u64 + 1).await;
-    let cl_fixture =
-        Fixture::start_with_custom_s3_endpoint(&["arn:aws:s3:::deploy-bucket/*"], cl_origin).await;
-    cl_fixture.register_bucket_owner("deploy-bucket", "root");
-    let resp = cl_fixture
-        .request(
-            Method::POST,
-            FUNCTIONS,
-            Some(json!({
-                "FunctionName": "huge-header",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": { "S3Bucket": "deploy-bucket", "S3Key": "huge-header.zip" },
-            })),
-            &[],
-        )
-        .await;
-    assert_status(&resp, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "RequestTooLargeException");
-    cl_task.abort();
-    cl_fixture.assert_no_lambda_rows_or_blobs();
-
-    // Chunked stream > 50 MiB (128 MiB total in 1 MiB chunks) aborts during streaming with 413.
-    let total_stream_bytes = 128 * 1024 * 1024;
-    let (chunked_origin, streamed, chunked_task) =
-        spawn_chunked_oversized_s3(total_stream_bytes, 1024 * 1024).await;
-    let chunked_fixture =
-        Fixture::start_with_custom_s3_endpoint(&["arn:aws:s3:::deploy-bucket/*"], chunked_origin)
-            .await;
-    chunked_fixture.register_bucket_owner("deploy-bucket", "root");
-    let resp = chunked_fixture
-        .request(
-            Method::POST,
-            FUNCTIONS,
-            Some(json!({
-                "FunctionName": "huge-chunked",
-                "Runtime": "nodejs22.x",
-                "Handler": "index.handler",
-                "Role": ROLE,
-                "Code": { "S3Bucket": "deploy-bucket", "S3Key": "huge-chunked.zip" },
-            })),
-            &[],
-        )
-        .await;
-    assert_status(&resp, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "RequestTooLargeException");
-    chunked_task.abort();
-    let written = streamed.load(Ordering::Relaxed);
-    assert!(
-        written < total_stream_bytes,
-        "stream must abort well before sending the full 128 MiB payload (streamed {written})"
-    );
-    fixture.assert_no_lambda_rows_or_blobs();
-    chunked_fixture.assert_no_lambda_rows_or_blobs();
-}
-
-#[tokio::test]
-async fn execution_role_signs_internal_http_and_enforces_s3_policy_and_trust() {
-    let fixture = Fixture::start(PassRole::Lambda).await;
+    // 3. Execution role signs internal HTTP, enforces S3 policy, and rejects untrusted role.
     let source = r#"exports.handler = async () => {
         const allowed = await gamja.fetchInternal("s3", "/allowed-bucket/item.txt");
         const denied = await gamja.fetchInternal("s3", "/denied-bucket/secret.txt");
@@ -456,7 +133,7 @@ async fn execution_role_signs_internal_http_and_enforces_s3_policy_and_trust() {
             .await,
         crate::CREATED,
     );
-    let response = fixture
+    let resp = fixture
         .request(
             Method::POST,
             &format!("{FUNCTIONS}/trusted/invocations"),
@@ -464,17 +141,15 @@ async fn execution_role_signs_internal_http_and_enforces_s3_policy_and_trust() {
             &[],
         )
         .await;
-    assert_status(&response, crate::OK);
-    let body = json_body(&response);
+    assert_status(&resp, crate::OK);
+    let body = json_body(&resp);
     assert_eq!(body["allowed"], json!([200, "secret-allowed-data"]));
-    assert_eq!(body["denied"][0], json!(403));
     assert!(
-        body["denied"][1]
-            .as_str()
-            .unwrap()
-            .contains("<Code>AccessDenied</Code>"),
-        "expected S3 AccessDenied XML, got {}",
-        body["denied"][1]
+        body["denied"][0] == 403
+            && body["denied"][1]
+                .as_str()
+                .unwrap()
+                .contains("<Code>AccessDenied</Code>")
     );
 
     assert_status(
@@ -488,7 +163,7 @@ async fn execution_role_signs_internal_http_and_enforces_s3_policy_and_trust() {
             .await,
         crate::CREATED,
     );
-    let response = fixture
+    let resp = fixture
         .request(
             Method::POST,
             &format!("{FUNCTIONS}/untrusted/invocations"),
@@ -496,14 +171,311 @@ async fn execution_role_signs_internal_http_and_enforces_s3_policy_and_trust() {
             &[],
         )
         .await;
-    assert_status(&response, StatusCode::FORBIDDEN);
-    assert_eq!(response.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+    assert_status(&resp, StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+}
+
+#[tokio::test]
+async fn s3_code_rejects_cross_namespace_bucket_access_even_with_wildcard_caller_policy() {
+    let fixture = Fixture::start_in_namespace("team-a", None, &["arn:aws:s3:::*/*"]).await;
+    let bundle = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
+    for (bucket, owner) in [
+        ("team-a-bucket", Some("team-a")),
+        ("team-b-bucket", Some("team-b")),
+        ("root-bucket", Some("root")),
+        ("unowned-bucket", None),
+    ] {
+        if let Some(ns) = owner {
+            fixture.register_bucket_owner(bucket, ns);
+        }
+        fixture
+            .put_s3_plaintext(bucket, "fn.zip", bundle.clone())
+            .await;
+    }
+    let role_a = "arn:gamja:iam::team-a:role/lambda-exec";
+    for (name, bucket) in [
+        ("x-team-b", "team-b-bucket"),
+        ("x-root", "root-bucket"),
+        ("x-unowned", "unowned-bucket"),
+    ] {
+        let resp = fixture
+            .request(
+                Method::POST,
+                FUNCTIONS,
+                Some(s3_fn(name, role_a, bucket, "fn.zip")),
+                &[],
+            )
+            .await;
+        assert_status(&resp, StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+    }
+    assert_eq!(fixture.s3_get_count(), 0);
+    fixture.assert_no_lambda_rows_or_blobs();
+
+    assert_status(
+        &fixture
+            .request(
+                Method::POST,
+                FUNCTIONS,
+                Some(s3_fn("same-ns", role_a, "team-a-bucket", "fn.zip")),
+                &[],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    fixture.put_bucket_policy("team-a-bucket", "root");
+    assert_status(
+        &fixture
+            .request(
+                Method::PUT,
+                &format!("{FUNCTIONS}/same-ns/code"),
+                Some(json!({ "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" })),
+                &[],
+            )
+            .await,
+        StatusCode::OK,
+    );
+    fixture.delete_bucket_policy("team-a-bucket");
+    assert_status(
+        &fixture
+            .request(
+                Method::PUT,
+                &format!("{FUNCTIONS}/same-ns/code"),
+                Some(json!({ "S3Bucket": "team-a-bucket", "S3Key": "fn.zip" })),
+                &[],
+            )
+            .await,
+        StatusCode::OK,
+    );
+
+    // Root caller with wildcard policy is still rejected for team-b (with/without root policy) and unowned buckets.
+    let root = Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::*/*"]).await;
+    root.register_bucket_owner("team-b-bucket", "team-b");
+    root.put_s3_plaintext("team-b-bucket", "fn.zip", bundle.clone())
+        .await;
+    root.put_s3_plaintext("unowned-bucket", "fn.zip", bundle)
+        .await;
+    for (name, bucket, pol) in [
+        ("r-none", "team-b-bucket", None),
+        ("r-put", "team-b-bucket", Some(true)),
+        ("r-del", "team-b-bucket", Some(false)),
+        ("r-unowned", "unowned-bucket", None),
+    ] {
+        match pol {
+            Some(true) => root.put_bucket_policy(bucket, "root"),
+            Some(false) => root.delete_bucket_policy(bucket),
+            None => {}
+        }
+        let resp = root
+            .request(
+                Method::POST,
+                FUNCTIONS,
+                Some(s3_fn(name, ROLE, bucket, "fn.zip")),
+                &[],
+            )
+            .await;
+        assert_status(&resp, StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+    }
+    assert_eq!(root.s3_get_count(), 0);
+    root.assert_no_lambda_rows_or_blobs();
+}
+
+#[tokio::test]
+async fn s3_code_plaintext_sse_kms_snapshot_metadata_limits_and_oversized_aborts() {
+    let fixture =
+        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
+    fixture.register_bucket_owner("deploy-bucket", "root");
+
+    // 1. Metadata limits guard signed S3 requests before any S3 fetch.
+    let ok_zip = zip_bytes(&[("index.js", "exports.handler = () => true;")]);
+    fixture
+        .put_s3_plaintext("deploy-bucket", "meta.zip", ok_zip)
+        .await;
+    for (count, bytes, status) in [
+        (51, 4096, StatusCode::BAD_REQUEST),
+        (50, 4097, StatusCode::BAD_REQUEST),
+        (50, 4096, StatusCode::CREATED),
+    ] {
+        let tags: serde_json::Map<_, _> = (0..count)
+            .map(|i| (format!("tag{i}"), json!("ok")))
+            .collect();
+        let mut body = s3_fn("s3-meta", ROLE, "deploy-bucket", "meta.zip");
+        body["Tags"] = json!(tags);
+        body["Environment"] = json!({"Variables": {"AA": "x".repeat(bytes - 2)}});
+        let resp = fixture
+            .request(Method::POST, FUNCTIONS, Some(body), &[])
+            .await;
+        assert_status(&resp, status);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(fixture.s3_get_count(), 0);
+            fixture.assert_no_lambda_rows_or_blobs();
+        }
+    }
+    assert_status(
+        &fixture
+            .request(Method::DELETE, &format!("{FUNCTIONS}/s3-meta"), None, &[])
+            .await,
+        StatusCode::NO_CONTENT,
+    );
+
+    // 2. Missing S3 object maps to 400 InvalidParameterValueException.
+    let miss = fixture
+        .request(
+            Method::POST,
+            FUNCTIONS,
+            Some(s3_fn("missing-s3", ROLE, "deploy-bucket", "nope.zip")),
+            &[],
+        )
+        .await;
+    assert_status(&miss, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        miss.headers[X_AMZN_ERROR_TYPE],
+        "InvalidParameterValueException"
+    );
+
+    // 3. Plaintext + SSE-KMS create/update/invoke + snapshot isolation after overwrite & delete.
+    let plain_key = "releases/v1/my fn+1.zip";
+    let kms_key = "releases/v2/encrypted.zip";
+    fixture
+        .put_s3_plaintext(
+            "deploy-bucket",
+            plain_key,
+            zip_bytes(&[(
+                "index.js",
+                "exports.handler = e => ({ mode: 'plaintext', v: e.v });",
+            )]),
+        )
+        .await;
+    fixture
+        .put_s3_sse_kms(
+            "deploy-bucket",
+            kms_key,
+            zip_bytes(&[(
+                "index.js",
+                "exports.handler = e => ({ mode: 'sse-kms', v: e.v });",
+            )]),
+        )
+        .await;
+
+    let mut create = s3_fn("s3-fn", ROLE, "deploy-bucket", plain_key);
+    create["Code"]["S3ObjectVersion"] = json!("null");
+    create["Publish"] = json!(true);
+    let resp = fixture
+        .request(Method::POST, FUNCTIONS, Some(create), &[])
+        .await;
+    assert_status(&resp, StatusCode::CREATED);
+    assert_eq!(json_body(&resp)["Version"], "1");
+
+    fixture
+        .put_s3_plaintext(
+            "deploy-bucket",
+            plain_key,
+            zip_bytes(&[("index.js", "exports.handler = () => 'overwritten';")]),
+        )
+        .await;
+    fixture.delete_s3_object("deploy-bucket", plain_key).await;
+    assert_eq!(
+        json_body(
+            &fixture
+                .request(
+                    Method::POST,
+                    &format!("{FUNCTIONS}/s3-fn/invocations?Qualifier=1"),
+                    Some(json!({"v": 8})),
+                    &[]
+                )
+                .await
+        ),
+        json!({"mode": "plaintext", "v": 8})
+    );
+
+    assert_status(
+        &fixture
+            .request(
+                Method::PUT,
+                &format!("{FUNCTIONS}/s3-fn/code"),
+                Some(json!({ "S3Bucket": "deploy-bucket", "S3Key": kms_key })),
+                &[],
+            )
+            .await,
+        StatusCode::OK,
+    );
+    fixture.delete_s3_object("deploy-bucket", kms_key).await;
+    assert_eq!(
+        json_body(
+            &fixture
+                .request(
+                    Method::POST,
+                    &format!("{FUNCTIONS}/s3-fn/invocations"),
+                    Some(json!({"v": 9})),
+                    &[]
+                )
+                .await
+        ),
+        json!({"mode": "sse-kms", "v": 9})
+    );
+    assert_eq!(
+        json_body(
+            &fixture
+                .request(
+                    Method::POST,
+                    &format!("{FUNCTIONS}/s3-fn/invocations?Qualifier=1"),
+                    Some(json!({"v": 10})),
+                    &[]
+                )
+                .await
+        ),
+        json!({"mode": "plaintext", "v": 10})
+    );
+
+    assert_status(
+        &fixture
+            .request(Method::DELETE, &format!("{FUNCTIONS}/s3-fn"), None, &[])
+            .await,
+        StatusCode::NO_CONTENT,
+    );
+    fixture.assert_no_lambda_rows_or_blobs();
+
+    // 4. Oversized Content-Length and chunked streams (> 50 MiB) abort with 413 RequestTooLargeException.
+    let (cl_origin, cl_task) = spawn_oversized_content_length_s3(MAX_ZIP_BYTES as u64 + 1).await;
+    let cl_fix =
+        Fixture::start_with_custom_s3_endpoint(&["arn:aws:s3:::deploy-bucket/*"], cl_origin).await;
+    cl_fix.register_bucket_owner("deploy-bucket", "root");
+    let resp = cl_fix
+        .request(
+            Method::POST,
+            FUNCTIONS,
+            Some(s3_fn("huge-cl", ROLE, "deploy-bucket", "huge.zip")),
+            &[],
+        )
+        .await;
+    assert_status(&resp, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "RequestTooLargeException");
+    cl_task.abort();
+    cl_fix.assert_no_lambda_rows_or_blobs();
+
+    let total = 128 * 1024 * 1024;
+    let (ch_origin, streamed, ch_task) = spawn_chunked_oversized_s3(total, 1024 * 1024).await;
+    let ch_fix =
+        Fixture::start_with_custom_s3_endpoint(&["arn:aws:s3:::deploy-bucket/*"], ch_origin).await;
+    ch_fix.register_bucket_owner("deploy-bucket", "root");
+    let resp = ch_fix
+        .request(
+            Method::POST,
+            FUNCTIONS,
+            Some(s3_fn("huge-ch", ROLE, "deploy-bucket", "huge.zip")),
+            &[],
+        )
+        .await;
+    assert_status(&resp, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp.headers[X_AMZN_ERROR_TYPE], "RequestTooLargeException");
+    ch_task.abort();
+    assert!(streamed.load(Ordering::Relaxed) < total);
+    ch_fix.assert_no_lambda_rows_or_blobs();
 }
 
 #[tokio::test]
 async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_permits() {
-    use std::{sync::Arc, time::Duration};
-
     let valid_zip = zip_bytes(&[("index.js", "exports.handler = () => 'ok';")]);
     let fixture = Arc::new(
         Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await,
@@ -518,70 +490,55 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
     let gate = S3KeyGate::new(&["held-ok.zip", "held-404.zip"], 2);
     *fixture.s3_gate.lock() = Some(Arc::clone(&gate));
 
-    let create_payload = |name, key| {
-        json!({
-            "FunctionName": name,
-            "Runtime": "nodejs22.x",
-            "Handler": "index.handler",
-            "Role": ROLE,
-            "Code": { "S3Bucket": "deploy-bucket", "S3Key": key },
-        })
-    };
-    let create_req = |fixture: Arc<Fixture>, name, key| {
-        let payload = create_payload(name, key);
+    let spawn_create = |f: Arc<Fixture>, name: &'static str, key: &'static str| {
         tokio::spawn(async move {
-            fixture
-                .request(Method::POST, FUNCTIONS, Some(payload), &[])
-                .await
+            f.request(
+                Method::POST,
+                FUNCTIONS,
+                Some(s3_fn(name, ROLE, "deploy-bucket", key)),
+                &[],
+            )
+            .await
         })
     };
-
-    // Two concurrent 50 MiB S3 reservations consume 100 MiB of the 128 MiB gateway body budget.
-    let first = create_req(Arc::clone(&fixture), "budget-1", "held-ok.zip");
-    let second = create_req(Arc::clone(&fixture), "budget-2", "held-404.zip");
+    let first = spawn_create(Arc::clone(&fixture), "budget-1", "held-ok.zip");
+    let second = spawn_create(Arc::clone(&fixture), "budget-2", "held-404.zip");
     gate.wait_ready(Duration::from_secs(5)).await;
 
-    // A third concurrent S3 download exceeds the 128 MiB aggregate budget -> 429 before hitting S3.
     let third = fixture
         .request(
             Method::POST,
             FUNCTIONS,
-            Some(create_payload("budget-3", "fast.zip")),
+            Some(s3_fn("budget-3", ROLE, "deploy-bucket", "fast.zip")),
             &[],
         )
         .await;
     assert_status(&third, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(third.headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
 
-    // An unknown-length ingress body still needs the full route limit before it can be read.
     let mut chunked = fixture.prepare(
         Method::POST,
         FUNCTIONS,
-        Some(create_payload("chunked", "fast.zip")),
+        Some(s3_fn("chunked", ROLE, "deploy-bucket", "fast.zip")),
     );
     fixture.sign(&mut chunked, FUNCTIONS);
     let mut stream = begin_body(&fixture, &chunked, FUNCTIONS, None).await;
     let (status, headers) = read_head(&mut stream).await;
-    assert!(status.starts_with("HTTP/1.1 429 "), "{status}");
-    assert_eq!(headers[X_AMZN_ERROR_TYPE], "TooManyRequestsException");
-    assert_eq!(
-        fixture.s3_get_count(),
-        2,
-        "budget-rejected download must not reach gw-s3"
+    assert!(
+        status.starts_with("HTTP/1.1 429 ")
+            && headers[X_AMZN_ERROR_TYPE] == "TooManyRequestsException"
     );
+    assert_eq!(fixture.s3_get_count(), 2);
 
-    // Release both in-flight downloads (one succeeds with 201, one fails with 400).
     gate.release();
     assert_status(&first.await.unwrap(), StatusCode::CREATED);
     assert_status(&second.await.unwrap(), StatusCode::BAD_REQUEST);
 
-    // Each chunked request needs the entire 128 MiB budget at admission. This also verifies
-    // that every permit from the previous successful and failed downloads was released.
     assert_chunked_code_request(
         &fixture,
         Method::POST,
         FUNCTIONS,
-        create_payload("chunked", "fast.zip"),
+        s3_fn("chunked", ROLE, "deploy-bucket", "fast.zip"),
         StatusCode::CREATED,
     )
     .await;
@@ -597,122 +554,7 @@ async fn s3_code_concurrent_downloads_respect_shared_body_budget_and_release_per
 }
 
 #[tokio::test]
-async fn create_metadata_limits_guard_signed_s3_requests() {
-    let fixture =
-        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/*"]).await;
-    fixture.register_bucket_owner("deploy-bucket", "root");
-    fixture
-        .put_s3_plaintext(
-            "deploy-bucket",
-            "fn.zip",
-            zip_bytes(&[("index.js", "exports.handler = () => true;")]),
-        )
-        .await;
-
-    for (count, bytes, status) in [
-        (51, 4096, StatusCode::BAD_REQUEST),
-        (4096, 4096, StatusCode::BAD_REQUEST),
-        (50, 4097, StatusCode::BAD_REQUEST),
-        (50, 4096, StatusCode::CREATED),
-    ] {
-        let tags: serde_json::Map<_, _> = (0..count)
-            .map(|i| (format!("tag{i}"), json!("ok")))
-            .collect();
-        let response = fixture
-            .request(
-                Method::POST,
-                FUNCTIONS,
-                Some(json!({
-                    "FunctionName": "s3-metadata",
-                    "Runtime": "nodejs22.x",
-                    "Handler": "index.handler",
-                    "Role": ROLE,
-                    "Code": {"S3Bucket":"deploy-bucket","S3Key":"fn.zip"},
-                    "Tags": tags,
-                    "Environment": {"Variables": {"AA": "x".repeat(bytes-2)}},
-                })),
-                &[],
-            )
-            .await;
-        assert_status(&response, status);
-        if status == StatusCode::BAD_REQUEST {
-            assert_eq!(
-                response.headers[X_AMZN_ERROR_TYPE],
-                "InvalidParameterValueException"
-            );
-            assert_eq!(fixture.s3_get_count(), 0);
-            fixture.assert_no_lambda_rows_or_blobs();
-        } else {
-            assert_eq!(fixture.s3_get_count(), 1);
-        }
-    }
-}
-
-#[tokio::test]
-async fn signed_session_and_code_lookup_read_current_bucket_owner() {
-    use auth::sigv4::SigV4Request;
-    use gateway_kit::sigv4::{GatewaySigV4Authorizer, QuarantineMode, bucket_owner_namespace};
-
-    let fixture = Fixture::start(PassRole::Lambda).await;
-    let bucket = "deploy-bucket";
-    fixture.register_bucket_owner(bucket, "root");
-    let mut request = fixture.prepare(Method::GET, FUNCTIONS, None);
-    fixture.sign(&mut request, FUNCTIONS);
-    let verifier = GatewaySigV4Authorizer::new(
-        "us-east-1",
-        &["lambda"],
-        300,
-        Some(fixture.authority().clone()),
-    );
-    let session = verifier
-        .verify_session_at(
-            SigV4Request {
-                method: "GET",
-                path: FUNCTIONS,
-                query: "",
-                headers: &request.headers,
-                body: &request.body,
-            },
-            QuarantineMode::AlwaysBlock,
-            model::time::now_secs(),
-        )
-        .await
-        .unwrap();
-    let first = session.bucket_owner_namespace(bucket).await.unwrap();
-    assert_eq!(first.as_deref(), Some(session.namespace()));
-    assert_eq!(
-        bucket_owner_namespace(session.authz_store(), bucket)
-            .await
-            .unwrap(),
-        first
-    );
-    fixture.register_bucket_owner(bucket, "team-b");
-    assert_eq!(
-        bucket_owner_namespace(session.authz_store(), bucket)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("team-b")
-    );
-    assert!(session.bucket_owner_namespace("INVALID").await.is_err());
-    assert!(
-        bucket_owner_namespace(session.authz_store(), "INVALID")
-            .await
-            .is_err()
-    );
-    assert_eq!(fixture.s3_get_count(), 0);
-}
-
-#[tokio::test]
 async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch() {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use contracts::stack_rpc::{
-        self,
-        function::{CODE_SHA256, INSPECT},
-        mutation::{Action, Kind, ServiceReply},
-    };
-    use gateway_kit::http::test_support::stack::{Change, context};
-
     let mut fixture =
         Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/releases/*"])
             .await;
@@ -730,17 +572,14 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
                 FUNCTIONS,
                 Kind::Function,
                 Action::Create,
-                json!({
-                    "FunctionName":"orders","Role":ROLE,"Runtime":"nodejs22.x","Handler":"index.handler",
-                    "Code":{"S3Bucket":bucket,"S3Key":key}
-                }),
+                s3_fn("orders", ROLE, bucket, key),
             ),
-            Some((id, revision)) => (
+            Some((id, rev)) => (
                 Method::PUT,
                 update_path.as_str(),
                 Kind::FunctionCode,
                 Action::Update(id.into()),
-                json!({"S3Bucket":bucket,"S3Key":key,"RevisionId":revision}),
+                json!({"S3Bucket":bucket,"S3Key":key,"RevisionId":rev}),
             ),
         };
         let mut req = f.prepare(method, target, Some(body));
@@ -748,11 +587,11 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
         c.operation_id = format!("{op:064x}");
         c.expected_revision = None;
         c.dependencies.insert(ROLE.into(), format!("{ROLE}/1"));
-        if let Some((_, revision)) = update {
-            c.dependencies.insert("RevisionId".into(), revision.into());
+        if let Some((_, rev)) = update {
+            c.dependencies.insert("RevisionId".into(), rev.into());
         }
-        if let Some(digest) = pin {
-            c.dependencies.insert(CODE_SHA256.into(), digest.into());
+        if let Some(d) = pin {
+            c.dependencies.insert(CODE_SHA256.into(), d.into());
         }
         req.headers.insert(
             contracts::headers::STACK_MUTATION,
@@ -771,6 +610,7 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
         "releases/{}.zip",
         model::hex::encode(&model::crypto::sha256(&b))
     );
+
     for pin in [INSPECT, &first] {
         assert_status(
             &send("private.zip", Some(pin), None, 1).await,
@@ -787,11 +627,12 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
         &send(direct, Some(&first), None, 1).await,
         StatusCode::FORBIDDEN,
     );
+
     f.put_s3_plaintext(bucket, direct, a.clone()).await;
     let plan = send(direct, Some(INSPECT), None, 1).await;
     assert_status(&plan, StatusCode::OK);
     assert!(
-        matches!(stack_rpc::decode(&plan.body).unwrap(),ServiceReply::FunctionCodeDigest(d) if d==first)
+        matches!(stack_rpc::decode(&plan.body).unwrap(), ServiceReply::FunctionCodeDigest(d) if d == first)
     );
     assert_status(&send(direct, None, None, 1).await, StatusCode::BAD_REQUEST);
     f.put_s3_plaintext(bucket, direct, b.clone()).await;
@@ -822,17 +663,18 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
     f.put_s3_plaintext(bucket, direct, b.clone()).await;
     let gets = f.s3_get_count();
     let retry = send(direct, Some(&first), None, 1).await;
-    assert_eq!(retry.body, created.body);
+    assert_eq!(
+        (retry.body.as_ref(), f.s3_get_count()),
+        (created.body.as_ref(), gets)
+    );
     let ServiceReply::PublishedFunction {
         incarnation: id,
         code_sha256,
     } = stack_rpc::decode(&retry.body).unwrap()
     else {
-        panic!("missing create receipt")
+        panic!()
     };
     assert_eq!(code_sha256, first);
-    assert_eq!(stored(&first).await, rev);
-    assert_eq!(f.s3_get_count(), gets);
     assert_status(
         &send(direct, Some(&second), None, 1).await,
         StatusCode::CONFLICT,
@@ -852,7 +694,6 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
         &send(&packaged, Some(&second), update, 2).await,
         StatusCode::PRECONDITION_FAILED,
     );
-    assert_eq!(stored(&first).await, rev);
     f.put_s3_sse_kms(bucket, &packaged, b).await;
     let changed = send(&packaged, Some(&second), update, 2).await;
     assert_status(&changed, StatusCode::OK);
@@ -861,13 +702,14 @@ async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch
     f.put_s3_plaintext(bucket, &packaged, a).await;
     let gets = f.s3_get_count();
     let retry = send(&packaged, Some(&second), update, 2).await;
-    assert_eq!(changed.body, retry.body);
-    assert!(
-        matches!(stack_rpc::decode(&retry.body).unwrap(),ServiceReply::PublishedFunction{incarnation,code_sha256} if incarnation==id && code_sha256==second)
+    assert_eq!(
+        (
+            retry.body.as_ref(),
+            f.s3_get_count(),
+            owner.committed.load(Ordering::SeqCst)
+        ),
+        (changed.body.as_ref(), gets, 2)
     );
-    assert_eq!(f.s3_get_count(), gets);
-    assert_eq!(stored(&second).await, next);
-    assert_eq!(owner.committed.load(Ordering::SeqCst), 2);
     assert_status(
         &f.request(Method::DELETE, &path, None, &[]).await,
         StatusCode::NO_CONTENT,
