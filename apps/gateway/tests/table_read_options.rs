@@ -1183,7 +1183,9 @@ async fn signed_gateway_hybrid_search_preserves_dense_order_across_partitions() 
         ("sk".into(), AttributeValue::S("s1".into())),
         ("body".into(), AttributeValue::S("hello world".into())),
     ]);
-    for pk in ["a_near", "z_far", "a_tie", "z_tie"] {
+    for pk in [
+        "a_near", "z_far", "a_tie", "z_tie", "a_top", "b_mid", "z_low", "a_low", "n_top", "p_mid",
+    ] {
         mem.put_item(&PutItemReq {
             table_id: schema.id,
             item: Item::from([
@@ -1436,43 +1438,176 @@ async fn signed_gateway_hybrid_search_preserves_dense_order_across_partitions() 
     assert_eq!(hits[1]["Key"]["pk"]["S"], "z_far");
     assert_eq!(hits[1]["Score"].as_f64().unwrap() as f32, 2.0);
 
-    // Control: sparse-only HybridSearch preserves descending score order and sparse ranks.
-    *backend.multi_part.lock() = Some(MultiPartStub {
-        dir: Some(two_part_dir.clone()),
-        hybrid_resps: vec![
-            hresp(
-                vec![hitem("z_far", 3.5, None, Some(1))],
-                ExecutionPath::SparseWand,
-            ),
-            hresp(
-                vec![hitem("a_near", 1.5, None, Some(1))],
-                ExecutionPath::SparseWand,
-            ),
-        ],
-        ..Default::default()
-    });
-    let sp = client
-        .call_ok(
-            VEC,
-            "GamjaVector_20260101.HybridSearch",
-            json!({
-                "TableName": TABLE,
-                "SparseIndex": "bm25_idx",
-                "TextQuery": "needle",
-                "Fusion": {"Type": "WeightedLinear", "DenseWeight": 0.0, "SparseWeight": 1.0},
-                "TopK": 2,
-                "IncludeItem": false,
-                "Explain": true,
-            }),
-            "sparse-only control",
-        )
-        .await;
-    let sp_items = sp["Items"].as_array().unwrap();
-    assert_eq!(sp_items[0]["Key"]["pk"]["S"], "z_far");
-    assert_eq!(sp_items[0]["Score"].as_f64().unwrap() as f32, 3.5);
-    assert_eq!(sp_items[1]["Key"]["pk"]["S"], "a_near");
-    assert_eq!(sp_items[1]["Score"].as_f64().unwrap() as f32, 1.5);
-    assert!(sp_items.iter().all(|it| it.get("DenseRank").is_none()));
+    // Sparse-only single-leg HybridSearch matrix: single-partition control, normal, and swapped.
+    let single_table = "single-sparse-ctrl";
+    let mut single_spec = user_table_spec();
+    single_spec.name = single_table.into();
+    let single_schema = single_spec.into_schema(TableId(2003));
+    mem.create_table(&single_schema).unwrap();
+    for pk in ["a_top", "b_mid", "z_low"] {
+        mem.put_item(&PutItemReq {
+            table_id: single_schema.id,
+            item: Item::from([
+                ("pk".into(), AttributeValue::S(pk.into())),
+                ("sk".into(), AttributeValue::S("s1".into())),
+                ("body".into(), AttributeValue::S(pk.into())),
+            ]),
+            condition: None,
+            return_values: Default::default(),
+        })
+        .unwrap();
+    }
+    let single_part_dir = PartitionDirectorySnapshot {
+        table_id: single_schema.id,
+        epoch: 1,
+        partitions: vec![PartitionRange {
+            id: PartitionId(1),
+            table_id: single_schema.id,
+            start_key: vec![],
+            end_key: None,
+            group_id: ReplicaGroupId([1; 16]),
+            epoch: 1,
+        }],
+    };
+    let hitem_hydrated = |pk: &str, score: f32, sr: u32| HybridScoredItem {
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: Some(KeyScalar::String("s1".into())),
+        },
+        item: Some(Item::from([
+            ("pk".into(), AttributeValue::S(pk.into())),
+            ("sk".into(), AttributeValue::S("s1".into())),
+            ("body".into(), AttributeValue::S(pk.into())),
+        ])),
+        score,
+        dense_rank: None,
+        sparse_rank: Some(sr),
+    };
+    type SparseCase = (
+        &'static str,
+        bool,
+        Vec<HybridScoredItem>,
+        Vec<HybridScoredItem>,
+        &'static [(&'static str, f32)],
+    );
+    let sparse_cases: &[SparseCase] = &[
+        (
+            "single_partition_control",
+            false,
+            vec![
+                hitem_hydrated("a_top", 10.0, 1),
+                hitem_hydrated("b_mid", 8.0, 2),
+                hitem_hydrated("z_low", 1.0, 3),
+            ],
+            vec![],
+            &[("a_top", 10.0), ("b_mid", 8.0), ("z_low", 1.0)],
+        ),
+        (
+            "normal",
+            true,
+            vec![
+                hitem("a_top", 10.0, None, Some(1)),
+                hitem("b_mid", 8.0, None, Some(2)),
+            ],
+            vec![hitem("z_low", 1.0, None, Some(1))],
+            &[("a_top", 10.0), ("b_mid", 8.0), ("z_low", 1.0)],
+        ),
+        (
+            "swapped",
+            true,
+            vec![hitem("a_low", 1.0, None, Some(1))],
+            vec![
+                hitem("n_top", 10.0, None, Some(1)),
+                hitem("p_mid", 8.0, None, Some(2)),
+            ],
+            &[("n_top", 10.0), ("p_mid", 8.0), ("a_low", 1.0)],
+        ),
+    ];
+    let sparse_modes = [
+        ("omitted", None, None),
+        ("rrf60", Some(json!({"Type": "Rrf", "K": 60})), None),
+        (
+            "rrf60_inactive_dense",
+            Some(json!({"Type": "Rrf", "K": 60})),
+            Some("emb_idx"),
+        ),
+        (
+            "sparse_linear",
+            Some(json!({"Type": "WeightedLinear", "DenseWeight": 0.0, "SparseWeight": 1.0})),
+            None,
+        ),
+    ];
+    for (label, two_parts, p1, p2, expected) in sparse_cases {
+        for top_k in [1usize, 2usize, 3usize] {
+            for &(fname, ref fusion, dense_idx) in &sparse_modes {
+                let resps = if *two_parts {
+                    vec![
+                        hresp(p2.clone(), ExecutionPath::SparseWand),
+                        hresp(p1.clone(), ExecutionPath::SparseWand),
+                    ]
+                } else {
+                    vec![hresp(p1[..top_k].to_vec(), ExecutionPath::SparseWand)]
+                };
+                *backend.multi_part.lock() = Some(MultiPartStub {
+                    dir: Some(if *two_parts {
+                        two_part_dir.clone()
+                    } else {
+                        single_part_dir.clone()
+                    }),
+                    hybrid_resps: resps,
+                    ..Default::default()
+                });
+                let mut body = json!({
+                    "TableName": if *two_parts { TABLE } else { single_table },
+                    "SparseIndex": "sp_idx",
+                    "SparseVector": [[1, 1.0]],
+                    "TopK": top_k,
+                    "IncludeItem": true,
+                    "Explain": true,
+                });
+                if let Some(f) = fusion {
+                    body["Fusion"] = f.clone();
+                }
+                if let Some(di) = dense_idx {
+                    body["DenseIndex"] = json!(di);
+                }
+                let sp = client
+                    .call_ok(
+                        VEC,
+                        "GamjaVector_20260101.HybridSearch",
+                        body,
+                        &format!("sparse {label} {fname} top_k={top_k}"),
+                    )
+                    .await;
+                let sp_items = sp["Items"].as_array().unwrap();
+                assert_eq!(
+                    sp_items.len(),
+                    top_k,
+                    "sparse {label} {fname} top_k={top_k}"
+                );
+                for (i, &(want_pk, want_score)) in expected[..top_k].iter().enumerate() {
+                    let got_pk = sp_items[i]["Key"]["pk"]["S"].as_str().unwrap();
+                    let got_score = sp_items[i]["Score"].as_f64().unwrap() as f32;
+                    let got_sr = sp_items[i]["SparseRank"].as_u64();
+                    assert_eq!(
+                        (got_pk, got_score, sp_items[i].get("DenseRank"), got_sr),
+                        (want_pk, want_score, None, Some((i + 1) as u64)),
+                        "sparse {label} {fname} top_k={top_k} idx={i}: {sp}"
+                    );
+                    assert_eq!(sp_items[i]["Item"]["body"]["S"].as_str(), Some(want_pk));
+                }
+                assert_eq!(
+                    sp["Plan"]["ExecutionPath"], "SparseWand",
+                    "sparse {label} {fname} top_k={top_k} plan"
+                );
+                assert_eq!(
+                    sp["Plan"]["PushdownPartitions"],
+                    if *two_parts { 2 } else { 1 },
+                    "sparse {label} {fname} top_k={top_k} partitions"
+                );
+            }
+        }
+    }
 
     // Control: genuine two-leg WeightedLinear fusion uses global normalization across legs.
     *backend.multi_part.lock() = Some(MultiPartStub {
