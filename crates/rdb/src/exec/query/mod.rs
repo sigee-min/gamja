@@ -201,9 +201,7 @@ impl RdbEngine {
                 sql_offset,
                 sql_limit,
                 result_cap: can_pushdown_single_table.then_some(result_cap).flatten(),
-                allow_vector_topk: stmt.joins.is_empty()
-                    && stmt.selection.is_none()
-                    && session.tx_id.is_none(),
+                allow_vector_topk: select_allows_vector_topk(stmt, session),
             };
             let outcome = self.scan_table_ref(&sctx, base_ref, &base_opts, outbox_collected)?;
             filter_applied = outcome.filter_applied;
@@ -436,7 +434,8 @@ impl RdbEngine {
             projection: &sctx.stmt.projection,
             order_by: &sctx.stmt.order_by,
             limit: sctx.stmt.limit.as_ref(),
-            allow_vector_topk: opts.allow_vector_topk && as_of.is_none(),
+            offset: sctx.stmt.offset.as_ref(),
+            allow_vector_topk: opts.allow_vector_topk,
             session: sctx.session,
             params: sctx.params,
             region: &self.config.region,
@@ -516,6 +515,21 @@ impl RdbEngine {
             streamed_result,
         })
     }
+}
+
+/// Returns `true` when a `SELECT` may consider `VectorTopK` without changing its
+/// SQL result set (single unfiltered base table, no joins, no row reduction,
+/// outside a transaction or time-travel read). The planner additionally requires
+/// a known `LIMIT` with checked `LIMIT + OFFSET` within its candidate bound.
+pub(crate) fn select_allows_vector_topk(stmt: &SelectStmt, session: &RdbSessionContext) -> bool {
+    stmt.from.len() == 1
+        && stmt.joins.is_empty()
+        && stmt.selection.is_none()
+        && !stmt_has_agg(stmt)
+        && !stmt.distinct
+        && session.tx_id.is_none()
+        && session.as_of.is_none()
+        && stmt.from[0].as_of_system_time.is_none()
 }
 
 fn eval_opt_usize(
