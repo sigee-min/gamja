@@ -8,10 +8,7 @@ use crate::{
 };
 use contracts::{
     branch::BranchSelector,
-    table::{
-        TableConflict, TableGeneration, TableId, TableName, TableSchema, TableSchemaDrift,
-        decode_table_schema,
-    },
+    table::{TableConflict, TableGeneration, TableId, TableName, TableSchema, decode_table_schema},
 };
 use model::{CachePadded, Error, Result, cache::ShardedCache};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -387,7 +384,7 @@ impl TableEngine {
         };
         let actual = schema.incarnation_fingerprint();
         if actual != *expected {
-            return Err(TableSchemaDrift::incarnation_mismatch(
+            return Err(contracts::table::TableSchemaDrift::incarnation_mismatch(
                 &schema.name,
                 schema.id,
                 *expected,
