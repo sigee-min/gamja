@@ -276,13 +276,13 @@ impl Directory for CatalogClient {
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if matches!(self.target, Target::Pooled(_)) {
-            Ok(Box::new(self.enter_shared(dataset)?))
-        } else {
-            Ok(Box::new(
-                self.enter_with_ttl(dataset, cat::DEFAULT_LEASE_TTL_MS)?,
-            ))
-        }
+        // Callers of `Directory::enter` (console usage scans, WebDAV, NFS) have no
+        // `release_cached_admission` contract, so retaining an idle shared lease pins
+        // the server gate across processes for `DEFAULT_LEASE_GRACE` and breaks exclusive
+        // bucket mutations (stack triggers, policies, Auto-Index, delete).
+        Ok(Box::new(
+            self.enter_with_ttl(dataset, cat::DEFAULT_LEASE_TTL_MS)?,
+        ))
     }
 
     fn admit_bucket(&self, name: &str) -> Result<BucketAdmission> {
