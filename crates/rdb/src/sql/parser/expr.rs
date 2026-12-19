@@ -488,6 +488,9 @@ impl Parser<'_> {
             let result = self.parse_expr()?;
             when_then.push((cond, result));
         }
+        if when_then.is_empty() {
+            return Err(RdbError::syntax("CASE must have at least one WHEN clause"));
+        }
         let else_expr = if self.consume_kw("ELSE") {
             Some(Box::new(self.parse_expr()?))
         } else {
