@@ -11,11 +11,14 @@ use super::common;
 
 use common::{
     DataApiClient, LiveRdbStack, PgTestClient, generate_rds_auth_token, mint_akia_key,
-    mint_asia_sts_creds, send_rds_data_request,
+    mint_asia_sts_creds, parse_error_fields, send_rds_data_request,
 };
 use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
+use gamja_gateway::rdb::pgwire::sql_util::{CopyDirection, classify_copy};
 use pki::now_secs;
 use serde_json::json;
+use std::time::Duration;
+use tokio::time::timeout;
 
 #[tokio::test]
 async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
@@ -561,6 +564,69 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         "text mode must keep raw \\N: {text_out:?}"
     );
 
+    // 10. Lexical COPY routing across simple and extended portal dispatch with bounded timeouts.
+    use CopyDirection::{FromStdin as In, ToStdout as Out};
+    for (sql, want) in [
+        ("COPY t TO\nSTDOUT", Some(Out)),
+        ("COPY t FROM  STDIN", Some(In)),
+        ("COPY \"x FROM STDIN\" TO STDOUT", Some(Out)),
+        ("COPY \"a\"\"b\" TO STDOUT", Some(Out)),
+        ("COPY public.\"t\" (a, \"b\") FROM STDIN", Some(In)),
+        ("/* /* FROM STDIN */ */ COPY t -- x\nTO STDOUT", Some(Out)),
+        ("COPY t FROM STDIN WITH (DELIMITER E'\\';');;", Some(In)),
+        ("COPY t FROM STDIN (DELIMITER $t$;$t$)", Some(In)),
+        ("COPY t FROM STDIN DELIMITER ','", Some(In)),
+        ("COPY t FROM 'x' WITH (DELIMITER ' FROM STDIN')", None),
+        ("COPY t FROM \"STDIN\"", None),
+        ("COPY t FROM STDOUT", None),
+        ("COPY (SELECT 1) TO STDOUT", None),
+        ("COPY t (a,) FROM STDIN", None),
+        ("COPY a.b.c FROM STDIN", None),
+        ("COPY t FROM STDIN; SELECT 1", None),
+        ("COPY t FROM STDIN garbage", None),
+        ("COPY t FROM STDIN WITH (unclosed", None),
+        ("COPY t /* unclosed", None),
+        ("COPY \"unterminated FROM STDIN", None),
+        ("SELECT 'COPY t FROM STDIN'", None),
+    ] {
+        assert_eq!(classify_copy(sql), want, "{sql:?}");
+    }
+
+    let mut wire = connect_tls("iam_user", Some(&akia_tok)).await.unwrap();
+    let tbl = "CREATE TABLE \"x FROM STDIN\" (id INT, label TEXT)";
+    copy_wire(&mut wire, false, tbl, None, false).await;
+    let mut want = String::new();
+    for (ext, n, body) in [(false, 1, "1\talpha\n"), (true, 2, "2\tbeta\n")] {
+        want.push_str(body);
+        let in_sql = "COPY \"x FROM STDIN\" (id, label) FROM  STDIN;";
+        let r = copy_wire(&mut wire, ext, in_sql, Some(body.as_bytes()), false).await;
+        assert_eq!((r.0, r.1), (None, vec!["COPY 1".into()]), "ext={ext}");
+        let out_sql = "/* FROM STDIN */ COPY \"x FROM STDIN\" (id, label) TO\nSTDOUT";
+        let r = copy_wire(&mut wire, ext, out_sql, None, true).await;
+        let tag = vec![format!("COPY {n}")];
+        assert_eq!((r.0, r.1, r.2), (None, tag, want.as_bytes().into()));
+        let bad = if ext {
+            "COPY \"x FROM STDIN\" FROM STDIN; SELECT 1"
+        } else {
+            "COPY \"x FROM STDIN\" FROM STDIN garbage"
+        };
+        for (sql, code) in [
+            (
+                "COPY \"x FROM STDIN\" TO STDOUT WITH (FORMAT bogus)",
+                "0A000",
+            ),
+            (bad, "42601"),
+        ] {
+            let r = copy_wire(&mut wire, ext, sql, None, false).await;
+            assert_eq!(r.0.as_deref(), Some(code), "ext={ext}");
+        }
+        let sel = "SELECT id FROM \"x FROM STDIN\" ORDER BY id";
+        assert_eq!(copy_wire(&mut wire, ext, sel, None, false).await.3, n);
+    }
+    timeout(Duration::from_secs(5), wire.write_frame(b'X', &[]))
+        .await
+        .unwrap();
+
     // Unqualified REFERENCES resolve against active pgwire search_path.
     for sql in [
         "CREATE SCHEMA tenant",
@@ -871,4 +937,57 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
     stack.shutdown().await;
+}
+
+async fn copy_wire<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    c: &mut PgTestClient<S>,
+    ext: bool,
+    sql: &str,
+    mut copy_in: Option<&[u8]>,
+    expect_out: bool,
+) -> (Option<String>, Vec<String>, Vec<u8>, usize) {
+    timeout(Duration::from_secs(5), async {
+        if !ext {
+            c.write_frame(b'Q', &[sql.as_bytes(), b"\0"].concat()).await;
+        } else {
+            c.write_frame(b'P', &[b"s\0", sql.as_bytes(), b"\0\0\0"].concat())
+                .await;
+            c.write_frame(b'B', b"p\0s\0\0\0\0\0\0\0").await;
+            c.write_frame(b'D', b"Pp\0").await;
+            c.write_frame(b'E', b"p\0\0\0\0\0").await;
+            if copy_in.is_some() {
+                c.write_frame(b'H', &[]).await;
+            } else {
+                c.write_frame(b'C', b"Ss\0").await;
+                c.write_frame(b'S', &[]).await;
+            }
+        }
+        let (mut err, mut tags, mut out, mut rows, mut saw_out) = (None, vec![], vec![], 0, false);
+        loop {
+            match c.read_frame().await {
+                (b'G', _) => {
+                    let data = copy_in.take().expect("false CopyIn");
+                    c.write_frame(b'd', data).await;
+                    c.write_frame(b'c', &[]).await;
+                    if ext {
+                        c.write_frame(b'C', b"Ss\0").await;
+                        c.write_frame(b'S', &[]).await;
+                    }
+                }
+                (b'H', _) if expect_out => saw_out = true,
+                (b'H', _) => panic!("unexpected CopyOut: {sql}"),
+                (b'd', b) => out.extend_from_slice(&b),
+                (b'D', _) => rows += 1,
+                (b'C', b) => tags.push(String::from_utf8(b[..b.len() - 1].to_vec()).unwrap()),
+                (b'E', b) => err = Some(parse_error_fields(&b).0),
+                (b'Z', _) => {
+                    assert!(copy_in.is_none() && (!expect_out || saw_out), "{sql}");
+                    return (err, tags, out, rows);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("pgwire COPY timeout")
 }

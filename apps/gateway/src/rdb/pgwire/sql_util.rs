@@ -55,18 +55,263 @@ pub fn count_positional_params(sql: &str) -> contracts::rdb::RdbResult<usize> {
 }
 
 /// Detect whether `sql` is a `COPY ... FROM STDIN` or `COPY ... TO STDOUT` command.
+///
+/// Tokenizes the supported statement shape while skipping SQL whitespace, `--` line
+/// comments, and nested `/* ... */` block comments, ignoring direction text inside
+/// quoted identifiers, string literals, and comments.
 pub fn classify_copy(sql: &str) -> Option<CopyDirection> {
-    let upper = sql.trim().to_ascii_uppercase();
-    if !upper.starts_with("COPY ") && !upper.starts_with("COPY\t") && !upper.starts_with("COPY\n") {
+    let mut lexer = CopyLexer::new(sql);
+    if !lexer.next_token().ok()??.is_kw("COPY") {
         return None;
     }
-    if upper.contains(" FROM STDIN") || upper.ends_with(" FROM STDIN") {
-        return Some(CopyDirection::FromStdin);
+    if !lexer.next_token().ok()??.is_ident() {
+        return None;
     }
-    if upper.contains(" TO STDOUT") || upper.ends_with(" TO STDOUT") {
-        return Some(CopyDirection::ToStdout);
+    let mut tok = lexer.next_token().ok()??;
+    if matches!(tok, CopyToken::Dot) {
+        if !lexer.next_token().ok()??.is_ident() {
+            return None;
+        }
+        tok = lexer.next_token().ok()??;
     }
-    None
+    if matches!(tok, CopyToken::LParen) {
+        tok = lexer.next_token().ok()??;
+        if !matches!(tok, CopyToken::RParen) {
+            loop {
+                if !tok.is_ident() {
+                    return None;
+                }
+                match lexer.next_token().ok()?? {
+                    CopyToken::Comma => tok = lexer.next_token().ok()??,
+                    CopyToken::RParen => break,
+                    _ => return None,
+                }
+            }
+        }
+        tok = lexer.next_token().ok()??;
+    }
+    let dir = if tok.is_kw("FROM") && lexer.next_token().ok()??.is_kw("STDIN") {
+        CopyDirection::FromStdin
+    } else if tok.is_kw("TO") && lexer.next_token().ok()??.is_kw("STDOUT") {
+        CopyDirection::ToStdout
+    } else {
+        return None;
+    };
+    validate_copy_tail(&mut lexer).then_some(dir)
+}
+
+enum CopyToken<'a> {
+    Word(&'a str),
+    QuotedIdent,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Semicolon,
+    Other,
+}
+
+impl CopyToken<'_> {
+    fn is_kw(&self, kw: &str) -> bool {
+        matches!(self, Self::Word(w) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn is_ident(&self) -> bool {
+        matches!(self, Self::Word(_) | Self::QuotedIdent)
+    }
+}
+
+struct CopyLexer<'a> {
+    sql: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CopyLexer<'a> {
+    fn new(sql: &'a str) -> Self {
+        Self {
+            sql,
+            bytes: sql.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_trivia(&mut self) -> Result<(), ()> {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b'-' && self.bytes.get(self.pos + 1) == Some(&b'-') {
+                self.pos += 2;
+                while let Some(&c) = self.bytes.get(self.pos) {
+                    self.pos += 1;
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+            } else if b == b'/' && self.bytes.get(self.pos + 1) == Some(&b'*') {
+                self.pos += 2;
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match &self.bytes[self.pos..] {
+                        [b'/', b'*', ..] => {
+                            depth += 1;
+                            self.pos += 2;
+                        }
+                        [b'*', b'/', ..] => {
+                            depth -= 1;
+                            self.pos += 2;
+                        }
+                        [] => return Err(()),
+                        _ => self.pos += 1,
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_quoted(&mut self, quote: u8, backslash_escape: bool) -> Result<(), ()> {
+        self.pos += 1;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if backslash_escape && b == b'\\' {
+                if self.pos + 1 >= self.bytes.len() {
+                    return Err(());
+                }
+                self.pos += 2;
+                continue;
+            }
+            if b == quote {
+                if self.bytes.get(self.pos + 1) == Some(&quote) {
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                    return Ok(());
+                }
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(())
+    }
+
+    fn next_token(&mut self) -> Result<Option<CopyToken<'a>>, ()> {
+        self.skip_trivia()?;
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Ok(None);
+        };
+        let escaped_str = matches!(b, b'E' | b'e') && self.bytes.get(self.pos + 1) == Some(&b'\'');
+        if b == b'\'' || escaped_str {
+            if escaped_str {
+                self.pos += 1;
+            }
+            self.scan_quoted(b'\'', escaped_str)?;
+            return Ok(Some(CopyToken::Other));
+        }
+        if b == b'"' {
+            self.scan_quoted(b'"', false)?;
+            return Ok(Some(CopyToken::QuotedIdent));
+        }
+        if b == b'$' {
+            let start = self.pos;
+            self.pos += 1;
+            if self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+                return Ok(Some(CopyToken::Other));
+            }
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                self.pos += 1;
+            }
+            if self.bytes.get(self.pos) == Some(&b'$') {
+                let tag = &self.sql[start..=self.pos];
+                let rest = &self.sql[self.pos + 1..];
+                let rel = rest.find(tag).ok_or(())?;
+                self.pos += 1 + rel + tag.len();
+            }
+            return Ok(Some(CopyToken::Other));
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = self.pos;
+            while self
+                .bytes
+                .get(self.pos)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+            {
+                self.pos += 1;
+            }
+            return Ok(Some(CopyToken::Word(&self.sql[start..self.pos])));
+        }
+        let step = self.sql[self.pos..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        self.pos += step;
+        let tok = match b {
+            b'(' => CopyToken::LParen,
+            b')' => CopyToken::RParen,
+            b',' => CopyToken::Comma,
+            b'.' => CopyToken::Dot,
+            b';' => CopyToken::Semicolon,
+            _ => CopyToken::Other,
+        };
+        Ok(Some(tok))
+    }
+}
+
+fn validate_copy_tail(lexer: &mut CopyLexer<'_>) -> bool {
+    let first = match lexer.next_token() {
+        Ok(None) => return true,
+        Ok(Some(tok)) => tok,
+        Err(()) => return false,
+    };
+    if matches!(first, CopyToken::Semicolon) {
+        return trailing_semicolons_only(lexer);
+    }
+    let has_with = first.is_kw("WITH");
+    let mut paren_depth = usize::from(matches!(first, CopyToken::LParen));
+    if !has_with && paren_depth == 0 && !first.is_kw("DELIMITER") {
+        return false;
+    }
+    let saw_paren_clause = paren_depth > 0;
+    while let Ok(tok_opt) = lexer.next_token() {
+        let Some(tok) = tok_opt else {
+            return paren_depth == 0;
+        };
+        match tok {
+            CopyToken::LParen => paren_depth += 1,
+            CopyToken::RParen if paren_depth > 0 => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    return trailing_semicolons_only(lexer);
+                }
+            }
+            CopyToken::RParen => return false,
+            CopyToken::Semicolon if paren_depth == 0 => {
+                return trailing_semicolons_only(lexer);
+            }
+            _ if saw_paren_clause && paren_depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn trailing_semicolons_only(lexer: &mut CopyLexer<'_>) -> bool {
+    while let Ok(tok_opt) = lexer.next_token() {
+        match tok_opt {
+            None => return true,
+            Some(CopyToken::Semicolon) => {}
+            Some(_) => return false,
+        }
+    }
+    false
 }
 
 /// Return `true` when `sql` is a read-only statement that can safely be pre-executed on `Describe`.
