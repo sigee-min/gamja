@@ -29,9 +29,10 @@ fn push_checked(out: &mut Vec<u8>, bytes: &[u8], max_bytes: usize) -> RdbResult<
     Ok(())
 }
 
-fn encode_csv_record<'a>(
+fn encode_copy_record<S: AsRef<str>>(
+    format: CopyFormat,
     out: &mut Vec<u8>,
-    fields: impl IntoIterator<Item = Option<&'a str>>,
+    fields: impl IntoIterator<Item = Option<S>>,
     delimiter: char,
     max_bytes: usize,
 ) -> RdbResult<()> {
@@ -41,9 +42,9 @@ fn encode_csv_record<'a>(
         if idx > 0 {
             push_checked(out, delim, max_bytes)?;
         }
-        match field {
-            None => push_checked(out, NULL_MARKER.as_bytes(), max_bytes)?,
-            Some(value) if needs_csv_quoting(value, delimiter) => {
+        match (format, field.as_ref().map(AsRef::as_ref)) {
+            (_, None) => push_checked(out, NULL_MARKER.as_bytes(), max_bytes)?,
+            (CopyFormat::Csv, Some(value)) if needs_csv_quoting(value, delimiter) => {
                 push_checked(out, b"\"", max_bytes)?;
                 for (i, part) in value.split('"').enumerate() {
                     if i > 0 {
@@ -53,40 +54,10 @@ fn encode_csv_record<'a>(
                 }
                 push_checked(out, b"\"", max_bytes)?;
             }
-            Some(value) => push_checked(out, value.as_bytes(), max_bytes)?,
+            (_, Some(value)) => push_checked(out, value.as_bytes(), max_bytes)?,
         }
     }
     push_checked(out, b"\n", max_bytes)
-}
-
-fn encode_text_record<'a>(
-    out: &mut Vec<u8>,
-    fields: impl IntoIterator<Item = Option<&'a str>>,
-    delimiter: char,
-    max_bytes: usize,
-) -> RdbResult<()> {
-    let mut delim_buf = [0u8; 4];
-    let delim = delimiter.encode_utf8(&mut delim_buf).as_bytes();
-    for (idx, field) in fields.into_iter().enumerate() {
-        if idx > 0 {
-            push_checked(out, delim, max_bytes)?;
-        }
-        push_checked(out, field.unwrap_or(NULL_MARKER).as_bytes(), max_bytes)?;
-    }
-    push_checked(out, b"\n", max_bytes)
-}
-
-fn encode_copy_record<'a>(
-    format: CopyFormat,
-    out: &mut Vec<u8>,
-    fields: impl IntoIterator<Item = Option<&'a str>>,
-    delimiter: char,
-    max_bytes: usize,
-) -> RdbResult<()> {
-    match format {
-        CopyFormat::Csv => encode_csv_record(out, fields, delimiter, max_bytes),
-        CopyFormat::Text => encode_text_record(out, fields, delimiter, max_bytes),
-    }
 }
 
 fn decode_csv_records(
@@ -316,12 +287,10 @@ impl RdbEngine {
             &tbl,
             session.as_of,
             |_, vals| {
-                let fields: Vec<Option<String>> =
-                    col_indices.iter().map(|&i| vals[i].to_pg_text()).collect();
                 encode_copy_record(
                     format,
                     &mut out,
-                    fields.iter().map(Option::as_deref),
+                    col_indices.iter().map(|&i| vals[i].to_pg_text_cow()),
                     delimiter,
                     max_bytes,
                 )?;
@@ -397,7 +366,8 @@ mod tests {
     #[test]
     fn csv_codec_round_trips_special_markers_and_rejects_malformed() {
         let mut out = Vec::new();
-        encode_csv_record(
+        encode_copy_record(
+            CopyFormat::Csv,
             &mut out,
             [None, Some("\\N"), Some("\\."), Some("")],
             ',',
@@ -426,7 +396,7 @@ mod tests {
         );
 
         let mut single_empty = Vec::new();
-        encode_csv_record(&mut single_empty, [Some("")], ',', 1024).unwrap();
+        encode_copy_record(CopyFormat::Csv, &mut single_empty, [Some("")], ',', 1024).unwrap();
         let mut empty_rows = Vec::new();
         decode_csv_records(std::str::from_utf8(&single_empty).unwrap(), ',', |r| {
             empty_rows.push(r);
@@ -449,11 +419,49 @@ mod tests {
     fn csv_encoder_enforces_byte_cap_on_escaped_output() {
         // Raw "a\"b\n" is 4 bytes, but escaped "\"a\"\"b\"\n" is 7 bytes.
         let mut out = Vec::new();
-        let err = encode_csv_record(&mut out, [Some("a\"b")], ',', 6).unwrap_err();
+        let err =
+            encode_copy_record(CopyFormat::Csv, &mut out, [Some("a\"b")], ',', 6).unwrap_err();
         assert_eq!(err.code, RdbErrorCode::OutOfMemory);
 
         let mut fits = Vec::new();
-        encode_csv_record(&mut fits, [Some("a\"b")], ',', 7).unwrap();
+        encode_copy_record(CopyFormat::Csv, &mut fits, [Some("a\"b")], ',', 7).unwrap();
         assert_eq!(fits, b"\"a\"\"b\"\n");
+
+        // Resident strings borrow without allocating; Text format honors cap and NULL marker.
+        let vals = [
+            RdbValue::Bool(true),
+            RdbValue::Text("a\"b".into()),
+            RdbValue::Numeric("42.5".into()),
+            RdbValue::Jsonb("{\"k\":1}".into()),
+            RdbValue::Null,
+        ];
+        for v in &vals[..4] {
+            assert!(matches!(
+                v.to_pg_text_cow(),
+                Some(std::borrow::Cow::Borrowed(_))
+            ));
+            assert_eq!(v.to_pg_text_cow().as_deref(), v.to_pg_text().as_deref());
+        }
+        let expected = b"t\ta\"b\t42.5\t{\"k\":1}\t\\N\n";
+        let mut text_out = Vec::new();
+        let err = encode_copy_record(
+            CopyFormat::Text,
+            &mut text_out,
+            vals.iter().map(RdbValue::to_pg_text_cow),
+            '\t',
+            expected.len() - 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+        text_out.clear();
+        encode_copy_record(
+            CopyFormat::Text,
+            &mut text_out,
+            vals.iter().map(RdbValue::to_pg_text_cow),
+            '\t',
+            expected.len(),
+        )
+        .unwrap();
+        assert_eq!(text_out, expected);
     }
 }
