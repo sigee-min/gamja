@@ -65,7 +65,6 @@ pub enum Statement {
         name: String,
         if_not_exists: bool,
         unique: bool,
-        concurrently: bool,
         schema: Option<String>,
         table: String,
         method: IndexMethod,
