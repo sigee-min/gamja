@@ -90,30 +90,6 @@ impl LireState {
         Ok(())
     }
 
-    pub(super) fn append_to_list<S: PostingStorage>(
-        &mut self,
-        storage: &mut S,
-        list_id: PostingListId,
-        id: VectorRecordId,
-        version: u64,
-        pk_hash: u64,
-        vec: &[f32],
-    ) -> Result<()> {
-        let (new_count, new_ver) = {
-            let list = load_list_mut(&mut self.lists, storage, list_id)?;
-            list.append_vector_with_scratch(id, version, pk_hash, vec, &mut self.append_scratch)?;
-            (
-                model::binary::checked_u32_len(list.len(), "posting list count")?,
-                list.version,
-            )
-        };
-        self.sync_dir_entry(list_id, new_count, new_ver);
-        self.touched.insert(list_id);
-        self.dirty.insert(list_id);
-        self.moved.insert(id, (list_id, version));
-        Ok(())
-    }
-
     pub(super) fn sync_dir_entry(&mut self, list_id: PostingListId, count: u32, version: u64) {
         if let Some(entry) = self.dir.entry_mut(list_id) {
             entry.count = count;
