@@ -219,11 +219,7 @@ impl RdbCatalog {
                 &expected.db_id.to_string(),
                 Some(&format!("{old_s}.{old_t}")),
             ),
-            condition: Some(ConditionExpr {
-                expression: "payload = :old".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(":old".into(), AttributeValue::B(old_payload))]),
-            }),
+            condition: Some(payload_eq_condition(old_payload)),
         };
         let put_new = TransactWriteAction::Put {
             table_id: tables.tables,
@@ -273,20 +269,51 @@ impl RdbCatalog {
         Ok(out)
     }
 
+    pub(crate) fn update_table_with_dependents(
+        &self,
+        cluster_id: &str,
+        tables_to_update: &[(TableMeta, TableMeta)],
+        indexes_to_update: &[(IndexMeta, IndexMeta)],
+    ) -> RdbResult<()> {
+        let tables = self.ensure_tables()?;
+        let mut actions = Vec::with_capacity(tables_to_update.len() + indexes_to_update.len());
+        for (expected, updated) in tables_to_update {
+            let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
+                .map_err(RdbError::from_model_error)?;
+            actions.push(TransactWriteAction::Put {
+                table_id: tables.tables,
+                item: build_table_item(updated)?,
+                condition: Some(payload_eq_condition(old_payload)),
+            });
+        }
+        for (expected, updated) in indexes_to_update {
+            let old_payload = encode_catalog_record(&CatalogRecord::Index(expected.clone()))
+                .map_err(RdbError::from_model_error)?;
+            actions.push(TransactWriteAction::Put {
+                table_id: tables.indexes,
+                item: build_index_item(updated)?,
+                condition: Some(payload_eq_condition(old_payload)),
+            });
+        }
+        self.client
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(actions))
+            .map_err(RdbError::from_model_error)?;
+        let epoch = self.bump_epoch(cluster_id)?;
+        let cid = normalize_ident(cluster_id, "default");
+        for (_, updated) in tables_to_update {
+            self.db_cluster_cache.insert(updated.db_id, cid.clone());
+            let s = updated.schema_name.to_ascii_lowercase();
+            let t = updated.name.to_ascii_lowercase();
+            self.table_cache
+                .insert((epoch, updated.db_id, s, t), updated.clone());
+        }
+        Ok(())
+    }
+
     pub fn put_index(&self, cluster_id: &str, index: &IndexMeta) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
-        let sk = format!(
-            "{}.{}",
-            index.schema_name.to_ascii_lowercase(),
-            index.name.to_ascii_lowercase()
-        );
-        let payload = encode_catalog_record(&CatalogRecord::Index(index.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let mut item = BTreeMap::new();
-        item.insert("db_id".into(), AttributeValue::S(index.db_id.to_string()));
-        item.insert("index_key".into(), AttributeValue::S(sk));
-        item.insert("payload".into(), AttributeValue::B(payload));
-        self.put_raw(tables.indexes, item)?;
+        self.put_raw(tables.indexes, build_index_item(index)?)?;
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
@@ -433,6 +460,29 @@ pub(super) fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, Att
         "role_name".into(),
         AttributeValue::S(role.name.to_ascii_lowercase()),
     );
+    item.insert("payload".into(), AttributeValue::B(payload));
+    Ok(item)
+}
+
+fn payload_eq_condition(old_payload: Vec<u8>) -> ConditionExpr {
+    ConditionExpr {
+        expression: "payload = :old".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":old".into(), AttributeValue::B(old_payload))]),
+    }
+}
+
+fn build_index_item(index: &IndexMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
+    let sk = format!(
+        "{}.{}",
+        index.schema_name.to_ascii_lowercase(),
+        index.name.to_ascii_lowercase()
+    );
+    let payload = encode_catalog_record(&CatalogRecord::Index(index.clone()))
+        .map_err(RdbError::from_model_error)?;
+    let mut item = BTreeMap::new();
+    item.insert("db_id".into(), AttributeValue::S(index.db_id.to_string()));
+    item.insert("index_key".into(), AttributeValue::S(sk));
     item.insert("payload".into(), AttributeValue::B(payload));
     Ok(item)
 }
