@@ -421,7 +421,7 @@ impl Parser<'_> {
             CopyFormat::Text => '\t',
         });
         let invalid_label = match (format, delimiter) {
-            (CopyFormat::Csv, '"' | '\n' | '\r') => Some("CSV"),
+            (CopyFormat::Csv, '"' | '\n' | '\r' | '\\' | 'N') => Some("CSV"),
             (CopyFormat::Text, '\\' | '\n' | '\r' | 't' | 'n' | 'r' | 'N' | '.') => Some("text"),
             _ => None,
         };
