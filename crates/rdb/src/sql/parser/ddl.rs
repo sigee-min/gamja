@@ -242,18 +242,53 @@ impl Parser<'_> {
     fn parse_create_database(&mut self) -> RdbResult<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.expect_ident()?;
+        let has_with = self.consume_kw("WITH");
+        let mut parsed_any = false;
         let mut template = None;
-        let _ = self.consume_kw("WITH");
+        let mut unsupported = None;
         loop {
             if self.consume_kw("TEMPLATE") {
+                if template.is_some() {
+                    return Err(RdbError::syntax("duplicate TEMPLATE option"));
+                }
                 let _ = self.consume_if(&Token::Eq);
                 template = Some(self.expect_ident()?);
-            } else if self.consume_kw("OWNER") || self.consume_kw("ENCODING") {
+            } else if self.consume_kw("OWNER") {
                 let _ = self.consume_if(&Token::Eq);
-                let _ = self.advance();
+                let _ = self.expect_ident()?;
+                unsupported.get_or_insert("OWNER");
+            } else if self.consume_kw("ENCODING") {
+                let _ = self.consume_if(&Token::Eq);
+                match self.advance() {
+                    Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_) => {
+                        unsupported.get_or_insert("ENCODING");
+                    }
+                    other => {
+                        return Err(RdbError::syntax(format!(
+                            "expected encoding name after ENCODING, found {other:?}"
+                        )));
+                    }
+                }
             } else {
                 break;
             }
+            parsed_any = true;
+        }
+        if has_with && !parsed_any {
+            return Err(RdbError::syntax(
+                "expected option after WITH in CREATE DATABASE",
+            ));
+        }
+        if let Some(opt) = unsupported {
+            if !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                return Err(RdbError::syntax(format!(
+                    "unexpected trailing token {:?}",
+                    self.peek()
+                )));
+            }
+            return Err(RdbError::feature_not_supported(format!(
+                "CREATE DATABASE {opt} option is not supported"
+            )));
         }
         Ok(Statement::CreateDatabase {
             name,
@@ -735,6 +770,19 @@ mod tests {
             ("CREATE EXTENSION vector WITH", s),
             ("CREATE EXTENSION vector WITH SCHEMA", s),
             ("CREATE EXTENSION vector WITH VERSION '0.7.4'", s),
+            ("CREATE DATABASE demo WITH OWNER alice", u),
+            ("CREATE DATABASE demo OWNER = \"Alice\"", u),
+            ("CREATE DATABASE demo WITH ENCODING 'not_an_encoding'", u),
+            ("CREATE DATABASE demo WITH TEMPLATE prod OWNER alice", u),
+            ("CREATE DATABASE demo WITH", s),
+            ("CREATE DATABASE demo WITH OWNER", s),
+            ("CREATE DATABASE demo WITH OWNER =", s),
+            ("CREATE DATABASE demo WITH ENCODING", s),
+            ("CREATE DATABASE demo WITH ENCODING =", s),
+            ("CREATE DATABASE demo WITH TEMPLATE", s),
+            ("CREATE DATABASE demo WITH TEMPLATE =", s),
+            ("CREATE DATABASE demo TEMPLATE t1 TEMPLATE t2", s),
+            ("CREATE DATABASE demo WITH OWNER ENCODING 'UTF8'", s),
         ] {
             let err = parse_sql(sql).expect_err(sql);
             assert_eq!((err.code, err.sqlstate()), want, "{sql}");
@@ -801,6 +849,22 @@ mod tests {
                         table, method: m, columns, vector_op_class,
                     } if name == "ix" && table == "t" && *m == method
                         && *columns == [col] && *vector_op_class == op
+                ),
+                "{sql}: {stmt:?}"
+            );
+        }
+        for (sql, n, ifne, t) in [
+            ("CREATE DATABASE d", "d", false, None),
+            (r#"CREATE DATABASE IF NOT EXISTS "D""#, "D", true, None),
+            (r#"CREATE DATABASE "D" TEMPLATE "P""#, "D", false, Some("P")),
+            ("CREATE DATABASE d WITH TEMPLATE = p", "d", false, Some("p")),
+        ] {
+            let stmt = parse_sql(sql).expect(sql);
+            assert!(
+                matches!(
+                    &stmt,
+                    Statement::CreateDatabase { name, if_not_exists, template }
+                        if name == n && *if_not_exists == ifne && template.as_deref() == t
                 ),
                 "{sql}: {stmt:?}"
             );
