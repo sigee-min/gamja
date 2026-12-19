@@ -3,6 +3,7 @@
 
 mod index;
 mod reclaim;
+mod rename;
 
 use super::{
     RdbEngine,
@@ -843,6 +844,7 @@ impl RdbEngine {
                 let old_schema = tbl.schema_name.clone();
                 let old_table = tbl.name.clone();
                 tbl.name = new_name.clone();
+                rename::rewrite_check_constraints(&original, &mut tbl)?;
                 let dep_tables = rewrite_inbound_fk_targets(
                     &self.catalog,
                     db.db_id,

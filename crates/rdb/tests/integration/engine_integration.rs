@@ -3402,6 +3402,114 @@ async fn rename_table_preserves_foreign_key_targets_across_reuse_and_reopen() {
         h.exec(&s, "SELECT id FROM conflict_dst").await.rows.len(),
         0
     );
+
+    // Qualified CHECK constraints follow table rename across old-name reuse and reopen,
+    // without rewriting literals/unqualified checks or mutating state on failed rename.
+    let hc = RdbHarness::new();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT, note TEXT)",
+        "ALTER TABLE t ADD CONSTRAINT positive CHECK (t.v >= 0)",
+        "ALTER TABLE t ADD CONSTRAINT lit_safe CHECK (t.note != 't.v' AND v < 100)",
+        "ALTER TABLE t ADD CONSTRAINT unqual CHECK (v < 1000)",
+        "INSERT INTO t (id, v, note) VALUES (1, 5, 'ok')",
+    ] {
+        hc.exec(&s, sql).await;
+    }
+    let hc_db_id = hc
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap()
+        .db_id;
+    let unqual_before = hc
+        .engine
+        .catalog()
+        .get_table(hc_db_id, "public", "t")
+        .unwrap()
+        .unwrap()
+        .constraints
+        .into_iter()
+        .find(
+            |c| matches!(c, rdb::catalog::TableConstraint::Check { name, .. } if name == "unqual"),
+        )
+        .unwrap();
+    for sql in [
+        "ALTER TABLE t RENAME TO renamed",
+        "INSERT INTO renamed (id, v, note) VALUES (2, 10, 'renamed.v')",
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t (id, v) VALUES (1, -5)",
+        "CREATE TABLE chk_conflict (id INT PRIMARY KEY)",
+    ] {
+        hc.exec(&s, sql).await;
+    }
+    let chk_err = hc
+        .err(&s, "INSERT INTO renamed (id, v, note) VALUES (3, -1, 'ok')")
+        .await;
+    assert_eq!(
+        (chk_err.code, chk_err.sqlstate()),
+        (RdbErrorCode::CheckViolation, "23514")
+    );
+    let chk_before = hc
+        .engine
+        .catalog()
+        .get_table(hc_db_id, "public", "renamed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        chk_before
+            .constraints
+            .iter()
+            .find(|c| matches!(c, rdb::catalog::TableConstraint::Check { name, .. } if name == "unqual"))
+            .unwrap(),
+        &unqual_before
+    );
+    assert_eq!(
+        hc.err(&s, "ALTER TABLE renamed RENAME TO chk_conflict")
+            .await
+            .code,
+        RdbErrorCode::DuplicateTable
+    );
+    let chk_after = hc
+        .engine
+        .catalog()
+        .get_table(chk_before.db_id, "public", "renamed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(chk_after.constraints, chk_before.constraints);
+    assert_eq!(chk_after.schema_version, chk_before.schema_version);
+    assert_eq!(
+        hc.exec(&s, "SELECT id, v, note FROM renamed ORDER BY id")
+            .await
+            .rows
+            .len(),
+        2
+    );
+
+    let hc = hc.reopen();
+    hc.exec(
+        &s,
+        "INSERT INTO renamed (id, v, note) VALUES (4, 20, 'renamed.v')",
+    )
+    .await;
+    hc.exec(&s, "UPDATE renamed SET v = 25 WHERE id = 4").await;
+    for bad_sql in [
+        "INSERT INTO renamed (id, v, note) VALUES (5, -2, 'ok')",
+        "UPDATE renamed SET v = -3 WHERE id = 4",
+        "INSERT INTO renamed (id, v, note) VALUES (6, 100, 'ok')",
+        "INSERT INTO renamed (id, v, note) VALUES (7, 1, 't.v')",
+    ] {
+        let e = hc.err(&s, bad_sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::CheckViolation, "23514"),
+            "{bad_sql}"
+        );
+    }
+    assert_eq!(
+        hc.exec(&s, "SELECT v FROM renamed WHERE id = 4").await.rows[0].values,
+        vec![I4(25)]
+    );
 }
 
 #[tokio::test]
