@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+//! AWS Lambda interface contract regression checks.
 
 use function::aws::{error::FunctionError, validation::validate_role_arn};
 
