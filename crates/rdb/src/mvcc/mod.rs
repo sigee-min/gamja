@@ -70,6 +70,44 @@ struct TxManagerInner {
     /// Transaction-scoped unique-key and row-identity reservations (`Shared` or `Exclusive`) held
     /// from DML check through durable KV commit completion (or rollback / restore / reap).
     unique_reservations: BTreeMap<UniqueReservationKey, LockEntry>,
+    /// Minimum table `schema_version` required for committing staged row writes (updated by
+    /// schema-narrowing DDL such as empty-table `ADD COLUMN ... NOT NULL`).
+    min_schema_versions: BTreeMap<(u32, u32), u64>,
+    /// Tables currently executing a schema-narrowing empty-table check + catalog publication.
+    /// Concurrent commits touching a fenced table abort with `40001` so no row can slip between
+    /// the emptiness check and catalog publication without holding `store_commit_lock` across
+    /// `TableEngine::transact_write` (which shares `branch::pin_cache`'s `frontier` RwLock).
+    active_schema_fences: BTreeSet<(u32, u32)>,
+}
+
+/// RAII guard for a table schema fence in [`TxManager`].
+pub(crate) struct SchemaFenceGuard<'a> {
+    inner: &'a Mutex<TxManagerInner>,
+    table_key: (u32, u32),
+}
+
+impl SchemaFenceGuard<'_> {
+    /// Publish `version` as the minimum required schema version and release the fence.
+    pub(crate) fn commit(self, version: u64) {
+        let mut guard = self.inner.lock();
+        guard
+            .min_schema_versions
+            .entry(self.table_key)
+            .and_modify(|cur| *cur = (*cur).max(version))
+            .or_insert(version);
+        guard.active_schema_fences.remove(&self.table_key);
+        drop(guard);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for SchemaFenceGuard<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .lock()
+            .active_schema_fences
+            .remove(&self.table_key);
+    }
 }
 
 /// RAII guard releasing a committing transaction's unique-key reservations after durable KV
@@ -130,6 +168,8 @@ impl TxManager {
                 history: VecDeque::with_capacity(MAX_COMMIT_HISTORY),
                 locks: BTreeMap::new(),
                 unique_reservations: BTreeMap::new(),
+                min_schema_versions: BTreeMap::new(),
+                active_schema_fences: BTreeSet::new(),
             }),
         }
     }
@@ -148,6 +188,30 @@ impl TxManager {
 
     pub fn active_unique_reservation_count(&self) -> usize {
         self.inner.lock().unique_reservations.len()
+    }
+
+    /// Acquire an exclusive schema fence for `table_key`, failing immediately with `40001` if
+    /// any active transaction on `branch` has staged writes under `prefix` or another fence is active.
+    pub(crate) fn begin_schema_fence(
+        &self,
+        table_key: (u32, u32),
+        prefix: &[u8],
+        branch: Option<&str>,
+        table_name: &str,
+    ) -> RdbResult<SchemaFenceGuard<'_>> {
+        let mut guard = self.inner.lock();
+        let has_active_writes = guard.active.values().any(|tx| {
+            tx.branch.as_deref() == branch && tx.writes.keys().any(|k| k.starts_with(prefix))
+        });
+        if has_active_writes || !guard.active_schema_fences.insert(table_key) {
+            return Err(RdbError::serialization_failure(format!(
+                "cannot alter table \"{table_name}\" while a concurrent transaction has pending writes"
+            )));
+        }
+        Ok(SchemaFenceGuard {
+            inner: &self.inner,
+            table_key,
+        })
     }
 
     /// Roll back all active transactions idle for at least `idle_timeout_ms`, releasing their
@@ -425,6 +489,26 @@ impl TxManager {
                     drop(tx);
                     return Err(RdbError::feature_not_supported(
                         "aws_sqs extension requires SqsPort wiring",
+                    ));
+                }
+
+                if tx.staged_schema_versions.iter().any(|(tkey, &ver)| {
+                    guard.active_schema_fences.contains(tkey)
+                        || guard
+                            .min_schema_versions
+                            .get(tkey)
+                            .is_some_and(|&min_ver| ver < min_ver)
+                }) {
+                    release_unique_reservations_keys(
+                        &mut guard.unique_reservations,
+                        tx_id,
+                        tx.unique_reservations.keys(),
+                    );
+                    drop(guard);
+                    drop(store_guard);
+                    drop(tx);
+                    return Err(RdbError::serialization_failure(
+                        "table schema changed concurrently during transaction",
                     ));
                 }
 

@@ -82,6 +82,7 @@ fn estimate_val_bytes(v: &RdbValue) -> usize {
 struct RowAccumulator<'a> {
     eval_cols: Vec<(Option<String>, String)>,
     col_types: Vec<RdbColumnType>,
+    missing_values: std::sync::Arc<[RdbValue]>,
     max_bytes: usize,
     used_bytes: usize,
     projected: Option<CappedProjection<'a>>,
@@ -97,6 +98,7 @@ struct RowAccumulator<'a> {
 impl<'a> RowAccumulator<'a> {
     fn new(
         spec: &'a PlanExecSpec<'a>,
+        missing_values: std::sync::Arc<[RdbValue]>,
         region: &'a str,
         max_bytes: usize,
         rows_scanned: &'a AtomicU64,
@@ -119,6 +121,7 @@ impl<'a> RowAccumulator<'a> {
         Self {
             eval_cols,
             col_types,
+            missing_values,
             max_bytes,
             used_bytes: 0,
             projected,
@@ -168,7 +171,8 @@ impl<'a> RowAccumulator<'a> {
             return Ok(ControlFlow::Continue(()));
         }
 
-        let vals = decode_tuple(raw, &self.col_types, slab).map_err(RdbError::from_model_error)?;
+        let vals = decode_tuple(raw, &self.col_types, &self.missing_values, slab)
+            .map_err(RdbError::from_model_error)?;
         if let Some(pred) = self.spec.filter {
             let erow = EvalRow {
                 columns: &self.eval_cols,
@@ -252,6 +256,7 @@ impl RdbEngine {
         }
         let mut acc = RowAccumulator::new(
             spec,
+            self.missing_defaults(spec.tbl),
             &self.config.region,
             self.config.max_query_bytes,
             &self.rows_scanned,

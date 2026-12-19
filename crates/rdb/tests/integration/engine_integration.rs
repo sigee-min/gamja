@@ -2882,3 +2882,582 @@ async fn rename_table_preserves_foreign_key_targets_across_reuse_and_reopen() {
         0
     );
 }
+
+#[tokio::test]
+async fn add_column_enforces_defaults_nullability_and_atomic_publication_across_reopen() {
+    use contracts::table::{AttributeValue, PutItemReq, platform_specs::rdb_platform_table_specs};
+    use rdb::{
+        catalog::codec::{CatalogRecord, decode_catalog_record, encode_catalog_record},
+        storage::{branch_io::scan_prefix_all, keys::table_row_prefix},
+    };
+    use std::collections::BTreeMap;
+
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    fn col_names(r: &contracts::rdb::RdbQueryResult) -> Vec<&str> {
+        r.columns.iter().map(|c| c.name.as_str()).collect()
+    }
+    fn raw_rows(h: &RdbHarness, db_id: u32, table_oid: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let snap = h.store.snapshot().unwrap();
+        let pfx = table_row_prefix(db_id, table_oid);
+        scan_prefix_all(&snap, None, None, &pfx).unwrap()
+    }
+
+    // 1. Populated table with explicit NULL, online nullable ADD COLUMN, and NOT NULL DEFAULT 7.
+    h.exec(
+        &s,
+        "CREATE TABLE items (id INT PRIMARY KEY, a INT, note TEXT)",
+    )
+    .await;
+    let big = "x".repeat(5000);
+    h.exec_p(
+        &s,
+        "INSERT INTO items (id, a, note) VALUES (1, NULL, $1)",
+        &[t(&big)],
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO items (id, a, note) VALUES (2, 10, 'second')",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_items_a ON items (a)").await;
+
+    let db = h
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap();
+    let items_oid = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "items")
+        .unwrap()
+        .unwrap()
+        .table_oid;
+    let raw_before_ddl = raw_rows(&h, db.db_id, items_oid);
+    assert_eq!(raw_before_ddl.len(), 2);
+    let row1_key = raw_before_ddl[0].0.clone();
+    let row1_bytes_before = raw_before_ddl[0].1.clone();
+    let seq_before = h.engine.current_commit_seq();
+
+    // Online addition of nullable no-default column leaves existing rows NULL and rewrites zero rows.
+    h.exec(&s, "ALTER TABLE items ADD COLUMN opt TEXT").await;
+    assert_eq!(raw_rows(&h, db.db_id, items_oid), raw_before_ddl);
+    assert_eq!(h.engine.current_commit_seq(), seq_before);
+
+    // IF NOT EXISTS on an existing column is a no-op.
+    h.exec(
+        &s,
+        "ALTER TABLE items ADD COLUMN IF NOT EXISTS opt INT NOT NULL DEFAULT 99",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "ALTER TABLE items ADD COLUMN opt INT").await.code,
+        RdbErrorCode::DuplicateObject
+    );
+
+    // Add NOT NULL DEFAULT 7: catalog-only atomic publish (ZERO KV row writes).
+    h.exec(
+        &s,
+        "ALTER TABLE items ADD COLUMN n INT NOT NULL DEFAULT 7 CHECK (n > 0)",
+    )
+    .await;
+    assert_eq!(raw_rows(&h, db.db_id, items_oid), raw_before_ddl);
+    assert_eq!(h.engine.current_commit_seq(), seq_before);
+
+    h.exec(
+        &s,
+        "INSERT INTO items (id, a, note) VALUES (3, 20, 'third')",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO items (id, a, note, opt, n) VALUES (4, 30, 'fourth', 'set', 42)",
+    )
+    .await;
+
+    // Nullable column with non-null default: no rewrite, explicit NULLs stay NULL.
+    h.exec(&s, "ALTER TABLE items ADD COLUMN m INT DEFAULT 5")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO items (id, a, note, n, m) VALUES (5, 40, 'fifth', 8, NULL)",
+    )
+    .await;
+    h.exec(&s, "UPDATE items SET m = NULL WHERE id = 2").await;
+    // Second ADD COLUMN must preserve explicit NULLs in physically present columns `m` and `a`.
+    h.exec(
+        &s,
+        "ALTER TABLE items ADD COLUMN tag TEXT DEFAULT upper('ok')",
+    )
+    .await;
+    // Row 1 was never updated, so its stored KV bytes MUST remain byte-for-byte identical.
+    let row1_after = raw_rows(&h, db.db_id, items_oid)
+        .into_iter()
+        .find(|(k, _)| *k == row1_key)
+        .unwrap()
+        .1;
+    assert_eq!(
+        row1_after, row1_bytes_before,
+        "catalog-only ADD COLUMN must not rewrite pre-existing row bytes"
+    );
+    // CHECK constraint added with the column must reject future invalid inserts.
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO items (id, a, note, n) VALUES (99, 1, 'bad', -1)",
+        )
+        .await
+        .code,
+        RdbErrorCode::CheckViolation
+    );
+
+    // DML conflict preimage path sees `n = 7` on physically narrow old row 1.
+    h.exec(
+        &s,
+        "INSERT INTO items (id, a, note) VALUES (1, 1, 'ignored') ON CONFLICT (id) DO NOTHING",
+    )
+    .await;
+    assert_eq!(
+        h.exec(
+            &s,
+            "INSERT INTO items (id, a, note) VALUES (1, NULL, 'x') ON CONFLICT (id) DO UPDATE SET opt = 'seen' RETURNING n",
+        )
+        .await
+        .rows[0]
+            .values,
+        vec![I4(7)]
+    );
+    // Restore row 1's `opt` to NULL for the shared assertion (now physically wider on id = 1).
+    h.exec(&s, "UPDATE items SET opt = NULL WHERE id = 1").await;
+    // Verify a brand-new row inserted before ADD COLUMN `tag` still stays byte-for-byte unchanged.
+    h.exec(
+        &s,
+        "INSERT INTO items (id, a, note) VALUES (6, 50, 'sixth')",
+    )
+    .await;
+    let row6_key = rdb::storage::keys::table_row_key(
+        db.db_id,
+        items_oid,
+        &rdb::storage::keys::encode_order_key(&[I4(6)]),
+    );
+    let row6_bytes_before = raw_rows(&h, db.db_id, items_oid)
+        .into_iter()
+        .find(|(k, _)| *k == row6_key)
+        .unwrap()
+        .1;
+    h.exec(&s, "ALTER TABLE items ADD COLUMN extra INT DEFAULT 11")
+        .await;
+    let row6_after = raw_rows(&h, db.db_id, items_oid)
+        .into_iter()
+        .find(|(k, _)| *k == row6_key)
+        .unwrap()
+        .1;
+    assert_eq!(row6_after, row6_bytes_before);
+
+    // CREATE INDEX on an added column backfills from once-evaluated defaults.
+    h.exec(&s, "CREATE INDEX idx_items_n ON items (n)").await;
+
+    async fn assert_items(h: &RdbHarness, s: &RdbSessionContext, big: &str) {
+        let r = h
+            .exec(
+                s,
+                "SELECT id, a, note, opt, n, m, tag, extra FROM items ORDER BY id",
+            )
+            .await;
+        assert_eq!(
+            r.rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![I4(1), Null, t(big), Null, I4(7), I4(5), t("OK"), I4(11)],
+                vec![
+                    I4(2),
+                    I4(10),
+                    t("second"),
+                    Null,
+                    I4(7),
+                    Null,
+                    t("OK"),
+                    I4(11)
+                ],
+                vec![
+                    I4(3),
+                    I4(20),
+                    t("third"),
+                    Null,
+                    I4(7),
+                    I4(5),
+                    t("OK"),
+                    I4(11)
+                ],
+                vec![
+                    I4(4),
+                    I4(30),
+                    t("fourth"),
+                    t("set"),
+                    I4(42),
+                    I4(5),
+                    t("OK"),
+                    I4(11),
+                ],
+                vec![
+                    I4(5),
+                    I4(40),
+                    t("fifth"),
+                    Null,
+                    I4(8),
+                    Null,
+                    t("OK"),
+                    I4(11)
+                ],
+                vec![
+                    I4(6),
+                    I4(50),
+                    t("sixth"),
+                    Null,
+                    I4(7),
+                    I4(5),
+                    t("OK"),
+                    I4(11)
+                ],
+            ]
+        );
+        // PK point lookup sees the missing default.
+        let pk_row = h.exec(s, "SELECT id, extra FROM items WHERE id = 6").await;
+        assert_eq!(pk_row.rows[0].values, vec![I4(6), I4(11)]);
+        // Index scan on newly added column `n` finds old and new defaulted rows.
+        let filtered = h
+            .exec(s, "SELECT id FROM items WHERE n = 7 ORDER BY id")
+            .await;
+        assert_eq!(
+            filtered
+                .rows
+                .iter()
+                .map(|row| row.values.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![I4(1)], vec![I4(2)], vec![I4(3)], vec![I4(6)]]
+        );
+        // Existing secondary index lookup returns missing defaults too.
+        let by_idx = h
+            .exec(s, "SELECT id, n, extra FROM items WHERE a = 10")
+            .await;
+        assert_eq!(by_idx.rows[0].values, vec![I4(2), I4(7), I4(11)]);
+    }
+    assert_items(&h, &s, &big).await;
+
+    // 2. Reject invalid/unsupported combinations before any mutation to schema or raw bytes.
+    let raw_before_rejections = raw_rows(&h, db.db_id, items_oid);
+    for (bad_sql, expected_code) in [
+        (
+            "ALTER TABLE items ADD COLUMN nn_missing INT NOT NULL",
+            RdbErrorCode::NotNullViolation,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN nn_null INT NOT NULL DEFAULT NULL",
+            RdbErrorCode::NotNullViolation,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN ts TIMESTAMPTZ DEFAULT now()",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN who TEXT DEFAULT current_user",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN msg TEXT DEFAULT aws_sqs.send_message('q', 'body')",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN p INT DEFAULT $1",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN bad_cast INT DEFAULT 'nope'",
+            RdbErrorCode::InvalidTextRepresentation,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN ser SERIAL",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN bad_chk INT DEFAULT 7 CHECK (bad_chk > 10)",
+            RdbErrorCode::CheckViolation,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN cross_chk INT DEFAULT 7 CHECK (cross_chk > a)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN dup_u INT NOT NULL DEFAULT 7 UNIQUE",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+    ] {
+        let e = h.err(&s, bad_sql).await;
+        assert_eq!(e.code, expected_code, "{bad_sql}");
+        if expected_code == RdbErrorCode::NotNullViolation {
+            assert_eq!(e.sqlstate(), "23502", "{bad_sql}");
+        }
+    }
+    // Foreign key default must reference an existing parent key.
+    h.exec(&s, "CREATE TABLE fk_parent (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO fk_parent (id) VALUES (1)").await;
+    assert_eq!(
+        h.err(
+            &s,
+            "ALTER TABLE items ADD COLUMN pid INT DEFAULT 999 REFERENCES fk_parent(id)",
+        )
+        .await
+        .code,
+        RdbErrorCode::ForeignKeyViolation
+    );
+    assert_eq!(
+        col_names(&h.exec(&s, "SELECT * FROM items ORDER BY id").await),
+        vec!["id", "a", "note", "opt", "n", "m", "tag", "extra"]
+    );
+    assert_eq!(raw_rows(&h, db.db_id, items_oid), raw_before_rejections);
+    assert_items(&h, &s, &big).await;
+
+    // 3. Existing dynamic defaults remain dynamic (never turned into constants).
+    h.exec(
+        &s,
+        "CREATE TABLE dyn_t (id INT PRIMARY KEY, ts TIMESTAMPTZ DEFAULT now())",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO dyn_t (id) VALUES (1)").await;
+    assert!(!matches!(
+        h.exec(&s, "SELECT ts FROM dyn_t WHERE id = 1").await.rows[0].values[0],
+        RdbValue::Null
+    ));
+
+    // 4. Empty-table controls (including atomic ADD COLUMN ... UNIQUE on an empty table).
+    h.exec(&s, "CREATE TABLE empty_t (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "ALTER TABLE empty_t ADD COLUMN nn INT NOT NULL")
+        .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO empty_t (id) VALUES (1)").await.code,
+        RdbErrorCode::NotNullViolation
+    );
+    h.exec(&s, "INSERT INTO empty_t (id, nn) VALUES (1, 5)")
+        .await;
+    assert_eq!(
+        h.exec(&s, "SELECT id, nn FROM empty_t").await.rows[0].values,
+        vec![I4(1), I4(5)]
+    );
+    h.exec(&s, "CREATE TABLE empty_t2 (id INT PRIMARY KEY)")
+        .await;
+    assert_eq!(
+        h.err(
+            &s,
+            "ALTER TABLE empty_t2 ADD COLUMN ts TIMESTAMPTZ DEFAULT now()",
+        )
+        .await
+        .code,
+        RdbErrorCode::FeatureNotSupported
+    );
+    h.exec(
+        &s,
+        "ALTER TABLE empty_t2 ADD COLUMN n INT NOT NULL DEFAULT 7 UNIQUE",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO empty_t2 (id) VALUES (1)").await;
+    assert_eq!(
+        h.exec(&s, "SELECT id, n FROM empty_t2").await.rows[0].values,
+        vec![I4(1), I4(7)]
+    );
+    assert_eq!(
+        h.err(&s, "INSERT INTO empty_t2 (id, n) VALUES (2, 7)")
+            .await
+            .code,
+        RdbErrorCode::UniqueViolation
+    );
+
+    // 5. Concurrent write racing empty-table NOT NULL check (both active-tx and stale-version fence).
+    h.exec(&s, "CREATE TABLE race_a (id INT PRIMARY KEY)").await;
+    let tx_a = h
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let mut s_a = s.clone();
+    s_a.tx_id = Some(tx_a);
+    h.exec(&s_a, "INSERT INTO race_a (id) VALUES (1)").await;
+    let race_err = h
+        .err(&s, "ALTER TABLE race_a ADD COLUMN nn INT NOT NULL")
+        .await;
+    assert_eq!(
+        (race_err.code, race_err.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    assert!(
+        h.engine
+            .catalog()
+            .get_table(db.db_id, "public", "race_a")
+            .unwrap()
+            .unwrap()
+            .column_index("nn")
+            .is_none()
+    );
+    h.engine.commit_tx(&s, tx_a).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM race_a").await.rows[0].values,
+        vec![I4(1)]
+    );
+
+    // Stale-schema-version write staged after empty-table check is fenced at commit.
+    h.exec(&s, "CREATE TABLE race_b (id INT PRIMARY KEY)").await;
+    let race_b_meta = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "race_b")
+        .unwrap()
+        .unwrap();
+    let old_ver = race_b_meta.schema_version;
+    let tx_b = h
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    h.exec(&s, "ALTER TABLE race_b ADD COLUMN nn INT NOT NULL")
+        .await;
+    let stale_key = rdb::storage::keys::table_row_key(
+        db.db_id,
+        race_b_meta.table_oid,
+        &rdb::storage::keys::encode_order_key(&[I4(1)]),
+    );
+    h.engine
+        .tx_manager()
+        .stage_row(
+            tx_b,
+            stale_key,
+            None,
+            old_ver,
+            &[contracts::rdb::RdbColumnType::Int4],
+            &[I4(1)],
+        )
+        .unwrap();
+    let stale_commit_err = h.engine.commit_tx(&s, tx_b).await.unwrap_err();
+    assert_eq!(
+        (stale_commit_err.code, stale_commit_err.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    assert!(
+        h.exec(&s, "SELECT * FROM race_b").await.rows.is_empty(),
+        "stale v1 row must never commit under v2 NOT NULL schema"
+    );
+
+    // 6. Existing GJRDC1 catalog bytes + CAS compatibility + pre/post publication crash/reopen proof.
+    h.exec(&s, "CREATE TABLE cas_t (id INT PRIMARY KEY, body TEXT)")
+        .await;
+    let cas_big = "z".repeat(4500);
+    h.exec_p(
+        &s,
+        "INSERT INTO cas_t (id, body) VALUES (1, $1)",
+        &[t(&cas_big)],
+    )
+    .await;
+    let cas_meta = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "cas_t")
+        .unwrap()
+        .unwrap();
+    let cas_raw_before = raw_rows(&h, db.db_id, cas_meta.table_oid);
+    // Round-trip existing catalog record bytes unchanged.
+    let encoded_cas = encode_catalog_record(&CatalogRecord::Table(cas_meta.clone())).unwrap();
+    assert_eq!(
+        decode_catalog_record(&encoded_cas).unwrap(),
+        CatalogRecord::Table(cas_meta.clone())
+    );
+    // Pre-publication failure (stale CAS): simulates abort before catalog commit.
+    let expected_ver = {
+        let mut bumped = cas_meta.clone();
+        bumped.schema_version = bumped.schema_version.saturating_add(10);
+        let expected_ver = bumped.schema_version;
+        let platform = crate::support::new_platform_client(&h.store, &h.slab);
+        let tables_tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[3];
+        let payload = encode_catalog_record(&CatalogRecord::Table(bumped)).unwrap();
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(db.db_id.to_string()));
+        item.insert("table_key".into(), AttributeValue::S("public.cas_t".into()));
+        item.insert("payload".into(), AttributeValue::B(payload));
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tables_tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+        expected_ver
+    };
+    let cas_err = h
+        .err(&s, "ALTER TABLE cas_t ADD COLUMN n INT NOT NULL DEFAULT 7")
+        .await;
+    assert_eq!(
+        (cas_err.code, cas_err.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    assert_eq!(raw_rows(&h, db.db_id, cas_meta.table_oid), cas_raw_before);
+    let before_reopen = h.exec(&s, "SELECT * FROM cas_t").await;
+    assert_eq!(col_names(&before_reopen), vec!["id", "body"]);
+    assert_eq!(before_reopen.rows[0].values, vec![I4(1), t(&cas_big)]);
+
+    // Reopen after pre-publication failure: original schema and bytes intact.
+    let h = h.reopen();
+    assert_items(&h, &s, &big).await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO empty_t2 (id, n) VALUES (2, 7)")
+            .await
+            .code,
+        RdbErrorCode::UniqueViolation
+    );
+    let persisted = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "cas_t")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.schema_version, expected_ver);
+    assert!(persisted.column_index("n").is_none());
+    assert_eq!(raw_rows(&h, db.db_id, cas_meta.table_oid), cas_raw_before);
+
+    // Publish catalog-only ADD COLUMN and immediately reopen (post-publication crash boundary).
+    h.exec(&s, "ALTER TABLE cas_t ADD COLUMN n INT NOT NULL DEFAULT 7")
+        .await;
+    assert_eq!(
+        raw_rows(&h, db.db_id, cas_meta.table_oid),
+        cas_raw_before,
+        "post-publication raw row bytes must be unchanged"
+    );
+    let h = h.reopen();
+    assert_eq!(
+        raw_rows(&h, db.db_id, cas_meta.table_oid),
+        cas_raw_before,
+        "post-reopen raw row bytes must remain unchanged"
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id, body, n FROM cas_t").await.rows[0].values,
+        vec![I4(1), t(&cas_big), I4(7)]
+    );
+    h.exec(&s, "INSERT INTO cas_t (id, body) VALUES (2, 'new')")
+        .await;
+    assert_eq!(
+        h.exec(&s, "SELECT id, n FROM cas_t ORDER BY id")
+            .await
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I4(1), I4(7)], vec![I4(2), I4(7)]]
+    );
+}

@@ -263,8 +263,13 @@ impl RdbEngine {
             return Ok(None);
         };
         let prefix = table_row_prefix(dctx.root_db_id, dctx.tbl.table_oid);
-        let existing_vals = decode_tuple(&existing_bytes, dctx.col_types, self.slab.as_ref())
-            .map_err(RdbError::from_model_error)?;
+        let existing_vals = decode_tuple(
+            &existing_bytes,
+            dctx.col_types,
+            dctx.missing_values,
+            self.slab.as_ref(),
+        )
+        .map_err(RdbError::from_model_error)?;
         let pk = row_key[prefix.len()..].to_vec();
         Ok(Some((row_key.to_vec(), pk, existing_bytes, existing_vals)))
     }
@@ -289,8 +294,13 @@ impl RdbEngine {
         else {
             return Ok(None);
         };
-        let existing_vals = decode_tuple(&existing_bytes, dctx.col_types, self.slab.as_ref())
-            .map_err(RdbError::from_model_error)?;
+        let existing_vals = decode_tuple(
+            &existing_bytes,
+            dctx.col_types,
+            dctx.missing_values,
+            self.slab.as_ref(),
+        )
+        .map_err(RdbError::from_model_error)?;
         Ok(Some((rk, existing_pk, existing_bytes, existing_vals)))
     }
 

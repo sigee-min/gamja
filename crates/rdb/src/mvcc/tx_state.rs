@@ -91,6 +91,7 @@ struct SavepointFrame {
     outbox: Vec<RdbOutboxMessage>,
     staged_vector_ops_len: usize,
     unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
+    staged_schema_versions: BTreeMap<(u32, u32), u64>,
 }
 
 /// Internal statement-level atomicity checkpoint so a mid-statement constraint violation inside
@@ -104,6 +105,7 @@ pub struct StatementCheckpoint {
     outbox_len: usize,
     staged_vector_ops_len: usize,
     unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
+    staged_schema_versions: BTreeMap<(u32, u32), u64>,
 }
 
 /// Active interactive MVCC transaction state.
@@ -142,6 +144,8 @@ pub struct TxState {
     pub staged_vector_ops: Vec<StagedVectorOp>,
     /// Unique-key and row-identity reservations owned by this transaction until commit/rollback.
     pub(super) unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
+    /// Minimum table `schema_version` used when staging row writes in this transaction.
+    pub(super) staged_schema_versions: BTreeMap<(u32, u32), u64>,
     /// Named savepoint stack.
     savepoints: Vec<SavepointFrame>,
 }
@@ -177,6 +181,7 @@ impl TxState {
             outbox: Vec::new(),
             staged_vector_ops: Vec::new(),
             unique_reservations: BTreeMap::new(),
+            staged_schema_versions: BTreeMap::new(),
             savepoints: Vec::new(),
         }
     }
@@ -220,6 +225,7 @@ impl TxState {
             outbox_len: self.outbox.len(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
             unique_reservations: self.unique_reservations.clone(),
+            staged_schema_versions: self.staged_schema_versions.clone(),
         }
     }
 
@@ -235,6 +241,7 @@ impl TxState {
         self.staged_vector_ops.truncate(cp.staged_vector_ops_len);
         let diff = diff_reservations(&self.unique_reservations, &cp.unique_reservations);
         self.unique_reservations = cp.unique_reservations;
+        self.staged_schema_versions = cp.staged_schema_versions;
         (diff, detached)
     }
 
@@ -250,6 +257,7 @@ impl TxState {
             outbox: self.outbox.clone(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
             unique_reservations: self.unique_reservations.clone(),
+            staged_schema_versions: self.staged_schema_versions.clone(),
         });
     }
 
@@ -290,6 +298,7 @@ impl TxState {
         self.staged_vector_ops.truncate(frame.staged_vector_ops_len);
         let diff = diff_reservations(&self.unique_reservations, &frame.unique_reservations);
         self.unique_reservations = frame.unique_reservations;
+        self.staged_schema_versions = frame.staged_schema_versions;
         self.savepoints.truncate(pos + 1);
         Ok((diff, detached))
     }
@@ -325,20 +334,28 @@ impl super::TxManager {
         types: &[contracts::rdb::RdbColumnType],
         values: &[contracts::rdb::RdbValue],
     ) -> RdbResult<()> {
-        self.stage_encoded(tx_id, key, old_key, |slab, durability, owner| {
-            tuple::encode_row(
-                schema_version,
-                types,
-                values,
-                slab,
-                Some((durability, owner)),
-            )
-        })
+        let staged_schema =
+            crate::storage::keys::parse_row_key_table(&key).map(|tkey| (tkey, schema_version));
+        self.stage_encoded(
+            tx_id,
+            key,
+            old_key,
+            staged_schema,
+            |slab, durability, owner| {
+                tuple::encode_row(
+                    schema_version,
+                    types,
+                    values,
+                    slab,
+                    Some((durability, owner)),
+                )
+            },
+        )
     }
 
     /// Stage an independent copy of an encoded row with fresh TOAST pins.
     pub fn stage_row_copy(&self, tx_id: RdbTxId, key: Vec<u8>, source: &[u8]) -> RdbResult<()> {
-        self.stage_encoded(tx_id, key, None, |_, durability, owner| {
+        self.stage_encoded(tx_id, key, None, None, |_, durability, owner| {
             tuple::toast::copy_row(source, durability, owner)
         })
     }
@@ -348,6 +365,7 @@ impl super::TxManager {
         tx_id: RdbTxId,
         key: Vec<u8>,
         old_key: Option<&[u8]>,
+        staged_schema: Option<((u32, u32), u64)>,
         encode: impl FnOnce(
             &dyn SlabPort,
             Arc<dyn KvDurabilityPort>,
@@ -383,6 +401,12 @@ impl super::TxManager {
                 tx.stage_delete(old.to_vec());
             }
             tx.stage_put(key, enc.bytes);
+            if let Some((tkey, ver)) = staged_schema {
+                tx.staged_schema_versions
+                    .entry(tkey)
+                    .and_modify(|cur| *cur = (*cur).min(ver))
+                    .or_insert(ver);
+            }
             tx.allocated_toast
                 .track_batch(&local.disarm_after_kv_commit());
             if let Some(guard) = pending {

@@ -32,6 +32,7 @@ pub(super) struct DmlTableCtx<'a> {
     pub(super) root_db_id: u32,
     pub(super) tbl: &'a TableMeta,
     pub(super) col_types: &'a [RdbColumnType],
+    pub(super) missing_values: &'a [RdbValue],
     pub(super) indexes: &'a [IndexMeta],
 }
 
@@ -73,6 +74,7 @@ impl RdbEngine {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let missing_values = self.missing_defaults(&tbl);
         crate::storage::branch_io::RdbBranchAdapter::new(self, session)
             .validate_database_branch(&db)?;
         let (tx_id, autocommit) = if let Some(tx_id) = session.tx_id {
@@ -109,6 +111,7 @@ impl RdbEngine {
             root_db_id,
             tbl: &tbl,
             col_types: &col_types,
+            missing_values: &missing_values,
             indexes: &indexes,
         };
         // Check before publication, never report a timeout after a durable commit.

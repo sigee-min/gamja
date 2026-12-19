@@ -224,6 +224,7 @@ impl RdbCatalog {
         primary: (&TableMeta, &TableMeta),
         dependent_tables: &[(TableMeta, TableMeta)],
         indexes_to_update: &[(IndexMeta, IndexMeta)],
+        new_indexes: &[IndexMeta],
     ) -> RdbResult<()> {
         let (expected, updated) = primary;
         let old_s = expected.schema_name.to_ascii_lowercase();
@@ -234,8 +235,10 @@ impl RdbCatalog {
             return Err(RdbError::internal("table update changed table identity"));
         }
         let is_rename = old_s != new_s || old_t != new_t;
-        let total_writes =
-            (if is_rename { 2 } else { 1 }) + dependent_tables.len() + indexes_to_update.len();
+        let total_writes = (if is_rename { 2 } else { 1 })
+            + dependent_tables.len()
+            + indexes_to_update.len()
+            + new_indexes.len();
         if total_writes > MAX_TRANSACT_WRITE_ITEMS {
             return Err(RdbError::feature_not_supported(format!(
                 "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
@@ -293,6 +296,17 @@ impl RdbCatalog {
                 table_id: tables.indexes,
                 item: build_index_item(ix_updated)?,
                 condition: Some(payload_eq_condition(ix_payload)),
+            });
+        }
+        for ix_new in new_indexes {
+            actions.push(TransactWriteAction::Put {
+                table_id: tables.indexes,
+                item: build_index_item(ix_new)?,
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(db_id)".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                }),
             });
         }
         self.client

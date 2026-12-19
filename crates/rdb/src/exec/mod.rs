@@ -69,6 +69,8 @@ impl Default for RdbConfig {
     }
 }
 
+type MissingDefaultsCache = model::cache::ShardedCache<(u32, u32, u64), Arc<[RdbValue]>>;
+
 /// Distributed MVCC SQL engine combining `_gamja.rdb.*` catalog, `OverlayWal`/`SlabFabric` TOAST
 /// tuples, `crates/branch` 0ms COW branching, `crates/vector` `pgvector`, and `SqsPort` outbox.
 #[derive(Clone)]
@@ -85,6 +87,7 @@ pub struct RdbEngine {
     pub(crate) database_lifecycle: Arc<parking_lot::RwLock<()>>,
     pub(crate) schema_guard: Arc<parking_lot::ReentrantMutex<()>>,
     pub(crate) rows_scanned: Arc<AtomicU64>,
+    missing_defaults_cache: Arc<MissingDefaultsCache>,
 }
 
 /// Decoded row `(row_key, raw_tuple_bytes, decoded_column_values)` from a table scan.
@@ -145,6 +148,7 @@ impl RdbEngine {
             database_lifecycle: Default::default(),
             schema_guard: Default::default(),
             rows_scanned: Arc::new(AtomicU64::new(0)),
+            missing_defaults_cache: Arc::new(model::cache::ShardedCache::new(4096)),
         })
     }
 
@@ -217,6 +221,18 @@ impl RdbEngine {
 
     pub fn catalog(&self) -> &Arc<RdbCatalog> {
         &self.catalog
+    }
+
+    /// Resolve once-evaluated immutable missing-column defaults for `tbl`, cached per schema version.
+    pub(crate) fn missing_defaults(&self, tbl: &TableMeta) -> Arc<[RdbValue]> {
+        let key = (tbl.db_id, tbl.table_oid, tbl.schema_version);
+        if let Some(cached) = self.missing_defaults_cache.get(&key) {
+            return cached;
+        }
+        let prepared: Arc<[RdbValue]> = crate::expr::prepare_missing_defaults(tbl).into();
+        self.missing_defaults_cache
+            .insert(key, Arc::clone(&prepared));
+        prepared
     }
 
     pub fn vector_indexes(&self) -> &Arc<VectorIndexRegistry> {
