@@ -65,6 +65,8 @@ pub enum RdbErrorCode {
     QueryCanceled,
     /// `25001` — active_sql_transaction
     ActiveSqlTransaction,
+    /// `2BP01` — dependent_objects_still_exist
+    DependentObjectsStillExist,
 }
 
 impl RdbErrorCode {
@@ -100,6 +102,7 @@ impl RdbErrorCode {
             Self::InternalError => "XX000",
             Self::QueryCanceled => "57014",
             Self::ActiveSqlTransaction => "25001",
+            Self::DependentObjectsStillExist => "2BP01",
         }
     }
 
@@ -135,6 +138,7 @@ impl RdbErrorCode {
             "XX000" => Some(Self::InternalError),
             "57014" => Some(Self::QueryCanceled),
             "25001" => Some(Self::ActiveSqlTransaction),
+            "2BP01" => Some(Self::DependentObjectsStillExist),
             _ => None,
         }
     }

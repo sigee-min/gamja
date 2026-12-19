@@ -83,6 +83,35 @@ impl RdbHarness {
         }
     }
 
+    pub fn reopen(self) -> Self {
+        let Self {
+            _dir,
+            store,
+            slab,
+            sqs,
+            engine,
+        } = self;
+        drop(engine);
+        drop(store);
+        let store = open_store(&_dir.path().join("rdb-test.img"), 32 << 20, false);
+        let platform = new_platform_client(&store, &slab);
+        let router = Arc::new(SingleStoreRouter::new(Arc::clone(&store)));
+        let engine = RdbEngine::open(
+            router,
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+            platform,
+            Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
+            RdbConfig::default(),
+        );
+        Self {
+            _dir,
+            store,
+            slab,
+            sqs,
+            engine,
+        }
+    }
+
     pub async fn exec(&self, s: &RdbSessionContext, sql: &str) -> RdbQueryResult {
         self.engine.execute_statement(s, sql, &[]).await.expect(sql)
     }
