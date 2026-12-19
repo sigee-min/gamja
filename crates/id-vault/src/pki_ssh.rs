@@ -1,7 +1,7 @@
 //! Dynamic X.509 PKI CA (`POST /v1/pki/issue/{role}`) & OpenSSH Ed25519 CA (`POST /v1/ssh/sign/{role}`).
 
 use crate::{
-    audit::{AuditInput, AuditLog},
+    audit::AuditLog,
     authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, csprng_bytes, open_aead, seal_aead},
     tables::VaultStore,
@@ -148,13 +148,12 @@ impl PkiSshService {
             ttl_secs: ttl,
             now_unix_secs: now,
         })?;
-        self.audit.record(AuditInput {
+        self.audit.ok(
             tenant,
-            actor: caller.principal.arn(),
-            action: pki_act::ISSUE_CERTIFICATE,
-            target: &role_arn,
-            outcome: "ok",
-        })?;
+            caller.principal.arn(),
+            pki_act::ISSUE_CERTIFICATE,
+            &role_arn,
+        )?;
         Ok(IssueCertResponse {
             certificate_pem: leaf.cert_pem,
             ca_chain_pem: ca.cert_pem().to_owned(),
@@ -219,13 +218,8 @@ impl PkiSshService {
         write_ssh_str(&mut sig_blob, &sig.to_bytes());
         write_ssh_str(&mut buf, &sig_blob);
 
-        self.audit.record(AuditInput {
-            tenant,
-            actor: caller.principal.arn(),
-            action: ssh_act::SIGN_KEY,
-            target: &role_arn,
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(tenant, caller.principal.arn(), ssh_act::SIGN_KEY, &role_arn)?;
         Ok(SignSshResponse {
             signed_key: format!("ssh-ed25519-cert-v01@openssh.com {}", STANDARD.encode(&buf)),
             serial,

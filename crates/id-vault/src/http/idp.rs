@@ -1,12 +1,11 @@
 //! OIDC 1.0 / OAuth 2.1, Directory, Mail Settings, Email Verification, and Simulator HTTP routes.
 
-mod created_user;
 mod oauth_client;
 
 use super::{
     IdpAuthzReq, bearer_or_vault_token, idp_oauth, json_error_response, json_resp,
     parse_form_urlencoded, parse_json, req_str, require_admin_or_sigv4,
-    require_operator_or_tenant_iam,
+    require_operator_or_tenant_iam, result_json,
 };
 use crate::{
     IdVaultService,
@@ -39,333 +38,197 @@ pub async fn handle_idp_route(
     body: &Bytes,
     remote: FrontDoorTransport,
 ) -> Option<Response<Full<Bytes>>> {
-    match (method.clone(), path) {
+    let base = IdpAuthzReq {
+        method,
+        path,
+        query,
+        headers,
+        body,
+        remote,
+        tenant: None,
+        action: "",
+    };
+    let res = match (method.clone(), path) {
         (Method::GET, "/.well-known/openid-configuration") => {
-            Some(json_resp(StatusCode::OK, &svc.idp.discovery_document()))
+            json_resp(StatusCode::OK, &svc.idp.discovery_document())
         }
-        (Method::GET, "/.well-known/jwks.json") => Some(match svc.idp.jwks_document() {
-            Ok(doc) => json_resp(StatusCode::OK, &doc),
-            Err(e) => json_error_response(&e),
-        }),
+        (Method::GET, "/.well-known/jwks.json") => result_json(svc.idp.jwks_document()),
         (Method::POST, "/v1/idp/jwks/rotate") => {
             if let Err(e) =
                 require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
-                return Some(json_error_response(&e));
+                json_error_response(&e)
+            } else {
+                result_json(
+                    svc.idp
+                        .rotate_signing_key()
+                        .map(|(kid, _)| json!({ "kid": kid })),
+                )
             }
-            Some(match svc.idp.rotate_signing_key() {
-                Ok((kid, _)) => json_resp(StatusCode::OK, &json!({ "kid": kid })),
-                Err(e) => json_error_response(&e),
-            })
         }
         (Method::POST, "/v1/idp/tenants") => {
             if let Err(e) =
                 require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
             {
-                return Some(json_error_response(&e));
-            }
-            Some(
-                match decode_input::<TenantInput>(body).and_then(|req| {
+                json_error_response(&e)
+            } else {
+                result_json(decode_input::<TenantInput>(body).and_then(|req| {
                     svc.dir.upsert_tenant(
                         &req.tenant,
                         EmailDomainPolicy {
                             allowed_email_domains: req.allowed_email_domains,
                         },
                     )
-                }) {
-                    Ok(rec) => json_resp(StatusCode::OK, &rec),
-                    Err(e) => json_error_response(&e),
-                },
-            )
+                }))
+            }
         }
         (Method::POST, "/v1/idp/users") => {
-            Some(match serde_json::from_slice::<CreateUserReq>(body) {
-                Ok(req) => {
-                    if let Err(e) = require_operator_or_tenant_iam(
-                        svc,
-                        IdpAuthzReq {
-                            method,
-                            path,
-                            query,
-                            headers,
-                            body,
-                            remote,
-                            tenant: Some(&req.tenant),
-                            action: iam_act::CREATE_USER,
-                        },
-                    )
-                    .await
-                    {
-                        return Some(json_error_response(&e));
+            let res: Result<Value> = async {
+                let req: CreateUserReq = serde_json::from_slice(body)
+                    .map_err(|_| Error::InvalidArgument("invalid CreateUserReq".into()))?;
+                tenant_authz(svc, &base, Some(&req.tenant), iam_act::CREATE_USER).await?;
+                let hash = match req.password.as_deref() {
+                    Some(pw) => {
+                        let key = format!("create-user:{}:{}", req.tenant, req.user_id);
+                        Some(
+                            svc.password_guard
+                                .hash_password(&key, remote.source_ip, pw.to_owned())
+                                .await?,
+                        )
                     }
-                    let client_ip = remote.source_ip;
-                    let hash = match req.password.as_deref() {
-                        Some(pw) => {
-                            let key = format!("create-user:{}:{}", req.tenant, req.user_id);
-                            match svc
-                                .password_guard
-                                .hash_password(&key, client_ip, pw.to_owned())
-                                .await
-                            {
-                                Ok(h) => Some(h),
-                                Err(e) => return Some(json_error_response(&e)),
-                            }
-                        }
-                        None => None,
-                    };
-                    match svc.dir.create_user_with_hash(&req, hash) {
-                        Ok(u) => json_resp(StatusCode::OK, &created_user::public_view(&u)),
-                        Err(e) => json_error_response(&e),
-                    }
-                }
-                Err(_) => {
-                    json_error_response(&Error::InvalidArgument("invalid CreateUserReq".into()))
-                }
-            })
-        }
-        (Method::POST, "/v1/idp/groups") => Some(match decode_input::<GroupInput>(body) {
-            Ok(req) => {
-                if let Err(e) = require_operator_or_tenant_iam(
-                    svc,
-                    IdpAuthzReq {
-                        method,
-                        path,
-                        query,
-                        headers,
-                        body,
-                        remote,
-                        tenant: Some(&req.tenant),
-                        action: iam_act::CREATE_GROUP,
-                    },
-                )
-                .await
-                {
-                    return Some(json_error_response(&e));
-                }
-                match svc
-                    .dir
-                    .create_group(&req.tenant, &req.group_name, req.principal_tags)
-                {
-                    Ok(g) => json_resp(
-                        StatusCode::OK,
-                        &serde_json::json!({
-                            "tenant": g.tenant,
-                            "group_name": g.group_name,
-                            "principal_tags": g.principal_tags,
-                            "created_at_ms": g.created_at_ms,
-                            "updated_at_ms": g.updated_at_ms,
-                        }),
-                    ),
-                    Err(e) => json_error_response(&e),
-                }
+                    None => None,
+                };
+                let u = svc.dir.create_user_with_hash(&req, hash)?;
+                // Keep the creation response independent of credentials added to the durable record.
+                Ok(json!({
+                    "tenant": u.tenant,
+                    "user_id": u.user_id,
+                    "email": u.email,
+                    "email_verified": u.email_verified,
+                    "email_verified_at_ms": u.email_verified_at_ms,
+                    "principal_tags": u.principal_tags,
+                    "transitive_tag_keys": u.transitive_tag_keys,
+                    "status": u.status,
+                    "created_at_ms": u.created_at_ms,
+                    "updated_at_ms": u.updated_at_ms,
+                }))
             }
-            Err(e) => json_error_response(&e),
-        }),
-        (Method::POST, "/v1/idp/groups/members") => Some(match decode_input::<MemberInput>(body) {
-            Ok(req) => {
-                if let Err(e) = require_operator_or_tenant_iam(
-                    svc,
-                    IdpAuthzReq {
-                        method,
-                        path,
-                        query,
-                        headers,
-                        body,
-                        remote,
-                        tenant: Some(&req.tenant),
-                        action: iam_act::ADD_USER_TO_GROUP,
-                    },
-                )
-                .await
-                {
-                    return Some(json_error_response(&e));
-                }
-                match svc.dir.add_group_membership(
+            .await;
+            result_json(res)
+        }
+        (Method::POST, "/v1/idp/groups") => {
+            let res: Result<Value> = async {
+                let req: GroupInput = decode_input(body)?;
+                tenant_authz(svc, &base, Some(&req.tenant), iam_act::CREATE_GROUP).await?;
+                let g = svc
+                    .dir
+                    .create_group(&req.tenant, &req.group_name, req.principal_tags)?;
+                Ok(json!({
+                    "tenant": g.tenant,
+                    "group_name": g.group_name,
+                    "principal_tags": g.principal_tags,
+                    "created_at_ms": g.created_at_ms,
+                    "updated_at_ms": g.updated_at_ms,
+                }))
+            }
+            .await;
+            result_json(res)
+        }
+        (Method::POST, "/v1/idp/groups/members") => {
+            let res = async {
+                let req: MemberInput = decode_input(body)?;
+                tenant_authz(svc, &base, Some(&req.tenant), iam_act::ADD_USER_TO_GROUP).await?;
+                svc.dir.add_group_membership(
                     &req.tenant,
                     &req.user_id,
                     &req.group_name,
                     req.ttl_secs,
-                ) {
-                    Ok(m) => json_resp(StatusCode::OK, &m),
-                    Err(e) => json_error_response(&e),
-                }
-            }
-            Err(e) => json_error_response(&e),
-        }),
-        (Method::POST, "/v1/idp/clients") => Some(match parse_json(body) {
-            Ok(v) => {
-                let (client_val, secret) = match split_client(v) {
-                    Ok(parts) => parts,
-                    Err(e) => return Some(json_error_response(&e)),
-                };
-                let tenant = client_val.get("tenant").and_then(Value::as_str);
-                if let Err(e) = require_operator_or_tenant_iam(
-                    svc,
-                    IdpAuthzReq {
-                        method,
-                        path,
-                        query,
-                        headers,
-                        body,
-                        remote,
-                        tenant,
-                        action: iam_act::CREATE_OAUTH_CLIENT,
-                    },
                 )
-                .await
-                {
-                    return Some(json_error_response(&e));
-                }
-                match handle_upsert_client(svc, client_val, secret, remote).await {
-                    Ok(c) => json_resp(StatusCode::OK, &c),
-                    Err(e) => json_error_response(&e),
-                }
             }
-            Err(e) => json_error_response(&e),
-        }),
-        (Method::GET, "/v1/idp/settings/email") => {
+            .await;
+            result_json(res)
+        }
+        (Method::POST, "/v1/idp/clients") => {
+            let res = async {
+                let (client_val, secret) = split_client(parse_json(body)?)?;
+                let tenant = client_val.get("tenant").and_then(Value::as_str);
+                tenant_authz(svc, &base, tenant, iam_act::CREATE_OAUTH_CLIENT).await?;
+                handle_upsert_client(svc, client_val, secret, remote).await
+            }
+            .await;
+            result_json(res)
+        }
+        (Method::GET, "/v1/idp/settings/email")
+        | (Method::PUT, "/v1/idp/settings/email")
+        | (Method::POST, "/v1/idp/settings/email/test") => {
             let tenant = query_param(query, "tenant").unwrap_or_else(|| "default".to_owned());
-            if let Err(e) = require_operator_or_tenant_iam(
-                svc,
-                IdpAuthzReq {
-                    method,
-                    path,
-                    query,
-                    headers,
-                    body,
-                    remote,
-                    tenant: Some(&tenant),
-                    action: iam_act::MANAGE_EMAIL_SETTINGS,
-                },
-            )
-            .await
+            if let Err(e) =
+                tenant_authz(svc, &base, Some(&tenant), iam_act::MANAGE_EMAIL_SETTINGS).await
             {
-                return Some(json_error_response(&e));
-            }
-            Some(match handle_get_email_settings(svc, &tenant) {
-                Ok(v) => json_resp(StatusCode::OK, &v),
-                Err(e) => json_error_response(&e),
-            })
-        }
-        (Method::PUT, "/v1/idp/settings/email") => {
-            let tenant = query_param(query, "tenant").unwrap_or_else(|| "default".to_owned());
-            if let Err(e) = require_operator_or_tenant_iam(
-                svc,
-                IdpAuthzReq {
-                    method,
-                    path,
-                    query,
-                    headers,
-                    body,
-                    remote,
-                    tenant: Some(&tenant),
-                    action: iam_act::MANAGE_EMAIL_SETTINGS,
-                },
-            )
-            .await
-            {
-                return Some(json_error_response(&e));
-            }
-            Some(match serde_json::from_slice::<PutEmailSettingsReq>(body) {
-                Ok(req) => match save_email_settings(&svc.store, &svc.keys, &tenant, &req) {
-                    Ok(redacted) => json_resp(StatusCode::OK, &redacted),
-                    Err(e) => json_error_response(&e),
-                },
-                Err(_) => json_error_response(&Error::InvalidArgument(
-                    "invalid PutEmailSettingsReq".into(),
-                )),
-            })
-        }
-        (Method::POST, "/v1/idp/settings/email/test") => {
-            let tenant = query_param(query, "tenant").unwrap_or_else(|| "default".to_owned());
-            if let Err(e) = require_operator_or_tenant_iam(
-                svc,
-                IdpAuthzReq {
-                    method,
-                    path,
-                    query,
-                    headers,
-                    body,
-                    remote,
-                    tenant: Some(&tenant),
-                    action: iam_act::MANAGE_EMAIL_SETTINGS,
-                },
-            )
-            .await
-            {
-                return Some(json_error_response(&e));
-            }
-            Some(match parse_json(body) {
-                Ok(v) => match handle_test_email(svc, &tenant, &v).await {
-                    Ok(()) => json_resp(StatusCode::OK, &json!({ "sent": true })),
-                    Err(e) => json_error_response(&e),
-                },
-                Err(e) => json_error_response(&e),
-            })
-        }
-        (Method::POST, "/v1/idp/email/send-verification") => {
-            let claims = match require_recent_session(svc, headers) {
-                Ok(c) => c,
-                Err(e) => return Some(json_error_response(&e)),
-            };
-            Some(match serde_json::from_slice::<SendVerificationReq>(body) {
-                Ok(req) => {
-                    if req.tenant != claims.tenant || req.user_id != claims.sub {
-                        return Some(json_error_response(&Error::Unauthorized));
-                    }
-                    let Some(source_ip) = remote.source_ip else {
-                        return Some(json_error_response(&Error::InvalidArgument(
-                            "verification requires a transport source address".into(),
-                        )));
-                    };
-                    match svc
-                        .email_verifier
-                        .send_verification(&svc.keys, &req, source_ip)
-                        .await
-                    {
-                        Ok(r) => json_resp(StatusCode::OK, &r),
-                        Err(e) => json_error_response(&e),
-                    }
+                json_error_response(&e)
+            } else {
+                match (method.clone(), path) {
+                    (Method::GET, _) => result_json(
+                        load_email_settings(&svc.store, &tenant)
+                            .map(|rec| json!({ "settings": rec.as_ref().map(redact_settings) })),
+                    ),
+                    (Method::PUT, _) => result_json(
+                        serde_json::from_slice::<PutEmailSettingsReq>(body)
+                            .map_err(|_| {
+                                Error::InvalidArgument("invalid PutEmailSettingsReq".into())
+                            })
+                            .and_then(|req| {
+                                save_email_settings(&svc.store, &svc.keys, &tenant, &req)
+                            }),
+                    ),
+                    _ => result_json(
+                        async {
+                            let v = parse_json(body)?;
+                            handle_test_email(svc, &tenant, &v).await?;
+                            Ok(json!({ "sent": true }))
+                        }
+                        .await,
+                    ),
                 }
-                Err(_) => json_error_response(&Error::InvalidArgument(
-                    "invalid SendVerificationReq".into(),
-                )),
-            })
+            }
         }
-        (Method::POST, "/v1/idp/email/verify") => {
-            let claims = match require_recent_session(svc, headers) {
-                Ok(c) => c,
-                Err(e) => return Some(json_error_response(&e)),
-            };
-            Some(match serde_json::from_slice::<VerifyEmailReq>(body) {
-                Ok(req) => {
-                    if req.tenant != claims.tenant || req.user_id != claims.sub {
-                        return Some(json_error_response(&Error::Unauthorized));
-                    }
-                    match svc.email_verifier.verify_code(&req) {
-                        Ok(r) => json_resp(StatusCode::OK, &r),
-                        Err(e) => json_error_response(&e),
-                    }
+        (Method::POST, "/v1/idp/email/send-verification") => result_json(
+            async {
+                let claims = require_recent_session(svc, headers)?;
+                let req: SendVerificationReq = serde_json::from_slice(body)
+                    .map_err(|_| Error::InvalidArgument("invalid SendVerificationReq".into()))?;
+                if req.tenant != claims.tenant || req.user_id != claims.sub {
+                    return Err(Error::Unauthorized);
                 }
-                Err(_) => {
-                    json_error_response(&Error::InvalidArgument("invalid VerifyEmailReq".into()))
-                }
-            })
-        }
-        (Method::GET, "/verify-email") => Some(
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("content-type", "text/html; charset=utf-8")
-                .header("cache-control", "no-store")
-                .header("x-content-type-options", "nosniff")
-                .body(Full::new(Bytes::from_static(VERIFY_EMAIL_HTML)))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+                let source_ip = remote.source_ip.ok_or_else(|| {
+                    Error::InvalidArgument(
+                        "verification requires a transport source address".into(),
+                    )
+                })?;
+                svc.email_verifier
+                    .send_verification(&svc.keys, &req, source_ip)
+                    .await
+            }
+            .await,
         ),
-        (Method::GET, "/v1/idp/email/verify") => {
-            let claims = match require_recent_session(svc, headers) {
-                Ok(c) => c,
-                Err(e) => return Some(json_error_response(&e)),
-            };
+        (Method::POST, "/v1/idp/email/verify") => result_json((|| {
+            let claims = require_recent_session(svc, headers)?;
+            let req: VerifyEmailReq = serde_json::from_slice(body)
+                .map_err(|_| Error::InvalidArgument("invalid VerifyEmailReq".into()))?;
+            if req.tenant != claims.tenant || req.user_id != claims.sub {
+                return Err(Error::Unauthorized);
+            }
+            svc.email_verifier.verify_code(&req)
+        })()),
+        (Method::GET, "/verify-email") => Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/html; charset=utf-8")
+            .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
+            .body(Full::new(Bytes::from_static(VERIFY_EMAIL_HTML)))
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
+        (Method::GET, "/v1/idp/email/verify") => result_json((|| {
+            let claims = require_recent_session(svc, headers)?;
             let params = parse_form_urlencoded(query.as_bytes());
             let req = VerifyEmailReq {
                 tenant: params
@@ -380,77 +243,78 @@ pub async fn handle_idp_route(
                 magic_token: params.get("magic_token").cloned(),
             };
             if req.tenant != claims.tenant || req.user_id != claims.sub {
-                return Some(json_error_response(&Error::Unauthorized));
+                return Err(Error::Unauthorized);
             }
-            Some(match svc.email_verifier.verify_code(&req) {
-                Ok(r) => json_resp(StatusCode::OK, &r),
-                Err(e) => json_error_response(&e),
-            })
-        }
+            svc.email_verifier.verify_code(&req)
+        })()),
         (Method::POST, "/oauth2/webauthn/challenge") => {
-            Some(idp_oauth::handle_webauthn_challenge(svc, body))
+            idp_oauth::handle_webauthn_challenge(svc, body)
         }
-        (Method::POST, "/oauth2/authorize") => Some(match parse_json(body) {
-            Ok(v) => match idp_oauth::handle_oauth_authorize(svc, v, remote).await {
-                Ok(code) => json_resp(StatusCode::OK, &json!({ "code": code })),
-                Err(e) => json_error_response(&e),
-            },
-            Err(e) => json_error_response(&e),
-        }),
-        (Method::POST, "/oauth2/token") => Some(
-            match idp_oauth::handle_oauth_token(svc, headers, body, remote).await {
-                Ok(tok) => json_resp(StatusCode::OK, &tok),
-                Err(e) => json_error_response(&e),
-            },
+        (Method::POST, "/oauth2/authorize") => result_json(
+            async {
+                let code =
+                    idp_oauth::handle_oauth_authorize(svc, parse_json(body)?, remote).await?;
+                Ok(json!({ "code": code }))
+            }
+            .await,
         ),
+        (Method::POST, "/oauth2/token") => {
+            result_json(idp_oauth::handle_oauth_token(svc, headers, body, remote).await)
+        }
         (Method::POST, "/oauth2/device_authorization") => {
-            Some(idp_oauth::handle_device_authorization(svc, headers, body))
+            idp_oauth::handle_device_authorization(svc, headers, body)
         }
         (Method::GET, crate::idp::device::VERIFY_PATH) => {
-            Some(idp_oauth::handle_device_preview(svc, headers, query))
+            idp_oauth::handle_device_preview(svc, headers, query)
         }
         (Method::POST, "/oauth2/device/approve") => {
-            Some(idp_oauth::handle_device_approve(svc, headers, body))
+            idp_oauth::handle_device_approve(svc, headers, body)
         }
-        (Method::GET, "/oauth2/userinfo") => Some(match bearer_or_vault_token(headers) {
-            Some(tok) => match svc.idp.verify_access_token(tok) {
-                Ok(claims) => json_resp(StatusCode::OK, &claims),
-                Err(e) => json_error_response(&e),
-            },
-            None => json_error_response(&Error::Unauthorized),
-        }),
-        (Method::POST, "/v1/idp/simulate-token") => {
-            Some(match serde_json::from_slice::<SimulateTokenReq>(body) {
-                Ok(req) => {
-                    if let Err(e) = require_operator_or_tenant_iam(
-                        svc,
-                        IdpAuthzReq {
-                            method,
-                            path,
-                            query,
-                            headers,
-                            body,
-                            remote,
-                            tenant: Some(&req.tenant),
-                            action: iam_act::SIMULATE_PRINCIPAL_POLICY,
-                        },
-                    )
-                    .await
-                    {
-                        return Some(json_error_response(&e));
-                    }
-                    match svc.idp.simulate_token(&svc.iam, &req) {
-                        Ok(r) => json_resp(StatusCode::OK, &r),
-                        Err(e) => json_error_response(&e),
-                    }
-                }
-                Err(_) => {
-                    json_error_response(&Error::InvalidArgument("invalid SimulateTokenReq".into()))
-                }
-            })
-        }
-        _ => None,
-    }
+        (Method::GET, "/oauth2/userinfo") => result_json(
+            bearer_or_vault_token(headers)
+                .ok_or(Error::Unauthorized)
+                .and_then(|tok| svc.idp.verify_access_token(tok)),
+        ),
+        (Method::POST, "/v1/idp/simulate-token") => result_json(
+            async {
+                let req: SimulateTokenReq = serde_json::from_slice(body)
+                    .map_err(|_| Error::InvalidArgument("invalid SimulateTokenReq".into()))?;
+                tenant_authz(
+                    svc,
+                    &base,
+                    Some(&req.tenant),
+                    iam_act::SIMULATE_PRINCIPAL_POLICY,
+                )
+                .await?;
+                svc.idp.simulate_token(&svc.iam, &req)
+            }
+            .await,
+        ),
+        _ => return None,
+    };
+    Some(res)
+}
+
+async fn tenant_authz(
+    svc: &IdVaultService,
+    base: &IdpAuthzReq<'_>,
+    tenant: Option<&str>,
+    action: &'static str,
+) -> Result<()> {
+    require_operator_or_tenant_iam(
+        svc,
+        IdpAuthzReq {
+            method: base.method,
+            path: base.path,
+            query: base.query,
+            headers: base.headers,
+            body: base.body,
+            remote: base.remote,
+            tenant,
+            action,
+        },
+    )
+    .await
 }
 
 pub(super) fn decode_input<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
@@ -519,11 +383,6 @@ fn require_recent_session(
     let tok = bearer_or_vault_token(headers).ok_or(Error::Unauthorized)?;
     svc.idp
         .verify_interactive_session_token(tok, Some(RECENT_SESSION_MAX_AGE_SECS))
-}
-
-fn handle_get_email_settings(svc: &IdVaultService, tenant: &str) -> Result<Value> {
-    let rec = load_email_settings(&svc.store, tenant)?;
-    Ok(json!({ "settings": rec.as_ref().map(redact_settings) }))
 }
 
 async fn handle_test_email(svc: &IdVaultService, tenant: &str, v: &Value) -> Result<()> {

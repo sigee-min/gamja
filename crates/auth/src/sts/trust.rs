@@ -31,33 +31,18 @@ pub(crate) fn evaluate_role_trust(
         .cache()
         .compile_cached(&role.trust_policy_json, PolicyKind::RoleTrust)?;
     let doc_id = format!("role-trust:{}:{}", role.namespace, role.name);
-    let ctx = RequestContext::new(
-        trust_principal,
-        params.action,
-        params.role_arn,
-        params.now_secs,
-    )
-    .with_request_tags(params.request_tags)
-    .with_external_id(params.external_id)
-    .with_target_role_name(Some(&role.name))
-    .with_email_verified(params.email_verified);
-    if !evaluate_trust_policy(&trust_doc, &doc_id, &ctx, &mut NoTrace).is_allow() {
+    let eval = |action: &str| {
+        let ctx = RequestContext::new(trust_principal, action, params.role_arn, params.now_secs)
+            .with_request_tags(params.request_tags)
+            .with_external_id(params.external_id)
+            .with_target_role_name(Some(&role.name))
+            .with_email_verified(params.email_verified);
+        evaluate_trust_policy(&trust_doc, &doc_id, &ctx, &mut NoTrace).is_allow()
+    };
+    if !eval(params.action)
+        || (params.require_tag_session && !eval(contracts::iam_actions::sts::TAG_SESSION))
+    {
         return Err(Error::Unauthorized);
-    }
-    if params.require_tag_session {
-        let tag_ctx = RequestContext::new(
-            trust_principal,
-            contracts::iam_actions::sts::TAG_SESSION,
-            params.role_arn,
-            params.now_secs,
-        )
-        .with_request_tags(params.request_tags)
-        .with_external_id(params.external_id)
-        .with_target_role_name(Some(&role.name))
-        .with_email_verified(params.email_verified);
-        if !evaluate_trust_policy(&trust_doc, &doc_id, &tag_ctx, &mut NoTrace).is_allow() {
-            return Err(Error::Unauthorized);
-        }
     }
     Ok(())
 }

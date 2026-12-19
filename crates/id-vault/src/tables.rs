@@ -119,12 +119,7 @@ impl VaultStore {
         value: &T,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let condition = ConditionExpr {
-            expression: "attribute_not_exists(pk)".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        };
-        self.put_json_with_condition(table_id, pk, sk, value, Some(condition), extra)
+        self.put_json_if(table_id, pk, sk, value, absent_condition(), extra)
     }
 
     pub fn put_json_if<T: Serialize>(
@@ -168,10 +163,7 @@ impl VaultStore {
     ) -> Result<Option<T>> {
         let resp = self.table.delete_item(&DeleteItemReq {
             table_id,
-            key: TableKey {
-                pk: KeyScalar::String(pk.to_owned()),
-                sk: Some(KeyScalar::String(sk.to_owned())),
-            },
+            key: table_key(pk, sk),
             condition: Some(condition),
             return_values: ReturnValues::AllOld,
         })?;
@@ -181,10 +173,7 @@ impl VaultStore {
     pub fn get_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<Option<Item>> {
         let resp = self.table.get_item(&GetItemReq {
             table_id,
-            key: TableKey {
-                pk: KeyScalar::String(pk.to_owned()),
-                sk: Some(KeyScalar::String(sk.to_owned())),
-            },
+            key: table_key(pk, sk),
             consistent_read: true,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
@@ -218,10 +207,7 @@ impl VaultStore {
     pub fn delete_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<()> {
         self.table.delete_item(&DeleteItemReq {
             table_id,
-            key: TableKey {
-                pk: KeyScalar::String(pk.to_owned()),
-                sk: Some(KeyScalar::String(sk.to_owned())),
-            },
+            key: table_key(pk, sk),
             condition: None,
             return_values: ReturnValues::None,
         })?;
@@ -593,5 +579,20 @@ pub(crate) fn decode_payload_with_raw<T: DeserializeOwned>(mut item: Item) -> Re
 pub fn set_ttl(item: &mut Item, expires_at_sec: Option<u64>) {
     if let Some(exp) = expires_at_sec {
         item.insert(TTL_ATTR.to_owned(), AttributeValue::N(exp.to_string()));
+    }
+}
+
+pub(crate) fn table_key(pk: &str, sk: &str) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(pk.to_owned()),
+        sk: Some(KeyScalar::String(sk.to_owned())),
+    }
+}
+
+pub(crate) fn absent_condition() -> ConditionExpr {
+    ConditionExpr {
+        expression: "attribute_not_exists(pk)".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
     }
 }

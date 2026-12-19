@@ -62,6 +62,23 @@ impl AuditLog {
         }
     }
 
+    /// Commit an `"ok"` `BLAKE3`-linked audit record into `_gamja.vault.kms_audit`.
+    pub(crate) fn ok(
+        &self,
+        tenant: &str,
+        actor: &str,
+        action: &str,
+        target: &str,
+    ) -> Result<AuditEvent> {
+        self.record(AuditInput {
+            tenant,
+            actor,
+            action,
+            target,
+            outcome: "ok",
+        })
+    }
+
     /// Commit a `BLAKE3`-linked audit record into `_gamja.vault.kms_audit`.
     pub fn record(&self, input: AuditInput<'_>) -> Result<AuditEvent> {
         for _ in 0..MAX_APPEND_RACES {

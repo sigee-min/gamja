@@ -254,6 +254,17 @@ fn attr_map<const N: usize>(
         .collect()
 }
 
+pub(crate) fn kv_key(pk: impl Into<String>, sk: impl Into<String>) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(pk.into()),
+        sk: Some(KeyScalar::String(sk.into())),
+    }
+}
+
+pub(crate) fn absent_condition() -> ConditionExpr {
+    cond_expr("attribute_not_exists(pk)", [])
+}
+
 fn cond_expr<const N: usize>(
     expression: impl Into<String>,
     values: [(&str, AttributeValue); N],
@@ -315,17 +326,11 @@ impl AuthTable {
 
     fn table_key(&self, key: &str) -> TableKey {
         let (pk, sk) = self.kind.split_key(key);
-        TableKey {
-            pk: KeyScalar::String(pk),
-            sk: Some(KeyScalar::String(sk)),
-        }
+        kv_key(pk, sk)
     }
 
     fn counter_key(pk: &str) -> TableKey {
-        TableKey {
-            pk: KeyScalar::String(pk.to_owned()),
-            sk: Some(KeyScalar::String(COUNTER_SK.to_owned())),
-        }
+        kv_key(pk, COUNTER_SK)
     }
 
     fn build_item(
@@ -359,7 +364,7 @@ impl AuthTable {
 
     fn build_condition(&self, cond: &RecordCondition) -> Option<ConditionExpr> {
         Some(match cond {
-            RecordCondition::Missing => cond_expr("attribute_not_exists(pk)", []),
+            RecordCondition::Missing => absent_condition(),
             RecordCondition::Revision(rev) => {
                 contracts::containers::ownership::revision_condition(*rev)
             }
@@ -582,7 +587,7 @@ impl AuthTable {
                     (DRAINING_ATTR, attr_n(0)),
                     (POLICY_GEN_ATTR, attr_n(generation)),
                 ]),
-                condition: Some(cond_expr("attribute_not_exists(pk)", [])),
+                condition: Some(absent_condition()),
             },
             CounterStripeUpdate::Increment {
                 pk,
@@ -769,10 +774,7 @@ impl AuthTable {
             if let Some(pk) = pk_opt {
                 (None, "pk", pk, "sk", after.map(|key| self.table_key(key)))
             } else {
-                let start = after.map(|key| TableKey {
-                    pk: KeyScalar::String("all".to_owned()),
-                    sk: Some(KeyScalar::String(key.to_owned())),
-                });
+                let start = after.map(|key| kv_key("all", key));
                 (
                     Some("by_key".to_owned()),
                     "key_bucket",

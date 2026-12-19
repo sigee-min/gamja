@@ -182,121 +182,79 @@ async fn handle_sys_route(
     body: &Bytes,
     remote: FrontDoorTransport,
 ) -> Option<Response<Full<Bytes>>> {
-    match (method.clone(), path) {
-        (Method::GET, "/v1/sys/seal-status") => match svc.keys.status() {
-            Ok(st) => Some(json_resp(StatusCode::OK, &st)),
-            Err(e) => Some(json_error_response(&e)),
-        },
-        (Method::POST, "/v1/sys/init") => {
-            if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
-            {
-                return Some(json_error_response(&e));
-            }
-            Some(match parse_json_or_empty(body) {
-                Ok(v) => {
-                    let threshold = v
-                        .get("secret_threshold")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1) as u8;
-                    let shares = v.get("secret_shares").and_then(Value::as_u64).unwrap_or(1) as u8;
-                    match svc.keys.init_shamir(threshold, shares) {
-                        Ok(out) => {
-                            let keys_str: Vec<String> = out
-                                .iter()
-                                .map(|s| format!("{}:{}", s.index, s.value_b64))
-                                .collect();
-                            json_resp(StatusCode::OK, &json!({ "keys": keys_str, "shares": out }))
-                        }
-                        Err(e) => json_error_response(&e),
-                    }
-                }
-                Err(e) => json_error_response(&e),
-            })
-        }
-        (Method::POST, "/v1/sys/unseal") => {
-            if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
-            {
-                return Some(json_error_response(&e));
-            }
-            Some(match parse_json(body) {
-                Ok(v) => {
-                    let share = parse_share_input(&v);
-                    match share.and_then(|s| svc.keys.submit_unseal_share(s)) {
-                        Ok(st) => json_resp(StatusCode::OK, &st),
-                        Err(e) => json_error_response(&e),
-                    }
-                }
-                Err(e) => json_error_response(&e),
-            })
-        }
-        (Method::POST, "/v1/sys/seal") => {
-            if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
-            {
-                return Some(json_error_response(&e));
-            }
-            Some(match svc.keys.seal() {
-                Ok(st) => json_resp(StatusCode::OK, &st),
-                Err(e) => json_error_response(&e),
-            })
-        }
-        (Method::GET, "/v1/sys/audit/verify") => {
-            if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
-            {
-                return Some(json_error_response(&e));
-            }
-            Some(match svc.audit.verify_chain() {
-                Ok(count) => json_resp(StatusCode::OK, &json!({ "valid": true, "entries": count })),
-                Err(e) => json_error_response(&e),
-            })
-        }
-        (Method::POST, "/v1/sys/authz/manifest") => {
-            if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
-            {
-                return Some(json_error_response(&e));
-            }
-            Some(
-                match serde_json::from_slice::<auth::authz::AuthzManifest>(body) {
-                    Ok(manifest) => match svc.iam.apply_manifest(manifest) {
-                        Ok(()) => json_resp(StatusCode::OK, &json!({ "applied": true })),
-                        Err(e) => json_error_response(&e),
-                    },
-                    Err(_) => {
-                        json_error_response(&Error::InvalidArgument("invalid AuthzManifest".into()))
-                    }
-                },
-            )
-        }
+    if method == Method::GET && path == "/v1/sys/seal-status" {
+        return Some(result_json(svc.keys.status()));
+    }
+    let key = (method.clone(), path);
+    if !matches!(
+        key,
+        (Method::POST, "/v1/sys/init")
+            | (Method::POST, "/v1/sys/unseal")
+            | (Method::POST, "/v1/sys/seal")
+            | (Method::GET, "/v1/sys/audit/verify")
+            | (Method::POST, "/v1/sys/authz/manifest")
+            | (Method::POST, "/v1/sys/authz/static-key")
+    ) {
+        return None;
+    }
+    if let Err(e) = require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await {
+        return Some(json_error_response(&e));
+    }
+    Some(match key {
+        (Method::POST, "/v1/sys/init") => result_json(parse_json_or_empty(body).and_then(|v| {
+            let threshold = v
+                .get("secret_threshold")
+                .and_then(Value::as_u64)
+                .unwrap_or(1) as u8;
+            let shares = v.get("secret_shares").and_then(Value::as_u64).unwrap_or(1) as u8;
+            let out = svc.keys.init_shamir(threshold, shares)?;
+            let keys_str: Vec<String> = out
+                .iter()
+                .map(|s| format!("{}:{}", s.index, s.value_b64))
+                .collect();
+            Ok(json!({ "keys": keys_str, "shares": out }))
+        })),
+        (Method::POST, "/v1/sys/unseal") => result_json(
+            parse_json(body)
+                .and_then(|v| parse_share_input(&v))
+                .and_then(|s| svc.keys.submit_unseal_share(s)),
+        ),
+        (Method::POST, "/v1/sys/seal") => result_json(svc.keys.seal()),
+        (Method::GET, "/v1/sys/audit/verify") => result_json(
+            svc.audit
+                .verify_chain()
+                .map(|count| json!({ "valid": true, "entries": count })),
+        ),
+        (Method::POST, "/v1/sys/authz/manifest") => result_json(
+            serde_json::from_slice::<auth::authz::AuthzManifest>(body)
+                .map_err(|_| Error::InvalidArgument("invalid AuthzManifest".into()))
+                .and_then(|m| svc.iam.apply_manifest(m))
+                .map(|()| json!({ "applied": true })),
+        ),
         (Method::POST, "/v1/sys/authz/static-key") => {
-            if let Err(e) =
-                require_admin_or_sigv4(svc, method, path, query, headers, body, remote).await
+            match serde_json::from_slice::<auth::static_key::CreateStaticKeyRequest>(body)
+                .map_err(|e| Error::InvalidArgument(format!("invalid JSON body: {e}").into()))
             {
-                return Some(json_error_response(&e));
-            }
-            Some(
-                match serde_json::from_slice::<auth::static_key::CreateStaticKeyRequest>(body)
-                    .map_err(|e| Error::InvalidArgument(format!("invalid JSON body: {e}").into()))
-                {
-                    Ok(req) => match svc.authority.create_static_key_as_root(req).await {
-                        Ok(created) => json_resp(
-                            StatusCode::OK,
-                            &json!({
-                                "created": true,
-                                "access_key": created.access_key,
-                                "secret_access_key": created.secret_access_key.expose_secret(),
-                            }),
-                        ),
-                        Err(e) => json_error_response(&e),
+                Ok(req) => result_json(svc.authority.create_static_key_as_root(req).await.map(
+                    |created| {
+                        json!({
+                            "created": true,
+                            "access_key": created.access_key,
+                            "secret_access_key": created.secret_access_key.expose_secret(),
+                        })
                     },
-                    Err(e) => json_error_response(&e),
-                },
-            )
+                )),
+                Err(e) => json_error_response(&e),
+            }
         }
-        _ => None,
+        _ => unreachable!(),
+    })
+}
+
+pub(crate) fn result_json<T: serde::Serialize>(res: Result<T>) -> Response<Full<Bytes>> {
+    match res {
+        Ok(v) => json_resp(StatusCode::OK, &v),
+        Err(e) => json_error_response(&e),
     }
 }
 

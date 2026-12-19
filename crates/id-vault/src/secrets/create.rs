@@ -115,13 +115,12 @@ impl SecretsManager {
             .map(str::to_owned);
         let version = self.prepare_initial_value(meta, body)?;
         self.commit_secret_creation(meta, version.as_ref())?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::CREATE_SECRET,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            sm_act::CREATE_SECRET,
+            &meta.arn,
+        )?;
         Ok(version)
     }
 
@@ -284,11 +283,7 @@ impl SecretsManager {
     ) -> Result<()> {
         let table_id = self.store.ids.vault_secrets;
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        let absent = || ConditionExpr {
-            expression: "attribute_not_exists(pk)".into(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        };
+        let absent = crate::tables::absent_condition;
         let mut items = vec![TransactWriteAction::Put {
             table_id,
             item: encode_json_item(&pk, SK_META, meta, |item| add_meta_index(meta, item))?,

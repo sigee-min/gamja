@@ -491,11 +491,7 @@ impl DirectoryService {
 }
 
 pub(super) fn meta_key(pk: String) -> contracts::table::TableKey {
-    use contracts::table::{KeyScalar, TableKey};
-    TableKey {
-        pk: KeyScalar::String(pk),
-        sk: Some(KeyScalar::String(SK_META.into())),
-    }
+    crate::tables::table_key(&pk, SK_META)
 }
 
 pub(super) fn check_row(table_id: TableId, pk: String, raw: &str) -> TransactWriteAction {

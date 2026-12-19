@@ -1,7 +1,7 @@
 //! Rate-limited 6-digit OTP + magic-link email verification (`15m` TTL, `<= 5` tries).
 
 use crate::{
-    audit::{AuditInput, AuditLog},
+    audit::AuditLog,
     idp::{
         directory::{DirectoryService, check_row, meta_key},
         domain::{canonicalize_email, is_email_allowed},
@@ -270,13 +270,12 @@ impl EmailVerifier {
                 ])
             })?;
 
-        self.audit.record(AuditInput {
-            tenant: &req.tenant,
-            actor: &req.user_id,
-            action: "idp:SendEmailVerification",
-            target: &target_email,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &req.tenant,
+            &req.user_id,
+            "idp:SendEmailVerification",
+            &target_email,
+        )?;
 
         Ok(SendVerificationResp {
             sent_to: target_email,
@@ -342,13 +341,8 @@ impl EmailVerifier {
                 other => other,
             })?;
 
-        self.audit.record(AuditInput {
-            tenant: &req.tenant,
-            actor: &req.user_id,
-            action: "idp:VerifyEmail",
-            target: &updated.email,
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(&req.tenant, &req.user_id, "idp:VerifyEmail", &updated.email)?;
 
         Ok(VerifyEmailResp {
             verified: true,

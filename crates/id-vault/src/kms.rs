@@ -4,7 +4,7 @@
 //! tags, and self-identifying ciphertext envelopes so `KeyId` is optional on `Decrypt`.
 
 use crate::{
-    audit::{AuditInput, AuditLog},
+    audit::AuditLog,
     authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, csprng_bytes, open_aead, seal_aead},
     json_fields::req_str,
@@ -155,13 +155,8 @@ impl KmsService {
         };
         self.store_key_version(tenant, &key_id, 1, &material, now)?;
         self.save_key_meta(&meta)?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::CREATE_KEY,
-            target: &arn,
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(tenant, caller.principal.arn(), kms_act::CREATE_KEY, &arn)?;
         Ok(json!({ "KeyMetadata": key_meta_json(&meta) }))
     }
 
@@ -218,13 +213,8 @@ impl KmsService {
                 item.insert("gsi_tenant_group_pk".to_owned(), AttributeValue::S(gsi_pk));
                 item.insert("gsi_tenant_group_sk".to_owned(), AttributeValue::S(gsi_sk));
             })?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: caller.principal.arn(),
-            action,
-            target: alias_name,
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(tenant, caller.principal.arn(), action, alias_name)?;
         Ok(json!({}))
     }
 
@@ -233,9 +223,7 @@ impl KmsService {
         self.require_symmetric(&meta)?;
         self.authz
             .authorize_caller(caller, kms_act::ENCRYPT, &meta.arn, &meta.tags)?;
-        let plaintext = STANDARD
-            .decode(req_str(body, "Plaintext")?)
-            .map_err(|_| Error::InvalidArgument("invalid Plaintext base64".into()))?;
+        let plaintext = decode_b64_arg(body, "Plaintext")?;
         let enc_ctx = parse_enc_ctx(body.get("EncryptionContext"))?;
         let mat = self.load_symmetric_key(&meta, meta.active_version)?;
         let blob = kms_encrypt(
@@ -245,13 +233,12 @@ impl KmsService {
             &plaintext,
             &enc_ctx,
         )?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::ENCRYPT,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::ENCRYPT,
+            &meta.arn,
+        )?;
         Ok(json!({
             "CiphertextBlob": STANDARD.encode(blob),
             "KeyId": meta.arn,
@@ -260,9 +247,7 @@ impl KmsService {
     }
 
     fn decrypt(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
-        let blob = STANDARD
-            .decode(req_str(body, "CiphertextBlob")?)
-            .map_err(|_| Error::InvalidArgument("invalid CiphertextBlob base64".into()))?;
+        let blob = decode_b64_arg(body, "CiphertextBlob")?;
         let parsed = kms_decode_header(&blob)?;
         let tenant = caller.principal.namespace();
         let meta = self.resolve_key(tenant, &parsed.key_id)?;
@@ -280,13 +265,12 @@ impl KmsService {
         let enc_ctx = parse_enc_ctx(body.get("EncryptionContext"))?;
         let mat = self.load_symmetric_key(&meta, parsed.key_version)?;
         let plain = kms_decrypt(parsed, &mat, &enc_ctx)?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::DECRYPT,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::DECRYPT,
+            &meta.arn,
+        )?;
         Ok(json!({
             "KeyId": meta.arn,
             "Plaintext": STANDARD.encode(plain.as_slice()),
@@ -328,13 +312,8 @@ impl KmsService {
             dek_plain.as_ref(),
             &enc_ctx,
         )?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit
+            .ok(&meta.tenant, caller.principal.arn(), action, &meta.arn)?;
         let mut out = json!({
             "CiphertextBlob": STANDARD.encode(wrapped),
             "KeyId": meta.arn,
@@ -346,9 +325,7 @@ impl KmsService {
     }
 
     fn re_encrypt(&self, body: &Value, caller: &VerifiedCaller) -> Result<Value> {
-        let blob = STANDARD
-            .decode(req_str(body, "CiphertextBlob")?)
-            .map_err(|_| Error::InvalidArgument("invalid CiphertextBlob base64".into()))?;
+        let blob = decode_b64_arg(body, "CiphertextBlob")?;
         let parsed = kms_decode_header(&blob)?;
         let tenant = caller.principal.namespace();
         let src_meta = self.resolve_key(tenant, &parsed.key_id)?;
@@ -379,13 +356,12 @@ impl KmsService {
             plain.as_slice(),
             &dst_ctx,
         )?;
-        self.audit.record(AuditInput {
+        self.audit.ok(
             tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::RE_ENCRYPT_TO,
-            target: &dst_meta.arn,
-            outcome: "ok",
-        })?;
+            caller.principal.arn(),
+            kms_act::RE_ENCRYPT_TO,
+            &dst_meta.arn,
+        )?;
         Ok(json!({
             "CiphertextBlob": STANDARD.encode(new_blob),
             "SourceKeyId": src_meta.arn,
@@ -402,9 +378,7 @@ impl KmsService {
         }
         self.authz
             .authorize_caller(caller, kms_act::SIGN, &meta.arn, &meta.tags)?;
-        let message = STANDARD
-            .decode(req_str(body, "Message")?)
-            .map_err(|_| Error::InvalidArgument("invalid Message base64".into()))?;
+        let message = decode_b64_arg(body, "Message")?;
         let msg_type = body
             .get("MessageType")
             .and_then(Value::as_str)
@@ -418,13 +392,12 @@ impl KmsService {
             msg_type,
             alg,
         )?;
-        self.audit.record(AuditInput {
-            tenant: &meta.tenant,
-            actor: caller.principal.arn(),
-            action: kms_act::SIGN,
-            target: &meta.arn,
-            outcome: "ok",
-        })?;
+        self.audit.ok(
+            &meta.tenant,
+            caller.principal.arn(),
+            kms_act::SIGN,
+            &meta.arn,
+        )?;
         Ok(json!({
             "KeyId": meta.arn,
             "Signature": STANDARD.encode(sig),
@@ -552,17 +525,14 @@ pub(crate) fn alias_pk(tenant: &str, alias_name: &str) -> String {
     format!("{PK_ALIAS_PREFIX}{tenant}#{alias_name}")
 }
 
+pub(crate) fn decode_b64_arg(body: &Value, field: &str) -> Result<Vec<u8>> {
+    STANDARD
+        .decode(req_str(body, field)?)
+        .map_err(|_| Error::InvalidArgument(format!("invalid {field} base64").into()))
+}
+
 pub(crate) fn parse_kms_tags(val: Option<&Value>) -> Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
-    let Some(arr) = val.and_then(Value::as_array) else {
-        return Ok(out);
-    };
-    for item in arr {
-        let k = req_str(item, "TagKey")?;
-        let v = item.get("TagValue").and_then(Value::as_str).unwrap_or("");
-        out.insert(k.to_owned(), v.to_owned());
-    }
-    Ok(out)
+    crate::json_fields::parse_tags_kv(val, "TagKey", "TagValue")
 }
 
 fn parse_enc_ctx(val: Option<&Value>) -> Result<BTreeMap<String, String>> {

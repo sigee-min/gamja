@@ -13,7 +13,7 @@ use contracts::{
     },
     table::{
         AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
-        KeyScalar, MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, QueryReq, TableId, TableKey,
+        MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, QueryReq, TableId, TableKey,
         TransactWriteAction, TransactWriteReq, platform_specs::idp_oidc_spec,
     },
 };
@@ -30,33 +30,21 @@ pub(crate) fn default_workload_algorithms() -> Vec<Algorithm> {
     vec![Algorithm::RS256, Algorithm::ES256, Algorithm::EdDSA]
 }
 
-fn workload_algorithm_to_jwt(alg: WorkloadOidcAlgorithm) -> Algorithm {
-    match alg {
-        WorkloadOidcAlgorithm::RS256 => Algorithm::RS256,
-        WorkloadOidcAlgorithm::RS384 => Algorithm::RS384,
-        WorkloadOidcAlgorithm::RS512 => Algorithm::RS512,
-        WorkloadOidcAlgorithm::ES256 => Algorithm::ES256,
-        WorkloadOidcAlgorithm::ES384 => Algorithm::ES384,
-        WorkloadOidcAlgorithm::EdDSA => Algorithm::EdDSA,
-    }
-}
-
-fn jwt_to_workload_algorithm(alg: Algorithm) -> Option<WorkloadOidcAlgorithm> {
-    match alg {
-        Algorithm::RS256 => Some(WorkloadOidcAlgorithm::RS256),
-        Algorithm::RS384 => Some(WorkloadOidcAlgorithm::RS384),
-        Algorithm::RS512 => Some(WorkloadOidcAlgorithm::RS512),
-        Algorithm::ES256 => Some(WorkloadOidcAlgorithm::ES256),
-        Algorithm::ES384 => Some(WorkloadOidcAlgorithm::ES384),
-        Algorithm::EdDSA => Some(WorkloadOidcAlgorithm::EdDSA),
-        _ => None,
-    }
-}
+const WORKLOAD_ALGS: &[(WorkloadOidcAlgorithm, Algorithm)] = &[
+    (WorkloadOidcAlgorithm::RS256, Algorithm::RS256),
+    (WorkloadOidcAlgorithm::RS384, Algorithm::RS384),
+    (WorkloadOidcAlgorithm::RS512, Algorithm::RS512),
+    (WorkloadOidcAlgorithm::ES256, Algorithm::ES256),
+    (WorkloadOidcAlgorithm::ES384, Algorithm::ES384),
+    (WorkloadOidcAlgorithm::EdDSA, Algorithm::EdDSA),
+];
 
 pub(crate) fn parse_workload_algorithm(raw: &str) -> Result<Algorithm> {
-    Ok(workload_algorithm_to_jwt(WorkloadOidcAlgorithm::parse(
-        raw,
-    )?))
+    let parsed = WorkloadOidcAlgorithm::parse(raw)?;
+    WORKLOAD_ALGS
+        .iter()
+        .find_map(|&(w, a)| (w == parsed).then_some(a))
+        .ok_or_else(|| Error::InvalidArgument("invalid workload OIDC allowed_algorithms".into()))
 }
 
 pub(crate) fn parse_workload_algorithms(raw: &[String]) -> Result<Vec<Algorithm>> {
@@ -79,7 +67,9 @@ pub(crate) fn parse_workload_algorithms(raw: &[String]) -> Result<Vec<Algorithm>
 }
 
 pub(crate) fn algorithm_name(alg: Algorithm) -> Option<&'static str> {
-    jwt_to_workload_algorithm(alg).map(WorkloadOidcAlgorithm::as_str)
+    WORKLOAD_ALGS
+        .iter()
+        .find_map(|&(w, a)| (a == alg).then(|| w.as_str()))
 }
 
 /// Validate and normalize a list of [`WorkloadOidcIssuerConfig`] entries against transport security rules.
@@ -106,7 +96,7 @@ pub fn validate_workload_issuer_list(
         }
         if let Some(pinned) = &norm.pinned_jwks {
             let allowed_algs = parse_workload_algorithms(&norm.allowed_algorithms)?;
-            super::keys::parse_pinned(pinned, &allowed_algs)?;
+            super::parse_pinned_jwks(pinned, &allowed_algs)?;
         }
     }
     Ok(normalized)
@@ -187,10 +177,7 @@ pub(crate) struct IdpOidcStore {
 }
 
 fn key(pk: &str, sk: &str) -> TableKey {
-    TableKey {
-        pk: KeyScalar::String(pk.into()),
-        sk: Some(KeyScalar::String(sk.into())),
-    }
+    crate::table_store::kv_key(pk, sk)
 }
 
 fn item(pk: &str, sk: String, payload: String) -> Item {
@@ -511,11 +498,7 @@ impl IdpOidcStore {
         mut items: Vec<Arc<TransactWriteAction>>,
     ) -> Result<()> {
         let condition = match previous {
-            None => ConditionExpr {
-                expression: "attribute_not_exists(pk)".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            },
+            None => crate::table_store::absent_condition(),
             Some(old) => ConditionExpr {
                 expression: "payload = :old".into(),
                 expr_attr_names: BTreeMap::new(),

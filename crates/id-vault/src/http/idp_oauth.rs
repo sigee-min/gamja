@@ -1,8 +1,8 @@
 //! OAuth 2.1, WebAuthn challenge/assertion, and RFC 8628 Device Flow HTTP handlers.
 
 use super::{
-    bearer_or_vault_token, json_error_response, json_resp, parse_form_urlencoded, parse_json,
-    parse_json_or_empty, req_str,
+    bearer_or_vault_token, parse_form_urlencoded, parse_json, parse_json_or_empty, req_str,
+    result_json,
 };
 use crate::{
     IdVaultService,
@@ -13,7 +13,7 @@ use crate::{
 };
 use auth::http::front_door::FrontDoorTransport;
 use bytes::Bytes;
-use http::{HeaderMap, Response, StatusCode, header};
+use http::{HeaderMap, Response, header};
 use http_body_util::Full;
 use model::{Error, Result};
 use serde_json::{Value, json};
@@ -23,18 +23,10 @@ pub(crate) fn handle_webauthn_challenge(
     svc: &IdVaultService,
     body: &Bytes,
 ) -> Response<Full<Bytes>> {
-    match parse_json(body) {
-        Ok(v) => {
-            let tenant = v.get("tenant").and_then(Value::as_str).unwrap_or("default");
-            match req_str(&v, "user_id")
-                .and_then(|uid| svc.idp.issue_webauthn_challenge(tenant, uid))
-            {
-                Ok(c) => json_resp(StatusCode::OK, &c),
-                Err(e) => json_error_response(&e),
-            }
-        }
-        Err(e) => json_error_response(&e),
-    }
+    result_json(parse_json(body).and_then(|v| {
+        let tenant = v.get("tenant").and_then(Value::as_str).unwrap_or("default");
+        req_str(&v, "user_id").and_then(|uid| svc.idp.issue_webauthn_challenge(tenant, uid))
+    }))
 }
 
 pub(crate) fn handle_device_authorization(
@@ -42,18 +34,12 @@ pub(crate) fn handle_device_authorization(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Response<Full<Bytes>> {
-    match parse_form_or_json(headers, body) {
-        Ok(p) => {
-            let tenant = p.get("tenant").map(String::as_str).unwrap_or("default");
-            let client_id = p.get("client_id").map(String::as_str).unwrap_or("");
-            let scope = p.get("scope").map(String::as_str);
-            match svc.idp.start_device_authorization(tenant, client_id, scope) {
-                Ok(r) => json_resp(StatusCode::OK, &r),
-                Err(e) => json_error_response(&e),
-            }
-        }
-        Err(e) => json_error_response(&e),
-    }
+    result_json(parse_form_or_json(headers, body).and_then(|p| {
+        let tenant = p.get("tenant").map(String::as_str).unwrap_or("default");
+        let client_id = p.get("client_id").map(String::as_str).unwrap_or("");
+        let scope = p.get("scope").map(String::as_str);
+        svc.idp.start_device_authorization(tenant, client_id, scope)
+    }))
 }
 
 // The browser shell contains no request data. Only a recent interactive
@@ -140,9 +126,9 @@ pub(crate) fn handle_device_preview(
             .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
             .header(header::REFERRER_POLICY, "no-referrer")
             .body(Full::new(Bytes::from_static(DEVICE_PAGE.as_bytes())))
-            .unwrap_or_else(|_| json_error_response(&Error::backend_message("device page unavailable")))
+            .unwrap_or_else(|_| super::json_error_response(&Error::backend_message("device page unavailable")))
     } else {
-        let result = device_session(svc, headers).and_then(|(token, claims)| {
+        result_json(device_session(svc, headers).and_then(|(token, claims)| {
             let code = query
                 .strip_prefix("user_code=")
                 .ok_or_else(|| Error::InvalidArgument("missing user code".into()))?;
@@ -154,11 +140,7 @@ pub(crate) fn handle_device_preview(
                 "client_id": request.client_id,
                 "scope": request.scope,
             }))
-        });
-        match result {
-            Ok(v) => json_resp(StatusCode::OK, &v),
-            Err(e) => json_error_response(&e),
-        }
+        }))
     };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -179,7 +161,7 @@ pub(crate) fn handle_device_approve(
         confirmation: String,
         approve: bool,
     }
-    let result = device_session(svc, headers).and_then(|(token, claims)| {
+    result_json(device_session(svc, headers).and_then(|(token, claims)| {
         let decision = super::idp::decode_input::<DeviceDecision>(body)?;
         auth::http::front_door::CsrfOriginGuard::verify_csrf_token(
             headers,
@@ -187,12 +169,8 @@ pub(crate) fn handle_device_approve(
         )?;
         svc.idp
             .approve_device_code(&decision.confirmation, &claims, decision.approve)?;
-        Ok(decision.approve)
-    });
-    match result {
-        Ok(approved) => json_resp(StatusCode::OK, &json!({ "approved": approved })),
-        Err(e) => json_error_response(&e),
-    }
+        Ok(json!({ "approved": decision.approve }))
+    }))
 }
 
 pub(crate) async fn handle_oauth_authorize(

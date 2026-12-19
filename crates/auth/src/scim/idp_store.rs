@@ -10,16 +10,16 @@
 
 mod rows;
 
-#[cfg(feature = "scim-admin")]
-use self::rows::IdpGroupRow;
 use self::rows::{
-    DirectoryState, IdpUserRow, absent_condition, decode_payload, directory_state, extract_rev,
-    rev_condition, scim_enrichment_from_user, scim_lookup_pks,
+    DirectoryState, absent_condition, decode_payload, directory_state, extract_rev, rev_condition,
+    scim_enrichment_from_user, scim_lookup_pks, user_row_from_scim, user_row_into_scim,
 };
 pub use self::rows::{
     append_scim_lookup_actions, ensure_scim_lookup_index_ready, next_user_revocation_gen,
     scim_lookup_pks_for, user_row_condition,
 };
+#[cfg(feature = "scim-admin")]
+use self::rows::{group_row_from_scim, group_row_into_scim};
 #[cfg(feature = "scim-admin")]
 use super::types::ScimGroupRecord;
 use super::{
@@ -28,11 +28,14 @@ use super::{
 };
 use crate::identity::Identity;
 #[cfg(feature = "scim-admin")]
+use contracts::directory::GroupRow;
+use contracts::directory::UserRow;
+#[cfg(feature = "scim-admin")]
 use contracts::table::DeleteItemReq;
 use contracts::table::{
-    AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar,
-    MAX_PLATFORM_ITEM_BYTES, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId,
-    TableKey, TransactWriteAction, TransactWriteReq, platform_specs::idp_directory_spec,
+    AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, MAX_PLATFORM_ITEM_BYTES,
+    PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId, TransactWriteAction,
+    TransactWriteReq, platform_specs::idp_directory_spec,
 };
 use model::{ChunkId, Error, Result};
 use std::{
@@ -105,7 +108,7 @@ impl IdpDirectoryStore {
         Ok(Some(tid))
     }
 
-    fn get_user_row(&self, id: &str) -> Result<Option<(IdpUserRow, String)>> {
+    fn get_user_row(&self, id: &str) -> Result<Option<(UserRow<String>, String)>> {
         let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(None);
         };
@@ -122,7 +125,7 @@ impl IdpDirectoryStore {
     pub(crate) fn get_user(&self, id: &str) -> Result<Option<(ScimUserRecord, String)>> {
         Ok(self
             .get_user_row(id)?
-            .map(|(row, raw)| (row.into_scim(), raw)))
+            .map(|(row, raw)| (user_row_into_scim(row), raw)))
     }
 
     pub(crate) fn list_users(&self, max_items: usize) -> Result<Vec<ScimUserRecord>> {
@@ -139,7 +142,7 @@ impl IdpDirectoryStore {
         self.visit_kind(
             KIND_USER,
             limit,
-            |r: IdpUserRow| (r.tenant == SCIM_TENANT).then(|| r.into_scim()),
+            |r: UserRow<String>| (r.tenant == SCIM_TENANT).then(|| user_row_into_scim(r)),
             visit,
         )
     }
@@ -156,7 +159,7 @@ impl IdpDirectoryStore {
             |u| u.user_name == user_name,
             quota,
             build,
-            |user| self.put_user_row(&IdpUserRow::from_scim(user, None)?, None),
+            |user| self.put_user_row(&user_row_from_scim(user, None)?, None),
         )
     }
 
@@ -165,7 +168,7 @@ impl IdpDirectoryStore {
         if raw != expected_payload {
             return Err(Error::Conflict("concurrent user update conflict".into()));
         }
-        let row = IdpUserRow::from_scim(user, Some(existing.clone()))?;
+        let row = user_row_from_scim(user, Some(existing.clone()))?;
         self.put_user_row(&row, Some((&existing, &raw)))
     }
 
@@ -179,10 +182,7 @@ impl IdpDirectoryStore {
         let pk = contracts::directory::primary_key("USER", SCIM_TENANT, id);
         let mut actions = vec![Arc::new(TransactWriteAction::Delete {
             table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String(pk),
-                sk: Some(KeyScalar::String(SK_META.to_owned())),
-            },
+            key: crate::table_store::kv_key(pk, SK_META),
             condition: Some(user_row_condition(Some(&raw))),
         })];
         append_scim_lookup_actions(
@@ -199,7 +199,11 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
-    fn put_user_row(&self, row: &IdpUserRow, prev: Option<(&IdpUserRow, &str)>) -> Result<()> {
+    fn put_user_row(
+        &self,
+        row: &UserRow<String>,
+        prev: Option<(&UserRow<String>, &str)>,
+    ) -> Result<()> {
         let tid = self.table_id()?;
         let condition = Some(user_row_condition(prev.map(|(_, raw)| raw)));
         let payload = serde_json::to_string(row).map_err(Error::backend)?;
@@ -269,8 +273,8 @@ impl IdpDirectoryStore {
             let Some(item) = self.get_item(tid, &pk, SK_META)? else {
                 return Ok(Some(inactive_stub()));
             };
-            let row: IdpUserRow = decode_payload(&item)?;
-            return Ok(Some(scim_enrichment_from_user(&row.into_scim())));
+            let row: UserRow<String> = decode_payload(&item)?;
+            return Ok(Some(scim_enrichment_from_user(&user_row_into_scim(row))));
         }
 
         if directory_state(self.tables.tables().as_ref(), tid)? == DirectoryState::Empty {
@@ -303,11 +307,11 @@ impl IdpDirectoryStore {
             let Some(item) = self.get_item(tid, &pk, SK_META)? else {
                 continue;
             };
-            let row: IdpUserRow = decode_payload(&item)?;
+            let row: UserRow<String> = decode_payload(&item)?;
             if row.tenant != SCIM_TENANT {
                 continue;
             }
-            let rec = row.into_scim();
+            let rec = user_row_into_scim(row);
             if !matches_scim_user(&rec, identity) && rec.id != identity.subject {
                 continue;
             }
@@ -327,10 +331,10 @@ impl IdpDirectoryStore {
 
     #[cfg(feature = "scim-admin")]
     pub(crate) fn get_group(&self, id: &str) -> Result<Option<(ScimGroupRecord, Option<Vec<u8>>)>> {
-        let Some((row, rev)) = self.get_row::<IdpGroupRow>(KIND_GROUP, id)? else {
+        let Some((row, rev)) = self.get_row::<GroupRow>(KIND_GROUP, id)? else {
             return Ok(None);
         };
-        Ok(Some((row.into_scim(), rev)))
+        Ok(Some((group_row_into_scim(row), rev)))
     }
 
     #[cfg(feature = "scim-admin")]
@@ -349,7 +353,7 @@ impl IdpDirectoryStore {
         self.visit_kind(
             KIND_GROUP,
             limit,
-            |r: IdpGroupRow| (r.tenant == SCIM_TENANT).then(|| r.into_scim()),
+            |r: GroupRow| (r.tenant == SCIM_TENANT).then(|| group_row_into_scim(r)),
             visit,
         )
     }
@@ -366,7 +370,7 @@ impl IdpDirectoryStore {
             quota,
             || Ok(()),
             |()| {
-                let row = IdpGroupRow::from_scim(group, None);
+                let row = group_row_from_scim(group, None);
                 self.put_group_row(&group.id, &row, Some(absent_condition()))
             },
         )
@@ -380,7 +384,7 @@ impl IdpDirectoryStore {
         expected_rev: Option<&[u8]>,
     ) -> Result<()> {
         let existing = self.get_row(KIND_GROUP, &group.id)?.map(|(r, _)| r);
-        let row = IdpGroupRow::from_scim(group, existing);
+        let row = group_row_from_scim(group, existing);
         self.put_group_row(&group.id, &row, expected_rev.map(rev_condition))
     }
 
@@ -395,7 +399,7 @@ impl IdpDirectoryStore {
     fn put_group_row(
         &self,
         key_id: &str,
-        row: &IdpGroupRow,
+        row: &GroupRow,
         condition: Option<ConditionExpr>,
     ) -> Result<()> {
         let tid = self.table_id()?;
@@ -465,10 +469,7 @@ impl IdpDirectoryStore {
             .map(|slot| {
                 TransactWriteAction::Delete {
                     table_id,
-                    key: TableKey {
-                        pk: KeyScalar::String(PK_SCIM_TOKEN.to_owned()),
-                        sk: Some(KeyScalar::String(slot.key.clone())),
-                    },
+                    key: crate::table_store::kv_key(PK_SCIM_TOKEN, &slot.key),
                     condition: Some(rev_condition(&slot.rev)),
                 }
                 .into()
@@ -564,10 +565,7 @@ impl IdpDirectoryStore {
             .tables()
             .get_item(&GetItemReq {
                 table_id,
-                key: TableKey {
-                    pk: KeyScalar::String(pk.to_owned()),
-                    sk: Some(KeyScalar::String(sk.to_owned())),
-                },
+                key: crate::table_store::kv_key(pk, sk),
                 consistent_read: true,
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
@@ -602,10 +600,7 @@ impl IdpDirectoryStore {
     ) -> Result<()> {
         self.tables.tables().delete_item(&DeleteItemReq {
             table_id,
-            key: TableKey {
-                pk: KeyScalar::String(pk.to_owned()),
-                sk: Some(KeyScalar::String(sk.to_owned())),
-            },
+            key: crate::table_store::kv_key(pk, sk),
             condition,
             return_values: ReturnValues::None,
         })?;

@@ -57,8 +57,15 @@ pub async fn handle_aws_and_vault_route(
     if method == Method::POST
         && let Some(target) = headers.get(amz::TARGET).and_then(|v| v.to_str().ok())
     {
-        if let Some(op) = target.strip_prefix("secretsmanager.") {
-            let caller = match verify_sigv4(svc, ctx, &["secretsmanager"]).await {
+        let dispatch = if let Some(op) = target.strip_prefix("secretsmanager.") {
+            Some(("secretsmanager", op, true))
+        } else {
+            target
+                .strip_prefix("TrentService.")
+                .map(|op| ("kms", op, false))
+        };
+        if let Some((service, op, is_secrets)) = dispatch {
+            let caller = match verify_sigv4(svc, ctx, &[service]).await {
                 Ok(c) => c,
                 Err(e) => return amz_error_resp(&e),
             };
@@ -66,34 +73,22 @@ pub async fn handle_aws_and_vault_route(
                 Ok(v) => v,
                 Err(e) => return amz_error_resp(&e),
             };
-            let opts = extract_secret_opts(headers);
-            let service = Arc::clone(&svc.secrets);
             let op = op.to_owned();
-            return match spawn_blocking_mutation("id-vault secrets target", move || {
-                service.handle_target(&op, &json_body, &caller, &opts)
-            })
-            .await
-            {
-                Ok(v) => amz_json_resp(StatusCode::OK, &v),
-                Err(e) => amz_error_resp(&e),
+            let res = if is_secrets {
+                let opts = extract_secret_opts(headers);
+                let secrets = Arc::clone(&svc.secrets);
+                spawn_blocking_mutation("id-vault secrets target", move || {
+                    secrets.handle_target(&op, &json_body, &caller, &opts)
+                })
+                .await
+            } else {
+                let kms = Arc::clone(&svc.kms);
+                spawn_blocking_mutation("id-vault kms target", move || {
+                    kms.handle_target(&op, &json_body, &caller)
+                })
+                .await
             };
-        }
-        if let Some(op) = target.strip_prefix("TrentService.") {
-            let caller = match verify_sigv4(svc, ctx, &["kms"]).await {
-                Ok(c) => c,
-                Err(e) => return amz_error_resp(&e),
-            };
-            let json_body = match parse_json(body) {
-                Ok(v) => v,
-                Err(e) => return amz_error_resp(&e),
-            };
-            let service = Arc::clone(&svc.kms);
-            let op = op.to_owned();
-            return match spawn_blocking_mutation("id-vault kms target", move || {
-                service.handle_target(&op, &json_body, &caller)
-            })
-            .await
-            {
+            return match res {
                 Ok(v) => amz_json_resp(StatusCode::OK, &v),
                 Err(e) => amz_error_resp(&e),
             };
