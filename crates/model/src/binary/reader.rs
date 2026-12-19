@@ -276,16 +276,15 @@ impl<'a> BinaryReader<'a> {
         self.decode_utf8(bytes, field)
     }
 
-    /// Read an optional `u16`-length-prefixed UTF-8 string (`0` => `None`, `1` => `Some`).
-    pub fn read_opt_str_u16(
+    /// Read a strict `0`/`1`-tagged optional value (`0` => `None`, `1` => `Some`).
+    pub fn read_opt<T>(
         &mut self,
-        max_len: usize,
         field: &'static str,
-        endian: Endian,
-    ) -> Result<Option<&'a str>> {
+        decode: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
         match self.read_u8()? {
             0 => Ok(None),
-            1 => self.read_str_u16(max_len, field, endian).map(Some),
+            1 => decode(self).map(Some),
             other => Err(Error::Corruption(
                 format!(
                     "corrupt {}: invalid optional tag {other} for {field}",
@@ -294,6 +293,26 @@ impl<'a> BinaryReader<'a> {
                 .into(),
             )),
         }
+    }
+
+    /// Read an optional `u16`-length-prefixed UTF-8 string (`0` => `None`, `1` => `Some`).
+    pub fn read_opt_str_u16(
+        &mut self,
+        max_len: usize,
+        field: &'static str,
+        endian: Endian,
+    ) -> Result<Option<&'a str>> {
+        self.read_opt(field, |r| r.read_str_u16(max_len, field, endian))
+    }
+
+    /// Read an optional `u32`-length-prefixed UTF-8 string (`0` => `None`, `1` => `Some`).
+    pub fn read_opt_str_u32(
+        &mut self,
+        max_len: usize,
+        field: &'static str,
+        endian: Endian,
+    ) -> Result<Option<&'a str>> {
+        self.read_opt(field, |r| r.read_str_u32(max_len, field, endian))
     }
 
     /// Decode any [`Decode`] value from this reader.
@@ -306,5 +325,57 @@ impl<'a> BinaryReader<'a> {
         self.cursor
             .finish()
             .map_err(|_| self.corrupt("trailing bytes"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{BinaryWriter as W, Endian::Big};
+    use super::BinaryReader as R;
+    use crate::Error;
+
+    #[test]
+    fn opt_framing_contract() {
+        fn rd(w: usize, b: &[u8]) -> crate::Result<Option<&str>> {
+            let mut r = R::new(b, "t");
+            match w {
+                2 => r.read_opt_str_u16(4, "f", Big),
+                _ => r.read_opt_str_u32(4, "f", Big),
+            }
+        }
+        for w in [2usize, 4] {
+            let len = |n: usize| (n as u32).to_be_bytes()[4 - w..].to_vec();
+            let fr = |n, s: &[u8]| [vec![1], len(n), s.to_vec()].concat();
+            let wr = |b: &mut W, v| match w {
+                2 => b.write_opt_str_u16(v, 4, "f", Big),
+                _ => b.write_opt_str_u32(v, 4, "f", Big),
+            };
+            for val in [None, Some(""), Some("🥔")] {
+                let mut bw = W::new();
+                wr(&mut bw, val).unwrap();
+                let want = val.map_or_else(|| vec![0], |s| fr(s.len(), s.as_bytes()));
+                assert_eq!(bw.as_bytes(), want);
+                assert_eq!(rd(w, &want).unwrap(), val);
+            }
+            assert!(matches!(
+                wr(&mut W::new(), Some("a🥔")),
+                Err(Error::InvalidArgument(_))
+            ));
+            for (b, msg) in [
+                (vec![], None),
+                (vec![1], None),
+                ([vec![1], len(0)[..w - 1].to_vec()].concat(), None),
+                (fr(2, b"a"), None),
+                (fr(5, &[]), None),
+                (fr(1, &[0xFF]), None),
+                (vec![2], Some("corrupt t: invalid optional tag 2 for f")),
+                (vec![255], Some("corrupt t: invalid optional tag 255 for f")),
+            ] {
+                let err = rd(w, &b).unwrap_err();
+                assert!(
+                    matches!(&err, Error::Corruption(m) if msg.is_none_or(|s| m.as_ref() == s))
+                );
+            }
+        }
     }
 }

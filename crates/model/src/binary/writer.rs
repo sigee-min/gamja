@@ -245,6 +245,24 @@ impl BinaryWriter {
         self.write_bytes_u32(value.as_bytes(), max_len, field, endian)
     }
 
+    /// Write a strict `0`/`1`-tagged optional value (`0` for `None`, `1` + payload for `Some`).
+    pub fn write_opt<T>(
+        &mut self,
+        value: Option<T>,
+        encode: impl FnOnce(&mut Self, T) -> Result<()>,
+    ) -> Result<()> {
+        match value {
+            None => {
+                self.write_u8(0);
+                Ok(())
+            }
+            Some(item) => {
+                self.write_u8(1);
+                encode(self, item)
+            }
+        }
+    }
+
     /// Write an optional `u16`-length-prefixed UTF-8 string (`0` for `None`, `1` + string for `Some`).
     pub fn write_opt_str_u16(
         &mut self,
@@ -253,16 +271,22 @@ impl BinaryWriter {
         field: &'static str,
         endian: Endian,
     ) -> Result<()> {
-        match value {
-            None => {
-                self.write_u8(0);
-                Ok(())
-            }
-            Some(text) => {
-                self.write_u8(1);
-                self.write_str_u16(text, max_len, field, endian)
-            }
-        }
+        self.write_opt(value, |w, text| {
+            w.write_str_u16(text, max_len, field, endian)
+        })
+    }
+
+    /// Write an optional `u32`-length-prefixed UTF-8 string (`0` for `None`, `1` + string for `Some`).
+    pub fn write_opt_str_u32(
+        &mut self,
+        value: Option<&str>,
+        max_len: usize,
+        field: &'static str,
+        endian: Endian,
+    ) -> Result<()> {
+        self.write_opt(value, |w, text| {
+            w.write_str_u32(text, max_len, field, endian)
+        })
     }
 
     /// Encode any [`Encode`] value into this writer.

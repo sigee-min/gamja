@@ -28,34 +28,12 @@ pub enum CatalogRecord {
 }
 
 fn write_str(w: &mut BinaryWriter, s: &str) -> Result<()> {
-    w.write_bytes_u32(s.as_bytes(), MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)
+    w.write_str_u32(s, MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)
 }
 
 fn read_str(r: &mut BinaryReader<'_>) -> Result<String> {
-    let bytes = r.read_bytes_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?;
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| Error::corruption("invalid UTF-8 in rdb catalog record"))
-}
-
-fn write_opt_str(w: &mut BinaryWriter, s: Option<&str>) -> Result<()> {
-    match s {
-        Some(v) => {
-            w.write_u8(1);
-            write_str(w, v)
-        }
-        None => {
-            w.write_u8(0);
-            Ok(())
-        }
-    }
-}
-
-fn read_opt_str(r: &mut BinaryReader<'_>) -> Result<Option<String>> {
-    match r.read_u8()? {
-        0 => Ok(None),
-        1 => Ok(Some(read_str(r)?)),
-        _ => Err(Error::corruption("invalid option tag in rdb catalog")),
-    }
+    r.read_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)
+        .map(str::to_owned)
 }
 
 fn write_str_vec(w: &mut BinaryWriter, items: &[String]) -> Result<()> {
@@ -67,10 +45,7 @@ fn write_str_vec(w: &mut BinaryWriter, items: &[String]) -> Result<()> {
 }
 
 fn read_str_vec(r: &mut BinaryReader<'_>) -> Result<Vec<String>> {
-    let len = r.read_u32_be()? as usize;
-    if len > MAX_ITEMS {
-        return Err(Error::corruption("rdb catalog string list exceeds bound"));
-    }
+    let len = r.read_len_u32(MAX_ITEMS, "rdb_cat_str_list", Endian::Big)?;
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
         out.push(read_str(r)?);
@@ -100,13 +75,10 @@ pub(crate) fn write_col_type(w: &mut BinaryWriter, ty: &RdbColumnType, depth: u8
         RdbColumnType::Timestamptz => w.write_u8(13),
         RdbColumnType::Vector(dim) => {
             w.write_u8(14);
-            match dim {
-                Some(d) => {
-                    w.write_u8(1);
-                    w.write_u32_be(*d);
-                }
-                None => w.write_u8(0),
-            }
+            w.write_opt(*dim, |w, d| {
+                w.write_u32_be(d);
+                Ok(())
+            })?;
         }
         RdbColumnType::Array(inner) => {
             w.write_u8(15);
@@ -135,11 +107,7 @@ pub(crate) fn read_col_type(r: &mut BinaryReader<'_>, depth: u8) -> Result<RdbCo
         12 => Ok(RdbColumnType::Timestamp),
         13 => Ok(RdbColumnType::Timestamptz),
         14 => {
-            let dim = match r.read_u8()? {
-                0 => None,
-                1 => Some(r.read_u32_be()?),
-                _ => return Err(Error::corruption("invalid vector dim option")),
-            };
+            let dim = r.read_opt("vector_dim", BinaryReader::read_u32_be)?;
             Ok(RdbColumnType::Vector(dim))
         }
         15 => Ok(RdbColumnType::Array(Box::new(read_col_type(r, depth + 1)?))),
@@ -228,14 +196,16 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     write_str(w, &d.cluster_id)?;
                     write_str(w, &d.name)?;
                     write_str(w, &d.owner)?;
-                    match d.parent_db_id {
-                        Some(pid) => {
-                            w.write_u8(1);
-                            w.write_u32_be(pid);
-                        }
-                        None => w.write_u8(0),
-                    }
-                    write_opt_str(w, d.branch_id.as_deref())?;
+                    w.write_opt(d.parent_db_id, |w, pid| {
+                        w.write_u32_be(pid);
+                        Ok(())
+                    })?;
+                    w.write_opt_str_u32(
+                        d.branch_id.as_deref(),
+                        MAX_CATALOG_BYTES,
+                        "rdb_cat_str",
+                        Endian::Big,
+                    )?;
                     w.write_u64_be(d.base_snapshot_seq);
                     w.write_u32_be(d.extensions.len() as u32);
                     for ext in &d.extensions {
@@ -269,7 +239,12 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                             | ((col.is_primary_key as u8) << 3)
                             | ((col.is_unique as u8) << 4);
                         w.write_u8(flags);
-                        write_opt_str(w, col.default_sql.as_deref())?;
+                        w.write_opt_str_u32(
+                            col.default_sql.as_deref(),
+                            MAX_CATALOG_BYTES,
+                            "rdb_cat_str",
+                            Endian::Big,
+                        )?;
                     }
                     w.write_u32_be(t.constraints.len() as u32);
                     for c in &t.constraints {
@@ -293,13 +268,10 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     w.write_u8(ix.unique as u8);
                     w.write_u8(ix.method as u8);
                     write_str_vec(w, &ix.columns)?;
-                    match ix.vector_op_class {
-                        Some(op) => {
-                            w.write_u8(1);
-                            w.write_u8(op as u8);
-                        }
-                        None => w.write_u8(0),
-                    }
+                    w.write_opt(ix.vector_op_class, |w, op| {
+                        w.write_u8(op as u8);
+                        Ok(())
+                    })?;
                     w.write_u64_be(ix.created_at_ms);
                 }
                 CatalogRecord::Role(role) => {
@@ -309,7 +281,12 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     write_str(w, &role.name)?;
                     let flags = (role.can_login as u8) | ((role.is_superuser as u8) << 1);
                     w.write_u8(flags);
-                    write_opt_str(w, role.scram_verifier.as_deref())?;
+                    w.write_opt_str_u32(
+                        role.scram_verifier.as_deref(),
+                        MAX_CATALOG_BYTES,
+                        "rdb_cat_str",
+                        Endian::Big,
+                    )?;
                     write_str_vec(w, &role.member_of)?;
                     w.write_u64_be(role.created_at_ms);
                 }
@@ -351,17 +328,12 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             let cluster_id = read_str(&mut r)?;
             let name = read_str(&mut r)?;
             let owner = read_str(&mut r)?;
-            let parent_db_id = match r.read_u8()? {
-                0 => None,
-                1 => Some(r.read_u32_be()?),
-                _ => return Err(Error::corruption("invalid parent_db_id tag")),
-            };
-            let branch_id = read_opt_str(&mut r)?;
+            let parent_db_id = r.read_opt("parent_db_id", BinaryReader::read_u32_be)?;
+            let branch_id = r
+                .read_opt_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?
+                .map(str::to_owned);
             let base_snapshot_seq = r.read_u64_be()?;
-            let ext_len = r.read_u32_be()? as usize;
-            if ext_len > MAX_ITEMS {
-                return Err(Error::corruption("extension list exceeds bound"));
-            }
+            let ext_len = r.read_len_u32(MAX_ITEMS, "extensions", Endian::Big)?;
             let mut extensions = Vec::with_capacity(ext_len);
             for _ in 0..ext_len {
                 extensions.push(ExtensionMeta {
@@ -395,16 +367,15 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             let schema_name = read_str(&mut r)?;
             let name = read_str(&mut r)?;
             let owner = read_str(&mut r)?;
-            let col_len = r.read_u32_be()? as usize;
-            if col_len > MAX_ITEMS {
-                return Err(Error::corruption("column list exceeds bound"));
-            }
+            let col_len = r.read_len_u32(MAX_ITEMS, "columns", Endian::Big)?;
             let mut columns = Vec::with_capacity(col_len);
             for _ in 0..col_len {
                 let cname = read_str(&mut r)?;
                 let col_type = read_col_type(&mut r, 0)?;
                 let flags = r.read_u8()?;
-                let default_sql = read_opt_str(&mut r)?;
+                let default_sql = r
+                    .read_opt_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?
+                    .map(str::to_owned);
                 columns.push(ColumnDef {
                     name: cname,
                     col_type,
@@ -416,18 +387,12 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
                     default_sql,
                 });
             }
-            let con_len = r.read_u32_be()? as usize;
-            if con_len > MAX_ITEMS {
-                return Err(Error::corruption("constraint list exceeds bound"));
-            }
+            let con_len = r.read_len_u32(MAX_ITEMS, "constraints", Endian::Big)?;
             let mut constraints = Vec::with_capacity(con_len);
             for _ in 0..con_len {
                 constraints.push(read_constraint(&mut r)?);
             }
-            let pk_len = r.read_u32_be()? as usize;
-            if pk_len > MAX_ITEMS {
-                return Err(Error::corruption("pk list exceeds bound"));
-            }
+            let pk_len = r.read_len_u32(MAX_ITEMS, "pk_cols", Endian::Big)?;
             let mut primary_key_cols = Vec::with_capacity(pk_len);
             for _ in 0..pk_len {
                 primary_key_cols.push(r.read_u32_be()? as usize);
@@ -458,14 +423,10 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             let method = IndexMethod::from_u8(r.read_u8()?)
                 .ok_or_else(|| Error::corruption("unknown index method"))?;
             let columns = read_str_vec(&mut r)?;
-            let vector_op_class = match r.read_u8()? {
-                0 => None,
-                1 => Some(
-                    VectorOpClass::from_u8(r.read_u8()?)
-                        .ok_or_else(|| Error::corruption("unknown vector op class"))?,
-                ),
-                _ => return Err(Error::corruption("invalid vector op class tag")),
-            };
+            let vector_op_class = r.read_opt("vector_op_class", |r| {
+                VectorOpClass::from_u8(r.read_u8()?)
+                    .ok_or_else(|| Error::corruption("unknown vector op class"))
+            })?;
             let created_at_ms = r.read_u64_be()?;
             CatalogRecord::Index(IndexMeta {
                 index_oid,
@@ -486,7 +447,9 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             let cluster_id = read_str(&mut r)?;
             let name = read_str(&mut r)?;
             let flags = r.read_u8()?;
-            let scram_verifier = read_opt_str(&mut r)?;
+            let scram_verifier = r
+                .read_opt_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?
+                .map(str::to_owned);
             let member_of = read_str_vec(&mut r)?;
             let created_at_ms = r.read_u64_be()?;
             CatalogRecord::Role(RoleMeta {
