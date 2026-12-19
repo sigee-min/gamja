@@ -326,6 +326,18 @@ mod tests {
     #[test]
     fn copy_parser_preserves_format_and_delimiter_order() {
         assert_eq!(
+            copy_opts("COPY t FROM STDIN"),
+            (CopyFormat::Text, '\t', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT"),
+            (CopyFormat::Text, '\t', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t FROM STDIN WITH (FORMAT csv)"),
+            (CopyFormat::Csv, ',', false)
+        );
+        assert_eq!(
             copy_opts("COPY t TO STDOUT WITH (FORMAT csv)"),
             (CopyFormat::Csv, ',', false)
         );
@@ -342,6 +354,10 @@ mod tests {
             (CopyFormat::Csv, '|', false)
         );
         assert_eq!(
+            copy_opts("COPY t FROM STDIN WITH (DELIMITER '§', FORMAT csv)"),
+            (CopyFormat::Csv, '§', false)
+        );
+        assert_eq!(
             copy_opts("COPY t TO STDOUT WITH (DELIMITER ',', FORMAT text)"),
             (CopyFormat::Text, ',', false)
         );
@@ -350,16 +366,163 @@ mod tests {
             (CopyFormat::Text, ',', false)
         );
         assert_eq!(
+            copy_opts("COPY t FROM STDIN WITH (DELIMITER '\"', FORMAT text)"),
+            (CopyFormat::Text, '"', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t FROM STDIN DELIMITER ';'"),
+            (CopyFormat::Text, ';', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT DELIMITER ';'"),
+            (CopyFormat::Text, ';', false)
+        );
+        assert_eq!(
             parse_sql("COPY t TO STDOUT WITH (FORMAT binary)")
                 .unwrap_err()
                 .code,
             RdbErrorCode::FeatureNotSupported
         );
+        for sql in [
+            "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\"')",
+            "COPY t FROM STDIN WITH (DELIMITER '\"', FORMAT csv)",
+            "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER E'\\n')",
+            "COPY t TO STDOUT WITH (DELIMITER E'\\r', FORMAT csv)",
+        ] {
+            assert_eq!(
+                parse_sql(sql).unwrap_err().code,
+                RdbErrorCode::SyntaxError,
+                "input: {sql}"
+            );
+        }
+        for dir in ["FROM STDIN", "TO STDOUT"] {
+            for opts in [
+                "WITH (DELIMITER '')",
+                "WITH (DELIMITER '||')",
+                "WITH (DELIMITER 7)",
+                "WITH (DELIMITER NULL)",
+                "WITH (DELIMITER)",
+                "WITH (DELIMITER , FORMAT csv)",
+                "WITH (FORMAT csv, DELIMITER '')",
+                "WITH (FORMAT csv, DELIMITER '||')",
+                "WITH (FORMAT csv, DELIMITER 7)",
+                "WITH (DELIMITER '', FORMAT csv)",
+                "WITH (DELIMITER '||', FORMAT csv)",
+                "WITH (DELIMITER 7, FORMAT csv)",
+                "WITH (FORMAT text, DELIMITER '')",
+                "WITH (FORMAT text, DELIMITER '||')",
+                "WITH (DELIMITER '', FORMAT text)",
+                "WITH (DELIMITER '||', FORMAT text)",
+                "WITH (DELIMITER 7, FORMAT text)",
+                "DELIMITER ''",
+                "DELIMITER '||'",
+                "DELIMITER 7",
+            ] {
+                let sql = format!("COPY t {dir} {opts}");
+                assert_eq!(
+                    parse_sql(&sql).expect_err(&sql).code,
+                    RdbErrorCode::SyntaxError,
+                    "input: {sql}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_rejects_malformed_delimiter_without_writing_or_emitting() {
+        use contracts::rdb::{RdbPort, RdbSessionContext};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let group =
+            volume::device::Group::create_image(dir.path().join("copy-delim.img"), 32 << 20)
+                .unwrap();
+        let store = Arc::new(volume::Store::new(group, volume::Limits::default()).unwrap());
+        let slab = Arc::new(contracts_test_support::MemSlab::default());
+        let tbl = Arc::new(table::engine::TableEngine::new(
+            Arc::clone(&store),
+            Arc::clone(&slab) as Arc<dyn contracts::slab::SlabPort>,
+        ));
+        let platform = contracts::table::PlatformTableClient::new(
+            Arc::clone(&tbl) as Arc<dyn contracts::table::TablePort>,
+            tbl as Arc<dyn contracts::table::PlatformTableEnsurePort>,
+        );
+        let engine = RdbEngine::open(
+            Arc::new(crate::SingleStoreRouter::new(store)),
+            slab as Arc<dyn contracts::slab::SlabPort>,
+            platform,
+            None,
+            crate::RdbConfig::default(),
+        );
+        let s = RdbSessionContext::default();
+
+        engine
+            .execute_statement_capped(
+                &s,
+                "CREATE TABLE t (id INT4 PRIMARY KEY, name TEXT)",
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+
+        for (sql, payload) in [
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '')",
+                b"1,a\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER 7)",
+                b"2,b\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER '||')",
+                b"3|c\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (DELIMITER '', FORMAT text)",
+                b"4\td\n".as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                engine.copy_in(&s, sql, payload).await.unwrap_err().code,
+                RdbErrorCode::SyntaxError,
+                "input: {sql}"
+            );
+        }
+        let count = engine
+            .execute_statement_capped(&s, "SELECT COUNT(*) FROM t", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(count.rows[0].values[0], RdbValue::Int8(0));
+
         assert_eq!(
-            parse_sql("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\"')")
-                .unwrap_err()
-                .code,
-            RdbErrorCode::SyntaxError
+            engine
+                .copy_in(&s, "COPY t FROM STDIN WITH (FORMAT csv)", b"1,a\n")
+                .await
+                .unwrap()
+                .rows_affected,
+            1
+        );
+        for sql in [
+            "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '')",
+            "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER 7)",
+            "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '||')",
+            "COPY t TO STDOUT WITH (DELIMITER '||', FORMAT text)",
+        ] {
+            assert_eq!(
+                engine.copy_out(&s, sql).await.unwrap_err().code,
+                RdbErrorCode::SyntaxError,
+                "input: {sql}"
+            );
+        }
+        let ok = engine
+            .copy_out(&s, "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '|')")
+            .await
+            .unwrap();
+        assert_eq!(
+            (ok.rows_exported, ok.payload.as_slice()),
+            (1, b"1|a\n".as_slice())
         );
     }
 

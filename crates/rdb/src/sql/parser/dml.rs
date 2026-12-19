@@ -355,11 +355,21 @@ impl Parser<'_> {
                 } else if self.consume_kw("CSV") {
                     format = CopyFormat::Csv;
                 } else if self.consume_kw("DELIMITER") {
-                    if let Token::StringLit(s) = self.advance()
-                        && let Some(ch) = s.chars().next()
-                    {
-                        explicit_delimiter = Some(ch);
-                    }
+                    let s = match self.advance() {
+                        Token::StringLit(s) => s,
+                        other => {
+                            return Err(RdbError::syntax(format!(
+                                "COPY delimiter must be a single-character string literal, found {other:?}"
+                            )));
+                        }
+                    };
+                    let mut chars = s.chars();
+                    let (Some(ch), None) = (chars.next(), chars.next()) else {
+                        return Err(RdbError::syntax(format!(
+                            "COPY delimiter must be a single character, got {s:?}"
+                        )));
+                    };
+                    explicit_delimiter = Some(ch);
                 } else if self.consume_kw("HEADER") {
                     header = self.consume_kw("TRUE") || !self.consume_kw("FALSE");
                 } else if !self.consume_if(&Token::Comma) {
