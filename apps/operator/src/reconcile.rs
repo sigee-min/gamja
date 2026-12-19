@@ -121,17 +121,12 @@ pub fn validate_role_arn(
     let role = role_arn
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or(ROLE_ARN_REQUIRED)?
-        .to_owned();
-    let arn = contracts::authz::arn::parse_arn(&role).map_err(|_| INVALID)?;
-    if arn.service != "iam"
-        || !arn.resource.starts_with("role/")
-        || arn.namespace.is_empty()
-        || account.is_some_and(|a| a != arn.namespace)
-    {
+        .ok_or(ROLE_ARN_REQUIRED)?;
+    let (namespace, _) = contracts::authz::canonical_role_key(role).map_err(|_| INVALID)?;
+    if account.is_some_and(|a| a != namespace) {
         return Err(INVALID);
     }
-    Ok((role, arn.namespace))
+    Ok((role.to_owned(), namespace))
 }
 
 /// Acquire namespace-scoped Web-Identity STS credentials and build a signed `PublicClient`.
