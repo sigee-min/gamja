@@ -188,21 +188,6 @@ pub(super) fn resolve_lhs_col(
     }
 }
 
-pub(super) fn resolve_rhs_col(
-    rhs_tbl: &TableMeta,
-    rhs_alias: &str,
-    qualifier: Option<&str>,
-    name: &str,
-) -> Option<usize> {
-    if let Some(q) = qualifier
-        && !q.eq_ignore_ascii_case(rhs_alias)
-        && !q.eq_ignore_ascii_case(&rhs_tbl.name)
-    {
-        return None;
-    }
-    rhs_tbl.column_index(name)
-}
-
 pub(super) fn extract_column_bounds(
     selection: &Expr,
     req: &PlanRequest<'_>,
