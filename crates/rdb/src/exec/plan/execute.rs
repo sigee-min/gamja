@@ -254,13 +254,14 @@ impl RdbEngine {
             .map(|c| c.col_type.clone())
             .collect();
         let eval_cols = table_eval_columns(spec.tbl, spec.alias);
-        let projected = spec.stream_cap.as_ref().map(|cfg| {
-            CappedProjection::new(
-                PlainProjection::for_stream(cfg.projection, &eval_cols, &col_types),
-                cfg.cap,
-                spec.tx_id,
-            )
-        });
+        let projected = spec
+            .stream_cap
+            .as_ref()
+            .map(|cfg| {
+                PlainProjection::new(cfg.projection, &eval_cols, &col_types)
+                    .map(|p| CappedProjection::new(p, cfg.cap, spec.tx_id))
+            })
+            .transpose()?;
         let mut acc = RowAccumulator::<O> {
             eval_cols,
             col_types,

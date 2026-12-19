@@ -4,10 +4,10 @@ use crate::{
     catalog::TableMeta,
     exec::query,
     expr::{EvalContext, EvalRow, eval_expr, resolve_column_index},
-    sql::ast::{Expr, SelectItem},
+    sql::ast::{AggCall, Expr, SelectItem},
 };
 use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbQueryResult, RdbResult, RdbRow,
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbQueryResult, RdbResult, RdbRow,
     RdbSessionContext, RdbTxId, RdbValue,
 };
 
@@ -87,12 +87,64 @@ pub(super) struct PlainProjection<'a> {
     values: Vec<ProjectionValue<'a>>,
 }
 
+fn undefined_column(table: Option<&str>, name: &str) -> RdbError {
+    let display = table.map_or_else(|| name.to_owned(), |t| format!("{t}.{name}"));
+    RdbError::undefined_column(format!("column \"{display}\" does not exist"))
+}
+
+fn bind_expr_columns(expr: &Expr, input_columns: &[(Option<String>, String)]) -> RdbResult<()> {
+    let bind = |e: &Expr| bind_expr_columns(e, input_columns);
+    match expr {
+        Expr::Literal(_) | Expr::Param(_) => Ok(()),
+        Expr::Column { table, name } => resolve_column_index(input_columns, table.as_deref(), name)
+            .map(|_| ())
+            .ok_or_else(|| undefined_column(table.as_deref(), name)),
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            bind(expr)
+        }
+        Expr::Binary { left, right, .. } => {
+            bind(left)?;
+            bind(right)
+        }
+        Expr::InList { expr, list, .. } => {
+            bind(expr)?;
+            list.iter().try_for_each(bind)
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            bind(expr)?;
+            bind(low)?;
+            bind(high)
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            operand.as_deref().map_or(Ok(()), bind)?;
+            for (cond, res) in when_then {
+                bind(cond)?;
+                bind(res)?;
+            }
+            else_expr.as_deref().map_or(Ok(()), bind)
+        }
+        Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => {
+            args.iter().try_for_each(bind)
+        }
+        Expr::Aggregate(call) => match call {
+            AggCall::CountStar => Ok(()),
+            AggCall::Expr { expr, .. } => bind(expr),
+        },
+    }
+}
+
 impl<'a> PlainProjection<'a> {
     pub(super) fn new(
         items: &'a [SelectItem],
         input_columns: &[(Option<String>, String)],
         input_types: &[RdbColumnType],
-    ) -> Self {
+    ) -> RdbResult<Self> {
         let mut columns = Vec::new();
         let mut values = Vec::new();
         for item in items {
@@ -113,34 +165,24 @@ impl<'a> PlainProjection<'a> {
                     }
                 }
                 SelectItem::Expr { expr, alias } => {
-                    let name = alias
+                    let col_name = alias
                         .clone()
                         .unwrap_or_else(|| query::default_expr_name(expr));
-                    columns.push(RdbColumnMeta::simple(name, RdbColumnType::Text, true));
-                    values.push(ProjectionValue::Expr(expr));
+                    if let Expr::Column { table, name } = expr {
+                        let (idx, ty) = resolve_column_index(input_columns, table.as_deref(), name)
+                            .and_then(|idx| Some((idx, input_types.get(idx)?)))
+                            .ok_or_else(|| undefined_column(table.as_deref(), name))?;
+                        columns.push(RdbColumnMeta::simple(col_name, ty.clone(), true));
+                        values.push(ProjectionValue::Input(idx));
+                    } else {
+                        bind_expr_columns(expr, input_columns)?;
+                        columns.push(RdbColumnMeta::simple(col_name, RdbColumnType::Text, true));
+                        values.push(ProjectionValue::Expr(expr));
+                    }
                 }
             }
         }
-        Self { columns, values }
-    }
-
-    pub(super) fn for_stream(
-        items: &'a [SelectItem],
-        input_columns: &[(Option<String>, String)],
-        input_types: &[RdbColumnType],
-    ) -> Self {
-        let mut projection = Self::new(items, input_columns, input_types);
-        for (column, source) in projection.columns.iter_mut().zip(&mut projection.values) {
-            if let ProjectionValue::Expr(Expr::Column { table, name }) = source
-                && let Some(idx) = resolve_column_index(input_columns, table.as_deref(), name)
-                && let Some(ty) = input_types.get(idx)
-            {
-                column.col_type = ty.clone();
-                column.type_oid = ty.pg_type_oid();
-                *source = ProjectionValue::Input(idx);
-            }
-        }
-        projection
+        Ok(Self { columns, values })
     }
 
     pub(super) fn eval_row(

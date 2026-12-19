@@ -820,6 +820,63 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         grouped.rows[0].values,
         [RdbValue::Bool(true), RdbValue::Null]
     );
+
+    // #3179: bind SELECT projections before row evaluation (empty, populated, filtered, capped).
+    let (mut ro, cap) = (
+        sess(),
+        Some(RdbResultCap {
+            max_rows: Some(1),
+            max_bytes: Some(1),
+        }),
+    );
+    ro.read_only = true;
+    let run = async |ctx, sql, rc| fix.engine.execute_statement_capped(ctx, sql, &[], rc).await;
+    run(&s, "CREATE TABLE good_t (id INT PRIMARY KEY)", None)
+        .await
+        .unwrap();
+    for pop in [false, true] {
+        if pop {
+            run(&s, "INSERT INTO good_t VALUES (1)", None)
+                .await
+                .unwrap();
+        }
+        for sql in [
+            "SELECT bad_a FROM good_t",
+            "SELECT good_t.bad_a FROM good_t",
+            "SELECT good_t.id FROM good_t AS g",
+            "SELECT COALESCE(id, bad_a) FROM good_t",
+            "SELECT CASE WHEN true THEN id ELSE bad_a END FROM good_t",
+            "SELECT bad_a FROM good_t WHERE id = 999",
+            "SELECT bad_a FROM good_t LIMIT 0",
+            "SELECT nextval('s'), bad_a FROM good_t",
+        ] {
+            for (ctx, rc) in [(&ro, None), (&s, cap)] {
+                assert_eq!(
+                    run(ctx, sql, rc).await.unwrap_err().code,
+                    RdbErrorCode::UndefinedColumn,
+                    "{sql}"
+                );
+            }
+        }
+    }
+    for (sql, want) in [
+        (
+            "SELECT g.*, 1 AS one FROM good_t AS g WHERE id = 999",
+            [("id", RdbColumnType::Int4), ("one", RdbColumnType::Text)],
+        ),
+        (
+            "SELECT g.id AS renamed, nextval('s') AS n FROM good_t AS g WHERE id = 999",
+            [("renamed", RdbColumnType::Int4), ("n", RdbColumnType::Text)],
+        ),
+    ] {
+        let res = run(&ro, sql, None).await.unwrap();
+        let got: Vec<_> = res
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.col_type.clone()))
+            .collect();
+        assert!(res.rows.is_empty() && got == want, "{sql}: {got:?}");
+    }
 }
 
 #[tokio::test]
