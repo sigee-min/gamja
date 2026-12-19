@@ -449,3 +449,165 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
     assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
     assert_eq!(e.message, "function count() does not exist");
 }
+
+#[tokio::test]
+async fn aggregate_order_by_evaluates_while_groups_are_available() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(
+        &s,
+        "CREATE TABLE orders (id INT PRIMARY KEY, grp TEXT, amount INT)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, grp, amount) VALUES (1, 'a', 10), (2, 'b', 30), (3, 'b', 20)",
+    )
+    .await;
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC",
+            vec!["grp", "count"],
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")]],
+        ),
+        (
+            "SELECT grp, COUNT(*) AS cnt FROM orders GROUP BY grp ORDER BY cnt DESC",
+            vec!["grp", "cnt"],
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT 'total' AS label FROM orders ORDER BY SUM(amount) DESC",
+            vec!["label"],
+            vec![vec![t("total")]],
+        ),
+    ] {
+        let res = h.exec(&s, sql).await;
+        let cols: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
+        let rows: Vec<_> = res.rows.into_iter().map(|r| r.values).collect();
+        assert_eq!(cols, expected_cols, "cols: {sql}");
+        assert_eq!(rows, expected_rows, "rows: {sql}");
+    }
+
+    // Add an all-NULL group to exercise COALESCE, ties, NULLS FIRST/LAST, HAVING, and LIMIT/OFFSET.
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, grp, amount) VALUES (4, 'c', NULL)",
+    )
+    .await;
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY COALESCE(SUM(amount), 0) DESC",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")], vec![t("c")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY COALESCE(SUM(amount), 0) ASC",
+            vec!["grp"],
+            vec![vec![t("c")], vec![t("a")], vec![t("b")]],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC",
+            vec!["grp", "count"],
+            vec![
+                vec![t("b"), I8(2)],
+                vec![t("a"), I8(1)],
+                vec![t("c"), I8(1)],
+            ],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC, grp DESC",
+            vec!["grp", "count"],
+            vec![
+                vec![t("b"), I8(2)],
+                vec![t("c"), I8(1)],
+                vec![t("a"), I8(1)],
+            ],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) ASC NULLS FIRST",
+            vec!["grp"],
+            vec![vec![t("c")], vec![t("a")], vec![t("b")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) ASC NULLS LAST",
+            vec!["grp"],
+            vec![vec![t("a")], vec![t("b")], vec![t("c")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC NULLS FIRST",
+            vec!["grp"],
+            vec![vec![t("c")], vec![t("b")], vec![t("a")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC NULLS LAST",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")], vec![t("c")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp HAVING SUM(amount) IS NOT NULL ORDER BY CASE WHEN SUM(amount) IS NULL THEN 1 / 0 ELSE SUM(amount) END DESC",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC NULLS LAST LIMIT 1 OFFSET 1",
+            vec!["grp"],
+            vec![vec![t("a")]],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC LIMIT 2 OFFSET 1",
+            vec!["grp", "count"],
+            vec![vec![t("a"), I8(1)], vec![t("c"), I8(1)]],
+        ),
+    ] {
+        let res = h.exec(&s, sql).await;
+        let cols: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
+        let rows: Vec<_> = res.rows.into_iter().map(|r| r.values).collect();
+        assert_eq!(cols, expected_cols, "cols: {sql}");
+        assert_eq!(rows, expected_rows, "rows: {sql}");
+    }
+
+    // Empty table with global aggregate only in ORDER BY still produces one aggregate row.
+    h.exec(&s, "DELETE FROM orders").await;
+    let res = h
+        .exec(
+            &s,
+            "SELECT 'empty' AS label FROM orders ORDER BY SUM(amount) DESC",
+        )
+        .await;
+    let cols: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
+    let rows: Vec<_> = res.rows.into_iter().map(|r| r.values).collect();
+    assert_eq!(cols, vec!["label"]);
+    assert_eq!(rows, vec![vec![t("empty")]]);
+
+    // Invalid ungrouped ORDER BY references remain rejected with UndefinedColumn.
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, grp, amount) VALUES (1, 'a', 10), (2, 'b', 30)",
+    )
+    .await;
+    for (sql, expected_msg) in [
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY amount",
+            "column \"amount\" does not exist",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY amount DESC",
+            "column \"amount\" does not exist",
+        ),
+        (
+            "SELECT COUNT(*) FROM orders ORDER BY id",
+            "column \"id\" does not exist",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
+        assert_eq!(e.message, expected_msg, "msg: {sql}");
+    }
+}

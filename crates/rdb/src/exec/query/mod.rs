@@ -22,7 +22,7 @@ use crate::{
     expr::{EvalContext, EvalRow, cast::to_i64, eval_expr, is_truthy},
     sql::ast::{Expr, JoinKind, SelectItem, SelectStmt, TableRef},
 };
-use agg::{eval_grouped_select, eval_plain_select, select_item_has_agg, sort_projected_rows};
+use agg::{eval_grouped_select, eval_plain_select, sort_projected_rows, stmt_has_agg};
 use contracts::{
     branch::AsOfPoint,
     rdb::{
@@ -151,9 +151,7 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
 
-        let has_aggs = !stmt.group_by.is_empty()
-            || stmt.having.is_some()
-            || stmt.projection.iter().any(select_item_has_agg);
+        let has_aggs = stmt_has_agg(stmt);
         let can_pushdown_single_table =
             stmt.from.len() == 1 && stmt.joins.is_empty() && !has_aggs && !stmt.distinct;
 
@@ -282,7 +280,8 @@ impl RdbEngine {
         }
 
         // 4. GROUP BY / Aggregates + HAVING vs regular projection.
-        let (proj_cols, mut proj_rows, mut sort_rows) = if has_aggs {
+        let eval_order_by = !order_applied && !stmt.order_by.is_empty();
+        let (proj_cols, mut proj_rows, order_keys) = if has_aggs {
             eval_grouped_select(
                 stmt,
                 &rel,
@@ -295,6 +294,7 @@ impl RdbEngine {
             eval_plain_select(
                 stmt,
                 &rel,
+                eval_order_by,
                 session,
                 params,
                 &self.config.region,
@@ -303,15 +303,8 @@ impl RdbEngine {
         };
 
         // 6. ORDER BY (skipped when already satisfied by ascending PK pushdown scan).
-        if !order_applied && !stmt.order_by.is_empty() {
-            proj_rows = sort_projected_rows(
-                &sctx,
-                &proj_cols,
-                proj_rows,
-                sort_rows.as_ref(),
-                &self.config.region,
-            )?;
-            let _ = sort_rows.take();
+        if eval_order_by {
+            proj_rows = sort_projected_rows(&stmt.order_by, proj_rows, order_keys);
         }
 
         // 7. DISTINCT
