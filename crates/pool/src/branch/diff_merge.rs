@@ -57,9 +57,6 @@ pub(super) fn diff_branches(
     let registry = catalog.merge_registry();
     let snap = catalog.store().snapshot()?;
     let source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
-    if req.source_branch == req.target_branch {
-        return Ok((DiffPage::default(), DiffReadStats::default()));
-    }
     let after = req
         .cursor
         .as_deref()
@@ -72,6 +69,9 @@ pub(super) fn diff_branches(
                 .map_err(|_| Error::InvalidArgument("invalid diff cursor encoding".into()))
         })
         .transpose()?;
+    if req.source_branch == req.target_branch {
+        return Ok((DiffPage::default(), DiffReadStats::default()));
+    }
     let limit = req
         .limit
         .unwrap_or(MAX_BRANCH_DIFF_LIMIT)
