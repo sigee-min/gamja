@@ -871,9 +871,20 @@ impl RdbEngine {
                         }
                     },
                 )?;
+                let mut dep_indexes = Vec::new();
+                for ix in self
+                    .catalog
+                    .list_indexes_for_table(db.db_id, tbl.table_oid)?
+                {
+                    if ix.table_name != new_name {
+                        let mut updated = ix.clone();
+                        updated.table_name = new_name.clone();
+                        dep_indexes.push((ix, updated));
+                    }
+                }
                 pending_dependents = DependentUpdates {
                     tables: dep_tables,
-                    indexes: Vec::new(),
+                    indexes: dep_indexes,
                 };
             }
             AlterTableAction::AddConstraint(con) => {
