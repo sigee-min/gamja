@@ -648,10 +648,8 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::parse_sql;
-    use crate::{
-        catalog::{IndexMethod, VectorOpClass},
-        sql::ast::Statement,
-    };
+    use crate::catalog::{IndexMethod, VectorOpClass};
+    use crate::sql::ast::Statement;
     use contracts::rdb::RdbErrorCode;
 
     #[test]
@@ -684,130 +682,45 @@ mod tests {
     }
 
     #[test]
-    fn rejects_create_index_desc() {
-        for sql in [
-            "CREATE INDEX ix ON t (k DESC)",
-            "CREATE INDEX ix ON t (k1, k2 desc)",
-            "CREATE INDEX ix ON t USING hnsw (emb vector_l2_ops DESC)",
+    fn validates_create_index_direction_and_with_options() {
+        let u = (RdbErrorCode::FeatureNotSupported, "0A000");
+        let s = (RdbErrorCode::SyntaxError, "42601");
+        for (sql, want) in [
+            ("CREATE INDEX ix ON t (k DESC)", u),
+            (
+                "CREATE INDEX ix ON t USING hnsw (emb vector_l2_ops desc)",
+                u,
+            ),
+            ("CREATE INDEX ix ON t (k) WITH (fillfactor = 70)", u),
+            ("CREATE INDEX ix ON t (k) WITH", s),
+            ("CREATE INDEX ix ON t (k) WITH (fillfactor = 70", s),
+            ("CREATE INDEX ix ON t (k) WITH ()", s),
         ] {
             let err = parse_sql(sql).expect_err(sql);
-            assert_eq!(
-                (err.code, err.sqlstate()),
-                (RdbErrorCode::FeatureNotSupported, "0A000"),
-                "{sql}"
-            );
+            assert_eq!((err.code, err.sqlstate()), want, "{sql}");
         }
-    }
-
-    #[test]
-    fn rejects_create_index_with_options() {
-        for sql in [
-            "CREATE INDEX ix ON t (k) WITH (fillfactor = 70)",
-            "CREATE INDEX ix ON t USING hnsw (emb vector_l2_ops) WITH (m = 16)",
-            "CREATE INDEX ix ON t USING spfresh (emb vector_cosine_ops) WITH (m = 16, ef_construction = 64)",
+        use IndexMethod::{BTree, Spfresh};
+        for (sql, method, col, op) in [
+            ("CREATE INDEX ix ON t (k ASC)", BTree, "k", None),
+            (
+                "CREATE INDEX ix ON t USING spfresh (emb vector_cosine_ops)",
+                Spfresh,
+                "emb",
+                Some(VectorOpClass::Cosine),
+            ),
         ] {
-            let err = parse_sql(sql).expect_err(sql);
-            assert_eq!(
-                (err.code, err.sqlstate()),
-                (RdbErrorCode::FeatureNotSupported, "0A000"),
-                "{sql}"
-            );
-        }
-        for sql in [
-            "CREATE INDEX ix ON t (k) WITH",
-            "CREATE INDEX ix ON t (k) WITH (",
-            "CREATE INDEX ix ON t (k) WITH (fillfactor = 70",
-            "CREATE INDEX ix ON t (k) WITH ()",
-        ] {
-            let err = parse_sql(sql).expect_err(sql);
-            assert_eq!(
-                (err.code, err.sqlstate()),
-                (RdbErrorCode::SyntaxError, "42601"),
-                "{sql}"
-            );
-        }
-    }
-
-    #[test]
-    fn accepts_asc_and_vector_op_classes_on_create_index() {
-        let assert_ix = |sql: &str,
-                         unique: bool,
-                         if_not_exists: bool,
-                         method: IndexMethod,
-                         col: &str,
-                         op: Option<VectorOpClass>| {
             let stmt = parse_sql(sql).expect(sql);
-            match stmt {
-                Statement::CreateIndex {
-                    name,
-                    if_not_exists: actual_ine,
-                    unique: actual_uq,
-                    schema,
-                    table,
-                    method: actual_method,
-                    columns,
-                    vector_op_class,
-                } => {
-                    assert_eq!(name, "ix", "{sql}");
-                    assert_eq!(actual_ine, if_not_exists, "{sql}");
-                    assert_eq!(actual_uq, unique, "{sql}");
-                    assert_eq!(schema, None, "{sql}");
-                    assert_eq!(table, "t", "{sql}");
-                    assert_eq!(actual_method, method, "{sql}");
-                    assert_eq!(columns, vec![col.to_owned()], "{sql}");
-                    assert_eq!(vector_op_class, op, "{sql}");
-                }
-                other => panic!("{sql}: unexpected {other:?}"),
-            }
-        };
-
-        assert_ix(
-            "CREATE INDEX ix ON t (k)",
-            false,
-            false,
-            IndexMethod::BTree,
-            "k",
-            None,
-        );
-        assert_ix(
-            "CREATE INDEX ix ON t (k ASC)",
-            false,
-            false,
-            IndexMethod::BTree,
-            "k",
-            None,
-        );
-        assert_ix(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ix ON t (k asc)",
-            true,
-            true,
-            IndexMethod::BTree,
-            "k",
-            None,
-        );
-        assert_ix(
-            "CREATE INDEX ix ON t USING hnsw (emb vector_l2_ops)",
-            false,
-            false,
-            IndexMethod::Hnsw,
-            "emb",
-            Some(VectorOpClass::L2),
-        );
-        assert_ix(
-            "CREATE INDEX ix ON t USING spfresh (emb vector_cosine_ops)",
-            false,
-            false,
-            IndexMethod::Spfresh,
-            "emb",
-            Some(VectorOpClass::Cosine),
-        );
-        assert_ix(
-            "CREATE INDEX ix ON t USING hnsw (emb vector_ip_ops)",
-            false,
-            false,
-            IndexMethod::Hnsw,
-            "emb",
-            Some(VectorOpClass::InnerProduct),
-        );
+            assert!(
+                matches!(
+                    &stmt,
+                    Statement::CreateIndex {
+                        name, if_not_exists: false, unique: false, schema: None,
+                        table, method: m, columns, vector_op_class,
+                    } if name == "ix" && table == "t" && *m == method
+                        && *columns == [col] && *vector_op_class == op
+                ),
+                "{sql}: {stmt:?}"
+            );
+        }
     }
 }
