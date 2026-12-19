@@ -531,45 +531,36 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
             .unwrap()["val"],
         AttributeValue::S("cas-committed".into())
     );
-    assert_eq!(
-        gw.query(&QueryReq {
-            table_id: tid,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: "pk = :pk".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":pk".into(),
-                    AttributeValue::S("pk-1".into())
-                )])
-            },
-            filter: None,
-            projection_expr: None,
+    let mut qreq = QueryReq {
+        table_id: tid,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: "pk = :pk".into(),
             expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            scan_index_forward: true,
-            limit: 10,
-            exclusive_start_key: None
-        })?
-        .scanned_count,
-        1
-    );
-    assert_eq!(
-        gw.scan(&ScanReq {
-            table_id: tid,
-            index_name: None,
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            segment: 0,
-            total_segments: 1,
-            limit: 10,
-            exclusive_start_key: None
-        })?
-        .scanned_count,
-        1
-    );
+            expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("pk-1".into()))]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    };
+    assert_eq!(gw.query(&qreq)?.scanned_count, 1);
+    let mut sreq = ScanReq {
+        table_id: tid,
+        index_name: None,
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        segment: 0,
+        total_segments: 1,
+        limit: 10,
+        exclusive_start_key: None,
+    };
+    assert_eq!(gw.scan(&sreq)?.scanned_count, 1);
     let before = be.calls.load(Ordering::Relaxed);
     assert_eq!(
         gw.batch_get(&BatchGetReq {
@@ -875,7 +866,69 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         ),
         (1, 3, 42)
     );
-    srv.shutdown()
+    srv.shutdown()?;
+
+    // MemTable read_page: pre-filter count/cursor, LSI/sparse/ties, unknown index, segments.
+    let mut ms = schema(TableId(77), "mem_scan");
+    let mut sort_key = ms.key_schema.partition_key.clone();
+    sort_key.name = "lsi".into();
+    ms.lsis.push(LocalSecondaryIndex {
+        name: "by_lsi".into(),
+        sort_key,
+        projection: Projection::All,
+    });
+    let mem = contracts_test_support::MemTable::new();
+    mem.create_table(&ms)?;
+    for (pk, sk, val, lsi) in [
+        ("p0", "a", "drop", None),
+        ("p0", "b", "keep", None),
+        ("p1", "k1", "keep", Some("t2")),
+        ("p1", "k2", "keep", None),
+        ("p1", "k3", "keep", Some("t1")),
+        ("p1", "k4", "keep", Some("t1")),
+    ] {
+        let mut r = put_req(ms.id, pk, sk, val, ReturnValues::None);
+        r.item
+            .extend(lsi.map(|l| ("lsi".into(), AttributeValue::S(l.into()))));
+        mem.put_item(&r)?;
+    }
+    let keep = Some(FilterExpr {
+        expression: "val = :v".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S("keep".into()))]),
+    });
+    let s1 = expr::scan_segment(&KeyScalar::String("p1".into()).encode_order_key()?, 2);
+    (sreq.table_id, sreq.limit, sreq.filter) = (ms.id, 1, keep.clone());
+    sreq.projection_expr = Some("pk, sk".into());
+    for (seg, total, want, pk, cur) in [(0, 1, None, "p0", "a"), (s1, 2, Some("k1"), "p1", "k1")] {
+        (sreq.segment, sreq.total_segments) = (seg, total);
+        let p = mem.scan(&sreq)?;
+        let exp = want.map(|s| AttributeValue::S(s.into()));
+        assert_eq!(p.items.first().map(|i| &i["sk"]), exp.as_ref());
+        assert_eq!(
+            (p.scanned_count, p.last_evaluated_key),
+            (1, Some(tkey(pk, cur)))
+        );
+    }
+    (qreq.table_id, qreq.limit, qreq.filter) = (ms.id, 1, keep);
+    qreq.index_name = Some("by_lsi".into());
+    qreq.projection_expr = sreq.projection_expr.clone();
+    qreq.key_condition
+        .expr_attr_values
+        .insert(":pk".into(), AttributeValue::S("p1".into()));
+    for (want, more) in [("k3", true), ("k4", true), ("k1", false)] {
+        let p = mem.query(&qreq)?;
+        assert_eq!(
+            p.items.first().map(|i| &i["sk"]),
+            Some(&AttributeValue::S(want.into()))
+        );
+        assert_eq!((p.scanned_count, p.last_evaluated_key.is_some()), (1, more));
+        qreq.exclusive_start_key = p.last_evaluated_key;
+    }
+    (sreq.index_name, qreq.index_name) = (Some("missing".into()), Some("missing".into()));
+    assert!(matches!(mem.scan(&sreq), Err(Error::InvalidArgument(_))));
+    assert!(matches!(mem.query(&qreq), Err(Error::InvalidArgument(_))));
+    Ok(())
 }
 
 #[test]
