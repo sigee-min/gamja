@@ -833,7 +833,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
         }
     }
 
-    async fn write_frame(&mut self, tag: u8, payload: &[u8]) {
+    pub(super) async fn write_frame(&mut self, tag: u8, payload: &[u8]) {
         let mut frame = BytesMut::with_capacity(5 + payload.len());
         frame.put_u8(tag);
         frame.put_i32((4 + payload.len()) as i32);
@@ -842,7 +842,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
         self.stream.flush().await.unwrap();
     }
 
-    async fn read_frame(&mut self) -> (u8, Vec<u8>) {
+    pub(super) async fn read_frame(&mut self) -> (u8, Vec<u8>) {
         let tag = self.stream.read_u8().await.unwrap();
         let len = self.stream.read_i32().await.unwrap() as usize;
         let mut body = vec![0u8; len - 4];
@@ -853,7 +853,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
     }
 }
 
-fn parse_error_fields(body: &[u8]) -> (String, String) {
+pub(super) fn parse_error_fields(body: &[u8]) -> (String, String) {
     let mut pos = 0;
     let mut code = String::new();
     let mut msg = String::new();
