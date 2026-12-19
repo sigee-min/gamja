@@ -13,7 +13,7 @@ use crate::{
         RdbEngine, ScanOutput, ScannedRow, projection::PlainProjection, table_eval_columns,
         transaction::StatementSession,
     },
-    expr::{EvalContext, EvalRow, eval_expr, is_truthy},
+    expr::{EvalContext, EvalRow, as_bool, eval_expr},
     sql::ast::Expr,
     storage::{
         branch_io::RangeScanSpec,
@@ -182,7 +182,7 @@ impl<'a, O: ScanOutput> RowAccumulator<'a, O> {
             outbox: self.outbox,
         };
         if let Some(pred) = self.spec.filter
-            && !is_truthy(&eval_expr(pred, &erow, &mut ctx)?)
+            && as_bool(&eval_expr(pred, &erow, &mut ctx)?)? != Some(true)
         {
             return Ok(ControlFlow::Continue(()));
         }

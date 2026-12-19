@@ -20,9 +20,9 @@ use super::{
 use crate::{
     catalog::DatabaseMeta,
     expr::{
-        EvalContext, EvalRow,
+        EvalContext, EvalRow, as_bool,
         cast::{compare_values, to_i64},
-        eval_expr, is_truthy,
+        eval_expr,
     },
     mvcc::RowLockMode,
     sql::ast::{Expr, JoinKind, OrderByItem, SelectItem, SelectStmt, TableRef},
@@ -368,7 +368,7 @@ impl RdbEngine {
                     region: &self.config.region,
                     outbox: outbox_collected,
                 };
-                if is_truthy(&eval_expr(pred, &erow, &mut ctx)?) {
+                if as_bool(&eval_expr(pred, &erow, &mut ctx)?)? == Some(true) {
                     if let (Some(dst), Some(locks)) =
                         (filtered_entries.as_mut(), rel.row_locks.as_ref())
                     {

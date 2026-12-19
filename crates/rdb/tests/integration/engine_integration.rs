@@ -530,6 +530,59 @@ mod query_and_agg {
             rows.rows.iter().map(|r| &r.values).collect::<Vec<_>>(),
             vec![&vec![I4(1), I4(99)]]
         );
+
+        // Non-boolean predicates fail with 42804; TRUE/FALSE/NULL controls keep SQL semantics.
+        h.exec_all(&s, &["INSERT INTO dup_target_t (id, v) VALUES (2, 10)", "CREATE TABLE pc (id INT PRIMARY KEY, CHECK (CASE WHEN id = 1 THEN TRUE WHEN id = 2 THEN FALSE WHEN id = 3 THEN NULL ELSE id END))"]).await;
+        for sql in [
+            "SELECT 1 WHERE 1",
+            "SELECT id FROM dup_target_t WHERE 1",
+            "SELECT a.id FROM dup_target_t a JOIN dup_target_t b ON 1",
+            "SELECT COUNT(*) FROM dup_target_t HAVING 1",
+            "UPDATE dup_target_t SET v = 0 WHERE CASE WHEN id = 1 THEN TRUE ELSE 1 END",
+            "DELETE FROM dup_target_t WHERE CASE WHEN id = 1 THEN TRUE ELSE 1 END",
+            "INSERT INTO pc VALUES (4)",
+        ] {
+            h.assert_err_state(&s, sql, RdbErrorCode::DatatypeMismatch, "42804")
+                .await;
+        }
+        assert_eq!(
+            h.err(&s, "INSERT INTO pc VALUES (2)").await.sqlstate(),
+            "23514"
+        );
+        for (sql, n) in [
+            ("SELECT 1 WHERE TRUE", 1),
+            ("SELECT 1 WHERE FALSE", 0),
+            ("SELECT 1 WHERE NULL", 0),
+            (
+                "SELECT 1 FROM dup_target_t a JOIN dup_target_t b ON TRUE",
+                4,
+            ),
+            (
+                "SELECT 1 FROM dup_target_t a JOIN dup_target_t b ON FALSE",
+                0,
+            ),
+            (
+                "SELECT 1 FROM dup_target_t a JOIN dup_target_t b ON NULL",
+                0,
+            ),
+            ("SELECT COUNT(*) FROM dup_target_t HAVING TRUE", 1),
+            ("SELECT COUNT(*) FROM dup_target_t HAVING FALSE", 0),
+            ("SELECT COUNT(*) FROM dup_target_t HAVING NULL", 0),
+            ("UPDATE dup_target_t SET v = 0 WHERE FALSE", 0),
+            ("DELETE FROM dup_target_t WHERE NULL", 0),
+            ("INSERT INTO pc VALUES (1), (3)", 0),
+        ] {
+            assert_eq!(h.rows(&s, sql).await.len(), n, "{sql}");
+        }
+        assert_eq!(
+            h.rows(&s, "SELECT id, v FROM dup_target_t ORDER BY id")
+                .await,
+            vec![vec![I4(1), I4(99)], vec![I4(2), I4(10)]]
+        );
+        assert_eq!(
+            h.rows(&s, "SELECT id FROM pc ORDER BY id").await,
+            vec![vec![I4(1)], vec![I4(3)]]
+        );
     }
 
     #[tokio::test]

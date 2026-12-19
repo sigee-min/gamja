@@ -4,9 +4,9 @@ use super::MaterializedRelation;
 use crate::{
     exec::{projection::PlainProjection, transaction::StatementSession},
     expr::{
-        BoundExprFn, EvalContext, EvalRow,
+        BoundExprFn, EvalContext, EvalRow, as_bool,
         cast::{compare_values, to_f64, to_i64},
-        eval_expr, eval_expr_joined, eval_expr_with_agg, is_truthy, resolve_column_index,
+        eval_expr, eval_expr_joined, eval_expr_with_agg, resolve_column_index,
     },
     sql::ast::{AggCall, AggFunc, Expr, OrderByItem, SelectItem, SelectStmt},
 };
@@ -292,7 +292,7 @@ pub(super) fn eval_grouped_select(
             values: group_rows.first().map_or(&[][..], |v| v.as_slice()),
         };
         if let Some(having) = &stmt.having
-            && !is_truthy(&eval_agg_expr(
+            && as_bool(&eval_agg_expr(
                 having,
                 &group_erow,
                 &rel.columns,
@@ -300,7 +300,7 @@ pub(super) fn eval_grouped_select(
                 None,
                 session,
                 &mut ctx,
-            )?)
+            )?)? != Some(true)
         {
             continue;
         }
