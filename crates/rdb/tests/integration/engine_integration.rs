@@ -2534,3 +2534,189 @@ async fn ordinal_order_by_and_group_by_bind_expanded_projection() {
         assert_eq!(got, eq, "nulls equiv: {sql} vs {equiv_sql}");
     }
 }
+
+#[tokio::test]
+async fn rename_table_preserves_foreign_key_targets_across_reuse_and_reopen() {
+    use contracts::table::{AttributeValue, PutItemReq, platform_specs::rdb_platform_table_specs};
+    use rdb::catalog::codec::{CatalogRecord, encode_catalog_record};
+    use std::collections::BTreeMap;
+
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // Setup: public.parent (id=1), public.child -> public.parent,
+    // self-referencing public.tree (id=1), alt.parent (id=10) + alt.child -> alt.parent,
+    // and cross-schema alt.cross_child -> public.parent.
+    for sql in [
+        "CREATE TABLE parent (id INT PRIMARY KEY)",
+        "INSERT INTO parent (id) VALUES (1)",
+        "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent(id))",
+        "INSERT INTO child (id, pid) VALUES (1, 1)",
+        "CREATE TABLE tree (id INT PRIMARY KEY, parent_id INT REFERENCES tree(id))",
+        "INSERT INTO tree (id, parent_id) VALUES (1, NULL)",
+        "CREATE SCHEMA alt",
+        "CREATE TABLE alt.parent (id INT PRIMARY KEY)",
+        "INSERT INTO alt.parent (id) VALUES (10)",
+        "CREATE TABLE alt.child (id INT PRIMARY KEY, pid INT REFERENCES alt.parent(id))",
+        "CREATE TABLE alt.cross_child (id INT PRIMARY KEY, pid INT REFERENCES public.parent(id))",
+        "CREATE TABLE conflict_dst (id INT PRIMARY KEY)",
+    ] {
+        h.exec(&s, sql).await;
+    }
+
+    // Rename both public.parent and self-referencing public.tree.
+    h.exec(&s, "ALTER TABLE parent RENAME TO renamed").await;
+    h.exec(&s, "ALTER TABLE tree RENAME TO tree_v2").await;
+
+    // Immediately after rename: valid key succeeds, missing key fails 23503.
+    for (ok_sql, bad_sql) in [
+        (
+            "INSERT INTO child (id, pid) VALUES (2, 1)",
+            "INSERT INTO child (id, pid) VALUES (3, 999)",
+        ),
+        (
+            "INSERT INTO tree_v2 (id, parent_id) VALUES (2, 1)",
+            "INSERT INTO tree_v2 (id, parent_id) VALUES (3, 999)",
+        ),
+        (
+            "INSERT INTO alt.child (id, pid) VALUES (1, 10)",
+            "INSERT INTO alt.child (id, pid) VALUES (2, 1)",
+        ),
+        (
+            "INSERT INTO alt.cross_child (id, pid) VALUES (1, 1)",
+            "INSERT INTO alt.cross_child (id, pid) VALUES (2, 999)",
+        ),
+    ] {
+        h.exec(&s, ok_sql).await;
+        let e = h.err(&s, bad_sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::ForeignKeyViolation, "23503"),
+            "{bad_sql}"
+        );
+    }
+
+    // Recreate old names with disjoint keys only (2 and 50).
+    for sql in [
+        "CREATE TABLE parent (id INT PRIMARY KEY)",
+        "INSERT INTO parent (id) VALUES (2)",
+        "CREATE TABLE tree (id INT PRIMARY KEY)",
+        "INSERT INTO tree (id) VALUES (50)",
+    ] {
+        h.exec(&s, sql).await;
+    }
+
+    // Both before and after reopen, old names must NOT hijack FK enforcement.
+    async fn assert_fk_targets(h: &RdbHarness, s: &RdbSessionContext, base_id: i32) {
+        for (ok_sql, bad_sql) in [
+            (
+                format!("INSERT INTO child (id, pid) VALUES ({base_id}, 1)"),
+                format!("INSERT INTO child (id, pid) VALUES ({}, 2)", base_id + 1),
+            ),
+            (
+                format!("INSERT INTO tree_v2 (id, parent_id) VALUES ({base_id}, 1)"),
+                format!(
+                    "INSERT INTO tree_v2 (id, parent_id) VALUES ({}, 50)",
+                    base_id + 1
+                ),
+            ),
+            (
+                format!("INSERT INTO alt.cross_child (id, pid) VALUES ({base_id}, 1)"),
+                format!(
+                    "INSERT INTO alt.cross_child (id, pid) VALUES ({}, 2)",
+                    base_id + 1
+                ),
+            ),
+            (
+                format!("INSERT INTO alt.child (id, pid) VALUES ({base_id}, 10)"),
+                format!(
+                    "INSERT INTO alt.child (id, pid) VALUES ({}, 2)",
+                    base_id + 1
+                ),
+            ),
+        ] {
+            h.exec(s, &ok_sql).await;
+            let e = h.err(s, &bad_sql).await;
+            assert_eq!(
+                (e.code, e.sqlstate()),
+                (RdbErrorCode::ForeignKeyViolation, "23503"),
+                "{bad_sql}"
+            );
+        }
+    }
+    assert_fk_targets(&h, &s, 10).await;
+
+    // Destination collision leaves both name bindings and constraints intact.
+    assert_eq!(
+        h.err(&s, "ALTER TABLE renamed RENAME TO conflict_dst")
+            .await
+            .code,
+        RdbErrorCode::DuplicateTable
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM renamed").await.rows[0].values,
+        vec![I4(1)]
+    );
+
+    // Simulate a failed conditional write (stale cached payload vs underlying row).
+    let db = h
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap();
+    let expected_ver = {
+        let mut bumped = h
+            .engine
+            .catalog()
+            .get_table(db.db_id, "public", "renamed")
+            .unwrap()
+            .unwrap();
+        bumped.schema_version = bumped.schema_version.saturating_add(10);
+        let expected_ver = bumped.schema_version;
+        let platform = crate::support::new_platform_client(&h.store, &h.slab);
+        let tables_tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[3];
+        let payload = encode_catalog_record(&CatalogRecord::Table(bumped)).unwrap();
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(db.db_id.to_string()));
+        item.insert(
+            "table_key".into(),
+            AttributeValue::S("public.renamed".into()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tables_tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+        expected_ver
+    };
+    let cas_err = h.err(&s, "ALTER TABLE renamed RENAME TO renamed_cas").await;
+    assert_eq!(
+        (cas_err.code, cas_err.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+
+    // Reopen and verify persistence of renamed FK targets and intact CAS failure state.
+    let h = h.reopen();
+    assert_fk_targets(&h, &s, 20).await;
+    assert_eq!(
+        h.err(&s, "SELECT id FROM renamed_cas").await.code,
+        RdbErrorCode::UndefinedTable
+    );
+    let persisted = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "renamed")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.schema_version, expected_ver);
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM conflict_dst").await.rows.len(),
+        0
+    );
+}

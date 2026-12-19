@@ -6,8 +6,11 @@ use super::{
     decode_item_record, normalize_ident,
 };
 use contracts::{
-    rdb::{RdbError, RdbErrorCode, RdbResult},
-    table::{AttributeValue, ConditionExpr, TransactWriteAction, TransactWriteReq},
+    rdb::{RdbError, RdbResult},
+    table::{
+        AttributeValue, ConditionExpr, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
+        TransactWriteReq,
+    },
 };
 use model::Error;
 use std::collections::BTreeMap;
@@ -188,60 +191,6 @@ impl RdbCatalog {
         Ok(())
     }
 
-    pub fn rename_table(
-        &self,
-        cluster_id: &str,
-        expected: &TableMeta,
-        renamed: &TableMeta,
-    ) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
-        let old_s = expected.schema_name.to_ascii_lowercase();
-        let old_t = expected.name.to_ascii_lowercase();
-        let new_s = renamed.schema_name.to_ascii_lowercase();
-        let new_t = renamed.name.to_ascii_lowercase();
-        if expected.db_id != renamed.db_id || expected.table_oid != renamed.table_oid {
-            return Err(RdbError::internal("table rename changed table identity"));
-        }
-        if old_s == new_s && old_t == new_t {
-            return Err(RdbError::new(
-                RdbErrorCode::DuplicateTable,
-                format!(
-                    "relation \"{}.{}\" already exists",
-                    renamed.schema_name, renamed.name
-                ),
-            ));
-        }
-        let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let delete_old = TransactWriteAction::Delete {
-            table_id: tables.tables,
-            key: super::publication::key(
-                &expected.db_id.to_string(),
-                Some(&format!("{old_s}.{old_t}")),
-            ),
-            condition: Some(payload_eq_condition(old_payload)),
-        };
-        let put_new = TransactWriteAction::Put {
-            table_id: tables.tables,
-            item: build_table_item(renamed)?,
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(db_id)".into(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
-        };
-        self.client
-            .tables()
-            .transact_write(&TransactWriteReq::untokenized(vec![delete_old, put_new]))
-            .map_err(RdbError::from_model_error)?;
-        let epoch = self.bump_epoch(cluster_id)?;
-        self.db_cluster_cache
-            .insert(renamed.db_id, normalize_ident(cluster_id, "default"));
-        self.table_cache
-            .insert((epoch, renamed.db_id, new_s, new_t), renamed.clone());
-        Ok(())
-    }
-
     pub fn delete_table(
         &self,
         cluster_id: &str,
@@ -272,27 +221,78 @@ impl RdbCatalog {
     pub(crate) fn update_table_with_dependents(
         &self,
         cluster_id: &str,
-        tables_to_update: &[(TableMeta, TableMeta)],
+        primary: (&TableMeta, &TableMeta),
+        dependent_tables: &[(TableMeta, TableMeta)],
         indexes_to_update: &[(IndexMeta, IndexMeta)],
     ) -> RdbResult<()> {
+        let (expected, updated) = primary;
+        let old_s = expected.schema_name.to_ascii_lowercase();
+        let old_t = expected.name.to_ascii_lowercase();
+        let new_s = updated.schema_name.to_ascii_lowercase();
+        let new_t = updated.name.to_ascii_lowercase();
+        if expected.db_id != updated.db_id || expected.table_oid != updated.table_oid {
+            return Err(RdbError::internal("table update changed table identity"));
+        }
+        let is_rename = old_s != new_s || old_t != new_t;
+        let total_writes =
+            (if is_rename { 2 } else { 1 }) + dependent_tables.len() + indexes_to_update.len();
+        if total_writes > MAX_TRANSACT_WRITE_ITEMS {
+            return Err(RdbError::feature_not_supported(format!(
+                "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
+            )));
+        }
         let tables = self.ensure_tables()?;
-        let mut actions = Vec::with_capacity(tables_to_update.len() + indexes_to_update.len());
-        for (expected, updated) in tables_to_update {
-            let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
-                .map_err(RdbError::from_model_error)?;
+        let mut actions = Vec::with_capacity(total_writes);
+        let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
+            .map_err(RdbError::from_model_error)?;
+        if is_rename {
+            actions.push(TransactWriteAction::Delete {
+                table_id: tables.tables,
+                key: super::publication::key(
+                    &expected.db_id.to_string(),
+                    Some(&format!("{old_s}.{old_t}")),
+                ),
+                condition: Some(payload_eq_condition(old_payload)),
+            });
+            actions.push(TransactWriteAction::Put {
+                table_id: tables.tables,
+                item: build_table_item(updated)?,
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(db_id)".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                }),
+            });
+        } else {
             actions.push(TransactWriteAction::Put {
                 table_id: tables.tables,
                 item: build_table_item(updated)?,
                 condition: Some(payload_eq_condition(old_payload)),
             });
         }
-        for (expected, updated) in indexes_to_update {
-            let old_payload = encode_catalog_record(&CatalogRecord::Index(expected.clone()))
+        for (dep_expected, dep_updated) in dependent_tables {
+            if dep_expected.db_id != dep_updated.db_id
+                || dep_expected.table_oid != dep_updated.table_oid
+            {
+                return Err(RdbError::internal(
+                    "dependent table update changed table identity",
+                ));
+            }
+            let dep_payload = encode_catalog_record(&CatalogRecord::Table(dep_expected.clone()))
+                .map_err(RdbError::from_model_error)?;
+            actions.push(TransactWriteAction::Put {
+                table_id: tables.tables,
+                item: build_table_item(dep_updated)?,
+                condition: Some(payload_eq_condition(dep_payload)),
+            });
+        }
+        for (ix_expected, ix_updated) in indexes_to_update {
+            let ix_payload = encode_catalog_record(&CatalogRecord::Index(ix_expected.clone()))
                 .map_err(RdbError::from_model_error)?;
             actions.push(TransactWriteAction::Put {
                 table_id: tables.indexes,
-                item: build_index_item(updated)?,
-                condition: Some(payload_eq_condition(old_payload)),
+                item: build_index_item(ix_updated)?,
+                condition: Some(payload_eq_condition(ix_payload)),
             });
         }
         self.client
@@ -301,12 +301,12 @@ impl RdbCatalog {
             .map_err(RdbError::from_model_error)?;
         let epoch = self.bump_epoch(cluster_id)?;
         let cid = normalize_ident(cluster_id, "default");
-        for (_, updated) in tables_to_update {
-            self.db_cluster_cache.insert(updated.db_id, cid.clone());
-            let s = updated.schema_name.to_ascii_lowercase();
-            let t = updated.name.to_ascii_lowercase();
+        for meta in std::iter::once(updated).chain(dependent_tables.iter().map(|(_, u)| u)) {
+            self.db_cluster_cache.insert(meta.db_id, cid.clone());
+            let s = meta.schema_name.to_ascii_lowercase();
+            let t = meta.name.to_ascii_lowercase();
             self.table_cache
-                .insert((epoch, updated.db_id, s, t), updated.clone());
+                .insert((epoch, meta.db_id, s, t), meta.clone());
         }
         Ok(())
     }
