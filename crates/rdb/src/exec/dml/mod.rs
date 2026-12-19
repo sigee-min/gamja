@@ -357,9 +357,7 @@ impl RdbEngine {
                     provided[col_idx] = true;
                 }
                 for (idx, col) in dctx.tbl.columns.iter().enumerate() {
-                    if !provided[idx]
-                        || (values[idx].is_null() && (col.is_serial || col.is_identity))
-                    {
+                    if !provided[idx] {
                         if col.is_serial || col.is_identity {
                             let seq = self.next_sequence_value(dctx, idx as u16)?;
                             values[idx] = cast_value(&RdbValue::Int8(seq), &col.col_type)?;
