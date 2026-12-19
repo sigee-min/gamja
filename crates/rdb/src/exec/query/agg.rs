@@ -1,6 +1,6 @@
 //! Projection, `GROUP BY`, `HAVING`, and aggregate evaluation (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
 
-use super::{MaterializedRelation, SelectExecCtx, default_expr_name};
+use super::MaterializedRelation;
 use crate::{
     exec::projection::PlainProjection,
     expr::{
@@ -8,25 +8,38 @@ use crate::{
         cast::{compare_values, to_f64, to_i64},
         eval_expr, eval_expr_with_agg, is_truthy,
     },
-    sql::ast::{Expr, SelectItem, SelectStmt},
+    sql::ast::{Expr, OrderByItem, SelectItem, SelectStmt},
 };
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue,
 };
 use std::cmp::Ordering;
 
-pub(super) type SortCarrier = Option<(Vec<(Option<String>, String)>, Vec<Vec<RdbValue>>)>;
+pub(super) type OrderKeys = Vec<Vec<RdbValue>>;
+
+#[derive(Clone, Copy)]
+struct GroupInput<'a> {
+    columns: &'a [(Option<String>, String)],
+    rows: &'a [&'a Vec<RdbValue>],
+}
 
 pub(super) fn eval_plain_select(
     stmt: &SelectStmt,
     rel: &MaterializedRelation,
+    eval_order_by: bool,
     session: &crate::exec::transaction::StatementSession<'_>,
     params: &[RdbValue],
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
-) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, SortCarrier)> {
+) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
     let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types);
+    let combined_cols = eval_order_by.then(|| {
+        let mut cols = rel.columns.clone();
+        cols.extend(projection.columns.iter().map(|c| (None, c.name.clone())));
+        cols
+    });
     let mut out_rows = Vec::with_capacity(rel.rows.len());
+    let mut order_keys = Vec::with_capacity(if eval_order_by { rel.rows.len() } else { 0 });
     let mut ctx = EvalContext {
         session,
         params,
@@ -44,14 +57,27 @@ pub(super) fn eval_plain_select(
         if let Some(columns) = projection.inferred_columns(&projected) {
             projection.columns = columns;
         }
+        if let Some(cols) = combined_cols.as_deref() {
+            let mut combined_vals = Vec::with_capacity(row.len() + projected.len());
+            combined_vals.extend_from_slice(row);
+            combined_vals.extend_from_slice(&projected);
+            let sort_erow = EvalRow {
+                columns: cols,
+                values: &combined_vals,
+            };
+            order_keys.push(eval_order_keys(
+                &stmt.order_by,
+                &sort_erow,
+                None,
+                session,
+                params,
+                region,
+            )?);
+        }
         out_rows.push(projected);
     }
 
-    Ok((
-        projection.columns,
-        out_rows,
-        Some((rel.columns.clone(), rel.rows.clone())),
-    ))
+    Ok((projection.columns, out_rows, order_keys))
 }
 
 pub(super) fn eval_grouped_select(
@@ -61,7 +87,7 @@ pub(super) fn eval_grouped_select(
     params: &[RdbValue],
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
-) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, SortCarrier)> {
+) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
     let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
     for row in &rel.rows {
         session.check_timeout()?;
@@ -95,17 +121,36 @@ pub(super) fn eval_grouped_select(
         .iter()
         .map(|item| match item {
             SelectItem::Expr { expr, alias } => RdbColumnMeta::simple(
-                alias.clone().unwrap_or_else(|| default_expr_name(expr)),
+                alias
+                    .clone()
+                    .unwrap_or_else(|| super::default_expr_name(expr)),
                 RdbColumnType::Text,
                 true,
             ),
             _ => RdbColumnMeta::simple("?", RdbColumnType::Text, true),
         })
         .collect();
+    let out_col_names: Vec<(Option<String>, String)> = if stmt.order_by.is_empty() {
+        Vec::new()
+    } else {
+        out_cols.iter().map(|c| (None, c.name.clone())).collect()
+    };
 
     let mut out_rows = Vec::new();
+    let mut order_keys = Vec::with_capacity(if stmt.order_by.is_empty() {
+        0
+    } else {
+        groups.len()
+    });
     for (_, group_rows) in &groups {
         session.check_timeout()?;
+        let group_erow = EvalRow {
+            columns: &rel.columns,
+            values: group_rows
+                .first()
+                .copied()
+                .map_or(&[][..], |v| v.as_slice()),
+        };
         let mut ctx = EvalContext {
             session,
             params,
@@ -115,6 +160,7 @@ pub(super) fn eval_grouped_select(
         if let Some(having) = &stmt.having
             && !is_truthy(&eval_agg_expr(
                 having,
+                &group_erow,
                 &rel.columns,
                 group_rows,
                 session,
@@ -126,7 +172,14 @@ pub(super) fn eval_grouped_select(
         let mut projected = Vec::with_capacity(stmt.projection.len());
         for (idx, item) in stmt.projection.iter().enumerate() {
             if let SelectItem::Expr { expr, .. } = item {
-                let val = eval_agg_expr(expr, &rel.columns, group_rows, session, &mut ctx)?;
+                let val = eval_agg_expr(
+                    expr,
+                    &group_erow,
+                    &rel.columns,
+                    group_rows,
+                    session,
+                    &mut ctx,
+                )?;
                 if !val.is_null() {
                     let ty = val.inferred_type();
                     out_cols[idx].type_oid = ty.pg_type_oid();
@@ -135,29 +188,42 @@ pub(super) fn eval_grouped_select(
                 projected.push(val);
             }
         }
+        if !stmt.order_by.is_empty() {
+            // Expose only projected output columns/aliases for non-aggregate ORDER BY
+            // references, while aggregate arguments still read surviving group rows.
+            let sort_erow = EvalRow {
+                columns: &out_col_names,
+                values: &projected,
+            };
+            order_keys.push(eval_order_keys(
+                &stmt.order_by,
+                &sort_erow,
+                Some(GroupInput {
+                    columns: &rel.columns,
+                    rows: group_rows,
+                }),
+                session,
+                params,
+                region,
+            )?);
+        }
         out_rows.push(projected);
     }
 
-    Ok((out_cols, out_rows, None))
+    Ok((out_cols, out_rows, order_keys))
 }
 
 fn eval_agg_expr(
     expr: &Expr,
+    outer_erow: &EvalRow<'_>,
     columns: &[(Option<String>, String)],
     group_rows: &[&Vec<RdbValue>],
     session: &crate::exec::transaction::StatementSession<'_>,
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<RdbValue> {
-    let erow = EvalRow {
-        columns,
-        values: group_rows
-            .first()
-            .copied()
-            .map_or(&[][..], |v| v.as_slice()),
-    };
     eval_expr_with_agg(
         expr,
-        &erow,
+        outer_erow,
         ctx,
         &mut |schema, name, args, star, distinct, ctx| {
             if schema.is_some() {
@@ -266,7 +332,14 @@ fn eval_agg_expr(
     )
 }
 
-pub(super) fn select_item_has_agg(item: &SelectItem) -> bool {
+pub(super) fn stmt_has_agg(stmt: &SelectStmt) -> bool {
+    !stmt.group_by.is_empty()
+        || stmt.having.is_some()
+        || stmt.projection.iter().any(select_item_has_agg)
+        || stmt.order_by.iter().any(|item| expr_has_agg(&item.expr))
+}
+
+fn select_item_has_agg(item: &SelectItem) -> bool {
     match item {
         SelectItem::Expr { expr, .. } => expr_has_agg(expr),
         _ => false,
@@ -306,47 +379,51 @@ fn expr_has_agg(expr: &Expr) -> bool {
     }
 }
 
-pub(super) type SortSourceRows = (Vec<(Option<String>, String)>, Vec<Vec<RdbValue>>);
+fn eval_order_keys(
+    order_by: &[OrderByItem],
+    outer_erow: &EvalRow<'_>,
+    group: Option<GroupInput<'_>>,
+    session: &crate::exec::transaction::StatementSession<'_>,
+    params: &[RdbValue],
+    region: &str,
+) -> RdbResult<Vec<RdbValue>> {
+    let mut keys = Vec::with_capacity(order_by.len());
+    let mut dummy_outbox = Vec::new();
+    for item in order_by {
+        let mut ctx = EvalContext {
+            session,
+            params,
+            region,
+            outbox: &mut dummy_outbox,
+        };
+        let val = match group {
+            Some(group) => eval_agg_expr(
+                &item.expr,
+                outer_erow,
+                group.columns,
+                group.rows,
+                session,
+                &mut ctx,
+            )?,
+            None => eval_expr(&item.expr, outer_erow, &mut ctx)?,
+        };
+        keys.push(val);
+    }
+    Ok(keys)
+}
 
 pub(super) fn sort_projected_rows(
-    sctx: &SelectExecCtx<'_>,
-    proj_cols: &[RdbColumnMeta],
+    order_by: &[OrderByItem],
     proj_rows: Vec<Vec<RdbValue>>,
-    sort_rows: Option<&SortSourceRows>,
-    region: &str,
-) -> RdbResult<Vec<Vec<RdbValue>>> {
-    let mut order_keys: Vec<Vec<RdbValue>> = Vec::with_capacity(proj_rows.len());
-    let out_col_names: Vec<(Option<String>, String)> =
-        proj_cols.iter().map(|c| (None, c.name.clone())).collect();
-    for (idx, row) in proj_rows.iter().enumerate() {
-        sctx.session.check_timeout()?;
-        let mut combined_cols =
-            sort_rows.map_or_else(|| out_col_names.clone(), |(sc, _)| sc.clone());
-        let mut combined_vals = sort_rows.map_or_else(|| row.clone(), |(_, sr)| sr[idx].clone());
-        combined_cols.extend(out_col_names.iter().cloned());
-        combined_vals.extend(row.iter().cloned());
-        let erow = EvalRow {
-            columns: &combined_cols,
-            values: &combined_vals,
-        };
-        let mut keys = Vec::with_capacity(sctx.stmt.order_by.len());
-        let mut dummy_outbox = Vec::new();
-        for item in &sctx.stmt.order_by {
-            let mut ctx = EvalContext {
-                session: sctx.session,
-                params: sctx.params,
-                region,
-                outbox: &mut dummy_outbox,
-            };
-            keys.push(eval_expr(&item.expr, &erow, &mut ctx)?);
-        }
-        order_keys.push(keys);
-    }
-    let mut perm: Vec<usize> = (0..proj_rows.len()).collect();
-    perm.sort_by(|&a, &b| {
-        for (i, item) in sctx.stmt.order_by.iter().enumerate() {
-            let va = &order_keys[a][i];
-            let vb = &order_keys[b][i];
+    order_keys: OrderKeys,
+) -> Vec<Vec<RdbValue>> {
+    debug_assert_eq!(proj_rows.len(), order_keys.len());
+    let mut keyed: Vec<(Vec<RdbValue>, Vec<RdbValue>)> =
+        proj_rows.into_iter().zip(order_keys).collect();
+    keyed.sort_by(|(_, ka), (_, kb)| {
+        for (i, item) in order_by.iter().enumerate() {
+            let va = &ka[i];
+            let vb = &kb[i];
             let ord = match (va.is_null(), vb.is_null()) {
                 (true, true) => Ordering::Equal,
                 (true, false) => {
@@ -374,5 +451,5 @@ pub(super) fn sort_projected_rows(
         }
         Ordering::Equal
     });
-    Ok(perm.iter().map(|&i| proj_rows[i].clone()).collect())
+    keyed.into_iter().map(|(row, _)| row).collect()
 }
