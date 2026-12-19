@@ -16,12 +16,13 @@ pub(crate) use scan::ParentKeyLookup;
 
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
+    expr::resolve_column_index,
     sql::ast::{BinaryOp, Expr, OrderByItem, SelectItem},
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
 use analyze::{
     ColBounds, build_key_range, collect_all_eq, extract_column_bounds, flatten_and,
-    resolve_index_col_indices, resolve_lhs_col, resolve_rhs_col, try_plan_vector_topk,
+    resolve_index_col_indices, resolve_lhs_col, resolve_table_col, try_plan_vector_topk,
 };
 use contracts::rdb::{RdbColumnType, RdbResult, RdbSessionContext, RdbValue};
 use keyset::{ByteRange, extract_pk_tuple_bounds};
@@ -282,6 +283,12 @@ pub(crate) fn plan_join_lookup(
     let mut conjuncts = Vec::new();
     flatten_and(on, &mut conjuncts);
 
+    let rhs_col = |qualifier: Option<&str>, name: &str| {
+        if resolve_column_index(lhs_columns, qualifier, name).is_some() {
+            return None;
+        }
+        resolve_table_col(rhs_tbl, Some(rhs_alias), qualifier, name)
+    };
     let mut eq_map: BTreeMap<usize, usize> = BTreeMap::new();
     for expr in conjuncts {
         let Expr::Binary {
@@ -307,13 +314,13 @@ pub(crate) fn plan_join_lookup(
         };
         if let (Some(l_idx), Some(r_idx)) = (
             resolve_lhs_col(lhs_columns, lt.as_deref(), ln),
-            resolve_rhs_col(rhs_tbl, rhs_alias, rt.as_deref(), rn),
+            rhs_col(rt.as_deref(), rn),
         ) {
             if is_order_pushdown_type(&rhs_tbl.columns[r_idx].col_type) {
                 eq_map.entry(r_idx).or_insert(l_idx);
             }
         } else if let (Some(r_idx), Some(l_idx)) = (
-            resolve_rhs_col(rhs_tbl, rhs_alias, lt.as_deref(), ln),
+            rhs_col(lt.as_deref(), ln),
             resolve_lhs_col(lhs_columns, rt.as_deref(), rn),
         ) && is_order_pushdown_type(&rhs_tbl.columns[r_idx].col_type)
         {
@@ -365,4 +372,101 @@ pub(crate) fn plan_join_lookup(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        catalog::{ColumnDef, IndexMeta, IndexMethod, TableMeta},
+        sql::parse_expr_str,
+    };
+
+    fn col(name: &str, is_pk: bool) -> ColumnDef {
+        ColumnDef {
+            name: name.into(),
+            col_type: RdbColumnType::Int4,
+            nullable: !is_pk,
+            default_sql: None,
+            is_serial: false,
+            is_identity: false,
+            is_primary_key: is_pk,
+            is_unique: is_pk,
+        }
+    }
+
+    #[test]
+    fn plan_join_lookup_respects_rhs_alias_and_lhs_shadowing() {
+        let tbl = TableMeta {
+            table_oid: 1,
+            db_id: 1,
+            schema_name: "public".into(),
+            name: "t".into(),
+            owner: "postgres".into(),
+            columns: vec![col("id", true), col("val", false)],
+            constraints: vec![],
+            primary_key_cols: vec![0],
+            schema_version: 1,
+            created_at_ms: 0,
+        };
+        let sec_idx = IndexMeta {
+            index_oid: 2,
+            db_id: 1,
+            schema_name: "public".into(),
+            table_oid: 1,
+            table_name: "t".into(),
+            name: "idx_t_val".into(),
+            unique: false,
+            method: IndexMethod::BTree,
+            columns: vec!["val".into()],
+            vector_op_class: None,
+            created_at_ms: 0,
+        };
+        let t_lhs = vec![
+            (Some("t".into()), "id".into()),
+            (Some("t".into()), "val".into()),
+        ];
+        let a_lhs = vec![
+            (Some("a".into()), "id".into()),
+            (Some("a".into()), "val".into()),
+        ];
+        let dup_lhs = vec![
+            (Some("t".into()), "id".into()),
+            (Some("u".into()), "id".into()),
+            (Some("t".into()), "val".into()),
+        ];
+
+        for (lhs, rhs_alias, on_sql, expected) in [
+            (&t_lhs, "b", "t.val = t.id", None),
+            (&t_lhs, "b", "t.val = t.id AND b.id <> t.id", None),
+            (&t_lhs, "b", "t.val = id", None),
+            (&dup_lhs, "b", "t.val = id", None),
+            (&t_lhs, "t", "t.val = t.id", None),
+            (&t_lhs, "b", "t.id = t.val", None),
+            (&t_lhs, "b", "t.val = b.id", Some("pk")),
+            (&t_lhs, "b", "b.id = t.val", Some("pk")),
+            (&t_lhs, "b", "T.val = B.id", Some("pk")),
+            (&t_lhs, "b", "t.val = b.id AND b.id <> t.id", Some("pk")),
+            (&a_lhs, "t", "a.val = t.id", Some("pk")),
+            (&t_lhs, "b", "t.id = b.val", Some("idx")),
+            (&t_lhs, "b", "t.id = b.val AND b.id <> t.id", Some("idx")),
+        ] {
+            let on = parse_expr_str(on_sql).expect("valid ON expression");
+            let plan = plan_join_lookup(
+                lhs,
+                &tbl,
+                rhs_alias,
+                std::slice::from_ref(&sec_idx),
+                Some(&on),
+            );
+            let kind = plan.as_ref().map(|p| match p {
+                JoinLookupPlan::Pk { .. } => "pk",
+                JoinLookupPlan::BTreeIndex { index_oid, .. } => {
+                    assert_eq!(*index_oid, 2);
+                    "idx"
+                }
+            });
+            assert_eq!(kind, expected, "alias={rhs_alias} on={on_sql}");
+        }
+    }
 }

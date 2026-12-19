@@ -1765,3 +1765,117 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
         .await;
     assert_eq!(rows.rows[0].values, vec![I4(9), t("fresh")]);
 }
+
+#[tokio::test]
+async fn join_lookup_respects_rhs_alias_and_shadowing() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(&s, "CREATE TABLE t (id INT PRIMARY KEY, val INT)")
+        .await;
+    h.exec(&s, "INSERT INTO t VALUES (1, 1), (2, 2)").await;
+
+    let pairs = |res: contracts::rdb::RdbQueryResult| -> Vec<(i32, i32)> {
+        let mut out: Vec<(i32, i32)> = res
+            .rows
+            .into_iter()
+            .map(|r| match (r.values[0].clone(), r.values[1].clone()) {
+                (I4(l), I4(r)) => (l, r),
+                other => panic!("unexpected pair: {other:?}"),
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+
+    let all_four = vec![(1, 1), (1, 2), (2, 1), (2, 2)];
+    let off_diag = vec![(1, 2), (2, 1)];
+    let diag = vec![(1, 1), (2, 2)];
+    for (label, sql, equiv_sql, expected) in [
+        (
+            "issue query 1 (both left)",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = t.id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.val = a.id"),
+            all_four.clone(),
+        ),
+        (
+            "issue query 2 (both left + residual)",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = t.id AND b.id <> t.id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.val = a.id AND b.id <> a.id"),
+            off_diag,
+        ),
+        (
+            "aliased rhs pk lookup",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = b.id",
+            None,
+            diag.clone(),
+        ),
+        (
+            "aliased rhs pk lookup + residual",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = b.id AND b.id <> t.id",
+            None,
+            vec![],
+        ),
+        (
+            "unaliased rhs pk lookup",
+            "SELECT a.id, t.id FROM t AS a JOIN t ON a.val = t.id",
+            None,
+            diag,
+        ),
+        (
+            "unqualified shadowed column",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.val = a.id"),
+            all_four,
+        ),
+        (
+            "unaliased self-join shadowed",
+            "SELECT t.id, t.id FROM t JOIN t ON t.val = t.id",
+            Some("SELECT a.id, a.id FROM t AS a JOIN t AS b ON a.val = a.id"),
+            vec![(1, 1), (1, 1), (2, 2), (2, 2)],
+        ),
+    ] {
+        let got = pairs(h.exec(&s, sql).await);
+        assert_eq!(got, expected, "{label}: {sql}");
+        if let Some(eq_sql) = equiv_sql {
+            let eq_got = pairs(h.exec(&s, eq_sql).await);
+            assert_eq!(got, eq_got, "{label}: mismatch vs equivalent {eq_sql}");
+        }
+    }
+
+    // Secondary index lookup and residual filtering with duplicate val.
+    h.exec(&s, "CREATE INDEX idx_t_val ON t (val)").await;
+    h.exec(&s, "INSERT INTO t VALUES (3, 1)").await;
+    for (label, sql, equiv_sql, expected) in [
+        (
+            "secondary index lookup",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = b.val",
+            None,
+            vec![(1, 1), (1, 3), (2, 2)],
+        ),
+        (
+            "secondary index lookup + residual",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = b.val AND b.id <> t.id",
+            None,
+            vec![(1, 3)],
+        ),
+        (
+            "secondary index hidden alias",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = t.val",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = a.val"),
+            vec![(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)],
+        ),
+        (
+            "secondary index hidden alias + residual",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = t.val AND b.id <> t.id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = a.val AND b.id <> a.id"),
+            vec![(1, 2), (1, 3), (2, 1), (2, 3)],
+        ),
+    ] {
+        let got = pairs(h.exec(&s, sql).await);
+        assert_eq!(got, expected, "{label}: {sql}");
+        if let Some(eq_sql) = equiv_sql {
+            let eq_got = pairs(h.exec(&s, eq_sql).await);
+            assert_eq!(got, eq_got, "{label}: mismatch vs equivalent {eq_sql}");
+        }
+    }
+}
