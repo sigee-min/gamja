@@ -622,7 +622,10 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         (text_resp.error_sqlstate, text_resp.tags),
         (None, vec!["COPY 4".to_owned()])
     );
-    assert_eq!(text_out.matches("x,y,z\n").count(), 2, "{text_out:?}");
+    assert_eq!(
+        text_out, "x\\,y,z\nx,y\\,z\na\"b,l1\\nl2\n\\\\N,\\N\n",
+        "text mode must escape delimiters, newlines, and backslashes"
+    );
     assert!(
         !text_out.contains("\"x,y\""),
         "text mode must not quote: {text_out:?}"
