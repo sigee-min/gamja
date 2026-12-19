@@ -13,8 +13,75 @@ use crate::{
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue,
 };
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry, hash_map::RandomState};
+use std::hash::{BuildHasher, Hash, Hasher};
+
+/// Collision-safe open-addressed index mapping key hashes to stable row/group positions.
+pub(super) struct KeyIndex {
+    hasher: RandomState,
+    slots: Vec<(u64, usize)>,
+    len: usize,
+}
+
+impl KeyIndex {
+    pub(super) fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    pub(super) fn hash<'a>(&self, vals: impl ExactSizeIterator<Item = &'a RdbValue>) -> u64 {
+        let mut h = self.hasher.build_hasher();
+        vals.len().hash(&mut h);
+        for v in vals {
+            v.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    pub(super) fn probe(
+        &mut self,
+        hash: u64,
+        mut matches: impl FnMut(usize) -> bool,
+    ) -> Result<usize, usize> {
+        if self.len * 2 >= self.slots.len() {
+            let cap = (self.slots.len() * 2).max(16);
+            let mut grown = vec![(0, usize::MAX); cap];
+            let mask = cap - 1;
+            for &(h, idx) in &self.slots {
+                if idx != usize::MAX {
+                    let mut s = (h as usize) & mask;
+                    while grown[s].1 != usize::MAX {
+                        s = (s + 1) & mask;
+                    }
+                    grown[s] = (h, idx);
+                }
+            }
+            self.slots = grown;
+        }
+        let mask = self.slots.len() - 1;
+        let mut s = (hash as usize) & mask;
+        loop {
+            let (h, idx) = self.slots[s];
+            if idx == usize::MAX {
+                return Err(s);
+            }
+            if h == hash && matches(idx) {
+                return Ok(idx);
+            }
+            s = (s + 1) & mask;
+        }
+    }
+
+    pub(super) fn insert(&mut self, slot: usize, hash: u64, idx: usize) {
+        self.slots[slot] = (hash, idx);
+        self.len += 1;
+    }
+}
 
 pub(super) type OrderKeys = Vec<Vec<RdbValue>>;
 
@@ -145,6 +212,13 @@ pub(super) fn eval_grouped_select(
                 Some(idx) => proj[idx],
                 None => GroupExpr::Expr(ge),
             };
+            let key = match key {
+                GroupExpr::Expr(Expr::Column { table, name }) => {
+                    resolve_column_index(&rel.columns, table.as_deref(), name)
+                        .map_or(key, GroupExpr::Column)
+                }
+                other => other,
+            };
             if let GroupExpr::Expr(expr) = key
                 && expr_has_agg(expr)
             {
@@ -175,29 +249,38 @@ pub(super) fn eval_grouped_select(
         region,
         outbox,
     };
-    for row in &rel.rows {
-        session.check_timeout()?;
-        let erow = EvalRow {
-            columns: &rel.columns,
-            values: row,
-        };
-        let mut key = Vec::with_capacity(group_keys.len());
-        for ge in &group_keys {
-            let val = match ge {
-                GroupExpr::Column(col_idx) => row[*col_idx].clone(),
-                GroupExpr::Expr(expr) => eval_expr(expr, &erow, &mut ctx)?,
-            };
-            key.push(val);
-        }
-        if let Some((_, members)) = groups.iter_mut().find(|(k, _)| *k == key) {
+    if group_keys.is_empty() {
+        let mut members = Vec::with_capacity(rel.rows.len());
+        for row in &rel.rows {
+            session.check_timeout()?;
             members.push(row);
-        } else {
-            groups.push((key, vec![row]));
         }
-    }
-    // Global aggregate over 0 rows produces 1 aggregate row (e.g. COUNT(*) = 0).
-    if groups.is_empty() && stmt.group_by.is_empty() {
-        groups.push((Vec::new(), Vec::new()));
+        groups.push((Vec::new(), members));
+    } else {
+        let mut index = KeyIndex::new();
+        let mut key: Vec<Cow<'_, RdbValue>> = Vec::with_capacity(group_keys.len());
+        for row in &rel.rows {
+            session.check_timeout()?;
+            let erow = EvalRow {
+                columns: &rel.columns,
+                values: row,
+            };
+            key.clear();
+            for ge in &group_keys {
+                key.push(match ge {
+                    GroupExpr::Column(col_idx) => Cow::Borrowed(&row[*col_idx]),
+                    GroupExpr::Expr(expr) => Cow::Owned(eval_expr(expr, &erow, &mut ctx)?),
+                });
+            }
+            let hash = index.hash(key.iter().map(Cow::as_ref));
+            match index.probe(hash, |i| groups[i].0.iter().eq(key.iter().map(Cow::as_ref))) {
+                Ok(idx) => groups[idx].1.push(row),
+                Err(slot) => {
+                    index.insert(slot, hash, groups.len());
+                    groups.push((key.drain(..).map(Cow::into_owned).collect(), vec![row]));
+                }
+            }
+        }
     }
 
     let mut out_rows = Vec::new();
@@ -207,12 +290,6 @@ pub(super) fn eval_grouped_select(
         let group_erow = EvalRow {
             columns: &rel.columns,
             values: group_rows.first().map_or(&[][..], |v| v.as_slice()),
-        };
-        let mut ctx = EvalContext {
-            session,
-            params,
-            region,
-            outbox,
         };
         if let Some(having) = &stmt.having
             && !is_truthy(&eval_agg_expr(
@@ -427,15 +504,8 @@ impl<'a> OrderByScope<'a> {
             None => columns.extend(input_cols.iter().cloned()),
             Some(exprs) => {
                 for (key_idx, expr) in exprs.iter().enumerate() {
-                    let col_idx = match expr {
-                        GroupExpr::Column(col_idx) => Some(*col_idx),
-                        GroupExpr::Expr(Expr::Column { table, name }) => {
-                            resolve_column_index(input_cols, table.as_deref(), name)
-                        }
-                        GroupExpr::Expr(_) => None,
-                    };
-                    if let Some(col_idx) = col_idx {
-                        columns.push(input_cols[col_idx].clone());
+                    if let GroupExpr::Column(col_idx) = expr {
+                        columns.push(input_cols[*col_idx].clone());
                         group_key_indices.push(key_idx);
                     }
                 }

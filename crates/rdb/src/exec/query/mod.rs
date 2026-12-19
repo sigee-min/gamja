@@ -22,7 +22,7 @@ use crate::{
     expr::{EvalContext, EvalRow, cast::to_i64, eval_expr, is_truthy},
     sql::ast::{Expr, JoinKind, SelectItem, SelectStmt, TableRef},
 };
-use agg::{eval_grouped_select, eval_plain_select, sort_projected_rows, stmt_has_agg};
+use agg::{KeyIndex, eval_grouped_select, eval_plain_select, sort_projected_rows, stmt_has_agg};
 use contracts::{
     branch::AsOfPoint,
     rdb::{
@@ -318,14 +318,24 @@ impl RdbEngine {
 
         // 7. DISTINCT
         if stmt.distinct {
-            let mut deduped: Vec<Vec<RdbValue>> = Vec::with_capacity(proj_rows.len());
-            for row in proj_rows {
+            let mut index = KeyIndex::new();
+            let mut write = 0;
+            for read in 0..proj_rows.len() {
                 session.check_timeout()?;
-                if !deduped.contains(&row) {
-                    deduped.push(row);
+                if proj_rows.len() == 1 {
+                    write = 1;
+                    break;
+                }
+                let hash = index.hash(proj_rows[read].iter());
+                if let Err(slot) = index.probe(hash, |i| proj_rows[i] == proj_rows[read]) {
+                    index.insert(slot, hash, write);
+                    if write != read {
+                        proj_rows.swap(write, read);
+                    }
+                    write += 1;
                 }
             }
-            proj_rows = deduped;
+            proj_rows.truncate(write);
         }
 
         // 8. OFFSET / LIMIT (skipped when already pushed down into streaming scan).
