@@ -8,7 +8,10 @@ use contracts::{
     agent::OnlineGcRequest,
     auto_rag::{BucketAutoIndexPhase, PutBucketAutoIndexReq},
     replication::ReplicaGroupId,
-    table::{AttributeValue, KeyCondition, PartitionId, QueryReq, TableId, TableName, TablePort},
+    table::{
+        AttributeValue, KeyCondition, PartitionId, PutItemReq, QueryReq, TableId, TableName,
+        TablePort,
+    },
 };
 use model::{DatasetId, Error, Result};
 use parking_lot::RwLock;
@@ -26,14 +29,30 @@ use volume::Limits;
 
 type ObjectMap = BTreeMap<(String, String), (String, Vec<u8>)>;
 
+enum ReadFault {
+    NotFound,
+    Backend(&'static str),
+}
+
 struct InMemBucketReader {
     objects: RwLock<ObjectMap>,
+    read_faults: RwLock<BTreeMap<(String, String), ReadFault>>,
+    authority_dataset: Option<DatasetId>,
 }
 
 impl InMemBucketReader {
     fn new() -> Self {
         Self {
             objects: RwLock::new(BTreeMap::new()),
+            read_faults: RwLock::new(BTreeMap::new()),
+            authority_dataset: None,
+        }
+    }
+
+    fn with_authority(dataset: DatasetId) -> Self {
+        Self {
+            authority_dataset: Some(dataset),
+            ..Self::new()
         }
     }
 
@@ -42,9 +61,93 @@ impl InMemBucketReader {
             .write()
             .insert((bucket.to_owned(), key.to_owned()), (etag.to_owned(), body));
     }
+
+    fn remove(&self, bucket: &str, key: &str) {
+        self.objects
+            .write()
+            .remove(&(bucket.to_owned(), key.to_owned()));
+    }
+
+    fn set_read_fault(&self, bucket: &str, key: &str, fault: ReadFault) {
+        self.read_faults
+            .write()
+            .insert((bucket.to_owned(), key.to_owned()), fault);
+    }
+
+    fn clear_read_fault(&self, bucket: &str, key: &str) {
+        self.read_faults
+            .write()
+            .remove(&(bucket.to_owned(), key.to_owned()));
+    }
+}
+
+impl table::auto_rag::SourceAuthority for InMemBucketReader {
+    fn dataset(&self, _bucket: &str) -> Result<DatasetId> {
+        self.authority_dataset.ok_or(Error::Unauthorized)
+    }
+
+    fn head(&self, dataset: DatasetId, key: &str) -> Result<Option<model::ObjectInfo>> {
+        let guard = self.objects.read();
+        let Some((etag, body)) = guard.get(&("docs".to_owned(), key.to_owned())) else {
+            return Ok(None);
+        };
+        let digest = blake3::hash(format!("{etag}:{}", body.len()).as_bytes());
+        let mut inode_bytes = [0u8; 8];
+        inode_bytes.copy_from_slice(&digest.as_bytes()[..8]);
+        let mut info = model::ObjectInfo::from_file(
+            dataset,
+            key.into(),
+            model::FileReference {
+                export_id: [1; 16],
+                inode: u64::from_le_bytes(inode_bytes),
+                generation: 1,
+                change: 1,
+            },
+            body.len() as u64,
+            None,
+            vec![],
+            None,
+        )?;
+        info.version = model::ObjectVersion(*blake3::hash(body).as_bytes());
+        Ok(Some(info))
+    }
+
+    fn read(&self, info: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
+        let k = ("docs".to_owned(), info.key.clone());
+        match self.read_faults.read().get(&k) {
+            Some(ReadFault::NotFound) => return Err(Error::NotFound),
+            Some(ReadFault::Backend(msg)) => return Err(Error::backend_message(*msg)),
+            None => {}
+        }
+        let guard = self.objects.read();
+        let (etag, body) = guard.get(&k).ok_or(Error::NotFound)?;
+        Ok((body.clone(), etag.clone(), Some("text/plain".into())))
+    }
 }
 
 impl AutoRagObjectReader for InMemBucketReader {
+    fn verified_owner(
+        &self,
+        _bucket: &str,
+    ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
+        let Some(dataset) = self.authority_dataset else {
+            return Err(Error::Unauthorized);
+        };
+        Ok(Some((
+            "local".into(),
+            contracts::containers::BucketInstance {
+                dataset,
+                revision: 1,
+                owner_generation: 7,
+            },
+        )))
+    }
+
+    fn authority(self: Arc<Self>) -> Option<Arc<dyn table::auto_rag::SourceAuthority>> {
+        self.authority_dataset
+            .map(|_| self as Arc<dyn table::auto_rag::SourceAuthority>)
+    }
+
     fn read_object(
         &self,
         bucket: &str,
@@ -52,10 +155,14 @@ impl AutoRagObjectReader for InMemBucketReader {
         _dataset_hint: Option<DatasetId>,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>> {
+        let k = (bucket.to_owned(), key.to_owned());
+        match self.read_faults.read().get(&k) {
+            Some(ReadFault::NotFound) => return Err(Error::NotFound),
+            Some(ReadFault::Backend(msg)) => return Err(Error::backend_message(*msg)),
+            None => {}
+        }
         let guard = self.objects.read();
-        let (_, body) = guard
-            .get(&(bucket.to_owned(), key.to_owned()))
-            .ok_or(Error::NotFound)?;
+        let (_, body) = guard.get(&k).ok_or(Error::NotFound)?;
         if body.len() as u64 > max_bytes {
             return Ok(None);
         }
@@ -196,6 +303,320 @@ mod scale {
     #[test]
     fn ac1_backfill_restart_zero_reembeds() -> Result<()> {
         backfill_restart(32, 4, PR_OBJECTS)
+    }
+
+    #[test]
+    fn reconcile_counts_actual_document_work() -> Result<()> {
+        let multi_body = |tag: &str| {
+            (0..700)
+                .map(|i| format!("{tag}{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into_bytes()
+        };
+        let mark_foreign_chunk = |engine: &table::engine::TableEngine,
+                                  tid: TableId,
+                                  bucket: &str,
+                                  key: &str|
+         -> Result<()> {
+            let pk = object_partition_key(bucket, key);
+            let resp = engine.query(&QueryReq {
+                table_id: tid,
+                index_name: None,
+                key_condition: KeyCondition {
+                    expression: "#pk = :pk".into(),
+                    expr_attr_names: BTreeMap::from([("#pk".into(), "pk".into())]),
+                    expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S(pk))]),
+                },
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                scan_index_forward: true,
+                limit: 100,
+                exclusive_start_key: None,
+            })?;
+            let mut item = resp.items.into_iter().next().expect("chunk exists");
+            item.insert(
+                "policy_id".into(),
+                AttributeValue::S("foreign.policy".into()),
+            );
+            engine.put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: Default::default(),
+            })?;
+            Ok(())
+        };
+
+        // Part 1: non-source reader (vanished key, recorded read failure, multi-chunk,
+        // empty-doc update, orphan deletion, and failed orphan deletion).
+        {
+            let dir = tempfile::tempdir()?;
+            let fx = SingleNodeFixture::create(&dir.path().join("reconcile.img"), 2 << 30)?;
+            let engine = fx.tr.engine().clone();
+            let reader = Arc::new(InMemBucketReader::new());
+            let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
+            rt.attach_object_reader(reader.clone());
+            rt.set_reconcile_interval_ms(0);
+            let mut req = put_req("docs", true);
+            req.provider_id = Some("local-4d".into());
+            let st = rt.put_bucket_auto_index(&req)?;
+            let tid = engine
+                .get_table_schema_by_name(&TableName::parse(&st.target_table)?)?
+                .id;
+            let worker = rt.zero_egress_worker();
+
+            // Key listed then returns NotFound on read -> 0 work, no DLQ, no index record.
+            reader.put(
+                "docs",
+                "vanished.txt",
+                "e-van",
+                b"gone before read".to_vec(),
+            );
+            reader.set_read_fault("docs", "vanished.txt", ReadFault::NotFound);
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(
+                r.enqueued_missing_or_stale, 0,
+                "vanished key counted as repaired"
+            );
+            assert_eq!(r.deleted_orphans, 0);
+            assert!(r.reconciled_at_ms > 0);
+            assert_eq!(
+                worker.get_bucket_job("docs")?.unwrap().last_reconciled_ms,
+                Some(r.reconciled_at_ms)
+            );
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "vanished.txt"
+                    )?
+                    .is_none()
+            );
+            assert!(
+                rt.list_dlq(Some("bucket.docs"), 10, None)?
+                    .entries
+                    .is_empty()
+            );
+            reader.remove("docs", "vanished.txt");
+            reader.clear_read_fault("docs", "vanished.txt");
+
+            // Recorded read failure -> 0 work, 1 DLQ entry, no index record.
+            reader.put("docs", "read-err.txt", "e-err", b"boom".to_vec());
+            reader.set_read_fault("docs", "read-err.txt", ReadFault::Backend("read boom"));
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(
+                r.enqueued_missing_or_stale, 0,
+                "recorded read failure counted as repaired"
+            );
+            assert_eq!(r.deleted_orphans, 0);
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "read-err.txt"
+                    )?
+                    .is_none()
+            );
+            let dlq = rt.list_dlq(Some("bucket.docs"), 10, None)?;
+            assert_eq!(dlq.entries.len(), 1);
+            assert_eq!(dlq.entries[0].object_key, "read-err.txt");
+            reader.remove("docs", "read-err.txt");
+            reader.clear_read_fault("docs", "read-err.txt");
+
+            // Real multi-chunk document counted once per document, not per chunk.
+            reader.put("docs", "multi.txt", "e-m1", multi_body("alpha"));
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 1);
+            assert_eq!(r.deleted_orphans, 0);
+            assert!(query_doc_chunks(&engine, tid, "docs", "multi.txt")? >= 2);
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "multi.txt"
+                    )?
+                    .is_some()
+            );
+
+            // Successful empty-document insert counts as 1 document.
+            reader.put("docs", "empty.txt", "e-empty", Vec::new());
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 1);
+            assert_eq!(r.deleted_orphans, 0);
+            assert_eq!(query_doc_chunks(&engine, tid, "docs", "empty.txt")?, 0);
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "empty.txt"
+                    )?
+                    .is_some()
+            );
+
+            // Existing multi-chunk document updated to empty counts as 1 document.
+            reader.put("docs", "multi.txt", "e-m2", Vec::new());
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 1);
+            assert_eq!(r.deleted_orphans, 0);
+            assert_eq!(query_doc_chunks(&engine, tid, "docs", "multi.txt")?, 0);
+
+            // Orphan deletion removes index record and reports 1.
+            reader.remove("docs", "multi.txt");
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 0);
+            assert_eq!(r.deleted_orphans, 1);
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "multi.txt"
+                    )?
+                    .is_none()
+            );
+
+            // Failed orphan deletion records DLQ, leaves index intact, reports 0.
+            reader.put("docs", "orphan-fail.txt", "e-of", b"owned doc".to_vec());
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 1);
+            mark_foreign_chunk(&engine, tid, "docs", "orphan-fail.txt")?;
+            reader.remove("docs", "orphan-fail.txt");
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 0);
+            assert_eq!(
+                r.deleted_orphans, 0,
+                "failed orphan delete counted as deleted"
+            );
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "orphan-fail.txt"
+                    )?
+                    .is_some()
+            );
+            let dlq = rt.list_dlq(Some("bucket.docs"), 10, None)?;
+            assert_eq!(dlq.entries.len(), 2);
+            assert!(
+                dlq.entries
+                    .iter()
+                    .any(|e| e.object_key == "orphan-fail.txt")
+            );
+        }
+
+        // Part 2: source-backed reader (unchanged replay with matching ETag, matching-ETag
+        // multi-chunk repair, unchanged empty replay, source read failure, orphan deletion).
+        {
+            let dir = tempfile::tempdir()?;
+            let fx = SingleNodeFixture::create(&dir.path().join("reconcile-src.img"), 2 << 30)?;
+            let engine = fx.tr.engine().clone();
+            let reader = Arc::new(InMemBucketReader::with_authority(DatasetId(42)));
+            let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
+            rt.attach_object_reader(reader.clone());
+            rt.set_reconcile_interval_ms(0);
+            let mut req = put_req("docs", true);
+            req.provider_id = Some("local-4d".into());
+            let st = rt.put_bucket_auto_index(&req)?;
+            let tid = engine
+                .get_table_schema_by_name(&TableName::parse(&st.target_table)?)?
+                .id;
+            let worker = rt.zero_egress_worker();
+
+            reader.put("docs", "src-multi.txt", "same-etag", multi_body("beta"));
+            reader.put("docs", "src-empty.txt", "empty-etag", Vec::new());
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 2);
+            assert_eq!(r.deleted_orphans, 0);
+            assert!(query_doc_chunks(&engine, tid, "docs", "src-multi.txt")? >= 2);
+
+            // Unchanged source replay must report 0 even though Equal inspects source.
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(
+                r.enqueued_missing_or_stale, 0,
+                "unchanged source replay counted as work"
+            );
+            assert_eq!(r.deleted_orphans, 0);
+            assert!(
+                rt.list_dlq(Some("bucket.docs"), 10, None)?
+                    .entries
+                    .is_empty()
+            );
+
+            // Same ETag with changed multi-chunk body still triggers source check & counts 1.
+            reader.put("docs", "src-multi.txt", "same-etag", multi_body("gamma"));
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 1);
+            assert_eq!(r.deleted_orphans, 0);
+            assert!(query_doc_chunks(&engine, tid, "docs", "src-multi.txt")? >= 2);
+
+            // Source read failure recorded via process_event_for_generation -> 0 work, 1 DLQ.
+            reader.put("docs", "src-fail.txt", "e-sf", b"source fail".to_vec());
+            reader.set_read_fault("docs", "src-fail.txt", ReadFault::Backend("src boom"));
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(
+                r.enqueued_missing_or_stale, 0,
+                "source failure counted as repaired"
+            );
+            assert_eq!(r.deleted_orphans, 0);
+            let dlq = rt.list_dlq(Some("bucket.docs"), 10, None)?;
+            assert_eq!(dlq.entries.len(), 1);
+            assert_eq!(dlq.entries[0].object_key, "src-fail.txt");
+            reader.remove("docs", "src-fail.txt");
+            reader.clear_read_fault("docs", "src-fail.txt");
+
+            // Empty-doc orphan removal counts 1 and clears index record.
+            reader.remove("docs", "src-empty.txt");
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 0);
+            assert_eq!(r.deleted_orphans, 1);
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "src-empty.txt"
+                    )?
+                    .is_none()
+            );
+
+            // Failed source-backed orphan delete leaves index intact and reports 0.
+            mark_foreign_chunk(&engine, tid, "docs", "src-multi.txt")?;
+            reader.remove("docs", "src-multi.txt");
+            let r = rt.reconcile_bucket_auto_index("docs")?;
+            assert_eq!(r.enqueued_missing_or_stale, 0);
+            assert_eq!(
+                r.deleted_orphans, 0,
+                "failed source orphan delete counted as deleted"
+            );
+            assert!(
+                worker
+                    .get_index_record_for_generation(
+                        "bucket.docs",
+                        r.generation,
+                        "docs",
+                        "src-multi.txt"
+                    )?
+                    .is_some()
+            );
+            assert_eq!(rt.list_dlq(Some("bucket.docs"), 10, None)?.entries.len(), 2);
+        }
+
+        Ok(())
     }
 
     #[test]
