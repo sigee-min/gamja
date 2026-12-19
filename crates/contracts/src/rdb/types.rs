@@ -109,9 +109,8 @@ pub enum RdbCommandTag {
     Copy(u64),
     Explain,
     Empty,
-    /// Engine-validated session setting. Only Some updates the connection default.
-    SetStatementTimeout(Option<u64>),
-    CommitWithStatementTimeout(u64),
+    /// Committed non-LOCAL `SET` assignments to publish on the persistent connection.
+    CommitWithSettings(BTreeMap<String, Vec<String>>),
     SetTransaction,
 }
 
@@ -146,11 +145,11 @@ impl RdbCommandTag {
             Self::GrantRole => "GRANT ROLE".into(),
             Self::RevokeRole => "REVOKE ROLE".into(),
             Self::Begin => "BEGIN".into(),
-            Self::Commit | Self::CommitWithStatementTimeout(_) => "COMMIT".into(),
+            Self::Commit | Self::CommitWithSettings(_) => "COMMIT".into(),
             Self::Rollback => "ROLLBACK".into(),
             Self::Savepoint => "SAVEPOINT".into(),
             Self::Release => "RELEASE".into(),
-            Self::Set { .. } | Self::SetStatementTimeout(_) | Self::SetTransaction => "SET".into(),
+            Self::Set { .. } | Self::SetTransaction => "SET".into(),
             Self::Show => "SHOW".into(),
             Self::Copy(n) => format!("COPY {n}"),
             Self::Explain => "EXPLAIN".into(),
@@ -238,6 +237,46 @@ pub struct RdbSessionContext {
     pub branch: Option<String>,
     pub search_path: Vec<String>,
     pub params: BTreeMap<String, String>,
+}
+
+impl RdbSessionContext {
+    /// Apply an already-validated `SET` assignment to this session context.
+    ///
+    /// Callers must validate parameter cardinality/syntax (`as_of`, `statement_timeout`,
+    /// non-empty `search_path`) before calling this method. Quoted value boundaries inside
+    /// `values` are preserved verbatim.
+    pub fn apply_set_assignment(&mut self, name: &str, values: &[String]) {
+        match name.to_ascii_lowercase().as_str() {
+            "search_path" => {
+                let paths: Vec<String> = values.iter().filter(|s| !s.is_empty()).cloned().collect();
+                if let Some(first) = paths.first() {
+                    self.schema = first.clone();
+                    self.search_path = paths;
+                }
+            }
+            "branch" => {
+                let val = match values {
+                    [single] => std::borrow::Cow::Borrowed(single.as_str()),
+                    _ => std::borrow::Cow::Owned(values.join(", ")),
+                };
+                self.branch = (!val.is_empty()).then(|| val.into_owned());
+            }
+            "as_of" => {
+                if let [raw] = values
+                    && let Ok(seq) = raw.parse::<u64>()
+                {
+                    self.as_of = Some(AsOfPoint::Generation(seq));
+                }
+            }
+            other => {
+                let val = match values {
+                    [single] => single.clone(),
+                    _ => values.join(", "),
+                };
+                self.params.insert(other.to_owned(), val);
+            }
+        }
+    }
 }
 
 impl Default for RdbSessionContext {

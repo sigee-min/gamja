@@ -330,25 +330,22 @@ impl PgSession {
             .execute_statement(&self.session, sql, params)
             .await?;
         self.session.tx_id = res.tx_id;
-        if matches!(
-            res.command_tag,
-            RdbCommandTag::Rollback
-                | RdbCommandTag::Commit
-                | RdbCommandTag::CommitWithStatementTimeout(_)
-        ) {
-            self.in_failed_tx = false;
-        }
         match res.command_tag {
+            RdbCommandTag::Rollback | RdbCommandTag::Commit => {
+                self.in_failed_tx = false;
+            }
+            RdbCommandTag::CommitWithSettings(ref settings) => {
+                self.in_failed_tx = false;
+                for (name, values) in settings {
+                    self.session.apply_set_assignment(name, values);
+                }
+            }
             RdbCommandTag::Set {
                 ref name,
                 ref values,
                 local,
-            } => apply_parsed_set(name, values, local, &mut self.session),
-            RdbCommandTag::SetStatementTimeout(Some(ms))
-            | RdbCommandTag::CommitWithStatementTimeout(ms) => {
-                self.session
-                    .params
-                    .insert("statement_timeout".into(), ms.to_string());
+            } if res.tx_id.is_none() => {
+                apply_parsed_set(name, values, local, &mut self.session);
             }
             _ => {}
         }

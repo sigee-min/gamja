@@ -2,9 +2,13 @@
 
 use super::{RdbEngine, empty_result};
 use crate::sql::Statement;
-use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
-    RdbResultCap, RdbRow, RdbSessionContext, RdbTxId, RdbValue, apply_rdb_result_cap,
+use contracts::{
+    branch::AsOfPoint,
+    rdb::{
+        RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult,
+        RdbResult, RdbResultCap, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+        apply_rdb_result_cap,
+    },
 };
 use std::{
     borrow::Cow,
@@ -90,20 +94,45 @@ fn parse_timeout_ms(value: &str) -> RdbResult<u64> {
 }
 
 impl RdbEngine {
+    /// Resolve the active `search_path[0]` schema for parsing before a statement runs.
+    /// Falls back to `session.schema` if `tx_id` is absent or already aborted so statement
+    /// handlers (such as idempotent `ROLLBACK`) retain their exact lifecycle errors.
+    pub(super) fn effective_schema_for_parse<'a>(
+        &self,
+        session: &'a RdbSessionContext,
+    ) -> Cow<'a, str> {
+        let Some(tx_id) = session.tx_id else {
+            return Cow::Borrowed(&session.schema);
+        };
+        self.tx_manager
+            .with_tx_mut(tx_id, |tx| {
+                Ok(tx
+                    .effective_settings
+                    .get("search_path")
+                    .and_then(|v| v.first())
+                    .cloned())
+            })
+            .ok()
+            .flatten()
+            .map_or(Cow::Borrowed(&session.schema), Cow::Owned)
+    }
+
     pub(super) fn statement_session<'a>(
         &self,
         session: &'a RdbSessionContext,
         write: bool,
         starts_query: bool,
     ) -> RdbResult<StatementSession<'a>> {
-        let (read_only, timeout) = if let Some(tx_id) = session.tx_id {
+        let (read_only, settings) = if let Some(tx_id) = session.tx_id {
             self.tx_manager.with_tx_mut(tx_id, |tx| {
                 let read_only = session.read_only || tx.read_only;
                 if write && read_only {
                     return Err(RdbError::read_only_transaction());
                 }
                 tx.statement_started |= starts_query;
-                Ok((read_only, tx.statement_timeout_ms))
+                let settings =
+                    (!tx.effective_settings.is_empty()).then(|| tx.effective_settings.clone());
+                Ok((read_only, settings))
             })?
         } else {
             (session.read_only, None)
@@ -111,22 +140,24 @@ impl RdbEngine {
         if write && read_only {
             return Err(RdbError::read_only_transaction());
         }
-        let timeout_ms = match timeout {
-            Some(ms) => ms,
-            None => session
-                .params
-                .get(STATEMENT_TIMEOUT)
-                .map(|v| parse_timeout_ms(v))
-                .transpose()?
-                .unwrap_or(0),
-        };
-        let context = if read_only == session.read_only {
+        let context = if read_only == session.read_only && settings.is_none() {
             Cow::Borrowed(session)
         } else {
             let mut context = session.clone();
             context.read_only = read_only;
+            if let Some(settings) = settings {
+                for (name, values) in &settings {
+                    context.apply_set_assignment(name, values);
+                }
+            }
             Cow::Owned(context)
         };
+        let timeout_ms = context
+            .params
+            .get(STATEMENT_TIMEOUT)
+            .map(|v| parse_timeout_ms(v))
+            .transpose()?
+            .unwrap_or(0);
         let deadline =
             (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
         Ok(StatementSession {
@@ -186,27 +217,62 @@ impl RdbEngine {
         Ok(empty_result(RdbCommandTag::SetTransaction, Some(tx_id)))
     }
 
-    pub(super) fn set_statement_timeout(
+    pub(super) fn set_parameter(
         &self,
         session: &RdbSessionContext,
-        value: &str,
+        name: &str,
+        values: Vec<String>,
         local: bool,
     ) -> RdbResult<RdbQueryResult> {
-        let ms = parse_timeout_ms(value)?;
-        let mut session_update = None;
+        let lower = name.to_ascii_lowercase();
+        let normalized = match lower.as_str() {
+            STATEMENT_TIMEOUT => {
+                let [raw] = values.as_slice() else {
+                    return Err(RdbError::invalid_text_rep(
+                        "statement_timeout requires a single value",
+                    ));
+                };
+                vec![parse_timeout_ms(raw)?.to_string()]
+            }
+            "as_of" => {
+                let [raw] = values.as_slice() else {
+                    return Err(RdbError::invalid_text_rep(
+                        "as_of requires a single non-negative generation integer",
+                    ));
+                };
+                let seq = raw.parse::<u64>().map_err(|_| {
+                    RdbError::invalid_text_rep(format!("invalid as_of generation: \"{raw}\""))
+                })?;
+                vec![seq.to_string()]
+            }
+            "search_path" => {
+                let paths: Vec<String> = values.into_iter().filter(|s| !s.is_empty()).collect();
+                if paths.is_empty() {
+                    return Err(RdbError::feature_not_supported(
+                        "empty search_path is not supported",
+                    ));
+                }
+                paths
+            }
+            _ => values,
+        };
         if let Some(tx_id) = session.tx_id {
             self.tx_manager.with_tx_mut(tx_id, |tx| {
-                tx.statement_timeout_ms = Some(ms);
+                tx.effective_settings
+                    .insert(lower.clone(), normalized.clone());
                 if !local {
-                    tx.pending_session_timeout_ms = Some(ms);
+                    tx.pending_session_settings
+                        .insert(lower.clone(), normalized.clone());
                 }
                 Ok(())
             })?;
-        } else if !local {
-            session_update = Some(ms);
         }
         Ok(empty_result(
-            RdbCommandTag::SetStatementTimeout(session_update),
+            RdbCommandTag::Set {
+                name: lower,
+                values: normalized,
+                local,
+            },
             session.tx_id,
         ))
     }
@@ -291,6 +357,12 @@ impl RdbEngine {
                     "search_path" => session.search_path.join(", "),
                     "statement_timeout" => session.timeout_ms().to_string(),
                     "transaction_read_only" => if session.read_only { "on" } else { "off" }.into(),
+                    "as_of" => match session.as_of {
+                        Some(AsOfPoint::Generation(seq)) => seq.to_string(),
+                        Some(AsOfPoint::TimestampMs(ms)) => ms.to_string(),
+                        Some(AsOfPoint::Latest) | None => "default".into(),
+                    },
+                    "branch" => session.branch.clone().unwrap_or_else(|| "default".into()),
                     other => session
                         .params
                         .get(other)

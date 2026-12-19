@@ -433,17 +433,7 @@ pub fn apply_parsed_set(
     if local {
         return;
     }
-    match name.to_ascii_lowercase().as_str() {
-        "search_path" => {
-            let paths: Vec<String> = values.iter().filter(|s| !s.is_empty()).cloned().collect();
-            if !paths.is_empty() {
-                session.schema = paths[0].clone();
-                session.search_path = paths;
-            }
-        }
-        other if values.len() == 1 => apply_session_kv(other, &values[0], session),
-        other => apply_session_kv(other, &values.join(", "), session),
-    }
+    session.apply_set_assignment(name, values);
 }
 
 fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) {

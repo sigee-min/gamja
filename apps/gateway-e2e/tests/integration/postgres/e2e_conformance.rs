@@ -896,6 +896,88 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         client.query_ok("SHOW search_path").await.rows[0][0].as_deref(),
         Some("public")
     );
+    for (steps, mt, es, et) in [
+        ("SET LOCAL search_path TO tenant", true, "COMMIT", false),
+        ("SET search_path TO tenant", true, "ROLLBACK", false),
+        ("SET search_path TO tenant", true, "COMMIT", true),
+        (
+            "SET search_path TO tenant;SET LOCAL search_path TO public",
+            false,
+            "COMMIT",
+            true,
+        ),
+        (
+            "SAVEPOINT sp;SET search_path TO tenant;ROLLBACK TO SAVEPOINT sp",
+            false,
+            "COMMIT",
+            false,
+        ),
+        (
+            "SET search_path TO tenant;SAVEPOINT sp;SET LOCAL search_path TO public;ROLLBACK TO SAVEPOINT sp",
+            true,
+            "COMMIT",
+            true,
+        ),
+    ] {
+        for ext in [false, true] {
+            prod.query_ok("SET search_path TO public; BEGIN").await;
+            for sql in steps.split(';') {
+                let r = if ext {
+                    prod.extended_query(sql, &[], &[], &[], &[]).await
+                } else {
+                    prod.simple_query(sql).await
+                };
+                assert_eq!(r.error_sqlstate, None, "ext={ext} {sql}: {r:?}");
+            }
+            for (end, t) in [(false, mt), (true, et)] {
+                if end {
+                    prod.query_ok(es).await;
+                }
+                let (want_p, want_id) = if t { ("tenant", "2") } else { ("public", "1") };
+                for (q, want) in [
+                    ("SHOW search_path", want_p),
+                    ("SELECT id FROM p_sp", want_id),
+                ] {
+                    let r = if ext && !end {
+                        prod.extended_query(q, &[], &[], &[], &[]).await
+                    } else {
+                        prod.simple_query(q).await
+                    };
+                    assert_eq!(
+                        r.rows.first().and_then(|w| w[0].as_deref()),
+                        Some(want),
+                        "ext={ext} end={end} {q} {steps}"
+                    );
+                }
+            }
+        }
+    }
+    prod.query_ok("SET as_of TO 42; SET search_path TO tenant")
+        .await;
+    for (sql, state, key, keep) in [
+        ("SET as_of TO 'invalid'", "22P02", "as_of", "42"),
+        ("SET as_of TO 1, 2", "22P02", "as_of", "42"),
+        ("SET LOCAL as_of TO -1", "22P02", "as_of", "42"),
+        ("SET search_path TO ''", "0A000", "search_path", "tenant"),
+    ] {
+        for ext in [false, true] {
+            let r = if ext {
+                prod.extended_query(sql, &[], &[], &[], &[]).await
+            } else {
+                prod.simple_query(sql).await
+            };
+            assert_eq!(
+                (r.error_sqlstate.as_deref(), r.tags.contains(&"SET".into())),
+                (Some(state), false),
+                "ext={ext} {sql}"
+            );
+            assert_eq!(
+                prod.query_ok(&format!("SHOW {key}")).await.rows[0][0].as_deref(),
+                Some(keep),
+                "ext={ext} {sql}"
+            );
+        }
+    }
     let t = prod.query_ok("SET statement_timeout = '2s'; BEGIN; SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = 0").await;
     assert_eq!(t.tags, ["SET", "BEGIN", "SET", "SET"]);
     assert_eq!(
@@ -914,18 +996,18 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         values: vec!["a,b".into(), "tenant".into()],
         local: false,
     };
-    let rt = RdbResponse::Query(RdbQueryResult::empty(set.clone(), None));
-    assert_eq!(
-        decode_rdb_response(&encode_rdb_response(&rt).unwrap()).unwrap(),
-        rt
-    );
-    assert_eq!(
-        (
-            set.to_pg_tag(),
-            Tag::CommitWithStatementTimeout(5).to_pg_tag()
-        ),
-        ("SET".into(), "COMMIT".into())
-    );
+    let commit = Tag::CommitWithSettings(std::collections::BTreeMap::from([(
+        "statement_timeout".into(),
+        vec!["5".into()],
+    )]));
+    for (tag, want) in [(set, "SET"), (commit, "COMMIT")] {
+        let rt = RdbResponse::Query(RdbQueryResult::empty(tag.clone(), None));
+        assert_eq!(
+            decode_rdb_response(&encode_rdb_response(&rt).unwrap()).unwrap(),
+            rt
+        );
+        assert_eq!(tag.to_pg_tag(), want);
+    }
 
     stack.shutdown().await;
 }
