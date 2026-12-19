@@ -299,3 +299,71 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
         Err(Error::NotFound)
     ));
 }
+
+#[test]
+fn worm_shared_commit_preserves_guard_order_and_error_classification() {
+    use contracts::storage::{
+        KvBatchOp, KvCommitStatus as S, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct Port(bool, Option<S>, bool, Mutex<([u8; 4], Vec<u8>)>);
+    impl KvDurabilityPort for Port {
+        fn before_write(&self, _: u64) -> model::Result<()> {
+            self.3.lock().unwrap().0[0] += 1;
+            if self.0 {
+                Err(Error::conflict("rejected"))
+            } else {
+                Ok(())
+            }
+        }
+        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> model::Result<bool> {
+            self.3.lock().unwrap().0[1] += 1;
+            Ok(false)
+        }
+        fn commit_conditional_kv_ops(&self, _: u64, frame: &[u8]) -> model::Result<S> {
+            let mut c = self.3.lock().unwrap();
+            c.0[2] += 1;
+            c.1 = frame.to_vec();
+            self.1
+                .ok_or_else(|| Error::OutcomeUnknown("uncertain".into()))
+        }
+        fn after_commit(&self, _: u64, _: u64) -> model::Result<()> {
+            self.3.lock().unwrap().0[3] += 1;
+            if self.2 {
+                Err(Error::OutcomeUnknown("notify lost".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("w.img");
+    let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
+    let base = pool.worm_lock_store().capture_baseline_snapshot().unwrap();
+    let req = seal_req("w", "s", None, base, 1_000, 60, vec![], vec![]);
+    for (pre, st, post, exp, unk) in [
+        (true, Some(S::Unbridged), false, [1, 0, 0, 0], false),
+        (false, None, false, [1, 0, 1, 0], true),
+        (false, Some(S::ConditionFailed), false, [1, 0, 1, 0], false),
+        (false, Some(S::Committed), true, [1, 0, 1, 1], true),
+    ] {
+        let port = Arc::new(Port(pre, st, post, Mutex::default()));
+        let worm = pool.worm_lock_store().with_durability(port.clone());
+        let err = worm.seal_worm_snapshot(&req).unwrap_err();
+        assert_eq!(matches!(err, Error::OutcomeUnknown(_)), unk);
+        assert!(unk || matches!(err, Error::Conflict(_)));
+        let (counts, frame) = port.3.lock().unwrap().clone();
+        assert_eq!(counts, exp);
+        assert!(worm.get_worm_lock("w").is_err());
+        if !frame.is_empty() {
+            let ops = decode_tkv1_ops(&frame, &Tkv1Limits::default(), |_| true).unwrap();
+            assert_eq!(
+                ops.first(),
+                Some(&KvBatchOp::AssertAbsent(b"\x82worm_lock/w"))
+            );
+            assert!(ops[1..].iter().all(|op| matches!(op, KvBatchOp::Put(..))));
+        }
+    }
+}

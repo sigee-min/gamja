@@ -36,17 +36,17 @@ fn encode_kv_ops_batch(guards: &[KvGuard<'_>], ops: &[KvOp<'_>]) -> Result<Vec<u
         KvOp::Delete(k) => KvBatchOp::Delete(k),
     });
     if guards.is_empty() {
-        return encode_tkv1_ops(mutations, ops.len() * 64);
+        return encode_tkv1_ops(mutations, ops.len().saturating_mul(64));
     }
     let assertions = guards.iter().map(|guard| match *guard {
         KvGuard::Absent(k) => KvBatchOp::AssertAbsent(k),
         KvGuard::Equal(k, v) => KvBatchOp::AssertEq(k, v),
     });
-    let mut batch = Vec::with_capacity(guards.len() + ops.len());
+    let len = guards.len().saturating_add(ops.len());
+    let mut batch = Vec::with_capacity(len);
     batch.extend(assertions);
     batch.extend(mutations);
-    let capacity_hint = batch.len() * 64;
-    encode_tkv1_ops(batch, capacity_hint)
+    encode_tkv1_ops(batch, len.saturating_mul(64))
 }
 
 fn apply_local_kv_ops(
@@ -95,6 +95,7 @@ fn commit_routed_kv_ops<'a>(
     durability: &dyn KvDurabilityPort,
     guards: &[KvGuard<'_>],
     op_count: usize,
+    conditional: bool,
     needs_cow: bool,
     prepare: impl FnOnce() -> (Cow<'a, [KvOp<'a>]>, bool),
 ) -> std::result::Result<bool, KvCommitFailure> {
@@ -111,19 +112,17 @@ fn commit_routed_kv_ops<'a>(
     if tkv1_eligible {
         let encoded =
             encode_kv_ops_batch(guards, &ops).map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        status = if guards.is_empty() {
-            if durability
-                .commit_kv_ops(0, &encoded)
-                .map_err(KvCommitFailure::MayBeDurable)?
-            {
-                KvCommitStatus::Committed
-            } else {
-                KvCommitStatus::Unbridged
-            }
-        } else {
+        status = if conditional || !guards.is_empty() {
             durability
                 .commit_conditional_kv_ops(0, &encoded)
                 .map_err(KvCommitFailure::MayBeDurable)?
+        } else if durability
+            .commit_kv_ops(0, &encoded)
+            .map_err(KvCommitFailure::MayBeDurable)?
+        {
+            KvCommitStatus::Committed
+        } else {
+            KvCommitStatus::Unbridged
         };
     }
     match status {
@@ -143,16 +142,37 @@ fn commit_routed_kv_ops<'a>(
 }
 
 impl Pool {
-    /// Shared shard-local pure-KV route for branch overlays and projection catalog batches.
+    /// Shared shard-local pure-KV route for branch overlays, projection catalog, and WORM batches.
     pub(crate) fn commit_pure_kv_ops(
         store: &Store,
         durability: &dyn KvDurabilityPort,
         ops: &[KvOp<'_>],
     ) -> std::result::Result<(), KvCommitFailure> {
-        commit_routed_kv_ops(store, durability, &[], ops.len(), false, || {
+        commit_routed_kv_ops(store, durability, &[], ops.len(), false, false, || {
             (Cow::Borrowed(ops), true)
         })
         .map(|_| ())
+    }
+
+    /// Shared shard-local conditional KV route for branch and WORM metadata commits.
+    /// Always dispatches through `KvDurabilityPort::commit_conditional_kv_ops`, even
+    /// when `guards` is empty.
+    pub(crate) fn commit_conditional_kv_ops(
+        store: &Store,
+        durability: &dyn KvDurabilityPort,
+        guards: &[KvGuard<'_>],
+        ops: &[KvOp<'_>],
+        needs_cow: bool,
+    ) -> std::result::Result<bool, KvCommitFailure> {
+        commit_routed_kv_ops(
+            store,
+            durability,
+            guards,
+            ops.len(),
+            true,
+            needs_cow,
+            || (Cow::Borrowed(ops), true),
+        )
     }
 }
 
@@ -173,7 +193,7 @@ pub(super) fn commit_branch_ops(
     ops: &[OwnedKvOp],
     needs_cow: bool,
 ) -> Result<()> {
-    commit_routed_kv_ops(store, durability, &[], ops.len(), needs_cow, || {
+    commit_routed_kv_ops(store, durability, &[], ops.len(), false, needs_cow, || {
         let kv_ops = ops.iter().map(OwnedKvOp::as_kv_op).collect();
         let tkv1_eligible = ops.iter().all(|op| is_allowed_tkv1_kv_key(op.key()));
         (Cow::Owned(kv_ops), tkv1_eligible)
@@ -195,8 +215,40 @@ pub(super) fn commit_conditional_branch_ops(
             key.starts_with(contracts::branch_cow::pins::PREFIX)
         }
     });
-    commit_routed_kv_ops(store, durability, guards, ops.len(), needs_cow, || {
-        (Cow::Borrowed(ops), true)
-    })
-    .map_err(KvCommitFailure::into_error)
+    Pool::commit_conditional_kv_ops(store, durability, guards, ops, needs_cow)
+        .map_err(KvCommitFailure::into_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+
+    #[derive(Default)]
+    struct DispatchCount(Mutex<(usize, usize)>);
+
+    impl KvDurabilityPort for DispatchCount {
+        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
+            self.0.lock().0 += 1;
+            Ok(true)
+        }
+        fn commit_conditional_kv_ops(&self, _: u64, _: &[u8]) -> Result<KvCommitStatus> {
+            self.0.lock().1 += 1;
+            Ok(KvCommitStatus::Committed)
+        }
+    }
+
+    #[test]
+    fn zero_guard_conditional_dispatches_to_conditional_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("p.img");
+        let pool = Pool::create_image(img, 16 << 20, volume::Limits::default()).unwrap();
+        let (store, port, ops) = (
+            pool.raw_store(),
+            DispatchCount::default(),
+            [KvOp::Put(b"k", b"v")],
+        );
+        assert!(Pool::commit_conditional_kv_ops(&store, &port, &[], &ops, false).unwrap());
+        assert_eq!(*port.0.lock(), (0, 1));
+    }
 }
