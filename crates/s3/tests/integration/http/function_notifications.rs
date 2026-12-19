@@ -152,6 +152,206 @@ async fn put_bucket_notification_validates_function_permission_over_http() {
 }
 
 #[tokio::test]
+async fn put_bucket_notification_rejects_invalid_and_unsupported_atomically() {
+    let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
+    let queue_arn = "arn:aws:sqs:us-east-1:root:events";
+    let topic_arn = "arn:aws:sns:us-east-1:root:alerts";
+    let sqs = Arc::new(RecordingSqs::default());
+    let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
+    fn_disp
+        .allowed_pairs
+        .lock()
+        .insert(internal_pair(fn_arn, "test-bucket"));
+    let store = Arc::new(MemObjects::new());
+    let srv = Running::start_cfg(store, Path::new("."), |cfg| {
+        cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
+        cfg.security.notification_sink = Some(Arc::clone(&sqs) as Arc<dyn SqsEventDispatcher>);
+        cfg.security.function_dispatcher =
+            Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
+    })
+    .await;
+
+    let wrap = |inner: &str| {
+        format!(
+            "<NotificationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{inner}</NotificationConfiguration>"
+        )
+        .into_bytes()
+    };
+    let valid_fn = format!(
+        "<CloudFunctionConfiguration><Id>fn-seed</Id><CloudFunction>{fn_arn}</CloudFunction>\
+         <Event>s3:ObjectCreated:Put</Event>\
+         <Filter><S3Key><FilterRule><Name>prefix</Name><Value>in/</Value></FilterRule>\
+         <FilterRule><Name>suffix</Name><Value>.jpg</Value></FilterRule></S3Key></Filter>\
+         </CloudFunctionConfiguration>"
+    );
+    let valid_queue = format!(
+        "<QueueConfiguration><Id>q-seed</Id><Queue>{queue_arn}</Queue>\
+         <Event>s3:ObjectCreated:Put</Event>\
+         <Filter><S3Key><FilterRule><Name>prefix</Name><Value>in/</Value></FilterRule>\
+         <FilterRule><Name>suffix</Name><Value>.jpg</Value></FilterRule></S3Key></Filter>\
+         </QueueConfiguration>"
+    );
+    let topic = format!(
+        "<TopicConfiguration><Id>t-1</Id><Topic>{topic_arn}</Topic>\
+         <Event>s3:ObjectCreated:Put</Event></TopicConfiguration>"
+    );
+    let event_bridge = "<EventBridgeConfiguration/>";
+
+    // Seed valid filtered function + queue rules.
+    let seeded_put = wrap(&format!("{valid_fn}{valid_queue}"));
+    assert_eq!(
+        srv.st("PUT", "/test-bucket?notification", &seeded_put, &[])
+            .await,
+        200
+    );
+    let seeded = srv.get("/test-bucket?notification").await;
+    assert_eq!(seeded.status, 200);
+    let seeded_rev: u64 = seeded
+        .hdr(contracts::headers::RESOURCE_REVISION)
+        .parse()
+        .unwrap();
+    let decoded = s3::notification::decode_function_notifications(&seeded.body).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].id.as_deref(), Some("fn-seed"));
+    assert_eq!(decoded[0].prefix.as_deref(), Some("in/"));
+    assert_eq!(decoded[0].suffix.as_deref(), Some(".jpg"));
+    assert_eq!(fn_disp.validations.lock().len(), 1);
+
+    let cases = [
+        ("topic_only", topic.clone(), 501, "NotImplemented"),
+        (
+            "event_bridge_only",
+            event_bridge.to_owned(),
+            501,
+            "NotImplemented",
+        ),
+        (
+            "mixed_queue_and_topic",
+            format!("{valid_queue}{topic}"),
+            501,
+            "NotImplemented",
+        ),
+        (
+            "mixed_function_and_event_bridge",
+            format!("{valid_fn}{event_bridge}"),
+            501,
+            "NotImplemented",
+        ),
+        (
+            "queue_unknown_filter_name",
+            format!(
+                "<QueueConfiguration><Id>q-bad</Id><Queue>{queue_arn}</Queue>\
+                 <Event>s3:ObjectCreated:Put</Event>\
+                 <Filter><S3Key><FilterRule><Name>regex</Name><Value>.*</Value></FilterRule></S3Key></Filter>\
+                 </QueueConfiguration>"
+            ),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "function_unknown_filter_name",
+            format!(
+                "<CloudFunctionConfiguration><Id>fn-bad</Id><CloudFunction>{fn_arn}</CloudFunction>\
+                 <Event>s3:ObjectCreated:Put</Event>\
+                 <Filter><S3Key><FilterRule><Name>unknown</Name><Value>x</Value></FilterRule></S3Key></Filter>\
+                 </CloudFunctionConfiguration>"
+            ),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "queue_empty_event",
+            format!(
+                "<QueueConfiguration><Id>q-empty-ev</Id><Queue>{queue_arn}</Queue>\
+                 <Event></Event></QueueConfiguration>"
+            ),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "function_blank_event",
+            format!(
+                "<CloudFunctionConfiguration><Id>fn-blank-ev</Id><CloudFunction>{fn_arn}</CloudFunction>\
+                 <Event>   </Event></CloudFunctionConfiguration>"
+            ),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "mixed_valid_queue_and_blank_event_function",
+            format!(
+                "{valid_queue}<CloudFunctionConfiguration><Id>fn-bad</Id><CloudFunction>{fn_arn}</CloudFunction>\
+                 <Event></Event></CloudFunctionConfiguration>"
+            ),
+            400,
+            "InvalidArgument",
+        ),
+    ];
+
+    for (name, inner, want_status, want_code) in cases {
+        let xml = wrap(&inner);
+        let resp = srv
+            .call("PUT", "/test-bucket?notification", &xml, &[])
+            .await;
+        assert_eq!(resp.status, want_status, "case {name}");
+        assert!(
+            resp.text().contains(&format!("<Code>{want_code}</Code>")),
+            "case {name}: {}",
+            resp.text()
+        );
+        let after = srv.get("/test-bucket?notification").await;
+        assert_eq!(after.status, 200, "case {name}");
+        assert_eq!(after.body, seeded.body, "case {name} mutated stored rules");
+        assert_eq!(
+            after.hdr(contracts::headers::RESOURCE_REVISION),
+            seeded_rev.to_string(),
+            "case {name} bumped revision"
+        );
+        assert_eq!(fn_disp.validations.lock().len(), 1, "case {name}");
+    }
+
+    // Prefix/suffix filtering and actual SQS delivery.
+    for key in ["in/a.jpg", "in/b.png", "other/c.jpg"] {
+        assert_eq!(
+            srv.st("PUT", &format!("/test-bucket/{key}"), b"ok", &[])
+                .await,
+            200
+        );
+    }
+    let delivered = sqs.messages();
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].message_body.contains("in%2Fa.jpg"));
+
+    // Intentional empty NotificationConfiguration clears stored rules and stops delivery.
+    let clear = wrap("");
+    assert_eq!(
+        srv.st("PUT", "/test-bucket?notification", &clear, &[])
+            .await,
+        200
+    );
+    let cleared = srv.get("/test-bucket?notification").await;
+    assert_eq!(cleared.status, 200);
+    assert_eq!(
+        cleared.hdr(contracts::headers::RESOURCE_REVISION),
+        (seeded_rev + 1).to_string()
+    );
+    assert!(
+        s3::notification::decode_function_notifications(&cleared.body)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!cleared.text().contains("<QueueConfiguration>"));
+    assert_eq!(
+        srv.st("PUT", "/test-bucket/in/after-clear.jpg", b"ok", &[])
+            .await,
+        200
+    );
+    assert_eq!(sqs.messages().len(), 1);
+
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() {
     let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
     let sqs = Arc::new(RecordingSqs::default());

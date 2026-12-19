@@ -15,7 +15,7 @@ pub(crate) fn extract_etag(etag: Option<&ETag>) -> Option<String> {
 
 fn extract_key_filter(
     filter: Option<&NotificationConfigurationFilter>,
-) -> (Option<String>, Option<String>) {
+) -> S3Result<(Option<String>, Option<String>)> {
     let mut prefix = None;
     let mut suffix = None;
     if let Some(f) = filter
@@ -28,11 +28,15 @@ fn extract_key_filter(
             match name.as_deref() {
                 Some("prefix") => prefix = val,
                 Some("suffix") => suffix = val,
-                _ => {}
+                _ => {
+                    return Err(invalid_destination(
+                        "Unsupported S3 notification filter rule name",
+                    ));
+                }
             }
         }
     }
-    (prefix, suffix)
+    Ok((prefix, suffix))
 }
 
 fn build_key_filter(
@@ -103,24 +107,49 @@ fn map_events(events: &[Event], err: &'static str) -> S3Result<Vec<String>> {
     if events.is_empty() {
         return Err(invalid_destination(err));
     }
-    Ok(events.iter().map(|e| e.as_ref().to_owned()).collect())
+    let mut mapped = Vec::with_capacity(events.len());
+    for event in events {
+        let value = event.as_ref();
+        if value.trim().is_empty() {
+            return Err(invalid_destination("Notification Event must not be empty"));
+        }
+        mapped.push(value.to_owned());
+    }
+    Ok(mapped)
 }
 
 fn wire_events(events: &[String]) -> Vec<Event> {
     events.iter().cloned().map(Event::from).collect()
 }
 
-/// Parse a notification configuration, canonicalizing every destination ARN to `arn:gamja:`.
+/// Validate and parse a notification configuration, rejecting unsupported destination kinds
+/// and malformed rules, and canonicalizing every destination ARN to `arn:gamja:`.
 pub(super) fn from_s3s_input(
     cfg: &NotificationConfiguration,
 ) -> S3Result<BucketNotificationConfig> {
+    if cfg
+        .topic_configurations
+        .as_deref()
+        .is_some_and(|topics| !topics.is_empty())
+    {
+        return Err(s3s::s3_error!(
+            NotImplemented,
+            "TopicConfiguration notifications are not supported"
+        ));
+    }
+    if cfg.event_bridge_configuration.is_some() {
+        return Err(s3s::s3_error!(
+            NotImplemented,
+            "EventBridgeConfiguration notifications are not supported"
+        ));
+    }
     let queue_configurations = cfg
         .queue_configurations
         .as_deref()
         .unwrap_or_default()
         .iter()
         .map(|q| {
-            let (prefix, suffix) = extract_key_filter(q.filter.as_ref());
+            let (prefix, suffix) = extract_key_filter(q.filter.as_ref())?;
             Ok(BucketNotificationRule {
                 id: q.id.clone(),
                 queue_arn: canonical_queue_arn(&q.queue_arn)
@@ -137,7 +166,7 @@ pub(super) fn from_s3s_input(
         .unwrap_or_default()
         .iter()
         .map(|f| {
-            let (prefix, suffix) = extract_key_filter(f.filter.as_ref());
+            let (prefix, suffix) = extract_key_filter(f.filter.as_ref())?;
             Ok(FunctionNotificationRule {
                 id: f.id.clone(),
                 function_arn: canonical_function_target(&f.lambda_function_arn).ok_or_else(
