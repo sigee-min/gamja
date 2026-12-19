@@ -63,7 +63,7 @@ fn plan(
 ) -> Result<Vec<(usize, u64)>> {
     let max = state.config.max_spool_bytes;
     let tid = state.tables.uploads()?;
-    let active = active_byte_stripes(max);
+    let quota = model::quota::QuotaStripes::new(max, QUOTA_STRIPES, BYTE_STRIPE_UNIT);
     let index = bucket(id);
     let key = address(index);
     let current = load_upload_kv::<Lease>(state, &key)?;
@@ -89,8 +89,8 @@ fn plan(
     }
     let mut need = bytes - spent;
     if need > 0 {
-        let start = BYTE_STRIPE_CURSOR.fetch_add(1, Ordering::Relaxed) % active;
-        let cap = stripe_cap(max, active, start);
+        let start = BYTE_STRIPE_CURSOR.fetch_add(1, Ordering::Relaxed) % quota.active();
+        let cap = quota.cap(start);
         let grant = need.max(BATCH.min(max / COUNT as u64).min(cap));
         if attempt == 0 && grant <= cap {
             actions.push(adjust(tid, start, byte_add_update(grant, cap - grant)));
@@ -99,9 +99,9 @@ fn plan(
             lease.free = grant - need;
         } else {
             let view = snapshot(&state.tables, tid)?;
-            for offset in 0..active {
-                let i = (start + offset) % active;
-                let cap = stripe_cap(max, active, i);
+            for offset in 0..quota.active() {
+                let i = (start + offset) % quota.active();
+                let cap = quota.cap(i);
                 let take = need.min(cap.saturating_sub(view.stripes[i].1));
                 if take == 0 {
                     continue;

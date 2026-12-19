@@ -38,31 +38,6 @@ pub(crate) fn quota_stripe_key(stripe: usize) -> TableKey {
     }
 }
 
-#[inline]
-fn active_upload_stripes(max_uploads: u64) -> usize {
-    usize::try_from(max_uploads)
-        .unwrap_or(QUOTA_STRIPES)
-        .clamp(1, QUOTA_STRIPES)
-}
-
-#[inline]
-fn active_byte_stripes(max_spool_bytes: u64) -> usize {
-    usize::try_from(max_spool_bytes / BYTE_STRIPE_UNIT)
-        .unwrap_or(QUOTA_STRIPES)
-        .clamp(1, QUOTA_STRIPES)
-}
-
-#[inline]
-fn stripe_cap(max_total: u64, active: usize, stripe: usize) -> u64 {
-    if stripe >= active {
-        return 0;
-    }
-    let active_u64 = active as u64;
-    let base = max_total / active_u64;
-    let rem = max_total % active_u64;
-    base + u64::from((stripe as u64) < rem)
-}
-
 fn parse_stripe_index(pk: &str) -> Option<usize> {
     let raw = pk.strip_prefix("quota#")?;
     let idx = raw.parse::<usize>().ok()?;
@@ -310,11 +285,11 @@ pub(super) fn transact_with_upload_slot_inc(
     extra: Vec<TransactWriteAction>,
 ) -> Result<()> {
     let tid = state.tables.uploads()?;
-    let active = active_upload_stripes(max_uploads);
-    let start = UPLOAD_STRIPE_CURSOR.fetch_add(1, Ordering::Relaxed) % active;
+    let quota = model::quota::QuotaStripes::new(max_uploads, QUOTA_STRIPES, 1);
+    let start = UPLOAD_STRIPE_CURSOR.fetch_add(1, Ordering::Relaxed) % quota.active();
     let mut target = start;
     for attempt in 0..MAX_QUOTA_CAS_RETRIES {
-        let cap = stripe_cap(max_uploads, active, target);
+        let cap = quota.cap(target);
         if cap == 0 {
             return Err(Error::busy());
         }
@@ -339,9 +314,9 @@ pub(super) fn transact_with_upload_slot_inc(
         if stripes[target].0 < cap {
             return Err(model::Error::conflict("upload changed").into());
         }
-        target = (0..active)
-            .map(|i| (start + attempt + i) % active)
-            .find(|&i| stripes[i].0 < stripe_cap(max_uploads, active, i))
+        target = (0..quota.active())
+            .map(|i| (start + attempt + i) % quota.active())
+            .find(|&i| stripes[i].0 < quota.cap(i))
             .ok_or_else(Error::busy)?;
     }
     Err(Error::busy())
