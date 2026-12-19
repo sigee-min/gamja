@@ -548,22 +548,19 @@ impl Parser<'_> {
             let col = self.expect_ident()?;
             columns.push(col);
             // Optional operator class (e.g. vector_l2_ops / vector_cosine_ops / vector_ip_ops)
-            if let Some(op_ident) = self.peek().as_ident().map(str::to_ascii_lowercase) {
-                match op_ident.as_str() {
-                    "vector_l2_ops" => {
-                        self.advance();
-                        vector_op_class = Some(VectorOpClass::L2);
-                    }
-                    "vector_cosine_ops" => {
-                        self.advance();
-                        vector_op_class = Some(VectorOpClass::Cosine);
-                    }
-                    "vector_ip_ops" => {
-                        self.advance();
-                        vector_op_class = Some(VectorOpClass::InnerProduct);
-                    }
-                    _ => {}
+            if let Some(op) = self.peek().as_ident().and_then(|s| {
+                if s.eq_ignore_ascii_case("vector_l2_ops") {
+                    Some(VectorOpClass::L2)
+                } else if s.eq_ignore_ascii_case("vector_cosine_ops") {
+                    Some(VectorOpClass::Cosine)
+                } else if s.eq_ignore_ascii_case("vector_ip_ops") {
+                    Some(VectorOpClass::InnerProduct)
+                } else {
+                    None
                 }
+            }) {
+                self.advance();
+                vector_op_class = Some(op);
             }
             self.parse_index_direction()?;
             if !self.consume_if(&Token::Comma) {
@@ -572,9 +569,15 @@ impl Parser<'_> {
         }
         self.expect(&Token::RParen)?;
         self.reject_index_with_options()?;
-        if matches!(method, IndexMethod::Hnsw | IndexMethod::Spfresh) && vector_op_class.is_none() {
-            vector_op_class = Some(VectorOpClass::L2);
-        }
+        let vector_op_class = match (method, vector_op_class) {
+            (IndexMethod::BTree, Some(_)) => {
+                return Err(RdbError::feature_not_supported(
+                    "vector operator class is not supported for btree indexes",
+                ));
+            }
+            (IndexMethod::BTree, None) => None,
+            (IndexMethod::Hnsw | IndexMethod::Spfresh, op) => Some(op.unwrap_or(VectorOpClass::L2)),
+        };
         Ok(Statement::CreateIndex {
             name,
             if_not_exists,
@@ -764,6 +767,18 @@ mod tests {
             ("CREATE INDEX ix ON t (k) WITH", s),
             ("CREATE INDEX ix ON t (k) WITH (fillfactor = 70", s),
             ("CREATE INDEX ix ON t (k) WITH ()", s),
+            ("CREATE INDEX ix ON t (k vector_cosine_ops)", u),
+            ("CREATE INDEX ix ON t USING BTREE (k vector_l2_ops)", u),
+            ("CREATE INDEX ix ON t (k, b vector_ip_ops)", u),
+            ("CREATE UNIQUE INDEX ix ON t (k vector_cosine_ops)", u),
+            ("CREATE INDEX IF NOT EXISTS ix ON t (k vector_l2_ops)", u),
+            (
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix ON t USING btree (k, b VECTOR_COSINE_OPS)",
+                u,
+            ),
+            ("CREATE INDEX ix ON t (k vector_cosine_ops", s),
+            ("CREATE INDEX ix ON t (k vector_cosine_ops) WITH", s),
+            ("CREATE INDEX ix ON t (k unknown_ops)", s),
             ("CREATE EXTENSION vector WITH SCHEMA missing", u),
             (
                 "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA missing",
@@ -845,17 +860,25 @@ mod tests {
                 "{sql}: {stmt:?}"
             );
         }
-        use IndexMethod::{BTree, Spfresh};
-        for (sql, method, col, op) in [
-            ("CREATE INDEX ix ON t (k ASC)", BTree, "k", None),
+        use IndexMethod::{BTree, Hnsw, Spfresh};
+        use VectorOpClass::{Cosine, InnerProduct as Ip, L2};
+        for (tail, method, col, op) in [
+            ("(k ASC)", BTree, "k", None),
+            ("USING btree (k)", BTree, "k", None),
+            ("(vector_cosine_ops)", BTree, "vector_cosine_ops", None),
+            ("USING hnsw (emb)", Hnsw, "emb", Some(L2)),
+            ("USING hnsw (emb vector_l2_ops)", Hnsw, "emb", Some(L2)),
+            ("USING hnsw (emb vector_ip_ops)", Hnsw, "emb", Some(Ip)),
+            ("USING spfresh (emb)", Spfresh, "emb", Some(L2)),
             (
-                "CREATE INDEX ix ON t USING spfresh (emb vector_cosine_ops)",
+                "USING spfresh (emb vector_cosine_ops)",
                 Spfresh,
                 "emb",
-                Some(VectorOpClass::Cosine),
+                Some(Cosine),
             ),
         ] {
-            let stmt = parse_sql(sql).expect(sql);
+            let sql = format!("CREATE INDEX ix ON t {tail}");
+            let stmt = parse_sql(&sql).expect(&sql);
             assert!(
                 matches!(
                     &stmt,
