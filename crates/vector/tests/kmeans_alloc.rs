@@ -616,3 +616,61 @@ fn lire_finish_rejects_duplicate_ids_across_dirty_and_clean_lists() -> Result<()
         if message.as_ref() == format!("duplicate live VectorRecordId {duplicate} across SPFresh posting lists")));
     Ok(())
 }
+
+#[test]
+fn lire_append_tracks_sparse_original_entry_position_and_ties() -> Result<()> {
+    let (mut dir, mut storage) = lire_finish_fixture(4, 2)?;
+    dir.config.min_list_size = 0;
+    dir.entries.insert(
+        0,
+        DirEntry {
+            list_id: 999,
+            version: 1,
+            count: 0,
+            centroid: vec![1.0],
+        },
+    );
+    dir.entries[2].centroid = dir.entries[3].centroid.clone(); // id 5 ties id 2 at index 3
+    let (v_tie, v_nine) = ([2.0, 0.0, 0.0, 0.0], [9.0, 0.0, 0.0, 0.0]);
+    let up = |id, version, vector| VectorUpsert {
+        id,
+        version,
+        pk_hash: id,
+        old_list_id: None,
+        vector,
+    };
+    let upserts = [up(100, 7, &v_tie), up(101, 8, &v_nine)];
+    let abort = apply_mutations_checked(&dir, &mut storage, &upserts, &[], |phase| {
+        (phase != LirePhase::Prepare)
+            .then_some(())
+            .ok_or(Error::NotFound)
+    });
+    assert!(matches!(abort, Err(Error::NotFound)));
+    let before: Vec<_> = dir.entries.iter().map(|e| e.version).collect();
+    let out = apply_mutations(&dir, &mut storage, &upserts, &[])?;
+    assert_eq!(
+        (dir.assign_nearest(&v_tie), dir.assign_nearest(&v_nine)),
+        (Some(2), Some(9))
+    );
+    assert_eq!(out.moved_records, [(100, 2, 7), (101, 9, 8)]);
+    assert_eq!(
+        (out.splits, out.merges, out.directory.global_version),
+        (0, 0, 18)
+    );
+    let meta: Vec<_> = out
+        .directory
+        .entries
+        .iter()
+        .map(|e| (e.list_id, e.count, e.version))
+        .collect();
+    assert_eq!(
+        meta,
+        [
+            (2, 3, before[3] + 1),
+            (5, 2, before[2]),
+            (9, 3, before[1] + 1),
+            (999, 0, 1)
+        ]
+    );
+    Ok(())
+}

@@ -191,13 +191,28 @@ pub fn apply_mutations_checked<S: PostingStorage, E: From<Error>>(
     // 3. Append upserts directly to nearest centroid's posting list (no full rebuild).
     for u in &effective_upserts {
         check(LirePhase::Prepare)?;
-        let target_id = state
-            .dir
-            .assign_nearest(u.vector)
-            .ok_or(Error::InvalidArgument(
-                "no posting lists in directory".into(),
-            ))?;
-        state.append_to_list(storage, target_id, u.id, u.version, u.pk_hash, u.vector)?;
+        let target_index =
+            state
+                .dir
+                .assign_nearest_index(u.vector)
+                .ok_or(Error::InvalidArgument(
+                    "no posting lists in directory".into(),
+                ))?;
+        let entry = &mut state.dir.entries[target_index];
+        let list_id = entry.list_id;
+        let list = rebalance::load_list_mut(&mut state.lists, storage, list_id)?;
+        list.append_vector_with_scratch(
+            u.id,
+            u.version,
+            u.pk_hash,
+            u.vector,
+            &mut state.append_scratch,
+        )?;
+        entry.count = model::binary::checked_u32_len(list.len(), "posting list count")?;
+        entry.version = list.version;
+        state.touched.insert(list_id);
+        state.dirty.insert(list_id);
+        state.moved.insert(u.id, (list_id, u.version));
     }
 
     // Splits can empty neighbors. Prune after each split pass, then spend at

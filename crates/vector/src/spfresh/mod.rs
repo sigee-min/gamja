@@ -179,7 +179,7 @@ impl CentroidDirectory {
         &self,
         query: &[f32],
         mut include: impl FnMut(PostingListId) -> bool,
-    ) -> impl Iterator<Item = (f32, PostingListId)> {
+    ) -> impl Iterator<Item = (usize, (f32, PostingListId))> {
         let entries = if query.len() == self.config.dim {
             self.entries.as_slice()
         } else {
@@ -187,21 +187,25 @@ impl CentroidDirectory {
         };
         entries
             .iter()
-            .filter(|entry| entry.centroid.len() == self.config.dim)
-            .filter(move |entry| include(entry.list_id))
-            .map(move |entry| {
-                (
-                    self.config.metric.distance(query, &entry.centroid),
-                    entry.list_id,
-                )
+            .enumerate()
+            .filter(|(_, entry)| entry.centroid.len() == self.config.dim)
+            .filter(move |(_, entry)| include(entry.list_id))
+            .map(move |(index, entry)| {
+                let distance = self.config.metric.distance(query, &entry.centroid);
+                (index, (distance, entry.list_id))
             })
+    }
+
+    fn assign_nearest_index(&self, vec: &[f32]) -> Option<usize> {
+        self.centroid_distances(vec, |_| true)
+            .min_by(|a, b| compare_centroid_candidates(&a.1, &b.1))
+            .map(|(index, _)| index)
     }
 
     /// Returns the nearest [`PostingListId`] for `vec`, or `None` if the directory is empty.
     pub fn assign_nearest(&self, vec: &[f32]) -> Option<PostingListId> {
-        self.centroid_distances(vec, |_| true)
-            .min_by(compare_centroid_candidates)
-            .map(|(_, id)| id)
+        self.assign_nearest_index(vec)
+            .map(|index| self.entries[index].list_id)
     }
 
     /// Populates `out` with up to `nprobe` nearest `(distance, list_id)` pairs sorted ascending.
@@ -221,7 +225,7 @@ impl CentroidDirectory {
         if probe == 0 {
             return;
         }
-        out.extend(self.centroid_distances(query, include));
+        out.extend(self.centroid_distances(query, include).map(|(_, d)| d));
         let actual_probe = probe.min(out.len());
         if actual_probe == 0 {
             return;
