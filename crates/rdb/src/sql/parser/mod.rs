@@ -154,30 +154,31 @@ impl Parser<'_> {
                 RdbColumnType::Float8
             }
             "numeric" | "decimal" => {
-                self.skip_optional_type_modifiers()?;
+                self.parse_optional_type_modifiers("numeric precision", 1, 1_000, true)?;
                 RdbColumnType::Numeric
             }
-            "text" | "varchar" | "char" | "character" | "citext" | "name" => {
+            "text" | "citext" | "name" => RdbColumnType::Text,
+            "varchar" | "char" | "character" => {
                 if name == "character" {
                     let _ = self.consume_kw("VARYING");
                 }
-                self.skip_optional_type_modifiers()?;
+                self.parse_optional_type_modifiers("character length", 1, 10_485_760, false)?;
                 RdbColumnType::Text
             }
             "bytea" => RdbColumnType::Bytea,
             "json" | "jsonb" => RdbColumnType::Jsonb,
             "uuid" => RdbColumnType::Uuid,
             "timestamp" => {
-                self.skip_optional_type_modifiers()?;
+                self.parse_optional_type_modifiers("timestamp precision", 0, 6, false)?;
                 if self.consume_kw("WITH") {
-                    let _ = self.consume_kw("TIME");
-                    let _ = self.consume_kw("ZONE");
+                    self.expect_kw("TIME")?;
+                    self.expect_kw("ZONE")?;
                     RdbColumnType::Timestamptz
+                } else if self.consume_kw("WITHOUT") {
+                    self.expect_kw("TIME")?;
+                    self.expect_kw("ZONE")?;
+                    RdbColumnType::Timestamp
                 } else {
-                    if self.consume_kw("WITHOUT") {
-                        let _ = self.consume_kw("TIME");
-                        let _ = self.consume_kw("ZONE");
-                    }
                     RdbColumnType::Timestamp
                 }
             }
@@ -211,21 +212,30 @@ impl Parser<'_> {
         Ok(base)
     }
 
-    fn skip_optional_type_modifiers(&mut self) -> RdbResult<()> {
-        if self.consume_if(&Token::LParen) {
-            let mut depth = 1usize;
-            while depth > 0 {
-                match self.advance() {
-                    Token::LParen => depth += 1,
-                    Token::RParen => depth -= 1,
-                    Token::Eof => {
-                        return Err(RdbError::syntax("unterminated type modifier '('"));
-                    }
-                    _ => {}
-                }
-            }
+    fn parse_optional_type_modifiers(
+        &mut self,
+        label: &str,
+        min: i64,
+        max: i64,
+        allow_scale: bool,
+    ) -> RdbResult<()> {
+        if !self.consume_if(&Token::LParen) {
+            return Ok(());
         }
-        Ok(())
+        let first = self.expect_type_modifier_int(label, min, max)?;
+        if allow_scale && self.consume_if(&Token::Comma) {
+            self.expect_type_modifier_int("numeric scale", 0, first)?;
+        }
+        self.expect(&Token::RParen)
+    }
+
+    fn expect_type_modifier_int(&mut self, label: &str, min: i64, max: i64) -> RdbResult<i64> {
+        match self.advance() {
+            Token::IntLit(n) if (min..=max).contains(&n) => Ok(n),
+            other => Err(RdbError::syntax(format!(
+                "invalid {label} modifier {other:?}; expected integer in {min}..={max}"
+            ))),
+        }
     }
 
     pub(super) fn parse_statement(&mut self) -> RdbResult<Statement> {
@@ -429,7 +439,7 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::{Statement, parse_sql};
-    use contracts::rdb::RdbErrorCode;
+    use contracts::rdb::{RdbColumnType, RdbErrorCode};
 
     #[test]
     fn rejects_explain_analyze_and_keeps_plain_explain() {
@@ -515,5 +525,36 @@ mod tests {
                 "{sql}"
             );
         }
+        for sql in [
+            "CREATE TABLE t (a VARCHAR(bogus))",
+            "CREATE TABLE t (a VARCHAR((12)))",
+            "CREATE TABLE t (a NUMERIC(1,,2))",
+            "CREATE TABLE t (a NUMERIC(0))",
+            "CREATE TABLE t (a NUMERIC(10, 11))",
+            "CREATE TABLE t (a TIMESTAMP())",
+            "CREATE TABLE t (a TIMESTAMP(7))",
+            "CREATE TABLE t (a TIMESTAMP WITH)",
+            "CREATE TABLE t (a TIMESTAMP WITH ZONE)",
+            "CREATE TABLE t (a TIMESTAMP WITHOUT TIME)",
+            "CREATE TABLE t (a TEXT(12))",
+            "SELECT CAST('x' AS VARCHAR(bogus))",
+            "SELECT CAST(1 AS NUMERIC(1,,2))",
+            "SELECT CAST('x' AS TIMESTAMP WITHOUT)",
+            "SELECT 'x'::VARCHAR(12, 2)",
+            "SELECT 'x'::NUMERIC(10,)",
+            "SELECT 'x'::TIMESTAMP WITH TIME",
+            "SELECT 'x'::TIMESTAMP WITHOUT ZONE",
+        ] {
+            assert_eq!(parse_sql(sql).unwrap_err().sqlstate(), "42601", "{sql}");
+        }
+        assert!(matches!(
+            parse_sql("CREATE TABLE t (a VARCHAR(12), b NUMERIC(10,2), c TIMESTAMP(3) WITH TIME ZONE, d TIMESTAMP WITHOUT TIME ZONE, e VARCHAR(12)[], f VECTOR(3))"),
+            Ok(Statement::CreateTable { columns, .. })
+                if columns.iter().map(|c| &c.col_type).eq([
+                    &RdbColumnType::Text, &RdbColumnType::Numeric, &RdbColumnType::Timestamptz,
+                    &RdbColumnType::Timestamp, &RdbColumnType::Array(Box::new(RdbColumnType::Text)),
+                    &RdbColumnType::Vector(Some(3)),
+                ])
+        ));
     }
 }
