@@ -176,7 +176,7 @@ impl SqsEngine {
                 ));
             }
         }
-        for existing in self.catalog.list_move_tasks(&source_arn, 10)? {
+        for existing in self.catalog.list_move_tasks(&source_arn, Some(10))? {
             if existing.status == "RUNNING" {
                 return Err(SqsError::invalid_param(
                     "A message move task is already running for this SourceArn.",
@@ -253,9 +253,7 @@ impl SqsEngine {
     ) -> SqsResult<ListMessageMoveTasksResp> {
         let source_arn = canonical_queue_arn(&req.source_arn)?;
         self.catalog.get_queue_by_arn(&source_arn)?;
-        let mut results = self
-            .catalog
-            .list_move_tasks(&source_arn, req.max_results.unwrap_or(10))?;
+        let mut results = self.catalog.list_move_tasks(&source_arn, req.max_results)?;
         // AWS SQS wire response: render stored canonical ARNs as `arn:aws:sqs:`.
         for task in &mut results {
             task.source_arn = wire_queue_arn(&task.source_arn)?;

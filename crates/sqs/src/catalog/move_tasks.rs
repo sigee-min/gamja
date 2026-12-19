@@ -99,8 +99,9 @@ impl SqsCatalog {
     pub fn list_move_tasks(
         &self,
         source_arn: &str,
-        max_results: u32,
+        max_results: Option<u32>,
     ) -> SqsResult<Vec<MessageMoveTaskInfo>> {
+        let limit = super::resolve_list_limit(max_results, 1, 10)?;
         let tables = self.ensure_tables()?;
         let resp = self
             .table
@@ -120,7 +121,7 @@ impl SqsCatalog {
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
                 scan_index_forward: false,
-                limit: max_results.clamp(1, 10) as usize,
+                limit,
                 exclusive_start_key: None,
             })
             .map_err(SqsError::from_model_error)?;

@@ -763,3 +763,366 @@ async fn send_message_batch_preflights_aggregate_body_size_before_any_send() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_limits_move_history_and_continuation_gating() {
+    use contracts::table::{
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, KeyScalar,
+        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
+        TableId, TableKey, TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp,
+        UpdateItemReq, UpdateItemResp,
+    };
+    use model::time::ManualClock;
+    use parking_lot::Mutex;
+
+    struct ControlledPageTable {
+        inner: Arc<dyn TablePort>,
+        last_limit: Mutex<Option<usize>>,
+        query_settled_calls: Mutex<usize>,
+        forced_next_key: Mutex<Option<TableKey>>,
+    }
+
+    impl TablePort for ControlledPageTable {
+        fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
+            self.inner.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn get_settled_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+            self.inner.get_settled_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn query_settled(&self, req: &QueryReq) -> model::Result<QueryResp> {
+            *self.last_limit.lock() = Some(req.limit);
+            *self.query_settled_calls.lock() += 1;
+            let mut resp = self.inner.query_settled(req)?;
+            if let Some(key) = self.forced_next_key.lock().clone() {
+                resp.last_evaluated_key = Some(key);
+            }
+            Ok(resp)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(
+            &self,
+            req: &PrepareTransactReq,
+        ) -> model::Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(table_id)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(
+        &dir.path().join("sqs-limits.img"),
+        64 << 20,
+        Limits::default(),
+    );
+    let slab = Arc::new(ContentSlab::default());
+    let raw_table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
+    let table = Arc::new(ControlledPageTable {
+        inner: raw_table.clone(),
+        last_limit: Mutex::new(None),
+        query_settled_calls: Mutex::new(0),
+        forced_next_key: Mutex::new(None),
+    });
+    let clock = ManualClock::arc(1_000_000);
+    let engine = SqsEngine::open_with_clock(
+        store,
+        slab,
+        table.clone(),
+        raw_table,
+        SqsConfig::default(),
+        clock.clone(),
+    );
+
+    let dlq = create_q(&engine, "lim-dlq", BTreeMap::new()).await;
+    let src_a = create_q(
+        &engine,
+        "lim-src-a",
+        redrive_attrs(&dlq.queue_arn, 1, false),
+    )
+    .await;
+    let src_b = create_q(
+        &engine,
+        "lim-src-b",
+        redrive_attrs(&dlq.queue_arn, 1, false),
+    )
+    .await;
+    let other = create_q(&engine, "other-q", BTreeMap::new()).await;
+
+    // 1. Two persisted move tasks at distinct timestamps for the same DLQ source.
+    let wait_completed = |engine: Arc<SqsEngine>, arn: String, handle: String| async move {
+        for _ in 0..40 {
+            let tasks = engine
+                .list_message_move_tasks(&ListMessageMoveTasksReq {
+                    source_arn: arn.clone(),
+                    max_results: Some(10),
+                })
+                .await
+                .unwrap();
+            if tasks.results.iter().any(|t| {
+                t.task_handle.as_deref() == Some(handle.as_str()) && t.status == "COMPLETED"
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("move task {handle} did not complete");
+    };
+
+    let h1 = engine
+        .start_message_move_task(&StartMessageMoveTaskReq {
+            source_arn: dlq.queue_arn.clone(),
+            destination_arn: Some(src_a.queue_arn.clone()),
+            max_number_of_messages_per_second: None,
+        })
+        .await
+        .unwrap()
+        .task_handle;
+    wait_completed(Arc::clone(&engine), dlq.queue_arn.clone(), h1.clone()).await;
+
+    clock.advance_secs(10);
+    let h2 = engine
+        .start_message_move_task(&StartMessageMoveTaskReq {
+            source_arn: dlq.queue_arn.clone(),
+            destination_arn: Some(src_a.queue_arn.clone()),
+            max_number_of_messages_per_second: None,
+        })
+        .await
+        .unwrap()
+        .task_handle;
+    wait_completed(Arc::clone(&engine), dlq.queue_arn.clone(), h2.clone()).await;
+    assert!(h2 > h1, "expected newer task handle {h2} > {h1}");
+
+    for (max_results, expected_handles) in [
+        (None, vec![h2.as_str()]),
+        (Some(1), vec![h2.as_str()]),
+        (Some(2), vec![h2.as_str(), h1.as_str()]),
+        (Some(10), vec![h2.as_str(), h1.as_str()]),
+    ] {
+        let resp = engine
+            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                source_arn: dlq.queue_arn.clone(),
+                max_results,
+            })
+            .await
+            .unwrap();
+        let got: Vec<&str> = resp
+            .results
+            .iter()
+            .map(|t| t.task_handle.as_deref().unwrap())
+            .collect();
+        assert_eq!(
+            got, expected_handles,
+            "move tasks max_results={max_results:?}"
+        );
+        assert!(
+            resp.results
+                .iter()
+                .all(|t| t.source_arn.starts_with("arn:aws:sqs:")),
+            "wire ARN prefix must be preserved"
+        );
+    }
+    for bad in [0, 11] {
+        let err = engine
+            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                source_arn: dlq.queue_arn.clone(),
+                max_results: Some(bad),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, SqsErrorCode::InvalidParameterValue, "bad={bad}");
+    }
+
+    // 2. ListQueues: real pagination, prefix filter, controlled continuation gate, bounds.
+    let p1 = engine
+        .list_queues(&ListQueuesReq {
+            max_results: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(p1.queue_urls.len(), 1);
+    let q_tok = p1.next_token.expect("max_results=1 must return NextToken");
+    let p2 = engine
+        .list_queues(&ListQueuesReq {
+            next_token: Some(q_tok),
+            max_results: Some(1000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(p2.queue_urls.len(), 3);
+    assert!(p2.next_token.is_none());
+    let all_q: HashSet<_> = p1.queue_urls.into_iter().chain(p2.queue_urls).collect();
+    assert_eq!(
+        all_q,
+        HashSet::from([
+            dlq.queue_url.clone(),
+            src_a.queue_url.clone(),
+            src_b.queue_url.clone(),
+            other.queue_url.clone(),
+        ])
+    );
+    let pfx = engine
+        .list_queues(&ListQueuesReq {
+            queue_name_prefix: Some("other".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(pfx.queue_urls, vec![other.queue_url.clone()]);
+    assert!(pfx.next_token.is_none());
+
+    *table.forced_next_key.lock() = Some(TableKey {
+        pk: KeyScalar::String("root".into()),
+        sk: Some(KeyScalar::String("lim-dlq".into())),
+    });
+    let omitted_q = engine.list_queues(&ListQueuesReq::default()).await.unwrap();
+    assert_eq!(*table.last_limit.lock(), Some(1000));
+    assert_eq!(omitted_q.queue_urls.len(), 4);
+    assert!(
+        omitted_q.next_token.is_none(),
+        "omitted MaxResults must suppress NextToken"
+    );
+    let explicit_q = engine
+        .list_queues(&ListQueuesReq {
+            max_results: Some(1000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(*table.last_limit.lock(), Some(1000));
+    assert_eq!(explicit_q.next_token.as_deref(), Some("lim-dlq"));
+    *table.forced_next_key.lock() = None;
+
+    let before_calls = *table.query_settled_calls.lock();
+    for bad in [0, 1001] {
+        let err = engine
+            .list_queues(&ListQueuesReq {
+                max_results: Some(bad),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, SqsErrorCode::InvalidParameterValue, "bad={bad}");
+    }
+    assert_eq!(*table.query_settled_calls.lock(), before_calls);
+
+    // 3. ListDeadLetterSourceQueues: real pagination, controlled continuation gate, bounds, invalid token.
+    let d1 = engine
+        .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+            queue_url: dlq.queue_url.clone(),
+            max_results: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(d1.queue_urls.len(), 1);
+    let dlq_tok = d1
+        .next_token
+        .expect("DLQ max_results=1 must return NextToken");
+    let d2 = engine
+        .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+            queue_url: dlq.queue_url.clone(),
+            next_token: Some(dlq_tok.clone()),
+            max_results: Some(1000),
+        })
+        .await
+        .unwrap();
+    assert_eq!(d2.queue_urls.len(), 1);
+    assert!(d2.next_token.is_none());
+    let all_src: HashSet<_> = d1.queue_urls.into_iter().chain(d2.queue_urls).collect();
+    assert_eq!(
+        all_src,
+        HashSet::from([src_a.queue_url.clone(), src_b.queue_url.clone()])
+    );
+
+    let raw_pos = model::hex::decode_vec(&dlq_tok).unwrap();
+    *table.forced_next_key.lock() = Some(TableKey {
+        pk: KeyScalar::String(dlq.queue_arn.clone()),
+        sk: Some(KeyScalar::Binary(raw_pos)),
+    });
+    let omitted_d = engine
+        .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+            queue_url: dlq.queue_url.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(*table.last_limit.lock(), Some(1000));
+    assert_eq!(omitted_d.queue_urls.len(), 2);
+    assert!(
+        omitted_d.next_token.is_none(),
+        "omitted MaxResults must suppress DLQ NextToken"
+    );
+    let explicit_d = engine
+        .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+            queue_url: dlq.queue_url.clone(),
+            max_results: Some(1000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(*table.last_limit.lock(), Some(1000));
+    assert_eq!(explicit_d.next_token.as_deref(), Some(dlq_tok.as_str()));
+    *table.forced_next_key.lock() = None;
+
+    let before_calls = *table.query_settled_calls.lock();
+    for bad in [0, 1001] {
+        let err = engine
+            .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+                queue_url: dlq.queue_url.clone(),
+                max_results: Some(bad),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, SqsErrorCode::InvalidParameterValue, "bad={bad}");
+    }
+    assert_eq!(*table.query_settled_calls.lock(), before_calls);
+
+    for bad_tok in ["", "not-hex"] {
+        let err = engine
+            .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+                queue_url: dlq.queue_url.clone(),
+                next_token: Some(bad_tok.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            SqsErrorCode::InvalidParameterValue,
+            "bad_tok={bad_tok:?}"
+        );
+    }
+
+    engine.shutdown().await;
+}
