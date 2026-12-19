@@ -327,20 +327,18 @@ impl VectorIndexRegistry {
         let Some(live) = guard.get_mut(&key) else {
             return Ok(());
         };
-        let mut next_dir = live.directory.clone();
-        let mut next_dim = live.dim;
-        if live.id_to_pk.is_empty() && next_dim != vec.len() {
+        let replacement_dir = if live.id_to_pk.is_empty() && live.dim != vec.len() {
             let cfg = build_spfresh_config(vec.len(), live.metric);
-            next_dir = CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?;
-            next_dim = vec.len();
-        }
-        if vec.len() != next_dim {
+            Some(CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?)
+        } else if vec.len() != live.dim {
             return Err(RdbError::invalid_text_rep(format!(
                 "vector dimension {} does not match index dimension {}",
                 vec.len(),
-                next_dim
+                live.dim
             )));
-        }
+        } else {
+            None
+        };
 
         let (rec_id, old_list_id, version, allocated_new) =
             if let Some(&(id, list_id, ver)) = live.pk_to_meta.get(&pk) {
@@ -349,7 +347,7 @@ impl VectorIndexRegistry {
                 (live.next_id, None, 1, true)
             };
         let outcome = apply_mutations(
-            &next_dir,
+            replacement_dir.as_ref().unwrap_or(&live.directory),
             &mut live.storage,
             &[VectorUpsert {
                 id: rec_id,
@@ -394,7 +392,7 @@ impl VectorIndexRegistry {
         };
         let next_gen = live.generation.saturating_add(1);
         let meta = VectorIndexMeta {
-            dim: next_dim,
+            dim: vec.len(),
             next_id,
             generation: next_gen,
             ..live.meta()
@@ -418,7 +416,7 @@ impl VectorIndexRegistry {
             return Err(e);
         }
 
-        live.dim = next_dim;
+        live.dim = vec.len();
         live.next_id = next_id;
         live.generation = next_gen;
         live.directory = outcome.directory;
