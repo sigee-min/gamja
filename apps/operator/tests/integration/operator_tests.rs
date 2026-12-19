@@ -1272,6 +1272,92 @@ fn scrape_escapes_counter_and_cumulative_histogram_labels() {
     }
 }
 
+#[test]
+fn reconcile_classifies_typed_denials_and_preserves_state_fallbacks() {
+    use gamja_operator::reconcile::{APPLY, DENIED, PLAN, deploy_error, engine_error_reason};
+    use stack::{
+        deploy::DeployError,
+        engine::{DriverError, EngineError, FailedChange, ResourceAddr, ResourceKind, StateError},
+    };
+    let addr = ResourceAddr::new(ResourceKind::Queue, "work");
+    for (err, expected_reason, expected_msg) in [
+        (
+            DeployError::ApplyFailed(FailedChange {
+                addr: addr.clone(),
+                error: "neutral failure text".into(),
+                access_denied: true,
+            }),
+            DENIED,
+            DENIED.to_owned(),
+        ),
+        (
+            DeployError::ApplyFailed(FailedChange {
+                addr: addr.clone(),
+                error: "AccessDenied: forbidden".into(),
+                access_denied: false,
+            }),
+            APPLY,
+            format!("mutation failed for {addr}"),
+        ),
+        (
+            DeployError::ApplyFailed(FailedChange {
+                addr: addr.clone(),
+                error: "ordinary failure".into(),
+                access_denied: false,
+            }),
+            APPLY,
+            format!("mutation failed for {addr}"),
+        ),
+        (
+            DeployError::Engine(EngineError::Driver {
+                addr: addr.clone(),
+                source: DriverError::AccessDenied {
+                    action: "sqs:CreateQueue".into(),
+                    arn: "arn:gamja:sqs:us-east-1:acme:work".into(),
+                },
+            }),
+            DENIED,
+            "driver error for `queue.work`: AccessDenied for sqs:CreateQueue on arn:gamja:sqs:us-east-1:acme:work".into(),
+        ),
+        (
+            DeployError::State(StateError::Unauthorized("401".into())),
+            APPLY,
+            "state store error: 401".into(),
+        ),
+        (
+            DeployError::State(StateError::AccessDenied("403".into())),
+            APPLY,
+            "state store error: 403".into(),
+        ),
+    ] {
+        let got = deploy_error(err);
+        assert_eq!(got.reason, expected_reason);
+        assert_eq!(got.message, expected_msg);
+    }
+    let driver_denied = EngineError::Driver {
+        addr,
+        source: DriverError::AccessDenied {
+            action: "sqs:CreateQueue".into(),
+            arn: "arn:gamja:sqs:us-east-1:acme:work".into(),
+        },
+    };
+    assert_eq!(engine_error_reason(&driver_denied, APPLY), DENIED);
+    for (err, fallback, expected) in [
+        (
+            EngineError::State(StateError::Unauthorized("401".into())),
+            PLAN,
+            PLAN,
+        ),
+        (
+            EngineError::State(StateError::AccessDenied("403".into())),
+            APPLY,
+            APPLY,
+        ),
+    ] {
+        assert_eq!(engine_error_reason(&err, fallback), expected);
+    }
+}
+
 #[tokio::test]
 async fn identity_cache_refreshes_ties_and_expires_at_one_hour() -> Result<()> {
     let (service, _handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();

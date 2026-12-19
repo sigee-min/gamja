@@ -23,6 +23,8 @@ use transport::{
 const REGION: &str = "us-east-1";
 const ROLE: &str = "arn:gamja:iam::acme:role/TenantARole";
 
+pub(super) type CreateFault = parking_lot::Mutex<Option<(StatusCode, &'static [u8])>>;
+
 pub(super) struct Agent {
     pub(super) inner: TestAgent,
     pub(super) vault: AgentPool,
@@ -105,6 +107,8 @@ pub(super) async fn exercise(
     let (lost, mut replies) = tokio::sync::mpsc::unbounded_channel();
     let lose = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drop_reply = lose.clone();
+    let create_fault: Arc<CreateFault> = Arc::default();
+    let fault = create_fault.clone();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = calls.clone();
     let vault = svc.clone();
@@ -119,6 +123,7 @@ pub(super) async fn exercise(
             let svc = vault.clone();
             let lost = lost.clone();
             let drop_reply = drop_reply.clone();
+            let fault = fault.clone();
             let gateway = slot.lock().clone().expect("running");
             async move {
                 if !req
@@ -136,6 +141,19 @@ pub(super) async fn exercise(
                 }
                 let (parts, body) = req.into_parts();
                 let bytes = body.collect().await.expect("body").to_bytes();
+                if parts
+                    .headers
+                    .get(headers::amz::TARGET)
+                    .map(|v| v.as_bytes())
+                    == Some(b"AmazonSQS.CreateQueue")
+                    && let Some((status, payload)) = fault.lock().take()
+                {
+                    return Response::builder()
+                        .status(status)
+                        .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+                        .body(Full::new(Bytes::from_static(payload)))
+                        .expect("fault response");
+                }
                 let request = SigV4Request {
                     method: parts.method.as_str(),
                     path: parts.uri.path(),
@@ -205,6 +223,7 @@ pub(super) async fn exercise(
             &endpoint,
             client(&endpoint, operator.clone()),
             client(&endpoint, local(svc, "cli").await?),
+            &create_fault,
         ))
         .await?;
         let _ = stop.send(true);
