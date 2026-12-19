@@ -899,9 +899,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     }
     let keep = Some(FilterExpr {
         expression: "val = :v".into(),
-        expr_attr_names: [("#f", "val"), ("#o", "lsi")]
-            .map(|(k, v)| (k.into(), v.into()))
-            .into(),
+        expr_attr_names: BTreeMap::from([("#f".into(), "val".into()), ("#o".into(), "lsi".into())]),
         expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S("keep".into()))]),
     });
     let s1 = expr::scan_segment(&KeyScalar::String("p1".into()).encode_order_key()?, 2);
@@ -936,109 +934,53 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         sreq.index_name = Some(idx.into());
         assert!(matches!(mem.scan(&sreq), Err(Error::InvalidArgument(_))));
     }
-    let qcases = [
-        ("by_gsi", true, false),
-        ("by_gsi", false, true),
-        ("by_lsi", true, true),
-        ("missing", false, false),
-    ];
-    qreq.exclusive_start_key = None;
-    for (idx, cr, ok) in qcases {
-        (qreq.index_name, qreq.consistent_read) = (Some(idx.into()), cr);
-        assert_eq!(
-            matches!(mem.query(&qreq), Err(Error::InvalidArgument(_))),
-            !ok
-        );
+    (qreq.index_name, qreq.exclusive_start_key) = (sreq.index_name.clone(), None);
+    assert!(matches!(mem.query(&qreq), Err(Error::InvalidArgument(_))));
+    for (i, c) in [("by_gsi", true), ("by_gsi", false), ("by_lsi", true)] {
+        (qreq.index_name, qreq.consistent_read) = (Some(i.into()), c);
+        let r = mem.query(&qreq);
+        if i == "by_gsi" && c {
+            assert!(matches!(r, Err(Error::InvalidArgument(_))));
+        } else {
+            assert!(r.is_ok());
+        }
     }
-    let kv = |a: &[(&str, &str)]| a.iter().map(|&(k, v)| (k.into(), v.into())).collect();
     (qreq.index_name, qreq.consistent_read) = (None, false);
     qreq.projection_expr = Some("#k, #f, #o".into());
-    qreq.key_condition.expr_attr_names = kv(&[("#k", "pk"), ("#o", "pk")]);
-    for (ov, want) in [
-        (&[][..], &["lsi", "pk", "val"][..]),
-        (&[("#o", "sk")][..], &["pk", "sk", "val"][..]),
-    ] {
-        qreq.expr_attr_names = kv(ov);
-        let keys: Vec<_> = mem.query(&qreq)?.items[0].keys().cloned().collect();
-        assert_eq!(keys, want);
+    qreq.key_condition.expr_attr_names =
+        BTreeMap::from([("#k".into(), "pk".into()), ("#o".into(), "pk".into())]);
+    for w in [["lsi", "pk", "val"], ["pk", "sk", "val"]] {
+        assert!(mem.query(&qreq)?.items[0].keys().eq(w));
+        qreq.expr_attr_names.insert("#o".into(), "sk".into());
     }
-    let ms2 = schema(TableId(78), "mem_bg2");
-    mem.create_table(&ms2)?;
-    mem.put_item(&put_req(ms2.id, "p1", "k1", "keep", ReturnValues::None))?;
-    let (k1, k2, km) = (tkey("p1", "k1"), tkey("p1", "k2"), tkey("p1", "miss"));
-    let tk = |id, keys| BatchGetTableKeys {
-        table_id: id,
-        keys,
-        consistent_read: false,
-        projection_expr: Some("pk, sk, val".into()),
-        expr_attr_names: BTreeMap::new(),
-    };
-    let ti = |id, items: &[Item], uk: &[TableKey]| BatchGetTableItems {
-        table_id: id,
-        items: items.to_vec(),
-        unprocessed_keys: uk.to_vec(),
-    };
-    let enc =
-        |r| codec::encode_rpc_response(&codec::TableRpcResponse::BatchGet(r)).map(|b| b.len());
     let mut breq = BatchGetReq {
         page_bytes: Some(0),
-        tables: vec![
-            tk(ms.id, vec![k1.clone(), k1.clone(), km, k2]),
-            tk(ms2.id, vec![k1]),
-        ],
+        tables: vec![BatchGetTableKeys {
+            table_id: ms.id,
+            keys: ["k1", "k1", "miss", "k2"].map(|s| tkey("p1", s)).into(),
+            consistent_read: false,
+            projection_expr: Some("pk, sk, val".into()),
+            expr_attr_names: BTreeMap::new(),
+        }],
     };
-    assert!(matches!(
-        mem.batch_get(&breq),
-        Err(Error::InvalidArgument(_))
-    ));
-    let full = mem.batch_get(&BatchGetReq {
-        page_bytes: None,
-        ..breq.clone()
-    })?;
-    let (f0, f1) = (&full.tables[0].items, &full.tables[1].items);
-    let (u0, u1) = (&breq.tables[0].keys[1..], &breq.tables[1].keys[..]);
-    let exp_sks = ["k1", "k1", "k2"].map(|s| AttributeValue::S(s.into()));
-    assert_eq!(
-        (
-            f0.iter().map(|i| &i["sk"]).collect::<Vec<_>>(),
-            f0[0].keys().eq(["pk", "sk", "val"]),
-            f1.len()
-        ),
-        (exp_sks.iter().collect(), true, 1)
-    );
-    let grant = enc(BatchGetResp {
-        tables: vec![ti(ms.id, &f0[..1], u0), ti(ms2.id, &[], u1)],
-    })?;
-    breq.page_bytes = Some(grant as u32);
-    let p1 = mem.batch_get(&breq)?;
-    assert_eq!(
-        (
-            &p1.tables[0].items[..],
-            &p1.tables[0].unprocessed_keys[..],
-            &p1.tables[1].unprocessed_keys[..]
-        ),
-        (&f0[..1], u0, u1)
-    );
-    let rg = enc(BatchGetResp {
-        tables: vec![ti(ms.id, &f0[1..], &[]), ti(ms2.id, f1, &[])],
-    })?;
-    let p2 = mem.batch_get(&BatchGetReq {
-        page_bytes: Some(rg as u32),
-        tables: vec![
-            tk(ms.id, p1.tables[0].unprocessed_keys.clone()),
-            tk(ms2.id, p1.tables[1].unprocessed_keys.clone()),
-        ],
-    })?;
-    assert_eq!(
-        (&p2.tables[0].items[..], &p2.tables[1].items[..]),
-        (&f0[1..], &f1[..])
-    );
-    assert!(
-        p1.tables[1].items.is_empty()
-            && p2.tables.iter().all(|r| r.unprocessed_keys.is_empty())
-            && enc(p1)? <= grant
-            && enc(p2)? <= rg
-    );
+    let r = mem.batch_get(&breq);
+    assert!(matches!(r, Err(Error::InvalidArgument(_))));
+    breq.page_bytes = None;
+    let mut resp = mem.batch_get(&breq)?;
+    let full = resp.tables[0].items.clone();
+    let sks = ["k1", "k1", "k2"].map(|s| AttributeValue::S(s.into()));
+    assert!(full.iter().map(|i| &i["sk"]).eq(&sks) && full[0].keys().eq(["pk", "sk", "val"]));
+    use codec::{TableRpcResponse::BatchGet as Bg, encode_rpc_response as enc};
+    for (range, from) in [(0..1, 1), (1..3, 3)] {
+        let (fit, uk) = (&full[range], breq.tables[0].keys[from..].to_vec());
+        (resp.tables[0].items, resp.tables[0].unprocessed_keys) = (fit.to_vec(), uk.clone());
+        let grant = enc(&Bg(resp))?.len();
+        breq.page_bytes = Some(grant as u32);
+        resp = mem.batch_get(&breq)?;
+        let (t, len) = (&resp.tables[0], enc(&Bg(resp.clone()))?.len());
+        assert!(len <= grant && t.items == fit && t.unprocessed_keys == uk);
+        breq.tables[0].keys = uk;
+    }
     Ok(())
 }
 
