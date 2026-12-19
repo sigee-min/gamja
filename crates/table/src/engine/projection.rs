@@ -27,7 +27,7 @@ use crate::{
 };
 use contracts::table::{
     AttributeType, AttributeValue, GlobalSecondaryIndex, Item, KeyScalar, LocalSecondaryIndex,
-    PartitionId, Projection, TableId, TableKey, TableSchema,
+    PartitionId, Projection, TableId, TableKey, TableSchema, TableSchemaDrift,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -503,22 +503,14 @@ pub fn validate_key_against_schema(
 ) -> Result<()> {
     key.validate()?;
     if key.pk.kind() != schema.partition_key.kind {
-        return Err(Error::InvalidArgument(
-            "partition key scalar type does not match table schema".into(),
-        ));
+        return Err(TableSchemaDrift::partition_key_type_mismatch());
     }
     match (&key.sk, &schema.sort_key) {
         (Some(sk), Some(expected)) if sk.kind() == expected.kind => Ok(()),
         (None, None) => Ok(()),
-        (Some(_), None) => Err(Error::InvalidArgument(
-            "sort key provided for table without sort key".into(),
-        )),
-        (None, Some(_)) => Err(Error::InvalidArgument(
-            "missing sort key for table with sort key schema".into(),
-        )),
-        (Some(_), Some(_)) => Err(Error::InvalidArgument(
-            "sort key scalar type does not match table schema".into(),
-        )),
+        (Some(_), None) => Err(TableSchemaDrift::unexpected_sort_key()),
+        (None, Some(_)) => Err(TableSchemaDrift::missing_sort_key()),
+        (Some(_), Some(_)) => Err(TableSchemaDrift::sort_key_type_mismatch()),
     }
 }
 

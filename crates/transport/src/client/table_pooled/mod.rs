@@ -20,8 +20,8 @@ use contracts::{
     table::{
         EnsurePlatformTablesReply, EnsurePlatformTablesRequest, Item, MAX_ITEM_BYTES,
         MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-        PartitionRange, PlatformTableEnsurePort, TableId, TableName, TableSchema,
-        is_partition_moved_error,
+        PartitionRange, PlatformTableEnsurePort, TableId, TableName, TableSchema, TableSchemaDrift,
+        is_partition_moved_error, is_schema_stale_error,
     },
 };
 use model::{Error, Result};
@@ -317,7 +317,7 @@ impl PooledTableClient {
         let schema = self.schema_for(table_id)?;
         let val = item
             .get(&schema.key_schema.partition_key.name)
-            .ok_or(Error::InvalidArgument("item missing partition key".into()))?;
+            .ok_or_else(TableSchemaDrift::item_missing_partition_key)?;
         let scalar = val.as_key_scalar(schema.key_schema.partition_key.kind)?;
         scalar.encode_order_key()
     }
@@ -431,22 +431,9 @@ impl PooledTableClient {
     }
 
     /// Returns `true` when `err` indicates the caller's cached table schema or directory
-    /// is stale (table deleted/recreated, key schema changed, or index missing).
+    /// is stale (delegates to [`contracts::table::is_schema_stale_error`]).
     pub fn is_schema_stale_error(err: &Error) -> bool {
-        match err {
-            Error::NotFound => true,
-            Error::InvalidArgument(msg) => {
-                msg.contains("does not match table schema")
-                    || msg.contains("sort key provided for table without sort key")
-                    || msg.contains("missing sort key for table with sort key schema")
-                    || msg.contains("item missing partition key")
-                    || msg.contains("item missing sort key")
-                    || msg.contains("index not found in table")
-                    || (msg.contains("schema") && msg.contains("mismatch"))
-            }
-            Error::Conflict(msg) => msg.contains("schema") && msg.contains("mismatch"),
-            _ => false,
-        }
+        is_schema_stale_error(err)
     }
 
     pub fn refresh_schema_by_id(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
@@ -472,7 +459,7 @@ impl PooledTableClient {
                 self.pool.evict_peer_connection(addr);
             }
             if let Some(tid) = table_id
-                && Self::is_schema_stale_error(err)
+                && is_schema_stale_error(err)
             {
                 self.invalidate_table(tid);
             }
@@ -575,5 +562,62 @@ impl PooledTableClient {
             |_| self.primary_client_with_addr(),
             op,
         )
+    }
+}
+
+#[cfg(test)]
+mod schema_drift_retry_tests {
+    use super::*;
+    use contracts::table::partition_out_of_split_range;
+
+    #[test]
+    fn exhausted_retry_budget_and_no_retry_on_permanent_or_unknown_errors() {
+        let (attempts, refreshes) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+        let moved = PooledTableClient::with_partition_moved_retry(
+            PooledTableClient::MAX_MOVED_RETRIES,
+            0usize,
+            || {
+                refreshes.set(refreshes.get() + 1);
+                Ok(refreshes.get())
+            },
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                Err::<(), _>(partition_out_of_split_range(TableId(7), 2))
+            },
+        );
+        assert!(is_partition_moved_error(&moved.unwrap_err()));
+        assert_eq!((attempts.get(), refreshes.get()), (2, 1));
+
+        for err_fn in [
+            || TableSchemaDrift::item_missing_partition_key(),
+            || TableSchemaDrift::incarnation_mismatch("orders", TableId(7), 1, 2),
+            || Error::NotFound,
+            || Error::InvalidArgument("unrelated schema mismatch".into()),
+            || Error::OutcomeUnknown("write timed out".into()),
+        ] {
+            let (attempts, refreshes) =
+                (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+            let res = PooledTableClient::with_partition_moved_retry(
+                PooledTableClient::MAX_MOVED_RETRIES,
+                0usize,
+                || {
+                    refreshes.set(refreshes.get() + 1);
+                    Ok(1)
+                },
+                |_, _| {
+                    attempts.set(attempts.get() + 1);
+                    Err::<(), _>(err_fn())
+                },
+            );
+            assert!(res.is_err());
+            assert_eq!((attempts.get(), refreshes.get()), (1, 0));
+        }
+
+        assert!(PooledTableClient::is_schema_stale_error(
+            &TableSchemaDrift::vector_index_not_found()
+        ));
+        assert!(!PooledTableClient::is_schema_stale_error(&Error::Conflict(
+            "unrelated schema mismatch".into()
+        )));
     }
 }

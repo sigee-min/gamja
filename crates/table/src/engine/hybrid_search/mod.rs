@@ -32,7 +32,8 @@ use contracts::{
     branch::BranchSelector,
     table::{
         ExecutionPath, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
-        QueryPlanInfo, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec, VectorSearchHit,
+        QueryPlanInfo, SparseIndexSpec, TableId, TableSchema, TableSchemaDrift, VectorIndexSpec,
+        VectorSearchHit,
     },
 };
 use model::{Error, Result};
@@ -322,9 +323,7 @@ impl TableEngine {
             .multi_vector_indexes
             .iter()
             .find(|m| m.name == req.index_name)
-            .ok_or(Error::InvalidArgument(
-                "multi-vector index not found in table".into(),
-            ))?;
+            .ok_or_else(TableSchemaDrift::multi_vector_index_not_found)?;
         if req
             .query_vectors
             .iter()
@@ -450,9 +449,7 @@ pub(in crate::engine) fn find_vector_spec<'a>(
         .vector_indexes
         .iter()
         .find(|v| v.name == name)
-        .ok_or(Error::InvalidArgument(
-            "vector index not found in table".into(),
-        ))
+        .ok_or_else(TableSchemaDrift::vector_index_not_found)
 }
 
 pub(in crate::engine) fn find_sparse_spec<'a>(
@@ -463,9 +460,7 @@ pub(in crate::engine) fn find_sparse_spec<'a>(
         .sparse_indexes
         .iter()
         .find(|s| s.name == name)
-        .ok_or(Error::InvalidArgument(
-            "sparse index not found in table".into(),
-        ))
+        .ok_or_else(TableSchemaDrift::sparse_index_not_found)
 }
 
 #[allow(clippy::too_many_arguments)]

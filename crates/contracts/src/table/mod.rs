@@ -198,3 +198,228 @@ pub use tkv1::{
     OwnedTableKvOp, TKV1_OP_DELETE, TKV1_OP_PUT, TableKvOp, Tkv1Limits, decode_tkv1_ops,
     decode_tkv1_owned, decode_tkv1_with, encode_tkv1_ops, encode_tkv1_owned, is_auto_rag_kv_key,
 };
+
+macro_rules! table_schema_drifts {
+    ( $( $var:ident => $ctor:ident => $msg:literal; )* ) => {
+        /// Canonical table schema-drift reason shared by producers and consumers.
+        ///
+        /// Every sentinel is byte-identical to its existing wire text so peers on the
+        /// current protocol stay recognized without changing wire encoding.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum TableSchemaDrift {
+            /// Table or directory entry was not found (`Error::NotFound`).
+            TableNotFound,
+            $( $var, )*
+            /// Schema incarnation fence disagrees with the active table incarnation.
+            IncarnationMismatch,
+        }
+
+        impl TableSchemaDrift {
+            $( pub fn $ctor() -> model::Error { invalid($msg) } )*
+
+            /// Classify `err` using typed variants first, then exact wire-text recognition.
+            pub fn classify(err: &model::Error) -> Option<Self> {
+                match err {
+                    model::Error::NotFound => Some(Self::TableNotFound),
+                    model::Error::InvalidArgument(msg) => match msg.as_ref() {
+                        $( $msg => Some(Self::$var), )*
+                        _ => None,
+                    },
+                    model::Error::Conflict(msg) => {
+                        is_incarnation_mismatch_message(msg).then_some(Self::IncarnationMismatch)
+                    }
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+table_schema_drifts! {
+    ItemMissingPartitionKey => item_missing_partition_key => "item missing partition key";
+    ItemMissingSortKey => item_missing_sort_key => "item missing sort key";
+    PartitionKeyTypeMismatch => partition_key_type_mismatch => "partition key scalar type does not match table schema";
+    UnexpectedSortKey => unexpected_sort_key => "sort key provided for table without sort key";
+    MissingSortKey => missing_sort_key => "missing sort key for table with sort key schema";
+    SortKeyTypeMismatch => sort_key_type_mismatch => "sort key scalar type does not match table schema";
+    VectorIndexNotFound => vector_index_not_found => "vector index not found in table";
+    SparseIndexNotFound => sparse_index_not_found => "sparse index not found in table";
+    MultiVectorIndexNotFound => multi_vector_index_not_found => "multi-vector index not found in table";
+}
+
+impl TableSchemaDrift {
+    /// Canonical `Error::Conflict` for a schema incarnation fence mismatch.
+    pub fn incarnation_mismatch(
+        table_name: &str,
+        table_id: TableId,
+        expected: u64,
+        actual: u64,
+    ) -> model::Error {
+        model::Error::Conflict(
+            format!(
+                "table '{table_name}' ({}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}",
+                table_id.0
+            )
+            .into(),
+        )
+    }
+}
+
+/// Returns `true` when `err` indicates the caller's cached table schema or directory is stale.
+pub fn is_schema_stale_error(err: &model::Error) -> bool {
+    TableSchemaDrift::classify(err).is_some()
+}
+
+fn is_incarnation_mismatch_message(msg: &str) -> bool {
+    let Some(rest) = msg.strip_prefix("table '") else {
+        return false;
+    };
+    let Some((name, rest)) = rest.rsplit_once("' (") else {
+        return false;
+    };
+    let Some((id, rest)) = rest.split_once(") schema mismatch: expected incarnation ") else {
+        return false;
+    };
+    let Some((expected, actual)) = rest.split_once(", got ") else {
+        return false;
+    };
+    let is_hex16 = |s: &str| {
+        s.strip_prefix("0x").is_some_and(|h| {
+            h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    };
+    !name.is_empty()
+        && !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && is_hex16(expected)
+        && is_hex16(actual)
+}
+
+#[cfg(test)]
+mod schema_drift_tests {
+    use super::*;
+    use model::Error;
+
+    #[test]
+    fn classifies_every_drift_variant_and_preserves_wire_text() {
+        let cases = [
+            (TableSchemaDrift::TableNotFound, Error::NotFound, None),
+            (
+                TableSchemaDrift::ItemMissingPartitionKey,
+                TableSchemaDrift::item_missing_partition_key(),
+                Some("item missing partition key"),
+            ),
+            (
+                TableSchemaDrift::ItemMissingSortKey,
+                TableSchemaDrift::item_missing_sort_key(),
+                Some("item missing sort key"),
+            ),
+            (
+                TableSchemaDrift::PartitionKeyTypeMismatch,
+                TableSchemaDrift::partition_key_type_mismatch(),
+                Some("partition key scalar type does not match table schema"),
+            ),
+            (
+                TableSchemaDrift::UnexpectedSortKey,
+                TableSchemaDrift::unexpected_sort_key(),
+                Some("sort key provided for table without sort key"),
+            ),
+            (
+                TableSchemaDrift::MissingSortKey,
+                TableSchemaDrift::missing_sort_key(),
+                Some("missing sort key for table with sort key schema"),
+            ),
+            (
+                TableSchemaDrift::SortKeyTypeMismatch,
+                TableSchemaDrift::sort_key_type_mismatch(),
+                Some("sort key scalar type does not match table schema"),
+            ),
+            (
+                TableSchemaDrift::VectorIndexNotFound,
+                TableSchemaDrift::vector_index_not_found(),
+                Some("vector index not found in table"),
+            ),
+            (
+                TableSchemaDrift::SparseIndexNotFound,
+                TableSchemaDrift::sparse_index_not_found(),
+                Some("sparse index not found in table"),
+            ),
+            (
+                TableSchemaDrift::MultiVectorIndexNotFound,
+                TableSchemaDrift::multi_vector_index_not_found(),
+                Some("multi-vector index not found in table"),
+            ),
+            (
+                TableSchemaDrift::IncarnationMismatch,
+                TableSchemaDrift::incarnation_mismatch("orders", TableId(7), 0, u64::MAX),
+                None,
+            ),
+            (
+                TableSchemaDrift::IncarnationMismatch,
+                TableSchemaDrift::incarnation_mismatch("a' (b", TableId(42), 0x1234, 0xabcd),
+                None,
+            ),
+        ];
+
+        for (expected_drift, err, expected_msg) in cases {
+            assert_eq!(TableSchemaDrift::classify(&err), Some(expected_drift));
+            assert!(is_schema_stale_error(&err));
+            if let Some(msg) = expected_msg {
+                assert!(matches!(err, Error::InvalidArgument(ref s) if s.as_ref() == msg));
+            }
+        }
+        assert_eq!(
+            TableSchemaDrift::incarnation_mismatch("orders", TableId(7), 1, 2).to_string(),
+            Error::Conflict(
+                "table 'orders' (7) schema mismatch: expected incarnation 0x0000000000000001, got 0x0000000000000002"
+                    .into()
+            )
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn rejects_lookalike_and_non_drift_errors() {
+        let non_drift = [
+            Error::InvalidArgument("invalid authz manifest schema: version mismatch".into()),
+            Error::InvalidArgument("payload value type mismatch against field schema".into()),
+            Error::InvalidArgument(
+                "tuple value count does not match table schema column count".into(),
+            ),
+            Error::InvalidArgument("wrapped: item missing partition key".into()),
+            Error::InvalidArgument("item missing partition key (extra)".into()),
+            Error::Conflict("control-plane schema epoch mismatch".into()),
+            Error::Conflict(
+                "table 'orders' (7) schema mismatch: expected incarnation 0x1, got 0x2".into(),
+            ),
+            Error::Conflict(
+                "table '' (7) schema mismatch: expected incarnation 0x0000000000000001, got 0x0000000000000002"
+                    .into(),
+            ),
+            Error::Conflict(
+                "table 'orders' (abc) schema mismatch: expected incarnation 0x0000000000000001, got 0x0000000000000002"
+                    .into(),
+            ),
+            Error::Conflict(
+                "table 'orders' (7) schema mismatch: expected incarnation 0x000000000000000A, got 0x0000000000000002"
+                    .into(),
+            ),
+            Error::Conflict(
+                "table 'orders' (7) schema mismatch: expected incarnation 0x0000000000000001, got 0x0000000000000002 extra"
+                    .into(),
+            ),
+            Error::Conflict(
+                "table 'orders' (7) is not in the authorized schema fence set".into(),
+            ),
+            Error::Conflict("table schema changed after preparation".into()),
+            Error::Conflict("table schema changed before write".into()),
+            Error::OutcomeUnknown("timeout".into()),
+            Error::Corruption("corrupt".into()),
+        ];
+
+        for err in non_drift {
+            assert_eq!(TableSchemaDrift::classify(&err), None, "err={err:?}");
+            assert!(!is_schema_stale_error(&err), "err={err:?}");
+        }
+    }
+}

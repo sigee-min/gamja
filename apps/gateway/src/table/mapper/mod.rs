@@ -23,6 +23,7 @@ use crate::table::{
 };
 use contracts::table::{
     ConditionExpr, TableBranchContext, TableId, TablePort, TableSchema, is_partition_moved_error,
+    is_schema_stale_error,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -488,7 +489,7 @@ pub(crate) fn map_table_error(
     table_id: TableId,
     err: model::Error,
 ) -> DynamoError {
-    if transport::PooledTableClient::is_schema_stale_error(&err) {
+    if is_schema_stale_error(&err) {
         executor.invalidate_table(table_id);
     }
     DynamoErrorMapper::from_model_error(err)

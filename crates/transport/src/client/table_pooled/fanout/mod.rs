@@ -8,7 +8,7 @@ use super::{PooledTableClient, TableClient};
 use contracts::table::{
     Item, PartitionDirectorySnapshot, PartitionId, PartitionRange, QueryReq, QueryResp, ScanReq,
     ScanResp, TableId, TableKey, TablePort, TableScanPort, TableSchema, gsi_partition_index,
-    is_partition_moved_error,
+    is_partition_moved_error, is_schema_stale_error,
 };
 use model::Result;
 use std::sync::Arc;
@@ -120,7 +120,7 @@ impl PooledTableClient {
             |dir, _| op(dir),
         );
         if let Err(ref err) = res
-            && Self::is_schema_stale_error(err)
+            && is_schema_stale_error(err)
         {
             self.invalidate_table(table_id);
         }
