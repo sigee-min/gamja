@@ -15,9 +15,9 @@ use crate::{
         table_eval_columns,
     },
     expr::{
-        EvalContext,
+        EvalContext, as_bool,
         cast::{cast_value, compare_values},
-        eval_expr_joined, is_truthy,
+        eval_expr_joined,
     },
     sql::ast::{Expr, JoinClause, JoinKind},
     storage::keys::encode_order_key,
@@ -468,9 +468,7 @@ fn eval_join_on(
             region: jctx.region,
             outbox: jctx.outbox,
         };
-        Ok(is_truthy(&eval_expr_joined(
-            pred, columns, lrow, rrow, &mut ctx,
-        )?))
+        Ok(as_bool(&eval_expr_joined(pred, columns, lrow, rrow, &mut ctx)?)? == Some(true))
     })
 }
 

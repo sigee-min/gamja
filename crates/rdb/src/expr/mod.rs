@@ -152,11 +152,9 @@ impl Evaluator<'_, '_, '_, '_> {
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval(expr)?;
-                if v.is_null() {
-                    return Ok(RdbValue::Null);
-                }
                 match op {
-                    UnaryOp::Not => Ok(RdbValue::Bool(!as_bool(&v)?)),
+                    UnaryOp::Not => Ok(as_bool(&v)?.map_or(RdbValue::Null, |b| RdbValue::Bool(!b))),
+                    _ if v.is_null() => Ok(RdbValue::Null),
                     UnaryOp::Pos => Ok(v),
                     UnaryOp::Neg => match v {
                         RdbValue::Int2(n) => n
@@ -251,10 +249,7 @@ impl Evaluator<'_, '_, '_, '_> {
                                 && !cv.is_null()
                                 && compare_values(ov, &cv) == Ordering::Equal
                         }
-                        None => {
-                            let cv = self.eval(cond)?;
-                            !cv.is_null() && as_bool(&cv)?
-                        }
+                        None => as_bool(&self.eval(cond)?)? == Some(true),
                     };
                     if matched {
                         return self.eval(result);
@@ -307,8 +302,8 @@ impl Evaluator<'_, '_, '_, '_> {
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
             let lv = self.eval(left)?;
             let rv = self.eval(right)?;
-            let lb = (!lv.is_null()).then(|| as_bool(&lv)).transpose()?;
-            let rb = (!rv.is_null()).then(|| as_bool(&rv)).transpose()?;
+            let lb = as_bool(&lv)?;
+            let rb = as_bool(&rv)?;
             return Ok(eval_logic(op, lb, rb).map_or(RdbValue::Null, RdbValue::Bool));
         }
 
@@ -707,15 +702,12 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
     Ok(RdbValue::Float8(res))
 }
 
-pub fn as_bool(v: &RdbValue) -> RdbResult<bool> {
+pub fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
     match v {
-        RdbValue::Bool(b) => Ok(*b),
+        RdbValue::Null => Ok(None),
+        RdbValue::Bool(b) => Ok(Some(*b)),
         _ => Err(RdbError::datatype_mismatch("expected boolean expression")),
     }
-}
-
-pub fn is_truthy(v: &RdbValue) -> bool {
-    matches!(v, RdbValue::Bool(true))
 }
 
 /// Validate that `expr` is a pure immutable expression (no parameters, aggregates,

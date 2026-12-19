@@ -21,7 +21,7 @@ use crate::{
         table_eval_columns,
         transaction::StatementSession,
     },
-    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr, is_truthy},
+    expr::{EvalContext, EvalRow, as_bool, cast::cast_value, eval_expr},
     mvcc::{ReservationMode, UniqueConflictPolicy},
     sql::ast::{Expr, OnConflictAction, OnConflictClause},
     storage::{
@@ -90,7 +90,7 @@ pub(crate) fn eval_check_expr(
     };
     let val = eval_expr(expr, erow, &mut ctx)?;
     session.check_timeout()?;
-    if !val.is_null() && !is_truthy(&val) {
+    if as_bool(&val)? == Some(false) {
         return Err(RdbError::check_violation(format!(
             "{violation_subject} for relation \"{table_name}\" violates check constraint \"{constraint_name}\""
         )));
