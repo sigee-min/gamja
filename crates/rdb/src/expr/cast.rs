@@ -74,8 +74,7 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
             _ => Err(RdbError::datatype_mismatch("cannot cast value to bytea")),
         },
         RdbColumnType::Jsonb => match val {
-            RdbValue::Jsonb(s) => Ok(RdbValue::Jsonb(validate_jsonb(s)?)),
-            RdbValue::Text(s) => Ok(RdbValue::Jsonb(validate_jsonb(s)?)),
+            RdbValue::Jsonb(s) | RdbValue::Text(s) => Ok(RdbValue::Jsonb(validate_jsonb(s)?)),
             _ => Err(RdbError::datatype_mismatch("cannot cast value to jsonb")),
         },
         RdbColumnType::Uuid => match val {
@@ -221,75 +220,46 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
 
 /// SQL `LIKE` / `ILIKE` matcher supporting `%` and `_` wildcards.
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    let t_owned = (case_insensitive && !text.is_ascii()).then(|| text.to_lowercase());
-    let p_owned = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
-    let fold = case_insensitive && (t_owned.is_none() || p_owned.is_none());
-    let mut t = t_owned.as_deref().unwrap_or(text).as_bytes();
-    let mut segs = p_owned
-        .as_deref()
-        .unwrap_or(pattern)
-        .as_bytes()
-        .split(|&b| b == b'%');
-    let Some(start) = match_like_prefix(t, segs.next().unwrap_or_default(), fold) else {
+    let t_low = (case_insensitive && !text.is_ascii()).then(|| text.to_lowercase());
+    let p_low = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
+    let fold = case_insensitive && (t_low.is_none() || p_low.is_none());
+    let mut segs = p_low.as_deref().unwrap_or(pattern).split('%');
+    let Some(rest) = strip_like_seg(
+        t_low.as_deref().unwrap_or(text),
+        segs.next().unwrap_or_default(),
+        fold,
+        false,
+    ) else {
         return false;
     };
     let Some(last) = segs.next_back() else {
-        return start == t.len();
+        return rest.is_empty();
     };
-    let Some(end) = match_like_suffix(&t[start..], last, fold) else {
+    let Some(mut mid) = strip_like_seg(rest, last, fold, true) else {
         return false;
     };
-    t = &t[start..start + end];
     segs.filter(|s| !s.is_empty()).all(|seg| {
-        let mut pos = 0;
         loop {
-            if let Some(len) = match_like_prefix(&t[pos..], seg, fold) {
-                t = &t[pos + len..];
+            if let Some(next) = strip_like_seg(mid, seg, fold, false) {
+                mid = next;
                 return true;
             }
-            if pos >= t.len() {
+            let mut chars = mid.chars();
+            if chars.next().is_none() {
                 return false;
             }
-            pos += t[pos].leading_ones().max(1) as usize;
+            mid = chars.as_str();
         }
     })
 }
 
-fn match_like_prefix(t: &[u8], seg: &[u8], fold: bool) -> Option<usize> {
-    let (mut ti, mut pi) = (0usize, 0usize);
-    while pi < seg.len() {
-        let pb = seg[pi];
-        if ti >= t.len() {
-            return None;
-        }
-        if pb == b'_' {
-            ti += t[ti].leading_ones().max(1) as usize;
-        } else if pb == t[ti] || (fold && (pb ^ t[ti]) == 0x20 && pb.is_ascii_alphabetic()) {
-            ti += 1;
-        } else {
-            return None;
-        }
-        pi += 1;
-    }
-    Some(ti)
-}
-
-fn match_like_suffix(t: &[u8], seg: &[u8], fold: bool) -> Option<usize> {
-    let (mut ti, mut pi) = (t.len(), seg.len());
-    while pi > 0 {
-        pi -= 1;
-        if ti == 0 {
-            return None;
-        }
-        let pb = seg[pi];
-        ti -= 1;
-        if pb == b'_' {
-            while t[ti] & 0xC0 == 0x80 {
-                ti -= 1;
-            }
-        } else if !(pb == t[ti] || (fold && (pb ^ t[ti]) == 0x20 && pb.is_ascii_alphabetic())) {
+fn strip_like_seg<'a>(t: &'a str, seg: &str, fold: bool, rev: bool) -> Option<&'a str> {
+    let (mut tc, mut sc) = (t.chars(), seg.chars());
+    while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+        let c = if rev { tc.next_back()? } else { tc.next()? };
+        if p != '_' && p != c && !(fold && p.eq_ignore_ascii_case(&c)) {
             return None;
         }
     }
-    Some(ti)
+    Some(tc.as_str())
 }
