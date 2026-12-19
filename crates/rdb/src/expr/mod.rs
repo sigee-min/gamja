@@ -223,15 +223,16 @@ impl Evaluator<'_, '_, '_, '_> {
                 high,
                 negated,
             } => {
-                let v = self.eval(expr)?;
-                let lo = self.eval(low)?;
-                let hi = self.eval(high)?;
-                if v.is_null() || lo.is_null() || hi.is_null() {
-                    return Ok(RdbValue::Null);
-                }
-                let inside = compare_values(&v, &lo) != Ordering::Less
-                    && compare_values(&v, &hi) != Ordering::Greater;
-                Ok(RdbValue::Bool(if *negated { !inside } else { inside }))
+                let (v, lo, hi) = (self.eval(expr)?, self.eval(low)?, self.eval(high)?);
+                let ge = (!v.is_null() && !lo.is_null())
+                    .then(|| compare_values(&v, &lo) != Ordering::Less);
+                let le = (!v.is_null() && !hi.is_null())
+                    .then(|| compare_values(&v, &hi) != Ordering::Greater);
+                Ok(
+                    eval_logic(BinaryOp::And, ge, le).map_or(RdbValue::Null, |inside| {
+                        RdbValue::Bool(if *negated { !inside } else { inside })
+                    }),
+                )
             }
             Expr::Case {
                 operand,
@@ -293,20 +294,7 @@ impl Evaluator<'_, '_, '_, '_> {
             let rv = self.eval(right)?;
             let lb = (!lv.is_null()).then(|| as_bool(&lv)).transpose()?;
             let rb = (!rv.is_null()).then(|| as_bool(&rv)).transpose()?;
-            let res = match op {
-                BinaryOp::And => match (lb, rb) {
-                    (Some(false), _) | (_, Some(false)) => Some(false),
-                    (Some(true), Some(true)) => Some(true),
-                    _ => None,
-                },
-                BinaryOp::Or => match (lb, rb) {
-                    (Some(true), _) | (_, Some(true)) => Some(true),
-                    (Some(false), Some(false)) => Some(false),
-                    _ => None,
-                },
-                _ => unreachable!(),
-            };
-            return Ok(res.map_or(RdbValue::Null, RdbValue::Bool));
+            return Ok(eval_logic(op, lb, rb).map_or(RdbValue::Null, RdbValue::Bool));
         }
 
         if let (Expr::Row(l_elems), Expr::Row(r_elems)) = (left, right) {
@@ -533,6 +521,17 @@ impl Evaluator<'_, '_, '_, '_> {
         }
         let v = self.eval(&args[0])?;
         Ok(v.to_pg_text().map_or(RdbValue::Null, |s| f(&s)))
+    }
+}
+
+fn eval_logic(op: BinaryOp, lb: Option<bool>, rb: Option<bool>) -> Option<bool> {
+    match (op, lb, rb) {
+        (BinaryOp::And, Some(false), _) | (BinaryOp::And, _, Some(false)) => Some(false),
+        (BinaryOp::And, Some(true), Some(true)) => Some(true),
+        (BinaryOp::Or, Some(true), _) | (BinaryOp::Or, _, Some(true)) => Some(true),
+        (BinaryOp::Or, Some(false), Some(false)) => Some(false),
+        (BinaryOp::And | BinaryOp::Or, _, _) => None,
+        _ => unreachable!(),
     }
 }
 
