@@ -7,7 +7,10 @@
 use bytes::Bytes;
 use model::{
     Error, Result,
-    binary::{Endian, checked_u8_len, checked_u16_len, checked_u32_len},
+    binary::{
+        Endian, checked_u8_len, checked_u16_len, checked_u32_len, open_sealed_frame,
+        seal_versioned_frame, seal_versioned_frame_with_prefix,
+    },
 };
 use serde::{
     Deserialize, Serialize,
@@ -290,6 +293,44 @@ pub fn decode_prefix<'a, T: Deserialize<'a>>(
     Ok(value)
 }
 
+/// Encode `value` into a BLAKE3-sealed versioned frame using `config`'s endianness.
+pub fn encode_sealed<T: Serialize + ?Sized>(
+    magic: &[u8],
+    version: u16,
+    hint: usize,
+    value: &T,
+    config: WireConfig,
+) -> Result<Vec<u8>> {
+    seal_versioned_frame(magic, version, config.endian, hint, |w| {
+        encode_into(w.as_mut_vec(), value, config)
+    })
+}
+
+/// Encode `value` into a BLAKE3-sealed versioned frame preceded by `prefix`.
+pub fn encode_sealed_with_prefix<T: Serialize + ?Sized>(
+    prefix: &[u8],
+    magic: &[u8],
+    version: u16,
+    hint: usize,
+    value: &T,
+    config: WireConfig,
+) -> Result<Vec<u8>> {
+    seal_versioned_frame_with_prefix(prefix, magic, version, config.endian, hint, |w| {
+        encode_into(w.as_mut_vec(), value, config)
+    })
+}
+
+/// Verify and decode a BLAKE3-sealed versioned frame using `config`.
+pub fn decode_sealed<'a, T: Deserialize<'a>>(
+    bytes: &'a [u8],
+    magic: &[u8],
+    version: u16,
+    config: WireConfig,
+) -> Result<T> {
+    let reader = open_sealed_frame(bytes, magic, version, config.endian, config.label)?;
+    decode_exact(WireInput::from_slice(reader.remaining()), config)
+}
+
 #[inline]
 fn apply_marker(cfg: &mut WireConfig, name: &'static str) {
     match name {
@@ -323,22 +364,8 @@ impl<S: WireSink> BinarySerializer<'_, S> {
         }
         match width {
             LenWidth::U8 => self.sink.push_wire(checked_u8_len(len, field)?),
-            LenWidth::U16 => {
-                let n = checked_u16_len(len, field)?;
-                let bytes = match self.config.endian {
-                    Endian::Big => n.to_be_bytes(),
-                    Endian::Little => n.to_le_bytes(),
-                };
-                self.sink.append_wire(&bytes);
-            }
-            LenWidth::U32 => {
-                let n = checked_u32_len(len, field)?;
-                let bytes = match self.config.endian {
-                    Endian::Big => n.to_be_bytes(),
-                    Endian::Little => n.to_le_bytes(),
-                };
-                self.sink.append_wire(&bytes);
-            }
+            LenWidth::U16 => ser::Serializer::serialize_u16(self, checked_u16_len(len, field)?)?,
+            LenWidth::U32 => ser::Serializer::serialize_u32(self, checked_u32_len(len, field)?)?,
         }
         Ok(())
     }
@@ -1006,45 +1033,48 @@ impl<'de> VariantAccess<'de> for &mut BinaryDeserializer<'de> {
 
 // -- Reusable `#[serde(with = ...)]` field adapters (human-readable JSON passthrough) --
 
+fn usize_to_u32<E: ser::Error>(v: usize) -> std::result::Result<u32, E> {
+    u32::try_from(v).map_err(|_| ser::Error::custom("usize exceeds u32"))
+}
+
+fn u32_to_usize<E: de::Error>(v: u32) -> std::result::Result<usize, E> {
+    usize::try_from(v).map_err(|_| de::Error::custom("u32 exceeds usize"))
+}
+
 pub mod usize_u32 {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use super::{u32_to_usize, usize_to_u32};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
     pub fn serialize<S: Serializer>(v: &usize, s: S) -> Result<S::Ok, S::Error> {
         if s.is_human_readable() {
             v.serialize(s)
         } else {
-            u32::try_from(*v)
-                .map_err(|_| ser::Error::custom("usize exceeds u32"))?
-                .serialize(s)
+            usize_to_u32(*v)?.serialize(s)
         }
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
         if d.is_human_readable() {
             usize::deserialize(d)
         } else {
-            usize::try_from(u32::deserialize(d)?)
-                .map_err(|_| de::Error::custom("u32 exceeds usize"))
+            u32_to_usize(u32::deserialize(d)?)
         }
     }
 }
 
 pub mod opt_usize_u32 {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use super::{u32_to_usize, usize_to_u32};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
     pub fn serialize<S: Serializer>(v: &Option<usize>, s: S) -> Result<S::Ok, S::Error> {
         if s.is_human_readable() {
             v.serialize(s)
         } else {
-            v.map(|n| u32::try_from(n).map_err(|_| ser::Error::custom("usize exceeds u32")))
-                .transpose()?
-                .serialize(s)
+            v.map(usize_to_u32).transpose()?.serialize(s)
         }
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
         if d.is_human_readable() {
             Option::<usize>::deserialize(d)
         } else {
-            Option::<u32>::deserialize(d)?
-                .map(|n| usize::try_from(n).map_err(|_| de::Error::custom("u32 exceeds usize")))
-                .transpose()
+            Option::<u32>::deserialize(d)?.map(u32_to_usize).transpose()
         }
     }
 }
@@ -1108,9 +1138,9 @@ pub mod raw_bytes {
 }
 
 #[derive(Serialize)]
-struct RawBytesRef<'a>(#[serde(with = "raw_bytes")] &'a [u8]);
+pub struct RawBytesRef<'a>(#[serde(with = "raw_bytes")] pub &'a [u8]);
 #[derive(Deserialize)]
-struct RawBytesOwned(#[serde(with = "raw_bytes")] Vec<u8>);
+pub struct RawBytesOwned(#[serde(with = "raw_bytes")] pub Vec<u8>);
 
 pub mod vec_raw_bytes {
     use super::{RawBytesOwned, RawBytesRef};

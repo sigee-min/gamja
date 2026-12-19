@@ -88,6 +88,18 @@ pub struct TableGeneration {
     pub activated_at_ms: Option<u64>,
 }
 
+const TABLE_GEN_WIRE: crate::binary_serde::WireConfig = crate::binary_serde::WireConfig {
+    endian: model::binary::Endian::Big,
+    str_len: crate::binary_serde::LenWidth::U16,
+    seq_len: crate::binary_serde::LenWidth::U16,
+    max_str_bytes: MAX_GENERATION_FINGERPRINT_BYTES,
+    max_bytes: MAX_GENERATION_FINGERPRINT_BYTES,
+    max_seq_len: 0,
+    max_depth: 2,
+    reject_non_finite_floats: false,
+    label: "table generation",
+};
+
 impl TableGeneration {
     pub fn validate(&self) -> Result<()> {
         crate::validation::non_empty_text(
@@ -99,57 +111,18 @@ impl TableGeneration {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        model::binary::seal_versioned_frame(
+        crate::binary_serde::encode_sealed(
             TABLE_GENERATION_MAGIC,
             1,
-            model::binary::Endian::Big,
             72 + self.provider_fingerprint.len(),
-            |w| {
-                w.write_u64(self.n, model::binary::Endian::Big);
-                w.write_str_u16(
-                    &self.provider_fingerprint,
-                    MAX_GENERATION_FINGERPRINT_BYTES,
-                    "provider_fingerprint",
-                    model::binary::Endian::Big,
-                )?;
-                match self.activated_at_ms {
-                    None => w.write_u8(0),
-                    Some(ts) => {
-                        w.write_u8(1);
-                        w.write_u64(ts, model::binary::Endian::Big);
-                    }
-                }
-                Ok(())
-            },
+            &(self.n, &self.provider_fingerprint, self.activated_at_ms),
+            TABLE_GEN_WIRE,
         )
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let mut r = model::binary::open_sealed_frame(
-            bytes,
-            TABLE_GENERATION_MAGIC,
-            1,
-            model::binary::Endian::Big,
-            "table generation",
-        )?;
-        let n = r.read_u64(model::binary::Endian::Big)?;
-        let provider_fingerprint = r
-            .read_str_u16(
-                MAX_GENERATION_FINGERPRINT_BYTES,
-                "provider_fingerprint",
-                model::binary::Endian::Big,
-            )?
-            .to_owned();
-        let activated_at_ms = match r.read_u8()? {
-            0 => None,
-            1 => Some(r.read_u64(model::binary::Endian::Big)?),
-            other => {
-                return Err(Error::Corruption(
-                    format!("corrupt table generation activated_at_ms tag {other}").into(),
-                ));
-            }
-        };
-        r.finish()?;
+        let (n, provider_fingerprint, activated_at_ms) =
+            crate::binary_serde::decode_sealed(bytes, TABLE_GENERATION_MAGIC, 1, TABLE_GEN_WIRE)?;
         let generation = Self {
             n,
             provider_fingerprint,

@@ -1,6 +1,6 @@
 //! Binary `:7000` `/v1/rdb/*` keep-alive RPC client over `Connection` / `DirectPeerPool` / `AgentPool`.
 
-use super::{ClientConfig, Connection, Target, shard_key};
+use super::{ClientConfig, Connection, Target, impl_peer_client, shard_key};
 use crate::ext_rpc::rdb::rdb_request_path;
 use contracts::rdb::{
     MAX_RDB_WIRE_FRAME_BYTES, RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbError,
@@ -9,7 +9,6 @@ use contracts::rdb::{
     encode_rdb_request,
 };
 use model::{Result, cache::ShardedCache};
-use pki::tls::ClientTlsConfig;
 use std::{net::SocketAddr, sync::Arc};
 
 const TX_AFFINITY_CACHE_CAPACITY: usize = 4096;
@@ -26,16 +25,7 @@ pub struct RdbPeerClient {
 }
 
 impl RdbPeerClient {
-    pub fn with_config(config: ClientConfig) -> Result<Self> {
-        Self::with_tls_config(config, None)
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        tls: Option<ClientTlsConfig>,
-    ) -> Result<Self> {
-        Ok(Self::from_connection(Connection::peer(config, tls)?))
-    }
+    impl_peer_client!(RdbPeerClient, config_only);
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self {

@@ -547,21 +547,19 @@ impl ProjectionClient {
                 }
                 ProjectionService::call_on(&conn, req)
             }
-            ProjectionRpcReq::Get(id) => ProjectionService::call_keyed(
-                &self.target,
-                &shard_key(&[b"projection", id.as_str().as_bytes()]),
-                req,
-            ),
-            ProjectionRpcReq::Create(r) => ProjectionService::call_keyed(
-                &self.target,
-                &shard_key(&[b"projection", r.spec.projection_id.as_str().as_bytes()]),
-                req,
-            ),
-            ProjectionRpcReq::Delete(r) => ProjectionService::call_keyed(
-                &self.target,
-                &shard_key(&[b"projection", r.projection_id.as_str().as_bytes()]),
-                req,
-            ),
+            other => {
+                let id = match other {
+                    ProjectionRpcReq::Get(id) => id,
+                    ProjectionRpcReq::Create(r) => &r.spec.projection_id,
+                    ProjectionRpcReq::Delete(r) => &r.projection_id,
+                    _ => unreachable!(),
+                };
+                ProjectionService::call_keyed(
+                    &self.target,
+                    &shard_key(&[b"projection", id.as_str().as_bytes()]),
+                    req,
+                )
+            }
         }
     }
 }

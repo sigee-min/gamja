@@ -76,20 +76,22 @@ pub const MAX_VERSION_BYTES: usize = 64;
 /// Bitmask covering all defined [`MaintenanceKind`] flags (bits 0..5).
 pub const MAINTENANCE_MASK_VALID: u8 = 0b0001_1111;
 
+const MAINTENANCE_BITS: &[(MaintenanceKind, u8)] = &[
+    (MaintenanceKind::AutoSealer, 1 << 0),
+    (MaintenanceKind::Rebalance, 1 << 1),
+    (MaintenanceKind::Scrub, 1 << 2),
+    (MaintenanceKind::OnlineGc, 1 << 3),
+    (MaintenanceKind::VectorCompact, 1 << 4),
+];
+
 /// Convert a slice of [`MaintenanceKind`] values into a compact wire bitmask.
 pub fn maintenance_kinds_to_mask(kinds: &[MaintenanceKind]) -> u8 {
-    let mut mask = 0u8;
-    for kind in kinds {
-        let bit = match kind {
-            MaintenanceKind::AutoSealer => 1 << 0,
-            MaintenanceKind::Rebalance => 1 << 1,
-            MaintenanceKind::Scrub => 1 << 2,
-            MaintenanceKind::OnlineGc => 1 << 3,
-            MaintenanceKind::VectorCompact => 1 << 4,
-        };
-        mask |= bit;
-    }
-    mask
+    kinds.iter().fold(0u8, |mask, k| {
+        mask | MAINTENANCE_BITS
+            .iter()
+            .find_map(|&(kind, bit)| (kind == *k).then_some(bit))
+            .unwrap_or(0)
+    })
 }
 
 /// Convert a wire maintenance bitmask into [`MaintenanceKind`] entries, failing closed on unknown bits.
@@ -99,23 +101,10 @@ pub fn maintenance_mask_to_kinds(mask: u8) -> Result<Vec<MaintenanceKind>> {
             format!("unknown maintenance bitmask bits: 0x{mask:02x}").into(),
         ));
     }
-    let mut out = Vec::new();
-    if mask & (1 << 0) != 0 {
-        out.push(MaintenanceKind::AutoSealer);
-    }
-    if mask & (1 << 1) != 0 {
-        out.push(MaintenanceKind::Rebalance);
-    }
-    if mask & (1 << 2) != 0 {
-        out.push(MaintenanceKind::Scrub);
-    }
-    if mask & (1 << 3) != 0 {
-        out.push(MaintenanceKind::OnlineGc);
-    }
-    if mask & (1 << 4) != 0 {
-        out.push(MaintenanceKind::VectorCompact);
-    }
-    Ok(out)
+    Ok(MAINTENANCE_BITS
+        .iter()
+        .filter_map(|&(kind, bit)| (mask & bit != 0).then_some(kind))
+        .collect())
 }
 
 /// Rarely-changing static node metadata separated from per-tick volatile heartbeat fields.

@@ -2,10 +2,10 @@
 //! Binary encoding, lock-record validation, and snapshot write assembly for WORM backups.
 
 use super::{
-    MAX_INLINE_WORM_EXTENTS, MAX_WORM_BRANCH_ID_BYTES, MAX_WORM_LOCK_BYTES,
-    MAX_WORM_OBJ_ENTRY_BYTES, MAX_WORM_OBJECT_KEY_BYTES, MAX_WORM_SNAP_HEADER_BYTES,
-    WORM_LOCK_MAGIC, WORM_LOCK_VERSION, WORM_OBJ_MAGIC, WORM_OBJ_VERSION, WORM_SNAP_MAGIC,
-    WORM_SNAP_VERSION, WormObjectEntry, WormSnapshotHeader,
+    MAX_INLINE_WORM_EXTENTS, MAX_WORM_LOCK_BYTES, MAX_WORM_OBJ_ENTRY_BYTES,
+    MAX_WORM_SNAP_HEADER_BYTES, WORM_LOCK_MAGIC, WORM_LOCK_VERSION, WORM_LOCK_WIRE, WORM_OBJ_MAGIC,
+    WORM_OBJ_VERSION, WORM_OBJ_WIRE, WORM_SNAP_MAGIC, WORM_SNAP_VERSION, WORM_SNAP_WIRE,
+    WormObjectEntry, WormSnapshotHeader,
 };
 use crate::{
     backup::{
@@ -18,148 +18,46 @@ use crate::{
     blob::{format as blob_format, keys as blob_keys},
 };
 use contracts::{
-    security_shield::{MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, WormLockRecord},
+    binary_serde::{RawBytesRef, encode_into, encode_sealed},
+    security_shield::{MAX_SHIELD_ID_BYTES, WormLockRecord},
     slab::{ExtentPtr, SlabPort},
 };
 use model::{
-    Error, MAX_META_BYTES, PreparedReceipt, Result,
-    binary::{BinaryWriter, Encode, Endian, encode_sealed_frame, seal_versioned_frame},
+    Error, PreparedReceipt, Result,
+    binary::{Endian, checked_u16_len, seal_versioned_frame},
     cdc::{FastCdcParams, Sketch, slice_with_super_features},
     validate_meta,
 };
 use volume::Snapshot;
 
-impl Encode for WormSnapshotHeader {
-    fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
-        w.write_str_u16(
-            &self.lock_id,
-            MAX_SHIELD_ID_BYTES,
-            "worm lock_id",
-            Endian::Little,
-        )?;
-        w.write_str_u16(
-            &self.snapshot_id,
-            MAX_SHIELD_ID_BYTES,
-            "worm snapshot_id",
-            Endian::Little,
-        )?;
-        w.write_u64_le(self.object_count);
-        w.write_u64_le(self.total_bytes);
-        w.write_bytes(&self.manifest_blake3);
-        Ok(())
-    }
-}
-
-impl Encode for WormObjectEntry {
-    fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
-        validate_meta(&self.application_metadata)?;
-        w.write_u64_le(self.dataset_id);
-        w.write_str_u16(
-            &self.key,
-            MAX_WORM_OBJECT_KEY_BYTES,
-            "worm object key",
-            Endian::Little,
-        )?;
-        w.write_u64_le(self.generation);
-        w.write_u64_le(self.total_bytes);
-        w.write_bytes(&self.content_blake3);
-        match &self.receipt {
-            Some(rcpt) => {
-                w.write_u8(1);
-                w.write_bytes(&encode_receipt(rcpt));
-            }
-            None => w.write_u8(0),
-        }
-        w.write_len_u32(
-            self.application_metadata.len(),
-            MAX_META_BYTES,
-            "worm application_metadata",
-            Endian::Little,
-        )?;
-        w.write_bytes(&self.application_metadata);
-        w.write_u8(u8::from(self.extents_via_receipt));
-        w.write_len_u32(
-            self.extents.len(),
-            MAX_INLINE_WORM_EXTENTS,
-            "worm extents",
-            Endian::Little,
-        )?;
-        for ptr in &self.extents {
-            ptr.validate()?;
-            let mut ptr_buf = Vec::with_capacity(64);
-            let len = ptr.encode_into(&mut ptr_buf)?;
-            let len_u16 = model::binary::checked_u16_len(len, "worm extent_ptr")?;
-            w.write_u16_le(len_u16);
-            w.write_bytes(&ptr_buf);
-        }
-        Ok(())
-    }
-}
-
 pub(in crate::backup::worm) fn encode_worm_lock(record: &WormLockRecord) -> Result<Vec<u8>> {
     record.validate()?;
-    let target = &record.target;
+    let t = &record.target;
     let hint = 64
         + record.lock_id.len()
-        + target.scope.len()
-        + target.snapshot_id.len()
-        + target.branch_id.as_ref().map_or(0, String::len)
-        + target.reason.len()
-        + target.principal_id.len()
+        + t.scope.len()
+        + t.snapshot_id.len()
+        + t.branch_id.as_ref().map_or(0, String::len)
+        + t.reason.len()
+        + t.principal_id.len()
         + record.sealed_by.len();
-    let frame = seal_versioned_frame(
+    let frame = encode_sealed(
         WORM_LOCK_MAGIC,
         WORM_LOCK_VERSION,
-        Endian::Little,
         hint,
-        |w| {
-            w.write_str_u16(
-                &record.lock_id,
-                MAX_SHIELD_ID_BYTES,
-                "worm lock_id",
-                Endian::Little,
-            )?;
-            w.write_str_u16(
-                &target.scope,
-                MAX_SHIELD_TEXT_BYTES,
-                "worm scope",
-                Endian::Little,
-            )?;
-            w.write_str_u16(
-                &target.snapshot_id,
-                MAX_SHIELD_ID_BYTES,
-                "worm snapshot_id",
-                Endian::Little,
-            )?;
-            w.write_opt_str_u16(
-                target.branch_id.as_deref(),
-                MAX_WORM_BRANCH_ID_BYTES,
-                "worm branch_id",
-                Endian::Little,
-            )?;
-            w.write_u64_le(target.base_generation);
-            w.write_u64_le(record.retain_until_ms);
-            w.write_u64_le(record.sealed_at_ms);
-            w.write_str_u16(
-                &target.reason,
-                MAX_SHIELD_TEXT_BYTES,
-                "worm reason",
-                Endian::Little,
-            )?;
-            w.write_str_u16(
-                &target.principal_id,
-                MAX_SHIELD_ID_BYTES,
-                "worm principal_id",
-                Endian::Little,
-            )?;
-            w.write_str_u16(
-                &record.sealed_by,
-                MAX_SHIELD_ID_BYTES,
-                "worm sealed_by",
-                Endian::Little,
-            )?;
-            Ok(())
-        },
+        &(
+            &record.lock_id,
+            &t.scope,
+            &t.snapshot_id,
+            &t.branch_id,
+            t.base_generation,
+            record.retain_until_ms,
+            record.sealed_at_ms,
+            &t.reason,
+            &t.principal_id,
+            &record.sealed_by,
+        ),
+        WORM_LOCK_WIRE,
     )?;
     if frame.len() > MAX_WORM_LOCK_BYTES {
         return Err(Error::InvalidArgument(
@@ -172,13 +70,18 @@ pub(in crate::backup::worm) fn encode_worm_lock(record: &WormLockRecord) -> Resu
 pub(in crate::backup::worm) fn encode_worm_snapshot_header(
     header: &WormSnapshotHeader,
 ) -> Result<Vec<u8>> {
-    let hint = 52 + header.lock_id.len() + header.snapshot_id.len();
-    let frame = encode_sealed_frame(
+    if header.lock_id.len() > MAX_SHIELD_ID_BYTES || header.snapshot_id.len() > MAX_SHIELD_ID_BYTES
+    {
+        return Err(Error::InvalidArgument(
+            "worm snapshot header id exceeds bound".into(),
+        ));
+    }
+    let frame = encode_sealed(
         WORM_SNAP_MAGIC,
         WORM_SNAP_VERSION,
-        Endian::Little,
-        hint,
+        52 + header.lock_id.len() + header.snapshot_id.len(),
         header,
+        WORM_SNAP_WIRE,
     )?;
     if frame.len() > MAX_WORM_SNAP_HEADER_BYTES {
         return Err(Error::InvalidArgument(
@@ -191,16 +94,54 @@ pub(in crate::backup::worm) fn encode_worm_snapshot_header(
 pub(in crate::backup::worm) fn encode_worm_object_entry(
     entry: &WormObjectEntry,
 ) -> Result<Vec<u8>> {
+    validate_meta(&entry.application_metadata)?;
     let hint = 160
         + entry.key.len()
         + entry.application_metadata.len()
         + entry.extents.len().saturating_mul(66);
-    let frame = encode_sealed_frame(
+    let frame = seal_versioned_frame(
         WORM_OBJ_MAGIC,
         WORM_OBJ_VERSION,
         Endian::Little,
         hint,
-        entry,
+        |w| {
+            let receipt_pair = entry.receipt.as_ref().map(|rcpt| {
+                let raw = encode_receipt(rcpt);
+                let (a, b) = raw.split_at(32);
+                (
+                    <[u8; 32]>::try_from(a).unwrap_or([0; 32]),
+                    <[u8; 32]>::try_from(b).unwrap_or([0; 32]),
+                )
+            });
+            encode_into(
+                w.as_mut_vec(),
+                &(
+                    entry.dataset_id,
+                    &entry.key,
+                    entry.generation,
+                    entry.total_bytes,
+                    entry.content_blake3,
+                    receipt_pair,
+                    RawBytesRef(&entry.application_metadata),
+                    entry.extents_via_receipt,
+                ),
+                WORM_OBJ_WIRE,
+            )?;
+            w.write_len_u32(
+                entry.extents.len(),
+                MAX_INLINE_WORM_EXTENTS,
+                "worm extents",
+                Endian::Little,
+            )?;
+            for ptr in &entry.extents {
+                ptr.validate()?;
+                let mut ptr_buf = Vec::with_capacity(64);
+                let len = ptr.encode_into(&mut ptr_buf)?;
+                w.write_u16_le(checked_u16_len(len, "worm extent_ptr")?);
+                w.write_bytes(&ptr_buf);
+            }
+            Ok(())
+        },
     )?;
     if frame.len() > MAX_WORM_OBJ_ENTRY_BYTES {
         return Err(Error::InvalidArgument(

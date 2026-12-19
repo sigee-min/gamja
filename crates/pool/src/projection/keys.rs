@@ -2,34 +2,55 @@
 //! Keyspace prefixes and compact binary codecs for `\x82proj/` and `\x82proj_inode/`.
 
 use contracts::{
+    binary_serde::{LenWidth, WireConfig, decode_sealed, encode_sealed},
     branch::BranchId,
     table::decision::{BranchPhase, BranchReservation, ProjectionClaim},
     unified_view::{
-        MAX_PROJECTION_ID_BYTES, MAX_PROJECTION_PATH_BYTES, MAX_PROJECTION_RBAC_ENTRIES,
-        ProjectedChunkSpan, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
-        ProjectionRbacScope, ProjectionRef, ProjectionSource, validate_entry_name,
-        validate_export_path,
+        MAX_PROJECTION_PATH_BYTES, MAX_PROJECTION_RBAC_ENTRIES, ProjectedChunkSpan, ProjectedInode,
+        ProjectedInodeKind, ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef,
+        ProjectionSource, validate_entry_name, validate_export_path,
     },
 };
 use model::{
     Error, PreparedReceipt, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{Endian, Magic},
 };
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 pub use contracts::storage::{PROJ_INODE_PREFIX, PROJ_PREFIX};
 
 const PROJ_REF_MAGIC: &[u8; 8] = &Magic::PoolProjectionRef.as_8();
 const PROJ_REF_VERSION: u16 = 2;
 const INCARNATION_BYTES: usize = std::mem::size_of::<u128>();
-const SOURCE_S3_BUCKET: u8 = 0;
-const SOURCE_OCI_REPO_TAG: u8 = 1;
-const MODE_READ_ONLY: u8 = 0;
-const MODE_COW_BRANCH: u8 = 1;
-const MAX_PROJECTION_TOKEN_BYTES: usize = 256;
 
 const INODE_MAGIC: &[u8; 5] = &Magic::PoolProjectionInode.as_5();
 const KIND_DIR: u8 = 0;
 const KIND_FILE: u8 = 1;
+
+const CATALOG_WIRE: WireConfig = WireConfig {
+    endian: Endian::Big,
+    str_len: LenWidth::U16,
+    seq_len: LenWidth::U16,
+    max_str_bytes: MAX_PROJECTION_PATH_BYTES,
+    max_bytes: MAX_PROJECTION_PATH_BYTES,
+    max_seq_len: MAX_PROJECTION_RBAC_ENTRIES,
+    max_depth: 4,
+    reject_non_finite_floats: false,
+    label: "projection catalog record",
+};
+
+#[derive(Serialize, Deserialize)]
+enum WireSource<'a> {
+    S3(Cow<'a, str>, Cow<'a, str>),
+    Oci(Cow<'a, str>, Cow<'a, str>),
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireMode<'a> {
+    ReadOnly,
+    CowBranch(Cow<'a, str>),
+}
 
 /// Durable catalog entry pairing the public [`ProjectionRef`] with the mount-unique
 /// incarnation that isolates each mount's inode and COW overlay namespace.
@@ -226,101 +247,50 @@ pub fn decode_dentry_name<'a>(key: &'a [u8], prefix: &[u8]) -> Result<&'a str> {
     Ok(name)
 }
 
-fn write_str_list(w: &mut BinaryWriter, list: &[String], field: &'static str) -> Result<()> {
-    w.write_len_u16(list.len(), MAX_PROJECTION_RBAC_ENTRIES, field, Endian::Big)?;
-    for item in list {
-        w.write_str_u16(item, MAX_PROJECTION_TOKEN_BYTES, field, Endian::Big)?;
-    }
-    Ok(())
-}
-
-fn read_str_list(r: &mut BinaryReader<'_>, field: &'static str) -> Result<Vec<String>> {
-    let count = r.read_len_u16(MAX_PROJECTION_RBAC_ENTRIES, field, Endian::Big)?;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        out.push(
-            r.read_str_u16(MAX_PROJECTION_TOKEN_BYTES, field, Endian::Big)?
-                .to_owned(),
-        );
-    }
-    Ok(out)
-}
-
 pub(crate) fn encode_catalog_record(entry: &ProjectionCatalogRecord) -> Result<Vec<u8>> {
     if entry.incarnation == 0 {
         return Err(Error::InvalidArgument(
             "projection mount incarnation must be non-zero".into(),
         ));
     }
-    let record = &entry.record;
-    let encoded = seal_versioned_frame(PROJ_REF_MAGIC, PROJ_REF_VERSION, Endian::Big, 256, |w| {
-        w.write_str_u16(
-            record.projection_id.as_str(),
-            MAX_PROJECTION_ID_BYTES,
-            "projection_id",
-            Endian::Big,
-        )?;
-        w.write_str_u16(
-            &record.export_path,
-            MAX_PROJECTION_PATH_BYTES,
-            "export_path",
-            Endian::Big,
-        )?;
-        match &record.source {
-            ProjectionSource::S3Bucket { bucket, prefix } => {
-                w.write_u8(SOURCE_S3_BUCKET);
-                w.write_str_u16(bucket, MAX_PROJECTION_TOKEN_BYTES, "s3_bucket", Endian::Big)?;
-                w.write_str_u16(prefix, MAX_PROJECTION_PATH_BYTES, "s3_prefix", Endian::Big)?;
-            }
-            ProjectionSource::OciRepositoryTag {
-                repository,
-                reference,
-            } => {
-                w.write_u8(SOURCE_OCI_REPO_TAG);
-                w.write_str_u16(
-                    repository,
-                    MAX_PROJECTION_TOKEN_BYTES,
-                    "oci_repository",
-                    Endian::Big,
-                )?;
-                w.write_str_u16(
-                    reference,
-                    MAX_PROJECTION_TOKEN_BYTES,
-                    "oci_reference",
-                    Endian::Big,
-                )?;
-            }
+    let r = &entry.record;
+    r.source.validate()?;
+    r.mode.validate()?;
+    r.rbac.validate()?;
+    let source = match &r.source {
+        ProjectionSource::S3Bucket { bucket, prefix } => {
+            WireSource::S3(Cow::Borrowed(bucket), Cow::Borrowed(prefix))
         }
-        match &record.mode {
-            ProjectionMode::ReadOnly => w.write_u8(MODE_READ_ONLY),
-            ProjectionMode::CowBranchOverlay { branch_id } => {
-                w.write_u8(MODE_COW_BRANCH);
-                w.write_str_u16(
-                    branch_id.as_str(),
-                    MAX_PROJECTION_TOKEN_BYTES,
-                    "branch_id",
-                    Endian::Big,
-                )?;
-            }
+        ProjectionSource::OciRepositoryTag {
+            repository,
+            reference,
+        } => WireSource::Oci(Cow::Borrowed(repository), Cow::Borrowed(reference)),
+    };
+    let mode = match &r.mode {
+        ProjectionMode::ReadOnly => WireMode::ReadOnly,
+        ProjectionMode::CowBranchOverlay { branch_id } => {
+            WireMode::CowBranch(Cow::Borrowed(branch_id.as_str()))
         }
-        w.write_str_u16(
-            &record.rbac.owner_principal,
-            MAX_PROJECTION_TOKEN_BYTES,
-            "owner_principal",
-            Endian::Big,
-        )?;
-        write_str_list(w, &record.rbac.allowed_principals, "allowed_principals")?;
-        write_str_list(w, &record.rbac.allow_read_roles, "allow_read_roles")?;
-        write_str_list(w, &record.rbac.allow_write_roles, "allow_write_roles")?;
-        w.write_bool(record.rbac.read_only_for_non_owners);
-        w.write_u64_be(record.file_count);
-        w.write_u64_be(record.dir_count);
-        w.write_u64_be(record.total_bytes);
-        w.write_u64_be(record.copied_bytes);
-        w.write_u64_be(record.created_at_ms);
-        w.write_u128_be(entry.incarnation);
-        Ok(())
-    })?;
+    };
+    let encoded = encode_sealed(
+        PROJ_REF_MAGIC,
+        PROJ_REF_VERSION,
+        256,
+        &(
+            r.projection_id.as_str(),
+            &r.export_path,
+            &source,
+            &mode,
+            &r.rbac,
+            r.file_count,
+            r.dir_count,
+            r.total_bytes,
+            r.copied_bytes,
+            r.created_at_ms,
+            entry.incarnation,
+        ),
+        CATALOG_WIRE,
+    )?;
     if encoded.len() > volume::tree::MAX_VALUE_BYTES {
         return Err(Error::InvalidArgument(
             "projection catalog record exceeds value limit".into(),
@@ -330,97 +300,63 @@ pub(crate) fn encode_catalog_record(entry: &ProjectionCatalogRecord) -> Result<V
 }
 
 pub(crate) fn decode_catalog_record(bytes: &[u8]) -> Result<ProjectionCatalogRecord> {
-    let mut r = open_sealed_frame(
-        bytes,
-        PROJ_REF_MAGIC,
-        PROJ_REF_VERSION,
-        Endian::Big,
-        "projection catalog record",
-    )?;
-    let projection_id = ProjectionId::parse(r.read_str_u16(
-        MAX_PROJECTION_ID_BYTES,
-        "projection_id",
-        Endian::Big,
-    )?)
-    .map_err(|_| {
-        Error::Corruption("corrupt projection catalog record: invalid projection_id".into())
-    })?;
-    let export_path = r
-        .read_str_u16(MAX_PROJECTION_PATH_BYTES, "export_path", Endian::Big)?
-        .to_owned();
-    validate_export_path(&export_path).map_err(|_| {
-        Error::Corruption("corrupt projection catalog record: invalid export_path".into())
-    })?;
-    let source = match r.read_u8()? {
-        SOURCE_S3_BUCKET => ProjectionSource::S3Bucket {
-            bucket: r
-                .read_str_u16(MAX_PROJECTION_TOKEN_BYTES, "s3_bucket", Endian::Big)?
-                .to_owned(),
-            prefix: r
-                .read_str_u16(MAX_PROJECTION_PATH_BYTES, "s3_prefix", Endian::Big)?
-                .to_owned(),
+    let (
+        id_str,
+        export_path,
+        source,
+        mode,
+        rbac,
+        file_count,
+        dir_count,
+        total_bytes,
+        copied_bytes,
+        created_at_ms,
+        incarnation,
+    ): (
+        String,
+        String,
+        WireSource<'_>,
+        WireMode<'_>,
+        ProjectionRbacScope,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+    ) = decode_sealed(bytes, PROJ_REF_MAGIC, PROJ_REF_VERSION, CATALOG_WIRE)?;
+    let corrupt = |msg: &'static str| Error::Corruption(msg.into());
+    let projection_id = ProjectionId::parse(&id_str)
+        .map_err(|_| corrupt("corrupt projection catalog record: invalid projection_id"))?;
+    validate_export_path(&export_path)
+        .map_err(|_| corrupt("corrupt projection catalog record: invalid export_path"))?;
+    let source = match source {
+        WireSource::S3(b, p) => ProjectionSource::S3Bucket {
+            bucket: b.into_owned(),
+            prefix: p.into_owned(),
         },
-        SOURCE_OCI_REPO_TAG => ProjectionSource::OciRepositoryTag {
-            repository: r
-                .read_str_u16(MAX_PROJECTION_TOKEN_BYTES, "oci_repository", Endian::Big)?
-                .to_owned(),
-            reference: r
-                .read_str_u16(MAX_PROJECTION_TOKEN_BYTES, "oci_reference", Endian::Big)?
-                .to_owned(),
+        WireSource::Oci(repo, r) => ProjectionSource::OciRepositoryTag {
+            repository: repo.into_owned(),
+            reference: r.into_owned(),
         },
-        other => {
-            return Err(Error::Corruption(
-                format!("corrupt projection catalog record: unknown source tag {other}").into(),
-            ));
-        }
     };
-    source.validate().map_err(|_| {
-        Error::Corruption("corrupt projection catalog record: invalid source".into())
-    })?;
-    let mode = match r.read_u8()? {
-        MODE_READ_ONLY => ProjectionMode::ReadOnly,
-        MODE_COW_BRANCH => {
-            let branch_id = BranchId::parse(r.read_str_u16(
-                MAX_PROJECTION_TOKEN_BYTES,
-                "branch_id",
-                Endian::Big,
-            )?)
-            .map_err(|_| {
-                Error::Corruption("corrupt projection catalog record: invalid branch_id".into())
-            })?;
-            ProjectionMode::CowBranchOverlay { branch_id }
-        }
-        other => {
-            return Err(Error::Corruption(
-                format!("corrupt projection catalog record: unknown mode tag {other}").into(),
-            ));
-        }
+    let mode = match mode {
+        WireMode::ReadOnly => ProjectionMode::ReadOnly,
+        WireMode::CowBranch(b) => ProjectionMode::CowBranchOverlay {
+            branch_id: BranchId::parse(&b)
+                .map_err(|_| corrupt("corrupt projection catalog record: invalid branch_id"))?,
+        },
     };
-    mode.validate()
-        .map_err(|_| Error::Corruption("corrupt projection catalog record: invalid mode".into()))?;
-    let rbac = ProjectionRbacScope {
-        owner_principal: r
-            .read_str_u16(MAX_PROJECTION_TOKEN_BYTES, "owner_principal", Endian::Big)?
-            .to_owned(),
-        allowed_principals: read_str_list(&mut r, "allowed_principals")?,
-        allow_read_roles: read_str_list(&mut r, "allow_read_roles")?,
-        allow_write_roles: read_str_list(&mut r, "allow_write_roles")?,
-        read_only_for_non_owners: r.read_bool()?,
-    };
-    rbac.validate()
-        .map_err(|_| Error::Corruption("corrupt projection catalog record: invalid rbac".into()))?;
-    let file_count = r.read_u64_be()?;
-    let dir_count = r.read_u64_be()?;
-    let total_bytes = r.read_u64_be()?;
-    let copied_bytes = r.read_u64_be()?;
-    let created_at_ms = r.read_u64_be()?;
-    let incarnation = r.read_u128_be()?;
+    source
+        .validate()
+        .and_then(|()| mode.validate())
+        .and_then(|()| rbac.validate())
+        .map_err(|_| corrupt("corrupt projection catalog record: invalid fields"))?;
     if incarnation == 0 {
-        return Err(Error::Corruption(
-            "corrupt projection catalog record: zero mount incarnation".into(),
+        return Err(corrupt(
+            "corrupt projection catalog record: zero mount incarnation",
         ));
     }
-    r.finish()?;
     Ok(ProjectionCatalogRecord {
         record: ProjectionRef {
             projection_id,
