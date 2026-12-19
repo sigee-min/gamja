@@ -6,12 +6,13 @@ pub use super::plane_classify::{
 use super::{
     dlq_router::{parse_list_dead_letters, parse_redrive_dead_letters},
     error::{FunctionError, FunctionResult},
-    esm_router::{
-        EsmRoute, parse_create_esm, parse_delete_esm, parse_get_esm, parse_list_esm,
-        parse_update_esm,
+    esm_router::{EsmListFilter, EsmRoute},
+    esm_types::{
+        CreateEventSourceMappingRequest, UpdateEventSourceMappingRequest, validate_esm_uuid,
+        validate_event_source_arn,
     },
     plane_classify::{BodyLimit, RouteMatch},
-    policy_router::{PolicyRoute, parse_add_permission, parse_get_policy, parse_remove_permission},
+    policy_router::PolicyRoute,
     types::{
         CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
         PutFunctionEventInvokeConfigRequest, TagResourceRequest, UpdateAliasRequest,
@@ -402,18 +403,28 @@ impl RouteParser<'_> {
                 })
             }
             RouteMatch::AddPermission(name) => {
-                parse_add_permission(self.req, self.query, self.region, self.namespace, &name)
+                let (authz, target) = self.qualified_target(action::ADD_PERMISSION, &name)?;
+                let request = parse_body(&self.req.body)?;
+                Ok((
+                    authz,
+                    LambdaRoute::Policy(PolicyRoute::AddPermission { target, request }),
+                ))
             }
-            RouteMatch::GetPolicy(name) => {
-                parse_get_policy(self.query, self.region, self.namespace, &name)
+            RouteMatch::GetPolicy(name) => self.qualified(action::GET_POLICY, &name, |target| {
+                LambdaRoute::Policy(PolicyRoute::GetPolicy(target))
+            }),
+            RouteMatch::RemovePermission { name, statement_id } => {
+                let (authz, target) = self.qualified_target(action::REMOVE_PERMISSION, &name)?;
+                let revision_id = self.query.get("RevisionId")?.map(str::to_owned);
+                Ok((
+                    authz,
+                    LambdaRoute::Policy(PolicyRoute::RemovePermission {
+                        target,
+                        statement_id,
+                        revision_id,
+                    }),
+                ))
             }
-            RouteMatch::RemovePermission { name, statement_id } => parse_remove_permission(
-                self.query,
-                self.region,
-                self.namespace,
-                &name,
-                statement_id,
-            ),
             RouteMatch::PutFunctionEventInvokeConfig(name) => {
                 let request = parse_body(&self.req.body)?;
                 self.qualified(action::PUT_FUNCTION_EVENT_INVOKE_CONFIG, &name, |target| {
@@ -445,19 +456,98 @@ impl RouteParser<'_> {
                 })
             }
             RouteMatch::CreateEventSourceMapping => {
-                parse_create_esm(self.req, self.region, self.namespace)
+                let request: CreateEventSourceMappingRequest = parse_body(&self.req.body)?;
+                let source_arn = validate_event_source_arn(
+                    &request.event_source_arn,
+                    self.region,
+                    self.namespace,
+                )?;
+                let target =
+                    parse_function_target(&request.function_name, self.region, self.namespace)?;
+                let arn = self.arn(&target.name, target.qualifier.as_ref());
+                Ok((
+                    RouteAuthorization::new(action::CREATE_EVENT_SOURCE_MAPPING, arn),
+                    LambdaRoute::EventSourceMapping(EsmRoute::Create {
+                        source_arn,
+                        target,
+                        request,
+                    }),
+                ))
             }
             RouteMatch::ListEventSourceMappings => {
-                parse_list_esm(self.query, self.region, self.namespace)
+                let event_source_arn = self
+                    .query
+                    .get("EventSourceArn")?
+                    .map(|raw| validate_event_source_arn(raw, self.region, self.namespace))
+                    .transpose()?;
+                let function_target = self
+                    .query
+                    .get("FunctionName")?
+                    .map(|raw| parse_function_target(raw, self.region, self.namespace))
+                    .transpose()?;
+                let page = self.page(|raw| {
+                    validate_esm_uuid(raw)?;
+                    Ok(raw.to_owned())
+                })?;
+                Ok((
+                    RouteAuthorization::new(
+                        action::LIST_EVENT_SOURCE_MAPPINGS,
+                        Arn::function_event_source_mapping(self.region, self.namespace, "*")
+                            .to_gamja_arn(),
+                    ),
+                    LambdaRoute::EventSourceMapping(EsmRoute::List(EsmListFilter {
+                        event_source_arn,
+                        function_target,
+                        page,
+                    })),
+                ))
             }
             RouteMatch::GetEventSourceMapping(uuid) => {
-                parse_get_esm(self.region, self.namespace, uuid)
+                validate_esm_uuid(&uuid)?;
+                Ok((
+                    RouteAuthorization::new(
+                        action::GET_EVENT_SOURCE_MAPPING,
+                        Arn::function_event_source_mapping(self.region, self.namespace, &uuid)
+                            .to_gamja_arn(),
+                    ),
+                    LambdaRoute::EventSourceMapping(EsmRoute::Get(uuid)),
+                ))
             }
             RouteMatch::UpdateEventSourceMapping(uuid) => {
-                parse_update_esm(self.req, self.region, self.namespace, uuid)
+                validate_esm_uuid(&uuid)?;
+                let request: UpdateEventSourceMappingRequest = parse_body(&self.req.body)?;
+                let target = request
+                    .function_name
+                    .as_deref()
+                    .map(|raw| parse_function_target(raw, self.region, self.namespace))
+                    .transpose()?;
+                let mut auth = RouteAuthorization::new(
+                    action::UPDATE_EVENT_SOURCE_MAPPING,
+                    Arn::function_event_source_mapping(self.region, self.namespace, &uuid)
+                        .to_gamja_arn(),
+                );
+                auth.target_function_arn = target
+                    .as_ref()
+                    .map(|t| self.arn(&t.name, t.qualifier.as_ref()));
+                Ok((
+                    auth,
+                    LambdaRoute::EventSourceMapping(EsmRoute::Update {
+                        uuid,
+                        target,
+                        request,
+                    }),
+                ))
             }
             RouteMatch::DeleteEventSourceMapping(uuid) => {
-                parse_delete_esm(self.region, self.namespace, uuid)
+                validate_esm_uuid(&uuid)?;
+                Ok((
+                    RouteAuthorization::new(
+                        action::DELETE_EVENT_SOURCE_MAPPING,
+                        Arn::function_event_source_mapping(self.region, self.namespace, &uuid)
+                            .to_gamja_arn(),
+                    ),
+                    LambdaRoute::EventSourceMapping(EsmRoute::Delete(uuid)),
+                ))
             }
             RouteMatch::TagResource(arn) => {
                 Self::require_tag_arn(&arn)?;
@@ -584,12 +674,11 @@ impl RouteParser<'_> {
     }
 
     /// Route that accepts a qualifier, which then becomes part of the authorized ARN.
-    fn qualified(
+    fn qualified_target(
         &self,
         action: &'static str,
         raw_name: &str,
-        build: impl FnOnce(FunctionTarget) -> LambdaRoute,
-    ) -> FunctionResult<ParsedRoute> {
+    ) -> FunctionResult<(RouteAuthorization, FunctionTarget)> {
         let mut target = parse_function_target(raw_name, self.region, self.namespace)?;
         if let Some(raw) = self.query.get("Qualifier")? {
             let qualifier = Qualifier::parse(raw)?;
@@ -602,8 +691,18 @@ impl RouteParser<'_> {
         }
         Ok((
             RouteAuthorization::new(action, self.arn(&target.name, target.qualifier.as_ref())),
-            build(target),
+            target,
         ))
+    }
+
+    fn qualified(
+        &self,
+        action: &'static str,
+        raw_name: &str,
+        build: impl FnOnce(FunctionTarget) -> LambdaRoute,
+    ) -> FunctionResult<ParsedRoute> {
+        let (authz, target) = self.qualified_target(action, raw_name)?;
+        Ok((authz, build(target)))
     }
 
     /// Route on the function as a whole; qualified references are rejected.

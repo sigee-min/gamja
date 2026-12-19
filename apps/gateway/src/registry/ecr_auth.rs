@@ -12,7 +12,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use contracts::{authz::Arn, iam_actions::ecr};
+use contracts::authz::Arn;
 use gateway_kit::{
     security::SecuritySyncTracker,
     sigv4::{
@@ -28,7 +28,7 @@ use model::{
 };
 use registry::{
     ClientPeer, EcrAuthzRequest, EcrGrant,
-    ecr::{AuthorizationData, EcrError, EcrHook, EcrRequestContext},
+    ecr::{AuthorizationData, EcrError, EcrHook, EcrOperation, EcrRequestContext},
 };
 use std::sync::Arc;
 
@@ -41,30 +41,6 @@ const TOKEN_USERNAME: &str = "AWS";
 const TOKEN_KEY_DOMAIN: &[u8] = b"gamja-ecr-authorization-token-v1";
 const MAX_TOKEN_BYTES: usize = 1024;
 const NO_SESSION_TOKEN: &str = "-";
-
-/// Map an ECR JSON 1.1 operation name to its canonical `ecr:*` IAM action.
-pub(crate) fn ecr_iam_action(operation: &str) -> Option<&'static str> {
-    Some(match operation {
-        "GetAuthorizationToken" => ecr::GET_AUTHORIZATION_TOKEN,
-        "CreateRepository" => ecr::CREATE_REPOSITORY,
-        "DescribeRepositories" => ecr::DESCRIBE_REPOSITORIES,
-        "DeleteRepository" => ecr::DELETE_REPOSITORY,
-        "ListImages" => ecr::LIST_IMAGES,
-        "DescribeImages" => ecr::DESCRIBE_IMAGES,
-        "BatchGetImage" => ecr::BATCH_GET_IMAGE,
-        "BatchDeleteImage" => ecr::BATCH_DELETE_IMAGE,
-        "BatchCheckLayerAvailability" => ecr::BATCH_CHECK_LAYER_AVAILABILITY,
-        "PutImage" => ecr::PUT_IMAGE,
-        _ => return None,
-    })
-}
-
-fn is_write_operation(operation: &str) -> bool {
-    matches!(
-        operation,
-        "CreateRepository" | "DeleteRepository" | "BatchDeleteImage" | "PutImage"
-    )
-}
 
 /// Decoded, not yet verified `gecr1.` login token claims.
 #[derive(Debug, PartialEq, Eq)]
@@ -193,7 +169,7 @@ impl EcrAuth {
         &self,
         headers: &HeaderMap,
         body: &[u8],
-        operation: &str,
+        op: EcrOperation,
     ) -> std::result::Result<VerifiedSigV4Session, GatewaySigV4Error> {
         let request = auth::sigv4::SigV4Request {
             method: "POST",
@@ -202,16 +178,13 @@ impl EcrAuth {
             headers,
             body,
         };
+        let is_write = op.is_write();
         self.sigv4
             .verify_session_at_with_freshness(
                 request,
-                QuarantineMode::WriteOrConfiguredReads {
-                    is_write: is_write_operation(operation),
-                },
+                QuarantineMode::WriteOrConfiguredReads { is_write },
                 now_secs(),
-                crate::registry::plane::freshness(
-                    is_write_operation(operation) && operation != "PutImage",
-                ),
+                crate::registry::plane::freshness(is_write && op != EcrOperation::PutImage),
             )
             .await
     }
@@ -258,11 +231,9 @@ impl EcrAuth {
         request: &EcrAuthzRequest<'_>,
     ) -> Result<Option<EcrGrant>> {
         let transport = self.front_door.transport(peer, headers)?;
-        let action = ecr_iam_action(request.operation).ok_or(Error::Unauthorized)?;
-        let verified = match self
-            .verify_signed(headers, request.body, request.operation)
-            .await
-        {
+        let op = EcrOperation::parse(request.operation).ok_or(Error::Unauthorized)?;
+        let action = op.iam_action();
+        let verified = match self.verify_signed(headers, request.body, op).await {
             Ok(verified) => verified,
             Err(err) => return unauthenticated(err),
         };
@@ -337,18 +308,14 @@ impl EcrAuth {
             .front_door
             .transport(peer, headers)
             .map_err(|_| EcrError::access_denied("registry access denied"))?;
+        let op = EcrOperation::GetAuthorizationToken;
         let verified = self
-            .verify_signed(headers, body, "GetAuthorizationToken")
+            .verify_signed(headers, body, op)
             .await
             .map_err(ecr_error)?;
-        self.allow(
-            &verified,
-            ecr::GET_AUTHORIZATION_TOKEN,
-            "*".to_owned(),
-            transport,
-        )
-        .await
-        .map_err(ecr_error)?;
+        self.allow(&verified, op.iam_action(), "*".to_owned(), transport)
+            .await
+            .map_err(ecr_error)?;
         let credential = &verified.session.credential;
         let now = now_secs();
         let expires_at = credential
