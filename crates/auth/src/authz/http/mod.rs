@@ -83,6 +83,21 @@ impl StackIamGate {
 }
 
 impl Authority {
+    async fn authz_store_op<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&crate::authz::store::AuthzStore) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let store = self.authz_store().clone();
+        self.run_authz_blocking(move || work(&store)).await
+    }
+
+    async fn authz_get_json<T: serde::Serialize + Send + 'static>(
+        &self,
+        work: impl FnOnce(&crate::authz::store::AuthzStore) -> Result<Option<T>> + Send + 'static,
+    ) -> Result<Response<Full<Bytes>>> {
+        wire::json(&self.authz_store_op(work).await?.ok_or(Error::NotFound)?)
+    }
+
     /// Handle `/auth/v1/authz/*` administrative, linting, explain, and capabilities routes.
     pub(crate) async fn handle_authz_route<B>(
         &self,
@@ -121,8 +136,7 @@ impl Authority {
                 headers: &parts.headers,
                 body: &body,
             };
-            let verified = gate.authorize(self, sigv4).await?;
-            return match verified {
+            return match gate.authorize(self, sigv4).await? {
                 IamAccess::Publish(allow) => {
                     match self.publish_iam(allow, body.clone(), pool.clone()).await? {
                         ops::PublishIamOutcome::Response(resp) => Ok(resp),
@@ -147,6 +161,8 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
 
+        let deleted_json =
+            |epoch: u64| wire::json(&serde_json::json!({ "deleted": true, "epoch": epoch }));
         match (method, sub) {
             (&Method::GET, "/actions") => {
                 self.authorize_authz_route(cookie, None, "iam:ListPolicies", "*")
@@ -165,12 +181,12 @@ impl Authority {
             (&Method::GET, "/namespaces") => {
                 self.authorize_authz_route(cookie, None, "iam:ListNamespaces", "*")
                     .await?;
-                let store = self.authz_store().clone();
                 let (cursor, limit) = (opts.cursor, opts.limit);
-                let page = self
-                    .run_authz_blocking(move || store.list_namespaces(cursor.as_deref(), limit))
-                    .await?;
-                wire::json(&page)
+                wire::json(
+                    &self
+                        .authz_store_op(move |s| s.list_namespaces(cursor.as_deref(), limit))
+                        .await?,
+                )
             }
             (&Method::POST, "/namespaces") => {
                 let caller = self
@@ -184,8 +200,7 @@ impl Authority {
                 self.exec_upsert_namespace(caller.actor, ns, body, &opts)
                     .await
             }
-            (&Method::GET, p) if p.starts_with("/namespaces/") => {
-                let tail = p.strip_prefix("/namespaces/").unwrap_or("");
+            (&Method::GET, p) if let Some(tail) = p.strip_prefix("/namespaces/") => {
                 if tail.ends_with("/boundary") {
                     return Err(Error::NotFound);
                 }
@@ -196,20 +211,79 @@ impl Authority {
                     &format!("arn:gamja:iam::{tail}:namespace/{tail}"),
                 )
                 .await?;
-                let store = self.authz_store().clone();
                 let ns = tail.to_owned();
-                let rec = self
-                    .run_authz_blocking(move || store.get_namespace(&ns))
-                    .await?
-                    .ok_or(Error::NotFound)?;
-                wire::json(&rec)
+                self.authz_get_json(move |s| s.get_namespace(&ns)).await
             }
-            (&Method::PUT, p) if p.starts_with("/namespaces/") => {
-                self.handle_namespace_put(p, cookie, csrf, &opts, request)
+            (&Method::PUT, p) if let Some(tail) = p.strip_prefix("/namespaces/") => {
+                if let Some(ns) = tail.strip_suffix("/boundary") {
+                    let caller = self
+                        .authorize_authz_route(
+                            cookie,
+                            Some(csrf),
+                            "iam:PutNamespaceBoundary",
+                            &format!("arn:gamja:iam::{ns}:namespace/{ns}"),
+                        )
+                        .await?;
+                    let body: HttpBoundaryBody = read_authz_json_body(request).await?;
+                    return self
+                        .exec_put_namespace_boundary(caller.actor, ns.to_owned(), body, &opts)
+                        .await;
+                }
+                let caller = self
+                    .authorize_authz_route(
+                        cookie,
+                        Some(csrf),
+                        "iam:UpdateNamespace",
+                        &format!("arn:gamja:iam::{tail}:namespace/{tail}"),
+                    )
+                    .await?;
+                let body: HttpNamespaceBody = read_authz_json_body(request).await?;
+                let ns = body.namespace.clone().unwrap_or_else(|| tail.to_owned());
+                if ns != tail {
+                    return Err(Error::InvalidArgument(
+                        "namespace path/body mismatch".into(),
+                    ));
+                }
+                self.exec_upsert_namespace(caller.actor, ns, body, &opts)
                     .await
             }
-            (&Method::DELETE, p) if p.starts_with("/namespaces/") => {
-                self.handle_namespace_delete(p, cookie, csrf, &opts).await
+            (&Method::DELETE, p) if let Some(tail) = p.strip_prefix("/namespaces/") => {
+                if let Some(ns) = tail.strip_suffix("/boundary") {
+                    let caller = self
+                        .authorize_authz_route(
+                            cookie,
+                            Some(csrf),
+                            "iam:DeleteNamespaceBoundary",
+                            &format!("arn:gamja:iam::{ns}:namespace/{ns}"),
+                        )
+                        .await?;
+                    reject_unsupported_dry_run(&opts)?;
+                    let ns_o = ns.to_owned();
+                    let (item, epoch) = self
+                        .authz_store_op(move |s| {
+                            s.set_namespace_boundary(&caller.actor, &ns_o, None)
+                        })
+                        .await?;
+                    return wire::json(&MutateReply {
+                        item,
+                        epoch,
+                        lint: None,
+                    });
+                }
+                let caller = self
+                    .authorize_authz_route(
+                        cookie,
+                        Some(csrf),
+                        "iam:DeleteNamespace",
+                        &format!("arn:gamja:iam::{tail}:namespace/{tail}"),
+                    )
+                    .await?;
+                reject_unsupported_dry_run(&opts)?;
+                let ns = tail.to_owned();
+                deleted_json(
+                    self.authz_store_op(move |s| s.delete_namespace(&caller.actor, &ns))
+                        .await?,
+                )
             }
             (&Method::GET, "/policies") => {
                 let caller = self
@@ -218,12 +292,12 @@ impl Authority {
                 let ns = opts
                     .namespace
                     .unwrap_or_else(|| caller.actor.caller_namespace.clone());
-                let store = self.authz_store().clone();
                 let (cursor, limit) = (opts.cursor, opts.limit);
-                let page = self
-                    .run_authz_blocking(move || store.list_policies(&ns, cursor.as_deref(), limit))
-                    .await?;
-                wire::json(&page)
+                wire::json(
+                    &self
+                        .authz_store_op(move |s| s.list_policies(&ns, cursor.as_deref(), limit))
+                        .await?,
+                )
             }
             (&Method::POST, "/policies") => {
                 let caller = self
@@ -246,8 +320,8 @@ impl Authority {
                 )
                 .await
             }
-            (&Method::GET, p) if p.starts_with("/policies/") => {
-                let (ns, name) = split_ns_entity(p.strip_prefix("/policies/").unwrap_or(""))?;
+            (&Method::GET, p) if let Some(rest) = p.strip_prefix("/policies/") => {
+                let (ns, name) = split_ns_entity(rest)?;
                 self.authorize_authz_route(
                     cookie,
                     None,
@@ -255,17 +329,12 @@ impl Authority {
                     &format!("arn:gamja:iam::{ns}:policy/{name}"),
                 )
                 .await?;
-                let store = self.authz_store().clone();
                 let (ns_o, name_o) = (ns.to_owned(), name.to_owned());
-                let rec = self
-                    .run_authz_blocking(move || store.get_policy(&ns_o, &name_o))
-                    .await?
-                    .ok_or(Error::NotFound)?;
-                wire::json(&rec)
+                self.authz_get_json(move |s| s.get_policy(&ns_o, &name_o))
+                    .await
             }
-            (&Method::PUT, p) if p.starts_with("/policies/") => {
-                let (ns_path, name_path) =
-                    split_ns_entity(p.strip_prefix("/policies/").unwrap_or(""))?;
+            (&Method::PUT, p) if let Some(rest) = p.strip_prefix("/policies/") => {
+                let (ns_path, name_path) = split_ns_entity(rest)?;
                 let caller = self
                     .authorize_authz_route(
                         cookie,
@@ -290,8 +359,8 @@ impl Authority {
                 )
                 .await
             }
-            (&Method::DELETE, p) if p.starts_with("/policies/") => {
-                let (ns, name) = split_ns_entity(p.strip_prefix("/policies/").unwrap_or(""))?;
+            (&Method::DELETE, p) if let Some(rest) = p.strip_prefix("/policies/") => {
+                let (ns, name) = split_ns_entity(rest)?;
                 let caller = self
                     .authorize_authz_route(
                         cookie,
@@ -301,12 +370,11 @@ impl Authority {
                     )
                     .await?;
                 reject_unsupported_dry_run(&opts)?;
-                let store = self.authz_store().clone();
                 let (ns_o, name_o) = (ns.to_owned(), name.to_owned());
-                let epoch = self
-                    .run_authz_blocking(move || store.delete_policy(&caller.actor, &ns_o, &name_o))
-                    .await?;
-                wire::json(&serde_json::json!({ "deleted": true, "epoch": epoch }))
+                deleted_json(
+                    self.authz_store_op(move |s| s.delete_policy(&caller.actor, &ns_o, &name_o))
+                        .await?,
+                )
             }
             (&Method::GET, "/roles") => {
                 let caller = self
@@ -315,12 +383,12 @@ impl Authority {
                 let ns = opts
                     .namespace
                     .unwrap_or_else(|| caller.actor.caller_namespace.clone());
-                let store = self.authz_store().clone();
                 let (cursor, limit) = (opts.cursor, opts.limit);
-                let page = self
-                    .run_authz_blocking(move || store.list_roles(&ns, cursor.as_deref(), limit))
-                    .await?;
-                wire::json(&page)
+                wire::json(
+                    &self
+                        .authz_store_op(move |s| s.list_roles(&ns, cursor.as_deref(), limit))
+                        .await?,
+                )
             }
             (&Method::POST, "/roles") => {
                 let caller = self
@@ -338,8 +406,8 @@ impl Authority {
                 self.exec_upsert_role(caller.actor, ns, name, body, &opts)
                     .await
             }
-            (&Method::GET, p) if p.starts_with("/roles/") => {
-                let (ns, name) = split_ns_entity(p.strip_prefix("/roles/").unwrap_or(""))?;
+            (&Method::GET, p) if let Some(rest) = p.strip_prefix("/roles/") => {
+                let (ns, name) = split_ns_entity(rest)?;
                 self.authorize_authz_route(
                     cookie,
                     None,
@@ -347,17 +415,12 @@ impl Authority {
                     &Arn::iam_role(ns, name).to_gamja_arn(),
                 )
                 .await?;
-                let store = self.authz_store().clone();
                 let (ns_o, name_o) = (ns.to_owned(), name.to_owned());
-                let rec = self
-                    .run_authz_blocking(move || store.get_role(&ns_o, &name_o))
-                    .await?
-                    .ok_or(Error::NotFound)?;
-                wire::json(&rec)
+                self.authz_get_json(move |s| s.get_role(&ns_o, &name_o))
+                    .await
             }
-            (&Method::PUT, p) if p.starts_with("/roles/") => {
-                let (ns_path, name_path) =
-                    split_ns_entity(p.strip_prefix("/roles/").unwrap_or(""))?;
+            (&Method::PUT, p) if let Some(rest) = p.strip_prefix("/roles/") => {
+                let (ns_path, name_path) = split_ns_entity(rest)?;
                 let caller = self
                     .authorize_authz_route(
                         cookie,
@@ -375,8 +438,8 @@ impl Authority {
                 self.exec_upsert_role(caller.actor, ns, name, body, &opts)
                     .await
             }
-            (&Method::DELETE, p) if p.starts_with("/roles/") => {
-                let (ns, name) = split_ns_entity(p.strip_prefix("/roles/").unwrap_or(""))?;
+            (&Method::DELETE, p) if let Some(rest) = p.strip_prefix("/roles/") => {
+                let (ns, name) = split_ns_entity(rest)?;
                 let caller = self
                     .authorize_authz_route(
                         cookie,
@@ -386,26 +449,23 @@ impl Authority {
                     )
                     .await?;
                 reject_unsupported_dry_run(&opts)?;
-                let store = self.authz_store().clone();
                 let (ns_o, name_o) = (ns.to_owned(), name.to_owned());
                 let epoch = self
-                    .run_authz_blocking(move || store.delete_role(&caller.actor, &ns_o, &name_o))
+                    .authz_store_op(move |s| s.delete_role(&caller.actor, &ns_o, &name_o))
                     .await?;
                 self.sts_cache
                     .invalidate_role(&Arn::iam_role(ns, name).to_gamja_arn());
-                wire::json(&serde_json::json!({ "deleted": true, "epoch": epoch }))
+                deleted_json(epoch)
             }
             (&Method::GET, "/resource-policies") => {
                 self.authorize_authz_route(cookie, None, s3_actions::GET_BUCKET_POLICY, "*")
                     .await?;
-                let store = self.authz_store().clone();
                 let (cursor, limit) = (opts.cursor, opts.limit);
-                let page = self
-                    .run_authz_blocking(move || {
-                        store.list_resource_policies(cursor.as_deref(), limit)
-                    })
-                    .await?;
-                wire::json(&page)
+                wire::json(
+                    &self
+                        .authz_store_op(move |s| s.list_resource_policies(cursor.as_deref(), limit))
+                        .await?,
+                )
             }
             (&Method::POST, "/resource-policies") => {
                 let caller = self
@@ -428,13 +488,9 @@ impl Authority {
                     &Arn::s3_bucket(bucket).to_gamja_arn(),
                 )
                 .await?;
-                let store = self.authz_store().clone();
                 let b_owned = bucket.to_owned();
-                let rec = self
-                    .run_authz_blocking(move || store.get_resource_policy(&b_owned))
-                    .await?
-                    .ok_or(Error::NotFound)?;
-                wire::json(&rec)
+                self.authz_get_json(move |s| s.get_resource_policy(&b_owned))
+                    .await
             }
             (&Method::PUT, p) if p.starts_with("/resource-policies/") => {
                 let bucket_path = extract_resource_bucket(p)?;
@@ -468,14 +524,11 @@ impl Authority {
                     )
                     .await?;
                 reject_unsupported_dry_run(&opts)?;
-                let store = self.authz_store().clone();
                 let b_owned = bucket.to_owned();
-                let epoch = self
-                    .run_authz_blocking(move || {
-                        store.delete_resource_policy(&caller.actor, &b_owned)
-                    })
-                    .await?;
-                wire::json(&serde_json::json!({ "deleted": true, "epoch": epoch }))
+                deleted_json(
+                    self.authz_store_op(move |s| s.delete_resource_policy(&caller.actor, &b_owned))
+                        .await?,
+                )
             }
             (&Method::POST, "/explain") => {
                 let caller = self
@@ -498,99 +551,5 @@ impl Authority {
             }
             _ => Err(Error::NotFound),
         }
-    }
-
-    async fn handle_namespace_put<B>(
-        &self,
-        subpath: &str,
-        cookie: &str,
-        csrf: &str,
-        opts: &types::QueryOpts,
-        request: Request<B>,
-    ) -> Result<Response<Full<Bytes>>>
-    where
-        B: BodyExt<Data = Bytes>,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        let tail = subpath.strip_prefix("/namespaces/").unwrap_or("");
-        if let Some(ns) = tail.strip_suffix("/boundary") {
-            let caller = self
-                .authorize_authz_route(
-                    cookie,
-                    Some(csrf),
-                    "iam:PutNamespaceBoundary",
-                    &format!("arn:gamja:iam::{ns}:namespace/{ns}"),
-                )
-                .await?;
-            let body: HttpBoundaryBody = read_authz_json_body(request).await?;
-            return self
-                .exec_put_namespace_boundary(caller.actor, ns.to_owned(), body, opts)
-                .await;
-        }
-        let caller = self
-            .authorize_authz_route(
-                cookie,
-                Some(csrf),
-                "iam:UpdateNamespace",
-                &format!("arn:gamja:iam::{tail}:namespace/{tail}"),
-            )
-            .await?;
-        let body: HttpNamespaceBody = read_authz_json_body(request).await?;
-        let ns = body.namespace.clone().unwrap_or_else(|| tail.to_owned());
-        if ns != tail {
-            return Err(Error::InvalidArgument(
-                "namespace path/body mismatch".into(),
-            ));
-        }
-        self.exec_upsert_namespace(caller.actor, ns, body, opts)
-            .await
-    }
-
-    async fn handle_namespace_delete(
-        &self,
-        subpath: &str,
-        cookie: &str,
-        csrf: &str,
-        opts: &types::QueryOpts,
-    ) -> Result<Response<Full<Bytes>>> {
-        let tail = subpath.strip_prefix("/namespaces/").unwrap_or("");
-        if let Some(ns) = tail.strip_suffix("/boundary") {
-            let caller = self
-                .authorize_authz_route(
-                    cookie,
-                    Some(csrf),
-                    "iam:DeleteNamespaceBoundary",
-                    &format!("arn:gamja:iam::{ns}:namespace/{ns}"),
-                )
-                .await?;
-            reject_unsupported_dry_run(opts)?;
-            let store = self.authz_store().clone();
-            let ns_owned = ns.to_owned();
-            let (item, epoch) = self
-                .run_authz_blocking(move || {
-                    store.set_namespace_boundary(&caller.actor, &ns_owned, None)
-                })
-                .await?;
-            return wire::json(&MutateReply {
-                item,
-                epoch,
-                lint: None,
-            });
-        }
-        let caller = self
-            .authorize_authz_route(
-                cookie,
-                Some(csrf),
-                "iam:DeleteNamespace",
-                &format!("arn:gamja:iam::{tail}:namespace/{tail}"),
-            )
-            .await?;
-        reject_unsupported_dry_run(opts)?;
-        let store = self.authz_store().clone();
-        let ns = tail.to_owned();
-        let epoch = self
-            .run_authz_blocking(move || store.delete_namespace(&caller.actor, &ns))
-            .await?;
-        wire::json(&serde_json::json!({ "deleted": true, "epoch": epoch }))
     }
 }

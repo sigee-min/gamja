@@ -1,6 +1,6 @@
 //! DML constraint validation, conflict detection, sequences, and secondary/vector index maintenance.
 
-use super::{DmlTableCtx, ReplaceRowInput};
+use super::DmlTableCtx;
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableConstraint},
     exec::{RdbEngine, plan::ParentKeyLookup, table_eval_columns, transaction::StatementSession},
@@ -410,21 +410,25 @@ impl RdbEngine {
     pub(super) fn replace_row_in_tx(
         &self,
         dctx: &DmlTableCtx<'_>,
-        inp: ReplaceRowInput<'_>,
+        old_row_key: &[u8],
+        old_pk: &[u8],
+        old_bytes: &[u8],
+        old_vals: &[RdbValue],
+        new_vals: &[RdbValue],
     ) -> RdbResult<()> {
         let new_pk = if !dctx.tbl.primary_key_cols.is_empty() {
             let pk_vals: Vec<RdbValue> = dctx
                 .tbl
                 .primary_key_cols
                 .iter()
-                .map(|&i| inp.new_vals[i].clone())
+                .map(|&i| new_vals[i].clone())
                 .collect();
             encode_order_key(&pk_vals)
         } else {
-            inp.old_pk.to_vec()
+            old_pk.to_vec()
         };
         let new_row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &new_pk);
-        let pk_changed = new_row_key != inp.old_row_key;
+        let pk_changed = new_row_key != old_row_key;
         let has_btree_index = dctx
             .indexes
             .iter()
@@ -442,7 +446,7 @@ impl RdbEngine {
         } else {
             ReservationMode::Shared
         };
-        self.reserve_and_revalidate_row(dctx, inp.old_row_key, inp.old_bytes, row_mode)?;
+        self.reserve_and_revalidate_row(dctx, old_row_key, old_bytes, row_mode)?;
 
         let mut freed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
         let mut claimed_unique_keys: Vec<(Vec<u8>, String)> = Vec::new();
@@ -455,8 +459,8 @@ impl RdbEngine {
             .iter()
             .filter(|i| i.unique && i.method == IndexMethod::BTree)
         {
-            let old_ik = unique_btree_entry_key(dctx, ix, inp.old_vals);
-            let new_ik = unique_btree_entry_key(dctx, ix, inp.new_vals);
+            let old_ik = unique_btree_entry_key(dctx, ix, old_vals);
+            let new_ik = unique_btree_entry_key(dctx, ix, new_vals);
             if !pk_changed && old_ik == new_ik {
                 unchanged_unique_oids.insert(ix.index_oid);
                 continue;
@@ -497,16 +501,16 @@ impl RdbEngine {
             )));
         }
 
-        self.delete_index_entries_filtered(dctx, inp.old_pk, inp.old_vals, &unchanged_unique_oids)?;
+        self.delete_index_entries_filtered(dctx, old_pk, old_vals, &unchanged_unique_oids)?;
         self.tx_manager.stage_row(
             dctx.tx_id,
             new_row_key,
-            pk_changed.then_some(inp.old_row_key),
+            pk_changed.then_some(old_row_key),
             dctx.tbl.schema_version,
             dctx.col_types,
-            inp.new_vals,
+            new_vals,
         )?;
-        self.write_index_entries_filtered(dctx, &new_pk, inp.new_vals, &unchanged_unique_oids)
+        self.write_index_entries_filtered(dctx, &new_pk, new_vals, &unchanged_unique_oids)
     }
 
     pub(super) fn delete_row_in_tx(

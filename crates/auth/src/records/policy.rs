@@ -261,7 +261,11 @@ fn build_reconcile_updates(
     // atomic tx so concurrent creates, deletes, or overlapping startups cannot slip past this
     // snapshot.
     (0..COUNTER_STRIPES)
-        .map(|s| CounterStripeUpdate::reconcile(stripe_pk(kind, s), stripes[s], target[s]))
+        .map(|s| CounterStripeUpdate::Reconcile {
+            pk: stripe_pk(kind, s),
+            expected: stripes[s],
+            target: target[s],
+        })
         .collect()
 }
 

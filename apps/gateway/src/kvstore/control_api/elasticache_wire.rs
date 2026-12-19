@@ -68,36 +68,32 @@ pub(crate) struct ElastiCacheErr {
 }
 
 impl ElastiCacheErr {
+    fn new(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: msg.into(),
+        }
+    }
     pub(crate) fn invalid_param(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            code: "InvalidParameterValueException",
-            message: msg.into(),
-        }
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "InvalidParameterValueException",
+            msg,
+        )
     }
-
     pub(crate) fn access_denied(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            code: "AccessDeniedException",
-            message: msg.into(),
-        }
+        Self::new(StatusCode::FORBIDDEN, "AccessDeniedException", msg)
     }
-
     pub(crate) fn not_found(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code: "CacheClusterNotFoundFault",
-            message: msg.into(),
-        }
+        Self::new(StatusCode::NOT_FOUND, "CacheClusterNotFoundFault", msg)
     }
-
     pub(crate) fn already_exists(msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::BAD_REQUEST,
-            code: "CacheClusterAlreadyExistsFault",
-            message: msg.into(),
-        }
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "CacheClusterAlreadyExistsFault",
+            msg,
+        )
     }
 }
 
@@ -115,108 +111,199 @@ pub(crate) fn negotiate_wire_format(headers: &HeaderMap) -> WireFormat {
     WireFormat::QueryXml
 }
 
+enum WireInput {
+    Json(Value),
+    Query(BTreeMap<String, String>),
+}
+
+impl WireInput {
+    fn opt_str(&self, k: &str) -> std::result::Result<Option<String>, ElastiCacheErr> {
+        match self {
+            Self::Json(val) => json_optional(val, k, |v| {
+                v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+            }),
+            Self::Query(params) => match params.get(k) {
+                Some(s) if s.is_empty() => {
+                    Err(ElastiCacheErr::invalid_param(format!("invalid {k}")))
+                }
+                other => Ok(other.cloned()),
+            },
+        }
+    }
+
+    fn req_str(&self, k: &str) -> std::result::Result<String, ElastiCacheErr> {
+        self.opt_str(k)?
+            .ok_or_else(|| ElastiCacheErr::invalid_param(format!("missing required parameter {k}")))
+    }
+
+    fn opt_port(&self, k: &str) -> std::result::Result<Option<u16>, ElastiCacheErr> {
+        match self {
+            Self::Json(val) => json_optional(val, k, |v| {
+                v.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .filter(|n| *n > 0)
+            }),
+            Self::Query(params) => params
+                .get(k)
+                .map(|s| {
+                    s.parse::<u16>()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .ok_or_else(|| ElastiCacheErr::invalid_param(format!("invalid {k}")))
+                })
+                .transpose(),
+        }
+    }
+
+    fn opt_bool(&self, k: &str) -> std::result::Result<Option<bool>, ElastiCacheErr> {
+        match self {
+            Self::Json(val) => json_optional(val, k, Value::as_bool),
+            Self::Query(params) => params
+                .get(k)
+                .map(|s| match s.as_str() {
+                    "true" | "True" | "1" => Ok(true),
+                    "false" | "False" | "0" => Ok(false),
+                    _ => Err(ElastiCacheErr::invalid_param(format!("invalid {k}"))),
+                })
+                .transpose(),
+        }
+    }
+
+    fn opt_limit(&self, k: &str) -> std::result::Result<Option<usize>, ElastiCacheErr> {
+        match self {
+            Self::Json(val) => {
+                json_optional(val, k, |v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+            }
+            Self::Query(params) => params
+                .get(k)
+                .map(|s| {
+                    s.parse::<usize>()
+                        .map_err(|_| ElastiCacheErr::invalid_param(format!("invalid {k}")))
+                })
+                .transpose(),
+        }
+    }
+
+    fn tags(
+        &self,
+        required: bool,
+    ) -> std::result::Result<BTreeMap<String, String>, ElastiCacheErr> {
+        match self {
+            Self::Json(val) => parse_json_tags(val.get("Tags"), required),
+            Self::Query(params) => parse_query_tags(params, required),
+        }
+    }
+
+    fn tag_keys(&self) -> std::result::Result<Vec<String>, ElastiCacheErr> {
+        let keys = match self {
+            Self::Json(val) => {
+                let raw = val
+                    .get("TagKeys")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| ElastiCacheErr::invalid_param("TagKeys must be an array"))?;
+                if raw.is_empty() || raw.len() > MAX_CLUSTER_TAGS {
+                    return Err(ElastiCacheErr::invalid_param("invalid TagKeys count"));
+                }
+                raw.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| ElastiCacheErr::invalid_param("TagKeys must be strings"))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            Self::Query(params) => {
+                let entries = query_list(params, "TagKeys", "TagKey", &[""])?;
+                if entries.is_empty() {
+                    return Err(ElastiCacheErr::invalid_param(
+                        "missing required parameter TagKeys",
+                    ));
+                }
+                entries
+                    .into_values()
+                    .map(|entry| {
+                        entry
+                            .get("")
+                            .map(|v| (*v).to_owned())
+                            .ok_or_else(|| ElastiCacheErr::invalid_param("invalid TagKeys entry"))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            }
+        };
+        validate_tag_keys(&keys).map_err(|e| ElastiCacheErr::invalid_param(e.to_string()))?;
+        Ok(keys)
+    }
+}
+
 pub(crate) fn parse_request(
     fmt: WireFormat,
     headers: &HeaderMap,
     query: &str,
     body: &[u8],
 ) -> std::result::Result<ElastiCacheOp, ElastiCacheErr> {
-    match fmt {
-        WireFormat::AwsJson => parse_json_request(headers, body),
-        WireFormat::QueryXml => parse_query_request(query, body),
-    }
-}
-
-fn parse_json_request(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> std::result::Result<ElastiCacheOp, ElastiCacheErr> {
-    let target = headers
-        .get("x-amz-target")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.rsplit_once('.'))
-        .map(|(_, op)| op)
-        .unwrap_or("");
-    let val: Value = if body.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_slice(body)
-            .map_err(|e| ElastiCacheErr::invalid_param(format!("invalid JSON body: {e}")))?
+    let (action, input) = match fmt {
+        WireFormat::AwsJson => {
+            let target = headers
+                .get("x-amz-target")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit_once('.'))
+                .map(|(_, op)| op.to_owned())
+                .unwrap_or_default();
+            let val: Value = if body.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_slice(body)
+                    .map_err(|e| ElastiCacheErr::invalid_param(format!("invalid JSON body: {e}")))?
+            };
+            if !val.is_object() {
+                return Err(ElastiCacheErr::invalid_param("JSON body must be an object"));
+            }
+            (target, WireInput::Json(val))
+        }
+        WireFormat::QueryXml => {
+            let mut params = BTreeMap::new();
+            for (k, v) in url::form_urlencoded::parse(query.as_bytes())
+                .chain(url::form_urlencoded::parse(body))
+            {
+                if params.insert(k.into_owned(), v.into_owned()).is_some() {
+                    return Err(ElastiCacheErr::invalid_param("duplicate Query parameter"));
+                }
+            }
+            let action = params.get("Action").cloned().unwrap_or_default();
+            (action, WireInput::Query(params))
+        }
     };
-    if !val.is_object() {
-        return Err(ElastiCacheErr::invalid_param("JSON body must be an object"));
-    }
-    let opt_str = |k: &str| {
-        json_optional(&val, k, |v| {
-            v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
-        })
-    };
-    let req_str = |k: &str| {
-        opt_str(k)?
-            .ok_or_else(|| ElastiCacheErr::invalid_param(format!("missing required parameter {k}")))
-    };
-    let opt_port = |k| {
-        json_optional(&val, k, |v| {
-            v.as_u64()
-                .and_then(|n| u16::try_from(n).ok())
-                .filter(|n| *n > 0)
-        })
-    };
-    let opt_bool = |k| json_optional(&val, k, Value::as_bool);
-    let opt_limit = |k| {
-        json_optional(&val, k, |v| {
-            v.as_u64().and_then(|n| usize::try_from(n).ok())
-        })
-    };
-    match target {
+    match action.as_str() {
         "CreateCacheCluster" => Ok(ElastiCacheOp::CreateCacheCluster {
-            cluster_id: req_str("CacheClusterId")?,
-            engine: opt_str("Engine")?,
-            port: opt_port("Port")?,
-            tls_enabled: opt_bool("TransitEncryptionEnabled")?,
-            tags: parse_json_tags(val.get("Tags"), false)?,
+            cluster_id: input.req_str("CacheClusterId")?,
+            engine: input.opt_str("Engine")?,
+            port: input.opt_port("Port")?,
+            tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
+            tags: input.tags(false)?,
         }),
         "DescribeCacheClusters" => Ok(ElastiCacheOp::DescribeCacheClusters {
-            cluster_id: opt_str("CacheClusterId")?,
-            max_records: opt_limit("MaxRecords")?,
-            marker: opt_str("Marker")?,
+            cluster_id: input.opt_str("CacheClusterId")?,
+            max_records: input.opt_limit("MaxRecords")?,
+            marker: input.opt_str("Marker")?,
         }),
         "DeleteCacheCluster" => Ok(ElastiCacheOp::DeleteCacheCluster {
-            cluster_id: req_str("CacheClusterId")?,
+            cluster_id: input.req_str("CacheClusterId")?,
         }),
         "ModifyCacheCluster" => Ok(ElastiCacheOp::ModifyCacheCluster {
-            cluster_id: req_str("CacheClusterId")?,
-            port: opt_port("Port")?,
-            tls_enabled: opt_bool("TransitEncryptionEnabled")?,
+            cluster_id: input.req_str("CacheClusterId")?,
+            port: input.opt_port("Port")?,
+            tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
         }),
         "AddTagsToResource" => Ok(ElastiCacheOp::AddTagsToResource {
-            resource_name: req_str("ResourceName")?,
-            tags: parse_json_tags(val.get("Tags"), true)?,
+            resource_name: input.req_str("ResourceName")?,
+            tags: input.tags(true)?,
         }),
-        "RemoveTagsFromResource" => {
-            let raw = val
-                .get("TagKeys")
-                .and_then(Value::as_array)
-                .ok_or_else(|| ElastiCacheErr::invalid_param("TagKeys must be an array"))?;
-            if raw.is_empty() || raw.len() > MAX_CLUSTER_TAGS {
-                return Err(ElastiCacheErr::invalid_param("invalid TagKeys count"));
-            }
-            let keys = raw
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| ElastiCacheErr::invalid_param("TagKeys must be strings"))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            validate_tag_keys(&keys).map_err(|e| ElastiCacheErr::invalid_param(e.to_string()))?;
-            Ok(ElastiCacheOp::RemoveTagsFromResource {
-                resource_name: req_str("ResourceName")?,
-                tag_keys: keys,
-            })
-        }
+        "RemoveTagsFromResource" => Ok(ElastiCacheOp::RemoveTagsFromResource {
+            tag_keys: input.tag_keys()?,
+            resource_name: input.req_str("ResourceName")?,
+        }),
         "ListTagsForResource" => Ok(ElastiCacheOp::ListTagsForResource {
-            resource_name: req_str("ResourceName")?,
+            resource_name: input.req_str("ResourceName")?,
         }),
         other => Err(unsupported_or_invalid_action(other)),
     }
@@ -284,111 +371,6 @@ fn insert_tag(
         return Err(ElastiCacheErr::invalid_param("duplicate tag key"));
     }
     Ok(())
-}
-
-fn parse_query_request(
-    query: &str,
-    body: &[u8],
-) -> std::result::Result<ElastiCacheOp, ElastiCacheErr> {
-    let mut params = BTreeMap::new();
-    for (k, v) in
-        url::form_urlencoded::parse(query.as_bytes()).chain(url::form_urlencoded::parse(body))
-    {
-        if params.insert(k.into_owned(), v.into_owned()).is_some() {
-            return Err(ElastiCacheErr::invalid_param("duplicate Query parameter"));
-        }
-    }
-    let action = params.get("Action").map(String::as_str).unwrap_or("");
-    let req_param = |k: &str| {
-        params
-            .get(k)
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .ok_or_else(|| ElastiCacheErr::invalid_param(format!("missing required parameter {k}")))
-    };
-    let opt_str = |k: &str| match params.get(k) {
-        Some(s) if s.is_empty() => Err(ElastiCacheErr::invalid_param(format!("invalid {k}"))),
-        other => Ok(other.cloned()),
-    };
-    let opt_port = |k: &str| {
-        params
-            .get(k)
-            .map(|s| {
-                s.parse::<u16>()
-                    .ok()
-                    .filter(|port| *port > 0)
-                    .ok_or_else(|| ElastiCacheErr::invalid_param(format!("invalid {k}")))
-            })
-            .transpose()
-    };
-    let opt_bool = |k: &str| {
-        params
-            .get(k)
-            .map(|s| match s.as_str() {
-                "true" | "True" | "1" => Ok(true),
-                "false" | "False" | "0" => Ok(false),
-                _ => Err(ElastiCacheErr::invalid_param(format!("invalid {k}"))),
-            })
-            .transpose()
-    };
-    match action {
-        "CreateCacheCluster" => Ok(ElastiCacheOp::CreateCacheCluster {
-            cluster_id: req_param("CacheClusterId")?,
-            engine: opt_str("Engine")?,
-            port: opt_port("Port")?,
-            tls_enabled: opt_bool("TransitEncryptionEnabled")?,
-            tags: parse_query_tags(&params, false)?,
-        }),
-        "DescribeCacheClusters" => Ok(ElastiCacheOp::DescribeCacheClusters {
-            cluster_id: opt_str("CacheClusterId")?,
-            marker: opt_str("Marker")?,
-            max_records: params
-                .get("MaxRecords")
-                .map(|s| {
-                    s.parse::<usize>()
-                        .map_err(|_| ElastiCacheErr::invalid_param("invalid MaxRecords"))
-                })
-                .transpose()?,
-        }),
-        "DeleteCacheCluster" => Ok(ElastiCacheOp::DeleteCacheCluster {
-            cluster_id: req_param("CacheClusterId")?,
-        }),
-        "ModifyCacheCluster" => Ok(ElastiCacheOp::ModifyCacheCluster {
-            cluster_id: req_param("CacheClusterId")?,
-            port: opt_port("Port")?,
-            tls_enabled: opt_bool("TransitEncryptionEnabled")?,
-        }),
-        "AddTagsToResource" => Ok(ElastiCacheOp::AddTagsToResource {
-            resource_name: req_param("ResourceName")?,
-            tags: parse_query_tags(&params, true)?,
-        }),
-        "RemoveTagsFromResource" => {
-            let entries = query_list(&params, "TagKeys", "TagKey", &[""])?;
-            if entries.is_empty() {
-                return Err(ElastiCacheErr::invalid_param(
-                    "missing required parameter TagKeys",
-                ));
-            }
-            let keys = entries
-                .into_values()
-                .map(|entry| {
-                    entry
-                        .get("")
-                        .map(|v| (*v).to_owned())
-                        .ok_or_else(|| ElastiCacheErr::invalid_param("invalid TagKeys entry"))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            validate_tag_keys(&keys).map_err(|e| ElastiCacheErr::invalid_param(e.to_string()))?;
-            Ok(ElastiCacheOp::RemoveTagsFromResource {
-                resource_name: req_param("ResourceName")?,
-                tag_keys: keys,
-            })
-        }
-        "ListTagsForResource" => Ok(ElastiCacheOp::ListTagsForResource {
-            resource_name: req_param("ResourceName")?,
-        }),
-        other => Err(unsupported_or_invalid_action(other)),
-    }
 }
 
 type QueryList<'a> = BTreeMap<usize, BTreeMap<&'a str, &'a str>>;
