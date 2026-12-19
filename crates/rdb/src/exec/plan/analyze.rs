@@ -416,10 +416,10 @@ pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<Rd
     let Expr::Binary { left, op, right } = &first_order.expr else {
         return Ok(None);
     };
-    let (metric, want_op) = match op {
-        BinaryOp::VecL2 => (vector::DistanceMetric::L2, VectorOpClass::L2),
-        BinaryOp::VecCosine => (vector::DistanceMetric::Cosine, VectorOpClass::Cosine),
-        BinaryOp::VecInner => (vector::DistanceMetric::Dot, VectorOpClass::InnerProduct),
+    let want_op = match op {
+        BinaryOp::VecL2 => VectorOpClass::L2,
+        BinaryOp::VecCosine => VectorOpClass::Cosine,
+        BinaryOp::VecInner => VectorOpClass::InnerProduct,
         _ => return Ok(None),
     };
     let (col_idx, q_expr) = match (left.as_ref(), right.as_ref()) {
@@ -444,19 +444,14 @@ pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<Rd
     if nullable && first_order.nulls_first.unwrap_or(first_order.desc) {
         return Ok(None);
     }
-    let matches_col = |ix: &&IndexMeta| {
+    let Some(ix) = req.indexes.iter().find(|ix| {
         matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh)
             && ix
                 .columns
                 .first()
                 .is_some_and(|c| c.eq_ignore_ascii_case(col_name))
-    };
-    let Some(ix) = req
-        .indexes
-        .iter()
-        .find(|ix| matches_col(ix) && ix.vector_op_class == Some(want_op))
-        .or_else(|| req.indexes.iter().find(matches_col))
-    else {
+            && ix.vector_op_class.unwrap_or(VectorOpClass::L2) == want_op
+    }) else {
         return Ok(None);
     };
     let Some(top_k) = resolve_vector_topk(req)? else {
@@ -477,7 +472,7 @@ pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<Rd
     Ok(Some(RdbAccessPlan::VectorTopK {
         index_oid: ix.index_oid,
         query: qv,
-        metric,
+        metric: want_op.to_distance_metric(),
         top_k,
         fallback_if_short: nullable,
     }))

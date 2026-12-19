@@ -939,4 +939,62 @@ async fn vector_topk_declines_compound_ordering_and_preserves_tied_pages() {
         assert_eq!(p2, want_p2);
         assert!(p1.iter().all(|id| !p2.contains(id)));
     }
+
+    // Incompatible L2 index must decline cosine/inner-product probes and match unindexed parity.
+    for sql in [
+        "INSERT INTO docs VALUES (5, '[0,0.2]'), (6, '[0.1,1.0]'), (7, '[1.0,2.0]')",
+        "CREATE TABLE docs_ref (id INT PRIMARY KEY, emb VECTOR(2) NOT NULL)",
+        "INSERT INTO docs_ref VALUES (1, '[1,0]'), (2, '[1,0]'), (3, '[1,0]'), (4, '[0,0]'), (5, '[0,0.2]'), (6, '[0.1,1.0]'), (7, '[1.0,2.0]')",
+    ] {
+        fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+    let issue_plan = explain("SELECT id FROM docs ORDER BY emb <=> '[1,0]' LIMIT 1").await;
+    assert!(
+        issue_plan.contains("StreamingSeqScan") && !issue_plan.contains("VectorTopK"),
+        "expected StreamingSeqScan for cosine on L2 index, got: {issue_plan}"
+    );
+    let [l2_sql, cos_sql, ip_sql] = [
+        "SELECT id FROM docs ORDER BY emb <-> '[0,1]' LIMIT 1",
+        "SELECT id FROM docs ORDER BY emb <=> '[0,1]' LIMIT 1",
+        "SELECT id FROM docs ORDER BY emb <#> '[0,1]' LIMIT 1",
+    ];
+    let l2_plan = explain(l2_sql).await;
+    assert!(l2_plan.contains("VectorTopK"), "got: {l2_plan}");
+    for (sql, op, want) in [(l2_sql, "<->", 6), (cos_sql, "<=>", 5), (ip_sql, "<#>", 7)] {
+        let ref_sql = format!("SELECT id FROM docs_ref ORDER BY emb {op} '[0,1]' LIMIT 1");
+        let got = query_ids(sql).await;
+        assert_eq!(
+            got,
+            query_ids(&ref_sql).await,
+            "parity mismatch for `{sql}`"
+        );
+        assert_eq!(got, vec![want], "unexpected winner for `{sql}`");
+    }
+    for sql in [cos_sql, ip_sql] {
+        let plan = explain(sql).await;
+        assert!(
+            plan.contains("StreamingSeqScan") && !plan.contains("VectorTopK"),
+            "expected StreamingSeqScan for `{sql}`, got: {plan}"
+        );
+    }
+    // Matching SPFresh cosine index accelerates even when L2 HNSW appears first.
+    let cos_ddl = "CREATE INDEX docs_emb_cos_idx ON docs USING spfresh (emb vector_cosine_ops)";
+    fix.engine
+        .execute_statement(&s, cos_ddl, &[])
+        .await
+        .unwrap();
+    let cos_plan = explain(cos_sql).await;
+    assert!(
+        cos_plan.contains("VectorTopK") && cos_plan != l2_plan,
+        "got: {cos_plan}"
+    );
+    assert_eq!(query_ids(cos_sql).await, vec![5]);
+    let ip_plan = explain(ip_sql).await;
+    assert!(
+        ip_plan.contains("StreamingSeqScan") && !ip_plan.contains("VectorTopK"),
+        "expected StreamingSeqScan for `{ip_sql}`, got: {ip_plan}"
+    );
+    assert_eq!(query_ids(ip_sql).await, vec![7]);
+    assert_eq!(explain(l2_sql).await, l2_plan);
+    assert_eq!(query_ids(l2_sql).await, vec![6]);
 }
