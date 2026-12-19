@@ -251,7 +251,10 @@ impl Evaluator<'_, '_, '_, '_> {
                                 && !cv.is_null()
                                 && compare_values(ov, &cv) == Ordering::Equal
                         }
-                        None => is_truthy(&self.eval(cond)?),
+                        None => {
+                            let cv = self.eval(cond)?;
+                            !cv.is_null() && as_bool(&cv)?
+                        }
                     };
                     if matched {
                         return self.eval(result);
@@ -917,6 +920,13 @@ mod tests {
             ),
             ("aws_sqs.send_message('q')", "42883"),
             ("aws_sqs.send_message('q','b','g','d',1 / 0)", "42883"),
+            ("CASE 1 ELSE 9 END", "42601"),
+            ("CASE 1 END", "42601"),
+            ("CASE WHEN 1 THEN 7 ELSE 9 END", "42804"),
+            (
+                "CASE WHEN 1 THEN 7 ELSE aws_sqs.send_message('q','b') END",
+                "42804",
+            ),
         ] {
             let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
             assert_eq!(
@@ -926,6 +936,21 @@ mod tests {
             );
         }
         assert!(ctx.outbox.is_empty());
+        for (sql, want) in [
+            ("CASE WHEN NULL THEN 1 WHEN TRUE THEN 2 ELSE 3 END", 2),
+            ("CASE 1 WHEN 1 THEN 7 END", 7),
+            (
+                "CASE WHEN TRUE THEN 5 WHEN (1 / 0) = 0 THEN 9 ELSE 1 / 0 END",
+                5,
+            ),
+        ] {
+            let expr = crate::sql::parse_expr_str(sql).unwrap();
+            assert_eq!(
+                eval_expr(&expr, &row, &mut ctx).unwrap(),
+                RdbValue::Int8(want),
+                "{sql}"
+            );
+        }
         for (sql, want) in [
             ("lower('ABC')", "abc"),
             ("pg_catalog.lower('ABC')", "abc"),
