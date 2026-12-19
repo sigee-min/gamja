@@ -4116,6 +4116,205 @@ async fn rename_table_preserves_foreign_key_targets_across_reuse_and_reopen() {
         hc.exec(&s, "SELECT v FROM renamed WHERE id = 4").await.rows[0].values,
         vec![I4(25)]
     );
+
+    // Secondary and UNIQUE backing index owner names follow table rename atomically
+    // across old-name reuse, rejected rename, index CAS conflict, and reopen.
+    let hi = RdbHarness::new();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT, u INT UNIQUE)",
+        "CREATE INDEX idx_t_v ON t (v)",
+        "INSERT INTO t (id, v, u) VALUES (1, 10, 100)",
+        "CREATE TABLE ix_conflict (id INT PRIMARY KEY)",
+    ] {
+        hi.exec(&s, sql).await;
+    }
+    let hi_db_id = hi
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap()
+        .db_id;
+    let orig_oid = hi
+        .engine
+        .catalog()
+        .get_table(hi_db_id, "public", "t")
+        .unwrap()
+        .unwrap()
+        .table_oid;
+    let mut orig_indexes = hi
+        .engine
+        .catalog()
+        .list_indexes_for_table(hi_db_id, orig_oid)
+        .unwrap();
+    orig_indexes.sort_by_key(|ix| ix.index_oid);
+    assert_eq!(orig_indexes.len(), 2);
+    assert!(
+        orig_indexes
+            .iter()
+            .any(|ix| ix.name == "idx_t_v" && !ix.unique)
+    );
+    assert!(orig_indexes.iter().any(|ix| ix.unique));
+
+    let assert_index_owners =
+        |h: &RdbHarness, expected_table: &str, expected_orig: &[rdb::catalog::IndexMeta]| {
+            let mut live = h
+                .engine
+                .catalog()
+                .list_indexes_for_table(hi_db_id, orig_oid)
+                .unwrap();
+            live.sort_by_key(|ix| ix.index_oid);
+            assert_eq!(live.len(), expected_orig.len());
+            for (actual, before) in live.iter().zip(expected_orig.iter()) {
+                assert_eq!(actual.table_name, expected_table, "index {}", actual.name);
+                assert_eq!(actual.table_oid, orig_oid);
+                assert_eq!(actual.index_oid, before.index_oid);
+                assert_eq!(actual.schema_name, before.schema_name);
+                assert_eq!(actual.name, before.name);
+                assert_eq!(actual.unique, before.unique);
+                assert_eq!(actual.method, before.method);
+                assert_eq!(actual.columns, before.columns);
+                assert_eq!(actual.vector_op_class, before.vector_op_class);
+                assert_eq!(actual.created_at_ms, before.created_at_ms);
+            }
+        };
+
+    hi.exec(&s, "ALTER TABLE t RENAME TO renamed").await;
+    assert_index_owners(&hi, "renamed", &orig_indexes);
+
+    let plan = explain_plan(&hi, &s, "SELECT id FROM renamed WHERE v = 10").await;
+    assert!(
+        plan.contains("BTreeIndex"),
+        "expected index lookup on renamed table, got: {plan}"
+    );
+    assert_eq!(
+        hi.exec(&s, "SELECT id FROM renamed WHERE v = 10")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(1)]
+    );
+    let dup = hi
+        .err(&s, "INSERT INTO renamed (id, v, u) VALUES (2, 20, 100)")
+        .await;
+    assert_eq!(
+        (dup.code, dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505")
+    );
+
+    // Reusing old name `t` must not alias or alter the renamed table's index metadata.
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT, u INT UNIQUE)",
+        "CREATE INDEX idx_t2_v ON t (v)",
+        "INSERT INTO t (id, v, u) VALUES (9, 99, 100)",
+    ] {
+        hi.exec(&s, sql).await;
+    }
+    let reused_oid = hi
+        .engine
+        .catalog()
+        .get_table(hi_db_id, "public", "t")
+        .unwrap()
+        .unwrap()
+        .table_oid;
+    assert_ne!(reused_oid, orig_oid);
+    assert_index_owners(&hi, "renamed", &orig_indexes);
+    let reused_indexes = hi
+        .engine
+        .catalog()
+        .list_indexes_for_table(hi_db_id, reused_oid)
+        .unwrap();
+    assert_eq!(reused_indexes.len(), 2);
+    assert!(reused_indexes.iter().all(|ix| ix.table_name == "t"));
+    assert_eq!(
+        hi.exec(&s, "SELECT id FROM t WHERE v = 99").await.rows[0].values,
+        vec![I4(9)]
+    );
+
+    // Rejected rename leaves index owner names unchanged.
+    assert_eq!(
+        hi.err(&s, "ALTER TABLE renamed RENAME TO ix_conflict")
+            .await
+            .code,
+        RdbErrorCode::DuplicateTable
+    );
+    assert_index_owners(&hi, "renamed", &orig_indexes);
+
+    // Simulate a catalog write conflict on an attached index row: neither the table
+    // nor the sibling UNIQUE backing index may be partially renamed.
+    let expected_ts = {
+        let mut stale_ix = orig_indexes
+            .iter()
+            .find(|ix| ix.name == "idx_t_v")
+            .unwrap()
+            .clone();
+        stale_ix.table_name = "renamed".into();
+        stale_ix.created_at_ms = stale_ix.created_at_ms.saturating_add(10);
+        let expected_ts = stale_ix.created_at_ms;
+        let platform = crate::support::new_platform_client(&hi.store, &hi.slab);
+        let indexes_tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[4];
+        let payload = encode_catalog_record(&CatalogRecord::Index(stale_ix)).unwrap();
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(hi_db_id.to_string()));
+        item.insert(
+            "index_key".into(),
+            AttributeValue::S("public.idx_t_v".into()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: indexes_tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+        expected_ts
+    };
+    let ix_cas_err = hi
+        .err(&s, "ALTER TABLE renamed RENAME TO renamed_ix_cas")
+        .await;
+    assert_eq!(
+        (ix_cas_err.code, ix_cas_err.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+
+    // Reopen and verify all persisted index owner names, OIDs, lookups, uniqueness,
+    // and that the failed index CAS left zero partial state.
+    let hi = hi.reopen();
+    assert_eq!(
+        hi.err(&s, "SELECT id FROM renamed_ix_cas").await.code,
+        RdbErrorCode::UndefinedTable
+    );
+    let mut expected_after_reopen = orig_indexes.clone();
+    expected_after_reopen
+        .iter_mut()
+        .find(|ix| ix.name == "idx_t_v")
+        .unwrap()
+        .created_at_ms = expected_ts;
+    assert_index_owners(&hi, "renamed", &expected_after_reopen);
+    let reused_after_reopen = hi
+        .engine
+        .catalog()
+        .list_indexes_for_table(hi_db_id, reused_oid)
+        .unwrap();
+    assert_eq!(reused_after_reopen.len(), 2);
+    assert!(reused_after_reopen.iter().all(|ix| ix.table_name == "t"));
+    assert_eq!(
+        hi.exec(&s, "SELECT id FROM renamed WHERE v = 10")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(1)]
+    );
+    let dup_after_reopen = hi
+        .err(&s, "INSERT INTO renamed (id, v, u) VALUES (3, 30, 100)")
+        .await;
+    assert_eq!(
+        (dup_after_reopen.code, dup_after_reopen.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505")
+    );
 }
 
 #[tokio::test]
