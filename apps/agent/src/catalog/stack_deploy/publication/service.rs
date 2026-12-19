@@ -1,13 +1,18 @@
 //! Only service mTLS routes reach this adapter. The agent owns every plan.
+#[path = "transition.rs"]
+mod transition;
+
 use super::Publications;
 use crate::catalog::Catalog;
 use contracts::{
+    authz::Arn,
     containers::{
         Container,
         ownership::{BucketOwnership, OwnerSource},
     },
     stack_rpc::{
         bucket::Projection,
+        function::{self as fn_rpc, CodeBinding},
         iam::Target,
         mutation::{
             Action, Effect, EpochGuards, Evaluated, Kind, LiveBinding, MutationContext,
@@ -16,49 +21,33 @@ use contracts::{
     },
     table::{
         AttributeValue::{N, S},
-        EnsurePlatformTableSpec, GetItemReq, Item, TableId, TableKey, TableName, TablePort,
-        TransactWriteAction,
+        EnsurePlatformTableSpec, GetItemReq, Item, TableId, TableKey, TableName, TableOwnership,
+        TablePort, TableSchema, TransactWriteAction,
         ddl_publication::Change,
         is_platform_table_name,
         platform_specs::{
-            auth_policies_spec, auth_resource_policies_spec, function_functions_spec,
+            FUNCTION_ROW_PAYLOAD_ATTR, auth_policies_spec, auth_resource_policies_spec,
+            function_event_source_mappings_spec, function_functions_spec, kvstore_clusters_spec,
         },
     },
 };
-use model::{Error, Result};
+use model::{ChunkId, Error, Result};
 use sqs::{SqsEngine, catalog::QueueChange};
 use stack::{
-    engine::{Digest, PhysicalId, PhysicalName, ResourceAddr, ResourceKind, StateError},
+    engine::{Digest, PhysicalId, PhysicalName, ResourceAddr, ResourceKind},
     publication::{
         Caller, Descriptor, Intent, Mutation, Scope,
         table::{CatalogRequest, physical_id},
     },
 };
 use std::sync::Arc;
+use transition::{changed, unknown};
 
 pub struct Owners {
     pub registry: Publications,
     pub rdb: Arc<rdb::RdbEngine>,
     pub queues: Arc<SqsEngine>,
     pub catalog: Arc<Catalog>,
-}
-
-fn unknown(_: StateError) -> Error {
-    Error::outcome_unknown("stack publication was not confirmed")
-}
-
-impl From<super::PublicationFailure> for Error {
-    fn from(failure: super::PublicationFailure) -> Self {
-        match failure {
-            super::PublicationFailure::FunctionRejected => {
-                Error::conflict("function publication rejected")
-            }
-            // Same public denial as the authorization deadline recheck.
-            super::PublicationFailure::Denied
-            | super::PublicationFailure::SecondBoundaryExpired => Error::Unauthorized,
-            super::PublicationFailure::Unconfirmed(error) => unknown(error),
-        }
-    }
 }
 
 impl Publications {
@@ -73,11 +62,10 @@ impl Publications {
     ) -> Result<(super::Lease, Option<super::Receipt>)> {
         let db = self.db(scope, intent).map_err(unknown)?;
         let header = self.header(&db).map_err(unknown)?;
-        if c.action != Action::Recover && header.require_apply().is_err() {
-            return Err(Error::Unauthorized);
-        }
         // Apply can prune. Destroy can recover and retire but cannot create or update.
-        if header.destroy && matches!(c.action, Action::Create | Action::Update(_)) {
+        if (c.action != Action::Recover && header.require_apply().is_err())
+            || (header.destroy && matches!(c.action, Action::Create | Action::Update(_)))
+        {
             return Err(Error::Unauthorized);
         }
         let lease = self.verify_lease(scope, session, &intent.target, &c.lease, &header)?;
@@ -144,7 +132,7 @@ fn scope_of<'a>(
 }
 
 fn json_payload_digest<T: serde::Serialize>(val: &T) -> Result<[u8; 32]> {
-    Ok(model::ChunkId::from_bytes(&serde_json::to_vec(val).map_err(Error::backend)?).0)
+    Ok(ChunkId::from_bytes(&serde_json::to_vec(val).map_err(Error::backend)?).0)
 }
 
 impl Owners {
@@ -160,6 +148,33 @@ impl Owners {
         Ok(schema.id)
     }
 
+    fn attempt_table(
+        &self,
+        scope: &Scope<'_>,
+        lease: &super::Lease,
+        descriptor: &Descriptor,
+        actions: Vec<TransactWriteAction>,
+    ) -> super::Attempt<PhysicalId> {
+        self.registry.attempt(
+            scope,
+            lease,
+            descriptor,
+            &super::TableParticipant(Some(actions)),
+        )
+    }
+
+    fn live_user_table(&self, name: &str, account: &str, expected_id: &str) -> Result<TableSchema> {
+        let live = self
+            .registry
+            .0
+            .router
+            .get_table_schema_by_name(&TableName::parse(name)?)?;
+        if live.ownership != TableOwnership::user(account) || physical_id(&live).0 != expected_id {
+            return Err(changed());
+        }
+        Ok(live)
+    }
+
     fn get_consistent_item(&self, table_id: TableId, key: TableKey) -> Result<Item> {
         self.registry
             .0
@@ -173,21 +188,6 @@ impl Owners {
             })?
             .item
             .ok_or_else(|| Error::conflict("stack entity removed"))
-    }
-
-    fn replay_and_check_deadline(
-        &self,
-        scope: &Scope<'_>,
-        lease: &super::Lease,
-        intent: &Intent,
-    ) -> Result<()> {
-        self.registry
-            .replay(scope, lease, intent)
-            .map_err(unknown)?
-            .ok_or(Error::Unauthorized)?;
-        scope
-            .guards
-            .check_deadline(self.registry.0.router.decision_clock.as_ref())
     }
 
     fn observe<C, T>(
@@ -231,27 +231,24 @@ impl Owners {
 impl ServiceOwner for Owners {
     fn observe_iam(
         &self,
-        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::iam::Observe>,
+        e: Evaluated<contracts::stack_rpc::iam::Observe>,
     ) -> Result<Option<contracts::stack_rpc::iam::Observation<Vec<u8>>>> {
         let entity = e.context.entity()?;
         self.observe(
             e,
             |c| (&c.target, &c.lease),
-            contracts::table::platform_specs::auth_policies_spec(),
+            auth_policies_spec(),
             |_, _, id| entity.read(self.registry.0.router.as_ref(), id),
         )
     }
 
-    fn observe_function(
-        &self,
-        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::function::Observe>,
-    ) -> Result<Option<contracts::stack_rpc::function::LiveRow>> {
+    fn observe_function(&self, e: Evaluated<fn_rpc::Observe>) -> Result<Option<fn_rpc::LiveRow>> {
         use stack::registry::{Key, Row};
         e.context.validate()?;
         self.observe(
             e,
             |c| (&c.target, &c.lease),
-            contracts::table::platform_specs::function_functions_spec(),
+            function_functions_spec(),
             |c, db, id| {
                 let Some(row) = c.read(self.registry.0.router.as_ref(), id)? else {
                     return Ok(None);
@@ -283,30 +280,28 @@ impl ServiceOwner for Owners {
         let scope = scope_of(&e.account, &e.arn, &e.userid, &e.region, e.guards);
         let c = &e.context;
         c.validate_shape()?;
-        let clock = self.registry.0.router.decision_clock.as_ref();
-        let is_iam_publish =
-            matches!(c.kind, Kind::IamRole | Kind::IamPolicy) && c.action != Action::Recover;
-        let is_table_create = c.kind == Kind::Table
-            && c.action == Action::Create
-            && !is_platform_table_name(&c.name)
-            && matches!(
-                (&scope.principal, &request.effect),
-                (
-                    Caller::Gateway { account, .. },
+        let svc = &self.registry;
+        let clock = svc.0.router.decision_clock.as_ref();
+        let allow_sb = (matches!(c.kind, Kind::IamRole | Kind::IamPolicy)
+            && c.action != Action::Recover)
+            || (c.kind == Kind::Table
+                && c.action == Action::Create
+                && !is_platform_table_name(&c.name)
+                && matches!(
+                    &request.effect,
                     Effect::CreateTable { spec, .. }
-                ) if spec.name == c.name
-                    && spec.ownership == contracts::table::TableOwnership::user(*account)
-                    && spec.validate().is_ok()
-            );
-        let allow_second_boundary = is_iam_publish || is_table_create;
+                        if spec.name == c.name
+                            && spec.ownership == TableOwnership::user(&e.account)
+                            && spec.validate().is_ok()
+                ));
         let is_sole_sb_expiry = |expires_at_ms| {
             scope
                 .guards
                 .is_sole_second_boundary_expiry(clock.now_ms(), expires_at_ms)
         };
-        let pre_admit_second_boundary = match scope.guards.check_deadline(clock) {
+        let pre_admit_sb = match scope.guards.check_deadline(clock) {
             Ok(()) => false,
-            Err(_) if allow_second_boundary && is_sole_sb_expiry(c.lease.expires_at_ms) => true,
+            Err(_) if allow_sb && is_sole_sb_expiry(c.lease.expires_at_ms) => true,
             Err(err) => return Err(err),
         };
         let kind = match c.kind {
@@ -319,9 +314,7 @@ impl ServiceOwner for Owners {
             Kind::IamRole => ResourceKind::IamRole,
             Kind::Function | Kind::FunctionCode => ResourceKind::Function,
             Kind::EventSourceMapping => ResourceKind::Trigger,
-            Kind::AutoIndex
-                if c.action != Action::Recover && !self.registry.0.router.owns_local_ddl() =>
-            {
+            Kind::AutoIndex if c.action != Action::Recover && !svc.0.router.owns_local_ddl() => {
                 return Err(contracts::auto_rag::auto_index_unsupported_topology());
             }
             Kind::AutoIndex => ResourceKind::AutoIndex,
@@ -346,10 +339,9 @@ impl ServiceOwner for Owners {
                 Digest(model::hex::encode(&c.intent_digest()?))
             },
         };
-        let svc = &self.registry;
         let (lease, prior) = svc.admit(&scope, e.session, c, &intent)?;
         let sb_expired = prior.is_none() && is_sole_sb_expiry(lease.expires_at_ms);
-        if pre_admit_second_boundary {
+        if pre_admit_sb {
             return if sb_expired {
                 Ok(ServiceReply::SecondBoundaryExpired)
             } else {
@@ -357,7 +349,7 @@ impl ServiceOwner for Owners {
             };
         }
         if let Err(err) = scope.guards.check_deadline(clock) {
-            return if allow_second_boundary && sb_expired {
+            return if allow_sb && sb_expired {
                 Ok(ServiceReply::SecondBoundaryExpired)
             } else {
                 Err(err)
@@ -384,13 +376,6 @@ impl ServiceOwner for Owners {
                 svc.attempt(&scope, &lease, owner.descriptor()?, &owner)?.0,
             ));
         }
-        if c.kind == Kind::AutoIndex {
-            return self.auto_index(&scope, &lease, c, &intent, request.effect, prior);
-        }
-        if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
-            return self.bucket(&scope, &lease, c, &intent, request.effect, prior);
-        }
-        let prior = prior.map(|r| r.incarnation);
         if matches!(c.kind, Kind::RdbDatabase | Kind::RdbRole) {
             use rdb::catalog::publication::{Outcome, Publication};
             let admin = match &request.effect {
@@ -408,14 +393,14 @@ impl ServiceOwner for Owners {
             let Effect::Rdb(input) = &request.effect else {
                 return publication.challenge();
             };
-            let owner_digest = model::ChunkId::from_bytes(&input.body).0;
+            let owner_digest = ChunkId::from_bytes(&input.body).0;
             let make_desc = |intent, incarnation| Descriptor {
                 intent,
                 region: scope.region.into(),
                 incarnation: PhysicalId(incarnation),
                 owner_digest,
             };
-            let (id, actions) = match publication.plan(input, prior.map(|v| v.0))? {
+            let (id, actions) = match publication.plan(input, prior.map(|r| r.incarnation.0))? {
                 Outcome::Read(reply) => {
                     svc.replay(&scope, &lease, &intent).map_err(unknown)?;
                     scope.guards.check_deadline(clock)?;
@@ -437,12 +422,7 @@ impl ServiceOwner for Owners {
                             .map_err(unknown)
                         },
                         |actions| {
-                            svc.attempt(
-                                &scope,
-                                &lease,
-                                &descriptor,
-                                &super::TableParticipant(Some(actions)),
-                            )?;
+                            self.attempt_table(&scope, &lease, &descriptor, actions)?;
                             Ok(())
                         },
                     )?;
@@ -452,140 +432,105 @@ impl ServiceOwner for Owners {
             };
             let descriptor = make_desc(intent, id);
             return Ok(ServiceReply::Published(
-                svc.attempt(
-                    &scope,
-                    &lease,
-                    &descriptor,
-                    &super::TableParticipant(Some(actions)),
-                )?
-                .0,
+                self.attempt_table(&scope, &lease, &descriptor, actions)?.0,
             ));
         }
-        if matches!(
-            c.kind,
-            Kind::IamRole
-                | Kind::IamPolicy
-                | Kind::Function
-                | Kind::FunctionCode
-                | Kind::EventSourceMapping
-                | Kind::KvCluster
-        ) {
-            return self.platform(&scope, &lease, c, &intent, request.effect, prior);
+        if let Some(reply) = transition::prior_outcome(c, &request.effect, prior.as_ref())? {
+            return Ok(reply);
         }
-        let revision = || c.expected_revision.ok_or(Error::Unauthorized);
-        let schema = || {
-            svc.0
-                .router
-                .get_table_schema_by_name(&TableName::parse(&c.name)?)
-        };
-        let changed = || Error::conflict("stack incarnation changed");
-        let id = match (c.kind, &c.action, request.effect) {
-            (kind, Action::Recover, Effect::Recover) => {
-                let Some(id) = prior else {
-                    return Ok(ServiceReply::Missing);
-                };
-                let (revision, binding) = match kind {
-                    Kind::Queue => {
-                        let (_, row) = svc
-                            .recorded_queue(&self.queues, &scope, &intent, Some(id.clone()))
-                            .map_err(unknown)?
-                            .ok_or_else(changed)?;
-                        (
-                            row.revision,
-                            LiveBinding::Queue {
-                                url: row.queue_url,
-                                arn: row.queue_arn,
-                            },
-                        )
-                    }
-                    Kind::Table => {
-                        let Caller::Gateway { account, .. } = scope.principal else {
-                            return Err(Error::Unauthorized);
-                        };
-                        let live = schema()?;
-                        if live.ownership != contracts::table::TableOwnership::user(account)
-                            || physical_id(&live) != id
-                        {
-                            return Err(changed());
-                        }
-                        (live.schema_version, LiveBinding::Table(Box::new(live)))
-                    }
-                    _ => return Err(Error::Unauthorized),
-                };
-                scope.guards.check_deadline(clock)?;
-                return Ok(ServiceReply::Recovered {
-                    incarnation: id.0,
-                    binding,
-                    revision,
-                });
-            }
-            (Kind::Queue, action, effect) => {
-                let change = match (action, effect) {
+        if c.kind == Kind::AutoIndex {
+            return self.auto_index(&scope, &lease, c, &intent, request.effect, prior);
+        }
+        if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
+            return self.bucket(&scope, &lease, c, &intent, request.effect, prior);
+        }
+        let prior = prior.map(|r| r.incarnation);
+        if transition::is_platform_kind(c.kind) {
+            return self.platform(&scope, &lease, c, &intent, request.effect, prior, allow_sb);
+        }
+        if c.action == Action::Recover {
+            let id = prior.ok_or(Error::Unauthorized)?;
+            let (revision, binding) = match c.kind {
+                Kind::Queue => {
+                    let (_, row) = svc
+                        .recorded_queue(&self.queues, &scope, &intent, Some(id.clone()))
+                        .map_err(unknown)?
+                        .ok_or_else(changed)?;
+                    (
+                        row.revision,
+                        LiveBinding::Queue {
+                            url: row.queue_url,
+                            arn: row.queue_arn,
+                        },
+                    )
+                }
+                Kind::Table => {
+                    let live = self.live_user_table(&c.name, &e.account, &id.0)?;
+                    (live.schema_version, LiveBinding::Table(Box::new(live)))
+                }
+                _ => return Err(Error::Unauthorized),
+            };
+            scope.guards.check_deadline(clock)?;
+            return Ok(ServiceReply::Recovered {
+                incarnation: id.0,
+                binding,
+                revision,
+            });
+        }
+        let rev = || c.expected_revision.ok_or(Error::Unauthorized);
+        match (c.kind, request.effect) {
+            (Kind::Queue, effect) => {
+                let change = match (&c.action, effect) {
                     (Action::Create, Effect::CreateQueue { attributes, tags }) => {
                         QueueChange::Create { attributes, tags }
                     }
                     (Action::Update(_), Effect::SetQueueAttributes(attributes)) => {
                         QueueChange::Attributes {
-                            revision: revision()?,
+                            revision: rev()?,
                             attributes,
                         }
                     }
-                    (Action::Delete(_), Effect::Delete) => QueueChange::Delete {
-                        revision: revision()?,
-                    },
+                    (Action::Delete(_), Effect::Delete) => QueueChange::Delete { revision: rev()? },
                     _ => return Err(Error::Unauthorized),
                 };
-                svc.publish_queue_from(&self.queues, &scope, &lease, &intent, &change, prior)?
+                Ok(ServiceReply::Published(
+                    svc.publish_queue_from(&self.queues, &scope, &lease, &intent, &change, prior)?
+                        .0,
+                ))
             }
-            (Kind::Table, action, effect) => {
-                let Caller::Gateway { account, .. } = scope.principal else {
-                    return Err(Error::Unauthorized);
-                };
-                let expected_owner = contracts::table::TableOwnership::user(account);
-                let plan = match (action, effect) {
+            (Kind::Table, effect) => {
+                let plan = match (&c.action, effect) {
                     (Action::Create, Effect::CreateTable { spec, partitions })
-                        if spec.name == c.name && spec.ownership == expected_owner =>
+                        if spec.name == c.name
+                            && spec.ownership == TableOwnership::user(&e.account) =>
                     {
                         spec.validate()?;
+                        if let Some(id) = prior {
+                            return Ok(ServiceReply::Published(id.0));
+                        }
                         CatalogRequest::Create { spec, partitions }
                     }
                     (action, effect) => {
                         let (id, change) = match (action, effect) {
-                            (Action::Update(id), Effect::Stream(update)) => {
-                                (id, Change::Stream(update))
-                            }
+                            (Action::Update(id), Effect::Stream(u)) => (id, Change::Stream(u)),
                             (Action::Delete(id), Effect::Delete) => (id, Change::Delete),
                             _ => return Err(Error::Unauthorized),
                         };
-                        if let Some(prior) = prior {
-                            return Ok(ServiceReply::Published(prior.0));
-                        }
-                        let live = schema()?;
-                        if live.ownership != expected_owner || physical_id(&live).0 != *id {
-                            return Err(changed());
-                        }
                         CatalogRequest::Existing {
-                            id: live.id,
-                            revision: revision()?,
+                            id: self.live_user_table(&c.name, &e.account, id)?.id,
+                            revision: rev()?,
                             change,
                         }
                     }
                 };
-                if let Some(prior) = prior {
-                    return Ok(ServiceReply::Published(prior.0));
-                }
                 let (plan, placement) = svc.plan_table(plan)?;
-                match svc.publish_table(&scope, &lease, intent, plan, placement) {
-                    Ok(id) => id,
-                    Err(super::PublicationFailure::SecondBoundaryExpired) if is_table_create => {
-                        return Ok(ServiceReply::SecondBoundaryExpired);
-                    }
-                    Err(failure) => return Err(failure.into()),
-                }
+                transition::publish_reply(
+                    svc.publish_table(&scope, &lease, intent, plan, placement),
+                    allow_sb,
+                )
             }
-            _ => return Err(Error::Unauthorized),
-        };
-        Ok(ServiceReply::Published(id.0))
+            _ => Err(Error::Unauthorized),
+        }
     }
 }
 
@@ -624,21 +569,18 @@ impl Owners {
         effect: Effect,
         prior: Option<super::Receipt>,
     ) -> Result<ServiceReply> {
-        match (&c.action, &effect) {
-            (Action::Recover, Effect::Recover) if prior.is_none() => {
-                return Ok(ServiceReply::Missing);
-            }
-            (Action::Recover, Effect::Recover) => {}
-            (Action::Delete(_), Effect::Delete)
-                if c.payload == model::ChunkId::from_bytes(b"").0 => {}
+        let request = match (&c.action, &effect) {
+            (Action::Recover, Effect::Recover) => None,
+            (Action::Delete(_), Effect::Delete) if c.payload == ChunkId::from_bytes(b"").0 => None,
             (Action::Create | Action::Update(_), Effect::AutoIndex(req)) => {
                 req.validate()?;
                 if req.bucket != c.name || json_payload_digest(req)? != c.payload {
                     return Err(Error::Unauthorized);
                 }
+                Some(req.as_ref())
             }
             _ => return Err(Error::Unauthorized),
-        }
+        };
         if let Some(receipt) = prior {
             let id = c.dependencies.get("bucket").ok_or(Error::Unauthorized)?;
             let (_, parent) = self.catalog.bound_parent(scope, intent, id)?;
@@ -647,14 +589,11 @@ impl Owners {
             scope
                 .guards
                 .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
-            // The exact intent digest includes the original revision, dependencies
-            // and payload. A successful retry must not inspect a successor policy.
             if receipt.incarnation.as_str() != id {
                 return Err(Error::Unauthorized);
             }
             return Ok(if c.action == Action::Recover {
-                // Recover is create-only. Every newly bound configuration
-                // starts at revision one, regardless of later edits.
+                // Recover is create-only: newly bound configurations start at revision 1.
                 ServiceReply::Recovered {
                     incarnation: receipt.incarnation.0,
                     revision: 1,
@@ -666,11 +605,6 @@ impl Owners {
                 ServiceReply::Published(receipt.incarnation.0)
             });
         }
-        let request = match &effect {
-            Effect::AutoIndex(req) => Some(req.as_ref()),
-            Effect::Delete => None,
-            _ => return Err(Error::Unauthorized),
-        };
         let owner = self
             .registry
             .bucket_owner(&self.catalog)
@@ -695,23 +629,13 @@ impl Owners {
         let policy = c.kind == Kind::BucketPolicy;
         let parent = || {
             let id = c.dependencies.get("bucket").ok_or(Error::Unauthorized)?;
-            if matches!(&c.action, Action::Delete(other) | Action::Update(other) if other != id) {
+            if matches!(&c.action, Action::Delete(o) | Action::Update(o) if o != id) {
                 return Err(Error::Unauthorized);
             }
             self.catalog.bound_parent(scope, intent, id)
         };
-        let recover = c.action == Action::Recover;
-        if recover != matches!(effect, Effect::Recover) {
-            return Err(Error::Unauthorized);
-        }
         if let Some(receipt) = prior {
             let id = receipt.incarnation;
-            if policy && c.dependencies.get("bucket") != Some(&id.0) {
-                return Err(Error::Unauthorized);
-            }
-            if !recover {
-                return Ok(ServiceReply::Published(id.0));
-            }
             let (_, bound) = self.catalog.bound_parent(scope, intent, id.as_str())?;
             let bucket = bound.container;
             let revision = if policy {
@@ -730,15 +654,11 @@ impl Owners {
                 },
             });
         }
-        if recover {
-            return Ok(ServiceReply::Missing);
-        }
         if matches!(effect, Effect::InspectBucket) {
             let bucket = if policy {
                 parent()?.1.container
             } else {
-                // Reject unbound deletes before revealing even the emptiness
-                // of the candidate. Commit independently checks the binding.
+                // Reject unbound deletes before revealing candidate emptiness.
                 if let Action::Delete(id) = &c.action {
                     self.catalog.bound_parent(scope, intent, id)?;
                 }
@@ -787,12 +707,13 @@ impl Owners {
         intent: &Intent,
         effect: Effect,
         prior: Option<PhysicalId>,
+        allow_sb: bool,
     ) -> Result<ServiceReply> {
         let svc = &self.registry;
         let router = &svc.0.router;
         let resolve = |spec: EnsurePlatformTableSpec| self.resolve_platform_table(spec);
         let kv = if c.kind == Kind::KvCluster {
-            let table_id = resolve(contracts::table::platform_specs::kvstore_clusters_spec())?;
+            let table_id = resolve(kvstore_clusters_spec())?;
             let binding = super::digest(&(scope.region, &c.target, &c.logical)).map_err(unknown)?;
             Some((table_id, binding))
         } else {
@@ -809,133 +730,107 @@ impl Owners {
         let function = matches!(c.kind, Kind::Function | Kind::FunctionCode);
         let esm = c.kind == Kind::EventSourceMapping;
         if c.action == Action::Recover {
-            if esm {
+            let id = prior.ok_or(Error::Unauthorized)?;
+            let reply = if esm {
                 let Effect::RecoverEsm(uuid) = &effect else {
                     return Err(Error::Unauthorized);
                 };
-                if !contracts::stack_rpc::function::valid_esm_uuid(uuid) {
-                    return Err(Error::Unauthorized);
-                }
-                let Some(id) = prior else {
-                    return Ok(ServiceReply::Missing);
-                };
-                if id.0 != *uuid {
-                    return Err(Error::conflict("stack incarnation changed"));
-                }
                 let source_arn = c.dependencies.get("sourceArn").ok_or(Error::Unauthorized)?;
-                let table_id = resolve(
-                    contracts::table::platform_specs::function_event_source_mappings_spec(),
-                )?;
-                let row = self.get_consistent_item(
-                    table_id,
-                    contracts::stack_rpc::function::key(&c.target.account, uuid),
-                )?;
-                let Some(S(raw)) =
-                    row.get(contracts::table::platform_specs::FUNCTION_ROW_PAYLOAD_ATTR)
-                else {
+                let table_id = resolve(function_event_source_mappings_spec())?;
+                let row =
+                    self.get_consistent_item(table_id, fn_rpc::key(&c.target.account, uuid))?;
+                let Some(S(raw)) = row.get(FUNCTION_ROW_PAYLOAD_ATTR) else {
                     return Err(Error::Unauthorized);
                 };
-                let payload: serde_json::Value =
+                let p: serde_json::Value =
                     serde_json::from_str(raw).map_err(|_| Error::Unauthorized)?;
-                let expected_fn_arn =
-                    contracts::authz::Arn::function(scope.region, &c.target.account, &c.name, None)
-                        .to_gamja_arn();
-                if payload["uuid"] != *uuid
-                    || payload["namespace"] != c.target.account
-                    || payload["function_name"] != c.name
-                    || !payload["qualifier"].is_null()
-                    || payload["event_source_arn"] != *source_arn
-                    || payload["function_arn"] != expected_fn_arn
+                let fn_arn =
+                    Arn::function(scope.region, &c.target.account, &c.name, None).to_gamja_arn();
+                if p["uuid"] != *uuid
+                    || p["namespace"] != c.target.account
+                    || p["function_name"] != c.name
+                    || !p["qualifier"].is_null()
+                    || p["event_source_arn"] != *source_arn
+                    || p["function_arn"] != fn_arn
                 {
-                    return Err(Error::conflict("stack incarnation changed"));
+                    return Err(changed());
                 }
-                self.replay_and_check_deadline(scope, lease, intent)?;
-                return Ok(ServiceReply::Recovered {
+                ServiceReply::Recovered {
                     incarnation: id.0,
                     revision: 1,
                     binding: LiveBinding::EventSourceMapping {
                         source_arn: source_arn.clone(),
-                        function_arn: expected_fn_arn,
+                        function_arn: fn_arn,
                     },
-                });
-            }
-            if !matches!(effect, Effect::Recover) {
-                return Err(Error::Unauthorized);
-            }
-            let Some(id) = prior else {
-                return Ok(ServiceReply::Missing);
-            };
-            if let Some(cluster) = cluster {
+                }
+            } else if let Some(cluster) = cluster {
                 let revision = cluster.recover(&id.0)?;
-                self.replay_and_check_deadline(scope, lease, intent)?;
-                return Ok(ServiceReply::Recovered {
+                ServiceReply::Recovered {
                     incarnation: id.0,
                     revision,
                     binding: LiveBinding::KvCluster {
-                        arn: contracts::authz::Arn::kvstore_cluster(
-                            scope.region,
-                            &c.target.account,
-                            &c.name,
-                        )
-                        .to_gamja_arn(),
+                        arn: Arn::kvstore_cluster(scope.region, &c.target.account, &c.name)
+                            .to_gamja_arn(),
                     },
-                });
-            }
-            let (table_id, key, attr) = if function {
-                (
-                    resolve(function_functions_spec())?,
-                    contracts::stack_rpc::function::key(&c.target.account, &c.name),
-                    "instance_id",
-                )
+                }
             } else {
-                (
-                    resolve(auth_policies_spec())?,
-                    Target::new(c)?.key(),
-                    "stack_owner",
-                )
-            };
-            let row = self.get_consistent_item(table_id, key)?;
-            if row.get(attr) != Some(&S(id.0.clone())) {
-                return Err(Error::conflict("stack incarnation changed"));
-            }
-            self.replay_and_check_deadline(scope, lease, intent)?;
-            if function {
-                let Some(S(revision_id)) = row.get("revision_id") else {
-                    return Err(Error::Unauthorized);
+                let (table_id, key, attr) = if function {
+                    (
+                        resolve(function_functions_spec())?,
+                        fn_rpc::key(&c.target.account, &c.name),
+                        "instance_id",
+                    )
+                } else {
+                    (
+                        resolve(auth_policies_spec())?,
+                        Target::new(c)?.key(),
+                        "stack_owner",
+                    )
                 };
-                let arn =
-                    contracts::authz::Arn::function(scope.region, &c.target.account, &c.name, None)
-                        .to_gamja_arn();
-                use contracts::stack_rpc::function::CodeBinding;
-                let code_sha256 = match c.function_code()? {
-                    CodeBinding::Pinned(digest) => Some(digest.to_owned()),
-                    CodeBinding::InlineOrAbsent => None,
-                    CodeBinding::Inspect => return Err(Error::Unauthorized),
-                };
-                return Ok(ServiceReply::RecoveredFunction {
-                    code_sha256,
-                    incarnation: id.0,
-                    arn,
-                    revision_id: revision_id.clone(),
-                });
-            }
-            let Some(N(epoch)) = row.get("epoch") else {
-                return Err(Error::Unauthorized);
+                let row = self.get_consistent_item(table_id, key)?;
+                if row.get(attr) != Some(&S(id.0.clone())) {
+                    return Err(changed());
+                }
+                if function {
+                    let Some(S(revision_id)) = row.get("revision_id") else {
+                        return Err(Error::Unauthorized);
+                    };
+                    let code_sha256 = match c.function_code()? {
+                        CodeBinding::Pinned(digest) => Some(digest.to_owned()),
+                        CodeBinding::InlineOrAbsent => None,
+                        CodeBinding::Inspect => return Err(Error::Unauthorized),
+                    };
+                    ServiceReply::RecoveredFunction {
+                        code_sha256,
+                        incarnation: id.0,
+                        arn: Arn::function(scope.region, &c.target.account, &c.name, None)
+                            .to_gamja_arn(),
+                        revision_id: revision_id.clone(),
+                    }
+                } else {
+                    let Some(N(epoch)) = row.get("epoch") else {
+                        return Err(Error::Unauthorized);
+                    };
+                    ServiceReply::Recovered {
+                        incarnation: id.0,
+                        revision: epoch.parse().map_err(|_| Error::Unauthorized)?,
+                        binding: LiveBinding::Iam {
+                            arn: Target::new(c)?.arn,
+                        },
+                    }
+                }
             };
-            return Ok(ServiceReply::Recovered {
-                incarnation: id.0,
-                revision: epoch.parse().map_err(|_| Error::Unauthorized)?,
-                binding: LiveBinding::Iam {
-                    arn: Target::new(c)?.arn,
-                },
-            });
-        }
-        if matches!(effect, Effect::InspectReceipt) {
-            return Ok(prior.map_or(ServiceReply::Missing, |id| ServiceReply::Published(id.0)));
+            svc.replay(scope, lease, intent)
+                .map_err(unknown)?
+                .ok_or(Error::Unauthorized)?;
+            scope
+                .guards
+                .check_deadline(router.decision_clock.as_ref())?;
+            return Ok(reply);
         }
         let (id, actions) = match &effect {
             Effect::KvCluster(body) if cluster.is_some() => {
-                if model::ChunkId::from_bytes(body).0 != c.payload {
+                if ChunkId::from_bytes(body).0 != c.payload {
                     return Err(Error::Unauthorized);
                 }
                 if let Some(id) = prior {
@@ -956,24 +851,15 @@ impl Owners {
             ),
             _ => return Err(Error::Unauthorized),
         };
-        let is_iam = matches!(&effect, Effect::Iam(_));
         let descriptor = Descriptor {
             intent: intent.clone(),
             region: scope.region.to_owned(),
             incarnation: PhysicalId(id),
-            owner_digest: model::ChunkId::from_bytes(&contracts::stack_rpc::encode(&effect)?).0,
+            owner_digest: ChunkId::from_bytes(&contracts::stack_rpc::encode(&effect)?).0,
         };
-        match svc.attempt(
-            scope,
-            lease,
-            &descriptor,
-            &super::TableParticipant(Some(actions)),
-        ) {
-            Ok(result) => Ok(ServiceReply::Published(result.0)),
-            Err(super::PublicationFailure::SecondBoundaryExpired) if is_iam => {
-                Ok(ServiceReply::SecondBoundaryExpired)
-            }
-            Err(failure) => Err(failure.into()),
-        }
+        transition::publish_reply(
+            self.attempt_table(scope, lease, &descriptor, actions),
+            allow_sb,
+        )
     }
 }
