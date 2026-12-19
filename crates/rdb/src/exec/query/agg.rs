@@ -348,21 +348,25 @@ fn select_item_has_agg(item: &SelectItem) -> bool {
 
 fn expr_has_agg(expr: &Expr) -> bool {
     match expr {
+        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => false,
         Expr::Function {
-            schema: None,
-            name,
-            args,
-            ..
+            schema, name, args, ..
         } => {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "count" | "sum" | "avg" | "min" | "max"
-            ) || args.iter().any(expr_has_agg)
+            (schema.is_none()
+                && matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "count" | "sum" | "avg" | "min" | "max"
+                ))
+                || args.iter().any(expr_has_agg)
         }
         Expr::Binary { left, right, .. } => expr_has_agg(left) || expr_has_agg(right),
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
             expr_has_agg(expr)
         }
+        Expr::InList { expr, list, .. } => expr_has_agg(expr) || list.iter().any(expr_has_agg),
+        Expr::Between {
+            expr, low, high, ..
+        } => expr_has_agg(expr) || expr_has_agg(low) || expr_has_agg(high),
         Expr::Case {
             operand,
             when_then,
@@ -375,7 +379,6 @@ fn expr_has_agg(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(expr_has_agg)
         }
         Expr::Array(elems) | Expr::Row(elems) => elems.iter().any(expr_has_agg),
-        _ => false,
     }
 }
 

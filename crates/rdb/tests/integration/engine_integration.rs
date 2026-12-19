@@ -611,3 +611,327 @@ async fn aggregate_order_by_evaluates_while_groups_are_available() {
         assert_eq!(e.message, expected_msg, "msg: {sql}");
     }
 }
+
+#[tokio::test]
+async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    let b = RdbValue::Bool;
+
+    h.exec(&s, "CREATE TABLE orders (id INT PRIMARY KEY, amount INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, amount) VALUES (1, 10), (2, 30), (3, 20)",
+    )
+    .await;
+
+    // Populated global aggregate queries: issue cases, NOT variants, bounds/list members,
+    // aggregate-only ORDER BY, alias handling, and supported qualified scalar calls.
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT COUNT(*) NOT BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT COUNT(*) NOT BETWEEN 4 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT SUM(amount) IN (10, 60) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 60) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 20) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 25 BETWEEN MIN(amount) AND MAX(amount) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 10 BETWEEN 5 AND MIN(amount) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 30 BETWEEN MIN(amount) AND 20 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 60 IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 60 NOT IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 50 IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 1 FROM orders ORDER BY SUM(amount) IN (10, 60)",
+            vec![vec![I8(1)]],
+        ),
+        (
+            "SELECT 1 AS flag FROM orders ORDER BY COUNT(*) BETWEEN 1 AND 5",
+            vec![vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 AS ok FROM orders ORDER BY ok",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT pg_catalog.coalesce(SUM(amount), 0) FROM orders",
+            vec![vec![I8(60)]],
+        ),
+        (
+            "SELECT pg_catalog.abs(-SUM(amount)) FROM orders",
+            vec![vec![I8(60)]],
+        ),
+        (
+            "SELECT aws_commons.create_sqs_queue_arn('q-' || CAST(COUNT(*) AS TEXT)) FROM orders",
+            vec![vec![t("arn:aws:sqs:us-east-1:000000000000:q-3")]],
+        ),
+        (
+            "SELECT 1 FROM orders ORDER BY pg_catalog.coalesce(SUM(amount), 0) IN (60)",
+            vec![vec![I8(1)]],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "populated: {sql}");
+    }
+
+    // Scalar controls stay on plain per-row evaluation.
+    for (sql, expected) in [
+        (
+            "SELECT id, amount BETWEEN 15 AND 30, amount IN (10, 30) FROM orders ORDER BY id",
+            vec![
+                vec![I4(1), b(false), b(true)],
+                vec![I4(2), b(true), b(true)],
+                vec![I4(3), b(true), b(false)],
+            ],
+        ),
+        (
+            "SELECT id FROM orders ORDER BY amount IN (10, 30) DESC, id ASC",
+            vec![vec![I4(1)], vec![I4(2)], vec![I4(3)]],
+        ),
+        (
+            "SELECT aws_commons.create_sqs_queue_arn('q-' || CAST(amount AS TEXT)) FROM orders ORDER BY id",
+            vec![
+                vec![t("arn:aws:sqs:us-east-1:000000000000:q-10")],
+                vec![t("arn:aws:sqs:us-east-1:000000000000:q-30")],
+                vec![t("arn:aws:sqs:us-east-1:000000000000:q-20")],
+            ],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "scalar: {sql}");
+    }
+
+    // Invalid qualified/nested aggregate calls and ungrouped ORDER BY remain rejected.
+    for (sql, code, msg) in [
+        (
+            "SELECT public.count(amount) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT public.count(*) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT public.count(COUNT(*)) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT public.unknown(SUM(amount)) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function unknown() does not exist",
+        ),
+        (
+            "SELECT SUM(COUNT(*)) BETWEEN 1 AND 5 FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders ORDER BY id",
+            RdbErrorCode::UndefinedColumn,
+            "column \"id\" does not exist",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!((e.code, e.message.as_str()), (code, msg), "error: {sql}");
+    }
+
+    // Grouped query controls.
+    h.exec(
+        &s,
+        "CREATE TABLE grouped_orders (id INT PRIMARY KEY, grp TEXT, amount INT)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO grouped_orders (id, grp, amount) VALUES (1, 'a', 10), (2, 'b', 30), (3, 'b', 20), (4, 'c', NULL)",
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT grp, COUNT(*) BETWEEN 2 AND 5, SUM(amount) IN (10, 50) FROM grouped_orders GROUP BY grp ORDER BY grp",
+            vec![
+                vec![t("a"), b(false), b(true)],
+                vec![t("b"), b(true), b(true)],
+                vec![t("c"), b(false), Null],
+            ],
+        ),
+        (
+            "SELECT grp FROM grouped_orders GROUP BY grp ORDER BY SUM(amount) IN (10, 50) DESC NULLS LAST, grp ASC",
+            vec![vec![t("a")], vec![t("b")], vec![t("c")]],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "grouped: {sql}");
+    }
+
+    // All-NULL global input preserves SQL 3-valued BETWEEN/IN semantics.
+    h.exec(&s, "DELETE FROM orders").await;
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, amount) VALUES (1, NULL), (2, NULL)",
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT COUNT(amount) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT SUM(amount) IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 BETWEEN MIN(amount) AND MAX(amount) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 20 IN (10, SUM(amount)) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 NOT IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 20 NOT IN (10, SUM(amount)) FROM orders",
+            vec![vec![Null]],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "all-null: {sql}");
+    }
+
+    // Empty global input produces one aggregate row; plain/scalar controls return zero rows.
+    h.exec(&s, "DELETE FROM orders").await;
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT COUNT(*) NOT BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT SUM(amount) IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 BETWEEN MIN(amount) AND MAX(amount) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 IN (1, SUM(amount)) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 1 FROM orders ORDER BY SUM(amount) IN (10, 60)",
+            vec![vec![I8(1)]],
+        ),
+        (
+            "SELECT pg_catalog.coalesce(SUM(amount), 0) FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT aws_commons.create_sqs_queue_arn('q-' || CAST(COUNT(*) AS TEXT)) FROM orders",
+            vec![vec![t("arn:aws:sqs:us-east-1:000000000000:q-0")]],
+        ),
+        ("SELECT amount BETWEEN 1 AND 5 FROM orders", vec![]),
+        ("SELECT amount IN (10, 60) FROM orders", vec![]),
+        ("SELECT 1 FROM orders ORDER BY amount IN (10, 60)", vec![]),
+        ("SELECT public.count(amount) FROM orders", vec![]),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "empty: {sql}");
+    }
+    let e = h
+        .err(&s, "SELECT public.unknown(SUM(amount)) FROM orders")
+        .await;
+    assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
+    assert_eq!(e.message, "function unknown() does not exist");
+}
