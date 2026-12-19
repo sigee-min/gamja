@@ -2,7 +2,7 @@
 
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabId},
+    slab::{SlabAppendItem, SlabId, SlabShardIo},
 };
 use model::Result;
 use replication::slab::ShardTransport;
@@ -20,7 +20,7 @@ impl SlabRpcService {
     }
 }
 
-impl SlabRpcHandler for SlabRpcService {
+impl SlabShardIo for SlabRpcService {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -71,7 +71,9 @@ impl SlabRpcHandler for SlabRpcService {
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         self.local.delete_shard(replica, slab_id, shard_index)
     }
+}
 
+impl SlabRpcHandler for SlabRpcService {
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
         match self.local.describe_slab(replica, slab_id)? {
             Some(payload) => payload.encode(),

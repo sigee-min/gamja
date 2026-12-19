@@ -11,7 +11,7 @@ use contracts::{
         ReplicaRole,
     },
     routing::{OwnerEpoch, ShardId},
-    slab::{SlabId, SlabPort},
+    slab::{SlabId, SlabPort, SlabShardIo},
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -233,7 +233,7 @@ impl CountingSlabHandler {
         self.reads.load(Ordering::Acquire)
     }
 }
-impl SlabRpcHandler for CountingSlabHandler {
+impl SlabShardIo for CountingSlabHandler {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -281,6 +281,9 @@ impl SlabRpcHandler for CountingSlabHandler {
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         self.inner.delete_shard(replica, slab_id, shard_index)
     }
+}
+
+impl SlabRpcHandler for CountingSlabHandler {
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
         self.inner.describe_slab(replica, slab_id)
     }
@@ -299,7 +302,7 @@ impl TcpSlabClientTransport {
             .ok_or_else(|| Error::NotFound)
     }
 }
-impl ShardTransport for TcpSlabClientTransport {
+impl SlabShardIo for TcpSlabClientTransport {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -359,6 +362,9 @@ impl ShardTransport for TcpSlabClientTransport {
             .slab_client(addr, self.timeout)?
             .delete_shard(replica, slab_id, shard_index)
     }
+}
+
+impl ShardTransport for TcpSlabClientTransport {
     fn describe_slab(
         &self,
         replica: ReplicaId,
@@ -884,6 +890,21 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             peer.append_batch(&[it(rr, 2, &[0u8; 4097], b"p0")]),
             Err(Error::InvalidArgument(_))
         ));
+        let rpc_svc = gamja_agent::runtime::SlabRpcService::new(
+            Arc::clone(&blks[ri]) as Arc<dyn ShardTransport>
+        );
+        let rpc_h: &dyn SlabRpcHandler = &rpc_svc;
+        let (peer_io, rpc_io): (&dyn SlabShardIo, &dyn SlabShardIo) = (&peer, rpc_h);
+        peer_io.repair_range(rr, sid, 0, rem[0], b"q0")?;
+        assert_eq!(rpc_io.read_range(rr, sid, 0, rem[0], 2)?, b"q0");
+        assert_eq!(peer_io.read_range(rr, sid, 0, rem[0], 2)?, b"q0");
+        assert!(peer.describe_slab(rr, SlabId(9999))?.is_none());
+        assert!(rpc_h.describe_slab(rr, SlabId(9999))?.is_empty());
+        assert_eq!(
+            rpc_h.describe_slab(rr, slab_id)?,
+            peer.describe_slab(rr, slab_id)?.unwrap().encode()?
+        );
+        peer_io.delete_shard(rr, sid, 1)?;
         assert!(blks[li].fence_disk(lr, "test-fence"));
         assert!(matches!(
             peer.append_batch(&[it(lr, 0, seg, b"p0")]),
@@ -892,20 +913,20 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
         for s in ss.into_iter().flatten() {
             s.shutdown()?;
         }
-        drop((peer, blks, cs));
+        drop((rpc_svc, peer, blks, cs));
         let reopened = BlockTransport::new();
         for i in [li as u8 + 1, ri as u8 + 1] {
             open_disk(&reopened, i)?;
         }
         for (r, idx, off, want) in [
             (lr, 0, mix[0], b"p0".as_slice()),
-            (rr, 1, mix[1], b"p1"),
             (lr, 1, mix[2], b"p2"),
-            (rr, 0, rem[0], b"p0"),
+            (rr, 0, rem[0], b"q0"),
             (rr, 0, rem[1], b"p1"),
         ] {
             assert_eq!(reopened.read_range(r, sid, idx, off, want.len())?, want);
         }
+        assert!(reopened.read_range(rr, sid, 1, mix[1], 2).is_err());
     }
     Ok(())
 }

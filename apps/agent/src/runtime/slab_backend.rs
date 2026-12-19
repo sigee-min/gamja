@@ -5,7 +5,7 @@
 use arc_swap::ArcSwap;
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabId},
+    slab::{SlabAppendItem, SlabId, SlabShardIo},
 };
 use model::{Error, ErrorKind, Result, cache::ShardedCache};
 use replication::slab::{
@@ -49,7 +49,7 @@ impl LocalSlabBackend {
     }
 }
 
-impl ShardTransport for LocalSlabBackend {
+impl SlabShardIo for LocalSlabBackend {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -100,7 +100,9 @@ impl ShardTransport for LocalSlabBackend {
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         self.block.delete_shard(replica, slab_id, shard_index)
     }
+}
 
+impl ShardTransport for LocalSlabBackend {
     fn describe_slab(
         &self,
         replica: ReplicaId,
@@ -210,7 +212,7 @@ impl PeerTransport {
     }
 }
 
-impl ShardTransport for PeerTransport {
+impl SlabShardIo for PeerTransport {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -332,7 +334,9 @@ impl ShardTransport for PeerTransport {
             .slab_client(addr, self.rpc_timeout)?
             .delete_shard(replica, slab_id, shard_index)
     }
+}
 
+impl ShardTransport for PeerTransport {
     fn describe_slab(
         &self,
         replica: ReplicaId,
