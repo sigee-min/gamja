@@ -84,15 +84,19 @@ pub struct CreateTableRequest {
     pub initial_partitions: usize,
 }
 
+fn validate_initial_partitions(count: usize) -> Result<()> {
+    if count == 0 || count > MAX_PARTITIONS_PER_TABLE {
+        return Err(Error::InvalidArgument(
+            "initial_partitions must be within 1..=4096".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl CreateTableRequest {
     pub fn validate(&self) -> Result<()> {
         self.spec.validate()?;
-        if self.initial_partitions == 0 || self.initial_partitions > MAX_PARTITIONS_PER_TABLE {
-            return Err(Error::InvalidArgument(
-                "initial_partitions must be within 1..=4096".into(),
-            ));
-        }
-        Ok(())
+        validate_initial_partitions(self.initial_partitions)
     }
 }
 
@@ -272,12 +276,7 @@ impl CreateGenerationTableRequest {
     pub fn validate(&self) -> Result<()> {
         self.spec.validate()?;
         self.generation.validate()?;
-        if self.initial_partitions == 0 || self.initial_partitions > MAX_PARTITIONS_PER_TABLE {
-            return Err(Error::InvalidArgument(
-                "initial_partitions must be within 1..=4096".into(),
-            ));
-        }
-        Ok(())
+        validate_initial_partitions(self.initial_partitions)
     }
 }
 

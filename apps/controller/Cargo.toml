@@ -18,7 +18,7 @@ model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }
 replication = { path = "../../crates/replication", default-features = false }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["table"] }
 volume = { path = "../../crates/volume" }
 blake3.workspace = true
 bytes.workspace = true

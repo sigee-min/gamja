@@ -12,7 +12,7 @@ gateway-kit = { path = "../../crates/gateway-kit", features = ["sigv4", "http-mt
 id-vault = { path = "../../crates/id-vault" }
 model = { path = "../../crates/model" }
 streaming = { path = "../../crates/streaming" }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["rpc"] }
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -26,6 +26,7 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+transport = { path = "../../crates/transport", features = ["files"] }
 pki = { path = "../../crates/pki" }
 base64.workspace = true
 gamja-edge = { path = "../edge", features = ["test-support"] }

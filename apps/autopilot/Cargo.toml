@@ -20,10 +20,11 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["rpc"] }
 zeroize.workspace = true
 
 [dev-dependencies]
+transport = { path = "../../crates/transport", features = ["table"] }
 autopilot = { path = "../../crates/autopilot", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["config-test-support"] }
 contracts-test-support = { path = "../../crates/contracts-test-support", features = ["control", "table"] }

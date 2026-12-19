@@ -16,7 +16,7 @@ auth = { path = "../auth" }
 contracts = { path = "../contracts", features = ["object", "control", "async-admission", "sqs", "table"] }
 contracts-test-support = { path = "../contracts-test-support", optional = true, features = ["object", "table", "sqs"] }
 model = { path = "../model" }
-streaming = { path = "../streaming" }
+streaming = { path = "../streaming", features = ["frames"] }
 # The ordinary SigV4 PUT path relies on UploadStream verifying the literal body digest.
 s3s.workspace = true
 async-trait.workspace = true

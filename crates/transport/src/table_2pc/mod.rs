@@ -326,6 +326,11 @@ impl Table2pcCoordinator {
 pub fn base_tx_for_request(req: &TransactWriteReq) -> std::result::Result<TransactId, Tx2pcError> {
     match req.client_request_token.as_deref() {
         Some(token) => Ok(TransactId::from_client_token(token)),
+        #[cfg(feature = "object")]
         None => TransactId::random().map_err(Tx2pcError::Request),
+        // `contracts::table::TransactId::random` is currently gated under `contracts/object`
+        // (outside this issue's write list); fail closed instead of inventing a shadow ID.
+        #[cfg(not(feature = "object"))]
+        None => Err(Tx2pcError::Request(Error::FeatureNotActive)),
     }
 }

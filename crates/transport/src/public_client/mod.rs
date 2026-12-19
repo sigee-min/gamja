@@ -156,6 +156,7 @@ impl PublicClient {
     }
 
     /// Install the same intent before signing each attempt, including retries.
+    #[cfg(feature = "table")]
     pub async fn stack_resource(
         &self,
         context: &contracts::stack_rpc::mutation::MutationContext,

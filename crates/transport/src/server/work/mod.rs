@@ -3,12 +3,17 @@
 mod admit;
 mod stream;
 
-pub(super) use admit::{
-    PreparedMessage, prepare_message_bounded, prepare_message_bytes, prepare_message_class,
-};
+#[cfg(any(feature = "table", feature = "block"))]
+pub(super) use admit::prepare_message_bounded;
+#[cfg(feature = "block")]
+pub(super) use admit::prepare_message_class;
+pub(super) use admit::{PreparedMessage, prepare_message_bytes};
 pub(crate) use admit::{Work, admit_class};
+#[cfg(feature = "block")]
 pub(super) use stream::single_frame_stream;
-pub(crate) use stream::{stream, stream_bounded, upload_class};
+#[cfg(feature = "files")]
+pub(crate) use stream::stream_bounded;
+pub(crate) use stream::{stream, upload_class};
 
 use super::{ResponseBody, ServerState, limits::InboundBody, reply_error, response};
 use crate::wire;
@@ -28,11 +33,8 @@ pub(crate) async fn message_class(
     class: Class,
     dispatch: impl FnOnce(&[u8]) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) = match prepare_message_bytes(body, state, class, wire::MAX_MESSAGE).await
-    {
-        Ok(message) => message,
-        Err(error) => return reply_error(error),
-    };
+    let (prepared, bytes) =
+        super::or_reply!(prepare_message_bytes(body, state, class, wire::MAX_MESSAGE).await);
     run_message(prepared, move || dispatch(&bytes)).await
 }
 

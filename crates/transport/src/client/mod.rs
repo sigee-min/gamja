@@ -1,27 +1,27 @@
 mod agent;
-mod block;
 mod catalog;
-mod files;
-mod objects;
 mod pool;
-pub(crate) mod publication;
-pub mod rdb;
 pub(crate) mod slab;
-pub mod sqs;
-mod table;
-mod table_pooled;
 
 pub use agent::AgentClient;
-pub use block::{BlockAdminClient, BlockClient};
 pub use catalog::CatalogClient;
-pub use files::FilesClient;
-pub use objects::{CloneCapabilities, ObjectClient};
 pub use pool::{AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool};
-pub use rdb::RdbPeerClient;
 pub use slab::{SlabAppendItem, SlabClient};
-pub use sqs::SqsRpcClient;
-pub use table::TableClient;
-pub use table_pooled::{DirectoryFetcher, PooledTableClient};
+
+crate::cfg_items! {
+    feature = "block" => { mod block; pub use block::{BlockAdminClient, BlockClient}; }
+    feature = "files" => { mod files; pub use files::FilesClient; }
+    feature = "object" => { mod objects; pub use objects::{CloneCapabilities, ObjectClient}; }
+    feature = "rdb" => { pub mod rdb; pub use rdb::RdbPeerClient; }
+    feature = "sqs" => { pub mod sqs; pub use sqs::SqsRpcClient; }
+    feature = "table" => {
+        pub(crate) mod publication;
+        mod table;
+        mod table_pooled;
+        pub use table::TableClient;
+        pub use table_pooled::{DirectoryFetcher, PooledTableClient};
+    }
+}
 
 use crate::{
     rpc::{RpcClient, RpcRequestBody, RpcResponse},
@@ -70,12 +70,7 @@ impl ClientConfig {
 
     /// Client configuration for cluster SPIFFE mTLS (`AuthMode::MtlsPrincipal`, no bearer token).
     pub fn mtls(address: SocketAddr) -> Self {
-        Self {
-            address,
-            token: String::new(),
-            timeout: Duration::from_secs(30),
-            max_stream_bytes: 64 * 1024 * 1024 * 1024,
-        }
+        Self::new(address, String::new())
     }
 
     fn validate(&self, has_tls: bool) -> Result<()> {
@@ -232,13 +227,19 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn peer(config: ClientConfig, tls: Option<ClientTlsConfig>) -> Result<Self> {
+    fn checked_peer(
+        config: ClientConfig,
+        tls: Option<ClientTlsConfig>,
+        msg: &'static str,
+    ) -> Result<Self> {
         if tls.is_none() && !config.address.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "non-loopback owner RPC requires TLS".into(),
-            ));
+            return Err(Error::InvalidArgument(msg.into()));
         }
         Self::build(config, tls, None)
+    }
+
+    pub(crate) fn peer(config: ClientConfig, tls: Option<ClientTlsConfig>) -> Result<Self> {
+        Self::checked_peer(config, tls, "non-loopback owner RPC requires TLS")
     }
 
     pub(crate) fn peer_tls(
@@ -255,12 +256,7 @@ impl Connection {
         config: ClientConfig,
         tls: Option<ClientTlsConfig>,
     ) -> Result<Self> {
-        if tls.is_none() && !config.address.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "non-loopback replication RPC requires TLS".into(),
-            ));
-        }
-        Self::build(config, tls, None)
+        Self::checked_peer(config, tls, "non-loopback replication RPC requires TLS")
     }
 
     pub(crate) fn max_stream_bytes(&self) -> u64 {
@@ -355,12 +351,14 @@ impl Connection {
         {
             headers.insert(contracts::headers::PRINCIPAL, val);
         }
+        #[cfg(feature = "object")]
         if let Some(kind) = contracts::s3_events::publication_kind() {
             headers.insert(
                 contracts::headers::S3_PUBLICATION_KIND,
                 HeaderValue::from_static(kind.wire_name()),
             );
         }
+        #[cfg(feature = "object")]
         if let contracts::s3_events::S3EventOwner::Verified {
             namespace,
             bucket_generation,

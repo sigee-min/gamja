@@ -114,6 +114,7 @@ impl Tx2pcResolver for PooledTableClient {
 impl PooledTableClient {
     /// Branch point mutations and reads enter on the base owner. A branch
     /// secondary query enters once on the inherited index owner.
+    #[cfg(feature = "object")]
     pub fn call_branch_table(
         &self,
         request: contracts::table::BranchTableRpcReqRef<'_>,

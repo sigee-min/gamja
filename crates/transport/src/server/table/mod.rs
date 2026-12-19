@@ -17,7 +17,7 @@ pub(super) use op::{admin, op};
 pub(super) use platform::{platform_ensure, platform_op};
 pub(super) use split::split;
 
-use crate::server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work};
+use crate::server::{ResponseBody, ServerState, dispatch::RpcRequest, work};
 use hyper::Response;
 use model::io::Class;
 
@@ -26,15 +26,19 @@ pub(super) async fn run_table_message(
     state: &Arc<ServerState>,
     class: Class,
     max_bytes: usize,
+    publication: Option<(Option<pki::PeerRole>, &'static str)>,
     op: impl FnOnce(&ServerState, &TableServices, &[u8]) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    let (prepared, bytes) =
-        match work::prepare_message_bounded(request.into_body(), state, class, max_bytes).await {
-            Ok(prepared) => prepared,
-            Err(error) => return reply_error(error),
-        };
+    let (prepared, bytes) = super::or_reply!(
+        work::prepare_message_bounded(request.into_body(), state, class, max_bytes).await
+    );
     let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
+        if let Some((role, path)) = publication
+            && bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes())
+        {
+            return state_c.services.publication(role, path, &bytes);
+        }
         let Some(services) = &state_c.services.data.table else {
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
@@ -105,124 +109,38 @@ pub struct TableServices {
     pub ddl: Option<Arc<dyn TableDdlPort>>,
 }
 
-impl TableServices {
-    pub fn new(table: Arc<dyn TablePort>) -> Self {
-        Self {
-            table,
-            scan: None,
-            vector: None,
-            stream: None,
-            directory: None,
-            split: None,
-            platform_ensure: None,
-            gateway_decisions: None,
-            ddl: None,
+macro_rules! table_builder_and_guards {
+    ($($with:ident $(, $require:ident, $msg:literal)? => $field:ident : $trait:ty;)*) => {
+        impl TableServices {
+            pub fn new(table: Arc<dyn TablePort>) -> Self {
+                Self { table, $($field: None,)* }
+            }
+            pub fn from_ports(
+                table: Arc<dyn TablePort>,
+                vector: Arc<dyn VectorSearchPort>,
+                stream: Arc<dyn StreamConsumerPort>,
+            ) -> Self {
+                Self::new(table).with_vector(vector).with_stream(stream)
+            }
+            $(pub fn $with(mut self, v: Arc<$trait>) -> Self { self.$field = Some(v); self })*
         }
-    }
+        $($(pub(super) fn $require(services: &TableServices) -> Result<&$trait> {
+            services.$field.as_deref().ok_or(Error::InvalidArgument($msg.into()))
+        })?)*
+    };
+}
 
-    pub fn from_ports(
-        table: Arc<dyn TablePort>,
-        vector: Arc<dyn VectorSearchPort>,
-        stream: Arc<dyn StreamConsumerPort>,
-    ) -> Self {
-        Self {
-            table,
-            scan: None,
-            vector: Some(vector),
-            stream: Some(stream),
-            directory: None,
-            split: None,
-            platform_ensure: None,
-            gateway_decisions: None,
-            ddl: None,
-        }
-    }
-
-    pub fn with_scan(mut self, scan: Arc<dyn TableScanPort>) -> Self {
-        self.scan = Some(scan);
-        self
-    }
-
-    pub fn with_vector(mut self, vector: Arc<dyn VectorSearchPort>) -> Self {
-        self.vector = Some(vector);
-        self
-    }
-
-    pub fn with_stream(mut self, stream: Arc<dyn StreamConsumerPort>) -> Self {
-        self.stream = Some(stream);
-        self
-    }
-
-    pub fn with_directory(mut self, directory: Arc<dyn PartitionDirectoryPort>) -> Self {
-        self.directory = Some(directory);
-        self
-    }
-
-    pub fn with_split(mut self, split: Arc<dyn TableSplitPort>) -> Self {
-        self.split = Some(split);
-        self
-    }
-
-    pub fn with_platform_ensure(mut self, ensure: Arc<dyn PlatformTableEnsurePort>) -> Self {
-        self.platform_ensure = Some(ensure);
-        self
-    }
-
-    pub fn with_gateway_decisions(
-        mut self,
-        decisions: Arc<dyn contracts::table::decision::DecisionPort>,
-    ) -> Self {
-        self.gateway_decisions = Some(decisions);
-        self
-    }
-
-    pub fn with_ddl(mut self, ddl: Arc<dyn TableDdlPort>) -> Self {
-        self.ddl = Some(ddl);
-        self
-    }
+table_builder_and_guards! {
+    with_scan, require_scan, "table scan service is not mounted" => scan: dyn TableScanPort;
+    with_vector, require_vector, "vector search service is not mounted" => vector: dyn VectorSearchPort;
+    with_stream, require_stream, "CDC stream service is not mounted" => stream: dyn StreamConsumerPort;
+    with_directory, require_directory, "partition directory service is not mounted" => directory: dyn PartitionDirectoryPort;
+    with_split => split: dyn TableSplitPort;
+    with_platform_ensure, require_platform_ensure, "platform table ensure service is not mounted" => platform_ensure: dyn PlatformTableEnsurePort;
+    with_gateway_decisions => gateway_decisions: dyn contracts::table::decision::DecisionPort;
+    with_ddl, require_ddl, "table DDL service is not mounted" => ddl: dyn TableDdlPort;
 }
 
 pub(super) fn elapsed_ns_since(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u64::MAX as u128) as u64
-}
-
-pub(super) fn require_scan(services: &TableServices) -> Result<&dyn TableScanPort> {
-    services.scan.as_deref().ok_or(Error::InvalidArgument(
-        "table scan service is not mounted".into(),
-    ))
-}
-
-pub(super) fn require_vector(services: &TableServices) -> Result<&dyn VectorSearchPort> {
-    services.vector.as_deref().ok_or(Error::InvalidArgument(
-        "vector search service is not mounted".into(),
-    ))
-}
-
-pub(super) fn require_directory(services: &TableServices) -> Result<&dyn PartitionDirectoryPort> {
-    services.directory.as_deref().ok_or(Error::InvalidArgument(
-        "partition directory service is not mounted".into(),
-    ))
-}
-
-pub(super) fn require_stream(services: &TableServices) -> Result<&dyn StreamConsumerPort> {
-    services.stream.as_deref().ok_or(Error::InvalidArgument(
-        "CDC stream service is not mounted".into(),
-    ))
-}
-
-pub(super) fn require_platform_ensure(
-    services: &TableServices,
-) -> Result<&dyn PlatformTableEnsurePort> {
-    services
-        .platform_ensure
-        .as_deref()
-        .ok_or(Error::InvalidArgument(
-            "platform table ensure service is not mounted".into(),
-        ))
-}
-
-pub(super) fn require_ddl(services: &TableServices) -> Result<&dyn TableDdlPort> {
-    services.ddl.as_deref().ok_or(Error::InvalidArgument(
-        "table DDL service is not mounted".into(),
-    ))
 }

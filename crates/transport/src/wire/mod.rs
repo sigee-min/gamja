@@ -1,9 +1,12 @@
+#[cfg(feature = "block")]
 pub(crate) mod block;
 mod codec;
 mod error;
+#[cfg(feature = "files")]
 pub(crate) mod files;
 pub(crate) mod input;
 pub(crate) mod stream;
+#[cfg(feature = "table")]
 pub(crate) mod table;
 
 pub(crate) use codec::{Decoder, Encoder};

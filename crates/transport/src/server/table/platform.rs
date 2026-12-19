@@ -28,14 +28,8 @@ pub(in crate::server) async fn platform_op(
         state,
         Class::Control,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
-        move |st, services, bytes| {
-            if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
-                return st
-                    .services
-                    .publication(role, crate::wire::table::PATH_PLATFORM_RPC, bytes);
-            }
-            dispatch_platform_op(services, role, bytes, &st.rpc_metrics)
-        },
+        Some((role, crate::wire::table::PATH_PLATFORM_RPC)),
+        move |st, services, bytes| dispatch_platform_op(services, role, bytes, &st.rpc_metrics),
     )
     .await
 }
@@ -50,6 +44,7 @@ pub(in crate::server) async fn platform_ensure(
         state,
         Class::Control,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
+        None,
         move |_, services, bytes| dispatch_platform_ensure(services, role, bytes),
     )
     .await

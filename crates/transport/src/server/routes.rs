@@ -127,8 +127,8 @@ route_table! {
     "/v1/repl/quorum/vote", QUORUM_VOTE, P0, Rpc, DispatchTarget::Replication(ReplicationRoute::Vote);
     super::agent::PATH_STATUS, AGENT_STATUS, P0, Rpc, DispatchTarget::Agent(AgentRoute::ReadOnly);
     super::agent::PATH_ADMIN, AGENT_ADMIN, P0, AgentAdmin, DispatchTarget::Agent(AgentRoute::Admin);
-    wire::table::PATH_PLATFORM_RPC, PLATFORM_TABLE_OP, P0, PlatformTable, DispatchTarget::Table(TableRoute::PlatformOp);
-    wire::table::PATH_PLATFORM_ENSURE, PLATFORM_TABLE_ENSURE, P0, PlatformTable, DispatchTarget::Table(TableRoute::PlatformEnsure);
+    "/v1/platform-table/rpc", PLATFORM_TABLE_OP, P0, PlatformTable, DispatchTarget::Table(TableRoute::PlatformOp);
+    "/v1/platform-table/ensure", PLATFORM_TABLE_ENSURE, P0, PlatformTable, DispatchTarget::Table(TableRoute::PlatformEnsure);
     // P1: Foreground data & metadata planes
     "/v1/block", BLOCK, P1, Rpc, DispatchTarget::Block(BlockRoute::Call);
     "/v1/block/read", BLOCK_READ, P1, Rpc, DispatchTarget::Block(BlockRoute::Read);
@@ -138,15 +138,15 @@ route_table! {
     "/v1/objects/write", OBJECTS_WRITE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Write);
     wire::OBJECT_ACTIVATION_PATH, OBJECTS_ACTIVATION, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Activation);
     wire::OBJECT_CLONE_PATH, OBJECTS_CLONE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Clone);
-    wire::files::PATH, FILES, P1, Files, DispatchTarget::Files(FilesRoute::Call);
-    wire::files::PATH_READ, FILES_READ, P1, Files, DispatchTarget::Files(FilesRoute::Read);
-    wire::files::PATH_WRITE, FILES_WRITE, P1, Files, DispatchTarget::Files(FilesRoute::Write);
+    "/v1/files", FILES, P1, Files, DispatchTarget::Files(FilesRoute::Call);
+    "/v1/files/read", FILES_READ, P1, Files, DispatchTarget::Files(FilesRoute::Read);
+    "/v1/files/write", FILES_WRITE, P1, Files, DispatchTarget::Files(FilesRoute::Write);
     super::catalog::PATH, CATALOG, P1, Catalog, DispatchTarget::Catalog;
-    wire::table::PATH_OP, TABLE_OP, P1, Table, DispatchTarget::Table(TableRoute::Op);
-    wire::table::PATH_SPLIT, TABLE_SPLIT, P1, Rpc, DispatchTarget::Table(TableRoute::Split);
+    "/v1/table/op", TABLE_OP, P1, Table, DispatchTarget::Table(TableRoute::Op);
+    "/v1/table/split", TABLE_SPLIT, P1, Rpc, DispatchTarget::Table(TableRoute::Split);
     // P2: Background scrub / GC / telemetry / table admin
     super::agent::PATH_TELEMETRY, AGENT_TELEMETRY, P2, Rpc, DispatchTarget::Agent(AgentRoute::ReadOnly);
-    wire::table::PATH_ADMIN, TABLE_ADMIN, P2, Rpc, DispatchTarget::Table(TableRoute::Admin);
+    "/v1/table/admin", TABLE_ADMIN, P2, Rpc, DispatchTarget::Table(TableRoute::Admin);
 }
 
 const ROUTE_COUNT: usize = ROUTE_TABLE.len();

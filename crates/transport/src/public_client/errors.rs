@@ -2,14 +2,16 @@
 
 use super::credentials::CredentialError;
 use crate::http_client::{HttpClientError, HttpResponse};
-use contracts::{public_api::ServiceId, sqs::SqsErrorCode};
+use contracts::public_api::ServiceId;
 use http::{HeaderMap, StatusCode};
 use std::fmt;
 
-const SQS_NON_EXISTENT_QUEUE: &str = SqsErrorCode::NonExistentQueue.aws_code();
-const SQS_QUEUE_NAME_EXISTS: &str = SqsErrorCode::QueueNameExists.aws_code();
-const SQS_QUEUE_DELETED_RECENTLY: &str = SqsErrorCode::QueueDeletedRecently.aws_code();
-const SQS_PURGE_QUEUE_IN_PROGRESS: &str = SqsErrorCode::PurgeQueueInProgress.aws_code();
+// Wire error strings matching `contracts::sqs::SqsErrorCode::aws_code()` (keeps `public-client`
+// free of the `sqs`/`table` feature dependency).
+const SQS_NON_EXISTENT_QUEUE: &str = "AWS.SimpleQueueService.NonExistentQueue";
+const SQS_QUEUE_NAME_EXISTS: &str = "QueueAlreadyExists";
+const SQS_QUEUE_DELETED_RECENTLY: &str = "AWS.SimpleQueueService.QueueDeletedRecently";
+const SQS_PURGE_QUEUE_IN_PROGRESS: &str = "AWS.SimpleQueueService.PurgeQueueInProgress";
 
 /// The error codes needed by reconciliation drivers. Unknown wire codes stay
 /// opaque: never propagate an untrusted response body or message into logs.

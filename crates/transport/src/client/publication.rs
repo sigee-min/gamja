@@ -1,13 +1,18 @@
 //! Service-specific publication frames reuse the ordinary mTLS routes.
-use super::{AgentPool, sqs::format_sqs_shard_key};
+use super::AgentPool;
+#[cfg(feature = "sqs")]
+use super::sqs::format_sqs_shard_key;
 use crate::wire;
+#[cfg(feature = "sqs")]
+use contracts::sqs::SqsOperation;
+#[cfg(feature = "sqs")]
+use contracts::stack_rpc::mutation::Action;
 use contracts::{
     public_api::ServiceId,
-    sqs::SqsOperation,
     stack_rpc::{
         self,
         iam::{Observation, Observe},
-        mutation::{Action, Evaluated, Kind, PublicationRequest, ServiceCall, ServiceReply},
+        mutation::{Evaluated, Kind, PublicationRequest, ServiceCall, ServiceReply},
     },
 };
 use model::Result;
@@ -15,7 +20,7 @@ use pki::PeerRole;
 
 pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
     request: &PublicationRequest<P>,
-) -> (PeerRole, &'static str) {
+) -> Result<(PeerRole, &'static str)> {
     let (service, action) = match request {
         PublicationRequest::ObserveFunction(_) => (ServiceId::Lambda, None),
         PublicationRequest::ObserveIam(_) => (ServiceId::Iam, None),
@@ -24,12 +29,13 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
             (c.service(), Some(&c.action))
         }
     };
-    match (service, action) {
+    Ok(match (service, action) {
         (ServiceId::Iam, _) => (PeerRole::Console, wire::table::PATH_PLATFORM_RPC),
         (ServiceId::Lambda, _) => (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC),
         (ServiceId::Kvstore, _) => (PeerRole::GatewayKvstore, wire::table::PATH_PLATFORM_RPC),
         (ServiceId::RdsData, _) => (PeerRole::GatewayRdb, wire::table::PATH_PLATFORM_RPC),
         (ServiceId::DynamoDb, _) => (PeerRole::GatewayTable, wire::table::PATH_OP),
+        #[cfg(feature = "sqs")]
         (ServiceId::Sqs, Some(action)) => (
             PeerRole::GatewaySqs,
             match action {
@@ -39,9 +45,11 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
                 Action::Recover => SqsOperation::GetQueueAttributes.rpc_path(),
             },
         ),
+        #[cfg(not(feature = "sqs"))]
+        (ServiceId::Sqs, Some(_)) => return Err(model::Error::FeatureNotActive),
         (ServiceId::S3, _) => (PeerRole::GatewayS3, crate::server::catalog::PATH),
         _ => unreachable!("mutation service has no publication route"),
-    }
+    })
 }
 
 impl AgentPool {
@@ -54,7 +62,7 @@ impl AgentPool {
         P: std::borrow::Borrow<ServiceCall> + serde::Serialize,
         Resp: serde::de::DeserializeOwned,
     {
-        let (_, path) = destination(request);
+        let (_, path) = destination(request)?;
         connection
             .call_raw_binary_async(
                 path,
@@ -87,7 +95,12 @@ impl AgentPool {
         let request = PublicationRequest::Publish(call);
         let c = &call.evaluation.context;
         let connection = if c.kind == Kind::Queue {
-            self.connection_for_key(&format_sqs_shard_key(&c.target.account, &c.name))?
+            #[cfg(feature = "sqs")]
+            {
+                self.connection_for_key(&format_sqs_shard_key(&c.target.account, &c.name))?
+            }
+            #[cfg(not(feature = "sqs"))]
+            return Err(model::Error::FeatureNotActive);
         } else {
             self.primary_connection()?
         };

@@ -37,7 +37,7 @@ streaming = { path = "../../crates/streaming" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 tokio-rustls = { workspace = true, features = ["ring"] }
 toml = { workspace = true }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["rpc"] }
 
 [dev-dependencies]
 allocation-counter = { workspace = true }

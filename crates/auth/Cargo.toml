@@ -20,7 +20,7 @@ futures-util.workspace = true
 contracts = { path = "../contracts", features = ["object", "files", "control", "table"] }
 model = { path = "../model" }
 pki = { path = "../pki" }
-transport = { path = "../transport" }
+transport = { path = "../transport", features = ["rpc", "public-client", "table"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 argon2 = { workspace = true, features = ["zeroize"] }
 zeroize.workspace = true

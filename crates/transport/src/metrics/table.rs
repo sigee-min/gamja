@@ -1,7 +1,7 @@
 //! Lock-free Table & Vector engine atomic RPC counters backed by canonical
-//! [`contracts::table::TableTelemetrySummary`].
+//! [`contracts::ops::telemetry::TableTelemetrySummary`].
 
-pub use contracts::table::TableTelemetrySummary;
+pub use contracts::ops::telemetry::TableTelemetrySummary;
 use model::histogram::latency_bucket_index;
 use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -5,7 +5,6 @@ use crate::{
     server::{
         ResponseBody, ServerState,
         limits::{self, InboundBody},
-        reply_error,
     },
     wire,
 };
@@ -35,10 +34,9 @@ pub(crate) async fn upload_class(
     prefix_limit: usize,
     dispatch: impl FnOnce(&mut dyn Read) -> Result<Vec<u8>> + Send + 'static,
 ) -> Response<ResponseBody> {
-    let permit = match admit_class(state, class, prefix_limit + 4 * wire::FRAME_BYTES).await {
-        Ok(permit) => permit,
-        Err(e) => return reply_error(e),
-    };
+    let permit = crate::server::or_reply!(
+        admit_class(state, class, prefix_limit + 4 * wire::FRAME_BYTES).await
+    );
     let control = body.upload_control(state.config.request_timeout);
     let _cancel = control.cancel_on_drop();
     let worker_control = control.clone();

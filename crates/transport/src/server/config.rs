@@ -1,7 +1,6 @@
-use super::{MultiplexServices, PreboundListener, auth, block, catalog, rbac::AuthMode};
+use super::{MultiplexServices, PreboundListener, auth, catalog, rbac::AuthMode};
 use crate::{metrics::RpcMetrics, wire};
 use bytes::Bytes;
-use contracts::block::BlockAdmin;
 use http_body_util::combinators::UnsyncBoxBody;
 use model::{Error, Result};
 use pki::{LeafCertIdentity, PeerPrincipal};
@@ -13,7 +12,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 
 pub struct ServerConfig {
     pub bind: SocketAddr,
@@ -33,27 +32,43 @@ pub struct ServerConfig {
     pub memory_reserve: Option<Arc<MemoryReserve>>,
     /// Durable ownership proof exposed by the Objects listener's authenticated probe.
     pub object_activation_digest: Option<[u8; 32]>,
+    #[cfg(feature = "block")]
     pub block_admin: Option<BlockAdminPeer>,
     /// Optional pre-bound TCP listener to avoid bind-drop-rebind TOCTOU races when
     /// callers must know the ephemeral bound address before starting the server.
     pub prebound_listener: Option<PreboundListener>,
 }
 
-#[derive(Clone)]
-pub struct BlockAdminPeer {
-    pub identity: [u8; 16],
-    pub owner: Arc<dyn BlockAdmin>,
-    /// The server memory callback charges inbound bodies to this admin owner's Store.
-    pub input_reserved: bool,
-}
-
-impl BlockAdminPeer {
-    /// Role-authorized BlockAdmin mount for mTLS SPIFFE RBAC (`CsiController | Controller | CliAdmin`).
-    pub fn role_authorized(owner: Arc<dyn BlockAdmin>, input_reserved: bool) -> Self {
-        Self {
-            identity: [0; 16],
-            owner,
-            input_reserved,
+crate::cfg_items! {
+    feature = "block" => {
+        use super::block;
+        use contracts::block::BlockAdmin;
+        use tokio::sync::Notify;
+        #[derive(Clone)]
+        pub struct BlockAdminPeer {
+            pub identity: [u8; 16],
+            pub owner: Arc<dyn BlockAdmin>,
+            /// The server memory callback charges inbound bodies to this admin owner's Store.
+            pub input_reserved: bool,
+        }
+        impl BlockAdminPeer {
+            /// Role-authorized BlockAdmin mount for mTLS SPIFFE RBAC (`CsiController | Controller | CliAdmin`).
+            pub fn role_authorized(owner: Arc<dyn BlockAdmin>, input_reserved: bool) -> Self {
+                Self {
+                    identity: [0; 16],
+                    owner,
+                    input_reserved,
+                }
+            }
+        }
+        impl ServerState {
+            pub(crate) fn block_admin(&self) -> Option<&BlockAdminPeer> {
+                self.services
+                    .control
+                    .block_admin
+                    .as_ref()
+                    .or(self.config.block_admin.as_ref())
+            }
         }
     }
 }
@@ -61,46 +76,47 @@ impl BlockAdminPeer {
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send + Sync>> + Send + Sync;
 
 impl ServerConfig {
-    /// Loopback-only plaintext bearer configuration for local dev/test listeners.
-    pub fn loopback(port: u16, token: impl Into<String>) -> Self {
+    fn base(
+        bind: SocketAddr,
+        token: String,
+        loopback_bearer: bool,
+        max_connections: usize,
+        max_workers: usize,
+    ) -> Self {
         Self {
-            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-            token: token.into(),
+            bind,
+            token,
             auth_mode: AuthMode::MtlsPrincipal,
-            loopback_bearer: true,
+            loopback_bearer,
             allow_console_admin: false,
-            max_connections: 16,
-            max_workers: 4,
+            max_connections,
+            max_workers,
             io_worker_threads: None,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
             node_credits: None,
             memory_reserve: None,
             object_activation_digest: None,
+            #[cfg(feature = "block")]
             block_admin: None,
             prebound_listener: None,
         }
     }
 
+    /// Loopback-only plaintext bearer configuration for local dev/test listeners.
+    pub fn loopback(port: u16, token: impl Into<String>) -> Self {
+        Self::base(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            token.into(),
+            true,
+            16,
+            4,
+        )
+    }
+
     /// Cluster default configuration: SPIFFE mTLS principal + role/scope RBAC, no bearer token.
     pub fn mtls(bind: SocketAddr) -> Self {
-        Self {
-            bind,
-            token: String::new(),
-            auth_mode: AuthMode::MtlsPrincipal,
-            loopback_bearer: false,
-            allow_console_admin: false,
-            max_connections: 64,
-            max_workers: 8,
-            io_worker_threads: None,
-            max_stream_bytes: 64 * 1024 * 1024 * 1024,
-            request_timeout: Duration::from_secs(30),
-            node_credits: None,
-            memory_reserve: None,
-            object_activation_digest: None,
-            block_admin: None,
-            prebound_listener: None,
-        }
+        Self::base(bind, String::new(), false, 64, 8)
     }
 
     pub(crate) fn requires_bearer(&self) -> bool {
@@ -134,11 +150,13 @@ impl ServerConfig {
             }
             auth::validate_token(&self.token)?;
         }
+        #[cfg(feature = "block")]
         let block_admin = services
             .control
             .block_admin
             .as_ref()
             .or(self.block_admin.as_ref());
+        #[cfg(feature = "block")]
         if let Some(admin) = block_admin {
             if self.memory_reserve.is_none() && admin.input_reserved {
                 return Err(Error::InvalidArgument(
@@ -251,19 +269,12 @@ pub(crate) struct ServerState {
     pub(super) catalog_leases: Arc<catalog::LeaseTable>,
     pub(super) rpc_metrics: Arc<RpcMetrics>,
     pub(super) keep_alive: bool,
+    #[cfg(feature = "block")]
     pub(super) block_checkpoint: Option<Arc<Notify>>,
+    #[cfg(feature = "block")]
     pub(super) attachment_recovery: Option<Arc<Notify>>,
+    #[cfg(feature = "block")]
     pub(super) block_ready: Option<Arc<block::ReadyLane>>,
-}
-
-impl ServerState {
-    pub(crate) fn block_admin(&self) -> Option<&BlockAdminPeer> {
-        self.services
-            .control
-            .block_admin
-            .as_ref()
-            .or(self.config.block_admin.as_ref())
-    }
 }
 
 pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;

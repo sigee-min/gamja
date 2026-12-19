@@ -2,9 +2,8 @@
 //! `/v1/autorag/*`, `/v1/shield/*`, `/v1/events/*`, `/v1/rdb/*`, and `/v1/stack/*`.
 
 use super::{
-    AutoRagService, BranchService, BranchTableService, ExtRpcBinding, PATH_AUTORAG_ADMIN,
-    PATH_AUTORAG_EVENT, PATH_AUTORAG_READ, PATH_SHIELD_ADMIN, PATH_SHIELD_EVENT, PATH_SHIELD_READ,
-    ProjectionService, ShieldRpcReq, ShieldRpcResp, ShieldService, StackBranchService,
+    ExtRpcBinding, PATH_SHIELD_ADMIN, PATH_SHIELD_EVENT, PATH_SHIELD_READ, ShieldRpcReq,
+    ShieldRpcResp, ShieldService,
 };
 use crate::{
     rpc::frame::QosTier,
@@ -15,17 +14,7 @@ use crate::{
     wire::MAX_MESSAGE,
 };
 use bytes::Bytes;
-use contracts::{
-    auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
-    branch_rpc::{
-        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
-        StackBranchRpcResp,
-    },
-    projection_rpc::{
-        PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
-    },
-    table::{BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL},
-};
+
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::sync::Arc;
@@ -38,14 +27,6 @@ pub(super) const ADMIN_ROLES: [PeerRole; 4] = [
     PeerRole::Controller,
     PeerRole::Console,
     PeerRole::CliAdmin,
-];
-
-const AUTORAG_ROLES: [PeerRole; 5] = [
-    PeerRole::Agent,
-    PeerRole::Controller,
-    PeerRole::Console,
-    PeerRole::CliAdmin,
-    PeerRole::GatewayS3,
 ];
 
 const ALL_GATEWAY_AND_CONTROL_ROLES: [PeerRole; 12] = [
@@ -175,192 +156,6 @@ where
     Ok(())
 }
 
-/// Sync handler implemented by `gamja-agent` for `/v1/branch/*`.
-pub trait BranchRpcHandler: Send + Sync + 'static {
-    fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp>;
-    fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp>;
-    fn handle_stack_branch(&self, req: StackBranchRpcReq) -> Result<StackBranchRpcResp>;
-}
-
-/// `:7000` extension mounting `/v1/branch/call`, `/v1/branch/table`, and `/v1/branch/stack`.
-pub type BranchRpcExtension = ServiceExtension<dyn BranchRpcHandler>;
-
-impl ExtService for dyn BranchRpcHandler {
-    const NAME: &'static str = "branch-rpc";
-
-    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes::<BranchService, _>(
-            router,
-            handler,
-            BranchRpcHandler::handle_branch,
-            &[(
-                PATH_BRANCH_CALL,
-                QosTier::P0,
-                Class::Control,
-                &[
-                    PeerRole::Agent,
-                    PeerRole::Controller,
-                    PeerRole::Console,
-                    PeerRole::CliAdmin,
-                    PeerRole::GatewayS3,
-                    PeerRole::GatewayTable,
-                ],
-                |role, req| {
-                    !(matches!(req, BranchRpcReq::CreateBranch(c) if c.owner.is_some())
-                        && role != Some(PeerRole::Console))
-                },
-            )],
-        )?;
-        register_sync_routes::<BranchTableService, _>(
-            router,
-            handler,
-            BranchRpcHandler::handle_table_branch,
-            &[(
-                PATH_BRANCH_TABLE_CALL,
-                QosTier::P1,
-                Class::Other,
-                &[
-                    PeerRole::Agent,
-                    PeerRole::Controller,
-                    PeerRole::Console,
-                    PeerRole::GatewayTable,
-                ],
-                |role, req| {
-                    !(matches!(req, BranchTableRpcReq::Gsi(_) | BranchTableRpcReq::Fork(_))
-                        && role != Some(PeerRole::Agent))
-                },
-            )],
-        )?;
-        register_sync_routes::<StackBranchService, _>(
-            router,
-            handler,
-            BranchRpcHandler::handle_stack_branch,
-            &[(
-                PATH_BRANCH_STACK,
-                QosTier::P0,
-                Class::Control,
-                &[PeerRole::Console, PeerRole::CliAdmin],
-                |_, _| true,
-            )],
-        )
-    }
-}
-
-/// Sync handler implemented by `gamja-agent` for `/v1/projection/*`.
-pub trait ProjectionRpcHandler: Send + Sync + 'static {
-    fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp>;
-}
-
-/// `:7000` extension mounting `/v1/projection/read` and `/v1/projection/write`.
-pub type ProjectionRpcExtension = ServiceExtension<dyn ProjectionRpcHandler>;
-
-impl ExtService for dyn ProjectionRpcHandler {
-    const NAME: &'static str = "projection-rpc";
-
-    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes::<ProjectionService, _>(
-            router,
-            handler,
-            ProjectionRpcHandler::handle,
-            &[
-                (
-                    PATH_PROJECTION_READ,
-                    QosTier::P0,
-                    Class::Control,
-                    &[
-                        PeerRole::Agent,
-                        PeerRole::Controller,
-                        PeerRole::Console,
-                        PeerRole::CliAdmin,
-                        PeerRole::GatewayNfs,
-                    ],
-                    |role, req| match req {
-                        ProjectionRpcReq::Origin(_) => {
-                            matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
-                        }
-                        ProjectionRpcReq::Inspect(_) => {
-                            role.is_some_and(|r| ADMIN_ROLES.contains(&r))
-                        }
-                        _ => true,
-                    },
-                ),
-                (
-                    PATH_PROJECTION_WRITE,
-                    QosTier::P0,
-                    Class::Control,
-                    &ADMIN_ROLES,
-                    |role, req| match req {
-                        ProjectionRpcReq::CreateOverlay(..) => {
-                            matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
-                        }
-                        _ => true,
-                    },
-                ),
-            ],
-        )
-    }
-}
-
-/// Sync handler implemented by `gamja-agent` for `/v1/autorag/*`.
-pub trait AutoRagRpcHandler: Send + Sync + 'static {
-    fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp>;
-}
-
-/// `:7000` extension mounting `/v1/autorag/{read,event,admin}`.
-pub type AutoRagRpcExtension = ServiceExtension<dyn AutoRagRpcHandler>;
-
-impl ExtService for dyn AutoRagRpcHandler {
-    const NAME: &'static str = "autorag-rpc";
-
-    fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
-        register_sync_routes::<AutoRagService, _>(
-            router,
-            handler,
-            AutoRagRpcHandler::handle,
-            &[
-                (
-                    PATH_AUTORAG_READ,
-                    QosTier::P0,
-                    Class::Control,
-                    &AUTORAG_ROLES,
-                    |role, req| {
-                        role != Some(PeerRole::GatewayS3)
-                            || matches!(req, AutoRagRpcReq::GetBucketAutoIndex { .. })
-                    },
-                ),
-                (
-                    PATH_AUTORAG_EVENT,
-                    QosTier::P2,
-                    Class::Background,
-                    &[
-                        PeerRole::Agent,
-                        PeerRole::Controller,
-                        PeerRole::Console,
-                        PeerRole::GatewayS3,
-                    ],
-                    |_, _| true,
-                ),
-                (
-                    PATH_AUTORAG_ADMIN,
-                    QosTier::P0,
-                    Class::Control,
-                    &AUTORAG_ROLES,
-                    |role, req| match req {
-                        AutoRagRpcReq::PutBucketAutoIndex(_)
-                        | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
-                        | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => true,
-                        _ if role == Some(PeerRole::GatewayS3) => false,
-                        AutoRagRpcReq::Mutate { .. } | AutoRagRpcReq::Provider { .. } => {
-                            role == Some(PeerRole::Console)
-                        }
-                        _ => true,
-                    },
-                ),
-            ],
-        )
-    }
-}
-
 /// Sync handler implemented by `gamja-agent` for `/v1/shield/*`.
 pub trait ShieldRpcHandler: Send + Sync + 'static {
     fn handle(&self, req: ShieldRpcReq) -> Result<ShieldRpcResp>;
@@ -401,5 +196,220 @@ impl ExtService for dyn ShieldRpcHandler {
                 ),
             ],
         )
+    }
+}
+
+crate::cfg_items! {
+    all(feature = "object", feature = "block") => {
+        use super::{BranchService, BranchTableService, StackBranchService};
+        use contracts::branch_rpc::{
+            BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
+            StackBranchRpcResp,
+        };
+        use contracts::table::{BranchTableRpcReq, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL};
+
+        /// Sync handler implemented by `gamja-agent` for `/v1/branch/*`.
+        pub trait BranchRpcHandler: Send + Sync + 'static {
+            fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp>;
+            fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp>;
+            fn handle_stack_branch(&self, req: StackBranchRpcReq) -> Result<StackBranchRpcResp>;
+        }
+
+        /// `:7000` extension mounting `/v1/branch/call`, `/v1/branch/table`, and `/v1/branch/stack`.
+        pub type BranchRpcExtension = ServiceExtension<dyn BranchRpcHandler>;
+
+        impl ExtService for dyn BranchRpcHandler {
+            const NAME: &'static str = "branch-rpc";
+
+            fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+                register_sync_routes::<BranchService, _>(
+                    router,
+                    handler,
+                    BranchRpcHandler::handle_branch,
+                    &[(
+                        PATH_BRANCH_CALL,
+                        QosTier::P0,
+                        Class::Control,
+                        &[
+                            PeerRole::Agent,
+                            PeerRole::Controller,
+                            PeerRole::Console,
+                            PeerRole::CliAdmin,
+                            PeerRole::GatewayS3,
+                            PeerRole::GatewayTable,
+                        ],
+                        |role, req| {
+                            !(matches!(req, BranchRpcReq::CreateBranch(c) if c.owner.is_some())
+                                && role != Some(PeerRole::Console))
+                        },
+                    )],
+                )?;
+                register_sync_routes::<BranchTableService, _>(
+                    router,
+                    handler,
+                    BranchRpcHandler::handle_table_branch,
+                    &[(
+                        PATH_BRANCH_TABLE_CALL,
+                        QosTier::P1,
+                        Class::Other,
+                        &[
+                            PeerRole::Agent,
+                            PeerRole::Controller,
+                            PeerRole::Console,
+                            PeerRole::GatewayTable,
+                        ],
+                        |role, req| {
+                            !(matches!(req, BranchTableRpcReq::Gsi(_) | BranchTableRpcReq::Fork(_))
+                                && role != Some(PeerRole::Agent))
+                        },
+                    )],
+                )?;
+                register_sync_routes::<StackBranchService, _>(
+                    router,
+                    handler,
+                    BranchRpcHandler::handle_stack_branch,
+                    &[(
+                        PATH_BRANCH_STACK,
+                        QosTier::P0,
+                        Class::Control,
+                        &[PeerRole::Console, PeerRole::CliAdmin],
+                        |_, _| true,
+                    )],
+                )
+            }
+        }
+    }
+    feature = "files" => {
+        use super::ProjectionService;
+        use contracts::projection_rpc::{
+            PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
+        };
+
+        /// Sync handler implemented by `gamja-agent` for `/v1/projection/*`.
+        pub trait ProjectionRpcHandler: Send + Sync + 'static {
+            fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp>;
+        }
+
+        /// `:7000` extension mounting `/v1/projection/read` and `/v1/projection/write`.
+        pub type ProjectionRpcExtension = ServiceExtension<dyn ProjectionRpcHandler>;
+
+        impl ExtService for dyn ProjectionRpcHandler {
+            const NAME: &'static str = "projection-rpc";
+
+            fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+                register_sync_routes::<ProjectionService, _>(
+                    router,
+                    handler,
+                    ProjectionRpcHandler::handle,
+                    &[
+                        (
+                            PATH_PROJECTION_READ,
+                            QosTier::P0,
+                            Class::Control,
+                            &[
+                                PeerRole::Agent,
+                                PeerRole::Controller,
+                                PeerRole::Console,
+                                PeerRole::CliAdmin,
+                                PeerRole::GatewayNfs,
+                            ],
+                            |role, req| match req {
+                                ProjectionRpcReq::Origin(_) => {
+                                    matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
+                                }
+                                ProjectionRpcReq::Inspect(_) => {
+                                    role.is_some_and(|r| ADMIN_ROLES.contains(&r))
+                                }
+                                _ => true,
+                            },
+                        ),
+                        (
+                            PATH_PROJECTION_WRITE,
+                            QosTier::P0,
+                            Class::Control,
+                            &ADMIN_ROLES,
+                            |role, req| match req {
+                                ProjectionRpcReq::CreateOverlay(..) => {
+                                    matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin))
+                                }
+                                _ => true,
+                            },
+                        ),
+                    ],
+                )
+            }
+        }
+    }
+    feature = "table" => {
+        use super::{AutoRagService, PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ};
+        use contracts::auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp};
+
+        const AUTORAG_ROLES: [PeerRole; 5] = [
+            PeerRole::Agent,
+            PeerRole::Controller,
+            PeerRole::Console,
+            PeerRole::CliAdmin,
+            PeerRole::GatewayS3,
+        ];
+
+        /// Sync handler implemented by `gamja-agent` for `/v1/autorag/*`.
+        pub trait AutoRagRpcHandler: Send + Sync + 'static {
+            fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp>;
+        }
+
+        /// `:7000` extension mounting `/v1/autorag/{read,event,admin}`.
+        pub type AutoRagRpcExtension = ServiceExtension<dyn AutoRagRpcHandler>;
+
+        impl ExtService for dyn AutoRagRpcHandler {
+            const NAME: &'static str = "autorag-rpc";
+
+            fn register_routes(handler: &Arc<Self>, router: &mut MultiplexRouter) -> Result<()> {
+                register_sync_routes::<AutoRagService, _>(
+                    router,
+                    handler,
+                    AutoRagRpcHandler::handle,
+                    &[
+                        (
+                            PATH_AUTORAG_READ,
+                            QosTier::P0,
+                            Class::Control,
+                            &AUTORAG_ROLES,
+                            |role, req| {
+                                role != Some(PeerRole::GatewayS3)
+                                    || matches!(req, AutoRagRpcReq::GetBucketAutoIndex { .. })
+                            },
+                        ),
+                        (
+                            PATH_AUTORAG_EVENT,
+                            QosTier::P2,
+                            Class::Background,
+                            &[
+                                PeerRole::Agent,
+                                PeerRole::Controller,
+                                PeerRole::Console,
+                                PeerRole::GatewayS3,
+                            ],
+                            |_, _| true,
+                        ),
+                        (
+                            PATH_AUTORAG_ADMIN,
+                            QosTier::P0,
+                            Class::Control,
+                            &AUTORAG_ROLES,
+                            |role, req| match req {
+                                AutoRagRpcReq::PutBucketAutoIndex(_)
+                                | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
+                                | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => true,
+                                _ if role == Some(PeerRole::GatewayS3) => false,
+                                AutoRagRpcReq::Mutate { .. } | AutoRagRpcReq::Provider { .. } => {
+                                    role == Some(PeerRole::Console)
+                                }
+                                _ => true,
+                            },
+                        ),
+                    ],
+                )
+            }
+        }
     }
 }

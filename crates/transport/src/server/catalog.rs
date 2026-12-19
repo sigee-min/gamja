@@ -97,8 +97,13 @@ pub(super) async fn handle(
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
         if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
-            rbac::authorize_catalog_mutation(role, Kind::Bucket)?;
-            return state_c.services.publication(role, PATH, bytes);
+            #[cfg(feature = "table")]
+            {
+                rbac::authorize_catalog_mutation(role, Kind::Bucket)?;
+                return state_c.services.publication(role, PATH, bytes);
+            }
+            #[cfg(not(feature = "table"))]
+            return Err(Error::InvalidArgument("unknown RPC service path".into()));
         }
         dispatch(
             cat_cfg.directory.as_ref(),

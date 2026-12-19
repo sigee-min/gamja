@@ -18,7 +18,7 @@ model = { path = "../model" }
 serde_json.workspace = true
 stack = { path = "../stack" }
 tokio = { workspace = true, features = ["rt"] }
-transport = { path = "../transport" }
+transport = { path = "../transport", features = ["public-client", "table"] }
 xmltree.workspace = true
 
 [dev-dependencies]

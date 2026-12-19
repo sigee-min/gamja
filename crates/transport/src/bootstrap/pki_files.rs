@@ -161,6 +161,7 @@ pub fn load_committed_pki(pki_dir: &Path) -> Result<Option<PkiMaterial>> {
 }
 
 /// Path of the committed generation's CA certificate, when a generation is committed.
+#[cfg(feature = "rpc")]
 pub(super) fn committed_ca_path(pki_dir: &Path) -> Result<Option<PathBuf>> {
     Ok(active_generation(pki_dir)?
         .map(|g| pki_dir.join(generation_name(g)).join(CA_FILE))

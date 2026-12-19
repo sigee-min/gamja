@@ -23,6 +23,7 @@ pub(in crate::server) async fn split(
         state,
         Class::Background,
         max_bytes,
+        None,
         move |st, services, bytes| {
             dispatch_split(
                 controller,

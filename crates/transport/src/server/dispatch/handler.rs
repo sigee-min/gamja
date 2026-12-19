@@ -1,11 +1,8 @@
 use super::super::{
-    ResponseBody, ServerState, agent, block, catalog, files, objects, rbac,
+    ResponseBody, ServerState, agent, catalog, rbac,
     registry::{ExtensionContext, ExtensionRoute},
-    routes::{
-        self, AgentRoute, BlockRoute, DispatchTarget, FilesRoute, ObjectRoute, ReplicationRoute,
-        TableRoute,
-    },
-    table, work,
+    routes::{self, AgentRoute, DispatchTarget, ReplicationRoute},
+    work,
 };
 use super::framing::{
     RpcRequest, dispatch_controller_json, extract_peer_identity, is_controller_json_path,
@@ -18,6 +15,15 @@ use std::sync::Arc;
 
 async fn reject(request: RpcRequest, error: Error) -> Response<ResponseBody> {
     reject_pre_body(request.into_body(), reply_error(error)).await
+}
+
+macro_rules! or_reject {
+    ($request:expr, $expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(error) => return reject($request, error).await,
+        }
+    };
 }
 
 fn unknown_path() -> Error {
@@ -56,16 +62,16 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
 
     let principal = request.peer().map(|p| p.principal());
     if let Some(route) = routes::lookup_by_path(request.path()) {
-        let authorized = match rbac::authorize_resolved_route(
-            route,
-            request.headers(),
-            state.config.enforces_role_rbac(),
-            principal,
-            state.config.allow_console_admin,
-        ) {
-            Ok(scope) => scope,
-            Err(error) => return reject(request, error).await,
-        };
+        let authorized = or_reject!(
+            request,
+            rbac::authorize_resolved_route(
+                route,
+                request.headers(),
+                state.config.enforces_role_rbac(),
+                principal,
+                state.config.allow_console_admin,
+            )
+        );
         return dispatch_authorized_route(route.target, request, authorized, state).await;
     }
 
@@ -95,22 +101,23 @@ async fn dispatch_extension_route(
         remote_addr: _,
         body,
     } = request;
-    let (mut prepared, payload) =
-        match work::prepare_message_bytes(body, state, route.io_class(), route.max_body_bytes())
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(error) => return reply_error(error),
-        };
+    let (mut prepared, payload) = super::super::or_reply!(
+        work::prepare_message_bytes(body, state, route.io_class(), route.max_body_bytes()).await
+    );
     let (peer, fingerprint) = extract_peer_identity(peer);
     if path.starts_with("/v1/sqs/")
         && payload.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes())
     {
-        let services = state.services.clone();
-        return work::run_message(prepared, move || {
-            services.publication(peer.map(|p| p.role), &path, &payload)
-        })
-        .await;
+        #[cfg(feature = "table")]
+        {
+            let services = state.services.clone();
+            return work::run_message(prepared, move || {
+                services.publication(peer.map(|p| p.role), &path, &payload)
+            })
+            .await;
+        }
+        #[cfg(not(feature = "table"))]
+        return reply_error(unknown_path());
     }
     let trace = prepared.trace().cloned();
     prepared.observe_worker_start();
@@ -143,7 +150,9 @@ async fn dispatch_authorized_route(
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
     match target {
+        #[cfg(feature = "object")]
         DispatchTarget::Objects(route) => dispatch_objects(route, request, authorized, state).await,
+        #[cfg(feature = "files")]
         DispatchTarget::Files(route) => dispatch_files(route, request, authorized, state).await,
         DispatchTarget::Catalog => {
             if state.services.data.catalog.is_none() {
@@ -154,6 +163,7 @@ async fn dispatch_authorized_route(
             };
             catalog::handle(request, role, state).await
         }
+        #[cfg(feature = "block")]
         DispatchTarget::Block(route) => dispatch_block(route, request, authorized, state).await,
         DispatchTarget::Replication(route) => dispatch_replication(route, request, state).await,
         DispatchTarget::Agent(route) => {
@@ -165,33 +175,13 @@ async fn dispatch_authorized_route(
                 AgentRoute::ReadOnly => agent::read_only(request, agent, state).await,
             }
         }
+        #[cfg(feature = "table")]
         DispatchTarget::Table(route) => dispatch_table(route, request, authorized, state).await,
-    }
-}
-
-async fn dispatch_block(
-    route: BlockRoute,
-    request: RpcRequest,
-    authorized: rbac::AuthorizedScope,
-    state: &ServerState,
-) -> Response<ResponseBody> {
-    if matches!(route, BlockRoute::Admin) {
-        if state.block_admin().is_none() {
-            return reject(request, unknown_path()).await;
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = authorized;
+            reject(request, unknown_path()).await
         }
-        let rbac::AuthorizedScope::BlockAdmin { role } = authorized else {
-            return reject(request, Error::Unauthorized).await;
-        };
-        return block::admin(request, role, state).await;
-    }
-    let Some(block_cfg) = &state.services.data.block else {
-        return reject(request, unknown_path()).await;
-    };
-    let owner = block_cfg.owner.clone();
-    match route {
-        BlockRoute::Call => block::call(request, owner, block_cfg.local_writer, state).await,
-        BlockRoute::Read => block::read(request, owner, block_cfg.local_writer, state).await,
-        BlockRoute::Admin => unreachable!(),
     }
 }
 
@@ -213,88 +203,116 @@ async fn dispatch_replication(
     crate::replication::server::handle(route, request, state).await
 }
 
-async fn dispatch_table(
-    route: TableRoute,
-    request: RpcRequest,
-    authorized: rbac::AuthorizedScope,
-    state: &Arc<ServerState>,
-) -> Response<ResponseBody> {
-    if state.services.data.table.is_none() {
-        return reject(request, unknown_path()).await;
-    }
-    match route {
-        TableRoute::Admin => table::admin(request, state).await,
-        TableRoute::Split => table::split(request, state).await,
-        TableRoute::Op | TableRoute::PlatformOp | TableRoute::PlatformEnsure => {
-            let rbac::AuthorizedScope::Table { role } = authorized else {
-                return reject(request, Error::Unauthorized).await;
+crate::cfg_items! {
+    feature = "block" => {
+        use super::super::{block, routes::BlockRoute};
+        async fn dispatch_block(
+            route: BlockRoute,
+            request: RpcRequest,
+            authorized: rbac::AuthorizedScope,
+            state: &ServerState,
+        ) -> Response<ResponseBody> {
+            if matches!(route, BlockRoute::Admin) {
+                if state.block_admin().is_none() {
+                    return reject(request, unknown_path()).await;
+                }
+                let rbac::AuthorizedScope::BlockAdmin { role } = authorized else {
+                    return reject(request, Error::Unauthorized).await;
+                };
+                return block::admin(request, role, state).await;
+            }
+            let Some(block_cfg) = &state.services.data.block else {
+                return reject(request, unknown_path()).await;
             };
+            let owner = block_cfg.owner.clone();
             match route {
-                TableRoute::Op => table::op(request, role, state).await,
-                TableRoute::PlatformOp => table::platform_op(request, role, state).await,
-                TableRoute::PlatformEnsure => table::platform_ensure(request, role, state).await,
-                TableRoute::Admin | TableRoute::Split => unreachable!(),
+                BlockRoute::Call => block::call(request, owner, block_cfg.local_writer, state).await,
+                BlockRoute::Read => block::read(request, owner, block_cfg.local_writer, state).await,
+                BlockRoute::Admin => unreachable!(),
             }
         }
     }
-}
-
-async fn dispatch_objects(
-    route: ObjectRoute,
-    request: RpcRequest,
-    authorized: rbac::AuthorizedScope,
-    state: &ServerState,
-) -> Response<ResponseBody> {
-    let Some(objects_cfg) = &state.services.data.objects else {
-        return reject(request, unknown_path()).await;
-    };
-    if let Some(expected_epoch) = objects_cfg.epoch
-        && let Err(error) = objects::check_epoch(request.headers(), expected_epoch)
-    {
-        return reject(request, error).await;
+    feature = "table" => {
+        use super::super::{routes::TableRoute, table};
+        async fn dispatch_table(
+            route: TableRoute,
+            request: RpcRequest,
+            authorized: rbac::AuthorizedScope,
+            state: &Arc<ServerState>,
+        ) -> Response<ResponseBody> {
+            if state.services.data.table.is_none() {
+                return reject(request, unknown_path()).await;
+            }
+            match route {
+                TableRoute::Admin => table::admin(request, state).await,
+                TableRoute::Split => table::split(request, state).await,
+                TableRoute::Op | TableRoute::PlatformOp | TableRoute::PlatformEnsure => {
+                    let rbac::AuthorizedScope::Table { role } = authorized else {
+                        return reject(request, Error::Unauthorized).await;
+                    };
+                    match route {
+                        TableRoute::Op => table::op(request, role, state).await,
+                        TableRoute::PlatformOp => table::platform_op(request, role, state).await,
+                        TableRoute::PlatformEnsure => table::platform_ensure(request, role, state).await,
+                        TableRoute::Admin | TableRoute::Split => unreachable!(),
+                    }
+                }
+            }
+        }
     }
-    let rbac::AuthorizedScope::Object { scope } = authorized else {
-        return reject(request, Error::Unauthorized).await;
-    };
-    let owner = match objects::publication_owner(&request) {
-        Ok(owner) => owner,
-        Err(error) => return reject(request, error).await,
-    };
-    if matches!(route, ObjectRoute::Activation) {
-        return objects::activation(request.body(), state.config.object_activation_digest);
+    feature = "object" => {
+        use super::super::{objects, routes::ObjectRoute};
+        async fn dispatch_objects(
+            route: ObjectRoute,
+            request: RpcRequest,
+            authorized: rbac::AuthorizedScope,
+            state: &ServerState,
+        ) -> Response<ResponseBody> {
+            let Some(objects_cfg) = &state.services.data.objects else {
+                return reject(request, unknown_path()).await;
+            };
+            if let Some(expected_epoch) = objects_cfg.epoch
+                && let Err(error) = objects::check_epoch(request.headers(), expected_epoch)
+            {
+                return reject(request, error).await;
+            }
+            let rbac::AuthorizedScope::Object { scope } = authorized else {
+                return reject(request, Error::Unauthorized).await;
+            };
+            let owner = or_reject!(request, objects::publication_owner(&request));
+            if matches!(route, ObjectRoute::Activation) {
+                return objects::activation(request.body(), state.config.object_activation_digest);
+            }
+            let service = or_reject!(request, objects_cfg.resolve(&scope));
+            match route {
+                ObjectRoute::Call => objects::call(request, service, state, owner).await,
+                ObjectRoute::Read => objects::read(request, service, state).await,
+                ObjectRoute::Write => objects::write(request, service, state, owner).await,
+                ObjectRoute::Clone => objects::clone_op(request, service, state, owner).await,
+                ObjectRoute::Activation => unreachable!(),
+            }
+        }
     }
-    let service = match objects_cfg.resolve(&scope) {
-        Ok(service) => service,
-        Err(error) => return reject(request, error).await,
-    };
-    match route {
-        ObjectRoute::Call => objects::call(request, service, state, owner).await,
-        ObjectRoute::Read => objects::read(request, service, state).await,
-        ObjectRoute::Write => objects::write(request, service, state, owner).await,
-        ObjectRoute::Clone => objects::clone_op(request, service, state, owner).await,
-        ObjectRoute::Activation => unreachable!(),
-    }
-}
-
-async fn dispatch_files(
-    route: FilesRoute,
-    request: RpcRequest,
-    authorized: rbac::AuthorizedScope,
-    state: &ServerState,
-) -> Response<ResponseBody> {
-    let Some(files_cfg) = &state.services.data.files else {
-        return reject(request, unknown_path()).await;
-    };
-    let rbac::AuthorizedScope::Files { dataset } = authorized else {
-        return reject(request, Error::Unauthorized).await;
-    };
-    let (port, lease) = match files_cfg.resolve(dataset) {
-        Ok(resolved) => resolved,
-        Err(error) => return reject(request, error).await,
-    };
-    match route {
-        FilesRoute::Call => files::call(request, port, lease, state).await,
-        FilesRoute::Read => files::read(request, port, lease, state).await,
-        FilesRoute::Write => files::write(request, port, lease, state).await,
+    feature = "files" => {
+        use super::super::{files, routes::FilesRoute};
+        async fn dispatch_files(
+            route: FilesRoute,
+            request: RpcRequest,
+            authorized: rbac::AuthorizedScope,
+            state: &ServerState,
+        ) -> Response<ResponseBody> {
+            let Some(files_cfg) = &state.services.data.files else {
+                return reject(request, unknown_path()).await;
+            };
+            let rbac::AuthorizedScope::Files { dataset } = authorized else {
+                return reject(request, Error::Unauthorized).await;
+            };
+            let (port, lease) = or_reject!(request, files_cfg.resolve(dataset));
+            match route {
+                FilesRoute::Call => files::call(request, port, lease, state).await,
+                FilesRoute::Read => files::read(request, port, lease, state).await,
+                FilesRoute::Write => files::write(request, port, lease, state).await,
+            }
+        }
     }
 }

@@ -3,19 +3,13 @@ mod tls;
 
 pub use accept::PreboundListener;
 
-use super::{
-    BlockServices, MultiplexServices, ObjectServices, ServerConfig, ServerState, auth, block,
-};
-use crate::{metrics::RpcMetrics, wire};
+use super::{MultiplexServices, ServerConfig, ServerState, auth};
+use crate::metrics::RpcMetrics;
 use arc_swap::ArcSwap;
-use contracts::{
-    ObjectService,
-    block::{BlockOwner, ReadySectorPairing},
-    replication::QuorumReplica,
-};
+use contracts::replication::QuorumReplica;
 use model::{Error, Result};
 use std::{sync::Arc, thread, time::Duration};
-use tokio::sync::{Notify, Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot};
 
 pub struct ServerHandle {
     address: std::net::SocketAddr,
@@ -93,14 +87,17 @@ impl Drop for ServerHandle {
     }
 }
 
+fn require_loopback(config: &ServerConfig, msg: &'static str) -> Result<()> {
+    if !config.bind.ip().is_loopback() {
+        return Err(Error::InvalidArgument(msg.into()));
+    }
+    Ok(())
+}
+
 /// Start a loopback-only plaintext multiplexed RPC server (for local dev / `GAMJA_AGENT` loopback).
 pub fn start_multiplex(config: ServerConfig, services: MultiplexServices) -> Result<ServerHandle> {
-    if !config.bind.ip().is_loopback() {
-        return Err(Error::InvalidArgument(
-            "non-loopback multiplexed RPC requires TLS".into(),
-        ));
-    }
-    start_multiplex_internal(config, services, None)
+    require_loopback(&config, "non-loopback multiplexed RPC requires TLS")?;
+    start_multiplex_internal_opts(config, services, None, false)
 }
 
 /// Start a single-port `:7000` mTLS multiplexed RPC server with live TLS reload support.
@@ -112,7 +109,7 @@ pub fn start_multiplex_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let tls = pki::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    start_multiplex_internal(config, services, Some(tls))
+    start_multiplex_internal_opts(config, services, Some(tls), false)
 }
 
 /// Start a `:7443` `gamja-controller` mTLS listener supporting optional client certs strictly for
@@ -129,79 +126,86 @@ pub fn start_controller_tls(
     start_multiplex_internal_opts(config, services, Some(tls), true)
 }
 
-pub fn start_objects(
-    config: ServerConfig,
-    service: Arc<dyn ObjectService>,
-    epoch: u64,
-) -> Result<ServerHandle> {
-    if !config.bind.ip().is_loopback() {
-        return Err(Error::InvalidArgument(
-            "non-loopback owner RPC requires TLS".into(),
-        ));
+crate::cfg_items! {
+    feature = "object" => {
+        use super::ObjectServices;
+        use crate::wire;
+        use contracts::ObjectService;
+        pub fn start_objects(
+            config: ServerConfig,
+            service: Arc<dyn ObjectService>,
+            epoch: u64,
+        ) -> Result<ServerHandle> {
+            require_loopback(&config, "non-loopback owner RPC requires TLS")?;
+            let epoch = wire::object_owner_epoch(epoch)?;
+            start_multiplex_internal_opts(
+                config,
+                MultiplexServices::default().with_objects(ObjectServices::single(service, epoch)),
+                None,
+                false,
+            )
+        }
+        pub fn start_objects_tls(
+            config: ServerConfig,
+            service: Arc<dyn ObjectService>,
+            epoch: u64,
+            certificate_pem: &[u8],
+            key_pem: &[u8],
+            client_ca_pem: &[u8],
+        ) -> Result<ServerHandle> {
+            let epoch = wire::object_owner_epoch(epoch)?;
+            start_multiplex_tls(
+                config,
+                MultiplexServices::default().with_objects(ObjectServices::single(service, epoch)),
+                certificate_pem,
+                key_pem,
+                client_ca_pem,
+            )
+        }
     }
-    let epoch = wire::object_owner_epoch(epoch)?;
-    start_multiplex_internal(
-        config,
-        MultiplexServices::default().with_objects(ObjectServices::single(service, epoch)),
-        None,
-    )
-}
-
-pub fn start_objects_tls(
-    config: ServerConfig,
-    service: Arc<dyn ObjectService>,
-    epoch: u64,
-    certificate_pem: &[u8],
-    key_pem: &[u8],
-    client_ca_pem: &[u8],
-) -> Result<ServerHandle> {
-    let epoch = wire::object_owner_epoch(epoch)?;
-    start_multiplex_tls(
-        config,
-        MultiplexServices::default().with_objects(ObjectServices::single(service, epoch)),
-        certificate_pem,
-        key_pem,
-        client_ca_pem,
-    )
-}
-
-pub fn start_block(
-    config: ServerConfig,
-    service: Arc<dyn BlockOwner>,
-    writer: [u8; 16],
-) -> Result<ServerHandle> {
-    if !config.bind.ip().is_loopback() || writer == [0; 16] {
-        return Err(Error::InvalidArgument(
-            "plain block RPC needs a loopback and a configured writer".into(),
-        ));
+    feature = "block" => {
+        use super::{BlockServices, block};
+        use contracts::block::{BlockOwner, ReadySectorPairing};
+        use tokio::sync::Notify;
+        pub fn start_block(
+            config: ServerConfig,
+            service: Arc<dyn BlockOwner>,
+            writer: [u8; 16],
+        ) -> Result<ServerHandle> {
+            if !config.bind.ip().is_loopback() || writer == [0; 16] {
+                return Err(Error::InvalidArgument(
+                    "plain block RPC needs a loopback and a configured writer".into(),
+                ));
+            }
+            start_multiplex_internal_opts(
+                config,
+                MultiplexServices::default().with_block(BlockServices {
+                    owner: service,
+                    local_writer: Some(writer),
+                }),
+                None,
+                false,
+            )
+        }
+        pub fn start_block_tls(
+            config: ServerConfig,
+            service: Arc<dyn BlockOwner>,
+            certificate_pem: &[u8],
+            key_pem: &[u8],
+            client_ca_pem: &[u8],
+        ) -> Result<ServerHandle> {
+            start_multiplex_tls(
+                config,
+                MultiplexServices::default().with_block(BlockServices {
+                    owner: service,
+                    local_writer: None,
+                }),
+                certificate_pem,
+                key_pem,
+                client_ca_pem,
+            )
+        }
     }
-    start_multiplex_internal(
-        config,
-        MultiplexServices::default().with_block(BlockServices {
-            owner: service,
-            local_writer: Some(writer),
-        }),
-        None,
-    )
-}
-
-pub fn start_block_tls(
-    config: ServerConfig,
-    service: Arc<dyn BlockOwner>,
-    certificate_pem: &[u8],
-    key_pem: &[u8],
-    client_ca_pem: &[u8],
-) -> Result<ServerHandle> {
-    start_multiplex_tls(
-        config,
-        MultiplexServices::default().with_block(BlockServices {
-            owner: service,
-            local_writer: None,
-        }),
-        certificate_pem,
-        key_pem,
-        client_ca_pem,
-    )
 }
 
 pub(crate) fn start_replication_server(
@@ -209,29 +213,18 @@ pub(crate) fn start_replication_server(
     quorum: Option<Arc<dyn QuorumReplica>>,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> Result<ServerHandle> {
-    if quorum.is_none() {
-        return Err(Error::InvalidArgument(
-            "replication server requires a quorum service".into(),
-        ));
+    let quorum = quorum.ok_or_else(|| {
+        Error::InvalidArgument("replication server requires a quorum service".into())
+    })?;
+    if tls.is_none() {
+        require_loopback(&config, "non-loopback replication RPC requires TLS")?;
     }
-    if tls.is_none() && !config.bind.ip().is_loopback() {
-        return Err(Error::InvalidArgument(
-            "non-loopback replication RPC requires TLS".into(),
-        ));
-    }
-    let mut services = MultiplexServices::default();
-    if let Some(quorum) = quorum {
-        services = services.with_quorum(quorum);
-    }
-    start_multiplex_internal(config, services, tls)
-}
-
-fn start_multiplex_internal(
-    config: ServerConfig,
-    services: MultiplexServices,
-    tls: Option<tokio_rustls::TlsAcceptor>,
-) -> Result<ServerHandle> {
-    start_multiplex_internal_opts(config, services, tls, false)
+    start_multiplex_internal_opts(
+        config,
+        MultiplexServices::default().with_quorum(quorum),
+        tls,
+        false,
+    )
 }
 
 fn start_multiplex_internal_opts(
@@ -247,13 +240,6 @@ fn start_multiplex_internal_opts(
     }
     config.validate(&services, tls.is_some())?;
     let is_http_controller = services.control.controller_api.is_some();
-    let pairing = services
-        .data
-        .block
-        .as_ref()
-        .map_or(ReadySectorPairing::Disabled, |b| {
-            b.owner.ready_sector_pairing()
-        });
     let authorization = if config.requires_bearer() {
         Some(auth::Authorization::new(&config.token)?)
     } else {
@@ -273,26 +259,30 @@ fn start_multiplex_internal_opts(
         .enable_all()
         .build()?;
     let shutdown_timeout = config.request_timeout;
-    let checkpoint_interval = services
-        .data
-        .block
-        .as_ref()
-        .and_then(|b| b.owner.background_checkpoint_interval());
-    let block_checkpoint = services
-        .data
-        .block
-        .as_ref()
-        .is_some_and(|b| b.owner.has_background_checkpoint())
-        .then(|| Arc::new(Notify::new()));
-    let attachment_recovery = services
-        .control
-        .block_admin
-        .as_ref()
-        .or(config.block_admin.as_ref())
-        .is_some_and(|admin| admin.owner.supports_attachment_capacity_recovery())
-        .then(|| Arc::new(Notify::new()));
-    let block_ready =
-        (pairing != ReadySectorPairing::Disabled).then(|| Arc::new(block::ReadyLane::default()));
+    #[cfg(feature = "block")]
+    let (checkpoint_interval, block_checkpoint, attachment_recovery, block_ready) = {
+        let block = services.data.block.as_ref();
+        let pairing = block.map_or(ReadySectorPairing::Disabled, |b| {
+            b.owner.ready_sector_pairing()
+        });
+        let admin = services
+            .control
+            .block_admin
+            .as_ref()
+            .or(config.block_admin.as_ref());
+        (
+            block.and_then(|b| b.owner.background_checkpoint_interval()),
+            block
+                .is_some_and(|b| b.owner.has_background_checkpoint())
+                .then(|| Arc::new(Notify::new())),
+            admin
+                .is_some_and(|a| a.owner.supports_attachment_capacity_recovery())
+                .then(|| Arc::new(Notify::new())),
+            (pairing != ReadySectorPairing::Disabled).then(|| Arc::new(block::ReadyLane::default())),
+        )
+    };
+    #[cfg(not(feature = "block"))]
+    let checkpoint_interval = None;
     let has_catalog = services.data.catalog.is_some();
     let keep_alive = services.wants_keep_alive();
     let rpc_metrics = RpcMetrics::new();
@@ -308,8 +298,11 @@ fn start_multiplex_internal_opts(
         catalog_leases: Arc::new(super::catalog::LeaseTable::default()),
         rpc_metrics,
         keep_alive,
+        #[cfg(feature = "block")]
         block_checkpoint,
+        #[cfg(feature = "block")]
         attachment_recovery,
+        #[cfg(feature = "block")]
         block_ready,
     });
     let runtime_handle = runtime.handle().clone();

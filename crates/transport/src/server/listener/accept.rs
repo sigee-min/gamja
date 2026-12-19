@@ -1,4 +1,6 @@
-use super::super::{ServerState, block};
+use super::super::ServerState;
+#[cfg(feature = "block")]
+use super::super::block;
 use super::tls::accept_tls_connection;
 use crate::rpc::tcp_mux;
 use arc_swap::ArcSwap;
@@ -69,7 +71,7 @@ async fn run_server_loop(mut ctx: ServerLoopParams) -> Result<()> {
     let connections = Arc::new(Semaphore::new(ctx.state.config.max_connections));
     let (stopping_tx, stopping_rx) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
-    let mut background = None;
+    let mut background: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let mut checkpoint_timer = ctx.checkpoint_interval.map(make_periodic_timer);
     let mut lease_prune_timer = ctx
         .has_catalog
@@ -78,17 +80,9 @@ async fn run_server_loop(mut ctx: ServerLoopParams) -> Result<()> {
     let loop_result = loop {
         tokio::select! {
             _ = &mut ctx.stopped => break Ok(()),
-            _ = opt_notified(ctx.state.block_checkpoint.as_deref()),
-                if ctx.state.block_checkpoint.is_some() && background.is_none() => {
-                    background = block::start_checkpoint(&ctx.state);
-                }
-            _ = opt_tick(checkpoint_timer.as_mut()),
-                if checkpoint_timer.is_some() && background.is_none() => {
-                    background = block::start_checkpoint(&ctx.state);
-                }
-            _ = opt_notified(ctx.state.attachment_recovery.as_deref()),
-                if ctx.state.attachment_recovery.is_some() && background.is_none() => {
-                    background = block::start_attachment_recovery(&ctx.state);
+            Some(job) = next_background_job(&ctx.state, checkpoint_timer.as_mut()),
+                if background.is_none() => {
+                    background = Some(job);
                 }
             _ = opt_tick(lease_prune_timer.as_mut()),
                 if lease_prune_timer.is_some() => {
@@ -96,7 +90,7 @@ async fn run_server_loop(mut ctx: ServerLoopParams) -> Result<()> {
                 }
             Some(done) = opt_join(background.as_mut()), if background.is_some() => {
                 background = None;
-                if let Err(error) = block::background_result(done) {
+                if let Err(error) = finish_background(done) {
                     break Err(error);
                 }
             }
@@ -155,14 +149,50 @@ async fn shutdown_server_loop(
     let Some(job) = background else {
         return loop_result;
     };
-    let completed = block::background_result(job.await);
-    loop_result.and(completed)
+    loop_result.and(finish_background(job.await))
 }
 
-async fn opt_notified(notify: Option<&tokio::sync::Notify>) {
-    match notify {
-        Some(n) => n.notified().await,
-        None => std::future::pending().await,
+type BgJoin = std::result::Result<Result<()>, tokio::task::JoinError>;
+#[cfg(not(feature = "block"))]
+fn finish_background(_: BgJoin) -> Result<()> {
+    Ok(())
+}
+#[cfg(not(feature = "block"))]
+async fn next_background_job(
+    _: &Arc<ServerState>,
+    _: Option<&mut tokio::time::Interval>,
+) -> Option<tokio::task::JoinHandle<Result<()>>> {
+    std::future::pending().await
+}
+crate::cfg_items! {
+    feature = "block" => {
+        fn finish_background(done: BgJoin) -> Result<()> {
+            block::background_result(done)
+        }
+        async fn opt_notified(notify: Option<&tokio::sync::Notify>) {
+            match notify {
+                Some(n) => n.notified().await,
+                None => std::future::pending().await,
+            }
+        }
+        async fn next_background_job(
+            state: &Arc<ServerState>,
+            timer: Option<&mut tokio::time::Interval>,
+        ) -> Option<tokio::task::JoinHandle<Result<()>>> {
+            let (ckpt, recov) = (
+                state.block_checkpoint.as_deref(),
+                state.attachment_recovery.as_deref(),
+            );
+            let has_timer = timer.is_some();
+            if ckpt.is_none() && !has_timer && recov.is_none() {
+                return std::future::pending().await;
+            }
+            tokio::select! {
+                _ = opt_notified(ckpt), if ckpt.is_some() => block::start_checkpoint(state),
+                _ = opt_tick(timer), if has_timer => block::start_checkpoint(state),
+                _ = opt_notified(recov), if recov.is_some() => block::start_attachment_recovery(state),
+            }
+        }
     }
 }
 

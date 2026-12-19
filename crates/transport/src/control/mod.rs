@@ -96,8 +96,10 @@ macro_rules! ctrl_json_methods {
 
 mod client;
 mod ops;
+#[cfg(feature = "table")]
 mod platform_tables;
 pub mod shield;
+#[cfg(feature = "table")]
 mod tables;
 mod types;
 
@@ -107,6 +109,7 @@ pub use ops::{
     RebalanceThrottleRecord, RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest,
     UpgradeTargetRequest,
 };
+#[cfg(feature = "table")]
 pub use platform_tables::{
     ADOPT_PLATFORM_TABLES_PATH, AdoptPlatformTablesReply, AdoptPlatformTablesRequest,
     ENSURE_PLATFORM_TABLE_PATH, EnsurePlatformTableRequest,
@@ -115,6 +118,7 @@ pub use shield::{
     DeleteWormRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
     UnquarantineReply, UnquarantineRequest,
 };
+#[cfg(feature = "table")]
 pub use tables::{
     CREATE_BOUND_RAG_PATH, CREATE_GENERATION_TABLE_PATH, CreateBoundRagGeneration,
     CreateGenerationTableRequest, CreateTableReply, CreateTableRequest, DROP_BOUND_RAG_PATH,

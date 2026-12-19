@@ -144,49 +144,18 @@ impl ControllerClient {
     fn assemble_paged_resync(
         &self,
         original: &WatchTopologyDeltaRequest,
-        first_page: WatchTopologyDeltaReply,
+        mut page: WatchTopologyDeltaReply,
     ) -> Result<WatchTopologyDeltaReply> {
         const MAX_FULL_RESYNC_PAGES: usize = 256;
         const MAX_RESYNC_RESTARTS: usize = 4;
 
         let mut assembler = binary_codec::FullResyncAssembler::new();
-        let mut active_revision = first_page.revision;
-        let mut first_delta = first_page.delta.clone();
-        let mut active_features = first_page.active_features.clone();
-        let mut next_cursor = first_page.next_snapshot_cursor;
-        let mut last_meta = (
-            first_page.revision,
-            first_page.epoch,
-            first_page.leader_id,
-            first_page.leader_addr.clone(),
-        );
-        if let Some(full) = assembler.push_reply(first_page)? {
-            return Ok(WatchTopologyDeltaReply {
-                revision: last_meta.0,
-                epoch: last_meta.1,
-                leader_id: last_meta.2,
-                leader_addr: last_meta.3,
-                delta: first_delta,
-                active_features,
-                full_snapshot: Some(full),
-                next_snapshot_cursor: None,
-            });
-        }
-
+        let mut active_revision = page.revision;
+        let mut first_delta = page.delta.clone();
+        let mut active_features = page.active_features.clone();
         let mut restarts = 0usize;
-        for _ in 0..MAX_FULL_RESYNC_PAGES {
-            let Some(cursor) = next_cursor else {
-                return Err(model::Error::Corruption(
-                    "full-resync loop exited without completing snapshot".into(),
-                ));
-            };
-            let page_req = WatchTopologyDeltaRequest {
-                since_revision: original.since_revision,
-                wait_timeout_ms: 0,
-                max_delta_entries: original.max_delta_entries,
-                snapshot_cursor: Some(cursor),
-            };
-            let page = self.watch_topology_delta_page(&page_req)?;
+
+        for _ in 0..=MAX_FULL_RESYNC_PAGES {
             if page.revision != active_revision {
                 restarts += 1;
                 if restarts > MAX_RESYNC_RESTARTS {
@@ -203,8 +172,8 @@ impl ControllerClient {
                     "inconsistent feature snapshots across resync pages".into(),
                 ));
             }
-            next_cursor = page.next_snapshot_cursor;
-            last_meta = (
+            let next_cursor = page.next_snapshot_cursor;
+            let meta = (
                 page.revision,
                 page.epoch,
                 page.leader_id,
@@ -212,16 +181,27 @@ impl ControllerClient {
             );
             if let Some(full) = assembler.push_reply(page)? {
                 return Ok(WatchTopologyDeltaReply {
-                    revision: last_meta.0,
-                    epoch: last_meta.1,
-                    leader_id: last_meta.2,
-                    leader_addr: last_meta.3,
+                    revision: meta.0,
+                    epoch: meta.1,
+                    leader_id: meta.2,
+                    leader_addr: meta.3,
                     delta: first_delta,
                     active_features,
                     full_snapshot: Some(full),
                     next_snapshot_cursor: None,
                 });
             }
+            let Some(cursor) = next_cursor else {
+                return Err(model::Error::Corruption(
+                    "full-resync loop exited without completing snapshot".into(),
+                ));
+            };
+            page = self.watch_topology_delta_page(&WatchTopologyDeltaRequest {
+                since_revision: original.since_revision,
+                wait_timeout_ms: 0,
+                max_delta_entries: original.max_delta_entries,
+                snapshot_cursor: Some(cursor),
+            })?;
         }
         Err(model::Error::Corruption(
             "full-resync exceeded maximum page count".into(),
