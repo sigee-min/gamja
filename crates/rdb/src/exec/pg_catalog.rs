@@ -177,27 +177,11 @@ fn build_pg_type() -> VirtualTableData {
         col("typnamespace", RdbColumnType::Int4),
         col("typlen", RdbColumnType::Int2),
     ];
-    let builtins: &[(i32, &str, i16)] = &[
-        (16, "bool", 1),
-        (17, "bytea", -1),
-        (20, "int8", 8),
-        (21, "int2", 2),
-        (23, "int4", 4),
-        (25, "text", -1),
-        (700, "float4", 4),
-        (701, "float8", 8),
-        (1114, "timestamp", 8),
-        (1184, "timestamptz", 8),
-        (1700, "numeric", -1),
-        (2950, "uuid", 16),
-        (3802, "jsonb", -1),
-        (16385, "vector", -1),
-    ];
-    let rows = builtins
+    let rows = RdbColumnType::PG_BUILTINS
         .iter()
         .map(|&(oid, name, len)| RdbRow {
             values: vec![
-                RdbValue::Int4(oid),
+                RdbValue::Int4(oid as i32),
                 RdbValue::Text(name.into()),
                 RdbValue::Int4(11),
                 RdbValue::Int2(len),

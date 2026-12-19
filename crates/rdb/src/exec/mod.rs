@@ -303,8 +303,7 @@ impl RdbEngine {
         }
         let store = self.store_for_database(root_db_id)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        read_key(&store, &snap, db.branch_id.as_deref(), as_of, key)
-            .map_err(RdbError::from_model_error)
+        read_key(&snap, db.branch_id.as_deref(), as_of, key).map_err(RdbError::from_model_error)
     }
 
     async fn exec_statement_inner(

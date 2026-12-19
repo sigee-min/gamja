@@ -327,7 +327,6 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     let store = lane.pool().raw_store();
     let history = store.snapshot()?.get(&hk)?.unwrap();
     let original = branch_io::read_key(
-        &store,
         &store.snapshot()?,
         None,
         Some(contracts::branch::AsOfPoint::Generation(seq)),

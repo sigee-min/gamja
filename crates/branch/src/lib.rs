@@ -27,6 +27,6 @@ pub use pin_cache::{
     has_any_branch_pins_tx, has_any_pins_cached_tx, lookup_store as lookup_pin_cache,
 };
 pub use view::{
-    BranchView, MAX_BRANCH_DEPTH, MAX_MERGED_SCAN, OverlayView, ScanArgs, View,
-    get_branch_from_snapshot, is_main_latest_selector, read_base_at, resolve_as_of_snapshot,
+    MAX_BRANCH_DEPTH, MAX_MERGED_SCAN, OverlayView, ScanArgs, View, get_branch_from_snapshot,
+    is_main_latest_selector, read_base_at, resolve_as_of_snapshot,
 };

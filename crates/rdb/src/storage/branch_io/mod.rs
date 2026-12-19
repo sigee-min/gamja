@@ -1,5 +1,5 @@
 //! Zero-copy `0ms` COW SQL database branching and `AS OF SYSTEM TIME` history I/O
-//! unified onto canonical `crates/branch` (`BranchView`, `View`, `BranchSelector`,
+//! unified onto canonical `crates/branch` (`View`, `BranchSelector`,
 //! `pin_cache_for_store`, `\x82branch*` / `\x82br/`) with branch-safe TOAST lifecycle.
 
 mod adapter;
@@ -216,10 +216,7 @@ fn delete_overlay_prefix_with_toast(
     Ok(total_deleted)
 }
 
-/// Find the lowest active `\x82branch_pin/` generation in `snap`, or `None` if zero pins exist.
-pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
-    branch::min_active_pin_generation(snap)
-}
+use branch::min_active_pin_generation;
 
 pub use volume::drain_slab_release_intents as drain_rdb_release_intents;
 

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! `as_of` timestamp/generation resolution, ancestor-chain lookup, [`View`],
-//! [`OverlayView`], and zero-overhead [`BranchView::MainFast`] dispatch.
+//! and [`OverlayView`].
 
 mod catalog;
 mod write;
@@ -276,81 +276,6 @@ impl View {
 pub struct ScanArgs<'a> {
     pub base_snapshot: Option<&'a Snapshot>,
     pub range: ScanRange<'a>,
-}
-
-/// Zero-overhead dispatch view: `main` + `Latest` bypasses directly to `&Snapshot` (0ns).
-pub enum BranchView<'a> {
-    MainFast(&'a Snapshot),
-    Overlay(OverlayView),
-}
-
-impl<'a> BranchView<'a> {
-    /// Open a read view. When `branch_id` is `None` or `"main"` and `as_of` is `None` or `Latest`,
-    /// returns [`BranchView::MainFast`] immediately with zero allocations or catalog lookups.
-    pub fn open(
-        store: &Arc<Store>,
-        snapshot: &'a Snapshot,
-        branch_id: Option<&BranchId>,
-        as_of: Option<AsOfPoint>,
-    ) -> Result<Self> {
-        let is_main = branch_id.is_none_or(BranchId::is_main);
-        let is_latest = as_of.is_none_or(AsOfPoint::is_latest);
-        if is_main && is_latest {
-            return Ok(Self::MainFast(snapshot));
-        }
-        let target = branch_id.cloned().unwrap_or_else(BranchId::main);
-        Ok(Self::Overlay(OverlayView::open(
-            Arc::clone(store),
-            &target,
-            as_of,
-        )?))
-    }
-
-    /// Point lookup across ancestor overlays, falling back to `as_of_gen`.
-    pub fn get_bytes(&self, key: &[u8]) -> Result<Option<Bytes>> {
-        match self {
-            Self::MainFast(snap) => Ok(snap.get(key)?.map(Bytes::from_owner)),
-            Self::Overlay(view) => view.get_bytes(key),
-        }
-    }
-
-    /// Zero-copy point lookup passing the resolved value slice directly to `visit`.
-    pub fn get_with<T>(
-        &self,
-        key: &[u8],
-        visit: impl FnOnce(&[u8]) -> Result<T>,
-    ) -> Result<Option<T>> {
-        match self {
-            Self::MainFast(snap) => snap.get_with(key, visit),
-            Self::Overlay(view) => view.get_with(key, visit),
-        }
-    }
-
-    /// Point lookup across fast path or branch overlay + time-travel base.
-    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.get_bytes(key)?.map(|b| b.to_vec()))
-    }
-
-    /// Prefix scan across fast path or merged branch overlay + time-travel base.
-    pub fn scan_prefix(
-        &self,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        match self {
-            Self::MainFast(snap) => {
-                let scan = snap.scan_prefix(prefix, after, limit.min(volume::tree::MAX_SCAN))?;
-                Ok(scan
-                    .entries
-                    .iter()
-                    .filter(|(k, _)| !keys::is_internal_branch_key(k))
-                    .cloned()
-                    .collect())
-            }
-            Self::Overlay(view) => view.scan_merged(prefix, after, limit),
-        }
-    }
 }
 
 /// Isolated COW branch & time-travel read overlay view over `volume::Store`.

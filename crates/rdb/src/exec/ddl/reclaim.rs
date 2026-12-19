@@ -416,7 +416,7 @@ impl RdbEngine {
             .map_err(RdbError::from_model_error)?;
         for prefix in prefixes {
             let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-            let visible = scan_prefix_all(store, &snap, Some(branch_name), None, prefix)
+            let visible = scan_prefix_all(&snap, Some(branch_name), None, prefix)
                 .map_err(RdbError::from_model_error)?;
             drop(snap);
             let mut remaining = visible.as_slice();
