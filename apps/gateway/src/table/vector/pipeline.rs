@@ -19,11 +19,13 @@ use crate::table::{
 use contracts::table::{
     AttributeValue, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
     PartitionId, PartitionRange, TableBranchContext, TableId, TableSchema, VectorQueryReq,
-    VectorQueryResp, VectorSearchHit, VectorSearchPort, is_partition_moved_error,
-    merge::{merge_hybrid_responses, merge_multivec_responses},
+    VectorQueryResp, VectorSearchPort, is_partition_moved_error,
+    merge::{
+        fuse_global_hybrid_legs, merge_hybrid_responses, merge_multivec_responses,
+        merge_vector_responses, needs_global_leg_normalization, split_hybrid_legs,
+    },
 };
 use serde_json::Value;
-use transport::PooledTableClient;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SearchMode {
@@ -144,9 +146,9 @@ impl SearchReq {
         vector_backend: &dyn VectorGatewayBackend,
     ) -> Result<(SearchResp, usize), DynamoError> {
         if let Self::Hybrid(req) = self
-            && PooledTableClient::needs_global_leg_normalization(req)
+            && needs_global_leg_normalization(req)
         {
-            let (mut dense_req, mut sparse_req) = PooledTableClient::split_hybrid_legs(req);
+            let (mut dense_req, mut sparse_req) = split_hybrid_legs(req);
             dense_req.include_item = false;
             sparse_req.include_item = false;
             let pairs =
@@ -159,12 +161,7 @@ impl SearchReq {
             let (dense_resps, sparse_resps): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
             let local_topk_merged = dense_resps.iter().map(|r| r.items.len()).sum::<usize>()
                 + sparse_resps.iter().map(|r| r.items.len()).sum::<usize>();
-            let merged = PooledTableClient::fuse_global_hybrid_legs(
-                dense_resps,
-                sparse_resps,
-                req.fusion,
-                req.top_k,
-            );
+            let merged = fuse_global_hybrid_legs(dense_resps, sparse_resps, req.fusion, req.top_k);
             return Ok((SearchResp::Hybrid(merged), local_topk_merged));
         }
 
@@ -183,12 +180,8 @@ impl SearchReq {
                         _ => None,
                     })
                     .collect();
-                let (hits, probed_lists, merged_count) =
-                    merge_partition_vector_hits(resps, req.top_k);
-                (
-                    SearchResp::Dense(VectorQueryResp { hits, probed_lists }),
-                    merged_count,
-                )
+                let (merged, merged_count) = merge_vector_responses(resps, req.top_k, true, false);
+                (SearchResp::Dense(merged), merged_count)
             }
             Self::Hybrid(req) => {
                 let resps: Vec<_> = per_partition
@@ -409,35 +402,4 @@ fn exec_partition_routed(
         }
         Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
     }
-}
-
-fn merge_partition_vector_hits(
-    per_partition: Vec<VectorQueryResp>,
-    top_k: usize,
-) -> (Vec<VectorSearchHit>, usize, usize) {
-    let mut all_hits: Vec<VectorSearchHit> = Vec::new();
-    let mut total_probed = 0usize;
-    for resp in per_partition {
-        total_probed = total_probed.saturating_add(resp.probed_lists);
-        all_hits.extend(resp.hits);
-    }
-    let local_topk_merged = all_hits.len();
-    all_hits.sort_by(|a, b| {
-        a.score
-            .total_cmp(&b.score)
-            .then_with(|| {
-                a.key
-                    .pk
-                    .cmp_canonical(&b.key.pk)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .then_with(|| match (&a.key.sk, &b.key.sk) {
-                (Some(sa), Some(sb)) => sa.cmp_canonical(sb).unwrap_or(std::cmp::Ordering::Equal),
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-            })
-    });
-    all_hits.truncate(top_k);
-    (all_hits, total_probed, local_topk_merged)
 }

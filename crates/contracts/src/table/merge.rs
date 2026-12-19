@@ -2,10 +2,145 @@
 //! and [`QueryPlanInfo`] aggregation for distributed Hybrid and Multi-Vector table queries.
 
 use super::{
-    FusionStrategy, HybridQueryResp, HybridScoredItem, MultiVectorQueryResp, QueryPlanInfo,
-    ScoredTableItem, TableKey,
+    ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
+    MAX_VECTOR_TOP_K, MultiVectorQueryResp, QueryPlanInfo, ScoredTableItem, TableKey,
+    VectorQueryResp,
 };
 use std::{cmp::Ordering, collections::HashMap};
+
+/// Returns `true` when multi-partition execution requires global two-leg score normalization
+/// (`WeightedLinear` across both dense and sparse/lexical legs) to prevent per-partition
+/// min-max score distortion.
+pub fn needs_global_leg_normalization(req: &HybridQueryReq) -> bool {
+    matches!(req.fusion, FusionStrategy::WeightedLinear { .. })
+        && req.dense_vector.is_some()
+        && (req.sparse_vector.is_some() || req.text_query.is_some())
+}
+
+/// Splits a dual-leg hybrid request into raw dense-only and sparse-only leg requests
+/// so cross-partition fusion can normalize and rank globally across all partitions.
+pub fn split_hybrid_legs(req: &HybridQueryReq) -> (HybridQueryReq, HybridQueryReq) {
+    let leg_k = req.top_k.saturating_mul(4).clamp(64, MAX_VECTOR_TOP_K);
+    let mut dense_req = req.clone();
+    dense_req.sparse_index = None;
+    dense_req.sparse_vector = None;
+    dense_req.text_query = None;
+    dense_req.top_k = leg_k;
+
+    let mut sparse_req = req.clone();
+    sparse_req.dense_index = None;
+    sparse_req.dense_vector = None;
+    sparse_req.top_k = leg_k;
+
+    (dense_req, sparse_req)
+}
+
+/// Stateless global scatter-gather merge for [`VectorQueryResp`] across partitions.
+///
+/// Score ordering (`ascending`: `true` for distance, `false` for similarity) and cross-partition
+/// deduplication (`dedup`) are explicit because current gateway and pooled callers diverge.
+/// Returns `(merged_response, pre_truncation_hit_count)`.
+pub fn merge_vector_responses(
+    resps: Vec<VectorQueryResp>,
+    top_k: usize,
+    ascending: bool,
+    dedup: bool,
+) -> (VectorQueryResp, usize) {
+    let probed_lists = resps
+        .iter()
+        .fold(0usize, |acc, r| acc.saturating_add(r.probed_lists));
+    let (hits, merged_count) = merge_scored_hits(
+        resps.into_iter().flat_map(|r| r.hits),
+        ascending,
+        dedup,
+        top_k,
+    );
+    (VectorQueryResp { hits, probed_lists }, merged_count)
+}
+
+/// Globally normalizes and fuses gathered dense (`score` = raw distance) and sparse
+/// (`score` = raw BM25/dot score) partition leg responses across all partitions.
+pub fn fuse_global_hybrid_legs(
+    dense_resps: Vec<HybridQueryResp>,
+    sparse_resps: Vec<HybridQueryResp>,
+    fusion: FusionStrategy,
+    top_k: usize,
+) -> HybridQueryResp {
+    let plans: Vec<QueryPlanInfo> = dense_resps
+        .iter()
+        .chain(sparse_resps.iter())
+        .filter_map(|r| r.plan)
+        .collect();
+    let mut plan = aggregate_query_plans(&plans);
+    if let Some(ref mut p) = plan
+        && matches!(
+            p.execution_path,
+            ExecutionPath::DenseOnly | ExecutionPath::SparseWand
+        )
+    {
+        p.execution_path = match fusion {
+            FusionStrategy::Rrf { .. } => ExecutionPath::HybridRrf,
+            FusionStrategy::WeightedLinear { .. } => ExecutionPath::HybridLinear,
+        };
+    }
+
+    if top_k == 0 {
+        return HybridQueryResp {
+            items: Vec::new(),
+            plan,
+        };
+    }
+
+    let mut acc: HashMap<Vec<u8>, HybridScoredItem> = HashMap::new();
+    for (resps, is_dense) in [(dense_resps, true), (sparse_resps, false)] {
+        let (leg, min, max) = collect_leg(resps, is_dense);
+        for (idx, (key_bytes, mut hit)) in leg.into_iter().enumerate() {
+            let rank = (idx as u32).saturating_add(1);
+            let contrib = match fusion {
+                FusionStrategy::Rrf { k } => 1.0 / (k.max(1) as f32 + rank as f32),
+                FusionStrategy::WeightedLinear {
+                    dense_weight,
+                    sparse_weight,
+                } => {
+                    let span = max - min;
+                    let norm = if !span.is_finite() || span <= f32::EPSILON {
+                        1.0
+                    } else if is_dense {
+                        ((max - hit.score) / span).clamp(0.0, 1.0)
+                    } else {
+                        ((hit.score - min) / span).clamp(0.0, 1.0)
+                    };
+                    (if is_dense {
+                        dense_weight
+                    } else {
+                        sparse_weight
+                    }) * norm
+                }
+            };
+            if let Some(existing) = acc.get_mut(&key_bytes) {
+                existing.score += contrib;
+                existing.sparse_rank = Some(rank);
+                if existing.item.is_none() && hit.item.is_some() {
+                    existing.item = hit.item;
+                }
+            } else {
+                hit.score = contrib;
+                hit.dense_rank = is_dense.then_some(rank);
+                hit.sparse_rank = (!is_dense).then_some(rank);
+                acc.insert(key_bytes, hit);
+            }
+        }
+    }
+
+    let mut scored: Vec<(HybridScoredItem, Vec<u8>)> =
+        acc.into_iter().map(|(k, h)| (h, k)).collect();
+    scored.sort_by(|(a, ak), (b, bk)| b.score.total_cmp(&a.score).then_with(|| ak.cmp(bk)));
+    scored.truncate(top_k);
+    HybridQueryResp {
+        items: scored.into_iter().map(|(h, _)| h).collect(),
+        plan,
+    }
+}
 
 /// Stateless global scatter-gather merge for [`HybridQueryResp`] across partitions.
 ///
@@ -87,36 +222,10 @@ pub fn merge_multivec_responses(
     resps: Vec<MultiVectorQueryResp>,
     top_k: usize,
 ) -> MultiVectorQueryResp {
-    let mut plans = Vec::with_capacity(resps.len());
-    let mut dedup: HashMap<Vec<u8>, ScoredTableItem> = HashMap::new();
-
-    for resp in resps {
-        if let Some(plan) = resp.plan {
-            plans.push(plan);
-        }
-        for hit in resp.items {
-            let key_bytes = canonical_key_bytes(&hit.key);
-            if let Some(existing) = dedup.get_mut(&key_bytes) {
-                if hit.score.total_cmp(&existing.score) == Ordering::Greater {
-                    existing.score = hit.score;
-                    if hit.item.is_some() {
-                        existing.item = hit.item;
-                    }
-                } else if existing.item.is_none() && hit.item.is_some() {
-                    existing.item = hit.item;
-                }
-            } else {
-                dedup.insert(key_bytes, hit);
-            }
-        }
-    }
-
-    let mut entries: Vec<(ScoredTableItem, Vec<u8>)> =
-        dedup.into_iter().map(|(k, h)| (h, k)).collect();
-    entries.sort_by(|(a, ak), (b, bk)| b.score.total_cmp(&a.score).then_with(|| ak.cmp(bk)));
-    entries.truncate(top_k);
+    let plans: Vec<QueryPlanInfo> = resps.iter().filter_map(|r| r.plan).collect();
+    let (items, _) = merge_scored_hits(resps.into_iter().flat_map(|r| r.items), false, true, top_k);
     MultiVectorQueryResp {
-        items: entries.into_iter().map(|(h, _)| h).collect(),
+        items,
         plan: aggregate_query_plans(&plans),
     }
 }
@@ -158,6 +267,86 @@ pub fn aggregate_query_plans(plans: &[QueryPlanInfo]) -> Option<QueryPlanInfo> {
         estimated_candidates: total_candidates,
         selectivity_bps,
     })
+}
+
+fn cmp_score(a: f32, b: f32, ascending: bool) -> Ordering {
+    if ascending {
+        a.total_cmp(&b)
+    } else {
+        b.total_cmp(&a)
+    }
+}
+
+fn merge_scored_hits(
+    hits: impl IntoIterator<Item = ScoredTableItem>,
+    ascending: bool,
+    dedup: bool,
+    top_k: usize,
+) -> (Vec<ScoredTableItem>, usize) {
+    let mut entries: Vec<(ScoredTableItem, Vec<u8>)> = if dedup {
+        let mut by_key: HashMap<Vec<u8>, ScoredTableItem> = HashMap::new();
+        for hit in hits {
+            let key_bytes = canonical_key_bytes(&hit.key);
+            if let Some(existing) = by_key.get_mut(&key_bytes) {
+                if cmp_score(hit.score, existing.score, ascending) == Ordering::Less {
+                    existing.score = hit.score;
+                    if hit.item.is_some() {
+                        existing.item = hit.item;
+                    }
+                } else if existing.item.is_none() && hit.item.is_some() {
+                    existing.item = hit.item;
+                }
+            } else {
+                by_key.insert(key_bytes, hit);
+            }
+        }
+        by_key.into_iter().map(|(k, h)| (h, k)).collect()
+    } else {
+        hits.into_iter()
+            .map(|h| {
+                let k = canonical_key_bytes(&h.key);
+                (h, k)
+            })
+            .collect()
+    };
+    let merged_count = entries.len();
+    entries.sort_by(|(a, ak), (b, bk)| {
+        cmp_score(a.score, b.score, ascending).then_with(|| ak.cmp(bk))
+    });
+    entries.truncate(top_k);
+    (entries.into_iter().map(|(h, _)| h).collect(), merged_count)
+}
+
+fn collect_leg(
+    resps: Vec<HybridQueryResp>,
+    ascending: bool,
+) -> (Vec<(Vec<u8>, HybridScoredItem)>, f32, f32) {
+    let mut by_key: HashMap<Vec<u8>, HybridScoredItem> = HashMap::new();
+    for resp in resps {
+        for hit in resp.items {
+            let key_bytes = canonical_key_bytes(&hit.key);
+            if let Some(existing) = by_key.get_mut(&key_bytes) {
+                if cmp_score(hit.score, existing.score, ascending) == Ordering::Less {
+                    existing.score = hit.score;
+                }
+                if existing.item.is_none() && hit.item.is_some() {
+                    existing.item = hit.item;
+                }
+            } else {
+                by_key.insert(key_bytes, hit);
+            }
+        }
+    }
+    let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+    for hit in by_key.values() {
+        if hit.score.is_finite() {
+            min = min.min(hit.score);
+            max = max.max(hit.score);
+        }
+    }
+    let mut out: Vec<(Vec<u8>, HybridScoredItem)> = by_key.into_iter().collect();
+    out.sort_by(|(ak, a), (bk, b)| cmp_score(a.score, b.score, ascending).then_with(|| ak.cmp(bk)));
+    (out, min, max)
 }
 
 fn rerank_modality(
