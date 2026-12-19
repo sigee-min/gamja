@@ -2676,6 +2676,16 @@ async fn drop_column_rejects_and_preserves_rows_keys_indexes_and_reopen() {
 
 #[tokio::test]
 async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_reopen() {
+    use contracts::table::{
+        AttributeValue, MAX_TRANSACT_WRITE_ITEMS, PutItemReq,
+        platform_specs::rdb_platform_table_specs,
+    };
+    use rdb::catalog::{
+        TableConstraint,
+        codec::{CatalogRecord, encode_catalog_record},
+    };
+    use std::collections::BTreeMap;
+
     let h = RdbHarness::new();
     let s = RdbSessionContext::default();
 
@@ -2704,6 +2714,12 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
     };
 
     h.exec(&s, "CREATE SCHEMA app").await;
+    let db = h
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap();
     h.exec(
         &s,
         "CREATE TABLE app.items (id INT4 PRIMARY KEY, label TEXT NOT NULL)",
@@ -2716,7 +2732,33 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
         "INSERT INTO app.items (id, label) VALUES (1, 'one'), (2, 'two')",
     )
     .await;
+    h.exec(&s, "CREATE TABLE public.live_parent (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO public.live_parent (id) VALUES (10)")
+        .await;
+    h.exec(&s, "CREATE TABLE app.p1 (id INT PRIMARY KEY)").await;
+    h.exec(&s, "CREATE TABLE app.p2 (id INT PRIMARY KEY)").await;
+    h.exec(&s, "INSERT INTO app.p1 (id) VALUES (1)").await;
+    h.exec(&s, "INSERT INTO app.p2 (id) VALUES (2)").await;
+    h.exec(
+        &s,
+        "CREATE TABLE public.shared_child (id INT PRIMARY KEY, p1_id INT REFERENCES app.p1(id), p2_id INT REFERENCES app.p2(id), live_id INT REFERENCES public.live_parent(id))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO public.shared_child (id, p1_id, p2_id, live_id) VALUES (100, 1, 2, 10)",
+    )
+    .await;
     let oid = schema_oid(&h, "app").await.expect("app schema exists");
+    let shared_before = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "shared_child")
+        .unwrap()
+        .unwrap();
+    let shared_fks_before = shared_before.constraints.len();
+    assert_eq!(shared_fks_before, 3);
 
     for sql in [
         "DROP SCHEMA app",
@@ -2732,6 +2774,8 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
         );
         assert_eq!(schema_oid(&h, "app").await, Some(oid), "{sql}");
         assert!(rel_exists(&h, oid, "items", "r").await, "{sql} table");
+        assert!(rel_exists(&h, oid, "p1", "r").await, "{sql} p1");
+        assert!(rel_exists(&h, oid, "p2", "r").await, "{sql} p2");
         assert!(
             rel_exists(&h, oid, "idx_items_label", "i").await,
             "{sql} index"
@@ -2744,6 +2788,27 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
             .exec(&s, "SELECT id FROM app.items WHERE label = 'two'")
             .await;
         assert_eq!(idx_rows.rows[0].values, vec![I4(2)], "{sql} index read");
+        assert_eq!(
+            h.engine
+                .catalog()
+                .get_table(db.db_id, "public", "shared_child")
+                .unwrap()
+                .unwrap()
+                .constraints,
+            shared_before.constraints,
+            "{sql} shared_child constraints"
+        );
+        assert_eq!(
+            h.exec(
+                &s,
+                "SELECT id, p1_id, p2_id, live_id FROM public.shared_child ORDER BY id"
+            )
+            .await
+            .rows[0]
+                .values,
+            vec![I4(100), I4(1), I4(2), I4(10)],
+            "{sql} shared_child row"
+        );
     }
 
     // Empty schema and missing + IF EXISTS controls.
@@ -2771,12 +2836,174 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
         RdbErrorCode::InvalidSchemaName
     );
 
-    // Explicit CASCADE cleanup, reopen, recreate, reopen.
+    // Oversized atomic DROP SCHEMA CASCADE plan (> MAX_TRANSACT_WRITE_ITEMS) must reject before
+    // any reclamation or catalog mutation, surviving reopen.
+    h.exec(&s, "CREATE SCHEMA big_app").await;
+    h.exec(&s, "CREATE TABLE big_app.p (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO big_app.p (id) VALUES (1)").await;
+    h.exec(
+        &s,
+        "CREATE TABLE public.big_c (id INT PRIMARY KEY, pid INT REFERENCES big_app.p(id))",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO public.big_c (id, pid) VALUES (1, 1)")
+        .await;
+    for i in 0..(MAX_TRANSACT_WRITE_ITEMS - 2) {
+        h.exec(
+            &s,
+            &format!("CREATE TABLE big_app.t_{i} (id INT PRIMARY KEY)"),
+        )
+        .await;
+    }
+    let big_oid = schema_oid(&h, "big_app").await.expect("big_app exists");
+    let big_c_before = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "big_c")
+        .unwrap()
+        .unwrap();
+    let over_err = h.err(&s, "DROP SCHEMA big_app CASCADE").await;
+    assert_eq!(
+        (over_err.code, over_err.sqlstate()),
+        (RdbErrorCode::FeatureNotSupported, "0A000")
+    );
+    let h = h.reopen();
+    assert_eq!(schema_oid(&h, "big_app").await, Some(big_oid));
+    assert!(rel_exists(&h, big_oid, "p", "r").await);
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM big_app.p").await.rows[0].values,
+        vec![I4(1)]
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM public.big_c").await.rows[0].values,
+        vec![I4(1), I4(1)]
+    );
+    assert_eq!(
+        h.engine
+            .catalog()
+            .get_table(db.db_id, "public", "big_c")
+            .unwrap()
+            .unwrap()
+            .constraints,
+        big_c_before.constraints
+    );
+
+    // Simulated concurrent catalog update (stale cached index payload) causes DROP SCHEMA CASCADE
+    // to fail 40001 with zero reclamation or dependent FK removal.
+    let stale_ix_ts = {
+        // Warm index cache under live epoch before bypassing epoch bump directly in storage.
+        let mut bumped = h
+            .engine
+            .catalog()
+            .list_indexes(db.db_id)
+            .unwrap()
+            .into_iter()
+            .find(|ix| ix.schema_name == "app" && ix.name == "idx_items_label")
+            .unwrap();
+        bumped.created_at_ms = bumped.created_at_ms.saturating_add(1);
+        let expected_ts = bumped.created_at_ms;
+        let platform = crate::support::new_platform_client(&h.store, &h.slab);
+        let indexes_tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[4];
+        let payload = encode_catalog_record(&CatalogRecord::Index(bumped)).unwrap();
+        let mut item = BTreeMap::new();
+        item.insert("db_id".into(), AttributeValue::S(db.db_id.to_string()));
+        item.insert(
+            "index_key".into(),
+            AttributeValue::S("app.idx_items_label".into()),
+        );
+        item.insert("payload".into(), AttributeValue::B(payload));
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: indexes_tid,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+        expected_ts
+    };
+    let cas_err = h.err(&s, "DROP SCHEMA app CASCADE").await;
+    assert_eq!(
+        (cas_err.code, cas_err.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+    let h = h.reopen();
+    assert_eq!(schema_oid(&h, "app").await, Some(oid));
+    assert_eq!(
+        h.engine
+            .catalog()
+            .list_indexes(db.db_id)
+            .unwrap()
+            .into_iter()
+            .find(|ix| ix.schema_name == "app" && ix.name == "idx_items_label")
+            .unwrap()
+            .created_at_ms,
+        stale_ix_ts
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM app.items WHERE label = 'two'")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(2)]
+    );
+    assert_eq!(
+        h.engine
+            .catalog()
+            .get_table(db.db_id, "public", "shared_child")
+            .unwrap()
+            .unwrap()
+            .constraints,
+        shared_before.constraints
+    );
+
+    // Explicit CASCADE cleanup removes dropped schema objects and coalesces incoming FK removals
+    // on surviving children (bumping schema_version once) while preserving unrelated live FKs.
     h.exec(&s, "DROP SCHEMA app CASCADE").await;
     assert_eq!(schema_oid(&h, "app").await, None);
     assert!(!rel_exists(&h, oid, "items", "r").await);
     assert!(!rel_exists(&h, oid, "idx_items_label", "i").await);
+    assert!(!rel_exists(&h, oid, "p1", "r").await);
+    assert!(!rel_exists(&h, oid, "p2", "r").await);
 
+    let shared_after = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "shared_child")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        shared_after.schema_version,
+        shared_before.schema_version + 1,
+        "coalesced FK removal must advance surviving child schema_version once"
+    );
+    assert_eq!(shared_after.constraints.len(), 1);
+    assert!(matches!(
+        &shared_after.constraints[0],
+        TableConstraint::ForeignKey {
+            ref_schema,
+            ref_table,
+            ..
+        } if ref_schema.eq_ignore_ascii_case("public") && ref_table.eq_ignore_ascii_case("live_parent")
+    ));
+    h.exec(
+        &s,
+        "INSERT INTO public.shared_child (id, p1_id, p2_id, live_id) VALUES (101, 42, 99, 10)",
+    )
+    .await;
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO public.shared_child (id, p1_id, p2_id, live_id) VALUES (102, 42, 99, 999)",
+        )
+        .await
+        .code,
+        RdbErrorCode::ForeignKeyViolation
+    );
+
+    // Reopen, recreate dropped schema and parent names (empty), and verify no stale FK hijack.
     let h = h.reopen();
     assert_eq!(schema_oid(&h, "app").await, None);
     h.exec(&s, "CREATE SCHEMA app").await;
@@ -2789,6 +3016,22 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
         .await;
     h.exec(&s, "INSERT INTO app.items (id, label) VALUES (9, 'fresh')")
         .await;
+    h.exec(&s, "CREATE TABLE app.p1 (id INT PRIMARY KEY)").await;
+    h.exec(&s, "CREATE TABLE app.p2 (id INT PRIMARY KEY)").await;
+    h.exec(
+        &s,
+        "INSERT INTO public.shared_child (id, p1_id, p2_id, live_id) VALUES (103, 777, 888, 10)",
+    )
+    .await;
+    assert_eq!(
+        h.err(
+            &s,
+            "INSERT INTO public.shared_child (id, p1_id, p2_id, live_id) VALUES (104, 777, 888, 999)",
+        )
+        .await
+        .code,
+        RdbErrorCode::ForeignKeyViolation
+    );
 
     let h = h.reopen();
     let new_oid = schema_oid(&h, "app").await.expect("recreated app schema");
@@ -2798,6 +3041,22 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
         .exec(&s, "SELECT id, label FROM app.items WHERE label = 'fresh'")
         .await;
     assert_eq!(rows.rows[0].values, vec![I4(9), t("fresh")]);
+    assert_eq!(
+        h.exec(
+            &s,
+            "SELECT id, p1_id, p2_id, live_id FROM public.shared_child ORDER BY id"
+        )
+        .await
+        .rows
+        .into_iter()
+        .map(|r| r.values)
+        .collect::<Vec<_>>(),
+        vec![
+            vec![I4(100), I4(1), I4(2), I4(10)],
+            vec![I4(101), I4(42), I4(99), I4(10)],
+            vec![I4(103), I4(777), I4(888), I4(10)],
+        ]
+    );
 }
 
 #[tokio::test]
