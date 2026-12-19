@@ -137,7 +137,19 @@ fn cluster_mode_from_env(
     seeds_raw: &str,
     get: &impl Fn(&str) -> Option<String>,
 ) -> Result<BootstrapMode> {
-    let controller_seeds = parse_controller_seeds(seeds_raw)?;
+    let controller_seeds: Vec<String> = seeds_raw
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if controller_seeds.is_empty() {
+        return Err(Error::InvalidArgument(
+            "GAMJA_CONTROLLER contains no valid URLs".into(),
+        ));
+    }
+    for seed in &controller_seeds {
+        parse_https_origin(seed)?;
+    }
     let join_token = get(env::JOIN_TOKEN)
         .filter(|v| !v.trim().is_empty())
         .map(|v| Zeroizing::new(v.trim().to_owned()));
@@ -146,18 +158,20 @@ fn cluster_mode_from_env(
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_PKI_DIR.to_owned()),
     );
-    if !pki_dir.is_absolute() {
-        return Err(Error::InvalidArgument(
-            "GAMJA_PKI_DIR must be an absolute path".into(),
-        ));
-    }
+    require_absolute(&pki_dir, "GAMJA_PKI_DIR must be an absolute path")?;
     let node_id = get(env::NODE_ID)
         .or_else(|| get("HOSTNAME"))
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "gamja-node".to_owned());
     pki::validate_node_id(&node_id)?;
-    let dns_names = split_csv(get(env::CERT_DNS));
-    let ip_addrs = split_csv(get(env::CERT_IPS));
+    let dns_names = get(env::CERT_DNS)
+        .as_deref()
+        .map(model::text::split_csv)
+        .unwrap_or_default();
+    let ip_addrs = get(env::CERT_IPS)
+        .as_deref()
+        .map(model::text::split_csv)
+        .unwrap_or_default();
     for ip in &ip_addrs {
         ip.parse::<IpAddr>()
             .map_err(|e| Error::invalid_input("invalid IP in GAMJA_CERT_IPS", e))?;
@@ -182,11 +196,7 @@ fn cluster_mode_from_env(
         .filter(|v| !v.trim().is_empty())
         .map(|v| PathBuf::from(v.trim()));
     if let Some(path) = &explicit_k8s_token {
-        if !path.is_absolute() {
-            return Err(Error::InvalidArgument(
-                "GAMJA_K8S_SA_TOKEN_FILE must be an absolute path".into(),
-            ));
-        }
+        require_absolute(path, "GAMJA_K8S_SA_TOKEN_FILE must be an absolute path")?;
         if join_token.is_some() {
             return Err(Error::InvalidArgument(
                 "GAMJA_JOIN_TOKEN and GAMJA_K8S_SA_TOKEN_FILE are mutually exclusive".into(),
@@ -251,11 +261,7 @@ pub(super) fn resolve_ca_pin_with(
     }
     if let Some(raw) = get(ENV_CA_CERT_FILE).filter(|v| !v.trim().is_empty()) {
         let path = PathBuf::from(raw.trim());
-        if !path.is_absolute() {
-            return Err(Error::InvalidArgument(
-                "GAMJA_CA_CERT_FILE must be an absolute path".into(),
-            ));
-        }
+        require_absolute(&path, "GAMJA_CA_CERT_FILE must be an absolute path")?;
         let pem = read_file(&path, MAX_PEM_BYTES)?;
         return Ok(Some(cert_pem_sha256_pin(&pem)?));
     }
@@ -277,11 +283,7 @@ fn direct_agent_mode_from_env(
         .ok_or(Error::InvalidArgument(
             "GAMJA_AGENT direct mode requires GAMJA_TLS_DIR (mTLS certificates)".into(),
         ))?;
-    if !tls_dir.is_absolute() {
-        return Err(Error::InvalidArgument(
-            "GAMJA_TLS_DIR must be an absolute path".into(),
-        ));
-    }
+    require_absolute(&tls_dir, "GAMJA_TLS_DIR must be an absolute path")?;
     let normalized = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -293,21 +295,11 @@ fn direct_agent_mode_from_env(
     })
 }
 
-fn parse_controller_seeds(seeds_raw: &str) -> Result<Vec<String>> {
-    let controller_seeds: Vec<String> = seeds_raw
-        .split(',')
-        .map(|s| s.trim().trim_end_matches('/').to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if controller_seeds.is_empty() {
-        return Err(Error::InvalidArgument(
-            "GAMJA_CONTROLLER contains no valid URLs".into(),
-        ));
+fn require_absolute(path: &Path, msg: &'static str) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(Error::InvalidArgument(msg.into()));
     }
-    for seed in &controller_seeds {
-        parse_https_origin(seed)?;
-    }
-    Ok(controller_seeds)
+    Ok(())
 }
 
 fn parse_u64_env(raw: Option<String>, default: u64, err_msg: &'static str) -> Result<u64> {
@@ -318,10 +310,4 @@ fn parse_u64_env(raw: Option<String>, default: u64, err_msg: &'static str) -> Re
             .map_err(|e| Error::invalid_input(err_msg, e)),
         _ => Ok(default),
     }
-}
-
-fn split_csv(raw: Option<String>) -> Vec<String> {
-    raw.as_deref()
-        .map(model::text::split_csv)
-        .unwrap_or_default()
 }

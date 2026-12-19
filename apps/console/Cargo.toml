@@ -44,7 +44,7 @@ placement = { path = "../../crates/placement", optional = true }
 registry = { path = "../../crates/registry" }
 s3 = { path = "../../crates/s3", optional = true }
 streaming = { path = "../../crates/streaming", features = ["http"] }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["files", "block"] }
 async-trait.workspace = true
 base64.workspace = true
 futures-util.workspace = true

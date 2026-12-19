@@ -1,7 +1,9 @@
 //! `GJRPC01` 16-byte fixed binary frame header and stream head envelopes.
 
+#[cfg(feature = "rpc")]
 mod head;
 
+#[cfg(feature = "rpc")]
 pub use head::{RequestHead, ResponseHead};
 
 use model::{Error, Result};

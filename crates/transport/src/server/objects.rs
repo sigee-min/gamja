@@ -9,17 +9,18 @@ use model::{Error, ObjectVersion, Result, io::Class};
 use std::{num::NonZeroU64, sync::Arc};
 
 pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<()> {
-    let mut epochs = headers.get_all(contracts::headers::OWNER_EPOCH).iter();
-    let value = epochs
-        .next()
-        .ok_or(Error::InvalidArgument("missing object owner epoch".into()))?;
-    if epochs.next().is_some() || !value.as_bytes().iter().all(u8::is_ascii_digit) {
-        return Err(Error::InvalidArgument("invalid object owner epoch".into()));
-    }
+    let value = super::single_header(
+        headers,
+        contracts::headers::OWNER_EPOCH,
+        "invalid object owner epoch",
+        "invalid object owner epoch",
+    )?
+    .ok_or(Error::InvalidArgument("missing object owner epoch".into()))?;
     let epoch = value
-        .to_str()
-        .ok()
-        .and_then(|text| text.parse::<NonZeroU64>().ok())
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse::<NonZeroU64>().ok())
+        .flatten()
         .ok_or(Error::InvalidArgument("invalid object owner epoch".into()))?;
     if epoch != expected {
         return Err(Error::Conflict("object owner epoch differs".into()));
@@ -47,49 +48,41 @@ pub(super) fn activation(body: &InboundBody, digest: Option<[u8; 32]>) -> Respon
 fn publication_kind(
     headers: &hyper::HeaderMap,
 ) -> Result<Option<contracts::s3_events::ObjectCreatedKind>> {
-    let mut values = headers
-        .get_all(contracts::headers::S3_PUBLICATION_KIND)
-        .iter();
-    let Some(value) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
-        return Err(Error::InvalidArgument(
-            "duplicate S3 publication kind".into(),
-        ));
-    }
-    let raw = value
-        .to_str()
-        .map_err(|_| Error::InvalidArgument("invalid S3 publication kind".into()))?;
-    contracts::s3_events::ObjectCreatedKind::from_wire_name(raw).map(Some)
+    super::single_header(
+        headers,
+        contracts::headers::S3_PUBLICATION_KIND,
+        "duplicate S3 publication kind",
+        "invalid S3 publication kind",
+    )?
+    .map(contracts::s3_events::ObjectCreatedKind::from_wire_name)
+    .transpose()
 }
 
 pub(super) fn publication_owner(
     request: &RpcRequest,
 ) -> Result<contracts::s3_events::S3EventOwner> {
     use contracts::s3_events::S3EventOwner;
-    let mut values = request
+    let invalid = || Error::InvalidArgument("invalid S3 publication owner".into());
+    if !request
         .headers()
-        .get_all(contracts::headers::S3_PUBLICATION_OWNER)
-        .iter();
-    let Some(value) = values.next() else {
+        .contains_key(contracts::headers::S3_PUBLICATION_OWNER)
+    {
         return Ok(S3EventOwner::Unverified);
-    };
+    }
     if !request
         .peer()
         .is_some_and(|peer| peer.principal().role == pki::PeerRole::GatewayS3)
     {
         return Err(Error::Unauthorized);
     }
-    let invalid = || Error::InvalidArgument("invalid S3 publication owner".into());
-    if values.next().is_some() {
-        return Err(invalid());
-    }
-    let (namespace, generation) = value
-        .to_str()
-        .ok()
-        .and_then(|value| value.split_once(':'))
-        .ok_or_else(invalid)?;
+    let raw = super::single_header(
+        request.headers(),
+        contracts::headers::S3_PUBLICATION_OWNER,
+        "invalid S3 publication owner",
+        "invalid S3 publication owner",
+    )?
+    .ok_or_else(invalid)?;
+    let (namespace, generation) = raw.split_once(':').ok_or_else(invalid)?;
     contracts::authz::validate_namespace(namespace)?;
     let mut fields = generation.split(':');
     if !(0..3).all(|_| {
@@ -152,14 +145,8 @@ pub(super) async fn call(
     state: &ServerState,
     owner: contracts::s3_events::S3EventOwner,
 ) -> Response<ResponseBody> {
-    let principal = match super::extract_caller_principal(request.headers()) {
-        Ok(p) => p,
-        Err(e) => return reply_error(e),
-    };
-    let kind = match publication_kind(request.headers()) {
-        Ok(kind) => kind,
-        Err(error) => return reply_error(error),
-    };
+    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
+    let kind = super::or_reply!(publication_kind(request.headers()));
     work::message_class(request.into_body(), state, Class::S3, move |bytes| {
         with_object_context(principal.as_deref(), owner, kind, || {
             dispatch(service.as_ref(), bytes)
@@ -174,10 +161,7 @@ pub(super) async fn clone_op(
     state: &ServerState,
     owner: contracts::s3_events::S3EventOwner,
 ) -> Response<ResponseBody> {
-    let principal = match super::extract_caller_principal(request.headers()) {
-        Ok(p) => p,
-        Err(e) => return reply_error(e),
-    };
+    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
     work::message_class(request.into_body(), state, Class::S3, move |bytes| {
         with_object_context(principal.as_deref(), owner, None, || {
             dispatch_clone(service.as_ref(), bytes)
@@ -309,14 +293,8 @@ pub(super) async fn write(
     state: &ServerState,
     owner: contracts::s3_events::S3EventOwner,
 ) -> Response<ResponseBody> {
-    let principal = match super::extract_caller_principal(request.headers()) {
-        Ok(p) => p,
-        Err(e) => return reply_error(e),
-    };
-    let kind = match publication_kind(request.headers()) {
-        Ok(kind) => kind,
-        Err(error) => return reply_error(error),
-    };
+    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
+    let kind = super::or_reply!(publication_kind(request.headers()));
     let max_stream_bytes = state.config.max_stream_bytes;
     work::upload_class(
         request.into_body(),
@@ -368,25 +346,17 @@ pub(super) async fn read(
     service: Arc<dyn ObjectService>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let principal = match super::extract_caller_principal(request.headers()) {
-        Ok(p) => p,
-        Err(e) => return reply_error(e),
-    };
-    let permit = match work::admit_class(state, Class::S3, wire::MAX_MESSAGE).await {
-        Ok(permit) => permit,
-        Err(e) => return reply_error(e),
-    };
-    let bytes = match limits::body(
-        request.into_body(),
-        wire::MAX_MESSAGE,
-        state.config.request_timeout,
-    )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(e) => return reply_error(e),
-    };
-    let parsed = (|| {
+    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
+    let permit = super::or_reply!(work::admit_class(state, Class::S3, wire::MAX_MESSAGE).await);
+    let bytes = super::or_reply!(
+        limits::body(
+            request.into_body(),
+            wire::MAX_MESSAGE,
+            state.config.request_timeout,
+        )
+        .await
+    );
+    let (dataset, key, version, offset, length) = super::or_reply!((|| {
         let (command, mut d) = Decoder::request(&bytes)?;
         if command != wire::RANGE {
             return Err(Error::InvalidArgument(
@@ -401,11 +371,7 @@ pub(super) async fn read(
         }
         d.finish()?;
         Ok((dataset, key, version, offset, length))
-    })();
-    let (dataset, key, version, offset, length) = match parsed {
-        Ok(range) => range,
-        Err(e) => return reply_error(e),
-    };
+    })());
     work::stream(permit, length, move |output| {
         contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
             let reply = contracts::shard::read(

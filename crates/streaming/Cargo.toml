@@ -8,13 +8,14 @@ publish.workspace = true
 [features]
 default = []
 http = ["dep:http-body-util"]
+frames = ["dep:contracts"]
 
 [dependencies]
 bytes.workspace = true
 parking_lot.workspace = true
 http-body-util = { workspace = true, optional = true }
 model = { path = "../model" }
-contracts = { path = "../contracts", features = ["object"] }
+contracts = { path = "../contracts", features = ["object"], optional = true }
 tokio = { workspace = true, features = ["sync", "net", "time"] }
 
 [dev-dependencies]

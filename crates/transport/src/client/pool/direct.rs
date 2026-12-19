@@ -160,6 +160,7 @@ impl DirectPeerPool {
         ReplicationClient::from_connection(replica, conn)
     }
 
+    #[cfg(feature = "block")]
     pub fn block_admin_client(
         &self,
         addr: SocketAddr,
@@ -256,10 +257,13 @@ impl DirectPeerPool {
 }
 
 macro_rules! impl_direct_pool_services {
-    ($( $name:ident => $ty:path : $($cap:ident $(($alt:ident))?),+ ; )*) => {
-        impl DirectPeerPool {
-            $( $( impl_direct_pool_services!(@cap $cap $(($alt))?, $name, $ty); )+ )*
-        }
+    ($( $(#[$meta:meta])* $name:ident => $ty:path : $($cap:ident $(($alt:ident))?),+ ; )*) => {
+        $(
+            $(#[$meta])*
+            impl DirectPeerPool {
+                $( impl_direct_pool_services!(@cap $cap $(($alt))?, $name, $ty); )+
+            }
+        )*
     };
     (@cap direct, $name:ident, $ty:path) => {
         pub fn $name(&self, addr: SocketAddr, timeout: Duration) -> Result<$ty> {

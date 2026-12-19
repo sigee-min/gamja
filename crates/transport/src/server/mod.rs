@@ -1,61 +1,102 @@
 pub(crate) mod agent;
 pub(crate) mod auth;
-mod block;
 pub(crate) mod catalog;
 mod config;
 pub(crate) mod dispatch;
-mod files;
 pub(crate) mod limits;
 mod listener;
-mod objects;
 pub(crate) mod rbac;
 mod registry;
 pub(crate) mod routes;
 mod services;
-mod table;
 pub(crate) mod work;
 
 pub use crate::rpc::frame::QosTier;
 pub use config::{
-    BlockAdminPeer, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
-    MemoryReserve, ServerConfig,
+    ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, MemoryReserve, ServerConfig,
 };
 pub(crate) use config::{PeerConnection, ResponseBody, ServerState};
 pub(crate) use dispatch::{reply_error, response};
+macro_rules! or_reply {
+    ($expr:expr) => {
+        match $expr {
+            Ok(value) => value,
+            Err(error) => return crate::server::reply_error(error),
+        }
+    };
+}
+pub(super) use or_reply;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use listener::start_replication_server;
 pub use listener::{
-    PreboundListener, ServerHandle, start_block, start_block_tls, start_controller_tls,
-    start_multiplex, start_multiplex_tls, start_objects, start_objects_tls,
+    PreboundListener, ServerHandle, start_controller_tls, start_multiplex, start_multiplex_tls,
 };
-pub use rbac::{AuthMode, authorize_platform_table_peer};
+pub use rbac::AuthMode;
 pub use registry::{
     CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
     MAX_EXTENSION_PATH_LEN, MultiplexRouter, RpcServiceExtension,
 };
 pub use services::{
-    BlockServices, CatalogServices, ControlPlaneServices, DataPlaneServices, FilesAdmissionHook,
-    FilesDatasetResolver, FilesServices, MultiplexServices, MultiplexServicesBuilder,
-    ObjectScopeResolver, ObjectServices, ReplicationPlaneServices,
+    CatalogServices, ControlPlaneServices, DataPlaneServices, MultiplexServices,
+    MultiplexServicesBuilder, ReplicationPlaneServices,
 };
-pub use table::{TableServices, TableSplitPort};
+
+crate::cfg_items! {
+    feature = "block" => {
+        mod block;
+        pub use config::BlockAdminPeer;
+        pub use listener::{start_block, start_block_tls};
+        pub use services::BlockServices;
+    }
+    feature = "files" => {
+        mod files;
+        pub use services::{FilesAdmissionHook, FilesDatasetResolver, FilesServices};
+    }
+    feature = "object" => {
+        mod objects;
+        pub use listener::{start_objects, start_objects_tls};
+        pub use services::{ObjectScopeResolver, ObjectServices};
+    }
+    feature = "table" => {
+        mod table;
+        pub use rbac::authorize_platform_table_peer;
+        pub use table::{TableServices, TableSplitPort};
+    }
+}
+
+/// Read at most one valid ASCII header value, rejecting duplicates and non-ASCII bytes.
+pub(crate) fn single_header<'a>(
+    headers: &'a hyper::HeaderMap,
+    name: &str,
+    dup_msg: &'static str,
+    invalid_msg: &'static str,
+) -> model::Result<Option<&'a str>> {
+    let mut vals = headers.get_all(name).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(model::Error::InvalidArgument(dup_msg.into()));
+    }
+    first
+        .to_str()
+        .map(Some)
+        .map_err(|_| model::Error::InvalidArgument(invalid_msg.into()))
+}
 
 /// Extract and validate optional mTLS-propagated verified caller principal (`x-gamja-principal`).
 pub(crate) fn extract_caller_principal(
     headers: &hyper::HeaderMap,
 ) -> model::Result<Option<String>> {
-    let mut vals = headers.get_all(contracts::headers::PRINCIPAL).iter();
-    let Some(first) = vals.next() else {
+    let Some(raw) = single_header(
+        headers,
+        contracts::headers::PRINCIPAL,
+        "duplicate x-gamja-principal header",
+        "invalid x-gamja-principal header",
+    )?
+    else {
         return Ok(None);
     };
-    if vals.next().is_some() {
-        return Err(model::Error::InvalidArgument(
-            "duplicate x-gamja-principal header".into(),
-        ));
-    }
-    let raw = first
-        .to_str()
-        .map_err(|_| model::Error::InvalidArgument("invalid x-gamja-principal header".into()))?;
     contracts::shield::validate_caller_principal(raw)?;
     Ok(Some(raw.to_owned()))
 }

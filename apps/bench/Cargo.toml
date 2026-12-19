@@ -46,7 +46,7 @@ filesystem = { path = "../../crates/filesystem" }
 gamja-agent = { path = "../agent", features = ["test-support"] }
 gamja-controller = { path = "../controller", features = ["test-support"] }
 pki = { path = "../../crates/pki" }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["table"] }
 toml.workspace = true
 zeroize.workspace = true
 

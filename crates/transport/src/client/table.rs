@@ -29,6 +29,7 @@ pub struct TableClient {
 }
 
 impl TableClient {
+    #[cfg(feature = "object")]
     pub fn call_branch_table(
         &self,
         req: contracts::table::BranchTableRpcReqRef<'_>,

@@ -9,7 +9,7 @@ publish.workspace = true
 gateway-kit = { path = "../gateway-kit", features = ["http-mtls"] }
 contracts = { path = "../contracts", features = ["object", "table"] }
 model = { path = "../model" }
-streaming = { path = "../streaming", features = ["http"] }
+streaming = { path = "../streaming", features = ["http", "frames"] }
 async-trait.workspace = true
 bytes.workspace = true
 getrandom.workspace = true

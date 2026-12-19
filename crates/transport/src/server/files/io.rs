@@ -1,9 +1,7 @@
 //! Streaming file read (`/v1/files/read`) and write (`/v1/files/write`) RPC handlers.
 
 use crate::{
-    server::{
-        MemoryReserve, ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work,
-    },
+    server::{MemoryReserve, ResponseBody, ServerState, dispatch::RpcRequest, limits, work},
     wire::{self, Decoder, Encoder, files as files_wire},
 };
 use contracts::files::{FilesError, FilesPort, MAX_WRITE_GROUP_OPS, WriteOp};
@@ -73,25 +71,17 @@ pub(in crate::server) async fn read(
     lease: Option<Box<dyn Send + Sync>>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let principal = match crate::server::extract_caller_principal(request.headers()) {
-        Ok(p) => p,
-        Err(e) => return reply_error(e),
-    };
-    let permit = match work::admit_class(state, Class::Nfs, 4 * wire::FRAME_BYTES).await {
-        Ok(p) => p,
-        Err(e) => return reply_error(e),
-    };
-    let bytes = match limits::body(
-        request.into_body(),
-        wire::MAX_MESSAGE,
-        state.config.request_timeout,
-    )
-    .await
-    {
-        Ok(b) => b,
-        Err(e) => return reply_error(e),
-    };
-    let req = match (|| {
+    let principal = or_reply!(crate::server::extract_caller_principal(request.headers()));
+    let permit = or_reply!(work::admit_class(state, Class::Nfs, 4 * wire::FRAME_BYTES).await);
+    let bytes = or_reply!(
+        limits::body(
+            request.into_body(),
+            wire::MAX_MESSAGE,
+            state.config.request_timeout,
+        )
+        .await
+    );
+    let req = or_reply!((|| {
         let (cmd, mut d) = Decoder::request(&bytes)?;
         if cmd != files_wire::CMD_READ {
             return Err(Error::InvalidArgument("invalid files read command".into()));
@@ -104,10 +94,7 @@ pub(in crate::server) async fn read(
             return Err(Error::InvalidArgument("invalid files read range".into()));
         }
         Ok(req)
-    })() {
-        Ok(req) => req,
-        Err(e) => return reply_error(e),
-    };
+    })());
     let max_stream_bytes = req
         .length
         .saturating_add(files_wire::MAX_FILES_STREAM_ERROR_FRAME as u64 + 16)
@@ -133,10 +120,7 @@ pub(in crate::server) async fn write(
     lease: Option<Box<dyn Send + Sync>>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let principal = match crate::server::extract_caller_principal(request.headers()) {
-        Ok(p) => p,
-        Err(e) => return reply_error(e),
-    };
+    let principal = or_reply!(crate::server::extract_caller_principal(request.headers()));
     let max_stream = state.config.max_stream_bytes;
     let memory_reserve = state.config.memory_reserve.clone();
     work::upload_class(

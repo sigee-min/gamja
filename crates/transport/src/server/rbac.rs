@@ -112,6 +112,7 @@ fn peer_role_principal(role: PeerRole, node_id: &str) -> Result<Principal> {
 
 /// Enforce `PEER_POLICIES` `peer:PlatformTable{Read,Write}` authorization for `role`
 /// targeting `arn:gamja:platform-table:::service/<service>/<table>`.
+#[cfg(feature = "table")]
 pub fn authorize_platform_table_peer(
     role: PeerRole,
     service: contracts::table::PlatformService,
@@ -296,17 +297,12 @@ pub(crate) fn validate_object_scope(scope: &str) -> Result<()> {
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
-    let mut values = headers.get_all(name).iter();
-    let Some(first) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
-        return Err(Error::InvalidArgument("duplicate RPC scope header".into()));
-    }
-    let text = first
-        .to_str()
-        .map_err(|_| Error::InvalidArgument("non-ASCII RPC scope header".into()))?;
-    Ok(Some(text))
+    super::single_header(
+        headers,
+        name,
+        "duplicate RPC scope header",
+        "non-ASCII RPC scope header",
+    )
 }
 
 fn extract_object_scope(headers: &HeaderMap) -> Result<String> {

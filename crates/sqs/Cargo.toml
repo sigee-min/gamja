@@ -12,7 +12,7 @@ test-support = []
 contracts = { path = "../contracts", features = ["sqs", "table", "control"] }
 model = { path = "../model" }
 pki = { path = "../pki" }
-transport = { path = "../transport" }
+transport = { path = "../transport", features = ["sqs"] }
 volume = { path = "../volume" }
 blake3.workspace = true
 bytes.workspace = true

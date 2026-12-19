@@ -20,7 +20,6 @@ volume = { path = "../volume" }
 
 [dev-dependencies]
 allocation-counter.workspace = true
-transport = { path = "../transport" }
 placement = { path = "../placement" }
 replication = { path = "../replication" }
 serde_json.workspace = true

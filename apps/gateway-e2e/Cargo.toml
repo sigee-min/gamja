@@ -57,7 +57,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["full"] }
 url.workspace = true
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 xmltree.workspace = true

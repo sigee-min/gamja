@@ -12,6 +12,7 @@ mod wire;
 pub use bytes::Bytes;
 pub use config::{HostResolver, HttpClientConfig, HttpClientError, ResolveFuture, TlsMode};
 pub use egress::{EgressPolicy, MAX_EGRESS_REDIRECTS, RedirectMode, SafeEgressClient};
+#[cfg(feature = "public-client")]
 pub(crate) use execution::method_is_idempotent;
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 pub use request::HttpRequest;

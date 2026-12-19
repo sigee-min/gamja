@@ -16,7 +16,7 @@ model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }
 pool = { path = "../../crates/pool" }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["public-client", "table"] }
 volume = { path = "../../crates/volume" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -29,6 +29,7 @@ zstd = { workspace = true, features = ["rust-backend"] }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+transport = { path = "../../crates/transport", features = ["object"] }
 auth = { path = "../../crates/auth", features = ["test-support"] }
 xmltree.workspace = true
 http-body-util.workspace = true

@@ -4,8 +4,12 @@ mod multiplex;
 mod planes;
 
 pub use multiplex::{MultiplexServices, MultiplexServicesBuilder};
+#[cfg(feature = "block")]
+pub use planes::BlockServices;
 pub use planes::{
-    BlockServices, CatalogServices, ControlPlaneServices, DataPlaneServices, FilesAdmissionHook,
-    FilesDatasetResolver, FilesServices, ObjectScopeResolver, ObjectServices,
-    ReplicationPlaneServices,
+    CatalogServices, ControlPlaneServices, DataPlaneServices, ReplicationPlaneServices,
 };
+#[cfg(feature = "files")]
+pub use planes::{FilesAdmissionHook, FilesDatasetResolver, FilesServices};
+#[cfg(feature = "object")]
+pub use planes::{ObjectScopeResolver, ObjectServices};

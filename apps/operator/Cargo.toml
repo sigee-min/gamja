@@ -38,9 +38,10 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { workspace = true }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["public-client"] }
 
 [dev-dependencies]
+transport = { path = "../../crates/transport", features = ["rpc", "public-client"] }
 auth = { path = "../../crates/auth", features = ["test-support"] }
 gamja-agent = { path = "../agent" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }

@@ -19,12 +19,11 @@ s3 = [
     "dep:s3",
     "dep:serde_json",
     "dep:zeroize",
-    "contracts/object",
-    "contracts/control",
-    "contracts/table",
-    "contracts/sqs",
     "gateway-kit/sigv4",
     "gateway-kit/http-mtls",
+    "transport/object",
+    "transport/block",
+    "transport/sqs",
 ]
 sqs = [
     "dep:auth",
@@ -40,12 +39,10 @@ sqs = [
     "dep:url",
     "dep:xmltree",
     "contracts/object",
-    "contracts/sqs",
-    "contracts/table",
-    "contracts/control",
     "gateway-kit/sigv4",
     "gateway-kit/http-mtls",
     "streaming/http",
+    "transport/sqs",
 ]
 function = [
     "dep:async-trait",
@@ -59,13 +56,12 @@ function = [
     "dep:serde_json",
     "dep:streaming",
     "dep:tokio-util",
-    "contracts/object",
-    "contracts/table",
-    "contracts/control",
     "gateway-kit/sigv4",
     "gateway-kit/http-mtls",
     "streaming/http",
     "serde_json/raw_value",
+    "transport/object",
+    "transport/sqs",
 ]
 rdb = [
     "dep:auth",
@@ -86,13 +82,10 @@ rdb = [
     "dep:tokio-rustls",
     "dep:url",
     "dep:zeroize",
-    "contracts/object",
-    "contracts/rdb",
-    "contracts/table",
-    "contracts/control",
     "gateway-kit/sigv4",
     "gateway-kit/http-mtls",
     "streaming/http",
+    "transport/rdb",
 ]
 kvstore = [
     "dep:auth",
@@ -108,10 +101,9 @@ kvstore = [
     "dep:streaming",
     "dep:tokio-rustls",
     "dep:url",
-    "contracts/table",
-    "contracts/control",
     "gateway-kit/sigv4",
     "gateway-kit/http-mtls",
+    "transport/table",
 ]
 table = [
     "dep:auth",
@@ -126,12 +118,11 @@ table = [
     "dep:sha2",
     "dep:streaming",
     "dep:zeroize",
-    "contracts/object",
-    "contracts/table",
-    "contracts/control",
     "gateway-kit/sigv4",
     "gateway-kit/http-mtls",
     "streaming/http",
+    "transport/object",
+    "transport/block",
 ]
 nfs = [
     "dep:arc-swap",
@@ -139,8 +130,7 @@ nfs = [
     "dep:ipnet",
     "dep:nfs",
     "dep:parking_lot",
-    "contracts/files",
-    "contracts/control",
+    "transport/files",
 ]
 registry = [
     "dep:async-trait",
@@ -152,9 +142,9 @@ registry = [
     "dep:serde_json",
     "dep:url",
     "dep:zeroize",
-    "contracts/object",
     "gateway-kit/sigv4",
     "gateway-kit/http-mtls",
+    "transport/object",
 ]
 webdav = [
     "dep:auth",
@@ -170,9 +160,9 @@ webdav = [
     "dep:url",
     "dep:webdav",
     "dep:zeroize",
-    "contracts/files",
     "gateway-kit/authority",
     "gateway-kit/http-mtls",
+    "transport/files",
 ]
 
 [lib]
@@ -190,7 +180,7 @@ model = { path = "../../crates/model" }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "rt-multi-thread", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["rpc"] }
 
 # Optional protocol crates (activated strictly by their matching role feature).
 auth = { path = "../../crates/auth", optional = true }
@@ -227,6 +217,7 @@ xmltree = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+transport = { path = "../../crates/transport", features = ["full"] }
 async-trait.workspace = true
 auth = { path = "../../crates/auth", features = ["test-support"] }
 aws-sdk-dynamodbstreams.workspace = true

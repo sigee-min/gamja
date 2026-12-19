@@ -26,7 +26,7 @@ replication = { path = "../../crates/replication" }
 sqs = { path = "../../crates/sqs" }
 stack = { path = "../../crates/stack" }
 table = { path = "../../crates/table" }
-transport = { path = "../../crates/transport" }
+transport = { path = "../../crates/transport", features = ["full"] }
 volume = { path = "../../crates/volume" }
 blake3.workspace = true
 flate2.workspace = true

@@ -15,13 +15,20 @@ macro_rules! for_each_pool_service {
         $cb! {
             catalog_client      => crate::client::CatalogClient : primary, pooled(pooled_catalog);
             agent_client        => crate::client::AgentClient   : primary, pooled(pooled_agent), direct;
+            #[cfg(feature = "table")]
             table_client        => crate::client::TableClient   : primary, at(table_client_at), direct;
             slab_client         => crate::client::SlabClient    : direct;
+            #[cfg(feature = "sqs")]
             sqs_client          => crate::client::SqsRpcClient  : pooled_checked, at(sqs_client_at), direct;
+            #[cfg(feature = "rdb")]
             rdb_client          => crate::client::RdbPeerClient : pooled_checked, at(rdb_client_at), direct;
+            #[cfg(all(feature = "object", feature = "block"))]
             branch_client       => crate::BranchClient          : pooled_checked, direct;
+            #[cfg(feature = "object")]
             branch_table_client => crate::BranchTableClient     : pooled_checked, direct;
+            #[cfg(feature = "files")]
             projection_client   => crate::ProjectionClient      : pooled_checked, direct;
+            #[cfg(feature = "table")]
             autorag_client      => crate::AutoRagClient         : pooled_checked, direct;
             shield_client       => crate::ShieldClient          : pooled_checked, direct;
             live_events_client  => crate::LiveEventsClient      : pooled_checked;

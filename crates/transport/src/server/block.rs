@@ -95,11 +95,9 @@ pub(super) async fn admin(
         })
         .await;
     };
-    let (prepared, bytes) =
-        match work::prepare_message_class(request.into_body(), state, Class::Control).await {
-            Ok(message) => message,
-            Err(error) => return reply_error(error),
-        };
+    let (prepared, bytes) = super::or_reply!(
+        work::prepare_message_class(request.into_body(), state, Class::Control).await
+    );
     work::run_message_then(
         prepared,
         move || {
@@ -238,10 +236,7 @@ pub(super) async fn call(
     local: Option<[u8; 16]>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let writer = match writer(&request, local) {
-        Ok(writer) => writer,
-        Err(e) => return reply_error(e),
-    };
+    let writer = super::or_reply!(writer(&request, local));
     let maximum = owner
         .max_io_bytes()
         .min(block::WIRE_LIMIT)
@@ -301,11 +296,9 @@ pub(super) async fn call(
         let wake = checkpoint.filter(|_| owner.background_checkpoint_due());
         response.finish().map(|bytes| (bytes, wake))
     };
-    let (prepared, bytes) =
-        match work::prepare_message_class(request.into_body(), state, Class::Block).await {
-            Ok(message) => message,
-            Err(error) => return reply_error(error),
-        };
+    let (prepared, bytes) = super::or_reply!(
+        work::prepare_message_class(request.into_body(), state, Class::Block).await
+    );
     if let (Some(lane), Some(owner)) = (&state.block_ready, ready_owner) {
         match ready_sector(&bytes, writer, maximum) {
             Ok(Some(sector)) => {
@@ -343,24 +336,16 @@ pub(super) async fn read(
     local: Option<[u8; 16]>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let writer = match writer(&request, local) {
-        Ok(writer) => writer,
-        Err(e) => return reply_error(e),
-    };
-    let mut permit = match work::admit_class(state, Class::Block, 128).await {
-        Ok(permit) => permit,
-        Err(e) => return reply_error(e),
-    };
+    let writer = super::or_reply!(writer(&request, local));
+    let mut permit = super::or_reply!(work::admit_class(state, Class::Block, 128).await);
     // A read has only an authorization envelope, offset and count.
-    let bytes = match limits::body(request.into_body(), 128, state.config.request_timeout).await {
-        Ok(bytes) => bytes,
-        Err(e) => return reply_error(e),
-    };
+    let bytes =
+        super::or_reply!(limits::body(request.into_body(), 128, state.config.request_timeout).await);
     if let Some(trace) = &permit.trace {
         trace.set_operation(Operation::Read);
         trace.mark(Stage::BodyReady);
     }
-    let parsed = (|| {
+    let (access, offset, length) = super::or_reply!((|| {
         let (command, mut d) = Decoder::request(&bytes)?;
         if command != block::READ {
             return Err(Error::InvalidArgument("invalid block read command".into()));
@@ -375,11 +360,7 @@ pub(super) async fn read(
             .min(state.config.max_stream_bytes.min(usize::MAX as u64) as usize);
         block::bounds(offset, length, limit)?;
         Ok((access, offset, length))
-    })();
-    let (access, offset, length) = match parsed {
-        Ok(parsed) => parsed,
-        Err(e) => return reply_error(e),
-    };
+    })());
     // Each data frame contains at most the requested range, even when the
     // channel can hold two frames and the producer is constructing a third.
     let frame_payload = length.min(crate::wire::FRAME_BYTES);

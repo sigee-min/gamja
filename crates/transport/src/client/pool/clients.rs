@@ -1,11 +1,7 @@
 use super::{AgentEndpoint, AgentPool};
-use crate::{
-    client::{AgentClient, FilesClient, ObjectClient, PooledTableClient, TableClient},
-    control::ControllerClient,
-};
+use crate::client::AgentClient;
 use contracts::replication::ReplicaGroupId;
-use model::{DatasetId, Result};
-use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
+use model::Result;
 
 impl super::PoolState {
     fn ready_leader(&self, group: ReplicaGroupId) -> Option<&AgentEndpoint> {
@@ -83,14 +79,6 @@ impl AgentPool {
             .ok_or_else(|| model::Error::outcome_unknown("decision group unavailable"))
     }
 
-    pub fn files_client(&self, dataset: Option<DatasetId>) -> Result<FilesClient> {
-        let conn = match dataset {
-            Some(ds) => self.connection_for_key(&ds.0.to_be_bytes())?,
-            None => self.primary_connection()?,
-        };
-        Ok(FilesClient::from_connection(conn, dataset))
-    }
-
     /// Return keep-alive peer connections for every ready endpoint in the pool, keyed by `node_id`.
     pub(crate) fn all_ready_node_connections(
         &self,
@@ -117,21 +105,6 @@ impl AgentPool {
         Ok(AgentClient::from_connection(self.peer_connection(addr)?))
     }
 
-    pub fn branch_table_client_for_group(
-        &self,
-        group_id: ReplicaGroupId,
-    ) -> Result<crate::BranchTableClient> {
-        let ep = self.group_endpoint(group_id)?;
-        Ok(crate::BranchTableClient::from_connection(
-            self.peer_connection(ep.address)?,
-        ))
-    }
-
-    pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
-        let ep = self.group_endpoint(group_id)?;
-        self.table_client_at(ep.address)
-    }
-
     /// Resolve the ready leader endpoint for `group_id`, always failing closed when unmapped
     /// or not ready (never falling back to the primary endpoint, even when `group_leaders` is empty).
     pub fn require_group_endpoint(&self, group_id: ReplicaGroupId) -> Result<AgentEndpoint> {
@@ -142,89 +115,137 @@ impl AgentPool {
         })
     }
 
-    /// Resolve a [`TableClient`] for an authoritative partition `group_id`.
-    ///
-    /// Uses the lock-free `try_group_endpoint` fast path first; on a miss, refreshes cluster
-    /// topology via `controller` when present (failing closed if still unavailable) or falls
-    /// back to [`Self::table_client_for_group`] in direct/controller-less mode.
-    pub fn resolve_group_table_client(
-        &self,
-        controller: Option<&crate::control::ControllerClient>,
-        group_id: ReplicaGroupId,
-    ) -> Result<TableClient> {
-        if let Some(ep) = self.try_group_endpoint(group_id) {
-            return self.table_client_at(ep.address);
+}
+
+crate::cfg_items! {
+    feature = "files" => {
+        use crate::client::FilesClient;
+        use model::DatasetId;
+        impl AgentPool {
+            pub fn files_client(&self, dataset: Option<DatasetId>) -> Result<FilesClient> {
+                let conn = match dataset {
+                    Some(ds) => self.connection_for_key(&ds.0.to_be_bytes())?,
+                    None => self.primary_connection()?,
+                };
+                Ok(FilesClient::from_connection(conn, dataset))
+            }
+
+            /// Build a live hot-swapping [`FilesClient`] scoped to `dataset`.
+            pub fn pooled_files(&self, dataset: Option<DatasetId>) -> FilesClient {
+                FilesClient::from_pool(self.clone(), dataset)
+            }
         }
-        if let Some(ctrl) = controller {
-            return self
-                .pooled_table_with_controller(ctrl.clone())
-                .table_client_for_group(group_id);
+    }
+    feature = "object" => {
+        use crate::client::ObjectClient;
+        use std::num::NonZeroU64;
+        impl AgentPool {
+            pub fn branch_table_client_for_group(
+                &self,
+                group_id: ReplicaGroupId,
+            ) -> Result<crate::BranchTableClient> {
+                let ep = self.group_endpoint(group_id)?;
+                Ok(crate::BranchTableClient::from_connection(
+                    self.peer_connection(ep.address)?,
+                ))
+            }
+
+            /// Build a live hot-swapping [`ObjectClient`] bound to this pool.
+            pub fn pooled_objects(
+                &self,
+                epoch: Option<NonZeroU64>,
+                scope: Option<&str>,
+            ) -> Result<ObjectClient> {
+                ObjectClient::from_pool(self.clone(), epoch, scope)
+            }
         }
-        self.table_client_for_group(group_id)
     }
-
-    pub fn platform_table_client(&self) -> Result<TableClient> {
-        Ok(self.table_client()?.with_platform())
+    feature = "block" => {
+        impl AgentPool {
+            /// Build a pooled keep-alive [`crate::BlockAdminClient`] targeting `address` for `(shard, pool)`.
+            pub fn block_admin_client_at(
+                &self,
+                address: std::net::SocketAddr,
+                shard: contracts::routing::ShardId,
+                pool: [u8; 16],
+            ) -> Result<crate::BlockAdminClient> {
+                Ok(crate::BlockAdminClient::from_connection(
+                    self.peer_connection(address)?,
+                    shard,
+                    pool,
+                ))
+            }
+        }
     }
+    feature = "table" => {
+        use crate::{client::{PooledTableClient, TableClient}, control::ControllerClient};
+        use std::{net::SocketAddr, sync::Arc};
+        impl AgentPool {
+            pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
+                let ep = self.group_endpoint(group_id)?;
+                self.table_client_at(ep.address)
+            }
 
-    pub fn platform_table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
-        Ok(self.table_client_at(address)?.with_platform())
-    }
+            /// Resolve a [`TableClient`] for an authoritative partition `group_id`.
+            ///
+            /// Uses the lock-free `try_group_endpoint` fast path first; on a miss, refreshes cluster
+            /// topology via `controller` when present (failing closed if still unavailable) or falls
+            /// back to [`Self::table_client_for_group`] in direct/controller-less mode.
+            pub fn resolve_group_table_client(
+                &self,
+                controller: Option<&crate::control::ControllerClient>,
+                group_id: ReplicaGroupId,
+            ) -> Result<TableClient> {
+                if let Some(ep) = self.try_group_endpoint(group_id) {
+                    return self.table_client_at(ep.address);
+                }
+                if let Some(ctrl) = controller {
+                    return self
+                        .pooled_table_with_controller(ctrl.clone())
+                        .table_client_for_group(group_id);
+                }
+                self.table_client_for_group(group_id)
+            }
 
-    /// Build a pooled keep-alive [`crate::BlockAdminClient`] targeting `address` for `(shard, pool)`.
-    pub fn block_admin_client_at(
-        &self,
-        address: SocketAddr,
-        shard: contracts::routing::ShardId,
-        pool: [u8; 16],
-    ) -> Result<crate::BlockAdminClient> {
-        Ok(crate::BlockAdminClient::from_connection(
-            self.peer_connection(address)?,
-            shard,
-            pool,
-        ))
-    }
+            pub fn platform_table_client(&self) -> Result<TableClient> {
+                Ok(self.table_client()?.with_platform())
+            }
 
-    /// Build a live hot-swapping [`ObjectClient`] bound to this pool.
-    pub fn pooled_objects(
-        &self,
-        epoch: Option<NonZeroU64>,
-        scope: Option<&str>,
-    ) -> Result<ObjectClient> {
-        ObjectClient::from_pool(self.clone(), epoch, scope)
-    }
+            pub fn platform_table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
+                Ok(self.table_client_at(address)?.with_platform())
+            }
 
-    /// Build a live hot-swapping [`FilesClient`] scoped to `dataset`.
-    pub fn pooled_files(&self, dataset: Option<DatasetId>) -> FilesClient {
-        FilesClient::from_pool(self.clone(), dataset)
-    }
+            /// Build a partition-routed, directory-caching [`PooledTableClient`] bound to this pool.
+            pub fn pooled_table(&self) -> PooledTableClient {
+                PooledTableClient::new(self.clone(), None)
+            }
 
-    /// Build a partition-routed, directory-caching [`PooledTableClient`] bound to this pool.
-    pub fn pooled_table(&self) -> PooledTableClient {
-        PooledTableClient::new(self.clone(), None)
-    }
+            /// Build a partition-routed [`PooledTableClient`] backed by [`ControllerClient`] directory refreshes.
+            pub fn pooled_table_with_controller(&self, controller: ControllerClient) -> PooledTableClient {
+                PooledTableClient::new(self.clone(), Some(controller))
+            }
 
-    /// Build a partition-routed [`PooledTableClient`] backed by [`ControllerClient`] directory refreshes.
-    pub fn pooled_table_with_controller(&self, controller: ControllerClient) -> PooledTableClient {
-        PooledTableClient::new(self.clone(), Some(controller))
-    }
+            /// Build a partition-routed `QosTier::P0` platform [`PooledTableClient`] bound to `/v1/platform-table/rpc`.
+            pub fn pooled_platform_table(&self) -> PooledTableClient {
+                PooledTableClient::for_platform(self.clone(), None)
+            }
 
-    /// Build a partition-routed `QosTier::P0` platform [`PooledTableClient`] bound to `/v1/platform-table/rpc`.
-    pub fn pooled_platform_table(&self) -> PooledTableClient {
-        PooledTableClient::for_platform(self.clone(), None)
-    }
-
-    /// Build a cached [`contracts::table::PlatformTableClient`] over `/v1/platform-table/{rpc,ensure}`.
-    pub fn platform_tables(&self) -> contracts::table::PlatformTableClient {
-        contracts::table::PlatformTableClient::from_unified(Arc::new(self.pooled_platform_table()))
+            /// Build a cached [`contracts::table::PlatformTableClient`] over `/v1/platform-table/{rpc,ensure}`.
+            pub fn platform_tables(&self) -> contracts::table::PlatformTableClient {
+                contracts::table::PlatformTableClient::from_unified(Arc::new(self.pooled_platform_table()))
+            }
+        }
     }
 }
 
 macro_rules! impl_agent_pool_services {
-    ($( $name:ident => $ty:path : $($cap:ident $(($alt:ident))?),+ ; )*) => {
-        impl AgentPool {
-            $( $( impl_agent_pool_services!(@cap $cap $(($alt))?, $name, $ty); )+ )*
-        }
+    ($( $(#[$meta:meta])* $name:ident => $ty:path : $($cap:ident $(($alt:ident))?),+ ; )*) => {
+        $(
+            $(#[$meta])*
+            impl AgentPool {
+                $( impl_agent_pool_services!(@cap $cap $(($alt))?, $name, $ty); )+
+            }
+        )*
     };
     (@cap primary, $name:ident, $ty:path) => {
         pub fn $name(&self) -> Result<$ty> {

@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 //! Bounded synchronous producers with asynchronous or synchronous consumers.
 //! Payload buffers are recycled only after the last Bytes clone/slice is dropped.
+#[cfg(feature = "frames")]
 mod frame;
 #[cfg(feature = "http")]
 pub mod http;
 pub mod net;
+#[cfg_attr(not(feature = "frames"), allow(dead_code))]
 mod pool;
 mod reader;
 mod writer;
+#[cfg(feature = "frames")]
 pub use frame::{FrameWriter, ProducerCompletion};
 
 use model::{Error, Result};
@@ -17,6 +20,7 @@ pub use writer::Writer;
 
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 
+#[cfg_attr(not(feature = "frames"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PoolCapacityMode {
     Payload,
@@ -114,6 +118,7 @@ pub fn channel(
 }
 
 /// Sink credits only: native source owners account their actual allocations separately.
+#[cfg(feature = "frames")]
 pub fn frame_channel(
     config: Config,
     expected_bytes: u64,

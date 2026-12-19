@@ -98,7 +98,7 @@ pub mod sigv4;
 mod sql_value;
 #[cfg(feature = "table")]
 pub mod stream_admission;
-#[cfg(feature = "object")]
+#[cfg(any(feature = "object", feature = "async-admission"))]
 pub mod upload;
 #[cfg(feature = "control")]
 pub use shield::types as security_shield;

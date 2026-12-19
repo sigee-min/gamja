@@ -27,12 +27,8 @@ pub(in crate::server) async fn op(
         state,
         Class::S3,
         MAX_WIRE_FRAME_BYTES,
+        Some((role, crate::wire::table::PATH_OP)),
         move |st, services, bytes| {
-            if bytes.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes()) {
-                return st
-                    .services
-                    .publication(role, crate::wire::table::PATH_OP, bytes);
-            }
             let req = decode_rpc_request(bytes)?;
             reject_platform_managed_on_user_path(services, &req)?;
             exec_rpc_request(
@@ -57,6 +53,7 @@ pub(in crate::server) async fn admin(
         state,
         Class::Background,
         MAX_WIRE_FRAME_BYTES,
+        None,
         move |st, services, bytes| match decode_rpc_request(bytes)? {
             TableRpcRequest::CompactVectors(r) => {
                 run_compact_vectors(services, &r, Instant::now(), st.rpc_metrics.table())

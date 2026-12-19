@@ -33,7 +33,7 @@ pki = { path = "../pki", optional = true }
 streaming = { path = "../streaming", optional = true }
 tokio-rustls = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
-transport = { path = "../transport" }
+transport = { path = "../transport", features = ["rpc", "table"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
