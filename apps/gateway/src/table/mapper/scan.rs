@@ -7,7 +7,7 @@ use crate::table::{
     dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_key},
     error::{DynamoError, DynamoErrorMapper},
 };
-use contracts::table::{FilterExpr, PartitionRange, ScanReq, ScanResp, TableBranchContext};
+use contracts::table::{FilterExpr, ScanReq, ScanResp, TableBranchContext};
 use serde_json::Value;
 
 pub(super) fn handle_scan(
@@ -35,7 +35,7 @@ pub(super) fn handle_scan(
         .get("ExclusiveStartKey")
         .map(|v| decode_key(v, &schema.key_schema))
         .transpose()?;
-    let req = ScanReq {
+    let mut req = ScanReq {
         table_id: schema.id,
         index_name: opt_str(obj, &["IndexName"])?,
         filter,
@@ -67,7 +67,47 @@ pub(super) fn handle_scan(
             port.scan(&req)
                 .map_err(DynamoErrorMapper::from_model_error)?
         } else {
-            scan_multi_partition(req, &dir.partitions, executor)?
+            let start_idx = match &req.exclusive_start_key {
+                Some(k) => {
+                    let pk = k
+                        .encode_partition_key()
+                        .map_err(|e| DynamoError::validation(e.to_string()))?;
+                    let idx = dir
+                        .partitions
+                        .partition_point(|p| p.start_key.as_slice() <= pk.as_slice());
+                    if idx > 0 && dir.partitions[idx - 1].contains(&pk) {
+                        idx - 1
+                    } else {
+                        0
+                    }
+                }
+                None => 0,
+            };
+            let mut items = Vec::new();
+            let mut scanned_count = 0;
+            let mut last_evaluated_key = None;
+            for part in &dir.partitions[start_idx..] {
+                if req.limit == 0 {
+                    break;
+                }
+                let sub = executor
+                    .scan_port_for_partition(req.table_id, part.id)?
+                    .scan(&req)
+                    .map_err(DynamoErrorMapper::from_model_error)?;
+                req.exclusive_start_key = None;
+                req.limit = req.limit.saturating_sub(sub.scanned_count);
+                scanned_count += sub.scanned_count;
+                items.extend(sub.items);
+                if sub.last_evaluated_key.is_some() {
+                    last_evaluated_key = sub.last_evaluated_key;
+                    break;
+                }
+            }
+            ScanResp {
+                items,
+                last_evaluated_key,
+                scanned_count,
+            }
         }
     };
 
@@ -76,56 +116,4 @@ pub(super) fn handle_scan(
         .as_ref()
         .map(|k| Value::Object(encode_key(k, &schema.key_schema)));
     encode_item_page(&resp.items, resp.scanned_count, lek)
-}
-
-fn find_start_partition(partitions: &[PartitionRange], pk: &[u8]) -> usize {
-    let idx = partitions.partition_point(|p| p.start_key.as_slice() <= pk);
-    if idx > 0 && partitions[idx - 1].contains(pk) {
-        idx - 1
-    } else {
-        0
-    }
-}
-
-fn scan_multi_partition(
-    mut req: ScanReq,
-    partitions: &[PartitionRange],
-    executor: &dyn PartitionExecutor,
-) -> Result<ScanResp, DynamoError> {
-    let start_idx = match &req.exclusive_start_key {
-        Some(k) => {
-            let pk = k
-                .encode_partition_key()
-                .map_err(|e| DynamoError::validation(e.to_string()))?;
-            find_start_partition(partitions, &pk)
-        }
-        None => 0,
-    };
-    let mut items = Vec::new();
-    let mut scanned_count = 0;
-    let mut last_key = None;
-
-    for part in &partitions[start_idx..] {
-        if req.limit == 0 {
-            break;
-        }
-        let port = executor.scan_port_for_partition(req.table_id, part.id)?;
-        let sub = port
-            .scan(&req)
-            .map_err(DynamoErrorMapper::from_model_error)?;
-        req.exclusive_start_key = None;
-        req.limit = req.limit.saturating_sub(sub.scanned_count);
-        scanned_count += sub.scanned_count;
-        items.extend(sub.items);
-        if sub.last_evaluated_key.is_some() {
-            last_key = sub.last_evaluated_key;
-            break;
-        }
-    }
-
-    Ok(ScanResp {
-        items,
-        last_evaluated_key: last_key,
-        scanned_count,
-    })
 }

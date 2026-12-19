@@ -243,18 +243,8 @@ impl MicroStoreBranchRouter {
                 "fork generation and parent branch occupy different shards",
             ));
         }
-        self.create_on_shard(req, &owner, None)
-    }
-
-    fn create_on_shard(
-        &self,
-        req: &CreateBranchReq,
-        owner: &MicroStoreShard,
-        dataset: Option<DatasetId>,
-    ) -> Result<BranchRef> {
-        self.install_local(req, owner, None, |store, hold| {
-            let _admission = dataset.map(|id| self.catalog.enter(id)).transpose()?;
-            store.create_routed_branch(req, dataset, hold, || {
+        self.install_local(req, &owner, None, |store, hold| {
+            store.create_routed_branch(req, None, hold, || {
                 crate::runtime::rdb::branch_inventory(&self.router, store.store(), &req.branch_id)
             })
         })
@@ -466,7 +456,12 @@ impl MicroStoreBranchRouter {
             Some(parent) if !parent.is_main() => self.shard_for_branch(parent)?,
             _ => self.shard_for_scope(&req.scope)?,
         };
-        self.create_on_shard(req, &target_shard, dataset)
+        self.install_local(req, &target_shard, None, |store, hold| {
+            let _admission = dataset.map(|id| self.catalog.enter(id)).transpose()?;
+            store.create_routed_branch(req, dataset, hold, || {
+                crate::runtime::rdb::branch_inventory(&self.router, store.store(), &req.branch_id)
+            })
+        })
     }
 
     // Only diff can have a main source. Its target determines placement,

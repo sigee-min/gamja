@@ -288,6 +288,19 @@ impl LiveTableBackend {
     }
 }
 
+macro_rules! forward_branch_rpc {
+    ($($method:ident: $variant:ident($req_ty:ty) -> $resp_ty:ty),+ $(,)?) => {
+        $(
+            fn $method(&self, req: &$req_ty, ctx: &TableBranchContext) -> Result<$resp_ty, DynamoError> {
+                match self.call_branch_rpc(BranchTableRpcReqRef::$variant { req, ctx }, ctx)? {
+                    BranchTableRpcResp::$variant(r) => Ok(r),
+                    _ => Err(internal_err(concat!("unexpected branch ", stringify!($variant), " response"))),
+                }
+            }
+        )+
+    };
+}
+
 impl TableBranchPort for LiveTableBackend {
     fn get_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRef>, DynamoError> {
         self.lookup_branch(branch_id)
@@ -336,102 +349,15 @@ impl TableBranchPort for LiveTableBackend {
         Ok(schema)
     }
 
-    fn put_item_branch(
-        &self,
-        req: &PutItemReq,
-        ctx: &TableBranchContext,
-    ) -> Result<PutItemResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::PutItem { req, ctx }, ctx)? {
-            BranchTableRpcResp::PutItem(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch PutItem response")),
-        }
-    }
-
-    fn get_item_branch(
-        &self,
-        req: &GetItemReq,
-        ctx: &TableBranchContext,
-    ) -> Result<GetItemResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::GetItem { req, ctx }, ctx)? {
-            BranchTableRpcResp::GetItem(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch GetItem response")),
-        }
-    }
-
-    fn update_item_branch(
-        &self,
-        req: &UpdateItemReq,
-        ctx: &TableBranchContext,
-    ) -> Result<UpdateItemResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::UpdateItem { req, ctx }, ctx)? {
-            BranchTableRpcResp::UpdateItem(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch UpdateItem response")),
-        }
-    }
-
-    fn delete_item_branch(
-        &self,
-        req: &DeleteItemReq,
-        ctx: &TableBranchContext,
-    ) -> Result<DeleteItemResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::DeleteItem { req, ctx }, ctx)? {
-            BranchTableRpcResp::DeleteItem(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch DeleteItem response")),
-        }
-    }
-
-    fn query_branch(
-        &self,
-        req: &QueryReq,
-        ctx: &TableBranchContext,
-    ) -> Result<QueryResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::Query { req, ctx }, ctx)? {
-            BranchTableRpcResp::Query(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch Query response")),
-        }
-    }
-
-    fn scan_branch(
-        &self,
-        req: &ScanReq,
-        ctx: &TableBranchContext,
-    ) -> Result<ScanResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::Scan { req, ctx }, ctx)? {
-            BranchTableRpcResp::Scan(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch Scan response")),
-        }
-    }
-
-    fn vector_query_branch(
-        &self,
-        req: &VectorQueryReq,
-        ctx: &TableBranchContext,
-    ) -> Result<VectorQueryResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::VectorQuery { req, ctx }, ctx)? {
-            BranchTableRpcResp::VectorQuery(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch VectorQuery response")),
-        }
-    }
-
-    fn hybrid_query_branch(
-        &self,
-        req: &HybridQueryReq,
-        ctx: &TableBranchContext,
-    ) -> Result<HybridQueryResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::HybridQuery { req, ctx }, ctx)? {
-            BranchTableRpcResp::HybridQuery(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch HybridQuery response")),
-        }
-    }
-
-    fn multi_vector_query_branch(
-        &self,
-        req: &MultiVectorQueryReq,
-        ctx: &TableBranchContext,
-    ) -> Result<MultiVectorQueryResp, DynamoError> {
-        match self.call_branch_rpc(BranchTableRpcReqRef::MultiVectorQuery { req, ctx }, ctx)? {
-            BranchTableRpcResp::MultiVectorQuery(r) => Ok(r),
-            _ => Err(internal_err("unexpected branch MultiVectorQuery response")),
-        }
+    forward_branch_rpc! {
+        put_item_branch: PutItem(PutItemReq) -> PutItemResp,
+        get_item_branch: GetItem(GetItemReq) -> GetItemResp,
+        update_item_branch: UpdateItem(UpdateItemReq) -> UpdateItemResp,
+        delete_item_branch: DeleteItem(DeleteItemReq) -> DeleteItemResp,
+        query_branch: Query(QueryReq) -> QueryResp,
+        scan_branch: Scan(ScanReq) -> ScanResp,
+        vector_query_branch: VectorQuery(VectorQueryReq) -> VectorQueryResp,
+        hybrid_query_branch: HybridQuery(HybridQueryReq) -> HybridQueryResp,
+        multi_vector_query_branch: MultiVectorQuery(MultiVectorQueryReq) -> MultiVectorQueryResp,
     }
 }

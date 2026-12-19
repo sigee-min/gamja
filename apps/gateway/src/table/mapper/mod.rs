@@ -168,9 +168,85 @@ impl TargetSpec {
         match self.table_scope {
             TableScope::None => Ok(Vec::new()),
             TableScope::SingleTableName => Ok(vec![require_table_name(body)?]),
-            TableScope::RequestItems => extract_request_items_tables(body),
-            TableScope::TransactGetItems => extract_transact_get_tables(body),
-            TableScope::TransactWriteItems => extract_transact_write_tables(body),
+            TableScope::RequestItems => {
+                let req_items = as_obj(body, "Batch")?
+                    .get("RequestItems")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| DynamoError::validation("request requires RequestItems"))?;
+                if req_items.is_empty() {
+                    return Err(DynamoError::validation("RequestItems must not be empty"));
+                }
+                let mut tables = Vec::with_capacity(req_items.len());
+                for table in req_items.keys() {
+                    if table.trim().is_empty() {
+                        return Err(DynamoError::validation(
+                            "RequestItems contains empty TableName",
+                        ));
+                    }
+                    tables.push(table.as_str());
+                }
+                Ok(tables)
+            }
+            TableScope::TransactGetItems | TableScope::TransactWriteItems => {
+                let is_get = self.table_scope == TableScope::TransactGetItems;
+                let op = if is_get {
+                    "TransactGetItems"
+                } else {
+                    "TransactWriteItems"
+                };
+                let items = as_obj(body, op)?
+                    .get("TransactItems")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        DynamoError::validation(format!("{op} requires TransactItems"))
+                    })?;
+                if items.is_empty() {
+                    return Err(DynamoError::validation(format!(
+                        "{op} requires at least 1 item"
+                    )));
+                }
+                let mut tables = Vec::new();
+                for entry in items {
+                    let entry_obj = entry
+                        .as_object()
+                        .ok_or_else(|| DynamoError::validation("TransactItem must be an object"))?;
+                    if entry_obj.len() != 1 {
+                        return Err(DynamoError::validation(if is_get {
+                            "TransactGetItem must contain only the Get operation"
+                        } else {
+                            "TransactItem must contain exactly one operation"
+                        }));
+                    }
+                    let inner_obj = if is_get {
+                        entry_obj
+                            .get("Get")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| {
+                                DynamoError::validation("TransactGetItem requires a Get object")
+                            })?
+                    } else {
+                        entry_obj
+                            .values()
+                            .next()
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| {
+                                DynamoError::validation("TransactItem operation must be an object")
+                            })?
+                    };
+                    let table = require_non_empty_table_field(
+                        inner_obj,
+                        if is_get {
+                            "TransactGet Get requires TableName"
+                        } else {
+                            "TransactItem requires TableName"
+                        },
+                    )?;
+                    if !tables.contains(&table) {
+                        tables.push(table);
+                    }
+                }
+                Ok(tables)
+            }
         }
     }
 
@@ -503,87 +579,6 @@ fn require_non_empty_table_field<'a>(
         .and_then(Value::as_str)
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| DynamoError::validation(msg))
-}
-
-fn extract_request_items_tables(body: &Value) -> Result<Vec<&str>, DynamoError> {
-    let obj = as_obj(body, "Batch")?;
-    let req_items = obj
-        .get("RequestItems")
-        .and_then(Value::as_object)
-        .ok_or_else(|| DynamoError::validation("request requires RequestItems"))?;
-    if req_items.is_empty() {
-        return Err(DynamoError::validation("RequestItems must not be empty"));
-    }
-    let mut tables = Vec::with_capacity(req_items.len());
-    for table in req_items.keys() {
-        if table.trim().is_empty() {
-            return Err(DynamoError::validation(
-                "RequestItems contains empty TableName",
-            ));
-        }
-        tables.push(table.as_str());
-    }
-    Ok(tables)
-}
-
-fn extract_transact_get_tables(body: &Value) -> Result<Vec<&str>, DynamoError> {
-    extract_transact_tables(body, "TransactGetItems", |entry_obj| {
-        if entry_obj.len() != 1 {
-            return Err(DynamoError::validation(
-                "TransactGetItem must contain only the Get operation",
-            ));
-        }
-        let get_obj = entry_obj
-            .get("Get")
-            .and_then(Value::as_object)
-            .ok_or_else(|| DynamoError::validation("TransactGetItem requires a Get object"))?;
-        require_non_empty_table_field(get_obj, "TransactGet Get requires TableName")
-    })
-}
-
-fn extract_transact_write_tables(body: &Value) -> Result<Vec<&str>, DynamoError> {
-    extract_transact_tables(body, "TransactWriteItems", |entry_obj| {
-        if entry_obj.len() != 1 {
-            return Err(DynamoError::validation(
-                "TransactItem must contain exactly one operation",
-            ));
-        }
-        let (_, inner) = entry_obj.iter().next().ok_or_else(|| {
-            DynamoError::validation("TransactItem must contain exactly one operation")
-        })?;
-        let inner_obj = inner
-            .as_object()
-            .ok_or_else(|| DynamoError::validation("TransactItem operation must be an object"))?;
-        require_non_empty_table_field(inner_obj, "TransactItem requires TableName")
-    })
-}
-
-fn extract_transact_tables<'a>(
-    body: &'a Value,
-    op: &str,
-    extract_entry: impl Fn(&'a Map<String, Value>) -> Result<&'a str, DynamoError>,
-) -> Result<Vec<&'a str>, DynamoError> {
-    let obj = as_obj(body, op)?;
-    let items = obj
-        .get("TransactItems")
-        .and_then(Value::as_array)
-        .ok_or_else(|| DynamoError::validation(format!("{op} requires TransactItems")))?;
-    if items.is_empty() {
-        return Err(DynamoError::validation(format!(
-            "{op} requires at least 1 item"
-        )));
-    }
-    let mut tables = Vec::new();
-    for entry in items {
-        let entry_obj = entry
-            .as_object()
-            .ok_or_else(|| DynamoError::validation("TransactItem must be an object"))?;
-        let table = extract_entry(entry_obj)?;
-        if !tables.contains(&table) {
-            tables.push(table);
-        }
-    }
-    Ok(tables)
 }
 
 pub(crate) fn as_obj<'a>(body: &'a Value, op: &str) -> Result<&'a Map<String, Value>, DynamoError> {

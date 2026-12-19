@@ -22,17 +22,11 @@ pub(in crate::store) const OPS_WORM_LOCK_PREFIX: &[u8] = WORM_LOCK_PREFIX;
 pub(in crate::store) const OPS_QUARANTINE_PREFIX: &[u8] = b"\x82quarantine/";
 
 pub(in crate::store) fn worm_lock_ops_key(lock_id: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(OPS_WORM_LOCK_PREFIX.len() + lock_id.len());
-    key.extend_from_slice(OPS_WORM_LOCK_PREFIX);
-    key.extend_from_slice(lock_id.as_bytes());
-    key
+    [OPS_WORM_LOCK_PREFIX, lock_id.as_bytes()].concat()
 }
 
 pub(in crate::store) fn quarantine_ops_key(principal_id: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(OPS_QUARANTINE_PREFIX.len() + principal_id.len());
-    key.extend_from_slice(OPS_QUARANTINE_PREFIX);
-    key.extend_from_slice(principal_id.as_bytes());
-    key
+    [OPS_QUARANTINE_PREFIX, principal_id.as_bytes()].concat()
 }
 
 fn finalize_shield_tx(

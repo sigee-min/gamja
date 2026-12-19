@@ -2,88 +2,71 @@
 use super::*;
 
 pub(in crate::catalog::stack_branch) fn encode_checkpoint(row: &StackRow, row_etag: u64) -> Item {
-    let stack = &row.stack;
-    let mut item = Item::new();
-    if let Some(owner) = &stack.owner {
-        item.insert(QUALIFIED_OWNER.into(), AttributeValue::S(owner.encode()));
+    let s = &row.stack;
+    let mut item = Item::from([
+        (
+            attrs::PK.into(),
+            AttributeValue::S(branch_stack_pk(&s.account, &s.name)),
+        ),
+        (attrs::ACCOUNT.into(), AttributeValue::S(s.account.clone())),
+        (attrs::STACK_NAME.into(), AttributeValue::S(s.name.clone())),
+        (
+            attrs::STACK_ID.into(),
+            AttributeValue::S(s.stack_id.clone()),
+        ),
+        (attrs::REGION.into(), AttributeValue::S(s.region.clone())),
+        (
+            attrs::AS_OF_MS.into(),
+            AttributeValue::N(s.as_of_ms.to_string()),
+        ),
+        (
+            attrs::STATE.into(),
+            AttributeValue::S(s.state.as_str().into()),
+        ),
+        (attrs::STEP.into(), AttributeValue::N(s.step.to_string())),
+        (
+            attrs::CREATED_AT_MS.into(),
+            AttributeValue::N(s.created_at_ms.to_string()),
+        ),
+        (
+            attrs::UPDATED_AT_MS.into(),
+            AttributeValue::N(s.updated_at_ms.to_string()),
+        ),
+        (
+            attrs::ROW_ETAG.into(),
+            AttributeValue::N(row_etag.to_string()),
+        ),
+        (
+            attrs::LEASE_EPOCH.into(),
+            AttributeValue::N(row.lease_epoch.to_string()),
+        ),
+        (
+            attrs::OWNER_PRINCIPAL.into(),
+            AttributeValue::S(s.owner_principal.clone()),
+        ),
+        (
+            attrs::ANCHORED_COUNT.into(),
+            AttributeValue::N(row.anchored_count.to_string()),
+        ),
+        (
+            attrs::CUTS_PUBLISHED.into(),
+            AttributeValue::Bool(row.cuts_published),
+        ),
+    ]);
+    for (k, v) in [
+        (QUALIFIED_OWNER, s.owner.as_ref().map(|o| o.encode())),
+        (attrs::CREATION_TOKEN, row.creation_token.clone()),
+        ("point_reader", row.reader.clone()),
+        ("point_stack", row.source.as_ref().map(|(n, _)| n.clone())),
+        ("point_id", row.source.as_ref().map(|(_, id)| id.clone())),
+        ("operation", row.operation.clone()),
+        (attrs::ERROR, s.error.clone()),
+    ] {
+        if let Some(val) = v {
+            item.insert(k.into(), AttributeValue::S(val));
+        }
     }
-    item.insert(
-        attrs::PK.to_owned(),
-        AttributeValue::S(branch_stack_pk(&stack.account, &stack.name)),
-    );
-    item.insert(
-        attrs::ACCOUNT.to_owned(),
-        AttributeValue::S(stack.account.clone()),
-    );
-    item.insert(
-        attrs::STACK_NAME.to_owned(),
-        AttributeValue::S(stack.name.clone()),
-    );
-    item.insert(
-        attrs::STACK_ID.to_owned(),
-        AttributeValue::S(stack.stack_id.clone()),
-    );
-    item.insert(
-        attrs::REGION.to_owned(),
-        AttributeValue::S(stack.region.clone()),
-    );
-    item.insert(
-        attrs::AS_OF_MS.to_owned(),
-        AttributeValue::N(stack.as_of_ms.to_string()),
-    );
-    item.insert(
-        attrs::STATE.to_owned(),
-        AttributeValue::S(stack.state.as_str().to_owned()),
-    );
-    item.insert(
-        attrs::STEP.to_owned(),
-        AttributeValue::N(stack.step.to_string()),
-    );
-    item.insert(
-        attrs::CREATED_AT_MS.to_owned(),
-        AttributeValue::N(stack.created_at_ms.to_string()),
-    );
-    item.insert(
-        attrs::UPDATED_AT_MS.to_owned(),
-        AttributeValue::N(stack.updated_at_ms.to_string()),
-    );
-    item.insert(
-        attrs::ROW_ETAG.to_owned(),
-        AttributeValue::N(row_etag.to_string()),
-    );
-    item.insert(
-        attrs::LEASE_EPOCH.to_owned(),
-        AttributeValue::N(row.lease_epoch.to_string()),
-    );
-    item.insert(
-        attrs::OWNER_PRINCIPAL.to_owned(),
-        AttributeValue::S(stack.owner_principal.clone()),
-    );
-    item.insert(
-        attrs::ANCHORED_COUNT.into(),
-        AttributeValue::N(row.anchored_count.to_string()),
-    );
-    item.insert(
-        attrs::CUTS_PUBLISHED.into(),
-        AttributeValue::Bool(row.cuts_published),
-    );
-    if let Some(token) = &row.creation_token {
-        item.insert(
-            attrs::CREATION_TOKEN.to_owned(),
-            AttributeValue::S(token.clone()),
-        );
-    }
-    if let Some(reader) = &row.reader {
-        item.insert("point_reader".into(), AttributeValue::S(reader.clone()));
-    }
-    if let Some((name, id)) = &row.source {
-        item.insert("point_stack".into(), AttributeValue::S(name.clone()));
-        item.insert("point_id".into(), AttributeValue::S(id.clone()));
-    }
-    if let Some(op) = &row.operation {
-        item.insert("operation".into(), AttributeValue::S(op.clone()));
-    }
-    for (i, m) in stack
+    for (i, m) in s
         .members
         .iter()
         .enumerate()
@@ -93,9 +76,6 @@ pub(in crate::catalog::stack_branch) fn encode_checkpoint(row: &StackRow, row_et
             format!("sql_seq_{i}"),
             AttributeValue::N(m.base_generation.to_string()),
         );
-    }
-    if let Some(err) = &stack.error {
-        item.insert(attrs::ERROR.to_owned(), AttributeValue::S(err.clone()));
     }
     item
 }

@@ -16,14 +16,6 @@ use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 pub(in crate::store) const OPS_SCRUB_IOPS_PREFIX: &[u8] = b"\x82scrub_iops/";
 pub(in crate::store) const OPS_REBALANCE_THROTTLE_PREFIX: &[u8] = b"\x82rebal_mbps/";
 
-fn scrub_iops_ops_key(target_node_id: &str) -> Vec<u8> {
-    [OPS_SCRUB_IOPS_PREFIX, target_node_id.as_bytes()].concat()
-}
-
-fn rebalance_throttle_ops_key(target: &str) -> Vec<u8> {
-    [OPS_REBALANCE_THROTTLE_PREFIX, target.as_bytes()].concat()
-}
-
 pub(in crate::store) fn apply_record_outbox_event(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -52,7 +44,7 @@ pub(in crate::store) fn apply_set_scrub_iops(
     audit: AuditInput,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let key = scrub_iops_ops_key(&config.target_node_id);
+    let key = [OPS_SCRUB_IOPS_PREFIX, config.target_node_id.as_bytes()].concat();
     SCRUB_IOPS_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;
     drop(tbl);
 
@@ -91,7 +83,7 @@ pub(in crate::store) fn apply_set_rebalance_throttle(
     audit: AuditInput,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let key = rebalance_throttle_ops_key(&config.target);
+    let key = [OPS_REBALANCE_THROTTLE_PREFIX, config.target.as_bytes()].concat();
     REBALANCE_THROTTLE_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;
     drop(tbl);
 
