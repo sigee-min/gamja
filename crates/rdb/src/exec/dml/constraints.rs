@@ -148,13 +148,19 @@ pub(crate) fn bind_foreign_key(
     missing_col_err: impl Fn(String) -> RdbError,
     invalid_def_err: impl Fn(String) -> RdbError,
 ) -> RdbResult<BoundForeignKey> {
-    let target_tbl = catalog
-        .get_table(db_id, ref_schema, ref_table)?
-        .ok_or_else(|| {
-            missing_parent_err(format!(
-                "referenced table \"{ref_schema}.{ref_table}\" does not exist"
-            ))
-        })?;
+    let target_tbl = if ref_schema.eq_ignore_ascii_case(&child_tbl.schema_name)
+        && ref_table.eq_ignore_ascii_case(&child_tbl.name)
+    {
+        child_tbl.clone()
+    } else {
+        catalog
+            .get_table(db_id, ref_schema, ref_table)?
+            .ok_or_else(|| {
+                missing_parent_err(format!(
+                    "referenced table \"{ref_schema}.{ref_table}\" does not exist"
+                ))
+            })?
+    };
     let (child_indices, ref_indices) = resolve_fk_column_indices(
         child_tbl,
         &target_tbl,
