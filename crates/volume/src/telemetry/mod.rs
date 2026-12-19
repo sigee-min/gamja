@@ -1,7 +1,9 @@
 //! Constant-space Store-operation counters. Histogram buckets are nanosecond upper bounds.
+use contracts::storage_telemetry::IoTelemetryCounters;
 use model::ShardedCounter;
 use model::histogram::latency_bucket_index;
 use std::{
+    ops::Deref,
     sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -26,12 +28,13 @@ impl Default for Metrics {
 #[derive(Clone, Debug)]
 pub struct Counters {
     pub commit: CommitCounters,
-    pub reads: u64,
-    pub writes: u64,
-    pub read_bytes: u64,
-    pub write_bytes: u64,
-    pub errors: u64,
-    pub latency: [u64; 64],
+    pub io: IoTelemetryCounters,
+}
+impl Deref for Counters {
+    type Target = IoTelemetryCounters;
+    fn deref(&self) -> &Self::Target {
+        &self.io
+    }
 }
 impl Metrics {
     pub(crate) fn with_commit(commit: Arc<CommitMetrics>) -> Self {
@@ -75,12 +78,14 @@ impl Metrics {
     pub fn counters(&self) -> Counters {
         Counters {
             commit: self.commit.counters(),
-            reads: self.reads.get(),
-            writes: self.writes.get(),
-            read_bytes: self.read_bytes.get(),
-            write_bytes: self.write_bytes.get(),
-            errors: self.errors.get(),
-            latency: std::array::from_fn(|i| self.latency[i].load(Ordering::Relaxed)),
+            io: IoTelemetryCounters {
+                reads: self.reads.get(),
+                writes: self.writes.get(),
+                read_bytes: self.read_bytes.get(),
+                write_bytes: self.write_bytes.get(),
+                errors: self.errors.get(),
+                latency: std::array::from_fn(|i| self.latency[i].load(Ordering::Relaxed)),
+            },
         }
     }
 }

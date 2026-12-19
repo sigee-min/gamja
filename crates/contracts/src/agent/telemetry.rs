@@ -1,8 +1,9 @@
 //! Agent node lifecycle state, heartbeat status, and read-only telemetry DTOs.
 
+pub use crate::storage_telemetry::{IoTelemetryCounters, StoreActivity};
 use crate::{
     binary_serde::skip_none_in_human_readable as skip_none,
-    ops::telemetry::{TableTelemetrySummary, latency_histogram_serde},
+    ops::telemetry::TableTelemetrySummary,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus},
 };
 use serde::{Deserialize, Serialize};
@@ -133,44 +134,6 @@ impl IoCounterEpoch {
         getrandom::fill(&mut bytes).map_err(model::Error::backend)?;
         Ok(Self(bytes))
     }
-}
-
-/// Constant-space store I/O counters and power-of-two nanosecond latency histogram.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IoTelemetryCounters {
-    pub reads: u64,
-    pub writes: u64,
-    pub read_bytes: u64,
-    pub write_bytes: u64,
-    pub errors: u64,
-    #[serde(with = "latency_histogram_serde")]
-    pub latency: [u64; 64],
-}
-
-impl Default for IoTelemetryCounters {
-    fn default() -> Self {
-        Self {
-            reads: 0,
-            writes: 0,
-            read_bytes: 0,
-            write_bytes: 0,
-            errors: 0,
-            latency: [0; 64],
-        }
-    }
-}
-
-/// Live store concurrency and drain state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoreActivity {
-    pub transactions: usize,
-    pub journal_appends: usize,
-    pub journal_waiters: usize,
-    pub read_views: usize,
-    pub write_waiters: usize,
-    pub draining: bool,
 }
 
 /// Bounded per-device geometry and health snapshot reported by an agent.

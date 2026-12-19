@@ -104,6 +104,7 @@ pub mod ssrf;
 #[cfg(feature = "table")]
 pub mod stack_rpc;
 pub mod storage;
+pub mod storage_telemetry;
 #[cfg(feature = "table")]
 pub mod table;
 #[cfg(any(test, feature = "test-support"))]
