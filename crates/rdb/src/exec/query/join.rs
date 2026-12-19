@@ -9,15 +9,15 @@ use crate::{
         table_eval_columns,
     },
     expr::{
-        EvalContext, EvalRow,
+        EvalContext,
         cast::{cast_value, compare_values},
-        eval_expr, is_truthy,
+        eval_expr_joined, is_truthy,
     },
     sql::ast::{Expr, JoinClause, JoinKind},
     storage::keys::encode_order_key,
 };
-use contracts::rdb::{RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
-use std::cmp::Ordering;
+use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbValue};
+use std::{cmp::Ordering, iter::repeat_n};
 
 pub(super) struct JoinEvalCtx<'a> {
     pub(super) session: &'a crate::exec::transaction::StatementSession<'a>,
@@ -61,33 +61,35 @@ impl RdbEngine {
             return Ok(None);
         };
 
-        let root_db_id = sctx.db.parent_db_id.unwrap_or(sctx.db.db_id);
         let as_of = resolve_as_of_clause(
             tref.as_of_system_time.as_ref(),
             sctx.session,
             sctx.params,
             &self.config.region,
         )?;
-        let rhs_cols = table_eval_columns(&rhs_tbl, Some(rhs_alias));
-        let rhs_types: Vec<RdbColumnType> =
-            rhs_tbl.columns.iter().map(|c| c.col_type.clone()).collect();
         let mut columns = lhs.columns.clone();
-        columns.extend(rhs_cols);
+        columns.extend(table_eval_columns(&rhs_tbl, Some(rhs_alias)));
         let mut col_types = lhs.col_types.clone();
-        col_types.extend(rhs_types);
+        col_types.extend(rhs_tbl.columns.iter().map(|c| c.col_type.clone()));
 
-        let mut out_rows = Vec::new();
-        let mut used_bytes = 0usize;
+        let mut jctx = JoinEvalCtx {
+            session: sctx.session,
+            params: sctx.params,
+            region: &self.config.region,
+            max_query_bytes: self.config.max_query_bytes,
+            outbox,
+        };
+        let mut out = BoundedRows::new(jctx.max_query_bytes);
         for lrow in &lhs.rows {
-            sctx.session.check_timeout()?;
+            jctx.session.check_timeout()?;
             let mut any_match = false;
             if let Some(plan) = build_join_row_plan(&lookup, lrow) {
                 let (matches, _) = self.execute_access_plan(
                     &plan,
                     &PlanExecSpec {
-                        tx_id: sctx.session.tx_id,
+                        tx_id: jctx.session.tx_id,
                         db: sctx.db,
-                        root_db_id,
+                        root_db_id: sctx.db.parent_db_id.unwrap_or(sctx.db.db_id),
                         tbl: &rhs_tbl,
                         alias: Some(rhs_alias),
                         as_of,
@@ -95,60 +97,27 @@ impl RdbEngine {
                         skip_offset: 0,
                         take_limit: None,
                         stream_cap: None,
-                        session: sctx.session,
-                        params: sctx.params,
+                        session: jctx.session,
+                        params: jctx.params,
                     },
-                    outbox,
+                    jctx.outbox,
                 )?;
                 for (_, _, rrow) in matches {
-                    sctx.session.check_timeout()?;
-                    let mut combined = lrow.clone();
-                    combined.extend(rrow);
-                    let matched = match join.on.as_ref() {
-                        Some(pred) => {
-                            let erow = EvalRow {
-                                columns: &columns,
-                                values: &combined,
-                            };
-                            let mut ctx = EvalContext {
-                                session: sctx.session,
-                                params: sctx.params,
-                                region: &self.config.region,
-                                outbox,
-                            };
-                            is_truthy(&eval_expr(pred, &erow, &mut ctx)?)
-                        }
-                        None => true,
-                    };
-                    if matched {
+                    jctx.session.check_timeout()?;
+                    if eval_join_on(join.on.as_ref(), &columns, lrow, &rrow, &mut jctx)? {
                         any_match = true;
-                        push_bounded_row(
-                            &mut out_rows,
-                            &mut used_bytes,
-                            self.config.max_query_bytes,
-                            combined,
-                        )?;
+                        out.push(lrow.iter().cloned(), rrow)?;
                     }
                 }
             }
             if !any_match && join.kind == JoinKind::Left {
-                let mut combined = lrow.clone();
-                combined.extend(vec![RdbValue::Null; rhs_tbl.columns.len()]);
-                push_bounded_row(
-                    &mut out_rows,
-                    &mut used_bytes,
-                    self.config.max_query_bytes,
-                    combined,
+                out.push(
+                    lrow.iter().cloned(),
+                    repeat_n(RdbValue::Null, rhs_tbl.columns.len()),
                 )?;
             }
         }
-        let row_keys = vec![None; out_rows.len()];
-        Ok(Some(MaterializedRelation {
-            columns,
-            col_types,
-            row_keys,
-            rows: out_rows,
-        }))
+        Ok(Some(out.finish(columns, col_types)))
     }
 }
 
@@ -159,137 +128,141 @@ pub(super) fn apply_join(
     on: Option<&Expr>,
     jctx: &mut JoinEvalCtx<'_>,
 ) -> RdbResult<MaterializedRelation> {
-    let mut columns = lhs.columns.clone();
-    columns.extend(rhs.columns.iter().cloned());
-    let mut col_types = lhs.col_types.clone();
-    col_types.extend(rhs.col_types.iter().cloned());
+    let (lhs_cols_len, rhs_cols_len) = (lhs.columns.len(), rhs.columns.len());
+    let (mut columns, mut col_types) = (lhs.columns, lhs.col_types);
+    columns.extend(rhs.columns);
+    col_types.extend(rhs.col_types);
 
-    let mut out_rows = Vec::new();
-    let mut used_bytes = 0usize;
-    let mut rhs_matched = vec![false; rhs.rows.len()];
+    let mut out = BoundedRows::new(jctx.max_query_bytes);
+    let mut rhs_matched = (kind == JoinKind::Right).then(|| vec![false; rhs.rows.len()]);
 
     for lrow in &lhs.rows {
         jctx.session.check_timeout()?;
         let mut any_match = false;
         for (ri, rrow) in rhs.rows.iter().enumerate() {
             jctx.session.check_timeout()?;
-            let mut combined = lrow.clone();
-            combined.extend(rrow.iter().cloned());
-            let matched = match on {
-                Some(pred) => {
-                    let erow = EvalRow {
-                        columns: &columns,
-                        values: &combined,
-                    };
-                    let mut ctx = EvalContext {
-                        session: jctx.session,
-                        params: jctx.params,
-                        region: jctx.region,
-                        outbox: jctx.outbox,
-                    };
-                    is_truthy(&eval_expr(pred, &erow, &mut ctx)?)
-                }
-                None => true,
-            };
-            if matched {
+            if eval_join_on(on, &columns, lrow, rrow, jctx)? {
                 any_match = true;
-                rhs_matched[ri] = true;
-                push_bounded_row(
-                    &mut out_rows,
-                    &mut used_bytes,
-                    jctx.max_query_bytes,
-                    combined,
-                )?;
+                if let Some(rm) = rhs_matched.as_mut() {
+                    rm[ri] = true;
+                }
+                out.push(lrow.iter().cloned(), rrow.iter().cloned())?;
             }
         }
         if !any_match && kind == JoinKind::Left {
-            let mut combined = lrow.clone();
-            combined.extend(vec![RdbValue::Null; rhs.columns.len()]);
-            push_bounded_row(
-                &mut out_rows,
-                &mut used_bytes,
-                jctx.max_query_bytes,
-                combined,
-            )?;
+            out.push(lrow.iter().cloned(), repeat_n(RdbValue::Null, rhs_cols_len))?;
         }
     }
 
-    if kind == JoinKind::Right {
-        for (ri, rrow) in rhs.rows.iter().enumerate() {
+    if let Some(rhs_matched) = rhs_matched {
+        for (ri, rrow) in rhs.rows.into_iter().enumerate() {
             jctx.session.check_timeout()?;
             if !rhs_matched[ri] {
-                let mut combined = vec![RdbValue::Null; lhs.columns.len()];
-                combined.extend(rrow.iter().cloned());
-                push_bounded_row(
-                    &mut out_rows,
-                    &mut used_bytes,
-                    jctx.max_query_bytes,
-                    combined,
-                )?;
+                out.push(repeat_n(RdbValue::Null, lhs_cols_len), rrow)?;
             }
         }
     }
 
-    let row_keys = vec![None; out_rows.len()];
-    Ok(MaterializedRelation {
-        columns,
-        col_types,
-        row_keys,
-        rows: out_rows,
+    Ok(out.finish(columns, col_types))
+}
+
+fn eval_join_on(
+    on: Option<&Expr>,
+    columns: &[(Option<String>, String)],
+    lrow: &[RdbValue],
+    rrow: &[RdbValue],
+    jctx: &mut JoinEvalCtx<'_>,
+) -> RdbResult<bool> {
+    on.map_or(Ok(true), |pred| {
+        let mut ctx = EvalContext {
+            session: jctx.session,
+            params: jctx.params,
+            region: jctx.region,
+            outbox: jctx.outbox,
+        };
+        Ok(is_truthy(&eval_expr_joined(
+            pred, columns, lrow, rrow, &mut ctx,
+        )?))
     })
 }
 
 fn build_join_row_plan(lookup: &JoinLookupPlan, lrow: &[RdbValue]) -> Option<RdbAccessPlan> {
-    let (lhs_cols, rhs_types) = match lookup {
+    let encode = |cols: &[usize], types: &[contracts::rdb::RdbColumnType]| {
+        cols.iter()
+            .zip(types)
+            .map(|(&li, rty)| {
+                let raw = lrow.get(li).filter(|v| !v.is_null())?;
+                let casted = cast_value(raw, rty).ok()?;
+                (compare_values(raw, &casted) == Ordering::Equal).then_some(casted)
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(|vals| encode_order_key(&vals))
+    };
+    match lookup {
         JoinLookupPlan::Pk {
             lhs_col_indices,
             rhs_col_types,
-        }
-        | JoinLookupPlan::BTreeIndex {
-            lhs_col_indices,
-            rhs_col_types,
-            ..
-        } => (lhs_col_indices, rhs_col_types),
-    };
-    let mut key_vals = Vec::with_capacity(lhs_cols.len());
-    for (&li, rty) in lhs_cols.iter().zip(rhs_types.iter()) {
-        let raw = lrow.get(li)?;
-        if raw.is_null() {
-            return None;
-        }
-        let casted = cast_value(raw, rty).ok()?;
-        if compare_values(raw, &casted) != Ordering::Equal {
-            return None;
-        }
-        key_vals.push(casted);
-    }
-    let encoded = encode_order_key(&key_vals);
-    match lookup {
-        JoinLookupPlan::Pk { .. } => Some(RdbAccessPlan::PkPoint {
-            encoded_pk: encoded,
+        } => Some(RdbAccessPlan::PkPoint {
+            encoded_pk: encode(lhs_col_indices, rhs_col_types)?,
         }),
         JoinLookupPlan::BTreeIndex {
-            index_oid, unique, ..
+            index_oid,
+            unique,
+            lhs_col_indices,
+            rhs_col_types,
         } => Some(RdbAccessPlan::BTreeIndexPoint {
             index_oid: *index_oid,
             unique: *unique,
-            encoded_prefix: encoded,
+            encoded_prefix: encode(lhs_col_indices, rhs_col_types)?,
         }),
     }
 }
 
-fn push_bounded_row(
-    out_rows: &mut Vec<Vec<RdbValue>>,
-    used_bytes: &mut usize,
-    max_bytes: usize,
-    row: Vec<RdbValue>,
-) -> RdbResult<()> {
-    *used_bytes = used_bytes.saturating_add(estimate_row_bytes(None, &row));
-    if *used_bytes > max_bytes {
-        return Err(RdbError::out_of_memory(format!(
-            "query working memory exceeded {max_bytes} byte ceiling"
-        )));
+struct BoundedRows {
+    rows: Vec<Vec<RdbValue>>,
+    used: usize,
+    max: usize,
+}
+
+impl BoundedRows {
+    fn new(max: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            used: 0,
+            max,
+        }
     }
-    out_rows.push(row);
-    Ok(())
+
+    fn push(
+        &mut self,
+        left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+        right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+    ) -> RdbResult<()> {
+        let (left, right) = (left.into_iter(), right.into_iter());
+        let mut row = Vec::with_capacity(left.len() + right.len());
+        row.extend(left);
+        row.extend(right);
+        self.used = self.used.saturating_add(estimate_row_bytes(None, &row));
+        if self.used > self.max {
+            return Err(RdbError::out_of_memory(format!(
+                "query working memory exceeded {} byte ceiling",
+                self.max
+            )));
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        columns: Vec<(Option<String>, String)>,
+        col_types: Vec<contracts::rdb::RdbColumnType>,
+    ) -> MaterializedRelation {
+        MaterializedRelation {
+            columns,
+            col_types,
+            row_keys: vec![None; self.rows.len()],
+            rows: self.rows,
+        }
+    }
 }
