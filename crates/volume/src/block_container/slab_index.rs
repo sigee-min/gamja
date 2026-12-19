@@ -32,12 +32,19 @@ pub struct SlabSlotIndex {
 
 impl SlabSlotIndex {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.generation == 0 {
+        Self::encode_entries(self.generation, &self.entries)
+    }
+
+    pub(crate) fn encode_entries(
+        generation: u64,
+        entries: &BTreeMap<(u64, u8), SlabSlotEntry>,
+    ) -> Result<Vec<u8>> {
+        if generation == 0 {
             return Err(Error::InvalidArgument(
                 "slab slot index generation must be non-zero".into(),
             ));
         }
-        if self.entries.len() > MAX_SLAB_INDEX_ENTRIES {
+        if entries.len() > MAX_SLAB_INDEX_ENTRIES {
             return Err(Error::ResourceExhausted(
                 "slab slot index exceeds 28 KiB slot capacity".into(),
             ));
@@ -45,10 +52,10 @@ impl SlabSlotIndex {
         let slot_len = SLAB_INDEX_SLOT_BYTES as usize;
         let mut w = BinaryWriter::with_capacity(slot_len - BLAKE3_TRAILER_LEN);
         w.write_u32_be(SLAB_INDEX_VERSION);
-        w.write_u64_be(self.generation);
-        w.write_u32_be(checked_u32_len(self.entries.len(), "slab_slot_entries")?);
+        w.write_u64_be(generation);
+        w.write_u32_be(checked_u32_len(entries.len(), "slab_slot_entries")?);
         w.write_u64_be(0); // reserved
-        for (&(slab_id, shard_index), entry) in &self.entries {
+        for (&(slab_id, shard_index), entry) in entries {
             w.write_u64_be(slab_id);
             w.write_u8(shard_index);
             w.write_u32_be(entry.slot_index);

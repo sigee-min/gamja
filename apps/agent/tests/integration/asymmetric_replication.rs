@@ -927,6 +927,42 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             assert_eq!(reopened.read_range(r, sid, idx, off, want.len())?, want);
         }
         assert!(reopened.read_range(rr, sid, 1, mix[1], 2).is_err());
+        drop(reopened);
+        use volume::block_container::{BlockContainer, BlockSlabAppendItem};
+        let rpath = dir.path().join(format!("s-{:02}.img", ri as u8 + 1));
+        let region_c = BlockContainer::open(&rpath)?;
+        let reg = region_c.slab_region();
+        let mk = |s, i, d| BlockSlabAppendItem {
+            slab_id: s,
+            shard_index: i,
+            segment_header: seg,
+            stripe_header: sh,
+            data: d,
+        };
+        let b1 = reg.append_batch(&[mk(9, 0, b"a0"), mk(9, 0, b"a1"), mk(9, 1, b"b0")])?;
+        let slot9_0 = reg.slot_physical_offset(9, 0).unwrap();
+        let live_before = reg.list_shards().len();
+        reg.delete_shard(9, 0)?;
+        let big = vec![0u8; reg.slot_bytes() as usize + 1];
+        assert!(matches!(
+            reg.append_batch(&[mk(10, 0, b"c0"), mk(10, 1, &big)]),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(reg.list_shards().len(), live_before - 1);
+        let b2 = reg.append_batch(&[mk(10, 0, b"c0"), mk(10, 0, b"c1"), mk(11, 0, b"d0")])?;
+        assert!(b1[1] > b1[0] && b2[1] > b2[0]);
+        assert_eq!(reg.slot_physical_offset(10, 0), Some(slot9_0));
+        assert_ne!(reg.slot_physical_offset(11, 0), Some(slot9_0));
+        drop(region_c);
+        let reg = BlockContainer::open(&rpath)?;
+        for (s, i, o, w) in [
+            (10, 0, b2[0], b"c0"),
+            (10, 0, b2[1], b"c1"),
+            (11, 0, b2[2], b"d0"),
+            (9, 1, b1[2], b"b0"),
+        ] {
+            assert_eq!(reg.slab_region().read_range(s, i, o, 2)?, w);
+        }
     }
     Ok(())
 }
