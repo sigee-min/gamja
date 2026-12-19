@@ -487,15 +487,7 @@ mod tests {
             ] {
                 assert_eq!(copy_opts(sql), expected, "{sql}");
             }
-            for (delim_lit, expected) in [
-                (r"'\'", '\\'),
-                ("E'\\\\'", '\\'),
-                ("'t'", 't'),
-                ("'n'", 'n'),
-                ("'r'", 'r'),
-                ("'N'", 'N'),
-                ("'.'", '.'),
-            ] {
+            for (delim_lit, expected) in [("'t'", 't'), ("'n'", 'n'), ("'r'", 'r'), ("'.'", '.')] {
                 for opts in [
                     format!("WITH (FORMAT csv, DELIMITER {delim_lit})"),
                     format!("WITH (DELIMITER {delim_lit}, FORMAT csv)"),
@@ -510,17 +502,22 @@ mod tests {
                     .code,
                 RdbErrorCode::FeatureNotSupported
             );
-            for sql in [
-                "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\"')",
-                "COPY t FROM STDIN WITH (DELIMITER '\"', FORMAT csv)",
-                "COPY t FROM STDIN WITH (FORMAT csv, DELIMITER E'\\n')",
-                "COPY t TO STDOUT WITH (DELIMITER E'\\r', FORMAT csv)",
-            ] {
-                assert_eq!(
-                    parse_sql(sql).unwrap_err().code,
-                    RdbErrorCode::SyntaxError,
-                    "input: {sql}"
-                );
+            for dir in ["FROM STDIN", "TO STDOUT"] {
+                for lit in [r"'\'", "E'\\\\'", "'N'", "'\"'", "E'\\n'", "E'\\r'"] {
+                    for o in [
+                        format!("FORMAT csv, DELIMITER {lit}"),
+                        format!("DELIMITER {lit}, FORMAT csv"),
+                    ] {
+                        let sql = format!("COPY t {dir} WITH ({o})");
+                        let e = parse_sql(&sql).expect_err(&sql);
+                        assert!(
+                            e.sqlstate() == "42601"
+                                && e.message.contains("invalid CSV COPY delimiter"),
+                            "{sql}: {}",
+                            e.message
+                        );
+                    }
+                }
             }
             for dir in ["FROM STDIN", "TO STDOUT"] {
                 for opts in [
@@ -868,6 +865,20 @@ mod tests {
                     "input: {sql}"
                 );
             }
+            for lit in ["'N'", r"'\'", "E'\\\\'"] {
+                for o in [
+                    format!("FORMAT csv, DELIMITER {lit}"),
+                    format!("DELIMITER {lit}, FORMAT csv"),
+                ] {
+                    let sql = format!("COPY t FROM STDIN WITH ({o})");
+                    let e = engine.copy_in(&s, &sql, b"1N\\N\n").await.unwrap_err();
+                    assert!(
+                        e.sqlstate() == "42601" && e.message.contains("invalid CSV COPY delimiter"),
+                        "{sql}: {}",
+                        e.message
+                    );
+                }
+            }
             for (sql, payload) in [
                 ("COPY t FROM STDIN WITH (FORMAT csv)", "1,a\n\"unterminated"),
                 ("COPY t FROM STDIN WITH (FORMAT text)", "1\tok\n2\tbad\\x\n"),
@@ -897,6 +908,12 @@ mod tests {
             );
             for sql in [
                 "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '')",
+                "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER 'N')",
+                "COPY t TO STDOUT WITH (DELIMITER 'N', FORMAT csv)",
+                "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\\')",
+                "COPY t TO STDOUT WITH (DELIMITER '\\', FORMAT csv)",
+                "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER E'\\\\')",
+                "COPY t TO STDOUT WITH (DELIMITER E'\\\\', FORMAT csv)",
                 "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER 7)",
                 "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '||')",
                 "COPY t TO STDOUT WITH (DELIMITER '||', FORMAT text)",
@@ -911,10 +928,11 @@ mod tests {
                 "COPY t TO STDOUT WITH (CSV, FORMAT text)",
                 "COPY t TO STDOUT WITH (FORMAT csv,)",
             ] {
-                assert_eq!(
-                    engine.copy_out(&s, sql).await.unwrap_err().code,
-                    RdbErrorCode::SyntaxError,
-                    "input: {sql}"
+                let e = engine.copy_out(&s, sql).await.unwrap_err();
+                assert!(
+                    e.sqlstate() == "42601" && e.message.contains("COPY"),
+                    "{sql}: {}",
+                    e.message
                 );
             }
             let ok = engine
@@ -971,6 +989,49 @@ mod tests {
                 let vals: Vec<_> = got.rows.iter().map(|r| &r.values[0]).collect();
                 let exp: Vec<_> = exp.iter().map(|&v| RdbValue::Text(v.into())).collect();
                 assert_eq!((n, vals), (exp.len() as u64, exp.iter().collect()));
+            }
+            // Safe CSV delimiters round-trip NULL, literal \N, and "" with HEADER.
+            let cv = [vals[0].clone(), vals[1].clone(), vals[3].clone()];
+            let c1e = [cv[2].clone(), cv[1].clone(), cv[0].clone()];
+            for d in [',', 'n', '§'] {
+                let o = format!("WITH (FORMAT csv, HEADER, DELIMITER '{d}')");
+                let h = if d == 'n' { "\"name\"" } else { "name" };
+                let tw = format!("id{d}{h}\n0{d}\\N\n1{d}\"\\N\"\n2{d}\"\"\n");
+                for (t, w, e) in [
+                    ("t", tw.as_str(), &cv),
+                    ("c1", "v\n\\N\n\"\\N\"\n\"\"\n", &c1e),
+                ] {
+                    let (del, ins, sel) = match t {
+                        "t" => (
+                            "DELETE FROM t",
+                            "INSERT INTO t VALUES (0,$1),(1,$2),(2,$3)",
+                            "SELECT name FROM t ORDER BY id",
+                        ),
+                        _ => (
+                            "DELETE FROM c1",
+                            "INSERT INTO c1 VALUES ($1),($2),($3)",
+                            "SELECT v FROM c1 ORDER BY v",
+                        ),
+                    };
+                    let (os, is) = (
+                        format!("COPY {t} TO STDOUT {o}"),
+                        format!("COPY {t} FROM STDIN {o}"),
+                    );
+                    q(del, &[]).await.unwrap();
+                    q(ins, &cv).await.unwrap();
+                    let p = engine.copy_out(&s, &os).await.unwrap().payload;
+                    assert_eq!(p, w.as_bytes(), "{t} {d:?}");
+                    q(del, &[]).await.unwrap();
+                    let n = engine.copy_in(&s, &is, &p).await.unwrap().rows_affected;
+                    let got: Vec<_> = q(sel, &[])
+                        .await
+                        .unwrap()
+                        .rows
+                        .into_iter()
+                        .map(|r| r.values[0].clone())
+                        .collect();
+                    assert_eq!((n, got.as_slice()), (3, e.as_slice()), "{t} {d:?}");
+                }
             }
         }
     }
