@@ -67,6 +67,10 @@ pub enum RdbErrorCode {
     ActiveSqlTransaction,
     /// `2BP01` — dependent_objects_still_exist
     DependentObjectsStillExist,
+    /// `2201W` — invalid_row_count_in_limit_clause
+    InvalidRowCountInLimitClause,
+    /// `2201X` — invalid_row_count_in_result_offset_clause
+    InvalidRowCountInResultOffsetClause,
 }
 
 impl RdbErrorCode {
@@ -103,6 +107,8 @@ impl RdbErrorCode {
             Self::QueryCanceled => "57014",
             Self::ActiveSqlTransaction => "25001",
             Self::DependentObjectsStillExist => "2BP01",
+            Self::InvalidRowCountInLimitClause => "2201W",
+            Self::InvalidRowCountInResultOffsetClause => "2201X",
         }
     }
 
@@ -139,6 +145,8 @@ impl RdbErrorCode {
             "57014" => Some(Self::QueryCanceled),
             "25001" => Some(Self::ActiveSqlTransaction),
             "2BP01" => Some(Self::DependentObjectsStillExist),
+            "2201W" => Some(Self::InvalidRowCountInLimitClause),
+            "2201X" => Some(Self::InvalidRowCountInResultOffsetClause),
             _ => None,
         }
     }
