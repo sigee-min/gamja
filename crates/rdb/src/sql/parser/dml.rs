@@ -333,6 +333,7 @@ impl Parser {
             return Err(RdbError::syntax("COPY requires FROM STDIN or TO STDOUT"));
         };
         let mut delimiter = '\t';
+        let mut header = false;
         if self.consume_kw("WITH")
             || self.peek() == &Token::LParen
             || self.peek().is_kw("DELIMITER")
@@ -353,7 +354,7 @@ impl Parser {
                         delimiter = ch;
                     }
                 } else if self.consume_kw("HEADER") {
-                    let _ = self.consume_kw("TRUE") || self.consume_kw("FALSE");
+                    header = self.consume_kw("TRUE") || !self.consume_kw("FALSE");
                 } else if !self.consume_if(&Token::Comma) {
                     break;
                 }
@@ -368,6 +369,7 @@ impl Parser {
             columns,
             from_stdin,
             delimiter,
+            header,
         })
     }
 

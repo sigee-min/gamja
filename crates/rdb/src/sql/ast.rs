@@ -119,6 +119,7 @@ pub enum Statement {
         columns: Option<Vec<String>>,
         from_stdin: bool,
         delimiter: char,
+        header: bool,
     },
     Explain(Box<Statement>),
     Set {

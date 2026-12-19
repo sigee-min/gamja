@@ -17,14 +17,20 @@ impl RdbEngine {
         table: String,
         columns: Option<Vec<String>>,
         delimiter: char,
+        header: bool,
         payload: &[u8],
     ) -> RdbResult<RdbQueryResult> {
         let text = std::str::from_utf8(payload)
             .map_err(|_| RdbError::invalid_text_rep("COPY payload must be valid UTF-8"))?;
         let mut rows = Vec::new();
+        let mut skip_header = header;
         for line in text.lines() {
             session.check_timeout()?;
             if line.is_empty() || line == "\\." {
+                continue;
+            }
+            if skip_header {
+                skip_header = false;
                 continue;
             }
             let fields: Vec<Expr> = line
@@ -61,6 +67,7 @@ impl RdbEngine {
         table: String,
         columns: Option<Vec<String>>,
         delimiter: char,
+        header: bool,
     ) -> RdbResult<RdbCopyOutResp> {
         let (db, tbl, _) = self.resolve_table_and_indexes(session, schema.as_deref(), &table)?;
         let col_indices: Vec<usize> = match columns {
@@ -78,6 +85,25 @@ impl RdbEngine {
         let mut out: Vec<u8> = Vec::new();
         let mut rows_exported = 0u64;
         let delim = delimiter.to_string();
+        let push_line = |out: &mut Vec<u8>, line: &str| -> RdbResult<()> {
+            let next_len = out.len().saturating_add(line.len()).saturating_add(1);
+            if next_len > max_bytes {
+                return Err(RdbError::out_of_memory(format!(
+                    "COPY TO STDOUT export buffer exceeded {max_bytes} byte ceiling"
+                )));
+            }
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+            Ok(())
+        };
+        if header {
+            let header_line = col_indices
+                .iter()
+                .map(|&i| tbl.columns[i].name.as_str())
+                .collect::<Vec<_>>()
+                .join(&delim);
+            push_line(&mut out, &header_line)?;
+        }
         self.visit_table_rows_stream(
             session,
             session.tx_id,
@@ -89,15 +115,7 @@ impl RdbEngine {
                     .iter()
                     .map(|&i| vals[i].to_pg_text().unwrap_or_else(|| "\\N".into()))
                     .collect();
-                let joined = line.join(&delim);
-                let next_len = out.len().saturating_add(joined.len()).saturating_add(1);
-                if next_len > max_bytes {
-                    return Err(RdbError::out_of_memory(format!(
-                        "COPY TO STDOUT export buffer exceeded {max_bytes} byte ceiling"
-                    )));
-                }
-                out.extend_from_slice(joined.as_bytes());
-                out.push(b'\n');
+                push_line(&mut out, &line.join(&delim))?;
                 rows_exported += 1;
                 Ok(ControlFlow::Continue(()))
             },
