@@ -423,11 +423,11 @@ mod expr {
 mod row {
     use super::{expr, key};
     use contracts::table::{
-        ConditionExpr, Item, MAX_QUERY_LIMIT, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp,
-        TableKey, TableSchema, UpdateExpr,
+        ConditionExpr, Item, KeyScalar, KeySchema, MAX_QUERY_LIMIT, QueryReq, ReturnValues,
+        ScanReq, TableKey, TableSchema, UpdateExpr, expr::scan_segment,
     };
     use model::{Error, Result};
-    use std::{collections::BTreeMap, ops::Bound};
+    use std::{borrow::Cow, collections::BTreeMap};
 
     pub(super) type TableRows = BTreeMap<Vec<u8>, Item>;
 
@@ -529,127 +529,152 @@ mod row {
         out
     }
 
-    pub(super) fn query_rows(
-        schema: &TableSchema,
-        rows: &TableRows,
-        req: &QueryReq,
-    ) -> Result<QueryResp> {
-        let key_schema = match &req.index_name {
-            None => &schema.key_schema,
-            Some(idx) => schema
-                .gsis
-                .iter()
-                .find(|g| &g.name == idx)
-                .map(|g| &g.key_schema)
-                .or_else(|| {
-                    schema
-                        .lsis
-                        .iter()
-                        .any(|l| &l.name == idx)
-                        .then_some(&schema.key_schema)
-                })
-                .ok_or_else(|| Error::InvalidArgument("unknown index name".into()))?,
+    fn resolve_index<'a>(
+        schema: &'a TableSchema,
+        index_name: Option<&str>,
+    ) -> Result<(Cow<'a, KeySchema>, bool)> {
+        let Some(idx) = index_name else {
+            return Ok((Cow::Borrowed(&schema.key_schema), false));
         };
-        let mut keyed: Vec<(Vec<u8>, TableKey, TableKey, &Item)> = Vec::new();
-        for item in rows.values() {
-            let Ok(idx_key) = TableKey::from_item(item, key_schema) else {
-                continue;
+        if let Some(lsi) = schema.lsis.iter().find(|l| l.name == idx) {
+            let ks = KeySchema {
+                partition_key: schema.key_schema.partition_key.clone(),
+                sort_key: Some(lsi.sort_key.clone()),
             };
-            if !expr::eval_expr_text(
-                &req.key_condition.expression,
-                Some(item),
-                &req.key_condition.expr_attr_names,
-                &req.key_condition.expr_attr_values,
-            )? {
-                continue;
-            }
-            let mut sort_key = idx_key.encode_composite_key()?;
-            let base_key = TableKey::from_item(item, &schema.key_schema)?;
-            sort_key.extend_from_slice(&base_key.encode_composite_key()?);
-            keyed.push((sort_key, idx_key, base_key, item));
+            return Ok((Cow::Owned(ks), true));
         }
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        if !req.scan_index_forward {
-            keyed.reverse();
-        }
-        let start_after = req
-            .exclusive_start_key
-            .as_ref()
-            .map(TableKey::encode_composite_key)
-            .transpose()?;
-        let mut started = start_after.is_none();
-        let mut items = Vec::new();
-        let mut last_evaluated_key = None;
-        let mut scanned_count = 0;
-        let limit = req.limit.min(MAX_QUERY_LIMIT);
-        let is_secondary = req.index_name.is_some();
-        for (_, idx_key, base_key, item) in keyed {
-            if !started {
-                let base_enc = base_key.encode_composite_key()?;
-                started = start_after.as_deref() == Some(base_enc.as_slice())
-                    || (is_secondary
-                        && start_after.as_deref()
-                            == Some(idx_key.encode_composite_key()?.as_slice()));
-                continue;
-            }
-            if scanned_count >= limit {
-                break;
-            }
-            scanned_count += 1;
-            last_evaluated_key = Some(if is_secondary { idx_key } else { base_key });
-            if !expr::matches_filter(req.filter.as_ref(), item)? {
-                continue;
-            }
-            items.push(project_item(
-                item,
-                req.projection_expr.as_deref(),
-                &req.expr_attr_names,
-            ));
-        }
-        if scanned_count < limit {
-            last_evaluated_key = None;
-        }
-        Ok(QueryResp {
-            items,
-            last_evaluated_key,
-            scanned_count,
-        })
+        schema
+            .gsis
+            .iter()
+            .find(|g| g.name == idx)
+            .map(|g| (Cow::Borrowed(&g.key_schema), true))
+            .ok_or_else(|| Error::InvalidArgument("secondary index not found".into()))
     }
 
-    pub(super) fn scan_rows(
+    fn cursor_pos(cursor: &TableKey, ks: &KeySchema, secondary: bool) -> Result<Vec<u8>> {
+        if secondary {
+            let Some(KeyScalar::Binary(pos)) = &cursor.sk else {
+                return Err(Error::InvalidArgument(
+                    "invalid secondary continuation key".into(),
+                ));
+            };
+            if cursor.pk.kind() != ks.partition_key.kind
+                || !pos.starts_with(&cursor.pk.encode_order_key()?)
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid secondary continuation key".into(),
+                ));
+            }
+            return Ok(pos.clone());
+        }
+        cursor.validate()?;
+        if cursor.pk.kind() != ks.partition_key.kind
+            || cursor.sk.as_ref().map(KeyScalar::kind) != ks.sort_key.as_ref().map(|a| a.kind)
+        {
+            return Err(Error::InvalidArgument(
+                "exclusive_start_key does not match table key schema".into(),
+            ));
+        }
+        cursor.encode_composite_key()
+    }
+
+    pub(super) enum ReadMode<'a> {
+        Query(&'a QueryReq),
+        Scan(&'a ScanReq),
+    }
+
+    pub(super) fn read_page(
         schema: &TableSchema,
         rows: &TableRows,
-        req: &ScanReq,
-    ) -> Result<ScanResp> {
-        let start_bound = match &req.exclusive_start_key {
-            Some(k) => Bound::Excluded(k.encode_composite_key()?),
-            None => Bound::Unbounded,
+        mode: ReadMode<'_>,
+    ) -> Result<(Vec<Item>, Option<TableKey>, usize)> {
+        let (index, kc, filter, proj, names, start, limit, fwd, seg) = match mode {
+            ReadMode::Query(r) => (
+                r.index_name.as_deref(),
+                Some(&r.key_condition),
+                r.filter.as_ref(),
+                r.projection_expr.as_deref(),
+                &r.expr_attr_names,
+                r.exclusive_start_key.as_ref(),
+                r.limit.min(MAX_QUERY_LIMIT),
+                r.scan_index_forward,
+                None,
+            ),
+            ReadMode::Scan(r) => (
+                r.index_name.as_deref(),
+                None,
+                r.filter.as_ref(),
+                r.projection_expr.as_deref(),
+                &r.expr_attr_names,
+                r.exclusive_start_key.as_ref(),
+                r.limit.min(MAX_QUERY_LIMIT),
+                true,
+                (r.total_segments > 1).then_some((r.segment, r.total_segments)),
+            ),
         };
-        let mut items = Vec::new();
-        let mut last_evaluated_key = None;
-        let limit = req.limit.min(MAX_QUERY_LIMIT);
-        for (_, item) in rows.range((start_bound, Bound::Unbounded)) {
-            if !expr::matches_filter(req.filter.as_ref(), item)? {
+        let (ks, secondary) = resolve_index(schema, index)?;
+        let after = start.map(|k| cursor_pos(k, &ks, secondary)).transpose()?;
+        let mut keyed = Vec::new();
+        for item in rows.values() {
+            let Ok(idx_key) = TableKey::from_item(item, &ks) else {
+                continue;
+            };
+            if let Some((s, total)) = seg
+                && scan_segment(&idx_key.encode_partition_key()?, total) != s
+            {
                 continue;
             }
-            last_evaluated_key = Some(TableKey::from_item(item, &schema.key_schema)?);
-            items.push(project_item(
-                item,
-                req.projection_expr.as_deref(),
-                &req.expr_attr_names,
-            ));
-            if items.len() >= limit {
+            if let Some(c) = kc
+                && !expr::eval_expr_text(
+                    &c.expression,
+                    Some(item),
+                    &c.expr_attr_names,
+                    &c.expr_attr_values,
+                )?
+            {
+                continue;
+            }
+            let base_key = TableKey::from_item(item, &schema.key_schema)?;
+            let mut pos = idx_key.encode_composite_key()?;
+            if secondary {
+                pos.extend_from_slice(&base_key.encode_composite_key()?);
+            }
+            keyed.push((pos, idx_key.pk, base_key, item));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        if !fwd {
+            keyed.reverse();
+        }
+        let (mut items, mut last, mut scanned, mut more) = (Vec::new(), None, 0, false);
+        for (pos, idx_pk, base_key, item) in keyed {
+            if after.as_deref().is_some_and(|a| {
+                if fwd {
+                    pos.as_slice() <= a
+                } else {
+                    pos.as_slice() >= a
+                }
+            }) {
+                continue;
+            }
+            if scanned >= limit {
+                more = true;
                 break;
             }
+            scanned += 1;
+            last = Some(if secondary {
+                TableKey {
+                    pk: idx_pk,
+                    sk: Some(KeyScalar::Binary(pos)),
+                }
+            } else {
+                base_key
+            });
+            if expr::matches_filter(filter, item)? {
+                items.push(project_item(item, proj, names));
+            }
         }
-        if items.len() < limit {
-            last_evaluated_key = None;
-        }
-        Ok(ScanResp {
-            scanned_count: items.len(),
-            items,
-            last_evaluated_key,
-        })
+        let keep = if kc.is_some() { more } else { scanned >= limit };
+        Ok((items, keep.then_some(last).flatten(), scanned))
     }
 }
 
@@ -890,7 +915,13 @@ impl TablePort for MemTable {
         req.validate()?;
         let st = self.state.lock();
         let (schema, rows) = st.table(req.table_id)?;
-        row::query_rows(schema, rows, req)
+        let (items, last_evaluated_key, scanned_count) =
+            row::read_page(schema, rows, row::ReadMode::Query(req))?;
+        Ok(QueryResp {
+            items,
+            last_evaluated_key,
+            scanned_count,
+        })
     }
 
     fn batch_get_snapshot(&self, entry: &BatchGetTableKeys) -> Result<BatchGetResp> {
@@ -1044,7 +1075,13 @@ impl TableScanPort for MemTable {
         req.validate()?;
         let st = self.state.lock();
         let (schema, rows) = st.table(req.table_id)?;
-        row::scan_rows(schema, rows, req)
+        let (items, last_evaluated_key, scanned_count) =
+            row::read_page(schema, rows, row::ReadMode::Scan(req))?;
+        Ok(ScanResp {
+            items,
+            last_evaluated_key,
+            scanned_count,
+        })
     }
 }
 

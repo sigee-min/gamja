@@ -205,9 +205,4 @@ pub(crate) fn gsi_sk_bounds<'a>(
     sk_bounds_inner(prefix, sk_cond, true, "GSI sort key Gt bound overflow")
 }
 
-pub(crate) fn pk_segment(pk_ord: &[u8], total_segments: u32) -> u32 {
-    let digest = blake3::hash(pk_ord);
-    let bytes = digest.as_bytes();
-    let val = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    val % total_segments
-}
+pub(crate) use contracts::table::expr::scan_segment as pk_segment;

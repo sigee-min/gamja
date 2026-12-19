@@ -17,6 +17,13 @@ pub const MAX_EXPR_ATTR_VALUES: usize = 256;
 pub const MAX_QUERY_LIMIT: usize = 1024;
 pub const MAX_SCAN_SEGMENTS: u32 = 1024;
 
+/// Assigns an order-encoded partition key to a scan segment in `0..total_segments`.
+pub fn scan_segment(pk_ord: &[u8], total_segments: u32) -> u32 {
+    let digest = blake3::hash(pk_ord);
+    let bytes = digest.as_bytes();
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % total_segments
+}
+
 fn validate_expr_maps_with_limit(
     expr: &str,
     names: &BTreeMap<String, String>,

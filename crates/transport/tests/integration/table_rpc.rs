@@ -875,7 +875,207 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         ),
         (1, 3, 42)
     );
-    srv.shutdown()
+    srv.shutdown()?;
+
+    // MemTable scan/query contract: pre-filter limit/cursor, LSI order/sparse/ties, segments.
+    let mut ms = schema(TableId(77), "mem_scan");
+    ms.lsis.push(LocalSecondaryIndex {
+        name: "by_lsi".into(),
+        sort_key: KeyAttribute {
+            name: "lsi".into(),
+            kind: AttributeType::String,
+        },
+        projection: Projection::All,
+    });
+    let mem = contracts_test_support::MemTable::new();
+    mem.create_table(&ms)?;
+    for (pk, sk, val, lsi) in [
+        ("p0", "a", "drop", None),
+        ("p0", "b", "keep", None),
+        ("p1", "k1", "keep", Some("t2")),
+        ("p1", "k2", "keep", None),
+        ("p1", "k3", "drop", Some("t1")),
+        ("p1", "k4", "keep", Some("t1")),
+        ("p1", "k5", "keep", Some("t0")),
+        ("p2", "s0", "keep", None),
+        ("p3", "s0", "keep", None),
+        ("p4", "s0", "keep", None),
+        ("p5", "s0", "keep", None),
+    ] {
+        let mut it = item(pk, sk, val);
+        if let Some(l) = lsi {
+            it.insert("lsi".into(), AttributeValue::S(l.into()));
+        }
+        mem.put_item(&PutItemReq {
+            table_id: ms.id,
+            item: it,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+    let keep = Some(FilterExpr {
+        expression: "val = :v".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S("keep".into()))]),
+    });
+    let mk_scan = |idx: Option<&str>, flt, seg, total, limit, start| ScanReq {
+        table_id: ms.id,
+        index_name: idx.map(Into::into),
+        filter: flt,
+        projection_expr: Some("pk, sk".into()),
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        segment: seg,
+        total_segments: total,
+        limit,
+        exclusive_start_key: start,
+    };
+    let mk_query = |idx: &str, fwd, start| QueryReq {
+        table_id: ms.id,
+        index_name: Some(idx.into()),
+        key_condition: KeyCondition {
+            expression: "pk = :pk".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("p1".into()))]),
+        },
+        filter: keep.clone(),
+        projection_expr: Some("pk, sk".into()),
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: fwd,
+        limit: 1,
+        exclusive_start_key: start,
+    };
+    let sks = |items: &[Item]| {
+        items
+            .iter()
+            .map(|i| {
+                match &i["sk"] {
+                    AttributeValue::S(s) => s.as_str(),
+                    _ => "",
+                }
+                .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    // Base scan A (drop) -> B (keep) with limit 1 and projection omitting filter attr.
+    let (mut cur, mut pages) = (None, Vec::new());
+    for _ in 0..3 {
+        let p = mem.scan(&mk_scan(None, keep.clone(), 0, 1, 1, cur))?;
+        pages.push((sks(&p.items), p.scanned_count, p.last_evaluated_key.clone()));
+        cur = p.last_evaluated_key;
+    }
+    assert_eq!(
+        pages,
+        vec![
+            (vec![], 1, Some(tkey("p0", "a"))),
+            (vec!["b".into()], 1, Some(tkey("p0", "b"))),
+            (vec!["k1".into()], 1, Some(tkey("p1", "k1"))),
+        ]
+    );
+    let tail = mem.scan(&mk_scan(
+        None,
+        keep.clone(),
+        0,
+        1,
+        1,
+        Some(tkey("p5", "s0")),
+    ))?;
+    assert_eq!(
+        (
+            tail.items.len(),
+            tail.scanned_count,
+            tail.last_evaluated_key
+        ),
+        (0, 0, None)
+    );
+    // Reversed LSI query & forward LSI scan: sparse k2 excluded, tied t1 preserved.
+    let (mut qcur, mut qpages, mut scur, mut spages) = (None, Vec::new(), None, Vec::new());
+    loop {
+        let p = mem.query(&mk_query("by_lsi", false, qcur))?;
+        qpages.push((
+            sks(&p.items),
+            p.scanned_count,
+            p.last_evaluated_key.is_some(),
+        ));
+        if let Some(k) = p.last_evaluated_key {
+            qcur = Some(k);
+        } else {
+            break;
+        }
+    }
+    loop {
+        let p = mem.scan(&mk_scan(Some("by_lsi"), keep.clone(), 0, 1, 1, scur))?;
+        spages.push((
+            sks(&p.items),
+            p.scanned_count,
+            p.last_evaluated_key.is_some(),
+        ));
+        if let Some(k) = p.last_evaluated_key {
+            scur = Some(k);
+        } else {
+            break;
+        }
+    }
+    assert_eq!(
+        qpages,
+        vec![
+            (vec!["k1".into()], 1, true),
+            (vec!["k4".into()], 1, true),
+            (vec![], 1, true),
+            (vec!["k5".into()], 1, false),
+        ]
+    );
+    assert_eq!(
+        spages,
+        vec![
+            (vec!["k5".into()], 1, true),
+            (vec![], 1, true),
+            (vec!["k4".into()], 1, true),
+            (vec!["k1".into()], 1, true),
+            (vec![], 0, false),
+        ]
+    );
+    assert!(matches!(
+        mem.scan(&mk_scan(Some("missing"), None, 0, 1, 10, None)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        mem.query(&mk_query("missing", true, None)),
+        Err(Error::InvalidArgument(_))
+    ));
+    // Disjoint segments match production scan_segment and union to the unsegmented scan.
+    let kset = |items: Vec<Item>| -> std::collections::BTreeSet<(String, String)> {
+        items
+            .into_iter()
+            .map(|i| match (&i["pk"], &i["sk"]) {
+                (AttributeValue::S(p), AttributeValue::S(s)) => (p.clone(), s.clone()),
+                _ => unreachable!(),
+            })
+            .collect()
+    };
+    let (full, mut union) = (
+        kset(mem.scan(&mk_scan(None, None, 0, 1, 100, None))?.items),
+        std::collections::BTreeSet::new(),
+    );
+    for seg in 0..3 {
+        let resp = mem.scan(&mk_scan(None, None, seg, 3, 100, None))?;
+        assert_eq!(resp.scanned_count, resp.items.len());
+        let part = kset(resp.items);
+        for (pk, _) in &part {
+            assert_eq!(
+                contracts::table::expr::scan_segment(
+                    &KeyScalar::String(pk.clone()).encode_order_key()?,
+                    3
+                ),
+                seg
+            );
+        }
+        assert!(union.is_disjoint(&part));
+        union.extend(part);
+    }
+    assert_eq!(union, full);
+    Ok(())
 }
 
 #[test]
