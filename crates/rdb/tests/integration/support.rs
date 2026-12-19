@@ -2,18 +2,44 @@
 
 use contracts::{
     rdb::{
-        RdbError, RdbIsolationLevel, RdbPort, RdbQueryResult, RdbSessionContext, RdbTxId, RdbValue,
+        RdbColumnType, RdbError, RdbErrorCode, RdbIsolationLevel, RdbPort, RdbQueryResult,
+        RdbSessionContext, RdbTxId, RdbValue,
     },
     slab::SlabPort,
     sqs::SqsPort,
-    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
+    table::{
+        AttributeValue, PlatformTableClient, PlatformTableEnsurePort, PutItemReq, ReturnValues,
+        TablePort, platform_specs::rdb_platform_table_specs,
+    },
 };
 use contracts_test_support::{MemSlab, RecordingSqs};
 use model::Result;
-use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, SingleStoreRouter};
-use std::{path::Path, sync::Arc};
+use rdb::{
+    RdbConfig, RdbEngine, RdbStoreRouter, SingleStoreRouter,
+    catalog::{
+        TableMeta,
+        codec::{CatalogRecord, encode_catalog_record},
+    },
+    storage::{
+        branch_io::scan_prefix_all,
+        keys::{encode_order_key, table_row_key, table_row_prefix},
+    },
+};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
+
+pub fn t(s: &str) -> RdbValue {
+    RdbValue::Text(s.into())
+}
+
+pub fn col_names(r: &RdbQueryResult) -> Vec<&str> {
+    r.columns.iter().map(|c| c.name.as_str()).collect()
+}
+
+pub fn row_values(r: RdbQueryResult) -> Vec<Vec<RdbValue>> {
+    r.rows.into_iter().map(|row| row.values).collect()
+}
 
 pub fn open_store(path: &Path, size_bytes: u64, create: bool) -> Arc<Store> {
     let group = if create {
@@ -144,6 +170,180 @@ impl RdbHarness {
         ts.tx_id = Some(tx.tx_id);
         ts.isolation = iso;
         (ts, tx.tx_id)
+    }
+
+    pub async fn exec_all(&self, s: &RdbSessionContext, stmts: &[&str]) {
+        for sql in stmts {
+            self.exec(s, sql).await;
+        }
+    }
+
+    pub async fn rows(&self, s: &RdbSessionContext, sql: &str) -> Vec<Vec<RdbValue>> {
+        row_values(self.exec(s, sql).await)
+    }
+
+    pub async fn assert_cols_rows(
+        &self,
+        s: &RdbSessionContext,
+        sql: &str,
+        expected_cols: &[&str],
+        expected_rows: Vec<Vec<RdbValue>>,
+    ) {
+        let res = self.exec(s, sql).await;
+        assert_eq!(col_names(&res), expected_cols, "cols: {sql}");
+        assert_eq!(row_values(res), expected_rows, "rows: {sql}");
+    }
+
+    pub async fn assert_err_code(
+        &self,
+        s: &RdbSessionContext,
+        sql: &str,
+        code: RdbErrorCode,
+    ) -> RdbError {
+        let e = self.err(s, sql).await;
+        assert_eq!(e.code, code, "{sql}: {e:?}");
+        e
+    }
+
+    pub async fn assert_err_state(
+        &self,
+        s: &RdbSessionContext,
+        sql: &str,
+        code: RdbErrorCode,
+        state: &str,
+    ) -> RdbError {
+        let e = self.err(s, sql).await;
+        assert_eq!((e.code, e.sqlstate()), (code, state), "{sql}: {e:?}");
+        e
+    }
+
+    pub async fn explain(&self, s: &RdbSessionContext, sql: &str) -> String {
+        self.explain_p(s, sql, &[]).await
+    }
+
+    pub async fn explain_p(&self, s: &RdbSessionContext, sql: &str, p: &[RdbValue]) -> String {
+        let res = self.exec_p(s, &format!("EXPLAIN {sql}"), p).await;
+        match &res.rows[0].values[0] {
+            RdbValue::Text(plan) => plan.clone(),
+            other => panic!("unexpected EXPLAIN value for {sql}: {other:?}"),
+        }
+    }
+
+    pub fn db_id(&self, s: &RdbSessionContext) -> u32 {
+        self.engine
+            .catalog()
+            .require_database(&s.cluster, &s.database)
+            .unwrap()
+            .db_id
+    }
+
+    pub fn table(&self, db_id: u32, schema: &str, name: &str) -> TableMeta {
+        self.engine
+            .catalog()
+            .get_table(db_id, schema, name)
+            .unwrap()
+            .unwrap()
+    }
+
+    pub fn raw_rows(&self, db_id: u32, table_oid: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let snap = self.store.snapshot().unwrap();
+        scan_prefix_all(&snap, None, None, &table_row_prefix(db_id, table_oid)).unwrap()
+    }
+
+    pub fn pk_key(db_id: u32, table_oid: u32, pk: &[RdbValue]) -> Vec<u8> {
+        table_row_key(db_id, table_oid, &encode_order_key(pk))
+    }
+
+    pub fn put_catalog_item(
+        &self,
+        table_idx: usize,
+        db_id: u32,
+        key_col: &str,
+        key_val: &str,
+        record: &CatalogRecord,
+    ) {
+        let platform = new_platform_client(&self.store, &self.slab);
+        let tid = platform.ensure_tables(&rdb_platform_table_specs()).unwrap()[table_idx];
+        let payload = encode_catalog_record(record).unwrap();
+        let item = BTreeMap::from([
+            ("db_id".into(), AttributeValue::S(db_id.to_string())),
+            (key_col.into(), AttributeValue::S(key_val.into())),
+            ("payload".into(), AttributeValue::B(payload)),
+        ]);
+        platform
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    pub fn bump_table_version_raw(&self, db_id: u32, schema: &str, name: &str, delta: u64) -> u64 {
+        let mut meta = self.table(db_id, schema, name);
+        meta.schema_version = meta.schema_version.saturating_add(delta);
+        let ver = meta.schema_version;
+        self.put_catalog_item(
+            3,
+            db_id,
+            "table_key",
+            &format!("{schema}.{name}"),
+            &CatalogRecord::Table(meta),
+        );
+        ver
+    }
+
+    pub fn bump_index_ts_raw(
+        &self,
+        db_id: u32,
+        schema: &str,
+        name: &str,
+        delta: u64,
+        table_name: Option<&str>,
+    ) -> u64 {
+        let mut ix = self
+            .engine
+            .catalog()
+            .list_indexes(db_id)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.schema_name == schema && i.name == name)
+            .unwrap();
+        if let Some(tbl) = table_name {
+            ix.table_name = tbl.into();
+        }
+        ix.created_at_ms = ix.created_at_ms.saturating_add(delta);
+        let ts = ix.created_at_ms;
+        self.put_catalog_item(
+            4,
+            db_id,
+            "index_key",
+            &format!("{schema}.{name}"),
+            &CatalogRecord::Index(ix),
+        );
+        ts
+    }
+
+    pub async fn assert_stale_stage_rejected(
+        &self,
+        tx_s: &RdbSessionContext,
+        tx_id: RdbTxId,
+        key: Vec<u8>,
+        ver: u64,
+        types: &[RdbColumnType],
+        vals: &[RdbValue],
+    ) {
+        self.engine
+            .tx_manager()
+            .stage_row(tx_id, key, None, ver, types, vals)
+            .unwrap();
+        let err = self.engine.commit_tx(tx_s, tx_id).await.unwrap_err();
+        assert_eq!(
+            (err.code, err.sqlstate()),
+            (RdbErrorCode::SerializationFailure, "40001")
+        );
     }
 }
 
