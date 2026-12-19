@@ -4,7 +4,7 @@ use crate::{
     ControllerContext,
     reconcile::{
         APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, PLAN, READY, SECRET, WatchedController,
-        build_public_client, change_action_labels, engine_error_reason, manager_id,
+        build_public_client, change_action_labels, deploy_error, engine_error_reason, manager_id,
         validate_role_arn,
     },
 };
@@ -14,6 +14,7 @@ use k8s_openapi::jiff::Timestamp;
 use kube::ResourceExt;
 use serde_json::json;
 use stack::{
+    deploy::DeployError,
     engine::*,
     lower::{MainTarget, lower},
     outputs::Outputs,
@@ -187,8 +188,8 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
                 cr.emit_event(reason, reason, false).await;
             }
         }
-        if report.failed.is_some() {
-            return Err(APPLY);
+        if let Some(failed) = report.failed {
+            return Err(deploy_error(DeployError::ApplyFailed(failed)).reason);
         }
     }
     if let Some(data) = outputs {

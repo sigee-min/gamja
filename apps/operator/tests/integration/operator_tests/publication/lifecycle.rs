@@ -69,6 +69,7 @@ pub(super) async fn exercise(
     endpoint: &str,
     client: Arc<PublicClient>,
     cli: Arc<PublicClient>,
+    create_fault: &CreateFault,
 ) -> Result<()> {
     let cluster = Arc::new(Mutex::new(Cluster {
         cr: json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","metadata":{"uid":"shop-uid","resourceVersion":"1","name":"shop","namespace":"tenant-a","generation":1},
@@ -160,6 +161,54 @@ pub(super) async fn exercise(
     assert_eq!(summary.manager.as_deref(), Some("cli"));
     assert_eq!(summary.generation, 1);
     local.delete(&foreign).await.expect("remove cli deployment");
+    let reconcile_count = |result: &str| -> u64 {
+        let prefix = format!(r#"reconcile_total{{kind="GamjaStack",result="{result}"}} "#);
+        ctx.metrics
+            .render_prometheus()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+            .unwrap_or(0)
+    };
+    for (stack_name, status, payload, expected) in [
+        (
+            "report-denied",
+            StatusCode::FORBIDDEN,
+            br#"{"__type":"Rejected","message":"request rejected"}"#.as_slice(),
+            "AccessDenied",
+        ),
+        (
+            "report-denial-text",
+            StatusCode::BAD_REQUEST,
+            br#"{"__type":"QueueError","message":"AccessDenied forbidden"}"#.as_slice(),
+            "ApplyFailed",
+        ),
+        (
+            "report-ordinary",
+            StatusCode::BAD_REQUEST,
+            br#"{"__type":"QueueError","message":"ordinary boom"}"#.as_slice(),
+            "ApplyFailed",
+        ),
+    ] {
+        let mut cr = original.clone();
+        cr["spec"]["name"] = json!(stack_name);
+        cr["spec"].as_object_mut().expect("spec").remove("outputs");
+        cluster.lock().cr = cr;
+        *create_fault.lock() = Some((status, payload));
+        let before = reconcile_count(expected);
+        assert_eq!(run().await, Err(expected), "{stack_name}");
+        assert_eq!(reconcile_count(expected), before + 1, "{stack_name}");
+        let c = cluster.lock();
+        let conditions = c.cr["status"]["conditions"].as_array().expect("conditions");
+        assert_eq!(conditions[2]["status"], "True", "{stack_name}");
+        for cond in conditions {
+            assert_eq!(cond["reason"], expected, "{stack_name}");
+            assert_eq!(cond["message"], expected, "{stack_name}");
+        }
+        let event = c.events.last().expect("warning event");
+        assert_eq!(event["type"], "Warning", "{stack_name}");
+        assert_eq!(event["reason"], expected, "{stack_name}");
+        assert_eq!(event["message"], expected, "{stack_name}");
+    }
     cluster.lock().cr = original;
     let target = StackTarget::new("acme", "shop", "main");
     let sqs = agent.queues.sqs_client()?;
@@ -196,6 +245,7 @@ pub(super) async fn exercise(
             "shop-uid"
         );
     }
+    assert!(reconcile_count("Reconciled") >= 4);
     sqs.set_queue_attributes(&contracts::sqs::SetQueueAttributesReq {
         queue_url: "/acme/work".into(),
         attributes: [("DelaySeconds".into(), "3".into())].into(),
