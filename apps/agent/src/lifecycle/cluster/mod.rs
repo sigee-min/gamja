@@ -136,10 +136,6 @@ impl ReplicationCluster {
         self.engines.lanes.len()
     }
 
-    pub fn shard_group_id(&self, shard_id: u32) -> ReplicaGroupId {
-        replication::derive_shard_group_id(self.meta.config.group_id, shard_id)
-    }
-
     pub fn update_tls(&self, ca: &[u8], cert: &[u8], key: &[u8]) {
         self.control.tls.store(Some(Arc::new(PeerTls {
             ca: ca.to_vec(),
@@ -245,9 +241,5 @@ impl ReplicationCluster {
 
     pub fn slab_fabric(&self) -> &Arc<SlabFabric> {
         &self.engines.slab_fabric
-    }
-
-    pub fn local_transport(&self) -> &Arc<dyn ShardTransport> {
-        &self.engines.local_shards
     }
 }

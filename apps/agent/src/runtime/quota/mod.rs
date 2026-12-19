@@ -92,7 +92,6 @@ pub struct AgentQuotaRuntime {
     object_targets: Arc<ObjectTargets>,
     pub(super) soft_warnings_total: AtomicU64,
     pub(super) hard_rejections_total: AtomicU64,
-    pub(super) last_sync_ok_ms: AtomicU64,
 }
 
 impl AgentQuotaRuntime {
@@ -130,7 +129,6 @@ impl AgentQuotaRuntime {
             object_targets: Arc::default(),
             soft_warnings_total: AtomicU64::new(0),
             hard_rejections_total: AtomicU64::new(0),
-            last_sync_ok_ms: AtomicU64::new(0),
         })
     }
 
@@ -149,10 +147,6 @@ impl AgentQuotaRuntime {
 
     pub fn hard_rejections_total(&self) -> u64 {
         self.hard_rejections_total.load(Ordering::Acquire)
-    }
-
-    pub fn last_sync_ok_ms(&self) -> u64 {
-        self.last_sync_ok_ms.load(Ordering::Acquire)
     }
 
     pub fn wrap_objects(self: &Arc<Self>, inner: Arc<dyn ObjectService>) -> Arc<dyn ObjectService> {

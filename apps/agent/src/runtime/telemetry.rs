@@ -7,24 +7,11 @@ use pool::{
     DownsampleReport, MicroStoreRouter, MicroStoreShard, TelemetryRingBuffer, TelemetryRollupStore,
     TelemetrySample,
 };
-use std::{
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
-
-/// Aggregated disk capacity/usage totals across all unique [`MicroStoreRouter`] shard stores.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AggregatedDiskBytes {
-    pub total_bytes: u64,
-    pub used_bytes: u64,
-    pub available_bytes: u64,
-}
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 /// Non-blocking P2 telemetry engine wrapping `TelemetryRingBuffer` + `TelemetryRollupStore`,
 /// aggregating IO, memory, transaction, and disk capacity metrics strictly across `MicroStoreRouter` shards.
 pub struct AgentTelemetryEngine {
-    state_dir: PathBuf,
     router: Arc<MicroStoreRouter>,
     ring: Arc<TelemetryRingBuffer>,
     rollups: Arc<TelemetryRollupStore>,
@@ -36,23 +23,14 @@ impl AgentTelemetryEngine {
         let ring = Arc::new(TelemetryRingBuffer::open(&state_dir)?);
         let rollups = Arc::new(router.primary_shard().telemetry_rollup_store(ring.clone()));
         Ok(Self {
-            state_dir,
             router,
             ring,
             rollups,
         })
     }
 
-    pub fn state_dir(&self) -> &Path {
-        &self.state_dir
-    }
-
     pub fn ring(&self) -> &Arc<TelemetryRingBuffer> {
         &self.ring
-    }
-
-    pub fn rollups(&self) -> &Arc<TelemetryRollupStore> {
-        &self.rollups
     }
 
     fn unique_shards(&self) -> Vec<Arc<MicroStoreShard>> {
@@ -64,24 +42,6 @@ impl AgentTelemetryEngine {
             }
         }
         shards
-    }
-
-    /// Aggregate total, used, and available disk bytes across ALL mounted `MicroStoreRouter` shards.
-    pub fn aggregate_disk_bytes(&self) -> Result<AggregatedDiskBytes> {
-        let mut total_bytes = 0u64;
-        let mut used_bytes = 0u64;
-        for shard in self.unique_shards() {
-            let stats = shard.nonblocking_probe_stats()?;
-            for dev in stats.devices {
-                total_bytes = total_bytes.saturating_add(dev.capacity);
-                used_bytes = used_bytes.saturating_add(dev.committed_tail.min(dev.capacity));
-            }
-        }
-        Ok(AggregatedDiskBytes {
-            total_bytes,
-            used_bytes,
-            available_bytes: total_bytes.saturating_sub(used_bytes),
-        })
     }
 
     /// Sample non-blocking store/memory/disk metrics across all shards and flush/downsample into
@@ -149,7 +109,7 @@ impl AgentTelemetryEngine {
 /// 2. Parent of `replication.catchup_directory` if writable,
 /// 3. Per-device-stem `.telemetry` sibling directory when using image files,
 /// 4. Per-node tempdir fallback for raw block devices (`/dev/*`).
-pub fn resolve_telemetry_state_dir(config: &AgentConfig) -> PathBuf {
+fn resolve_telemetry_state_dir(config: &AgentConfig) -> PathBuf {
     if let Some(dir) = &config.datasets.metadata_directory {
         return dir.clone();
     }

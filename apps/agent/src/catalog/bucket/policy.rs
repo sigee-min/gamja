@@ -1,53 +1,9 @@
 //! A policy operation reserves its existing parent, never a new dataset.
 //! Recovery uses the same pending index and decision proof as bucket retirement.
 use super::*;
-use contracts::{
-    authz::AuthMethod,
-    containers::ownership::{BucketPolicy, ExistingPolicyTables, PolicyPlan, PolicyWrite},
-    iam_actions::s3,
-};
-use stack::engine::canonical_json_digest;
+use contracts::containers::ownership::{ExistingPolicyTables, PolicyPlan};
 
 impl Catalog {
-    pub(crate) fn publish_policy(
-        &self,
-        tables: Arc<MicroStoreTableRouter>,
-        scope: &Scope<'_>,
-        lease: Option<&Lease>,
-        intent: &Intent,
-        write: &PolicyWrite,
-        adapter: &dyn BucketPolicy,
-    ) -> std::result::Result<Option<PhysicalId>, StateError> {
-        use crate::catalog::stack_deploy::storage;
-        let svc = Publications::new(tables.clone());
-        let parent = self
-            .policy_parent(scope, intent, write, adapter, lease.is_none())
-            .map_err(storage)?;
-        let receipt = match lease {
-            Some(lease) => svc.replay(scope, lease, intent)?.map(|r| r.incarnation),
-            None => svc.lookup(scope, intent)?,
-        };
-        if receipt
-            .as_ref()
-            .is_some_and(|id| id.as_str() != write.parent_id)
-        {
-            return Err(storage("policy receipt parent conflict"));
-        }
-        let Some(lease) = lease.filter(|_| receipt.is_none()) else {
-            return Ok(receipt);
-        };
-        let bucket = &parent.1.container;
-        let plan = adapter
-            .actions(
-                owner_source(&tables),
-                bucket,
-                scope.principal.local().map_err(storage)?,
-                write,
-            )
-            .map_err(storage)?;
-        self.commit_policy(tables, scope, lease, intent, parent, plan)
-    }
-
     pub(in crate::catalog) fn commit_policy(
         &self,
         tables: Arc<MicroStoreTableRouter>,
@@ -75,48 +31,6 @@ impl Catalog {
                     .map(Some)
             }
         }
-    }
-
-    fn policy_parent(
-        &self,
-        scope: &Scope<'_>,
-        intent: &Intent,
-        write: &PolicyWrite,
-        adapter: &dyn BucketPolicy,
-        lookup: bool,
-    ) -> Result<(u64, ContainerRecord)> {
-        intent.validate(scope)?;
-        if scope.principal.local()?.auth_method() != AuthMethod::SigV4
-            || intent.address.kind != ResourceKind::BucketPolicy
-            || canonical_json_digest(write).map_err(|_| changed())? != intent.digest
-        {
-            return Err(Error::Unauthorized);
-        }
-        let action = match (
-            &intent.mutation,
-            write.expected_revision,
-            write.document.is_some(),
-        ) {
-            (Mutation::Create, None, true) => s3::PUT_BUCKET_POLICY,
-            (Mutation::Update(id), Some(1..), true) if id.as_str() == write.parent_id => {
-                s3::PUT_BUCKET_POLICY
-            }
-            (Mutation::Delete(id), Some(1..), false) if id.as_str() == write.parent_id => {
-                s3::DELETE_BUCKET_POLICY
-            }
-            _ => return Err(changed()),
-        };
-        let (epoch, record) = self.bound_parent(scope, intent, &write.parent_id)?;
-        adapter.authorize(
-            scope.principal.local()?,
-            &record.container,
-            if lookup {
-                s3::GET_BUCKET_POLICY
-            } else {
-                action
-            },
-        )?;
-        Ok((epoch, record))
     }
 
     pub(in crate::catalog) fn bound_parent(

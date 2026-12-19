@@ -158,10 +158,6 @@ impl AgentIlmRuntime {
         self.counters.snapshot()
     }
 
-    pub fn active_policies(&self) -> Vec<IlmPolicy> {
-        (**self.policies.load()).clone()
-    }
-
     /// Atomically replace active ILM policies after full validation.
     pub fn sync_policies(&self, policies: &[IlmPolicy]) -> Result<usize> {
         for policy in policies {

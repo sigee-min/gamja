@@ -9,8 +9,8 @@ use super::{
 use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord,
-        DocChunkIndexRecord, GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES, PendingGeneration,
-        RetiringGeneration,
+        DEFAULT_GENERATION_DRAIN_MS, DocChunkIndexRecord, GenerationRetirement,
+        MAX_AUTO_RAG_OBJECT_BYTES, PendingGeneration, RetiringGeneration,
     },
     table::{MAX_BATCH_WRITE_ITEMS, TableId, TableName},
 };
@@ -54,18 +54,6 @@ impl AutoRagRuntime {
             }
             first_error.map_or(Ok(work_done), Err)
         })
-    }
-
-    /// Drive all pending backfills and generation swaps to completion (useful for deterministic tests).
-    pub fn drain_bucket_jobs(&self, page_limit: usize) -> Result<usize> {
-        let mut total = 0usize;
-        loop {
-            let n = self.step_bucket_jobs(page_limit)?;
-            total = total.saturating_add(n);
-            if n == 0 {
-                return Ok(total);
-            }
-        }
     }
 
     fn advance_single_job(
@@ -371,7 +359,7 @@ impl AutoRagRuntime {
         activated_at: u64,
     ) -> Result<()> {
         let checkpoint_at = now_ms();
-        let drain_until_ms = checkpoint_at.saturating_add(self.generation_drain_ms());
+        let drain_until_ms = checkpoint_at.saturating_add(DEFAULT_GENERATION_DRAIN_MS);
         job.retiring_generations.push(RetiringGeneration {
             generation: job.active_generation,
             table_id: job.active_table_id,

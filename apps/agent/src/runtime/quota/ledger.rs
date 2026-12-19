@@ -323,10 +323,6 @@ impl AgentQuotaRuntime {
         Ok(guard)
     }
 
-    pub fn stale_dataset_count(&self) -> usize {
-        self.stale_datasets.lock().len()
-    }
-
     pub(super) fn resolve_container_name(&self, dataset: DatasetId, is_file: bool) -> String {
         let (cache, kind) = if is_file {
             (&self.share_cache, ContainerKind::Share)

@@ -24,18 +24,9 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::broadcast;
 
 const MAX_RECENT_SHIELD_EVENTS: usize = 256;
 pub(super) const DEFAULT_AGENT_PRINCIPAL: &str = "agent:data-plane";
-
-/// Bind `principal_id` for synchronous object writes/mutations on the current thread.
-///
-/// Delegates to canonical [`contracts::shield::with_caller_principal`] so mTLS-propagated
-/// `x-gamja-principal` headers and direct in-process callers share a single thread-local context.
-pub fn with_principal<T>(principal_id: &str, f: impl FnOnce() -> T) -> T {
-    contracts::shield::with_caller_principal(principal_id, f)
-}
 
 pub(super) fn current_principal() -> Option<String> {
     contracts::shield::current_caller_principal()
@@ -137,7 +128,6 @@ pub struct AgentShieldRuntime {
     bucket_cache: ArcSwap<BTreeMap<DatasetId, String>>,
     bucket_cache_write: Mutex<()>,
     events: Mutex<VecDeque<CloudEvent>>,
-    broadcast_tx: broadcast::Sender<CloudEvent>,
     external_sink: ArcSwapOption<Arc<dyn ShieldEventSink>>,
     seq: AtomicU64,
 }
@@ -148,7 +138,6 @@ impl AgentShieldRuntime {
         router: Arc<MicroStoreRouter>,
         catalog: Arc<Catalog>,
     ) -> Self {
-        let (broadcast_tx, _) = broadcast::channel(256);
         let mut initial_buckets = BTreeMap::new();
         if let Ok(entries) = catalog.containers(ContainerKind::Bucket) {
             for entry in entries {
@@ -165,7 +154,6 @@ impl AgentShieldRuntime {
             bucket_cache: ArcSwap::from_pointee(initial_buckets),
             bucket_cache_write: Mutex::new(()),
             events: Mutex::new(VecDeque::with_capacity(64)),
-            broadcast_tx,
             external_sink: ArcSwapOption::empty(),
             seq: AtomicU64::new(1),
         }
@@ -201,10 +189,6 @@ impl AgentShieldRuntime {
 
     pub fn attach_event_sink(&self, sink: Arc<dyn ShieldEventSink>) {
         self.external_sink.store(Some(Arc::new(sink)));
-    }
-
-    pub fn subscribe_events(&self) -> broadcast::Receiver<CloudEvent> {
-        self.broadcast_tx.subscribe()
     }
 
     pub fn recent_events(&self) -> Vec<CloudEvent> {
@@ -377,7 +361,6 @@ impl AgentShieldRuntime {
             }
             guard.push_back(event.clone());
         }
-        let _ = self.broadcast_tx.send(event.clone());
         if let Some(sink) = self.external_sink.load().as_deref() {
             let _ = sink.emit(&event);
         }

@@ -11,9 +11,7 @@
 mod exec;
 mod retention;
 
-use super::dataset::{
-    ResolvedDataset, SCHEDULED_SNAPSHOT_SEALED_BY, resolve_target_datasets, scheduled_principal_id,
-};
+use super::dataset::{ResolvedDataset, resolve_target_datasets};
 use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
 use contracts::{
@@ -22,12 +20,9 @@ use contracts::{
 use gateway_kit::ShutdownSignal;
 use model::{Result, time::now_ms};
 use pool::{MicroStoreRouter, WormLockStore};
-use std::{
-    collections::BTreeSet,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 use transport::ControllerClient;
 
@@ -142,10 +137,6 @@ impl AgentSnapshotRuntime {
         self.counters.snapshot()
     }
 
-    pub fn active_schedules(&self) -> Vec<SnapshotSchedule> {
-        (**self.schedules.load()).clone()
-    }
-
     /// Atomically replace active snapshot schedules after full validation.
     pub fn sync_schedules(&self, schedules: &[SnapshotSchedule]) -> Result<usize> {
         for schedule in schedules {
@@ -163,31 +154,6 @@ impl AgentSnapshotRuntime {
         let errors = &self.counters.controller_sync_errors_total;
         let list = controller.list_snapshot_schedules();
         super::refresh("snapshot", errors, list, |items| self.sync_schedules(items))
-    }
-
-    /// List all persisted scheduled snapshots currently stored for `schedule_id`, sorted oldest
-    /// to newest by `sealed_at_ms` across all healthy shards.
-    pub fn list_schedule_snapshots(&self, schedule_id: &str) -> Result<Vec<WormLockRecord>> {
-        let principal = scheduled_principal_id(schedule_id);
-        let mut seen = BTreeSet::new();
-        let mut locks = Vec::new();
-        for shard in self.router.healthy_shards() {
-            let worm = shard.worm_lock_store();
-            for lock in worm.list_worm_locks()? {
-                if lock.sealed_by == SCHEDULED_SNAPSHOT_SEALED_BY
-                    && lock.target.principal_id == principal
-                    && seen.insert(lock.lock_id.clone())
-                {
-                    locks.push(lock);
-                }
-            }
-        }
-        locks.sort_by(|a, b| {
-            a.sealed_at_ms
-                .cmp(&b.sealed_at_ms)
-                .then_with(|| a.lock_id.cmp(&b.lock_id))
-        });
-        Ok(locks)
     }
 
     /// Execute one scheduler evaluation tick at current wall-clock time (`model::time::now_ms()`).

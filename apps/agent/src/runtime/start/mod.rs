@@ -77,7 +77,7 @@ impl AgentNode {
             &data,
             &repl_shield,
             mux_services,
-            id_vault_client.clone(),
+            id_vault_client,
             prebound_listener,
         )?;
         let workers = runtime::spawn_background_workers(&config, &storage, &data, &repl_shield)?;
@@ -94,13 +94,10 @@ impl AgentNode {
                 microstore: storage.microstore_router,
                 catalog: Some(data.catalog),
                 root_files: storage.root_files,
-                id_vault_client,
                 block_admin: data.block_admin,
                 block_router: data.block_router,
                 table_router: Some(data.table_router),
                 quota: data.quota,
-                ilm: data.ilm,
-                snapshot_scheduler: data.snapshot_scheduler,
                 shield: repl_shield.shield,
                 s3_event_dispatcher: Some(repl_shield.s3_event_dispatcher),
                 replication: repl_shield.replication,

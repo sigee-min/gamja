@@ -114,17 +114,6 @@ impl Publications {
         Ok(id)
     }
 
-    /// Read-only, including after promotion. A retained receipt never
-    /// supplies the URL, attributes or dependency bindings of a replacement.
-    pub fn recover_queue_create(
-        &self,
-        engine: &SqsEngine,
-        scope: &Scope<'_>,
-        intent: &Intent,
-    ) -> Result<Option<(PhysicalId, QueueRecord)>> {
-        self.recorded_queue(engine, scope, intent, self.lookup(scope, intent)?)
-    }
-
     pub(super) fn recorded_queue(
         &self,
         engine: &SqsEngine,

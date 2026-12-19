@@ -101,10 +101,6 @@ impl AgentAdminService {
         }
     }
 
-    pub fn scrub_iops_limit(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.scrub_iops_limit)
-    }
-
     pub(in crate::runtime) fn set_scrub_iops_limit(&self, limit: Option<u32>) {
         self.scrub_iops_limit
             .store(limit.unwrap_or(0), Ordering::Release);
@@ -119,18 +115,10 @@ impl AgentAdminService {
             .store(mbps.unwrap_or(0), Ordering::Release);
     }
 
-    pub fn placement_policy(&self) -> Arc<ArcSwap<PlacementPolicy>> {
-        Arc::clone(&self.placement_policy)
-    }
-
     pub(in crate::runtime) fn set_placement_policy(&self, policy: PlacementPolicy) -> Result<()> {
         apply_placement_policy(&self.placement_policy, policy, |policy| {
             self.slab_fabric.update_placement_policy(policy)
         })
-    }
-
-    pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
-        self.housekeeping.online_gc_snapshot()
     }
 
     pub(in crate::runtime) fn build_heartbeat_request(

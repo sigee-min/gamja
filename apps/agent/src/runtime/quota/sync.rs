@@ -8,10 +8,7 @@ use contracts::{
 };
 use model::{DatasetId, Result};
 use pool::{QuotaRule, QuotaScope};
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, atomic::Ordering},
-};
+use std::{collections::BTreeSet, sync::Arc};
 use transport::ControllerClient;
 
 impl AgentQuotaRuntime {
@@ -60,7 +57,6 @@ impl AgentQuotaRuntime {
                 self.enforcer.set_usage(scope, bytes, bytes);
             }
         }
-        self.last_sync_ok_ms.store(ts, Ordering::Release);
         Ok(mapped.len())
     }
 

@@ -10,7 +10,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 use stack::{
-    engine::{Lease, PhysicalId, StateError},
+    engine::{Lease, PhysicalId},
     publication::{
         Descriptor, Intent, PendingPage, Preparation, PublicationParticipant, Scope,
         table::{CatalogReply, CatalogRequest, ClusterImage, Placement, descriptor},
@@ -79,30 +79,6 @@ impl Publications {
             CatalogReply::Planned(pair) => Ok(*pair),
             _ => Err(unexpected()),
         }
-    }
-
-    pub fn publish_embedded_table(
-        &self,
-        scope: &Scope<'_>,
-        lease: &Lease,
-        intent: Intent,
-        plan: &Plan,
-    ) -> std::result::Result<PhysicalId, StateError> {
-        let d = descriptor(intent, scope.region, plan, &()).map_err(storage)?;
-        let store = self
-            .0
-            .router
-            .embedded_publication(plan.schema.id)
-            .map_err(storage)?;
-        self.publish(
-            scope,
-            lease,
-            &d,
-            &stack::publication::table::DirectTables {
-                store: &store,
-                plan,
-            },
-        )
     }
 
     pub(crate) fn publish_table(
