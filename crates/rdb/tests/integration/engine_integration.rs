@@ -1657,6 +1657,219 @@ async fn vector_topk_preserves_sql_window_distinct_and_grouped_results() {
         assert!(res.truncated, "expected truncation for {sql}");
         assert_eq!(ids(&res.rows), want_ids, "capped rows mismatch for {sql}");
     }
+
+    // Nullable vector columns must match ordinary scans across hnsw/spfresh,
+    // index creation before/after inserts, mixed/all-NULL rows, and vector-to-NULL updates.
+    async fn assert_null_window_parity(
+        h: &RdbHarness,
+        s: &RdbSessionContext,
+        tbl: &str,
+        case: &str,
+    ) {
+        let queries = [
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"
+                ),
+                "StreamingSeqScan",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 1 OFFSET 1"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' LIMIT 1 OFFSET 1"
+                ),
+                "VectorTopK",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 2"),
+                format!("SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' LIMIT 2"),
+                "VectorTopK",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1"
+                ),
+                "VectorTopK",
+            ),
+            (
+                format!(
+                    "SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1 OFFSET 1"
+                ),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1 OFFSET 1"
+                ),
+                "VectorTopK",
+            ),
+            (
+                format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 2"),
+                format!(
+                    "SELECT id FROM {tbl} WHERE true ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 2"
+                ),
+                "VectorTopK",
+            ),
+        ];
+        for (sql, baseline_sql, want_plan) in queries {
+            let got: Vec<_> = h
+                .exec(s, &sql)
+                .await
+                .rows
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
+            let baseline: Vec<_> = h
+                .exec(s, &baseline_sql)
+                .await
+                .rows
+                .into_iter()
+                .map(|r| r.values)
+                .collect();
+            assert_eq!(got, baseline, "{case}: parity mismatch for {sql}");
+            let plan = explain_plan(h, s, &sql).await;
+            assert!(
+                plan.contains(want_plan),
+                "{case}: plan mismatch for {sql}: expected {want_plan}, got {plan}"
+            );
+        }
+    }
+
+    for method in ["hnsw", "spfresh"] {
+        for create_before in [false, true] {
+            let phase = if create_before { "before" } else { "after" };
+            let tbl = format!("null_docs_{method}_{phase}");
+            let idx = format!("{tbl}_emb");
+            h.exec(
+                &s,
+                &format!("CREATE TABLE {tbl} (id INT PRIMARY KEY, emb VECTOR(2))"),
+            )
+            .await;
+            if create_before {
+                h.exec(
+                    &s,
+                    &format!("CREATE INDEX {idx} ON {tbl} USING {method} (emb vector_l2_ops)"),
+                )
+                .await;
+            }
+            h.exec(
+                &s,
+                &format!("INSERT INTO {tbl} VALUES (1, '[1,0]'), (2, NULL)"),
+            )
+            .await;
+            if !create_before {
+                h.exec(
+                    &s,
+                    &format!("CREATE INDEX {idx} ON {tbl} USING {method} (emb vector_l2_ops)"),
+                )
+                .await;
+            }
+            assert_null_window_parity(&h, &s, &tbl, &format!("{method}/{phase}/mixed")).await;
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!(
+                            "SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"
+                        ),
+                    )
+                    .await
+                    .rows),
+                vec![2],
+                "{method}/{phase}/mixed: NULLS FIRST LIMIT 1"
+            );
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 1 OFFSET 1"),
+                    )
+                    .await
+                    .rows),
+                vec![2],
+                "{method}/{phase}/mixed: LIMIT 1 OFFSET 1"
+            );
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!("SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' LIMIT 2"),
+                    )
+                    .await
+                    .rows),
+                vec![1, 2],
+                "{method}/{phase}/mixed: LIMIT 2"
+            );
+            assert_eq!(
+                ids(&h
+                    .exec(
+                        &s,
+                        &format!(
+                            "SELECT id FROM {tbl} ORDER BY emb <-> '[1,0]' NULLS LAST LIMIT 1"
+                        ),
+                    )
+                    .await
+                    .rows),
+                vec![1],
+                "{method}/{phase}/mixed: NULLS LAST LIMIT 1"
+            );
+
+            // Vector-to-NULL update while keeping the index nonempty, then all-NULL.
+            h.exec(&s, &format!("INSERT INTO {tbl} VALUES (3, '[0.5,0]')"))
+                .await;
+            h.exec(&s, &format!("UPDATE {tbl} SET emb = NULL WHERE id = 3"))
+                .await;
+            assert_null_window_parity(&h, &s, &tbl, &format!("{method}/{phase}/vec_to_null")).await;
+            h.exec(&s, &format!("UPDATE {tbl} SET emb = NULL WHERE id = 1"))
+                .await;
+            assert_null_window_parity(&h, &s, &tbl, &format!("{method}/{phase}/all_null")).await;
+        }
+
+        // Fresh all-NULL fixture and non-nullable fast-path fixture.
+        let all_null = format!("all_null_{method}");
+        h.exec(
+            &s,
+            &format!("CREATE TABLE {all_null} (id INT PRIMARY KEY, emb VECTOR(2))"),
+        )
+        .await;
+        h.exec(
+            &s,
+            &format!("INSERT INTO {all_null} VALUES (1, NULL), (2, NULL)"),
+        )
+        .await;
+        h.exec(
+            &s,
+            &format!(
+                "CREATE INDEX {all_null}_emb ON {all_null} USING {method} (emb vector_l2_ops)"
+            ),
+        )
+        .await;
+        assert_null_window_parity(&h, &s, &all_null, &format!("{method}/fresh_all_null")).await;
+
+        let nn_tbl = format!("nn_docs_{method}");
+        h.exec(
+            &s,
+            &format!("CREATE TABLE {nn_tbl} (id INT PRIMARY KEY, emb VECTOR(2) NOT NULL)"),
+        )
+        .await;
+        h.exec(&s, &format!("INSERT INTO {nn_tbl} VALUES (1, '[1,0]')"))
+            .await;
+        h.exec(
+            &s,
+            &format!("CREATE INDEX {nn_tbl}_emb ON {nn_tbl} USING {method} (emb vector_l2_ops)"),
+        )
+        .await;
+        for sql in [
+            format!("SELECT id FROM {nn_tbl} ORDER BY emb <-> '[1,0]' NULLS FIRST LIMIT 1"),
+            format!("SELECT id FROM {nn_tbl} ORDER BY emb <-> '[1,0]' LIMIT 2"),
+        ] {
+            let plan = explain_plan(&h, &s, &sql).await;
+            assert!(
+                plan.contains("VectorTopK"),
+                "{method}: NOT NULL expected VectorTopK for {sql}, got {plan}"
+            );
+            assert_eq!(ids(&h.exec(&s, &sql).await.rows), vec![1]);
+        }
+    }
 }
 
 #[tokio::test]
