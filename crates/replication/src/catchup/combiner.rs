@@ -1,6 +1,6 @@
 //! Bounded flat-combining group commit coordinator for [`super::CatchupLog`].
 //!
-//! Uncontended callers execute inline as leader with zero `OpSlot` allocation or
+//! Uncontended callers execute inline as leader with zero `CompletionSlot` allocation or
 //! `Condvar` handoffs. Contended callers enqueue pre-encoded frames into a bounded
 //! queue (`MAX_GROUP_COMMIT_BATCHES = 32`); the elected leader writes all frames per
 //! segment via `write_all_vectored` and executes one `sync_data()` per segment run.
@@ -10,41 +10,21 @@ use super::{
     log::{OwnedEncodedFrame, SegmentAppendTarget, append_single_frame, commit_frames_to_segments},
     matching::{FrameCheck, KnownFrame, classify_frame, durable_frame_at},
 };
-use model::{ChunkId, Error, Result};
+use model::{
+    ChunkId, Error, Result,
+    completion::{BatchCompletionGuard, CompletionSlot},
+};
 use parking_lot::{Condvar, Mutex};
 use std::{collections::VecDeque, sync::Arc};
 
 /// Maximum number of queued batches coalesced per group-commit epoch.
 pub(super) const MAX_GROUP_COMMIT_BATCHES: usize = 32;
 
-struct OpSlot {
-    outcome: Mutex<Option<Result<()>>>,
-}
-
-impl OpSlot {
-    fn new() -> Self {
-        Self {
-            outcome: Mutex::new(None),
-        }
-    }
-
-    fn set_once(&self, res: Result<()>) {
-        let mut guard = self.outcome.lock();
-        if guard.is_none() {
-            *guard = Some(res);
-        }
-    }
-
-    fn try_take(&self) -> Option<Result<()>> {
-        self.outcome.lock().take()
-    }
-}
-
 struct PendingAppend {
     seq: u64,
     frame: OwnedEncodedFrame,
     max_evictable_order: u64,
-    slot: Arc<OpSlot>,
+    slot: Arc<CompletionSlot<()>>,
 }
 
 struct CombinerState {
@@ -111,7 +91,7 @@ impl GroupCommitter {
 
         let seq = state.next_seq;
         state.next_seq = state.next_seq.wrapping_add(1);
-        let slot = Arc::new(OpSlot::new());
+        let slot = Arc::new(CompletionSlot::new());
         state.queue.push_back(PendingAppend {
             seq,
             frame,
@@ -159,34 +139,6 @@ impl Drop for LeaderGuard<'_> {
     }
 }
 
-/// Panic-safe guard ensuring every waiter in an in-flight batch receives an
-/// explicit `OutcomeUnknown` error if the leader panics before publishing results.
-struct BatchSlotGuard {
-    pending_slots: Vec<Arc<OpSlot>>,
-}
-
-impl BatchSlotGuard {
-    fn new(batch: &[PendingAppend]) -> Self {
-        Self {
-            pending_slots: batch.iter().map(|op| Arc::clone(&op.slot)).collect(),
-        }
-    }
-
-    fn mark_all_notified(&mut self) {
-        self.pending_slots.clear();
-    }
-}
-
-impl Drop for BatchSlotGuard {
-    fn drop(&mut self) {
-        for slot in self.pending_slots.drain(..) {
-            slot.set_once(Err(Error::outcome_unknown(
-                "catchup log group commit leader panicked",
-            )));
-        }
-    }
-}
-
 fn pop_batch(queue: &mut VecDeque<PendingAppend>) -> Vec<PendingAppend> {
     let take_n = queue.len().min(MAX_GROUP_COMMIT_BATCHES);
     let mut batch = Vec::with_capacity(take_n);
@@ -200,7 +152,7 @@ fn pop_batch(queue: &mut VecDeque<PendingAppend>) -> Vec<PendingAppend> {
 
 struct WriteItem {
     frame: OwnedEncodedFrame,
-    slots: Vec<Arc<OpSlot>>,
+    slots: Vec<Arc<CompletionSlot<()>>>,
 }
 
 struct AcceptedRange {
@@ -211,7 +163,7 @@ struct AcceptedRange {
 }
 
 struct BatchPlan {
-    immediate: Vec<(Arc<OpSlot>, Result<()>)>,
+    immediate: Vec<(Arc<CompletionSlot<()>>, Result<()>)>,
     to_write: Vec<WriteItem>,
     active_file: Option<std::fs::File>,
     active_tail: Option<(std::path::PathBuf, u64)>,
@@ -312,7 +264,10 @@ fn execute_coalesced_batch(log: &CatchupLog, mut batch: Vec<PendingAppend>) {
     if batch.is_empty() {
         return;
     }
-    let mut slot_guard = BatchSlotGuard::new(&batch);
+    let mut slot_guard = BatchCompletionGuard::new(
+        batch.iter().map(|op| Arc::clone(&op.slot)),
+        "catchup log group commit leader panicked",
+    );
 
     batch.sort_by_key(|op| (op.frame.first_order, op.seq));
     let max_evictable_order = batch
@@ -353,5 +308,5 @@ fn execute_coalesced_batch(log: &CatchupLog, mut batch: Vec<PendingAppend>) {
     for (slot, res) in immediate {
         slot.set_once(res);
     }
-    slot_guard.mark_all_notified();
+    slot_guard.disarm();
 }

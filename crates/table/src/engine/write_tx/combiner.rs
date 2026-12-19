@@ -15,7 +15,10 @@ use crate::engine::{
     registry::{WRITE_LOCK_SHARDS, write_lock_shard_index},
 };
 use contracts::table::{Item, TableId};
-use model::{CachePadded, Error, Result};
+use model::{
+    CachePadded, Error, Result,
+    completion::{BatchCompletionGuard, CompletionSlot},
+};
 use parking_lot::{Condvar, Mutex};
 use std::{collections::VecDeque, sync::Arc};
 
@@ -25,35 +28,12 @@ pub(crate) const MAX_COMBINED_BATCH: usize = 64;
 pub(crate) type QueuedWriteTask =
     Box<dyn FnOnce(&TableEngine, &mut TableWriteTx) -> Result<Option<Item>> + Send>;
 
-struct OpSlot {
-    outcome: Mutex<Option<Result<Option<Item>>>>,
-}
-
-impl OpSlot {
-    fn new() -> Self {
-        Self {
-            outcome: Mutex::new(None),
-        }
-    }
-
-    fn set_once(&self, res: Result<Option<Item>>) {
-        let mut guard = self.outcome.lock();
-        if guard.is_none() {
-            *guard = Some(res);
-        }
-    }
-
-    fn try_take(&self) -> Option<Result<Option<Item>>> {
-        self.outcome.lock().take()
-    }
-}
-
 struct PendingCombinableOp {
     submitter: Arc<TableEngine>,
     table_id: TableId,
     ctx: WriteContext,
     task: QueuedWriteTask,
-    slot: Arc<OpSlot>,
+    slot: Arc<CompletionSlot<Option<Item>>>,
 }
 
 struct ShardState {
@@ -133,41 +113,14 @@ impl Drop for LeaderGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.shard.state.lock();
         state.leader_active = false;
-        // Always wake `queue_cv` so waiters whose OpSlots were already populated can return
-        // immediately even while an exclusive waiter is pending; `exclusive_waiters > 0`
+        // Always wake `queue_cv` so waiters whose completion slots were already populated can
+        // return immediately even while an exclusive waiter is pending; `exclusive_waiters > 0`
         // prevents unfinished waiters from stealing leadership ahead of the exclusive writer.
         self.shard.queue_cv.notify_all();
         if state.exclusive_waiters > 0 {
             self.shard.exclusive_cv.notify_one();
         } else {
             self.shard.space_cv.notify_all();
-        }
-    }
-}
-
-/// Panic-safe guard ensuring every waiter slot in an in-flight batch receives an error on unwind.
-struct BatchSlotGuard {
-    pending_slots: Vec<Arc<OpSlot>>,
-}
-
-impl BatchSlotGuard {
-    fn new(batch: &[PendingCombinableOp]) -> Self {
-        Self {
-            pending_slots: batch.iter().map(|op| Arc::clone(&op.slot)).collect(),
-        }
-    }
-
-    fn mark_all_notified(&mut self) {
-        self.pending_slots.clear();
-    }
-}
-
-impl Drop for BatchSlotGuard {
-    fn drop(&mut self) {
-        for slot in self.pending_slots.drain(..) {
-            slot.set_once(Err(Error::outcome_unknown(
-                "table group combiner leader panicked",
-            )));
         }
     }
 }
@@ -220,7 +173,10 @@ fn execute_combined_batch_inner(
     target_tid: TableId,
     batch: Vec<PendingCombinableOp>,
 ) -> Option<PendingSlabRelease> {
-    let mut slot_guard = BatchSlotGuard::new(&batch);
+    let mut slot_guard = BatchCompletionGuard::new(
+        batch.iter().map(|op| Arc::clone(&op.slot)),
+        "table group combiner leader panicked",
+    );
 
     let mut wtx = match engine.begin_write_tx() {
         Ok(tx) => tx,
@@ -228,7 +184,7 @@ fn execute_combined_batch_inner(
             for op in batch {
                 op.slot.set_once(Err(err.duplicate()));
             }
-            slot_guard.mark_all_notified();
+            slot_guard.disarm();
             return None;
         }
     };
@@ -266,7 +222,7 @@ fn execute_combined_batch_inner(
         };
         slot.set_once(final_res);
     }
-    slot_guard.mark_all_notified();
+    slot_guard.disarm();
     pending
 }
 
@@ -336,7 +292,7 @@ impl TableWriteCoordinator {
             shard.space_cv.wait(&mut state);
         }
 
-        let slot = Arc::new(OpSlot::new());
+        let slot = Arc::new(CompletionSlot::new());
         state.queue.push_back(PendingCombinableOp {
             submitter,
             table_id,
@@ -376,5 +332,102 @@ impl TableWriteCoordinator {
             }
             shard.queue_cv.wait(&mut state);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::WriteOpKind;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Barrier;
+    use volume::{Store, device::Group};
+
+    #[test]
+    fn queued_batch_panic_completes_waiter_and_allows_next_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let group = Group::create_image(dir.path().join("t.img"), 64 * 1024 * 1024).unwrap();
+        let store = Arc::new(Store::new(group, Default::default()).unwrap());
+        let slab = Arc::new(
+            replication::slab::SlabFabric::open_embedded_container(
+                store.block_container(),
+                Some(Arc::clone(&store)),
+            )
+            .unwrap(),
+        );
+        let engine = TableEngine::new(store, slab);
+        let coord = TableWriteCoordinator::new();
+        let tid = TableId(42);
+        let ctx = WriteContext {
+            table_id: tid,
+            kind: WriteOpKind::PutItem,
+        };
+        let shard = &coord.shards[write_lock_shard_index(tid)];
+        let entered = Barrier::new(2);
+        let release = Barrier::new(2);
+
+        let (lead_res, first_queued_res, waiter_res) = std::thread::scope(|s| {
+            let lead = s.spawn(|| {
+                coord.execute_combinable(
+                    &engine,
+                    tid,
+                    &ctx,
+                    |_| {
+                        entered.wait();
+                        release.wait();
+                        Ok(None)
+                    },
+                    || unreachable!(),
+                )
+            });
+            entered.wait();
+
+            let first = s.spawn(|| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    coord.execute_combinable(
+                        &engine,
+                        tid,
+                        &ctx,
+                        |_| unreachable!(),
+                        || Box::new(|_, _| Ok(None)),
+                    )
+                }))
+            });
+            while shard.state.lock().queue.is_empty() {
+                std::thread::yield_now();
+            }
+
+            let waiter = s.spawn(|| {
+                coord.execute_combinable(
+                    &engine,
+                    tid,
+                    &ctx,
+                    |_| unreachable!(),
+                    || Box::new(|_, _| panic!("simulated queued write panic")),
+                )
+            });
+            while shard.state.lock().queue.len() < 2 {
+                std::thread::yield_now();
+            }
+
+            release.wait();
+            (
+                lead.join().unwrap(),
+                first.join().unwrap(),
+                waiter.join().unwrap(),
+            )
+        });
+
+        assert!(lead_res.unwrap().is_none());
+        assert!(first_queued_res.is_err());
+        match waiter_res {
+            Err(Error::OutcomeUnknown(msg)) => {
+                assert_eq!(msg.as_ref(), "table group combiner leader panicked");
+            }
+            other => panic!("expected OutcomeUnknown, got {other:?}"),
+        }
+
+        let next = coord.execute_combinable(&engine, tid, &ctx, |_| Ok(None), || unreachable!());
+        assert!(next.unwrap().is_none());
     }
 }
