@@ -448,6 +448,119 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         ]
     );
 
+    // 9. COPY CSV quoting, record boundaries, delimiter order, text control, and malformed input.
+    prod.query_ok("CREATE TABLE copy_csv (a TEXT, b TEXT)")
+        .await;
+    prod.query_ok(
+        "INSERT INTO copy_csv VALUES ('x,y', 'z'), ('x', 'y,z'), ('a\"b', E'l1\\nl2'), ('\\N', NULL)",
+    )
+    .await;
+    let (csv_bytes, csv_resp) = prod
+        .copy_out("COPY copy_csv (b, a) TO STDOUT WITH (FORMAT csv, HEADER TRUE)")
+        .await;
+    assert_eq!(
+        (csv_resp.error_sqlstate, csv_resp.tags),
+        (None, vec!["COPY 4".to_owned()])
+    );
+    let csv_text = String::from_utf8(csv_bytes).unwrap();
+    assert_eq!(csv_text.matches("b,a\n").count(), 1);
+    assert!(csv_text.starts_with("b,a\n"), "csv header: {csv_text:?}");
+    assert!(csv_text.contains("z,\"x,y\"\n"), "csv row 1: {csv_text:?}");
+    assert!(csv_text.contains("\"y,z\",x\n"), "csv row 2: {csv_text:?}");
+    assert!(
+        csv_text.contains("\"l1\nl2\",\"a\"\"b\"\n"),
+        "csv row 3: {csv_text:?}"
+    );
+    assert!(
+        csv_text.contains("\\N,\"\\N\"\n"),
+        "csv row 4: {csv_text:?}"
+    );
+
+    prod.query_ok("CREATE TABLE copy_csv_rt (a TEXT, b TEXT)")
+        .await;
+    let rt_in = prod
+        .copy_in(
+            "COPY copy_csv_rt (b, a) FROM STDIN WITH (FORMAT csv, HEADER TRUE)",
+            csv_text.as_bytes(),
+        )
+        .await;
+    assert_eq!(
+        (rt_in.error_sqlstate, rt_in.tags),
+        (None, vec!["COPY 4".to_owned()])
+    );
+    assert_eq!(
+        prod.query_ok("SELECT a, b FROM copy_csv_rt ORDER BY a ASC")
+            .await
+            .rows,
+        vec![
+            vec![Some("\\N".into()), None],
+            vec![Some("a\"b".into()), Some("l1\nl2".into())],
+            vec![Some("x".into()), Some("y,z".into())],
+            vec![Some("x,y".into()), Some("z".into())],
+        ]
+    );
+
+    let bad_csv = prod
+        .copy_in(
+            "COPY copy_csv_rt (a, b) FROM STDIN WITH (FORMAT csv, HEADER TRUE)",
+            b"a,b\n\"unterminated,z\n",
+        )
+        .await;
+    assert_eq!(bad_csv.error_sqlstate.as_deref(), Some("22P02"));
+    assert_eq!(
+        prod.query_ok("SELECT a, b FROM copy_csv_rt")
+            .await
+            .rows
+            .len(),
+        4
+    );
+
+    let hdr_nl = prod
+        .copy_in(
+            "COPY copy_hdr FROM STDIN WITH (FORMAT csv, HEADER TRUE)",
+            b"\"a\nb\",c\n",
+        )
+        .await;
+    assert_eq!(
+        (hdr_nl.error_sqlstate, hdr_nl.tags),
+        (None, vec!["COPY 0".to_owned()])
+    );
+
+    for opts in [
+        "WITH (DELIMITER '|', FORMAT csv, HEADER TRUE)",
+        "WITH (FORMAT csv, DELIMITER '|', HEADER TRUE)",
+    ] {
+        let (bytes, resp) = prod
+            .copy_out(&format!("COPY copy_csv (a, b) TO STDOUT {opts}"))
+            .await;
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(
+            (resp.error_sqlstate, resp.tags),
+            (None, vec!["COPY 4".to_owned()]),
+            "{opts}"
+        );
+        assert!(text.starts_with("a|b\n"), "{opts}: {text:?}");
+        assert!(text.contains("x,y|z\n"), "{opts}: {text:?}");
+        assert!(text.contains("\"a\"\"b\"|\"l1\nl2\"\n"), "{opts}: {text:?}");
+    }
+    let (text_bytes, text_resp) = prod
+        .copy_out("COPY copy_csv (a, b) TO STDOUT WITH (FORMAT text, DELIMITER ',')")
+        .await;
+    let text_out = String::from_utf8(text_bytes).unwrap();
+    assert_eq!(
+        (text_resp.error_sqlstate, text_resp.tags),
+        (None, vec!["COPY 4".to_owned()])
+    );
+    assert_eq!(text_out.matches("x,y,z\n").count(), 2, "{text_out:?}");
+    assert!(
+        !text_out.contains("\"x,y\""),
+        "text mode must not quote: {text_out:?}"
+    );
+    assert!(
+        text_out.contains("\\N,\\N\n"),
+        "text mode must keep raw \\N: {text_out:?}"
+    );
+
     stack.shutdown().await;
 }
 

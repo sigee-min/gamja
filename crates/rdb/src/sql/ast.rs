@@ -118,6 +118,7 @@ pub enum Statement {
         table: String,
         columns: Option<Vec<String>>,
         from_stdin: bool,
+        format: CopyFormat,
         delimiter: char,
         header: bool,
     },
@@ -129,6 +130,12 @@ pub enum Statement {
     },
     SetTransactionReadOnly(bool),
     Show(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyFormat {
+    Text,
+    Csv,
 }
 
 #[derive(Clone, Debug)]
