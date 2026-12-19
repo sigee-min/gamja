@@ -34,7 +34,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getClusterSnapshot: vi.fn(),
     getOpsTelemetry: vi.fn(),
     getAutopilotStatus: vi.fn(),
-    getAutopilotPrescriptions: vi.fn(),
     askAutopilot: vi.fn(),
     runAutopilotDecide: vi.fn(),
     approveAutopilotCard: vi.fn(),
@@ -188,8 +187,8 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     const closedLauncher = screen.getByRole('button', { name: 'Open Pilot' });
     expect(within(closedLauncher).queryByText('1')).toBeNull();
 
-    // Pilot never fetches the duplicate prescriptions endpoint.
-    expect(api.getAutopilotPrescriptions).not.toHaveBeenCalled();
+    // Pilot never exposes or calls the superseded prescriptions endpoint.
+    expect(Object.keys(api)).not.toContain('getAutopilotPrescriptions');
   });
 
   it('prevents an open inspector from retaining stale pending state on in-flight transition, eviction, or card/prescription skew', async () => {
@@ -425,7 +424,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     expect(within(screen.getByRole('dialog')).queryByRole('status')).toBeNull();
     expect(within(stalePanel).queryByText('Local analyze result while refresh fails')).toBeNull();
     expect(within(stalePanel).getByText('Drain degraded node-2 (updated)')).toBeInTheDocument();
-    expect(api.getAutopilotPrescriptions).not.toHaveBeenCalled();
+    expect(Object.keys(api)).not.toContain('getAutopilotPrescriptions');
   });
 
   it('converges ask, analyze, and card approval flows on the single polling status refresh authority', async () => {
@@ -536,7 +535,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     expect(within(panel).queryByText('Transient analyze recommendation')).toBeNull();
 
     // Zero calls to the superseded /console/api/autopilot/prescriptions endpoint.
-    expect(api.getAutopilotPrescriptions).not.toHaveBeenCalled();
+    expect(Object.keys(api)).not.toContain('getAutopilotPrescriptions');
   });
 
   it('reconciles ask-provided confirm/reject chips against authoritative status refreshes across chips, rows, and inspector', async () => {

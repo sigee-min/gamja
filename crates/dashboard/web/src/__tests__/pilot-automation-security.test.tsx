@@ -21,7 +21,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     askAutopilot: vi.fn(),
-    getAutopilotPrescriptions: vi.fn(),
     runAutopilotDecide: vi.fn(),
     setDecisionAiMode: vi.fn(),
     approveAutopilotCard: vi.fn(),
@@ -270,7 +269,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(await within(panel).findByText('Inspect high p99 tail latency')).toBeInTheDocument();
     expect(within(panel).getByText('95%')).toBeInTheDocument();
     expect(onAfterAction).toHaveBeenCalled();
-    expect(api.getAutopilotPrescriptions).not.toHaveBeenCalled();
+    expect(Object.keys(api)).not.toContain('getAutopilotPrescriptions');
 
     // Zero <button> elements inside any chat bubble
     const decideBubble = within(panel).getByText(/Inspect high p99 tail latency \(rx-003\)/);

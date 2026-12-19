@@ -3,7 +3,6 @@ import type {
   AutopilotContext,
   AutopilotDecideRequest,
   AutopilotDecideResponse,
-  AutopilotPrescriptionsResponse,
   AutopilotStatus,
   DecisionAiModeResponse,
   Tier2ApprovalMode,
@@ -19,9 +18,6 @@ export const setDecisionAiMode = (
   csrf: string,
   options?: RequestOptions,
 ) => jsonPost<DecisionAiModeResponse>('/console/api/autopilot/mode', { mode }, csrf, options);
-
-export const getAutopilotPrescriptions = (options?: RequestOptions) =>
-  fetchJson<AutopilotPrescriptionsResponse>('/console/api/autopilot/prescriptions', options);
 
 export const runAutopilotDecide = (
   payload: AutopilotDecideRequest,

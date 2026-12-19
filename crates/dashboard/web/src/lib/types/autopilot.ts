@@ -146,11 +146,6 @@ export interface DecisionPrescription {
   ai_review?: Tier2AiReview | null;
 }
 
-export interface AutopilotPrescriptionsResponse {
-  prescriptions: DecisionPrescription[];
-  total?: number;
-}
-
 export interface AutopilotDecideRequest {
   alert?: AutopilotTicketPayload;
   cluster?: string;
