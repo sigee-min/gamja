@@ -111,6 +111,25 @@ pub(crate) fn is_order_pushdown_type(ty: &RdbColumnType) -> bool {
     )
 }
 
+/// Returns `true` when `lhs_ty` and `rhs_ty` belong to an order-preserving comparison
+/// family whose SQL equality maps bijectively onto `rhs_ty`'s stored order key.
+pub(super) fn is_order_pushdown_pair(lhs_ty: &RdbColumnType, rhs_ty: &RdbColumnType) -> bool {
+    if !is_order_pushdown_type(rhs_ty) {
+        return false;
+    }
+    let integer = |ty: &RdbColumnType| {
+        matches!(
+            ty,
+            RdbColumnType::Int2 | RdbColumnType::Int4 | RdbColumnType::Int8
+        )
+    };
+    let timestamp =
+        |ty: &RdbColumnType| matches!(ty, RdbColumnType::Timestamp | RdbColumnType::Timestamptz);
+    lhs_ty == rhs_ty
+        || (integer(lhs_ty) && integer(rhs_ty))
+        || (timestamp(lhs_ty) && timestamp(rhs_ty))
+}
+
 pub(super) fn eval_const_for_col(
     expr: &Expr,
     col_ty: &RdbColumnType,
@@ -130,20 +149,7 @@ pub(super) fn eval_const_for_col(
     // A round-trip comparison alone is insufficient: a float cursor can compare
     // equal to multiple distinct BIGINT keys. Accept only comparison families
     // whose SQL comparison preserves the stored column's key order.
-    let raw_ty = raw.inferred_type();
-    let integer = |ty: &RdbColumnType| {
-        matches!(
-            ty,
-            RdbColumnType::Int2 | RdbColumnType::Int4 | RdbColumnType::Int8
-        )
-    };
-    let timestamp =
-        |ty: &RdbColumnType| matches!(ty, RdbColumnType::Timestamp | RdbColumnType::Timestamptz);
-    if raw.is_null()
-        || !(raw_ty == *col_ty
-            || (integer(&raw_ty) && integer(col_ty))
-            || (timestamp(&raw_ty) && timestamp(col_ty)))
-    {
+    if raw.is_null() || !is_order_pushdown_pair(&raw.inferred_type(), col_ty) {
         return None;
     }
     let casted = cast_value(&raw, col_ty).ok()?;
