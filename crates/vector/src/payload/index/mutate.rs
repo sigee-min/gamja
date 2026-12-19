@@ -16,12 +16,15 @@ struct PreflightDelta {
     updates: Vec<FieldUpdate>,
 }
 
+#[derive(Default)]
 struct FieldUpdate {
     old_index: Option<usize>,
     change: FieldChange,
 }
 
+#[derive(Default)]
 enum FieldChange {
+    #[default]
     Unchanged,
     Replace,
     Tags(TagSetDiff),
@@ -62,16 +65,6 @@ impl TagSetDiff {
 }
 
 impl PayloadIndex {
-    fn intern_field(&mut self, name: &str, field_type: PayloadFieldType) -> Arc<str> {
-        if let Some((canonical, _)) = self.fields.get_key_value(name) {
-            return Arc::clone(canonical);
-        }
-        let canonical: Arc<str> = Arc::from(name);
-        self.fields
-            .insert(Arc::clone(&canonical), FieldIndex::new(field_type));
-        canonical
-    }
-
     /// Registers an indexed payload field of `field_type`.
     pub fn define_field(
         &mut self,
@@ -104,8 +97,9 @@ impl PayloadIndex {
 
     /// Inserts or incrementally updates all indexed payload attributes for `doc_id`.
     pub fn upsert_doc(&mut self, doc_id: u32, attrs: &[(&str, PayloadValue)]) -> Result<()> {
-        let validated = self.validate_attrs(attrs)?;
-        let delta = self.preflight_bounds(doc_id, &validated)?;
+        let mut positions = HashMap::with_capacity(attrs.len());
+        let (validated, new_fields) = self.validate_attrs(attrs, &mut positions)?;
+        let delta = self.preflight_bounds(doc_id, &validated, &positions, new_fields)?;
 
         let old_attrs = self.doc_values.remove(&doc_id).unwrap_or_default();
         let stored_attrs = self.apply_incremental_diff(doc_id, &old_attrs, validated, &delta)?;
@@ -139,9 +133,10 @@ impl PayloadIndex {
     fn validate_attrs<'a>(
         &self,
         attrs: &[(&'a str, PayloadValue)],
-    ) -> Result<Vec<(&'a str, PayloadValue)>> {
+        positions: &mut HashMap<&'a str, usize>,
+    ) -> Result<(Vec<(&'a str, PayloadValue)>, usize)> {
         let mut validated = Vec::with_capacity(attrs.len());
-        let mut seen_fields: HashMap<&str, PayloadFieldType> = HashMap::with_capacity(attrs.len());
+        let mut new_fields = 0usize;
 
         for (field_name, value) in attrs {
             if field_name.is_empty() || field_name.len() > self.limits.max_value_bytes {
@@ -150,18 +145,18 @@ impl PayloadIndex {
                 ));
             }
             let ftype = value.field_type();
-            if seen_fields.insert(field_name, ftype).is_some() {
+            if positions.insert(*field_name, validated.len()).is_some() {
                 return Err(Error::InvalidArgument(
                     "duplicate payload field in upsert_doc".into(),
                 ));
             }
-            if let Some(existing) = self.fields.get(*field_name)
-                && existing.field_type() != ftype
-            {
+            let existing = self.fields.get(*field_name);
+            if existing.is_some_and(|f| f.field_type() != ftype) {
                 return Err(Error::InvalidArgument(
                     "payload value type mismatch against field schema".into(),
                 ));
             }
+            new_fields += usize::from(existing.is_none());
             let clean_val = match value {
                 PayloadValue::Keyword(s) => {
                     if s.len() > self.limits.max_value_bytes {
@@ -196,57 +191,50 @@ impl PayloadIndex {
             };
             validated.push((*field_name, clean_val));
         }
-        Ok(validated)
+        Ok((validated, new_fields))
     }
 
     fn preflight_bounds(
         &self,
         doc_id: u32,
         validated: &[(&str, PayloadValue)],
+        positions: &HashMap<&str, usize>,
+        new_fields: usize,
     ) -> Result<PreflightDelta> {
         if !self.live_docs.contains(doc_id) && self.live_docs.len() >= self.limits.max_docs {
             return Err(Error::ResourceExhausted(
                 "payload index max_docs limit reached".into(),
             ));
         }
-        let new_fields = validated
-            .iter()
-            .filter(|(name, _)| !self.fields.contains_key(*name))
-            .count();
         if self.fields.len().saturating_add(new_fields) > self.limits.max_fields {
             return Err(Error::ResourceExhausted(
                 "payload field limit reached".into(),
             ));
         }
 
-        let old_attrs = self
-            .doc_values
-            .get(&doc_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mut removed_postings = 0usize;
-        let mut added_postings = 0usize;
+        let old_attrs = self.doc_values.get(&doc_id).map_or(&[][..], Vec::as_slice);
+        let (mut removed_postings, mut added_postings) = (0usize, 0usize);
         let mut removed_fields = Vec::new();
         let mut updates = Vec::with_capacity(validated.len());
+        updates.resize_with(validated.len(), FieldUpdate::default);
 
         for (i, (old_field, old_val)) in old_attrs.iter().enumerate() {
-            if !validated.iter().any(|(f, _)| *f == old_field.as_ref()) {
+            if let Some(&new_idx) = positions.get(old_field.as_ref()) {
+                updates[new_idx].old_index = Some(i);
+            } else {
                 removed_postings += posting_len(old_val);
                 removed_fields.push(i);
             }
         }
-        for (field_name, new_val) in validated {
-            let old_index = old_attrs
-                .iter()
-                .position(|(f, _)| f.as_ref() == *field_name);
-            let old_val = old_index.map(|i| &old_attrs[i].1);
+        for ((field_name, new_val), update) in validated.iter().zip(&mut updates) {
+            let old_val = update.old_index.map(|i| &old_attrs[i].1);
             let fidx = self.fields.get(*field_name);
             let (change, rem, add, retired_terms, new_terms) =
                 plan_field_change(fidx, old_val, new_val);
             removed_postings += rem;
             added_postings += add;
-            let current_terms = fidx.map_or(0, FieldIndex::term_count);
-            let projected_terms = current_terms
+            let projected_terms = fidx
+                .map_or(0, FieldIndex::term_count)
                 .saturating_sub(retired_terms)
                 .saturating_add(new_terms);
             if projected_terms > self.limits.max_terms_per_field {
@@ -254,7 +242,7 @@ impl PayloadIndex {
                     "payload max_terms_per_field limit reached".into(),
                 ));
             }
-            updates.push(FieldUpdate { old_index, change });
+            update.change = change;
         }
 
         let projected = self
@@ -291,7 +279,16 @@ impl PayloadIndex {
 
         let mut stored_attrs = Vec::with_capacity(validated.len());
         for ((field_name, new_val), update) in validated.into_iter().zip(&delta.updates) {
-            let canonical = self.intern_field(field_name, new_val.field_type());
+            let canonical = if let Some(i) = update.old_index {
+                Arc::clone(&old_attrs[i].0)
+            } else if let Some((existing, _)) = self.fields.get_key_value(field_name) {
+                Arc::clone(existing)
+            } else {
+                let key: Arc<str> = Arc::from(field_name);
+                self.fields
+                    .insert(Arc::clone(&key), FieldIndex::new(new_val.field_type()));
+                key
+            };
             if let Some(fidx) = self.fields.get_mut(canonical.as_ref()) {
                 let old_val = update.old_index.map(|i| &old_attrs[i].1);
                 match (&update.change, &new_val) {
