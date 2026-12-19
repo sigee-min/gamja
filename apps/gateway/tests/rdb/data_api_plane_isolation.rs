@@ -3,17 +3,10 @@
 //! by `gateway-e2e::integration::resp::e2e_plane_isolation` and `sqs_gateway`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use super::common::StubRdbPort;
 use auth::{Authority, Config, static_key::CreateStaticKeyRequest};
 use bytes::Bytes;
-use contracts::{
-    rdb::{
-        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbFuture,
-        RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap, RdbRoleAuthInfo,
-        RdbSessionContext, RdbTxId, RdbValue,
-    },
-    table::PlatformTableClient,
-    test_support::MemTable,
-};
+use contracts::{rdb::RdbTxId, table::PlatformTableClient, test_support::MemTable};
 use gamja_gateway::rdb::{
     auth::RdsDataVerifier,
     data_api::{DataApiOptions, RdsDataApiApp, secret::SecretResolver},
@@ -25,118 +18,12 @@ use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv4Addr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use zeroize::Zeroizing;
 
 mod binding;
-
-struct StubRdbPort {
-    next_tx: AtomicU64,
-    calls: parking_lot::Mutex<Vec<RdbSessionContext>>,
-}
-
-impl StubRdbPort {
-    fn new() -> Self {
-        Self {
-            next_tx: AtomicU64::new(1),
-            calls: Default::default(),
-        }
-    }
-}
-
-impl RdbPort for StubRdbPort {
-    fn execute_statement_capped<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        _: &'a str,
-        _: &'a [RdbValue],
-        _: Option<RdbResultCap>,
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        self.calls.lock().push(session.clone());
-        Box::pin(async { Ok(RdbQueryResult::empty(RdbCommandTag::Select(0), None)) })
-    }
-    fn batch_execute<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        _: &'a str,
-        _: &'a [Vec<RdbValue>],
-    ) -> RdbFuture<'a, RdbBatchExecuteResp> {
-        self.calls.lock().push(session.clone());
-        Box::pin(async { Ok(RdbBatchExecuteResp { results: vec![] }) })
-    }
-    fn begin_tx<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        _: RdbIsolationLevel,
-        _: bool,
-    ) -> RdbFuture<'a, RdbBeginTxResp> {
-        self.calls.lock().push(session.clone());
-        let id = self.next_tx.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { Ok(RdbBeginTxResp { tx_id: RdbTxId(id) }) })
-    }
-    fn commit_tx<'a>(&'a self, session: &'a RdbSessionContext, _: RdbTxId) -> RdbFuture<'a, ()> {
-        self.calls.lock().push(session.clone());
-        Box::pin(async { Ok(()) })
-    }
-    fn rollback_tx<'a>(&'a self, session: &'a RdbSessionContext, _: RdbTxId) -> RdbFuture<'a, ()> {
-        self.calls.lock().push(session.clone());
-        Box::pin(async { Ok(()) })
-    }
-    fn copy_in<'a>(
-        &'a self,
-        _: &'a RdbSessionContext,
-        _: &'a str,
-        _: &'a [u8],
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        Box::pin(async { Err(RdbError::internal("unused")) })
-    }
-    fn copy_out<'a>(
-        &'a self,
-        _: &'a RdbSessionContext,
-        _: &'a str,
-    ) -> RdbFuture<'a, RdbCopyOutResp> {
-        Box::pin(async { Err(RdbError::internal("unused")) })
-    }
-    fn get_role_auth_info<'a>(
-        &'a self,
-        cluster: &'a str,
-        role: &'a str,
-    ) -> RdbFuture<'a, RdbRoleAuthInfo> {
-        assert!(matches!(cluster, "orders" | "default"));
-        let verifier = |pw| {
-            contracts::rdb::ScramVerifier::from_password_with_salt(pw, b"fixture-salt", 4096)
-                .format()
-        };
-        Box::pin(async move {
-            match role {
-                "missing" => Err(RdbError::new(
-                    contracts::rdb::RdbErrorCode::InvalidPassword,
-                    "missing",
-                )),
-                "internal_err" => Err(RdbError::internal(
-                    "internal-rdb-role-lookup-backend-detail",
-                )),
-                _ => Ok(RdbRoleAuthInfo {
-                    role_name: if role == "mismatch" { "other" } else { role }.into(),
-                    can_login: role != "disabled",
-                    is_superuser: false,
-                    has_rds_iam: false,
-                    scram_verifier: match role {
-                        "absent" => None,
-                        "malformed" => Some("invalid".into()),
-                        "wrong" => Some(verifier("different")),
-                        _ => Some(verifier("fixture-password")),
-                    },
-                }),
-            }
-        })
-    }
-}
 
 async fn make_shared_authorities_with_mem() -> (
     Arc<MemTable>,
@@ -226,7 +113,7 @@ const SECRET_ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:r
 async fn live_cp_revocation_rejects_commit_transaction_immediately_at_t0() {
     let (admin, gw_auth, cookie, csrf, ak, sk) = make_shared_authorities().await;
     let app = RdsDataApiApp::new(
-        Arc::new(StubRdbPort::new()),
+        Arc::new(StubRdbPort::binding_fixture()),
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(gw_auth))),
         Some(Arc::new(StubSecretResolver::role_from_arn())),
         DataApiOptions {
@@ -301,7 +188,7 @@ async fn startup_metrics_listener_exports_plane_counters() {
     let svcs = transport::MultiplexServices::default()
         .with_table(table_svc)
         .with_extension(&transport::RdbRpcExtension::new(Arc::new(
-            StubRdbPort::new(),
+            StubRdbPort::binding_fixture(),
         )))
         .unwrap();
     let agent = transport::start_multiplex_tls(

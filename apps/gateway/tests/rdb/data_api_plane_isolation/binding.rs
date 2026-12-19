@@ -27,7 +27,7 @@ fn app(
 #[tokio::test]
 async fn require_login_and_exact_cluster_before_execution() {
     let (_, auth, _, _, ak, sk) = make_shared_authorities().await;
-    let backend = Arc::new(StubRdbPort::new());
+    let backend = Arc::new(StubRdbPort::binding_fixture());
     let missing = app(backend.clone(), auth.clone(), None);
     let configured = app(
         backend.clone(),

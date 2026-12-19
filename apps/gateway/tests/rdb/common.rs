@@ -32,13 +32,21 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
+enum RoleMode {
+    Default,
+    Empty,
+    BindingFixture,
+}
+
 pub struct StubRdbPort {
     scram: String,
+    role_mode: RoleMode,
     pub next_tx: AtomicU64,
     pub lookups: AtomicUsize,
     pub queries: AtomicUsize,
     pub rollbacks: AtomicUsize,
     pub last_rolled_back_tx: AtomicU64,
+    pub calls: parking_lot::Mutex<Vec<RdbSessionContext>>,
     pub lookup_delay_until: Option<tokio::time::Instant>,
 }
 
@@ -47,12 +55,29 @@ impl StubRdbPort {
         let verifier = ScramVerifier::from_password_with_salt(password, b"0123456789abcdef", 64);
         Self {
             scram: verifier.format(),
+            role_mode: RoleMode::Default,
             next_tx: AtomicU64::new(10),
             lookups: AtomicUsize::new(0),
             queries: AtomicUsize::new(0),
             rollbacks: AtomicUsize::new(0),
             last_rolled_back_tx: AtomicU64::new(0),
+            calls: Default::default(),
             lookup_delay_until: None,
+        }
+    }
+
+    pub fn empty_roles() -> Self {
+        Self {
+            role_mode: RoleMode::Empty,
+            ..Self::new("unused")
+        }
+    }
+
+    pub fn binding_fixture() -> Self {
+        Self {
+            role_mode: RoleMode::BindingFixture,
+            next_tx: AtomicU64::new(1),
+            ..Self::new("fixture-password")
         }
     }
 
@@ -71,6 +96,7 @@ impl RdbPort for StubRdbPort {
         _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         self.queries.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().push(session.clone());
         let is_begin = sql.trim().eq_ignore_ascii_case("BEGIN");
         let tx = if is_begin {
             Some(RdbTxId(self.next_tx.fetch_add(1, Ordering::SeqCst)))
@@ -87,36 +113,40 @@ impl RdbPort for StubRdbPort {
 
     fn batch_execute<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _sql: &'a str,
         _param_sets: &'a [Vec<RdbValue>],
     ) -> RdbFuture<'a, RdbBatchExecuteResp> {
+        self.calls.lock().push(session.clone());
         Box::pin(async { Ok(RdbBatchExecuteResp { results: vec![] }) })
     }
 
     fn begin_tx<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _isolation: RdbIsolationLevel,
         _read_only: bool,
     ) -> RdbFuture<'a, RdbBeginTxResp> {
+        self.calls.lock().push(session.clone());
         let id = self.next_tx.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move { Ok(RdbBeginTxResp { tx_id: RdbTxId(id) }) })
     }
 
     fn commit_tx<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _tx_id: RdbTxId,
     ) -> RdbFuture<'a, ()> {
+        self.calls.lock().push(session.clone());
         Box::pin(async { Ok(()) })
     }
 
     fn rollback_tx<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         tx_id: RdbTxId,
     ) -> RdbFuture<'a, ()> {
+        self.calls.lock().push(session.clone());
         self.rollbacks.fetch_add(1, Ordering::SeqCst);
         self.last_rolled_back_tx.store(tx_id.0, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
@@ -142,12 +172,45 @@ impl RdbPort for StubRdbPort {
 
     fn get_role_auth_info<'a>(
         &'a self,
-        _cluster: &'a str,
+        cluster: &'a str,
         role_name: &'a str,
     ) -> RdbFuture<'a, RdbRoleAuthInfo> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        let scram = self.scram.clone();
         let role = role_name.to_owned();
+        if matches!(self.role_mode, RoleMode::Empty) {
+            let msg = format!("role \"{role}\" does not exist");
+            return Box::pin(async move { Err(RdbError::new(RdbErrorCode::InvalidPassword, msg)) });
+        }
+        if matches!(self.role_mode, RoleMode::BindingFixture) {
+            assert!(matches!(cluster, "orders" | "default"));
+            let verifier =
+                |pw| ScramVerifier::from_password_with_salt(pw, b"fixture-salt", 4096).format();
+            return Box::pin(async move {
+                match role.as_str() {
+                    "missing" => Err(RdbError::new(RdbErrorCode::InvalidPassword, "missing")),
+                    "internal_err" => Err(RdbError::internal(
+                        "internal-rdb-role-lookup-backend-detail",
+                    )),
+                    _ => Ok(RdbRoleAuthInfo {
+                        role_name: if role == "mismatch" {
+                            "other".into()
+                        } else {
+                            role.clone()
+                        },
+                        can_login: role != "disabled",
+                        is_superuser: false,
+                        has_rds_iam: false,
+                        scram_verifier: match role.as_str() {
+                            "absent" => None,
+                            "malformed" => Some("invalid".into()),
+                            "wrong" => Some(verifier("different")),
+                            _ => Some(verifier("fixture-password")),
+                        },
+                    }),
+                }
+            });
+        }
+        let scram = self.scram.clone();
         let delay = self.lookup_delay_until;
         Box::pin(async move {
             if let Some(until) = delay {

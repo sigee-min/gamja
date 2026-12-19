@@ -4,6 +4,7 @@ use auth::{
     Authority, Config as AuthConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
     sigv4::SigV4Request,
+    test_support::OidcSigningKey,
 };
 use contracts::{
     authz::Arn,
@@ -24,6 +25,7 @@ use gateway_kit::{
 };
 use http::{Response, StatusCode, header};
 use id_vault::IdVaultService;
+use k8s_openapi::api::authentication::v1::{TokenRequest, TokenRequestStatus};
 use kube::client::Body as KubeBody;
 use model::{
     Result,
@@ -63,6 +65,48 @@ pub(crate) fn k8s_status(status: StatusCode, reason: &str, message: &str) -> Res
             "code": status.as_u16(),
         }),
     )
+}
+
+pub(crate) fn sign_sa_jwt(
+    issuer: &str,
+    signing_key: &OidcSigningKey,
+    now: u64,
+    namespace: &str,
+    sa_name: &str,
+    audience: &str,
+) -> String {
+    signing_key.sign(&json!({
+        "iss": issuer,
+        "sub": format!("system:serviceaccount:{namespace}:{sa_name}"),
+        "aud": audience,
+        "kubernetes.io": {"namespace": namespace, "serviceaccount": {"name": sa_name}},
+        "iat": now,
+        "exp": now + 900,
+    }))
+}
+
+pub(crate) fn mint_token_response(
+    issuer: &str,
+    signing_key: &OidcSigningKey,
+    now: u64,
+    ns: &str,
+    sa: &str,
+    mut token_req: TokenRequest,
+) -> Response<KubeBody> {
+    let aud = token_req
+        .spec
+        .audiences
+        .first()
+        .map_or("gamja-sts", String::as_str);
+    let token = sign_sa_jwt(issuer, signing_key, now, ns, sa, aud);
+    let exp = i64::try_from(now + 900).unwrap_or(i64::MAX);
+    token_req.status = Some(TokenRequestStatus {
+        token,
+        expiration_timestamp: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+            k8s_openapi::jiff::Timestamp::from_second(exp).expect("ts"),
+        ),
+    });
+    json_response(StatusCode::CREATED, &token_req)
 }
 
 pub(crate) struct TestAgent {

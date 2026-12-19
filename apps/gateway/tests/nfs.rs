@@ -210,32 +210,76 @@ fn gw_cfg(
     }
 }
 
-#[test]
-fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> Result<()> {
-    let share = Container {
+fn share_container(name: &str, dataset: u64, slot: u32) -> Container {
+    Container {
         kind: ContainerKind::Share,
-        name: "dataset-20".into(),
-        id: "dataset-20".into(),
-        dataset: 20,
+        name: name.into(),
+        id: name.into(),
+        dataset,
         revision: 1,
-        slot: 0,
+        slot,
         read_only: false,
         creation_token: None,
-    };
-    let mem_tables = Arc::new(MemTable::new());
+    }
+}
+
+fn spawn_agent(
+    files: FilesServices,
+    table_svc: TableServices,
+    shares: Vec<Container>,
+) -> Result<(
+    tempfile::TempDir,
+    pki::test_support::TestMtls,
+    std::path::PathBuf,
+    transport::ServerHandle,
+)> {
     let svcs = MultiplexServices::default()
-        .with_files(FilesServices::new().with_dataset(DatasetId(20), mem_files(20)))
-        .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
-            share,
-        ]))));
-    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
+        .with_files(files)
+        .with_table(table_svc)
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
+            shares,
+        ))));
+    let (mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
         &mtls.srv_cert,
         &mtls.srv_key,
         &mtls.ca,
+    )?;
+    Ok((mtls_dir, mtls, client_tls_dir, agent))
+}
+
+fn put_quarantine(
+    mem_tables: &MemTable,
+    tid: contracts::table::TableId,
+    principal: &str,
+    reason: &str,
+    incident_id: &str,
+) -> Result<()> {
+    let rec = QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: principal.into(),
+            reason: reason.into(),
+            worm_lock_id: None,
+        },
+        incident_id: incident_id.into(),
+        quarantined_at_ms: 1,
+        quarantined_by: "engine".into(),
+    };
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        tid, &rec, None,
+    )?)?;
+    Ok(())
+}
+
+#[test]
+fn nfs_gateway_enforces_cidr_allowlist_and_serves_nfsv4_over_remote_agent() -> Result<()> {
+    let mem_tables = Arc::new(MemTable::new());
+    let (_mtls_dir, _mtls, client_tls_dir, agent) = spawn_agent(
+        FilesServices::new().with_dataset(DatasetId(20), mem_files(20)),
+        mount_tables(&mem_tables),
+        vec![share_container("dataset-20", 20, 0)],
     )?;
     let gw = NfsGatewayNode::start(
         gw_cfg(
@@ -309,19 +353,10 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     let mem_tables = Arc::new(MemTable::new());
     let quarantine_tid = PlatformTableClient::from_unified(Arc::clone(&mem_tables))
         .ensure_table(&shield_quarantine_spec())?;
-    let svcs = MultiplexServices::default()
-        .with_files(FilesServices::new().with_default(mem_files(30)))
-        .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
-            vec![],
-        ))));
-    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        svcs,
-        &mtls.srv_cert,
-        &mtls.srv_key,
-        &mtls.ca,
+    let (_mtls_dir, _mtls, client_tls_dir, agent) = spawn_agent(
+        FilesServices::new().with_default(mem_files(30)),
+        mount_tables(&mem_tables),
+        vec![],
     )?;
 
     let proj = Arc::new(MemProjection::new());
@@ -497,21 +532,7 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     )?;
     assert_eq!(ro_check, &c0[10..21]);
 
-    let q = QuarantinedPrincipal {
-        target: contracts::security_shield::QuarantineTarget {
-            principal_id: "alice".into(),
-            reason: "ransomware".into(),
-            worm_lock_id: None,
-        },
-        incident_id: "inc-1".into(),
-        quarantined_at_ms: 1,
-        quarantined_by: "engine".into(),
-    };
-    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
-        quarantine_tid,
-        &q,
-        None,
-    )?)?;
+    put_quarantine(&mem_tables, quarantine_tid, "alice", "ransomware", "inc-1")?;
     gw.sync_quarantine_now()?;
     assert!(gw.is_quarantined("alice"));
     let w_op = |d: &[u8]| ArgOp::Write {
@@ -563,36 +584,16 @@ fn check_projection_mountpoint_collision(catalog_collision: bool) -> Result<()> 
         None,
     )?;
     let shares = if catalog_collision {
-        vec![Container {
-            kind: ContainerKind::Share,
-            name: "proj".into(),
-            id: "proj".into(),
-            dataset: 51,
-            revision: 1,
-            slot: 1,
-            read_only: false,
-            creation_token: None,
-        }]
+        vec![share_container("proj", 51, 1)]
     } else {
         Vec::new()
     };
-    let svcs = MultiplexServices::default()
-        .with_files(
-            FilesServices::new()
-                .with_dataset(DatasetId(50), root_files.clone())
-                .with_dataset(DatasetId(51), mem_files(51)),
-        )
-        .with_table(mount_tables(&Arc::new(MemTable::new())))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(
-            shares,
-        ))));
-    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        svcs,
-        &mtls.srv_cert,
-        &mtls.srv_key,
-        &mtls.ca,
+    let (_mtls_dir, _mtls, client_tls_dir, agent) = spawn_agent(
+        FilesServices::new()
+            .with_dataset(DatasetId(50), root_files.clone())
+            .with_dataset(DatasetId(51), mem_files(51)),
+        mount_tables(&Arc::new(MemTable::new())),
+        shares,
     )?;
     let projection = ProjectionMountContext::new(Arc::new(MemProjection::new()), "alice", vec![]);
     let gw = NfsGatewayNode::start_with_projections(
@@ -725,33 +726,12 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
     let mem_tables = Arc::new(MemTable::new());
     let quarantine_tid = PlatformTableClient::from_unified(Arc::clone(&mem_tables))
         .ensure_table(&shield_quarantine_spec())?;
-    let team_share = Container {
-        kind: ContainerKind::Share,
-        name: "team-share".into(),
-        id: "team-share".into(),
-        dataset: 41,
-        revision: 1,
-        slot: 1,
-        read_only: false,
-        creation_token: None,
-    };
-    let svcs = MultiplexServices::default()
-        .with_files(
-            FilesServices::new()
-                .with_dataset(DatasetId(40), mem_files(40))
-                .with_dataset(DatasetId(41), mem_files(41)),
-        )
-        .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
-            team_share,
-        ]))));
-    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        svcs,
-        &mtls.srv_cert,
-        &mtls.srv_key,
-        &mtls.ca,
+    let (_mtls_dir, _mtls, client_tls_dir, agent) = spawn_agent(
+        FilesServices::new()
+            .with_dataset(DatasetId(40), mem_files(40))
+            .with_dataset(DatasetId(41), mem_files(41)),
+        mount_tables(&mem_tables),
+        vec![share_container("team-share", 41, 1)],
     )?;
     let gw = NfsGatewayNode::start(
         gw_cfg(
@@ -830,21 +810,7 @@ fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Resul
             );
         }
         for p in principals {
-            let rec = QuarantinedPrincipal {
-                target: contracts::security_shield::QuarantineTarget {
-                    principal_id: (*p).into(),
-                    reason: "ransomware".into(),
-                    worm_lock_id: None,
-                },
-                incident_id: "inc-std-1".into(),
-                quarantined_at_ms: 1,
-                quarantined_by: "engine".into(),
-            };
-            mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
-                quarantine_tid,
-                &rec,
-                None,
-            )?)?;
+            put_quarantine(&mem_tables, quarantine_tid, p, "ransomware", "inc-std-1")?;
         }
         gw.sync_quarantine_now()
     };
@@ -941,21 +907,13 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
     let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
 
     // Seed a pre-existing quarantine record for `nfs:default` before gateway startup.
-    let pre_quarantined = QuarantinedPrincipal {
-        target: contracts::security_shield::QuarantineTarget {
-            principal_id: gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL.into(),
-            reason: "pre-startup-ransomware".into(),
-            worm_lock_id: None,
-        },
-        incident_id: "inc-startup-1".into(),
-        quarantined_at_ms: 1,
-        quarantined_by: "engine".into(),
-    };
-    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+    put_quarantine(
+        &mem_tables,
         quarantine_tid,
-        &pre_quarantined,
-        None,
-    )?)?;
+        gamja_gateway::nfs::DEFAULT_NFS_PRINCIPAL,
+        "pre-startup-ransomware",
+        "inc-startup-1",
+    )?;
 
     // Make shield-table queries fail during startup so the initial sync cannot succeed.
     let fail_queries = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -995,33 +953,12 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
         .unwrap();
     contracts::files::FilesWriteIoPort::write(&*root_files, existing_ino, 0, b"seed-data").unwrap();
 
-    let share = Container {
-        kind: ContainerKind::Share,
-        name: "team-share".into(),
-        id: "team-share".into(),
-        dataset: 51,
-        revision: 1,
-        slot: 1,
-        read_only: false,
-        creation_token: None,
-    };
-    let svcs = MultiplexServices::default()
-        .with_files(
-            FilesServices::new()
-                .with_dataset(DatasetId(50), root_files)
-                .with_dataset(DatasetId(51), mem_files(51)),
-        )
-        .with_table(table_svc)
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog::read_only(vec![
-            share,
-        ]))));
-    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        svcs,
-        &mtls.srv_cert,
-        &mtls.srv_key,
-        &mtls.ca,
+    let (_mtls_dir, _mtls, client_tls_dir, agent) = spawn_agent(
+        FilesServices::new()
+            .with_dataset(DatasetId(50), root_files)
+            .with_dataset(DatasetId(51), mem_files(51)),
+        table_svc,
+        vec![share_container("team-share", 51, 1)],
     )?;
 
     let gw = NfsGatewayNode::start(

@@ -14,8 +14,8 @@
 #![allow(clippy::expect_used)]
 
 use crate::support::{
-    ensure_auth_platform_tables, json_response, k8s_status, replace_cluster_oidc_issuer,
-    upsert_namespace_and_policy, upsert_web_identity_role,
+    ensure_auth_platform_tables, json_response, k8s_status, mint_token_response,
+    replace_cluster_oidc_issuer, upsert_namespace_and_policy, upsert_web_identity_role,
 };
 use auth::{Authority, Config as AuthConfig, test_support::MockOidcIdp};
 use base64::Engine as _;
@@ -92,16 +92,20 @@ async fn read_mock_request(req: Request<KubeBody>) -> (Method, String, Bytes) {
     (method, path, body)
 }
 
-fn spawn_mock_lease_api(
+fn spawn_mock_lease_api<F>(
     store: Arc<Mutex<MockLeaseStore>>,
     stall_after_renewal: Option<mpsc::UnboundedSender<()>>,
-    response_latency: Duration,
-) -> (Client, tokio::task::JoinHandle<()>) {
+    mut response_latency: F,
+) -> (Client, tokio::task::JoinHandle<()>)
+where
+    F: FnMut(&Method, usize) -> Duration + Send + 'static,
+{
     let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
     let client = Client::new(mock_service, "gamja-system");
     let task = tokio::spawn(async move {
-        let mut renewed = false;
+        let (mut renewed, mut request_idx) = (false, 0usize);
         while let Some((req, send)) = handle.next_request().await {
+            request_idx += 1;
             let (method, path, body_bytes) = read_mock_request(req).await;
             if method == Method::PUT {
                 if renewed && let Some(stalled) = &stall_after_renewal {
@@ -111,30 +115,6 @@ fn spawn_mock_lease_api(
                 }
                 renewed = true;
             }
-            let resp = handle_lease_request(&store, &method, &path, &body_bytes);
-            if !response_latency.is_zero() {
-                sleep_until(Instant::now() + response_latency).await;
-            }
-            send.send_response(resp);
-        }
-    });
-    (client, task)
-}
-
-fn spawn_mock_lease_api_with_latency<F>(
-    store: Arc<Mutex<MockLeaseStore>>,
-    mut response_latency: F,
-) -> (Client, tokio::task::JoinHandle<()>)
-where
-    F: FnMut(&Method, usize) -> Duration + Send + 'static,
-{
-    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
-    let client = Client::new(mock_service, "gamja-system");
-    let task = tokio::spawn(async move {
-        let mut request_idx = 0usize;
-        while let Some((req, send)) = handle.next_request().await {
-            request_idx += 1;
-            let (method, path, body_bytes) = read_mock_request(req).await;
             let resp = handle_lease_request(&store, &method, &path, &body_bytes);
             let delay = response_latency(&method, request_idx);
             if delay.is_zero() {
@@ -149,6 +129,13 @@ where
         }
     });
     (client, task)
+}
+
+fn spawn_uniform_lease_api(
+    store: Arc<Mutex<MockLeaseStore>>,
+    response_latency: Duration,
+) -> (Client, tokio::task::JoinHandle<()>) {
+    spawn_mock_lease_api(store, None, move |_, _| response_latency)
 }
 
 fn handle_lease_request(
@@ -229,99 +216,99 @@ impl ControllerSpec for PendingController {
     }
 }
 
-struct ReplicaPair {
-    runtime_a: OperatorRuntime,
-    runtime_b: OperatorRuntime,
-    events_a_tx: mpsc::UnboundedSender<bool>,
-    events_a: mpsc::UnboundedReceiver<bool>,
-    events_b_tx: mpsc::UnboundedSender<bool>,
-    events_b: mpsc::UnboundedReceiver<bool>,
-}
-
-fn replica_pair(client_a: Client, client_b: Client) -> ReplicaPair {
-    let config = OperatorConfig::from_toml_str(
-        r#"
-        gamja_endpoint = "https://sts.gamja.example.com"
-        lease_namespace = "gamja-system"
-        holder_identity = "replica-a"
-        bind = "127.0.0.1:0"
-        "#,
+fn base_operator_config(holder_identity: &str, bind: &str) -> OperatorConfig {
+    let mut cfg = OperatorConfig::from_toml_str(
+        "gamja_endpoint = \"https://sts.gamja.example.com\"\nlease_namespace = \"gamja-system\"",
     )
     .expect("operator config");
-    let (events_a_tx, events_a) = mpsc::unbounded_channel();
-    let (events_b_tx, events_b) = mpsc::unbounded_channel();
-    let runtime_a = OperatorRuntime::with_clock(
-        client_a,
-        config.clone(),
-        HttpClient::new(HttpClientConfig::default()).expect("client"),
-        ManualClock::arc(1_700_000_000_000),
-    );
-    let runtime_b = OperatorRuntime::with_clock(
-        client_b,
-        OperatorConfig {
-            holder_identity: "replica-b".to_owned(),
-            ..config
-        },
-        HttpClient::new(HttpClientConfig::default()).expect("client"),
-        ManualClock::arc(1_800_000_000_000),
-    );
-    ReplicaPair {
-        runtime_a,
-        runtime_b,
-        events_a_tx,
-        events_a,
-        events_b_tx,
-        events_b,
+    cfg.holder_identity = holder_identity.to_owned();
+    cfg.bind = bind.parse().expect("bind address");
+    cfg
+}
+
+fn spawn_replica(
+    runtime: OperatorRuntime,
+    stop: watch::Receiver<bool>,
+) -> (
+    tokio::task::JoinHandle<Result<()>>,
+    mpsc::UnboundedReceiver<bool>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        runtime
+            .run_until(vec![Box::new(PendingController(tx))], stop)
+            .await
+    });
+    (task, rx)
+}
+
+fn assert_lease_holder(store: &Arc<Mutex<MockLeaseStore>>, holder: &str, transitions: i32) {
+    let lease = store.lock().lease.clone().expect("lease exists");
+    let spec = lease.spec.expect("lease spec");
+    assert_eq!(spec.holder_identity.as_deref(), Some(holder));
+    assert_eq!(spec.lease_transitions, Some(transitions));
+}
+
+async fn stop_tasks(
+    stop: &watch::Sender<bool>,
+    runs: impl IntoIterator<Item = tokio::task::JoinHandle<Result<()>>>,
+    apis: impl IntoIterator<Item = tokio::task::JoinHandle<()>>,
+) {
+    stop.send(true).expect("shutdown");
+    for task in runs {
+        timeout_at(Instant::now() + Duration::from_secs(1), task)
+            .await
+            .expect("shutdown while Kubernetes is stalled")
+            .expect("operator task")
+            .expect("operator result");
     }
+    for api in apis {
+        api.abort();
+    }
+}
+
+fn runtime_with_clock(client: Client, holder: &str, clock_ms: u64) -> OperatorRuntime {
+    OperatorRuntime::with_clock(
+        client,
+        base_operator_config(holder, "127.0.0.1:0"),
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        ManualClock::arc(clock_ms),
+    )
 }
 
 #[tokio::test(start_paused = true)]
 async fn leader_election_single_leader_and_failover_within_one_lease() {
-    assert_failover(Duration::from_secs(1)).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn variable_observation_latency_still_fails_over_within_one_lease() {
-    assert_failover(Duration::from_secs(2)).await;
+    for observation_latency in [Duration::from_secs(1), Duration::from_secs(2)] {
+        assert_failover(observation_latency).await;
+    }
 }
 
 async fn assert_failover(observation_latency: Duration) {
     let store = MockLeaseStore::new();
     let (stalled, mut renewal_stalled) = mpsc::unbounded_channel();
     let response_latency = Duration::from_secs(1);
-    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), Some(stalled), Duration::ZERO);
+    let (client_a, task_a) =
+        spawn_mock_lease_api(store.clone(), Some(stalled), |_, _| Duration::ZERO);
     let started = Instant::now();
     let (reads, mut first_reads) = mpsc::unbounded_channel();
-    let (client_b, task_b) =
-        spawn_mock_lease_api_with_latency(store.clone(), move |method, idx| {
-            if idx <= 2 {
-                assert_eq!(*method, Method::GET);
-                reads
-                    .send(Instant::now() - started)
-                    .expect("record follower read");
-            }
-            if idx == 2 {
-                observation_latency
-            } else {
-                response_latency
-            }
-        });
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let ReplicaPair {
-        runtime_a,
-        runtime_b,
-        events_a_tx,
-        mut events_a,
-        events_b_tx,
-        mut events_b,
-    } = replica_pair(client_a, client_b);
-
-    let stop_a = stop_rx.clone();
-    let run_a = tokio::spawn(async move {
-        runtime_a
-            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a)
-            .await
+    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None, move |method, idx| {
+        if idx <= 2 {
+            assert_eq!(*method, Method::GET);
+            reads
+                .send(Instant::now() - started)
+                .expect("record follower read");
+        }
+        if idx == 2 {
+            observation_latency
+        } else {
+            response_latency
+        }
     });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (run_a, mut events_a) = spawn_replica(
+        runtime_with_clock(client_a, "replica-a", 1_700_000_000_000),
+        stop_rx.clone(),
+    );
     assert_eq!(
         timeout_at(started + Duration::from_secs(1), events_a.recv())
             .await
@@ -331,11 +318,10 @@ async fn assert_failover(observation_latency: Duration) {
 
     // The follower reads the old version just before renewal, then receives it after renewal.
     sleep_until(started + Duration::from_millis(2_900)).await;
-    let run_b = tokio::spawn(async move {
-        runtime_b
-            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
-            .await
-    });
+    let (run_b, mut events_b) = spawn_replica(
+        runtime_with_clock(client_b, "replica-b", 1_800_000_000_000),
+        stop_rx,
+    );
     assert_eq!(
         timeout_at(started + Duration::from_secs(11), renewal_stalled.recv())
             .await
@@ -379,21 +365,8 @@ async fn assert_failover(observation_latency: Duration) {
     }
     assert!(events_a.try_recv().is_err(), "old leader must stay stopped");
 
-    let lease = store.lock().lease.clone().expect("lease exists");
-    let spec = lease.spec.expect("lease spec");
-    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
-    assert_eq!(spec.lease_transitions, Some(1));
-
-    stop_tx.send(true).expect("shutdown");
-    for task in [run_a, run_b] {
-        timeout_at(Instant::now() + Duration::from_secs(1), task)
-            .await
-            .expect("shutdown while Kubernetes is stalled")
-            .expect("operator task")
-            .expect("operator result");
-    }
-    task_a.abort();
-    task_b.abort();
+    assert_lease_holder(&store, "replica-b", 1);
+    stop_tasks(&stop_tx, [run_a, run_b], [task_a, task_b]).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -401,34 +374,23 @@ async fn leader_election_recovers_after_committed_write_times_out_past_combined_
     let store = MockLeaseStore::new();
     // 1.3s GET + 1.3s committed write = 2.6s, exceeding the combined 2.5s API deadline.
     let response_latency = Duration::from_millis(1_300);
-    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), None, response_latency);
-    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None, response_latency);
+    let (client_a, task_a) = spawn_uniform_lease_api(store.clone(), response_latency);
+    let (client_b, task_b) = spawn_uniform_lease_api(store.clone(), response_latency);
     let (stop_a_tx, stop_a_rx) = watch::channel(false);
     let (stop_b_tx, stop_b_rx) = watch::channel(false);
-    let ReplicaPair {
-        runtime_a,
-        runtime_b,
-        events_a_tx,
-        mut events_a,
-        events_b_tx,
-        mut events_b,
-    } = replica_pair(client_a, client_b);
-
     let started = Instant::now();
-    let run_a = tokio::spawn(async move {
-        runtime_a
-            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a_rx)
-            .await
-    });
+    let (run_a, mut events_a) = spawn_replica(
+        runtime_with_clock(client_a, "replica-a", 1_700_000_000_000),
+        stop_a_rx,
+    );
 
     // Replica B starts right after replica A's initial POST commits at 1.3s, before its 2.6s response.
     sleep_until(started + Duration::from_millis(1_500)).await;
     assert_eq!(store.lock().version, 1, "initial create already committed");
-    let run_b = tokio::spawn(async move {
-        runtime_b
-            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_b_rx)
-            .await
-    });
+    let (run_b, mut events_b) = spawn_replica(
+        runtime_with_clock(client_b, "replica-b", 1_800_000_000_000),
+        stop_b_rx,
+    );
 
     // At 2.5s the combined deadline fires before the POST response arrives; replica A still has no term.
     sleep_until(started + Duration::from_millis(2_500)).await;
@@ -485,27 +447,13 @@ async fn leader_election_recovers_after_committed_write_times_out_past_combined_
             .expect("replica B adopts committed takeover write past combined deadline"),
         Some(true)
     );
-    let (version, lease) = {
-        let state = store.lock();
-        (state.version, state.lease.clone().expect("lease exists"))
-    };
     assert_eq!(
-        version,
+        store.lock().version,
         pre_failover_version + 1,
         "adopting committed takeover must not rewrite the Lease"
     );
-    let spec = lease.spec.expect("lease spec");
-    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
-    assert_eq!(spec.lease_transitions, Some(1));
-
-    stop_b_tx.send(true).expect("shutdown replica B");
-    timeout_at(Instant::now() + Duration::from_secs(1), run_b)
-        .await
-        .expect("replica B shutdown")
-        .expect("replica B task")
-        .expect("replica B result");
-    task_a.abort();
-    task_b.abort();
+    assert_lease_holder(&store, "replica-b", 1);
+    stop_tasks(&stop_b_tx, [run_b], [task_a, task_b]).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -513,7 +461,7 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
     let store = MockLeaseStore::new();
     // Replica A's GET (1.3s) + POST (1.3s) commits v1 past the 2.5s deadline, then its
     // subsequent GETs time out past the local fencing deadline (5.8s) before recovering at 10s.
-    let (client_a, task_a) = spawn_mock_lease_api_with_latency(store.clone(), |method, idx| {
+    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), None, |method, idx| {
         if idx <= 2 {
             Duration::from_millis(1_300)
         } else if *method == Method::GET && idx <= 5 {
@@ -522,35 +470,22 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
             Duration::ZERO
         }
     });
-    let (client_b, task_b) =
-        spawn_mock_lease_api_with_latency(store.clone(), |_, _| Duration::ZERO);
+    let (client_b, task_b) = spawn_uniform_lease_api(store.clone(), Duration::ZERO);
     let (stop_tx, stop_rx) = watch::channel(false);
-    let ReplicaPair {
-        runtime_a,
-        runtime_b,
-        events_a_tx,
-        mut events_a,
-        events_b_tx,
-        mut events_b,
-    } = replica_pair(client_a, client_b);
-
-    let stop_a = stop_rx.clone();
     let started = Instant::now();
-    let run_a = tokio::spawn(async move {
-        runtime_a
-            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a)
-            .await
-    });
+    let (run_a, mut events_a) = spawn_replica(
+        runtime_with_clock(client_a, "replica-a", 1_700_000_000_000),
+        stop_rx.clone(),
+    );
 
     // Keep the follower's seven-second observation window open through
     // the original writer's recovery GET at 10s.
     sleep_until(started + Duration::from_millis(4_500)).await;
     assert_eq!(store.lock().version, 1, "replica A committed v1");
-    let run_b = tokio::spawn(async move {
-        runtime_b
-            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
-            .await
-    });
+    let (run_b, mut events_b) = spawn_replica(
+        runtime_with_clock(client_b, "replica-b", 1_800_000_000_000),
+        stop_rx,
+    );
 
     // At 10.0s replica A reads its own unadoptable v1 (past 5.8s deadline) and must not renew it.
     sleep_until(started + Duration::from_secs(11)).await;
@@ -570,22 +505,9 @@ async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader
     );
     assert!(events_a.try_recv().is_err(), "replica A never reconciled");
 
-    let lease = store.lock().lease.clone().expect("lease exists");
-    let spec = lease.spec.expect("lease spec");
-    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
-    assert_eq!(spec.lease_transitions, Some(1));
+    assert_lease_holder(&store, "replica-b", 1);
     assert_eq!(store.lock().version, 2);
-
-    stop_tx.send(true).expect("shutdown");
-    for task in [run_a, run_b] {
-        timeout_at(Instant::now() + Duration::from_secs(1), task)
-            .await
-            .expect("shutdown")
-            .expect("operator task")
-            .expect("operator result");
-    }
-    task_a.abort();
-    task_b.abort();
+    stop_tasks(&stop_tx, [run_a, run_b], [task_a, task_b]).await;
 }
 
 #[tokio::test]
@@ -1025,34 +947,16 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
                 .and_then(|rest| rest.split('/').next())
                 .expect("namespace segment");
             let body_bytes = req.into_body().collect().await.expect("body").to_bytes();
-            let mut token_req: TokenRequest =
+            let token_req: TokenRequest =
                 serde_json::from_slice(&body_bytes).expect("TokenRequest");
-            let aud = token_req
-                .spec
-                .audiences
-                .first()
-                .cloned()
-                .unwrap_or_default();
-            let now = now_secs();
-            let claims = json!({
-                "iss": issuer_for_k8s,
-                "sub": format!("system:serviceaccount:{ns}:{OPERATOR_SERVICE_ACCOUNT}"),
-                "aud": aud,
-                "kubernetes.io": {"namespace": ns, "serviceaccount":{"name":OPERATOR_SERVICE_ACCOUNT}},
-                "iat": now,
-                "exp": now + 900,
-            });
-            let jwt = signing_key.sign(&claims);
-            token_req.status = Some(TokenRequestStatus {
-                token: jwt,
-                expiration_timestamp: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
-                    k8s_openapi::jiff::Timestamp::from_second(
-                        i64::try_from(now + 900).unwrap_or(i64::MAX),
-                    )
-                    .expect("ts"),
-                ),
-            });
-            send.send_response(json_response(StatusCode::CREATED, &token_req));
+            send.send_response(mint_token_response(
+                &issuer_for_k8s,
+                &signing_key,
+                now_secs(),
+                ns,
+                OPERATOR_SERVICE_ACCOUNT,
+                token_req,
+            ));
         }
     });
 
@@ -1409,17 +1313,9 @@ async fn identity_cache_refreshes_ties_and_expires_at_one_hour() -> Result<()> {
 }
 
 fn probe_runtime(client: Client, bind: &str) -> Result<OperatorRuntime> {
-    let mut config = OperatorConfig::from_toml_str(
-        r#"
-gamja_endpoint = "https://sts.gamja.example.com"
-lease_namespace = "gamja-system"
-holder_identity = "operator"
-"#,
-    )?;
-    config.bind = bind.parse().expect("bind address");
     Ok(OperatorRuntime::new(
         client,
-        config,
+        base_operator_config("operator", bind),
         HttpClient::new(HttpClientConfig::default())?,
     ))
 }
@@ -1427,7 +1323,7 @@ holder_identity = "operator"
 #[tokio::test(start_paused = true)]
 async fn http_startup_rejection_prevents_election() -> Result<()> {
     let store = MockLeaseStore::new();
-    let (client, task) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let (client, task) = spawn_uniform_lease_api(store.clone(), Duration::ZERO);
     let runtime = probe_runtime(client, "0.0.0.0:0")?;
     let metrics = runtime.metrics();
     let (_stop, shutdown) = watch::channel(false);
@@ -1446,7 +1342,7 @@ async fn http_startup_rejection_prevents_election() -> Result<()> {
 async fn http_failure_revokes_term_and_normal_shutdown_drains() -> Result<()> {
     for fail in [true, false] {
         let store = MockLeaseStore::new();
-        let (client, task) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+        let (client, task) = spawn_uniform_lease_api(store.clone(), Duration::ZERO);
         let runtime = probe_runtime(client, "127.0.0.1:0")?;
         let metrics = runtime.metrics();
         let addr = "127.0.0.1:0".parse().unwrap();
@@ -1507,17 +1403,10 @@ async fn http_failure_revokes_term_and_normal_shutdown_drains() -> Result<()> {
 async fn delayed_follower_snapshot_cannot_preempt_a_renewing_leader() -> Result<()> {
     for (lease_duration_s, renew_period_s) in [(3, 1), (15, 5)] {
         let store = MockLeaseStore::new();
-        let (client_a, task_a) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+        let (client_a, task_a) = spawn_uniform_lease_api(store.clone(), Duration::ZERO);
         let (service, mut api) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
         let client_b = Client::new(service, "gamja-system");
-        let config = OperatorConfig::from_toml_str(
-            r#"
-gamja_endpoint = "https://sts.gamja.example.com"
-lease_namespace = "gamja-system"
-holder_identity = "replica-b"
-bind = "127.0.0.1:0"
-"#,
-        )?;
+        let config = base_operator_config("replica-b", "127.0.0.1:0");
         let a = OperatorRuntime::new(
             client_a,
             OperatorConfig {
@@ -1656,7 +1545,7 @@ async fn recreate_fences_old_15_5_get_before_new_3_1_term()
     config.bind = "127.0.0.1:0".parse()?;
     config.probe_tls_dir = None;
     let store = MockLeaseStore::new();
-    let (client, api) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let (client, api) = spawn_uniform_lease_api(store.clone(), Duration::ZERO);
     let runtime = OperatorRuntime::new(
         client,
         config,
@@ -1687,7 +1576,7 @@ async fn recreate_fences_old_15_5_get_before_new_3_1_term()
         start
     };
 
-    let (client, old_api) = spawn_mock_lease_api(store.clone(), None, Duration::ZERO);
+    let (client, old_api) = spawn_uniform_lease_api(store.clone(), Duration::ZERO);
     let leases = kube::Api::<Lease>::namespaced(client, "gamja-system");
     let name = "gamja-operator-leader";
     // Model a pre-upgrade 15/5 follower. Its snapshot may arrive up to
@@ -1781,7 +1670,7 @@ async fn rendered_operator_probes_and_scrape_reach_the_runtime()
     // Isolate the pod's mount and port in the host test process.
     cfg.probe_tls_dir = Some(dir.path().to_owned());
     cfg.bind.set_port(0);
-    let (client, api) = spawn_mock_lease_api(MockLeaseStore::new(), None, Duration::ZERO);
+    let (client, api) = spawn_uniform_lease_api(MockLeaseStore::new(), Duration::ZERO);
     let runtime = OperatorRuntime::new(client, cfg, HttpClient::new(HttpClientConfig::default())?);
     let server = runtime.start_http_server().await?;
     let plaintext = format!("http://127.0.0.1:{}/healthz", server.addr().port());

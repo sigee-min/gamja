@@ -707,99 +707,58 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
         write_frontend_frame(c, b'X', &[]).await;
     };
 
-    // Control: before deadline -> auth + query run.
-    let b = Arc::new(StubRdbPort::new("test-secret"));
-    let (mut c, s) = duplex(4096);
-    pipeline(&mut c).await;
-    let mut lease = budget.lease();
-    assert!(lease.try_reserve(16));
-    run_session(
-        s,
-        mk_ctx(b.clone()),
-        BTreeMap::from([("user".into(), "iam_user".into())]),
-        lease,
-        Instant::now() + Duration::from_millis(100),
-    )
-    .await;
-    assert_eq!(
-        (
-            b.lookups.load(Ordering::SeqCst),
-            b.queries.load(Ordering::SeqCst)
-        ),
-        (1, 1)
-    );
+    let run_case = |delay_lookup: bool, expire_before: bool, flush_at_dl: bool| {
+        let budget = Arc::clone(&budget);
+        let mk_ctx = &mk_ctx;
+        async move {
+            let dl = Instant::now() + Duration::from_millis(100);
+            let mut stub = StubRdbPort::new("test-secret");
+            if delay_lookup {
+                stub = stub.with_lookup_delay(dl);
+            }
+            let b = Arc::new(stub);
+            let (mut c, s) = duplex(4096);
+            pipeline(&mut c).await;
+            if expire_before {
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+            let mut lease = budget.lease();
+            assert!(lease.try_reserve(16));
+            let user = BTreeMap::from([("user".into(), "iam_user".into())]);
+            if flush_at_dl {
+                run_session(
+                    FlushAtDeadlineStream::new(s, 2, dl),
+                    mk_ctx(b.clone()),
+                    user,
+                    lease,
+                    dl,
+                )
+                .await;
+            } else {
+                run_session(s, mk_ctx(b.clone()), user, lease, dl).await;
+            }
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).await.unwrap();
+            (
+                b.lookups.load(Ordering::SeqCst),
+                b.queries.load(Ordering::SeqCst),
+                out,
+            )
+        }
+    };
 
-    // Case 1: expired before auth -> 0 lookups, 0 queries.
-    let b = Arc::new(StubRdbPort::new("test-secret"));
-    let (mut c, s) = duplex(4096);
-    pipeline(&mut c).await;
-    let dl = Instant::now() + Duration::from_millis(100);
-    tokio::time::advance(Duration::from_millis(100)).await;
-    let mut lease = budget.lease();
-    assert!(lease.try_reserve(16));
-    run_session(
-        s,
-        mk_ctx(b.clone()),
-        BTreeMap::from([("user".into(), "iam_user".into())]),
-        lease,
-        dl,
-    )
-    .await;
-    assert_eq!(
-        (
-            b.lookups.load(Ordering::SeqCst),
-            b.queries.load(Ordering::SeqCst)
-        ),
-        (0, 0)
-    );
-
-    // Case 2: auth resolves right at deadline -> 1 lookup, 0 queries, no ReadyForQuery.
-    let dl = Instant::now() + Duration::from_millis(100);
-    let b = Arc::new(StubRdbPort::new("test-secret").with_lookup_delay(dl));
-    let (mut c, s) = duplex(4096);
-    pipeline(&mut c).await;
-    let mut lease = budget.lease();
-    assert!(lease.try_reserve(16));
-    run_session(
-        s,
-        mk_ctx(b.clone()),
-        BTreeMap::from([("user".into(), "iam_user".into())]),
-        lease,
-        dl,
-    )
-    .await;
-    assert_eq!(
-        (
-            b.lookups.load(Ordering::SeqCst),
-            b.queries.load(Ordering::SeqCst)
-        ),
-        (1, 0)
-    );
-    let mut out = Vec::new();
-    c.read_to_end(&mut out).await.unwrap();
-    assert!(!out.contains(&b'Z'));
-
-    // Case 3: startup-ready flush completes right at deadline -> 0 queries.
-    let dl = Instant::now() + Duration::from_millis(100);
-    let b = Arc::new(StubRdbPort::new("test-secret"));
-    let (mut c, s) = duplex(4096);
-    pipeline(&mut c).await;
-    let mut lease = budget.lease();
-    assert!(lease.try_reserve(16));
-    run_session(
-        FlushAtDeadlineStream::new(s, 2, dl),
-        mk_ctx(b.clone()),
-        BTreeMap::from([("user".into(), "iam_user".into())]),
-        lease,
-        dl,
-    )
-    .await;
-    assert_eq!(
-        (
-            b.lookups.load(Ordering::SeqCst),
-            b.queries.load(Ordering::SeqCst)
-        ),
-        (1, 0)
-    );
+    // Control, expired before auth, auth resolves at deadline, ready flush completes at deadline.
+    for (delay_lookup, expire_before, flush_at_dl, expected, check_no_ready) in [
+        (false, false, false, (1, 1), false),
+        (false, true, false, (0, 0), false),
+        (true, false, false, (1, 0), true),
+        (false, false, true, (1, 0), false),
+    ] {
+        let (lookups, queries, out) = run_case(delay_lookup, expire_before, flush_at_dl).await;
+        assert_eq!((lookups, queries), expected);
+        if check_no_ready {
+            assert!(!out.contains(&b'Z'));
+        }
+    }
     assert_eq!(budget.used(), 0);
 }

@@ -439,9 +439,22 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         assert_eq!(obs[1].ownership, Some(TableOwnership::user("acme")));
     }
 
-    // 2a. Permission expiring at the exact second boundary (DateLessThan):
-    //     fresh reauth denies with Unauthorized (0 commits, 1 call).
-    reset(OwnerMode::ExpireOnceThenPublish);
+    // Helper for fail-closed cases: assert error variant, call count, zero commits, and optional sole_competing.
+    let assert_fail =
+        |err: Error, expected_unknown: bool, calls: usize, sole: Option<Option<u64>>| {
+            if expected_unknown {
+                assert!(matches!(err, Error::OutcomeUnknown(_)), "got {err:?}");
+            } else {
+                assert!(matches!(err, Error::Unauthorized), "got {err:?}");
+            }
+            assert_eq!(owner.calls.load(Ordering::SeqCst), calls);
+            assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+            if let Some(exp) = sole {
+                assert_eq!(owner.observed.lock()[0].sole_competing, exp);
+            }
+        };
+
+    // 2a, 3, 4, 5: CreateTable fail-closed cases.
     let op2 = "22".repeat(32);
     let ctx2 = make_ctx(
         Kind::Table,
@@ -452,25 +465,25 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         body,
     );
     let headers2 = sign_stack_request("dynamodb", &expiring_key, &ctx2, body);
-    let err = publish_create_table(
-        &gw,
-        SigV4Request {
+    for (mode, hdrs, unknown, calls) in [
+        (OwnerMode::ExpireOnceThenPublish, &headers2, false, 1),
+        (OwnerMode::AlwaysExpireSecondBoundary, &headers, false, 2),
+        (OwnerMode::OutcomeUnknown, &headers, true, 1),
+        (OwnerMode::GenericUnauthorized, &headers, false, 1),
+    ] {
+        reset(mode);
+        let r = SigV4Request {
             method: "POST",
             path: "/",
             query: "",
-            headers: &headers2,
+            headers: hdrs,
             body,
-        },
-        &arn,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+        };
+        let err = publish_create_table(&gw, r, &arn).await.unwrap_err();
+        assert_fail(err, unknown, calls, None);
+    }
 
-    // 2b. Competing-deadline tie (credential expires_at == second_boundary):
-    //     competing_deadline is NOT carried (sole_competing == None) and fresh reauth denies.
+    // 2b. Competing-deadline tie (credential expires_at == second_boundary).
     let tied_boundary_ms = tied_expiry_secs * 1000;
     let tied_clock = ManualClock::arc(tied_boundary_ms - 1);
     let ReadonlyAuthorityOpen::Ready(tied_auth) = Authority::open_readonly_classified(
@@ -486,13 +499,12 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         GatewaySigV4Authorizer::new(REGION, &["dynamodb"], 300, Some(tied_auth.clone()));
     tied_gw.stack_pool = gw.stack_pool.clone();
     reset(OwnerMode::AlwaysExpireSecondBoundary);
-    let op2b = "2b".repeat(32);
     let mut ctx2b = make_ctx(
         Kind::Table,
         Action::Create,
         "orders",
         "preview-orders",
-        &op2b,
+        &"2b".repeat(32),
         body,
     );
     ctx2b.lease.expires_at_ms = tied_boundary_ms + 60_000;
@@ -517,9 +529,7 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
     )
     .unwrap();
     let headers2b = req2b.into_parts().0.headers;
-    *owner.on_first_expire.lock() = Some(Box::new(move || {
-        tied_clock.advance_ms(1);
-    }));
+    *owner.on_first_expire.lock() = Some(Box::new(move || tied_clock.advance_ms(1)));
     let err = publish_create_table(
         &tied_gw,
         SigV4Request {
@@ -533,34 +543,8 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        owner.observed.lock()[0].sole_competing,
-        None,
-        "competing-deadline tie must not carry competing_deadline"
-    );
+    assert_fail(err, false, 1, Some(None));
     tied_auth.quiesce(Duration::from_secs(2)).await.unwrap();
-
-    // 3. Second SecondBoundaryExpired fails closed after at most 2 attempts (never leaked).
-    reset(OwnerMode::AlwaysExpireSecondBoundary);
-    let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
-    assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
-
-    // 4. Unknown outcome never retries and preserves OutcomeUnknown.
-    reset(OwnerMode::OutcomeUnknown);
-    let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
-    assert!(matches!(err, Error::OutcomeUnknown(_)), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
-
-    // 5. Generic Unauthorized never retries.
-    reset(OwnerMode::GenericUnauthorized);
-    let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
-    assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
 
     // 6. Non-Create table mutation (Delete) never carries competing_deadline and never retries.
     reset(OwnerMode::ExpireOnceThenPublish);
@@ -588,10 +572,7 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
-    assert_eq!(owner.observed.lock()[0].sole_competing, None);
+    assert_fail(err, false, 1, Some(None));
 
     // 7. Non-Table (Queue Create) never carries competing_deadline and never retries.
     let (sqs_cert, sqs_key) = pki.leaf_bytes(PeerRole::GatewaySqs, "table-reauth-sqs");
@@ -613,7 +594,6 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         q_body,
     );
     let q_headers = sign_stack_request("sqs", &valid_key, &q_ctx, q_body);
-    let q_arn = format!("arn:gamja:sqs:{REGION}:acme:preview-jobs");
     let err = sqs_gw
         .publish_stack(
             SigV4Request {
@@ -623,7 +603,10 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
                 headers: &q_headers,
                 body: q_body,
             },
-            AuthzRequest::new("sqs:CreateQueue", &q_arn),
+            AuthzRequest::new(
+                "sqs:CreateQueue",
+                &format!("arn:gamja:sqs:{REGION}:acme:preview-jobs"),
+            ),
             Effect::CreateQueue {
                 attributes: BTreeMap::new(),
                 tags: BTreeMap::new(),
@@ -631,10 +614,7 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
-    assert_eq!(owner.observed.lock()[0].sole_competing, None);
+    assert_fail(err, false, 1, Some(None));
 
     // 8. Revoking the grant between attempt 1 and attempt 2 prevents publication.
     reset(OwnerMode::ExpireOnceThenPublish);
@@ -653,9 +633,7 @@ async fn signed_stack_create_table_reauthorizes_once_and_rejects_ineligible_case
             .unwrap();
     }));
     let err = publish_create_table(&gw, req, &arn).await.unwrap_err();
-    assert!(matches!(err, Error::Unauthorized), "got {err:?}");
-    assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+    assert_fail(err, false, 1, None);
 
     server.shutdown().unwrap();
     authority.quiesce(Duration::from_secs(2)).await.unwrap();

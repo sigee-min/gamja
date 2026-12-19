@@ -29,6 +29,55 @@ use transport::{
 };
 use volume::Limits;
 
+fn user_table_schema(id: u64, name: &str, ownership: TableOwnership) -> TableSchema {
+    TableSchema {
+        id: TableId(id),
+        name: name.into(),
+        ownership,
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        lsis: Vec::new(),
+        gsis: Vec::new(),
+        vector_indexes: Vec::new(),
+        sparse_indexes: Vec::new(),
+        payload_indexes: Vec::new(),
+        multi_vector_indexes: Vec::new(),
+        ttl: None,
+        throughput: ProvisionedThroughput::default(),
+        created_at_ms: 1_700_000_000_000,
+        incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
+    }
+}
+
+fn put_req(table_id: TableId, item: BTreeMap<String, AttributeValue>) -> PutItemReq {
+    PutItemReq {
+        table_id,
+        item,
+        condition: None,
+        return_values: ReturnValues::None,
+    }
+}
+
+fn get_req(table_id: TableId, pk: impl Into<String>) -> GetItemReq {
+    GetItemReq {
+        table_id,
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: None,
+        },
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    }
+}
+
 fn spec(service: PlatformService, name: &str, sort_key: Option<&str>) -> EnsurePlatformTableSpec {
     EnsurePlatformTableSpec {
         name: name.into(),
@@ -133,30 +182,13 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
 
     // Create normal User table on runtime to verify cross-plane rejection.
     let user_tid = TableId(900);
-    node.table_runtime().unwrap().create_table(&TableSchema {
-        id: user_tid,
-        name: "tenant_orders".into(),
-        ownership: TableOwnership::user("root"),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
-    })?;
+    node.table_runtime()
+        .unwrap()
+        .create_table(&user_table_schema(
+            900,
+            "tenant_orders",
+            TableOwnership::user("root"),
+        ))?;
 
     // Layer 2: `/v1/table/op` (P1) unconditionally rejects `_gamja.*` with Error::Unauthorized.
     assert!(matches!(
@@ -168,12 +200,10 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
-        gwt_user.put_item(&PutItemReq {
-            table_id: idp_tid,
-            item: BTreeMap::from([("pk".into(), AttributeValue::S("u1".into()))]),
-            condition: None,
-            return_values: ReturnValues::None,
-        }),
+        gwt_user.put_item(&put_req(
+            idp_tid,
+            BTreeMap::from([("pk".into(), AttributeValue::S("u1".into()))]),
+        )),
         Err(Error::Unauthorized)
     ));
 
@@ -183,86 +213,40 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
         ("pk".into(), AttributeValue::S("u1".into())),
         ("role".into(), AttributeValue::S("admin".into())),
     ]);
-    idv_plat.put_item(&PutItemReq {
-        table_id: idp_tid,
-        item: idp_item.clone(),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    idv_plat.put_item(&PutItemReq {
-        table_id: vault_tid,
-        item: BTreeMap::from([("pk".into(), AttributeValue::S("k1".into()))]),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    idv_plat.put_item(&put_req(idp_tid, idp_item))?;
+    idv_plat.put_item(&put_req(
+        vault_tid,
+        BTreeMap::from([("pk".into(), AttributeValue::S("k1".into()))]),
+    ))?;
     let auth_item = BTreeMap::from([("pk".into(), AttributeValue::S("tok1".into()))]);
-    idv_plat.put_item(&PutItemReq {
-        table_id: auth_tid,
-        item: auth_item.clone(),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+    idv_plat.put_item(&put_req(auth_tid, auth_item.clone()))?;
 
     assert!(matches!(
-        gwt_plat.get_item(&GetItemReq {
-            table_id: idp_tid,
-            key: TableKey {
-                pk: KeyScalar::String("u1".into()),
-                sk: None,
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        }),
+        gwt_plat.get_item(&get_req(idp_tid, "u1")),
         Err(Error::Unauthorized)
     ));
     assert_eq!(
-        gwt_plat
-            .get_item(&GetItemReq {
-                table_id: auth_tid,
-                key: TableKey {
-                    pk: KeyScalar::String("tok1".into()),
-                    sk: None,
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })?
-            .item
-            .as_ref(),
+        gwt_plat.get_item(&get_req(auth_tid, "tok1"))?.item.as_ref(),
         Some(&auth_item)
     );
     assert!(matches!(
-        gwt_plat.put_item(&PutItemReq {
-            table_id: auth_tid,
-            item: BTreeMap::from([("pk".into(), AttributeValue::S("tok2".into()))]),
-            condition: None,
-            return_values: ReturnValues::None,
-        }),
+        gwt_plat.put_item(&put_req(
+            auth_tid,
+            BTreeMap::from([("pk".into(), AttributeValue::S("tok2".into()))]),
+        )),
         Err(Error::Unauthorized)
     ));
 
     // IdVault allowed on `_gamja.{idp,vault,auth}.*`, denied on `_gamja.s3.*`, and User tables cannot ride on P0 platform RPC.
     assert!(matches!(
-        idv_plat.put_item(&PutItemReq {
-            table_id: s3_tid,
-            item: BTreeMap::from([("pk".into(), AttributeValue::S("obj1".into()))]),
-            condition: None,
-            return_values: ReturnValues::None,
-        }),
+        idv_plat.put_item(&put_req(
+            s3_tid,
+            BTreeMap::from([("pk".into(), AttributeValue::S("obj1".into()))]),
+        )),
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
-        idv_plat.get_item(&GetItemReq {
-            table_id: s3_tid,
-            key: TableKey {
-                pk: KeyScalar::String("obj1".into()),
-                sk: None,
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        }),
+        idv_plat.get_item(&get_req(s3_tid, "obj1")),
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
@@ -272,15 +256,13 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
 
     // User table rejects > 400 KiB items; PlatformManaged accepts > 400 KiB items via SlabFabric round-trip.
     assert!(matches!(
-        gwt_user.put_item(&PutItemReq {
-            table_id: user_tid,
-            item: BTreeMap::from([
+        gwt_user.put_item(&put_req(
+            user_tid,
+            BTreeMap::from([
                 ("pk".into(), AttributeValue::S("u-big".into())),
                 ("data".into(), AttributeValue::B(vec![0x11; 420 * 1024])),
             ]),
-            condition: None,
-            return_values: ReturnValues::None,
-        }),
+        )),
         Err(Error::InvalidArgument(_))
     ));
 
@@ -288,23 +270,14 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
         ("pk".into(), AttributeValue::S("idp-cert-chain".into())),
         ("bundle".into(), AttributeValue::B(vec![0x6b; 1024 * 1024])),
     ]);
-    idv_plat.put_item(&PutItemReq {
-        table_id: idp_tid,
-        item: large_plat_item.clone(),
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    let read_back = idv_plat.get_item(&GetItemReq {
-        table_id: idp_tid,
-        key: TableKey {
-            pk: KeyScalar::String("idp-cert-chain".into()),
-            sk: None,
-        },
-        consistent_read: true,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-    })?;
-    assert_eq!(read_back.item.as_ref(), Some(&large_plat_item));
+    idv_plat.put_item(&put_req(idp_tid, large_plat_item.clone()))?;
+    assert_eq!(
+        idv_plat
+            .get_item(&get_req(idp_tid, "idp-cert-chain"))?
+            .item
+            .as_ref(),
+        Some(&large_plat_item)
+    );
 
     node.shutdown()
 }
@@ -325,58 +298,20 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
     )?;
 
     let user_tid = TableId(700);
-    runtime.create_table(&TableSchema {
-        id: user_tid,
-        name: "noisy_tenant".into(),
-        ownership: TableOwnership::user("root"),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
-    })?;
+    runtime.create_table(&user_table_schema(
+        700,
+        "noisy_tenant",
+        TableOwnership::user("root"),
+    ))?;
 
     let plat_tid = TableId(701);
-    runtime.create_table(&TableSchema {
-        id: plat_tid,
-        name: "_gamja.idp.hot".into(),
-        ownership: TableOwnership::PlatformManaged {
+    runtime.create_table(&user_table_schema(
+        701,
+        "_gamja.idp.hot",
+        TableOwnership::PlatformManaged {
             service: PlatformService::Idp,
         },
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-        stream_specification: None,
-        schema_version: 0,
-    })?;
+    ))?;
 
     let now = now_secs();
     let (_, ca) = CaAuthority::generate("guardrail-b-ca", now)?;
@@ -419,12 +354,10 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
     let user_cli = gw_pool.pooled_table();
 
     // Confirm noisy tenant `User` table traffic hits ResourceExhausted when Class::Other & General are full.
-    let user_res = user_cli.put_item(&PutItemReq {
-        table_id: user_tid,
-        item: BTreeMap::from([("pk".into(), AttributeValue::S("noisy-1".into()))]),
-        condition: None,
-        return_values: ReturnValues::None,
-    });
+    let user_res = user_cli.put_item(&put_req(
+        user_tid,
+        BTreeMap::from([("pk".into(), AttributeValue::S("noisy-1".into()))]),
+    ));
     assert!(
         matches!(user_res, Err(Error::ResourceExhausted(_))),
         "expected ResourceExhausted under credit+memory saturation, got {user_res:?}"
@@ -442,23 +375,11 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
                         ("pk".into(), AttributeValue::S(pk.clone())),
                         ("seq".into(), AttributeValue::N(i.to_string())),
                     ]);
-                    p.put_item(&PutItemReq {
-                        table_id: plat_tid,
-                        item: item.clone(),
-                        condition: None,
-                        return_values: ReturnValues::None,
-                    })?;
-                    let got = p.get_item(&GetItemReq {
-                        table_id: plat_tid,
-                        key: TableKey {
-                            pk: KeyScalar::String(pk),
-                            sk: None,
-                        },
-                        consistent_read: true,
-                        projection_expr: None,
-                        expr_attr_names: BTreeMap::new(),
-                    })?;
-                    assert_eq!(got.item.as_ref(), Some(&item));
+                    p.put_item(&put_req(plat_tid, item.clone()))?;
+                    assert_eq!(
+                        p.get_item(&get_req(plat_tid, pk))?.item.as_ref(),
+                        Some(&item)
+                    );
                 }
                 Ok(())
             }));
