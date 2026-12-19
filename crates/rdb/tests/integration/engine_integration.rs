@@ -90,6 +90,51 @@ mod tx_and_recovery {
         h.engine.rollback_tx(&sl1, tl1).await.unwrap();
         h.engine.rollback_tx(&sl2, tl2).await.unwrap();
 
+        // 2b. Locking joins protect contributing physical rows on both sides.
+        let (rc, ser) = (
+            RdbIsolationLevel::ReadCommitted,
+            RdbErrorCode::SerializationFailure,
+        );
+        for q in "CREATE TABLE a(id INT PRIMARY KEY,k INT);CREATE TABLE b(id INT PRIMARY KEY,aid INT,k INT);INSERT INTO a VALUES(1,10),(2,20);INSERT INTO b VALUES(10,1,10),(11,1,10),(20,2,20)".split(';') { h.exec(&base, q).await; }
+        for (i, (q, held, free)) in [
+            ("b ON b.id=a.k WHERE a.id=1 FOR UPDATE", "a1 b10", "a2 b11 b20"),
+            ("b ON b.aid=a.id WHERE b.k=10 FOR UPDATE", "a1 b10 b11", "a2 b20"),
+            ("b ON b.id=a.k WHERE a.id=1 FOR SHARE", "a1 b10", "a2 b20"),
+            ("b ON b.aid=a.id JOIN a c ON c.id=b.aid WHERE a.id=1 ORDER BY b.id LIMIT 1 FOR UPDATE", "a1 b10", "a2 b11 b20"),
+        ].into_iter().enumerate() {
+            let (sa, ta) = h.begin(&base, rc).await;
+            let (sb, tb) = h.begin(&base, rc).await;
+            h.exec(&sa, &format!("SELECT a.id FROM a JOIN {q}")).await;
+            let (shared, clash) = (q.ends_with("SHARE"), if q.ends_with("SHARE") || i % 2 == 1 { "UPDATE" } else { "SHARE" });
+            for r in held.split(' ') {
+                let p = format!("SELECT 1 FROM {} WHERE id={}", &r[..1], &r[1..]);
+                h.assert_err_state(&sb, &format!("{p} FOR {clash}"), ser, "40001").await;
+                if shared { h.exec(&sb, &format!("{p} FOR SHARE")).await; }
+            }
+            for r in free.split(' ') { h.exec(&sb, &format!("SELECT 1 FROM {} WHERE id={} FOR UPDATE", &r[..1], &r[1..])).await; }
+            if i % 2 == 0 { h.engine.rollback_tx(&sa, ta).await.unwrap(); } else { h.engine.commit_tx(&sa, ta).await.unwrap(); }
+            h.engine.rollback_tx(&sb, tb).await.unwrap();
+            let (sc, tc) = h.begin(&base, rc).await;
+            for r in held.split(' ') { h.exec(&sc, &format!("SELECT 1 FROM {} WHERE id={} FOR UPDATE", &r[..1], &r[1..])).await; }
+            h.engine.rollback_tx(&sc, tc).await.unwrap();
+        }
+        let (sx, tx) = h.begin(&base, rc).await;
+        for bad in [
+            "a.id FROM a LEFT JOIN b ON b.aid=a.id FOR UPDATE",
+            "a.id FROM a RIGHT JOIN b ON b.aid=a.id FOR SHARE",
+            "a.id FROM a JOIN b ON b.aid=a.id GROUP BY a.id FOR UPDATE",
+            "DISTINCT a.id FROM a JOIN b ON b.aid=a.id FOR UPDATE",
+        ] {
+            h.assert_err_state(
+                &sx,
+                &format!("SELECT {bad}"),
+                RdbErrorCode::FeatureNotSupported,
+                "0A000",
+            )
+            .await;
+        }
+        h.engine.rollback_tx(&sx, tx).await.unwrap();
+
         // 3. SSI write-skew conflict -> 40001.
         let (sx1, ts1) = h.begin(&base, RdbIsolationLevel::Serializable).await;
         let (sx2, ts2) = h.begin(&base, RdbIsolationLevel::Serializable).await;

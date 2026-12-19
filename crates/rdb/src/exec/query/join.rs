@@ -1,7 +1,10 @@
 //! Indexed nested-loop `JOIN` execution (via `RdbAccessPlan::PkPoint` / `BTreeIndexPoint`)
 //! and bounded materialized equijoin / fallback nested-loop `JOIN` execution.
 
-use super::{MaterializedRelation, SelectExecCtx, resolve_as_of_clause};
+use super::{
+    KeyedScanRows, MaterializedRelation, NO_LOCK_KEY, RelationRowLocks, SelectExecCtx,
+    resolve_as_of_clause,
+};
 use crate::{
     exec::{
         RdbEngine,
@@ -87,39 +90,80 @@ impl RdbEngine {
             max_query_bytes: self.config.max_query_bytes,
             outbox,
         };
-        let mut out = BoundedRows::new(jctx.max_query_bytes, join.kind, rhs_tbl.columns.len());
+        let lock_width = lhs.row_locks.as_ref().map(|l| l.width + 1);
+        let mut lhs_remap = lhs
+            .row_locks
+            .as_ref()
+            .map(|l| vec![NO_LOCK_KEY; l.keys.len()]);
+        let mut out = BoundedRows::new(
+            jctx.max_query_bytes,
+            join.kind,
+            rhs_tbl.columns.len(),
+            lock_width,
+        );
         let root_db_id = sctx.db.parent_db_id.unwrap_or(sctx.db.db_id);
-        for lrow in &lhs.rows {
+        for (li, lrow) in lhs.rows.iter().enumerate() {
             jctx.session.check_timeout()?;
             let mut any_match = false;
             if let Some(plan) = build_join_row_plan(&lookup, lrow) {
-                let (matches, _): (Vec<Vec<RdbValue>>, _) = self.execute_access_plan(
-                    &plan,
-                    &PlanExecSpec {
-                        tx_id: jctx.session.tx_id,
-                        db: sctx.db,
-                        root_db_id,
-                        tbl: &rhs_tbl,
-                        alias: Some(rhs_alias),
-                        as_of,
-                        filter: None,
-                        skip_offset: 0,
-                        take_limit: None,
-                        stream_cap: None,
-                        session: jctx.session,
-                        params: jctx.params,
-                    },
-                    jctx.outbox,
-                )?;
-                for rrow in matches {
-                    jctx.session.check_timeout()?;
-                    if eval_join_on(join.on.as_ref(), &columns, lrow, &rrow, &mut jctx)? {
-                        any_match = true;
-                        out.push(lrow.iter().cloned(), rrow)?;
+                let spec = PlanExecSpec {
+                    tx_id: jctx.session.tx_id,
+                    db: sctx.db,
+                    root_db_id,
+                    tbl: &rhs_tbl,
+                    alias: Some(rhs_alias),
+                    as_of,
+                    filter: None,
+                    skip_offset: 0,
+                    take_limit: None,
+                    stream_cap: None,
+                    session: jctx.session,
+                    params: jctx.params,
+                };
+                if out.locks.is_some() {
+                    let ((rkeys, rrows), _): (KeyedScanRows, _) =
+                        self.execute_access_plan(&plan, &spec, jctx.outbox)?;
+                    for (rk, rrow) in rkeys.into_iter().zip(rrows) {
+                        jctx.session.check_timeout()?;
+                        if eval_join_on(join.on.as_ref(), &columns, lrow, &rrow, &mut jctx)? {
+                            any_match = true;
+                            out.push_indexed_locked(
+                                lrow.iter().cloned(),
+                                rrow,
+                                lhs.row_locks.as_ref(),
+                                lhs_remap.as_deref_mut(),
+                                Some(li),
+                                rk,
+                            )?;
+                        }
+                    }
+                } else {
+                    let (matches, _): (Vec<Vec<RdbValue>>, _) =
+                        self.execute_access_plan(&plan, &spec, jctx.outbox)?;
+                    for rrow in matches {
+                        jctx.session.check_timeout()?;
+                        if eval_join_on(join.on.as_ref(), &columns, lrow, &rrow, &mut jctx)? {
+                            any_match = true;
+                            out.push(lrow.iter().cloned(), rrow)?;
+                        }
                     }
                 }
             }
-            out.finish_left_row(lrow, any_match)?;
+            if !any_match && out.pad_left {
+                let rhs_nulls = repeat_n(RdbValue::Null, out.rhs_cols_len);
+                if out.locks.is_some() {
+                    out.push_indexed_locked(
+                        lrow.iter().cloned(),
+                        rhs_nulls,
+                        lhs.row_locks.as_ref(),
+                        lhs_remap.as_deref_mut(),
+                        Some(li),
+                        None,
+                    )?;
+                } else {
+                    out.push(lrow.iter().cloned(), rhs_nulls)?;
+                }
+            }
         }
         Ok(Some(out.finish(columns, col_types)))
     }
@@ -161,11 +205,19 @@ pub(super) fn apply_join(
     columns.extend(rhs.columns);
     col_types.extend(rhs.col_types);
 
-    let mut out = BoundedRows::new(jctx.max_query_bytes, kind, rhs_cols_len);
+    let mut lhs_locks = lhs.row_locks;
+    let mut rhs_locks = rhs.row_locks;
+    let lock_width = (lhs_locks.is_some() || rhs_locks.is_some()).then(|| {
+        lhs_locks.as_ref().map_or(0, |l| l.width) + rhs_locks.as_ref().map_or(0, |r| r.width)
+    });
+    let mut lhs_remap = lhs_locks.as_ref().map(|l| vec![NO_LOCK_KEY; l.keys.len()]);
+    let mut rhs_remap = rhs_locks.as_ref().map(|r| vec![NO_LOCK_KEY; r.keys.len()]);
+
+    let mut out = BoundedRows::new(jctx.max_query_bytes, kind, rhs_cols_len, lock_width);
     let mut rhs_matched = (kind == JoinKind::Right).then(|| vec![false; rhs.rows.len()]);
     let mut probe_buf = Vec::new();
 
-    for lrow in &lhs.rows {
+    for (li, lrow) in lhs.rows.iter().enumerate() {
         jctx.session.check_timeout()?;
         let mut any_match = false;
         let mut emit = |ri: usize| -> RdbResult<()> {
@@ -173,7 +225,20 @@ pub(super) fn apply_join(
             if let Some(rm) = rhs_matched.as_mut() {
                 rm[ri] = true;
             }
-            out.push(lrow.iter().cloned(), rhs.rows[ri].iter().cloned())
+            if out.locks.is_some() {
+                out.push_join_locked(
+                    lrow.iter().cloned(),
+                    rhs.rows[ri].iter().cloned(),
+                    lhs_locks.as_mut(),
+                    lhs_remap.as_deref_mut(),
+                    Some(li),
+                    rhs_locks.as_mut(),
+                    rhs_remap.as_deref_mut(),
+                    Some(ri),
+                )
+            } else {
+                out.push(lrow.iter().cloned(), rhs.rows[ri].iter().cloned())
+            }
         };
         let used_lookup = if let Some(lookup) = &lookup {
             match extract_row_key(
@@ -209,7 +274,23 @@ pub(super) fn apply_join(
                 }
             }
         }
-        out.finish_left_row(lrow, any_match)?;
+        if !any_match && out.pad_left {
+            let rhs_nulls = repeat_n(RdbValue::Null, out.rhs_cols_len);
+            if out.locks.is_some() {
+                out.push_join_locked(
+                    lrow.iter().cloned(),
+                    rhs_nulls,
+                    lhs_locks.as_mut(),
+                    lhs_remap.as_deref_mut(),
+                    Some(li),
+                    rhs_locks.as_mut(),
+                    rhs_remap.as_deref_mut(),
+                    None,
+                )?;
+            } else {
+                out.push(lrow.iter().cloned(), rhs_nulls)?;
+            }
+        }
     }
 
     drop(lookup);
@@ -217,7 +298,21 @@ pub(super) fn apply_join(
         for (ri, rrow) in rhs.rows.into_iter().enumerate() {
             jctx.session.check_timeout()?;
             if !rhs_matched[ri] {
-                out.push(repeat_n(RdbValue::Null, lhs_cols_len), rrow)?;
+                let lhs_nulls = repeat_n(RdbValue::Null, lhs_cols_len);
+                if out.locks.is_some() {
+                    out.push_join_locked(
+                        lhs_nulls,
+                        rrow,
+                        lhs_locks.as_mut(),
+                        lhs_remap.as_deref_mut(),
+                        None,
+                        rhs_locks.as_mut(),
+                        rhs_remap.as_deref_mut(),
+                        Some(ri),
+                    )?;
+                } else {
+                    out.push(lhs_nulls, rrow)?;
+                }
             }
         }
     }
@@ -405,6 +500,7 @@ fn build_join_row_plan(lookup: &JoinLookupPlan, lrow: &[RdbValue]) -> Option<Rdb
 
 struct BoundedRows {
     rows: Vec<Vec<RdbValue>>,
+    locks: Option<RelationRowLocks>,
     used: usize,
     max: usize,
     pad_left: bool,
@@ -412,9 +508,14 @@ struct BoundedRows {
 }
 
 impl BoundedRows {
-    fn new(max: usize, kind: JoinKind, rhs_cols_len: usize) -> Self {
+    fn new(max: usize, kind: JoinKind, rhs_cols_len: usize, lock_width: Option<usize>) -> Self {
         Self {
             rows: Vec::new(),
+            locks: lock_width.map(|width| RelationRowLocks {
+                keys: Vec::new(),
+                entries: Vec::new(),
+                width,
+            }),
             used: 0,
             max,
             pad_left: kind == JoinKind::Left,
@@ -422,14 +523,27 @@ impl BoundedRows {
         }
     }
 
-    fn finish_left_row(&mut self, lrow: &[RdbValue], any_match: bool) -> RdbResult<()> {
-        if !any_match && self.pad_left {
-            self.push(
-                lrow.iter().cloned(),
-                repeat_n(RdbValue::Null, self.rhs_cols_len),
-            )?;
+    fn build_and_charge_row(
+        &mut self,
+        left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+        right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+        extra_bytes: usize,
+    ) -> RdbResult<Vec<RdbValue>> {
+        let (left, right) = (left.into_iter(), right.into_iter());
+        let mut row = Vec::with_capacity(left.len() + right.len());
+        row.extend(left);
+        row.extend(right);
+        self.used = self
+            .used
+            .saturating_add(estimate_row_bytes(None, &row))
+            .saturating_add(extra_bytes);
+        if self.used > self.max {
+            return Err(RdbError::out_of_memory(format!(
+                "query working memory exceeded {} byte ceiling",
+                self.max
+            )));
         }
-        Ok(())
+        Ok(row)
     }
 
     fn push(
@@ -437,16 +551,77 @@ impl BoundedRows {
         left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
         right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
     ) -> RdbResult<()> {
-        let (left, right) = (left.into_iter(), right.into_iter());
-        let mut row = Vec::with_capacity(left.len() + right.len());
-        row.extend(left);
-        row.extend(right);
-        self.used = self.used.saturating_add(estimate_row_bytes(None, &row));
-        if self.used > self.max {
-            return Err(RdbError::out_of_memory(format!(
-                "query working memory exceeded {} byte ceiling",
-                self.max
-            )));
+        let row = self.build_and_charge_row(left, right, 0)?;
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn push_indexed_locked(
+        &mut self,
+        left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+        right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+        lhs_locks: Option<&RelationRowLocks>,
+        lhs_remap: Option<&mut [u32]>,
+        lhs_row: Option<usize>,
+        rhs_key: Option<Vec<u8>>,
+    ) -> RdbResult<()> {
+        let lock_bytes = self
+            .locks
+            .as_ref()
+            .map_or(0, |l| l.width.saturating_mul(size_of::<u32>()));
+        let row = self.build_and_charge_row(left, right, lock_bytes)?;
+        if let Some(out_locks) = self.locks.as_mut() {
+            append_side_borrowed(
+                out_locks,
+                &mut self.used,
+                self.max,
+                lhs_locks,
+                lhs_remap,
+                lhs_row,
+            )?;
+            let rhs_id = match rhs_key {
+                Some(k) => intern_lock_key(&mut out_locks.keys, &mut self.used, self.max, k)?,
+                None => NO_LOCK_KEY,
+            };
+            out_locks.entries.push(rhs_id);
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    fn push_join_locked(
+        &mut self,
+        left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+        right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
+        lhs_locks: Option<&mut RelationRowLocks>,
+        lhs_remap: Option<&mut [u32]>,
+        lhs_row: Option<usize>,
+        rhs_locks: Option<&mut RelationRowLocks>,
+        rhs_remap: Option<&mut [u32]>,
+        rhs_row: Option<usize>,
+    ) -> RdbResult<()> {
+        let lock_bytes = self
+            .locks
+            .as_ref()
+            .map_or(0, |l| l.width.saturating_mul(size_of::<u32>()));
+        let row = self.build_and_charge_row(left, right, lock_bytes)?;
+        if let Some(out_locks) = self.locks.as_mut() {
+            append_side_owned(
+                out_locks,
+                &mut self.used,
+                self.max,
+                lhs_locks,
+                lhs_remap,
+                lhs_row,
+            )?;
+            append_side_owned(
+                out_locks,
+                &mut self.used,
+                self.max,
+                rhs_locks,
+                rhs_remap,
+                rhs_row,
+            )?;
         }
         self.rows.push(row);
         Ok(())
@@ -460,8 +635,95 @@ impl BoundedRows {
         MaterializedRelation {
             columns,
             col_types,
-            row_keys: vec![None; self.rows.len()],
+            row_locks: self.locks,
             rows: self.rows,
         }
     }
+}
+
+fn intern_lock_key(
+    out_keys: &mut Vec<Vec<u8>>,
+    used: &mut usize,
+    max: usize,
+    key: Vec<u8>,
+) -> RdbResult<u32> {
+    let id = u32::try_from(out_keys.len())
+        .map_err(|_| RdbError::out_of_memory("row lock identity table exceeded u32 index range"))?;
+    *used = used.saturating_add(size_of::<Vec<u8>>().saturating_add(key.len()));
+    if *used > max {
+        return Err(RdbError::out_of_memory(format!(
+            "query working memory exceeded {max} byte ceiling"
+        )));
+    }
+    out_keys.push(key);
+    Ok(id)
+}
+
+fn append_remapped_keys(
+    out_locks: &mut RelationRowLocks,
+    used: &mut usize,
+    max: usize,
+    src_row: &[u32],
+    remap: &mut [u32],
+    mut get_key: impl FnMut(usize) -> Vec<u8>,
+) -> RdbResult<()> {
+    for &src_id in src_row {
+        if src_id == NO_LOCK_KEY {
+            out_locks.entries.push(NO_LOCK_KEY);
+            continue;
+        }
+        let idx = src_id as usize;
+        let dst_id = if remap[idx] != NO_LOCK_KEY {
+            remap[idx]
+        } else {
+            let id = intern_lock_key(&mut out_locks.keys, used, max, get_key(idx))?;
+            remap[idx] = id;
+            id
+        };
+        out_locks.entries.push(dst_id);
+    }
+    Ok(())
+}
+
+fn append_side_borrowed(
+    out_locks: &mut RelationRowLocks,
+    used: &mut usize,
+    max: usize,
+    locks: Option<&RelationRowLocks>,
+    remap: Option<&mut [u32]>,
+    row_idx: Option<usize>,
+) -> RdbResult<()> {
+    let Some(locks) = locks else {
+        return Ok(());
+    };
+    let (Some(ri), Some(remap)) = (row_idx, remap) else {
+        out_locks.entries.extend(repeat_n(NO_LOCK_KEY, locks.width));
+        return Ok(());
+    };
+    append_remapped_keys(out_locks, used, max, locks.row_slice(ri), remap, |i| {
+        locks.keys[i].clone()
+    })
+}
+
+fn append_side_owned(
+    out_locks: &mut RelationRowLocks,
+    used: &mut usize,
+    max: usize,
+    locks: Option<&mut RelationRowLocks>,
+    remap: Option<&mut [u32]>,
+    row_idx: Option<usize>,
+) -> RdbResult<()> {
+    let Some(locks) = locks else {
+        return Ok(());
+    };
+    let (Some(ri), Some(remap)) = (row_idx, remap) else {
+        out_locks.entries.extend(repeat_n(NO_LOCK_KEY, locks.width));
+        return Ok(());
+    };
+    let start = ri * locks.width;
+    let src_row = &locks.entries[start..start + locks.width];
+    let src_keys = &mut locks.keys;
+    append_remapped_keys(out_locks, used, max, src_row, remap, |i| {
+        std::mem::take(&mut src_keys[i])
+    })
 }
