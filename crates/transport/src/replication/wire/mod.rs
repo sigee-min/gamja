@@ -114,63 +114,40 @@ fn encode_tagged_u64s(tag: u8, words: &[u64]) -> Result<Vec<u8>> {
     e.finish()
 }
 
-pub(crate) fn encode_replicate_reply(reply: ReplicateReply) -> Result<Vec<u8>> {
-    match reply {
-        ReplicateReply::Accepted {
-            term,
-            durable_order,
-        } => encode_tagged_u64s(0, &[term.0, durable_order]),
-        ReplicateReply::StaleTerm { current_term } => encode_tagged_u64s(1, &[current_term.0]),
-        ReplicateReply::LogGap {
-            term,
-            last_durable_order,
-            last_durable_term,
-        } => encode_tagged_u64s(2, &[term.0, last_durable_order, last_durable_term.0]),
-    }
+macro_rules! tagged_u64_reply_codec {
+    (
+        $enc:ident, $dec:ident, $ty:ident, $err:literal {
+            $( $tag:literal => $var:ident { $( $field:ident : $conv:ident ),+ $(,)? } ),+ $(,)?
+        }
+    ) => {
+        pub(crate) fn $enc(reply: $ty) -> Result<Vec<u8>> {
+            match reply {
+                $( $ty::$var { $($field,)+ } => encode_tagged_u64s($tag, &[ $( tagged_u64_reply_codec!(@to $conv, $field) ),+ ]), )+
+            }
+        }
+        pub(crate) fn $dec(d: &mut Decoder<'_>) -> Result<$ty> {
+            match d.u8()? {
+                $( $tag => Ok($ty::$var { $( $field: tagged_u64_reply_codec!(@from $conv, d), )+ }), )+
+                _ => Err(Error::Corruption($err.into())),
+            }
+        }
+    };
+    (@to term, $f:ident) => { $f.0 };
+    (@to u64, $f:ident) => { $f };
+    (@from term, $d:ident) => { AuthorityTerm($d.u64()?) };
+    (@from u64, $d:ident) => { $d.u64()? };
 }
 
-pub(crate) fn decode_replicate_reply(d: &mut Decoder<'_>) -> Result<ReplicateReply> {
-    match d.u8()? {
-        0 => Ok(ReplicateReply::Accepted {
-            term: AuthorityTerm(d.u64()?),
-            durable_order: d.u64()?,
-        }),
-        1 => Ok(ReplicateReply::StaleTerm {
-            current_term: AuthorityTerm(d.u64()?),
-        }),
-        2 => Ok(ReplicateReply::LogGap {
-            term: AuthorityTerm(d.u64()?),
-            last_durable_order: d.u64()?,
-            last_durable_term: AuthorityTerm(d.u64()?),
-        }),
-        _ => Err(Error::Corruption("invalid ReplicateReply tag".into())),
-    }
-}
+tagged_u64_reply_codec!(encode_replicate_reply, decode_replicate_reply, ReplicateReply, "invalid ReplicateReply tag" {
+    0 => Accepted { term: term, durable_order: u64 },
+    1 => StaleTerm { current_term: term },
+    2 => LogGap { term: term, last_durable_order: u64, last_durable_term: term },
+});
 
-pub(crate) fn encode_read_fence_reply(reply: ReadFenceReply) -> Result<Vec<u8>> {
-    match reply {
-        ReadFenceReply::Confirmed {
-            term,
-            durable_order,
-            durable_term,
-        } => encode_tagged_u64s(0, &[term.0, durable_order, durable_term.0]),
-        ReadFenceReply::StaleTerm { current_term } => encode_tagged_u64s(1, &[current_term.0]),
-    }
-}
-
-pub(crate) fn decode_read_fence_reply(d: &mut Decoder<'_>) -> Result<ReadFenceReply> {
-    match d.u8()? {
-        0 => Ok(ReadFenceReply::Confirmed {
-            term: AuthorityTerm(d.u64()?),
-            durable_order: d.u64()?,
-            durable_term: AuthorityTerm(d.u64()?),
-        }),
-        1 => Ok(ReadFenceReply::StaleTerm {
-            current_term: AuthorityTerm(d.u64()?),
-        }),
-        _ => Err(Error::Corruption("invalid ReadFenceReply tag".into())),
-    }
-}
+tagged_u64_reply_codec!(encode_read_fence_reply, decode_read_fence_reply, ReadFenceReply, "invalid ReadFenceReply tag" {
+    0 => Confirmed { term: term, durable_order: u64, durable_term: term },
+    1 => StaleTerm { current_term: term },
+});
 
 pub(crate) fn decode_cmd_req<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],

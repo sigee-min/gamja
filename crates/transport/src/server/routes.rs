@@ -100,200 +100,54 @@ pub(crate) struct RpcRoute {
     pub(crate) target: DispatchTarget,
 }
 
-const fn route(
-    path: &'static str,
-    opcode: u8,
-    qos: QosTier,
-    rbac: RouteRbacPolicy,
-    target: DispatchTarget,
-) -> RpcRoute {
-    RpcRoute {
-        path,
-        opcode,
-        qos,
-        rbac,
-        target,
-    }
-}
-
 /// Canonical `:7000` multiplexed RPC route table.
 ///
 /// Every route's path, `GJRPC01` opcode, default [`QosTier`], [`RouteRbacPolicy`],
 /// and [`DispatchTarget`] are declared once here. Duplicate paths or opcodes fail
 /// at compile time.
-pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
+macro_rules! route_table {
+    ($( $path:expr, $op:ident, $qos:ident, $rbac:ident, $target:expr; )+) => {
+        pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
+            $( RpcRoute {
+                path: $path,
+                opcode: opcode::$op,
+                qos: QosTier::$qos,
+                rbac: RouteRbacPolicy::$rbac,
+                target: $target,
+            }, )+
+        ];
+    };
+}
+
+route_table! {
     // P0: Consensus / fencing / liveness / admin / control
-    route(
-        "/v1/repl/quorum/replicate",
-        opcode::QUORUM_REPLICATE,
-        QosTier::P0,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Replication(ReplicationRoute::Replicate),
-    ),
-    route(
-        "/v1/repl/quorum/fence",
-        opcode::QUORUM_FENCE,
-        QosTier::P0,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Replication(ReplicationRoute::Fence),
-    ),
-    route(
-        "/v1/repl/quorum/fetch",
-        opcode::QUORUM_FETCH,
-        QosTier::P0,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Replication(ReplicationRoute::Fetch),
-    ),
-    route(
-        "/v1/repl/quorum/vote",
-        opcode::QUORUM_VOTE,
-        QosTier::P0,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Replication(ReplicationRoute::Vote),
-    ),
-    route(
-        super::agent::PATH_STATUS,
-        opcode::AGENT_STATUS,
-        QosTier::P0,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Agent(AgentRoute::ReadOnly),
-    ),
-    route(
-        super::agent::PATH_ADMIN,
-        opcode::AGENT_ADMIN,
-        QosTier::P0,
-        RouteRbacPolicy::AgentAdmin,
-        DispatchTarget::Agent(AgentRoute::Admin),
-    ),
-    route(
-        wire::table::PATH_PLATFORM_RPC,
-        opcode::PLATFORM_TABLE_OP,
-        QosTier::P0,
-        RouteRbacPolicy::PlatformTable,
-        DispatchTarget::Table(TableRoute::PlatformOp),
-    ),
-    route(
-        wire::table::PATH_PLATFORM_ENSURE,
-        opcode::PLATFORM_TABLE_ENSURE,
-        QosTier::P0,
-        RouteRbacPolicy::PlatformTable,
-        DispatchTarget::Table(TableRoute::PlatformEnsure),
-    ),
+    "/v1/repl/quorum/replicate", QUORUM_REPLICATE, P0, Rpc, DispatchTarget::Replication(ReplicationRoute::Replicate);
+    "/v1/repl/quorum/fence", QUORUM_FENCE, P0, Rpc, DispatchTarget::Replication(ReplicationRoute::Fence);
+    "/v1/repl/quorum/fetch", QUORUM_FETCH, P0, Rpc, DispatchTarget::Replication(ReplicationRoute::Fetch);
+    "/v1/repl/quorum/vote", QUORUM_VOTE, P0, Rpc, DispatchTarget::Replication(ReplicationRoute::Vote);
+    super::agent::PATH_STATUS, AGENT_STATUS, P0, Rpc, DispatchTarget::Agent(AgentRoute::ReadOnly);
+    super::agent::PATH_ADMIN, AGENT_ADMIN, P0, AgentAdmin, DispatchTarget::Agent(AgentRoute::Admin);
+    wire::table::PATH_PLATFORM_RPC, PLATFORM_TABLE_OP, P0, PlatformTable, DispatchTarget::Table(TableRoute::PlatformOp);
+    wire::table::PATH_PLATFORM_ENSURE, PLATFORM_TABLE_ENSURE, P0, PlatformTable, DispatchTarget::Table(TableRoute::PlatformEnsure);
     // P1: Foreground data & metadata planes
-    route(
-        "/v1/block",
-        opcode::BLOCK,
-        QosTier::P1,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Block(BlockRoute::Call),
-    ),
-    route(
-        "/v1/block/read",
-        opcode::BLOCK_READ,
-        QosTier::P1,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Block(BlockRoute::Read),
-    ),
-    route(
-        "/v1/block/admin",
-        opcode::BLOCK_ADMIN,
-        QosTier::P1,
-        RouteRbacPolicy::BlockAdmin,
-        DispatchTarget::Block(BlockRoute::Admin),
-    ),
-    route(
-        "/v1/objects",
-        opcode::OBJECTS,
-        QosTier::P1,
-        RouteRbacPolicy::ObjectScope,
-        DispatchTarget::Objects(ObjectRoute::Call),
-    ),
-    route(
-        "/v1/objects/read",
-        opcode::OBJECTS_READ,
-        QosTier::P1,
-        RouteRbacPolicy::ObjectScope,
-        DispatchTarget::Objects(ObjectRoute::Read),
-    ),
-    route(
-        "/v1/objects/write",
-        opcode::OBJECTS_WRITE,
-        QosTier::P1,
-        RouteRbacPolicy::ObjectScope,
-        DispatchTarget::Objects(ObjectRoute::Write),
-    ),
-    route(
-        wire::OBJECT_ACTIVATION_PATH,
-        opcode::OBJECTS_ACTIVATION,
-        QosTier::P1,
-        RouteRbacPolicy::ObjectScope,
-        DispatchTarget::Objects(ObjectRoute::Activation),
-    ),
-    route(
-        wire::OBJECT_CLONE_PATH,
-        opcode::OBJECTS_CLONE,
-        QosTier::P1,
-        RouteRbacPolicy::ObjectScope,
-        DispatchTarget::Objects(ObjectRoute::Clone),
-    ),
-    route(
-        wire::files::PATH,
-        opcode::FILES,
-        QosTier::P1,
-        RouteRbacPolicy::Files,
-        DispatchTarget::Files(FilesRoute::Call),
-    ),
-    route(
-        wire::files::PATH_READ,
-        opcode::FILES_READ,
-        QosTier::P1,
-        RouteRbacPolicy::Files,
-        DispatchTarget::Files(FilesRoute::Read),
-    ),
-    route(
-        wire::files::PATH_WRITE,
-        opcode::FILES_WRITE,
-        QosTier::P1,
-        RouteRbacPolicy::Files,
-        DispatchTarget::Files(FilesRoute::Write),
-    ),
-    route(
-        super::catalog::PATH,
-        opcode::CATALOG,
-        QosTier::P1,
-        RouteRbacPolicy::Catalog,
-        DispatchTarget::Catalog,
-    ),
-    route(
-        wire::table::PATH_OP,
-        opcode::TABLE_OP,
-        QosTier::P1,
-        RouteRbacPolicy::Table,
-        DispatchTarget::Table(TableRoute::Op),
-    ),
-    route(
-        wire::table::PATH_SPLIT,
-        opcode::TABLE_SPLIT,
-        QosTier::P1,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Table(TableRoute::Split),
-    ),
+    "/v1/block", BLOCK, P1, Rpc, DispatchTarget::Block(BlockRoute::Call);
+    "/v1/block/read", BLOCK_READ, P1, Rpc, DispatchTarget::Block(BlockRoute::Read);
+    "/v1/block/admin", BLOCK_ADMIN, P1, BlockAdmin, DispatchTarget::Block(BlockRoute::Admin);
+    "/v1/objects", OBJECTS, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Call);
+    "/v1/objects/read", OBJECTS_READ, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Read);
+    "/v1/objects/write", OBJECTS_WRITE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Write);
+    wire::OBJECT_ACTIVATION_PATH, OBJECTS_ACTIVATION, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Activation);
+    wire::OBJECT_CLONE_PATH, OBJECTS_CLONE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Clone);
+    wire::files::PATH, FILES, P1, Files, DispatchTarget::Files(FilesRoute::Call);
+    wire::files::PATH_READ, FILES_READ, P1, Files, DispatchTarget::Files(FilesRoute::Read);
+    wire::files::PATH_WRITE, FILES_WRITE, P1, Files, DispatchTarget::Files(FilesRoute::Write);
+    super::catalog::PATH, CATALOG, P1, Catalog, DispatchTarget::Catalog;
+    wire::table::PATH_OP, TABLE_OP, P1, Table, DispatchTarget::Table(TableRoute::Op);
+    wire::table::PATH_SPLIT, TABLE_SPLIT, P1, Rpc, DispatchTarget::Table(TableRoute::Split);
     // P2: Background scrub / GC / telemetry / table admin
-    route(
-        super::agent::PATH_TELEMETRY,
-        opcode::AGENT_TELEMETRY,
-        QosTier::P2,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Agent(AgentRoute::ReadOnly),
-    ),
-    route(
-        wire::table::PATH_ADMIN,
-        opcode::TABLE_ADMIN,
-        QosTier::P2,
-        RouteRbacPolicy::Rpc,
-        DispatchTarget::Table(TableRoute::Admin),
-    ),
-];
+    super::agent::PATH_TELEMETRY, AGENT_TELEMETRY, P2, Rpc, DispatchTarget::Agent(AgentRoute::ReadOnly);
+    wire::table::PATH_ADMIN, TABLE_ADMIN, P2, Rpc, DispatchTarget::Table(TableRoute::Admin);
+}
 
 const ROUTE_COUNT: usize = ROUTE_TABLE.len();
 

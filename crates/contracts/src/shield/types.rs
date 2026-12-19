@@ -216,39 +216,14 @@ impl WormLockTarget {
     }
 }
 
-/// Fail-closed immutable WORM retention lock pinned over a pre-infection snapshot or branch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "WormLockRecordWire")]
-pub struct WormLockRecord {
-    pub lock_id: String,
-    #[serde(flatten)]
-    pub target: WormLockTarget,
-    pub retain_until_ms: u64,
-    pub sealed_at_ms: u64,
-    pub sealed_by: String,
-}
-
-#[derive(Deserialize)]
-struct WormLockRecordWire {
-    lock_id: String,
-    #[serde(flatten)]
-    target: WormLockTarget,
-    retain_until_ms: u64,
-    sealed_at_ms: u64,
-    sealed_by: String,
-    #[serde(flatten)]
-    _deny_unknown: crate::validation::RejectUnknownFields,
-}
-
-impl From<WormLockRecordWire> for WormLockRecord {
-    fn from(w: WormLockRecordWire) -> Self {
-        Self {
-            lock_id: w.lock_id,
-            target: w.target,
-            retain_until_ms: w.retain_until_ms,
-            sealed_at_ms: w.sealed_at_ms,
-            sealed_by: w.sealed_by,
-        }
+crate::deny_unknown_flattened! {
+    /// Fail-closed immutable WORM retention lock pinned over a pre-infection snapshot or branch.
+    pub struct WormLockRecord(WormLockRecordWire, "WormLockRecordWire") {
+        @field pub lock_id: String,
+        #[serde(flatten)] @field #[serde(flatten)] pub target: WormLockTarget,
+        @field pub retain_until_ms: u64,
+        @field pub sealed_at_ms: u64,
+        @field pub sealed_by: String,
     }
 }
 
@@ -307,36 +282,13 @@ impl QuarantineTarget {
     }
 }
 
-/// Record of an attacker or anomalous principal quarantined by the ransomware shield.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "QuarantinedPrincipalWire")]
-pub struct QuarantinedPrincipal {
-    #[serde(flatten)]
-    pub target: QuarantineTarget,
-    pub incident_id: String,
-    pub quarantined_at_ms: u64,
-    pub quarantined_by: String,
-}
-
-#[derive(Deserialize)]
-struct QuarantinedPrincipalWire {
-    #[serde(flatten)]
-    target: QuarantineTarget,
-    incident_id: String,
-    quarantined_at_ms: u64,
-    quarantined_by: String,
-    #[serde(flatten)]
-    _deny_unknown: crate::validation::RejectUnknownFields,
-}
-
-impl From<QuarantinedPrincipalWire> for QuarantinedPrincipal {
-    fn from(w: QuarantinedPrincipalWire) -> Self {
-        Self {
-            target: w.target,
-            incident_id: w.incident_id,
-            quarantined_at_ms: w.quarantined_at_ms,
-            quarantined_by: w.quarantined_by,
-        }
+crate::deny_unknown_flattened! {
+    /// Record of an attacker or anomalous principal quarantined by the ransomware shield.
+    pub struct QuarantinedPrincipal(QuarantinedPrincipalWire, "QuarantinedPrincipalWire") {
+        #[serde(flatten)] @field #[serde(flatten)] pub target: QuarantineTarget,
+        @field pub incident_id: String,
+        @field pub quarantined_at_ms: u64,
+        @field pub quarantined_by: String,
     }
 }
 

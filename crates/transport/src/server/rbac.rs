@@ -211,87 +211,37 @@ pub(crate) fn authorize_resolved_route(
         .transpose()?;
 
     match route.rbac {
-        RouteRbacPolicy::Rpc => {
-            if let Some((role, ref ap)) = authz {
-                require_peer_action(
-                    ap,
-                    role,
-                    peer_actions::RPC_INVOKE,
-                    &rpc_resource(route.path),
-                    None,
-                )?;
-            }
-            Ok(AuthorizedScope::None)
-        }
-        RouteRbacPolicy::BlockAdmin => {
+        RouteRbacPolicy::Rpc
+        | RouteRbacPolicy::BlockAdmin
+        | RouteRbacPolicy::Files
+        | RouteRbacPolicy::Catalog
+        | RouteRbacPolicy::Table
+        | RouteRbacPolicy::PlatformTable
+        | RouteRbacPolicy::AgentAdmin => {
+            let (action, allow_console) = match route.rbac {
+                RouteRbacPolicy::BlockAdmin => (peer_actions::BLOCK_ADMIN, None),
+                RouteRbacPolicy::AgentAdmin => {
+                    (peer_actions::AGENT_ADMIN, Some(allow_console_admin))
+                }
+                _ => (peer_actions::RPC_INVOKE, None),
+            };
             let role = if let Some((role, ref ap)) = authz {
-                require_peer_action(
-                    ap,
-                    role,
-                    peer_actions::BLOCK_ADMIN,
-                    &rpc_resource(route.path),
-                    None,
-                )?;
+                require_peer_action(ap, role, action, &rpc_resource(route.path), allow_console)?;
                 Some(role)
             } else {
                 None
             };
-            Ok(AuthorizedScope::BlockAdmin { role })
-        }
-        RouteRbacPolicy::Files => {
-            if let Some((role, ref ap)) = authz {
-                require_peer_action(
-                    ap,
-                    role,
-                    peer_actions::RPC_INVOKE,
-                    &rpc_resource(route.path),
-                    None,
-                )?;
-            }
-            let dataset = extract_optional_dataset(headers)?;
-            Ok(AuthorizedScope::Files { dataset })
-        }
-        RouteRbacPolicy::Catalog => {
-            let role = if let Some((role, ref ap)) = authz {
-                require_peer_action(
-                    ap,
-                    role,
-                    peer_actions::RPC_INVOKE,
-                    &rpc_resource(route.path),
-                    None,
-                )?;
-                Some(role)
-            } else {
-                None
-            };
-            Ok(AuthorizedScope::Catalog { role })
-        }
-        RouteRbacPolicy::Table | RouteRbacPolicy::PlatformTable => {
-            let role = if let Some((role, ref ap)) = authz {
-                require_peer_action(
-                    ap,
-                    role,
-                    peer_actions::RPC_INVOKE,
-                    &rpc_resource(route.path),
-                    None,
-                )?;
-                Some(role)
-            } else {
-                None
-            };
-            Ok(AuthorizedScope::Table { role })
-        }
-        RouteRbacPolicy::AgentAdmin => {
-            if let Some((role, ref ap)) = authz {
-                require_peer_action(
-                    ap,
-                    role,
-                    peer_actions::AGENT_ADMIN,
-                    &rpc_resource(route.path),
-                    Some(allow_console_admin),
-                )?;
-            }
-            Ok(AuthorizedScope::None)
+            Ok(match route.rbac {
+                RouteRbacPolicy::BlockAdmin => AuthorizedScope::BlockAdmin { role },
+                RouteRbacPolicy::Files => AuthorizedScope::Files {
+                    dataset: extract_optional_dataset(headers)?,
+                },
+                RouteRbacPolicy::Catalog => AuthorizedScope::Catalog { role },
+                RouteRbacPolicy::Table | RouteRbacPolicy::PlatformTable => {
+                    AuthorizedScope::Table { role }
+                }
+                _ => AuthorizedScope::None,
+            })
         }
         RouteRbacPolicy::ObjectScope => {
             let scope = extract_object_scope(headers)?;

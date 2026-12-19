@@ -137,14 +137,25 @@ impl RpcServiceExtension for SlabRpcExtension {
     }
 
     fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
-        let routes: [ExtensionRoute; 6] = [
-            slab_route(
+        let max_msg = crate::wire::MAX_MESSAGE;
+        let mount =
+            |path, qos, io_class, max_body, op: fn(&dyn SlabRpcHandler, &[u8]) -> Result<Bytes>| {
+                slab_route(
+                    path,
+                    qos,
+                    io_class,
+                    max_body,
+                    self.rbac.clone(),
+                    &self.handler,
+                    op,
+                )
+            };
+        for route in [
+            mount(
                 PATH_SLAB_APPEND_STRIPE,
                 QosTier::P1,
                 Class::Other,
-                crate::wire::MAX_MESSAGE,
-                self.rbac.clone(),
-                &self.handler,
+                max_msg,
                 |handler, body| {
                     let mut r = BinaryReader::new(body, "slab_append_stripe");
                     let item = read_append_item(&mut r)?;
@@ -160,13 +171,11 @@ impl RpcServiceExtension for SlabRpcExtension {
                     Ok(Bytes::copy_from_slice(&offset.to_be_bytes()))
                 },
             ),
-            slab_route(
+            mount(
                 PATH_SLAB_APPEND_BATCH,
                 QosTier::P1,
                 Class::Other,
-                crate::wire::MAX_MESSAGE,
-                self.rbac.clone(),
-                &self.handler,
+                max_msg,
                 |handler, body| {
                     let mut r = BinaryReader::new(body, "slab_append_batch");
                     let count = r.read_u32_be()? as usize;
@@ -193,13 +202,11 @@ impl RpcServiceExtension for SlabRpcExtension {
                     Ok(Bytes::from(out))
                 },
             ),
-            slab_route(
+            mount(
                 PATH_SLAB_READ_RANGE,
                 QosTier::P1,
                 Class::Other,
                 256,
-                self.rbac.clone(),
-                &self.handler,
                 |handler, body| {
                     let mut r = BinaryReader::new(body, "slab_read_range");
                     let (replica, slab_id, shard_index) = read_shard_target(&mut r)?;
@@ -215,13 +222,11 @@ impl RpcServiceExtension for SlabRpcExtension {
                     )?))
                 },
             ),
-            slab_route(
+            mount(
                 PATH_SLAB_REPAIR_RANGE,
                 QosTier::P1,
                 Class::Background,
-                crate::wire::MAX_MESSAGE,
-                self.rbac.clone(),
-                &self.handler,
+                max_msg,
                 |handler, body| {
                     let mut r = BinaryReader::new(body, "slab_repair_range");
                     let (replica, slab_id, shard_index) = read_shard_target(&mut r)?;
@@ -233,13 +238,11 @@ impl RpcServiceExtension for SlabRpcExtension {
                     Ok(Bytes::new())
                 },
             ),
-            slab_route(
+            mount(
                 PATH_SLAB_DELETE_SHARD,
                 QosTier::P2,
                 Class::Background,
                 256,
-                self.rbac.clone(),
-                &self.handler,
                 |handler, body| {
                     let mut r = BinaryReader::new(body, "slab_delete_shard");
                     let (replica, slab_id, shard_index) = read_shard_target(&mut r)?;
@@ -248,13 +251,11 @@ impl RpcServiceExtension for SlabRpcExtension {
                     Ok(Bytes::new())
                 },
             ),
-            slab_route(
+            mount(
                 PATH_SLAB_DESCRIBE_SLAB,
                 QosTier::P1,
                 Class::Other,
                 256,
-                self.rbac.clone(),
-                &self.handler,
                 |handler, body| {
                     let mut r = BinaryReader::new(body, "slab_describe_slab");
                     let replica = ReplicaId(r.read_bytes::<16>()?);
@@ -263,8 +264,7 @@ impl RpcServiceExtension for SlabRpcExtension {
                     Ok(Bytes::from(handler.describe_slab(replica, slab_id)?))
                 },
             ),
-        ];
-        for route in routes {
+        ] {
             router.register(route)?;
         }
         Ok(())

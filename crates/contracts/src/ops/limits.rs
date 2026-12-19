@@ -133,30 +133,11 @@ impl QuotaRule<u64> {
     }
 }
 
-/// Per-tenant capacity, IOPS, and bandwidth enforcement quota.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "TenantQuotaWire")]
-pub struct TenantQuota {
-    pub tenant_id: String,
-    #[serde(flatten)]
-    pub limits: QuotaRule<u64>,
-}
-
-#[derive(Deserialize)]
-struct TenantQuotaWire {
-    tenant_id: String,
-    #[serde(flatten)]
-    limits: QuotaRule<u64>,
-    #[serde(flatten)]
-    _deny_unknown: crate::validation::RejectUnknownFields,
-}
-
-impl From<TenantQuotaWire> for TenantQuota {
-    fn from(w: TenantQuotaWire) -> Self {
-        Self {
-            tenant_id: w.tenant_id,
-            limits: w.limits,
-        }
+crate::deny_unknown_flattened! {
+    /// Per-tenant capacity, IOPS, and bandwidth enforcement quota.
+    pub struct TenantQuota(TenantQuotaWire, "TenantQuotaWire") {
+        @field pub tenant_id: String,
+        #[serde(flatten)] @field #[serde(flatten)] pub limits: QuotaRule<u64>,
     }
 }
 
