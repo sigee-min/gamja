@@ -394,54 +394,58 @@ impl Evaluator<'_, '_, '_, '_> {
             return Err(RdbError::read_only_transaction());
         }
         if let Some(s) = schema {
-            let lschema = s.to_ascii_lowercase();
-            if lschema == "aws_commons" && lname == "create_sqs_queue_arn" {
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.eval(a)?);
+            match s.to_ascii_lowercase().as_str() {
+                "pg_catalog" => {}
+                "aws_commons" if lname == "create_sqs_queue_arn" => {
+                    let mut vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(self.eval(a)?);
+                    }
+                    let queue_name =
+                        vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
+                            RdbError::invalid_text_rep("create_sqs_queue_arn requires queue_name")
+                        })?;
+                    let region = vals
+                        .get(1)
+                        .and_then(RdbValue::to_pg_text)
+                        .unwrap_or_else(|| self.ctx.region.to_owned());
+                    let account = vals
+                        .get(2)
+                        .and_then(RdbValue::to_pg_text)
+                        .unwrap_or_else(|| "000000000000".to_owned());
+                    // Explicit AWS Aurora SQL compatibility: the AWS wire ARN form.
+                    return Ok(RdbValue::Text(contracts::sqs::queue_aws_arn(
+                        &region,
+                        &account,
+                        &queue_name,
+                    )));
                 }
-                let queue_name = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
-                    RdbError::invalid_text_rep("create_sqs_queue_arn requires queue_name")
-                })?;
-                let region = vals
-                    .get(1)
-                    .and_then(RdbValue::to_pg_text)
-                    .unwrap_or_else(|| self.ctx.region.to_owned());
-                let account = vals
-                    .get(2)
-                    .and_then(RdbValue::to_pg_text)
-                    .unwrap_or_else(|| "000000000000".to_owned());
-                // Explicit AWS Aurora SQL compatibility: the AWS wire ARN form.
-                return Ok(RdbValue::Text(contracts::sqs::queue_aws_arn(
-                    &region,
-                    &account,
-                    &queue_name,
-                )));
-            }
-            if lschema == "aws_sqs" && lname == "send_message" {
-                if self.ctx.session.read_only {
-                    return Err(RdbError::read_only_transaction());
+                "aws_sqs" if lname == "send_message" => {
+                    if self.ctx.session.read_only {
+                        return Err(RdbError::read_only_transaction());
+                    }
+                    let mut vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        vals.push(self.eval(a)?);
+                    }
+                    let queue = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
+                        RdbError::invalid_text_rep("aws_sqs.send_message requires queue_url_or_arn")
+                    })?;
+                    crate::mvcc::outbox::validate_outbox_destination(&queue)?;
+                    let body = vals.get(1).and_then(RdbValue::to_pg_text).ok_or_else(|| {
+                        RdbError::invalid_text_rep("aws_sqs.send_message requires message_body")
+                    })?;
+                    let group_id = vals.get(2).and_then(RdbValue::to_pg_text);
+                    let dedup_id = vals.get(3).and_then(RdbValue::to_pg_text);
+                    self.ctx.outbox.push(RdbOutboxMessage {
+                        queue_url_or_arn: queue,
+                        body,
+                        message_group_id: group_id,
+                        message_deduplication_id: dedup_id,
+                    });
+                    return Ok(RdbValue::Text("staged".into()));
                 }
-                let mut vals = Vec::with_capacity(args.len());
-                for a in args {
-                    vals.push(self.eval(a)?);
-                }
-                let queue = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
-                    RdbError::invalid_text_rep("aws_sqs.send_message requires queue_url_or_arn")
-                })?;
-                crate::mvcc::outbox::validate_outbox_destination(&queue)?;
-                let body = vals.get(1).and_then(RdbValue::to_pg_text).ok_or_else(|| {
-                    RdbError::invalid_text_rep("aws_sqs.send_message requires message_body")
-                })?;
-                let group_id = vals.get(2).and_then(RdbValue::to_pg_text);
-                let dedup_id = vals.get(3).and_then(RdbValue::to_pg_text);
-                self.ctx.outbox.push(RdbOutboxMessage {
-                    queue_url_or_arn: queue,
-                    body,
-                    message_group_id: group_id,
-                    message_deduplication_id: dedup_id,
-                });
-                return Ok(RdbValue::Text("staged".into()));
+                _ => return Err(undefined_function(name)),
             }
         }
 
@@ -898,12 +902,27 @@ mod tests {
             ("version(1)", "42883"),
             ("row(*)", "42601"),
             ("aws_commons.create_sqs_queue_arn(DISTINCT 'q')", "42883"),
+            ("bogus.lower('ABC')", "42883"),
+            ("bogus.now()", "42883"),
+            ("aws_commons.lower('ABC')", "42883"),
+            ("aws_sqs.now()", "42883"),
+            ("bogus.lower(1 / 0)", "42883"),
+            ("bogus.lower(aws_sqs.send_message('q', 'b'))", "42883"),
         ] {
             let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
             assert_eq!(
                 res.as_ref().map_err(|e| e.sqlstate()),
                 Err(want),
                 "{sql}: {res:?}"
+            );
+        }
+        assert!(ctx.outbox.is_empty());
+        for sql in ["lower('ABC')", "pg_catalog.lower('ABC')"] {
+            let expr = crate::sql::parse_expr_str(sql).unwrap();
+            assert_eq!(
+                eval_expr(&expr, &row, &mut ctx).unwrap(),
+                RdbValue::Text("abc".into()),
+                "{sql}"
             );
         }
         for sql in [
