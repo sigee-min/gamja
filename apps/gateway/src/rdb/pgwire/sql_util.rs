@@ -422,23 +422,28 @@ fn parse_pg_options_with_direct_precedence(options: &str, session: &mut RdbSessi
     }
 }
 
-/// Best-effort local session state update when client executes `SET <key> = <val>`.
-pub fn apply_set_statement(sql: &str, session: &mut RdbSessionContext) {
-    let trimmed = sql.trim().trim_end_matches(';').trim();
-    let rest = if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("SET ") {
-        trimmed[4..].trim()
-    } else {
+/// Apply a parser-validated `SET` assignment to persistent session state.
+/// `LOCAL` assignments never mutate connection state.
+pub fn apply_parsed_set(
+    name: &str,
+    values: &[String],
+    local: bool,
+    session: &mut RdbSessionContext,
+) {
+    if local {
         return;
-    };
-    let (key, val) = if let Some((k, v)) = rest.split_once('=') {
-        (k.trim(), v.trim())
-    } else if let Some(idx) = rest.to_ascii_uppercase().find(" TO ") {
-        (rest[..idx].trim(), rest[idx + 4..].trim())
-    } else {
-        return;
-    };
-    let clean_val = val.trim_matches('\'').trim_matches('"');
-    apply_session_kv(key, clean_val, session);
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "search_path" => {
+            let paths: Vec<String> = values.iter().filter(|s| !s.is_empty()).cloned().collect();
+            if !paths.is_empty() {
+                session.schema = paths[0].clone();
+                session.search_path = paths;
+            }
+        }
+        other if values.len() == 1 => apply_session_kv(other, &values[0], session),
+        other => apply_session_kv(other, &values.join(", "), session),
+    }
 }
 
 fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) {

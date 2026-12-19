@@ -847,6 +847,85 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             .error_sqlstate,
         None
     );
+    for (ext, sql, want, id) in [
+        (false, "SET SESSION search_path TO tenant", "tenant", "2"),
+        (true, "SET\tSESSION\nsearch_path\t=\tpublic", "public", "1"),
+        (true, "SET SESSION search_path TO tenant", "tenant", "2"),
+        (false, "SET LOCAL search_path TO public", "tenant", "2"),
+        (
+            false,
+            "SET search_path TO tenant, public",
+            "tenant, public",
+            "2",
+        ),
+        (false, "SET application_name TO 'a=b'", "a=b", ""),
+        (true, "SET application_name = 'a=b'", "a=b", ""),
+        (false, "SET application_name TO 'O''Brien'", "O'Brien", ""),
+    ] {
+        let r = if ext {
+            prod.extended_query(sql, &[], &[], &[], &[]).await
+        } else {
+            prod.simple_query(sql).await
+        };
+        assert_eq!(
+            (r.error_sqlstate.as_deref(), &r.tags[..]),
+            (None, &["SET".into()][..]),
+            "{sql}"
+        );
+        let key = if id.is_empty() {
+            "application_name"
+        } else {
+            "search_path"
+        };
+        let got = prod.query_ok(&format!("SHOW {key}")).await;
+        assert_eq!(got.rows[0][0].as_deref(), Some(want), "{sql}");
+        if !id.is_empty() {
+            assert_eq!(
+                prod.query_ok("SELECT id FROM p_sp").await.rows[0][0].as_deref(),
+                Some(id)
+            );
+        }
+    }
+    let bad = prod.simple_query("SET application_name = 1 2").await;
+    assert_eq!(bad.error_sqlstate.as_deref(), Some("42601"));
+    assert_eq!(
+        prod.query_ok("SHOW application_name").await.rows[0][0].as_deref(),
+        Some("O'Brien")
+    );
+    assert_eq!(
+        client.query_ok("SHOW search_path").await.rows[0][0].as_deref(),
+        Some("public")
+    );
+    let t = prod.query_ok("SET statement_timeout = '2s'; BEGIN; SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = 0").await;
+    assert_eq!(t.tags, ["SET", "BEGIN", "SET", "SET"]);
+    assert_eq!(
+        prod.query_ok("SHOW statement_timeout").await.rows[0][0].as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        prod.query_ok("COMMIT; SHOW statement_timeout").await.rows[0][0].as_deref(),
+        Some("2000")
+    );
+    use contracts::rdb::{
+        RdbCommandTag as Tag, RdbQueryResult, RdbResponse, decode_rdb_response, encode_rdb_response,
+    };
+    let set = Tag::Set {
+        name: "search_path".into(),
+        values: vec!["a,b".into(), "tenant".into()],
+        local: false,
+    };
+    let rt = RdbResponse::Query(RdbQueryResult::empty(set.clone(), None));
+    assert_eq!(
+        decode_rdb_response(&encode_rdb_response(&rt).unwrap()).unwrap(),
+        rt
+    );
+    assert_eq!(
+        (
+            set.to_pg_tag(),
+            Tag::CommitWithStatementTimeout(5).to_pg_tag()
+        ),
+        ("SET".into(), "COMMIT".into())
+    );
 
     stack.shutdown().await;
 }
