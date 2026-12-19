@@ -11,6 +11,7 @@ use super::super::{
 use crate::{
     catalog::{ColumnDef, DatabaseMeta, IndexMeta, RdbCatalog, TableConstraint, TableMeta},
     expr::{EvalRow, eval_immutable_default, prepare_missing_defaults, validate_immutable_expr},
+    mvcc::SchemaFenceGuard,
     sql::{ast::Expr, parse_expr_str},
     storage::{
         branch_io::{store_commit_lock, visit_prefix_stream},
@@ -19,7 +20,7 @@ use crate::{
     },
 };
 use contracts::rdb::{RdbColumnType, RdbError, RdbResult, RdbValue};
-use std::{ops::ControlFlow, sync::Arc};
+use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
 type ParentFkMeta = (Vec<IndexMeta>, Vec<RdbColumnType>, Arc<[RdbValue]>);
 
@@ -182,6 +183,78 @@ impl RdbEngine {
         Ok((indexes, col_types(target_tbl), missing))
     }
 
+    /// Build deduplicated dependent parent version bumps in canonical `table_oid` order,
+    /// excluding self-references already covered by `primary`.
+    fn build_fk_dep_tables<'a>(
+        original: &TableMeta,
+        targets: impl IntoIterator<Item = &'a TableMeta>,
+    ) -> Vec<(TableMeta, TableMeta)> {
+        let mut by_oid = BTreeMap::new();
+        for target in targets {
+            if target.table_oid != original.table_oid {
+                by_oid.entry(target.table_oid).or_insert_with(|| {
+                    let mut bumped = target.clone();
+                    bumped.schema_version = bumped.schema_version.saturating_add(1);
+                    (target.clone(), bumped)
+                });
+            }
+        }
+        by_oid.into_values().collect()
+    }
+
+    /// Acquire schema fences for `primary` and distinct `dep_tables` in canonical
+    /// `(root_db_id, table_oid)` order, each paired with the version to commit on success.
+    fn acquire_schema_fences(
+        &self,
+        db: &DatabaseMeta,
+        root_db_id: u32,
+        primary: (&TableMeta, &TableMeta),
+        dep_tables: &[(TableMeta, TableMeta)],
+    ) -> RdbResult<Vec<(SchemaFenceGuard<'_>, u64)>> {
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            (root_db_id, primary.0.table_oid),
+            (primary.0.name.as_str(), primary.1.schema_version),
+        );
+        for (dep_orig, dep_updated) in dep_tables {
+            targets
+                .entry((root_db_id, dep_orig.table_oid))
+                .or_insert((dep_orig.name.as_str(), dep_updated.schema_version));
+        }
+        let mut fences = Vec::with_capacity(targets.len());
+        for (tkey, (tname, new_ver)) in targets {
+            let pfx = table_row_prefix(tkey.0, tkey.1);
+            let fence =
+                self.tx_manager
+                    .begin_schema_fence(tkey, &pfx, db.branch_id.as_deref(), tname)?;
+            fences.push((fence, new_ver));
+        }
+        Ok(fences)
+    }
+
+    /// Atomically publish `primary` and `dep_tables` via catalog CAS, committing fences only
+    /// after publication succeeds. Never called while holding `store_commit_lock`.
+    fn publish_fenced_catalog(
+        &self,
+        cluster: &str,
+        primary: (&TableMeta, &TableMeta),
+        dep_tables: &[(TableMeta, TableMeta)],
+        new_indexes: &[IndexMeta],
+        fences: Vec<(SchemaFenceGuard<'_>, u64)>,
+    ) -> RdbResult<()> {
+        self.catalog.update_table_with_dependents(
+            cluster,
+            primary,
+            dep_tables,
+            &[],
+            new_indexes,
+        )?;
+        for (fence, ver) in fences {
+            fence.commit(ver);
+        }
+        Ok(())
+    }
+
     /// Bind-validated `ADD CONSTRAINT CHECK | FOREIGN KEY`: acquire schema fence(s) on the child
     /// (and distinct parent table for FK), validate all visible rows from one consistent snapshot
     /// under `store_commit_lock`, release the lock, then atomically publish via CAS.
@@ -193,47 +266,21 @@ impl RdbEngine {
         primary: (&TableMeta, &TableMeta),
         check: &PendingConstraintCheck,
     ) -> RdbResult<()> {
-        let (original, updated) = primary;
+        let (original, _updated) = primary;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let child_key = (root_db_id, original.table_oid);
         let child_prefix = table_row_prefix(root_db_id, original.table_oid);
         let store = self.pin_store_for_database(root_db_id)?;
 
         // Pre-fetch parent metadata before holding `store_commit_lock`.
-        let parent_ctx = match check {
-            PendingConstraintCheck::Check { .. } => None,
+        let (parent_meta, dep_tables) = match check {
+            PendingConstraintCheck::Check { .. } => (None, Vec::new()),
             PendingConstraintCheck::ForeignKey(fk) => {
                 let meta = self.load_parent_meta(db.db_id, &fk.target_tbl, false)?;
-                let dep_parent = (fk.target_tbl.table_oid != original.table_oid).then(|| {
-                    let mut bumped = fk.target_tbl.clone();
-                    bumped.schema_version = bumped.schema_version.saturating_add(1);
-                    (fk.target_tbl.clone(), bumped)
-                });
-                Some((meta, dep_parent))
+                let deps = Self::build_fk_dep_tables(original, std::iter::once(&fk.target_tbl));
+                (Some(meta), deps)
             }
         };
-
-        // Acquire fences in canonical `(root_db_id, table_oid)` order so concurrent child
-        // INSERT/UPDATE and parent DELETE/UPDATE cannot invalidate the scan before publication.
-        let mut fence_targets = vec![(child_key, child_prefix.as_slice(), original.name.as_str())];
-        let parent_prefix;
-        if let Some((_, Some((parent_orig, _)))) = &parent_ctx {
-            parent_prefix = table_row_prefix(root_db_id, parent_orig.table_oid);
-            fence_targets.push((
-                (root_db_id, parent_orig.table_oid),
-                parent_prefix.as_slice(),
-                parent_orig.name.as_str(),
-            ));
-        }
-        fence_targets.sort_by_key(|(k, _, _)| *k);
-        let mut fences = Vec::with_capacity(fence_targets.len());
-        for (tkey, pfx, tname) in fence_targets {
-            fences.push((
-                tkey,
-                self.tx_manager
-                    .begin_schema_fence(tkey, pfx, db.branch_id.as_deref(), tname)?,
-            ));
-        }
+        let fences = self.acquire_schema_fences(db, root_db_id, primary, &dep_tables)?;
 
         let child_col_types = col_types(original);
         let child_missing = self.missing_defaults(original);
@@ -281,7 +328,7 @@ impl RdbEngine {
                                 if fk_vals.iter().any(RdbValue::is_null) {
                                     return Ok(());
                                 }
-                                let (meta, _) = parent_ctx.as_ref().ok_or_else(|| {
+                                let meta = parent_meta.as_ref().ok_or_else(|| {
                                     RdbError::internal("missing parent context for FK check")
                                 })?;
                                 let lookup = ParentKeyLookup {
@@ -316,24 +363,13 @@ impl RdbEngine {
         }
 
         session.check_timeout()?;
-        let dep_tables: Vec<(TableMeta, TableMeta)> =
-            parent_ctx.and_then(|(_, dep)| dep).into_iter().collect();
-        self.catalog
-            .update_table_with_dependents(cluster, primary, &dep_tables, &[], &[])?;
-        for (tkey, fence) in fences {
-            let ver = if tkey == child_key {
-                updated.schema_version
-            } else {
-                dep_tables[0].1.schema_version
-            };
-            fence.commit(ver);
-        }
-        Ok(())
+        self.publish_fenced_catalog(cluster, primary, &dep_tables, &[], fences)
     }
 
-    /// Serialize emptiness/FK checks and atomic catalog publication using a `TxManager` schema
-    /// fence so no concurrent write can slip a row in between validation and publication, without
-    /// holding `store_commit_lock` across `TableEngine::transact_write` (`frontier` RwLock).
+    /// Serialize emptiness/FK checks and atomic catalog publication using the shared `TxManager`
+    /// schema-fence path so no concurrent child or parent write can slip between validation and
+    /// publication, without holding `store_commit_lock` across `TableEngine::transact_write`
+    /// (`frontier` RwLock).
     pub(super) fn publish_checked_add_column(
         &self,
         session: &StatementSession<'_>,
@@ -345,21 +381,10 @@ impl RdbEngine {
     ) -> RdbResult<()> {
         let (original, updated) = primary;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let table_key = (root_db_id, original.table_oid);
         let prefix = table_row_prefix(root_db_id, original.table_oid);
         let store = self.pin_store_for_database(root_db_id)?;
 
         let needs_empty_check = check.need_null_check || check.is_seq || check.need_unique_backfill;
-        let fence = needs_empty_check
-            .then(|| {
-                self.tx_manager.begin_schema_fence(
-                    table_key,
-                    &prefix,
-                    db.branch_id.as_deref(),
-                    &original.name,
-                )
-            })
-            .transpose()?;
 
         // Pre-fetch bound parent metadata before holding `store_commit_lock`.
         let mut fk_contexts = Vec::new();
@@ -381,6 +406,9 @@ impl RdbEngine {
                 fk_contexts.push((fk, target_tbl, meta));
             }
         }
+        let dep_tables =
+            Self::build_fk_dep_tables(original, check.bound_fks.iter().map(|fk| &fk.target_tbl));
+        let fences = self.acquire_schema_fences(db, root_db_id, primary, &dep_tables)?;
 
         let has_rows = {
             // Wait for any commit that already passed `TxManager::inner` before the fence.
@@ -434,11 +462,7 @@ impl RdbEngine {
             }
         }
 
-        self.catalog
-            .update_table_with_dependents(cluster, primary, &[], &[], new_indexes)?;
-        if let Some(fence) = fence {
-            fence.commit(updated.schema_version);
-        }
-        Ok(())
+        session.check_timeout()?;
+        self.publish_fenced_catalog(cluster, primary, &dep_tables, new_indexes, fences)
     }
 }
