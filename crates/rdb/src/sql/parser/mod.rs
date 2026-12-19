@@ -286,7 +286,11 @@ impl Parser<'_> {
             return self.parse_copy();
         }
         if self.consume_kw("EXPLAIN") {
-            let _ = self.consume_kw("ANALYZE");
+            if self.consume_kw("ANALYZE") {
+                return Err(RdbError::feature_not_supported(
+                    "EXPLAIN ANALYZE is not supported",
+                ));
+            }
             return Ok(Statement::Explain(Box::new(self.parse_statement()?)));
         }
         if self.consume_kw("SET") {
@@ -388,5 +392,36 @@ impl Parser<'_> {
             value: parts.join(" "),
             local,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Statement, parse_sql};
+    use contracts::rdb::RdbErrorCode;
+
+    #[test]
+    fn rejects_explain_analyze_and_keeps_plain_explain() {
+        for sql in [
+            "EXPLAIN ANALYZE SELECT 1",
+            "Explain AnAlYzE SELECT id FROM t",
+            "explain analyze update t set v = 2 where id = 1",
+            "eXpLaIn aNaLyZe UPDATE t SET v = 2 WHERE id = 1",
+        ] {
+            let err = parse_sql(sql).expect_err(sql);
+            assert_eq!(
+                (err.code, err.sqlstate()),
+                (RdbErrorCode::FeatureNotSupported, "0A000"),
+                "{sql}"
+            );
+        }
+        assert!(matches!(
+            parse_sql("EXPLAIN SELECT 1").unwrap(),
+            Statement::Explain(s) if matches!(*s, Statement::Select(_))
+        ));
+        assert!(matches!(
+            parse_sql("EXPLAIN UPDATE t SET v = 2 WHERE id = 1").unwrap(),
+            Statement::Explain(s) if matches!(*s, Statement::Update(_))
+        ));
     }
 }
