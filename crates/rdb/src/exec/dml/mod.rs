@@ -48,6 +48,28 @@ enum ScanMutation<'a> {
 
 pub(super) type WriteResult = (RdbQueryResult, Option<crate::mvcc::Committed>);
 
+fn resolve_unique_target_slots<'a>(
+    tbl: &TableMeta,
+    names: impl IntoIterator<Item = &'a str>,
+    context: &str,
+) -> RdbResult<Vec<usize>> {
+    let mut slots = Vec::new();
+    let mut seen = vec![false; tbl.columns.len()];
+    for name in names {
+        let idx = tbl.column_index(name).ok_or_else(|| {
+            RdbError::undefined_column(format!("column \"{name}\" does not exist"))
+        })?;
+        if seen[idx] {
+            return Err(RdbError::syntax(format!(
+                "column \"{name}\" specified more than once in {context}"
+            )));
+        }
+        seen[idx] = true;
+        slots.push(idx);
+    }
+    Ok(slots)
+}
+
 impl RdbEngine {
     fn stage_insert(
         &self,
@@ -146,20 +168,17 @@ impl RdbEngine {
         }
     }
 
-    fn apply_assignments(
+    fn apply_assignments<'a>(
         &self,
         session: &StatementSession<'_>,
         dctx: &DmlTableCtx<'_>,
-        assignments: &[(String, Expr)],
+        assignments: impl IntoIterator<Item = (usize, &'a Expr)>,
         erow: &EvalRow<'_>,
         target: &mut [RdbValue],
         params: &[RdbValue],
     ) -> RdbResult<()> {
         let mut outbox = Vec::new();
-        for (col_name, expr) in assignments {
-            let cidx = dctx.tbl.column_index(col_name).ok_or_else(|| {
-                RdbError::undefined_column(format!("column \"{col_name}\" does not exist"))
-            })?;
+        for (cidx, expr) in assignments {
             let mut ctx = EvalContext {
                 session,
                 params,
@@ -184,6 +203,14 @@ impl RdbEngine {
         mutation: ScanMutation<'_>,
     ) -> RdbResult<WriteResult> {
         self.with_dml_write_tx(session, schema, table, |dctx| {
+            let update_slots = match mutation {
+                ScanMutation::Update(assignments) => resolve_unique_target_slots(
+                    dctx.tbl,
+                    assignments.iter().map(|(name, _)| name.as_str()),
+                    "UPDATE",
+                )?,
+                ScanMutation::Delete => Vec::new(),
+            };
             let prefix = table_row_prefix(dctx.root_db_id, dctx.tbl.table_oid);
             let plan = plan_table_access(&PlanRequest {
                 root_db_id: dctx.root_db_id,
@@ -239,7 +266,10 @@ impl RdbEngine {
                         self.apply_assignments(
                             session,
                             dctx,
-                            assignments,
+                            update_slots
+                                .iter()
+                                .copied()
+                                .zip(assignments.iter().map(|(_, expr)| expr)),
                             &erow,
                             &mut new_vals,
                             params,
@@ -312,14 +342,11 @@ impl RdbEngine {
     ) -> RdbResult<WriteResult> {
         self.with_dml_write_tx(session, stmt.schema.as_deref(), &stmt.table, |dctx| {
             let target_cols: Vec<usize> = match &stmt.columns {
-                Some(names) => names
-                    .iter()
-                    .map(|n| {
-                        dctx.tbl.column_index(n).ok_or_else(|| {
-                            RdbError::undefined_column(format!("column \"{n}\" does not exist"))
-                        })
-                    })
-                    .collect::<RdbResult<Vec<_>>>()?,
+                Some(names) => resolve_unique_target_slots(
+                    dctx.tbl,
+                    names.iter().map(String::as_str),
+                    "INSERT",
+                )?,
                 None => (0..dctx.tbl.columns.len()).collect(),
             };
 
@@ -328,6 +355,14 @@ impl RdbEngine {
                 .as_ref()
                 .map(|oc| constraints::resolve_conflict_target(dctx, oc))
                 .transpose()?;
+            let conflict_update_slots = match stmt.on_conflict.as_ref().map(|oc| &oc.action) {
+                Some(OnConflictAction::DoUpdate(assignments)) => resolve_unique_target_slots(
+                    dctx.tbl,
+                    assignments.iter().map(|(name, _)| name.as_str()),
+                    "ON CONFLICT DO UPDATE",
+                )?,
+                Some(OnConflictAction::DoNothing) | None => Vec::new(),
+            };
 
             let mut affected = 0u64;
             let mut ret_cols: Vec<RdbColumnMeta> = Vec::new();
@@ -407,7 +442,10 @@ impl RdbEngine {
                                 self.apply_assignments(
                                     session,
                                     dctx,
-                                    assignments,
+                                    conflict_update_slots
+                                        .iter()
+                                        .copied()
+                                        .zip(assignments.iter().map(|(_, expr)| expr)),
                                     &erow,
                                     &mut updated,
                                     params,
