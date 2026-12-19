@@ -194,5 +194,31 @@ fn exercise_recovery(swap_on_restart: &[bool]) -> Result<()> {
     // Reopen both nodes to verify that cleanup survives replay.
     pair.restart(false)?;
     assert_clean(&pair)?;
+    // Negative control: once the quorum peer is unavailable, read_fence fails closed within bound.
+    let timeout = std::time::Duration::from_millis(
+        pair.primary_cfg
+            .replication
+            .as_ref()
+            .unwrap()
+            .rpc_timeout_ms,
+    );
+    pair.follower.take().unwrap().shutdown()?;
+    let started = std::time::Instant::now();
+    let fenced = pair
+        .primary()
+        .microstore_router()
+        .primary_shard()
+        .runtime()
+        .read_fence();
+    assert!(
+        matches!(fenced, Err(model::Error::Conflict(_))),
+        "expected unavailable quorum read fence to fail closed with Conflict, got {fenced:?}"
+    );
+    let elapsed = started.elapsed();
+    let bound = timeout.saturating_mul(2);
+    assert!(
+        elapsed <= bound,
+        "unavailable quorum read fence took {elapsed:?} (bound {bound:?})"
+    );
     pair.shutdown()
 }
