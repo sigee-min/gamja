@@ -187,14 +187,13 @@ pub fn deploy_error(err: DeployError) -> ReconcileError {
             MAIN_DEPLOYMENT_MISSING,
             format!("main deployment is required for {account}/{stack}"),
         ),
-        DeployError::Engine(EngineError::PlanErrors(errors)) => {
-            let reason = errors.first().map_or(PLAN, |e| e.reason());
+        DeployError::Engine(ref engine @ EngineError::PlanErrors(ref errors)) => {
             let message = errors
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("; ");
-            ReconcileError::new(reason, message)
+            ReconcileError::new(engine_error_reason(engine, PLAN), message)
         }
         DeployError::Engine(ref engine) => {
             let reason = engine_error_reason(engine, APPLY);

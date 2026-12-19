@@ -144,7 +144,10 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         .await
         .map_err(|e| engine_error_reason(&e, PLAN))?;
     if plan.has_errors() {
-        return Err(PLAN);
+        return Err(engine_error_reason(
+            &EngineError::PlanErrors(plan.errors),
+            PLAN,
+        ));
     }
     let digest = format!("sha256:{}", graph.spec_digest().0);
     let mut counts =
