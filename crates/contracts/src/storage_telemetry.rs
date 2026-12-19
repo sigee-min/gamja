@@ -43,9 +43,8 @@ pub struct StoreActivity {
     pub draining: bool,
 }
 
-// Mirrors `ops::telemetry::latency_histogram_serde` (which stays gated on `control`/`table`
-// outside this module's ownership) so `volume` can use `IoTelemetryCounters` feature-free.
-mod latency_histogram_serde {
+/// Shared 64-bucket power-of-two nanosecond latency histogram serde helper.
+pub(crate) mod latency_histogram_serde {
     use serde::{Deserializer, Serializer, de, ser::SerializeTuple};
     use std::fmt;
 
