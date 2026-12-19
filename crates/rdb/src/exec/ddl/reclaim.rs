@@ -30,6 +30,26 @@ use volume::{KvOp, Store};
 const RECLAIM_BATCH_LIMIT: usize = volume::tree::MAX_SCAN;
 
 impl RdbEngine {
+    /// Read-only storage preflight run before atomic catalog mutations so `store_commit_lock`
+    /// is never held across `TableEngine::transact_write`.
+    pub(super) fn preflight_table_storage(
+        &self,
+        db: &DatabaseMeta,
+        tables: &[TableMeta],
+    ) -> RdbResult<()> {
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let store = self.store_for_database(root_db_id)?;
+        let lock = store_commit_lock(&store);
+        let _guard = lock.lock();
+        let snap = store.snapshot()?;
+        let branch = db.branch_id.as_deref();
+        let _ = preflight_main(&store, &snap, branch)?;
+        for tbl in tables {
+            preflight::rows(&snap, branch, &table_row_prefix(root_db_id, tbl.table_oid))?;
+        }
+        Ok(())
+    }
+
     /// Reclaim all storage keys (primary rows, secondary BTree indexes, vector indexes,
     /// sequences, and unpinned history) + unpinned TOAST extents for the entire statement.
     pub(super) fn reclaim_table_storage(
@@ -38,6 +58,7 @@ impl RdbEngine {
         tables: &[TableMeta],
         drop_sequences: bool,
         reinit_vector_indexes: bool,
+        known_indexes: Option<&[IndexMeta]>,
     ) -> RdbResult<()> {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.store_for_database(root_db_id)?;
@@ -52,11 +73,21 @@ impl RdbEngine {
         drop(snap);
         let mut prefixes = Vec::new();
         for tbl in tables {
-            let indexes = self
-                .catalog
-                .list_indexes_for_table(db.db_id, tbl.table_oid)?;
+            let fetched;
+            let indexes = match known_indexes {
+                Some(ixs) => ixs,
+                None => {
+                    fetched = self
+                        .catalog
+                        .list_indexes_for_table(db.db_id, tbl.table_oid)?;
+                    &fetched
+                }
+            };
 
-            for ix in &indexes {
+            for ix in indexes {
+                if ix.table_oid != tbl.table_oid {
+                    continue;
+                }
                 if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
                     self.vector_indexes.drop_index(
                         (db.db_id, ix.index_oid),

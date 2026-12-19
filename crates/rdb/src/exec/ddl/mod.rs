@@ -172,7 +172,7 @@ impl RdbEngine {
                     .collect();
                 if cascade {
                     if !tables.is_empty() {
-                        self.reclaim_table_storage(&db, &tables, true, false)?;
+                        self.reclaim_table_storage(&db, &tables, true, false, None)?;
                         for t in tables {
                             for ix in self.catalog.list_indexes_for_table(db.db_id, t.table_oid)? {
                                 self.catalog.delete_index(
@@ -221,6 +221,7 @@ impl RdbEngine {
                 schema,
                 name,
                 if_exists,
+                cascade,
             } => {
                 let db = self.catalog.require_database(cluster, &session.database)?;
                 let s = schema.unwrap_or_else(|| session.schema.clone());
@@ -232,21 +233,65 @@ impl RdbEngine {
                         "table \"{s}.{name}\" does not exist"
                     )));
                 };
-                self.reclaim_table_storage(&db, std::slice::from_ref(&tbl), true, false)?;
-                for ix in self
-                    .catalog
-                    .list_indexes_for_table(db.db_id, tbl.table_oid)?
-                {
-                    self.catalog
-                        .delete_index(cluster, db.db_id, &ix.schema_name, &ix.name)?;
+                let dependents = self.inbound_fk_dependents(db.db_id, &tbl)?;
+                if !dependents.is_empty() && !cascade {
+                    return Err(RdbError::new(
+                        RdbErrorCode::DependentObjectsStillExist,
+                        format!(
+                            "cannot drop table \"{s}.{name}\" because other objects depend on it: {}",
+                            format_table_list(&dependents)
+                        ),
+                    ));
                 }
-                self.catalog.delete_table(cluster, db.db_id, &s, &name)?;
+                let dependent_updates: Vec<(TableMeta, TableMeta)> = dependents
+                    .into_iter()
+                    .filter_map(|dep| {
+                        let mut updated = dep.clone();
+                        let before = updated.constraints.len();
+                        updated
+                            .constraints
+                            .retain(|con| !fk_targets_table(con, &tbl.schema_name, &tbl.name));
+                        if updated.constraints.len() == before {
+                            return None;
+                        }
+                        updated.schema_version = updated.schema_version.saturating_add(1);
+                        Some((dep, updated))
+                    })
+                    .collect();
+                let indexes = self
+                    .catalog
+                    .list_indexes_for_table(db.db_id, tbl.table_oid)?;
+                let total_writes = 1 + dependent_updates.len() + indexes.len();
+                if total_writes > contracts::table::MAX_TRANSACT_WRITE_ITEMS {
+                    return Err(RdbError::feature_not_supported(format!(
+                        "too many dependent catalog objects ({total_writes} > {})",
+                        contracts::table::MAX_TRANSACT_WRITE_ITEMS
+                    )));
+                }
+                // Validate storage before publishing the atomic catalog deletion so a storage
+                // preflight error never leaves catalog metadata mutated, and release the store
+                // commit lock before `transact_write`.
+                self.preflight_table_storage(&db, std::slice::from_ref(&tbl))?;
+                self.catalog.drop_table_with_dependents(
+                    cluster,
+                    &tbl,
+                    &dependent_updates,
+                    &indexes,
+                )?;
+                self.reclaim_table_storage(
+                    &db,
+                    std::slice::from_ref(&tbl),
+                    true,
+                    false,
+                    Some(&indexes),
+                )?;
                 Ok(empty_result(RdbCommandTag::DropTable, session.tx_id))
             }
             Statement::TruncateTable {
                 schema,
                 name,
                 restart_identity,
+                cascade,
             } => {
                 let db = self.catalog.require_database(cluster, &session.database)?;
                 let s = schema.unwrap_or_else(|| session.schema.clone());
@@ -256,11 +301,25 @@ impl RdbEngine {
                     .ok_or_else(|| {
                         RdbError::undefined_table(format!("table \"{s}.{name}\" does not exist"))
                     })?;
+                let dependents = self.inbound_fk_dependents(db.db_id, &tbl)?;
+                if !dependents.is_empty() {
+                    let refs = format_table_list(&dependents);
+                    return Err(RdbError::feature_not_supported(if cascade {
+                        format!(
+                            "TRUNCATE ... CASCADE for table \"{s}.{name}\" is not supported because referencing tables ({refs}) cannot be truncated atomically"
+                        )
+                    } else {
+                        format!(
+                            "cannot truncate a table referenced in a foreign key constraint: table \"{s}.{name}\" is referenced by {refs}"
+                        )
+                    }));
+                }
                 self.reclaim_table_storage(
                     &db,
                     std::slice::from_ref(&tbl),
                     restart_identity,
                     true,
+                    None,
                 )?;
                 Ok(empty_result(RdbCommandTag::TruncateTable, session.tx_id))
             }
@@ -427,6 +486,15 @@ impl RdbEngine {
             }
             _ => Err(RdbError::internal("non-DDL statement passed to exec_ddl")),
         }
+    }
+
+    fn inbound_fk_dependents(&self, db_id: u32, tbl: &TableMeta) -> RdbResult<Vec<TableMeta>> {
+        Ok(self
+            .catalog
+            .list_inbound_fk_tables(db_id, &tbl.schema_name, &tbl.name)?
+            .into_iter()
+            .filter(|t| t.table_oid != tbl.table_oid)
+            .collect())
     }
 
     fn exec_create_database(
@@ -987,6 +1055,14 @@ struct AddColumnCheck {
 struct DependentUpdates {
     tables: Vec<(TableMeta, TableMeta)>,
     indexes: Vec<(IndexMeta, IndexMeta)>,
+}
+
+fn format_table_list(tables: &[TableMeta]) -> String {
+    tables
+        .iter()
+        .map(|t| format!("\"{}.{}\"", t.schema_name, t.name))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn rewrite_inbound_fk_targets(

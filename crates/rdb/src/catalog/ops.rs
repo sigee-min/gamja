@@ -292,22 +292,7 @@ impl RdbCatalog {
                 condition: Some(payload_eq_condition(old_payload)),
             });
         }
-        for (dep_expected, dep_updated) in dependent_tables {
-            if dep_expected.db_id != dep_updated.db_id
-                || dep_expected.table_oid != dep_updated.table_oid
-            {
-                return Err(RdbError::internal(
-                    "dependent table update changed table identity",
-                ));
-            }
-            let dep_payload = encode_catalog_record(&CatalogRecord::Table(dep_expected.clone()))
-                .map_err(RdbError::from_model_error)?;
-            actions.push(TransactWriteAction::Put {
-                table_id: tables.tables,
-                item: build_table_item(dep_updated)?,
-                condition: Some(payload_eq_condition(dep_payload)),
-            });
-        }
+        push_dependent_table_puts(tables.tables, dependent_tables, &mut actions)?;
         for (ix_expected, ix_updated) in indexes_to_update {
             let ix_payload = encode_catalog_record(&CatalogRecord::Index(ix_expected.clone()))
                 .map_err(RdbError::from_model_error)?;
@@ -340,6 +325,69 @@ impl RdbCatalog {
             let t = meta.name.to_ascii_lowercase();
             self.table_cache
                 .insert((epoch, meta.db_id, s, t), meta.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_table_with_dependents(
+        &self,
+        cluster_id: &str,
+        target: &TableMeta,
+        dependent_tables: &[(TableMeta, TableMeta)],
+        indexes_to_delete: &[IndexMeta],
+    ) -> RdbResult<()> {
+        let total_writes = 1 + dependent_tables.len() + indexes_to_delete.len();
+        if total_writes > MAX_TRANSACT_WRITE_ITEMS {
+            return Err(RdbError::feature_not_supported(format!(
+                "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
+            )));
+        }
+        let tables = self.ensure_tables()?;
+        let mut actions = Vec::with_capacity(total_writes);
+        let old_s = target.schema_name.to_ascii_lowercase();
+        let old_t = target.name.to_ascii_lowercase();
+        let old_payload = encode_catalog_record(&CatalogRecord::Table(target.clone()))
+            .map_err(RdbError::from_model_error)?;
+        actions.push(TransactWriteAction::Delete {
+            table_id: tables.tables,
+            key: super::publication::key(
+                &target.db_id.to_string(),
+                Some(&format!("{old_s}.{old_t}")),
+            ),
+            condition: Some(payload_eq_condition(old_payload)),
+        });
+        push_dependent_table_puts(tables.tables, dependent_tables, &mut actions)?;
+        for ix in indexes_to_delete {
+            let ix_sk = format!(
+                "{}.{}",
+                ix.schema_name.to_ascii_lowercase(),
+                ix.name.to_ascii_lowercase()
+            );
+            let ix_payload = encode_catalog_record(&CatalogRecord::Index(ix.clone()))
+                .map_err(RdbError::from_model_error)?;
+            actions.push(TransactWriteAction::Delete {
+                table_id: tables.indexes,
+                key: super::publication::key(&ix.db_id.to_string(), Some(&ix_sk)),
+                condition: Some(payload_eq_condition(ix_payload)),
+            });
+        }
+        self.client
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(actions))
+            .map_err(RdbError::from_model_error)?;
+        let epoch = self.bump_epoch(cluster_id)?;
+        let cid = normalize_ident(cluster_id, "default");
+        for (_, u) in dependent_tables {
+            self.db_cluster_cache.insert(u.db_id, cid.clone());
+            self.table_cache.insert(
+                (
+                    epoch,
+                    u.db_id,
+                    u.schema_name.to_ascii_lowercase(),
+                    u.name.to_ascii_lowercase(),
+                ),
+                u.clone(),
+            );
         }
         Ok(())
     }
@@ -495,6 +543,30 @@ pub(super) fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, Att
     );
     item.insert("payload".into(), AttributeValue::B(payload));
     Ok(item)
+}
+
+fn push_dependent_table_puts(
+    table_id: contracts::table::TableId,
+    dependent_tables: &[(TableMeta, TableMeta)],
+    actions: &mut Vec<TransactWriteAction>,
+) -> RdbResult<()> {
+    for (dep_expected, dep_updated) in dependent_tables {
+        if dep_expected.db_id != dep_updated.db_id
+            || dep_expected.table_oid != dep_updated.table_oid
+        {
+            return Err(RdbError::internal(
+                "dependent table update changed table identity",
+            ));
+        }
+        let dep_payload = encode_catalog_record(&CatalogRecord::Table(dep_expected.clone()))
+            .map_err(RdbError::from_model_error)?;
+        actions.push(TransactWriteAction::Put {
+            table_id,
+            item: build_table_item(dep_updated)?,
+            condition: Some(payload_eq_condition(dep_payload)),
+        });
+    }
+    Ok(())
 }
 
 fn payload_eq_condition(old_payload: Vec<u8>) -> ConditionExpr {
