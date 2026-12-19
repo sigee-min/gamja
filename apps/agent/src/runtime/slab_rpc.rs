@@ -1,10 +1,13 @@
 //! Server-side `/v1/slab/*` handler backed by embedded [`replication::slab::BlockTransport`].
 
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{
+    replication::ReplicaId,
+    slab::{SlabAppendItem, SlabId},
+};
 use model::Result;
-use replication::slab::{ShardAppendItem, ShardTransport};
+use replication::slab::ShardTransport;
 use std::sync::Arc;
-use transport::{SlabAppendItem, SlabRpcHandler};
+use transport::SlabRpcHandler;
 
 /// Server-side `/v1/slab/*` handler backed by local shard transports.
 pub struct SlabRpcService {
@@ -38,18 +41,7 @@ impl SlabRpcHandler for SlabRpcService {
     }
 
     fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
-        let local_items: Vec<ShardAppendItem<'_>> = items
-            .iter()
-            .map(|i| ShardAppendItem {
-                replica: i.replica,
-                slab_id: i.slab_id,
-                shard_index: i.shard_index,
-                segment_header: i.segment_header,
-                stripe_header: i.stripe_header,
-                data: i.data,
-            })
-            .collect();
-        self.local.append_batch(&local_items)
+        self.local.append_batch(items)
     }
 
     fn read_range(

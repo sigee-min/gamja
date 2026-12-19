@@ -3,14 +3,16 @@
 #![forbid(unsafe_code)]
 
 use arc_swap::ArcSwap;
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{
+    replication::ReplicaId,
+    slab::{SlabAppendItem, SlabId},
+};
 use model::{Error, ErrorKind, Result, cache::ShardedCache};
 use replication::slab::{
-    BlockTransport, LocalSlabShard, SegmentHeader, ShardAppendItem, ShardTransport,
-    SlabDescribePayload,
+    BlockTransport, LocalSlabShard, SegmentHeader, ShardTransport, SlabDescribePayload,
 };
 use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
-use transport::{DirectPeerPool, SlabAppendItem};
+use transport::DirectPeerPool;
 use volume::block_container::BlockSlabRegion;
 
 const PEER_DEGRADED_COOLDOWN_MS: u64 = 5_000;
@@ -67,7 +69,7 @@ impl ShardTransport for LocalSlabBackend {
         )
     }
 
-    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
+    fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
         self.block.append_batch(items)
     }
 
@@ -243,7 +245,7 @@ impl ShardTransport for PeerTransport {
         self.note_peer_result(replica, res)
     }
 
-    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
+    fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -253,21 +255,10 @@ impl ShardTransport for PeerTransport {
         let first_rep = items[0].replica;
         if items.iter().all(|i| i.replica == first_rep) {
             let addr = self.peer_addr(first_rep)?;
-            let wire: Vec<SlabAppendItem<'_>> = items
-                .iter()
-                .map(|i| SlabAppendItem {
-                    replica: i.replica,
-                    slab_id: i.slab_id,
-                    shard_index: i.shard_index,
-                    segment_header: i.segment_header,
-                    stripe_header: i.stripe_header,
-                    data: i.data,
-                })
-                .collect();
             let res = self
                 .pool
                 .slab_client(addr, self.rpc_timeout)?
-                .append_batch(&wire);
+                .append_batch(items);
             return self.note_peer_result(first_rep, res);
         }
         let mut out = Vec::with_capacity(items.len());

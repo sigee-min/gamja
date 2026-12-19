@@ -4,10 +4,13 @@
 use super::{
     format::{SegmentHeader, SlabDescribePayload, SlabShardStripeFrame, SlabShardStripeLocation},
     store::{SlabConfig, SlabFabric},
-    transport::{LocalSlabShard, ShardAppendItem, ShardTransport},
+    transport::{LocalSlabShard, ShardTransport},
 };
 use arc_swap::ArcSwap;
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{
+    replication::ReplicaId,
+    slab::{SlabAppendItem, SlabId},
+};
 use model::{Error, ErrorKind, Result};
 use parking_lot::Mutex;
 use placement::{MediaClass, TierRole, replication::ReplicaTarget};
@@ -265,8 +268,8 @@ impl ShardTransport for BlockTransport {
         })
     }
 
-    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
-        let mut grouped: BTreeMap<ReplicaId, Vec<(usize, &ShardAppendItem<'_>)>> = BTreeMap::new();
+    fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
+        let mut grouped: BTreeMap<ReplicaId, Vec<(usize, &SlabAppendItem<'_>)>> = BTreeMap::new();
         for (idx, item) in items.iter().enumerate() {
             grouped.entry(item.replica).or_default().push((idx, item));
         }
