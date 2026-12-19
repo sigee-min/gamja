@@ -7,8 +7,8 @@ mod reclaim;
 use super::{RdbEngine, empty_result, transaction::StatementSession};
 use crate::{
     catalog::{
-        ColumnDef, DatabaseMeta, IndexMeta, RoleMeta, SchemaMeta, TableConstraint, TableMeta,
-        scram::hash_scram_sha256,
+        ColumnDef, DatabaseMeta, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, TableConstraint,
+        TableMeta, scram::hash_scram_sha256,
     },
     sql::{
         ast::{AggCall, AlterTableAction, Expr, Statement},
@@ -19,7 +19,6 @@ use crate::{
 use contracts::{
     branch::{BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
     rdb::{RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult, RdbSessionContext},
-    table::MAX_TRANSACT_WRITE_ITEMS,
 };
 use index::CreateIndexParams;
 use model::time::now_ms;
@@ -567,7 +566,6 @@ impl RdbEngine {
                 RdbError::undefined_table(format!("table \"{s}.{name}\" does not exist"))
             })?;
         let original = tbl.clone();
-        let is_rename = matches!(action, AlterTableAction::RenameTable(_));
         let mut pending_unique: Option<(Option<String>, Vec<String>)> = None;
         let mut pending_dependents: Option<DependentUpdates> = None;
         match action {
@@ -627,22 +625,9 @@ impl RdbEngine {
                 for con in &mut tbl.constraints {
                     match con {
                         TableConstraint::PrimaryKey { columns, .. }
-                        | TableConstraint::Unique { columns, .. } => {
+                        | TableConstraint::Unique { columns, .. }
+                        | TableConstraint::ForeignKey { columns, .. } => {
                             rewrite_col_names(columns, &old, &new);
-                        }
-                        TableConstraint::ForeignKey {
-                            columns,
-                            ref_schema,
-                            ref_table,
-                            ref_columns,
-                            ..
-                        } => {
-                            rewrite_col_names(columns, &old, &new);
-                            if ref_schema.eq_ignore_ascii_case(&old_schema)
-                                && ref_table.eq_ignore_ascii_case(&old_table)
-                            {
-                                rewrite_col_names(ref_columns, &old, &new);
-                            }
                         }
                         TableConstraint::Check { name, expr_sql } => {
                             let expr = parse_expr_str(expr_sql)?;
@@ -654,31 +639,19 @@ impl RdbEngine {
                         }
                     }
                 }
-                let mut dep_tables = Vec::new();
-                for other in self.catalog.list_tables(db.db_id)? {
-                    if other.table_oid == tbl.table_oid {
-                        continue;
-                    }
-                    let mut updated = other.clone();
-                    let mut changed = false;
-                    for con in &mut updated.constraints {
-                        if let TableConstraint::ForeignKey {
-                            ref_schema,
-                            ref_table,
-                            ref_columns,
-                            ..
-                        } = con
-                            && ref_schema.eq_ignore_ascii_case(&old_schema)
-                            && ref_table.eq_ignore_ascii_case(&old_table)
-                        {
-                            changed |= rewrite_col_names(ref_columns, &old, &new);
+                let dep_tables = rewrite_inbound_fk_targets(
+                    &self.catalog,
+                    db.db_id,
+                    &mut tbl,
+                    &old_schema,
+                    &old_table,
+                    |con| match con {
+                        TableConstraint::ForeignKey { ref_columns, .. } => {
+                            rewrite_col_names(ref_columns, &old, &new)
                         }
-                    }
-                    if changed {
-                        updated.schema_version = updated.schema_version.saturating_add(1);
-                        dep_tables.push((other, updated));
-                    }
-                }
+                        _ => false,
+                    },
+                )?;
                 let mut dep_indexes = Vec::new();
                 for ix in self
                     .catalog
@@ -704,12 +677,6 @@ impl RdbEngine {
                         dep_indexes.push((ix, updated));
                     }
                 }
-                let total_writes = 1 + dep_tables.len() + dep_indexes.len();
-                if total_writes > MAX_TRANSACT_WRITE_ITEMS {
-                    return Err(RdbError::feature_not_supported(format!(
-                        "cannot rename column \"{old}\": too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
-                    )));
-                }
                 pending_dependents = Some(DependentUpdates {
                     tables: dep_tables,
                     indexes: dep_indexes,
@@ -722,7 +689,30 @@ impl RdbEngine {
                         format!("relation \"{s}.{new_name}\" already exists"),
                     ));
                 }
-                tbl.name = new_name;
+                let old_schema = tbl.schema_name.clone();
+                let old_table = tbl.name.clone();
+                tbl.name = new_name.clone();
+                let dep_tables = rewrite_inbound_fk_targets(
+                    &self.catalog,
+                    db.db_id,
+                    &mut tbl,
+                    &old_schema,
+                    &old_table,
+                    |con| {
+                        if let TableConstraint::ForeignKey { ref_table, .. } = con
+                            && !ref_table.eq_ignore_ascii_case(&new_name)
+                        {
+                            *ref_table = new_name.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )?;
+                pending_dependents = Some(DependentUpdates {
+                    tables: dep_tables,
+                    indexes: Vec::new(),
+                });
             }
             AlterTableAction::AddConstraint(con) => {
                 if matches!(con, TableConstraint::PrimaryKey { .. }) {
@@ -746,12 +736,13 @@ impl RdbEngine {
             self.create_backing_unique_index(session, &db, &tbl, hint_name.as_deref(), cols)?;
         }
         tbl.schema_version = tbl.schema_version.saturating_add(1);
-        if is_rename {
-            self.catalog.rename_table(cluster, &original, &tbl)?;
-        } else if let Some(mut deps) = pending_dependents {
-            deps.tables.insert(0, (original, tbl));
-            self.catalog
-                .update_table_with_dependents(cluster, &deps.tables, &deps.indexes)?;
+        if let Some(deps) = pending_dependents {
+            self.catalog.update_table_with_dependents(
+                cluster,
+                (&original, &tbl),
+                &deps.tables,
+                &deps.indexes,
+            )?;
         } else {
             self.catalog.put_table(cluster, &tbl)?;
         }
@@ -762,6 +753,50 @@ impl RdbEngine {
 struct DependentUpdates {
     tables: Vec<(TableMeta, TableMeta)>,
     indexes: Vec<(IndexMeta, IndexMeta)>,
+}
+
+fn fk_targets_table(con: &TableConstraint, schema: &str, table: &str) -> bool {
+    matches!(
+        con,
+        TableConstraint::ForeignKey {
+            ref_schema,
+            ref_table,
+            ..
+        } if ref_schema.eq_ignore_ascii_case(schema) && ref_table.eq_ignore_ascii_case(table)
+    )
+}
+
+fn rewrite_inbound_fk_targets(
+    catalog: &RdbCatalog,
+    db_id: u32,
+    tbl: &mut TableMeta,
+    old_schema: &str,
+    old_table: &str,
+    mut rewrite: impl FnMut(&mut TableConstraint) -> bool,
+) -> RdbResult<Vec<(TableMeta, TableMeta)>> {
+    for con in &mut tbl.constraints {
+        if fk_targets_table(con, old_schema, old_table) {
+            rewrite(con);
+        }
+    }
+    let mut dep_tables = Vec::new();
+    for other in catalog.list_tables(db_id)? {
+        if other.table_oid == tbl.table_oid {
+            continue;
+        }
+        let mut updated = other.clone();
+        let mut changed = false;
+        for con in &mut updated.constraints {
+            if fk_targets_table(con, old_schema, old_table) {
+                changed |= rewrite(con);
+            }
+        }
+        if changed {
+            updated.schema_version = updated.schema_version.saturating_add(1);
+            dep_tables.push((other, updated));
+        }
+    }
+    Ok(dep_tables)
 }
 
 fn rewrite_col_names(cols: &mut [String], old: &str, new: &str) -> bool {
