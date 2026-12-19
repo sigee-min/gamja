@@ -18,6 +18,7 @@ placement = { path = "../placement" }
 volume = { path = "../volume" }
 filesystem = { path = "../filesystem" }
 arc-swap.workspace = true
+base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 fastcdc.workspace = true

@@ -6,6 +6,10 @@ use super::{
     commit::{OwnedKvOp, commit_branch_ops},
     diff_scan::{ScanCtx, scan_typed_page},
 };
+use base64::{
+    Engine as _, alphabet,
+    engine::{GeneralPurpose, general_purpose::NO_PAD},
+};
 use branch::{
     codec::{MergeProgress, decode_merge_progress, encode_branch_ref, encode_merge_progress},
     keys,
@@ -22,6 +26,11 @@ use contracts::{
 use model::{Error, Result};
 use std::sync::Arc;
 use volume::Store;
+
+const CURSOR_B64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    NO_PAD.with_decode_allow_trailing_bits(true),
+);
 
 /// Logical volume read delta across the entire operation (including service writes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,7 +60,18 @@ pub(super) fn diff_branches(
     if req.source_branch == req.target_branch {
         return Ok((DiffPage::default(), DiffReadStats::default()));
     }
-    let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
+    let after = req
+        .cursor
+        .as_deref()
+        .map(|s| {
+            if s.len() % 4 == 1 {
+                return Err(Error::InvalidArgument("invalid diff cursor length".into()));
+            }
+            CURSOR_B64
+                .decode(s)
+                .map_err(|_| Error::InvalidArgument("invalid diff cursor encoding".into()))
+        })
+        .transpose()?;
     let limit = req
         .limit
         .unwrap_or(MAX_BRANCH_DIFF_LIMIT)
@@ -60,7 +80,9 @@ pub(super) fn diff_branches(
     scan_ctx.detail = details.is_some();
     let page = scan_typed_page(&mut scan_ctx, &req.target_branch, after.as_deref(), limit)?;
     let next_cursor = if page.has_more {
-        page.last_raw_key.as_deref().map(encode_cursor)
+        page.last_raw_key
+            .as_deref()
+            .map(|key| CURSOR_B64.encode(key))
     } else {
         None
     };
@@ -545,59 +567,4 @@ fn generate_merge_id() -> Result<String> {
     getrandom::fill(&mut buf)
         .map_err(|_| Error::Backend("failed to generate merge_id entropy".into()))?;
     Ok(format!("mrg-{}", model::hex::encode(&buf)))
-}
-
-const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-fn encode_cursor(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_URL[((n >> 18) & 0x3f) as usize] as char);
-        out.push(B64_URL[((n >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64_URL[((n >> 6) & 0x3f) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(B64_URL[(n & 0x3f) as usize] as char);
-        }
-    }
-    out
-}
-
-fn decode_cursor(s: &str) -> Result<Vec<u8>> {
-    fn val(b: u8) -> Result<u32> {
-        match b {
-            b'A'..=b'Z' => Ok(u32::from(b - b'A')),
-            b'a'..=b'z' => Ok(u32::from(b - b'a' + 26)),
-            b'0'..=b'9' => Ok(u32::from(b - b'0' + 52)),
-            b'-' => Ok(62),
-            b'_' => Ok(63),
-            _ => Err(Error::InvalidArgument(
-                "invalid diff cursor encoding".into(),
-            )),
-        }
-    }
-    let raw = s.as_bytes();
-    if raw.len() % 4 == 1 {
-        return Err(Error::InvalidArgument("invalid diff cursor length".into()));
-    }
-    let mut out = Vec::with_capacity((raw.len() * 3) / 4);
-    for chunk in raw.chunks(4) {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push(((a << 2) | (b >> 4)) as u8);
-        if chunk.len() > 2 {
-            let c = val(chunk[2])?;
-            out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
-            if chunk.len() > 3 {
-                let d = val(chunk[3])?;
-                out.push((((c & 0x03) << 6) | d) as u8);
-            }
-        }
-    }
-    Ok(out)
 }
