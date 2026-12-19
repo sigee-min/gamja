@@ -264,19 +264,11 @@ pub(super) fn cmd_lrange(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::List) {
+        Ok(Some(found)) => found,
+        Ok(None) => return budget.empty(RespValue::Array(Vec::new())),
         Err(e) => return e,
     };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return budget.empty(RespValue::Array(Vec::new()));
-    };
-    if meta.kind != KeyType::List {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
 
     let Some((lo_idx, hi_idx)) = schema::normalize_range(start, stop, meta.len) else {
         return budget.empty(RespValue::Array(Vec::new()));
@@ -314,27 +306,6 @@ pub(super) fn cmd_lrange(
         }
     }
     engine.finish_collection(&pk, &meta, RespValue::Array(out))
-}
-
-/// `LLEN key`
-pub fn cmd_llen(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.len() != 1 {
-        return arity_err("LLEN");
-    }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::integer(0);
-    };
-    if meta.kind != KeyType::List {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
-    RespValue::integer(meta.len as i64)
 }
 
 pub(super) fn append_list_page(

@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use bytes::Bytes;
 use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
 
-use super::schema::{
-    self, ATTR_MEMBER, ATTR_PK, ATTR_SK, ERR_WRONGTYPE, KeyType, Keyspace, MAX_CMD_KEYS,
-};
+use super::schema::{self, ATTR_MEMBER, ATTR_PK, ATTR_SK, KeyType, Keyspace, MAX_CMD_KEYS};
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
@@ -132,19 +130,11 @@ pub(super) fn cmd_smembers(
     if args.len() != 1 {
         return arity_err("SMEMBERS");
     }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::Set) {
+        Ok(Some(found)) => found,
+        Ok(None) => return budget.empty(RespValue::Set(Vec::new())),
         Err(e) => return e,
     };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return budget.empty(RespValue::Set(Vec::new()));
-    };
-    if meta.kind != KeyType::Set {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
 
     let prefix = schema::set_prefix(meta.version);
     if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {
@@ -182,19 +172,11 @@ pub fn cmd_sismember(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespVa
     if args.len() != 2 {
         return arity_err("SISMEMBER");
     }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::Set) {
+        Ok(Some(found)) => found,
+        Ok(None) => return RespValue::integer(0),
         Err(e) => return e,
     };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::integer(0);
-    };
-    if meta.kind != KeyType::Set {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
     let sk = match schema::set_sk(meta.version, &args[1]) {
         Ok(sk) => sk,
         Err(e) => return e,
@@ -205,25 +187,4 @@ pub fn cmd_sismember(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespVa
         Err(e) => e,
     };
     engine.finish_collection(&pk, &meta, reply)
-}
-
-/// `SCARD key`
-pub fn cmd_scard(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.len() != 1 {
-        return arity_err("SCARD");
-    }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::integer(0);
-    };
-    if meta.kind != KeyType::Set {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
-    RespValue::integer(meta.len as i64)
 }

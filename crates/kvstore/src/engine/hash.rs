@@ -7,7 +7,7 @@ use contracts::table::{
     AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction,
 };
 
-use super::schema::{self, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyType, Keyspace, MAX_CMD_KEYS};
+use super::schema::{self, ATTR_SK, ATTR_VAL, KeyType, Keyspace, MAX_CMD_KEYS};
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
@@ -17,19 +17,11 @@ pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 2 {
         return arity_err("HGET");
     }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::Hash) {
+        Ok(Some(found)) => found,
+        Ok(None) => return RespValue::Null,
         Err(e) => return e,
     };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::Null;
-    };
-    if meta.kind != KeyType::Hash {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
     let sk = match schema::hash_sk(meta.version, &args[1]) {
         Ok(sk) => sk,
         Err(e) => return e,
@@ -158,25 +150,19 @@ pub(super) fn cmd_hmget(
     if fields.len() > MAX_CMD_KEYS {
         return RespValue::error(format!("ERR too many fields (max {MAX_CMD_KEYS})"));
     }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        let mut out = Vec::new();
-        for _ in fields {
-            if let Err(e) = budget.push(&mut out, RespValue::Null) {
-                return e;
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::Hash) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            let mut out = Vec::new();
+            for _ in fields {
+                if let Err(e) = budget.push(&mut out, RespValue::Null) {
+                    return e;
+                }
             }
+            return RespValue::Array(out);
         }
-        return RespValue::Array(out);
+        Err(e) => return e,
     };
-    if meta.kind != KeyType::Hash {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
 
     let reply = budget.multi_get(
         |keys| {
@@ -212,19 +198,11 @@ pub(super) fn cmd_hgetall(
     if args.len() != 1 {
         return arity_err("HGETALL");
     }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::Hash) {
+        Ok(Some(found)) => found,
+        Ok(None) => return budget.empty(RespValue::Map(Vec::new())),
         Err(e) => return e,
     };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return budget.empty(RespValue::Map(Vec::new()));
-    };
-    if meta.kind != KeyType::Hash {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
 
     let prefix = schema::hash_prefix(meta.version);
     if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {

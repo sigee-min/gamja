@@ -702,7 +702,7 @@ fn striped_scan_pagination_match_and_expiry_filtering() {
 
 #[test]
 fn wrongtype_and_explicit_unsupported_boundaries() {
-    let (engine, _table, _clock) = make_engine(1_000, None);
+    let (engine, _table, clock) = make_engine(1_000, None);
     let mut sess = SessionState::new(1, "ns", "cl", false);
 
     assert_eq!(
@@ -738,6 +738,48 @@ fn wrongtype_and_explicit_unsupported_boundaries() {
         exec(&engine, &mut sess, &["INCR", "h"]),
         RespValue::error(ERR_WRONGTYPE)
     );
+
+    // Wrong arity, WRONGTYPE, absent and expired collection reads share exact replies.
+    for seed in ["HSET eh f v", "RPUSH el e", "SADD es m", "ZADD ez 1 m"] {
+        let p: Vec<_> = seed.split(' ').collect();
+        exec(&engine, &mut sess, &p);
+        exec(&engine, &mut sess, &["PEXPIRE", p[1], "1"]);
+    }
+    clock.advance_ms(1);
+    let nulls = RespValue::Array(vec![RespValue::Null, RespValue::Null]);
+    for (k, args, empty) in [
+        ("eh", "HGET _ f", RespValue::Null),
+        ("eh", "HMGET _ f g", nulls),
+        ("eh", "HGETALL _", RespValue::Map(Vec::new())),
+        ("el", "LRANGE _ 0 -1", RespValue::Array(Vec::new())),
+        ("el", "LLEN _", RespValue::integer(0)),
+        ("es", "SMEMBERS _", RespValue::Set(Vec::new())),
+        ("es", "SISMEMBER _ m", RespValue::integer(0)),
+        ("es", "SCARD _", RespValue::integer(0)),
+        ("ez", "ZRANGE _ 0 -1", RespValue::Array(Vec::new())),
+        ("ez", "ZSCORE _ m", RespValue::Null),
+        ("ez", "ZCARD _", RespValue::integer(0)),
+    ] {
+        let mut p: Vec<_> = args.split(' ').collect();
+        let err = RespValue::error(format!(
+            "ERR wrong number of arguments for '{}' command",
+            p[0]
+        ));
+        assert_eq!(exec(&engine, &mut sess, &p[..1]), err, "{p:?}");
+        if p.len() == 2 {
+            assert_eq!(exec(&engine, &mut sess, &[p[0], "a", "b"]), err, "{p:?}");
+        } else {
+            assert_eq!(exec(&engine, &mut sess, &p[..2]), err, "{p:?}");
+        }
+        for (target, want) in [
+            ("str", RespValue::error(ERR_WRONGTYPE)),
+            ("absent", empty.clone()),
+            (k, empty),
+        ] {
+            p[1] = target;
+            assert_eq!(exec(&engine, &mut sess, &p), want, "{p:?}");
+        }
+    }
 
     // Explicit ERR unsupported for out-of-scope commands.
     for cmd in [
