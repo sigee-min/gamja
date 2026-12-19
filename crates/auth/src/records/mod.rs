@@ -107,11 +107,11 @@ pub(crate) async fn initialize(
             for kind in Kind::ALL {
                 let limit = kind.limit(&limits);
                 for stripe in 0..COUNTER_STRIPES {
-                    init_stripes.push(CounterStripeUpdate::init(
-                        stripe_pk(kind, stripe),
+                    init_stripes.push(CounterStripeUpdate::Init {
+                        pk: stripe_pk(kind, stripe),
                         limit,
-                        limits.policy_epoch,
-                    ));
+                        generation: limits.policy_epoch,
+                    });
                 }
             }
             let changes = [AuthRecordMutation::put(
@@ -299,13 +299,11 @@ impl Authority {
         let preferred = stripe_for_key(kind, &key, active);
         let mut pruned_expired = false;
 
-        let increment = |stripe: usize| {
-            CounterStripeUpdate::increment(
-                stripe_pk(kind, stripe),
-                stripe_cap(limit, active, stripe) - 1,
-                limit,
-                expected_gen,
-            )
+        let increment = |stripe: usize| CounterStripeUpdate::Increment {
+            pk: stripe_pk(kind, stripe),
+            max_pre: stripe_cap(limit, active, stripe) - 1,
+            limit,
+            generation: expected_gen,
         };
 
         // Fast path: 0-read single-stripe conditional update within static fair-share bounds.
@@ -384,7 +382,9 @@ impl Authority {
     ) -> Result<bool> {
         match self
             .apply_with_counters(
-                vec![CounterStripeUpdate::decrement(stripe_pk(kind, stripe))],
+                vec![CounterStripeUpdate::Decrement {
+                    pk: stripe_pk(kind, stripe),
+                }],
                 vec![AuthRecordMutation::delete(
                     key,
                     RecordCondition::Revision(rev),

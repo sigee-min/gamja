@@ -114,12 +114,12 @@ impl Authority {
         body: HttpNamespaceBody,
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
-        let boundary_json = body
-            .boundary_policy_json
-            .map(PolicyDocInput::into_json_string)
-            .transpose()?;
-        let (boundary_policy, lint) = if let Some(json_str) = boundary_json {
-            match validate_policy_or_lint_error(json_str, PolicyKind::Boundary, opts.validate)? {
+        let (boundary_policy, lint) = if let Some(doc) = body.boundary_policy_json {
+            match validate_policy_or_lint_error(
+                doc.into_json_string()?,
+                PolicyKind::Boundary,
+                opts.validate,
+            )? {
                 Ok((p, l)) => (Some(PolicyInput::Validated(p)), l),
                 Err(resp) => return Ok(resp),
             }
@@ -129,10 +129,9 @@ impl Authority {
         if opts.dry_run {
             return dry_run_namespace_reply(&namespace, lint);
         }
-        let store = self.authz_store().clone();
         let (item, epoch) = self
-            .run_authz_blocking(move || {
-                store.upsert_namespace_with_policy(
+            .authz_store_op(move |s| {
+                s.upsert_namespace_with_policy(
                     &actor,
                     namespace,
                     body.display_name,
@@ -155,9 +154,8 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         validate_namespace(&namespace)?;
-        let policy_json = body.policy_json.into_json_string()?;
         let (policy, lint) = match validate_policy_or_lint_error(
-            policy_json,
+            body.policy_json.into_json_string()?,
             PolicyKind::Boundary,
             opts.validate,
         )? {
@@ -167,10 +165,9 @@ impl Authority {
         if opts.dry_run {
             return dry_run_namespace_reply(&namespace, lint);
         }
-        let store = self.authz_store().clone();
         let (item, epoch) = self
-            .run_authz_blocking(move || {
-                store.set_namespace_boundary_with_policy(
+            .authz_store_op(move |s| {
+                s.set_namespace_boundary_with_policy(
                     &actor,
                     &namespace,
                     Some(PolicyInput::Validated(policy)),
@@ -189,19 +186,20 @@ impl Authority {
         policy: PolicyDocInput,
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
-        let policy_json = policy.into_json_string()?;
-        let (policy, lint) =
-            match validate_policy_or_lint_error(policy_json, PolicyKind::Managed, opts.validate)? {
-                Ok(v) => v,
-                Err(resp) => return Ok(resp),
-            };
+        let (policy, lint) = match validate_policy_or_lint_error(
+            policy.into_json_string()?,
+            PolicyKind::Managed,
+            opts.validate,
+        )? {
+            Ok(v) => v,
+            Err(resp) => return Ok(resp),
+        };
         if opts.dry_run {
             return dry_run_entity_reply(&namespace, &name, lint);
         }
-        let store = self.authz_store().clone();
         let (item, epoch) = self
-            .run_authz_blocking(move || {
-                store.upsert_policy_with_policy(
+            .authz_store_op(move |s| {
+                s.upsert_policy_with_policy(
                     &actor,
                     namespace,
                     name,
@@ -221,21 +219,20 @@ impl Authority {
         body: HttpRoleBody,
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
-        let trust_json = body.trust_policy_json.into_json_string()?;
-        let inline_json = body
-            .inline_policy_json
-            .map(PolicyDocInput::into_json_string)
-            .transpose()?;
         let (trust_policy, lint) = match validate_policy_or_lint_error(
-            trust_json,
+            body.trust_policy_json.into_json_string()?,
             PolicyKind::RoleTrust,
             opts.validate,
         )? {
             Ok(v) => v,
             Err(resp) => return Ok(resp),
         };
-        let inline_policy = if let Some(inline_str) = inline_json {
-            match validate_policy_or_lint_error(inline_str, PolicyKind::Inline, opts.validate)? {
+        let inline_policy = if let Some(doc) = body.inline_policy_json {
+            match validate_policy_or_lint_error(
+                doc.into_json_string()?,
+                PolicyKind::Inline,
+                opts.validate,
+            )? {
                 Ok((p, _)) => Some(PolicyInput::Validated(p)),
                 Err(resp) => return Ok(resp),
             }
@@ -245,10 +242,9 @@ impl Authority {
         if opts.dry_run {
             return dry_run_entity_reply(&namespace, &name, lint);
         }
-        let store = self.authz_store().clone();
         let (item, epoch) = self
-            .run_authz_blocking(move || {
-                store.upsert_role_with_policies(
+            .authz_store_op(move |s| {
+                s.upsert_role_with_policies(
                     &actor,
                     RoleUpsertInput {
                         namespace,
@@ -276,9 +272,8 @@ impl Authority {
         body: HttpResourcePolicyBody,
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
-        let policy_json = body.policy_json.into_json_string()?;
         let (policy, lint) = match validate_policy_or_lint_error(
-            policy_json,
+            body.policy_json.into_json_string()?,
             PolicyKind::Resource,
             opts.validate,
         )? {
@@ -292,10 +287,9 @@ impl Authority {
                 "lint": lint,
             }));
         }
-        let store = self.authz_store().clone();
         let (item, epoch) = self
-            .run_authz_blocking(move || {
-                store.put_resource_policy_with_policy(
+            .authz_store_op(move |s| {
+                s.put_resource_policy_with_policy(
                     &actor,
                     bucket,
                     body.authoring_namespace,

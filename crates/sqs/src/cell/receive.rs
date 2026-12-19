@@ -85,44 +85,36 @@ impl QueueRuntime {
             ReceiveKind::Delivery => req.receive_request_attempt_id.as_deref(),
             ReceiveKind::Move(_) => None,
         };
-        if let Some(id) = attempt_id {
+        let _attempt_guard = if let Some(id) = attempt_id {
             validate_receive_request_attempt_id(queue.fifo, id)?;
-            let _attempt_guard = self.attempt_gates.lock(id);
+            let guard = self.attempt_gates.lock(id);
             if let Some(existing) = self.receive_attempts.get(id, self.clock.now_ms())
                 && let Some(replayed) =
                     self.try_replay_attempt(queue, req, id, &existing, vis_timeout)?
             {
                 return Ok(replayed);
             }
-            let mut delivered = (vis_timeout > 0).then(|| Vec::with_capacity(max));
-            let (now, out) = self.receive_fresh(
-                queue,
-                req,
-                exact,
-                move_claim,
-                max,
-                vis_timeout,
-                &mut delivered,
-            )?;
-            if let Some(items) = delivered
-                && !items.is_empty()
-                && items.len() == out.len()
-            {
-                self.receive_attempts.record(id, now, items);
-            }
-            return Ok(out);
-        }
-
-        let mut no_attempt = None;
-        let (_, out) = self.receive_fresh(
+            Some(guard)
+        } else {
+            None
+        };
+        let mut delivered =
+            (attempt_id.is_some() && vis_timeout > 0).then(|| Vec::with_capacity(max));
+        let (now, out) = self.receive_fresh(
             queue,
             req,
             exact,
             move_claim,
             max,
             vis_timeout,
-            &mut no_attempt,
+            &mut delivered,
         )?;
+        if let (Some(id), Some(items)) = (attempt_id, delivered)
+            && !items.is_empty()
+            && items.len() == out.len()
+        {
+            self.receive_attempts.record(id, now, items);
+        }
         Ok(out)
     }
 
@@ -173,7 +165,6 @@ impl QueueRuntime {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn receive_fresh(
         &self,
         queue: &QueueRecord,
@@ -202,11 +193,15 @@ impl QueueRuntime {
             }
             let cell_idx = (start_cell + offset) % NUM_CELLS;
             macro_rules! abort_cell {
-                ($rest:expr, $res:expr, $err:expr) => {
-                    return self
-                        .abort_uncommitted(cell_idx, selection, $rest, $res, out, $err)
-                        .map(|msgs| (now, msgs))
-                };
+                ($rest:expr, $res:expr, $err:expr) => {{
+                    let mut res = $res;
+                    self.requeue_uncommitted(cell_idx, selection, $rest, &mut res);
+                    return if out.is_empty() {
+                        Err($err)
+                    } else {
+                        Ok((now, out))
+                    };
+                }};
             }
             // Exact selection can reach spilled records behind unrelated resident entries.
             let exact_gate =
@@ -531,32 +526,34 @@ impl QueueRuntime {
             Vec::with_capacity(attempt.items.len());
 
         // Phase 1: Validate every message in memory and durable storage before mutating anything.
+        let invalidate = || {
+            self.receive_attempts
+                .remove_if_token(attempt_id, attempt.token);
+            Ok(None)
+        };
         for item in &attempt.items {
             let cell_idx = usize::from(item.cell) % NUM_CELLS;
-            {
-                let shard = self.cells[cell_idx].lock();
-                let still_unmodified = shard.msgs.get(&item.seq).is_some_and(|idx| {
-                    idx.state == MsgState::Inflight
-                        && idx.move_claim == MoveClaim::None
-                        && idx.receipt_gen == item.receipt_gen
-                        && idx.visibility_timer_id == Some(item.visibility_timer_id)
-                        && idx.visible_at_ms == item.visible_at_ms
-                        && idx.visible_at_ms > now
-                });
-                if !still_unmodified {
-                    drop(shard);
-                    self.receive_attempts
-                        .remove_if_token(attempt_id, attempt.token);
-                    return Ok(None);
-                }
+            let still_unmodified =
+                self.cells[cell_idx]
+                    .lock()
+                    .msgs
+                    .get(&item.seq)
+                    .is_some_and(|idx| {
+                        idx.state == MsgState::Inflight
+                            && idx.move_claim == MoveClaim::None
+                            && idx.receipt_gen == item.receipt_gen
+                            && idx.visibility_timer_id == Some(item.visibility_timer_id)
+                            && idx.visible_at_ms == item.visible_at_ms
+                            && idx.visible_at_ms > now
+                    });
+            if !still_unmodified {
+                return invalidate();
             }
             let Some((stored, raw)) =
                 self.durable
                     .get_message_raw(&self.qhash, item.cell, item.seq)?
             else {
-                self.receive_attempts
-                    .remove_if_token(attempt_id, attempt.token);
-                return Ok(None);
+                return invalidate();
             };
             if stored.message_id != item.message_id
                 || stored.receipt_gen != item.receipt_gen
@@ -566,9 +563,7 @@ impl QueueRuntime {
                 || stored.sent_ts_ms.saturating_add(retention_ms) <= now
                 || stored.move_claim != MoveClaim::None
             {
-                self.receive_attempts
-                    .remove_if_token(attempt_id, attempt.token);
-                return Ok(None);
+                return invalidate();
             }
             let body = self.durable.load_payload(&stored.payload)?;
             let candidate = self.build_sqs_message(
@@ -715,22 +710,6 @@ impl QueueRuntime {
         if notify_fifo || was_claim {
             self.waiters.notify_waiters();
         }
-    }
-
-    /// Single failure exit of `try_receive`: release every popped-but-uncommitted message back to
-    /// Ready exactly as it was, then return the already committed batch (its receive counts are
-    /// durable, so its receipts must be delivered) or `err` when nothing was committed.
-    fn abort_uncommitted(
-        &self,
-        cell_idx: usize,
-        selection: (bool, bool),
-        uncommitted: &[(u64, u64, Option<String>)],
-        mut reservation: TentativePopGuard<'_>,
-        out: Vec<SqsMessage>,
-        err: SqsError,
-    ) -> SqsResult<Vec<SqsMessage>> {
-        self.requeue_uncommitted(cell_idx, selection, uncommitted, &mut reservation);
-        if out.is_empty() { Err(err) } else { Ok(out) }
     }
 
     fn requeue_uncommitted(

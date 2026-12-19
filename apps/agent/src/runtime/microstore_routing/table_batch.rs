@@ -46,8 +46,6 @@ impl batch_read::BatchRoute for ShardReads {
     }
 }
 
-type ShardWriteGroup = (Arc<TableRuntime>, Vec<BatchWriteTableOps>);
-
 impl DecisionPort for MicroStoreTableRouter {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
         if !request.is_valid() {
@@ -236,6 +234,35 @@ impl Tx2pcResolver for MicroStoreTableRouter {
 }
 
 impl MicroStoreTableRouter {
+    fn rdb_router(&self) -> crate::runtime::rdb::MicroStoreRdbRouter {
+        crate::runtime::rdb::MicroStoreRdbRouter {
+            router: self.router.clone(),
+        }
+    }
+
+    fn read_branch(&self, branch: &str) -> Result<Option<BranchReservation>> {
+        self.branch_decision(BranchDecision::Read(branch.to_owned()))
+    }
+
+    fn watch_topology(
+        &self,
+        since_revision: u64,
+    ) -> Result<(contracts::controller::WatchTopologyDeltaReply, ReplicaId)> {
+        let (controller, replica) = self
+            .config
+            .platform_authority
+            .as_ref()
+            .ok_or_else(|| Error::conflict("missing branch placement authority"))?;
+        let reply =
+            controller.watch_topology_delta(&contracts::controller::WatchTopologyDeltaRequest {
+                since_revision,
+                wait_timeout_ms: 0,
+                max_delta_entries: None,
+                snapshot_cursor: None,
+            })?;
+        Ok((reply, *replica))
+    }
+
     pub(super) fn batch_get_sharded(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
         let mut routes = ShardReads::default();
@@ -265,27 +292,27 @@ impl MicroStoreTableRouter {
 
     pub(super) fn batch_write_sharded(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-        let mut by_shard: BTreeMap<u32, ShardWriteGroup> = BTreeMap::new();
+        let mut by_shard: BTreeMap<u32, (Arc<TableRuntime>, Vec<BatchWriteTableOps>)> =
+            BTreeMap::new();
         for entry in &req.tables {
             let shard = self.shard_for_table(entry.table_id)?;
-            let eng = self.resolve_shard_engine(&shard)?;
-            by_shard
-                .entry(shard.shard_id)
-                .or_insert_with(|| (eng, Vec::new()))
-                .1
-                .push(entry.clone());
+            let eng = match by_shard.entry(shard.shard_id) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert((
+                    self.apply_fences(self.resolve_shard_engine(&shard)?),
+                    Vec::new(),
+                )),
+            };
+            eng.1.push(entry.clone());
         }
         if by_shard.len() == 1
             && let Some((eng, _)) = by_shard.values().next()
         {
-            return self.apply_fences(Arc::clone(eng)).batch_write(req);
+            return eng.batch_write(req);
         }
         let mut unprocessed = Vec::new();
         for (_, (eng, tables)) in by_shard {
-            let sub_resp = self
-                .apply_fences(eng)
-                .batch_write(&BatchWriteReq { tables })?;
-            unprocessed.extend(sub_resp.unprocessed);
+            unprocessed.extend(eng.batch_write(&BatchWriteReq { tables })?.unprocessed);
         }
         Ok(BatchWriteResp { unprocessed })
     }
@@ -325,26 +352,6 @@ impl DecisionRoutes {
 }
 
 impl MicroStoreTableRouter {
-    /// A direct deployment has one logical group. With replication the
-    /// serving primary supplies its term even without a Controller directory.
-    fn direct_branch_placement(&self, shard: u32) -> Result<BranchPlacement> {
-        if self.config.enrolled
-            || self.config.platform_authority.is_some()
-            || self.decision_routes.has_peers()
-        {
-            return Err(Error::FeatureNotActive);
-        }
-        Ok(BranchPlacement {
-            participant: self.decision_authority()?.unwrap_or(DecisionAuthority {
-                group: self.config.group_id,
-                term: AuthorityTerm(1),
-            }),
-            shard,
-            epoch: 1,
-            revision: 1,
-        })
-    }
-
     // Only the immutable ID can be reused. Resolve the bucket against a
     // fresh, validated cover for every phase, including unbound replay.
     fn decision_owner(&self, request: &DecisionRequest) -> Result<DecisionAuthority> {
@@ -391,29 +398,20 @@ impl MicroStoreTableRouter {
 
     pub(crate) fn attach_decision_cluster(&self, cluster: &Arc<ReplicationCluster>) -> Result<()> {
         let cluster = Arc::downgrade(cluster);
-        self.attach_leader_term(move || {
-            cluster
-                .upgrade()
-                .ok_or_else(|| Error::outcome_unknown("replication stopped"))?
-                .primary_term()
-        })
-    }
-
-    pub(super) fn attach_leader_term(
-        &self,
-        term: impl Fn() -> Result<AuthorityTerm> + Send + Sync + 'static,
-    ) -> Result<()> {
         self.decision_routes
             .leader_term
-            .set(Box::new(term))
+            .set(Box::new(move || {
+                cluster
+                    .upgrade()
+                    .ok_or_else(|| Error::outcome_unknown("replication stopped"))?
+                    .primary_term()
+            }))
             .map_err(|_| Error::invalid_input("cluster", "duplicate decision cluster"))
     }
 
     fn owns_participant_group(&self, group: ReplicaGroupId) -> bool {
-        if self.config.enrolled && self.decision_routes.leader_term.get().is_none() {
-            return false;
-        }
-        self.config.group_id == group
+        !(self.config.enrolled && self.decision_routes.leader_term.get().is_none())
+            && self.config.group_id == group
     }
 
     /// Resolve the current leader on every contact, including post-restart redelivery.
@@ -544,93 +542,90 @@ impl MicroStoreTableRouter {
             };
             *cursor = next.unwrap_or_default();
             if !records.is_empty() {
-                return self.recover_records(records);
+                let mut count = 0;
+                let mut failure = None;
+                for mut r in records {
+                    if r.decision.is_none() && self.decision_clock.now_ms() >= r.deadline_ms {
+                        // Publish the abort before delivering anything. A concurrent
+                        // commit or generation change defeats this exact reservation CAS.
+                        let reply = self.decision(&DecisionRequest::Decide {
+                            reservation: r.reservation.clone(),
+                            revision: r.revision,
+                            outcome: Outcome::Abort,
+                            votes: Vec::new(),
+                        });
+                        let winner = match reply {
+                            Ok(DecisionReply::Record(winner)) => winner,
+                            Ok(_) => continue,
+                            Err(error) => {
+                                failure.get_or_insert(error);
+                                continue;
+                            }
+                        };
+                        if winner.reservation != r.reservation {
+                            continue;
+                        }
+                        r = winner;
+                    }
+                    let Some(outcome) = r.decision else { continue };
+                    for (index, p) in r.reservation.participants.iter().enumerate() {
+                        if r.acknowledged.binary_search(p).is_ok() {
+                            continue;
+                        }
+                        let decision_id = r.reservation.id;
+                        let remote;
+                        let port: &dyn TablePort = match r.reservation.groups.get(index) {
+                            Some(&group) if !self.owns_participant_group(group) => {
+                                let Ok(client) = self.decision_routes.remote(group) else {
+                                    continue;
+                                };
+                                // A guarded remote delivery needs an affirmative
+                                // table classification. Never guess on controller loss.
+                                remote = if r.reservation.commit_before_ms.is_some()
+                                    && self.config.enrolled
+                                {
+                                    let Ok(port) = self.guarded_delivery(client, p, group) else {
+                                        continue;
+                                    };
+                                    port
+                                } else {
+                                    client
+                                };
+                                &remote
+                            }
+                            _ => self,
+                        };
+                        let result = match outcome {
+                            Outcome::Commit => port.commit_transact(&CommitTransactReq {
+                                decision_id,
+                                table_id: p.table,
+                                tx_id: p.action,
+                                partition_id: p.partition,
+                            }),
+                            Outcome::Abort => port.abort_transact(&AbortTransactReq {
+                                decision_id,
+                                table_id: p.table,
+                                tx_id: p.action,
+                                partition_id: p.partition,
+                            }),
+                        };
+                        if result.is_ok() {
+                            match r.acknowledge(self, *p) {
+                                Ok(_) => count += 1,
+                                Err(error) => {
+                                    failure.get_or_insert(error);
+                                }
+                            }
+                        }
+                    }
+                }
+                return failure.map_or(Ok(count), Err);
             }
             if next.is_none() {
                 break;
             }
         }
         Ok(0)
-    }
-
-    fn recover_records(&self, records: Vec<DecisionRecord>) -> Result<usize> {
-        let mut count = 0;
-        let mut failure = None;
-        for mut r in records {
-            if r.decision.is_none() && self.decision_clock.now_ms() >= r.deadline_ms {
-                // Publish the abort before delivering anything. A concurrent
-                // commit or generation change defeats this exact reservation CAS.
-                let reply = self.decision(&DecisionRequest::Decide {
-                    reservation: r.reservation.clone(),
-                    revision: r.revision,
-                    outcome: Outcome::Abort,
-                    votes: Vec::new(),
-                });
-                let winner = match reply {
-                    Ok(DecisionReply::Record(winner)) => winner,
-                    Ok(_) => continue,
-                    Err(error) => {
-                        failure.get_or_insert(error);
-                        continue;
-                    }
-                };
-                if winner.reservation != r.reservation {
-                    continue;
-                }
-                r = winner;
-            }
-            let Some(outcome) = r.decision else { continue };
-            for (index, p) in r.reservation.participants.iter().enumerate() {
-                if r.acknowledged.binary_search(p).is_ok() {
-                    continue;
-                }
-                let decision_id = r.reservation.id;
-                let remote;
-                let port: &dyn TablePort = match r.reservation.groups.get(index) {
-                    Some(&group) if !self.owns_participant_group(group) => {
-                        let Ok(client) = self.decision_routes.remote(group) else {
-                            continue;
-                        };
-                        // A guarded remote delivery needs an affirmative
-                        // table classification. Never guess on controller loss.
-                        remote = if r.reservation.commit_before_ms.is_some() && self.config.enrolled
-                        {
-                            let Ok(port) = self.guarded_delivery(client, p, group) else {
-                                continue;
-                            };
-                            port
-                        } else {
-                            client
-                        };
-                        &remote
-                    }
-                    _ => self,
-                };
-                let result = match outcome {
-                    Outcome::Commit => port.commit_transact(&CommitTransactReq {
-                        decision_id,
-                        table_id: p.table,
-                        tx_id: p.action,
-                        partition_id: p.partition,
-                    }),
-                    Outcome::Abort => port.abort_transact(&AbortTransactReq {
-                        decision_id,
-                        table_id: p.table,
-                        tx_id: p.action,
-                        partition_id: p.partition,
-                    }),
-                };
-                if result.is_ok() {
-                    match r.acknowledge(self, *p) {
-                        Ok(_) => count += 1,
-                        Err(error) => {
-                            failure.get_or_insert(error);
-                        }
-                    }
-                }
-            }
-        }
-        failure.map_or(Ok(count), Err)
     }
 }
 
@@ -664,17 +659,13 @@ impl MicroStoreTableRouter {
             .cloned()
             .ok_or_else(|| Error::conflict("unmounted branch store"))?;
         let (placement, cover) = self.branch_placement(owner.shard_id)?;
-        let store = owner.branch_store();
         // Decode every local copy before acquiring a durable hold. Repeat
         // inventory under the hold to fence concurrent installations.
         rdb::storage::branch_io::RdbBranchAdapter::inspect_local(
-            &crate::runtime::rdb::MicroStoreRdbRouter {
-                router: self.router.clone(),
-            },
+            &self.rdb_router(),
             None,
             &req.branch_id,
         )?;
-        let port = self;
         let identity = if fork.is_some() {
             placement.participant.group.0
         } else {
@@ -695,11 +686,11 @@ impl MicroStoreTableRouter {
         };
         // Bootstrap with insert-if-absent. Reading an unprovisioned decision
         // table is not proof of absence.
-        let hold = match inspect(1).publish(port, None) {
+        let hold = match inspect(1).publish(self, None) {
             Ok(row) => row,
             Err(Error::Conflict(_)) => {
-                let row = port
-                    .branch_decision(BranchDecision::Read(req.branch_id.as_str().into()))?
+                let row = self
+                    .read_branch(req.branch_id.as_str())?
                     .ok_or_else(|| Error::outcome_unknown("lost branch reservation"))?;
                 // A crash can separate physical removal from publication. The
                 // deletion stamp must still be on its original healthy mount,
@@ -734,13 +725,13 @@ impl MicroStoreTableRouter {
                     {
                         return Err(Error::conflict("branch release incomplete"));
                     }
-                    row.successor(Vacant)?.publish(port, Some(&row))?
+                    row.successor(Vacant)?.publish(self, Some(&row))?
                 } else {
                     row
                 };
                 match row.phase {
                     Vacant => {
-                        inspect(row.successor(Inspect)?.revision).publish(port, Some(&row))?
+                        inspect(row.successor(Inspect)?.revision).publish(self, Some(&row))?
                     }
                     Inspect | Creating
                         if row.operation == inspect(row.incarnation).operation
@@ -780,13 +771,17 @@ impl MicroStoreTableRouter {
         };
         // Check all physical mounts under the hold, then repeat under the
         // catalog lock at installation. No decision I/O inside that lock.
-        crate::runtime::rdb::branch_inventory(&self.router, store.store(), &req.branch_id)?;
+        crate::runtime::rdb::branch_inventory(
+            &self.router,
+            owner.branch_store().store(),
+            &req.branch_id,
+        )?;
         if let Some(cover) = &cover
             && !self.discover_branch(&hold, cover)?.is_empty()
         {
             return Err(Error::conflict("branch already exists"));
         }
-        hold.successor(Creating)?.publish(port, Some(&hold))
+        hold.successor(Creating)?.publish(self, Some(&hold))
     }
 }
 
@@ -819,7 +814,7 @@ impl BranchWriterPort for MicroStoreTableRouter {
         }
         let live = install.successor(BranchPhase::Live)?;
         let current = self
-            .branch_decision(BranchDecision::Read(install.branch.clone()))?
+            .read_branch(&install.branch)?
             .ok_or_else(|| Error::conflict("missing branch decision"))?;
         if current.phase == BranchPhase::Deleting && current.follows(Some(&live)) {
             return Ok(current);
@@ -870,11 +865,47 @@ pub(crate) struct BranchCover {
 }
 
 impl BranchCover {
-    fn from_map(
-        map: &contracts::controller::ClusterMapEpoch,
-        replica: ReplicaId,
-        local: DecisionAuthority,
-    ) -> Result<Self> {
+    pub(crate) fn fork_request(
+        &self,
+        hold: &BranchReservation,
+        group: ReplicaGroupId,
+        op: branch_rpc::TableForkOp,
+    ) -> Result<branch_rpc::TableForkRequest> {
+        let term = self
+            .participants
+            .get(&group)
+            .ok_or_else(|| Error::conflict("original fork owner unavailable"))?
+            .1;
+        Ok(branch_rpc::TableForkRequest {
+            hold: hold.clone(),
+            target: DecisionAuthority { group, term },
+            epoch: self.epoch,
+            revision: self.revision,
+            op,
+        })
+    }
+}
+
+impl MicroStoreTableRouter {
+    pub(crate) fn branch_cover(&self) -> Result<BranchCover> {
+        let (reply, replica) = self.watch_topology(0)?;
+        let map = reply
+            .full_snapshot
+            .ok_or_else(|| Error::conflict("missing branch topology"))?;
+        if reply.next_snapshot_cursor.is_some()
+            || reply.delta.is_some_and(|delta| {
+                !delta.requires_full_resync
+                    || !delta.is_empty()
+                    || delta.from_revision != 0
+                    || (delta.epoch, delta.to_revision) != (map.epoch, map.revision)
+            })
+            || (reply.epoch, reply.revision) != (map.epoch, map.revision)
+        {
+            return Err(Error::conflict("partial branch topology"));
+        }
+        let local = self
+            .decision_authority()?
+            .ok_or_else(|| Error::conflict("missing branch primary"))?;
         map.validate()?;
         let unavailable = || Error::conflict("incomplete branch topology");
         if map.epoch == 0 || map.revision == 0 || !map.unavailable_replicas.is_empty() {
@@ -926,76 +957,12 @@ impl BranchCover {
         if members != registered || participants.get(&local.group) != Some(&(replica, local.term)) {
             return Err(unavailable());
         }
-        Ok(Self {
+        Ok(BranchCover {
             epoch: map.epoch,
             revision: map.revision,
             local,
             participants,
         })
-    }
-
-    pub(crate) fn fork_request(
-        &self,
-        hold: &BranchReservation,
-        group: ReplicaGroupId,
-        op: branch_rpc::TableForkOp,
-    ) -> Result<branch_rpc::TableForkRequest> {
-        let term = self
-            .participants
-            .get(&group)
-            .ok_or_else(|| Error::conflict("original fork owner unavailable"))?
-            .1;
-        Ok(branch_rpc::TableForkRequest {
-            hold: hold.clone(),
-            target: DecisionAuthority { group, term },
-            epoch: self.epoch,
-            revision: self.revision,
-            op,
-        })
-    }
-
-    fn placement(&self, shard: u32) -> BranchPlacement {
-        BranchPlacement {
-            participant: self.local,
-            shard,
-            epoch: self.epoch,
-            revision: self.revision,
-        }
-    }
-}
-
-impl MicroStoreTableRouter {
-    pub(crate) fn branch_cover(&self) -> Result<BranchCover> {
-        use contracts::controller::WatchTopologyDeltaRequest;
-        let (controller, replica) = self
-            .config
-            .platform_authority
-            .as_ref()
-            .ok_or_else(|| Error::conflict("missing branch placement authority"))?;
-        let reply = controller.watch_topology_delta(&WatchTopologyDeltaRequest {
-            since_revision: 0,
-            wait_timeout_ms: 0,
-            max_delta_entries: None,
-            snapshot_cursor: None,
-        })?;
-        let map = reply
-            .full_snapshot
-            .ok_or_else(|| Error::conflict("missing branch topology"))?;
-        if reply.next_snapshot_cursor.is_some()
-            || reply.delta.is_some_and(|delta| {
-                !delta.requires_full_resync
-                    || !delta.is_empty()
-                    || delta.from_revision != 0
-                    || (delta.epoch, delta.to_revision) != (map.epoch, map.revision)
-            })
-            || (reply.epoch, reply.revision) != (map.epoch, map.revision)
-        {
-            return Err(Error::conflict("partial branch topology"));
-        }
-        let local = self
-            .decision_authority()?
-            .ok_or_else(|| Error::conflict("missing branch primary"))?;
-        BranchCover::from_map(&map, *replica, local)
     }
 
     /// Confirm that `current` still sits in `epoch` and that no agent,
@@ -1011,24 +978,13 @@ impl MicroStoreTableRouter {
         since_revision: u64,
         current: &BranchCover,
     ) -> Result<bool> {
-        use contracts::controller::WatchTopologyDeltaRequest;
         if since_revision == 0 || current.epoch != epoch || current.revision < since_revision {
             return Ok(false);
         }
         if current.revision == since_revision {
             return Ok(true);
         }
-        let (controller, _) = self
-            .config
-            .platform_authority
-            .as_ref()
-            .ok_or_else(|| Error::conflict("missing branch placement authority"))?;
-        let reply = controller.watch_topology_delta(&WatchTopologyDeltaRequest {
-            since_revision,
-            wait_timeout_ms: 0,
-            max_delta_entries: None,
-            snapshot_cursor: None,
-        })?;
+        let (reply, _) = self.watch_topology(since_revision)?;
         Ok(reply.epoch == epoch
             && reply.revision >= current.revision
             && reply.next_snapshot_cursor.is_none()
@@ -1061,10 +1017,7 @@ impl MicroStoreTableRouter {
         let cover = self.branch_cover()?;
         if !self.topology_unchanged_since(req.epoch, req.revision, &cover)?
             || cover.local != req.target
-            || self
-                .branch_decision(BranchDecision::Read(req.hold.branch.clone()))?
-                .as_ref()
-                != Some(&req.hold)
+            || self.read_branch(&req.hold.branch)?.as_ref() != Some(&req.hold)
         {
             return Err(Error::conflict("stale table fork participant"));
         }
@@ -1074,9 +1027,32 @@ impl MicroStoreTableRouter {
     fn branch_placement(&self, shard: u32) -> Result<(BranchPlacement, Option<BranchCover>)> {
         if self.config.enrolled {
             let cover = self.branch_cover()?;
-            Ok((cover.placement(shard), Some(cover)))
+            Ok((
+                BranchPlacement {
+                    participant: cover.local,
+                    shard,
+                    epoch: cover.epoch,
+                    revision: cover.revision,
+                },
+                Some(cover),
+            ))
         } else {
-            Ok((self.direct_branch_placement(shard)?, None))
+            if self.config.platform_authority.is_some() || self.decision_routes.peer.get().is_some()
+            {
+                return Err(Error::FeatureNotActive);
+            }
+            Ok((
+                BranchPlacement {
+                    participant: self.decision_authority()?.unwrap_or(DecisionAuthority {
+                        group: self.config.group_id,
+                        term: AuthorityTerm(1),
+                    }),
+                    shard,
+                    epoch: 1,
+                    revision: 1,
+                },
+                None,
+            ))
         }
     }
 
@@ -1108,9 +1084,7 @@ impl MicroStoreTableRouter {
         } else {
             let shard = self.router.shard_by_id(p.shard).ok_or(Error::NotFound)?;
             rdb::storage::branch_io::RdbBranchAdapter::inspect_local(
-                &crate::runtime::rdb::MicroStoreRdbRouter {
-                    router: self.router.clone(),
-                },
+                &self.rdb_router(),
                 Some(shard.branch_store().store()),
                 &contracts::branch::BranchId::parse(&row.branch)?,
             )?
@@ -1121,11 +1095,7 @@ impl MicroStoreTableRouter {
 
     fn current_hold(&self, hold: &InventoryHold) -> Result<bool> {
         Ok(match hold {
-            InventoryHold::Branch(row) => {
-                self.branch_decision(BranchDecision::Read(row.branch.clone()))?
-                    .as_ref()
-                    == Some(row)
-            }
+            InventoryHold::Branch(row) => self.read_branch(&row.branch)?.as_ref() == Some(row),
             InventoryHold::Projection(pin) => {
                 ProjectionClaim::lookup(self, &pin.id)?.as_ref() == Some(pin)
             }
@@ -1220,9 +1190,7 @@ impl MicroStoreTableRouter {
                     .mounted_writer()?
                     .ok_or(model::Error::FeatureNotActive)?;
                 let found = rdb::storage::branch_io::RdbBranchAdapter::inspect_quiescent(
-                    &crate::runtime::rdb::MicroStoreRdbRouter {
-                        router: self.router.clone(),
-                    },
+                    &self.rdb_router(),
                     &id,
                 )?;
                 found

@@ -117,46 +117,6 @@ pub(crate) enum CounterStripeUpdate {
     },
 }
 
-impl CounterStripeUpdate {
-    pub(crate) fn init(pk: impl Into<String>, limit: u64, generation: u64) -> Self {
-        Self::Init {
-            pk: pk.into(),
-            limit,
-            generation,
-        }
-    }
-
-    pub(crate) fn increment(
-        pk: impl Into<String>,
-        max_pre: u64,
-        limit: u64,
-        generation: u64,
-    ) -> Self {
-        Self::Increment {
-            pk: pk.into(),
-            max_pre,
-            limit,
-            generation,
-        }
-    }
-
-    pub(crate) fn decrement(pk: impl Into<String>) -> Self {
-        Self::Decrement { pk: pk.into() }
-    }
-
-    pub(crate) fn reconcile(
-        pk: impl Into<String>,
-        expected: CounterStripeState,
-        target: CounterStripeState,
-    ) -> Self {
-        Self::Reconcile {
-            pk: pk.into(),
-            expected,
-            target,
-        }
-    }
-}
-
 /// Cursor-paginated key page returned by [`AuthTable::list`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AuthKeyPage {
@@ -277,6 +237,45 @@ impl AuthTableKind {
     }
 }
 
+fn attr_s(v: impl Into<String>) -> AttributeValue {
+    AttributeValue::S(v.into())
+}
+
+fn attr_n(v: impl ToString) -> AttributeValue {
+    AttributeValue::N(v.to_string())
+}
+
+fn attr_map<const N: usize>(
+    entries: [(&str, AttributeValue); N],
+) -> BTreeMap<String, AttributeValue> {
+    entries
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
+fn cond_expr<const N: usize>(
+    expression: impl Into<String>,
+    values: [(&str, AttributeValue); N],
+) -> ConditionExpr {
+    ConditionExpr {
+        expression: expression.into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: attr_map(values),
+    }
+}
+
+fn update_expr<const N: usize>(
+    expression: impl Into<String>,
+    values: [(&str, AttributeValue); N],
+) -> UpdateExpr {
+    UpdateExpr {
+        expression: expression.into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: attr_map(values),
+    }
+}
+
 /// Platform-table KV + CAS + TTL + `by_epoch` GSI wrapper for `crates/auth`.
 #[derive(Clone)]
 pub(crate) struct AuthTable {
@@ -337,39 +336,34 @@ impl AuthTable {
         epoch: Option<u64>,
     ) -> Item {
         let (pk, sk) = self.kind.split_key(key);
-        let rev = ChunkId::from_bytes(bytes).0.to_vec();
-        let mut item = BTreeMap::from([
-            ("pk".to_owned(), AttributeValue::S(pk)),
-            ("sk".to_owned(), AttributeValue::S(sk)),
-            ("key_bucket".to_owned(), AttributeValue::S("all".to_owned())),
-            ("full_key".to_owned(), AttributeValue::S(key.to_owned())),
-            ("val".to_owned(), AttributeValue::B(bytes.to_vec())),
-            ("rev".to_owned(), AttributeValue::B(rev)),
+        let mut item = attr_map([
+            ("pk", attr_s(pk)),
+            ("sk", attr_s(sk)),
+            ("key_bucket", attr_s("all")),
+            ("full_key", attr_s(key)),
+            ("val", AttributeValue::B(bytes.to_vec())),
+            (
+                "rev",
+                AttributeValue::B(ChunkId::from_bytes(bytes).0.to_vec()),
+            ),
         ]);
         if let Some(ttl) = ttl_secs.or_else(|| infer_ttl_secs(self.kind, key, bytes)) {
-            item.insert("ttl_secs".to_owned(), AttributeValue::N(ttl.to_string()));
+            item.insert("ttl_secs".to_owned(), attr_n(ttl));
         }
         if let Some(ep) = epoch {
-            item.insert(
-                "epoch_bucket".to_owned(),
-                AttributeValue::S("all".to_owned()),
-            );
-            item.insert("epoch".to_owned(), AttributeValue::N(ep.to_string()));
+            item.insert("epoch_bucket".to_owned(), attr_s("all"));
+            item.insert("epoch".to_owned(), attr_n(ep));
         }
         item
     }
 
     fn build_condition(&self, cond: &RecordCondition) -> Option<ConditionExpr> {
-        match cond {
-            RecordCondition::Missing => Some(ConditionExpr {
-                expression: "attribute_not_exists(pk)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
+        Some(match cond {
+            RecordCondition::Missing => cond_expr("attribute_not_exists(pk)", []),
             RecordCondition::Revision(rev) => {
-                Some(contracts::containers::ownership::revision_condition(*rev))
+                contracts::containers::ownership::revision_condition(*rev)
             }
-        }
+        })
     }
 
     pub(crate) fn load(&self, key: &str) -> Result<Option<Vec<u8>>> {
@@ -510,13 +504,10 @@ impl AuthTable {
     }
 
     fn take_key_and_value(mut item: Item) -> Result<(String, Vec<u8>)> {
-        let key = match item.remove("full_key") {
-            Some(AttributeValue::S(key)) => key,
-            _ => {
-                return Err(Error::Corruption(
-                    "auth table item missing string 'full_key'".into(),
-                ));
-            }
+        let Some(AttributeValue::S(key)) = item.remove("full_key") else {
+            return Err(Error::corruption(
+                "auth table item missing string 'full_key'",
+            ));
         };
         Ok((key, Self::take_value(item)?))
     }
@@ -524,20 +515,13 @@ impl AuthTable {
     fn take_value(mut item: Item) -> Result<Vec<u8>> {
         match item.remove("val") {
             Some(AttributeValue::B(bytes)) => Ok(bytes),
-            _ => Err(Error::Corruption(
-                "auth table item missing binary 'val'".into(),
-            )),
+            _ => Err(Error::corruption("auth table item missing binary 'val'")),
         }
     }
 
     fn take_counter_row(mut item: Item) -> Result<(String, CounterStripeState)> {
-        let pk = match item.remove("pk") {
-            Some(AttributeValue::S(pk)) => pk,
-            _ => {
-                return Err(Error::Corruption(
-                    "auth counter stripe missing string 'pk'".into(),
-                ));
-            }
+        let Some(AttributeValue::S(pk)) = item.remove("pk") else {
+            return Err(Error::corruption("auth counter stripe missing string 'pk'"));
         };
         let count = Self::take_u64_attr(&mut item, COUNTER_ATTR)?;
         let limit = Self::take_u64_attr(&mut item, LIMIT_ATTR)?;
@@ -545,15 +529,15 @@ impl AuthTable {
             0 => false,
             1 => true,
             _ => {
-                return Err(Error::Corruption(
-                    "auth counter stripe has invalid 'draining' state".into(),
+                return Err(Error::corruption(
+                    "auth counter stripe has invalid 'draining' state",
                 ));
             }
         };
         let generation = Self::take_u64_attr(&mut item, POLICY_GEN_ATTR)?;
         if generation < INITIAL_POLICY_GENERATION {
-            return Err(Error::Corruption(
-                "auth counter stripe has invalid 'policy_gen' state".into(),
+            return Err(Error::corruption(
+                "auth counter stripe has invalid 'policy_gen' state",
             ));
         }
         Ok((
@@ -569,14 +553,12 @@ impl AuthTable {
 
     fn take_u64_attr(item: &mut Item, attr: &str) -> Result<u64> {
         match item.remove(attr) {
-            Some(AttributeValue::N(raw)) => raw.parse::<u64>().map_err(|_| {
-                Error::Corruption(
-                    format!("auth counter stripe has invalid numeric '{attr}'").into(),
-                )
+            Some(AttributeValue::N(raw)) => raw.parse().map_err(|_| {
+                Error::corruption(format!("auth counter stripe has invalid numeric '{attr}'"))
             }),
-            _ => Err(Error::Corruption(
-                format!("auth counter stripe missing numeric '{attr}'").into(),
-            )),
+            _ => Err(Error::corruption(format!(
+                "auth counter stripe missing numeric '{attr}'"
+            ))),
         }
     }
 
@@ -592,22 +574,15 @@ impl AuthTable {
                 generation,
             } => TransactWriteAction::Put {
                 table_id,
-                item: BTreeMap::from([
-                    ("pk".to_owned(), AttributeValue::S(pk.clone())),
-                    ("sk".to_owned(), AttributeValue::S(COUNTER_SK.to_owned())),
-                    (COUNTER_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
-                    (LIMIT_ATTR.to_owned(), AttributeValue::N(limit.to_string())),
-                    (DRAINING_ATTR.to_owned(), AttributeValue::N("0".to_owned())),
-                    (
-                        POLICY_GEN_ATTR.to_owned(),
-                        AttributeValue::N(generation.to_string()),
-                    ),
+                item: attr_map([
+                    ("pk", attr_s(pk)),
+                    ("sk", attr_s(COUNTER_SK)),
+                    (COUNTER_ATTR, attr_n(0)),
+                    (LIMIT_ATTR, attr_n(limit)),
+                    (DRAINING_ATTR, attr_n(0)),
+                    (POLICY_GEN_ATTR, attr_n(generation)),
                 ]),
-                condition: Some(ConditionExpr {
-                    expression: "attribute_not_exists(pk)".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::new(),
-                }),
+                condition: Some(cond_expr("attribute_not_exists(pk)", [])),
             },
             CounterStripeUpdate::Increment {
                 pk,
@@ -617,76 +592,50 @@ impl AuthTable {
             } => TransactWriteAction::Update {
                 table_id,
                 key: Self::counter_key(pk),
-                update: UpdateExpr {
-                    expression: format!("ADD {COUNTER_ATTR} :delta"),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":delta".to_owned(),
-                        AttributeValue::N("1".to_owned()),
-                    )]),
-                },
-                condition: Some(ConditionExpr {
-                    expression: format!(
+                update: update_expr(
+                    format!("ADD {COUNTER_ATTR} :delta"),
+                    [(":delta", attr_n(1))],
+                ),
+                condition: Some(cond_expr(
+                    format!(
                         "{COUNTER_ATTR} <= :max AND {LIMIT_ATTR} = :lim AND {DRAINING_ATTR} = :zero AND {POLICY_GEN_ATTR} = :gen"
                     ),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([
-                        (":max".to_owned(), AttributeValue::N(max_pre.to_string())),
-                        (":lim".to_owned(), AttributeValue::N(limit.to_string())),
-                        (":zero".to_owned(), AttributeValue::N("0".to_owned())),
-                        (":gen".to_owned(), AttributeValue::N(generation.to_string())),
-                    ]),
-                }),
+                    [
+                        (":max", attr_n(max_pre)),
+                        (":lim", attr_n(limit)),
+                        (":zero", attr_n(0)),
+                        (":gen", attr_n(generation)),
+                    ],
+                )),
             },
             CounterStripeUpdate::Decrement { pk } => TransactWriteAction::Update {
                 table_id,
                 key: Self::counter_key(pk),
-                update: UpdateExpr {
-                    expression: format!("ADD {COUNTER_ATTR} :delta"),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":delta".to_owned(),
-                        AttributeValue::N("-1".to_owned()),
-                    )]),
-                },
-                condition: Some(ConditionExpr {
-                    expression: format!("{COUNTER_ATTR} >= :min"),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":min".to_owned(),
-                        AttributeValue::N("1".to_owned()),
-                    )]),
-                }),
+                update: update_expr(
+                    format!("ADD {COUNTER_ATTR} :delta"),
+                    [(":delta", attr_n(-1))],
+                ),
+                condition: Some(cond_expr(
+                    format!("{COUNTER_ATTR} >= :min"),
+                    [(":min", attr_n(1))],
+                )),
             },
             CounterStripeUpdate::Reconcile {
                 pk,
                 expected,
                 target,
             } => {
-                let condition = ConditionExpr {
-                    expression: format!(
+                let condition = cond_expr(
+                    format!(
                         "{COUNTER_ATTR} = :exp_cnt AND {LIMIT_ATTR} = :exp_lim AND {DRAINING_ATTR} = :exp_drain AND {POLICY_GEN_ATTR} = :exp_gen"
                     ),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([
-                        (
-                            ":exp_cnt".to_owned(),
-                            AttributeValue::N(expected.count.to_string()),
-                        ),
-                        (
-                            ":exp_lim".to_owned(),
-                            AttributeValue::N(expected.limit.to_string()),
-                        ),
-                        (
-                            ":exp_drain".to_owned(),
-                            AttributeValue::N(expected.draining_num().to_owned()),
-                        ),
-                        (
-                            ":exp_gen".to_owned(),
-                            AttributeValue::N(expected.generation.to_string()),
-                        ),
-                    ]),
-                };
+                    [
+                        (":exp_cnt", attr_n(expected.count)),
+                        (":exp_lim", attr_n(expected.limit)),
+                        (":exp_drain", attr_n(expected.draining_num())),
+                        (":exp_gen", attr_n(expected.generation)),
+                    ],
+                );
                 if expected == target {
                     TransactWriteAction::ConditionCheck {
                         table_id,
@@ -697,30 +646,17 @@ impl AuthTable {
                     TransactWriteAction::Update {
                         table_id,
                         key: Self::counter_key(pk),
-                        update: UpdateExpr {
-                            expression: format!(
+                        update: update_expr(
+                            format!(
                                 "SET {COUNTER_ATTR} = :cnt, {LIMIT_ATTR} = :lim, {DRAINING_ATTR} = :drain, {POLICY_GEN_ATTR} = :gen"
                             ),
-                            expr_attr_names: BTreeMap::new(),
-                            expr_attr_values: BTreeMap::from([
-                                (
-                                    ":cnt".to_owned(),
-                                    AttributeValue::N(target.count.to_string()),
-                                ),
-                                (
-                                    ":lim".to_owned(),
-                                    AttributeValue::N(target.limit.to_string()),
-                                ),
-                                (
-                                    ":drain".to_owned(),
-                                    AttributeValue::N(target.draining_num().to_owned()),
-                                ),
-                                (
-                                    ":gen".to_owned(),
-                                    AttributeValue::N(target.generation.to_string()),
-                                ),
-                            ]),
-                        },
+                            [
+                                (":cnt", attr_n(target.count)),
+                                (":lim", attr_n(target.limit)),
+                                (":drain", attr_n(target.draining_num())),
+                                (":gen", attr_n(target.generation)),
+                            ],
+                        ),
                         condition: Some(condition),
                     }
                 }
@@ -909,18 +845,12 @@ impl AuthTable {
             key_condition: KeyCondition {
                 expression: "epoch_bucket = :b AND epoch > :ep".to_owned(),
                 expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([
-                    (":b".to_owned(), AttributeValue::S("all".to_owned())),
-                    (":ep".to_owned(), AttributeValue::N(after_epoch.to_string())),
-                ]),
+                expr_attr_values: attr_map([(":b", attr_s("all")), (":ep", attr_n(after_epoch))]),
             },
             filter: Some(FilterExpr {
                 expression: "attribute_type(val, :binary_type)".to_owned(),
                 expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":binary_type".to_owned(),
-                    AttributeValue::S("B".to_owned()),
-                )]),
+                expr_attr_values: attr_map([(":binary_type", attr_s("B"))]),
             }),
             projection_expr: Some("full_key, epoch".to_owned()),
             expr_attr_names: BTreeMap::new(),
