@@ -6735,7 +6735,7 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
     );
     h.engine.rollback_tx(&tx_ins, id_ins).await.unwrap();
 
-    // 6b. Active parent DELETE blocks ADD CONSTRAINT FOREIGN KEY with 40001.
+    // 6b. Active parent DELETE blocks ADD CONSTRAINT FK and inline ADD COLUMN FK with 40001.
     let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
     h.exec(&tx_del, "DELETE FROM fp WHERE id = 1").await;
     assert_eq!(
@@ -6746,6 +6746,29 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
         .await
         .sqlstate(),
         "40001"
+    );
+    let tbl = |n| {
+        h.engine
+            .catalog()
+            .get_table(db.db_id, "public", n)
+            .unwrap()
+            .unwrap()
+    };
+    let add_pid = "ALTER TABLE fc ADD COLUMN pid INT DEFAULT 1 REFERENCES fp(id)";
+    let (fc_pre, fp_pre) = (tbl("fc"), tbl("fp"));
+    assert_eq!(h.err(&s, add_pid).await.sqlstate(), "40001");
+    let (fc_post, fp_post) = (tbl("fc"), tbl("fp"));
+    assert_eq!(
+        (
+            fc_post.columns.len(),
+            fc_post.schema_version,
+            fp_post.schema_version
+        ),
+        (
+            fc_pre.columns.len(),
+            fc_pre.schema_version,
+            fp_pre.schema_version
+        )
     );
     h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
 
@@ -6821,7 +6844,7 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
         .tx_manager()
         .stage_row(
             tx_stale_c.tx_id.unwrap(),
-            stale_c_key,
+            stale_c_key.clone(),
             None,
             old_fc_ver,
             &[
@@ -6848,7 +6871,7 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
         .tx_manager()
         .stage_row(
             tx_stale_p.tx_id.unwrap(),
-            stale_p_key,
+            stale_p_key.clone(),
             None,
             old_fp_ver,
             &[contracts::rdb::RdbColumnType::Int4],
@@ -6871,6 +6894,77 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
     );
     assert_eq!(
         h.exec(&s, "SELECT id FROM fp ORDER BY id").await.rows.len(),
+        2
+    );
+
+    // 6e. Inline ADD COLUMN FK fences child/parent, rejects stale versions, and deduplicates self-ref.
+    let tbl = |n| {
+        h.engine
+            .catalog()
+            .get_table(db.db_id, "public", n)
+            .unwrap()
+            .unwrap()
+    };
+    let add_pid = "ALTER TABLE fc ADD COLUMN pid INT DEFAULT 1 REFERENCES fp(id)";
+    let add_self = "ALTER TABLE self_t ADD COLUMN self_ref INT DEFAULT 1 REFERENCES self_t(id)";
+    let fc_raw_before = raw_rows(&h, db.db_id, fc_after_cas.table_oid);
+    let (fc_v, fp_v) = (tbl("fc").schema_version, tbl("fp").schema_version);
+    let (tx_c, id_c) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_c, "INSERT INTO fc VALUES (2, 1)").await;
+    assert_eq!(h.err(&s, add_pid).await.sqlstate(), "40001");
+    h.engine.rollback_tx(&tx_c, id_c).await.unwrap();
+    let (tx_sp, id_sp) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_sc, id_sc) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&s, add_pid).await;
+    assert_eq!(
+        (tbl("fc").schema_version, tbl("fp").schema_version),
+        (fc_v + 1, fp_v + 1)
+    );
+    assert_eq!(
+        raw_rows(&h, db.db_id, fc_after_cas.table_oid),
+        fc_raw_before
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id, v, pid FROM fc").await.rows,
+        vec![contracts::rdb::RdbRow {
+            values: vec![I4(1), I4(1), I4(1)]
+        }]
+    );
+    let int4 = contracts::rdb::RdbColumnType::Int4;
+    for (tx, id, key, ver, types, vals) in [
+        (
+            &tx_sp,
+            id_sp,
+            stale_p_key,
+            fp_v,
+            vec![int4.clone()],
+            vec![I4(1)],
+        ),
+        (
+            &tx_sc,
+            id_sc,
+            stale_c_key,
+            fc_v,
+            vec![int4.clone(), int4],
+            vec![I4(99), I4(1)],
+        ),
+    ] {
+        h.engine
+            .tx_manager()
+            .stage_row(id, key, None, ver, &types, &vals)
+            .unwrap();
+        assert_eq!(
+            h.engine.commit_tx(tx, id).await.unwrap_err().sqlstate(),
+            "40001"
+        );
+    }
+    let (tx_self, id_self) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_self, "DELETE FROM self_t WHERE id = 2").await;
+    assert_eq!(h.err(&s, add_self).await.sqlstate(), "40001");
+    h.engine.rollback_tx(&tx_self, id_self).await.unwrap();
+    h.exec(&s, add_self).await;
+    assert_eq!(
+        h.exec(&s, "SELECT self_ref FROM self_t").await.rows.len(),
         2
     );
 
