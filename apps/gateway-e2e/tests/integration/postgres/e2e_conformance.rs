@@ -336,6 +336,118 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     let exported = String::from_utf8(copy_out_bytes).unwrap();
     assert!(exported.contains("10\tgamma\n") && exported.contains("11\tdelta\n"));
 
+    // 8. COPY HEADER on import and projected export (empty, header-only, TRUE/bare/FALSE/omitted).
+    prod.query_ok("CREATE TABLE copy_hdr (a TEXT, b TEXT)")
+        .await;
+    for (opts, want) in [
+        ("WITH (FORMAT csv, HEADER TRUE)", "b,a\n"),
+        ("WITH (FORMAT csv, HEADER)", "b,a\n"),
+        ("WITH (FORMAT csv, HEADER FALSE)", ""),
+        ("WITH (FORMAT csv)", ""),
+    ] {
+        let (bytes, resp) = prod
+            .copy_out(&format!("COPY copy_hdr (b, a) TO STDOUT {opts}"))
+            .await;
+        assert_eq!(
+            (
+                resp.error_sqlstate,
+                resp.tags,
+                String::from_utf8(bytes).unwrap()
+            ),
+            (None, vec!["COPY 0".to_owned()], want.to_owned()),
+            "empty export with {opts}"
+        );
+    }
+    for (opts, payload) in [
+        ("WITH (FORMAT csv, HEADER TRUE)", b"a,b\n".as_slice()),
+        ("WITH (FORMAT csv, HEADER)", b"a,b\n\\.\n".as_slice()),
+    ] {
+        let resp = prod
+            .copy_in(&format!("COPY copy_hdr FROM STDIN {opts}"), payload)
+            .await;
+        assert_eq!(
+            (resp.error_sqlstate, resp.tags),
+            (None, vec!["COPY 0".to_owned()]),
+            "header-only import with {opts}"
+        );
+    }
+    assert!(
+        prod.query_ok("SELECT a, b FROM copy_hdr")
+            .await
+            .rows
+            .is_empty()
+    );
+    let hdr_in = prod
+        .copy_in(
+            "COPY copy_hdr FROM STDIN WITH (FORMAT csv, HEADER TRUE)",
+            b"a,b\nx,y\n",
+        )
+        .await;
+    assert_eq!(
+        (hdr_in.error_sqlstate, hdr_in.tags),
+        (None, vec!["COPY 1".to_owned()])
+    );
+    assert_eq!(
+        prod.query_ok("SELECT a, b FROM copy_hdr").await.rows,
+        vec![vec![Some("x".into()), Some("y".into())]]
+    );
+    for (opts, want) in [
+        ("WITH (FORMAT csv, HEADER TRUE)", "b,a\ny,x\n"),
+        ("WITH (FORMAT csv, HEADER)", "b,a\ny,x\n"),
+        ("WITH (FORMAT csv, HEADER FALSE)", "y,x\n"),
+        ("WITH (FORMAT csv)", "y,x\n"),
+        ("WITH (DELIMITER '|', HEADER)", "b|a\ny|x\n"),
+    ] {
+        let (bytes, resp) = prod
+            .copy_out(&format!("COPY copy_hdr (b, a) TO STDOUT {opts}"))
+            .await;
+        assert_eq!(
+            (
+                resp.error_sqlstate,
+                resp.tags,
+                String::from_utf8(bytes).unwrap()
+            ),
+            (None, vec!["COPY 1".to_owned()], want.to_owned()),
+            "projected export with {opts}"
+        );
+    }
+    let bare_in = prod
+        .copy_in(
+            "COPY copy_hdr (b, a) FROM STDIN WITH (FORMAT csv, HEADER)",
+            b"b,a\n\\N,z\n",
+        )
+        .await;
+    let false_in = prod
+        .copy_in(
+            "COPY copy_hdr FROM STDIN WITH (FORMAT csv, HEADER FALSE)",
+            b"h1,h2\n",
+        )
+        .await;
+    assert_eq!(
+        (
+            bare_in.error_sqlstate,
+            bare_in.tags,
+            false_in.error_sqlstate,
+            false_in.tags
+        ),
+        (
+            None,
+            vec!["COPY 1".to_owned()],
+            None,
+            vec!["COPY 1".to_owned()]
+        )
+    );
+    assert_eq!(
+        prod.query_ok("SELECT a, b FROM copy_hdr ORDER BY a ASC")
+            .await
+            .rows,
+        vec![
+            vec![Some("h1".into()), Some("h2".into())],
+            vec![Some("x".into()), Some("y".into())],
+            vec![Some("z".into()), None],
+        ]
+    );
+
     stack.shutdown().await;
 }
 

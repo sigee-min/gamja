@@ -522,10 +522,19 @@ impl RdbPort for RdbEngine {
                     columns,
                     from_stdin: true,
                     delimiter,
+                    header,
                 } => {
                     let stmt_session = self.statement_session(session, true, true)?;
                     let result = self
-                        .exec_copy_in(&stmt_session, schema, table, columns, delimiter, payload)
+                        .exec_copy_in(
+                            &stmt_session,
+                            schema,
+                            table,
+                            columns,
+                            delimiter,
+                            header,
+                            payload,
+                        )
                         .await;
                     self.abort_on_timeout(session.tx_id, result)
                 }
@@ -548,10 +557,17 @@ impl RdbPort for RdbEngine {
                     columns,
                     from_stdin: false,
                     delimiter,
+                    header,
                 } => {
                     let stmt_session = self.statement_session(session, false, true)?;
-                    let result =
-                        self.exec_copy_out(&stmt_session, schema, table, columns, delimiter);
+                    let result = self.exec_copy_out(
+                        &stmt_session,
+                        schema,
+                        table,
+                        columns,
+                        delimiter,
+                        header,
+                    );
                     self.abort_on_timeout(session.tx_id, result)
                 }
                 _ => Err(RdbError::syntax("expected COPY ... TO STDOUT")),
