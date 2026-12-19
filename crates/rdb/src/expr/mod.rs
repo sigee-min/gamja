@@ -396,7 +396,9 @@ impl Evaluator<'_, '_, '_, '_> {
         if let Some(s) = schema {
             match s.to_ascii_lowercase().as_str() {
                 "pg_catalog" => {}
-                "aws_commons" if lname == "create_sqs_queue_arn" => {
+                "aws_commons"
+                    if lname == "create_sqs_queue_arn" && (1..=3).contains(&args.len()) =>
+                {
                     let mut vals = Vec::with_capacity(args.len());
                     for a in args {
                         vals.push(self.eval(a)?);
@@ -420,7 +422,7 @@ impl Evaluator<'_, '_, '_, '_> {
                         &queue_name,
                     )));
                 }
-                "aws_sqs" if lname == "send_message" => {
+                "aws_sqs" if lname == "send_message" && (2..=4).contains(&args.len()) => {
                     if self.ctx.session.read_only {
                         return Err(RdbError::read_only_transaction());
                     }
@@ -864,7 +866,7 @@ mod tests {
         let mut ctx = EvalContext {
             session: &session,
             params: &params,
-            region: "",
+            region: "us-east-1",
             outbox: &mut outbox,
         };
         let row = EvalRow::empty();
@@ -908,6 +910,13 @@ mod tests {
             ("aws_sqs.now()", "42883"),
             ("bogus.lower(1 / 0)", "42883"),
             ("bogus.lower(aws_sqs.send_message('q', 'b'))", "42883"),
+            ("aws_commons.create_sqs_queue_arn()", "42883"),
+            (
+                "aws_commons.create_sqs_queue_arn('q','us-east-1','000000000000',aws_sqs.send_message('q','b'))",
+                "42883",
+            ),
+            ("aws_sqs.send_message('q')", "42883"),
+            ("aws_sqs.send_message('q','b','g','d',1 / 0)", "42883"),
         ] {
             let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
             assert_eq!(
@@ -917,13 +926,36 @@ mod tests {
             );
         }
         assert!(ctx.outbox.is_empty());
-        for sql in ["lower('ABC')", "pg_catalog.lower('ABC')"] {
+        for (sql, want) in [
+            ("lower('ABC')", "abc"),
+            ("pg_catalog.lower('ABC')", "abc"),
+            (
+                "aws_commons.create_sqs_queue_arn('q')",
+                "arn:aws:sqs:us-east-1:000000000000:q",
+            ),
+            (
+                "aws_commons.create_sqs_queue_arn('q','eu-west-1','123456789012')",
+                "arn:aws:sqs:eu-west-1:123456789012:q",
+            ),
+            ("aws_sqs.send_message('q','b')", "staged"),
+            ("aws_sqs.send_message('q','b','g','d')", "staged"),
+        ] {
             let expr = crate::sql::parse_expr_str(sql).unwrap();
             assert_eq!(
                 eval_expr(&expr, &row, &mut ctx).unwrap(),
-                RdbValue::Text("abc".into()),
+                RdbValue::Text(want.into()),
                 "{sql}"
             );
+        }
+        assert_eq!(ctx.outbox.len(), 2);
+        for (m, (g, d)) in ctx
+            .outbox
+            .drain(..)
+            .zip([(None, None), (Some("g"), Some("d"))])
+        {
+            assert_eq!((m.queue_url_or_arn.as_str(), m.body.as_str()), ("q", "b"));
+            assert_eq!(m.message_group_id.as_deref(), g);
+            assert_eq!(m.message_deduplication_id.as_deref(), d);
         }
         for sql in [
             "version()",
