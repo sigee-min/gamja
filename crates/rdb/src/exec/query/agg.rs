@@ -23,6 +23,30 @@ struct GroupInput<'a> {
     rows: &'a [&'a Vec<RdbValue>],
 }
 
+#[derive(Clone, Copy)]
+enum GroupExpr<'a> {
+    Column(usize),
+    Expr(&'a Expr),
+}
+
+enum OrderKey<'a> {
+    Output(usize),
+    Expr(&'a Expr),
+}
+
+fn resolve_ordinal(clause: &str, expr: &Expr, len: usize) -> RdbResult<Option<usize>> {
+    let Expr::Literal(RdbValue::Int8(pos)) = expr else {
+        return Ok(None);
+    };
+    let idx = usize::try_from(*pos).ok().and_then(|p| p.checked_sub(1));
+    match idx.filter(|&i| i < len) {
+        Some(i) => Ok(Some(i)),
+        None => Err(RdbError::syntax(format!(
+            "{clause} position {pos} is not in select list"
+        ))),
+    }
+}
+
 pub(super) fn eval_plain_select(
     stmt: &SelectStmt,
     rel: &MaterializedRelation,
@@ -33,16 +57,18 @@ pub(super) fn eval_plain_select(
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
     let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types);
-    let order_scope = eval_order_by.then(|| {
-        OrderByScope::new(
+    let order_scope = if eval_order_by {
+        Some(OrderByScope::new(
             &stmt.order_by,
             &projection.columns,
             &rel.columns,
             None,
             params,
             region,
-        )
-    });
+        )?)
+    } else {
+        None
+    };
     let mut out_rows = Vec::with_capacity(rel.rows.len());
     let mut order_keys = Vec::with_capacity(if eval_order_by { rel.rows.len() } else { 0 });
     let mut ctx = EvalContext {
@@ -79,6 +105,68 @@ pub(super) fn eval_grouped_select(
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
+    let mut out_cols = Vec::with_capacity(stmt.projection.len());
+    let mut proj = Vec::with_capacity(stmt.projection.len());
+    for item in &stmt.projection {
+        match item {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                for (idx, ((qualifier, name), ty)) in
+                    rel.columns.iter().zip(&rel.col_types).enumerate()
+                {
+                    if let SelectItem::QualifiedWildcard(wanted) = item
+                        && !qualifier
+                            .as_deref()
+                            .is_some_and(|q| q.eq_ignore_ascii_case(wanted))
+                    {
+                        continue;
+                    }
+                    out_cols.push(RdbColumnMeta::simple(name, ty.clone(), true));
+                    proj.push(GroupExpr::Column(idx));
+                }
+            }
+            SelectItem::Expr { expr, alias } => {
+                out_cols.push(RdbColumnMeta::simple(
+                    alias
+                        .clone()
+                        .unwrap_or_else(|| super::default_expr_name(expr)),
+                    RdbColumnType::Text,
+                    true,
+                ));
+                proj.push(GroupExpr::Expr(expr));
+            }
+        }
+    }
+    let group_keys: Vec<GroupExpr<'_>> = stmt
+        .group_by
+        .iter()
+        .map(|ge| {
+            let key = match resolve_ordinal("GROUP BY", ge, proj.len())? {
+                Some(idx) => proj[idx],
+                None => GroupExpr::Expr(ge),
+            };
+            if let GroupExpr::Expr(expr) = key
+                && expr_has_agg(expr)
+            {
+                return Err(RdbError::syntax(
+                    "aggregate functions are not allowed in GROUP BY",
+                ));
+            }
+            Ok(key)
+        })
+        .collect::<RdbResult<_>>()?;
+    let order_scope = if !stmt.order_by.is_empty() {
+        Some(OrderByScope::new(
+            &stmt.order_by,
+            &out_cols,
+            &rel.columns,
+            Some(&group_keys),
+            params,
+            region,
+        )?)
+    } else {
+        None
+    };
+
     let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
     for row in &rel.rows {
         session.check_timeout()?;
@@ -86,15 +174,21 @@ pub(super) fn eval_grouped_select(
             columns: &rel.columns,
             values: row,
         };
-        let mut key = Vec::with_capacity(stmt.group_by.len());
-        for ge in &stmt.group_by {
-            let mut ctx = EvalContext {
-                session,
-                params,
-                region,
-                outbox,
+        let mut key = Vec::with_capacity(group_keys.len());
+        for ge in &group_keys {
+            let val = match ge {
+                GroupExpr::Column(col_idx) => row[*col_idx].clone(),
+                GroupExpr::Expr(expr) => {
+                    let mut ctx = EvalContext {
+                        session,
+                        params,
+                        region,
+                        outbox,
+                    };
+                    eval_expr(expr, &erow, &mut ctx)?
+                }
             };
-            key.push(eval_expr(ge, &erow, &mut ctx)?);
+            key.push(val);
         }
         if let Some((_, members)) = groups.iter_mut().find(|(k, _)| *k == key) {
             members.push(row);
@@ -106,31 +200,6 @@ pub(super) fn eval_grouped_select(
     if groups.is_empty() && stmt.group_by.is_empty() {
         groups.push((Vec::new(), Vec::new()));
     }
-
-    let mut out_cols: Vec<RdbColumnMeta> = stmt
-        .projection
-        .iter()
-        .map(|item| match item {
-            SelectItem::Expr { expr, alias } => RdbColumnMeta::simple(
-                alias
-                    .clone()
-                    .unwrap_or_else(|| super::default_expr_name(expr)),
-                RdbColumnType::Text,
-                true,
-            ),
-            _ => RdbColumnMeta::simple("?", RdbColumnType::Text, true),
-        })
-        .collect();
-    let order_scope = (!stmt.order_by.is_empty()).then(|| {
-        OrderByScope::new(
-            &stmt.order_by,
-            &out_cols,
-            &rel.columns,
-            Some(&stmt.group_by),
-            params,
-            region,
-        )
-    });
 
     let mut out_rows = Vec::new();
     let mut order_keys = Vec::with_capacity(if order_scope.is_some() {
@@ -165,24 +234,32 @@ pub(super) fn eval_grouped_select(
         {
             continue;
         }
-        let mut projected = Vec::with_capacity(stmt.projection.len());
-        for (idx, item) in stmt.projection.iter().enumerate() {
-            if let SelectItem::Expr { expr, .. } = item {
-                let val = eval_agg_expr(
+        let mut projected = Vec::with_capacity(proj.len());
+        for (idx, item) in proj.iter().enumerate() {
+            let val = match item {
+                GroupExpr::Column(col_idx) => {
+                    group_erow.values.get(*col_idx).cloned().ok_or_else(|| {
+                        RdbError::undefined_column(format!(
+                            "column \"{}\" does not exist",
+                            rel.columns[*col_idx].1
+                        ))
+                    })?
+                }
+                GroupExpr::Expr(expr) => eval_agg_expr(
                     expr,
                     &group_erow,
                     &rel.columns,
                     group_rows,
                     session,
                     &mut ctx,
-                )?;
-                if !val.is_null() {
-                    let ty = val.inferred_type();
-                    out_cols[idx].type_oid = ty.pg_type_oid();
-                    out_cols[idx].col_type = ty;
-                }
-                projected.push(val);
+                )?,
+            };
+            if !val.is_null() {
+                let ty = val.inferred_type();
+                out_cols[idx].type_oid = ty.pg_type_oid();
+                out_cols[idx].col_type = ty;
             }
+            projected.push(val);
         }
         if let Some(scope) = &order_scope {
             order_keys.push(scope.eval_keys(
@@ -360,7 +437,7 @@ fn expr_has_agg(expr: &Expr) -> bool {
 /// matching output alias. Qualified references skip output entries and bind against fallback
 /// columns (all source columns for plain queries; resolved grouping keys for grouped queries).
 struct OrderByScope<'a> {
-    order_by: &'a [OrderByItem],
+    keys: Vec<OrderKey<'a>>,
     params: &'a [RdbValue],
     region: &'a str,
     columns: Vec<(Option<String>, String)>,
@@ -373,37 +450,51 @@ impl<'a> OrderByScope<'a> {
         order_by: &'a [OrderByItem],
         out_cols: &[RdbColumnMeta],
         input_cols: &[(Option<String>, String)],
-        group_by: Option<&[Expr]>,
+        group_by: Option<&[GroupExpr<'_>]>,
         params: &'a [RdbValue],
         region: &'a str,
-    ) -> Self {
+    ) -> RdbResult<Self> {
         let output_len = out_cols.len();
-        let mut columns =
-            Vec::with_capacity(output_len + group_by.map_or(input_cols.len(), <[Expr]>::len));
+        let keys = order_by
+            .iter()
+            .map(|item| {
+                Ok(match resolve_ordinal("ORDER BY", &item.expr, output_len)? {
+                    Some(idx) => OrderKey::Output(idx),
+                    None => OrderKey::Expr(&item.expr),
+                })
+            })
+            .collect::<RdbResult<_>>()?;
+        let mut columns = Vec::with_capacity(
+            output_len + group_by.map_or(input_cols.len(), <[GroupExpr<'_>]>::len),
+        );
         columns.extend(out_cols.iter().map(|c| (None, c.name.clone())));
         let mut group_key_indices = Vec::new();
         match group_by {
             None => columns.extend(input_cols.iter().cloned()),
             Some(exprs) => {
                 for (key_idx, expr) in exprs.iter().enumerate() {
-                    if let Expr::Column { table, name } = expr
-                        && let Some(col_idx) =
+                    let col_idx = match expr {
+                        GroupExpr::Column(col_idx) => Some(*col_idx),
+                        GroupExpr::Expr(Expr::Column { table, name }) => {
                             resolve_column_index(input_cols, table.as_deref(), name)
-                    {
+                        }
+                        GroupExpr::Expr(_) => None,
+                    };
+                    if let Some(col_idx) = col_idx {
                         columns.push(input_cols[col_idx].clone());
                         group_key_indices.push(key_idx);
                     }
                 }
             }
         }
-        Self {
-            order_by,
+        Ok(Self {
+            keys,
             params,
             region,
             columns,
             group_key_indices,
             output_len,
-        }
+        })
     }
 
     fn eval_keys(
@@ -427,25 +518,30 @@ impl<'a> OrderByScope<'a> {
             columns: &self.columns,
             values: &values,
         };
-        let mut keys = Vec::with_capacity(self.order_by.len());
+        let mut keys = Vec::with_capacity(self.keys.len());
         let mut dummy_outbox = Vec::new();
-        for item in self.order_by {
-            let mut ctx = EvalContext {
-                session,
-                params: self.params,
-                region: self.region,
-                outbox: &mut dummy_outbox,
-            };
-            let val = match group {
-                Some(group) => eval_agg_expr(
-                    &item.expr,
-                    &sort_erow,
-                    group.columns,
-                    group.rows,
-                    session,
-                    &mut ctx,
-                )?,
-                None => eval_expr(&item.expr, &sort_erow, &mut ctx)?,
+        for key in &self.keys {
+            let val = match key {
+                OrderKey::Output(idx) => projected[*idx].clone(),
+                OrderKey::Expr(expr) => {
+                    let mut ctx = EvalContext {
+                        session,
+                        params: self.params,
+                        region: self.region,
+                        outbox: &mut dummy_outbox,
+                    };
+                    match group {
+                        Some(group) => eval_agg_expr(
+                            expr,
+                            &sort_erow,
+                            group.columns,
+                            group.rows,
+                            session,
+                            &mut ctx,
+                        )?,
+                        None => eval_expr(expr, &sort_erow, &mut ctx)?,
+                    }
+                }
             };
             keys.push(val);
         }
