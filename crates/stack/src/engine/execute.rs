@@ -65,7 +65,8 @@ impl<S: StackStatePort + ?Sized> ExecContext<'_, S> {
     ) -> Result<Pending, EngineError> {
         // Each apply lease is a unique acquisition. There is at most one creation per
         // logical address per acquisition, including a delete-before-create replacement.
-        let operation_id = operation_id(self.target, &self.lease(), &node.addr, &op)?;
+        let operation_id =
+            canonical_json_digest(&(self.target, self.lease().acquisition_id(), &node.addr, &op))?;
         Ok(Pending {
             addr: node.addr.clone(),
             op,
@@ -91,19 +92,19 @@ pub(crate) struct NodeExecInput<'a, S: StackStatePort + ?Sized> {
     pub(crate) detached: bool,
 }
 
-fn operation_id(
-    target: &StackTarget,
-    lease: &Lease,
-    addr: &ResourceAddr,
-    op: &PendingOp,
-) -> Result<super::Digest, EngineError> {
-    canonical_json_digest(&(target, lease.acquisition_id(), addr, op))
-}
-
 fn failed(addr: &ResourceAddr, error: impl ToString) -> FailedChange {
     FailedChange {
         addr: addr.clone(),
         error: error.to_string(),
+        access_denied: false,
+    }
+}
+
+fn driver_failed(addr: &ResourceAddr, err: super::DriverError) -> FailedChange {
+    let access_denied = matches!(err, super::DriverError::AccessDenied { .. });
+    FailedChange {
+        access_denied,
+        ..failed(addr, err)
     }
 }
 
@@ -208,7 +209,7 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
             .delete(&old.probe(node.addr.clone()), &old.id, None, &ctx)
             .await
         {
-            return Ok(Err(failed(&node.addr, err)));
+            return Ok(Err(driver_failed(&node.addr, err)));
         }
         // The former identity must not be used to resolve the forthcoming create.
         ctx.journal(JournalEntry::Removed {
@@ -235,7 +236,7 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                         source,
                     });
                 }
-                Err(err) => return Ok(Err(failed(&node.addr, err))),
+                Err(err) => return Ok(Err(driver_failed(&node.addr, err))),
             }
         }
         PendingOp::Update { id } | PendingOp::Adopt { id } => {
@@ -250,7 +251,7 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                 )
                 .await
             {
-                return Ok(Err(failed(&node.addr, err)));
+                return Ok(Err(driver_failed(&node.addr, err)));
             }
             id.clone()
         }
@@ -314,7 +315,7 @@ pub(crate) async fn execute_prune_item<S: StackStatePort + ?Sized>(
             .delete(&probe, &item.id, Some(&operation), &ctx)
             .await
         {
-            return Ok(Err(failed(&addr, err)));
+            return Ok(Err(driver_failed(&addr, err)));
         }
     }
     ctx.journal(JournalEntry::Removed { addr: addr.clone() })
@@ -342,7 +343,7 @@ pub(crate) async fn execute_retirement<S: StackStatePort + ?Sized>(
         .delete(&probe, &id, None, &ctx)
         .await
     {
-        return Ok(Err(failed(&addr, err)));
+        return Ok(Err(driver_failed(&addr, err)));
     }
     ctx.journal(JournalEntry::Retired {
         addr: addr.clone(),
