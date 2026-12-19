@@ -129,16 +129,22 @@ fn parse_msg_attrs(
     Ok(out)
 }
 
-fn parse_send_entry_obj(obj: &Map<String, Value>) -> SqsResult<SendMessageBatchEntry> {
-    Ok(SendMessageBatchEntry {
-        id: req_str(obj, "Id")?,
-        message_body: req_str(obj, "MessageBody")?,
-        delay_seconds: opt_u32(obj, "DelaySeconds")?,
-        message_attributes: parse_msg_attrs(obj, "MessageAttributes")?,
-        message_system_attributes: parse_msg_attrs(obj, "MessageSystemAttributes")?,
-        message_deduplication_id: opt_str(obj, "MessageDeduplicationId"),
-        message_group_id: opt_str(obj, "MessageGroupId"),
-    })
+fn parse_batch_entries<T>(
+    obj: &Map<String, Value>,
+    parse: impl Fn(&Map<String, Value>) -> SqsResult<T>,
+) -> SqsResult<Vec<T>> {
+    let arr = obj
+        .get("Entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| SqsError::missing_param("Missing Entries"))?;
+    arr.iter()
+        .map(|item| {
+            let eo = item
+                .as_object()
+                .ok_or_else(|| SqsError::invalid_param("Invalid batch entry"))?;
+            parse(eo)
+        })
+        .collect()
 }
 
 /// Decode an `AmazonSQS.<Op>` JSON request body into [`SqsRpcRequest`].
@@ -194,23 +200,20 @@ pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
             message_deduplication_id: opt_str(obj, "MessageDeduplicationId"),
             message_group_id: opt_str(obj, "MessageGroupId"),
         })),
-        "SendMessageBatch" => {
-            let arr = obj
-                .get("Entries")
-                .and_then(Value::as_array)
-                .ok_or_else(|| SqsError::missing_param("Missing Entries"))?;
-            let mut entries = Vec::with_capacity(arr.len());
-            for item in arr {
-                let eo = item
-                    .as_object()
-                    .ok_or_else(|| SqsError::invalid_param("Invalid batch entry"))?;
-                entries.push(parse_send_entry_obj(eo)?);
-            }
-            Ok(SqsRpcRequest::SendMessageBatch(SendMessageBatchReq {
-                queue_url: req_str(obj, "QueueUrl")?,
-                entries,
-            }))
-        }
+        "SendMessageBatch" => Ok(SqsRpcRequest::SendMessageBatch(SendMessageBatchReq {
+            queue_url: req_str(obj, "QueueUrl")?,
+            entries: parse_batch_entries(obj, |eo| {
+                Ok(SendMessageBatchEntry {
+                    id: req_str(eo, "Id")?,
+                    message_body: req_str(eo, "MessageBody")?,
+                    delay_seconds: opt_u32(eo, "DelaySeconds")?,
+                    message_attributes: parse_msg_attrs(eo, "MessageAttributes")?,
+                    message_system_attributes: parse_msg_attrs(eo, "MessageSystemAttributes")?,
+                    message_deduplication_id: opt_str(eo, "MessageDeduplicationId"),
+                    message_group_id: opt_str(eo, "MessageGroupId"),
+                })
+            })?,
+        })),
         "ReceiveMessage" => {
             let mut attribute_names = str_list(obj, "AttributeNames");
             attribute_names.extend(str_list(obj, "MessageSystemAttributeNames"));
@@ -229,26 +232,15 @@ pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
             queue_url: req_str(obj, "QueueUrl")?,
             receipt_handle: req_str(obj, "ReceiptHandle")?,
         })),
-        "DeleteMessageBatch" => {
-            let arr = obj
-                .get("Entries")
-                .and_then(Value::as_array)
-                .ok_or_else(|| SqsError::missing_param("Missing Entries"))?;
-            let mut entries = Vec::with_capacity(arr.len());
-            for item in arr {
-                let eo = item
-                    .as_object()
-                    .ok_or_else(|| SqsError::invalid_param("Invalid batch entry"))?;
-                entries.push(DeleteMessageBatchEntry {
+        "DeleteMessageBatch" => Ok(SqsRpcRequest::DeleteMessageBatch(DeleteMessageBatchReq {
+            queue_url: req_str(obj, "QueueUrl")?,
+            entries: parse_batch_entries(obj, |eo| {
+                Ok(DeleteMessageBatchEntry {
                     id: req_str(eo, "Id")?,
                     receipt_handle: req_str(eo, "ReceiptHandle")?,
-                });
-            }
-            Ok(SqsRpcRequest::DeleteMessageBatch(DeleteMessageBatchReq {
-                queue_url: req_str(obj, "QueueUrl")?,
-                entries,
-            }))
-        }
+                })
+            })?,
+        })),
         "ChangeMessageVisibility" => Ok(SqsRpcRequest::ChangeMessageVisibility(
             ChangeMessageVisibilityReq {
                 execution: None,
@@ -258,30 +250,19 @@ pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
                     .ok_or_else(|| SqsError::missing_param("Missing VisibilityTimeout"))?,
             },
         )),
-        "ChangeMessageVisibilityBatch" => {
-            let arr = obj
-                .get("Entries")
-                .and_then(Value::as_array)
-                .ok_or_else(|| SqsError::missing_param("Missing Entries"))?;
-            let mut entries = Vec::with_capacity(arr.len());
-            for item in arr {
-                let eo = item
-                    .as_object()
-                    .ok_or_else(|| SqsError::invalid_param("Invalid batch entry"))?;
-                entries.push(ChangeMessageVisibilityBatchEntry {
-                    id: req_str(eo, "Id")?,
-                    receipt_handle: req_str(eo, "ReceiptHandle")?,
-                    visibility_timeout: opt_u32(eo, "VisibilityTimeout")?
-                        .ok_or_else(|| SqsError::missing_param("Missing VisibilityTimeout"))?,
-                });
-            }
-            Ok(SqsRpcRequest::ChangeMessageVisibilityBatch(
-                ChangeMessageVisibilityBatchReq {
-                    queue_url: req_str(obj, "QueueUrl")?,
-                    entries,
-                },
-            ))
-        }
+        "ChangeMessageVisibilityBatch" => Ok(SqsRpcRequest::ChangeMessageVisibilityBatch(
+            ChangeMessageVisibilityBatchReq {
+                queue_url: req_str(obj, "QueueUrl")?,
+                entries: parse_batch_entries(obj, |eo| {
+                    Ok(ChangeMessageVisibilityBatchEntry {
+                        id: req_str(eo, "Id")?,
+                        receipt_handle: req_str(eo, "ReceiptHandle")?,
+                        visibility_timeout: opt_u32(eo, "VisibilityTimeout")?
+                            .ok_or_else(|| SqsError::missing_param("Missing VisibilityTimeout"))?,
+                    })
+                })?,
+            },
+        )),
         "AddPermission" => Ok(SqsRpcRequest::AddPermission(AddPermissionReq {
             queue_url: req_str(obj, "QueueUrl")?,
             label: req_str(obj, "Label")?,
@@ -351,14 +332,44 @@ fn encode_batch_errors(failed: &[BatchResultErrorEntry]) -> Value {
     )
 }
 
+fn insert_opt<T: serde::Serialize>(m: &mut Map<String, Value>, key: &str, val: Option<&T>) {
+    if let Some(v) = val {
+        m.insert(key.into(), json!(v));
+    }
+}
+
+fn encode_send_fields(
+    id: Option<&str>,
+    message_id: &str,
+    md5_body: &str,
+    md5_attrs: Option<&String>,
+    md5_sys: Option<&String>,
+    seq: Option<&String>,
+) -> Value {
+    let mut m = Map::new();
+    insert_opt(&mut m, "Id", id.as_ref());
+    m.insert("MessageId".into(), json!(message_id));
+    m.insert("MD5OfMessageBody".into(), json!(md5_body));
+    insert_opt(&mut m, "MD5OfMessageAttributes", md5_attrs);
+    insert_opt(&mut m, "MD5OfMessageSystemAttributes", md5_sys);
+    insert_opt(&mut m, "SequenceNumber", seq);
+    Value::Object(m)
+}
+
+fn encode_batch_ids(
+    ids: impl Iterator<Item = impl serde::Serialize>,
+    failed: &[BatchResultErrorEntry],
+) -> Value {
+    let ok: Vec<Value> = ids.map(|id| json!({ "Id": id })).collect();
+    json!({ "Successful": ok, "Failed": encode_batch_errors(failed) })
+}
+
 /// Encode [`SqsRpcResponse`] into AWS SQS `awsJson1_0` PascalCase JSON payload bytes.
 pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> io::Result<()> {
     let val = match resp {
-        SqsRpcResponse::Ack => json!({}),
-        SqsRpcResponse::CreateQueue(CreateQueueResp { queue_url, .. }) => {
-            json!({ "QueueUrl": queue_url })
-        }
-        SqsRpcResponse::GetQueueUrl(GetQueueUrlResp { queue_url }) => {
+        SqsRpcResponse::Ack | SqsRpcResponse::SqsErr(_) => json!({}),
+        SqsRpcResponse::CreateQueue(CreateQueueResp { queue_url, .. })
+        | SqsRpcResponse::GetQueueUrl(GetQueueUrlResp { queue_url }) => {
             json!({ "QueueUrl": queue_url })
         }
         SqsRpcResponse::GetQueueAttributes(GetQueueAttributesResp {
@@ -366,7 +377,7 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
             generation,
             revision,
         }) => {
-            json!({ "Attributes": attributes, "GamjaGeneration":generation,"GamjaRevision":revision })
+            json!({ "Attributes": attributes, "GamjaGeneration": generation, "GamjaRevision": revision })
         }
         SqsRpcResponse::ListQueues(ListQueuesResp {
             queue_urls,
@@ -376,9 +387,7 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
             if !queue_urls.is_empty() {
                 m.insert("QueueUrls".into(), json!(queue_urls));
             }
-            if let Some(t) = next_token {
-                m.insert("NextToken".into(), json!(t));
-            }
+            insert_opt(&mut m, "NextToken", next_token.as_ref());
             Value::Object(m)
         }
         SqsRpcResponse::SendMessage(SendMessageResp {
@@ -387,39 +396,26 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
             md5_of_message_attributes,
             md5_of_message_system_attributes,
             sequence_number,
-        }) => {
-            let mut m = Map::new();
-            m.insert("MessageId".into(), json!(message_id));
-            m.insert("MD5OfMessageBody".into(), json!(md5_of_message_body));
-            if let Some(a) = md5_of_message_attributes {
-                m.insert("MD5OfMessageAttributes".into(), json!(a));
-            }
-            if let Some(s) = md5_of_message_system_attributes {
-                m.insert("MD5OfMessageSystemAttributes".into(), json!(s));
-            }
-            if let Some(seq) = sequence_number {
-                m.insert("SequenceNumber".into(), json!(seq));
-            }
-            Value::Object(m)
-        }
+        }) => encode_send_fields(
+            None,
+            message_id,
+            md5_of_message_body,
+            md5_of_message_attributes.as_ref(),
+            md5_of_message_system_attributes.as_ref(),
+            sequence_number.as_ref(),
+        ),
         SqsRpcResponse::SendMessageBatch(SendMessageBatchResp { successful, failed }) => {
             let ok: Vec<Value> = successful
                 .iter()
                 .map(|e| {
-                    let mut m = Map::new();
-                    m.insert("Id".into(), json!(e.id));
-                    m.insert("MessageId".into(), json!(e.message_id));
-                    m.insert("MD5OfMessageBody".into(), json!(e.md5_of_message_body));
-                    if let Some(ref a) = e.md5_of_message_attributes {
-                        m.insert("MD5OfMessageAttributes".into(), json!(a));
-                    }
-                    if let Some(ref s) = e.md5_of_message_system_attributes {
-                        m.insert("MD5OfMessageSystemAttributes".into(), json!(s));
-                    }
-                    if let Some(ref seq) = e.sequence_number {
-                        m.insert("SequenceNumber".into(), json!(seq));
-                    }
-                    Value::Object(m)
+                    encode_send_fields(
+                        Some(&e.id),
+                        &e.message_id,
+                        &e.md5_of_message_body,
+                        e.md5_of_message_attributes.as_ref(),
+                        e.md5_of_message_system_attributes.as_ref(),
+                        e.sequence_number.as_ref(),
+                    )
                 })
                 .collect();
             json!({ "Successful": ok, "Failed": encode_batch_errors(failed) })
@@ -428,16 +424,12 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
             return serde_json::to_writer(out, &receive::Messages { messages }).map_err(Into::into);
         }
         SqsRpcResponse::DeleteMessageBatch(DeleteMessageBatchResp { successful, failed }) => {
-            let ok: Vec<Value> = successful.iter().map(|e| json!({ "Id": e.id })).collect();
-            json!({ "Successful": ok, "Failed": encode_batch_errors(failed) })
+            encode_batch_ids(successful.iter().map(|e| &e.id), failed)
         }
         SqsRpcResponse::ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchResp {
             successful,
             failed,
-        }) => {
-            let ok: Vec<Value> = successful.iter().map(|e| json!({ "Id": e.id })).collect();
-            json!({ "Successful": ok, "Failed": encode_batch_errors(failed) })
-        }
+        }) => encode_batch_ids(successful.iter().map(|e| &e.id), failed),
         SqsRpcResponse::ListQueueTags(ListQueueTagsResp { tags }) => json!({ "Tags": tags }),
         SqsRpcResponse::ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesResp {
             queue_urls,
@@ -445,9 +437,7 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
         }) => {
             let mut m = Map::new();
             m.insert("queueUrls".into(), json!(queue_urls));
-            if let Some(t) = next_token {
-                m.insert("NextToken".into(), json!(t));
-            }
+            insert_opt(&mut m, "NextToken", next_token.as_ref());
             Value::Object(m)
         }
         SqsRpcResponse::StartMessageMoveTask(StartMessageMoveTaskResp { task_handle }) => {
@@ -463,27 +453,25 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
                 .iter()
                 .map(|r| {
                     let mut m = Map::new();
-                    if let Some(ref h) = r.task_handle {
-                        m.insert("TaskHandle".into(), json!(h));
-                    }
+                    insert_opt(&mut m, "TaskHandle", r.task_handle.as_ref());
                     m.insert("Status".into(), json!(r.status));
                     m.insert("SourceArn".into(), json!(r.source_arn));
-                    if let Some(ref d) = r.destination_arn {
-                        m.insert("DestinationArn".into(), json!(d));
-                    }
-                    if let Some(rate) = r.max_number_of_messages_per_second {
-                        m.insert("MaxNumberOfMessagesPerSecond".into(), json!(rate));
-                    }
+                    insert_opt(&mut m, "DestinationArn", r.destination_arn.as_ref());
+                    insert_opt(
+                        &mut m,
+                        "MaxNumberOfMessagesPerSecond",
+                        r.max_number_of_messages_per_second.as_ref(),
+                    );
                     m.insert(
                         "ApproximateNumberOfMessagesMoved".into(),
                         json!(r.approximate_number_of_messages_moved),
                     );
-                    if let Some(tot) = r.approximate_number_of_messages_to_move {
-                        m.insert("ApproximateNumberOfMessagesToMove".into(), json!(tot));
-                    }
-                    if let Some(ref fr) = r.failure_reason {
-                        m.insert("FailureReason".into(), json!(fr));
-                    }
+                    insert_opt(
+                        &mut m,
+                        "ApproximateNumberOfMessagesToMove",
+                        r.approximate_number_of_messages_to_move.as_ref(),
+                    );
+                    insert_opt(&mut m, "FailureReason", r.failure_reason.as_ref());
                     m.insert("StartedTimestamp".into(), json!(r.started_timestamp));
                     Value::Object(m)
                 })
@@ -499,7 +487,6 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
             ));
         }
         SqsRpcResponse::GetQueueAuthzInfo(info) => json!(info),
-        SqsRpcResponse::SqsErr(_) => json!({}),
     };
     serde_json::to_writer(out, &val).map_err(Into::into)
 }

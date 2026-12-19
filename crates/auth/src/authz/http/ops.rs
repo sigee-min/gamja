@@ -504,6 +504,39 @@ pub(crate) fn build_session_principal(
     })
 }
 
+fn explain_role_principal(
+    arn: String,
+    namespace: String,
+    role_name: String,
+    session_name: String,
+    auth_method: AuthMethod,
+    tags: BTreeMap<String, String>,
+    claims: BTreeMap<String, Vec<String>>,
+) -> Result<Principal> {
+    Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn,
+        namespace,
+        userid: format!("{role_name}:{session_name}"),
+        role_name: Some(role_name),
+        role_session_name: Some(session_name),
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags,
+        transitive_tag_keys: Vec::new(),
+        claims,
+        auth_method,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+}
+
 /// Build a target [`Principal`] for `Authorizer::explain` from role/assumed-role ARN, tags, and claims.
 pub fn resolve_explain_principal(
     caller: Option<&Principal>,
@@ -517,57 +550,30 @@ pub fn resolve_explain_principal(
         if let Some(p) = caller {
             return Ok(p.clone());
         }
-        return Principal::authenticated(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::RoleSession,
-            arn: "arn:gamja:sts::root:assumed-role/Administrator/local-admin".to_owned(),
-            namespace: "root".to_owned(),
-            userid: "Administrator:local-admin".to_owned(),
-            role_name: Some("Administrator".to_owned()),
-            role_session_name: Some("local-admin".to_owned()),
-            source_identity: None,
-            issuer: None,
-            sub: None,
-            aud: Vec::new(),
+        return explain_role_principal(
+            "arn:gamja:sts::root:assumed-role/Administrator/local-admin".to_owned(),
+            "root".to_owned(),
+            "Administrator".to_owned(),
+            "local-admin".to_owned(),
+            AuthMethod::OidcCookie,
             tags,
-            transitive_tag_keys: Vec::new(),
             claims,
-            auth_method: AuthMethod::OidcCookie,
-            expires_at: None,
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: None,
-            service_account_id: None,
-            peer_node_id: None,
-        });
+        );
     };
     if arn_str == "anonymous" {
         return Ok(Principal::anonymous());
     }
     if let Ok((ns, role_name)) = canonical_role_key(arn_str) {
         let sess = session_name.unwrap_or("explain-session");
-        let assumed_arn = format_assumed_role_user_arn(arn_str, sess)?;
-        return Principal::authenticated(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::RoleSession,
-            arn: assumed_arn,
-            namespace: ns,
-            userid: format!("{role_name}:{sess}"),
-            role_name: Some(role_name),
-            role_session_name: Some(sess.to_owned()),
-            source_identity: None,
-            issuer: None,
-            sub: None,
-            aud: Vec::new(),
+        return explain_role_principal(
+            format_assumed_role_user_arn(arn_str, sess)?,
+            ns,
+            role_name,
+            sess.to_owned(),
+            AuthMethod::SigV4,
             tags,
-            transitive_tag_keys: Vec::new(),
             claims,
-            auth_method: AuthMethod::SigV4,
-            expires_at: None,
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: None,
-            service_account_id: None,
-            peer_node_id: None,
-        });
+        );
     }
     let parsed = parse_arn(arn_str)?;
     if parsed.service == "sts"
@@ -576,28 +582,15 @@ pub fn resolve_explain_principal(
         let (role_name, sess) = tail
             .split_once('/')
             .ok_or_else(|| Error::InvalidArgument("invalid assumed-role ARN".into()))?;
-        return Principal::authenticated(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::RoleSession,
-            arn: arn_str.to_owned(),
-            namespace: parsed.namespace,
-            userid: format!("{role_name}:{sess}"),
-            role_name: Some(role_name.to_owned()),
-            role_session_name: Some(sess.to_owned()),
-            source_identity: None,
-            issuer: None,
-            sub: None,
-            aud: Vec::new(),
+        return explain_role_principal(
+            arn_str.to_owned(),
+            parsed.namespace,
+            role_name.to_owned(),
+            sess.to_owned(),
+            AuthMethod::SigV4,
             tags,
-            transitive_tag_keys: Vec::new(),
             claims,
-            auth_method: AuthMethod::SigV4,
-            expires_at: None,
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: None,
-            service_account_id: None,
-            peer_node_id: None,
-        });
+        );
     }
     Err(Error::InvalidArgument(
         "explain requires role_arn, assumed-role ARN, or 'anonymous'".into(),

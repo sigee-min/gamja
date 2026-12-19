@@ -83,126 +83,109 @@ impl PolicyUpdates {
     }
 }
 
-pub(super) fn parse_common_flags(args: &[OsString]) -> Result<bool> {
+fn parse_shield_flags(
+    args: &[OsString],
+    mut on_flag: impl FnMut(&str, &mut ArgCursor<'_>) -> Result<()>,
+) -> Result<bool> {
     let mut json_flag = false;
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         if flag == "--json" {
             json_flag = true;
         } else {
-            return Err(Error::InvalidArgument(SHIELD_USAGE.into()));
+            on_flag(flag, &mut cursor)?;
         }
     }
     Ok(json_flag)
 }
 
-pub(super) fn parse_policy_args(args: &[OsString]) -> Result<(bool, PolicyUpdates)> {
-    let mut json_flag = false;
-    let mut updates = PolicyUpdates::default();
+fn next_bool(cursor: &mut ArgCursor<'_>, err: &'static str) -> Result<bool> {
+    model::env::parse_bool(cursor.next_str(err)?).ok_or(Error::InvalidArgument(err.into()))
+}
 
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+pub(super) fn parse_common_flags(args: &[OsString]) -> Result<bool> {
+    parse_shield_flags(args, |_, _| {
+        Err(Error::InvalidArgument(SHIELD_USAGE.into()))
+    })
+}
+
+pub(super) fn parse_policy_args(args: &[OsString]) -> Result<(bool, PolicyUpdates)> {
+    let mut u = PolicyUpdates::default();
+    let json_flag = parse_shield_flags(args, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--enabled" => {
-                let raw = cursor.next_str("--enabled requires true or false")?;
-                updates.enabled = Some(parse_bool_flag(raw, "--enabled requires true or false")?);
-            }
+            "--enabled" => u.enabled = Some(next_bool(c, "--enabled requires true or false")?),
             "--ratio-floor" => {
-                updates.compression_ratio_floor =
-                    Some(cursor.next_num("--ratio-floor requires a float")?);
+                u.compression_ratio_floor = Some(c.next_num("--ratio-floor requires a float")?);
             }
-            "--min-ops" => {
-                updates.min_burst_ops = Some(cursor.next_num("--min-ops requires a u32")?);
-            }
-            "--min-bytes" => {
-                updates.min_burst_bytes = Some(cursor.next_num("--min-bytes requires a u64")?);
-            }
-            "--window-secs" => {
-                updates.window_secs = Some(cursor.next_num("--window-secs requires seconds")?);
-            }
+            "--min-ops" => u.min_burst_ops = Some(c.next_num("--min-ops requires a u32")?),
+            "--min-bytes" => u.min_burst_bytes = Some(c.next_num("--min-bytes requires a u64")?),
+            "--window-secs" => u.window_secs = Some(c.next_num("--window-secs requires seconds")?),
             "--auto-worm" => {
-                let raw = cursor.next_str("--auto-worm requires true or false")?;
-                updates.auto_worm_freeze =
-                    Some(parse_bool_flag(raw, "--auto-worm requires true or false")?);
+                u.auto_worm_freeze = Some(next_bool(c, "--auto-worm requires true or false")?);
             }
             "--auto-quarantine" => {
-                let raw = cursor.next_str("--auto-quarantine requires true or false")?;
-                updates.auto_quarantine_principal = Some(parse_bool_flag(
-                    raw,
-                    "--auto-quarantine requires true or false",
-                )?);
+                u.auto_quarantine_principal =
+                    Some(next_bool(c, "--auto-quarantine requires true or false")?);
             }
             "--retain-secs" => {
-                updates.worm_retain_secs = Some(cursor.next_num("--retain-secs requires seconds")?);
+                u.worm_retain_secs = Some(c.next_num("--retain-secs requires seconds")?);
             }
             "--exempt-principals" => {
-                updates.exempt_principals_replace = Some(
-                    cursor.next_string("--exempt-principals requires a comma-separated list")?,
-                );
+                u.exempt_principals_replace =
+                    Some(c.next_string("--exempt-principals requires a comma-separated list")?);
             }
             "--add-exempt-principal" => {
-                updates
-                    .exempt_principals_add
-                    .push(cursor.next_string("--add-exempt-principal requires a principal_id")?);
+                u.exempt_principals_add
+                    .push(c.next_string("--add-exempt-principal requires a principal_id")?);
             }
             "--remove-exempt-principal" => {
-                updates
-                    .exempt_principals_remove
-                    .push(cursor.next_string("--remove-exempt-principal requires a principal_id")?);
+                u.exempt_principals_remove
+                    .push(c.next_string("--remove-exempt-principal requires a principal_id")?);
             }
             "--exempt-buckets" => {
-                updates.exempt_buckets_replace =
-                    Some(cursor.next_string("--exempt-buckets requires a comma-separated list")?);
+                u.exempt_buckets_replace =
+                    Some(c.next_string("--exempt-buckets requires a comma-separated list")?);
             }
             "--add-exempt-bucket" => {
-                updates
-                    .exempt_buckets_add
-                    .push(cursor.next_string("--add-exempt-bucket requires a bucket name")?);
+                u.exempt_buckets_add
+                    .push(c.next_string("--add-exempt-bucket requires a bucket name")?);
             }
             "--remove-exempt-bucket" => {
-                updates
-                    .exempt_buckets_remove
-                    .push(cursor.next_string("--remove-exempt-bucket requires a bucket name")?);
+                u.exempt_buckets_remove
+                    .push(c.next_string("--remove-exempt-bucket requires a bucket name")?);
             }
             _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
-    }
-
-    Ok((json_flag, updates))
+        Ok(())
+    })?;
+    Ok((json_flag, u))
 }
 
 pub(super) fn parse_quarantine_args(
     conn: &ConnectionFlags,
     args: &[OsString],
 ) -> Result<(bool, QuarantineRequest)> {
-    let mut json_flag = false;
-    let mut principal_id: Option<String> = None;
-    let mut reason: Option<String> = None;
-    let mut incident_id: Option<String> = None;
-    let mut worm_lock_id: Option<String> = None;
-
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let (mut principal_id, mut reason, mut incident_id, mut worm_lock_id) =
+        (None, None, None, None);
+    let json_flag = parse_shield_flags(args, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
             "--principal" => {
-                principal_id = Some(cursor.next_string("--principal requires a principal_id")?);
+                principal_id = Some(c.next_string("--principal requires a principal_id")?)
             }
-            "--reason" => reason = Some(cursor.next_string("--reason requires a reason")?),
+            "--reason" => reason = Some(c.next_string("--reason requires a reason")?),
             "--incident" => {
-                incident_id = Some(cursor.next_string("--incident requires an incident_id")?);
+                incident_id = Some(c.next_string("--incident requires an incident_id")?)
             }
             "--worm-lock-id" => {
-                worm_lock_id = Some(cursor.next_string("--worm-lock-id requires a lock_id")?);
+                worm_lock_id = Some(c.next_string("--worm-lock-id requires a lock_id")?)
             }
             other if !other.starts_with('-') && principal_id.is_none() => {
                 principal_id = Some(other.to_owned());
             }
             _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
-    }
-
+        Ok(())
+    })?;
     let req = QuarantineRequest {
         target: QuarantineTarget {
             principal_id: principal_id.ok_or(Error::InvalidArgument(
@@ -219,29 +202,26 @@ pub(super) fn parse_quarantine_args(
 }
 
 pub(super) fn parse_unquarantine_args(args: &[OsString]) -> Result<(bool, String)> {
-    let mut json_flag = false;
     let mut principal_id: Option<String> = None;
-
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let json_flag = parse_shield_flags(args, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
             "--principal" => {
-                principal_id = Some(cursor.next_string("--principal requires a principal_id")?);
+                principal_id = Some(c.next_string("--principal requires a principal_id")?)
             }
             other if !other.starts_with('-') && principal_id.is_none() => {
                 principal_id = Some(other.to_owned());
             }
             _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
-    }
+        Ok(())
+    })?;
     let principal_id = principal_id.ok_or(Error::InvalidArgument(
         "shield unquarantine requires <principal_id>".into(),
     ))?;
-    let req = UnquarantineRequest {
+    UnquarantineRequest {
         principal_id: principal_id.clone(),
-    };
-    req.validate()?;
+    }
+    .validate()?;
     Ok((json_flag, principal_id))
 }
 
@@ -249,34 +229,24 @@ pub(super) fn parse_worm_seal_args(
     conn: &ConnectionFlags,
     args: &[OsString],
 ) -> Result<(bool, SealWormRequest)> {
-    let mut json_flag = false;
-    let mut lock_id: Option<String> = None;
-    let mut scope: Option<String> = None;
-    let mut snapshot_id: Option<String> = None;
-    let mut generation: u64 = 1;
-    let mut retain_secs: u64 = 86_400;
-    let mut principal_id: Option<String> = None;
-    let mut reason: Option<String> = None;
-
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let (mut lock_id, mut scope, mut snapshot_id, mut principal_id, mut reason) =
+        (None, None, None, None, None);
+    let (mut generation, mut retain_secs) = (1u64, 86_400u64);
+    let json_flag = parse_shield_flags(args, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--lock-id" => lock_id = Some(cursor.next_string("--lock-id requires a lock_id")?),
-            "--scope" => scope = Some(cursor.next_string("--scope requires a scope")?),
-            "--snapshot-id" => {
-                snapshot_id = Some(cursor.next_string("--snapshot-id requires an id")?);
-            }
-            "--generation" => generation = cursor.next_num("--generation requires a u64")?,
-            "--retain-secs" => retain_secs = cursor.next_num("--retain-secs requires seconds")?,
+            "--lock-id" => lock_id = Some(c.next_string("--lock-id requires a lock_id")?),
+            "--scope" => scope = Some(c.next_string("--scope requires a scope")?),
+            "--snapshot-id" => snapshot_id = Some(c.next_string("--snapshot-id requires an id")?),
+            "--generation" => generation = c.next_num("--generation requires a u64")?,
+            "--retain-secs" => retain_secs = c.next_num("--retain-secs requires seconds")?,
             "--principal" => {
-                principal_id = Some(cursor.next_string("--principal requires a principal_id")?);
+                principal_id = Some(c.next_string("--principal requires a principal_id")?)
             }
-            "--reason" => reason = Some(cursor.next_string("--reason requires a reason")?),
+            "--reason" => reason = Some(c.next_string("--reason requires a reason")?),
             _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
-    }
-
+        Ok(())
+    })?;
     let ts = now_ms();
     let req = SealWormRequest {
         lock_id,
@@ -300,28 +270,21 @@ pub(super) fn parse_worm_seal_args(
 }
 
 pub(super) fn parse_worm_restore_args(args: &[OsString]) -> Result<(bool, RestoreWormRequest)> {
-    let mut json_flag = false;
-    let mut lock_id: Option<String> = None;
-    let mut target_scope: Option<String> = None;
-    let mut target_generation: Option<u64> = None;
-    let mut reason: Option<String> = None;
-
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let (mut lock_id, mut target_scope, mut target_generation, mut reason) =
+        (None, None, None, None);
+    let json_flag = parse_shield_flags(args, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--lock-id" => lock_id = Some(cursor.next_string("--lock-id requires a lock_id")?),
-            "--scope" => target_scope = Some(cursor.next_string("--scope requires a scope")?),
-            "--generation" => {
-                target_generation = Some(cursor.next_num("--generation requires a u64")?);
-            }
-            "--reason" => reason = Some(cursor.next_string("--reason requires a reason")?),
+            "--lock-id" => lock_id = Some(c.next_string("--lock-id requires a lock_id")?),
+            "--scope" => target_scope = Some(c.next_string("--scope requires a scope")?),
+            "--generation" => target_generation = Some(c.next_num("--generation requires a u64")?),
+            "--reason" => reason = Some(c.next_string("--reason requires a reason")?),
             other if !other.starts_with('-') && lock_id.is_none() => {
                 lock_id = Some(other.to_owned());
             }
             _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
-    }
+        Ok(())
+    })?;
     let req = RestoreWormRequest {
         lock_id: lock_id.ok_or(Error::InvalidArgument(
             "shield worm-restore requires <lock_id>".into(),
@@ -332,10 +295,6 @@ pub(super) fn parse_worm_restore_args(args: &[OsString]) -> Result<(bool, Restor
     };
     req.validate()?;
     Ok((json_flag, req))
-}
-
-fn parse_bool_flag(raw: &str, err: &'static str) -> Result<bool> {
-    model::env::parse_bool(raw).ok_or(Error::InvalidArgument(err.into()))
 }
 
 fn parse_csv_list(raw: &str) -> Vec<String> {

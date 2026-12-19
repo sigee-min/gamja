@@ -298,64 +298,53 @@ pub(super) fn decode_item<T: DeserializeOwned>(item: &Item) -> S3Result<Loaded<T
     Ok(Loaded { value, rev })
 }
 
-pub(super) fn load_upload_raw(
+fn load_item<T: DeserializeOwned>(
     state: &crate::server::State,
-    id: &str,
-) -> S3Result<Option<Loaded<Upload>>> {
+    table_id: TableId,
+    key: TableKey,
+) -> S3Result<Option<Loaded<T>>> {
     let resp = state
         .s3_tables
         .client
         .tables()
         .get_item(&GetItemReq {
-            table_id: state.s3_tables.uploads,
-            key: upload_table_key(id),
+            table_id,
+            key,
             consistent_read: true,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
         })
         .map_err(error)?;
-    resp.item.as_ref().map(decode_item::<Upload>).transpose()
+    resp.item.as_ref().map(decode_item::<T>).transpose()
+}
+
+pub(super) fn load_upload_raw(
+    state: &crate::server::State,
+    id: &str,
+) -> S3Result<Option<Loaded<Upload>>> {
+    load_item(state, state.s3_tables.uploads, upload_table_key(id))
 }
 
 pub(super) fn load_intent(
     state: &crate::server::State,
     record_key: &str,
 ) -> S3Result<Option<Loaded<Intent>>> {
-    let resp = state
-        .s3_tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: state.s3_tables.multipart,
-            key: multipart_key(MP_PK_INTENT, record_key),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(error)?;
-    resp.item.as_ref().map(decode_item::<Intent>).transpose()
+    load_item(
+        state,
+        state.s3_tables.multipart,
+        multipart_key(MP_PK_INTENT, record_key),
+    )
 }
 
 pub(super) fn load_charge_reservation(
     state: &crate::server::State,
     id: &str,
 ) -> S3Result<Option<Loaded<ChargeReservation>>> {
-    let resp = state
-        .s3_tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: state.s3_tables.multipart,
-            key: multipart_key(MP_PK_CHARGE, id),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(error)?;
-    resp.item
-        .as_ref()
-        .map(decode_item::<ChargeReservation>)
-        .transpose()
+    load_item(
+        state,
+        state.s3_tables.multipart,
+        multipart_key(MP_PK_CHARGE, id),
+    )
 }
 
 pub(super) fn query_table(
@@ -646,22 +635,11 @@ pub(super) fn load_part_by_number(
     upload_id: &str,
     number: i32,
 ) -> S3Result<Option<Loaded<PartRecord>>> {
-    let resp = state
-        .s3_tables
-        .client
-        .tables()
-        .get_item(&GetItemReq {
-            table_id: state.s3_tables.parts,
-            key: part_table_key(upload_id, number),
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })
-        .map_err(error)?;
-    resp.item
-        .as_ref()
-        .map(decode_item::<PartRecord>)
-        .transpose()
+    load_item(
+        state,
+        state.s3_tables.parts,
+        part_table_key(upload_id, number),
+    )
 }
 
 pub(super) fn load_part(
