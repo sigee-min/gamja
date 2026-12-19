@@ -623,6 +623,115 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         let sel = "SELECT id FROM \"x FROM STDIN\" ORDER BY id";
         assert_eq!(copy_wire(&mut wire, ext, sel, None, false).await.3, n);
     }
+
+    // 11. COPY IN ignores interleaved Flush/Sync and aborts on unexpected frontend messages.
+    let ok_in = timeout(Duration::from_secs(5), async {
+        let in_sql = "COPY \"x FROM STDIN\" (id, label) FROM STDIN";
+        wire.write_frame(b'P', &[b"s_ok\0", in_sql.as_bytes(), b"\0\0\0"].concat())
+            .await;
+        wire.write_frame(b'B', b"p_ok\0s_ok\0\0\0\0\0\0\0").await;
+        wire.write_frame(b'E', b"p_ok\0\0\0\0\0").await;
+        wire.write_frame(b'H', &[]).await;
+        while wire.read_frame().await.0 != b'G' {}
+        wire.write_frame(b'd', b"3\tgamma\n").await;
+        wire.write_frame(b'H', &[]).await;
+        wire.write_frame(b'S', &[]).await;
+        wire.write_frame(b'd', b"4\tdelta\n").await;
+        wire.write_frame(b'c', &[]).await;
+        wire.write_frame(b'C', b"Ss_ok\0").await;
+        wire.write_frame(b'S', &[]).await;
+        let (mut err, mut tags, mut saw_close) = (None, vec![], false);
+        loop {
+            match wire.read_frame().await {
+                (b'C', b) => tags.push(String::from_utf8(b[..b.len() - 1].to_vec()).unwrap()),
+                (b'3', _) => saw_close = true,
+                (b'E', b) => err = Some(parse_error_fields(&b).0),
+                (b'Z', b) => break (err, tags, saw_close, b),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("COPY IN Flush/Sync positive control timeout");
+    assert_eq!(ok_in, (None, vec!["COPY 2".into()], true, vec![b'I']));
+
+    let ext_abort = timeout(Duration::from_secs(5), async {
+        let in_sql = "COPY \"x FROM STDIN\" (id, label) FROM STDIN";
+        wire.write_frame(b'P', &[b"s_ab\0", in_sql.as_bytes(), b"\0\0\0"].concat())
+            .await;
+        wire.write_frame(b'B', b"p_ab\0s_ab\0\0\0\0\0\0\0").await;
+        wire.write_frame(b'E', b"p_ab\0\0\0\0\0").await;
+        wire.write_frame(b'H', &[]).await;
+        while wire.read_frame().await.0 != b'G' {}
+        wire.write_frame(b'd', b"5\taborted-ext\n").await;
+        wire.write_frame(b'C', b"Ss_ab\0").await;
+        wire.write_frame(b'c', &[]).await;
+        wire.write_frame(b'S', &[]).await;
+        let (mut err, mut tags, mut saw_close) = (None, vec![], false);
+        loop {
+            match wire.read_frame().await {
+                (b'C', b) => tags.push(String::from_utf8(b[..b.len() - 1].to_vec()).unwrap()),
+                (b'3', _) => saw_close = true,
+                (b'E', b) => err = Some(parse_error_fields(&b).0),
+                (b'Z', b) => break (err, tags, saw_close, b),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("extended COPY IN abort timeout");
+    assert_eq!(ext_abort, (Some("42601".into()), vec![], false, vec![b'I']));
+
+    // Unexpected Close must not have been queued or executed.
+    let desc_after_abort = timeout(Duration::from_secs(5), async {
+        wire.write_frame(b'D', b"Ss_ab\0").await;
+        wire.write_frame(b'C', b"Ss_ab\0").await;
+        wire.write_frame(b'S', &[]).await;
+        let (mut err, mut saw_param_desc, mut saw_close) = (None, false, false);
+        loop {
+            match wire.read_frame().await {
+                (b't', _) => saw_param_desc = true,
+                (b'3', _) => saw_close = true,
+                (b'E', b) => err = Some(parse_error_fields(&b).0),
+                (b'Z', b) => break (err, saw_param_desc, saw_close, b),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("Describe after aborted COPY IN timeout");
+    assert_eq!(desc_after_abort, (None, true, true, vec![b'I']));
+
+    let simple_abort = timeout(Duration::from_secs(5), async {
+        let in_sql = "COPY \"x FROM STDIN\" (id, label) FROM STDIN";
+        wire.write_frame(b'Q', &[in_sql.as_bytes(), b"\0"].concat())
+            .await;
+        while wire.read_frame().await.0 != b'G' {}
+        wire.write_frame(b'd', b"6\taborted-simple\n").await;
+        wire.write_frame(
+            b'Q',
+            b"INSERT INTO \"x FROM STDIN\" VALUES (7, 'queued-simple')\0",
+        )
+        .await;
+        wire.write_frame(b'c', &[]).await;
+        let (mut err, mut tags) = (None, vec![]);
+        loop {
+            match wire.read_frame().await {
+                (b'C', b) => tags.push(String::from_utf8(b[..b.len() - 1].to_vec()).unwrap()),
+                (b'E', b) => err = Some(parse_error_fields(&b).0),
+                (b'Z', b) => break (err, tags, b),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("simple COPY IN abort timeout");
+    assert_eq!(simple_abort, (Some("42601".into()), vec![], vec![b'I']));
+
+    let sel = "SELECT id FROM \"x FROM STDIN\" ORDER BY id";
+    assert_eq!(copy_wire(&mut wire, true, sel, None, false).await.3, 4);
+    assert_eq!(copy_wire(&mut wire, false, sel, None, false).await.3, 4);
+
     timeout(Duration::from_secs(5), wire.write_frame(b'X', &[]))
         .await
         .unwrap();

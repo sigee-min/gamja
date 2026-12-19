@@ -436,7 +436,23 @@ impl PgSession {
                         "COPY failed by client: {reason}"
                     )));
                 }
-                _ => {}
+                // PostgreSQL COPY IN ignores Flush and Sync; abort on any other message.
+                FrontendMessage::Flush | FrontendMessage::Sync => {}
+                FrontendMessage::Terminate => {
+                    self.fatal_close = true;
+                    return Err(RdbError::internal("terminated during COPY IN"));
+                }
+                FrontendMessage::Password(_)
+                | FrontendMessage::Query(_)
+                | FrontendMessage::Parse { .. }
+                | FrontendMessage::Bind { .. }
+                | FrontendMessage::Describe { .. }
+                | FrontendMessage::Execute { .. }
+                | FrontendMessage::Close { .. } => {
+                    return Err(RdbError::syntax(
+                        "unexpected frontend message during COPY IN",
+                    ));
+                }
             }
         }
         let res = self
