@@ -1,24 +1,63 @@
 //! Shared public API service scopes and edge routing signals.
 
-/// Public AWS-compatible API scopes shared by clients and the edge data router.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ServiceId {
-    S3,
-    Ecr,
-    Sqs,
-    Lambda,
-    RdsData,
-    DynamoDb,
-    GamjaVector,
-    Kms,
-    SecretsManager,
-    Sts,
-    Pki,
-    Ssh,
-    Stack,
-    Branch,
-    Iam,
-    Kvstore,
+struct ServiceMeta {
+    sigv4_name: &'static str,
+    /// Accepted `X-Amz-Target` prefix; DynamoDB and vector accept any version.
+    target_match_prefix: Option<&'static str>,
+    amz_target_prefix: Option<&'static str>,
+}
+
+macro_rules! define_services {
+    ($( $variant:ident => $sigv4:literal $(, target: $match_prefix:literal $(=> $target_prefix:literal)? )?; )+) => {
+        /// Public AWS-compatible API scopes shared by clients and the edge data router.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum ServiceId {
+            $( $variant, )+
+        }
+
+        const SERVICE_COUNT: usize = [$( stringify!($variant) ),+].len();
+
+        impl ServiceId {
+            pub const ALL: [Self; SERVICE_COUNT] = [$( Self::$variant, )+];
+
+            const fn meta(self) -> &'static ServiceMeta {
+                match self {
+                    $(
+                        Self::$variant => &ServiceMeta {
+                            sigv4_name: $sigv4,
+                            target_match_prefix: define_services!(@opt $( $match_prefix )?),
+                            amz_target_prefix: define_services!(@target $( $match_prefix $(=> $target_prefix)? )?),
+                        },
+                    )+
+                }
+            }
+        }
+    };
+    (@opt) => { None };
+    (@opt $value:literal) => { Some($value) };
+    (@target) => { None };
+    (@target $match_prefix:literal) => { Some($match_prefix) };
+    (@target $match_prefix:literal => $target_prefix:literal) => { Some($target_prefix) };
+}
+
+// Declaration order defines `ServiceId::ALL` and `from_amz_target` prefix precedence.
+define_services! {
+    S3 => "s3";
+    Ecr => "ecr", target: "AmazonEC2ContainerRegistry_V20150921.";
+    Sqs => "sqs", target: "AmazonSQS.";
+    Lambda => "lambda";
+    RdsData => "rds-data";
+    DynamoDb => "dynamodb", target: "DynamoDB_" => "DynamoDB_20120810.";
+    GamjaVector => "gamjavector", target: "GamjaVector_" => "GamjaVector_20260101.";
+    Kms => "kms", target: "TrentService.";
+    SecretsManager => "secretsmanager", target: "secretsmanager.";
+    Sts => "sts";
+    Pki => "pki";
+    Ssh => "ssh";
+    Stack => "stack";
+    Branch => "branch";
+    Iam => "iam";
+    Kvstore => "kvstore";
 }
 
 pub const BRANCH_PATH: &str = "/branch/v1";
@@ -43,44 +82,8 @@ pub fn is_stack_path(path: &str) -> bool {
 pub const STS_PATH: &str = "/sts";
 
 impl ServiceId {
-    pub const ALL: [Self; 16] = [
-        Self::S3,
-        Self::Ecr,
-        Self::Sqs,
-        Self::Lambda,
-        Self::RdsData,
-        Self::DynamoDb,
-        Self::GamjaVector,
-        Self::Kms,
-        Self::SecretsManager,
-        Self::Sts,
-        Self::Pki,
-        Self::Ssh,
-        Self::Stack,
-        Self::Branch,
-        Self::Iam,
-        Self::Kvstore,
-    ];
-
     pub const fn sigv4_name(self) -> &'static str {
-        match self {
-            Self::S3 => "s3",
-            Self::Ecr => "ecr",
-            Self::Sqs => "sqs",
-            Self::Lambda => "lambda",
-            Self::RdsData => "rds-data",
-            Self::DynamoDb => "dynamodb",
-            Self::GamjaVector => "gamjavector",
-            Self::Kms => "kms",
-            Self::SecretsManager => "secretsmanager",
-            Self::Sts => "sts",
-            Self::Pki => "pki",
-            Self::Ssh => "ssh",
-            Self::Stack => "stack",
-            Self::Branch => "branch",
-            Self::Iam => "iam",
-            Self::Kvstore => "kvstore",
-        }
+        self.meta().sigv4_name
     }
 
     pub fn from_sigv4(name: &str) -> Option<Self> {
@@ -89,36 +92,20 @@ impl ServiceId {
             .find(|service| service.sigv4_name() == name)
     }
 
-    /// The edge accepts versioned DynamoDB and vector prefixes, rather than
-    /// limiting protocol clients to a single version.
-    const fn target_match_prefix(self) -> Option<&'static str> {
-        match self {
-            Self::Ecr => Some("AmazonEC2ContainerRegistry_V20150921."),
-            Self::Sqs => Some("AmazonSQS."),
-            Self::DynamoDb => Some("DynamoDB_"),
-            Self::GamjaVector => Some("GamjaVector_"),
-            Self::Kms => Some("TrentService."),
-            Self::SecretsManager => Some("secretsmanager."),
-            _ => None,
-        }
-    }
-
     pub fn from_amz_target(target: &str) -> Option<Self> {
         let target = target.trim();
         Self::ALL.into_iter().find(|service| {
             service
-                .target_match_prefix()
+                .meta()
+                .target_match_prefix
                 .is_some_and(|prefix| target.starts_with(prefix))
         })
     }
 
     /// Construct the current JSON protocol target; path/query protocols return None.
     pub fn amz_target(self, operation: &str) -> Option<String> {
-        let prefix = match self {
-            Self::DynamoDb => "DynamoDB_20120810.",
-            Self::GamjaVector => "GamjaVector_20260101.",
-            other => other.target_match_prefix()?,
-        };
-        Some(format!("{prefix}{operation}"))
+        self.meta()
+            .amz_target_prefix
+            .map(|prefix| format!("{prefix}{operation}"))
     }
 }
