@@ -7,8 +7,8 @@ use crate::{
     sql::ast::{AggCall, Expr, SelectItem},
 };
 use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbQueryResult, RdbResult, RdbRow,
-    RdbSessionContext, RdbTxId, RdbValue,
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbQueryResult, RdbResult, RdbTxId,
+    RdbValue,
 };
 
 pub(crate) fn empty_result(tag: RdbCommandTag, tx_id: Option<RdbTxId>) -> RdbQueryResult {
@@ -24,56 +24,6 @@ pub(crate) fn table_eval_columns(
         .iter()
         .map(|c| (Some(qualifier.clone()), c.name.clone()))
         .collect()
-}
-
-pub(crate) fn eval_projection_row(
-    items: &[SelectItem],
-    eval_cols: &[(Option<String>, String)],
-    values: &[RdbValue],
-    session: &RdbSessionContext,
-    params: &[RdbValue],
-    region: &str,
-) -> RdbResult<(Vec<RdbColumnMeta>, RdbRow)> {
-    let erow = EvalRow {
-        columns: eval_cols,
-        values,
-    };
-    let mut cols = Vec::new();
-    let mut out = Vec::new();
-    let mut dummy = Vec::new();
-    for item in items {
-        match item {
-            SelectItem::Wildcard => {
-                for ((_, name), v) in eval_cols.iter().zip(values.iter()) {
-                    cols.push(RdbColumnMeta::simple(name, v.inferred_type(), true));
-                    out.push(v.clone());
-                }
-            }
-            SelectItem::QualifiedWildcard(q) => {
-                for ((t, name), v) in eval_cols.iter().zip(values.iter()) {
-                    if t.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(q)) {
-                        cols.push(RdbColumnMeta::simple(name, v.inferred_type(), true));
-                        out.push(v.clone());
-                    }
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                let mut ctx = EvalContext {
-                    session,
-                    params,
-                    region,
-                    outbox: &mut dummy,
-                };
-                let val = eval_expr(expr, &erow, &mut ctx)?;
-                let name = alias
-                    .clone()
-                    .unwrap_or_else(|| query::default_expr_name(expr));
-                cols.push(RdbColumnMeta::simple(name, val.inferred_type(), true));
-                out.push(val);
-            }
-        }
-    }
-    Ok((cols, RdbRow { values: out }))
 }
 
 enum ProjectionValue<'a> {
@@ -150,6 +100,7 @@ impl<'a> PlainProjection<'a> {
         for item in items {
             match item {
                 SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                    let mut matched = false;
                     for (idx, ((qualifier, name), ty)) in
                         input_columns.iter().zip(input_types).enumerate()
                     {
@@ -160,8 +111,16 @@ impl<'a> PlainProjection<'a> {
                         {
                             continue;
                         }
+                        matched = true;
                         columns.push(RdbColumnMeta::simple(name, ty.clone(), true));
                         values.push(ProjectionValue::Input(idx));
+                    }
+                    if let SelectItem::QualifiedWildcard(wanted) = item
+                        && !matched
+                    {
+                        return Err(RdbError::undefined_table(format!(
+                            "missing FROM-clause entry for table \"{wanted}\""
+                        )));
                     }
                 }
                 SelectItem::Expr { expr, alias } => {

@@ -11,8 +11,9 @@ pub(crate) use constraints::{
 pub(crate) use merge::MergeRow;
 
 use super::{
-    RdbEngine, ScannedRow, eval_projection_row,
+    RdbEngine, ScannedRow,
     plan::{PlanExecSpec, PlanRequest, plan_table_access},
+    projection::PlainProjection,
     table_eval_columns,
     transaction::StatementSession,
 };
@@ -26,8 +27,8 @@ use crate::{
     storage::keys::{table_row_key, table_row_prefix},
 };
 use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
-    RdbRow, RdbTxId, RdbValue,
+    RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult, RdbRow,
+    RdbTxId, RdbValue,
 };
 
 pub(super) struct DmlTableCtx<'a> {
@@ -215,23 +216,32 @@ impl RdbEngine {
         };
         self.with_dml_write_tx(session, schema, table, |dctx| {
             let eval_cols = table_eval_columns(dctx.tbl, alias);
+            let mut returning_proj = (!returning.is_empty())
+                .then(|| PlainProjection::new(returning, &eval_cols, dctx.col_types))
+                .transpose()?;
             let mut affected = 0u64;
-            let mut columns: Vec<RdbColumnMeta> = Vec::new();
             let mut rows: Vec<RdbRow> = Vec::new();
             let mut pending_fks = PendingInboundFkChecks::default();
             let mut record = |values: &[RdbValue]| -> RdbResult<()> {
                 affected += 1;
-                if !returning.is_empty() {
-                    let (cols, row) = eval_projection_row(
-                        returning,
-                        &eval_cols,
+                if let Some(proj) = returning_proj.as_mut() {
+                    let erow = EvalRow {
+                        columns: &eval_cols,
                         values,
+                    };
+                    let mut outbox = Vec::new();
+                    let mut ctx = EvalContext {
                         session,
                         params,
-                        &self.config.region,
-                    )?;
-                    columns = cols;
-                    rows.push(row);
+                        region: &self.config.region,
+                        outbox: &mut outbox,
+                    };
+                    let projected = proj.eval_row(&erow, &mut ctx)?;
+                    self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
+                    if let Some(columns) = proj.inferred_columns(&projected) {
+                        proj.columns = columns;
+                    }
+                    rows.push(RdbRow { values: projected });
                 }
                 Ok(())
             };
@@ -485,7 +495,7 @@ impl RdbEngine {
             )?;
 
             Ok(RdbQueryResult {
-                columns,
+                columns: returning_proj.map_or_else(Vec::new, |proj| proj.columns),
                 rows,
                 command_tag: tag(affected),
                 rows_affected: affected,

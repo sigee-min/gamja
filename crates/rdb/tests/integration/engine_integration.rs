@@ -446,6 +446,34 @@ mod query_and_agg {
             (del.rows_affected, &del.rows[0].values, &del.rows[1].values),
             (2, &vec![I4(50)], &vec![I4(70)])
         );
+        // RETURNING binds schema/aliases/wildcards before writes; keeps types on 0 rows/NULL.
+        let am = &[("amount", 23)][..];
+        let all = &[("id", 20), ("user_id", 20), ("amount", 23)][..];
+        let d9 = "DELETE FROM orders WHERE user_id=999 RETURNING";
+        let d0 = "DELETE FROM orders AS o WHERE user_id=999 RETURNING o.*";
+        let u9 = "UPDATE orders AS o SET amount=amount WHERE user_id=999 RETURNING";
+        let i0 = "INSERT INTO users(email,dept,salary) VALUES('alice@x.io','eng',1) ON CONFLICT(email) DO NOTHING RETURNING id,email";
+        let u1 = "UPDATE users SET meta=NULL WHERE email='carol@x.io' RETURNING id,meta";
+        for (sql, want) in [
+            (format!("{u9} amount"), Ok((am, 0))),
+            (format!("{d9} amount"), Ok((am, 0))),
+            (i0.into(), Ok((&[("id", 20), ("email", 25)][..], 0))),
+            (format!("{u9} o.amount AS amt"), Ok((&[("amt", 23)][..], 0))),
+            (d0.into(), Ok((all, 0))),
+            (format!("{d9} missing"), Err("42703")),
+            (format!("{d9} bad.*"), Err("42P01")),
+            (u1.into(), Ok((&[("id", 20), ("meta", 3802)][..], 1))),
+        ] {
+            match (h.engine.execute_statement(&s, &sql, &[]).await, want) {
+                (Ok(r), Ok((c, n))) => {
+                    let g: Vec<_> = r.columns.iter().map(|x| (&*x.name, x.type_oid)).collect();
+                    assert_eq!(g, c, "{sql}");
+                    assert_eq!((r.rows.len(), r.rows_affected), (n, n as u64), "{sql}");
+                }
+                (Err(e), Err(st)) => assert_eq!(e.sqlstate(), st, "{sql}"),
+                (r, w) => panic!("{sql}: {r:?} != {w:?}"),
+            }
+        }
 
         // Explicit NULL (literal, bound parameter, expression) must not allocate a sequence value.
         for (tbl, col_def) in [
