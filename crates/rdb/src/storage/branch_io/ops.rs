@@ -5,7 +5,7 @@ use super::{
     read_persisted_commit_seq_snap,
 };
 use crate::storage::{keys::is_rdb_row_key, tuple::collect_toast_ptrs_raw};
-use branch::{BranchView, View, keys as bkeys, pin_cache_for_store};
+use branch::{View, keys as bkeys, pin_cache_for_store};
 use contracts::{
     branch::{AsOfPoint, BranchId},
     slab::ExtentPtr,
@@ -54,7 +54,6 @@ fn open_overlay_view(
 
 /// Read a single key through optional COW branch overlay + `as_of` history via `crates/branch`.
 pub fn read_key(
-    store: &Arc<Store>,
     snapshot: &Snapshot,
     branch_name: Option<&str>,
     as_of: Option<AsOfPoint>,
@@ -63,7 +62,7 @@ pub fn read_key(
     if let Some(view) = open_overlay_view(snapshot, branch_name, as_of)? {
         return Ok(view.get_key(snapshot, key)?.map(|b| b.to_vec()));
     }
-    BranchView::open(store, snapshot, None, None)?.get_with(key, |bytes| Ok(bytes.to_vec()))
+    snapshot.get_with(key, |bytes| Ok(bytes.to_vec()))
 }
 
 /// Bounds for a streaming ordered KV range scan.
@@ -218,7 +217,6 @@ pub fn visit_range_stream(
 
 /// Scan all keys matching `prefix` through optional COW branch overlay + `as_of` history.
 pub fn scan_prefix_all(
-    _store: &Arc<Store>,
     snapshot: &Snapshot,
     branch_name: Option<&str>,
     as_of: Option<AsOfPoint>,

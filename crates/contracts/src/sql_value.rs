@@ -21,24 +21,58 @@ pub enum RdbColumnType {
 }
 
 impl RdbColumnType {
+    /// Canonical built-in PostgreSQL types `(oid, typname, typlen)`.
+    pub const PG_BUILTINS: &[(u32, &str, i16)] = &[
+        (16, "bool", 1),
+        (17, "bytea", -1),
+        (20, "int8", 8),
+        (21, "int2", 2),
+        (23, "int4", 4),
+        (25, "text", -1),
+        (700, "float4", 4),
+        (701, "float8", 8),
+        (1114, "timestamp", 8),
+        (1184, "timestamptz", 8),
+        (1700, "numeric", -1),
+        (2950, "uuid", 16),
+        (3802, "jsonb", -1),
+        (16385, "vector", -1),
+    ];
+
+    /// Canonical PostgreSQL `pg_type.typlen` for `oid` (`-1` for variable-length or unknown).
+    pub fn pg_type_size(oid: u32) -> i16 {
+        Self::PG_BUILTINS
+            .iter()
+            .find_map(|&(o, _, len)| (o == oid).then_some(len))
+            .unwrap_or(-1)
+    }
+
+    const fn pg_builtin(&self) -> Option<(u32, &'static str, i16)> {
+        let idx = match self {
+            Self::Bool => 0,
+            Self::Bytea => 1,
+            Self::Int8 => 2,
+            Self::Int2 => 3,
+            Self::Int4 => 4,
+            Self::Text => 5,
+            Self::Float4 => 6,
+            Self::Float8 => 7,
+            Self::Timestamp => 8,
+            Self::Timestamptz => 9,
+            Self::Numeric => 10,
+            Self::Uuid => 11,
+            Self::Jsonb => 12,
+            Self::Vector(_) => 13,
+            Self::Array(_) => return None,
+        };
+        Some(Self::PG_BUILTINS[idx])
+    }
+
     /// Canonical PostgreSQL `pg_type.oid` identifier.
     pub fn pg_type_oid(&self) -> u32 {
-        match self {
-            Self::Bool => 16,
-            Self::Bytea => 17,
-            Self::Int8 => 20,
-            Self::Int2 => 21,
-            Self::Int4 => 23,
-            Self::Text => 25,
-            Self::Float4 => 700,
-            Self::Float8 => 701,
-            Self::Timestamp => 1114,
-            Self::Timestamptz => 1184,
-            Self::Numeric => 1700,
-            Self::Uuid => 2950,
-            Self::Jsonb => 3802,
-            Self::Vector(_) => 16385,
-            Self::Array(inner) => match inner.as_ref() {
+        match (self, self.pg_builtin()) {
+            (_, Some((oid, _, _))) => oid,
+            (Self::Array(inner), None) => match inner.as_ref() {
                 Self::Bool => 1000,
                 Self::Int2 => 1005,
                 Self::Int4 => 1007,
@@ -48,28 +82,17 @@ impl RdbColumnType {
                 Self::Float8 => 1022,
                 _ => 2277, // anyarray
             },
+            _ => unreachable!(),
         }
     }
 
     /// Canonical PostgreSQL type display name.
     pub fn pg_type_name(&self) -> String {
-        match self {
-            Self::Bool => "bool".into(),
-            Self::Int2 => "int2".into(),
-            Self::Int4 => "int4".into(),
-            Self::Int8 => "int8".into(),
-            Self::Float4 => "float4".into(),
-            Self::Float8 => "float8".into(),
-            Self::Numeric => "numeric".into(),
-            Self::Text => "text".into(),
-            Self::Bytea => "bytea".into(),
-            Self::Jsonb => "jsonb".into(),
-            Self::Uuid => "uuid".into(),
-            Self::Timestamp => "timestamp".into(),
-            Self::Timestamptz => "timestamptz".into(),
-            Self::Vector(Some(dim)) => format!("vector({dim})"),
-            Self::Vector(None) => "vector".into(),
-            Self::Array(inner) => format!("{}[]", inner.pg_type_name()),
+        match (self, self.pg_builtin()) {
+            (Self::Vector(Some(dim)), _) => format!("vector({dim})"),
+            (Self::Array(inner), _) => format!("{}[]", inner.pg_type_name()),
+            (_, Some((_, name, _))) => name.into(),
+            _ => unreachable!(),
         }
     }
 }
