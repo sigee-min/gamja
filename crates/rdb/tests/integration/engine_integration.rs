@@ -188,6 +188,32 @@ mod tx_and_recovery {
                 .values[0],
             t("items")
         );
+        let mut prod_snap = prod.clone();
+        prod_snap.as_of = Some(contracts::branch::AsOfPoint::Generation(gen_v1));
+        for (sess, sql) in [
+            (
+                &prod,
+                format!(
+                    "WITH hist AS (SELECT name FROM items AS OF SYSTEM TIME {gen_v1} WHERE id = 1) SELECT name FROM hist"
+                ),
+            ),
+            (
+                &prod_snap,
+                "WITH q AS (SELECT name FROM items WHERE id = 1) SELECT name FROM q".into(),
+            ),
+        ] {
+            assert_eq!(h.exec(sess, &sql).await.rows[0].values[0], t("v1-original"));
+        }
+        for sql in [
+            "SELECT table_name FROM information_schema.tables AS OF SYSTEM TIME 'bogus'",
+            "WITH q AS (SELECT 1 AS n) SELECT n FROM q AS OF SYSTEM TIME 1",
+            "WITH q AS (SELECT 1 AS n) SELECT a.n FROM q a AS OF SYSTEM TIME 1",
+            "WITH q AS (SELECT 1 AS n) SELECT i.id FROM items i JOIN q AS OF SYSTEM TIME 1 ON q.n = i.id",
+            "SELECT i.id FROM items i JOIN information_schema.tables t AS OF SYSTEM TIME 'bogus' ON t.table_name = 'items'",
+        ] {
+            h.assert_err_state(&prod, sql, RdbErrorCode::FeatureNotSupported, "0A000")
+                .await;
+        }
 
         h.exec(
             &prod,
