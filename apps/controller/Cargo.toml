@@ -11,7 +11,7 @@ test-support = []
 [dependencies]
 stack = { path = "../../crates/stack" }
 arc-swap.workspace = true
-contracts = { path = "../../crates/contracts", features = ["object", "files", "table", "control"] }
+contracts = { path = "../../crates/contracts", features = ["table", "control"] }
 gateway-kit = { path = "../../crates/gateway-kit" }
 hooks = { path = "../../crates/hooks" }
 model = { path = "../../crates/model" }

@@ -1,8 +1,8 @@
 //! Bounded read-only telemetry. Missing measurements remain null rather than fabricated zeros.
-use contracts::agent::{CapacityAnalysisDto, DeviceTelemetry};
-pub use contracts::usage::{
+pub use crate::usage::{
     MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageSummary,
 };
+use contracts::agent::{CapacityAnalysisDto, DeviceTelemetry};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

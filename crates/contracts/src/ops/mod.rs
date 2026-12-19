@@ -51,12 +51,9 @@ pub const ROLLUP_1M_PREFIX: &[u8] = b"\x82ops/1m/";
 pub const ROLLUP_5M_PREFIX: &[u8] = b"\x82ops/5m/";
 pub const ROLLUP_1H_PREFIX: &[u8] = b"\x82ops/1h/";
 
-/// Replicated snapshot schedule state: schedule key -> last run and window ID.
-pub const SNAP_SCHED_STATE_PREFIX: &[u8] = b"\x82ops/snap_sched/";
-/// Replicated ILM cold marker: dataset/key -> object version and transition timestamp.
-pub const ILM_COLD_MARKER_PREFIX: &[u8] = b"\x82ops/ilm/cold/";
-/// Replicated quota ledger: dataset ID -> logical byte total.
-pub const QUOTA_DATASET_BYTES_PREFIX: &[u8] = b"\x82ops/quota/ds_bytes/";
+pub use crate::storage::{
+    ILM_COLD_MARKER_PREFIX, QUOTA_DATASET_BYTES_PREFIX, SNAP_SCHED_STATE_PREFIX,
+};
 /// Fixed encoded byte length of a per-dataset logical byte counter key.
 pub const QUOTA_DATASET_BYTES_KEY_LEN: usize = QUOTA_DATASET_BYTES_PREFIX.len() + 8;
 
@@ -91,13 +88,4 @@ pub fn apply_signed_usage_delta(current: u64, delta: i64) -> u64 {
     } else {
         current.saturating_sub(delta.unsigned_abs())
     }
-}
-
-/// Only explicitly replicated ops namespaces may enter authoritative KV batches.
-/// Node-local rollups, their checkpoint/retirement metadata, and unknown operations
-/// keys are excluded even though they share the reserved operations namespace.
-pub(crate) fn is_replicated_ops_key(key: &[u8]) -> bool {
-    key.starts_with(SNAP_SCHED_STATE_PREFIX)
-        || key.starts_with(ILM_COLD_MARKER_PREFIX)
-        || key.starts_with(QUOTA_DATASET_BYTES_PREFIX)
 }

@@ -2,10 +2,8 @@
 
 use super::super::unmeasured_space;
 use super::RemoteBucketStorage;
-use contracts::{
-    containers::Container,
-    usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
-};
+use contracts::containers::Container;
+use dashboard::usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage};
 use model::{DatasetId, Error, Result};
 
 impl RemoteBucketStorage {

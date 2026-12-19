@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 gateway-kit = { path = "../gateway-kit", features = ["http-mtls"] }
-contracts = { path = "../contracts", features = ["object", "files", "table"] }
+contracts = { path = "../contracts", features = ["object", "table"] }
 model = { path = "../model" }
 streaming = { path = "../streaming", features = ["http"] }
 async-trait.workspace = true

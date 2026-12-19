@@ -1,7 +1,7 @@
 //! Bounded per-storage logical usage telemetry contracts.
 //! Missing measurements remain `None` (`null` in JSON) rather than fabricated zeros.
 
-use model::Result;
+use ::model::Result;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of per-storage usage entries included in a single snapshot or user response.

@@ -10,7 +10,7 @@ use auth::{
     user::{Access, storage::Storage as UserStorage},
 };
 use contracts::authz::Arn;
-use contracts::usage::{
+use dashboard::usage::{
     MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageProvider,
     StorageUsageReport, StorageUsageSummary, UsageScope, sort_spaces,
 };

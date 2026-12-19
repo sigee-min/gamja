@@ -9,9 +9,8 @@ use contracts::{
         MicroStoreCell, OverviewTelemetryBands, QosPipeStats, ReadWritePoint, ReadWriteSeries,
         WorkloadMix, default_latency_histogram, latency_percentiles_ms,
     },
-    usage::StorageUsageSummary,
 };
-use dashboard::model::Sample;
+use dashboard::{model::Sample, usage::StorageUsageSummary};
 use std::collections::HashMap;
 
 pub(crate) struct TelemetryInputs<'a> {

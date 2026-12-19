@@ -46,6 +46,12 @@ pub const PROJ_INODE_PREFIX: &[u8] = b"\x82proj_inode/";
 pub const CAT_KEY_PREFIX: &[u8] = b"\x82cat/";
 pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
 
+/// Replicated snapshot schedule state: schedule key -> last run and window ID.
+pub const SNAP_SCHED_STATE_PREFIX: &[u8] = b"\x82ops/snap_sched/";
+/// Replicated ILM cold marker: dataset/key -> object version and transition timestamp.
+pub const ILM_COLD_MARKER_PREFIX: &[u8] = b"\x82ops/ilm/cold/";
+/// Replicated quota ledger: dataset ID -> logical byte total.
+pub const QUOTA_DATASET_BYTES_PREFIX: &[u8] = b"\x82ops/quota/ds_bytes/";
 /// Reserved `volume::Store` keyspace prefix for replicated immutable WORM lock metadata.
 pub const WORM_KEY_PREFIX: &[u8] = b"\x82worm_";
 /// Reserved `volume::Store` keyspace prefix for durable commit-time S3 object-event outbox entries.
@@ -81,7 +87,9 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(PROJ_INODE_PREFIX)
         || key.starts_with(CAT_KEY_PREFIX)
         || key.starts_with(CATALOG_PROTOCOL_KV_PREFIX)
-        || crate::ops::is_replicated_ops_key(key)
+        || key.starts_with(SNAP_SCHED_STATE_PREFIX)
+        || key.starts_with(ILM_COLD_MARKER_PREFIX)
+        || key.starts_with(QUOTA_DATASET_BYTES_PREFIX)
         || key.starts_with(WORM_KEY_PREFIX)
         || key.starts_with(S3_EVENT_KEY_PREFIX)
         || key.starts_with(S3_EVENT_CURSOR_PREFIX)
@@ -501,4 +509,32 @@ pub fn decode_tkv1_owned(
         KvBatchOp::AssertAbsent(key) => OwnedKvBatchOp::AssertAbsent(key.to_vec()),
         KvBatchOp::AssertEq(key, val) => OwnedKvBatchOp::AssertEq(key.to_vec(), val.to_vec()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replicated_ops_prefixes_include_only_exact_namespaces() {
+        for key in [
+            b"\x82ops/snap_sched/a".as_slice(),
+            b"\x82ops/ilm/cold/a",
+            b"\x82ops/quota/ds_bytes/\0\0\0\0\0\0\0\x01",
+        ] {
+            assert!(is_authoritative_kv_key(key), "expected included: {key:?}");
+        }
+        for key in [
+            b"\x82ops/".as_slice(),
+            b"\x82ops/1m/a",
+            b"\x82ops/5m/a",
+            b"\x82ops/1h/a",
+            b"\x82ops/unknown/a",
+            b"\x82ops/snap_sched",
+            b"\x82ops/ilm/cold",
+            b"\x82ops/quota/ds_bytes",
+        ] {
+            assert!(!is_authoritative_kv_key(key), "expected excluded: {key:?}");
+        }
+    }
 }

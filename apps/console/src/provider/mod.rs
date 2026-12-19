@@ -9,14 +9,12 @@ pub mod views;
 pub(crate) use telemetry_cache::TelemetryPeerReloader;
 pub use views::{AgentCardView, ClusterView};
 
-use contracts::{
-    agent::{AgentAdmin, CapacityAnalysisDto, DeviceOpRequest, DeviceTelemetry},
-    usage::{StorageUsageProvider, StorageUsageReport, UsageScope},
-};
+use contracts::agent::{AgentAdmin, CapacityAnalysisDto, DeviceOpRequest, DeviceTelemetry};
 use dashboard::{
     management::{Command, Outcome},
     model::*,
     provider::{PerformanceWindow, Provider, now_ms},
+    usage::{StorageUsageProvider, StorageUsageReport, UsageScope},
 };
 use model::{Error, Result};
 use parking_lot::Mutex;

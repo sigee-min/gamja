@@ -1,13 +1,11 @@
 //! Dashboard `Snapshot` mapping for `ClusterProvider`.
 
 use super::{ClusterProvider, DEFAULT_SNAPSHOT_PIN_TTL_SECS, map_devices};
-use contracts::{
-    agent::{AgentStatus, AgentTelemetry, NodeState},
-    usage::{MAX_USAGE_SPACES, StorageSpaceUsage, StorageUsageSummary},
-};
+use contracts::agent::{AgentStatus, AgentTelemetry, NodeState};
 use dashboard::{
     model::*,
     provider::{TelemetrySource, now_ms},
+    usage::{MAX_USAGE_SPACES, StorageSpaceUsage, StorageUsageSummary},
 };
 use model::Result;
 
