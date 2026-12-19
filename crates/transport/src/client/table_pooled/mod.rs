@@ -18,10 +18,10 @@ use crate::{
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, Item, MAX_ITEM_BYTES,
-        MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-        PartitionRange, PlatformTableEnsurePort, TableId, TableName, TableSchema, TableSchemaDrift,
-        is_partition_moved_error, is_schema_stale_error,
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, ITEM_MISSING_PARTITION_KEY, Item,
+        MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionId, PartitionRange, PlatformTableEnsurePort, TableId,
+        TableName, TableSchema, is_partition_moved_error, is_schema_stale_error,
     },
 };
 use model::{Error, Result};
@@ -317,7 +317,7 @@ impl PooledTableClient {
         let schema = self.schema_for(table_id)?;
         let val = item
             .get(&schema.key_schema.partition_key.name)
-            .ok_or_else(TableSchemaDrift::item_missing_partition_key)?;
+            .ok_or(Error::InvalidArgument(ITEM_MISSING_PARTITION_KEY.into()))?;
         let scalar = val.as_key_scalar(schema.key_schema.partition_key.kind)?;
         scalar.encode_order_key()
     }
@@ -583,8 +583,8 @@ mod schema_drift_retry_tests {
         assert!(is_partition_moved_error(&err));
         assert_eq!((attempts, refreshes), (2, 1));
         for mk in [
-            TableSchemaDrift::item_missing_partition_key,
-            || TableSchemaDrift::incarnation_mismatch("orders", TableId(7), 1, 2),
+            || Error::InvalidArgument(ITEM_MISSING_PARTITION_KEY.into()),
+            || contracts::table::schema_incarnation_mismatch("orders", TableId(7), 1, 2),
             || Error::NotFound,
             || Error::InvalidArgument("unrelated schema mismatch".into()),
             || Error::OutcomeUnknown("write timed out".into()),

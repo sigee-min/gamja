@@ -199,180 +199,141 @@ pub use tkv1::{
     decode_tkv1_owned, decode_tkv1_with, encode_tkv1_ops, encode_tkv1_owned, is_auto_rag_kv_key,
 };
 
-macro_rules! table_schema_drifts {
-    ( $( $var:ident => $ctor:ident => $msg:literal; )* ) => {
-        /// Canonical table schema-drift reason shared by producers and consumers.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum TableSchemaDrift {
-            TableNotFound,
-            $( $var, )*
-            IncarnationMismatch,
-        }
+pub const ITEM_MISSING_PARTITION_KEY: &str = "item missing partition key";
+pub const ITEM_MISSING_SORT_KEY: &str = "item missing sort key";
+pub const PARTITION_KEY_TYPE_MISMATCH: &str =
+    "partition key scalar type does not match table schema";
+pub const UNEXPECTED_SORT_KEY: &str = "sort key provided for table without sort key";
+pub const MISSING_SORT_KEY: &str = "missing sort key for table with sort key schema";
+pub const SORT_KEY_TYPE_MISMATCH: &str = "sort key scalar type does not match table schema";
+pub const VECTOR_INDEX_NOT_FOUND: &str = "vector index not found in table";
+pub const SPARSE_INDEX_NOT_FOUND: &str = "sparse index not found in table";
+pub const MULTI_VECTOR_INDEX_NOT_FOUND: &str = "multi-vector index not found in table";
 
-        impl TableSchemaDrift {
-            $( pub fn $ctor() -> model::Error { invalid($msg) } )*
-
-            /// Canonical `Error::Conflict` for a schema incarnation fence mismatch.
-            pub fn incarnation_mismatch(
-                name: &str,
-                id: TableId,
-                expected: u64,
-                actual: u64,
-            ) -> model::Error {
-                model::Error::Conflict(format!(
-                    "table '{name}' ({id}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}"
-                ).into())
-            }
-
-            /// Classify `err` using typed variants first, then exact wire-text recognition.
-            pub fn classify(err: &model::Error) -> Option<Self> {
-                match err {
-                    model::Error::NotFound => Some(Self::TableNotFound),
-                    model::Error::InvalidArgument(msg) => match msg.as_ref() {
-                        $( $msg => Some(Self::$var), )*
-                        _ => None,
-                    },
-                    model::Error::Conflict(msg) => {
-                        let hex16 = |s: &str| {
-                            s.strip_prefix("0x").is_some_and(|h| {
-                                h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                            })
-                        };
-                        msg.strip_prefix("table '")
-                            .and_then(|s| s.rsplit_once("' ("))
-                            .filter(|(name, _)| !name.is_empty())
-                            .and_then(|(_, s)| s.split_once(") schema mismatch: expected incarnation "))
-                            .filter(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-                            .and_then(|(_, s)| s.split_once(", got "))
-                            .is_some_and(|(e, a)| hex16(e) && hex16(a))
-                            .then_some(Self::IncarnationMismatch)
-                    }
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-table_schema_drifts! {
-    ItemMissingPartitionKey => item_missing_partition_key => "item missing partition key";
-    ItemMissingSortKey => item_missing_sort_key => "item missing sort key";
-    PartitionKeyTypeMismatch => partition_key_type_mismatch => "partition key scalar type does not match table schema";
-    UnexpectedSortKey => unexpected_sort_key => "sort key provided for table without sort key";
-    MissingSortKey => missing_sort_key => "missing sort key for table with sort key schema";
-    SortKeyTypeMismatch => sort_key_type_mismatch => "sort key scalar type does not match table schema";
-    VectorIndexNotFound => vector_index_not_found => "vector index not found in table";
-    SparseIndexNotFound => sparse_index_not_found => "sparse index not found in table";
-    MultiVectorIndexNotFound => multi_vector_index_not_found => "multi-vector index not found in table";
+/// Canonical `Error::Conflict` for a schema incarnation fence mismatch.
+pub fn schema_incarnation_mismatch(
+    name: &str,
+    id: TableId,
+    expected: u64,
+    actual: u64,
+) -> model::Error {
+    model::Error::Conflict(
+        format!(
+            "table '{name}' ({id}) schema mismatch: expected incarnation {expected:#018x}, got {actual:#018x}"
+        )
+        .into(),
+    )
 }
 
 /// Returns `true` when `err` indicates the caller's cached table schema or directory is stale.
 pub fn is_schema_stale_error(err: &model::Error) -> bool {
-    TableSchemaDrift::classify(err).is_some()
+    let schema_mismatch = |msg: &str| msg.contains("schema") && msg.contains("mismatch");
+    match err {
+        model::Error::NotFound => true,
+        model::Error::InvalidArgument(msg) => {
+            msg.contains("does not match table schema")
+                || msg.contains(UNEXPECTED_SORT_KEY)
+                || msg.contains(MISSING_SORT_KEY)
+                || msg.contains(ITEM_MISSING_PARTITION_KEY)
+                || msg.contains(ITEM_MISSING_SORT_KEY)
+                || msg.contains("index not found in table")
+                || schema_mismatch(msg)
+        }
+        model::Error::Conflict(msg) => schema_mismatch(msg),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod schema_drift_tests {
-    use super::{TableSchemaDrift as D, *};
+    use super::*;
     use model::Error::{Conflict, Corruption, InvalidArgument, NotFound, OutcomeUnknown};
 
     #[test]
-    fn classifies_drift_and_rejects_lookalikes() {
-        let inc = D::incarnation_mismatch;
-        let ok = |w, e| {
-            assert_eq!(D::classify(&e), Some(w));
-            assert!(is_schema_stale_error(&e));
-        };
-        let fx = |w, f: fn() -> model::Error, m: &str| {
-            let e = f();
-            assert!(matches!(e, InvalidArgument(ref s) if s.as_ref() == m));
-            ok(w, e);
-        };
-        ok(D::TableNotFound, NotFound);
-        ok(
-            D::IncarnationMismatch,
-            inc("orders", TableId(7), 0, u64::MAX),
-        );
-        ok(
-            D::IncarnationMismatch,
-            inc("a' (b", TableId(42), 0x1234, 0xabcd),
-        );
-        fx(
-            D::ItemMissingPartitionKey,
-            D::item_missing_partition_key,
-            "item missing partition key",
-        );
-        fx(
-            D::ItemMissingSortKey,
-            D::item_missing_sort_key,
-            "item missing sort key",
-        );
-        fx(
-            D::PartitionKeyTypeMismatch,
-            D::partition_key_type_mismatch,
-            "partition key scalar type does not match table schema",
-        );
-        fx(
-            D::UnexpectedSortKey,
-            D::unexpected_sort_key,
-            "sort key provided for table without sort key",
-        );
-        fx(
-            D::MissingSortKey,
-            D::missing_sort_key,
-            "missing sort key for table with sort key schema",
-        );
-        fx(
-            D::SortKeyTypeMismatch,
-            D::sort_key_type_mismatch,
-            "sort key scalar type does not match table schema",
-        );
-        fx(
-            D::VectorIndexNotFound,
-            D::vector_index_not_found,
-            "vector index not found in table",
-        );
-        fx(
-            D::SparseIndexNotFound,
-            D::sparse_index_not_found,
-            "sparse index not found in table",
-        );
-        fx(
-            D::MultiVectorIndexNotFound,
-            D::multi_vector_index_not_found,
-            "multi-vector index not found in table",
-        );
+    fn schema_stale_predicate_matches_main() {
+        for (actual, wire) in [
+            (ITEM_MISSING_PARTITION_KEY, "item missing partition key"),
+            (ITEM_MISSING_SORT_KEY, "item missing sort key"),
+            (
+                PARTITION_KEY_TYPE_MISMATCH,
+                "partition key scalar type does not match table schema",
+            ),
+            (
+                UNEXPECTED_SORT_KEY,
+                "sort key provided for table without sort key",
+            ),
+            (
+                MISSING_SORT_KEY,
+                "missing sort key for table with sort key schema",
+            ),
+            (
+                SORT_KEY_TYPE_MISMATCH,
+                "sort key scalar type does not match table schema",
+            ),
+            (VECTOR_INDEX_NOT_FOUND, "vector index not found in table"),
+            (SPARSE_INDEX_NOT_FOUND, "sparse index not found in table"),
+            (
+                MULTI_VECTOR_INDEX_NOT_FOUND,
+                "multi-vector index not found in table",
+            ),
+        ] {
+            assert_eq!(actual, wire);
+            assert!(is_schema_stale_error(&InvalidArgument(actual.into())));
+        }
+        let inc = schema_incarnation_mismatch("orders", TableId(7), 1, 2);
         assert_eq!(
-            inc("orders", TableId(7), 1, 2).to_string(),
+            inc.to_string(),
             Conflict("table 'orders' (7) schema mismatch: expected incarnation 0x0000000000000001, got 0x0000000000000002".into()).to_string(),
         );
-        let bad_inc = |n: &str, id: &str, e: &str, a: &str| {
+        let (inv, con) = (
+            |s: &'static str| InvalidArgument(s.into()),
+            |s: &'static str| Conflict(s.into()),
+        );
+        let inc_msg = |n: &str, id: &str, e: &str, a: &str| {
             Conflict(
                 format!("table '{n}' ({id}) schema mismatch: expected incarnation {e}, got {a}")
                     .into(),
             )
         };
         let (h1, h2) = ("0x0000000000000001", "0x0000000000000002");
-        for err in [
-            InvalidArgument("invalid authz manifest schema: version mismatch".into()),
-            InvalidArgument("payload value type mismatch against field schema".into()),
-            InvalidArgument("tuple value count does not match table schema column count".into()),
-            InvalidArgument("wrapped: item missing partition key".into()),
-            InvalidArgument("item missing partition key (extra)".into()),
-            Conflict("control-plane schema epoch mismatch".into()),
-            bad_inc("orders", "7", "0x1", "0x2"),
-            bad_inc("", "7", h1, h2),
-            bad_inc("orders", "abc", h1, h2),
-            bad_inc("orders", "7", "0x000000000000000A", h2),
-            bad_inc("orders", "7", h1, "0x0000000000000002 extra"),
-            Conflict("table 'orders' (7) is not in the authorized schema fence set".into()),
-            Conflict("table schema changed after preparation".into()),
-            Conflict("table schema changed before write".into()),
-            OutcomeUnknown("timeout".into()),
-            Corruption("corrupt".into()),
+        for (err, expected) in [
+            (NotFound, true),
+            (inc, true),
+            // Broad substring matches preserved from main:
+            (inv("invalid authz manifest schema: version mismatch"), true),
+            (
+                inv("payload value type mismatch against field schema"),
+                true,
+            ),
+            (
+                inv("tuple value count does not match table schema column count"),
+                true,
+            ),
+            (inv("wrapped: item missing partition key"), true),
+            (inv("item missing partition key (extra)"), true),
+            (inv("unrelated schema mismatch"), true),
+            (con("control-plane schema epoch mismatch"), true),
+            (inc_msg("orders", "7", "0x1", "0x2"), true),
+            (inc_msg("", "7", h1, h2), true),
+            (inc_msg("orders", "abc", h1, h2), true),
+            (inc_msg("orders", "7", "0x000000000000000A", h2), true),
+            (inc_msg("orders", "7", h1, "0x0000000000000002 extra"), true),
+            // Non-stale errors preserved from main:
+            (
+                con("table 'orders' (7) is not in the authorized schema fence set"),
+                false,
+            ),
+            (con("table schema changed after preparation"), false),
+            (con("table schema changed before write"), false),
+            (con(VECTOR_INDEX_NOT_FOUND), false),
+            (con(ITEM_MISSING_PARTITION_KEY), false),
+            (inv("unrelated validation error"), false),
+            (inv("schema updated without conflict"), false),
+            (inv("key mismatch"), false),
+            (OutcomeUnknown("timeout".into()), false),
+            (Corruption("corrupt".into()), false),
         ] {
-            assert_eq!(D::classify(&err), None, "err={err:?}");
-            assert!(!is_schema_stale_error(&err), "err={err:?}");
+            assert_eq!(is_schema_stale_error(&err), expected, "err={err:?}");
         }
     }
 }

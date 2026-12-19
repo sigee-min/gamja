@@ -352,14 +352,14 @@ fn execute_once(
 }
 
 fn is_stale_schema_dynamo_err(err: &DynamoError) -> bool {
-    use model::Error;
-    let err = match err.code {
-        DynamoErrorCode::ResourceNotFoundException => Error::NotFound,
-        DynamoErrorCode::ValidationException => Error::InvalidArgument(err.message.clone().into()),
-        DynamoErrorCode::InternalServerError => Error::Conflict(err.message.clone().into()),
-        _ => return false,
-    };
-    contracts::table::is_schema_stale_error(&err)
+    match err.code {
+        DynamoErrorCode::ResourceNotFoundException => true,
+        DynamoErrorCode::ValidationException => {
+            let m = err.message.to_ascii_lowercase();
+            m.contains("schema") || m.contains("mismatch") || m.contains("index")
+        }
+        _ => false,
+    }
 }
 
 fn exec_first_partition(

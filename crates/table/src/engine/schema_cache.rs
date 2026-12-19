@@ -384,7 +384,7 @@ impl TableEngine {
         };
         let actual = schema.incarnation_fingerprint();
         if actual != *expected {
-            return Err(contracts::table::TableSchemaDrift::incarnation_mismatch(
+            return Err(contracts::table::schema_incarnation_mismatch(
                 &schema.name,
                 schema.id,
                 *expected,

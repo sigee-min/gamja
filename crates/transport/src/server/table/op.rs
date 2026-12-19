@@ -382,7 +382,7 @@ pub(super) fn exec_rpc_request(
                         let schema = dir.get_table_schema(*tid)?;
                         let actual = schema.incarnation_fingerprint();
                         if actual != *expected {
-                            return Err(contracts::table::TableSchemaDrift::incarnation_mismatch(
+                            return Err(contracts::table::schema_incarnation_mismatch(
                                 &schema.name,
                                 *tid,
                                 *expected,
