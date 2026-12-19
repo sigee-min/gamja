@@ -222,6 +222,14 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     }
 }
 
+/// Resolve a literal `SocketAddr` (`ip:port` or `[ipv6]:port`) or fall back to
+/// the first address returned by `host:port` lookup.
+pub fn resolve_socket_addr(raw: &str) -> Option<SocketAddr> {
+    raw.parse::<SocketAddr>()
+        .ok()
+        .or_else(|| raw.to_socket_addrs().ok().and_then(|mut it| it.next()))
+}
+
 /// Convert controller `AgentRecord`s into deterministic [`AgentEndpoint`] entries for [`AgentPool`].
 pub fn agents_to_endpoints(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
     agents_to_endpoints_with_groups(agents, std::iter::empty())
@@ -245,13 +253,7 @@ pub fn agents_to_endpoints_with_groups<'a>(
 
     let mut endpoints = Vec::with_capacity(agents.size_hint().0);
     for rec in agents {
-        let addr = rec.rpc_addr.parse::<SocketAddr>().ok().or_else(|| {
-            rec.rpc_addr
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-        });
-        let Some(address) = addr else {
+        let Some(address) = resolve_socket_addr(&rec.rpc_addr) else {
             continue;
         };
         let is_primary = match group_by_replica.get(&rec.replica_id) {

@@ -5,11 +5,7 @@ use super::ClusterView;
 use contracts::agent::{AgentAdmin, AgentTelemetry};
 use model::{Result, time::now_ms};
 use parking_lot::{Condvar, Mutex};
-use std::{
-    net::{SocketAddr, ToSocketAddrs},
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use transport::{AgentClient, AgentPool, DirectPeerPool, PkiMaterial, TlsReloadCallback};
 
 /// Dedicated per-agent telemetry RPC timeout so one dead node fails fast instead of stalling for 30s.
@@ -69,15 +65,6 @@ impl TelemetryClientResolver {
         }
         self.primary_agent.telemetry()
     }
-}
-
-/// Parse an agent `rpc_addr` string (`ip:port` or `host:port`) into a [`SocketAddr`].
-pub(super) fn parse_agent_addr(raw: &str) -> Option<SocketAddr> {
-    raw.parse::<SocketAddr>().ok().or_else(|| {
-        raw.to_socket_addrs()
-            .ok()
-            .and_then(|mut addrs| addrs.next())
-    })
 }
 
 /// Bridges `transport::bootstrap`'s live mTLS certificate renewal callback to [`DirectPeerPool`].

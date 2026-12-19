@@ -1,15 +1,11 @@
 use super::super::cluster::{PeerEndpoint, ReplicationCluster};
 use crate::config::{ReplicationConfig, ReplicationPeer};
 use contracts::{
-    agent::{PromotePeer, PromoteTermReply, PromoteTermRequest, StepDownReply, StepDownRequest},
+    agent::{PromoteTermReply, PromoteTermRequest, StepDownReply, StepDownRequest},
     replication::{AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest},
 };
 use model::{Error, Result};
-use std::{
-    net::{SocketAddr, ToSocketAddrs},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 impl ReplicationCluster {
     // Local handoff primitives only. External callers must use the admin
@@ -153,7 +149,9 @@ impl ReplicationCluster {
             if promote_peer.replica == self.meta.config.replica_id {
                 continue;
             }
-            let addr = parse_promote_peer_addr(promote_peer)?;
+            let addr = transport::bootstrap::resolve_socket_addr(&promote_peer.rpc_addr).ok_or(
+                Error::InvalidArgument("invalid promote peer rpc_addr".into()),
+            )?;
             if let Some(existing) = existing_peers
                 .iter()
                 .find(|p| p.config.replica_id == promote_peer.replica && p.config.address == addr)
@@ -223,19 +221,4 @@ pub(in crate::lifecycle) fn probe_higher_peer_term(
         })
         .ok()
         .and_then(|results| results.into_iter().flatten().max())
-}
-
-fn parse_promote_peer_addr(peer: &PromotePeer) -> Result<SocketAddr> {
-    peer.rpc_addr
-        .parse::<SocketAddr>()
-        .ok()
-        .or_else(|| {
-            peer.rpc_addr
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut it| it.next())
-        })
-        .ok_or(Error::InvalidArgument(
-            "invalid promote peer rpc_addr".into(),
-        ))
 }

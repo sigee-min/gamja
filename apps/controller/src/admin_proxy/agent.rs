@@ -11,11 +11,7 @@ use contracts::{
     replication::{ReplicaId, ReplicaRole},
 };
 use model::{Error, Result};
-use std::{
-    collections::HashMap,
-    net::{SocketAddr, ToSocketAddrs},
-    time::Duration,
-};
+use std::{collections::HashMap, net::SocketAddr, time::Duration};
 use transport::AgentClient;
 
 struct AgentRpcOutcome {
@@ -337,13 +333,9 @@ pub(crate) fn settle_after_effect<T>(
 }
 
 pub(crate) fn parse_agent_addr(rpc_addr: &str) -> Result<SocketAddr> {
-    rpc_addr
-        .parse::<SocketAddr>()
-        .ok()
-        .or_else(|| rpc_addr.to_socket_addrs().ok().and_then(|mut it| it.next()))
-        .ok_or(Error::InvalidArgument(
-            "invalid target agent rpc_addr".into(),
-        ))
+    transport::bootstrap::resolve_socket_addr(rpc_addr).ok_or(Error::InvalidArgument(
+        "invalid target agent rpc_addr".into(),
+    ))
 }
 
 fn resolve_agent(consensus: &ConsensusEngine, node_id: &str) -> Result<(ReplicaId, SocketAddr)> {
