@@ -83,8 +83,8 @@ pub struct BeginTxParams {
 struct SavepointFrame {
     name: String,
     read_only: bool,
-    statement_timeout_ms: Option<u64>,
-    pending_session_timeout_ms: Option<u64>,
+    effective_settings: BTreeMap<String, Vec<String>>,
+    pending_session_settings: BTreeMap<String, Vec<String>>,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     allocated_toast_len: usize,
     pending_len: usize,
@@ -121,10 +121,10 @@ pub struct TxState {
     pub isolation: RdbIsolationLevel,
     pub read_only: bool,
     pub(crate) statement_started: bool,
-    /// Effective transaction timeout override (LOCAL or SET), in milliseconds.
-    pub(crate) statement_timeout_ms: Option<u64>,
-    /// Non-LOCAL setting to publish to a stateful connection on successful COMMIT.
-    pub(crate) pending_session_timeout_ms: Option<u64>,
+    /// Effective transaction `SET`/`SET LOCAL` overrides visible to subsequent statements.
+    pub(crate) effective_settings: BTreeMap<String, Vec<String>>,
+    /// Non-LOCAL `SET` assignments to publish to a stateful connection on successful COMMIT.
+    pub(crate) pending_session_settings: BTreeMap<String, Vec<String>>,
     pub start_seq: u64,
     pub last_activity_ms: u64,
     pub store: Arc<Store>,
@@ -167,8 +167,8 @@ impl TxState {
             isolation: params.isolation,
             read_only: params.read_only,
             statement_started: false,
-            statement_timeout_ms: None,
-            pending_session_timeout_ms: None,
+            effective_settings: BTreeMap::new(),
+            pending_session_settings: BTreeMap::new(),
             start_seq,
             last_activity_ms: now_ms,
             store: params.store,
@@ -256,8 +256,8 @@ impl TxState {
         self.savepoints.push(SavepointFrame {
             name: name.to_ascii_lowercase(),
             read_only: self.read_only,
-            statement_timeout_ms: self.statement_timeout_ms,
-            pending_session_timeout_ms: self.pending_session_timeout_ms,
+            effective_settings: self.effective_settings.clone(),
+            pending_session_settings: self.pending_session_settings.clone(),
             writes: self.writes.clone(),
             allocated_toast_len: self.allocated_toast.len(),
             pending_len: self.pending.len(),
@@ -298,8 +298,8 @@ impl TxState {
             .truncate_and_release(frame.allocated_toast_len);
         let detached = self.pending.split_off(frame.pending_len);
         self.read_only = frame.read_only;
-        self.statement_timeout_ms = frame.statement_timeout_ms;
-        self.pending_session_timeout_ms = frame.pending_session_timeout_ms;
+        self.effective_settings = frame.effective_settings;
+        self.pending_session_settings = frame.pending_session_settings;
         self.writes = frame.writes;
         self.outbox = frame.outbox;
         self.staged_vector_ops.truncate(frame.staged_vector_ops_len);

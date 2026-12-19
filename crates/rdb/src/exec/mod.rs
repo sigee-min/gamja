@@ -340,7 +340,8 @@ impl RdbEngine {
         if let Some(cap) = result_cap {
             cap.validate()?;
         }
-        let (stmt, set_values) = parse_sql_with_set_values(sql, &session.schema)?;
+        let schema = self.effective_schema_for_parse(session);
+        let (stmt, set_values) = parse_sql_with_set_values(sql, &schema)?;
         match stmt {
             Statement::Empty => Ok(empty_result(RdbCommandTag::Empty, session.tx_id)),
             Statement::Begin {
@@ -360,10 +361,10 @@ impl RdbEngine {
                 if let Some(tx_id) = session.tx_id {
                     let pending = self
                         .tx_manager
-                        .with_tx_mut(tx_id, |tx| Ok(tx.pending_session_timeout_ms))?;
+                        .with_tx_mut(tx_id, |tx| Ok(tx.pending_session_settings.clone()))?;
                     self.commit_write(tx_id).await?;
-                    if let Some(ms) = pending {
-                        tag = RdbCommandTag::CommitWithStatementTimeout(ms);
+                    if !pending.is_empty() {
+                        tag = RdbCommandTag::CommitWithSettings(pending);
                     }
                 }
                 Ok(empty_result(tag, None))
@@ -402,21 +403,9 @@ impl RdbEngine {
             Statement::SetTransactionReadOnly(read_only) => {
                 self.set_transaction_mode(session, read_only)
             }
-            Statement::Set { name, value, local }
-                if name.eq_ignore_ascii_case("statement_timeout") =>
-            {
-                self.set_statement_timeout(session, &value, local)
-            }
             Statement::Set { name, value, local } => {
                 let values = set_values.unwrap_or_else(|| vec![value]);
-                Ok(empty_result(
-                    RdbCommandTag::Set {
-                        name: name.to_ascii_lowercase(),
-                        values,
-                        local,
-                    },
-                    session.tx_id,
-                ))
+                self.set_parameter(session, &name, values, local)
             }
             stmt => {
                 self.execute_data_statement(session, stmt, params, result_cap)
@@ -531,7 +520,8 @@ impl RdbPort for RdbEngine {
         payload: &'a [u8],
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async move {
-            let stmt = parse_sql_in_schema(sql, &session.schema)?;
+            let schema = self.effective_schema_for_parse(session);
+            let stmt = parse_sql_in_schema(sql, &schema)?;
             match stmt {
                 Statement::Copy {
                     schema,
@@ -568,7 +558,8 @@ impl RdbPort for RdbEngine {
         sql: &'a str,
     ) -> RdbFuture<'a, RdbCopyOutResp> {
         Box::pin(async move {
-            let stmt = parse_sql_in_schema(sql, &session.schema)?;
+            let schema = self.effective_schema_for_parse(session);
+            let stmt = parse_sql_in_schema(sql, &schema)?;
             match stmt {
                 Statement::Copy {
                     schema,
