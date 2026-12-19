@@ -42,9 +42,6 @@ pub struct RdbSqlRunnerResult {
 /// Hard-cut notice shown when a table has no primary key (no `ctid` paging).
 pub const NO_PRIMARY_KEY_NOTICE: &str = "no primary key: use the SQL runner";
 
-/// Typed error message returned for cookie sessions without SigV4 signing credentials.
-pub const UNSUPPORTED_AUTH_MESSAGE: &str = "sign-in method not supported for RDB";
-
 /// Read-only SQL runner statement timeout in seconds (`SET LOCAL statement_timeout = '30s'`).
 pub const SQL_RUNNER_TIMEOUT_SECS: u64 = 30;
 

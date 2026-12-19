@@ -1,10 +1,17 @@
 //! Cookie + current role policy authorize each lifecycle operation; data adapters never decide policy.
 use super::*;
 use contracts::containers::{Create, Kind};
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Operation {
+    List,
+    Create,
+    Delete,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Command {
-    operation: String,
+    operation: Operation,
     kind: Kind,
     name: String,
     revision: Option<u64>,
@@ -34,25 +41,25 @@ impl ConsoleHttpHandler {
         let is_bucket = command.kind == Kind::Bucket;
         let port = self.containers.clone().ok_or(Error::NotFound)?;
         let permit = self.authority.try_acquire_catalog_slot()?;
-        if !["list", "create", "delete"].contains(&command.operation.as_str()) {
-            return Err(Error::InvalidArgument("invalid container operation".into()));
-        }
-        if command.operation != "list" {
+        let action = match command.operation {
+            Operation::List => None,
+            Operation::Create => Some("create"),
+            Operation::Delete => Some("delete"),
+        };
+        if let Some(action) = action {
             self.authority
                 .check_principal_write_allowed(&a.principal, Some(&a.upload_owner))?;
+            if !a.allows_container(is_bucket, action, &command.name) {
+                return Err(Error::Unauthorized);
+            }
         } else {
             self.authority
                 .check_principal_read_allowed(&a.principal, Some(&a.upload_owner))?;
         }
-        if command.operation != "list"
-            && !a.allows_container(is_bucket, &command.operation, &command.name)
-        {
-            return Err(Error::Unauthorized);
-        }
         let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
             let _permit = permit;
-            match command.operation.as_str() {
-                "list" => {
+            match command.operation {
+                Operation::List => {
                     let records = port.containers(command.kind)?;
                     let visible = records
                         .into_iter()
@@ -71,7 +78,7 @@ impl ConsoleHttpHandler {
                         "can_create": a.allows_container(is_bucket, "create", "*"),
                     }))
                 }
-                "create" => {
+                Operation::Create => {
                     let container = port.create(Create {
                         kind: command.kind,
                         name: command.name,
@@ -83,14 +90,13 @@ impl ConsoleHttpHandler {
                     })?;
                     Ok(serde_json::json!({"container": container}))
                 }
-                "delete" => {
+                Operation::Delete => {
                     let revision = command
                         .revision
                         .ok_or(Error::InvalidArgument("container revision required".into()))?;
                     port.delete(command.kind, &command.name, revision)?;
                     Ok(serde_json::json!({"ok": true}))
                 }
-                _ => unreachable!(),
             }
         })
         .await

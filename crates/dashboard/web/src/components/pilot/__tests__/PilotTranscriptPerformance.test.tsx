@@ -20,7 +20,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     askAutopilot: vi.fn(),
-    getAutopilotPrescriptions: vi.fn(),
     runAutopilotDecide: vi.fn(),
   };
 });
@@ -41,7 +40,6 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     vi.clearAllMocks();
     scrollIntoViewSpy = vi.fn<(arg?: boolean | ScrollIntoViewOptions) => void>();
     HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
-    vi.mocked(api.getAutopilotPrescriptions).mockClear();
   });
 
   afterEach(() => {
@@ -285,7 +283,6 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
       });
       return clone;
     });
-    vi.mocked(api.getAutopilotPrescriptions).mockClear();
     const hidden = render(
       <PilotWidget
         workspace="user"
@@ -306,7 +303,7 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     );
     expect(hidden.container.childNodes.length).toBe(0);
     await waitFor(() => {
-      expect(api.getAutopilotPrescriptions).not.toHaveBeenCalled();
+      expect(Object.keys(api)).not.toContain('getAutopilotPrescriptions');
     });
     expect(hiddenSortReads).toBe(0);
 
