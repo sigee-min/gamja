@@ -38,7 +38,6 @@ struct PlannedAppend {
 
 struct BoundedSlotWriter<'a> {
     file: &'a IoFile,
-    window_bytes: usize,
     scratch: Vec<u8>,
     base_phys: u64,
     next_phys: u64,
@@ -49,7 +48,6 @@ impl<'a> BoundedSlotWriter<'a> {
         let cap = initial_cap.min(SLAB_BATCH_WRITE_WINDOW_BYTES);
         Self {
             file,
-            window_bytes: SLAB_BATCH_WRITE_WINDOW_BYTES,
             scratch: Vec::with_capacity(cap),
             base_phys: 0,
             next_phys: 0,
@@ -80,7 +78,7 @@ impl<'a> BoundedSlotWriter<'a> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let space = self.window_bytes - self.scratch.len();
+        let space = SLAB_BATCH_WRITE_WINDOW_BYTES - self.scratch.len();
         if bytes.len() <= space {
             self.scratch.extend_from_slice(bytes);
             self.next_phys += bytes.len() as u64;
@@ -94,7 +92,7 @@ impl<'a> BoundedSlotWriter<'a> {
             }
             self.flush()?;
         }
-        if bytes.len() >= self.window_bytes {
+        if bytes.len() >= SLAB_BATCH_WRITE_WINDOW_BYTES {
             self.file.write_all_at(bytes, self.next_phys)?;
             self.next_phys += bytes.len() as u64;
             self.base_phys = self.next_phys;
@@ -109,7 +107,6 @@ impl<'a> BoundedSlotWriter<'a> {
 struct IndexState {
     generation: u64,
     entries: BTreeMap<(u64, u8), SlabSlotEntry>,
-    used_slots: Vec<bool>,
 }
 
 /// Region 4 slab shard store backed by preallocated `slab_slot_bytes` slots and dual-slot `SlabSlotIndex`.
@@ -119,7 +116,7 @@ pub struct BlockSlabRegion {
     slab_index_region: RegionBounds,
     slab_slot_bytes: u64,
     slot_count: usize,
-    write_lock: Mutex<()>,
+    write_lock: Mutex<Vec<bool>>,
     index: RwLock<IndexState>,
 }
 
@@ -131,11 +128,8 @@ impl BlockSlabRegion {
         slab_slot_bytes: u64,
     ) -> Result<Self> {
         let slot_count = validate_geometry(slab_region, slab_index_region, slab_slot_bytes)?;
-        let idx = SlabSlotIndex {
-            generation: 1,
-            entries: BTreeMap::new(),
-        };
-        let encoded = idx.encode()?;
+        let entries = BTreeMap::new();
+        let encoded = SlabSlotIndex::encode_entries(1, &entries)?;
         let zero_slot = vec![0u8; SLAB_INDEX_SLOT_BYTES as usize];
         file.write_all_at(&encoded, slab_index_region.offset)?;
         file.write_all_at(&zero_slot, slab_index_region.offset + SLAB_INDEX_SLOT_BYTES)?;
@@ -146,11 +140,10 @@ impl BlockSlabRegion {
             slab_index_region,
             slab_slot_bytes,
             slot_count,
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(vec![false; slot_count]),
             index: RwLock::new(IndexState {
                 generation: 1,
-                entries: BTreeMap::new(),
-                used_slots: vec![false; slot_count],
+                entries,
             }),
         })
     }
@@ -188,11 +181,10 @@ impl BlockSlabRegion {
             slab_index_region,
             slab_slot_bytes,
             slot_count,
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(used_slots),
             index: RwLock::new(IndexState {
                 generation: best.generation,
                 entries: best.entries,
-                used_slots,
             }),
         })
     }
@@ -219,7 +211,7 @@ impl BlockSlabRegion {
             .read()
             .entries
             .get(&(slab_id, shard_index))
-            .map(|e| self.slab_region.offset + u64::from(e.slot_index) * self.slab_slot_bytes)
+            .map(|e| self.slot_phys_offset(e.slot_index))
     }
 
     pub fn append_stripe(
@@ -244,19 +236,16 @@ impl BlockSlabRegion {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let _write_guard = self.write_lock.lock();
-        let (mut staged_entries, mut staged_used, next_gen) = {
+        let mut used_slots = self.write_lock.lock();
+        let (mut staged_entries, next_gen) = {
             let idx = self.index.read();
-            (
-                idx.entries.clone(),
-                idx.used_slots.clone(),
-                idx.generation + 1,
-            )
+            (idx.entries.clone(), idx.generation + 1)
         };
 
         let mut data_offsets = vec![0u64; items.len()];
         let mut planned = Vec::with_capacity(items.len());
         let mut total_write_bytes = 0usize;
+        let mut next_free = 0usize;
         let modified_ms = now_ms();
 
         // Phase 1: Validate all items and compute slot assignments/offsets before any disk write.
@@ -268,15 +257,19 @@ impl BlockSlabRegion {
             let entry = if let Some(existing) = staged_entries.get_mut(&key) {
                 existing
             } else {
-                let free_slot = staged_used.iter().position(|&used| !used).ok_or_else(|| {
-                    Error::ResourceExhausted("block slab region has no free slots".into())
-                })?;
+                let free_slot = used_slots[next_free..]
+                    .iter()
+                    .position(|&used| !used)
+                    .map(|off| next_free + off)
+                    .ok_or_else(|| {
+                        Error::ResourceExhausted("block slab region has no free slots".into())
+                    })?;
                 if staged_entries.len() >= MAX_SLAB_INDEX_ENTRIES {
                     return Err(Error::ResourceExhausted(
                         "block slab slot index limit reached".into(),
                     ));
                 }
-                staged_used[free_slot] = true;
+                next_free = free_slot + 1;
                 staged_entries.entry(key).or_insert(SlabSlotEntry {
                     slot_index: free_slot as u32,
                     written_bytes: 0,
@@ -321,7 +314,7 @@ impl BlockSlabRegion {
         // appends to the same slot stream sequentially through a single bounded scratch window.
         planned.sort_unstable_by_key(|p| (p.slot_index, p.slot_offset));
         let mut writer = BoundedSlotWriter::new(&self.file, total_write_bytes);
-        for plan in planned {
+        for plan in &planned {
             let item = &items[plan.item_index];
             let phys = self.slot_phys_offset(plan.slot_index) + plan.slot_offset;
             writer.seek(phys)?;
@@ -338,10 +331,12 @@ impl BlockSlabRegion {
         // Data-before-index durability ordering: sync all slot writes before publishing index.
         self.file.sync_data()?;
         self.persist_index(next_gen, &staged_entries)?;
+        for plan in &planned {
+            used_slots[plan.slot_index as usize] = true;
+        }
         let mut idx = self.index.write();
         idx.generation = next_gen;
         idx.entries = staged_entries;
-        idx.used_slots = staged_used;
         Ok(data_offsets)
     }
 
@@ -415,28 +410,24 @@ impl BlockSlabRegion {
     }
 
     pub fn delete_shard(&self, slab_id: u64, shard_index: u8) -> Result<()> {
-        let _write_guard = self.write_lock.lock();
-        let (mut entries, mut used_slots, next_gen) = {
+        let mut used_slots = self.write_lock.lock();
+        let (mut entries, next_gen) = {
             let idx = self.index.read();
             if !idx.entries.contains_key(&(slab_id, shard_index)) {
                 return Ok(());
             }
-            (
-                idx.entries.clone(),
-                idx.used_slots.clone(),
-                idx.generation + 1,
-            )
+            (idx.entries.clone(), idx.generation + 1)
         };
-        if let Some(removed) = entries.remove(&(slab_id, shard_index))
+        let removed = entries.remove(&(slab_id, shard_index));
+        self.persist_index(next_gen, &entries)?;
+        if let Some(removed) = removed
             && let Some(flag) = used_slots.get_mut(removed.slot_index as usize)
         {
             *flag = false;
         }
-        self.persist_index(next_gen, &entries)?;
         let mut idx = self.index.write();
         idx.generation = next_gen;
         idx.entries = entries;
-        idx.used_slots = used_slots;
         Ok(())
     }
 
@@ -458,11 +449,7 @@ impl BlockSlabRegion {
         generation: u64,
         entries: &BTreeMap<(u64, u8), SlabSlotEntry>,
     ) -> Result<()> {
-        let encoded = SlabSlotIndex {
-            generation,
-            entries: entries.clone(),
-        }
-        .encode()?;
+        let encoded = SlabSlotIndex::encode_entries(generation, entries)?;
         let slot = (generation % 2) * SLAB_INDEX_SLOT_BYTES;
         self.file
             .write_all_at(&encoded, self.slab_index_region.offset + slot)?;
