@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     catalog::TableMeta,
-    sql::ast::{BinaryOp, Expr, OrderByItem},
+    sql::ast::{BinaryOp, Expr, OrderByItem, SelectItem},
     storage::keys::{encode_order_key, table_row_prefix},
 };
 use branch::keys as bkeys;
@@ -95,9 +95,11 @@ impl ByteRange {
 }
 
 /// Returns `true` iff `order_by` is an exact ascending match for `tbl.primary_key_cols`
-/// (same column order, every PK column non-nullable and order-preserving in `encode_order_key`).
+/// (same column order, every PK column non-nullable and order-preserving in `encode_order_key`)
+/// and no bare `ORDER BY` column is shadowed by an output alias in `projection`.
 pub(crate) fn order_by_matches_pk(
     order_by: &[OrderByItem],
+    projection: &[SelectItem],
     tbl: &TableMeta,
     alias: Option<&str>,
 ) -> bool {
@@ -117,7 +119,12 @@ pub(crate) fn order_by_matches_pk(
             matches!(
                 &item.expr,
                 Expr::Column { table, name }
-                    if resolve_table_col(tbl, alias, table.as_deref(), name) == Some(pk_idx)
+                    if !(table.is_none()
+                        && projection.iter().any(|p| matches!(
+                            p,
+                            SelectItem::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name)
+                        )))
+                        && resolve_table_col(tbl, alias, table.as_deref(), name) == Some(pk_idx)
             )
         })
 }

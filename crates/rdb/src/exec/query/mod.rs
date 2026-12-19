@@ -433,6 +433,7 @@ impl RdbEngine {
             alias: Some(alias),
             indexes: &indexes,
             selection: opts.plan_selection,
+            projection: &sctx.stmt.projection,
             order_by: &sctx.stmt.order_by,
             limit: sctx.stmt.limit.as_ref(),
             allow_vector_topk: opts.allow_vector_topk && as_of.is_none(),
@@ -441,7 +442,12 @@ impl RdbEngine {
             region: &self.config.region,
         })?;
         let pk_order_matched = !sctx.stmt.order_by.is_empty()
-            && order_by_matches_pk(&sctx.stmt.order_by, &tbl, Some(alias))
+            && order_by_matches_pk(
+                &sctx.stmt.order_by,
+                &sctx.stmt.projection,
+                &tbl,
+                Some(alias),
+            )
             && plan.scans_in_pk_order();
         let pushdown_order_limit =
             opts.can_pushdown_order_limit && (sctx.stmt.order_by.is_empty() || pk_order_matched);

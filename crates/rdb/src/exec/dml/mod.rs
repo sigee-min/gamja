@@ -180,6 +180,7 @@ impl RdbEngine {
                 alias,
                 indexes: dctx.indexes,
                 selection,
+                projection: &[],
                 order_by: &[],
                 limit: None,
                 allow_vector_topk: false,
