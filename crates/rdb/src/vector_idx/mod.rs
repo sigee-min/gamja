@@ -23,8 +23,8 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use vector::{
     DistanceMetric, QuantizerKind,
     spfresh::{
-        CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SearchParams,
-        SearchScratch, SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations,
+        CentroidDirectory, PostingList, PostingListId, PostingStorage, SearchParams, SearchScratch,
+        SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations,
         lire::{LirePhase, apply_mutations_checked},
         search_spfresh,
     },
@@ -46,21 +46,17 @@ pub struct VectorQueryParams<'a> {
 
 #[derive(Default)]
 struct CachedPostingStorage {
-    lists: BTreeMap<PostingListId, PostingList>,
+    lists: BTreeMap<PostingListId, Arc<PostingList>>,
 }
 
 impl CachedPostingStorage {
-    fn apply(&mut self, outcome: &LireOutcome) {
-        for id in &outcome.deleted_list_ids {
+    fn apply(&mut self, deleted: &[PostingListId], updated: Vec<PostingList>) {
+        for id in deleted {
             self.lists.remove(id);
         }
-        for list in &outcome.updated_lists {
-            self.lists.insert(list.list_id, list.clone());
+        for list in updated {
+            self.lists.insert(list.list_id, Arc::new(list));
         }
-    }
-
-    fn get(&self, list_id: PostingListId) -> Option<&PostingList> {
-        self.lists.get(&list_id)
     }
 }
 
@@ -68,7 +64,7 @@ impl PostingStorage for CachedPostingStorage {
     fn load_list(&mut self, list_id: PostingListId) -> model::Result<PostingList> {
         self.lists
             .get(&list_id)
-            .cloned()
+            .map(|list| list.as_ref().clone())
             .ok_or(model::Error::NotFound)
     }
 }
@@ -265,7 +261,8 @@ impl VectorIndexRegistry {
                 |phase| check_deadline(Some(phase)),
             )?;
             check_deadline(None)?;
-            live.storage.apply(&outcome);
+            live.storage
+                .apply(&outcome.deleted_list_ids, outcome.updated_lists);
             live.directory = outcome.directory;
             for (rec_id, list_id, ver) in outcome.moved_records {
                 check_deadline(None)?;
@@ -424,8 +421,9 @@ impl VectorIndexRegistry {
         live.dim = next_dim;
         live.next_id = next_id;
         live.generation = next_gen;
-        live.directory = outcome.directory.clone();
-        live.storage.apply(&outcome);
+        live.directory = outcome.directory;
+        live.storage
+            .apply(&outcome.deleted_list_ids, outcome.updated_lists);
         if allocated_new {
             live.id_to_pk.insert(rec_id, pk.clone());
         }
@@ -510,8 +508,8 @@ impl VectorIndexRegistry {
         live.id_to_pk.remove(&rec_id);
         live.generation = next_gen;
         if let Some(out) = outcome {
-            live.directory = out.directory.clone();
-            live.storage.apply(&out);
+            live.directory = out.directory;
+            live.storage.apply(&out.deleted_list_ids, out.updated_lists);
         }
         Ok(())
     }
@@ -572,9 +570,9 @@ impl VectorIndexRegistry {
             |_| true,
             |list_id| {
                 live.storage
-                    .get(list_id)
+                    .lists
+                    .get(&list_id)
                     .cloned()
-                    .map(Arc::new)
                     .ok_or(model::Error::NotFound)
             },
             &mut scratch,
