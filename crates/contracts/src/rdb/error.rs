@@ -29,6 +29,8 @@ pub enum RdbErrorCode {
     UndefinedObject,
     /// `42710` — duplicate_object
     DuplicateObject,
+    /// `42712` — duplicate_alias
+    DuplicateAlias,
     /// `42601` — syntax_error
     SyntaxError,
     /// `42804` — datatype_mismatch
@@ -88,6 +90,7 @@ impl RdbErrorCode {
             Self::UndefinedColumn => "42703",
             Self::UndefinedObject => "42704",
             Self::DuplicateObject => "42710",
+            Self::DuplicateAlias => "42712",
             Self::SyntaxError => "42601",
             Self::DatatypeMismatch => "42804",
             Self::UndefinedFunction => "42883",
@@ -126,6 +129,7 @@ impl RdbErrorCode {
             "42703" => Some(Self::UndefinedColumn),
             "42704" => Some(Self::UndefinedObject),
             "42710" => Some(Self::DuplicateObject),
+            "42712" => Some(Self::DuplicateAlias),
             "42601" => Some(Self::SyntaxError),
             "42804" => Some(Self::DatatypeMismatch),
             "42883" => Some(Self::UndefinedFunction),

@@ -31,7 +31,10 @@ use contracts::{
     },
 };
 use join::{JoinEvalCtx, apply_join};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(super) struct MaterializedRelation {
     pub(super) columns: Vec<(Option<String>, String)>,
@@ -46,7 +49,7 @@ pub(super) struct SelectExecCtx<'a> {
     pub(super) db: &'a DatabaseMeta,
     pub(super) stmt: &'a SelectStmt,
     pub(super) params: &'a [RdbValue],
-    pub(super) ctes: &'a BTreeMap<String, MaterializedRelation>,
+    pub(super) ctes: &'a BTreeMap<String, Arc<MaterializedRelation>>,
 }
 
 struct TableScanOpts<'a> {
@@ -76,43 +79,13 @@ impl RdbEngine {
         result_cap: Option<RdbResultCap>,
     ) -> RdbResult<RdbQueryResult> {
         let mut outbox_collected = Vec::new();
-        let mut ctes: BTreeMap<String, MaterializedRelation> = BTreeMap::new();
-        for cte in &stmt.ctes {
-            session.check_timeout()?;
-            let res = Box::pin(self.exec_select_with_ctes(
-                session,
-                &cte.query,
-                params,
-                &ctes,
-                None,
-                &mut outbox_collected,
-            ))
-            .await?;
-            let cols: Vec<(Option<String>, String)> = res
-                .columns
-                .iter()
-                .map(|c| (Some(cte.name.clone()), c.name.clone()))
-                .collect();
-            let col_types: Vec<RdbColumnType> =
-                res.columns.iter().map(|c| c.col_type.clone()).collect();
-            let row_keys = vec![None; res.rows.len()];
-            let rows = res.rows.into_iter().map(|r| r.values).collect();
-            ctes.insert(
-                cte.name.to_ascii_lowercase(),
-                MaterializedRelation {
-                    columns: cols,
-                    col_types,
-                    row_keys,
-                    rows,
-                },
-            );
-        }
+        let mut ctes = BTreeMap::new();
         let result = self
             .exec_select_with_ctes(
                 session,
                 &stmt,
                 params,
-                &ctes,
+                &mut ctes,
                 result_cap,
                 &mut outbox_collected,
             )
@@ -138,7 +111,76 @@ impl RdbEngine {
         session: &StatementSession<'_>,
         stmt: &SelectStmt,
         params: &[RdbValue],
-        ctes: &BTreeMap<String, MaterializedRelation>,
+        ctes: &mut BTreeMap<String, Arc<MaterializedRelation>>,
+        result_cap: Option<RdbResultCap>,
+        outbox_collected: &mut Vec<RdbOutboxMessage>,
+    ) -> RdbResult<RdbQueryResult> {
+        session.check_timeout()?;
+        if stmt.ctes.is_empty() {
+            return self
+                .exec_select_body(session, stmt, params, ctes, result_cap, outbox_collected)
+                .await;
+        }
+        let mut names = Vec::with_capacity(stmt.ctes.len());
+        let mut seen = BTreeSet::new();
+        for cte in &stmt.ctes {
+            let key = cte.name.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                return Err(RdbError::new(
+                    RdbErrorCode::DuplicateAlias,
+                    format!("WITH query name \"{key}\" specified more than once"),
+                ));
+            }
+            names.push(key);
+        }
+        let mut saved = Vec::with_capacity(stmt.ctes.len());
+        let res = async {
+            for (cte, key) in stmt.ctes.iter().zip(names) {
+                let res = Box::pin(self.exec_select_with_ctes(
+                    session,
+                    &cte.query,
+                    params,
+                    ctes,
+                    None,
+                    outbox_collected,
+                ))
+                .await?;
+                let rel = Arc::new(MaterializedRelation {
+                    columns: res
+                        .columns
+                        .iter()
+                        .map(|c| (Some(cte.name.clone()), c.name.clone()))
+                        .collect(),
+                    col_types: res.columns.iter().map(|c| c.col_type.clone()).collect(),
+                    row_keys: vec![None; res.rows.len()],
+                    rows: res.rows.into_iter().map(|r| r.values).collect(),
+                });
+                let prev = ctes.insert(key.clone(), rel);
+                saved.push((key, prev));
+            }
+            self.exec_select_body(session, stmt, params, ctes, result_cap, outbox_collected)
+                .await
+        }
+        .await;
+        for (key, prev) in saved.into_iter().rev() {
+            match prev {
+                Some(rel) => {
+                    ctes.insert(key, rel);
+                }
+                None => {
+                    ctes.remove(&key);
+                }
+            }
+        }
+        res
+    }
+
+    async fn exec_select_body(
+        &self,
+        session: &StatementSession<'_>,
+        stmt: &SelectStmt,
+        params: &[RdbValue],
+        ctes: &BTreeMap<String, Arc<MaterializedRelation>>,
         result_cap: Option<RdbResultCap>,
         outbox_collected: &mut Vec<RdbOutboxMessage>,
     ) -> RdbResult<RdbQueryResult> {
