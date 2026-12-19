@@ -93,6 +93,13 @@ pub struct RdbEngine {
 /// Decoded row `(row_key, raw_tuple_bytes, decoded_column_values)` from a table scan.
 pub(crate) type ScannedRow = (Vec<u8>, Vec<u8>, Vec<RdbValue>);
 
+/// Materialization sink selecting which row buffers a table scan copies per accepted row.
+pub(crate) trait ScanOutput: Default {
+    fn len(&self) -> usize;
+    fn row_bytes(rk: &[u8], raw: &[u8], vals: &[RdbValue]) -> usize;
+    fn push(&mut self, rk: &[u8], raw: &[u8], vals: Vec<RdbValue>);
+}
+
 impl RdbEngine {
     pub fn open(
         store_router: Arc<dyn RdbStoreRouter>,

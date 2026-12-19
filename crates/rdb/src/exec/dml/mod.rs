@@ -11,7 +11,7 @@ pub(crate) use constraints::{
 pub(crate) use merge::MergeRow;
 
 use super::{
-    RdbEngine, eval_projection_row,
+    RdbEngine, ScannedRow, eval_projection_row,
     plan::{PlanExecSpec, PlanRequest, plan_table_access},
     table_eval_columns,
     transaction::StatementSession,
@@ -228,7 +228,7 @@ impl RdbEngine {
                 region: &self.config.region,
             })?;
             let mut filter_outbox = Vec::new();
-            let (rows, _) = self.execute_access_plan(
+            let (rows, _): (Vec<ScannedRow>, _) = self.execute_access_plan(
                 &plan,
                 &PlanExecSpec {
                     tx_id: Some(dctx.tx_id),

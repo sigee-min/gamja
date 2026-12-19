@@ -475,7 +475,7 @@ impl RdbEngine {
         } else {
             (0, None, None)
         };
-        let (scanned, streamed_result) = self.execute_access_plan(
+        let ((row_keys, rows), streamed_result) = self.execute_access_plan(
             &plan,
             &PlanExecSpec {
                 tx_id: sctx.session.tx_id,
@@ -495,13 +495,6 @@ impl RdbEngine {
         )?;
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
-        let mut row_keys = Vec::with_capacity(scanned.len());
-        let mut rows = Vec::with_capacity(scanned.len());
-        for (rk, _, vals) in scanned {
-            sctx.session.check_timeout()?;
-            row_keys.push(Some(rk));
-            rows.push(vals);
-        }
         Ok(TableScanOutcome {
             rel: MaterializedRelation {
                 columns: table_eval_columns(&tbl, Some(alias)),
