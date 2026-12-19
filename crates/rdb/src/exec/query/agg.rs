@@ -489,7 +489,14 @@ impl<'a> OrderByScope<'a> {
                             None => OrderKey::Expr(&item.expr),
                         }
                     }
-                    _ => OrderKey::Expr(&item.expr),
+                    expr => group_by
+                        .and_then(|exprs| {
+                            exprs.iter().position(|ge| match ge {
+                                GroupExpr::Column(_) => false,
+                                GroupExpr::Expr(g) => bound_expr_eq(expr, g, input_cols),
+                            })
+                        })
+                        .map_or(OrderKey::Expr(expr), OrderKey::Fallback),
                 })
             })
             .collect::<RdbResult<_>>()?;
@@ -552,6 +559,151 @@ impl<'a> OrderByScope<'a> {
             keys.push(val);
         }
         Ok(keys)
+    }
+}
+
+fn bound_expr_eq(left: &Expr, right: &Expr, input_cols: &[(Option<String>, String)]) -> bool {
+    let slice_eq = |a: &[Expr], b: &[Expr]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| bound_expr_eq(x, y, input_cols))
+    };
+    let opt_eq = |a: Option<&Expr>, b: Option<&Expr>| match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => bound_expr_eq(x, y, input_cols),
+        _ => false,
+    };
+    match (left, right) {
+        (Expr::Literal(a), Expr::Literal(b)) => a == b,
+        (Expr::Param(a), Expr::Param(b)) => a == b,
+        (
+            Expr::Column {
+                table: lt,
+                name: ln,
+            },
+            Expr::Column {
+                table: rt,
+                name: rn,
+            },
+        ) => {
+            let idx = resolve_column_index(input_cols, lt.as_deref(), ln);
+            idx.is_some() && idx == resolve_column_index(input_cols, rt.as_deref(), rn)
+        }
+        (Expr::Unary { op: lo, expr: le }, Expr::Unary { op: ro, expr: re }) => {
+            lo == ro && bound_expr_eq(le, re, input_cols)
+        }
+        (
+            Expr::Binary {
+                left: ll,
+                op: lo,
+                right: lr,
+            },
+            Expr::Binary {
+                left: rl,
+                op: ro,
+                right: rr,
+            },
+        ) => lo == ro && bound_expr_eq(ll, rl, input_cols) && bound_expr_eq(lr, rr, input_cols),
+        (
+            Expr::IsNull {
+                expr: le,
+                negated: ln,
+            },
+            Expr::IsNull {
+                expr: re,
+                negated: rn,
+            },
+        ) => ln == rn && bound_expr_eq(le, re, input_cols),
+        (
+            Expr::InList {
+                expr: le,
+                list: ll,
+                negated: ln,
+            },
+            Expr::InList {
+                expr: re,
+                list: rl,
+                negated: rn,
+            },
+        ) => ln == rn && bound_expr_eq(le, re, input_cols) && slice_eq(ll, rl),
+        (
+            Expr::Between {
+                expr: le,
+                low: llo,
+                high: lhi,
+                negated: ln,
+            },
+            Expr::Between {
+                expr: re,
+                low: rlo,
+                high: rhi,
+                negated: rn,
+            },
+        ) => {
+            ln == rn
+                && bound_expr_eq(le, re, input_cols)
+                && bound_expr_eq(llo, rlo, input_cols)
+                && bound_expr_eq(lhi, rhi, input_cols)
+        }
+        (
+            Expr::Cast {
+                expr: le,
+                target: lt,
+            },
+            Expr::Cast {
+                expr: re,
+                target: rt,
+            },
+        ) => lt == rt && bound_expr_eq(le, re, input_cols),
+        (
+            Expr::Case {
+                operand: lo,
+                when_then: lw,
+                else_expr: le,
+            },
+            Expr::Case {
+                operand: ro,
+                when_then: rw,
+                else_expr: re,
+            },
+        ) => {
+            opt_eq(lo.as_deref(), ro.as_deref())
+                && opt_eq(le.as_deref(), re.as_deref())
+                && lw.len() == rw.len()
+                && lw.iter().zip(rw).all(|((lc, lr), (rc, rr))| {
+                    bound_expr_eq(lc, rc, input_cols) && bound_expr_eq(lr, rr, input_cols)
+                })
+        }
+        (
+            Expr::Function {
+                schema: ls,
+                name: ln,
+                args: la,
+                star: lstar,
+                distinct: ldist,
+            },
+            Expr::Function {
+                schema: rs,
+                name: rn,
+                args: ra,
+                star: rstar,
+                distinct: rdist,
+            },
+        ) => {
+            let schema_eq = match (ls.as_deref(), rs.as_deref()) {
+                (None, None) => true,
+                (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+                _ => false,
+            };
+            schema_eq
+                && ln.eq_ignore_ascii_case(rn)
+                && lstar == rstar
+                && ldist == rdist
+                && slice_eq(la, ra)
+        }
+        (Expr::Array(la), Expr::Array(ra)) | (Expr::Row(la), Expr::Row(ra)) => slice_eq(la, ra),
+        _ => false,
     }
 }
 

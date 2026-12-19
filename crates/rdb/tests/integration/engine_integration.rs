@@ -1012,6 +1012,165 @@ async fn order_by_prefers_output_alias_and_allows_unprojected_group_key() {
         let e = h.err(&s, sql).await;
         assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
     }
+
+    // Computed grouping keys omitted from SELECT bind to their original group-key slots.
+    let hidden = h
+        .exec(
+            &s,
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY g + 1 DESC",
+        )
+        .await;
+    let alias = h
+        .exec(
+            &s,
+            "SELECT g + 1 AS k, COUNT(*) FROM t GROUP BY g + 1 ORDER BY k DESC",
+        )
+        .await;
+    assert_eq!(
+        hidden
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["count"]
+    );
+    assert_eq!(
+        hidden
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        alias
+            .rows
+            .iter()
+            .map(|r| vec![r.values[1].clone()])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        hidden
+            .rows
+            .iter()
+            .map(|r| r.values.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![I8(2)], vec![I8(1)]]
+    );
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY t.g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY t.g + 1 ORDER BY g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY a.g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT g + 1 AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g DESC",
+            vec!["g", "count"],
+            vec![vec![I8(3), I8(2)], vec![I8(2), I8(1)]],
+        ),
+        (
+            "SELECT MIN(x) AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g DESC",
+            vec!["g", "count"],
+            vec![vec![I4(30), I8(1)], vec![I4(10), I8(2)]],
+        ),
+        (
+            "SELECT 100 AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g + 1 ASC",
+            vec!["g", "count"],
+            vec![vec![I8(100), I8(1)], vec![I8(100), I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*), g + 1 AS k FROM t GROUP BY g + 1 ORDER BY 2 ASC",
+            vec!["count", "k"],
+            vec![vec![I8(1), I8(2)], vec![I8(2), I8(3)]],
+        ),
+        (
+            "SELECT g + 1 AS k, COUNT(*) FROM t GROUP BY 1 ORDER BY t.g + 1 DESC",
+            vec!["k", "count"],
+            vec![vec![I8(3), I8(2)], vec![I8(2), I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY SUM(x) ASC, g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+    ] {
+        let res = h.exec(&s, sql).await;
+        let cols: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
+        let rows: Vec<_> = res.rows.into_iter().map(|r| r.values).collect();
+        assert_eq!(cols, expected_cols, "cols: {sql}");
+        assert_eq!(rows, expected_rows, "rows: {sql}");
+    }
+
+    // Mixed computed + simple keys, NULL ordering, and pagination.
+    h.exec(&s, "INSERT INTO t VALUES (4, NULL, 40), (5, 2, 20)")
+        .await;
+    for (sql, alias_sql, expected) in [
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY g + 1 ASC NULLS LAST, x DESC",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k ASC NULLS LAST, x DESC",
+            vec![vec![I8(1)], vec![I8(2)], vec![I8(1)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY g + 1 DESC NULLS FIRST, x ASC",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k DESC NULLS FIRST, x ASC",
+            vec![vec![I8(1)], vec![I8(1)], vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY g + 1 ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            vec![vec![I8(1)], vec![I8(2)]],
+        ),
+    ] {
+        let got = h.exec(&s, sql).await;
+        let eq = h.exec(&s, alias_sql).await;
+        assert_eq!(
+            got.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["count"],
+            "cols: {sql}"
+        );
+        assert_eq!(
+            got.rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            expected,
+            "rows: {sql}"
+        );
+        assert_eq!(
+            got.rows
+                .iter()
+                .map(|r| r.values.clone())
+                .collect::<Vec<_>>(),
+            eq.rows
+                .iter()
+                .map(|r| vec![r.values[2].clone()])
+                .collect::<Vec<_>>(),
+            "alias equiv: {sql}"
+        );
+    }
+
+    for sql in [
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY g",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY g + 2",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY x",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY u.g + 1",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY SUM(x) + g",
+        "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY b.g + 1",
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
+    }
 }
 
 #[tokio::test]
