@@ -108,65 +108,67 @@ fn parse_provider(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCo
     })
 }
 
-fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
+fn parse_rag_flags(
+    args: &[OsString],
+    default_fmt: OutputFormat,
+    mut on_flag: impl FnMut(&str, &mut ArgCursor<'_>) -> Result<()>,
+) -> Result<OutputFormat> {
     let mut json_flag = false;
-    let mut id_raw: Option<String> = None;
-    let mut bucket_raw: Option<String> = None;
-    let mut table_raw: Option<String> = None;
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        if flag == "--json" {
+            json_flag = true;
+        } else {
+            on_flag(flag, &mut cursor)?;
+        }
+    }
+    Ok(effective_format(json_flag, default_fmt))
+}
+
+fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
+    let (mut id_raw, mut bucket_raw, mut table_raw, mut provider_id) = (None, None, None, None);
     let mut prefix_filter = String::new();
     let mut chunk_tokens = DEFAULT_CHUNK_TOKENS;
     let mut chunk_overlap = DEFAULT_OVERLAP;
-    let mut provider_id = None;
     let mut sparse_bm25 = true;
     let mut max_object_bytes = DEFAULT_MAX_BYTES;
     let mut enabled = true;
 
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let format = parse_rag_flags(args, format, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--id" => id_raw = Some(cursor.next_string("--id requires a policy id")?),
-            "--bucket" => bucket_raw = Some(cursor.next_string("--bucket requires a bucket name")?),
-            "--table" => table_raw = Some(cursor.next_string("--table requires a table name")?),
-            "--prefix" => {
-                prefix_filter = cursor.next_string("--prefix requires an object prefix")?;
-            }
+            "--id" => id_raw = Some(c.next_string("--id requires a policy id")?),
+            "--bucket" => bucket_raw = Some(c.next_string("--bucket requires a bucket name")?),
+            "--table" => table_raw = Some(c.next_string("--table requires a table name")?),
+            "--prefix" => prefix_filter = c.next_string("--prefix requires an object prefix")?,
             "--chunk-tokens" => {
-                chunk_tokens = cursor.next_num("--chunk-tokens requires a token count")?;
+                chunk_tokens = c.next_num("--chunk-tokens requires a token count")?
             }
             "--overlap" => {
-                chunk_overlap = cursor.next_num("--overlap requires a token overlap count")?;
+                chunk_overlap = c.next_num("--overlap requires a token overlap count")?;
             }
-            "--provider-id" => {
-                provider_id = Some(cursor.next_string("--provider-id requires an ID")?)
-            }
+            "--provider-id" => provider_id = Some(c.next_string("--provider-id requires an ID")?),
             "--no-bm25" => sparse_bm25 = false,
             "--max-object-bytes" => {
-                max_object_bytes = cursor.next_num("--max-object-bytes requires a byte size")?;
+                max_object_bytes = c.next_num("--max-object-bytes requires a byte size")?;
             }
             "--disabled" => enabled = false,
-            other if !other.starts_with('-') && id_raw.is_none() => {
-                id_raw = Some(other.to_owned());
-            }
+            other if !other.starts_with('-') && id_raw.is_none() => id_raw = Some(other.to_owned()),
             _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
-    }
-
-    let policy_id = id_raw.ok_or(Error::InvalidArgument(
-        "rag create requires --id <id>".into(),
-    ))?;
-    let source_bucket = bucket_raw.ok_or(Error::InvalidArgument(
-        "rag create requires --bucket <bucket>".into(),
-    ))?;
-    let target_table = table_raw.ok_or(Error::InvalidArgument(
-        "rag create requires --table <table>".into(),
-    ))?;
+        Ok(())
+    })?;
 
     let req = CreateAutoRagPolicyReq {
-        policy_id,
-        source_bucket,
+        policy_id: id_raw.ok_or(Error::InvalidArgument(
+            "rag create requires --id <id>".into(),
+        ))?,
+        source_bucket: bucket_raw.ok_or(Error::InvalidArgument(
+            "rag create requires --bucket <bucket>".into(),
+        ))?,
         prefix_filter,
-        target_table,
+        target_table: table_raw.ok_or(Error::InvalidArgument(
+            "rag create requires --table <table>".into(),
+        ))?,
         vector_index_name: None,
         sparse_index_name: None,
         chunk_tokens,
@@ -177,28 +179,23 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
         enabled,
     };
     req.validate()?;
-
     Ok(ParsedRagCommand {
-        format: effective_format(json_flag, format),
+        format,
         action: RagAction::Create(Box::new(req)),
     })
 }
 
 fn parse_list(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
-    let mut json_flag = false;
     let mut bucket: Option<String> = None;
-
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let format = parse_rag_flags(args, format, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--bucket" => bucket = Some(cursor.next_string("--bucket requires a bucket name")?),
+            "--bucket" => bucket = Some(c.next_string("--bucket requires a bucket name")?),
             _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
-    }
-
+        Ok(())
+    })?;
     Ok(ParsedRagCommand {
-        format: effective_format(json_flag, format),
+        format,
         action: RagAction::List { bucket },
     })
 }
@@ -208,21 +205,15 @@ fn parse_id_command(
     format: OutputFormat,
     is_status: bool,
 ) -> Result<ParsedRagCommand> {
-    let mut json_flag = false;
     let mut id_raw: Option<String> = None;
-
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let format = parse_rag_flags(args, format, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--id" => id_raw = Some(cursor.next_string("--id requires a policy id")?),
-            other if !other.starts_with('-') && id_raw.is_none() => {
-                id_raw = Some(other.to_owned());
-            }
+            "--id" => id_raw = Some(c.next_string("--id requires a policy id")?),
+            other if !other.starts_with('-') && id_raw.is_none() => id_raw = Some(other.to_owned()),
             _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
-    }
-
+        Ok(())
+    })?;
     let missing_err = if is_status {
         "rag status requires <id>"
     } else {
@@ -230,16 +221,12 @@ fn parse_id_command(
     };
     let policy_id = id_raw.ok_or(Error::InvalidArgument(missing_err.into()))?;
     validate_policy_id(&policy_id)?;
-
     let action = if is_status {
         RagAction::Status { policy_id }
     } else {
         RagAction::Delete { policy_id }
     };
-    Ok(ParsedRagCommand {
-        format: effective_format(json_flag, format),
-        action,
-    })
+    Ok(ParsedRagCommand { format, action })
 }
 
 fn parse_bucket_command(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
@@ -284,19 +271,17 @@ fn parse_bucket_simple(
     format: OutputFormat,
     op: BucketSimpleOp,
 ) -> Result<ParsedRagCommand> {
-    let mut json_flag = false;
     let mut bucket_raw: Option<String> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let format = parse_rag_flags(args, format, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--bucket" => bucket_raw = Some(cursor.next_string("--bucket requires a bucket name")?),
+            "--bucket" => bucket_raw = Some(c.next_string("--bucket requires a bucket name")?),
             other if !other.starts_with('-') && bucket_raw.is_none() => {
                 bucket_raw = Some(other.to_owned());
             }
             _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
-    }
+        Ok(())
+    })?;
     let bucket = bucket_raw.ok_or(Error::InvalidArgument(
         "rag bucket subcommand requires <bucket>".into(),
     ))?;
@@ -316,39 +301,28 @@ fn parse_bucket_simple(
         BucketSimpleOp::Reconcile => RagAction::BucketReconcile { bucket },
         BucketSimpleOp::Delete => RagAction::BucketDelete { bucket },
     };
-    Ok(ParsedRagCommand {
-        format: effective_format(json_flag, format),
-        action,
-    })
+    Ok(ParsedRagCommand { format, action })
 }
 
 fn parse_bucket_enable(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
-    let mut json_flag = false;
-    let mut bucket_raw: Option<String> = None;
-    let mut target_table: Option<String> = None;
-    let mut provider_id: Option<String> = None;
-    let mut include_prefixes: Vec<String> = Vec::new();
-    let mut include_suffixes: Vec<String> = Vec::new();
-    let mut max_object_bytes: Option<u64> = None;
-    let mut sparse_bm25: Option<bool> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
+    let (mut bucket_raw, mut target_table, mut provider_id, mut max_object_bytes, mut sparse_bm25) =
+        (None, None, None, None, None);
+    let (mut include_prefixes, mut include_suffixes) = (Vec::new(), Vec::new());
+    let format = parse_rag_flags(args, format, |flag, c| {
         match flag {
-            "--json" => json_flag = true,
-            "--bucket" => bucket_raw = Some(cursor.next_string("--bucket requires a bucket name")?),
-            "--table" => target_table = Some(cursor.next_string("--table requires a table name")?),
+            "--bucket" => bucket_raw = Some(c.next_string("--bucket requires a bucket name")?),
+            "--table" => target_table = Some(c.next_string("--table requires a table name")?),
             "--provider-id" => {
-                provider_id = Some(cursor.next_string("--provider-id requires a provider id")?);
+                provider_id = Some(c.next_string("--provider-id requires a provider id")?);
             }
             "--include-prefix" => {
-                include_prefixes.push(cursor.next_string("--include-prefix requires a prefix")?);
+                include_prefixes.push(c.next_string("--include-prefix requires a prefix")?);
             }
             "--include-suffix" => {
-                include_suffixes.push(cursor.next_string("--include-suffix requires a suffix")?);
+                include_suffixes.push(c.next_string("--include-suffix requires a suffix")?);
             }
             "--max-object-bytes" => {
-                max_object_bytes =
-                    Some(cursor.next_num("--max-object-bytes requires a byte size")?);
+                max_object_bytes = Some(c.next_num("--max-object-bytes requires a byte size")?);
             }
             "--no-bm25" => sparse_bm25 = Some(false),
             other if !other.starts_with('-') && bucket_raw.is_none() => {
@@ -356,13 +330,13 @@ fn parse_bucket_enable(args: &[OsString], format: OutputFormat) -> Result<Parsed
             }
             _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
-    }
+        Ok(())
+    })?;
 
-    let bucket = bucket_raw.ok_or(Error::InvalidArgument(
-        "rag bucket enable requires <bucket>".into(),
-    ))?;
     let req = PutBucketAutoIndexReq {
-        bucket,
+        bucket: bucket_raw.ok_or(Error::InvalidArgument(
+            "rag bucket enable requires <bucket>".into(),
+        ))?,
         enabled: true,
         target_table,
         provider_id,
@@ -373,7 +347,7 @@ fn parse_bucket_enable(args: &[OsString], format: OutputFormat) -> Result<Parsed
     };
     req.validate()?;
     Ok(ParsedRagCommand {
-        format: effective_format(json_flag, format),
+        format,
         action: RagAction::BucketPut(Box::new(req)),
     })
 }

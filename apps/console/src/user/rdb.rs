@@ -215,6 +215,38 @@ impl UserOpsService {
         Ok(RdbBrowser::new(Arc::new(client), target))
     }
 
+    async fn open_rdb_table(
+        &self,
+        auth: &UserHttpAuth,
+        resource_arn: String,
+        secret_arn: String,
+        database: String,
+        schema: Option<String>,
+        table: String,
+    ) -> ApiResult<(RdbBrowser, Collection)> {
+        let schema_name = schema
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "public".to_owned());
+        let browser = self
+            .build_rdb_browser(
+                auth,
+                resource_arn,
+                secret_arn,
+                Some(database.clone()),
+                Some(schema_name.clone()),
+            )
+            .await
+            .map_err(map_data_source_error)?;
+        let collection = Collection {
+            id: format!("{schema_name}.{table}"),
+            container_id: database,
+            namespace: Some(schema_name),
+            name: table,
+            kind: "BASE TABLE".to_owned(),
+        };
+        Ok((browser, collection))
+    }
+
     pub async fn rdb_list_containers(
         &self,
         auth: &UserHttpAuth,
@@ -241,19 +273,18 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         req: RdbCollectionsRequest,
     ) -> ApiResult<Vec<Collection>> {
-        let db = req.database;
         let browser = self
             .build_rdb_browser(
                 auth,
                 req.resource_arn,
                 req.secret_arn,
-                Some(db.clone()),
+                Some(req.database.clone()),
                 None,
             )
             .await
             .map_err(map_data_source_error)?;
         browser
-            .list_collections(&db)
+            .list_collections(&req.database)
             .await
             .map_err(map_data_source_error)
     }
@@ -263,27 +294,16 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         req: RdbDescribeRequest,
     ) -> ApiResult<CollectionSchema> {
-        let schema_name = req
-            .schema
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "public".to_owned());
-        let browser = self
-            .build_rdb_browser(
+        let (browser, collection) = self
+            .open_rdb_table(
                 auth,
                 req.resource_arn,
                 req.secret_arn,
-                Some(req.database.clone()),
-                Some(schema_name.clone()),
+                req.database,
+                req.schema,
+                req.table,
             )
-            .await
-            .map_err(map_data_source_error)?;
-        let collection = Collection {
-            id: format!("{schema_name}.{}", req.table),
-            container_id: req.database,
-            namespace: Some(schema_name),
-            name: req.table,
-            kind: "BASE TABLE".to_owned(),
-        };
+            .await?;
         browser
             .describe(&collection)
             .await
@@ -295,32 +315,24 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         req: RdbPageRequest,
     ) -> ApiResult<PageResult> {
-        let schema_name = req
-            .schema
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "public".to_owned());
-        let browser = self
-            .build_rdb_browser(
+        let (browser, collection) = self
+            .open_rdb_table(
                 auth,
                 req.resource_arn,
                 req.secret_arn,
-                Some(req.database.clone()),
-                Some(schema_name.clone()),
+                req.database,
+                req.schema,
+                req.table,
             )
+            .await?;
+        browser
+            .page(&PageRequest {
+                collection,
+                cursor: req.cursor,
+                limit: req.limit,
+            })
             .await
-            .map_err(map_data_source_error)?;
-        let page_req = PageRequest {
-            collection: Collection {
-                id: format!("{schema_name}.{}", req.table),
-                container_id: req.database,
-                namespace: Some(schema_name),
-                name: req.table,
-                kind: "BASE TABLE".to_owned(),
-            },
-            cursor: req.cursor,
-            limit: req.limit,
-        };
-        browser.page(&page_req).await.map_err(map_data_source_error)
+            .map_err(map_data_source_error)
     }
 
     pub async fn rdb_get_item(
@@ -328,27 +340,16 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         req: RdbGetItemRequest,
     ) -> ApiResult<Option<Vec<Value>>> {
-        let schema_name = req
-            .schema
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "public".to_owned());
-        let browser = self
-            .build_rdb_browser(
+        let (browser, collection) = self
+            .open_rdb_table(
                 auth,
                 req.resource_arn,
                 req.secret_arn,
-                Some(req.database.clone()),
-                Some(schema_name.clone()),
+                req.database,
+                req.schema,
+                req.table,
             )
-            .await
-            .map_err(map_data_source_error)?;
-        let collection = Collection {
-            id: format!("{schema_name}.{}", req.table),
-            container_id: req.database,
-            namespace: Some(schema_name),
-            name: req.table,
-            kind: "BASE TABLE".to_owned(),
-        };
+            .await?;
         browser
             .get_item(&collection, &req.key)
             .await

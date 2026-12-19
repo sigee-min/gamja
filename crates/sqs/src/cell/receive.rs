@@ -126,6 +126,53 @@ impl QueueRuntime {
         Ok(out)
     }
 
+    fn account_popped(&self, shard: &mut super::CellShard, count: usize, moving: bool) {
+        if count == 0 {
+            return;
+        }
+        shard.tentative_pop_count = shard.tentative_pop_count.saturating_add(count);
+        self.ready_count.fetch_sub(count, Ordering::Relaxed);
+        self.inflight_count.fetch_add(count, Ordering::Relaxed);
+        if moving {
+            self.move_claim_count.fetch_add(count, Ordering::SeqCst);
+        }
+    }
+
+    fn build_sqs_message(
+        &self,
+        (cell, seq, receipt_gen): (u16, u64, u64),
+        stored: &StoredMessageRecord,
+        body: String,
+        fifo: bool,
+        req: &ReceiveMessageReq,
+    ) -> SqsMessage {
+        let mut attrs = build_system_attributes(stored, fifo);
+        filter_requested_attrs(&mut attrs, req);
+        let mut msg_attrs = stored.message_attributes.clone();
+        filter_requested_msg_attrs(&mut msg_attrs, &req.message_attribute_names);
+        SqsMessage {
+            execution: stored.execution,
+            message_id: stored.message_id.clone(),
+            receipt_handle: encode_receipt_handle(&self.pk, cell, seq, receipt_gen),
+            md5_of_body: stored.md5_of_body.clone(),
+            body,
+            attributes: attrs,
+            md5_of_message_attributes: stored.md5_of_attributes.clone(),
+            message_attributes: msg_attrs,
+        }
+    }
+
+    fn visibility_timer_spec(&self, cell: u16, seq: u64, receipt_gen: u64) -> TimerSpec {
+        TimerSpec {
+            queue_pk: self.pk.clone(),
+            queue_generation: self.generation,
+            cell,
+            seq,
+            receipt_gen,
+            kind: TimerKind::VisibilityExpire,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn receive_fresh(
         &self,
@@ -145,6 +192,7 @@ impl QueueRuntime {
             || self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
             |((cell, _), _)| usize::from(cell),
         );
+        let selection = (queue.fifo, exact.is_some());
         let mut out = Vec::with_capacity(max);
         let mut budget = ReceiveResponseBudget::default();
 
@@ -153,6 +201,13 @@ impl QueueRuntime {
                 break;
             }
             let cell_idx = (start_cell + offset) % NUM_CELLS;
+            macro_rules! abort_cell {
+                ($rest:expr, $res:expr, $err:expr) => {
+                    return self
+                        .abort_uncommitted(cell_idx, selection, $rest, $res, out, $err)
+                        .map(|msgs| (now, msgs))
+                };
+            }
             // Exact selection can reach spilled records behind unrelated resident entries.
             let exact_gate =
                 exact.map(|((cell, seq), _)| self.msg_ops.lock(usize::from(cell), seq));
@@ -175,17 +230,7 @@ impl QueueRuntime {
                 } else {
                     ack::pop_from_shard(&mut shard, queue.fifo, max - out.len(), move_claim)
                 };
-                if !items.is_empty() {
-                    shard.tentative_pop_count =
-                        shard.tentative_pop_count.saturating_add(items.len());
-                    self.ready_count.fetch_sub(items.len(), Ordering::Relaxed);
-                    self.inflight_count
-                        .fetch_add(items.len(), Ordering::Relaxed);
-                    if moving {
-                        self.move_claim_count
-                            .fetch_add(items.len(), Ordering::SeqCst);
-                    }
-                }
+                self.account_popped(&mut shard, items.len(), moving);
                 let can_refill = shard.non_inflight_count() < self.max_resident_per_cell
                     || shard.msgs.values().any(|m| m.state == MsgState::Delayed);
                 let need = exact.is_none()
@@ -198,16 +243,7 @@ impl QueueRuntime {
             let mut reservation = TentativePopGuard::new(self, cell_idx, popped.len());
             if needs_refill {
                 if let Err(err) = self.refill_cell_from_store(queue, cell_idx) {
-                    return self
-                        .abort_uncommitted(
-                            cell_idx,
-                            (queue.fifo, exact.is_some()),
-                            &popped,
-                            reservation,
-                            out,
-                            err,
-                        )
-                        .map(|msgs| (now, msgs));
+                    abort_cell!(&popped, reservation, err);
                 }
                 let mut shard = self.cells[cell_idx].lock();
                 let more = ack::pop_from_shard(
@@ -217,15 +253,8 @@ impl QueueRuntime {
                     move_claim,
                 );
                 if !more.is_empty() {
-                    shard.tentative_pop_count =
-                        shard.tentative_pop_count.saturating_add(more.len());
+                    self.account_popped(&mut shard, more.len(), moving);
                     reservation.add(more.len());
-                    self.ready_count.fetch_sub(more.len(), Ordering::Relaxed);
-                    self.inflight_count.fetch_add(more.len(), Ordering::Relaxed);
-                    if moving {
-                        self.move_claim_count
-                            .fetch_add(more.len(), Ordering::SeqCst);
-                    }
                     popped.extend(more);
                 }
             }
@@ -234,16 +263,7 @@ impl QueueRuntime {
                 && let Err(err) =
                     self.gate_fifo_predecessors(cell_idx, &mut popped, &mut reservation)
             {
-                return self
-                    .abort_uncommitted(
-                        cell_idx,
-                        (queue.fifo, exact.is_some()),
-                        &popped,
-                        reservation,
-                        out,
-                        err,
-                    )
-                    .map(|msgs| (now, msgs));
+                abort_cell!(&popped, reservation, err);
             }
             for (idx_pos, (seq, mut receipt_gen, group_id)) in popped.iter().cloned().enumerate() {
                 let op_guard = self.msg_ops.lock(cell_idx, seq);
@@ -269,17 +289,7 @@ impl QueueRuntime {
                     Ok(stored) => stored,
                     Err(err) => {
                         drop(op_guard);
-                        let rest = &popped[idx_pos..];
-                        return self
-                            .abort_uncommitted(
-                                cell_idx,
-                                (queue.fifo, exact.is_some()),
-                                rest,
-                                reservation,
-                                out,
-                                err,
-                            )
-                            .map(|msgs| (now, msgs));
+                        abort_cell!(&popped[idx_pos..], reservation, err);
                     }
                 };
                 let Some((mut stored, raw)) = stored else {
@@ -298,7 +308,7 @@ impl QueueRuntime {
                     drop(op_guard);
                     self.requeue_uncommitted(
                         cell_idx,
-                        (queue.fifo, exact.is_some()),
+                        selection,
                         &popped[idx_pos..],
                         &mut reservation,
                     );
@@ -315,17 +325,7 @@ impl QueueRuntime {
                         Err(err) => {
                             // Preserve retry state without releasing the slab payload.
                             drop(op_guard);
-                            let rest = &popped[idx_pos..];
-                            return self
-                                .abort_uncommitted(
-                                    cell_idx,
-                                    (queue.fifo, exact.is_some()),
-                                    rest,
-                                    reservation,
-                                    out,
-                                    err,
-                                )
-                                .map(|msgs| (now, msgs));
+                            abort_cell!(&popped[idx_pos..], reservation, err);
                         }
                     };
                     if deleted {
@@ -344,17 +344,7 @@ impl QueueRuntime {
                     Ok(body) => body,
                     Err(err) => {
                         drop(op_guard);
-                        let rest = &popped[idx_pos..];
-                        return self
-                            .abort_uncommitted(
-                                cell_idx,
-                                (queue.fifo, exact.is_some()),
-                                rest,
-                                reservation,
-                                out,
-                                err,
-                            )
-                            .map(|msgs| (now, msgs));
+                        abort_cell!(&popped[idx_pos..], reservation, err);
                     }
                 };
                 if !moving {
@@ -377,32 +367,19 @@ impl QueueRuntime {
                     MoveClaim::None
                 };
 
-                let mut attrs = build_system_attributes(&stored, queue.fifo);
-                filter_requested_attrs(&mut attrs, req);
-                let mut msg_attrs = stored.message_attributes.clone();
-                filter_requested_msg_attrs(&mut msg_attrs, &req.message_attribute_names);
-
-                let mut candidate = SqsMessage {
-                    execution: stored.execution,
-                    message_id: stored.message_id.clone(),
-                    receipt_handle: encode_receipt_handle(
-                        &self.pk,
-                        cell_idx as u16,
-                        seq,
-                        prospective_gen,
-                    ),
-                    md5_of_body: stored.md5_of_body.clone(),
+                let mut candidate = self.build_sqs_message(
+                    (cell_idx as u16, seq, prospective_gen),
+                    &stored,
                     body,
-                    attributes: attrs,
-                    md5_of_message_attributes: stored.md5_of_attributes.clone(),
-                    message_attributes: msg_attrs,
-                };
+                    queue.fifo,
+                    req,
+                );
 
                 // Admit the response before advancing the durable receive count.
-                let admitted = budget
+                let committed = match budget
                     .try_admit(&candidate)
-                    .map_err(SqsError::from_model_error);
-                let committed = match admitted {
+                    .map_err(SqsError::from_model_error)
+                {
                     Ok(true) => self
                         .durable
                         .update_message_if_eq(&self.qhash, &stored, &raw),
@@ -432,49 +409,23 @@ impl QueueRuntime {
                             }
                             Ok(Some(_)) => {
                                 drop(op_guard);
-                                let rest = &popped[idx_pos..];
-                                return self
-                                    .abort_uncommitted(
-                                        cell_idx,
-                                        (queue.fifo, exact.is_some()),
-                                        rest,
-                                        reservation,
-                                        out,
-                                        SqsError::internal(
-                                            "ReceiveMessage lost guarded commit to concurrent record rewrite",
-                                        ),
+                                abort_cell!(
+                                    &popped[idx_pos..],
+                                    reservation,
+                                    SqsError::internal(
+                                        "ReceiveMessage lost guarded commit to concurrent record rewrite",
                                     )
-                                    .map(|msgs| (now, msgs));
+                                );
                             }
                             Err(err) => {
                                 drop(op_guard);
-                                let rest = &popped[idx_pos..];
-                                return self
-                                    .abort_uncommitted(
-                                        cell_idx,
-                                        (queue.fifo, exact.is_some()),
-                                        rest,
-                                        reservation,
-                                        out,
-                                        err,
-                                    )
-                                    .map(|msgs| (now, msgs));
+                                abort_cell!(&popped[idx_pos..], reservation, err);
                             }
                         }
                     }
                     Err(err) => {
                         drop(op_guard);
-                        let rest = &popped[idx_pos..];
-                        return self
-                            .abort_uncommitted(
-                                cell_idx,
-                                (queue.fifo, exact.is_some()),
-                                rest,
-                                reservation,
-                                out,
-                                err,
-                            )
-                            .map(|msgs| (now, msgs));
+                        abort_cell!(&popped[idx_pos..], reservation, err);
                     }
                 }
 
@@ -518,14 +469,7 @@ impl QueueRuntime {
                             idx.receipt_gen = prospective_gen;
                             let tid = self.wheel.lock().schedule(
                                 vis_deadline,
-                                TimerSpec {
-                                    queue_pk: self.pk.clone(),
-                                    queue_generation: self.generation,
-                                    cell: cell_idx as u16,
-                                    seq,
-                                    receipt_gen: prospective_gen,
-                                    kind: TimerKind::VisibilityExpire,
-                                },
+                                self.visibility_timer_spec(cell_idx as u16, seq, prospective_gen),
                             );
                             idx.visibility_timer_id = Some(tid);
                             idx.visible_at_ms = vis_deadline;
@@ -627,25 +571,13 @@ impl QueueRuntime {
                 return Ok(None);
             }
             let body = self.durable.load_payload(&stored.payload)?;
-            let mut attrs = build_system_attributes(&stored, queue.fifo);
-            filter_requested_attrs(&mut attrs, req);
-            let mut msg_attrs = stored.message_attributes.clone();
-            filter_requested_msg_attrs(&mut msg_attrs, &req.message_attribute_names);
-            let candidate = SqsMessage {
-                execution: stored.execution,
-                message_id: stored.message_id.clone(),
-                receipt_handle: encode_receipt_handle(
-                    &self.pk,
-                    item.cell,
-                    item.seq,
-                    item.receipt_gen,
-                ),
-                md5_of_body: stored.md5_of_body.clone(),
+            let candidate = self.build_sqs_message(
+                (item.cell, item.seq, item.receipt_gen),
+                &stored,
                 body,
-                attributes: attrs,
-                md5_of_message_attributes: stored.md5_of_attributes.clone(),
-                message_attributes: msg_attrs,
-            };
+                queue.fifo,
+                req,
+            );
             if !budget
                 .try_admit(&candidate)
                 .map_err(SqsError::from_model_error)?
@@ -661,78 +593,15 @@ impl QueueRuntime {
         let new_deadline = now.saturating_add(u64::from(vis_timeout) * 1000);
         let mut out = Vec::with_capacity(prepared.len());
         let mut committed_any = false;
-
-        if vis_timeout == 0 {
-            let mut released = 0usize;
-            for (i, (cell_idx, mut stored, raw, candidate)) in prepared.into_iter().enumerate() {
-                let item = &attempt.items[i];
-                stored.visible_at_ms = new_deadline;
-                stored.receipt_gen = item.receipt_gen.saturating_add(1);
-                match self
-                    .durable
-                    .update_message_if_eq(&self.qhash, &stored, &raw)
-                {
-                    Ok(true) => committed_any = true,
-                    Ok(false) => {
-                        self.receive_attempts
-                            .remove_if_token(attempt_id, attempt.token);
-                        if !committed_any {
-                            return Ok(None);
-                        }
-                        return Err(SqsError::internal(
-                            "ReceiveMessage replay lost guarded commit to concurrent record rewrite",
-                        ));
-                    }
-                    Err(err) => {
-                        if committed_any {
-                            self.receive_attempts
-                                .remove_if_token(attempt_id, attempt.token);
-                        }
-                        return Err(err);
-                    }
-                }
-                {
-                    let mut shard = self.cells[cell_idx].lock();
-                    if let Some(idx) = shard.msgs.get_mut(&item.seq) {
-                        let old_timer = idx.visibility_timer_id.take();
-                        idx.state = MsgState::Ready;
-                        idx.visible_at_ms = new_deadline;
-                        idx.receipt_gen = stored.receipt_gen;
-                        let group_id = idx.group_id.clone();
-                        if queue.fifo
-                            && let Some(ref g) = group_id
-                            && let Some(lane) = shard.fifo_groups.get_mut(g)
-                        {
-                            lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                        }
-                        enqueue_ready_in_shard(
-                            &mut shard,
-                            queue.fifo,
-                            item.seq,
-                            group_id.as_deref(),
-                        );
-                        if let Some(tid) = old_timer {
-                            self.wheel.lock().cancel(tid);
-                        }
-                        released += 1;
-                    }
-                }
-                out.push(candidate);
-            }
-            self.receive_attempts
-                .remove_if_token(attempt_id, attempt.token);
-            if released > 0 {
-                self.inflight_count.fetch_sub(released, Ordering::Relaxed);
-                self.ready_count.fetch_add(released, Ordering::Relaxed);
-                self.waiters.notify_waiters();
-            }
-            return Ok(Some(out));
-        }
-
+        let mut released = 0usize;
         let mut timer_updates = Vec::with_capacity(prepared.len());
+
         for (i, (cell_idx, mut stored, raw, candidate)) in prepared.into_iter().enumerate() {
             let item = &attempt.items[i];
             stored.visible_at_ms = new_deadline;
+            if vis_timeout == 0 {
+                stored.receipt_gen = item.receipt_gen.saturating_add(1);
+            }
             match self
                 .durable
                 .update_message_if_eq(&self.qhash, &stored, &raw)
@@ -756,40 +625,53 @@ impl QueueRuntime {
                     return Err(err);
                 }
             }
-            let new_tid = {
-                let mut shard = self.cells[cell_idx].lock();
-                if let Some(idx) = shard.msgs.get_mut(&item.seq) {
-                    let old_timer = idx.visibility_timer_id.take();
-                    idx.visible_at_ms = new_deadline;
+            let mut shard = self.cells[cell_idx].lock();
+            if let Some(idx) = shard.msgs.get_mut(&item.seq) {
+                let old_timer = idx.visibility_timer_id.take();
+                idx.visible_at_ms = new_deadline;
+                if vis_timeout == 0 {
+                    idx.state = MsgState::Ready;
+                    idx.receipt_gen = stored.receipt_gen;
+                    let group_id = idx.group_id.clone();
+                    if queue.fifo
+                        && let Some(ref g) = group_id
+                        && let Some(lane) = shard.fifo_groups.get_mut(g)
+                    {
+                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                    }
+                    enqueue_ready_in_shard(&mut shard, queue.fifo, item.seq, group_id.as_deref());
+                    if let Some(tid) = old_timer {
+                        self.wheel.lock().cancel(tid);
+                    }
+                    released += 1;
+                } else {
                     let mut wheel = self.wheel.lock();
                     let tid = wheel.schedule(
                         new_deadline,
-                        TimerSpec {
-                            queue_pk: self.pk.clone(),
-                            queue_generation: self.generation,
-                            cell: item.cell,
-                            seq: item.seq,
-                            receipt_gen: item.receipt_gen,
-                            kind: TimerKind::VisibilityExpire,
-                        },
+                        self.visibility_timer_spec(item.cell, item.seq, item.receipt_gen),
                     );
                     if let Some(old) = old_timer {
                         wheel.cancel(old);
                     }
                     idx.visibility_timer_id = Some(tid);
-                    Some(tid)
-                } else {
-                    None
+                    timer_updates.push((tid, new_deadline));
                 }
-            };
-            if let Some(tid) = new_tid {
-                timer_updates.push((tid, new_deadline));
             }
             out.push(candidate);
         }
-        self.wheel_wake.notify_one();
-        self.receive_attempts
-            .update_replay(attempt_id, attempt.token, &timer_updates);
+        if vis_timeout == 0 {
+            self.receive_attempts
+                .remove_if_token(attempt_id, attempt.token);
+            if released > 0 {
+                self.inflight_count.fetch_sub(released, Ordering::Relaxed);
+                self.ready_count.fetch_add(released, Ordering::Relaxed);
+                self.waiters.notify_waiters();
+            }
+        } else {
+            self.wheel_wake.notify_one();
+            self.receive_attempts
+                .update_replay(attempt_id, attempt.token, &timer_updates);
+        }
         Ok(Some(out))
     }
 

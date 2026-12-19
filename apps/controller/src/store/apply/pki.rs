@@ -11,6 +11,58 @@ use crate::{
 use contracts::controller::{PeerRole, RevokeCertStatus};
 use model::Error;
 
+fn noop_ok(meta: &RaftMeta) -> ApplyResult {
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
+        },
+        SnapshotDelta::default(),
+    ))
+}
+
+fn append_audit_and_bump(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    audit: AuditInput,
+) -> std::result::Result<contracts::controller::AuditEntry, super::ApplyError> {
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+    Ok(entry)
+}
+
+fn autopilot_cert_delta(rec: &IssuedCertRecord) -> Vec<([u8; 16], RegisteredAutopilotCert)> {
+    (rec.role == PeerRole::Autopilot)
+        .then(|| (rec.fingerprint, RegisteredAutopilotCert::from(rec)))
+        .into_iter()
+        .collect()
+}
+
+fn topology_ok(
+    tx: &volume::kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    audit: AuditInput,
+    topology: TopologySnapshotDelta,
+) -> ApplyResult {
+    let entry = append_audit_and_bump(tx, meta, audit)?;
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: Some(Box::new(entry)),
+        },
+        SnapshotDelta {
+            topology,
+            ..SnapshotDelta::default()
+        },
+    ))
+}
+
 pub(in crate::store) fn apply_init_ca(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -45,13 +97,7 @@ pub(in crate::store) fn apply_issue_join_token(
             && existing.summary.node_hint == record.summary.node_hint
             && existing.summary.max_uses == record.summary.max_uses
         {
-            return Ok((
-                ApplyOutcome::Ok {
-                    revision: meta.revision,
-                    audit: None,
-                },
-                SnapshotDelta::default(),
-            ));
+            return noop_ok(meta);
         }
         return Err(ApplyRejection::conflict("join token ID already exists").into());
     }
@@ -60,28 +106,15 @@ pub(in crate::store) fn apply_issue_join_token(
     }
     JOIN_TOKENS_TABLE.put_into(&mut tbl, record.summary.token_id.as_slice(), &record)?;
     drop(tbl);
-    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-    let entry = append_audit_entry(
-        &mut audit_tbl,
-        &mut meta.audit_head_seq,
-        &mut meta.audit_head_hash,
+    topology_ok(
+        tx,
+        meta,
         audit,
-    )?;
-    meta.revision = meta.revision.saturating_add(1);
-    let delta = SnapshotDelta {
-        topology: TopologySnapshotDelta {
+        TopologySnapshotDelta {
             join_tokens: vec![record],
             ..TopologySnapshotDelta::default()
         },
-        ..SnapshotDelta::default()
-    };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: Some(Box::new(entry)),
-        },
-        delta,
-    ))
+    )
 }
 
 pub(in crate::store) fn apply_revoke_join_token(
@@ -97,28 +130,15 @@ pub(in crate::store) fn apply_revoke_join_token(
     rec.summary.revoked = true;
     JOIN_TOKENS_TABLE.put_into(&mut tbl, token_id.as_slice(), &rec)?;
     drop(tbl);
-    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-    let entry = append_audit_entry(
-        &mut audit_tbl,
-        &mut meta.audit_head_seq,
-        &mut meta.audit_head_hash,
+    topology_ok(
+        tx,
+        meta,
         audit,
-    )?;
-    meta.revision = meta.revision.saturating_add(1);
-    let delta = SnapshotDelta {
-        topology: TopologySnapshotDelta {
+        TopologySnapshotDelta {
             join_tokens: vec![rec],
             ..TopologySnapshotDelta::default()
         },
-        ..SnapshotDelta::default()
-    };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: Some(Box::new(entry)),
-        },
-        delta,
-    ))
+    )
 }
 
 pub(in crate::store) fn apply_enroll_cert(
@@ -143,13 +163,7 @@ pub(in crate::store) fn apply_enroll_cert(
             )
             .into());
         }
-        return Ok((
-            ApplyOutcome::Ok {
-                revision: meta.revision,
-                audit: None,
-            },
-            SnapshotDelta::default(),
-        ));
+        return noop_ok(meta);
     }
     if tok.summary.used_count >= tok.summary.max_uses {
         return Err(ApplyRejection::conflict("join token already consumed").into());
@@ -290,23 +304,11 @@ pub(in crate::store) fn apply_revoke_cert(
     ISSUED_CERTS_TABLE.put_into(&mut cert_tbl, rec.serial.to_be_bytes().as_slice(), &rec)?;
     drop(cert_tbl);
 
-    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-    let entry = append_audit_entry(
-        &mut audit_tbl,
-        &mut meta.audit_head_seq,
-        &mut meta.audit_head_hash,
-        cmd.audit,
-    )?;
-    meta.revision = meta.revision.saturating_add(1);
-
-    let autopilot_certs = (rec.role == PeerRole::Autopilot)
-        .then(|| (rec.fingerprint, RegisteredAutopilotCert::from(&rec)))
-        .into_iter()
-        .collect();
+    let entry = append_audit_and_bump(tx, meta, cmd.audit)?;
     let summary = rec.summary(ca.ca_sha256_pin);
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
-            autopilot_certs,
+            autopilot_certs: autopilot_cert_delta(&rec),
             ..TopologySnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -355,38 +357,16 @@ fn record_issued_cert_in_tx(
     let issued_certs_count = cert_tbl.len()? as usize;
     drop(cert_tbl);
 
-    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
-    let entry = append_audit_entry(
-        &mut audit_tbl,
-        &mut meta.audit_head_seq,
-        &mut meta.audit_head_hash,
+    topology_ok(
+        tx,
+        meta,
         audit,
-    )?;
-    meta.revision = meta.revision.saturating_add(1);
-    let autopilot_certs = (cert_record.role == PeerRole::Autopilot)
-        .then(|| {
-            (
-                cert_record.fingerprint,
-                RegisteredAutopilotCert::from(&cert_record),
-            )
-        })
-        .into_iter()
-        .collect();
-    let delta = SnapshotDelta {
-        topology: TopologySnapshotDelta {
+        TopologySnapshotDelta {
             ca_root: Some(ca),
             join_tokens: consumed_token.into_iter().collect(),
             issued_certs_count: Some(issued_certs_count),
-            autopilot_certs,
+            autopilot_certs: autopilot_cert_delta(&cert_record),
             ..TopologySnapshotDelta::default()
         },
-        ..SnapshotDelta::default()
-    };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: Some(Box::new(entry)),
-        },
-        delta,
-    ))
+    )
 }

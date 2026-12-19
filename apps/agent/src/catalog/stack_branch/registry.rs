@@ -139,6 +139,62 @@ impl StackRegistry {
         Ok(id)
     }
 
+    fn get_consistent(&self, table_id: TableId, key: TableKey) -> StackBranchResult<Option<Item>> {
+        self.table
+            .get_item(&GetItemReq {
+                table_id,
+                key,
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map(|resp| resp.item)
+            .map_err(map_table_err)
+    }
+
+    fn decode_cursor(
+        &self,
+        token: Option<&str>,
+        ctx: &StackAuthContext,
+        prefix: Option<&str>,
+        expected_pk: &str,
+        err_msg: &str,
+    ) -> StackBranchResult<Option<TableKey>> {
+        token
+            .map(|t| {
+                self.cursors
+                    .get(t)
+                    .filter(|c| {
+                        c.owner.owns(&ctx.owner)
+                            && c.region == ctx.region
+                            && c.prefix.as_deref() == prefix
+                            && matches!(&c.key.pk, KeyScalar::String(pk) if pk == expected_pk)
+                    })
+                    .map(|c| c.key)
+                    .ok_or_else(|| StackBranchError::InvalidArgument(err_msg.into()))
+            })
+            .transpose()
+    }
+
+    fn mint_cursor(
+        &self,
+        ctx: &StackAuthContext,
+        prefix: Option<&str>,
+        key: TableKey,
+    ) -> StackBranchResult<String> {
+        let token = generate_stack_ulid(model::time::now_ms())?;
+        self.cursors.insert(
+            token.clone(),
+            ListCursor {
+                owner: ctx.owner.clone(),
+                region: ctx.region.clone(),
+                prefix: prefix.map(str::to_owned),
+                key,
+            },
+        );
+        Ok(token)
+    }
+
     pub(super) fn get(
         &self,
         ctx: &StackAuthContext,
@@ -147,20 +203,10 @@ impl StackRegistry {
         let Some(table_id) = self.existing_table_id()? else {
             return Ok(None);
         };
-        let resp = self
-            .table
-            .get_item(&GetItemReq {
-                table_id,
-                key: primary_key(&ctx.account, name),
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(map_table_err)?;
+        let item = self.get_consistent(table_id, primary_key(&ctx.account, name))?;
         self.hydrate(
             table_id,
-            resp.item
-                .filter(|item| in_scope(item, ctx))
+            item.filter(|item| in_scope(item, ctx))
                 .into_iter()
                 .collect(),
             |_, err| Err(err),
@@ -342,6 +388,13 @@ impl StackRegistry {
             None => format!("{} = :acc", attrs::ACCOUNT),
         };
         let limit = page.effective_limit();
+        let exclusive_start_key = self.decode_cursor(
+            page.cursor.as_deref(),
+            ctx,
+            prefix,
+            &ctx.account,
+            "invalid stack cursor",
+        )?;
         let query = QueryReq {
             table_id,
             index_name: Some(BRANCH_STACKS_BY_ACCOUNT_INDEX.to_owned()),
@@ -357,24 +410,7 @@ impl StackRegistry {
             scan_index_forward: true,
             // One bounded read even for a sparse region and a one-item page.
             limit: limit.min(MAX_QUERY_LIMIT),
-            exclusive_start_key: page
-                .cursor
-                .as_deref()
-                .map(|token| {
-                    self.cursors
-                        .get(token)
-                        .filter(|c| {
-                            c.owner.owns(&ctx.owner)
-                                && c.region == ctx.region
-                                && c.prefix.as_deref() == prefix
-                                && matches!(&c.key.pk, KeyScalar::String(a) if a == &ctx.account)
-                        })
-                        .map(|c| c.key)
-                        .ok_or_else(|| {
-                            StackBranchError::InvalidArgument("invalid stack cursor".into())
-                        })
-                })
-                .transpose()?,
+            exclusive_start_key,
         };
         let resp = self.table.query(&query).map_err(map_table_err)?;
         let checkpoints = resp
@@ -386,25 +422,14 @@ impl StackRegistry {
 
         // The query never reads past the page budget. Even a wholly foreign
         // page must resume at the backend's complete, opaque GSI position.
-        let next_cursor = if let Some(key) = resp.last_evaluated_key {
-            if query.exclusive_start_key.as_ref() == Some(&key) {
+        let next_cursor = match resp.last_evaluated_key {
+            Some(key) if query.exclusive_start_key.as_ref() == Some(&key) => {
                 return Err(StackBranchError::Internal(
                     "stack index cursor did not advance".into(),
                 ));
             }
-            let token = generate_stack_ulid(model::time::now_ms())?;
-            self.cursors.insert(
-                token.clone(),
-                ListCursor {
-                    owner: ctx.owner.clone(),
-                    region: ctx.region.clone(),
-                    prefix: prefix.map(str::to_owned),
-                    key,
-                },
-            );
-            Some(token)
-        } else {
-            None
+            Some(key) => Some(self.mint_cursor(ctx, prefix, key)?),
+            None => None,
         };
         Ok(Page { items, next_cursor })
     }
@@ -639,6 +664,30 @@ fn map_table_err(err: Error) -> StackBranchError {
 }
 
 use contracts::{branch_stack::RestorePoint, table::platform_specs::BRANCH_RESTORE_POINTS_TABLE};
+
+fn point_key(ctx: &StackAuthContext, scope: &str, name: &str) -> TableKey {
+    TableKey {
+        pk: KeyScalar::String(point_partition(ctx, scope)),
+        sk: Some(KeyScalar::String(name.to_owned())),
+    }
+}
+
+fn owned_in_region(item: &Item, ctx: &StackAuthContext) -> StackBranchResult<bool> {
+    Ok(
+        stored_owner(item).is_some_and(|owner| owner.owns(&ctx.owner))
+            && req_str(item, attrs::REGION)? == ctx.region,
+    )
+}
+
+fn point_partition(ctx: &StackAuthContext, scope: &str) -> String {
+    // Named scopes retain their original keys. A slash cannot occur in a stack name.
+    if scope == "main" {
+        format!("{}/main/{}", ctx.account, ctx.region)
+    } else {
+        branch_stack_pk(&ctx.account, scope)
+    }
+}
+
 impl StackRegistry {
     pub(super) fn save_point(
         &self,
@@ -647,6 +696,8 @@ impl StackRegistry {
         point: &RestorePoint,
     ) -> StackBranchResult<()> {
         let table = self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?;
+        let raw =
+            serde_json::to_string(point).map_err(|e| StackBranchError::Internal(e.to_string()))?;
         let item = Item::from([
             (
                 attrs::PK.into(),
@@ -662,19 +713,14 @@ impl StackRegistry {
                 "expires_at".into(),
                 AttributeValue::N(point.expires_at.to_string()),
             ),
-            (
-                "point".into(),
-                AttributeValue::S(
-                    serde_json::to_string(point)
-                        .map_err(|e| StackBranchError::Internal(e.to_string()))?,
-                ),
-            ),
+            ("point".into(), AttributeValue::S(raw)),
         ]);
         self.write_stack_items(
             vec![plan::insert(table, item)],
             StackBranchError::StackExists(point.name.clone()),
         )
     }
+
     pub(super) fn load_point(
         &self,
         ctx: &StackAuthContext,
@@ -683,44 +729,18 @@ impl StackRegistry {
         now: u64,
     ) -> StackBranchResult<RestorePoint> {
         let missing = || StackBranchError::StackNotFound(name.to_owned());
+        let table_id = self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?;
         let item = self
-            .table
-            .get_item(&GetItemReq {
-                table_id: self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?,
-                key: TableKey {
-                    pk: KeyScalar::String(point_partition(ctx, scope)),
-                    sk: Some(KeyScalar::String(name.to_owned())),
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(map_table_err)?
-            .item
+            .get_consistent(table_id, point_key(ctx, scope, name))?
             .ok_or_else(missing)?;
         let point: RestorePoint = serde_json::from_str(&req_str(&item, "point")?)
             .map_err(|e| StackBranchError::Internal(e.to_string()))?;
-        if point.expires_at <= now
-            || point.name != name
-            || !stored_owner(&item).is_some_and(|owner| owner.owns(&ctx.owner))
-            || req_str(&item, attrs::REGION)? != ctx.region
-        {
+        if point.expires_at <= now || point.name != name || !owned_in_region(&item, ctx)? {
             return Err(missing());
         }
         Ok(point)
     }
-}
 
-fn point_partition(ctx: &StackAuthContext, scope: &str) -> String {
-    // Named scopes retain their original keys. A slash cannot occur in a stack name.
-    if scope == "main" {
-        format!("{}/main/{}", ctx.account, ctx.region)
-    } else {
-        branch_stack_pk(&ctx.account, scope)
-    }
-}
-
-impl StackRegistry {
     pub(super) fn points(
         &self,
         ctx: &StackAuthContext,
@@ -729,24 +749,13 @@ impl StackRegistry {
         now: u64,
     ) -> StackBranchResult<Page<RestorePoint>> {
         let pk = point_partition(ctx, scope);
-        let start = page
-            .cursor
-            .as_ref()
-            .map(|token| {
-                self.cursors
-                    .get(token)
-                    .filter(|c| {
-                        c.owner.owns(&ctx.owner)
-                            && c.region == ctx.region
-                            && c.prefix.is_none()
-                            && c.key.pk == KeyScalar::String(pk.clone())
-                    })
-                    .map(|c| c.key)
-                    .ok_or_else(|| {
-                        StackBranchError::InvalidArgument("invalid restore point cursor".into())
-                    })
-            })
-            .transpose()?;
+        let start = self.decode_cursor(
+            page.cursor.as_deref(),
+            ctx,
+            None,
+            &pk,
+            "invalid restore point cursor",
+        )?;
         let result = self
             .table
             .query(&QueryReq {
@@ -768,9 +777,7 @@ impl StackRegistry {
             .map_err(map_table_err)?;
         let mut items = Vec::new();
         for item in result.items {
-            if !stored_owner(&item).is_some_and(|owner| owner.owns(&ctx.owner))
-                || req_str(&item, attrs::REGION)? != ctx.region
-            {
+            if !owned_in_region(&item, ctx)? {
                 continue;
             }
             let point: RestorePoint = serde_json::from_str(&req_str(&item, "point")?)
@@ -779,21 +786,10 @@ impl StackRegistry {
                 items.push(point);
             }
         }
-        let next_cursor = if let Some(key) = result.last_evaluated_key {
-            let token = generate_stack_ulid(model::time::now_ms())?;
-            self.cursors.insert(
-                token.clone(),
-                ListCursor {
-                    owner: ctx.owner.clone(),
-                    region: ctx.region.clone(),
-                    prefix: None,
-                    key,
-                },
-            );
-            Some(token)
-        } else {
-            None
-        };
+        let next_cursor = result
+            .last_evaluated_key
+            .map(|key| self.mint_cursor(ctx, None, key))
+            .transpose()?;
         Ok(Page { items, next_cursor })
     }
 
@@ -845,9 +841,7 @@ impl StackRegistry {
         )?;
         Ok(row)
     }
-}
 
-impl StackRegistry {
     fn point_guard(
         &self,
         ctx: &StackAuthContext,
@@ -858,10 +852,7 @@ impl StackRegistry {
             serde_json::to_string(point).map_err(|e| StackBranchError::Internal(e.to_string()))?;
         Ok((
             self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?,
-            TableKey {
-                pk: KeyScalar::String(point_partition(ctx, scope)),
-                sk: Some(KeyScalar::String(point.name.clone())),
-            },
+            point_key(ctx, scope, &point.name),
             ConditionExpr {
                 expression: "#point = :point AND #region = :region AND #owner = :owner".into(),
                 expr_attr_names: BTreeMap::from([
