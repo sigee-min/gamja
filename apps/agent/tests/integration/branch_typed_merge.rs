@@ -694,6 +694,34 @@ mod observations {
             .clone()
             .with_gsi_resolver(fx.1.with_override(None));
         assert_gsi_pagination_and_cursors(&base_eng, tid, &fx.0)?;
+        let (bs, main) = (rt.branch_store(), BranchId::main());
+        let br = BranchId::parse(fx.0.branch_name.as_deref().unwrap())?;
+        let req = |t: &BranchId, c: Option<&str>| contracts::branch::DiffBranchReq {
+            source_branch: br.clone(),
+            target_branch: t.clone(),
+            cursor: c.map(str::to_owned),
+            limit: None,
+        };
+        for (bad, want) in [
+            ("A", "invalid diff cursor length"),
+            ("!!", "invalid diff cursor encoding"),
+        ] {
+            for t in [&main, &br] {
+                let r = req(t, Some(bad));
+                for res in [
+                    bs.diff_branches(&r),
+                    bs.diff_branches_with_stats(&r).map(|x| x.0),
+                ] {
+                    assert!(matches!(&res, Err(Error::InvalidArgument(m)) if m == want));
+                }
+            }
+        }
+        for cursor in [None, Some("AQ"), Some("AB")] {
+            let r = req(&br, cursor);
+            let (page, (spage, stats)) = (bs.diff_branches(&r)?, bs.diff_branches_with_stats(&r)?);
+            assert!(page.entries.is_empty() && page.next_cursor.is_none() && spage == page);
+            assert!(stats.history_index_visits == 0 && stats.peak_history_keys == 0);
+        }
         assert_gsi_lookahead_rejections(rt, tid, &fx)
     }
 }

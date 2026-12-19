@@ -1,7 +1,10 @@
 //! `EXPLAIN` access-plan rendering backed by [`super::plan_table_access`].
 
 use super::{PlanRequest, plan_table_access};
-use crate::{exec::RdbEngine, sql::Statement};
+use crate::{
+    exec::{RdbEngine, pg_catalog::scan_virtual_table},
+    sql::Statement,
+};
 use contracts::rdb::{RdbResult, RdbSessionContext, RdbValue};
 
 impl RdbEngine {
@@ -11,89 +14,80 @@ impl RdbEngine {
         inner: &Statement,
         params: &[RdbValue],
     ) -> RdbResult<String> {
-        match inner {
+        let (label, schema, table, alias, selection, sel) = match inner {
             Statement::Select(sel) if !sel.from.is_empty() => {
                 let tref = &sel.from[0];
-                if let Ok((db, tbl, indexes)) =
-                    self.resolve_table_and_indexes(session, tref.schema.as_deref(), &tref.name)
+                if tref.schema.is_none()
+                    && sel
+                        .ctes
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&tref.name))
                 {
-                    let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-                    let access = plan_table_access(&PlanRequest {
-                        root_db_id,
-                        tbl: &tbl,
-                        alias: tref.alias.as_deref(),
-                        indexes: &indexes,
-                        selection: sel.selection.as_ref(),
-                        projection: &sel.projection,
-                        order_by: &sel.order_by,
-                        limit: sel.limit.as_ref(),
-                        offset: sel.offset.as_ref(),
-                        allow_vector_topk: crate::exec::query::select_allows_vector_topk(
-                            sel, session,
-                        ),
-                        session,
-                        params,
-                        region: &self.config.region,
-                    })?;
-                    return Ok(format!(
-                        "GamjaRdbPlan: {} on {}",
-                        access.describe(),
-                        tbl.name
-                    ));
+                    return Ok(format!("GamjaRdbPlan: {inner:?}"));
                 }
-                Ok(format!("GamjaRdbPlan: {inner:?}"))
+                self.catalog.ensure_bootstrap(&session.cluster)?;
+                let db = self
+                    .catalog
+                    .require_database(&session.cluster, &session.database)?;
+                if scan_virtual_table(
+                    &self.catalog,
+                    &session.cluster,
+                    &db,
+                    tref.schema.as_deref(),
+                    &tref.name,
+                )?
+                .is_some()
+                {
+                    return Ok(format!("GamjaRdbPlan: {inner:?}"));
+                }
+                (
+                    "",
+                    tref.schema.as_deref(),
+                    tref.name.as_str(),
+                    tref.alias.as_deref(),
+                    sel.selection.as_ref(),
+                    Some(sel.as_ref()),
+                )
             }
-            Statement::Update(upd) => {
-                let (db, tbl, indexes) =
-                    self.resolve_table_and_indexes(session, upd.schema.as_deref(), &upd.table)?;
-                let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-                let access = plan_table_access(&PlanRequest {
-                    root_db_id,
-                    tbl: &tbl,
-                    alias: upd.alias.as_deref(),
-                    indexes: &indexes,
-                    selection: upd.selection.as_ref(),
-                    projection: &[],
-                    order_by: &[],
-                    limit: None,
-                    offset: None,
-                    allow_vector_topk: false,
-                    session,
-                    params,
-                    region: &self.config.region,
-                })?;
-                Ok(format!(
-                    "GamjaRdbPlan: Update via {} on {}",
-                    access.describe(),
-                    tbl.name
-                ))
-            }
-            Statement::Delete(del) => {
-                let (db, tbl, indexes) =
-                    self.resolve_table_and_indexes(session, del.schema.as_deref(), &del.table)?;
-                let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-                let access = plan_table_access(&PlanRequest {
-                    root_db_id,
-                    tbl: &tbl,
-                    alias: del.alias.as_deref(),
-                    indexes: &indexes,
-                    selection: del.selection.as_ref(),
-                    projection: &[],
-                    order_by: &[],
-                    limit: None,
-                    offset: None,
-                    allow_vector_topk: false,
-                    session,
-                    params,
-                    region: &self.config.region,
-                })?;
-                Ok(format!(
-                    "GamjaRdbPlan: Delete via {} on {}",
-                    access.describe(),
-                    tbl.name
-                ))
-            }
-            _ => Ok(format!("GamjaRdbPlan: {inner:?}")),
-        }
+            Statement::Update(upd) => (
+                "Update via ",
+                upd.schema.as_deref(),
+                upd.table.as_str(),
+                upd.alias.as_deref(),
+                upd.selection.as_ref(),
+                None,
+            ),
+            Statement::Delete(del) => (
+                "Delete via ",
+                del.schema.as_deref(),
+                del.table.as_str(),
+                del.alias.as_deref(),
+                del.selection.as_ref(),
+                None,
+            ),
+            _ => return Ok(format!("GamjaRdbPlan: {inner:?}")),
+        };
+        let (db, tbl, indexes) = self.resolve_table_and_indexes(session, schema, table)?;
+        let access = plan_table_access(&PlanRequest {
+            root_db_id: db.parent_db_id.unwrap_or(db.db_id),
+            tbl: &tbl,
+            alias,
+            indexes: &indexes,
+            selection,
+            projection: sel.map_or(&[], |s| s.projection.as_slice()),
+            order_by: sel.map_or(&[], |s| s.order_by.as_slice()),
+            limit: sel.and_then(|s| s.limit.as_ref()),
+            offset: sel.and_then(|s| s.offset.as_ref()),
+            allow_vector_topk: sel
+                .is_some_and(|s| crate::exec::query::select_allows_vector_topk(s, session)),
+            session,
+            params,
+            region: &self.config.region,
+        })?;
+        Ok(format!(
+            "GamjaRdbPlan: {label}{} on {}",
+            access.describe(),
+            tbl.name
+        ))
     }
 }

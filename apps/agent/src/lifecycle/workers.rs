@@ -1,13 +1,11 @@
 use super::cluster::ReplicationCluster;
-use gateway_kit::{BackgroundWorker, ShutdownSignal, SupervisedWorker};
-use model::{Error, Result};
+use gateway_kit::{BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor};
+use model::Result;
 use replication::{ReverseScrubReport, SweepPendingDeletesReport};
 use std::{sync::Arc, time::Duration};
 use volume::budget::{Class as BudgetClass, MemoryBudget, MemoryLease};
 
-const HEALER_STATE_BYTES: usize = 4096;
-const AUTO_SEAL_STATE_BYTES: usize = 4096;
-const ORPHAN_GC_STATE_BYTES: usize = 4096;
+const CLUSTER_WORKER_STATE_BYTES: usize = 4096;
 
 /// Combined summary of one orphan shard GC tick (remote `DeleteShard` sweep + local reverse-scrub).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -16,48 +14,94 @@ pub struct OrphanGcTickReport {
     pub reverse_scrub: ReverseScrubReport,
 }
 
-struct ClusterPeriodicTask {
+#[derive(Clone, Copy)]
+struct ClusterWorkerSpec {
     name: &'static str,
+    tick: fn(&ReplicationCluster) -> Result<()>,
+    skip_msg: &'static str,
+}
+
+const HEALER_SPEC: ClusterWorkerSpec = ClusterWorkerSpec {
+    name: "gamja-repl-healer",
+    tick: |cluster| {
+        if cluster.require_active_primary().is_err() {
+            return Ok(());
+        }
+        cluster.trigger_reconcile().map(|_| ())
+    },
+    skip_msg: "self-healer sweep skipped",
+};
+
+const ORPHAN_GC_SPEC: ClusterWorkerSpec = ClusterWorkerSpec {
+    name: "gamja-orphan-gc",
+    tick: |cluster| cluster.try_orphan_gc_tick().map(|_| ()),
+    skip_msg: "orphan shard GC tick skipped",
+};
+
+const AUTO_SEAL_SPEC: ClusterWorkerSpec = ClusterWorkerSpec {
+    name: "gamja-ec-auto-seal",
+    tick: |cluster| cluster.try_auto_seal_tick().map(|_| ()),
+    skip_msg: "tier-2 auto-seal tick skipped",
+};
+
+struct ClusterPeriodicTask {
+    spec: ClusterWorkerSpec,
     interval: Duration,
     _lease: MemoryLease,
     cluster: Arc<ReplicationCluster>,
-    tick: Box<dyn FnMut(&ReplicationCluster) + Send>,
 }
 
 impl BackgroundWorker for ClusterPeriodicTask {
     fn name(&self) -> &str {
-        self.name
+        self.spec.name
     }
 
-    fn run(mut self: Box<Self>, signal: ShutdownSignal) -> Result<()> {
+    fn run(self: Box<Self>, signal: ShutdownSignal) -> Result<()> {
         while signal.wait_interval(self.interval) {
-            (self.tick)(&self.cluster);
+            if let Err(err) = (self.spec.tick)(&self.cluster) {
+                model::log::warn(
+                    "gamja-agent",
+                    self.spec.skip_msg,
+                    &[model::log::Field::display("error", &err)],
+                );
+            }
         }
         Ok(())
     }
 }
 
 fn spawn_cluster_worker(
-    name: &'static str,
+    spec: ClusterWorkerSpec,
     cluster: Arc<ReplicationCluster>,
     budget: &MemoryBudget,
-    state_bytes: usize,
     interval: Duration,
-    tick: impl FnMut(&ReplicationCluster) + Send + 'static,
 ) -> Result<SupervisedWorker> {
-    let lease = budget.reserve(state_bytes, BudgetClass::General)?;
+    let lease = budget.reserve(CLUSTER_WORKER_STATE_BYTES, BudgetClass::General)?;
     SupervisedWorker::spawn_worker(ClusterPeriodicTask {
-        name,
+        spec,
         interval,
         _lease: lease,
         cluster,
-        tick: Box::new(tick),
     })
 }
 
-pub struct HealerWorker {
-    worker: Option<SupervisedWorker>,
+fn register_cluster_worker(
+    spec: ClusterWorkerSpec,
+    supervisor: &TaskSupervisor,
+    cluster: &Arc<ReplicationCluster>,
+    budget: &MemoryBudget,
+    interval: Duration,
+) -> Result<()> {
+    supervisor.register(spawn_cluster_worker(
+        spec,
+        cluster.clone(),
+        budget,
+        interval,
+    )?);
+    Ok(())
 }
+
+pub struct HealerWorker(SupervisedWorker);
 
 impl HealerWorker {
     pub fn start(
@@ -65,52 +109,24 @@ impl HealerWorker {
         budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<Self> {
-        let worker = spawn_cluster_worker(
-            "gamja-repl-healer",
-            cluster,
-            budget,
-            HEALER_STATE_BYTES,
-            interval,
-            |cluster| {
-                if cluster.require_active_primary().is_err() {
-                    return;
-                }
-                if let Err(err) = cluster.trigger_reconcile() {
-                    model::log::warn(
-                        "gamja-agent",
-                        "self-healer sweep skipped",
-                        &[model::log::Field::display("error", &err)],
-                    );
-                }
-            },
-        )?;
-        Ok(Self {
-            worker: Some(worker),
-        })
+        spawn_cluster_worker(HEALER_SPEC, cluster, budget, interval).map(Self)
+    }
+
+    pub(crate) fn register(
+        supervisor: &TaskSupervisor,
+        cluster: &Arc<ReplicationCluster>,
+        budget: &MemoryBudget,
+        interval: Duration,
+    ) -> Result<()> {
+        register_cluster_worker(HEALER_SPEC, supervisor, cluster, budget, interval)
     }
 
     pub fn stop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.shutdown();
-        }
-    }
-
-    pub(crate) fn into_supervised(mut self) -> Result<SupervisedWorker> {
-        self.worker
-            .take()
-            .ok_or_else(|| Error::OutcomeUnknown("healer worker already taken".into()))
+        let _ = self.0.shutdown();
     }
 }
 
-impl Drop for HealerWorker {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-pub struct AutoSealWorker {
-    worker: Option<SupervisedWorker>,
-}
+pub struct AutoSealWorker(SupervisedWorker);
 
 impl AutoSealWorker {
     pub fn start(
@@ -118,49 +134,24 @@ impl AutoSealWorker {
         budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<Self> {
-        let worker = spawn_cluster_worker(
-            "gamja-ec-auto-seal",
-            cluster,
-            budget,
-            AUTO_SEAL_STATE_BYTES,
-            interval,
-            |cluster| {
-                if let Err(err) = cluster.try_auto_seal_tick() {
-                    model::log::warn(
-                        "gamja-agent",
-                        "tier-2 auto-seal tick skipped",
-                        &[model::log::Field::display("error", &err)],
-                    );
-                }
-            },
-        )?;
-        Ok(Self {
-            worker: Some(worker),
-        })
+        spawn_cluster_worker(AUTO_SEAL_SPEC, cluster, budget, interval).map(Self)
+    }
+
+    pub(crate) fn register(
+        supervisor: &TaskSupervisor,
+        cluster: &Arc<ReplicationCluster>,
+        budget: &MemoryBudget,
+        interval: Duration,
+    ) -> Result<()> {
+        register_cluster_worker(AUTO_SEAL_SPEC, supervisor, cluster, budget, interval)
     }
 
     pub fn stop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.shutdown();
-        }
-    }
-
-    pub(crate) fn into_supervised(mut self) -> Result<SupervisedWorker> {
-        self.worker
-            .take()
-            .ok_or_else(|| Error::OutcomeUnknown("auto-seal worker already taken".into()))
+        let _ = self.0.shutdown();
     }
 }
 
-impl Drop for AutoSealWorker {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-pub struct OrphanGcWorker {
-    worker: Option<SupervisedWorker>,
-}
+pub struct OrphanGcWorker(SupervisedWorker);
 
 impl OrphanGcWorker {
     pub fn start(
@@ -168,42 +159,19 @@ impl OrphanGcWorker {
         budget: &MemoryBudget,
         interval: Duration,
     ) -> Result<Self> {
-        let worker = spawn_cluster_worker(
-            "gamja-orphan-gc",
-            cluster,
-            budget,
-            ORPHAN_GC_STATE_BYTES,
-            interval,
-            |cluster| {
-                if let Err(err) = cluster.try_orphan_gc_tick() {
-                    model::log::warn(
-                        "gamja-agent",
-                        "orphan shard GC tick skipped",
-                        &[model::log::Field::display("error", &err)],
-                    );
-                }
-            },
-        )?;
-        Ok(Self {
-            worker: Some(worker),
-        })
+        spawn_cluster_worker(ORPHAN_GC_SPEC, cluster, budget, interval).map(Self)
+    }
+
+    pub(crate) fn register(
+        supervisor: &TaskSupervisor,
+        cluster: &Arc<ReplicationCluster>,
+        budget: &MemoryBudget,
+        interval: Duration,
+    ) -> Result<()> {
+        register_cluster_worker(ORPHAN_GC_SPEC, supervisor, cluster, budget, interval)
     }
 
     pub fn stop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.shutdown();
-        }
-    }
-
-    pub(crate) fn into_supervised(mut self) -> Result<SupervisedWorker> {
-        self.worker
-            .take()
-            .ok_or_else(|| Error::OutcomeUnknown("orphan-gc worker already taken".into()))
-    }
-}
-
-impl Drop for OrphanGcWorker {
-    fn drop(&mut self) {
-        self.stop();
+        let _ = self.0.shutdown();
     }
 }

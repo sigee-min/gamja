@@ -224,19 +224,13 @@ pub(super) fn spawn_background_workers(
 
     if let Some(repl) = &repl_shield.replication {
         if let Some(interval) = repl.sweep_interval() {
-            workers.register(
-                HealerWorker::start(repl.clone(), node_budget, interval)?.into_supervised()?,
-            );
+            HealerWorker::register(&workers, repl, node_budget, interval)?;
         }
         if let Some(interval) = repl.orphan_scrub_interval() {
-            workers.register(
-                OrphanGcWorker::start(repl.clone(), node_budget, interval)?.into_supervised()?,
-            );
+            OrphanGcWorker::register(&workers, repl, node_budget, interval)?;
         }
         if let Some(interval) = repl.auto_seal_interval() {
-            workers.register(
-                AutoSealWorker::start(repl.clone(), node_budget, interval)?.into_supervised()?,
-            );
+            AutoSealWorker::register(&workers, repl, node_budget, interval)?;
         }
     }
 
