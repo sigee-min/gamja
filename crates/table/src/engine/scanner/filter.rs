@@ -77,7 +77,7 @@ impl<'a> PageCollector<'a> {
             return Ok(());
         }
         let projected = match self.proj {
-            Some(p) => p.apply(&item)?,
+            Some(p) => p.apply_owned(item),
             None => item,
         };
         self.items.push(projected);
