@@ -9,7 +9,8 @@ use crate::{
     },
 };
 use contracts::rdb::{
-    RdbColumnType, RdbCommandTag, RdbError, RdbQueryResult, RdbResult, RdbSessionContext, RdbValue,
+    RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
+    RdbSessionContext, RdbValue,
 };
 use model::time::now_ms;
 use std::ops::ControlFlow;
@@ -23,6 +24,34 @@ pub(super) struct CreateIndexParams {
     pub(super) method: IndexMethod,
     pub(super) columns: Vec<String>,
     pub(super) vector_op_class: Option<VectorOpClass>,
+}
+
+/// Returns `true` when `ix` is a unique B-tree index on `table_oid` covering
+/// the exact ordered `columns` (case-insensitive).
+fn index_covers_unique_columns(ix: &IndexMeta, table_oid: u32, columns: &[String]) -> bool {
+    ix.table_oid == table_oid
+        && ix.unique
+        && ix.method == IndexMethod::BTree
+        && ix.columns.len() == columns.len()
+        && ix
+            .columns
+            .iter()
+            .zip(columns.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn primary_key_covers_unique_columns(tbl: &TableMeta, columns: &[String]) -> bool {
+    !tbl.primary_key_cols.is_empty()
+        && tbl.primary_key_cols.len() == columns.len()
+        && tbl
+            .primary_key_cols
+            .iter()
+            .zip(columns.iter())
+            .all(|(&pos, col)| {
+                tbl.columns
+                    .get(pos)
+                    .is_some_and(|c| c.name.eq_ignore_ascii_case(col))
+            })
 }
 
 fn validate_index_shape(method: IndexMethod, unique: bool, columns: &[String]) -> RdbResult<()> {
@@ -268,6 +297,72 @@ impl RdbEngine {
         Ok(())
     }
 
+    /// Reject `DROP INDEX` if removing `target` would leave any declared `UNIQUE`
+    /// constraint on its owning table (resolved by `table_oid`) without a backing
+    /// unique B-tree index or matching primary key.
+    pub(super) fn ensure_index_not_last_unique_backing(
+        &self,
+        db_id: u32,
+        target: &IndexMeta,
+        all_indexes: &[IndexMeta],
+    ) -> RdbResult<()> {
+        if !target.unique || target.method != IndexMethod::BTree {
+            return Ok(());
+        }
+        let Some(tbl) = self
+            .catalog
+            .list_tables(db_id)?
+            .into_iter()
+            .find(|t| t.table_oid == target.table_oid)
+        else {
+            return Ok(());
+        };
+        let is_last_backing = |cols: &[String]| {
+            index_covers_unique_columns(target, tbl.table_oid, cols)
+                && !primary_key_covers_unique_columns(&tbl, cols)
+                && !all_indexes.iter().any(|other| {
+                    other.index_oid != target.index_oid
+                        && index_covers_unique_columns(other, tbl.table_oid, cols)
+                })
+        };
+        for con in &tbl.constraints {
+            if let TableConstraint::Unique { name, columns } = con
+                && is_last_backing(columns)
+            {
+                let msg = if !name.is_empty() {
+                    format!(
+                        "cannot drop index \"{}\" because constraint \"{name}\" on table \"{}.{}\" requires it",
+                        target.name, tbl.schema_name, tbl.name
+                    )
+                } else {
+                    format!(
+                        "cannot drop index \"{}\" because a UNIQUE constraint on ({}) of table \"{}.{}\" requires it",
+                        target.name,
+                        columns.join(", "),
+                        tbl.schema_name,
+                        tbl.name
+                    )
+                };
+                return Err(RdbError::new(RdbErrorCode::DependentObjectsStillExist, msg));
+            }
+        }
+        for col in &tbl.columns {
+            if col.is_unique
+                && !col.is_primary_key
+                && is_last_backing(std::slice::from_ref(&col.name))
+            {
+                return Err(RdbError::new(
+                    RdbErrorCode::DependentObjectsStillExist,
+                    format!(
+                        "cannot drop index \"{}\" because a UNIQUE constraint on ({}) of table \"{}.{}\" requires it",
+                        target.name, col.name, tbl.schema_name, tbl.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_backing_unique_index(
         &self,
         session: &StatementSession<'_>,
@@ -287,17 +382,9 @@ impl RdbEngine {
             })?;
         }
         // Skip if an identical unique B-tree index already exists on these exact columns.
-        let already_covered = existing.iter().any(|ix| {
-            ix.table_oid == tbl.table_oid
-                && ix.unique
-                && ix.method == IndexMethod::BTree
-                && ix.columns.len() == columns.len()
-                && ix
-                    .columns
-                    .iter()
-                    .zip(columns.iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        });
+        let already_covered = existing
+            .iter()
+            .any(|ix| index_covers_unique_columns(ix, tbl.table_oid, &columns));
         if already_covered {
             return Ok(None);
         }

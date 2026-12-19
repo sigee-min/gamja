@@ -2197,6 +2197,178 @@ async fn vector_index_rejects_unique_and_multicolumn_definitions() {
 }
 
 #[tokio::test]
+async fn drop_index_protects_last_unique_constraint_backing_index() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // 1. Column-level UNIQUE: DROP INDEX (with and without IF EXISTS) must fail with 2BP01,
+    // leave metadata intact, and keep enforcing uniqueness and NULL semantics after reopen.
+    h.exec(
+        &s,
+        "CREATE TABLE u (id INT PRIMARY KEY, code INT UNIQUE, note TEXT)",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO u VALUES (1, 7, 'a')").await;
+
+    let db = h
+        .engine
+        .catalog()
+        .require_database(&s.cluster, &s.database)
+        .unwrap();
+    let tbl_before = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "u")
+        .unwrap()
+        .unwrap();
+    let indexes_before = h.engine.catalog().list_indexes(db.db_id).unwrap();
+
+    for drop_sql in ["DROP INDEX u_code_key", "DROP INDEX IF EXISTS u_code_key"] {
+        let err = h.err(&s, drop_sql).await;
+        assert_eq!(
+            (err.code, err.sqlstate()),
+            (RdbErrorCode::DependentObjectsStillExist, "2BP01"),
+            "expected 2BP01 for: {drop_sql}"
+        );
+    }
+
+    assert_eq!(
+        h.engine
+            .catalog()
+            .get_table(db.db_id, "public", "u")
+            .unwrap()
+            .unwrap(),
+        tbl_before
+    );
+    assert_eq!(
+        h.engine.catalog().list_indexes(db.db_id).unwrap(),
+        indexes_before
+    );
+
+    let h = h.reopen();
+    assert_eq!(
+        h.engine.catalog().list_indexes(db.db_id).unwrap(),
+        indexes_before
+    );
+    let dup = h.err(&s, "INSERT INTO u VALUES (2, 7, 'dup')").await;
+    assert_eq!(
+        (dup.code, dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505")
+    );
+    h.exec(&s, "INSERT INTO u VALUES (2, 8, 'distinct')").await;
+    h.exec(&s, "INSERT INTO u VALUES (3, NULL, 'null-1')").await;
+    h.exec(&s, "INSERT INTO u VALUES (4, NULL, 'null-2')").await;
+
+    // 2. Named composite UNIQUE: non-unique, reordered, and `_key`-named independent indexes.
+    h.exec(
+        &s,
+        "CREATE TABLE u_comp (id INT PRIMARY KEY, a INT, b INT, tag INT, CONSTRAINT uq_ab UNIQUE (a, b))",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO u_comp VALUES (1, 10, 20, 100)")
+        .await;
+    let err = h.err(&s, "DROP INDEX uq_ab").await;
+    assert_eq!(
+        (err.code, err.sqlstate()),
+        (RdbErrorCode::DependentObjectsStillExist, "2BP01")
+    );
+    assert!(
+        err.message.contains("uq_ab"),
+        "expected constraint name in error: {}",
+        err.message
+    );
+
+    // Independent unique index using `_key` suffix must still be droppable.
+    h.exec(&s, "CREATE UNIQUE INDEX u_comp_tag_key ON u_comp (tag)")
+        .await;
+    h.exec(&s, "DROP INDEX u_comp_tag_key").await;
+
+    // Non-unique and differently ordered unique indexes must not satisfy (a, b) coverage.
+    h.exec(&s, "CREATE INDEX u_comp_ab_nonuniq ON u_comp (a, b)")
+        .await;
+    assert_eq!(
+        h.err(&s, "DROP INDEX uq_ab").await.code,
+        RdbErrorCode::DependentObjectsStillExist
+    );
+    h.exec(&s, "DROP INDEX u_comp_ab_nonuniq").await;
+    h.exec(&s, "CREATE UNIQUE INDEX u_comp_ba ON u_comp (b, a)")
+        .await;
+    assert_eq!(
+        h.err(&s, "DROP INDEX uq_ab").await.code,
+        RdbErrorCode::DependentObjectsStillExist
+    );
+    h.exec(&s, "DROP INDEX u_comp_ba").await;
+
+    // Duplicate exact-order coverage lets the first drop succeed while protecting the last one.
+    h.exec(&s, "CREATE UNIQUE INDEX u_comp_ab_alt ON u_comp (a, b)")
+        .await;
+    h.exec(&s, "DROP INDEX uq_ab").await;
+    assert_eq!(
+        h.err(&s, "DROP INDEX u_comp_ab_alt").await.code,
+        RdbErrorCode::DependentObjectsStillExist
+    );
+    let comp_dup = h
+        .err(&s, "INSERT INTO u_comp VALUES (2, 10, 20, 200)")
+        .await;
+    assert_eq!(
+        (comp_dup.code, comp_dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505")
+    );
+    h.exec(&s, "INSERT INTO u_comp VALUES (2, 10, NULL, 200)")
+        .await;
+    h.exec(&s, "INSERT INTO u_comp VALUES (3, 10, NULL, 201)")
+        .await;
+
+    // 3. Reused index adopted by ALTER TABLE ADD CONSTRAINT survives table rename via table_oid.
+    h.exec(&s, "CREATE TABLE u_reused (id INT PRIMARY KEY, code INT)")
+        .await;
+    h.exec(&s, "CREATE UNIQUE INDEX custom_code_idx ON u_reused (code)")
+        .await;
+    h.exec(
+        &s,
+        "ALTER TABLE u_reused ADD CONSTRAINT uq_reused_code UNIQUE (code)",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO u_reused VALUES (1, 42)").await;
+    let reused_err = h.err(&s, "DROP INDEX custom_code_idx").await;
+    assert_eq!(
+        (reused_err.code, reused_err.sqlstate()),
+        (RdbErrorCode::DependentObjectsStillExist, "2BP01")
+    );
+    assert!(
+        reused_err.message.contains("uq_reused_code"),
+        "expected reused constraint name in error: {}",
+        reused_err.message
+    );
+    h.exec(&s, "ALTER TABLE u_reused RENAME TO u_reused_renamed")
+        .await;
+    assert_eq!(
+        h.err(&s, "DROP INDEX custom_code_idx").await.code,
+        RdbErrorCode::DependentObjectsStillExist
+    );
+    let h = h.reopen();
+    let reused_dup = h
+        .err(&s, "INSERT INTO u_reused_renamed VALUES (2, 42)")
+        .await;
+    assert_eq!(
+        (reused_dup.code, reused_dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505")
+    );
+
+    // 4. Same-named independent index in another schema is isolated by table identity.
+    h.exec(&s, "CREATE SCHEMA other").await;
+    h.exec(&s, "CREATE TABLE other.u (id INT PRIMARY KEY, code INT)")
+        .await;
+    h.exec(&s, "CREATE UNIQUE INDEX u_code_key ON other.u (code)")
+        .await;
+    h.exec(&s, "DROP INDEX other.u_code_key").await;
+    assert_eq!(
+        h.err(&s, "DROP INDEX public.u_code_key").await.code,
+        RdbErrorCode::DependentObjectsStillExist
+    );
+}
+
+#[tokio::test]
 async fn drop_column_rejects_and_preserves_rows_keys_indexes_and_reopen() {
     let h = RdbHarness::new();
     let s = RdbSessionContext::default();
