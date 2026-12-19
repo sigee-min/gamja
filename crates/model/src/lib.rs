@@ -24,6 +24,7 @@ pub mod log;
 pub mod object;
 pub mod pattern;
 pub mod publication;
+pub mod quota;
 pub mod ring;
 pub mod sys_mem;
 pub mod text;

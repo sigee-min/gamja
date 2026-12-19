@@ -32,31 +32,6 @@ impl Drop for ActiveChargeGuard<'_> {
     }
 }
 
-#[inline]
-fn active_slot_stripes(max_slots: u64) -> usize {
-    usize::try_from(max_slots)
-        .unwrap_or(QUOTA_STRIPES)
-        .clamp(1, QUOTA_STRIPES)
-}
-
-#[inline]
-fn active_byte_stripes(max_bytes: u64) -> usize {
-    usize::try_from(max_bytes / SESSION_CHARGE)
-        .unwrap_or(QUOTA_STRIPES)
-        .clamp(1, QUOTA_STRIPES)
-}
-
-#[inline]
-fn stripe_cap(max_total: u64, active: usize, stripe: usize) -> u64 {
-    if stripe >= active {
-        return 0;
-    }
-    let active_u64 = active as u64;
-    let base = max_total / active_u64;
-    let rem = max_total % active_u64;
-    base + u64::from((stripe as u64) < rem)
-}
-
 pub(super) fn build_stripe_add_action(
     table_id: contracts::table::TableId,
     stripe: usize,
@@ -129,8 +104,8 @@ fn plan_charge_stripes(
     max_bytes: u64,
     offset: usize,
 ) -> Option<Vec<(usize, u64, u64)>> {
-    let s_active = active_slot_stripes(max_slots);
-    let b_active = active_byte_stripes(max_bytes);
+    let s_quota = model::quota::QuotaStripes::new(max_slots, QUOTA_STRIPES, 1);
+    let b_quota = model::quota::QuotaStripes::new(max_bytes, QUOTA_STRIPES, SESSION_CHARGE);
     let mut rem_s = need_slots;
     let mut rem_b = need_bytes;
     let mut alloc: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
@@ -140,8 +115,8 @@ fn plan_charge_stripes(
             break;
         }
         let idx = (offset + i) % QUOTA_STRIPES;
-        let s_cap = stripe_cap(max_slots, s_active, idx);
-        let b_cap = stripe_cap(max_bytes, b_active, idx);
+        let s_cap = s_quota.cap(idx);
+        let b_cap = b_quota.cap(idx);
         let avail_s = s_cap.saturating_sub(stripes[idx].0);
         let avail_b = b_cap.saturating_sub(stripes[idx].1);
         let take_s = avail_s.min(rem_s);
@@ -228,20 +203,20 @@ pub(super) fn charge_with_tx_limit(
         return transact(state, extra).map_err(error);
     }
 
-    let s_active = active_slot_stripes(max_slots);
-    let b_active = active_byte_stripes(max_bytes);
+    let s_quota = model::quota::QuotaStripes::new(max_slots, QUOTA_STRIPES, 1);
+    let b_quota = model::quota::QuotaStripes::new(max_bytes, QUOTA_STRIPES, SESSION_CHARGE);
     let active_for_fast = if slots > 0 && bytes > 0 {
-        s_active.min(b_active)
+        s_quota.active().min(b_quota.active())
     } else if slots > 0 {
-        s_active
+        s_quota.active()
     } else {
-        b_active
+        b_quota.active()
     };
     let start = STRIPE_CURSOR.fetch_add(1, Ordering::Relaxed) % active_for_fast;
 
     // Fast path: 0-read single-stripe conditional update within static fair-share bounds.
-    let fast_s_cap = stripe_cap(max_slots, s_active, start);
-    let fast_b_cap = stripe_cap(max_bytes, b_active, start);
+    let fast_s_cap = s_quota.cap(start);
+    let fast_b_cap = b_quota.cap(start);
     if extra.len() < max_tx_items
         && (slots == 0 || slots <= fast_s_cap)
         && (bytes == 0 || bytes <= fast_b_cap)
@@ -327,8 +302,8 @@ pub(super) fn charge_with_tx_limit(
             |entries: &[(usize, u64, u64)], actions: &mut Vec<TransactWriteAction>| {
                 let (mut got_s, mut got_b) = (0u64, 0u64);
                 for &(idx, ds, db) in entries {
-                    let s_cap = stripe_cap(max_slots, s_active, idx);
-                    let b_cap = stripe_cap(max_bytes, b_active, idx);
+                    let s_cap = s_quota.cap(idx);
+                    let b_cap = b_quota.cap(idx);
                     actions.push(build_stripe_add_action(
                         state.s3_tables.multipart,
                         idx,
