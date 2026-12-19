@@ -26,10 +26,6 @@ pub(crate) struct PendingDeletePage {
     pub(crate) entries: Vec<(PendingShardDelete, u64)>,
     pub(crate) pass_tail: Option<PendingShardDeleteKey>,
     pub(crate) reached_pass_end: bool,
-    /// Actual store rows visited to build this page and (when requested) capture `pass_tail`.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) rows_visited: usize,
 }
 
 impl ReplState {
@@ -230,8 +226,6 @@ impl ReplState {
                 entries: Vec::new(),
                 pass_tail: until,
                 reached_pass_end: false,
-                #[cfg(test)]
-                rows_visited: 0,
             });
         }
         if let (Some(a), Some(u)) = (after, until)
@@ -241,22 +235,14 @@ impl ReplState {
                 entries: Vec::new(),
                 pass_tail: Some(u),
                 reached_pass_end: true,
-                #[cfg(test)]
-                rows_visited: 0,
             });
         }
         let capped = limit.min(MAX_PENDING_DELETE_SCAN_LIMIT);
         let snap = self.store.snapshot()?;
-        #[cfg(test)]
-        let mut rows_visited = 0usize;
         // When starting a new finite pass, capture the queue's current tail on this exact
         // snapshot via one O(log N) reverse seek before consuming `snap` into `export`.
         let captured_tail = if until.is_none() && capture_tail {
             let tail_scan = snap.scan_reverse(Some(PENDING_SHARD_DELETE_PREFIX_END), 1)?;
-            #[cfg(test)]
-            if !tail_scan.entries.is_empty() {
-                rows_visited += 1;
-            }
             match tail_scan.entries.first() {
                 Some((raw_key, _)) if raw_key.starts_with(PENDING_SHARD_DELETE_PREFIX) => {
                     let (slab_id, shard_index, target_replica) =
@@ -272,8 +258,6 @@ impl ReplState {
                         entries: Vec::new(),
                         pass_tail: None,
                         reached_pass_end: true,
-                        #[cfg(test)]
-                        rows_visited,
                     });
                 }
             }
@@ -293,10 +277,6 @@ impl ReplState {
                 reached_pass_end = true;
                 break;
             };
-            #[cfg(test)]
-            {
-                rows_visited += 1;
-            }
             if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
                 reached_pass_end = true;
                 break;
@@ -335,10 +315,6 @@ impl ReplState {
                     match export.next_row()? {
                         None => reached_pass_end = true,
                         Some(row) => {
-                            #[cfg(test)]
-                            {
-                                rows_visited += 1;
-                            }
                             if !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX) {
                                 reached_pass_end = true;
                             } else {
@@ -386,8 +362,6 @@ impl ReplState {
             entries,
             pass_tail,
             reached_pass_end,
-            #[cfg(test)]
-            rows_visited,
         })
     }
 

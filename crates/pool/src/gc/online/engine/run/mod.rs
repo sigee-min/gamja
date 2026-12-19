@@ -35,9 +35,6 @@ pub(in crate::gc::online) struct ReclaimSummary {
     pub(in crate::gc::online) reclaimed_bytes: u64,
     pub(in crate::gc::online) expired_pins: u64,
     pub(in crate::gc::online) final_gen: u64,
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(in crate::gc::online) reclaim_calls: usize,
 }
 
 impl OnlineGcEngine {

@@ -114,21 +114,6 @@ impl Store {
         &self,
         skip_if_generation: Option<u64>,
     ) -> Result<Option<AdmittedView>> {
-        self.admit_published_view_with_hooks(
-            skip_if_generation,
-            |_, _, _| {},
-            |_, _| {},
-            |_, _, _| {},
-        )
-    }
-
-    fn admit_published_view_with_hooks(
-        &self,
-        skip_if_generation: Option<u64>,
-        on_after_stage: impl FnMut(u16, usize, u64),
-        on_before_retry: impl FnMut(u16, usize),
-        on_before_finalize: impl FnMut(u16, usize, u64),
-    ) -> Result<Option<AdmittedView>> {
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -142,13 +127,7 @@ impl Store {
             false,
         )?;
         if guard.has_epoch_slot() {
-            match self.admit_via_epoch_slot(
-                &mut guard,
-                skip_if_generation,
-                on_after_stage,
-                on_before_retry,
-                on_before_finalize,
-            )? {
+            match self.admit_via_epoch_slot(&mut guard, skip_if_generation)? {
                 EpochAdmitOutcome::Admitted(reader, filter, overlay, pin_handle) => {
                     return Ok(Some(
                         self.finish_admitted_view(reader, filter, overlay, pin_handle),
@@ -167,15 +146,7 @@ impl Store {
         &self,
         guard: &mut crate::transaction::ViewSlotGuard<'_>,
         skip_if_generation: Option<u64>,
-        mut on_after_stage: impl FnMut(u16, usize, u64),
-        mut on_before_retry: impl FnMut(u16, usize),
-        mut on_before_finalize: impl FnMut(u16, usize, u64),
     ) -> Result<EpochAdmitOutcome> {
-        #[cfg(test)]
-        let slot_idx = guard.epoch_slot_index().unwrap_or(0);
-        #[cfg(not(test))]
-        let slot_idx = 0u16;
-        let mut attempt = 0usize;
         loop {
             if guard.is_epoch_slot_expired() {
                 return Err(pin_expired());
@@ -202,14 +173,12 @@ impl Store {
             // admission ownership, issue a `SeqCst` fence, then re-check `published` so
             // `min_active_reader_gen` cannot miss this reader.
             guard.stage_epoch_generation(generation)?;
-            on_after_stage(slot_idx, attempt, generation);
             std::sync::atomic::fence(Ordering::SeqCst);
             let published_after = self.inner.reads.published.load();
             if published_after
                 .as_ref()
                 .is_some_and(|recheck| Arc::ptr_eq(view, recheck))
             {
-                on_before_finalize(slot_idx, attempt, generation);
                 let pin_handle = guard.finalize_epoch_slot()?;
                 return Ok(EpochAdmitOutcome::Admitted(
                     view.reader.clone(),
@@ -218,8 +187,6 @@ impl Store {
                     pin_handle,
                 ));
             }
-            on_before_retry(slot_idx, attempt);
-            attempt += 1;
         }
     }
 

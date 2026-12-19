@@ -283,8 +283,6 @@ pub(crate) struct AuthTable {
     client: PlatformTableClient,
     kind: AuthTableKind,
     spec: EnsurePlatformTableSpec,
-    #[cfg(test)]
-    inline_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl AuthTable {
@@ -293,8 +291,6 @@ impl AuthTable {
             client,
             kind,
             spec: kind.spec(),
-            #[cfg(test)]
-            inline_calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -733,9 +729,6 @@ impl AuthTable {
     }
 
     pub(crate) fn read_inline(&self, visit: &mut RecordVisitor<'_>) -> Result<()> {
-        #[cfg(test)]
-        self.inline_calls
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         visit(&|key| self.load(key))
     }
 

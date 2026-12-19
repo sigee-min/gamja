@@ -74,11 +74,7 @@ fn lock_embedded_shard(store: &Store, shard: u16) -> Result<EmbeddedInitGuard<'_
     let lock = &store.inner.journal.init_locks[usize::from(shard)];
     let guard = match lock.try_lock() {
         Some(guard) => guard,
-        None => {
-            #[cfg(test)]
-            store.inner.journal.run_init_lock_contended(shard);
-            lock.lock()
-        }
+        None => lock.lock(),
     };
     let key = store_init_lock_key(store, shard);
     HELD_EMBEDDED_INIT_LOCKS.with(|held| held.borrow_mut().push(key));
@@ -213,8 +209,6 @@ impl Shard {
         )?;
         log.sync_data()?;
         let segments = Arc::new(Segments::open_embedded(container.file(), bounds, identity)?);
-        #[cfg(test)]
-        store.inner.journal.run_init_after_prepare(shard);
         Ok(Self {
             identity,
             io: ShardIo {

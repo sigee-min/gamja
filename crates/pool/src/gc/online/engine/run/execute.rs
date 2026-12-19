@@ -144,8 +144,6 @@ impl OnlineGcEngine {
         let mut reclaim_blocked = false;
         let mut wrapped = false;
         let mut processed_any_batch = false;
-        #[cfg(test)]
-        let mut reclaim_calls = 0usize;
 
         loop {
             check()?;
@@ -186,10 +184,6 @@ impl OnlineGcEngine {
                     }
                 }
                 if !reclaim_blocked {
-                    #[cfg(test)]
-                    {
-                        reclaim_calls += 1;
-                    }
                     let batch_reclaim = self
                         .store
                         .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
@@ -237,10 +231,6 @@ impl OnlineGcEngine {
             }
         }
         if !reclaimed_any_pass || reclaim_blocked {
-            #[cfg(test)]
-            {
-                reclaim_calls += 1;
-            }
             let post_reclaim = self
                 .store
                 .reclaim_eligible_segments_wait(self.config.tx_wait_timeout)?;
@@ -261,8 +251,6 @@ impl OnlineGcEngine {
             reclaimed_bytes,
             expired_pins,
             final_gen,
-            #[cfg(test)]
-            reclaim_calls,
         })
     }
 }

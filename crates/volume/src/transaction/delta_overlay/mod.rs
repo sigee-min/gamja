@@ -286,8 +286,6 @@ impl DeltaOverlayManager {
                         flushing: None,
                         staging_lease,
                         wal,
-                        #[cfg(test)]
-                        fail_lease_resize_after: 0,
                     },
                 ),
                 group_committer: group_commit::GroupCommitter::new(limits),
@@ -313,8 +311,6 @@ impl DeltaOverlayManager {
                     flushing: None,
                     staging_lease,
                     wal,
-                    #[cfg(test)]
-                    fail_lease_resize_after: 0,
                 },
             ),
             group_committer: group_commit::GroupCommitter::new(limits),

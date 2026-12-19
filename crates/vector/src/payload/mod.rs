@@ -440,40 +440,6 @@ struct PostingUnion<'a> {
     cursors: Vec<PostingCursor<'a>>,
     computed: Vec<u32>,
     bitmap: Option<DocBitset>,
-    #[cfg(test)]
-    stats: PostingUnionStats,
-}
-
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct PostingUnionStats {
-    /// Cumulative requested bytes for cursor and output buffer allocations
-    /// (including reallocations), not allocator overhead or timing.
-    pub(crate) requested_bytes: usize,
-    pub(crate) element_visits: usize,
-    pub(crate) owned_postings: usize,
-    /// Peak concurrent capacity (in u32 slots) of the computed accumulator,
-    /// incoming computed child and sorted merge output. Excludes borrowed
-    /// postings and temporary buffers internal to child evaluation.
-    pub(crate) peak_live_owned_ids: usize,
-}
-
-#[cfg(test)]
-impl PostingUnionStats {
-    fn record_growth<T>(&mut self, before: usize, after: usize) {
-        if after > before {
-            self.requested_bytes += after * std::mem::size_of::<T>();
-        }
-    }
-
-    fn record_live_owned(&mut self, capacity: usize) {
-        self.peak_live_owned_ids = self.peak_live_owned_ids.max(capacity);
-    }
-
-    fn record_output_growth(&mut self, before: usize, after: usize, live_owned: usize) {
-        self.record_growth::<u32>(before, after);
-        self.record_live_owned(live_owned + after);
-    }
 }
 
 impl<'a> PostingUnion<'a> {
@@ -481,12 +447,7 @@ impl<'a> PostingUnion<'a> {
         if ids.is_empty() {
             return;
         }
-        #[cfg(test)]
-        let before = self.cursors.capacity();
         self.cursors.push(PostingCursor { ids, offset: 0 });
-        #[cfg(test)]
-        self.stats
-            .record_growth::<PostingCursor<'_>>(before, self.cursors.capacity());
     }
 
     fn push_bitmap(&mut self, bitmap: Cow<'_, DocBitset>) {
@@ -515,13 +476,6 @@ impl<'a> PostingUnion<'a> {
         }
         match set {
             DocIdSet::Sorted(ids) => {
-                #[cfg(test)]
-                let live_owned = self.computed.capacity() + ids.capacity();
-                #[cfg(test)]
-                {
-                    self.stats.owned_postings += ids.len();
-                    self.stats.record_live_owned(live_owned);
-                }
                 if let Some(bits) = &mut self.bitmap {
                     for id in ids {
                         bits.insert(id);
@@ -539,16 +493,7 @@ impl<'a> PostingUnion<'a> {
                             offset: 0,
                         },
                     ];
-                    #[cfg(test)]
-                    self.stats
-                        .record_growth::<PostingCursor<'_>>(0, cursors.capacity());
-                    self.computed = merge_sorted_postings(
-                        cursors,
-                        #[cfg(test)]
-                        &mut self.stats,
-                        #[cfg(test)]
-                        live_owned,
-                    );
+                    self.computed = merge_sorted_postings(cursors);
                 }
             }
             DocIdSet::Bitset(bits) => self.push_bitmap(Cow::Owned(bits)),
@@ -575,61 +520,30 @@ impl<'a> PostingUnion<'a> {
 
         let mut cursors = std::mem::take(&mut self.cursors);
         if !computed.is_empty() {
-            #[cfg(test)]
-            let before = cursors.capacity();
             cursors.push(PostingCursor {
                 ids: &computed,
                 offset: 0,
             });
-            #[cfg(test)]
-            self.stats
-                .record_growth::<PostingCursor<'_>>(before, cursors.capacity());
         }
-        DocIdSet::Sorted(merge_sorted_postings(
-            cursors,
-            #[cfg(test)]
-            &mut self.stats,
-            #[cfg(test)]
-            computed.capacity(),
-        ))
+        DocIdSet::Sorted(merge_sorted_postings(cursors))
     }
 }
 
 /// The canonical sorted merge for both eager computed-set consolidation and
 /// the final bulk merge. All cursors borrow their posting buffers.
-fn merge_sorted_postings(
-    mut cursors: Vec<PostingCursor<'_>>,
-    #[cfg(test)] stats: &mut PostingUnionStats,
-    #[cfg(test)] live_owned: usize,
-) -> Vec<u32> {
+fn merge_sorted_postings(mut cursors: Vec<PostingCursor<'_>>) -> Vec<u32> {
     if cursors.len() == 1
         && let Some(cursor) = cursors.pop()
     {
-        let out = cursor.ids.to_vec();
-        #[cfg(test)]
-        {
-            stats.element_visits += cursor.ids.len();
-            stats.record_output_growth(0, out.capacity(), live_owned);
-        }
-        return out;
+        return cursor.ids.to_vec();
     }
 
     let mut heap = BinaryHeap::from(cursors);
     let mut out = Vec::with_capacity(heap.iter().map(|c| c.ids.len()).max().unwrap_or(0));
-    #[cfg(test)]
-    stats.record_output_growth(0, out.capacity(), live_owned);
     while let Some(mut cursor) = heap.peek_mut() {
         let id = cursor.head();
-        #[cfg(test)]
-        {
-            stats.element_visits += 1;
-        }
         if out.last() != Some(&id) {
-            #[cfg(test)]
-            let before = out.capacity();
             out.push(id);
-            #[cfg(test)]
-            stats.record_output_growth(before, out.capacity(), live_owned);
         }
         if cursor.offset + 1 == cursor.ids.len() {
             PeekMut::pop(cursor);

@@ -244,12 +244,6 @@ impl Store {
         if state.is_empty() {
             return Ok(());
         }
-        #[cfg(test)]
-        if inject::REFUSE_NEXT_FLUSH.replace(false) {
-            return Err(Error::ResourceExhausted(
-                "injected overlay flush refusal".into(),
-            ));
-        }
         let mut group = self.inner.lock_group()?;
         if let Err(failure) = flush_overlay_into_group(&mut group, &self.inner.budget, &state) {
             // Fence under the Group lock so no caller observes a poisoned Group behind
@@ -284,12 +278,6 @@ impl Store {
         }
         let flushed_ops = state.pending_ops();
         let flushed_bytes = state.charged();
-        #[cfg(test)]
-        if inject::REFUSE_NEXT_FLUSH.replace(false) {
-            return Err(crate::Error::ResourceExhausted(
-                "injected overlay flush refusal".into(),
-            ));
-        }
         let generation = match self.commit_overlay_iter(
             OverlayRawIter::from_state(
                 &state.runs,
@@ -342,18 +330,7 @@ impl Store {
         &self,
         settle: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let result = settle();
-        #[cfg(test)]
-        let result = result.and_then(|val| {
-            if inject::FAIL_NEXT_SETTLE.replace(false) {
-                Err(crate::Error::Io(std::io::Error::other(
-                    "injected overlay WAL checkpoint failure",
-                )))
-            } else {
-                Ok(val)
-            }
-        });
-        result.map_err(|error| {
+        settle().map_err(|error| {
             if must_fence(&error, WritePhase::Published) {
                 self.inner.fenced.store(true, Ordering::Release);
             }
@@ -438,19 +415,4 @@ impl Store {
 pub(super) struct OverlayCommitError {
     pub(super) error: Error,
     pub(super) committed_any: bool,
-}
-
-/// Deterministic fault injection for the overlay flush decisions.
-#[cfg(test)]
-pub(in crate::transaction) mod inject {
-    use std::cell::Cell;
-
-    thread_local! {
-        /// Refuse the next full flush before it touches the tree.
-        pub(in crate::transaction) static REFUSE_NEXT_FLUSH: Cell<bool> =
-            const { Cell::new(false) };
-        /// Fail the next post-tree-commit settlement (WAL checkpoint).
-        pub(in crate::transaction::delta_overlay) static FAIL_NEXT_SETTLE: Cell<bool> =
-            const { Cell::new(false) };
-    }
 }

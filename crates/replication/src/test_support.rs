@@ -1,9 +1,8 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, dead_code)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
 use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicatedBatch};
-use model::{Error, Result};
-use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use model::Result;
+use std::{path::Path, sync::Arc};
 use volume::{
     Limits, Store,
     device::Group,
@@ -27,93 +26,20 @@ pub(crate) fn grp_id(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
 }
 
-pub(crate) fn pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
-    let mut x = seed.max(1);
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect()
-}
-
 pub(crate) fn create_store(
     dir: &Path,
     name: &str,
     bytes: u64,
     limits: Limits,
 ) -> Result<Arc<Store>> {
-    open_store_sized(&dir.join(name), bytes, true, limits)
-}
-
-pub(crate) fn open_store(dir: &Path, create: bool) -> Result<Arc<Store>> {
-    open_store_sized(&dir.join("store.bin"), 64 << 20, create, Limits::default())
-}
-
-pub(crate) fn open_store_sized(
-    path: &Path,
-    bytes: u64,
-    create: bool,
-    limits: Limits,
-) -> Result<Arc<Store>> {
-    let store = if create {
-        let group = Group::create_image(path, bytes)?;
-        Store::new(group, limits)?
-    } else {
-        Store::open(&[path.to_path_buf()], limits)?
-    };
+    let path = dir.join(name);
+    let group = Group::create_image(&path, bytes)?;
+    let store = Store::new(group, limits)?;
     let backings = store
         .stable_backing_ids()?
         .expect("image store has stable backing id");
     store.approve_backings(&backings)?;
     Ok(Arc::new(store))
-}
-
-pub(crate) fn make_target_ex(
-    idx: u8,
-    node: &str,
-    rack: Option<&str>,
-    devices: &[&str],
-    media_class: MediaClass,
-    tier_role: TierRole,
-) -> ReplicaTarget {
-    ReplicaTarget {
-        replica: rep_id(idx),
-        pool: format!("{idx:032x}"),
-        node: node.to_owned(),
-        zone: None,
-        rack: rack.map(str::to_owned),
-        backing_devices: devices.iter().map(|d| (*d).to_owned()).collect(),
-        capacity_bytes: 100 << 30,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class,
-        tier_role,
-        labels: BTreeMap::new(),
-        primary_affinity: default_primary_affinity(),
-        draining: false,
-        unhealthy: false,
-    }
-}
-
-pub(crate) fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
-    make_target_ex(
-        idx,
-        &format!("node-{idx:02}"),
-        Some(rack),
-        &[&format!("nvme-{idx:02}")],
-        MediaClass::default(),
-        TierRole::default(),
-    )
-}
-
-pub(crate) fn sim_offline(msg: &str) -> Error {
-    Error::Io(std::io::Error::new(
-        std::io::ErrorKind::ConnectionRefused,
-        msg,
-    ))
 }
 
 pub(crate) fn dummy_batch(
@@ -151,49 +77,18 @@ pub(crate) struct RealJournalPort {
 }
 
 impl RealJournalPort {
-    pub(crate) fn open(store: &Arc<Store>, create: bool) -> Result<Arc<Self>> {
+    pub(crate) fn open(store: &Arc<Store>) -> Result<Arc<Self>> {
         let container = store.block_container();
-        let shards = if create {
-            [
-                Shard::create_embedded(container, store.clone(), 0)?,
-                Shard::create_embedded(container, store.clone(), 1)?,
-            ]
-        } else {
-            [
-                Shard::open_embedded(container, store.clone(), 0, true)?,
-                Shard::open_embedded(container, store.clone(), 1, true)?,
-            ]
-        };
+        let shards = [
+            Shard::create_embedded(container, store.clone(), 0)?,
+            Shard::create_embedded(container, store.clone(), 1)?,
+        ];
         let journal = ApprovalJournal::recover(shards, |_, _, _| Ok(()))?;
         let exec = Executor::new(journal)?;
         Ok(Arc::new(Self {
             exec,
             projected: Default::default(),
         }))
-    }
-
-    pub(crate) fn proof_read_count(&self) -> u64 {
-        self.exec.proof_read_count()
-    }
-
-    /// `(order, term)` of every held entry in the real approval journal.
-    pub(crate) fn history(&self) -> Vec<(u64, u64)> {
-        self.read_log(0, u64::MAX, usize::MAX, usize::MAX, false)
-            .expect("read_log history")
-            .entries
-            .into_iter()
-            .map(|entry| (entry.order, entry.term))
-            .collect()
-    }
-
-    /// Payload bytes of every held entry, in order.
-    pub(crate) fn payloads(&self) -> Vec<Vec<u8>> {
-        self.read_log(0, u64::MAX, usize::MAX, usize::MAX, true)
-            .expect("read_log payloads")
-            .entries
-            .into_iter()
-            .map(|entry| entry.payload.unwrap_or_default())
-            .collect()
     }
 }
 
@@ -274,7 +169,7 @@ pub(crate) fn real_log(
     group: ReplicaGroupId,
     replica: ReplicaId,
 ) -> Result<(Arc<RealJournalPort>, Arc<ReplicatedLog>)> {
-    let journal = RealJournalPort::open(&store, true)?;
+    let journal = RealJournalPort::open(&store)?;
     let port: Arc<dyn ApprovalApplyPort> = journal.clone();
     let archive = Arc::new(CatchupLog::open(
         dir.to_path_buf(),

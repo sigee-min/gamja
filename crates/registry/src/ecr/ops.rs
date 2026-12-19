@@ -342,10 +342,6 @@ pub(crate) fn batch_delete_image(
                     break;
                 }
             }
-            #[cfg(test)]
-            if let Some(hook) = state.tables.before_retire.lock().take() {
-                hook();
-            }
             manifest::retire(state, (&repo, marker_rev), &rec, rev)?;
             deleted.push(ImageIdentifier {
                 image_digest: Some(rec.digest),

@@ -29,32 +29,6 @@ pub(super) mod ring_wait_tests {
         guard
     }
 
-    pub(in crate::device::direct_io) fn cancel_after_wait_error(
-        codes: &[i32],
-        index: usize,
-        error: Errno,
-    ) -> io::Result<super::BatchResults> {
-        let mut ready: Vec<_> = codes
-            .iter()
-            .enumerate()
-            .map(|(idx, &result)| ReapedCqe {
-                user_data: idx as u64,
-                result,
-            })
-            .collect();
-        let mut cancelled = ready.split_off(index);
-        cancelled.reverse();
-        let mut driver = MockRingDriver::new(
-            vec![WaitStep::Err(error.into(), ready)],
-            Some(CancelAction::Ok(cancelled)),
-        );
-        let fail_stop = RecordingFailStop::new(Arc::new(AtomicBool::new(false)));
-        let results = wait_and_reap(&mut driver, armed_guard(codes.len(), &fail_stop))?;
-        assert_eq!(driver.cancel_calls, 1);
-        assert!(fail_stop.events().is_empty());
-        Ok(results)
-    }
-
     enum WaitStep {
         Ok(Vec<ReapedCqe>),
         Err(io::Error, Vec<ReapedCqe>),
@@ -62,7 +36,6 @@ pub(super) mod ring_wait_tests {
     }
 
     enum CancelAction {
-        Ok(Vec<ReapedCqe>),
         Err(io::Error, Vec<ReapedCqe>),
         Panic(&'static str),
     }
@@ -114,10 +87,6 @@ pub(super) mod ring_wait_tests {
         fn cancel_inflight(&mut self) -> io::Result<()> {
             self.cancel_calls += 1;
             match self.cancel_action.take() {
-                Some(CancelAction::Ok(cqes)) => {
-                    self.ready_cqes.extend(cqes);
-                    Ok(())
-                }
                 Some(CancelAction::Err(err, cqes)) => {
                     self.ready_cqes.extend(cqes);
                     Err(err)

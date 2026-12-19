@@ -38,47 +38,14 @@ pub(crate) struct PublishedView {
     pub(crate) filter: Arc<crate::tree::filter::PrefixFilter>,
 }
 
-#[cfg(test)]
-pub(crate) type EmbeddedInitHook = Arc<dyn Fn(u16) + Send + Sync>;
-
 pub(crate) struct JournalBackings {
     pub segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
     /// Per-shard serialization locks acquired in strictly ascending shard order
     /// across embedded shard binding checks, lane header initialization, and
     /// checkpoint publication. Always acquired outside `Store::Inner` ordered locks.
     pub(crate) init_locks: [parking_lot::Mutex<()>; crate::journal::DEVICES],
-    #[cfg(test)]
-    pub(crate) init_after_prepare: parking_lot::Mutex<Option<EmbeddedInitHook>>,
-    #[cfg(test)]
-    pub(crate) init_lock_contended: parking_lot::Mutex<Option<EmbeddedInitHook>>,
     pub(crate) approved_backings: OnceLock<BTreeSet<String>>,
     pub(super) node_admission: OnceLock<Arc<NodeJournalAdmission>>,
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-impl JournalBackings {
-    pub(crate) fn set_init_after_prepare(&self, hook: Option<EmbeddedInitHook>) {
-        *self.init_after_prepare.lock() = hook;
-    }
-
-    pub(crate) fn run_init_after_prepare(&self, shard: u16) {
-        let hook = self.init_after_prepare.lock().clone();
-        if let Some(hook) = hook {
-            hook(shard);
-        }
-    }
-
-    pub(crate) fn set_init_lock_contended(&self, hook: Option<EmbeddedInitHook>) {
-        *self.init_lock_contended.lock() = hook;
-    }
-
-    pub(crate) fn run_init_lock_contended(&self, shard: u16) {
-        let hook = self.init_lock_contended.lock().clone();
-        if let Some(hook) = hook {
-            hook(shard);
-        }
-    }
 }
 
 pub(crate) struct ReadState {
@@ -100,8 +67,6 @@ pub(crate) struct ReclaimState {
     /// Minimum `retired_at` generation currently present in `pending_free`, or `0` when empty.
     pub(crate) min_retired_at: AtomicU64,
     pub(crate) last_pending_free_segments: AtomicU64,
-    #[cfg(test)]
-    pub(crate) eligibility_scan_steps: AtomicU64,
 }
 
 pub(crate) struct Inner {

@@ -59,8 +59,6 @@ pub struct State {
     client_deadlines: HashMap<u64, Instant>,
     // Refcounted confirmed client pins across all WRITE operations in flight.
     io_clients: HashMap<u64, u32>,
-    #[cfg(test)]
-    expiry_scans: usize,
     next_client: u32,
     next_token: u64,
     persistence: persistence::Persistence,
@@ -138,8 +136,6 @@ impl State {
             lease_index: BTreeSet::new(),
             client_deadlines: HashMap::new(),
             io_clients: HashMap::new(),
-            #[cfg(test)]
-            expiry_scans: 0,
             next_client: 1,
             next_token: 1,
             persistence,

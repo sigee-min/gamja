@@ -114,8 +114,6 @@ impl StackBranchService {
             }
             Err(err) => return Err(err),
         }
-        #[cfg(test)]
-        self.crash_at(super::SagaFaultPoint::Claimed)?;
         self.drive_create_saga(row)
     }
 
@@ -353,8 +351,6 @@ impl StackBranchService {
                 &owner,
             ) {
                 Ok((base_generation, base_timestamp_ms)) => {
-                    #[cfg(test)]
-                    self.crash_at(super::SagaFaultPoint::MemberCreated)?;
                     row.stack.members[idx].base_generation = base_generation;
                     row.stack.members[idx].base_timestamp_ms = base_timestamp_ms;
                     self.advance(&mut row, idx)?;
@@ -373,8 +369,6 @@ impl StackBranchService {
         // Phase 3: All member branches now hold their own `\x82branch_pin/` entries.
         // Release shard anchors idempotently, then transition `Creating -> Ready`.
         self.transition_anchors(&mut row, AnchorPhase::Released)?;
-        #[cfg(test)]
-        self.crash_at(super::SagaFaultPoint::Released)?;
         row.stack.state = StackState::Ready;
         row.stack.updated_at_ms = self.now_ms();
         row.stack.error = None;

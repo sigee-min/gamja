@@ -25,38 +25,6 @@ use crate::{
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(test)]
-struct TestMetrics {
-    page_reads: AtomicUsize,
-}
-
-#[cfg(not(test))]
-struct TestMetrics;
-
-impl TestMetrics {
-    #[cfg(test)]
-    fn new(_slots_per_shard: usize) -> Self {
-        Self {
-            page_reads: AtomicUsize::new(0),
-        }
-    }
-
-    #[cfg(not(test))]
-    fn new(_slots_per_shard: usize) -> Self {
-        Self
-    }
-
-    #[cfg(test)]
-    #[inline]
-    fn record_page_read(&self) {
-        self.page_reads.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(not(test))]
-    #[inline]
-    fn record_page_read(&self) {}
-}
-
 /// Snapshot of S3-FIFO page cache occupancy and hit/miss/promotion counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheTelemetry {
@@ -80,7 +48,6 @@ pub(crate) struct Cache {
     reclaim_cursor: CachePadded<AtomicUsize>,
     clear_epoch: CachePadded<AtomicU64>,
     _metadata_lease: Lease,
-    test_metrics: TestMetrics,
 }
 
 fn allocate_shards(shard_count: usize, slots_per_shard: usize) -> Box<[CacheShard]> {
@@ -114,7 +81,6 @@ impl Cache {
             reclaim_cursor: CachePadded::new(AtomicUsize::new(0)),
             clear_epoch: CachePadded::new(AtomicU64::new(0)),
             _metadata_lease: metadata_lease,
-            test_metrics: TestMetrics::new(geometry.slots_per_shard),
         })
     }
 
@@ -206,8 +172,6 @@ impl Cache {
         {
             return result;
         }
-
-        self.test_metrics.record_page_read();
 
         let page = Arc::new(MemoizedPage::new(reader.read_page(address)?));
         // Verify before inserting: failed checksums never become cached proofs or entries.
