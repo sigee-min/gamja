@@ -29,6 +29,41 @@ fn push_checked(out: &mut Vec<u8>, bytes: &[u8], max_bytes: usize) -> RdbResult<
     Ok(())
 }
 
+fn push_escaped_text(
+    out: &mut Vec<u8>,
+    value: &str,
+    delimiter: char,
+    delim_bytes: &[u8],
+    max_bytes: usize,
+) -> RdbResult<()> {
+    let mut start = 0;
+    for (idx, ch) in value.char_indices() {
+        let escaped: Option<&[u8]> = match ch {
+            '\\' => Some(b"\\\\"),
+            '\t' => Some(b"\\t"),
+            '\n' => Some(b"\\n"),
+            '\r' => Some(b"\\r"),
+            c if c == delimiter => None,
+            _ => continue,
+        };
+        if idx > start {
+            push_checked(out, &value.as_bytes()[start..idx], max_bytes)?;
+        }
+        match escaped {
+            Some(bytes) => push_checked(out, bytes, max_bytes)?,
+            None => {
+                push_checked(out, b"\\", max_bytes)?;
+                push_checked(out, delim_bytes, max_bytes)?;
+            }
+        }
+        start = idx + ch.len_utf8();
+    }
+    if start < value.len() {
+        push_checked(out, &value.as_bytes()[start..], max_bytes)?;
+    }
+    Ok(())
+}
+
 fn encode_copy_record<S: AsRef<str>>(
     format: CopyFormat,
     out: &mut Vec<u8>,
@@ -54,7 +89,10 @@ fn encode_copy_record<S: AsRef<str>>(
                 }
                 push_checked(out, b"\"", max_bytes)?;
             }
-            (_, Some(value)) => push_checked(out, value.as_bytes(), max_bytes)?,
+            (CopyFormat::Csv, Some(value)) => push_checked(out, value.as_bytes(), max_bytes)?,
+            (CopyFormat::Text, Some(value)) => {
+                push_escaped_text(out, value, delimiter, delim, max_bytes)?
+            }
         }
     }
     push_checked(out, b"\n", max_bytes)
@@ -177,14 +215,98 @@ fn decode_text_records(
     delimiter: char,
     mut on_record: impl FnMut(Vec<Option<String>>) -> RdbResult<()>,
 ) -> RdbResult<()> {
-    for line in text.lines() {
-        if line.is_empty() || line == END_OF_COPY_MARKER {
-            continue;
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if text[pos..].starts_with(END_OF_COPY_MARKER) {
+            let after = pos + END_OF_COPY_MARKER.len();
+            if after == bytes.len()
+                || bytes[after] == b'\n'
+                || (bytes[after] == b'\r' && bytes.get(after + 1) == Some(&b'\n'))
+            {
+                break;
+            }
         }
-        let fields = line
-            .split(delimiter)
-            .map(|field| (field != NULL_MARKER).then(|| field.to_owned()))
-            .collect();
+
+        let mut fields = Vec::new();
+        loop {
+            if let Some(rest) = text[pos..].strip_prefix(NULL_MARKER) {
+                if rest.is_empty() {
+                    fields.push(None);
+                    pos = bytes.len();
+                    break;
+                }
+                if let Some(after) = rest.strip_prefix(delimiter) {
+                    fields.push(None);
+                    pos = bytes.len() - after.len();
+                    continue;
+                }
+                if let Some(after) = rest
+                    .strip_prefix('\n')
+                    .or_else(|| rest.strip_prefix("\r\n"))
+                {
+                    fields.push(None);
+                    pos = bytes.len() - after.len();
+                    break;
+                }
+            }
+
+            let mut span_start = pos;
+            let mut value: Option<String> = None;
+            let (end, next_pos, more) = loop {
+                let Some(ch) = text[pos..].chars().next() else {
+                    break (pos, pos, false);
+                };
+                if ch == delimiter {
+                    break (pos, pos + ch.len_utf8(), true);
+                }
+                if ch == '\n' {
+                    break (pos, pos + 1, false);
+                }
+                if ch == '\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                    break (pos, pos + 2, false);
+                }
+                if ch == '\\' {
+                    let buf = value.get_or_insert_with(String::new);
+                    buf.push_str(&text[span_start..pos]);
+                    pos += 1;
+                    let Some(esc) = text[pos..].chars().next() else {
+                        return Err(RdbError::invalid_text_rep(
+                            "unterminated escape sequence in COPY text field",
+                        ));
+                    };
+                    let decoded = match esc {
+                        '\\' => '\\',
+                        't' => '\t',
+                        'n' => '\n',
+                        'r' => '\r',
+                        c if c == delimiter => c,
+                        _ => {
+                            return Err(RdbError::invalid_text_rep(format!(
+                                "invalid escape sequence '\\{esc}' in COPY text field"
+                            )));
+                        }
+                    };
+                    buf.push(decoded);
+                    pos += esc.len_utf8();
+                    span_start = pos;
+                    continue;
+                }
+                pos += ch.len_utf8();
+            };
+            let field = match value {
+                Some(mut buf) => {
+                    buf.push_str(&text[span_start..end]);
+                    buf
+                }
+                None => text[span_start..end].to_owned(),
+            };
+            fields.push(Some(field));
+            pos = next_pos;
+            if !more {
+                break;
+            }
+        }
         on_record(fields)?;
     }
     Ok(())
@@ -428,9 +550,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn copy_rejects_malformed_delimiter_without_writing_or_emitting() {
-        use contracts::rdb::{RdbPort, RdbSessionContext};
+    async fn open_test_engine() -> (tempfile::TempDir, std::sync::Arc<RdbEngine>) {
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
@@ -454,6 +574,14 @@ mod tests {
             None,
             crate::RdbConfig::default(),
         );
+        (dir, engine)
+    }
+
+    #[tokio::test]
+    async fn copy_rejects_malformed_delimiter_without_writing_or_emitting() {
+        use contracts::rdb::{RdbPort, RdbSessionContext};
+
+        let (_dir, engine) = open_test_engine().await;
         let s = RdbSessionContext::default();
 
         engine
@@ -626,5 +754,231 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text_out, expected);
+    }
+
+    #[test]
+    fn text_codec_round_trips_markers_escapes_and_byte_cap() {
+        let row = [
+            None,
+            Some("\\N"),
+            Some("\\."),
+            Some(""),
+            Some("a\tb\nc\rd\\e"),
+        ];
+        let mut out = Vec::new();
+        encode_copy_record(CopyFormat::Text, &mut out, row, '\t', 1024).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            "\\N\t\\\\N\t\\\\.\t\ta\\tb\\nc\\rd\\\\e\n"
+        );
+        let mut decoded = Vec::new();
+        decode_text_records(std::str::from_utf8(&out).unwrap(), '\t', |r| {
+            decoded.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            decoded,
+            vec![vec![
+                None,
+                Some("\\N".into()),
+                Some("\\.".into()),
+                Some(String::new()),
+                Some("a\tb\nc\rd\\e".into()),
+            ]]
+        );
+
+        let mut single_empty = Vec::new();
+        encode_copy_record(CopyFormat::Text, &mut single_empty, [Some("")], '\t', 1024).unwrap();
+        assert_eq!(single_empty, b"\n");
+        let mut empty_rows = Vec::new();
+        decode_text_records("\n\n", '\t', |r| {
+            empty_rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            empty_rows,
+            vec![vec![Some(String::new())], vec![Some(String::new())]]
+        );
+
+        let mut boundary_rows = Vec::new();
+        decode_text_records("a\tb\n\\.\nc\td\n", '\t', |r| {
+            boundary_rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            boundary_rows,
+            vec![vec![Some("a".into()), Some("b".into())]]
+        );
+
+        let mut crlf_rows = Vec::new();
+        decode_text_records("\\N\r\n\\\\N\r\n\\.\r\nignored\r\n", '\t', |r| {
+            crlf_rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(crlf_rows, vec![vec![None], vec![Some("\\N".into())]]);
+
+        let custom = [
+            Some("a§b"),
+            Some("\\§"),
+            Some("x\ty\nz\rw"),
+            None,
+            Some("\\N"),
+            Some("\\."),
+            Some(""),
+        ];
+        let mut custom_out = Vec::new();
+        encode_copy_record(CopyFormat::Text, &mut custom_out, custom, '§', 1024).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&custom_out).unwrap(),
+            "a\\§b§\\\\\\§§x\\ty\\nz\\rw§\\N§\\\\N§\\\\.§\n"
+        );
+        let mut custom_rows = Vec::new();
+        decode_text_records(std::str::from_utf8(&custom_out).unwrap(), '§', |r| {
+            custom_rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            custom_rows,
+            vec![vec![
+                Some("a§b".into()),
+                Some("\\§".into()),
+                Some("x\ty\nz\rw".into()),
+                None,
+                Some("\\N".into()),
+                Some("\\.".into()),
+                Some(String::new()),
+            ]]
+        );
+
+        // Escaped text output enforces exact byte ceiling.
+        for (value, delim, expected) in [("a\nb", '\t', "a\\nb\n"), ("a§b", '§', "a\\§b\n")] {
+            let mut capped = Vec::new();
+            let err = encode_copy_record(
+                CopyFormat::Text,
+                &mut capped,
+                [Some(value)],
+                delim,
+                expected.len() - 1,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+            capped.clear();
+            encode_copy_record(
+                CopyFormat::Text,
+                &mut capped,
+                [Some(value)],
+                delim,
+                expected.len(),
+            )
+            .unwrap();
+            assert_eq!(capped, expected.as_bytes());
+        }
+
+        for bad in ["a\\", "a\\Nb\n", "a\\x\n", "a\\\n", "\\.\tx\n"] {
+            let err = decode_text_records(bad, '\t', |_| Ok(())).unwrap_err();
+            assert_eq!(
+                err.code,
+                RdbErrorCode::InvalidTextRepresentation,
+                "input: {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_text_round_trips_end_to_end() {
+        use contracts::rdb::{RdbPort, RdbSessionContext};
+
+        let (_dir, engine) = open_test_engine().await;
+        let s = RdbSessionContext::default();
+        for ddl in [
+            "CREATE TABLE src (id INT4 PRIMARY KEY, val TEXT)",
+            "CREATE TABLE dst (id INT4 PRIMARY KEY, val TEXT)",
+            "CREATE TABLE single_src (val TEXT)",
+            "CREATE TABLE single_dst (val TEXT)",
+        ] {
+            engine
+                .execute_statement_capped(&s, ddl, &[], None)
+                .await
+                .unwrap();
+        }
+        let samples = [
+            RdbValue::Null,
+            RdbValue::Text("\\N".into()),
+            RdbValue::Text("\\.".into()),
+            RdbValue::Text(String::new()),
+            RdbValue::Text("a\tb\nc\rd\\e§f".into()),
+        ];
+        for (idx, val) in samples.iter().enumerate() {
+            engine
+                .execute_statement_capped(
+                    &s,
+                    "INSERT INTO src (id, val) VALUES ($1, $2)",
+                    &[RdbValue::Int4(idx as i32), val.clone()],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        for copy_opts in ["", " WITH (HEADER, DELIMITER '§')"] {
+            let exported = engine
+                .copy_out(&s, &format!("COPY src TO STDOUT{copy_opts}"))
+                .await
+                .unwrap();
+            assert_eq!(exported.rows_exported, samples.len() as u64);
+            let imported = engine
+                .copy_in(
+                    &s,
+                    &format!("COPY dst FROM STDIN{copy_opts}"),
+                    &exported.payload,
+                )
+                .await
+                .unwrap();
+            assert_eq!(imported.rows_affected, samples.len() as u64);
+            let got = engine
+                .execute_statement_capped(&s, "SELECT id, val FROM dst ORDER BY id", &[], None)
+                .await
+                .unwrap();
+            let got_vals: Vec<&RdbValue> = got.rows.iter().map(|r| &r.values[1]).collect();
+            assert_eq!(got_vals, samples.iter().collect::<Vec<_>>());
+            engine
+                .execute_statement_capped(&s, "DELETE FROM dst", &[], None)
+                .await
+                .unwrap();
+        }
+
+        for val in [RdbValue::Text(String::new()), RdbValue::Null] {
+            engine
+                .execute_statement_capped(
+                    &s,
+                    "INSERT INTO single_src (val) VALUES ($1)",
+                    &[val],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let exported = engine
+            .copy_out(&s, "COPY single_src (val) TO STDOUT")
+            .await
+            .unwrap();
+        assert_eq!(exported.payload, b"\n\\N\n");
+        let imported = engine
+            .copy_in(&s, "COPY single_dst (val) FROM STDIN", &exported.payload)
+            .await
+            .unwrap();
+        assert_eq!(imported.rows_affected, 2);
+        let got = engine
+            .execute_statement_capped(&s, "SELECT val FROM single_dst", &[], None)
+            .await
+            .unwrap();
+        let got_vals: Vec<RdbValue> = got.rows.into_iter().map(|r| r.values[0].clone()).collect();
+        assert_eq!(got_vals.len(), 2);
+        assert!(got_vals.contains(&RdbValue::Text(String::new())));
+        assert!(got_vals.contains(&RdbValue::Null));
     }
 }
