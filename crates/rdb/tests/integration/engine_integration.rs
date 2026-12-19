@@ -6967,6 +6967,31 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
         h.exec(&s, "SELECT self_ref FROM self_t").await.rows.len(),
         2
     );
+    let add_empty_uniq =
+        "ALTER TABLE empty_c ADD COLUMN pid INT UNIQUE DEFAULT 1 REFERENCES fp(id)";
+    let (ec_pre, fp_pre) = (tbl("empty_c"), tbl("fp"));
+    let (tx_ud, id_ud) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_ud, "DELETE FROM fp WHERE id = 2").await;
+    assert_eq!(h.err(&s, add_empty_uniq).await.sqlstate(), "40001");
+    let (ec_post, fp_post) = (tbl("empty_c"), tbl("fp"));
+    assert_eq!(
+        (
+            ec_post.columns.len(),
+            ec_post.schema_version,
+            fp_post.schema_version
+        ),
+        (
+            ec_pre.columns.len(),
+            ec_pre.schema_version,
+            fp_pre.schema_version
+        )
+    );
+    h.engine.rollback_tx(&tx_ud, id_ud).await.unwrap();
+    h.exec(&s, add_empty_uniq).await;
+    assert_eq!(
+        (tbl("empty_c").schema_version, tbl("fp").schema_version),
+        (ec_pre.schema_version + 1, fp_pre.schema_version + 1)
+    );
 
     // 7. CREATE TABLE binds CHECK and FOREIGN KEY definitions (including inline forms)
     //    before publishing the table or any backing unique indexes, while allowing self-refs.

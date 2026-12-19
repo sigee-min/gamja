@@ -407,7 +407,7 @@ impl RdbEngine {
             }
         }
         let dep_tables =
-            Self::build_fk_dep_tables(original, fk_contexts.iter().map(|(_, tbl, _)| *tbl));
+            Self::build_fk_dep_tables(original, check.bound_fks.iter().map(|fk| &fk.target_tbl));
         let fences = self.acquire_schema_fences(db, root_db_id, primary, &dep_tables)?;
 
         let has_rows = {
