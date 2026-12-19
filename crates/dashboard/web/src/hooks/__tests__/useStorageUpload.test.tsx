@@ -5,14 +5,8 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useStorageUpload } from '@/hooks/useStorageUpload';
 import * as api from '@/lib/api';
 import type { UploadSession } from '@/lib/types';
-import {
-  resumableUpload,
-  SourceMismatchError,
-  UploadPublicationPendingError,
-  UploadSessionError,
-} from '@/lib/upload';
+import { resumableUpload } from '@/lib/upload';
 import { FilesView } from '@/views/user/FilesView';
-import { useBucketUploads } from '@/views/user/useBucketUploads';
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
@@ -216,57 +210,6 @@ describe.each(['objects', 'files'] as const)('storage upload lifecycle (%s)', (k
   });
 });
 
-it('preserves bucket prefix, resume target override, source mismatch and discard exclusion', async () => {
-  const onReloadObjects = vi.fn().mockResolvedValue(undefined);
-  const { result } = renderHook(
-    () => useBucketUploads({
-      csrfToken: 'csrf',
-      selectedBucket: 'bucket',
-      prefix: 'current/',
-      catalogPage: { resumable: false },
-      onReloadObjects,
-      canDispatch: () => true,
-    }),
-    { wrapper: NotificationProvider },
-  );
-  const file = mockFile(1);
-  await act(async () => result.current.performUpload(file));
-  expect(api.uploadFile).toHaveBeenCalledWith(
-    'bucket', 'current/report.txt', file, 'csrf', expect.objectContaining({ kind: 'objects' }),
-  );
-  vi.mocked(resumableUpload).mockRejectedValueOnce(new SourceMismatchError('Select the original file.'));
-  await act(async () => result.current.performUpload(file, session));
-  const target = { csrf: 'csrf', kind: 'objects', share: 'bucket', path: session.path };
-  expect(resumableUpload).toHaveBeenCalledWith(target, file, expect.objectContaining({ session }));
-  expect(screen.getByText('Select the original file.')).toBeInTheDocument();
-  expect(result.current.uploadBusy).toBe(false);
-  expect(onReloadObjects).toHaveBeenCalledTimes(1);
-
-  const discard = deferred<Awaited<ReturnType<typeof api.uploadCommand>>>();
-  vi.mocked(api.uploadCommand).mockReturnValueOnce(discard.promise);
-  const idle = result.current;
-  let owner!: Promise<void>;
-  act(() => {
-    owner = idle.handleDiscardUpload(session);
-    void idle.performUpload(file, session);
-    void idle.handleDiscardUpload(session);
-    idle.cancelUpload();
-  });
-  expect(api.uploadCommand).toHaveBeenCalledExactlyOnceWith(target, 'abort', { id: session.id });
-  expect(resumableUpload).toHaveBeenCalledTimes(1);
-  expect(result.current.uploadBusy).toBe(true);
-  expect(result.current.uploadProgress).toBeNull();
-  await act(async () => {
-    discard.reject(new Error('discard failed'));
-    await owner;
-  });
-  expect(screen.getByText('Failed to discard upload.')).toBeInTheDocument();
-  expect(result.current.uploadBusy).toBe(false);
-  await act(async () => result.current.performUpload(file, session));
-  expect(resumableUpload).toHaveBeenCalledTimes(2);
-  expect(onReloadObjects).toHaveBeenCalledTimes(2);
-});
-
 it('dispatches FilesView uploads to the current directory and keeps cancel wired to the active transfer', async () => {
   vi.mocked(api.getShares).mockResolvedValue({
     shares: [{ id: 'share', name: 'share', host: 'localhost', port: 2049, read_only: false }],
@@ -315,46 +258,4 @@ it('dispatches FilesView uploads to the current directory and keeps cancel wired
   expect(screen.queryByRole('progressbar', { name: 'Upload' })).not.toBeInTheDocument();
   expect(screen.getByText('Upload canceled.')).toBeInTheDocument();
   expect(api.listFiles).toHaveBeenCalledTimes(2);
-});
-
-it('presents truthful pending warning without false completion on UploadPublicationPendingError and reloads on UploadSessionError', async () => {
-  const onReloadObjects = vi.fn().mockResolvedValue(undefined);
-  const { result } = renderHook(
-    () =>
-      useBucketUploads({
-        csrfToken: 'csrf',
-        selectedBucket: 'ml-data',
-        prefix: '',
-        catalogPage: { objects: [], can_upload: true, resumable: true },
-        onReloadObjects,
-        canDispatch: () => true,
-      }),
-    { wrapper: NotificationProvider },
-  );
-
-  const file = mockFile(threshold + 1);
-  vi.mocked(resumableUpload).mockRejectedValueOnce(
-    new UploadPublicationPendingError({ ...session, status: 'completing', expires_at: null }),
-  );
-  await act(async () => result.current.performUpload(file, session));
-
-  expect(
-    screen.getByText('Publication is still in progress. Refresh later to verify completion.'),
-  ).toBeInTheDocument();
-  expect(screen.queryByText('report.txt uploaded.')).not.toBeInTheDocument();
-  expect(onReloadObjects).toHaveBeenCalledTimes(1);
-
-  vi.mocked(resumableUpload).mockRejectedValueOnce(
-    new UploadSessionError(
-      'failed',
-      { ...session, status: 'failed', expires_at: null },
-      'Publication failed. Refresh and review this upload.',
-    ),
-  );
-  await act(async () => result.current.performUpload(file, session));
-
-  expect(
-    screen.getByText('Publication failed. Refresh and review this upload.'),
-  ).toBeInTheDocument();
-  expect(onReloadObjects).toHaveBeenCalledTimes(2);
 });

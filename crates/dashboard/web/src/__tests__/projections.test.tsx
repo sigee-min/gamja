@@ -28,7 +28,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getRegistry: vi.fn(),
     getUserUsage: vi.fn(),
     containerCommand: vi.fn(),
-    getBucketQuotaIlmSummary: vi.fn(),
     getUserEndpoints: vi.fn(),
   };
 });
@@ -449,7 +448,6 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
       objects: [{ key: 'train.parquet', size: 1024, modified_unix_seconds: 1_700_000_000, version: 'v1' }],
     });
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
-    vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({ bucket: 'ml-data', ilm_rules: [] });
     vi.mocked(api.listUserProjections)
       .mockResolvedValueOnce([S3_PROJECTION])
       .mockResolvedValueOnce([

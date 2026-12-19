@@ -2,8 +2,6 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
-import { CreateFolderDialog } from '@/components/user/buckets/CreateFolderDialog';
-import { ObjectBrowserToolbar } from '@/components/user/buckets/ObjectBrowserToolbar';
 import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
 import * as api from '@/lib/api';
@@ -18,7 +16,6 @@ vi.mock('@/lib/api', async (importOriginal) => ({
   mkdir: vi.fn(),
 }));
 
-type BrowserKind = 'objects' | 'files';
 interface ToolbarState {
   canMkdir: boolean;
   canUpload: boolean;
@@ -45,32 +42,12 @@ function browserActions() {
   };
 }
 
-function browser(
-  kind: BrowserKind,
-  state: ToolbarState,
-  actions: ReturnType<typeof browserActions>,
-) {
+function browser(state: ToolbarState, actions: ReturnType<typeof browserActions>) {
   const { onNavigate, ...controls } = actions;
   const upload = {
     uploadProgress: state.uploadProgress,
     uploadStatusText: state.uploadStatusText,
   };
-  if (kind === 'objects') {
-    return (
-      <ObjectBrowserToolbar
-        selectedBucket="bucket"
-        prefix="parent/child/"
-        canMkdir={state.canMkdir}
-        canUpload={state.canUpload}
-        loadingObjects={state.loading}
-        uploadBusy={state.uploadProgress !== null}
-        locale="en"
-        onNavigatePrefix={onNavigate}
-        {...controls}
-        {...upload}
-      />
-    );
-  }
   return (
     <ShareDirectoryPanel
       share={{ id: 'share-id', name: 'share', host: 'localhost', port: 2049, read_only: false }}
@@ -102,11 +79,11 @@ function browser(
   );
 }
 
-describe.each(['objects', 'files'] as const)('%s browser upload controls', (kind) => {
+describe('files browser upload controls', () => {
   it('opens the chooser, resets before dispatch, and accepts reselecting the same file', async () => {
     const user = userEvent.setup();
     const actions = browserActions();
-    const { container } = render(browser(kind, idle, actions));
+    const { container } = render(browser(idle, actions));
     const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
     const click = vi.spyOn(input, 'click');
     fireEvent.click(screen.getByRole('button', { name: 'Upload' }));
@@ -130,11 +107,11 @@ describe.each(['objects', 'files'] as const)('%s browser upload controls', (kind
 
   it('keeps progress named and cancellable at zero and completion, independently of upload permission', () => {
     const actions = browserActions();
-    const { container, rerender } = render(browser(kind, idle, actions));
+    const { container, rerender } = render(browser(idle, actions));
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
 
-    rerender(browser(kind, { ...idle, uploadProgress: 0, uploadStatusText: 'Preparing' }, actions));
+    rerender(browser({ ...idle, uploadProgress: 0, uploadStatusText: 'Preparing' }, actions));
     expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
     const progress = screen.getByRole('progressbar', { name: 'Upload' });
     expect(progress).toHaveAttribute('value', '0');
@@ -144,13 +121,7 @@ describe.each(['objects', 'files'] as const)('%s browser upload controls', (kind
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(actions.onCancelUpload).toHaveBeenCalledTimes(1);
 
-    rerender(
-      browser(
-        kind,
-        { ...idle, canUpload: false, uploadProgress: 100, uploadStatusText: 'Finishing' },
-        actions,
-      ),
-    );
+    rerender(browser({ ...idle, canUpload: false, uploadProgress: 100, uploadStatusText: 'Finishing' }, actions));
     expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
     expect(container.querySelector('input[type="file"]')).toBeNull();
     expect(screen.getByRole('progressbar', { name: 'Upload' })).toHaveAttribute('value', '100');
@@ -159,7 +130,7 @@ describe.each(['objects', 'files'] as const)('%s browser upload controls', (kind
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(actions.onCancelUpload).toHaveBeenCalledTimes(2);
 
-    rerender(browser(kind, idle, actions));
+    rerender(browser(idle, actions));
     expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
@@ -167,16 +138,16 @@ describe.each(['objects', 'files'] as const)('%s browser upload controls', (kind
 
   it('preserves scope-specific navigation, independent permission and refresh behavior', () => {
     const actions = browserActions();
-    const { rerender } = render(browser(kind, { ...idle, canUpload: false }, actions));
+    const { rerender } = render(browser({ ...idle, canUpload: false }, actions));
     expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'New folder' }));
     expect(actions.onOpenMkdir).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: 'parent' }));
-    expect(actions.onNavigate).toHaveBeenCalledWith(kind === 'objects' ? 'parent/' : 'parent');
+    expect(actions.onNavigate).toHaveBeenCalledWith('parent');
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(actions.onRefresh).toHaveBeenCalledTimes(1);
 
-    rerender(browser(kind, { ...idle, canMkdir: false, loading: true }, actions));
+    rerender(browser({ ...idle, canMkdir: false, loading: true }, actions));
     expect(screen.queryByRole('button', { name: 'New folder' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Refresh' })).toBeDisabled();
@@ -206,35 +177,23 @@ describe('browser folder-name validation', () => {
   });
 });
 
-function folderDialog(kind: BrowserKind, parent: string) {
+function folderDialog(parent: string) {
   const onOpenChange = vi.fn();
   const onReload = vi.fn().mockResolvedValue(undefined);
   render(
-    kind === 'objects' ? (
-      <CreateFolderDialog
-        selectedBucket="bucket"
-        prefix={parent ? `${parent}/` : ''}
-        csrfToken="csrf"
-        locale="en"
-        open
-        onOpenChange={onOpenChange}
-        onReloadObjects={onReload}
-      />
-    ) : (
-      <FileActionDialogs
-        selectedShareId="share-id"
-        dirPath={parent}
-        csrfToken="csrf"
-        locale="en"
-        mkdirOpen
-        onMkdirOpenChange={onOpenChange}
-        renameTarget={null}
-        onRenameTargetChange={vi.fn()}
-        deleteEntryTarget={null}
-        onDeleteEntryTargetChange={vi.fn()}
-        onReloadDirectory={onReload}
-      />
-    ),
+    <FileActionDialogs
+      selectedShareId="share-id"
+      dirPath={parent}
+      csrfToken="csrf"
+      locale="en"
+      mkdirOpen
+      onMkdirOpenChange={onOpenChange}
+      renameTarget={null}
+      onRenameTargetChange={vi.fn()}
+      deleteEntryTarget={null}
+      onDeleteEntryTargetChange={vi.fn()}
+      onReloadDirectory={onReload}
+    />,
   );
   return {
     input: screen.getByPlaceholderText('folder-name'),
@@ -244,14 +203,14 @@ function folderDialog(kind: BrowserKind, parent: string) {
   };
 }
 
-describe.each(['objects', 'files'] as const)('%s folder creation', (kind) => {
+describe('files folder creation', () => {
   beforeEach(() => {
     vi.mocked(api.mkdir).mockReset();
     toast.mockClear();
   });
 
   it('ignores blank submissions and reports invalid nonblank names without dispatching', () => {
-    const { input, create, onOpenChange, onReload } = folderDialog(kind, 'parent');
+    const { input, create, onOpenChange, onReload } = folderDialog('parent');
     fireEvent.change(input, { target: { value: '   ' } });
     expect(create).toBeDisabled();
     fireEvent.submit(input.closest('form')!);
@@ -261,12 +220,7 @@ describe.each(['objects', 'files'] as const)('%s folder creation', (kind) => {
       fireEvent.change(input, { target: { value } });
       expect(create).toBeEnabled();
       fireEvent.click(create);
-      expect(toast).toHaveBeenLastCalledWith(
-        kind === 'objects'
-          ? 'Enter a single folder name without slashes.'
-          : 'Enter a single folder name.',
-        'error',
-      );
+      expect(toast).toHaveBeenLastCalledWith('Enter a single folder name.', 'error');
       expect(input).toHaveValue(value);
     }
     expect(api.mkdir).not.toHaveBeenCalled();
@@ -276,14 +230,14 @@ describe.each(['objects', 'files'] as const)('%s folder creation', (kind) => {
 
   it.each(['', 'parent/child'])('dispatches the existing mkdir contract at %j', async (parent) => {
     vi.mocked(api.mkdir).mockResolvedValue({});
-    const { input, create, onOpenChange, onReload } = folderDialog(kind, parent);
+    const { input, create, onOpenChange, onReload } = folderDialog(parent);
     fireEvent.change(input, { target: { value: '  //folder///  ' } });
     fireEvent.click(create);
     expect(api.mkdir).toHaveBeenCalledExactlyOnceWith(
-      kind === 'objects' ? 'bucket' : 'share-id',
+      'share-id',
       parent ? `${parent}/folder` : 'folder',
       'csrf',
-      kind,
+      'files',
     );
     await waitFor(() => expect(onReload).toHaveBeenCalledTimes(1));
     expect(onOpenChange).toHaveBeenCalledWith(false);
@@ -297,7 +251,7 @@ describe.each(['objects', 'files'] as const)('%s folder creation', (kind) => {
       reject = rejectPromise;
     });
     vi.mocked(api.mkdir).mockReturnValueOnce(pending).mockResolvedValueOnce({});
-    const { input, create, onOpenChange, onReload } = folderDialog(kind, 'parent');
+    const { input, create, onOpenChange, onReload } = folderDialog('parent');
     fireEvent.change(input, { target: { value: '//folder/' } });
     fireEvent.click(create);
     expect(create).toBeDisabled();
@@ -314,12 +268,7 @@ describe.each(['objects', 'files'] as const)('%s folder creation', (kind) => {
     fireEvent.click(create);
     await waitFor(() => expect(onReload).toHaveBeenCalledTimes(1));
     expect(api.mkdir).toHaveBeenCalledTimes(2);
-    expect(api.mkdir).toHaveBeenLastCalledWith(
-      kind === 'objects' ? 'bucket' : 'share-id',
-      'parent/folder',
-      'csrf',
-      kind,
-    );
+    expect(api.mkdir).toHaveBeenLastCalledWith('share-id', 'parent/folder', 'csrf', 'files');
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 });

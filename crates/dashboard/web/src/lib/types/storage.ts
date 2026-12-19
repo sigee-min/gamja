@@ -150,11 +150,6 @@ export interface UploadSession {
   source: UploadSource;
 }
 
-export interface UploadListResponse {
-  sessions: UploadSession[];
-  next_cursor?: string | null;
-}
-
 export interface UploadPart {
   number: number;
   size: number;
@@ -170,45 +165,6 @@ export interface UploadStatusResponse {
 export interface UserUsageResponse {
   spaces: StorageSpaceUsage[];
   summary: StorageUsageSummary | null;
-}
-
-export interface CopyObjectRequest {
-  source_bucket: string;
-  source_key: string;
-  dest_bucket: string;
-  dest_key: string;
-  version?: string;
-}
-
-export interface PresignObjectRequest {
-  bucket: string;
-  key: string;
-  method: 'GET' | 'PUT';
-  expires_secs: number;
-}
-
-export interface PresignObjectResponse {
-  url: string;
-  method: string;
-  expires_at?: number;
-  expires_secs?: number;
-}
-
-export interface BucketIlmRuleSummary {
-  id: string;
-  prefix: string;
-  action: string;
-  after_days?: number;
-  enabled: boolean;
-}
-
-export interface BucketQuotaIlmSummary {
-  bucket: string;
-  soft_bytes?: number | null;
-  hard_bytes?: number | null;
-  used_bytes?: number | null;
-  object_count?: number | null;
-  ilm_rules?: BucketIlmRuleSummary[];
 }
 
 export interface UserVolume {

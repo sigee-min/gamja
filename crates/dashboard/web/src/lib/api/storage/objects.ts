@@ -1,9 +1,5 @@
 import type {
-  BucketQuotaIlmSummary,
-  CopyObjectRequest,
   FileListResponse,
-  PresignObjectRequest,
-  PresignObjectResponse,
   SharesResponse,
   UserCatalogResponse,
   UserUsageResponse,
@@ -81,25 +77,6 @@ export const containerCommand = (
   csrf: string,
   options: RequestOptions = {},
 ) => jsonPost<unknown>('/console/api/user/containers', command, csrf, options);
-
-export const copyUserObject = (
-  req: CopyObjectRequest,
-  csrf: string,
-  options?: RequestOptions,
-): Promise<unknown> =>
-  jsonPost<unknown>('/console/api/user/objects/copy', req, csrf, options);
-
-export const presignUserObject = (
-  req: PresignObjectRequest,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<PresignObjectResponse>('/console/api/user/objects/presign', req, csrf, options);
-
-export const getBucketQuotaIlmSummary = (bucket: string, options?: RequestOptions) =>
-  fetchJson<BucketQuotaIlmSummary>(
-    `/console/api/user/objects/summary?${new URLSearchParams({ bucket })}`,
-    options,
-  );
 
 export const renameUserFile = (
   req: { share: string; path: string; target: string; version?: string },

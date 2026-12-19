@@ -89,15 +89,6 @@ export function formatUnixUtc(seconds: number | null | undefined): string {
   return formatIsoUtcDateTime(seconds, 1000, '');
 }
 
-export interface TableKeySchema {
-  partition_key: { name: string };
-  sort_key?: { name: string } | null;
-}
-
-/**
- * Already-normalized primary key pair `(pk, sk?)`, such as a vector search hit key
- * decoded from `contracts::table::TableKey` or extracted from a document via its schema.
- */
 export interface NormalizedTableKey {
   pk: unknown;
   sk?: unknown;
@@ -195,52 +186,6 @@ export function formatKeyScalar(scalar: unknown): string {
   if ('N' in obj) return String(obj.N);
   if ('Binary' in obj) return `0x${Array.isArray(obj.Binary) ? obj.Binary.length : 0}B`;
   return JSON.stringify(obj);
-}
-
-export function extractNormalizedTableKey(
-  itemOrKey: Record<string, unknown> | null | undefined,
-  schema: TableKeySchema,
-): NormalizedTableKey | null {
-  if (!itemOrKey) return null;
-  const pkName = schema.partition_key.name;
-  const skName = schema.sort_key?.name || undefined;
-  const hasPk = Object.hasOwn(itemOrKey, pkName) && itemOrKey[pkName] != null;
-  const hasSk = Boolean(skName) && Object.hasOwn(itemOrKey, skName!) && itemOrKey[skName!] != null;
-  if (!hasPk && !hasSk) return null;
-  return skName
-    ? { pk: hasPk ? itemOrKey[pkName] : undefined, sk: hasSk ? itemOrKey[skName] : undefined }
-    : { pk: itemOrKey[pkName] };
-}
-
-export function formatNormalizedTableKey(
-  key: NormalizedTableKey | null | undefined,
-  options?: FormatTableKeyOptions,
-): string {
-  if (!key) return MISSING_VALUE;
-  return formatKeyParts(
-    key.pk,
-    key.sk,
-    false,
-    key as unknown as Record<string, unknown>,
-    options,
-  );
-}
-
-export function formatSchemaTableKey(
-  itemOrKey: Record<string, unknown> | null | undefined,
-  schema: TableKeySchema,
-  options?: FormatTableKeyOptions,
-): string {
-  if (!itemOrKey) return MISSING_VALUE;
-  const extracted = extractNormalizedTableKey(itemOrKey, schema);
-  if (!extracted) return formatKeyFallback(itemOrKey, options);
-  return formatKeyParts(
-    extracted.pk,
-    extracted.sk,
-    Boolean(schema.sort_key?.name),
-    itemOrKey,
-    options,
-  );
 }
 
 export function formatTableKey(

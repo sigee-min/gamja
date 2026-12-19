@@ -5,7 +5,6 @@ import {
   askAutopilot,
   buildBranchHeaders,
   classifyLoadError,
-  copyUserObject,
   createUserRepository,
   fetchJson,
   getAuditLog,
@@ -22,16 +21,12 @@ import {
   listUserAutoRag,
   listUserProjections,
   putUserTableItem,
-  updateUserTableItem,
-  queryUserTableItems,
   renameUserFile,
   request,
   sendUploadPart,
   subscribeOutboxStream,
   uploadCommand,
   uploadFile,
-  userHybridSearchTable,
-  userMultiVecSearchTable,
 } from '@/lib/api';
 import { storageListWireResponse } from './storageListWireFixture';
 
@@ -276,25 +271,10 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
   describe('typed user routes', () => {
     const csrf = 'csrf-user';
     const options = { branchName: 'field-trial' };
-    const copy = {
-      source_bucket: 'orchard',
-      source_key: 'north/plot 7',
-      dest_bucket: 'archive',
-      dest_key: 'spring/plot 7',
-      version: 'v3',
-    };
     const rename = { share: 'survey', path: 'plot.csv', target: '2026/plot.csv', version: 'v2' };
     const repository = 'agronomy/pollen-index';
-    const table = 'pollen+2026';
-    const hybrid = { top_k: 5, explain: true };
-    const multi = { index_name: 'petals', query_vectors: [[0.1]], top_k: 3, explain: false };
 
     describe.each([
-      {
-        path: 'objects/copy',
-        body: copy,
-        send: () => copyUserObject(copy, csrf, options),
-      },
       {
         path: 'files/rename',
         body: rename,
@@ -305,19 +285,9 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
         body: { repository },
         send: () => createUserRepository(repository, csrf, options),
       },
-      {
-        path: 'tables/pollen%2B2026/hybrid-search',
-        body: hybrid,
-        send: () => userHybridSearchTable(table, hybrid, csrf, options),
-      },
-      {
-        path: 'tables/pollen%2B2026/multivec-search',
-        body: multi,
-        send: () => userMultiVecSearchTable(table, multi, csrf, options),
-      },
     ])('$path', ({ path, body, send }) => {
       it.each([200, 401, 403, 404, 405])('dispatches once and preserves HTTP %i', async (status) => {
-        const result = { table, table_id: 7, items: [], plan: null };
+        const result = { ok: true };
         const error = { message: 'Original resource error', code: 'ResourceError', request_id: 'req-7' };
         fetchMock.mockResolvedValueOnce(Response.json(status === 200 ? result : error, { status }));
 
@@ -350,20 +320,13 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
   });
 
   it('tables API attaches time-travel fields and guards malformed Auto-RAG arrays', async () => {
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({ items: [], count: 0, next_cursor: null }));
-    await queryUserTableItems(
-      'docs/rag',
-      { mode: 'scan', limit: 25, cursor: 'c1' },
-      'csrf-t',
-      { branchName: 'exp-1', asOfMs: 9999.8 },
-    );
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ ok: true }));
+    await putUserTableItem('docs', { pk: { N: '1' } }, 'csrf-t', { branchName: 'exp-1', asOfMs: 9999.8 });
     expect(fetchMock).toHaveBeenLastCalledWith(
-      '/console/api/user/tables/docs%2Frag/items/query',
+      '/console/api/user/tables/docs/items/put',
       expect.objectContaining({
         body: JSON.stringify({
-          mode: 'scan',
-          limit: 25,
-          cursor: 'c1',
+          item: { pk: { N: '1' } },
           branch_name: 'exp-1',
           as_of_ms: 9999,
         }),
@@ -378,15 +341,6 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
       expect.objectContaining({
         body: JSON.stringify({ item: { pk: { N: '1' } } }),
       }),
-    );
-
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({ ok: true }));
-    const key = { pk: { N: '9007199254740993' } };
-    const set = { flag: { NULL: true }, label: { S: 'edited' } };
-    await updateUserTableItem('docs', key, { ...set, old: null }, 'csrf-t');
-    expect(fetchMock).toHaveBeenLastCalledWith(
-      '/console/api/user/tables/docs/items/update',
-      expect.objectContaining({ body: JSON.stringify({ key, set, remove: ['old'] }) }),
     );
 
     // Auto-RAG list retains the valid empty envelope and encodes bucket params.

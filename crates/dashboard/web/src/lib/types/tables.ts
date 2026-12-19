@@ -178,53 +178,6 @@ export interface MultiVecSearchResponse {
   plan: QueryPlanInfo | null;
 }
 
-export interface UserTableKeySpec {
-  name: string;
-  kind: 'S' | 'N' | 'B';
-}
-
-export interface UserTableVectorSpec {
-  name: string;
-  vector_attr: string;
-  dimension: number;
-  metric: 'cosine' | 'l2' | 'dot';
-  quantization: 'rabitq4' | 'f32';
-  nlist?: number;
-}
-
-export interface UserTableSparseSpec {
-  name: string;
-  attribute: string;
-  metric: 'bm25' | 'splade';
-  tokenizer?: 'standard' | 'whitespace';
-}
-
-export interface UserTablePayloadSpec {
-  name: string;
-  attribute: string;
-  field_type: 'keyword' | 'integer' | 'float' | 'bool' | 'tags';
-}
-
-export interface UserTableMultiVecSpec {
-  name: string;
-  attribute: string;
-  dimensions: number;
-  metric: 'maxsim_cosine' | 'maxsim_dot';
-  compression?: 'rabitq4' | 'f32';
-}
-
-export interface CreateUserTableRequest {
-  name: string;
-  partition_key: UserTableKeySpec;
-  sort_key?: UserTableKeySpec | null;
-  read_capacity_units?: number;
-  write_capacity_units?: number;
-  vector_indexes?: UserTableVectorSpec[];
-  sparse_indexes?: UserTableSparseSpec[];
-  payload_indexes?: UserTablePayloadSpec[];
-  multi_vector_indexes?: UserTableMultiVecSpec[];
-}
-
 export interface UserTablesResponse {
   tables: TableOverviewView[];
   can_create?: boolean;
@@ -233,24 +186,6 @@ export interface UserTablesResponse {
 export interface UserTablesCatalog {
   tables: TableOverviewView[];
   canCreate: boolean;
-}
-
-/** Editable items carry DynamoDB tagged values, including decimal strings for N and NS.
- * JSON from the editor remains untrusted until the server validates every tag. */
-export type TableItemRecord = Record<string, unknown>;
-
-export interface TableItemsQueryRequest {
-  mode: 'get' | 'query' | 'scan';
-  pk?: string;
-  sk?: string;
-  limit?: number;
-  cursor?: string | null;
-}
-
-export interface TableItemsResponse {
-  items: TableItemRecord[];
-  count?: number;
-  next_cursor?: string | null;
 }
 
 export interface AutoRagPolicy {
