@@ -22,7 +22,8 @@ use crate::{
 };
 use analyze::{
     ColBounds, build_key_range, collect_all_eq, extract_column_bounds, flatten_and,
-    resolve_index_col_indices, resolve_lhs_col, resolve_table_col, try_plan_vector_topk,
+    is_order_pushdown_pair, resolve_index_col_indices, resolve_lhs_col, resolve_table_col,
+    try_plan_vector_topk,
 };
 use contracts::rdb::{RdbColumnType, RdbResult, RdbSessionContext, RdbValue};
 use keyset::{ByteRange, extract_pk_tuple_bounds};
@@ -274,6 +275,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
 /// Plan an indexed equijoin lookup on `rhs_tbl` for `lhs JOIN rhs ON <on_expr>`.
 pub(crate) fn plan_join_lookup(
     lhs_columns: &[(Option<String>, String)],
+    lhs_col_types: &[RdbColumnType],
     rhs_tbl: &TableMeta,
     rhs_alias: &str,
     rhs_indexes: &[IndexMeta],
@@ -312,17 +314,23 @@ pub(crate) fn plan_join_lookup(
         else {
             continue;
         };
-        if let (Some(l_idx), Some(r_idx)) = (
+        let pair = if let (Some(l_idx), Some(r_idx)) = (
             resolve_lhs_col(lhs_columns, lt.as_deref(), ln),
             rhs_col(rt.as_deref(), rn),
         ) {
-            if is_order_pushdown_type(&rhs_tbl.columns[r_idx].col_type) {
-                eq_map.entry(r_idx).or_insert(l_idx);
-            }
+            Some((l_idx, r_idx))
         } else if let (Some(r_idx), Some(l_idx)) = (
             rhs_col(lt.as_deref(), ln),
             resolve_lhs_col(lhs_columns, rt.as_deref(), rn),
-        ) && is_order_pushdown_type(&rhs_tbl.columns[r_idx].col_type)
+        ) {
+            Some((l_idx, r_idx))
+        } else {
+            None
+        };
+        if let Some((l_idx, r_idx)) = pair
+            && lhs_col_types
+                .get(l_idx)
+                .is_some_and(|lty| is_order_pushdown_pair(lty, &rhs_tbl.columns[r_idx].col_type))
         {
             eq_map.entry(r_idx).or_insert(l_idx);
         }
@@ -451,9 +459,11 @@ mod tests {
             (&t_lhs, "b", "t.id = b.val", Some("idx")),
             (&t_lhs, "b", "t.id = b.val AND b.id <> t.id", Some("idx")),
         ] {
+            let lhs_types = vec![RdbColumnType::Int4; lhs.len()];
             let on = parse_expr_str(on_sql).expect("valid ON expression");
             let plan = plan_join_lookup(
                 lhs,
+                &lhs_types,
                 &tbl,
                 rhs_alias,
                 std::slice::from_ref(&sec_idx),
@@ -468,5 +478,152 @@ mod tests {
             });
             assert_eq!(kind, expected, "alias={rhs_alias} on={on_sql}");
         }
+    }
+
+    #[test]
+    fn plan_join_lookup_checks_both_operand_types_and_mixed_composite_keys() {
+        let typed_col = |name: &str, col_type: RdbColumnType, is_pk: bool| ColumnDef {
+            name: name.into(),
+            col_type,
+            nullable: !is_pk,
+            default_sql: None,
+            is_serial: false,
+            is_identity: false,
+            is_primary_key: is_pk,
+            is_unique: is_pk,
+        };
+        let make_tbl = |cols: Vec<ColumnDef>, pk: Vec<usize>| TableMeta {
+            table_oid: 1,
+            db_id: 1,
+            schema_name: "public".into(),
+            name: "r".into(),
+            owner: "postgres".into(),
+            columns: cols,
+            constraints: vec![],
+            primary_key_cols: pk,
+            schema_version: 1,
+            created_at_ms: 0,
+        };
+        let make_idx = |oid: u32, name: &str, cols: &[&str]| IndexMeta {
+            index_oid: oid,
+            db_id: 1,
+            schema_name: "public".into(),
+            table_oid: 1,
+            table_name: "r".into(),
+            name: name.into(),
+            unique: false,
+            method: IndexMethod::BTree,
+            columns: cols.iter().map(|c| (*c).into()).collect(),
+            vector_op_class: None,
+            created_at_ms: 0,
+        };
+        let plan_kind = |plan: Option<JoinLookupPlan>| {
+            plan.map(|p| match p {
+                JoinLookupPlan::Pk {
+                    lhs_col_indices, ..
+                } => ("pk", lhs_col_indices),
+                JoinLookupPlan::BTreeIndex {
+                    lhs_col_indices, ..
+                } => ("idx", lhs_col_indices),
+            })
+        };
+
+        let lhs_cols = vec![(Some("l".into()), "k".into())];
+        for (lty, rty, want_ok) in [
+            (RdbColumnType::Int2, RdbColumnType::Int4, true),
+            (RdbColumnType::Int4, RdbColumnType::Int8, true),
+            (RdbColumnType::Int8, RdbColumnType::Int4, true),
+            (RdbColumnType::Timestamp, RdbColumnType::Timestamptz, true),
+            (RdbColumnType::Numeric, RdbColumnType::Int4, false),
+            (RdbColumnType::Float8, RdbColumnType::Int8, false),
+            (RdbColumnType::Float4, RdbColumnType::Int8, false),
+            (RdbColumnType::Text, RdbColumnType::Int4, false),
+            (RdbColumnType::Int4, RdbColumnType::Numeric, false),
+            (RdbColumnType::Int8, RdbColumnType::Float8, false),
+        ] {
+            let tbl = make_tbl(
+                vec![
+                    typed_col("id", rty.clone(), true),
+                    typed_col("val", rty, false),
+                ],
+                vec![0],
+            );
+            let idx = make_idx(2, "idx_r_val", &["val"]);
+            let lty_slice = std::slice::from_ref(&lty);
+            for (on_sql, want_tag) in [
+                ("l.k = r.id", "pk"),
+                ("r.id = l.k", "pk"),
+                ("l.k = r.val", "idx"),
+                ("r.val = l.k", "idx"),
+            ] {
+                let on = parse_expr_str(on_sql).expect("valid ON expression");
+                let got = plan_kind(plan_join_lookup(
+                    &lhs_cols,
+                    lty_slice,
+                    &tbl,
+                    "r",
+                    std::slice::from_ref(&idx),
+                    Some(&on),
+                ));
+                let expected = want_ok.then_some((want_tag, vec![0]));
+                assert_eq!(got, expected, "lty={lty:?} on={on_sql}");
+            }
+        }
+
+        // Mixed composite PK (id, tag): exclude unsafe NUMERIC=INT component before picking plan.
+        let comp_tbl = make_tbl(
+            vec![
+                typed_col("id", RdbColumnType::Int4, true),
+                typed_col("tag", RdbColumnType::Int4, true),
+            ],
+            vec![0, 1],
+        );
+        let tag_idx = make_idx(3, "idx_r_tag", &["tag"]);
+        let mix_cols = vec![
+            (Some("l".into()), "n".into()),
+            (Some("l".into()), "i".into()),
+            (Some("l".into()), "t".into()),
+        ];
+        let mix_types = vec![
+            RdbColumnType::Numeric,
+            RdbColumnType::Int4,
+            RdbColumnType::Int8,
+        ];
+        let on_unsafe_pk = parse_expr_str("l.n = r.id AND l.t = r.tag").expect("valid ON");
+        assert_eq!(
+            plan_kind(plan_join_lookup(
+                &mix_cols,
+                &mix_types,
+                &comp_tbl,
+                "r",
+                &[],
+                Some(&on_unsafe_pk)
+            )),
+            None
+        );
+        assert_eq!(
+            plan_kind(plan_join_lookup(
+                &mix_cols,
+                &mix_types,
+                &comp_tbl,
+                "r",
+                std::slice::from_ref(&tag_idx),
+                Some(&on_unsafe_pk),
+            )),
+            Some(("idx", vec![2]))
+        );
+        let on_safe_override =
+            parse_expr_str("l.n = r.id AND l.i = r.id AND l.t = r.tag").expect("valid ON");
+        assert_eq!(
+            plan_kind(plan_join_lookup(
+                &mix_cols,
+                &mix_types,
+                &comp_tbl,
+                "r",
+                std::slice::from_ref(&tag_idx),
+                Some(&on_safe_override),
+            )),
+            Some(("pk", vec![1, 2]))
+        );
     }
 }

@@ -1881,6 +1881,168 @@ async fn join_lookup_respects_rhs_alias_and_shadowing() {
 }
 
 #[tokio::test]
+async fn indexed_join_preserves_sql_equality_across_numeric_types() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // Case 1: NUMERIC '1.0' vs INT (PK and secondary index vs unindexed scan).
+    h.exec(&s, "CREATE TABLE l_num (row_id INT, k NUMERIC)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO l_num VALUES (1, '1.0'), (2, '9.0'), (3, NULL), (4, '1.0')",
+    )
+    .await;
+    h.exec(&s, "CREATE TABLE r_num_plain (id INT)").await;
+    h.exec(&s, "CREATE TABLE r_num_pk (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "CREATE TABLE r_num_idx (id INT)").await;
+    h.exec(&s, "CREATE INDEX idx_r_num_idx_id ON r_num_idx (id)")
+        .await;
+    for tbl in ["r_num_plain", "r_num_pk", "r_num_idx"] {
+        h.exec(&s, &format!("INSERT INTO {tbl} VALUES (1), (2)"))
+            .await;
+    }
+
+    // Case 2: FLOAT8 9007199254740992 vs BIGINT keys 9007199254740992 and 9007199254740993.
+    h.exec(&s, "CREATE TABLE l_flt (row_id INT, k FLOAT8)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO l_flt VALUES (1, 9007199254740992.0), (2, 9007199254740996.0), (3, NULL)",
+    )
+    .await;
+    h.exec(&s, "CREATE TABLE r_big_plain (id BIGINT)").await;
+    h.exec(&s, "CREATE TABLE r_big_pk (id BIGINT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "CREATE TABLE r_big_idx (id BIGINT)").await;
+    h.exec(&s, "CREATE INDEX idx_r_big_idx_id ON r_big_idx (id)")
+        .await;
+    for tbl in ["r_big_plain", "r_big_pk", "r_big_idx"] {
+        h.exec(
+            &s,
+            &format!("INSERT INTO {tbl} VALUES (9007199254740992), (9007199254740993)"),
+        )
+        .await;
+    }
+
+    // Case 3: Mixed composite predicate (unsafe NUMERIC=INT + safe INT=INT on secondary index).
+    h.exec(&s, "CREATE TABLE l_mix (row_id INT, k NUMERIC, tag INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO l_mix VALUES (1, '1.0', 10), (2, '2.0', 10), (3, '1.0', 20)",
+    )
+    .await;
+    h.exec(&s, "CREATE TABLE r_mix_plain (id INT, tag INT, val INT)")
+        .await;
+    h.exec(
+        &s,
+        "CREATE TABLE r_mix_pk (id INT PRIMARY KEY, tag INT, val INT)",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_r_mix_pk_tag ON r_mix_pk (tag)")
+        .await;
+    for tbl in ["r_mix_plain", "r_mix_pk"] {
+        h.exec(
+            &s,
+            &format!("INSERT INTO {tbl} VALUES (1, 10, 100), (2, 10, 200)"),
+        )
+        .await;
+    }
+
+    let sorted_rows = |res: contracts::rdb::RdbQueryResult| -> Vec<Vec<RdbValue>> {
+        let mut rows: Vec<Vec<RdbValue>> = res.rows.into_iter().map(|r| r.values).collect();
+        rows.sort_by_key(|row| format!("{row:?}"));
+        rows
+    };
+
+    let num_inner = vec![
+        vec![I4(1), RdbValue::Numeric("1.0".into()), I4(1)],
+        vec![I4(4), RdbValue::Numeric("1.0".into()), I4(1)],
+    ];
+    let num_left = vec![
+        vec![I4(1), RdbValue::Numeric("1.0".into()), I4(1)],
+        vec![I4(2), RdbValue::Numeric("9.0".into()), Null],
+        vec![I4(3), Null, Null],
+        vec![I4(4), RdbValue::Numeric("1.0".into()), I4(1)],
+    ];
+    let flt_val = RdbValue::Float8(9_007_199_254_740_992.0);
+    let flt_inner = vec![
+        vec![I4(1), flt_val.clone(), I8(9_007_199_254_740_992)],
+        vec![I4(1), flt_val.clone(), I8(9_007_199_254_740_993)],
+    ];
+    let flt_left = vec![
+        vec![I4(1), flt_val.clone(), I8(9_007_199_254_740_992)],
+        vec![I4(1), flt_val, I8(9_007_199_254_740_993)],
+        vec![I4(2), RdbValue::Float8(9_007_199_254_740_996.0), Null],
+        vec![I4(3), Null, Null],
+    ];
+    let mix_inner = vec![vec![I4(1), I4(1), I4(100)], vec![I4(2), I4(2), I4(200)]];
+    let mix_left = vec![
+        vec![I4(1), I4(1), I4(100)],
+        vec![I4(2), I4(2), I4(200)],
+        vec![I4(3), Null, Null],
+    ];
+
+    for (label, lhs, plain_rhs, indexed_tables, on_clauses, cols, inner_exp, left_exp) in [
+        (
+            "numeric_vs_int",
+            "l_num",
+            "r_num_plain",
+            &["r_num_pk", "r_num_idx"][..],
+            &["l.k = r.id", "r.id = l.k"][..],
+            "l.row_id, l.k, r.id",
+            &num_inner,
+            &num_left,
+        ),
+        (
+            "float8_vs_bigint",
+            "l_flt",
+            "r_big_plain",
+            &["r_big_pk", "r_big_idx"][..],
+            &["l.k = r.id", "r.id = l.k"][..],
+            "l.row_id, l.k, r.id",
+            &flt_inner,
+            &flt_left,
+        ),
+        (
+            "mixed_composite_residual",
+            "l_mix",
+            "r_mix_plain",
+            &["r_mix_pk"][..],
+            &["l.k = r.id AND l.tag = r.tag"][..],
+            "l.row_id, r.id, r.val",
+            &mix_inner,
+            &mix_left,
+        ),
+    ] {
+        for (join_kind, expected) in [("INNER", inner_exp), ("LEFT", left_exp)] {
+            for on_clause in on_clauses {
+                let plain_sql = format!(
+                    "SELECT {cols} FROM {lhs} AS l {join_kind} JOIN {plain_rhs} AS r ON {on_clause}"
+                );
+                let plain_got = sorted_rows(h.exec(&s, &plain_sql).await);
+                assert_eq!(
+                    plain_got, *expected,
+                    "{label} {join_kind} {on_clause} (plain)"
+                );
+                for idx_rhs in indexed_tables {
+                    let idx_sql = format!(
+                        "SELECT {cols} FROM {lhs} AS l {join_kind} JOIN {idx_rhs} AS r ON {on_clause}"
+                    );
+                    let idx_got = sorted_rows(h.exec(&s, &idx_sql).await);
+                    assert_eq!(
+                        idx_got, plain_got,
+                        "{label} {join_kind} {on_clause} ({idx_rhs} vs {plain_rhs})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn rename_column_preserves_indexes_constraints_and_rejects_check_refs() {
     let h = RdbHarness::new();
     let s = RdbSessionContext::default();

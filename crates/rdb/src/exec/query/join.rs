@@ -52,6 +52,7 @@ impl RdbEngine {
             .list_indexes_for_table(sctx.db.db_id, rhs_tbl.table_oid)?;
         let Some(lookup) = plan_join_lookup(
             &lhs.columns,
+            &lhs.col_types,
             &rhs_tbl,
             rhs_alias,
             &rhs_indexes,
