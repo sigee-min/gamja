@@ -384,9 +384,14 @@ impl Parser<'_> {
             CopyFormat::Csv => ',',
             CopyFormat::Text => '\t',
         });
-        if format == CopyFormat::Csv && matches!(delimiter, '"' | '\n' | '\r') {
+        let invalid_label = match (format, delimiter) {
+            (CopyFormat::Csv, '"' | '\n' | '\r') => Some("CSV"),
+            (CopyFormat::Text, '\\' | '\n' | '\r' | 't' | 'n' | 'r' | 'N' | '.') => Some("text"),
+            _ => None,
+        };
+        if let Some(label) = invalid_label {
             return Err(RdbError::syntax(format!(
-                "invalid CSV COPY delimiter {delimiter:?}"
+                "invalid {label} COPY delimiter {delimiter:?}"
             )));
         }
         Ok(Statement::Copy {
