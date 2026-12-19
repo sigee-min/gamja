@@ -1275,9 +1275,21 @@ fn reconcile_classifies_typed_denials_and_preserves_state_fallbacks() {
     use gamja_operator::reconcile::{APPLY, DENIED, PLAN, deploy_error, engine_error_reason};
     use stack::{
         deploy::DeployError,
-        engine::{DriverError, EngineError, FailedChange, ResourceAddr, ResourceKind, StateError},
+        engine::{
+            DriverError, EngineError, FailedChange, PhysicalId, PhysicalName, PlanError,
+            ResourceAddr, ResourceKind, StateError,
+        },
     };
     let addr = ResourceAddr::new(ResourceKind::Queue, "work");
+    let immutable = PlanError::ImmutableChange {
+        addr: ResourceAddr::new(ResourceKind::Bucket, "orders"),
+        fields: vec!["/physical".into()],
+    };
+    let not_owned = PlanError::NotOwned {
+        addr: ResourceAddr::new(ResourceKind::Bucket, "foreign"),
+        physical: PhysicalName("foreign-live".into()),
+        existing_id: PhysicalId("2:1".into()),
+    };
     for (err, expected_reason, expected_msg) in [
         (
             DeployError::ApplyFailed(FailedChange {
@@ -1327,6 +1339,14 @@ fn reconcile_classifies_typed_denials_and_preserves_state_fallbacks() {
             APPLY,
             "state store error: 403".into(),
         ),
+        (
+            DeployError::Engine(EngineError::PlanErrors(vec![
+                immutable.clone(),
+                not_owned.clone(),
+            ])),
+            "ImmutableChange",
+            format!("{immutable}; {not_owned}"),
+        ),
     ] {
         let got = deploy_error(err);
         assert_eq!(got.reason, expected_reason);
@@ -1351,6 +1371,12 @@ fn reconcile_classifies_typed_denials_and_preserves_state_fallbacks() {
             APPLY,
             APPLY,
         ),
+        (
+            EngineError::PlanErrors(vec![not_owned, immutable]),
+            APPLY,
+            "NotOwned",
+        ),
+        (EngineError::PlanErrors(vec![]), APPLY, PLAN),
     ] {
         assert_eq!(engine_error_reason(&err, fallback), expected);
     }
