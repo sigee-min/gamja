@@ -35,10 +35,19 @@ pub fn split_hybrid_legs(req: &HybridQueryReq) -> (HybridQueryReq, HybridQueryRe
     (dense_req, sparse_req)
 }
 
+/// Returns `true` when the effective hybrid query modality is dense-only (a dense query vector
+/// is active and neither a sparse vector nor a text query is active).
+fn is_dense_only_hybrid(req: &HybridQueryReq) -> bool {
+    let has_dense = req.dense_index.is_some() && req.dense_vector.is_some();
+    let has_sparse =
+        req.sparse_index.is_some() && (req.sparse_vector.is_some() || req.text_query.is_some());
+    has_dense && !has_sparse
+}
+
 /// Stateless global scatter-gather merge for [`VectorQueryResp`] across partitions.
 ///
 /// Score ordering (`ascending`: `true` for distance, `false` for similarity) and cross-partition
-/// deduplication (`dedup`) are explicit because current gateway and pooled callers diverge.
+/// deduplication (`dedup`) are explicit because gateway passes `dedup = false` and pooled `true`.
 /// Returns `(merged_response, pre_truncation_hit_count)`.
 pub fn merge_vector_responses(
     resps: Vec<VectorQueryResp>,
@@ -144,16 +153,19 @@ pub fn fuse_global_hybrid_legs(
 
 /// Stateless global scatter-gather merge for [`HybridQueryResp`] across partitions.
 ///
-/// Deduplicates items across partitions by canonical composite key bytes (retaining the
-/// maximum score, best per-modality rank, and hydrated item when present), optionally
-/// recomputes global [`FusionStrategy::Rrf`] ranks and scores via [`apply_global_rrf`],
-/// orders deterministically by `(score desc, canonical_key asc)`, truncates to `top_k`,
-/// and aggregates per-partition [`QueryPlanInfo`] summaries via [`aggregate_query_plans`].
+/// Derives the effective query modality from `req`. Dense-only queries deduplicate by canonical
+/// composite key bytes (keeping the smallest raw distance and winning/hydrated item), sort
+/// ascending by `(score asc, canonical_key asc)`, truncate to `req.top_k`, preserve raw distances,
+/// and assign global `dense_rank` `1..=n`. Sparse-only and dual-leg RRF queries retain the
+/// maximum score and best per-modality rank, optionally recompute global [`FusionStrategy::Rrf`]
+/// ranks and scores via [`apply_global_rrf`], order by `(score desc, canonical_key asc)`, and
+/// truncate to `req.top_k`. Per-partition [`QueryPlanInfo`] summaries are aggregated via
+/// [`aggregate_query_plans`].
 pub fn merge_hybrid_responses(
     resps: Vec<HybridQueryResp>,
-    fusion: FusionStrategy,
-    top_k: usize,
+    req: &HybridQueryReq,
 ) -> HybridQueryResp {
+    let dense_only = is_dense_only_hybrid(req);
     let mut plans = Vec::with_capacity(resps.len());
     let mut dedup: HashMap<Vec<u8>, HybridScoredItem> = HashMap::new();
 
@@ -164,10 +176,11 @@ pub fn merge_hybrid_responses(
         for hit in resp.items {
             let key_bytes = canonical_key_bytes(&hit.key);
             if let Some(existing) = dedup.get_mut(&key_bytes) {
-                if hit.score.total_cmp(&existing.score) == Ordering::Greater {
+                let better = cmp_score(hit.score, existing.score, dense_only) == Ordering::Less;
+                if better {
                     existing.score = hit.score;
                 }
-                if existing.item.is_none() && hit.item.is_some() {
+                if hit.item.is_some() && (existing.item.is_none() || (dense_only && better)) {
                     existing.item = hit.item;
                 }
                 existing.dense_rank = min_opt_rank(existing.dense_rank, hit.dense_rank);
@@ -180,12 +193,19 @@ pub fn merge_hybrid_responses(
 
     let mut entries: Vec<(HybridScoredItem, Vec<u8>)> =
         dedup.into_iter().map(|(k, h)| (h, k)).collect();
-    if let FusionStrategy::Rrf { k } = fusion {
+    if !dense_only && let FusionStrategy::Rrf { k } = req.fusion {
         apply_global_rrf(&mut entries, k);
     }
 
-    entries.sort_by(|(a, ak), (b, bk)| b.score.total_cmp(&a.score).then_with(|| ak.cmp(bk)));
-    entries.truncate(top_k);
+    entries.sort_by(|(a, ak), (b, bk)| {
+        cmp_score(a.score, b.score, dense_only).then_with(|| ak.cmp(bk))
+    });
+    entries.truncate(req.top_k);
+    if dense_only {
+        for (idx, (item, _)) in entries.iter_mut().enumerate() {
+            item.dense_rank = Some((idx as u32).saturating_add(1));
+        }
+    }
     HybridQueryResp {
         items: entries.into_iter().map(|(h, _)| h).collect(),
         plan: aggregate_query_plans(&plans),
