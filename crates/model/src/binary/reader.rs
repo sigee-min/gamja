@@ -330,44 +330,52 @@ impl<'a> BinaryReader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{BinaryWriter, Endian};
-    use super::BinaryReader;
+    use super::super::{BinaryWriter as W, Endian::Big};
+    use super::BinaryReader as R;
     use crate::Error;
 
     #[test]
-    fn opt_str_u32_and_u16_contract() {
-        let mut w = BinaryWriter::new();
-        w.write_opt_str_u32(None, 4, "f", Endian::Big).unwrap();
-        w.write_opt_str_u32(Some(""), 4, "f", Endian::Big).unwrap();
-        w.write_opt_str_u32(Some("🥔"), 4, "f", Endian::Big)
-            .unwrap();
-        assert_eq!(w.as_bytes()[..6], [0, 1, 0, 0, 0, 0]);
-        assert!(matches!(
-            w.write_opt_str_u32(Some("a🥔"), 4, "f", Endian::Big),
-            Err(Error::InvalidArgument(_))
-        ));
-        let mut r = BinaryReader::new(w.as_bytes(), "t");
-        assert_eq!(r.read_opt_str_u32(4, "f", Endian::Big).unwrap(), None);
-        assert_eq!(r.read_opt_str_u32(4, "f", Endian::Big).unwrap(), Some(""));
-        assert_eq!(r.read_opt_str_u32(4, "f", Endian::Big).unwrap(), Some("🥔"));
-        let bad: &[&[u8]] = &[
-            &[],
-            &[2],
-            &[1],
-            &[1, 0, 0, 0],
-            &[1, 0, 0, 0, 2, b'a'],
-            &[1, 0, 0, 0, 5],
-            &[1, 0, 0, 0, 1, 0xFF],
-        ];
-        for bytes in bad {
-            assert!(matches!(
-                BinaryReader::new(bytes, "t").read_opt_str_u32(4, "f", Endian::Big),
-                Err(Error::Corruption(_))
-            ));
+    fn opt_framing_contract() {
+        fn rd(w: usize, b: &[u8]) -> crate::Result<Option<&str>> {
+            let mut r = R::new(b, "t");
+            match w {
+                2 => r.read_opt_str_u16(4, "f", Big),
+                _ => r.read_opt_str_u32(4, "f", Big),
+            }
         }
-        assert!(matches!(
-            BinaryReader::new(&[2], "t").read_opt_str_u16(4, "f", Endian::Big),
-            Err(Error::Corruption(_))
-        ));
+        for w in [2usize, 4] {
+            let len = |n: usize| (n as u32).to_be_bytes()[4 - w..].to_vec();
+            let fr = |n, s: &[u8]| [vec![1], len(n), s.to_vec()].concat();
+            let wr = |b: &mut W, v| match w {
+                2 => b.write_opt_str_u16(v, 4, "f", Big),
+                _ => b.write_opt_str_u32(v, 4, "f", Big),
+            };
+            for val in [None, Some(""), Some("🥔")] {
+                let mut bw = W::new();
+                wr(&mut bw, val).unwrap();
+                let want = val.map_or_else(|| vec![0], |s| fr(s.len(), s.as_bytes()));
+                assert_eq!(bw.as_bytes(), want);
+                assert_eq!(rd(w, &want).unwrap(), val);
+            }
+            assert!(matches!(
+                wr(&mut W::new(), Some("a🥔")),
+                Err(Error::InvalidArgument(_))
+            ));
+            for (b, msg) in [
+                (vec![], None),
+                (vec![1], None),
+                ([vec![1], len(0)[..w - 1].to_vec()].concat(), None),
+                (fr(2, b"a"), None),
+                (fr(5, &[]), None),
+                (fr(1, &[0xFF]), None),
+                (vec![2], Some("corrupt t: invalid optional tag 2 for f")),
+                (vec![255], Some("corrupt t: invalid optional tag 255 for f")),
+            ] {
+                let err = rd(w, &b).unwrap_err();
+                assert!(
+                    matches!(&err, Error::Corruption(m) if msg.is_none_or(|s| m.as_ref() == s))
+                );
+            }
+        }
     }
 }
