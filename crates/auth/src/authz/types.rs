@@ -9,7 +9,7 @@ use contracts::authz::{
 use contracts::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 /// Minimum STS session duration in seconds (`300s` = 5 minutes).
 pub const MIN_SESSION_SECS: u64 = 300;
@@ -271,28 +271,46 @@ pub struct UpsertPolicyInput {
     pub policy_json: String,
 }
 
-/// Write payload for creating/updating an IAM role.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpsertRoleInput {
-    pub namespace: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    pub trust_policy_json: String,
-    #[serde(default)]
-    pub attached_policies: Vec<String>,
-    #[serde(default)]
-    pub inline_policy_json: Option<String>,
-    #[serde(default)]
-    pub permission_boundary: Option<String>,
-    #[serde(default = "default_session_secs")]
-    pub max_session_secs: u64,
-    #[serde(default)]
-    pub allow_console_admin: bool,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
+macro_rules! role_upsert_types {
+    ($($(#[$fm:meta])* $f:ident : $ty:ty),+ $(,)?) => {
+        /// Write payload for creating/updating an IAM role.
+        #[derive(Clone, Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct UpsertRoleInput {
+            $($(#[$fm])* pub $f: $ty,)+
+            pub trust_policy_json: String,
+            #[serde(default)]
+            pub inline_policy_json: Option<String>,
+        }
+        /// Internal role upsert input carrying raw or pre-validated policy documents.
+        #[derive(Clone, Debug)]
+        pub(crate) struct RoleUpsertInput {
+            $(pub(crate) $f: $ty,)+
+            pub(crate) trust_policy: PolicyInput,
+            pub(crate) inline_policy: Option<PolicyInput>,
+        }
+        impl From<UpsertRoleInput> for RoleUpsertInput {
+            fn from(input: UpsertRoleInput) -> Self {
+                Self {
+                    $($f: input.$f,)+
+                    trust_policy: PolicyInput::Raw(input.trust_policy_json),
+                    inline_policy: input.inline_policy_json.map(PolicyInput::Raw),
+                }
+            }
+        }
+    };
 }
+
+role_upsert_types!(
+    namespace: String,
+    name: String,
+    #[serde(default)] description: Option<String>,
+    #[serde(default)] attached_policies: Vec<String>,
+    #[serde(default)] permission_boundary: Option<String>,
+    #[serde(default = "default_session_secs")] max_session_secs: u64,
+    #[serde(default)] allow_console_admin: bool,
+    #[serde(default = "default_true")] enabled: bool,
+);
 
 /// Write payload for creating/updating a bucket resource policy.
 #[derive(Clone, Debug, Deserialize)]
@@ -324,65 +342,34 @@ pub struct LazyResourceContext {
     pub leading_keys: Vec<String>,
 }
 
-/// Authorization evaluation request consumed by [`super::Authorizer`].
-#[derive(Clone)]
-pub struct AuthzRequest<'a> {
-    pub action: &'a str,
-    pub resource: &'a str,
-    pub source_ip: Option<IpAddr>,
-    pub source_arn: Option<&'a str>,
-    pub source_account: Option<&'a str>,
-    pub secure_transport: Option<bool>,
-    pub passed_to_service: Option<&'a str>,
-    pub request_tags: &'a BTreeMap<String, String>,
-    pub resource_tags: &'a BTreeMap<String, String>,
-    pub existing_object_tags: &'a BTreeMap<String, String>,
-    pub s3_prefix: Option<&'a str>,
-    pub s3_delimiter: Option<&'a str>,
-    pub s3_max_keys: Option<u64>,
-    pub leading_keys: &'a [String],
-    pub inline_policy_json: Option<&'a str>,
-    pub session_policy_json: Option<&'a str>,
-    pub bucket_instance: Option<contracts::containers::BucketInstance>,
-    pub resource_policy_json: Option<&'a str>,
-    pub resource_policy_namespace: Option<&'a str>,
-    pub allow_console_admin: Option<bool>,
-    pub email_verified: Option<bool>,
-    pub branch_id: Option<&'a str>,
-    pub tag_loader: Option<LazyTagLoader<'a>>,
-    pub request_id: Option<contracts::RequestId>,
+contracts::authz_shared_request! {
+    define
+    /// Authorization evaluation request consumed by [`super::Authorizer`].
+    #[derive(Clone)]
+    pub struct AuthzRequest<'a> {
+        pub inline_policy_json: Option<&'a str>,
+        pub session_policy_json: Option<&'a str>,
+        pub bucket_instance: Option<contracts::containers::BucketInstance>,
+        pub resource_policy_json: Option<&'a str>,
+        pub resource_policy_namespace: Option<&'a str>,
+        pub tag_loader: Option<LazyTagLoader<'a>>,
+        pub request_id: Option<contracts::RequestId>,
+    }
 }
-
-static EMPTY_STR_MAP: BTreeMap<String, String> = BTreeMap::new();
 
 impl<'a> AuthzRequest<'a> {
     pub fn new(action: &'a str, resource: &'a str) -> Self {
-        Self {
-            action,
-            resource,
-            source_ip: None,
-            source_arn: None,
-            source_account: None,
-            secure_transport: None,
-            passed_to_service: None,
-            request_tags: &EMPTY_STR_MAP,
-            resource_tags: &EMPTY_STR_MAP,
-            existing_object_tags: &EMPTY_STR_MAP,
-            s3_prefix: None,
-            s3_delimiter: None,
-            s3_max_keys: None,
-            leading_keys: &[],
-            inline_policy_json: None,
-            session_policy_json: None,
-            bucket_instance: None,
-            resource_policy_json: None,
-            resource_policy_namespace: None,
-            allow_console_admin: None,
-            email_verified: None,
-            branch_id: None,
-            tag_loader: None,
-            request_id: None,
-        }
+        contracts::authz_shared_request!(
+            default action, resource, {
+                inline_policy_json: None,
+                session_policy_json: None,
+                bucket_instance: None,
+                resource_policy_json: None,
+                resource_policy_namespace: None,
+                tag_loader: None,
+                request_id: None,
+            }
+        )
     }
 
     pub fn with_request_id(mut self, request_id: contracts::RequestId) -> Self {
@@ -485,38 +472,6 @@ impl PolicyInput {
     }
 }
 
-/// Internal role upsert input carrying raw or pre-validated policy documents.
-#[derive(Clone, Debug)]
-pub(crate) struct RoleUpsertInput {
-    pub(crate) namespace: String,
-    pub(crate) name: String,
-    pub(crate) description: Option<String>,
-    pub(crate) trust_policy: PolicyInput,
-    pub(crate) attached_policies: Vec<String>,
-    pub(crate) inline_policy: Option<PolicyInput>,
-    pub(crate) permission_boundary: Option<String>,
-    pub(crate) max_session_secs: u64,
-    pub(crate) allow_console_admin: bool,
-    pub(crate) enabled: bool,
-}
-
-impl From<UpsertRoleInput> for RoleUpsertInput {
-    fn from(input: UpsertRoleInput) -> Self {
-        Self {
-            namespace: input.namespace,
-            name: input.name,
-            description: input.description,
-            trust_policy: PolicyInput::Raw(input.trust_policy_json),
-            attached_policies: input.attached_policies,
-            inline_policy: input.inline_policy_json.map(PolicyInput::Raw),
-            permission_boundary: input.permission_boundary,
-            max_session_secs: input.max_session_secs,
-            allow_console_admin: input.allow_console_admin,
-            enabled: input.enabled,
-        }
-    }
-}
-
 /// Typed outcome of validating (and optionally linting) an IAM policy document.
 #[derive(Clone, Debug)]
 pub(crate) enum PolicyValidationOutcome {
@@ -575,4 +530,27 @@ fn role_requires_persisted_keys() {
         &["attached_policies", "allow_console_admin"],
         &[],
     );
+}
+
+#[test]
+fn upsert_role_input_defaults_strict_fields_and_raw_conversion() {
+    let raw: UpsertRoleInput =
+        serde_json::from_str(r#"{"namespace":"root","name":"r","trust_policy_json":"{}"}"#)
+            .unwrap();
+    assert_eq!(raw.max_session_secs, DEFAULT_SESSION_SECS);
+    assert!(!raw.allow_console_admin);
+    assert!(raw.enabled);
+    assert!(
+        serde_json::from_str::<UpsertRoleInput>(
+            r#"{"namespace":"root","name":"r","trust_policy_json":"{}","extra":1}"#,
+        )
+        .is_err()
+    );
+    let typed = RoleUpsertInput::from(raw);
+    assert_eq!(typed.namespace, "root");
+    assert_eq!(typed.name, "r");
+    assert_eq!(typed.max_session_secs, DEFAULT_SESSION_SECS);
+    assert!(typed.enabled);
+    assert!(matches!(typed.trust_policy, PolicyInput::Raw(_)));
+    assert!(typed.inline_policy.is_none());
 }

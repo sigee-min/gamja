@@ -219,47 +219,16 @@ impl Authority {
         body: HttpRoleBody,
         opts: &QueryOpts,
     ) -> Result<Response<Full<Bytes>>> {
-        let (trust_policy, lint) = match validate_policy_or_lint_error(
-            body.trust_policy_json.into_json_string()?,
-            PolicyKind::RoleTrust,
-            opts.validate,
-        )? {
+        let (input, lint) = match role_input_from_http(namespace, name, body, Some(opts.validate))?
+        {
             Ok(v) => v,
             Err(resp) => return Ok(resp),
         };
-        let inline_policy = if let Some(doc) = body.inline_policy_json {
-            match validate_policy_or_lint_error(
-                doc.into_json_string()?,
-                PolicyKind::Inline,
-                opts.validate,
-            )? {
-                Ok((p, _)) => Some(PolicyInput::Validated(p)),
-                Err(resp) => return Ok(resp),
-            }
-        } else {
-            None
-        };
         if opts.dry_run {
-            return dry_run_entity_reply(&namespace, &name, lint);
+            return dry_run_entity_reply(&input.namespace, &input.name, lint);
         }
         let (item, epoch) = self
-            .authz_store_op(move |s| {
-                s.upsert_role_with_policies(
-                    &actor,
-                    RoleUpsertInput {
-                        namespace,
-                        name,
-                        description: body.description,
-                        trust_policy: PolicyInput::Validated(trust_policy),
-                        attached_policies: body.attached_policies,
-                        inline_policy,
-                        permission_boundary: body.permission_boundary,
-                        max_session_secs: body.max_session_secs,
-                        allow_console_admin: body.allow_console_admin,
-                        enabled: body.enabled,
-                    },
-                )
-            })
+            .authz_store_op(move |s| s.upsert_role_with_policies(&actor, input))
             .await?;
         self.sts_cache.invalidate_role(&item.arn());
         wire::json(&MutateReply { item, epoch, lint })
@@ -700,6 +669,53 @@ impl Authority {
     }
 }
 
+type RoleHttpInput = std::result::Result<
+    (RoleUpsertInput, Option<contracts::authz::LintReport>),
+    Response<Full<Bytes>>,
+>;
+
+fn role_input_from_http(
+    namespace: String,
+    name: String,
+    body: HttpRoleBody,
+    validate_lint: Option<bool>,
+) -> Result<RoleHttpInput> {
+    let policy_input = |doc: PolicyDocInput, kind: PolicyKind| -> Result<_> {
+        let json = doc.into_json_string()?;
+        match validate_lint {
+            Some(validate) => Ok(validate_policy_or_lint_error(json, kind, validate)?
+                .map(|(p, l)| (PolicyInput::Validated(p), l))),
+            None => Ok(Ok((PolicyInput::Raw(json), None))),
+        }
+    };
+    let (trust_policy, lint) = match policy_input(body.trust_policy_json, PolicyKind::RoleTrust)? {
+        Ok(v) => v,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    let inline_policy = match body.inline_policy_json {
+        Some(doc) => match policy_input(doc, PolicyKind::Inline)? {
+            Ok((p, _)) => Some(p),
+            Err(resp) => return Ok(Err(resp)),
+        },
+        None => None,
+    };
+    Ok(Ok((
+        RoleUpsertInput {
+            namespace,
+            name,
+            description: body.description,
+            trust_policy,
+            attached_policies: body.attached_policies,
+            inline_policy,
+            permission_boundary: body.permission_boundary,
+            max_session_secs: body.max_session_secs,
+            allow_console_admin: body.allow_console_admin,
+            enabled: body.enabled,
+        },
+        lint,
+    )))
+}
+
 impl crate::authz::AuthzStore {
     fn stack_image(
         &self,
@@ -751,25 +767,9 @@ impl crate::authz::AuthzStore {
                 let b: HttpRoleBody =
                     serde_json::from_slice(body).map_err(|_| Error::Unauthorized)?;
                 bind(b.namespace.as_ref(), b.name.as_ref())?;
-                changes(self.plan_upsert_role(
-                    actor,
-                    RoleUpsertInput {
-                        namespace: ns.clone(),
-                        name: name.clone(),
-                        description: b.description,
-                        trust_policy: PolicyInput::Raw(b.trust_policy_json.into_json_string()?),
-                        attached_policies: b.attached_policies,
-                        inline_policy: b
-                            .inline_policy_json
-                            .map(PolicyDocInput::into_json_string)
-                            .transpose()?
-                            .map(PolicyInput::Raw),
-                        permission_boundary: b.permission_boundary,
-                        max_session_secs: b.max_session_secs,
-                        allow_console_admin: b.allow_console_admin,
-                        enabled: b.enabled,
-                    },
-                )?()?)?
+                let (input, _) = role_input_from_http(ns.clone(), name.clone(), b, None)?
+                    .map_err(|_| Error::Unauthorized)?;
+                changes(self.plan_upsert_role(actor, input)?()?)?
             }
             _ => return Err(Error::Unauthorized),
         };

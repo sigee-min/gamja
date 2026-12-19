@@ -24,33 +24,73 @@ pub const MAX_EFFECTIVE_DOCS: usize = 64;
 /// Maximum total compiled statements permitted across an [`EffectiveSet`].
 pub const MAX_EFFECTIVE_STATEMENTS: usize = 4_096;
 
-/// Pure, clock-injected authorization request context (never calls `SystemTime::now()`).
-#[derive(Clone, Debug)]
-pub struct RequestContext<'a> {
-    pub principal: &'a Principal,
-    pub action: &'a str,
-    pub resource: &'a str,
-    pub now_secs: u64,
-    pub source_ip: Option<IpAddr>,
-    pub source_arn: Option<&'a str>,
-    pub source_account: Option<&'a str>,
-    pub secure_transport: Option<bool>,
-    pub request_tags: &'a BTreeMap<String, String>,
-    pub resource_tags: &'a BTreeMap<String, String>,
-    pub existing_object_tags: &'a BTreeMap<String, String>,
-    pub s3_prefix: Option<&'a str>,
-    pub s3_delimiter: Option<&'a str>,
-    pub s3_max_keys: Option<u64>,
-    pub leading_keys: &'a [String],
-    pub external_id: Option<&'a str>,
-    pub target_role_name: Option<&'a str>,
-    pub passed_to_service: Option<&'a str>,
-    pub allow_console_admin: Option<bool>,
-    pub email_verified: Option<bool>,
-    pub branch_id: Option<&'a str>,
+#[doc(hidden)]
+pub static EMPTY_TAGS: BTreeMap<String, String> = BTreeMap::new();
+
+/// Single declaration of the 17 borrowed fields shared by [`RequestContext`]
+/// and `auth::authz::AuthzRequest`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! authz_shared_request {
+    (
+        @define $(#[$meta:meta])* $vis:vis struct $name:ident<$lt:lifetime>
+        { $($ev:vis $ef:ident : $et:ty),* $(,)? }
+        [$($of:ident : $ot:ty = $od:expr),+ $(,)?]
+    ) => {
+        $(#[$meta])*
+        $vis struct $name<$lt> {
+            pub action: &$lt str,
+            pub resource: &$lt str,
+            $(pub $of: $ot,)+
+            $($ev $ef: $et,)*
+        }
+    };
+    (
+        @default $action:expr, $resource:expr, { $($ef:ident : $ed:expr),* $(,)? }
+        [$($of:ident : $ot:ty = $od:expr),+ $(,)?]
+    ) => {
+        Self { action: $action, resource: $resource, $($of: $od,)+ $($ef: $ed,)* }
+    };
+    (
+        @forward $target:ident, $src:expr, { $($ef:ident : $ev:expr),* $(,)? }
+        [$($of:ident : $ot:ty = $od:expr),+ $(,)?]
+    ) => {
+        $target { action: $src.action, resource: $src.resource, $($of: $src.$of,)+ $($ef: $ev,)* }
+    };
+    ($mode:ident $($rest:tt)*) => {
+        $crate::authz_shared_request! {
+            @$mode $($rest)* [
+                source_ip: Option<::std::net::IpAddr> = None,
+                source_arn: Option<&'a str> = None,
+                source_account: Option<&'a str> = None,
+                secure_transport: Option<bool> = None,
+                request_tags: &'a ::std::collections::BTreeMap<String, String> = &$crate::authz::context::EMPTY_TAGS,
+                resource_tags: &'a ::std::collections::BTreeMap<String, String> = &$crate::authz::context::EMPTY_TAGS,
+                existing_object_tags: &'a ::std::collections::BTreeMap<String, String> = &$crate::authz::context::EMPTY_TAGS,
+                s3_prefix: Option<&'a str> = None,
+                s3_delimiter: Option<&'a str> = None,
+                s3_max_keys: Option<u64> = None,
+                leading_keys: &'a [String] = &[],
+                passed_to_service: Option<&'a str> = None,
+                allow_console_admin: Option<bool> = None,
+                email_verified: Option<bool> = None,
+                branch_id: Option<&'a str> = None,
+            ]
+        }
+    };
 }
 
-static EMPTY_MAP: BTreeMap<String, String> = BTreeMap::new();
+crate::authz_shared_request! {
+    define
+    /// Pure, clock-injected authorization request context (never calls `SystemTime::now()`).
+    #[derive(Clone, Debug)]
+    pub struct RequestContext<'a> {
+        pub principal: &'a Principal,
+        pub now_secs: u64,
+        pub external_id: Option<&'a str>,
+        pub target_role_name: Option<&'a str>,
+    }
+}
 
 impl<'a> RequestContext<'a> {
     pub fn new(
@@ -59,29 +99,14 @@ impl<'a> RequestContext<'a> {
         resource: &'a str,
         now_secs: u64,
     ) -> Self {
-        Self {
-            principal,
-            action,
-            resource,
-            now_secs,
-            source_ip: None,
-            source_arn: None,
-            source_account: None,
-            secure_transport: None,
-            request_tags: &EMPTY_MAP,
-            resource_tags: &EMPTY_MAP,
-            existing_object_tags: &EMPTY_MAP,
-            s3_prefix: None,
-            s3_delimiter: None,
-            s3_max_keys: None,
-            leading_keys: &[],
-            external_id: None,
-            target_role_name: None,
-            passed_to_service: None,
-            allow_console_admin: None,
-            email_verified: None,
-            branch_id: None,
-        }
+        crate::authz_shared_request!(
+            default action, resource, {
+                principal: principal,
+                now_secs: now_secs,
+                external_id: None,
+                target_role_name: None,
+            }
+        )
     }
 
     pub fn with_source_ip(mut self, ip: Option<IpAddr>) -> Self {
