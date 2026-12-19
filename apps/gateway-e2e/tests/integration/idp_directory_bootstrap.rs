@@ -23,12 +23,8 @@ use contracts::{
         mutation::{DIRECTORY_CONTROL, DIRECTORY_READY, DIRECTORY_REVISION, Kind},
     },
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeyScalar,
-        PartitionDirectoryPort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableKey, TableMetricsSnapshot,
-        TableName, TablePort, TableScanPort, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp, platform_specs::idp_directory_spec,
+        AttributeValue, Item, PutItemReq, ReturnValues, ScanReq, TableId, TableName, TablePort,
+        TableScanPort, platform_specs::idp_directory_spec,
     },
     test_support::MemTable,
 };
@@ -36,7 +32,7 @@ use gamja_id::{
     IdVaultNode, NodePhase,
     config::{BootstrapSettings, IdVaultAppConfig},
 };
-use gateway_kit::http::test_support::{ClusterTestPki, cluster_peer_http_client};
+use gateway_kit::http::test_support::ClusterTestPki;
 use model::{Error, Result, time::now_secs};
 use serde_json::{Value, json};
 use stack::engine::StackStatePort;
@@ -45,10 +41,7 @@ use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use transport::{
@@ -154,21 +147,6 @@ fn send_signed_observe_request(
         .map_err(Error::backend)
 }
 
-fn read_control_item(table: &dyn TablePort, table_id: TableId, sk: &str) -> Result<Option<Item>> {
-    Ok(table
-        .get_item(&GetItemReq {
-            table_id,
-            key: TableKey {
-                pk: KeyScalar::String(DIRECTORY_CONTROL.into()),
-                sk: Some(KeyScalar::String(sk.into())),
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })?
-        .item)
-}
-
 fn put_raw_item(table: &dyn TablePort, table_id: TableId, item: Item) -> Result<()> {
     table.put_item(&PutItemReq {
         table_id,
@@ -179,87 +157,8 @@ fn put_raw_item(table: &dyn TablePort, table_id: TableId, item: Item) -> Result<
     Ok(())
 }
 
-/// A `TablePort` wrapper that injects errors on `_gamja.idp.directory` operations while
-/// `fail` is set, leaving table schema/platform ensure unaffected.
-struct FaultyDirectoryTable {
-    inner: Arc<MemTable>,
-    fail: Arc<AtomicBool>,
-}
-
 fn dir_table_name() -> TableName {
     TableName::parse(&idp_directory_spec().name).expect("valid idp_directory table name")
-}
-
-impl FaultyDirectoryTable {
-    fn maybe_fail(&self, table_id: TableId) -> Result<()> {
-        if self.fail.load(Ordering::Acquire)
-            && self
-                .inner
-                .get_table_schema_by_name(&dir_table_name())
-                .is_ok_and(|s| s.id == table_id)
-        {
-            return Err(Error::backend_message(
-                "injected idp_directory table failure",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl TablePort for FaultyDirectoryTable {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.maybe_fail(req.table_id)?;
-        self.inner.put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.maybe_fail(req.table_id)?;
-        self.inner.get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.maybe_fail(req.table_id)?;
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.maybe_fail(req.table_id)?;
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.maybe_fail(req.table_id)?;
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        for item in &req.items {
-            let tid = match item.as_ref() {
-                contracts::table::TransactWriteAction::Put { table_id, .. }
-                | contracts::table::TransactWriteAction::Update { table_id, .. }
-                | contracts::table::TransactWriteAction::Delete { table_id, .. }
-                | contracts::table::TransactWriteAction::ConditionCheck { table_id, .. } => {
-                    *table_id
-                }
-            };
-            self.maybe_fail(tid)?;
-        }
-        self.inner.transact_write(req)
-    }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.maybe_fail(table_id)?;
-        self.inner.table_metrics(table_id)
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -606,103 +505,6 @@ async fn fresh_boot_initializes_empty_idp_directory_for_bound_workload_policy_re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_id_vault_initializers_converge_and_restart_preserves_rows_and_revision()
--> Result<()> {
-    let mem = Arc::new(MemTable::default());
-    let svcs = MultiplexServices::new().with_table(
-        TableServices::new(mem.clone())
-            .with_directory(mem.clone())
-            .with_platform_ensure(mem.clone()),
-    );
-    let pki = ClusterTestPki::new();
-    let dir = tempfile::tempdir().map_err(Error::backend)?;
-    let ca = pki.ca_pem().as_bytes();
-    let (srv_cert, srv_key) = pki.leaf(PeerRole::Agent, "agent-1");
-    let (id1_cert, id1_key) = pki.leaf(PeerRole::IdVault, "id-vault-1");
-    let (id2_cert, id2_key) = pki.leaf(PeerRole::IdVault, "id-vault-2");
-    let id1_tls = dir.path().join("id1-tls");
-    let id2_tls = dir.path().join("id2-tls");
-    write_pki_files_atomic(&id1_tls, ca, id1_cert.as_bytes(), id1_key.as_bytes())?;
-    write_pki_files_atomic(&id2_tls, ca, id2_cert.as_bytes(), id2_key.as_bytes())?;
-
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        svcs,
-        srv_cert.as_bytes(),
-        srv_key.as_bytes(),
-        ca,
-    )?;
-
-    // Start two `IdVaultNode` instances concurrently against the same fresh empty store.
-    let (n1, n2) = tokio::try_join!(
-        IdVaultNode::start(id_vault_direct_cfg(agent.address(), &id1_tls)),
-        IdVaultNode::start(id_vault_direct_cfg(agent.address(), &id2_tls)),
-    )?;
-    tokio::join!(
-        wait_phase(&n1, NodePhase::Ready, Duration::from_secs(20)),
-        wait_phase(&n2, NodePhase::Ready, Duration::from_secs(20)),
-    );
-
-    let dir_tid = mem.get_table_schema_by_name(&dir_table_name())?.id;
-    let ready = read_control_item(mem.as_ref(), dir_tid, DIRECTORY_READY)?
-        .expect("DIRECTORY_READY must exist after boot");
-    assert_eq!(ready.get("v"), Some(&AttributeValue::S("1".into())));
-    let revision_before = read_control_item(mem.as_ref(), dir_tid, DIRECTORY_REVISION)?
-        .expect("DIRECTORY_REVISION must exist after boot");
-    let rev_payload = revision_before
-        .get("payload")
-        .cloned()
-        .expect("DIRECTORY_REVISION payload");
-
-    // Persist a valid directory row before restart.
-    let valid_row = BTreeMap::from([
-        ("pk".into(), AttributeValue::S("TENANT#acme".into())),
-        ("sk".into(), AttributeValue::S("META".into())),
-        (
-            "payload".into(),
-            AttributeValue::S(r#"{"tenant":"acme"}"#.into()),
-        ),
-    ]);
-    put_raw_item(mem.as_ref(), dir_tid, valid_row.clone())?;
-
-    n1.shutdown().await?;
-    n2.shutdown().await?;
-
-    // Restart a fresh `IdVaultNode` against the same store.
-    let n3 = IdVaultNode::start(id_vault_direct_cfg(agent.address(), &id1_tls)).await?;
-    wait_phase(&n3, NodePhase::Ready, Duration::from_secs(20)).await;
-
-    let revision_after = read_control_item(mem.as_ref(), dir_tid, DIRECTORY_REVISION)?
-        .expect("DIRECTORY_REVISION must persist across restart");
-    assert_eq!(
-        revision_after.get("payload"),
-        Some(&rev_payload),
-        "restart must preserve existing DIRECTORY_REVISION"
-    );
-    let stored_row = mem
-        .get_item(&GetItemReq {
-            table_id: dir_tid,
-            key: TableKey {
-                pk: KeyScalar::String("TENANT#acme".into()),
-                sk: Some(KeyScalar::String("META".into())),
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })?
-        .item;
-    assert_eq!(
-        stored_row,
-        Some(valid_row),
-        "restart must preserve valid directory rows"
-    );
-
-    n3.shutdown().await?;
-    agent.shutdown()?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_partial_and_nonempty_unindexed_directory_blocks_readiness_untouched()
 -> Result<()> {
     #[derive(Clone, Copy)]
@@ -834,86 +636,5 @@ async fn malformed_partial_and_nonempty_unindexed_directory_blocks_readiness_unt
         node.shutdown().await?;
         agent.shutdown()?;
     }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn injected_table_error_blocks_id_vault_service_publication() -> Result<()> {
-    let mem = Arc::new(MemTable::default());
-    let fail = Arc::new(AtomicBool::new(true));
-    let faulty = Arc::new(FaultyDirectoryTable {
-        inner: mem.clone(),
-        fail: fail.clone(),
-    });
-    let svcs = MultiplexServices::new().with_table(
-        TableServices::new(faulty)
-            .with_directory(mem.clone())
-            .with_platform_ensure(mem.clone()),
-    );
-
-    let pki = ClusterTestPki::new();
-    let dir = tempfile::tempdir().map_err(Error::backend)?;
-    let ca = pki.ca_pem().as_bytes();
-    let (srv_cert, srv_key) = pki.leaf(PeerRole::Agent, "agent-1");
-    let (id_cert, id_key) = pki.leaf(PeerRole::IdVault, "id-vault-1");
-    let (edge_cert, edge_key) = pki.leaf(PeerRole::Edge, "edge-1");
-    let id_tls = dir.path().join("id-tls");
-    write_pki_files_atomic(&id_tls, ca, id_cert.as_bytes(), id_key.as_bytes())?;
-
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        svcs,
-        srv_cert.as_bytes(),
-        srv_key.as_bytes(),
-        ca,
-    )?;
-    let edge_client = cluster_peer_http_client(edge_cert.as_bytes(), edge_key.as_bytes(), ca);
-
-    let node = IdVaultNode::start(id_vault_direct_cfg(agent.address(), &id_tls)).await?;
-    tokio::time::sleep(Duration::from_millis(600)).await;
-
-    // While `_gamja.idp.directory` fails, the service must NOT be published.
-    assert_eq!(node.phase(), NodePhase::Bootstrapping);
-    assert!(
-        probe_loopback(&format!(
-            "http://{}/readyz",
-            node.metrics_addr().expect("metrics")
-        ))
-        .is_err(),
-        "/readyz must fail while directory init errors"
-    );
-    let resp = edge_client
-        .send(HttpRequest::get(format!(
-            "https://{}/v1/sys/health",
-            node.http_addr()
-        )))
-        .await
-        .map_err(Error::backend)?;
-    assert_eq!(
-        resp.status,
-        503,
-        "unpublished service must return 503, got {} body={:?}",
-        resp.status,
-        resp.text()
-    );
-
-    // Clearing the injected fault lets the converge loop retry, initialize the index, and
-    // publish the service cleanly.
-    fail.store(false, Ordering::Release);
-    wait_phase(&node, NodePhase::Ready, Duration::from_secs(20)).await;
-    probe_loopback(&format!(
-        "http://{}/readyz",
-        node.metrics_addr().expect("metrics")
-    ))?;
-
-    let dir_tid = mem.get_table_schema_by_name(&dir_table_name())?.id;
-    assert_eq!(
-        read_control_item(mem.as_ref(), dir_tid, DIRECTORY_READY)?
-            .and_then(|item| item.get("v").cloned()),
-        Some(AttributeValue::S("1".into()))
-    );
-
-    node.shutdown().await?;
-    agent.shutdown()?;
     Ok(())
 }

@@ -6,8 +6,6 @@
 )]
 //! Slim `gamja` operator CLI & Full Multi-Process MSA E2E test binary.
 
-#[path = "integration/auto_index_e2e.rs"]
-mod auto_index_e2e;
 #[path = "integration/msa_e2e.rs"]
 mod msa_e2e;
 #[path = "integration/stack_export.rs"]

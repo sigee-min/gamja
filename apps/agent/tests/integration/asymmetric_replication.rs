@@ -98,7 +98,6 @@ pub(crate) fn open_shared_rt(image: &Path) -> Result<Arc<Runtime>> {
 
 pub(crate) struct QuorumTcpCluster {
     pub(crate) img_p: PathBuf,
-    pub(crate) img_f1: PathBuf,
     pub(crate) rt_p: Arc<Runtime>,
     pub(crate) rt_f1: Arc<Runtime>,
     pub(crate) rt_f2: Arc<Runtime>,
@@ -188,7 +187,6 @@ impl QuorumTcpCluster {
         });
         Ok(Self {
             img_p,
-            img_f1,
             rt_p,
             rt_f1,
             rt_f2,

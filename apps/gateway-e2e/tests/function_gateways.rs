@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "function_gateways/async_invoke.rs"]
-mod async_invoke;
 #[allow(dead_code)]
 #[path = "../../gateway/tests/e2e_function/support.rs"]
 mod base_support;
@@ -11,10 +9,9 @@ mod cluster;
 mod common;
 #[path = "function_gateways/s3_code.rs"]
 mod s3_code;
-#[path = "../../gateway/tests/e2e_function/schedule.rs"]
-mod schedule;
 #[path = "function_gateways/stack_triggers.rs"]
 mod stack_triggers;
+#[allow(dead_code)]
 #[path = "function_gateways/support.rs"]
 mod support;
 

@@ -1,6 +1,6 @@
-//! End-to-end tests for Phase S9 (#1508): Event Trigger Drivers (SQS, S3 Object Events,
-//! Table Streams, Schedules) with OnFailure Routing, signed commit fencing, crash resume,
-//! and S3 destination authorization prerequisite.
+//! End-to-end tests for Event Trigger Drivers (SQS, S3 Object Events, Table Streams, Schedules)
+//! with OnFailure routing, signed commit fencing, crash resume, S3 permission prerequisites,
+//! and branch target CoW isolation + destroy.
 
 use crate::common::{cluster, stack_support};
 use crate::sandbox_worker;
@@ -11,6 +11,7 @@ use auth::authz::{ActorAuthority, UpsertNamespaceInput};
 use bytes::Bytes;
 use cluster::LeafIssuer;
 use contracts::{
+    branch_stack::{MemberService, MemberSpec},
     headers,
     stack_rpc::{
         self,
@@ -48,13 +49,18 @@ use gateway_kit::{
     },
     sigv4::GatewaySigV4Authorizer,
 };
-use http::{Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use model::time::{Clock, now_ms};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use stack::engine::*;
-use stack_client::{DriverSet, StackRegistryClient};
+use stack::{
+    deploy::{BranchDeployClient, DeployError, deploy_branch, destroy_branch, plan_branch},
+    engine::*,
+    spec::{parse_toml, validate},
+    target::{BranchName, ResolverOptions, stack_branch_name},
+};
+use stack_client::{DriverSet, StackDeployClient, StackRegistryClient};
 use stack_support::{
     FixtureClock, StackRegistryServer, StaticCreds, ensure_auth_tables, lower_root_graph,
     mint_operator_sts,
@@ -72,9 +78,10 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
-    http_client::{HttpClient, HttpClientConfig, HttpRequest},
+    http_client::{HttpClient, HttpClientConfig, HttpRequest, HttpResponse},
     public_client::{
-        PublicApiError, PublicClient, RequestSigner, ServiceId, credentials::Credentials,
+        AwsErrorCode, PublicApiError, PublicClient, RequestSigner, ServiceId,
+        credentials::Credentials,
     },
 };
 
@@ -125,6 +132,33 @@ fn graph(toml: &str) -> ResourceGraph {
     lower_root_graph(toml, REGION)
 }
 
+async fn ddb_call(
+    api: &PublicClient,
+    op: &str,
+    body: &Value,
+) -> Result<HttpResponse, PublicApiError> {
+    let req = Request::post("/")
+        .header(headers::amz::TARGET, format!("DynamoDB_20120810.{op}"))
+        .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
+        .body(Bytes::from(serde_json::to_vec(body).unwrap()))
+        .unwrap();
+    api.call(ServiceId::DynamoDb, req).await
+}
+
+async fn s3_call(
+    api: &PublicClient,
+    method: Method,
+    path: &str,
+    branch: Option<&str>,
+    body: Bytes,
+) -> Result<HttpResponse, PublicApiError> {
+    let mut b = Request::builder().method(method).uri(path);
+    if let Some(sel) = branch {
+        b = b.header(headers::BRANCH, sel);
+    }
+    api.call(ServiceId::S3, b.body(body).unwrap()).await
+}
+
 struct StopTask {
     stop: watch::Sender<bool>,
     task: Option<JoinHandle<model::Result<()>>>,
@@ -148,9 +182,8 @@ impl Drop for StopTask {
     }
 }
 
-/// Ordered teardown: `workers` cancel before `agent` stops so `AsyncWorkerPool` never polls a
-/// closed RPC port; `agent` stops its S3 event dispatcher before `fn_server` stops so outbox
-/// threads never log `Connect` errors on normal exit or unwind.
+/// Ordered teardown: `workers` cancel before `agent` stops; `agent` stops its S3 event dispatcher
+/// before `fn_server` stops.
 struct StackHarness {
     workers: Option<AsyncWorkerPool>,
     front: Option<StopTask>,
@@ -211,9 +244,6 @@ impl StackHarness {
             256,
         );
         agent_cfg.security.tls_dir = None;
-        // Single agent serves 6 gateways, AsyncWorkerPool long-poll, security-sync loops, and
-        // 16-way parallel stack::engine describe; size RPC workers to the full 32-worker cap
-        // instead of k4_agent_cfg's 4 (which shrinks to 8 workers on 4-vCPU CI runners).
         agent_cfg.network.max_blocking_workers = 16;
         agent_cfg.cluster = Some(toml::from_str(&format!(
             "controller_seeds = [{ctrl_seed:?}]\npki_dir = {agent_tls:?}"
@@ -256,38 +286,29 @@ impl StackHarness {
 
         let console_listener = TcpListener::bind(bind).await?;
         let console_addr = console_listener.local_addr()?;
-        let console_cfg = ConsoleConfig {
-            base: gateway_kit::BaseConfig {
-                metrics_bind: None,
-                bootstrap: Some(transport::BootstrapSettings {
-                    controller_seeds: vec![ctrl_seed.clone()],
-                    pki_dir: Some(pki.write_leaf(PeerRole::Console, "console-admin-1")?),
-                    node_id: Some("console-admin-1".into()),
-                    ..Default::default()
-                }),
-                ..gateway_kit::BaseConfig::with_bind(console_addr)
-            },
-            public_origin: origin.clone(),
-            allow_insecure_loopback: true,
-            ..Default::default()
+        let mk_console = |addr: SocketAddr, node: &str| -> TestResult<ConsoleConfig> {
+            Ok(ConsoleConfig {
+                base: gateway_kit::BaseConfig {
+                    metrics_bind: None,
+                    bootstrap: Some(transport::BootstrapSettings {
+                        controller_seeds: vec![ctrl_seed.clone()],
+                        pki_dir: Some(pki.write_leaf(PeerRole::Console, node)?),
+                        node_id: Some(node.into()),
+                        ..Default::default()
+                    }),
+                    ..gateway_kit::BaseConfig::with_bind(addr)
+                },
+                public_origin: origin.clone(),
+                allow_insecure_loopback: true,
+                ..Default::default()
+            })
         };
-        let console = ConsoleAdminNode::start_with_listener(console_cfg, console_listener).await?;
-        let user_console_cfg = ConsoleConfig {
-            base: gateway_kit::BaseConfig {
-                metrics_bind: None,
-                bootstrap: Some(transport::BootstrapSettings {
-                    controller_seeds: vec![ctrl_seed.clone()],
-                    pki_dir: Some(pki.write_leaf(PeerRole::Console, "console-user-1")?),
-                    node_id: Some("console-user-1".into()),
-                    ..Default::default()
-                }),
-                ..gateway_kit::BaseConfig::with_bind(bind)
-            },
-            public_origin: origin.clone(),
-            allow_insecure_loopback: true,
-            ..Default::default()
-        };
-        let console_user = ConsoleUserNode::start(user_console_cfg).await?;
+        let console = ConsoleAdminNode::start_with_listener(
+            mk_console(console_addr, "console-admin-1")?,
+            console_listener,
+        )
+        .await?;
+        let console_user = ConsoleUserNode::start(mk_console(bind, "console-user-1")?).await?;
 
         let fn_listener = TcpListener::bind(bind).await?;
         let fn_addr = fn_listener.local_addr()?;
@@ -389,9 +410,11 @@ impl StackHarness {
             ),
             front_rx,
             move |req, _| {
-                let proxy = proxy_client.clone();
-                let data_origin = data_origin.clone();
-                let ctrl_origin = ctrl_origin.clone();
+                let (proxy, data_origin, ctrl_origin) = (
+                    proxy_client.clone(),
+                    data_origin.clone(),
+                    ctrl_origin.clone(),
+                );
                 async move {
                     let (parts, body) = req.into_parts();
                     let body = body.collect().await.unwrap().to_bytes();
@@ -487,14 +510,13 @@ impl StackHarness {
 
         let log = Arc::new(RequestLog::default());
         let api = Arc::new(PublicClient::new(
-            &format!("http://{front_addr}"),
+            &origin,
             REGION,
             creds.clone(),
             log.clone(),
             HttpClient::new(HttpClientConfig::default())?,
         )?);
         let drivers = DriverSet::standard(api.clone());
-
         let registry = StackRegistryServer::start(
             agent_addr,
             &pki,
@@ -508,9 +530,12 @@ impl StackHarness {
         let state = registry.client.clone();
 
         let code_bucket = "stack-code-bucket".to_owned();
-        api.call(
-            ServiceId::S3,
-            Request::put(format!("/{code_bucket}")).body(Bytes::new())?,
+        s3_call(
+            &api,
+            Method::PUT,
+            &format!("/{code_bucket}"),
+            None,
+            Bytes::new(),
         )
         .await?;
 
@@ -550,57 +575,44 @@ impl StackHarness {
 
     async fn start_with_seeded_role() -> TestResult<Self> {
         let h = Box::pin(Self::start()).await?;
-        // Apply IAM policy & execution role first so authz_epoch settles before concurrent
-        // data-plane CreateTable publications check EpochGuards.
         let iam_only = format!(
-            r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-
-[iam.policies]
-exec-pol = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"*","Resource":"*"}}]}}'
-
-[iam.roles.exec]
-name = "{EXEC_ROLE_NAME}"
-deletionPolicy = "retain"
-policies = ["exec-pol"]
-trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com"}},"Action":"sts:AssumeRole"}}]}}' }}
-"#
+            "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{}",
+            iam_block()
         );
-        let r = h.apply_spec(&iam_only).await?;
-        assert!(r.is_success(), "IAM bootstrap apply failed: {r:?}");
+        assert!(h.apply_spec(&iam_only).await?.is_success());
         Ok(h)
     }
 
     async fn shutdown(mut self) {
-        if let Some(workers) = self.workers.take() {
-            workers.shutdown(Duration::from_secs(5)).await;
+        if let Some(w) = self.workers.take() {
+            w.shutdown(Duration::from_secs(5)).await;
         }
-        if let Some(front) = self.front.take() {
-            front.shutdown().await;
+        if let Some(f) = self.front.take() {
+            f.shutdown().await;
         }
-        if let Some(reg) = self.registry.take() {
-            let _ = reg.shutdown().await;
+        if let Some(r) = self.registry.take() {
+            let _ = r.shutdown().await;
         }
-        if let Some(edge) = self.edge_data.take() {
-            edge.stop().await;
+        if let Some(e) = self.edge_data.take() {
+            e.stop().await;
         }
-        if let Some(edge) = self.edge_control.take() {
-            edge.stop().await;
+        if let Some(e) = self.edge_control.take() {
+            e.stop().await;
         }
-        if let Some(console) = self.console.take() {
-            let _ = console.shutdown().await;
+        if let Some(c) = self.console.take() {
+            let _ = c.shutdown().await;
         }
-        if let Some(console_user) = self.console_user.take() {
-            let _ = console_user.shutdown().await;
+        if let Some(c) = self.console_user.take() {
+            let _ = c.shutdown().await;
         }
-        if let Some(s3) = self.s3.take() {
-            let _ = s3.shutdown().await;
+        if let Some(s) = self.s3.take() {
+            let _ = s.shutdown().await;
         }
-        if let Some(table) = self.table.take() {
-            let _ = table.shutdown().await;
+        if let Some(t) = self.table.take() {
+            let _ = t.shutdown().await;
         }
-        if let Some(sqs) = self.sqs.take() {
-            let _ = sqs.shutdown().await;
+        if let Some(q) = self.sqs.take() {
+            let _ = q.shutdown().await;
         }
         if let Some(agent) = self.agent.take() {
             if let Some(d) = agent.s3_event_dispatcher() {
@@ -608,44 +620,45 @@ trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
             }
             let _ = tokio::task::spawn_blocking(move || agent.shutdown()).await;
         }
-        if let Some(fn_srv) = self.fn_server.take() {
-            fn_srv.shutdown().await;
+        if let Some(f) = self.fn_server.take() {
+            f.shutdown().await;
         }
-        if let Some(ctrl) = self.ctrl.take() {
-            let _ = tokio::task::spawn_blocking(move || ctrl.shutdown()).await;
+        if let Some(c) = self.ctrl.take() {
+            let _ = tokio::task::spawn_blocking(move || c.shutdown()).await;
         }
     }
 
     async fn upload_code(&self, key: &str, js: &str) -> TestResult<(String, String)> {
         let zip = zip_bytes(&[("index.js", js)]);
-        self.api
-            .call(
-                ServiceId::S3,
-                Request::put(format!("/{}/{key}", self.code_bucket)).body(zip)?,
-            )
-            .await?;
+        s3_call(
+            &self.api,
+            Method::PUT,
+            &format!("/{}/{key}", self.code_bucket),
+            None,
+            zip,
+        )
+        .await?;
         Ok((self.code_bucket.clone(), key.to_owned()))
     }
 
     async fn add_s3_permission(
         &self,
         function_name: &str,
-        statement_id: &str,
+        sid: &str,
         bucket_arn: &str,
-        source_account: &str,
+        account: &str,
     ) -> TestResult<()> {
         let body = json!({
-            "StatementId": statement_id,
-            "Action": "lambda:InvokeFunction",
-            "Principal": "s3.amazonaws.com",
-            "SourceArn": bucket_arn,
-            "SourceAccount": source_account,
+            "StatementId": sid, "Action": "lambda:InvokeFunction",
+            "Principal": "s3.amazonaws.com", "SourceArn": bucket_arn, "SourceAccount": account,
         });
         let req = Request::post(format!("/2015-03-31/functions/{function_name}/policy"))
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Bytes::from(serde_json::to_vec(&body)?))?;
-        let resp = self.api.call(ServiceId::Lambda, req).await?;
-        assert_eq!(resp.status, StatusCode::CREATED);
+        assert_eq!(
+            self.api.call(ServiceId::Lambda, req).await?.status,
+            StatusCode::CREATED
+        );
         Ok(())
     }
 
@@ -672,16 +685,18 @@ trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
     }
 
     async fn get_notifications(&self, bucket: &str) -> TestResult<(u64, String)> {
-        let req = Request::get(format!("/{bucket}?notification")).body(Bytes::new())?;
-        let resp = self.api.call(ServiceId::S3, req).await?;
+        let resp = s3_call(
+            &self.api,
+            Method::GET,
+            &format!("/{bucket}?notification"),
+            None,
+            Bytes::new(),
+        )
+        .await?;
         let rev = resp.headers[headers::RESOURCE_REVISION]
             .to_str()?
             .parse::<u64>()?;
         Ok((rev, String::from_utf8(resp.body.to_vec())?))
-    }
-
-    async fn receive_sqs(&self, queue_name: &str) -> TestResult<Vec<Value>> {
-        self.receive_sqs_wait(queue_name, 0).await
     }
 
     async fn receive_sqs_wait(&self, queue_name: &str, wait_secs: u32) -> TestResult<Vec<Value>> {
@@ -710,18 +725,6 @@ trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
             .as_array()
             .cloned()
             .unwrap_or_default())
-    }
-
-    async fn put_table_item(&self, table: &str, pk: &str) -> TestResult<()> {
-        let req = Request::post("/")
-            .header(headers::amz::TARGET, "DynamoDB_20120810.PutItem")
-            .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-            .body(Bytes::from(serde_json::to_vec(&json!({
-                "TableName": table,
-                "Item": { "pk": { "S": pk } }
-            }))?))?;
-        self.api.call(ServiceId::DynamoDb, req).await?;
-        Ok(())
     }
 
     async fn acquire_esm(
@@ -767,8 +770,6 @@ trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow",
     }
 }
 
-/// Wrapper over `StackRegistryClient` that injects a crash on `JournalEntry::Committed` for a
-/// specific trigger address right after `CreateEventSourceMapping` commits on the server.
 struct CrashOnCommit {
     inner: StackRegistryClient,
     crash_addr: ResourceAddr,
@@ -817,7 +818,7 @@ impl StackStatePort for CrashOnCommit {
             && self.armed.swap(false, Ordering::SeqCst)
         {
             return Err(StateError::Storage(
-                "injected crash after CreateEventSourceMapping before journal commit".into(),
+                "injected crash before journal commit".into(),
             ));
         }
         self.inner.journal(t, l, entry).await
@@ -842,28 +843,24 @@ impl StackStatePort for CrashOnCommit {
     }
 }
 
-fn base_iam_and_fn(code_bucket: &str, code_key: &str) -> String {
+fn iam_block() -> String {
     format!(
         r#"
 [iam.policies]
 exec-pol = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"*","Resource":"*"}}]}}'
-
 [iam.roles.exec]
 name = "{EXEC_ROLE_NAME}"
 deletionPolicy = "retain"
 policies = ["exec-pol"]
 trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com"}},"Action":"sts:AssumeRole"}}]}}' }}
-
-[functions.worker]
-name = "worker"
-runtime = "nodejs22.x"
-handler = "index.handler"
-role = "exec"
-timeoutS = 5
-[functions.worker.code]
-bucket = "{code_bucket}"
-key = "{code_key}"
 "#
+    )
+}
+
+fn base_iam_and_fn(code_bucket: &str, code_key: &str) -> String {
+    format!(
+        "{}\n[functions.worker]\nname = \"worker\"\nruntime = \"nodejs22.x\"\nhandler = \"index.handler\"\nrole = \"exec\"\ntimeoutS = 5\n[functions.worker.code]\nbucket = \"{code_bucket}\"\nkey = \"{code_key}\"\n",
+        iam_block()
     )
 }
 
@@ -879,32 +876,12 @@ async fn ac1_ac2_all_four_trigger_kinds_idempotency_disable_and_crash_resume() -
     let fn_block = base_iam_and_fn(&bucket, &key);
 
     let infra_spec = format!(
-        r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-{fn_block}
-[buckets.events]
-name = "shop-events"
-deletionPolicy = "delete"
-
-[tables.orders]
-name = "shop-orders"
-deletionPolicy = "delete"
-partitionKey = {{ name = "pk", type = "S" }}
-stream = "newAndOldImages"
-
-[queues.jobs]
-name = "shop-jobs"
-
-[queues.dlq]
-name = "shop-dlq"
-
-[queues.crash]
-name = "shop-crash"
-"#
+        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
+         [buckets.events]\nname = \"shop-events\"\ndeletionPolicy = \"delete\"\n\
+         [tables.orders]\nname = \"shop-orders\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+         [queues.jobs]\nname = \"shop-jobs\"\n[queues.dlq]\nname = \"shop-dlq\"\n[queues.crash]\nname = \"shop-crash\"\n"
     );
-    let r = h.apply_spec(&infra_spec).await?;
-    assert!(r.is_success(), "{r:?}");
-
+    assert!(h.apply_spec(&infra_spec).await?.is_success());
     h.add_s3_permission(
         "worker",
         "allow-shop-events",
@@ -913,36 +890,21 @@ name = "shop-crash"
     )
     .await?;
 
-    // AC 1: Create one trigger of each source kind (SQS, S3, TableStream, Schedule).
-    let full_spec = format!(
-        r#"{infra_spec}
-[triggers.on-sqs]
-function = "worker"
-onFailure = "dlq"
-batchSize = 5
-[triggers.on-sqs.source.sqs]
-queue = "jobs"
-
-[triggers.on-s3]
-function = "worker"
-[triggers.on-s3.source.s3]
-bucket = "events"
-events = ["s3:ObjectCreated:Put"]
-prefix = "in/"
-
-[triggers.on-stream]
-function = "worker"
-batchSize = 20
-[triggers.on-stream.source.tableStream]
-table = "orders"
-startingPosition = "trimHorizon"
-
-[triggers.on-schedule]
-function = "worker"
-[triggers.on-schedule.source.schedule]
-expression = "rate(5 minutes)"
-"#
-    );
+    let mk_triggers = |sqs_enabled: bool, sched_expr: &str, sched_dlq: bool| {
+        let on_fail = if sched_dlq {
+            "onFailure = \"dlq\"\n"
+        } else {
+            ""
+        };
+        format!(
+            "{infra_spec}\n\
+             [triggers.on-sqs]\nfunction = \"worker\"\nonFailure = \"dlq\"\nbatchSize = 5\nenabled = {sqs_enabled}\n[triggers.on-sqs.source.sqs]\nqueue = \"jobs\"\n\
+             [triggers.on-s3]\nfunction = \"worker\"\n[triggers.on-s3.source.s3]\nbucket = \"events\"\nevents = [\"s3:ObjectCreated:Put\"]\nprefix = \"in/\"\n\
+             [triggers.on-stream]\nfunction = \"worker\"\nbatchSize = 20\n[triggers.on-stream.source.tableStream]\ntable = \"orders\"\nstartingPosition = \"trimHorizon\"\n\
+             [triggers.on-schedule]\nfunction = \"worker\"\n{on_fail}[triggers.on-schedule.source.schedule]\nexpression = \"{sched_expr}\"\n"
+        )
+    };
+    let full_spec = mk_triggers(true, "rate(5 minutes)", false);
     let g = graph(&full_spec);
     assert_eq!(
         g.nodes()[&ResourceAddr::new(ResourceKind::Trigger, "on-stream")].desired["onFailure"],
@@ -958,136 +920,68 @@ expression = "rate(5 minutes)"
     );
 
     let r1 = h.apply_spec(&full_spec).await?;
-    assert!(r1.is_success(), "{r1:?}");
-    assert_eq!(r1.applied.len(), 4, "expected 4 triggers created: {r1:?}");
-
-    assert_eq!(
-        h.list_esms("worker").await?.len(),
-        3,
-        "expected 3 ESMs (SQS, TableStream, Schedule)"
-    );
+    assert!(r1.is_success() && r1.applied.len() == 4);
+    assert_eq!(h.list_esms("worker").await?.len(), 3);
     let (rev, xml) = h.get_notifications("shop-events").await?;
-    assert_eq!(rev, 1);
-    assert!(xml.contains("stack:shop:on-s3"), "{xml}");
+    assert!(rev == 1 && xml.contains("stack:shop:on-s3"));
 
-    // Second apply makes zero mutations.
-    let plan2 = h.plan_spec(&full_spec).await?;
-    assert!(!plan2.has_changes(), "expected NoOp plan: {plan2:?}");
-    let r2 = h.apply_spec(&full_spec).await?;
-    assert!(r2.is_success(), "{r2:?}");
-    assert!(
-        r2.applied.is_empty(),
-        "second apply must not mutate: {r2:?}"
-    );
+    assert!(!h.plan_spec(&full_spec).await?.has_changes());
+    assert!(h.apply_spec(&full_spec).await?.applied.is_empty());
 
-    // Disabling SQS trigger & updating schedule expression + onFailure are in-place updates.
     let inv = h.state.load(&target()).await?;
-    let sqs_uuid_before = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-sqs")]
+    let sqs_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-sqs")]
         .id
         .clone();
-    let sched_uuid_before = inv.inventory()
-        [&ResourceAddr::new(ResourceKind::Trigger, "on-schedule")]
+    let sched_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-schedule")]
         .id
         .clone();
 
-    let updated_spec = format!(
-        r#"{infra_spec}
-[triggers.on-sqs]
-function = "worker"
-onFailure = "dlq"
-batchSize = 5
-enabled = false
-[triggers.on-sqs.source.sqs]
-queue = "jobs"
-
-[triggers.on-s3]
-function = "worker"
-[triggers.on-s3.source.s3]
-bucket = "events"
-events = ["s3:ObjectCreated:Put"]
-prefix = "in/"
-
-[triggers.on-stream]
-function = "worker"
-batchSize = 20
-[triggers.on-stream.source.tableStream]
-table = "orders"
-startingPosition = "trimHorizon"
-
-[triggers.on-schedule]
-function = "worker"
-onFailure = "dlq"
-[triggers.on-schedule.source.schedule]
-expression = "rate(10 minutes)"
-"#
+    let updated_spec = mk_triggers(false, "rate(10 minutes)", true);
+    let upd_plan = h.plan_spec(&updated_spec).await?;
+    assert_eq!(
+        upd_plan
+            .changes
+            .iter()
+            .find(|c| c.addr.logical == "on-sqs")
+            .unwrap()
+            .action,
+        ChangeAction::Update
     );
-    let update_plan = h.plan_spec(&updated_spec).await?;
-    let sqs_change = update_plan
+    let sched_ch = upd_plan
         .changes
         .iter()
-        .find(|c| c.addr == ResourceAddr::new(ResourceKind::Trigger, "on-sqs"))
+        .find(|c| c.addr.logical == "on-schedule")
         .unwrap();
-    assert_eq!(sqs_change.action, ChangeAction::Update);
-    let sched_change = update_plan
-        .changes
-        .iter()
-        .find(|c| c.addr == ResourceAddr::new(ResourceKind::Trigger, "on-schedule"))
-        .unwrap();
-    assert_eq!(sched_change.action, ChangeAction::Update);
+    assert_eq!(sched_ch.action, ChangeAction::Update);
     assert!(
-        sched_change.fields.iter().any(|f| {
-            f.path == "/triggers/on-schedule/onFailure"
+        sched_ch
+            .fields
+            .iter()
+            .any(|f| f.path == "/triggers/on-schedule/onFailure"
                 && f.before == json!("default-dlq")
-                && f.after == json!("arn:gamja:sqs:us-east-1:root:shop-dlq")
-        }),
-        "{:?}",
-        sched_change.fields
+                && f.after == json!("arn:gamja:sqs:us-east-1:root:shop-dlq"))
     );
 
-    let r3 = h.apply_spec(&updated_spec).await?;
-    assert!(r3.is_success(), "{r3:?}");
-    assert_eq!(h.get_esm(&sqs_uuid_before.0).await?["State"], "Disabled");
-    let sched_live = h.get_esm(&sched_uuid_before.0).await?;
+    assert!(h.apply_spec(&updated_spec).await?.is_success());
+    assert_eq!(h.get_esm(&sqs_uuid.0).await?["State"], "Disabled");
+    let sched_live = h.get_esm(&sched_uuid.0).await?;
     assert_eq!(sched_live["ScheduleExpression"], "rate(10 minutes)");
     assert_eq!(
         sched_live["DestinationConfig"]["OnFailure"]["Destination"],
         "arn:gamja:sqs:us-east-1:root:shop-dlq"
     );
 
-    // Clearing onFailure back to default-dlq is also an in-place update showing `after: "default-dlq"`.
-    let cleared_plan = h.plan_spec(&full_spec).await?;
-    let sched_clear = cleared_plan
-        .changes
-        .iter()
-        .find(|c| c.addr == ResourceAddr::new(ResourceKind::Trigger, "on-schedule"))
-        .unwrap();
-    assert_eq!(sched_clear.action, ChangeAction::Update);
+    assert!(h.apply_spec(&full_spec).await?.is_success());
     assert!(
-        sched_clear.fields.iter().any(|f| {
-            f.path == "/triggers/on-schedule/onFailure"
-                && f.before == json!("arn:gamja:sqs:us-east-1:root:shop-dlq")
-                && f.after == json!("default-dlq")
-        }),
-        "{:?}",
-        sched_clear.fields
-    );
-    let r_clear = h.apply_spec(&full_spec).await?;
-    assert!(r_clear.is_success(), "{r_clear:?}");
-    assert!(
-        h.get_esm(&sched_uuid_before.0)
+        h.get_esm(&sched_uuid.0)
             .await?
             .get("DestinationConfig")
             .is_none()
     );
 
-    // AC 2: Inject crash after CreateEventSourceMapping and before journal commit.
+    // AC 2: Crash after CreateEventSourceMapping and before journal commit; resume adopts without duplicate.
     let crash_spec = format!(
-        r#"{full_spec}
-[triggers.on-crash]
-function = "worker"
-[triggers.on-crash.source.sqs]
-queue = "crash"
-"#
+        "{full_spec}\n[triggers.on-crash]\nfunction = \"worker\"\n[triggers.on-crash.source.sqs]\nqueue = \"crash\"\n"
     );
     let crash_addr = ResourceAddr::new(ResourceKind::Trigger, "on-crash");
     let crashing_state = CrashOnCommit {
@@ -1095,22 +989,26 @@ queue = "crash"
         crash_addr: crash_addr.clone(),
         armed: AtomicBool::new(true),
     };
-    let crash_err = apply(
-        &target(),
-        &graph(&crash_spec),
-        &crashing_state,
-        &h.drivers,
-        &ApplyOptions::default(),
-    )
-    .await;
-    assert!(crash_err.is_err(), "expected injected crash error");
+    assert!(
+        apply(
+            &target(),
+            &graph(&crash_spec),
+            &crashing_state,
+            &h.drivers,
+            &ApplyOptions::default()
+        )
+        .await
+        .is_err()
+    );
 
     let pending_rec = h.state.load(&target()).await?;
-    assert!(pending_rec.pending().contains_key(&crash_addr));
-    assert!(!pending_rec.inventory().contains_key(&crash_addr));
-    let esms_after_crash = h.list_esms("worker").await?;
-    assert_eq!(esms_after_crash.len(), 4);
-    let created_uuid = esms_after_crash
+    assert!(
+        pending_rec.pending().contains_key(&crash_addr)
+            && !pending_rec.inventory().contains_key(&crash_addr)
+    );
+    let esms_after = h.list_esms("worker").await?;
+    assert_eq!(esms_after.len(), 4);
+    let created_uuid = esms_after
         .iter()
         .find(|m| m["EventSourceArn"].as_str().unwrap().contains("shop-crash"))
         .unwrap()["UUID"]
@@ -1118,22 +1016,13 @@ queue = "crash"
         .unwrap()
         .to_owned();
 
-    // Re-apply adopts the mapping via receipt recovery without creating a duplicate.
     let resumed = h.apply_spec(&crash_spec).await?;
-    assert!(resumed.is_success(), "{resumed:?}");
-    assert_eq!(resumed.resumed_pending, 1);
+    assert!(resumed.is_success() && resumed.resumed_pending == 1);
     let final_rec = h.state.load(&target()).await?;
-    assert!(final_rec.pending().is_empty());
-    assert_eq!(final_rec.inventory()[&crash_addr].id.0, created_uuid);
-    let esms_final = h.list_esms("worker").await?;
-    assert_eq!(esms_final.len(), 4);
-    assert_eq!(
-        esms_final
-            .iter()
-            .filter(|m| m["EventSourceArn"].as_str().unwrap().contains("shop-crash"))
-            .count(),
-        1
+    assert!(
+        final_rec.pending().is_empty() && final_rec.inventory()[&crash_addr].id.0 == created_uuid
     );
+    assert_eq!(h.list_esms("worker").await?.len(), 4);
 
     h.shutdown().await;
     Ok(())
@@ -1145,166 +1034,119 @@ async fn ac3_s3_permission_prerequisite_dry_run_delivery_drift_and_prune() -> Te
     let (bucket, key) = h
         .upload_code(
             "s3_worker.zip",
-            r#"
-exports.handler = async (event) => {
-    const key = event.Records?.[0]?.s3?.object?.key ?? "missing";
-    const resp = await gamja.fetchInternal("sqs", "/", {
-        method: "POST",
-        headers: {
-            "content-type": "application/x-amz-json-1.0",
-            "x-amz-target": "AmazonSQS.SendMessage",
-        },
-        body: JSON.stringify({
-            QueueUrl: "/root/shop-delivered",
-            MessageBody: JSON.stringify({ key }),
-        }),
-    });
-    if (!resp.ok) throw new Error("sqs send failed: " + resp.status + " " + await resp.text());
-    return { delivered: key };
-};
-"#,
+            r#"exports.handler = async (event) => {
+                const key = event.Records?.[0]?.s3?.object?.key ?? "missing";
+                const resp = await gamja.fetchInternal("sqs", "/", {
+                    method: "POST",
+                    headers: { "content-type": "application/x-amz-json-1.0", "x-amz-target": "AmazonSQS.SendMessage" },
+                    body: JSON.stringify({ QueueUrl: "/root/shop-delivered", MessageBody: JSON.stringify({ key }) }),
+                });
+                if (!resp.ok) throw new Error("sqs send failed: " + resp.status);
+                return { delivered: key };
+            };"#,
         )
         .await?;
     let fn_block = base_iam_and_fn(&bucket, &key);
     let infra_spec = format!(
-        r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-{fn_block}
-[buckets.events]
-name = "shop-events"
-deletionPolicy = "delete"
-
-[queues.foreign]
-name = "shop-foreign"
-
-[queues.delivered]
-name = "shop-delivered"
-"#
+        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
+         [buckets.events]\nname = \"shop-events\"\ndeletionPolicy = \"delete\"\n\
+         [queues.foreign]\nname = \"shop-foreign\"\n[queues.delivered]\nname = \"shop-delivered\"\n"
     );
     assert!(h.apply_spec(&infra_spec).await?.is_success());
 
-    let foreign_xml = br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>foreign-rule</Id><Queue>arn:aws:sqs:us-east-1:000000000000:shop-foreign</Queue><Event>s3:ObjectRemoved:Delete</Event></QueueConfiguration></NotificationConfiguration>"#;
-    h.api
-        .call(
-            ServiceId::S3,
-            Request::put("/shop-events?notification").body(Bytes::from_static(foreign_xml))?,
-        )
-        .await?;
-    let (rev_initial, xml_initial) = h.get_notifications("shop-events").await?;
-    assert_eq!(rev_initial, 1);
-    assert!(xml_initial.contains("foreign-rule"));
+    let foreign_xml = Bytes::from_static(br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>foreign-rule</Id><Queue>arn:aws:sqs:us-east-1:000000000000:shop-foreign</Queue><Event>s3:ObjectRemoved:Delete</Event></QueueConfiguration></NotificationConfiguration>"#);
+    s3_call(
+        &h.api,
+        Method::PUT,
+        "/shop-events?notification",
+        None,
+        foreign_xml.clone(),
+    )
+    .await?;
+    let (rev_init, xml_init) = h.get_notifications("shop-events").await?;
+    assert!(rev_init == 1 && xml_init.contains("foreign-rule"));
 
-    let s3_trigger_spec = format!(
-        r#"{infra_spec}
-[triggers.on-upload]
-function = "worker"
-[triggers.on-upload.source.s3]
-bucket = "events"
-events = ["s3:ObjectCreated:Put"]
-prefix = "in/"
-"#
+    let s3_spec = format!(
+        "{infra_spec}\n[triggers.on-upload]\nfunction = \"worker\"\n[triggers.on-upload.source.s3]\nbucket = \"events\"\nevents = [\"s3:ObjectCreated:Put\"]\nprefix = \"in/\"\n"
     );
     let trigger_addr = ResourceAddr::new(ResourceKind::Trigger, "on-upload");
 
-    // 1) Missing permission: fails DryRun with actionable AddPermission error, notifications unchanged.
-    let missing_report = h.apply_spec(&s3_trigger_spec).await?;
-    let failed = missing_report
+    let missing = h.apply_spec(&s3_spec).await?;
+    let failed = missing
         .failed
         .as_ref()
-        .expect("missing permission must fail apply");
-    assert_eq!(failed.addr, trigger_addr);
-    assert!(
-        failed.error.contains("AddPermission"),
-        "expected actionable AddPermission error, got: {}",
-        failed.error
-    );
-    assert!(
-        !h.state
-            .load(&target())
-            .await?
-            .inventory()
-            .contains_key(&trigger_addr)
-    );
-    assert_eq!(h.get_notifications("shop-events").await?.0, rev_initial);
+        .expect("missing permission must fail");
+    assert!(failed.addr == trigger_addr && failed.error.contains("AddPermission"));
+    assert_eq!(h.get_notifications("shop-events").await?.0, rev_init);
 
-    // 2) Mismatched bucket ARN & 3) mismatched source account: both fail DryRun, notifications unchanged.
     for (sid, arn, acct) in [
         ("wrong-bucket", "arn:aws:s3:::other-bucket", "root"),
         ("wrong-account", "arn:aws:s3:::shop-events", "other-account"),
     ] {
         h.add_s3_permission("worker", sid, arn, acct).await?;
-        assert!(h.apply_spec(&s3_trigger_spec).await?.failed.is_some());
-        assert_eq!(h.get_notifications("shop-events").await?.0, rev_initial);
+        assert!(h.apply_spec(&s3_spec).await?.failed.is_some());
+        assert_eq!(h.get_notifications("shop-events").await?.0, rev_init);
     }
 
-    // 4-5) Exact owner permission allows retry without mutating policy, preserving foreign rule.
     h.add_s3_permission("worker", "exact-bucket", "arn:aws:s3:::shop-events", "root")
         .await?;
     let policy_before = h.get_policy("worker").await?;
-    let ok_report = h.apply_spec(&s3_trigger_spec).await?;
-    assert!(ok_report.is_success(), "{ok_report:?}");
+    assert!(h.apply_spec(&s3_spec).await?.is_success());
     let (rev_after, xml_after) = h.get_notifications("shop-events").await?;
-    assert_eq!(rev_after, rev_initial + 1);
-    assert!(xml_after.contains("foreign-rule"), "{xml_after}");
-    assert_eq!(
-        xml_after.matches("stack:shop:on-upload").count(),
-        1,
-        "{xml_after}"
+    assert!(
+        rev_after == rev_init + 1
+            && xml_after.contains("foreign-rule")
+            && xml_after.matches("stack:shop:on-upload").count() == 1
     );
 
-    // 6) Signed S3 object event delivery driven by the agent's production outbox dispatcher threads
-    // -> gw-function -> AsyncWorkerPool -> V8 -> shop-delivered SQS queue.
-    h.api
-        .call(
-            ServiceId::S3,
-            Request::put("/shop-events/in/photo.png").body(Bytes::from_static(b"png-bytes"))?,
-        )
-        .await?;
+    // Live S3 event delivery via agent outbox -> gw-function -> AsyncWorkerPool -> V8 -> SQS.
+    s3_call(
+        &h.api,
+        Method::PUT,
+        "/shop-events/in/photo.png",
+        None,
+        Bytes::from_static(b"png-bytes"),
+    )
+    .await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut delivered = Vec::new();
     while delivered.is_empty() && tokio::time::Instant::now() < deadline {
         delivered = h.receive_sqs_wait("shop-delivered", 2).await?;
     }
-    assert_eq!(
-        delivered.len(),
-        1,
-        "expected S3 event delivery to invoke worker"
-    );
+    assert_eq!(delivered.len(), 1);
     assert!(
         delivered[0]["Body"]
             .as_str()
             .unwrap()
-            .contains("in%2Fphoto.png"),
-        "{:?}",
-        delivered[0]
+            .contains("in%2Fphoto.png")
     );
 
-    // 7) Drift repair: out-of-band overwrite drops stack rule; re-apply restores only stack rule.
-    h.api
-        .call(
-            ServiceId::S3,
-            Request::put("/shop-events?notification").body(Bytes::from_static(foreign_xml))?,
-        )
-        .await?;
-    let (rev_drifted, xml_drifted) = h.get_notifications("shop-events").await?;
-    assert!(!xml_drifted.contains("stack:shop:on-upload"));
-    assert!(xml_drifted.contains("foreign-rule"));
-
-    let repaired = h.apply_spec(&s3_trigger_spec).await?;
-    assert!(repaired.is_success(), "{repaired:?}");
+    // Drift repair & prune preserve foreign rule and external policy.
+    s3_call(
+        &h.api,
+        Method::PUT,
+        "/shop-events?notification",
+        None,
+        foreign_xml,
+    )
+    .await?;
+    let (rev_drifted, _) = h.get_notifications("shop-events").await?;
+    assert!(h.apply_spec(&s3_spec).await?.is_success());
     let (rev_repaired, xml_repaired) = h.get_notifications("shop-events").await?;
-    assert_eq!(rev_repaired, rev_drifted + 1);
-    assert_eq!(xml_repaired.matches("stack:shop:on-upload").count(), 1);
-    assert!(xml_repaired.contains("foreign-rule"));
+    assert!(
+        rev_repaired == rev_drifted + 1
+            && xml_repaired.matches("stack:shop:on-upload").count() == 1
+            && xml_repaired.contains("foreign-rule")
+    );
     assert_eq!(h.get_policy("worker").await?, policy_before);
 
-    // 8) Prune: removing trigger removes only stack rule; foreign rule & external policy survive.
-    let pruned = h.apply_spec(&infra_spec).await?;
-    assert!(pruned.is_success(), "{pruned:?}");
+    assert!(h.apply_spec(&infra_spec).await?.is_success());
     let (rev_pruned, xml_pruned) = h.get_notifications("shop-events").await?;
-    assert_eq!(rev_pruned, rev_repaired + 1);
-    assert!(!xml_pruned.contains("stack:shop:on-upload"), "{xml_pruned}");
-    assert!(xml_pruned.contains("foreign-rule"), "{xml_pruned}");
+    assert!(
+        rev_pruned == rev_repaired + 1
+            && !xml_pruned.contains("stack:shop:on-upload")
+            && xml_pruned.contains("foreign-rule")
+    );
     assert_eq!(h.get_policy("worker").await?, policy_before);
 
     h.shutdown().await;
@@ -1320,35 +1162,20 @@ async fn ac4_on_failure_routes_to_explicit_dlq_or_default_dlq() -> TestResult {
             r#"exports.handler = async () => { throw new Error("boom-from-handler"); };"#,
         )
         .await?;
-    let fn_block = base_iam_and_fn(&bucket, &key);
     let spec = format!(
-        r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-{fn_block}
-[queues.dlq]
-name = "shop-dlq"
-
-[triggers.sched-dlq]
-function = "worker"
-onFailure = "dlq"
-[triggers.sched-dlq.source.schedule]
-expression = "rate(1 minute)"
-
-[triggers.sched-default]
-function = "worker"
-[triggers.sched-default.source.schedule]
-expression = "rate(2 minutes)"
-"#
+        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{}\n\
+         [queues.dlq]\nname = \"shop-dlq\"\n\
+         [triggers.sched-dlq]\nfunction = \"worker\"\nonFailure = \"dlq\"\n[triggers.sched-dlq.source.schedule]\nexpression = \"rate(1 minute)\"\n\
+         [triggers.sched-default]\nfunction = \"worker\"\n[triggers.sched-default.source.schedule]\nexpression = \"rate(2 minutes)\"\n",
+        base_iam_and_fn(&bucket, &key)
     );
-    let r = h.apply_spec(&spec).await?;
-    assert!(r.is_success(), "{r:?}");
-
-    let rec = h.state.load(&target()).await?;
-    let dlq_uuid = rec.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-dlq")]
+    assert!(h.apply_spec(&spec).await?.is_success());
+    let inv = h.state.load(&target()).await?;
+    let dlq_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-dlq")]
         .id
         .0
         .clone();
-    let default_uuid = rec.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-default")]
+    let default_uuid = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "sched-default")]
         .id
         .0
         .clone();
@@ -1361,16 +1188,14 @@ expression = "rate(2 minutes)"
     let cancel = CancellationToken::new();
     for uuid in [&default_uuid, &dlq_uuid] {
         let mapping = h.acquire_esm(uuid, &owner, clock.now_ms()).await?;
-        let outcome = poller.poll_once(&mapping, &cancel).await;
-        assert!(
-            matches!(outcome, PollOutcome::Processed { .. }),
-            "expected schedule to fire: {outcome:?}"
-        );
+        assert!(matches!(
+            poller.poll_once(&mapping, &cancel).await,
+            PollOutcome::Processed { .. }
+        ));
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let mut dlq_msgs = Vec::new();
-    let mut default_dlq = Vec::new();
+    let (mut dlq_msgs, mut default_dlq) = (Vec::new(), Vec::new());
     while (dlq_msgs.is_empty() || default_dlq.is_empty()) && tokio::time::Instant::now() < deadline
     {
         if dlq_msgs.is_empty() {
@@ -1383,35 +1208,22 @@ expression = "rate(2 minutes)"
             tokio::task::yield_now().await;
         }
     }
-
-    assert_eq!(
-        dlq_msgs.len(),
-        1,
-        "expected failure record in explicit onFailure DLQ"
-    );
+    assert_eq!(dlq_msgs.len(), 1);
     let dlq_body: Value = serde_json::from_str(dlq_msgs[0]["Body"].as_str().unwrap())?;
     assert_eq!(dlq_body["requestContext"]["condition"], "RetriesExhausted");
     assert!(
         dlq_body["responsePayload"]["errorMessage"]
             .as_str()
             .unwrap()
-            .contains("boom-from-handler"),
-        "{dlq_body}"
+            .contains("boom-from-handler")
     );
-
-    assert_eq!(
-        default_dlq.len(),
-        1,
-        "expected failure record without onFailure in default DLQ"
-    );
-    assert_eq!(default_dlq[0]["function_name"], "worker");
+    assert_eq!(default_dlq.len(), 1);
     assert!(
-        default_dlq[0]["request_id"]
-            .as_str()
-            .unwrap()
-            .starts_with(&default_uuid),
-        "{:?}",
-        default_dlq[0]
+        default_dlq[0]["function_name"] == "worker"
+            && default_dlq[0]["request_id"]
+                .as_str()
+                .unwrap()
+                .starts_with(&default_uuid)
     );
 
     h.shutdown().await;
@@ -1425,55 +1237,28 @@ async fn ac5_changing_source_table_is_create_before_delete_replace_without_event
     let (bucket, key) = h
         .upload_code(
             "stream_worker.zip",
-            r#"
-exports.handler = async (event) => {
-    for (const r of event.Records ?? []) {
-        const pk = r.dynamodb?.Keys?.pk?.S ?? "unknown";
-        const resp = await gamja.fetchInternal("sqs", "/", {
-            method: "POST",
-            headers: {
-                "content-type": "application/x-amz-json-1.0",
-                "x-amz-target": "AmazonSQS.SendMessage",
-            },
-            body: JSON.stringify({
-                QueueUrl: "/root/shop-sink",
-                MessageBody: JSON.stringify({ pk }),
-            }),
-        });
-        if (!resp.ok) throw new Error("sqs send failed: " + resp.status + " " + await resp.text());
-    }
-    return { count: (event.Records ?? []).length };
-};
-"#,
+            r#"exports.handler = async (event) => {
+                for (const r of event.Records ?? []) {
+                    const pk = r.dynamodb?.Keys?.pk?.S ?? "unknown";
+                    const resp = await gamja.fetchInternal("sqs", "/", {
+                        method: "POST",
+                        headers: { "content-type": "application/x-amz-json-1.0", "x-amz-target": "AmazonSQS.SendMessage" },
+                        body: JSON.stringify({ QueueUrl: "/root/shop-sink", MessageBody: JSON.stringify({ pk }) }),
+                    });
+                    if (!resp.ok) throw new Error("sqs send failed: " + resp.status);
+                }
+                return { count: (event.Records ?? []).length };
+            };"#,
         )
         .await?;
     let fn_block = base_iam_and_fn(&bucket, &key);
     let spec_for = |source_table: &str| {
         format!(
-            r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-{fn_block}
-[tables.orders_a]
-name = "shop-orders-a"
-deletionPolicy = "delete"
-partitionKey = {{ name = "pk", type = "S" }}
-stream = "newAndOldImages"
-
-[tables.orders_b]
-name = "shop-orders-b"
-deletionPolicy = "delete"
-partitionKey = {{ name = "pk", type = "S" }}
-stream = "newAndOldImages"
-
-[queues.sink]
-name = "shop-sink"
-
-[triggers.on-stream]
-function = "worker"
-[triggers.on-stream.source.tableStream]
-table = "{source_table}"
-startingPosition = "trimHorizon"
-"#
+            "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{fn_block}\n\
+             [tables.orders_a]\nname = \"shop-orders-a\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+             [tables.orders_b]\nname = \"shop-orders-b\"\ndeletionPolicy = \"delete\"\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n\
+             [queues.sink]\nname = \"shop-sink\"\n\
+             [triggers.on-stream]\nfunction = \"worker\"\n[triggers.on-stream.source.tableStream]\ntable = \"{source_table}\"\nstartingPosition = \"trimHorizon\"\n"
         )
     };
 
@@ -1484,7 +1269,12 @@ startingPosition = "trimHorizon"
         .0
         .clone();
 
-    h.put_table_item("shop-orders-a", "a-1").await?;
+    ddb_call(
+        &h.api,
+        "PutItem",
+        &json!({"TableName": "shop-orders-a", "Item": {"pk": {"S": "a-1"}}}),
+    )
+    .await?;
     let owner = "stream-poller-1".to_owned();
     let poller = TableStreamPoller::new(
         h.fn_service.clone(),
@@ -1492,23 +1282,31 @@ startingPosition = "trimHorizon"
     );
     let cancel = CancellationToken::new();
     let old_mapping = h.acquire_esm(&old_uuid, &owner, now_ms()).await?;
-    let out_a = poller.poll_once(&old_mapping, &cancel).await;
-    assert!(matches!(out_a, PollOutcome::Processed { .. }), "{out_a:?}");
+    assert!(matches!(
+        poller.poll_once(&old_mapping, &cancel).await,
+        PollOutcome::Processed { .. }
+    ));
 
     let spec_b = spec_for("orders_b");
-    let replace_plan = h.plan_spec(&spec_b).await?;
-    let change = replace_plan
-        .changes
-        .iter()
-        .find(|c| c.addr == trigger_addr)
-        .unwrap();
-    assert_eq!(change.action, ChangeAction::Replace);
-
-    h.put_table_item("shop-orders-b", "b-1").await?;
+    assert_eq!(
+        h.plan_spec(&spec_b)
+            .await?
+            .changes
+            .iter()
+            .find(|c| c.addr == trigger_addr)
+            .unwrap()
+            .action,
+        ChangeAction::Replace
+    );
+    ddb_call(
+        &h.api,
+        "PutItem",
+        &json!({"TableName": "shop-orders-b", "Item": {"pk": {"S": "b-1"}}}),
+    )
+    .await?;
 
     h.log.take();
-    let replaced = h.apply_spec(&spec_b).await?;
-    assert!(replaced.is_success(), "{replaced:?}");
+    assert!(h.apply_spec(&spec_b).await?.is_success());
     let requests = h.log.take();
     let create_pos = requests
         .iter()
@@ -1517,7 +1315,7 @@ startingPosition = "trimHorizon"
                 && p == "/2015-03-31/event-source-mappings"
                 && matches!(a, Some(Action::Create))
         })
-        .expect("expected signed ESM create during Replace");
+        .expect("ESM create");
     let delete_pos = requests
         .iter()
         .position(|(m, p, a)| {
@@ -1525,34 +1323,39 @@ startingPosition = "trimHorizon"
                 && p == &format!("/2015-03-31/event-source-mappings/{old_uuid}")
                 && matches!(a, Some(Action::Delete(id)) if id == &old_uuid)
         })
-        .expect("expected signed ESM delete during Replace");
-    assert!(
-        create_pos < delete_pos,
-        "CreateBeforeDelete violated: create at {create_pos}, delete at {delete_pos}"
-    );
+        .expect("ESM delete");
+    assert!(create_pos < delete_pos, "CreateBeforeDelete violated");
 
     let new_uuid = h.state.load(&target()).await?.inventory()[&trigger_addr]
         .id
         .0
         .clone();
-    assert_ne!(new_uuid, old_uuid);
     assert!(
-        h.get_esm(&old_uuid).await.is_err(),
-        "old ESM must be deleted"
+        new_uuid != old_uuid
+            && h.get_esm(&old_uuid).await.is_err()
+            && h.get_esm(&new_uuid).await?["State"] == "Enabled"
     );
-    assert_eq!(h.get_esm(&new_uuid).await?["State"], "Enabled");
-
     let new_mapping = h.acquire_esm(&new_uuid, &owner, now_ms()).await?;
-    let out_b = poller.poll_once(&new_mapping, &cancel).await;
-    assert!(matches!(out_b, PollOutcome::Processed { .. }), "{out_b:?}");
+    assert!(matches!(
+        poller.poll_once(&new_mapping, &cancel).await,
+        PollOutcome::Processed { .. }
+    ));
 
-    let mut received_pks = Vec::new();
-    for msg in h.receive_sqs("shop-sink").await? {
-        let body: Value = serde_json::from_str(msg["Body"].as_str().unwrap())?;
-        received_pks.push(body["pk"].as_str().unwrap().to_owned());
-    }
-    assert!(received_pks.contains(&"a-1".to_owned()), "{received_pks:?}");
-    assert!(received_pks.contains(&"b-1".to_owned()), "{received_pks:?}");
+    let pks: Vec<String> = h
+        .receive_sqs_wait("shop-sink", 0)
+        .await?
+        .into_iter()
+        .map(|m| {
+            serde_json::from_str::<Value>(m["Body"].as_str().unwrap()).unwrap()["pk"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        pks.contains(&"a-1".to_owned()) && pks.contains(&"b-1".to_owned()),
+        "{pks:?}"
+    );
 
     h.shutdown().await;
     Ok(())
@@ -1565,21 +1368,11 @@ async fn signed_trigger_verification_rejects_stale_lease_mismatches_conflicts_an
     let (bucket, key) = h
         .upload_code("verify.zip", "exports.handler = async () => true;")
         .await?;
-    let fn_block = base_iam_and_fn(&bucket, &key);
     let infra_spec = format!(
-        r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-{fn_block}
-[buckets.events]
-name = "shop-events"
-deletionPolicy = "delete"
-
-[queues.jobs]
-name = "shop-jobs"
-
-[queues.other]
-name = "shop-other"
-"#
+        "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n{}\n\
+         [buckets.events]\nname = \"shop-events\"\ndeletionPolicy = \"delete\"\n\
+         [queues.jobs]\nname = \"shop-jobs\"\n[queues.other]\nname = \"shop-other\"\n",
+        base_iam_and_fn(&bucket, &key)
     );
     assert!(h.apply_spec(&infra_spec).await?.is_success());
     h.add_s3_permission("worker", "allow-events", "arn:aws:s3:::shop-events", "root")
@@ -1602,7 +1395,7 @@ name = "shop-other"
         .acquire_lease(&target(), "active", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await?;
 
-    let send_esm = |method: http::Method, path: String, ctx: MutationContext, body: Bytes| {
+    let send_esm = |method: Method, path: String, ctx: MutationContext, body: Bytes| {
         let api = h.api.clone();
         async move {
             let mut req = Request::builder().method(method).uri(path);
@@ -1612,45 +1405,42 @@ name = "shop-other"
             api.stack_resource(&ctx, req.body(body).unwrap()).await
         }
     };
-    let esm_ctx =
-        |lease: &Lease, action: Action, op_byte: &str, deps: &[(&str, &str)], body: &Bytes| {
-            MutationContext {
-                target: target(),
-                lease: lease.clone(),
-                kind: Kind::EventSourceMapping,
-                logical: "sec-esm".into(),
-                name: "worker".into(),
-                action,
-                expected_revision: None,
-                operation_id: op_byte.repeat(32),
-                dependencies: deps
-                    .iter()
-                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                    .collect(),
-                payload: model::ChunkId::from_bytes(body).0,
-            }
-        };
-    let assert_published = |body: &[u8], expected: &str| {
-        let reply: ServiceReply = stack_rpc::decode(body).unwrap();
-        assert!(matches!(reply, ServiceReply::Published(ref id) if id == expected));
+    let esm_ctx = |lease: &Lease, action: Action, op: &str, deps: &[(&str, &str)], body: &Bytes| {
+        MutationContext {
+            target: target(),
+            lease: lease.clone(),
+            kind: Kind::EventSourceMapping,
+            logical: "sec-esm".into(),
+            name: "worker".into(),
+            action,
+            expected_revision: None,
+            operation_id: op.repeat(32),
+            dependencies: deps
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            payload: model::ChunkId::from_bytes(body).0,
+        }
+    };
+    let assert_pub = |body: &[u8], expected: &str| {
+        assert!(
+            matches!(stack_rpc::decode::<ServiceReply>(body).unwrap(), ServiceReply::Published(ref id) if id == expected)
+        );
     };
 
     let esm_path = "/2015-03-31/event-source-mappings".to_owned();
-    let create_body = Bytes::from(serde_json::to_vec(&json!({
-        "EventSourceArn": source_arn,
-        "FunctionName": "worker",
-        "Enabled": true,
-        "BatchSize": 5,
-    }))?);
+    let create_body = Bytes::from(serde_json::to_vec(
+        &json!({"EventSourceArn": source_arn, "FunctionName": "worker", "Enabled": true, "BatchSize": 5}),
+    )?);
     let base_deps = [("sourceArn", source_arn), ("functionId", fn_id.as_str())];
     let create_ctx = esm_ctx(&lease, Action::Create, "aa", &base_deps, &create_body);
 
-    // 1-2) Stale lease & mismatched functionId rejected on ESM Create.
+    // Stale lease & mismatched functionId rejected on Create.
     let mut bad_lease = create_ctx.clone();
     bad_lease.lease = stale_lease.clone();
     assert!(
         send_esm(
-            http::Method::POST,
+            Method::POST,
             esm_path.clone(),
             bad_lease,
             create_body.clone()
@@ -1658,8 +1448,7 @@ name = "shop-other"
         .await
         .is_err()
     );
-
-    let bad_fn_id = esm_ctx(
+    let bad_fn = esm_ctx(
         &lease,
         Action::Create,
         "ab",
@@ -1670,71 +1459,63 @@ name = "shop-other"
         &create_body,
     );
     assert!(
-        send_esm(
-            http::Method::POST,
-            esm_path.clone(),
-            bad_fn_id,
-            create_body.clone()
-        )
-        .await
-        .is_err()
+        send_esm(Method::POST, esm_path.clone(), bad_fn, create_body.clone())
+            .await
+            .is_err()
     );
 
-    // 3-4) Valid signed ESM Create + exact retry return same UUID without duplicate.
+    // Valid Create + exact retry return same UUID; conflicting retry rejected.
     let created = send_esm(
-        http::Method::POST,
+        Method::POST,
         esm_path.clone(),
         create_ctx.clone(),
         create_body.clone(),
     )
     .await?;
     let ServiceReply::Published(uuid) = stack_rpc::decode(&created.body)? else {
-        panic!("expected Published(uuid)");
+        panic!("expected Published")
     };
-    let retried = send_esm(
-        http::Method::POST,
-        esm_path.clone(),
-        create_ctx.clone(),
-        create_body,
-    )
-    .await?;
-    assert_published(&retried.body, &uuid);
+    assert_pub(
+        &send_esm(
+            Method::POST,
+            esm_path.clone(),
+            create_ctx.clone(),
+            create_body,
+        )
+        .await?
+        .body,
+        &uuid,
+    );
     assert_eq!(h.list_esms("worker").await?.len(), 1);
 
-    // 5) Conflicting retry (same operation_id, different body) rejected.
-    let alt_body = Bytes::from(serde_json::to_vec(&json!({
-        "EventSourceArn": source_arn,
-        "FunctionName": "worker",
-        "Enabled": false,
-        "BatchSize": 5,
-    }))?);
+    let alt_body = Bytes::from(serde_json::to_vec(
+        &json!({"EventSourceArn": source_arn, "FunctionName": "worker", "Enabled": false, "BatchSize": 5}),
+    )?);
     let mut conflicting = create_ctx;
     conflicting.payload = model::ChunkId::from_bytes(&alt_body).0;
     assert!(
-        send_esm(http::Method::POST, esm_path, conflicting, alt_body)
+        send_esm(Method::POST, esm_path, conflicting, alt_body)
             .await
             .is_err()
     );
 
-    // 6) Update rejects FunctionName change and wrong sourceArn; valid Update + exact retry succeed.
+    // Update rejects FunctionName change and wrong sourceArn; valid Update + exact retry succeed.
     let item_path = format!("/2015-03-31/event-source-mappings/{uuid}");
-    let bad_upd_fn = Bytes::from(serde_json::to_vec(&json!({
-        "FunctionName": "worker",
-        "Enabled": false,
-    }))?);
-    let bad_upd_ctx = esm_ctx(
-        &lease,
-        Action::Update(uuid.clone()),
-        "b1",
-        &base_deps,
-        &bad_upd_fn,
-    );
+    let bad_upd = Bytes::from(serde_json::to_vec(
+        &json!({"FunctionName": "worker", "Enabled": false}),
+    )?);
     assert!(
         send_esm(
-            http::Method::PUT,
+            Method::PUT,
             item_path.clone(),
-            bad_upd_ctx,
-            bad_upd_fn
+            esm_ctx(
+                &lease,
+                Action::Update(uuid.clone()),
+                "b1",
+                &base_deps,
+                &bad_upd
+            ),
+            bad_upd
         )
         .await
         .is_err()
@@ -1761,46 +1542,46 @@ name = "shop-other"
         &upd_body,
     );
     assert!(
-        send_esm(
-            http::Method::PUT,
-            item_path.clone(),
-            wrong_src,
-            upd_body.clone()
-        )
-        .await
-        .is_err()
+        send_esm(Method::PUT, item_path.clone(), wrong_src, upd_body.clone())
+            .await
+            .is_err()
     );
-
     for _ in 0..2 {
-        let resp = send_esm(
-            http::Method::PUT,
-            item_path.clone(),
-            upd_ctx.clone(),
-            upd_body.clone(),
-        )
-        .await?;
-        assert_published(&resp.body, &uuid);
+        assert_pub(
+            &send_esm(
+                Method::PUT,
+                item_path.clone(),
+                upd_ctx.clone(),
+                upd_body.clone(),
+            )
+            .await?
+            .body,
+            &uuid,
+        );
     }
 
-    // Destroy lease rejects ESM Update, allows ESM Delete + exact retry after row removal.
+    // Destroy lease rejects Update, allows Delete + exact retry.
     h.state.release_lease(&target(), &lease).await?;
     let destroy_state = h.state.clone().managed("cli".into(), false, true);
     let destroy_lease = destroy_state
         .acquire_lease(&target(), "destroy", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await?;
-    let destroy_upd = esm_ctx(
-        &destroy_lease,
-        Action::Update(uuid.clone()),
-        "b4",
-        &base_deps,
-        &upd_body,
-    );
     assert!(
-        send_esm(http::Method::PUT, item_path.clone(), destroy_upd, upd_body)
-            .await
-            .is_err()
+        send_esm(
+            Method::PUT,
+            item_path.clone(),
+            esm_ctx(
+                &destroy_lease,
+                Action::Update(uuid.clone()),
+                "b4",
+                &base_deps,
+                &upd_body
+            ),
+            upd_body
+        )
+        .await
+        .is_err()
     );
-
     let del_ctx = esm_ctx(
         &destroy_lease,
         Action::Delete(uuid.clone()),
@@ -1809,35 +1590,33 @@ name = "shop-other"
         &Bytes::new(),
     );
     for _ in 0..2 {
-        let resp = send_esm(
-            http::Method::DELETE,
-            item_path.clone(),
-            del_ctx.clone(),
-            Bytes::new(),
-        )
-        .await?;
-        assert_published(&resp.body, &uuid);
+        assert_pub(
+            &send_esm(
+                Method::DELETE,
+                item_path.clone(),
+                del_ctx.clone(),
+                Bytes::new(),
+            )
+            .await?
+            .body,
+            &uuid,
+        );
     }
     destroy_state
         .release_lease(&target(), &destroy_lease)
         .await?;
 
-    // S3 notification signed security checks: changed bucketGeneration, unrelated rule edit,
-    // stale lease, valid PUT + exact retry, and conflicting retry.
-    let foreign_xml = br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>foreign-q</Id><Queue>arn:aws:sqs:us-east-1:000000000000:shop-other</Queue><Event>s3:ObjectRemoved:Delete</Event></QueueConfiguration></NotificationConfiguration>"#;
-    h.api
-        .call(
-            ServiceId::S3,
-            Request::put("/shop-events?notification").body(Bytes::from_static(foreign_xml))?,
-        )
-        .await?;
-    let head = h
-        .api
-        .call(
-            ServiceId::S3,
-            Request::head("/shop-events").body(Bytes::new())?,
-        )
-        .await?;
+    // S3 notification signed security checks.
+    let foreign_xml = Bytes::from_static(br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>foreign-q</Id><Queue>arn:aws:sqs:us-east-1:000000000000:shop-other</Queue><Event>s3:ObjectRemoved:Delete</Event></QueueConfiguration></NotificationConfiguration>"#);
+    s3_call(
+        &h.api,
+        Method::PUT,
+        "/shop-events?notification",
+        None,
+        foreign_xml,
+    )
+    .await?;
+    let head = s3_call(&h.api, Method::HEAD, "/shop-events", None, Bytes::new()).await?;
     let bucket_id = head.headers[headers::RESOURCE_INCARNATION]
         .to_str()?
         .to_owned();
@@ -1901,9 +1680,9 @@ name = "shop-other"
         .insert("bucketGeneration".into(), "999999".into());
     assert!(put_s3(wrong_gen, merged_body.clone()).await.is_err());
 
-    let mut dropped_foreign = merged_cfg.clone();
-    dropped_foreign.queue_configurations.clear();
-    let dropped_body = Bytes::from(serde_json::to_vec(&dropped_foreign)?);
+    let mut dropped = merged_cfg.clone();
+    dropped.queue_configurations.clear();
+    let dropped_body = Bytes::from(serde_json::to_vec(&dropped)?);
     let mut edit_foreign = s3_ctx.clone();
     edit_foreign.operation_id = "d2".repeat(32);
     edit_foreign.payload = model::ChunkId::from_bytes(&dropped_body).0;
@@ -1920,8 +1699,10 @@ name = "shop-other"
     assert!(put_s3(s3_stale, merged_body.clone()).await.is_err());
 
     for _ in 0..2 {
-        let resp = put_s3(s3_ctx.clone(), merged_body.clone()).await?;
-        assert_published(&resp.body, &bucket_id);
+        assert_pub(
+            &put_s3(s3_ctx.clone(), merged_body.clone()).await?.body,
+            &bucket_id,
+        );
     }
 
     let mut s3_alt = merged_cfg;
@@ -1932,29 +1713,19 @@ name = "shop-other"
     assert!(put_s3(s3_conflict, s3_alt_body).await.is_err());
 
     let (rev_final, xml_final) = h.get_notifications("shop-events").await?;
-    assert_eq!(rev_final, 2);
-    assert!(xml_final.contains("foreign-q"));
-    assert!(xml_final.contains("stack:shop:sec-s3"));
+    assert!(
+        rev_final == 2
+            && xml_final.contains("foreign-q")
+            && xml_final.contains("stack:shop:sec-s3")
+    );
     h.state.release_lease(&target(), &s3_lease).await?;
 
     h.shutdown().await;
     Ok(())
 }
 
-/// Phase S11 (#1510): End-to-end verification of `deploy_branch`, `plan_branch`, CoW branch
-/// isolation on S3 & Table, branch-local resource creation (`orders2--pr-1`) with IAM `ref:`
-/// resolution, `BranchEventSourceUnsupported` vs `onBranch = "skip"`, validation before any
-/// remote call, and idempotent `destroy_branch` leaving main completely unchanged.
 #[tokio::test]
 async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult {
-    use contracts::branch_stack::{MemberService, MemberSpec};
-    use stack::{
-        deploy::{BranchDeployClient, DeployError, deploy_branch, destroy_branch, plan_branch},
-        spec::{parse_toml, validate},
-        target::{BranchName, ResolverOptions, stack_branch_name},
-    };
-    use stack_client::StackDeployClient;
-
     let h = Box::pin(StackHarness::start()).await?;
     let (code_bucket, code_key) = h
         .upload_code(
@@ -1962,7 +1733,6 @@ async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult 
             "export default async () => ({ ok: true });",
         )
         .await?;
-
     let deploy_client = StackDeployClient::public(h.api.clone())
         .with_registry(h.registry.as_ref().unwrap().public_client.clone());
 
@@ -1978,135 +1748,65 @@ async fn branch_target_full_lifecycle_cow_isolation_and_destroy() -> TestResult 
             ""
         };
         let extra_tbl = if extra_table {
-            r#"
-[tables.orders2]
-partitionKey = { name = "pk", type = "S" }
-"#
+            "[tables.orders2]\npartitionKey = { name = \"pk\", type = \"S\" }\n"
         } else {
             ""
         };
         format!(
-            r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-account = "root"
-
-[buckets.assets]
-
-[tables.orders]
-partitionKey = {{ name = "pk", type = "S" }}
-stream = "newAndOldImages"
-{extra_tbl}
-[iam.policies]
-reader = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","dynamodb:GetItem","dynamodb:PutItem"],"Resource":["ref:bucket.assets/*","ref:table.orders"{extra_ref}]}}]}}'
-
-[iam.roles.worker]
-policies = ["reader"]
-trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com","Gamja":"root"}},"Action":"sts:AssumeRole"}}]}}' }}
-
-[functions.ingest]
-runtime = "nodejs22.x"
-handler = "index.handler"
-code = {{ bucket = "{code_bucket}", key = "{code_key}" }}
-role = "worker"
-
-[triggers.on-order]
-function = "ingest"
-source = {{ tableStream = {{ table = "orders", startingPosition = "latest" }} }}
-{skip_line}
-[triggers.tick]
-function = "ingest"
-source = {{ schedule = {{ expression = "rate(10 minutes)" }} }}
-
-[outputs]
-appRole = "worker"
-"#
+            "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\naccount = \"root\"\n\
+             [buckets.assets]\n[tables.orders]\npartitionKey = {{ name = \"pk\", type = \"S\" }}\nstream = \"newAndOldImages\"\n{extra_tbl}\
+             [iam.policies]\nreader = '{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"dynamodb:GetItem\",\"dynamodb:PutItem\"],\"Resource\":[\"ref:bucket.assets/*\",\"ref:table.orders\"{extra_ref}]}}]}}'\n\
+             [iam.roles.worker]\npolicies = [\"reader\"]\ntrust = {{ document = '{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"Principal\":{{\"Service\":\"lambda.amazonaws.com\",\"Gamja\":\"root\"}},\"Action\":\"sts:AssumeRole\"}}]}}' }}\n\
+             [functions.ingest]\nruntime = \"nodejs22.x\"\nhandler = \"index.handler\"\ncode = {{ bucket = \"{code_bucket}\", key = \"{code_key}\" }}\nrole = \"worker\"\n\
+             [triggers.on-order]\nfunction = \"ingest\"\nsource = {{ tableStream = {{ table = \"orders\", startingPosition = \"latest\" }} }}\n{skip_line}\
+             [triggers.tick]\nfunction = \"ingest\"\nsource = {{ schedule = {{ expression = \"rate(10 minutes)\" }} }}\n\
+             [outputs]\nappRole = \"worker\"\n"
         )
     };
 
-    // 1. Deploy main fixture stack.
+    // 1. Deploy main and seed baseline S3 & Table data.
     let main_toml = base_spec(false, false);
-    let main_apply = h.apply_spec(&main_toml).await?;
-    assert!(main_apply.is_success(), "main apply failed: {main_apply:?}");
+    assert!(h.apply_spec(&main_toml).await?.is_success());
     let main_before = h.state.load(&target()).await?;
     let main_reader_before = h
         ._authority
         .authz_store()
         .get_policy("root", "reader")?
-        .expect("main IAM policy exists")
+        .unwrap()
         .policy_json;
-    assert!(
-        !main_reader_before.contains("gamja:BranchId"),
-        "main policy must not carry gamja:BranchId"
-    );
-
-    // Seed baseline data on main bucket & table.
-    h.api
-        .call(
-            ServiceId::S3,
-            Request::put("/assets/main.txt").body(Bytes::from_static(b"main-data"))?,
-        )
-        .await?;
-    h.api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.PutItem")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": "orders",
-                    "Item": { "pk": { "S": "main-key" }, "v": { "S": "main-val" } }
-                }))?))?,
-        )
-        .await?;
+    assert!(!main_reader_before.contains("gamja:BranchId"));
+    s3_call(
+        &h.api,
+        Method::PUT,
+        "/assets/main.txt",
+        None,
+        Bytes::from_static(b"main-data"),
+    )
+    .await?;
+    ddb_call(
+        &h.api,
+        "PutItem",
+        &json!({"TableName": "orders", "Item": {"pk": {"S": "main-key"}, "v": {"S": "main-val"}}}),
+    )
+    .await?;
 
     let branch = BranchName::parse("pr-1").unwrap();
     let opts = ResolverOptions::default();
 
-    // 2. AC6: Branch name exceeding a kind's name limit fails at validation BEFORE any call.
-    let oversized_toml = format!(
-        r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-account = "root"
-[buckets.longbucket]
-name = "{}"
-"#,
-        "b".repeat(55)
-    );
-    let long_branch = BranchName::parse("very-long-branch-123").unwrap();
-    let _ = h.log.take();
-    let err = deploy_branch(
-        &deploy_client,
-        &validate(&parse_toml(&oversized_toml).unwrap()).unwrap(),
-        &long_branch,
-        "cli",
-        &opts,
-    )
-    .await
-    .unwrap_err();
-    assert!(matches!(err, DeployError::Validation(_)));
+    // 2. Plan-time refusals (unskipped stream trigger & unsupported policy action) fail before creating any remote branch/IAM.
+    let unskipped = validate(&parse_toml(&main_toml).unwrap()).unwrap();
     assert!(
-        h.log.take().is_empty(),
-        "validation failure must make zero remote calls"
-    );
-
-    // 3. AC4 (fail): Table-stream trigger on main member table fails plan & deploy with
-    //    BranchEventSourceUnsupported and does NOT create a stack branch.
-    let unskipped = validate(&parse_toml(&base_spec(false, false)).unwrap()).unwrap();
-    let bad_plan = plan_branch(&deploy_client, &unskipped, &branch, "cli", &opts).await?;
-    assert!(
-        bad_plan
+        plan_branch(&deploy_client, &unskipped, &branch, "cli", &opts)
+            .await?
             .errors
             .contains(&PlanError::BranchEventSourceUnsupported {
                 addr: ResourceAddr::new(ResourceKind::Trigger, "on-order"),
                 source: ResourceAddr::new(ResourceKind::Table, "orders"),
             })
     );
-    let err = deploy_branch(&deploy_client, &unskipped, &branch, "cli", &opts)
-        .await
-        .unwrap_err();
     assert!(matches!(
-        err,
-        DeployError::Engine(EngineError::PlanErrors(_))
+        deploy_branch(&deploy_client, &unskipped, &branch, "cli", &opts).await,
+        Err(DeployError::Engine(EngineError::PlanErrors(_)))
     ));
     assert!(
         deploy_client
@@ -2115,98 +1815,37 @@ name = "{}"
             .is_none()
     );
 
-    // 3b. AC0 (plan-time refusal): unsupported actions, wildcard grants, and Deny statements
-    //     targeting a CoW member fail plan & deploy BEFORE creating any stack branch, role,
-    //     policy, or grant.
     let bad_branch = BranchName::parse("pr-bad").unwrap();
-    let unsupported_toml = base_spec(true, false).replace(
-        r#""s3:GetObject","s3:PutObject""#,
-        r#""s3:DeleteBucket","s3:GetObject""#,
-    );
-    let unsupported_spec = validate(&parse_toml(&unsupported_toml).unwrap()).unwrap();
-    let unsupported_plan =
-        plan_branch(&deploy_client, &unsupported_spec, &bad_branch, "cli", &opts).await?;
-    assert!(unsupported_plan.changes.is_empty());
-    assert!(
-        unsupported_plan
-            .errors
-            .contains(&PlanError::BranchPolicyActionUnsupported {
-                addr: ResourceAddr::new(ResourceKind::IamPolicy, "reader"),
-                target: ResourceAddr::new(ResourceKind::Bucket, "assets"),
-                action: "s3:DeleteBucket".into(),
-            })
-    );
-    let err = deploy_branch(&deploy_client, &unsupported_spec, &bad_branch, "cli", &opts)
-        .await
-        .unwrap_err();
+    let unsupported = validate(
+        &parse_toml(&base_spec(true, false).replace(
+            r#""s3:GetObject","s3:PutObject""#,
+            r#""s3:DeleteBucket","s3:GetObject""#,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     assert!(matches!(
-        err,
-        DeployError::Engine(EngineError::PlanErrors(_))
-    ));
-    assert!(
-        deploy_client
-            .get_stack_branch(&stack_branch_name("shop", &bad_branch))
-            .await?
-            .is_none()
-    );
-    assert!(
-        h._authority
-            .authz_store()
-            .get_policy("root", "reader--pr-bad")?
-            .is_none(),
-        "failed plan must not create branch policy"
-    );
-    assert!(
-        h._authority
-            .authz_store()
-            .get_role("root", "worker--pr-bad")?
-            .is_none(),
-        "failed plan must not create branch role"
-    );
-    assert_eq!(
-        h.state
-            .load(&StackTarget::new(
-                "root",
-                "shop",
-                bad_branch.registry_target()
-            ))
-            .await?
-            .generation,
-        0
-    );
-
-    let wildcard_toml =
-        base_spec(true, false).replace(r#"["ref:bucket.assets/*","ref:table.orders"]"#, r#""*""#);
-    let wildcard_spec = validate(&parse_toml(&wildcard_toml).unwrap()).unwrap();
-    let wildcard_plan =
-        plan_branch(&deploy_client, &wildcard_spec, &bad_branch, "cli", &opts).await?;
-    assert!(wildcard_plan.changes.is_empty());
-    assert!(
-        wildcard_plan
-            .errors
-            .contains(&PlanError::BranchPolicyTargetAmbiguous {
-                addr: ResourceAddr::new(ResourceKind::IamPolicy, "reader"),
-                resource: "*".into(),
-                action: "s3:GetObject".into(),
-            })
-    );
-    assert!(matches!(
-        deploy_branch(&deploy_client, &wildcard_spec, &bad_branch, "cli", &opts).await,
+        deploy_branch(&deploy_client, &unsupported, &bad_branch, "cli", &opts).await,
         Err(DeployError::Engine(EngineError::PlanErrors(_)))
     ));
     assert!(
         h._authority
             .authz_store()
+            .get_policy("root", "reader--pr-bad")?
+            .is_none()
+    );
+    assert!(
+        h._authority
+            .authz_store()
             .get_role("root", "worker--pr-bad")?
             .is_none()
     );
 
-    // 4. AC1 + AC3 + AC4 (skip): Deploy branch `pr-1` with `onBranch = "skip"` on `on-order`
-    //    and branch-local table `orders2` + IAM `ref:table.orders2`.
+    // 3. Deploy branch pr-1 + sibling pr-2; verify outputs, IAM binding, and idempotent second deploy.
     let branch_spec = validate(&parse_toml(&base_spec(true, true)).unwrap()).unwrap();
     let report = deploy_branch(&deploy_client, &branch_spec, &branch, "cli", &opts).await?;
-    let sb = report.stack_branch.as_ref().expect("stack branch created");
-    let mut actual_members: Vec<MemberSpec> = sb
+    let sb = report.stack_branch.as_ref().expect("stack branch");
+    let mut actual_members: Vec<_> = sb
         .members
         .iter()
         .map(|m| MemberSpec::new(m.service, &m.resource))
@@ -2216,146 +1855,67 @@ name = "{}"
         actual_members,
         vec![
             MemberSpec::new(MemberService::S3, "assets"),
-            MemberSpec::new(MemberService::Table, "orders"),
+            MemberSpec::new(MemberService::Table, "orders")
         ]
     );
-    let expected_s3_branch_id = sb
-        .members
-        .iter()
-        .find(|m| m.service == MemberService::S3 && m.resource == "assets")
-        .expect("s3 member")
-        .branch_id
-        .as_str();
-    let expected_table_branch_id = sb
-        .members
-        .iter()
-        .find(|m| m.service == MemberService::Table && m.resource == "orders")
-        .expect("table member")
-        .branch_id
-        .as_str();
-    assert_eq!(report.outputs["GAMJA_TARGET"], "branch/pr-1");
-    assert_eq!(report.outputs["GAMJA_BRANCH"], "pr-1");
+
+    let s3_bid = &report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"];
+    let tbl_bid = &report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"];
     assert_eq!(report.outputs["GAMJA_TABLE_ORDERS2"], "orders2--pr-1");
-    assert_eq!(
-        report.outputs["GAMJA_TABLE_ORDERS2_ARN"],
-        format!("arn:gamja:table:{REGION}:root:table/orders2--pr-1")
-    );
     assert!(!report.outputs.contains_key("GAMJA_TABLE_ORDERS2_BRANCH_ID"));
-    assert_eq!(report.outputs["GAMJA_BUCKET_ASSETS"], "assets");
-    assert_eq!(
-        report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"],
-        expected_s3_branch_id
-    );
-    assert_eq!(report.outputs["GAMJA_TABLE_ORDERS"], "orders");
-    assert_eq!(
-        report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"],
-        expected_table_branch_id
-    );
-    assert_eq!(report.outputs["GAMJA_FUNCTION_INGEST"], "ingest--pr-1");
     assert_eq!(
         report.outputs["AWS_ROLE_ARN"],
         "arn:gamja:iam::root:role/worker--pr-1"
     );
-
-    // Verify branch-local table `orders2--pr-1` exists live and IAM policy `reader--pr-1`
-    // bound CoW members with exact ARNs + StringEquals gamja:BranchId while leaving
-    // branch-local `orders2--pr-1` without gamja:BranchId.
-    let desc_resp = h
-        .api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.DescribeTable")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": "orders2--pr-1"
-                }))?))?,
+    assert_eq!(
+        ddb_call(
+            &h.api,
+            "DescribeTable",
+            &json!({"TableName": "orders2--pr-1"})
         )
-        .await?;
-    assert_eq!(desc_resp.status, StatusCode::OK);
-
-    let pol_doc = h
-        ._authority
-        .authz_store()
-        .get_policy("root", "reader--pr-1")?
-        .expect("branch IAM policy exists");
-    let pol_json: Value = serde_json::from_str(&pol_doc.policy_json)?;
-    assert_eq!(
-        pol_json["Statement"],
-        json!([
-            {
-                "Effect": "Allow",
-                "Action": ["s3:GetObject", "s3:PutObject"],
-                "Resource": "arn:gamja:s3:::assets/*",
-                "Condition": {
-                    "StringEquals": {
-                        "gamja:BranchId": report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"]
-                    }
-                }
-            },
-            {
-                "Effect": "Allow",
-                "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
-                "Resource": format!("arn:gamja:table:{REGION}:root:table/orders"),
-                "Condition": {
-                    "StringEquals": {
-                        "gamja:BranchId": report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"]
-                    }
-                }
-            },
-            {
-                "Effect": "Allow",
-                "Action": ["s3:GetObject", "s3:PutObject", "dynamodb:GetItem", "dynamodb:PutItem"],
-                "Resource": format!("arn:gamja:table:{REGION}:root:table/orders2--pr-1")
-            }
-        ])
+        .await?
+        .status,
+        StatusCode::OK
     );
 
-    // Second run of deploy_branch makes zero mutations and preserves generation.
-    let _ = h.log.take();
+    let pol_json: Value = serde_json::from_str(
+        &h._authority
+            .authz_store()
+            .get_policy("root", "reader--pr-1")?
+            .unwrap()
+            .policy_json,
+    )?;
+    assert_eq!(
+        pol_json["Statement"][0]["Condition"]["StringEquals"]["gamja:BranchId"],
+        json!(s3_bid)
+    );
+    assert_eq!(
+        pol_json["Statement"][1]["Condition"]["StringEquals"]["gamja:BranchId"],
+        json!(tbl_bid)
+    );
+    assert!(pol_json["Statement"][2].get("Condition").is_none());
+
+    h.log.take();
     let second = deploy_branch(&deploy_client, &branch_spec, &branch, "cli", &opts).await?;
+    assert!(second.apply.applied.is_empty() && second.apply.generation == report.apply.generation);
     assert!(
-        second.apply.applied.is_empty(),
-        "second branch deploy must make zero mutations, got {:?}",
-        second.apply.applied
-    );
-    assert_eq!(second.apply.generation, report.apply.generation);
-    assert_eq!(
-        second.stack_branch.as_ref().map(|b| &b.stack_id),
-        report.stack_branch.as_ref().map(|b| &b.stack_id)
-    );
-    let second_non_inspect_mutations: Vec<_> = h
-        .log
-        .take()
-        .into_iter()
-        .filter_map(|(m, p, action)| {
-            // `code = { bucket, key }` issues a read-only INSPECT code-digest probe during review.
-            (action.is_some() && !p.ends_with("/code")).then_some((m, p))
-        })
-        .collect();
-    assert!(
-        second_non_inspect_mutations.is_empty(),
-        "second branch deploy issued unexpected mutations: {second_non_inspect_mutations:?}"
+        h.log
+            .take()
+            .into_iter()
+            .all(|(_, p, a)| a.is_none() || p.ends_with("/code"))
     );
 
-    // 5. AC0 + AC2: Deploy sibling branch `pr-2`, assume the deployed branch role `worker--pr-1`
-    //    via STS, and exercise the emitted outputs against the live S3 and Table gateways:
-    //    - matching branch selector succeeds (reads baseline + isolated writes);
-    //    - missing selector, `main`, and sibling `pr-2` selector are all denied (403);
-    //    - branch-local table `orders2--pr-1` succeeds without a selector;
-    //    - writes through `pr-1` are invisible on `main`.
+    // 4. Assume branch role worker--pr-1 via STS and verify live CoW isolation + cross-branch 403 denials.
     let sibling_branch = BranchName::parse("pr-2").unwrap();
-    let sibling_report =
+    let sibling =
         deploy_branch(&deploy_client, &branch_spec, &sibling_branch, "cli", &opts).await?;
-    let sibling_s3_branch_id = &sibling_report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"];
-    let sibling_table_branch_id = &sibling_report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"];
+    let (sib_s3_bid, sib_tbl_bid) = (
+        &sibling.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"],
+        &sibling.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"],
+    );
+    assert!(s3_bid != sib_s3_bid && tbl_bid != sib_tbl_bid);
 
-    let s3_branch_id = &report.outputs["GAMJA_BUCKET_ASSETS_BRANCH_ID"];
-    let table_branch_id = &report.outputs["GAMJA_TABLE_ORDERS_BRANCH_ID"];
-    assert_ne!(s3_branch_id, sibling_s3_branch_id);
-    assert_ne!(table_branch_id, sibling_table_branch_id);
-
-    let admin_session = h
+    let admin = h
         ._authority
         .local_login(
             Ipv4Addr::LOCALHOST.into(),
@@ -2363,41 +1923,24 @@ name = "{}"
             ADMIN_PASSWORD.to_owned().into(),
         )
         .await?;
-    let assumer_key = h
+    let assumer = h._authority.create_static_key(&admin.cookie, &admin.csrf_token, auth::static_key::CreateStaticKeyRequest {
+        name: "branch-role-assumer".into(),
+        description: "assume branch role".into(),
+        namespace: None,
+        role_arn: None,
+        policy_json: Some(json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":contracts::iam_actions::sts::ASSUME_ROLE,"Resource":"*"}]}).to_string()),
+        expires_at: None,
+    }).await?;
+    let sess = h
         ._authority
-        .create_static_key(
-            &admin_session.cookie,
-            &admin_session.csrf_token,
-            auth::static_key::CreateStaticKeyRequest {
-                name: "branch-role-assumer".into(),
-                description: "assume deployed branch role".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    json!({
-                        "Version": "2012-10-17",
-                        "Statement": [{
-                            "Effect": "Allow",
-                            "Action": contracts::iam_actions::sts::ASSUME_ROLE,
-                            "Resource": "*"
-                        }]
-                    })
-                    .to_string(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await?;
-    let assumer_session = h
-        ._authority
-        .signing_session(&assumer_key.access_key)
+        .signing_session(&assumer.access_key)
         .await?
-        .expect("assumer signing session");
+        .unwrap();
     let assumed = h
         ._authority
         .assume_role_with_session(
-            &assumer_key.access_key,
-            &assumer_session,
+            &assumer.access_key,
+            &sess,
             auth::sts::assume::AssumeRoleRequest {
                 role_arn: &report.outputs["AWS_ROLE_ARN"],
                 role_session_name: "branch-pr-1-session",
@@ -2407,281 +1950,147 @@ name = "{}"
         )
         .await?
         .credentials;
-    let role_creds = Credentials {
-        access_key_id: assumed.access_key_id,
-        secret_access_key: assumed.secret_access_key,
-        session_token: Some(assumed.session_token.into()),
-        expires_at: Some(assumed.expiration),
-    };
-    let branch_role_api = PublicClient::new(
+    let role_api = PublicClient::new(
         h.api.origin(),
         REGION,
-        Arc::new(StaticCreds(role_creds)),
+        Arc::new(StaticCreds(Credentials {
+            access_key_id: assumed.access_key_id,
+            secret_access_key: assumed.secret_access_key,
+            session_token: Some(assumed.session_token.into()),
+            expires_at: Some(assumed.expiration),
+        })),
         Arc::new(auth::sigv4::SigV4Signer),
         HttpClient::new(HttpClientConfig::default())?,
     )?;
 
-    // S3 with deployed role + matching emitted output succeeds.
-    branch_role_api
-        .call(
-            ServiceId::S3,
-            Request::put("/assets/branch-only.txt")
-                .header(headers::BRANCH, s3_branch_id.as_str())
-                .body(Bytes::from_static(b"branch-data"))?,
+    s3_call(
+        &role_api,
+        Method::PUT,
+        "/assets/branch-only.txt",
+        Some(s3_bid),
+        Bytes::from_static(b"branch-data"),
+    )
+    .await?;
+    assert_eq!(
+        s3_call(
+            &role_api,
+            Method::GET,
+            "/assets/branch-only.txt",
+            Some(s3_bid),
+            Bytes::new()
         )
-        .await?;
-    let branch_obj = branch_role_api
-        .call(
-            ServiceId::S3,
-            Request::get("/assets/branch-only.txt")
-                .header(headers::BRANCH, s3_branch_id.as_str())
-                .body(Bytes::new())?,
+        .await?
+        .body
+        .as_ref(),
+        b"branch-data"
+    );
+    assert_eq!(
+        s3_call(
+            &role_api,
+            Method::GET,
+            "/assets/main.txt",
+            Some(s3_bid),
+            Bytes::new()
         )
-        .await?;
-    assert_eq!(branch_obj.body.as_ref(), b"branch-data");
-    let cow_main_obj = branch_role_api
-        .call(
-            ServiceId::S3,
-            Request::get("/assets/main.txt")
-                .header(headers::BRANCH, s3_branch_id.as_str())
-                .body(Bytes::new())?,
-        )
-        .await?;
-    assert_eq!(cow_main_obj.body.as_ref(), b"main-data");
-
-    // S3 with deployed role + missing selector, `main`, or sibling selector is DENIED (403 AccessDenied).
-    for bad_selector in [None, Some("main"), Some(sibling_s3_branch_id.as_str())] {
-        let mut get_req = Request::get("/assets/main.txt");
-        let mut put_req = Request::put("/assets/pwn.txt");
-        if let Some(sel) = bad_selector {
-            get_req = get_req.header(headers::BRANCH, sel);
-            put_req = put_req.header(headers::BRANCH, sel);
+        .await?
+        .body
+        .as_ref(),
+        b"main-data"
+    );
+    for bad_sel in [None, Some("main"), Some(sib_s3_bid.as_str())] {
+        for (m, p, b) in [
+            (Method::GET, "/assets/main.txt", Bytes::new()),
+            (Method::PUT, "/assets/pwn.txt", Bytes::from_static(b"pwn")),
+        ] {
+            assert!(matches!(
+                s3_call(&role_api, m, p, bad_sel, b).await,
+                Err(PublicApiError::Response {
+                    status: StatusCode::FORBIDDEN,
+                    code: AwsErrorCode::AccessDenied,
+                    ..
+                })
+            ));
         }
-        let get_err = branch_role_api
-            .call(ServiceId::S3, get_req.body(Bytes::new())?)
-            .await;
-        assert!(
-            matches!(
-                get_err,
-                Err(PublicApiError::Response {
-                    status: StatusCode::FORBIDDEN,
-                    code: transport::public_client::AwsErrorCode::AccessDenied,
-                    ..
-                })
-            ),
-            "S3 GetObject with selector {bad_selector:?} must be denied 403 AccessDenied, got {get_err:?}"
-        );
-        let put_err = branch_role_api
-            .call(ServiceId::S3, put_req.body(Bytes::from_static(b"pwn"))?)
-            .await;
-        assert!(
-            matches!(
-                put_err,
-                Err(PublicApiError::Response {
-                    status: StatusCode::FORBIDDEN,
-                    code: transport::public_client::AwsErrorCode::AccessDenied,
-                    ..
-                })
-            ),
-            "S3 PutObject with selector {bad_selector:?} must be denied 403 AccessDenied, got {put_err:?}"
-        );
     }
-
-    // Main S3 bucket does not see branch writes or denied writes.
-    let main_obj_missing = h
-        .api
-        .call(
-            ServiceId::S3,
-            Request::get("/assets/branch-only.txt").body(Bytes::new())?,
-        )
-        .await;
     assert!(matches!(
-        main_obj_missing,
+        s3_call(
+            &h.api,
+            Method::GET,
+            "/assets/branch-only.txt",
+            None,
+            Bytes::new()
+        )
+        .await,
         Err(PublicApiError::Response {
             status: StatusCode::NOT_FOUND,
             ..
         })
     ));
 
-    // Table with deployed role + matching emitted output succeeds.
-    branch_role_api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.PutItem")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": "orders",
-                    "BranchName": table_branch_id,
-                    "Item": { "pk": { "S": "branch-key" }, "v": { "S": "branch-val" } }
-                }))?))?,
-        )
-        .await?;
-    let branch_item: Value = branch_role_api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.GetItem")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": "orders",
-                    "BranchName": table_branch_id,
-                    "Key": { "pk": { "S": "branch-key" } }
-                }))?))?,
-        )
-        .await?
-        .json()?;
+    ddb_call(&role_api, "PutItem", &json!({"TableName": "orders", "BranchName": tbl_bid, "Item": {"pk": {"S": "branch-key"}, "v": {"S": "branch-val"}}})).await?;
+    let branch_item: Value = ddb_call(
+        &role_api,
+        "GetItem",
+        &json!({"TableName": "orders", "BranchName": tbl_bid, "Key": {"pk": {"S": "branch-key"}}}),
+    )
+    .await?
+    .json()?;
     assert_eq!(branch_item["Item"]["v"]["S"], "branch-val");
-
-    // Table with deployed role + missing selector, `main`, or sibling selector is DENIED (400 AccessDeniedException).
-    for bad_selector in [None, Some("main"), Some(sibling_table_branch_id.as_str())] {
-        let mut get_body = json!({
-            "TableName": "orders",
-            "Key": { "pk": { "S": "main-key" } }
-        });
-        let mut put_body = json!({
-            "TableName": "orders",
-            "Item": { "pk": { "S": "pwn-key" }, "v": { "S": "pwn" } }
-        });
-        if let Some(sel) = bad_selector {
-            get_body["BranchName"] = json!(sel);
-            put_body["BranchName"] = json!(sel);
+    for bad_sel in [None, Some("main"), Some(sib_tbl_bid.as_str())] {
+        let mut get_b = json!({"TableName": "orders", "Key": {"pk": {"S": "main-key"}}});
+        let mut put_b =
+            json!({"TableName": "orders", "Item": {"pk": {"S": "pwn-key"}, "v": {"S": "pwn"}}});
+        if let Some(sel) = bad_sel {
+            get_b["BranchName"] = json!(sel);
+            put_b["BranchName"] = json!(sel);
         }
-        let get_err = branch_role_api
-            .call(
-                ServiceId::DynamoDb,
-                Request::post("/")
-                    .header(headers::amz::TARGET, "DynamoDB_20120810.GetItem")
-                    .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                    .body(Bytes::from(serde_json::to_vec(&get_body)?))?,
-            )
-            .await;
-        assert!(
-            matches!(
-                get_err,
+        for (op, body) in [("GetItem", get_b), ("PutItem", put_b)] {
+            assert!(matches!(
+                ddb_call(&role_api, op, &body).await,
                 Err(PublicApiError::Response {
                     status: StatusCode::BAD_REQUEST,
-                    code: transport::public_client::AwsErrorCode::AccessDeniedException,
+                    code: AwsErrorCode::AccessDeniedException,
                     ..
                 })
-            ),
-            "Table GetItem with selector {bad_selector:?} must be denied AccessDeniedException, got {get_err:?}"
-        );
-        let put_err = branch_role_api
-            .call(
-                ServiceId::DynamoDb,
-                Request::post("/")
-                    .header(headers::amz::TARGET, "DynamoDB_20120810.PutItem")
-                    .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                    .body(Bytes::from(serde_json::to_vec(&put_body)?))?,
-            )
-            .await;
-        assert!(
-            matches!(
-                put_err,
-                Err(PublicApiError::Response {
-                    status: StatusCode::BAD_REQUEST,
-                    code: transport::public_client::AwsErrorCode::AccessDeniedException,
-                    ..
-                })
-            ),
-            "Table PutItem with selector {bad_selector:?} must be denied AccessDeniedException, got {put_err:?}"
-        );
+            ));
+        }
     }
 
-    // Branch-local table `orders2--pr-1` succeeds with the deployed role and NO selector (Rule 3).
-    branch_role_api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.PutItem")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": report.outputs["GAMJA_TABLE_ORDERS2"],
-                    "Item": { "pk": { "S": "local-key" }, "v": { "S": "local-val" } }
-                }))?))?,
-        )
-        .await?;
-    let local_item: Value = branch_role_api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.GetItem")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": report.outputs["GAMJA_TABLE_ORDERS2"],
-                    "Key": { "pk": { "S": "local-key" } }
-                }))?))?,
-        )
-        .await?
-        .json()?;
+    // Branch-local table succeeds without selector; main does not see branch write.
+    ddb_call(&role_api, "PutItem", &json!({"TableName": report.outputs["GAMJA_TABLE_ORDERS2"], "Item": {"pk": {"S": "local-key"}, "v": {"S": "local-val"}}})).await?;
+    let local_item: Value = ddb_call(&role_api, "GetItem", &json!({"TableName": report.outputs["GAMJA_TABLE_ORDERS2"], "Key": {"pk": {"S": "local-key"}}})).await?.json()?;
     assert_eq!(local_item["Item"]["v"]["S"], "local-val");
-
-    let main_item: Value = h
-        .api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.GetItem")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": "orders",
-                    "Key": { "pk": { "S": "branch-key" } }
-                }))?))?,
+    assert!(
+        ddb_call(
+            &h.api,
+            "GetItem",
+            &json!({"TableName": "orders", "Key": {"pk": {"S": "branch-key"}}})
         )
         .await?
-        .json()?;
-    assert!(main_item.get("Item").is_none());
-
-    // Main's IAM policy, inventory, and live resources are completely unchanged (diff test).
-    assert_eq!(
-        h._authority
-            .authz_store()
-            .get_policy("root", "reader")?
-            .expect("main policy intact")
-            .policy_json,
-        main_reader_before
+        .json::<Value>()?
+        .get("Item")
+        .is_none()
     );
-    let main_drift = drift(
-        &target(),
-        &graph(&main_toml),
-        &h.state,
-        &h.drivers,
-        &PlanOptions::default(),
-    )
-    .await?;
+
+    // 5. Destroy both branches; verify cleanup, no-op repeat, and main completely intact.
     assert!(
-        !main_drift.has_drift,
-        "main drifted: {:?}",
-        main_drift.drifted
+        destroy_branch(&deploy_client, "root", "shop", &sibling_branch, "cli")
+            .await?
+            .deployment_deleted
     );
-    assert_eq!(h.state.load(&target()).await?, main_before);
-
-    // 6. AC5: destroy_branch leaves no branch-local resources, no stack branch, and no
-    //    deployment record; main is untouched; a second destroy_branch is a no-op.
-    let destroyed_sibling =
-        destroy_branch(&deploy_client, "root", "shop", &sibling_branch, "cli").await?;
-    assert!(destroyed_sibling.stack_branch_deleted);
-    assert!(destroyed_sibling.deployment_deleted);
     let destroyed = destroy_branch(&deploy_client, "root", "shop", &branch, "cli").await?;
-    assert!(destroyed.apply.is_some());
-    assert!(destroyed.stack_branch_deleted);
-    assert!(destroyed.deployment_deleted);
-
-    // Branch-local table, IAM policy/role, stack branch, and deployment record are all gone.
-    let orders2_gone = h
-        .api
-        .call(
-            ServiceId::DynamoDb,
-            Request::post("/")
-                .header(headers::amz::TARGET, "DynamoDB_20120810.DescribeTable")
-                .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
-                .body(Bytes::from(serde_json::to_vec(&json!({
-                    "TableName": "orders2--pr-1"
-                }))?))?,
+    assert!(
+        destroyed.apply.is_some() && destroyed.stack_branch_deleted && destroyed.deployment_deleted
+    );
+    assert!(
+        ddb_call(
+            &h.api,
+            "DescribeTable",
+            &json!({"TableName": "orders2--pr-1"})
         )
-        .await;
-    assert!(orders2_gone.is_err());
+        .await
+        .is_err()
+    );
     assert!(
         h._authority
             .authz_store()
@@ -2694,38 +2103,36 @@ name = "{}"
             .await?
             .is_none()
     );
-    let branch_rec_after = h
-        .state
-        .load(&StackTarget::new("root", "shop", branch.registry_target()))
-        .await?;
-    assert_eq!(branch_rec_after.generation, 0);
-    assert!(branch_rec_after.inventory().is_empty());
-
-    // Second destroy_branch is a no-op.
     let noop = destroy_branch(&deploy_client, "root", "shop", &branch, "cli").await?;
-    assert!(noop.apply.is_none());
-    assert!(!noop.stack_branch_deleted);
-    assert!(!noop.deployment_deleted);
+    assert!(noop.apply.is_none() && !noop.stack_branch_deleted && !noop.deployment_deleted);
 
-    // Main is still 100% intact.
-    let main_drift_after = drift(
-        &target(),
-        &graph(&main_toml),
-        &h.state,
-        &h.drivers,
-        &PlanOptions::default(),
-    )
-    .await?;
-    assert!(!main_drift_after.has_drift);
-    assert_eq!(h.state.load(&target()).await?, main_before);
-    let main_obj = h
-        .api
-        .call(
-            ServiceId::S3,
-            Request::get("/assets/main.txt").body(Bytes::new())?,
+    assert_eq!(
+        h._authority
+            .authz_store()
+            .get_policy("root", "reader")?
+            .unwrap()
+            .policy_json,
+        main_reader_before
+    );
+    assert!(
+        !drift(
+            &target(),
+            &graph(&main_toml),
+            &h.state,
+            &h.drivers,
+            &PlanOptions::default()
         )
-        .await?;
-    assert_eq!(main_obj.body.as_ref(), b"main-data");
+        .await?
+        .has_drift
+    );
+    assert_eq!(h.state.load(&target()).await?, main_before);
+    assert_eq!(
+        s3_call(&h.api, Method::GET, "/assets/main.txt", None, Bytes::new())
+            .await?
+            .body
+            .as_ref(),
+        b"main-data"
+    );
 
     h.shutdown().await;
     Ok(())

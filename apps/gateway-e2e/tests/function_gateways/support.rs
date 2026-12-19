@@ -1,6 +1,6 @@
 pub use crate::base_support::{
-    EVENT_INVOKE_FUNCTIONS, FUNCTIONS, FixedClock, PassRole, REGION, ROLE, UNTRUSTED_ROLE,
-    assert_status, json_body, zip, zip_bytes,
+    EVENT_INVOKE_FUNCTIONS, FUNCTIONS, PassRole, REGION, ROLE, UNTRUSTED_ROLE, assert_status,
+    json_body, zip_bytes,
 };
 
 use crate::base_support::{Fixture as BaseFixture, FixtureHooks};

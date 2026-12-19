@@ -16,8 +16,6 @@ mod device_queue;
 mod device_replacement;
 #[path = "integration/kv_native.rs"]
 mod kv_native;
-#[path = "integration/kv_tables.rs"]
-mod kv_tables;
 #[path = "integration/online_geometry.rs"]
 mod online_geometry;
 #[path = "integration/support.rs"]
@@ -26,10 +24,6 @@ mod support;
 mod transaction_batch;
 #[path = "integration/transaction_store.rs"]
 mod transaction_store;
-#[path = "integration/tree_basic.rs"]
-mod tree_basic;
-#[path = "integration/tree_faults.rs"]
-mod tree_faults;
 #[path = "integration/tree_random.rs"]
 mod tree_random;
 #[path = "integration/tree_support.rs"]

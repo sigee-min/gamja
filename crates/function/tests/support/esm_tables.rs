@@ -16,10 +16,10 @@ use contracts::{
         AbortTransactReq, BatchGetReq, BatchGetResp, CommitTransactReq, DeleteItemReq,
         DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq,
         GetItemResp, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot,
-        PartitionId, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
-        PrepareTransactReq, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-        TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactId, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        PartitionId, PartitionRange, PlatformTableEnsurePort, PrepareTransactReq, PutItemReq,
+        PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
+        TableSchema, TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp,
         platform_specs::{ESM_BY_POLL_STATE_INDEX, function_platform_table_specs},
     },
 };
@@ -106,15 +106,6 @@ impl ShardedEsmTables {
         Self::open_with(dir, slab, lose_next_put_ack, false)
     }
 
-    pub(super) fn open_inline(dir: &Path) -> Arc<Self> {
-        Arc::new(Self::open_with(
-            dir,
-            Arc::new(contracts::test_support::InlineOnly),
-            Arc::default(),
-            true,
-        ))
-    }
-
     fn open_with(
         dir: &Path,
         slab: Arc<dyn SlabPort>,
@@ -155,23 +146,6 @@ impl ShardedEsmTables {
             }
         }
         tables
-    }
-
-    pub(super) fn block_next_transaction(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        let (entered, wait_entered) = tokio::sync::oneshot::channel();
-        let (release, wait_release) = std::sync::mpsc::channel();
-        *self.next_transaction_gate.lock() = Some((entered, wait_release));
-        (wait_entered, release)
-    }
-
-    pub(super) fn client(self) -> PlatformTableClient {
-        let tables = Arc::new(self);
-        PlatformTableClient::new(tables.clone(), tables)
     }
 
     pub(super) fn engine(&self, table: TableId) -> &TableEngine {

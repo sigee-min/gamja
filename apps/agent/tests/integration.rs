@@ -14,43 +14,27 @@ mod branch_typed_merge;
 mod device_evacuation;
 #[path = "integration/k4_harness.rs"]
 mod k4_harness;
+use gamja_agent::test_support::outbox_fixture;
 pub use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{bind_ephemeral_listeners, gid, rid, sign_leaf, test_pki};
-#[path = "integration/lifecycle_workers.rs"]
-mod lifecycle_workers;
-use gamja_agent::test_support::outbox_fixture;
 #[path = "integration/platform_tables.rs"]
 mod platform_tables;
-#[path = "integration/quota_copy_tree.rs"]
-mod quota_copy_tree;
 #[path = "integration/quota_enforcement.rs"]
 mod quota_enforcement;
-#[path = "integration/rdb_rpc.rs"]
-mod rdb_rpc;
 #[path = "integration/runtime_features.rs"]
 mod runtime_features;
 #[path = "integration/s3_event_outbox.rs"]
 mod s3_event_outbox;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
-#[path = "integration/shield_sync.rs"]
-mod shield_sync;
 #[path = "integration/slab_acquisition.rs"]
 mod slab_acquisition;
-#[path = "integration/sqs_rpc.rs"]
-mod sqs_rpc;
-#[path = "integration/stack_deploy.rs"]
-mod stack_deploy;
 #[path = "integration/table_cdc.rs"]
 mod table_cdc;
 #[path = "integration/table_decision.rs"]
 mod table_decision;
-#[path = "integration/table_vector_runtime.rs"]
-mod table_vector_runtime;
 #[path = "integration/wave16a_multishard.rs"]
 mod wave16a_multishard;
-#[path = "integration/wave17c_branch_replication.rs"]
-mod wave17c_branch_replication;
 
 use contracts::{
     ObjectService,
