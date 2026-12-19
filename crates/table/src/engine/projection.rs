@@ -86,7 +86,17 @@ impl<'a> SecondaryProjections<'a> {
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
 /// `vec_delta`, table counters, and demand-gated `/cdc/` outbox inside `tx`.
 pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
-    project_transition(tx, transition, TransitionKind::Logical)
+    project_transition(tx, transition, TransitionKind::Logical, None)
+}
+
+/// Same as [`apply_item_transition`], reusing a `row_key` already encoded for
+/// `(transition.schema.id, transition.key)` within the same transaction.
+pub(super) fn apply_item_transition_with_row_key(
+    tx: &mut TableWriteTx,
+    transition: ItemTransition<'_>,
+    row_key: Vec<u8>,
+) -> Result<()> {
+    project_transition(tx, transition, TransitionKind::Logical, Some(row_key))
 }
 
 enum TransitionKind {
@@ -100,13 +110,14 @@ pub(super) fn remove_split_row(
     tx: &mut TableWriteTx,
     transition: ItemTransition<'_>,
 ) -> Result<()> {
-    project_transition(tx, transition, TransitionKind::SplitRemoval)
+    project_transition(tx, transition, TransitionKind::SplitRemoval, None)
 }
 
 fn project_transition(
     tx: &mut TableWriteTx,
     transition: ItemTransition<'_>,
     kind: TransitionKind,
+    row_key: Option<Vec<u8>>,
 ) -> Result<()> {
     let schema = transition.schema;
     tx.record_table_schema(schema);
@@ -115,7 +126,14 @@ fn project_transition(
     let old_logical_bytes = transition.old.logical_bytes;
     let new_item = transition.new_item;
     let table_id = schema.id;
-    let r_key = keys::row_key(table_id, key)?;
+    let r_key = match row_key {
+        Some(r_key) => r_key,
+        None => {
+            #[cfg(test)]
+            ROW_KEY_ENCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            keys::row_key(table_id, key)?
+        }
+    };
     let retirement = super::kv_retirement::owns(schema);
     let acquired = transition
         .old
@@ -568,3 +586,7 @@ pub fn key_matches_partition(
     let expected = filter_pk.as_key_scalar(pk_type)?;
     Ok(pk == &expected)
 }
+
+#[cfg(test)]
+pub(super) static ROW_KEY_ENCODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
