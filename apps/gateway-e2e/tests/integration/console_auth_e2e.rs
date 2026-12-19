@@ -12,12 +12,12 @@ use contracts::{
         auth::{OperatorBinding, PrimaryDecision},
     },
 };
-use gamja_console::{ConsoleAdminNode, ConsoleConfig};
+use gamja_console::{AuthSyncGate, AuthSyncWorkerGate, ConsoleAdminNode, ConsoleConfig};
 use model::{Error, Result};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use transport::ControllerHttpResponse as Chr;
 
@@ -65,8 +65,19 @@ async fn start_auth_admin(
     seed: Option<String>,
     configure: impl FnOnce(&mut ConsoleConfig),
 ) -> Result<(ConsoleAdminNode, Arc<auth::Authority>, ConsoleSession)> {
+    start_auth_admin_with_gate(cluster, node_id, pw, seed, None, configure).await
+}
+
+async fn start_auth_admin_with_gate(
+    cluster: &ConsoleCluster,
+    node_id: &str,
+    pw: &str,
+    seed: Option<String>,
+    gate: Option<AuthSyncWorkerGate>,
+    configure: impl FnOnce(&mut ConsoleConfig),
+) -> Result<(ConsoleAdminNode, Arc<auth::Authority>, ConsoleSession)> {
     let (admin, origin) = cluster
-        .start_admin(node_id, pw, seed, |cfg| {
+        .start_admin_with_auth_sync_gate(node_id, pw, seed, gate, |cfg| {
             cfg.allow_insecure_loopback = false;
             configure(cfg);
         })
@@ -251,9 +262,12 @@ async fn console_auth_workload_oidc_hot_reload_and_restart_persistence() -> Resu
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn console_auth_primary_lost_reply_recovery_and_enrollment_stability() -> Result<()> {
-    let cluster = ConsoleCluster::start("console-auth-primary", 16)?;
+async fn assert_primary_lost_reply_recovery(
+    cluster_id: &str,
+    id_byte: u8,
+    recovery_first: bool,
+) -> Result<()> {
+    let cluster = ConsoleCluster::start(cluster_id, id_byte)?;
     let pw = "Auth-Primary-Pass-1234!";
     let drop_flag = Arc::new(AtomicBool::new(true));
     let drop_hook = Arc::clone(&drop_flag);
@@ -271,11 +285,15 @@ async fn console_auth_primary_lost_reply_recovery_and_enrollment_stability() -> 
                 resp
             })
         }))?;
-    let (writer, writer_auth, writer_sess) = start_auth_admin(
+    // Hold the writer's first periodic sync so it cannot consume the pending decision
+    // between the lost reply and shutdown (the exact race observed on base run 84).
+    let (_writer_gate, writer_worker_gate) = AuthSyncGate::pair();
+    let (writer, writer_auth, writer_sess) = start_auth_admin_with_gate(
         &cluster,
         "console-primary-writer",
         pw,
         Some(proxy_seed),
+        Some(writer_worker_gate),
         |_| {},
     )
     .await?;
@@ -335,16 +353,55 @@ async fn console_auth_primary_lost_reply_recovery_and_enrollment_stability() -> 
     writer.shutdown().await?;
     proxy_srv.shutdown()?;
 
-    let (restarted, restarted_auth, restarted_sess) =
-        start_auth_admin(&cluster, "console-primary-restarted", pw, None, |_| {}).await?;
-    assert_eq!(restarted_auth.pending_primary().await?, Some(pending));
-    put_auth(
-        &restarted_sess,
-        &scim_json(committed.config.revision, false),
+    let restart_upserts = Arc::new(AtomicUsize::new(0));
+    let restart_upserts_hook = Arc::clone(&restart_upserts);
+    let (restart_proxy, restart_seed) =
+        cluster.start_controller_proxy(Arc::new(move |req, http, seed| {
+            restart_upserts_hook.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { forward_controller_req(&http, &seed, &req).await })
+        }))?;
+    let (restart_gate, restart_worker_gate) = AuthSyncGate::pair();
+    let (restarted, restarted_auth, restarted_sess) = start_auth_admin_with_gate(
+        &cluster,
+        "console-primary-restarted",
+        pw,
+        Some(restart_seed),
+        Some(restart_worker_gate),
+        |_| {},
     )
     .await?;
-    assert!(restarted_auth.pending_primary().await?.is_none());
-    assert!(restarted_auth.finish_primary(&committed).await.is_err());
+    // Pre-recovery persistence and exact decision identity after restart, startup sync, and login.
+    assert_eq!(
+        restarted_auth.pending_primary().await?,
+        Some(pending.clone())
+    );
+    if recovery_first {
+        restart_gate.release_first_tick();
+        restart_gate.wait_tick_done(1).await?;
+        assert_eq!(restart_upserts.load(Ordering::SeqCst), 0);
+        assert!(restarted_auth.pending_primary().await?.is_none());
+        assert!(restarted_auth.finish_primary(&committed).await.is_err());
+        put_auth(
+            &restarted_sess,
+            &scim_json(committed.config.revision, false),
+        )
+        .await?;
+        assert_eq!(restart_upserts.load(Ordering::SeqCst), 1);
+    } else {
+        put_auth(
+            &restarted_sess,
+            &scim_json(committed.config.revision, false),
+        )
+        .await?;
+        assert_eq!(restart_upserts.load(Ordering::SeqCst), 1);
+        assert!(restarted_auth.pending_primary().await?.is_none());
+        assert!(restarted_auth.finish_primary(&committed).await.is_err());
+        restart_gate.release_first_tick();
+        restart_gate.wait_tick_done(1).await?;
+        assert_eq!(restart_upserts.load(Ordering::SeqCst), 1);
+        assert!(restarted_auth.pending_primary().await?.is_none());
+        assert!(restarted_auth.finish_primary(&committed).await.is_err());
+    }
 
     assert!(
         restarted_sess
@@ -394,6 +451,14 @@ async fn console_auth_primary_lost_reply_recovery_and_enrollment_stability() -> 
     );
 
     restarted.shutdown().await?;
+    restart_proxy.shutdown()?;
     cluster.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_auth_primary_lost_reply_recovery_and_enrollment_stability() -> Result<()> {
+    assert_primary_lost_reply_recovery("console-auth-primary-recovery-first", 16, true).await?;
+    assert_primary_lost_reply_recovery("console-auth-primary-request-first", 17, false).await?;
     Ok(())
 }

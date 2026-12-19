@@ -59,6 +59,9 @@ mod provider;
 #[cfg(feature = "admin")]
 mod table_admin;
 
+#[cfg(feature = "admin")]
+#[doc(hidden)]
+pub use auth_ops::sync::{AuthSyncGate, AuthSyncWorkerGate};
 pub use config::ConsoleConfig;
 #[cfg(feature = "admin")]
 pub use server::admin::ConsoleAdminNode;
