@@ -278,6 +278,29 @@ pub(super) struct TableState {
 }
 
 impl Database {
+    fn wrap_write<'db>(
+        &self,
+        backend: WriterBackend<'db>,
+        shard_idx: Option<usize>,
+        _shard_guard: Option<std::sync::MutexGuard<'db, ()>>,
+        _shared_guard: Option<std::sync::RwLockReadGuard<'db, ()>>,
+        _exclusive_guard: Option<std::sync::RwLockWriteGuard<'db, ()>>,
+    ) -> WriteTransaction<'db> {
+        WriteTransaction {
+            writer: Box::new(RawWriter {
+                backend: RefCell::new(backend),
+                namespace: self.namespace.clone(),
+                tables: RefCell::new(Vec::new()),
+                failed: Cell::new(false),
+                table_paths: Some(self.table_paths.clone()),
+                shard_idx,
+                _shard_guard,
+                _shared_guard,
+                _exclusive_guard,
+            }),
+        }
+    }
+
     pub fn read_from_snapshot(snapshot: Snapshot, namespace: &[u8]) -> Result<ReadTransaction> {
         Ok(ReadTransaction {
             context: Arc::new(ReadContext {
@@ -304,13 +327,7 @@ impl Database {
     }
 
     pub fn begin_read(&self) -> Result<ReadTransaction> {
-        Ok(ReadTransaction {
-            context: Arc::new(ReadContext {
-                snapshot: self.store.snapshot()?,
-                namespace: self.namespace.clone(),
-                table_paths: Some(self.table_paths.clone()),
-            }),
-        })
+        self.begin_read_at(self.store.snapshot()?)
     }
 
     pub fn begin_write_for(&self, shard_key: u64) -> Result<WriteTransaction<'_>> {
@@ -336,19 +353,13 @@ impl Database {
         let observed = inspect(&snapshot)?;
         let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard)?;
         Ok((
-            WriteTransaction {
-                writer: Box::new(RawWriter {
-                    backend: RefCell::new(WriterBackend::Overlay(overlay)),
-                    namespace: self.namespace.clone(),
-                    tables: RefCell::new(Vec::new()),
-                    failed: Cell::new(false),
-                    table_paths: Some(self.table_paths.clone()),
-                    shard_idx: Some(shard_idx),
-                    _shard_guard: Some(shard_guard),
-                    _shared_guard: Some(shared_guard),
-                    _exclusive_guard: None,
-                }),
-            },
+            self.wrap_write(
+                WriterBackend::Overlay(overlay),
+                Some(shard_idx),
+                Some(shard_guard),
+                Some(shared_guard),
+                None,
+            ),
             observed,
         ))
     }
@@ -361,19 +372,13 @@ impl Database {
         let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
         let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard)?;
-        Ok(WriteTransaction {
-            writer: Box::new(RawWriter {
-                backend: RefCell::new(WriterBackend::Overlay(overlay)),
-                namespace: self.namespace.clone(),
-                tables: RefCell::new(Vec::new()),
-                failed: Cell::new(false),
-                table_paths: Some(self.table_paths.clone()),
-                shard_idx: None,
-                _shard_guard: None,
-                _shared_guard: None,
-                _exclusive_guard: Some(guard),
-            }),
-        })
+        Ok(self.wrap_write(
+            WriterBackend::Overlay(overlay),
+            None,
+            None,
+            None,
+            Some(guard),
+        ))
     }
 
     pub fn begin_native_write(&self) -> Result<WriteTransaction<'_>> {
@@ -382,19 +387,7 @@ impl Database {
             .write()
             .map_err(|_| Error::Conflict("native database write lock poisoned".into()))?;
         let tx = self.store.begin_write_wait(NATIVE_WRITE_WAIT)?;
-        Ok(WriteTransaction {
-            writer: Box::new(RawWriter {
-                backend: RefCell::new(WriterBackend::Native(tx)),
-                namespace: self.namespace.clone(),
-                tables: RefCell::new(Vec::new()),
-                failed: Cell::new(false),
-                table_paths: Some(self.table_paths.clone()),
-                shard_idx: None,
-                _shard_guard: None,
-                _shared_guard: None,
-                _exclusive_guard: Some(guard),
-            }),
-        })
+        Ok(self.wrap_write(WriterBackend::Native(tx), None, None, None, Some(guard)))
     }
 
     pub fn adopt_native_write<'db>(&self, tx: Transaction<'db>) -> Result<WriteTransaction<'db>> {
@@ -403,19 +396,7 @@ impl Database {
                 "native writer belongs to another owner".into(),
             ));
         }
-        Ok(WriteTransaction {
-            writer: Box::new(RawWriter {
-                backend: RefCell::new(WriterBackend::Native(tx)),
-                namespace: self.namespace.clone(),
-                tables: RefCell::new(Vec::new()),
-                failed: Cell::new(false),
-                table_paths: Some(self.table_paths.clone()),
-                shard_idx: None,
-                _shard_guard: None,
-                _shared_guard: None,
-                _exclusive_guard: None,
-            }),
-        })
+        Ok(self.wrap_write(WriterBackend::Native(tx), None, None, None, None))
     }
 }
 

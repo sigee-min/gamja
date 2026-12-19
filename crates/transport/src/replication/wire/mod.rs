@@ -105,33 +105,28 @@ pub(crate) fn decode_wire<T: for<'de> Deserialize<'de>>(d: &mut Decoder<'_>) -> 
     decode_exact(WireInput::from_slice(d.take_remaining()), REPL_WIRE_CONFIG)
 }
 
-pub(crate) fn encode_replicate_reply(reply: ReplicateReply) -> Result<Vec<u8>> {
+fn encode_tagged_u64s(tag: u8, words: &[u64]) -> Result<Vec<u8>> {
     let mut e = Encoder::response();
+    e.u8(tag);
+    for &w in words {
+        e.u64(w);
+    }
+    e.finish()
+}
+
+pub(crate) fn encode_replicate_reply(reply: ReplicateReply) -> Result<Vec<u8>> {
     match reply {
         ReplicateReply::Accepted {
             term,
             durable_order,
-        } => {
-            e.u8(0);
-            e.u64(term.0);
-            e.u64(durable_order);
-        }
-        ReplicateReply::StaleTerm { current_term } => {
-            e.u8(1);
-            e.u64(current_term.0);
-        }
+        } => encode_tagged_u64s(0, &[term.0, durable_order]),
+        ReplicateReply::StaleTerm { current_term } => encode_tagged_u64s(1, &[current_term.0]),
         ReplicateReply::LogGap {
             term,
             last_durable_order,
             last_durable_term,
-        } => {
-            e.u8(2);
-            e.u64(term.0);
-            e.u64(last_durable_order);
-            e.u64(last_durable_term.0);
-        }
+        } => encode_tagged_u64s(2, &[term.0, last_durable_order, last_durable_term.0]),
     }
-    e.finish()
 }
 
 pub(crate) fn decode_replicate_reply(d: &mut Decoder<'_>) -> Result<ReplicateReply> {
@@ -153,24 +148,14 @@ pub(crate) fn decode_replicate_reply(d: &mut Decoder<'_>) -> Result<ReplicateRep
 }
 
 pub(crate) fn encode_read_fence_reply(reply: ReadFenceReply) -> Result<Vec<u8>> {
-    let mut e = Encoder::response();
     match reply {
         ReadFenceReply::Confirmed {
             term,
             durable_order,
             durable_term,
-        } => {
-            e.u8(0);
-            e.u64(term.0);
-            e.u64(durable_order);
-            e.u64(durable_term.0);
-        }
-        ReadFenceReply::StaleTerm { current_term } => {
-            e.u8(1);
-            e.u64(current_term.0);
-        }
+        } => encode_tagged_u64s(0, &[term.0, durable_order, durable_term.0]),
+        ReadFenceReply::StaleTerm { current_term } => encode_tagged_u64s(1, &[current_term.0]),
     }
-    e.finish()
 }
 
 pub(crate) fn decode_read_fence_reply(d: &mut Decoder<'_>) -> Result<ReadFenceReply> {

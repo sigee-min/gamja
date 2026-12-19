@@ -114,89 +114,72 @@ pub(super) async fn execute(
     match open_response_stream(hdr, payload, stream_id)? {
         ResponseOpen::Buffered(resp) => Ok(resp),
         ResponseOpen::Streaming { tx, response } => {
-            spawn_response_pump(PumpCtx {
-                inner: inner.clone(),
-                guard,
-                stream_id,
-                isolated,
-                resp_rx,
-                tx,
-                timeout,
+            let inner = inner.clone();
+            let lifetime_token = crate::rpc::runtime::current_rpc_lifetime_token();
+            tokio::spawn(async move {
+                let _lifetime_token = lifetime_token;
+                let _guard = guard;
+                loop {
+                    let next = tokio::select! {
+                        _ = tx.closed() => return,
+                        res = tokio::time::timeout(timeout, resp_rx.recv()) => res,
+                    };
+                    match next {
+                        Ok(Some(Ok((frame_hdr, data)))) => {
+                            let done = forward_response_frame(
+                                &tx,
+                                &frame_hdr,
+                                data,
+                                stream_id,
+                                "mismatched GJRPC01 TCP response frame",
+                            )
+                            .await;
+                            let _ = inner.sched.push(
+                                QosTier::P0,
+                                FrameParts::empty(FrameHeader::credit(
+                                    inner.credit_gate.window_units(),
+                                )),
+                            );
+                            if done {
+                                return;
+                            }
+                        }
+                        Ok(Some(Err(err))) => {
+                            send_terminal_error(&tx, err, timeout).await;
+                            return;
+                        }
+                        Ok(None) => {
+                            let err = match isolated.load(Ordering::Acquire) {
+                                ISOLATED_BACKPRESSURE => Error::ResourceExhausted(
+                                    "GJRPC01 stream consumer backpressure exceeded".into(),
+                                ),
+                                ISOLATED_WRITER_CLOSED => Error::OutcomeUnknown(
+                                    "GJRPC01 TCP mux writer terminated".into(),
+                                ),
+                                _ => Error::OutcomeUnknown(
+                                    "GJRPC01 TCP stream ended without FIN".into(),
+                                ),
+                            };
+                            send_terminal_error(&tx, err, timeout).await;
+                            return;
+                        }
+                        Err(_) => {
+                            send_terminal_error(
+                                &tx,
+                                Error::OutcomeUnknown(
+                                    "GJRPC01 TCP response stream timed out".into(),
+                                ),
+                                timeout,
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
             });
             Ok(response)
         }
     }
-}
-
-struct PumpCtx {
-    inner: Arc<TcpMuxInner>,
-    guard: InFlightGuard,
-    stream_id: u32,
-    isolated: Arc<AtomicU8>,
-    resp_rx: mpsc::Receiver<Result<(FrameHeader, Bytes)>>,
-    tx: mpsc::Sender<Result<Bytes>>,
-    timeout: Duration,
-}
-
-fn spawn_response_pump(mut ctx: PumpCtx) {
-    let lifetime_token = crate::rpc::runtime::current_rpc_lifetime_token();
-    tokio::spawn(async move {
-        let _lifetime_token = lifetime_token;
-        let _guard = ctx.guard;
-        loop {
-            let next = tokio::select! {
-                _ = ctx.tx.closed() => return,
-                res = tokio::time::timeout(ctx.timeout, ctx.resp_rx.recv()) => res,
-            };
-            match next {
-                Ok(Some(Ok((frame_hdr, data)))) => {
-                    let done = forward_response_frame(
-                        &ctx.tx,
-                        &frame_hdr,
-                        data,
-                        ctx.stream_id,
-                        "mismatched GJRPC01 TCP response frame",
-                    )
-                    .await;
-                    let _ = ctx.inner.sched.push(
-                        QosTier::P0,
-                        FrameParts::empty(FrameHeader::credit(
-                            ctx.inner.credit_gate.window_units(),
-                        )),
-                    );
-                    if done {
-                        return;
-                    }
-                }
-                Ok(Some(Err(err))) => {
-                    send_terminal_error(&ctx.tx, err, ctx.timeout).await;
-                    return;
-                }
-                Ok(None) => {
-                    let err = match ctx.isolated.load(Ordering::Acquire) {
-                        ISOLATED_BACKPRESSURE => Error::ResourceExhausted(
-                            "GJRPC01 stream consumer backpressure exceeded".into(),
-                        ),
-                        ISOLATED_WRITER_CLOSED => {
-                            Error::OutcomeUnknown("GJRPC01 TCP mux writer terminated".into())
-                        }
-                        _ => Error::OutcomeUnknown("GJRPC01 TCP stream ended without FIN".into()),
-                    };
-                    send_terminal_error(&ctx.tx, err, ctx.timeout).await;
-                    return;
-                }
-                Err(_) => {
-                    send_terminal_error(
-                        &ctx.tx,
-                        Error::OutcomeUnknown("GJRPC01 TCP response stream timed out".into()),
-                        ctx.timeout,
-                    )
-                    .await;
-                    return;
-                }
-            }
-        }
-    });
 }
 
 async fn send_request(

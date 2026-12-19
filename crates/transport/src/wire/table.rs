@@ -144,6 +144,19 @@ struct Blob<'a>(
     Cow<'a, [u8]>,
 );
 
+fn blob(b: &[u8]) -> Blob<'_> {
+    Blob(Cow::Borrowed(b))
+}
+fn opt_blob(b: &Option<Vec<u8>>) -> Option<Blob<'_>> {
+    b.as_deref().map(blob)
+}
+fn owned_opt_blob(b: Option<Blob<'_>>) -> Option<Vec<u8>> {
+    b.map(|x| x.0.into_owned())
+}
+fn dec_blob(input: WireInput<'_>) -> Result<Vec<u8>> {
+    Ok(dec::<Blob<'_>>(input)?.0.into_owned())
+}
+
 fn de_cow_bytes<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Cow<'static, [u8]>, D::Error> {
@@ -159,17 +172,13 @@ fn key_range_ref<'a>(
     end: &'a Option<Vec<u8>>,
 ) -> Result<KeyRange<'a>> {
     validate_range(id, start, end.as_deref())?;
-    Ok(KeyRange(
-        id,
-        Blob(Cow::Borrowed(start)),
-        end.as_deref().map(|b| Blob(Cow::Borrowed(b))),
-    ))
+    Ok(KeyRange(id, blob(start), opt_blob(end)))
 }
 
 fn decode_key_range(input: &mut WireInput<'_>) -> Result<(TableId, Vec<u8>, Option<Vec<u8>>)> {
     let KeyRange(table_id, s, e) = decode_prefix(input, BOUNDARY_WIRE_CONFIG)?;
     validate_range(table_id, &s.0, e.as_ref().map(|b| b.0.as_ref()))?;
-    Ok((table_id, s.0.into_owned(), e.map(|b| b.0.into_owned())))
+    Ok((table_id, s.0.into_owned(), owned_opt_blob(e)))
 }
 
 fn validate_range(table_id: TableId, start_pk: &[u8], end_pk: Option<&[u8]>) -> Result<()> {
@@ -220,7 +229,7 @@ pub(crate) fn encode_split_request(
     enc(&mut out, &primary)?;
     match req {
         TableSplitRequest::Publication { request: b } => {
-            enc(&mut out, &(CMD_PUBLICATION, Blob(Cow::Borrowed(b))))?
+            enc(&mut out, &(CMD_PUBLICATION, blob(b)))?
         }
         TableSplitRequest::FindMedianSplitKey {
             table_id,
@@ -247,28 +256,22 @@ pub(crate) fn encode_split_request(
             end_pk,
             after_key,
             max_page_bytes,
-        } => {
-            let after = after_key.as_deref().map(|b| Blob(Cow::Borrowed(b)));
-            enc(
-                &mut out,
-                &(
-                    CMD_EXPORT_SNAPSHOT_PAGE,
-                    key_range_ref(*table_id, start_pk, end_pk)?,
-                    after,
-                    *max_page_bytes,
-                ),
-            )?
-        }
+        } => enc(
+            &mut out,
+            &(
+                CMD_EXPORT_SNAPSHOT_PAGE,
+                key_range_ref(*table_id, start_pk, end_pk)?,
+                opt_blob(after_key),
+                *max_page_bytes,
+            ),
+        )?,
         TableSplitRequest::ImportRangeSnapshot { bytes, op_id } => {
             if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 24 {
                 return Err(Error::InvalidArgument(
                     "split snapshot payload exceeds size limit".into(),
                 ));
             }
-            enc(
-                &mut out,
-                &(CMD_IMPORT_SNAPSHOT, *op_id, Blob(Cow::Borrowed(bytes))),
-            )?;
+            enc(&mut out, &(CMD_IMPORT_SNAPSHOT, *op_id, blob(bytes)))?;
         }
         TableSplitRequest::Gsi { req: msg } => {
             out.push(CMD_GSI);
@@ -285,7 +288,7 @@ pub(crate) fn encode_split_request(
         }
         TableSplitRequest::SyncTableSchema { schema } => {
             let encoded = encode_table_schema(schema)?;
-            enc(&mut out, &(CMD_SYNC_SCHEMA, Blob(Cow::Borrowed(&encoded))))?;
+            enc(&mut out, &(CMD_SYNC_SCHEMA, blob(&encoded)))?;
         }
         TableSplitRequest::DropTableSchema { table_id } => {
             table_id.validate()?;
@@ -305,7 +308,7 @@ pub(crate) fn decode_split_request(
     let primary: Option<SplitPrimary> = decode_prefix(&mut input, SPLIT_WIRE_CONFIG)?;
     let req = match input.take::<1>()?[0] {
         CMD_PUBLICATION => TableSplitRequest::Publication {
-            request: dec::<Blob<'_>>(input)?.0.into_owned(),
+            request: dec_blob(input)?,
         },
         CMD_FIND_MEDIAN => {
             let (table_id, start_pk, end_pk) = decode_key_range(&mut input)?;
@@ -333,7 +336,7 @@ pub(crate) fn decode_split_request(
                 table_id,
                 start_pk,
                 end_pk,
-                after_key: after.map(|b| b.0.into_owned()),
+                after_key: owned_opt_blob(after),
                 max_page_bytes,
             }
         }
@@ -366,7 +369,7 @@ pub(crate) fn decode_split_request(
                     table_id,
                     keep_start_pk,
                     keep_end_pk,
-                    after_row_key: after_row_key.map(|b| b.0.into_owned()),
+                    after_row_key: owned_opt_blob(after_row_key),
                     op_id,
                 },
             }
@@ -398,20 +401,12 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
     out.extend_from_slice(SPLIT_WIRE_MAGIC);
     out.push(KIND_RESP);
     match resp {
-        TableSplitResponse::Publication(b) => {
-            enc(&mut out, &(CMD_PUBLICATION, Blob(Cow::Borrowed(b))))?
-        }
+        TableSplitResponse::Publication(b) => enc(&mut out, &(CMD_PUBLICATION, blob(b)))?,
         TableSplitResponse::MedianSplitKey(k) => {
             if let Some(key) = k {
                 validate_boundary(key)?;
             }
-            enc(
-                &mut out,
-                &(
-                    CMD_FIND_MEDIAN,
-                    k.as_deref().map(|b| Blob(Cow::Borrowed(b))),
-                ),
-            )?;
+            enc(&mut out, &(CMD_FIND_MEDIAN, opt_blob(k)))?;
         }
         TableSplitResponse::RangeSnapshot(b) => {
             if b.len() > MAX_SPLIT_FRAME_BYTES - 16 {
@@ -419,7 +414,7 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
                     "exported split snapshot exceeds frame limit".into(),
                 ));
             }
-            enc(&mut out, &(CMD_EXPORT_SNAPSHOT, Blob(Cow::Borrowed(b))))?;
+            enc(&mut out, &(CMD_EXPORT_SNAPSHOT, blob(b)))?;
         }
         TableSplitResponse::RangeSnapshotPage((bytes, next_after_key)) => {
             if bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
@@ -427,10 +422,13 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
                     "exported split snapshot page exceeds frame limit".into(),
                 ));
             }
-            let next = next_after_key.as_deref().map(|b| Blob(Cow::Borrowed(b)));
             enc(
                 &mut out,
-                &(CMD_EXPORT_SNAPSHOT_PAGE, Blob(Cow::Borrowed(bytes)), next),
+                &(
+                    CMD_EXPORT_SNAPSHOT_PAGE,
+                    blob(bytes),
+                    opt_blob(next_after_key),
+                ),
             )?;
         }
         TableSplitResponse::ImportedRows(rows) => enc(&mut out, &(CMD_IMPORT_SNAPSHOT, *rows))?,
@@ -449,21 +447,16 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
 pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> {
     let mut input = WireInput::from_slice(parse_header(bytes, KIND_RESP, MAX_SPLIT_FRAME_BYTES)?);
     Ok(match input.take::<1>()?[0] {
-        CMD_PUBLICATION => TableSplitResponse::Publication(dec::<Blob<'_>>(input)?.0.into_owned()),
-        CMD_FIND_MEDIAN => {
-            let opt: Option<Blob<'_>> = decode_exact(input, BOUNDARY_WIRE_CONFIG)?;
-            TableSplitResponse::MedianSplitKey(opt.map(|b| b.0.into_owned()))
-        }
-        CMD_EXPORT_SNAPSHOT => {
-            TableSplitResponse::RangeSnapshot(dec::<Blob<'_>>(input)?.0.into_owned())
-        }
+        CMD_PUBLICATION => TableSplitResponse::Publication(dec_blob(input)?),
+        CMD_FIND_MEDIAN => TableSplitResponse::MedianSplitKey(owned_opt_blob(decode_exact(
+            input,
+            BOUNDARY_WIRE_CONFIG,
+        )?)),
+        CMD_EXPORT_SNAPSHOT => TableSplitResponse::RangeSnapshot(dec_blob(input)?),
         CMD_EXPORT_SNAPSHOT_PAGE => {
             let Blob(snap) = decode_prefix(&mut input, SPLIT_WIRE_CONFIG)?;
-            let next: Option<Blob<'_>> = decode_exact(input, CURSOR_WIRE_CONFIG)?;
-            TableSplitResponse::RangeSnapshotPage((
-                snap.into_owned(),
-                next.map(|b| b.0.into_owned()),
-            ))
+            let next = decode_exact(input, CURSOR_WIRE_CONFIG)?;
+            TableSplitResponse::RangeSnapshotPage((snap.into_owned(), owned_opt_blob(next)))
         }
         CMD_IMPORT_SNAPSHOT => TableSplitResponse::ImportedRows(dec(input)?),
         CMD_GSI => TableSplitResponse::Gsi(dec_json(input)?),

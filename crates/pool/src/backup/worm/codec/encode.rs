@@ -134,11 +134,8 @@ pub(in crate::backup::worm) fn encode_worm_object_entry(
                 Endian::Little,
             )?;
             for ptr in &entry.extents {
-                ptr.validate()?;
-                let mut ptr_buf = Vec::with_capacity(64);
-                let len = ptr.encode_into(&mut ptr_buf)?;
-                w.write_u16_le(checked_u16_len(len, "worm extent_ptr")?);
-                w.write_bytes(&ptr_buf);
+                w.write_u16_le(checked_u16_len(ptr.encoded_len(), "worm extent_ptr")?);
+                ptr.encode_into(w.as_mut_vec())?;
             }
             Ok(())
         },

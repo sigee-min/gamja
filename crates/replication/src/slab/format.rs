@@ -5,7 +5,6 @@ use contracts::slab::{SLAB_BYTES, ShardLoc, SlabId, SlabLoc};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, seal_blake3_frame, verify_blake3_frame},
-    crypto::ct_eq,
 };
 
 /// Target log-packed stripe size (`64 KiB`).
@@ -130,40 +129,23 @@ impl ErasureProfile {
     }
 
     pub(super) fn encode_fields(self, writer: &mut BinaryWriter) {
-        match self {
-            Self::Single => {
-                writer.write_u8(0);
-                writer.write_u8(1);
-                writer.write_u8(0);
-                writer.write_u8(0);
-            }
+        let bytes = match self {
+            Self::Single => [0, 1, 0, 0],
             Self::Rs {
                 data_shards,
                 parity_shards,
-            } => {
-                writer.write_u8(1);
-                writer.write_u8(data_shards);
-                writer.write_u8(parity_shards);
-                writer.write_u8(0);
-            }
+            } => [1, data_shards, parity_shards, 0],
             Self::Lrc {
                 data_shards,
                 local_parities,
                 global_parities,
-            } => {
-                writer.write_u8(2);
-                writer.write_u8(data_shards);
-                writer.write_u8(local_parities);
-                writer.write_u8(global_parities);
-            }
-        }
+            } => [2, data_shards, local_parities, global_parities],
+        };
+        writer.write_bytes(&bytes);
     }
 
     pub(super) fn decode_fields(reader: &mut BinaryReader<'_>) -> Result<Self> {
-        let tag = reader.read_u8()?;
-        let a = reader.read_u8()?;
-        let b = reader.read_u8()?;
-        let c = reader.read_u8()?;
+        let [tag, a, b, c] = reader.read_bytes::<4>()?;
         let profile = match tag {
             0 if a == 1 && b == 0 && c == 0 => Self::Single,
             1 => Self::Rs {
@@ -394,9 +376,7 @@ impl StripeHeader {
         Ok(())
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut writer = BinaryWriter::with_capacity(34);
+    pub(super) fn encode_fields(&self, writer: &mut BinaryWriter) {
         writer.write_u16_be(self.version);
         writer.write_u64_be(self.slab_id.0);
         writer.write_u32_be(self.stripe_index);
@@ -404,7 +384,26 @@ impl StripeHeader {
         writer.write_u32_be(self.payload_bytes);
         writer.write_u32_be(self.padded_stripe_bytes);
         writer.write_u32_be(self.shard_bytes);
-        self.profile.encode_fields(&mut writer);
+        self.profile.encode_fields(writer);
+    }
+
+    pub(super) fn decode_fields(reader: &mut BinaryReader<'_>) -> Result<Self> {
+        Ok(Self {
+            version: reader.read_u16_be()?,
+            slab_id: SlabId(reader.read_u64_be()?),
+            stripe_index: reader.read_u32_be()?,
+            logical_offset: reader.read_u32_be()?,
+            payload_bytes: reader.read_u32_be()?,
+            padded_stripe_bytes: reader.read_u32_be()?,
+            shard_bytes: reader.read_u32_be()?,
+            profile: ErasureProfile::decode_fields(reader)?,
+        })
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut writer = BinaryWriter::with_capacity(34);
+        self.encode_fields(&mut writer);
         Ok(seal_blake3_frame(
             &Magic::SlabStripeHeader.as_8(),
             writer.as_bytes(),
@@ -414,25 +413,8 @@ impl StripeHeader {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let body = verify_blake3_frame(bytes, &Magic::SlabStripeHeader.as_8(), 34)?;
         let mut reader = BinaryReader::new(body, "StripeHeader");
-        let version = reader.read_u16_be()?;
-        let slab_id = SlabId(reader.read_u64_be()?);
-        let stripe_index = reader.read_u32_be()?;
-        let logical_offset = reader.read_u32_be()?;
-        let payload_bytes = reader.read_u32_be()?;
-        let padded_stripe_bytes = reader.read_u32_be()?;
-        let shard_bytes = reader.read_u32_be()?;
-        let profile = ErasureProfile::decode_fields(&mut reader)?;
+        let hdr = Self::decode_fields(&mut reader)?;
         reader.finish()?;
-        let hdr = Self {
-            version,
-            slab_id,
-            stripe_index,
-            logical_offset,
-            payload_bytes,
-            padded_stripe_bytes,
-            shard_bytes,
-            profile,
-        };
         hdr.validate()?;
         Ok(hdr)
     }
@@ -460,29 +442,17 @@ impl SlabShardStripeFrame {
         self.validate()?;
         let hdr_bytes = self.header.encode()?;
         let mut w =
-            BinaryWriter::with_capacity(4 + hdr_bytes.len() + self.shard_digests.len() * 32 + 32);
+            BinaryWriter::with_capacity(4 + hdr_bytes.len() + self.shard_digests.len() * 32);
         w.write_bytes_u16(&hdr_bytes, 1024, "slab_stripe_hdr", Endian::Big)?;
         w.write_u8(self.shard_digests.len() as u8);
         for d in &self.shard_digests {
             w.write_bytes(d);
         }
-        let mut out = w.into_bytes();
-        let digest = blake3::hash(&out);
-        out.extend_from_slice(digest.as_bytes());
-        Ok(out)
+        Ok(seal_blake3_frame(&[], w.as_bytes()))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 35 {
-            return Err(Error::Corruption("truncated SlabShardStripeFrame".into()));
-        }
-        let (body, expected) = bytes.split_at(bytes.len() - 32);
-        let actual = blake3::hash(body);
-        if !ct_eq(actual.as_bytes(), expected) {
-            return Err(Error::Corruption(
-                "SlabShardStripeFrame BLAKE3 check failed".into(),
-            ));
-        }
+        let body = verify_blake3_frame(bytes, &[], 3)?;
         let mut r = BinaryReader::new(body, "SlabShardStripeFrame");
         let hdr_bytes = r.read_bytes_u16(1024, "slab_stripe_hdr", Endian::Big)?;
         let header = StripeHeader::decode(hdr_bytes)?;
@@ -549,23 +519,11 @@ impl SlabDescribePayload {
             let encoded_frame = s.frame.encode()?;
             w.write_bytes_u16(&encoded_frame, 4096, "slab_stripe_frame", Endian::Big)?;
         }
-        let mut out = w.into_bytes();
-        let digest = blake3::hash(&out);
-        out.extend_from_slice(digest.as_bytes());
-        Ok(out)
+        Ok(seal_blake3_frame(&[], w.as_bytes()))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 32 {
-            return Err(Error::Corruption("truncated SlabDescribePayload".into()));
-        }
-        let (body, expected) = bytes.split_at(bytes.len() - 32);
-        let actual = blake3::hash(body);
-        if !ct_eq(actual.as_bytes(), expected) {
-            return Err(Error::Corruption(
-                "SlabDescribePayload BLAKE3 check failed".into(),
-            ));
-        }
+        let body = verify_blake3_frame(bytes, &[], 0)?;
         let mut r = BinaryReader::new(body, "SlabDescribePayload");
         let location = decode_slab_loc(&mut r, "describe_primary_node")?;
         let count = r.read_u32_be()? as usize;
