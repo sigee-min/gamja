@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 //! Cross-handle striped locking and atomic conditional `TKV1` / `Store` commits for WORM locks.
 
-use crate::{SCAN_PAGE, WRITE_WAIT};
-use contracts::storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, encode_tkv1_ops};
+use crate::{Pool, SCAN_PAGE};
+use contracts::storage::KvDurabilityPort;
 use model::{CachePadded, Result};
 use parking_lot::{Mutex, MutexGuard};
-use volume::{KvGuard, KvOp, Store};
+use volume::{KvCommitFailure, KvGuard, KvOp, Store};
 
 const WORM_LOCK_SHARDS: usize = 64;
 static WORM_MUTATION_LOCKS: [CachePadded<Mutex<()>>; WORM_LOCK_SHARDS] =
@@ -34,25 +34,10 @@ pub(super) fn commit_kv_ops_replicated(
     durability: &dyn KvDurabilityPort,
     ops: &[KvOp<'_>],
 ) -> Result<()> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-    durability.before_write(0)?;
-    let encoded = encode_tkv1_ops(
-        ops.iter().map(|op| match *op {
-            KvOp::Put(k, v) => KvBatchOp::Put(k, v),
-            KvOp::Delete(k) => KvBatchOp::Delete(k),
-        }),
-        ops.len().saturating_mul(64),
-    )?;
-    if !durability.commit_kv_ops(0, &encoded)? {
-        store.commit_kv_ops(ops, WRITE_WAIT)?;
-    }
-    durability.after_commit(0, store.generation()?)
+    Pool::commit_pure_kv_ops(store, durability, ops).map_err(KvCommitFailure::into_error)
 }
 
-/// Atomically evaluate `guards` and apply `ops` through the replicated `KvDurabilityPort`
-/// (falling back to `Store::commit_kv_ops_checked` when running unbridged/standalone).
+/// Atomically evaluate `guards` and apply `ops` through the shared conditional KV commit path.
 ///
 /// Returns `Ok(true)` when committed, `Ok(false)` when a guard precondition failed.
 pub(super) fn commit_conditional_kv_ops_replicated(
@@ -61,37 +46,8 @@ pub(super) fn commit_conditional_kv_ops_replicated(
     guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
 ) -> Result<bool> {
-    if ops.is_empty() {
-        return Ok(true);
-    }
-    durability.before_write(0)?;
-    let mut batch_ops = Vec::with_capacity(guards.len().saturating_add(ops.len()));
-    for guard in guards {
-        batch_ops.push(match *guard {
-            KvGuard::Absent(k) => KvBatchOp::AssertAbsent(k),
-            KvGuard::Equal(k, v) => KvBatchOp::AssertEq(k, v),
-        });
-    }
-    for op in ops {
-        batch_ops.push(match *op {
-            KvOp::Put(k, v) => KvBatchOp::Put(k, v),
-            KvOp::Delete(k) => KvBatchOp::Delete(k),
-        });
-    }
-    let encoded = encode_tkv1_ops(
-        batch_ops,
-        guards.len().saturating_add(ops.len()).saturating_mul(64),
-    )?;
-    let committed = match durability.commit_conditional_kv_ops(0, &encoded)? {
-        KvCommitStatus::Committed => true,
-        KvCommitStatus::ConditionFailed => false,
-        KvCommitStatus::Unbridged => store.commit_kv_ops_checked(guards, ops, WRITE_WAIT)?,
-    };
-    if !committed {
-        return Ok(false);
-    }
-    durability.after_commit(0, store.generation()?)?;
-    Ok(true)
+    Pool::commit_conditional_kv_ops(store, durability, guards, ops, false)
+        .map_err(KvCommitFailure::into_error)
 }
 
 pub(super) fn fits_single_batch(
