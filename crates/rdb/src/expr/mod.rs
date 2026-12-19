@@ -28,27 +28,43 @@ impl<'a> EvalRow<'a> {
     }
 
     pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
-        lookup_split(self.columns, self.values, &[], table, col)
+        lookup_split(self.columns, self.values, &[], table, col).cloned()
     }
 }
 
-fn lookup_split(
+fn lookup_split<'a>(
     columns: &[(Option<String>, String)],
-    left: &[RdbValue],
-    right: &[RdbValue],
+    left: &'a [RdbValue],
+    right: &'a [RdbValue],
     table: Option<&str>,
     col: &str,
-) -> RdbResult<RdbValue> {
+) -> RdbResult<&'a RdbValue> {
     resolve_column_index(columns, table, col)
         .and_then(|i| {
             left.get(i)
                 .or_else(|| right.get(i.checked_sub(left.len())?))
         })
-        .cloned()
         .ok_or_else(|| {
             let name = table.map_or_else(|| col.to_owned(), |t| format!("{t}.{col}"));
             RdbError::undefined_column(format!("column \"{name}\" does not exist"))
         })
+}
+
+fn borrow_operand<'a>(
+    columns: &[(Option<String>, String)],
+    left: &'a [RdbValue],
+    right: &'a [RdbValue],
+    params: &'a [RdbValue],
+    expr: &'a Expr,
+) -> Option<&'a RdbValue> {
+    match expr {
+        Expr::Literal(v) => Some(v),
+        Expr::Param(idx) => params.get(idx.saturating_sub(1)),
+        Expr::Column { table, name } => {
+            lookup_split(columns, left, right, table.as_deref(), name).ok()
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn resolve_column_index(
@@ -148,7 +164,7 @@ impl Evaluator<'_, '_, '_, '_> {
                     RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))
                 }),
             Expr::Column { table, name } => {
-                lookup_split(self.columns, self.left, self.right, table.as_deref(), name)
+                lookup_split(self.columns, self.left, self.right, table.as_deref(), name).cloned()
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval(expr)?;
@@ -318,6 +334,17 @@ impl Evaluator<'_, '_, '_, '_> {
             ));
         }
 
+        if matches!(op, BinaryOp::Like | BinaryOp::ILike) {
+            let ci = op == BinaryOp::ILike;
+            let borrowed = self.resolve_bound.is_none().then(|| {
+                let b = |e| borrow_operand(self.columns, self.left, self.right, self.ctx.params, e);
+                b(left).zip(b(right))
+            });
+            return Ok(match borrowed.flatten() {
+                Some((lv, rv)) => eval_like(lv, rv, ci),
+                None => eval_like(&self.eval(left)?, &self.eval(right)?, ci),
+            });
+        }
         let lv = self.eval(left)?;
         let rv = self.eval(right)?;
         if matches!(op, BinaryOp::JsonArrow | BinaryOp::JsonArrowText) {
@@ -343,11 +370,6 @@ impl Evaluator<'_, '_, '_, '_> {
                 lv.to_pg_text().unwrap_or_default(),
                 rv.to_pg_text().unwrap_or_default()
             ))),
-            BinaryOp::Like | BinaryOp::ILike => {
-                let s = lv.to_pg_text().unwrap_or_default();
-                let pat = rv.to_pg_text().unwrap_or_default();
-                Ok(RdbValue::Bool(like_match(&s, &pat, op == BinaryOp::ILike)))
-            }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 eval_arithmetic(op, &lv, &rv)
             }
@@ -621,6 +643,17 @@ fn eval_row_comparison(
         op,
         BinaryOp::Eq | BinaryOp::LtEq | BinaryOp::GtEq
     )))
+}
+
+fn eval_like(lv: &RdbValue, rv: &RdbValue, ci: bool) -> RdbValue {
+    if lv.is_null() || rv.is_null() {
+        return RdbValue::Null;
+    }
+    RdbValue::Bool(like_match(
+        &lv.to_pg_text_cow().unwrap_or_default(),
+        &rv.to_pg_text_cow().unwrap_or_default(),
+        ci,
+    ))
 }
 
 fn integer_overflow() -> RdbError {
@@ -1008,5 +1041,26 @@ mod tests {
             eval_expr(&bad, &row, &mut ctx).unwrap_err().sqlstate(),
             "42601"
         );
+        for (sql, want) in [
+            ("'İ' ILIKE '__'", Some(true)),
+            ("'İ' ILIKE '_'", Some(false)),
+            ("'İ' LIKE '_'", Some(true)),
+            ("'ΑΣ' ILIKE 'ας'", Some(true)),
+            ("'Σ' ILIKE 'ς'", Some(false)),
+            ("'Σ' ILIKE 'σ'", Some(true)),
+            ("'αα' LIKE '%β'", Some(false)),
+            ("'αβ' LIKE '%β'", Some(true)),
+            ("'ab' LIKE 'ab%ab'", Some(false)),
+            ("'AΣ' ILIKE 'A%'", Some(true)),
+            ("'K' ILIKE 'K'", Some(true)),
+            ("12345 LIKE '%34%'", Some(true)),
+            ("'\\x007fff' LIKE $1", Some(true)),
+            ("'AbC' NOT ILIKE 'abc'", Some(false)),
+            ("NULL NOT LIKE '%'", None),
+        ] {
+            let expr = crate::sql::parse_expr_str(sql).unwrap();
+            let got = eval_expr(&expr, &row, &mut ctx).unwrap();
+            assert_eq!(got, want.map_or(RdbValue::Null, RdbValue::Bool), "{sql}");
+        }
     }
 }

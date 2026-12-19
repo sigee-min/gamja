@@ -221,36 +221,75 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
 
 /// SQL `LIKE` / `ILIKE` matcher supporting `%` and `_` wildcards.
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    let t: Vec<char> = if case_insensitive {
-        text.to_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
+    let t_owned = (case_insensitive && !text.is_ascii()).then(|| text.to_lowercase());
+    let p_owned = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
+    let fold = case_insensitive && (t_owned.is_none() || p_owned.is_none());
+    let mut t = t_owned.as_deref().unwrap_or(text).as_bytes();
+    let mut segs = p_owned
+        .as_deref()
+        .unwrap_or(pattern)
+        .as_bytes()
+        .split(|&b| b == b'%');
+    let Some(start) = match_like_prefix(t, segs.next().unwrap_or_default(), fold) else {
+        return false;
     };
-    let p: Vec<char> = if case_insensitive {
-        pattern.to_lowercase().chars().collect()
-    } else {
-        pattern.chars().collect()
+    let Some(last) = segs.next_back() else {
+        return start == t.len();
     };
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '%' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
+    let Some(end) = match_like_suffix(&t[start..], last, fold) else {
+        return false;
+    };
+    t = &t[start..start + end];
+    segs.filter(|s| !s.is_empty()).all(|seg| {
+        let mut pos = 0;
+        loop {
+            if let Some(len) = match_like_prefix(&t[pos..], seg, fold) {
+                t = &t[pos + len..];
+                return true;
+            }
+            if pos >= t.len() {
+                return false;
+            }
+            pos += t[pos].leading_ones().max(1) as usize;
         }
-    }
-    while pi < p.len() && p[pi] == '%' {
+    })
+}
+
+fn match_like_prefix(t: &[u8], seg: &[u8], fold: bool) -> Option<usize> {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    while pi < seg.len() {
+        let pb = seg[pi];
+        if ti >= t.len() {
+            return None;
+        }
+        if pb == b'_' {
+            ti += t[ti].leading_ones().max(1) as usize;
+        } else if pb == t[ti] || (fold && (pb ^ t[ti]) == 0x20 && pb.is_ascii_alphabetic()) {
+            ti += 1;
+        } else {
+            return None;
+        }
         pi += 1;
     }
-    pi == p.len()
+    Some(ti)
+}
+
+fn match_like_suffix(t: &[u8], seg: &[u8], fold: bool) -> Option<usize> {
+    let (mut ti, mut pi) = (t.len(), seg.len());
+    while pi > 0 {
+        pi -= 1;
+        if ti == 0 {
+            return None;
+        }
+        let pb = seg[pi];
+        ti -= 1;
+        if pb == b'_' {
+            while t[ti] & 0xC0 == 0x80 {
+                ti -= 1;
+            }
+        } else if !(pb == t[ti] || (fold && (pb ^ t[ti]) == 0x20 && pb.is_ascii_alphabetic())) {
+            return None;
+        }
+    }
+    Some(ti)
 }
