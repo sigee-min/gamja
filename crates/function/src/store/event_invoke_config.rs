@@ -6,37 +6,9 @@ use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
     rows::not_found,
 };
-use crate::{
-    FunctionResult,
-    aws::validation::Qualifier,
-    record::{AliasRecord, EventInvokeConfigRecord, FunctionVersionRecord, VersionRef},
-};
+use crate::{FunctionResult, record::EventInvokeConfigRecord};
 
 impl PlatformFunctionMetadataStore {
-    fn check_qualifier_target(
-        &self,
-        key: &FunctionKey,
-        qualifier: &str,
-    ) -> FunctionResult<Option<TransactWriteAction>> {
-        match Qualifier::parse(qualifier)? {
-            Qualifier::Version(VersionRef::Latest) => Ok(None),
-            Qualifier::Version(VersionRef::Published(version)) => {
-                let version_key = key.version(self, version);
-                self.versions
-                    .read::<FunctionVersionRecord>(&self.client, version_key.clone())?
-                    .ok_or_else(|| not_found("Version", &version.to_string()))?;
-                Ok(Some(self.versions.check_exists(version_key)))
-            }
-            Qualifier::Alias(alias) => {
-                let alias_key = key.alias(self, &alias);
-                self.aliases
-                    .read::<AliasRecord>(&self.client, alias_key.clone())?
-                    .ok_or_else(|| not_found("Alias", &alias))?;
-                Ok(Some(self.aliases.check_exists(alias_key)))
-            }
-        }
-    }
-
     pub(super) fn put_event_invoke_config_sync(
         &self,
         key: &FunctionKey,
@@ -53,7 +25,7 @@ impl PlatformFunctionMetadataStore {
                 None => self.event_invoke_configs.existence(false),
             };
             let mut actions = Vec::with_capacity(2);
-            if let Some(check) = self.check_qualifier_target(key, &record.qualifier)? {
+            if let Some(check) = self.check_qualifier_target(key, &record.qualifier, None)? {
                 actions.push(check);
             }
             actions.push(TransactWriteAction::Put {

@@ -6,14 +6,16 @@ use async_trait::async_trait;
 use contracts::sqs::{
     ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, DlqSourceExecutionMetadata,
     FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME, GetQueueUrlReq,
-    MAX_VISIBILITY_TIMEOUT_SECS, PeekMessagesReq, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE,
-    SendMessageByIdReq, SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
+    MAX_VISIBILITY_TIMEOUT_SECS, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE, SendMessageByIdReq,
+    SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
     StartMessageMoveTaskReq, function_account_dlq_queue_name, queue_gamja_arn,
 };
 use model::cache::ClockCache;
 use parking_lot::Mutex;
 
-use super::{service_error, sqs_redrive::redrive_filtered_dead_letters};
+use super::{
+    service_error, sqs_redrive::peek_dlq_page, sqs_redrive::redrive_filtered_dead_letters,
+};
 use crate::{
     FunctionError, FunctionResult,
     dlq::{
@@ -95,20 +97,48 @@ async fn ensure_queue_with_attributes(
     }
 }
 
+fn queue_attrs(retention_secs: &str, redrive_policy: Option<String>) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::from([
+        (
+            "MaximumMessageSize".into(),
+            ASYNC_QUEUE_MAX_MESSAGE_SIZE.into(),
+        ),
+        ("MessageRetentionPeriod".into(), retention_secs.into()),
+    ]);
+    if let Some(policy) = redrive_policy {
+        attrs.insert("RedrivePolicy".into(), policy);
+    }
+    attrs
+}
+
+async fn send_json(
+    sqs: &dyn SqsPort,
+    queue_url: &str,
+    envelope: &AsyncInvocationEnvelope,
+) -> FunctionResult<()> {
+    let message_body = serde_json::to_string(envelope).map_err(service_error)?;
+    sqs.send_message(&SendMessageReq {
+        queue_url: queue_url.to_owned(),
+        message_body,
+        ..Default::default()
+    })
+    .await
+    .map_err(service_error)?;
+    Ok(())
+}
+
 impl SqsAsyncInvocationQueue {
     /// Ensure `_gamja.function.dlq` and `_gamja.function.async` (with `RedrivePolicy` to
     /// `_gamja.function.dlq`) exist with the required attributes via [`SqsPort`].
     /// Upgrades pre-existing queues in place via `GetQueueUrl` + `SetQueueAttributes`.
     pub async fn ensure(sqs: Arc<dyn SqsPort>, region: impl Into<String>) -> FunctionResult<Self> {
         let region = region.into();
-        let mut dlq_attrs = BTreeMap::new();
-        dlq_attrs.insert(
-            "MaximumMessageSize".into(),
-            ASYNC_QUEUE_MAX_MESSAGE_SIZE.into(),
-        );
-        dlq_attrs.insert("MessageRetentionPeriod".into(), DLQ_RETENTION_SECS.into());
-        let system_dlq_url =
-            ensure_queue_with_attributes(sqs.as_ref(), FUNCTION_DLQ_QUEUE_NAME, dlq_attrs).await?;
+        let system_dlq_url = ensure_queue_with_attributes(
+            sqs.as_ref(),
+            FUNCTION_DLQ_QUEUE_NAME,
+            queue_attrs(DLQ_RETENTION_SECS, None),
+        )
+        .await?;
 
         let system_dlq_arn = queue_gamja_arn(
             &region,
@@ -121,19 +151,12 @@ impl SqsAsyncInvocationQueue {
         })
         .to_string();
 
-        let mut attributes = BTreeMap::new();
-        attributes.insert(
-            "MaximumMessageSize".into(),
-            ASYNC_QUEUE_MAX_MESSAGE_SIZE.into(),
-        );
-        attributes.insert(
-            "MessageRetentionPeriod".into(),
-            ASYNC_QUEUE_RETENTION_SECS.into(),
-        );
-        attributes.insert("RedrivePolicy".into(), redrive_policy);
-        let queue_url =
-            ensure_queue_with_attributes(sqs.as_ref(), FUNCTION_ASYNC_QUEUE_NAME, attributes)
-                .await?;
+        let queue_url = ensure_queue_with_attributes(
+            sqs.as_ref(),
+            FUNCTION_ASYNC_QUEUE_NAME,
+            queue_attrs(ASYNC_QUEUE_RETENTION_SECS, Some(redrive_policy)),
+        )
+        .await?;
         let async_queue_arn = queue_gamja_arn(
             &region,
             FUNCTION_INTERNAL_SQS_NAMESPACE,
@@ -163,14 +186,12 @@ impl SqsAsyncInvocationQueue {
             return Ok(cached);
         }
         let queue_name = function_account_dlq_queue_name(namespace);
-        let mut attributes = BTreeMap::new();
-        attributes.insert(
-            "MaximumMessageSize".into(),
-            ASYNC_QUEUE_MAX_MESSAGE_SIZE.into(),
-        );
-        attributes.insert("MessageRetentionPeriod".into(), DLQ_RETENTION_SECS.into());
-        let queue_url =
-            ensure_queue_with_attributes(self.sqs.as_ref(), &queue_name, attributes).await?;
+        let queue_url = ensure_queue_with_attributes(
+            self.sqs.as_ref(),
+            &queue_name,
+            queue_attrs(DLQ_RETENTION_SECS, None),
+        )
+        .await?;
         let arn = queue_gamja_arn(&self.region, FUNCTION_INTERNAL_SQS_NAMESPACE, &queue_name);
         let entry = (queue_url, arn);
         self.account_dlqs
@@ -292,16 +313,7 @@ impl SqsAsyncInvocationQueue {
 #[async_trait]
 impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
     async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
-        let message_body = serde_json::to_string(&envelope).map_err(service_error)?;
-        self.sqs
-            .send_message(&SendMessageReq {
-                queue_url: self.queue_url.clone(),
-                message_body,
-                ..Default::default()
-            })
-            .await
-            .map_err(service_error)?;
-        Ok(())
+        send_json(self.sqs.as_ref(), &self.queue_url, &envelope).await
     }
 
     async fn enqueue_by_id(
@@ -446,16 +458,7 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
         envelope: AsyncInvocationEnvelope,
     ) -> FunctionResult<()> {
         let (dlq_url, _) = self.ensure_account_dlq(namespace).await?;
-        let message_body = serde_json::to_string(&envelope).map_err(service_error)?;
-        self.sqs
-            .send_message(&SendMessageReq {
-                queue_url: dlq_url,
-                message_body,
-                ..Default::default()
-            })
-            .await
-            .map_err(service_error)?;
-        Ok(())
+        send_json(self.sqs.as_ref(), &dlq_url, &envelope).await
     }
 
     async fn list_dead_letters(
@@ -475,20 +478,8 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
 
         while scanned < MAX_DLQ_SCAN_MESSAGES && dead_letters.len() < limit {
             let batch_size = (MAX_DLQ_SCAN_MESSAGES - scanned).min(PEEK_BATCH_SIZE as usize) as u32;
-            let resp = self
-                .sqs
-                .peek_messages(&PeekMessagesReq {
-                    queue_url: dlq_url.clone(),
-                    max_number_of_messages: Some(batch_size),
-                    cursor: cursor.clone(),
-                })
-                .await
-                .map_err(|err| match err.code {
-                    SqsErrorCode::InvalidParameterValue => {
-                        FunctionError::invalid("Invalid 'page' token")
-                    }
-                    _ => service_error(err),
-                })?;
+            let resp =
+                peek_dlq_page(self.sqs.as_ref(), &dlq_url, batch_size, cursor.clone()).await?;
             let batch_len = resp.messages.len();
             let batch_has_more = resp.next_cursor.is_some();
             scanned += batch_size as usize;

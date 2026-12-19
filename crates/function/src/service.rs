@@ -123,7 +123,27 @@ where
         runtime: R,
         async_queue: Arc<dyn AsyncInvocationQueue>,
     ) -> model::Result<Self> {
-        Self::build(region, policy, metadata, bundles, runtime, async_queue)
+        policy.validate()?;
+        let metadata = Arc::new(metadata);
+        let metrics = Arc::new(crate::metrics::FunctionMetrics::new());
+        let invocation_writer = crate::invocations::BoundedInvocationWriter::new(
+            Arc::clone(&metadata) as Arc<dyn crate::invocations::InvocationRecordStore>,
+            crate::invocations::DEFAULT_INVOCATION_WRITER_CAPACITY,
+            crate::invocations::DEFAULT_INVOCATION_RECORD_TTL_SECS,
+            Arc::clone(&metrics),
+        );
+        Ok(Self {
+            metadata,
+            bundles,
+            runtime,
+            async_queue,
+            invocation_writer,
+            event_publisher: Arc::new(contracts::events::NoopTraceEventPublisher),
+            metrics,
+            policy,
+            region: region.into(),
+            cleanup_cursor: Default::default(),
+        })
     }
 
     pub fn region(&self) -> &str {
@@ -149,7 +169,8 @@ where
         role_arn: String,
         code_source: CodeSource,
         request: CreateFunctionRequest,
-        loader: CodeLoader<'_>,
+        s3_fetcher: Option<&dyn S3CodeFetcher>,
+        expected_sha256: Option<&str>,
     ) -> FunctionResult<FunctionRecord> {
         let PackageType::Zip = request.package_type;
         let settings = FunctionSettings {
@@ -178,16 +199,15 @@ where
         self.validate_settings(&settings)?;
         let tags = request.tags.unwrap_or_default();
         validate_tags(&tags)?;
-        let ((), bundle) = loader
-            .load(ns, code_source, async {
-                if self.metadata.get_function(ns, &name).await?.is_some() {
-                    return Err(FunctionError::ResourceConflict(format!(
-                        "Function already exist: {name}"
-                    )));
-                }
-                Ok(())
-            })
-            .await?;
+        let ((), bundle) = load_code_bytes(ns, code_source, s3_fetcher, expected_sha256, async {
+            if self.metadata.get_function(ns, &name).await?.is_some() {
+                return Err(FunctionError::ResourceConflict(format!(
+                    "Function already exist: {name}"
+                )));
+            }
+            Ok(())
+        })
+        .await?;
 
         let revision_id = crate::new_uuid_v4()?;
         let instance_id = crate::new_uuid_v4()?;
@@ -229,7 +249,8 @@ where
                 role_arn,
                 code_source,
                 request,
-                CodeLoader::ordinary(s3_fetcher),
+                s3_fetcher,
+                None,
             )
             .await?;
         let blob_key = record.code.blob_key.clone();
@@ -329,13 +350,7 @@ where
     ) -> FunctionResult<FunctionConfiguration> {
         let expected = request.revision_id.as_deref();
         let (_, update) = self
-            .prepare_code_update(
-                ns,
-                name,
-                expected,
-                code_source,
-                CodeLoader::ordinary(s3_fetcher),
-            )
+            .prepare_code_update(ns, name, expected, code_source, s3_fetcher, None)
             .await?;
         let blob_key = update.code.blob_key.clone();
         let committed = self.commit_code(ns, name, expected, update).await;
@@ -362,11 +377,17 @@ where
         name: &str,
         expected: Option<&str>,
         source: CodeSource,
-        loader: CodeLoader<'_>,
+        s3_fetcher: Option<&dyn S3CodeFetcher>,
+        expected_sha256: Option<&str>,
     ) -> FunctionResult<(FunctionRecord, CodeUpdate)> {
-        let (record, bundle) = loader
-            .load(ns, source, self.load_at_revision(ns, name, expected))
-            .await?;
+        let (record, bundle) = load_code_bytes(
+            ns,
+            source,
+            s3_fetcher,
+            expected_sha256,
+            self.load_at_revision(ns, name, expected),
+        )
+        .await?;
         let revision_id = crate::new_uuid_v4()?;
         let code = self
             .store_bundle(code_blob_key(ns, name, &revision_id), bundle)
@@ -644,55 +665,48 @@ fn format_last_modified(unix_ms: u64) -> String {
     format!("{}.{:03}+0000", utc.trim_end_matches('Z'), unix_ms % 1_000)
 }
 
-struct CodeLoader<'a> {
-    fetcher: Option<&'a dyn S3CodeFetcher>,
-    expected: Option<&'a str>,
+/// Preserve inline validation order and reject a stale target before
+/// downloading an object or staging either kind of bundle.
+async fn load_code_bytes<T>(
+    ns: &str,
+    source: CodeSource,
+    fetcher: Option<&dyn S3CodeFetcher>,
+    expected: Option<&str>,
+    target: impl Future<Output = FunctionResult<T>>,
+) -> FunctionResult<(T, Bytes)> {
+    match source {
+        CodeSource::ZipFile(encoded) => {
+            let bytes = decode_zip_file(encoded)?;
+            Ok((target.await?, bytes))
+        }
+        CodeSource::S3Object { bucket, key } => Ok((
+            target.await?,
+            fetch_s3_code(ns, &bucket, &key, fetcher, expected).await?,
+        )),
+    }
 }
 
-impl<'a> CodeLoader<'a> {
-    fn ordinary(fetcher: Option<&'a dyn S3CodeFetcher>) -> Self {
-        Self {
-            fetcher,
-            expected: None,
-        }
+async fn fetch_s3_code(
+    ns: &str,
+    bucket: &str,
+    key: &str,
+    fetcher: Option<&dyn S3CodeFetcher>,
+    expected: Option<&str>,
+) -> FunctionResult<Bytes> {
+    let fetcher = fetcher.ok_or_else(|| {
+        FunctionError::invalid(
+            "S3 code loading is not available: internal S3 gateway endpoint is not configured",
+        )
+    })?;
+    let bytes = validate_zip_bytes(fetcher.fetch_zip(ns, bucket, key, MAX_ZIP_BYTES).await?)?;
+    if let Some(expected) = expected
+        && STANDARD.encode(model::crypto::sha256(&bytes)) != expected
+    {
+        return Err(FunctionError::PreconditionFailed(
+            "S3 code does not match CodeSha256. Replan the deployment.".into(),
+        ));
     }
-
-    /// Preserve inline validation order and reject a stale target before
-    /// downloading an object or staging either kind of bundle.
-    async fn load<T>(
-        self,
-        ns: &str,
-        source: CodeSource,
-        target: impl Future<Output = FunctionResult<T>>,
-    ) -> FunctionResult<(T, Bytes)> {
-        match source {
-            CodeSource::ZipFile(encoded) => {
-                let bytes = decode_zip_file(encoded)?;
-                Ok((target.await?, bytes))
-            }
-            CodeSource::S3Object { bucket, key } => {
-                Ok((target.await?, self.fetch(ns, &bucket, &key).await?))
-            }
-        }
-    }
-
-    async fn fetch(self, ns: &str, bucket: &str, key: &str) -> FunctionResult<Bytes> {
-        let fetcher = self.fetcher.ok_or_else(|| {
-            FunctionError::invalid(
-                "S3 code loading is not available: internal S3 gateway endpoint is not configured",
-            )
-        })?;
-        let bytes = fetcher.fetch_zip(ns, bucket, key, MAX_ZIP_BYTES).await?;
-        let bytes = validate_zip_bytes(bytes)?;
-        if let Some(expected) = self.expected
-            && STANDARD.encode(model::crypto::sha256(&bytes)) != expected
-        {
-            return Err(FunctionError::PreconditionFailed(
-                "S3 code does not match CodeSha256. Replan the deployment.".into(),
-            ));
-        }
-        Ok(bytes)
-    }
+    Ok(bytes)
 }
 
 impl<C: CodeBundleStore, R: FunctionRuntime>
@@ -715,9 +729,7 @@ impl<C: CodeBundleStore, R: FunctionRuntime>
         let CodeSource::S3Object { bucket, key } = source else {
             return Err(FunctionError::invalid("expected S3 code"));
         };
-        let bytes = CodeLoader::ordinary(fetcher)
-            .fetch(&context.target.account, &bucket, &key)
-            .await?;
+        let bytes = fetch_s3_code(&context.target.account, &bucket, &key, fetcher, None).await?;
         Ok(STANDARD.encode(model::crypto::sha256(&bytes)))
     }
 
@@ -750,15 +762,12 @@ impl<C: CodeBundleStore, R: FunctionRuntime>
         let mut before = None;
         let mut code = false;
         let mut delete_guard = None;
-        let loader = CodeLoader {
-            fetcher,
-            expected: match context.function_code()? {
-                CodeBinding::InlineOrAbsent => None,
-                CodeBinding::Pinned(digest) => Some(digest),
-                CodeBinding::Inspect => {
-                    return Err(FunctionError::invalid("cannot publish an inspection"));
-                }
-            },
+        let expected_sha256 = match context.function_code()? {
+            CodeBinding::InlineOrAbsent => None,
+            CodeBinding::Pinned(digest) => Some(digest),
+            CodeBinding::Inspect => {
+                return Err(FunctionError::invalid("cannot publish an inspection"));
+            }
         };
         let next = match request.into_stack_route(self.policy(), context)? {
             LambdaRoute::CreateFunction {
@@ -767,12 +776,12 @@ impl<C: CodeBundleStore, R: FunctionRuntime>
                 code_source: src,
                 request,
             } => Some(
-                self.prepare_create(ns, n, role, src, *request, loader)
+                self.prepare_create(ns, n, role, src, *request, fetcher, expected_sha256)
                     .await?,
             ),
             LambdaRoute::UpdateFunctionCode { code_source, .. } => {
                 let (mut record, update) = self
-                    .prepare_code_update(ns, name, revision, code_source, loader)
+                    .prepare_code_update(ns, name, revision, code_source, fetcher, expected_sha256)
                     .await?;
                 before = Some(record.clone());
                 record.apply_code(update);

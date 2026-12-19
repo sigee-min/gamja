@@ -90,27 +90,22 @@ impl CodeBundleStore for ObjectCodeBundleStore {
             if let Some(bytes) = storage.cache.get(&key) {
                 return Ok(bytes);
             }
+            let map_err = |error: model::Error| {
+                if error.kind() == ErrorKind::NotFound {
+                    FunctionError::ResourceNotFound(format!("Code bundle {key} does not exist"))
+                } else {
+                    service_error(error)
+                }
+            };
             let object = storage
                 .objects
                 .head_object(storage.dataset, &key)
-                .map_err(|error| {
-                    if error.kind() == ErrorKind::NotFound {
-                        FunctionError::ResourceNotFound(format!("Code bundle {key} does not exist"))
-                    } else {
-                        service_error(error)
-                    }
-                })?;
+                .map_err(map_err)?;
             let mut output = Vec::new();
             storage
                 .objects
                 .get_range(&object, 0, object.size, &mut output)
-                .map_err(|error| {
-                    if error.kind() == ErrorKind::NotFound {
-                        FunctionError::ResourceNotFound(format!("Code bundle {key} does not exist"))
-                    } else {
-                        service_error(error)
-                    }
-                })?;
+                .map_err(map_err)?;
             if output.len() as u64 != object.size {
                 return Err(service_error("incomplete object bundle read"));
             }

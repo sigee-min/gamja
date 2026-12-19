@@ -360,14 +360,12 @@ where
         .ok()?;
         let resp = self
             .call_sqs(
-                SqsCall {
-                    target: SQS_GET_ATTRIBUTES_TARGET,
-                    op_name: "GetQueueAttributes",
-                    queue_arn,
-                    body: Bytes::from(body),
-                    creds,
-                    timeout: self.config.http_timeout_buffer,
-                },
+                SQS_GET_ATTRIBUTES_TARGET,
+                "GetQueueAttributes",
+                queue_arn,
+                Bytes::from(body),
+                creds,
+                self.config.http_timeout_buffer,
                 cancel,
             )
             .await
@@ -393,14 +391,12 @@ where
         let first_wait = self.config.max_wait_time_secs.min(MAX_WAIT_TIME_SECS);
         let mut batch = self
             .receive_once(
-                ReceiveOnceReq {
-                    queue_url,
-                    queue_arn: &mapping.event_source_arn,
-                    creds,
-                    max_messages: target_size,
-                    wait_secs: first_wait,
-                    visibility_timeout_secs,
-                },
+                queue_url,
+                &mapping.event_source_arn,
+                creds,
+                target_size,
+                first_wait,
+                visibility_timeout_secs,
                 cancel,
             )
             .await?;
@@ -423,14 +419,12 @@ where
                 .min(u64::from(MAX_WAIT_TIME_SECS)) as u32;
             let more = self
                 .receive_once(
-                    ReceiveOnceReq {
-                        queue_url,
-                        queue_arn: &mapping.event_source_arn,
-                        creds,
-                        max_messages: target_size - batch.len(),
-                        wait_secs,
-                        visibility_timeout_secs,
-                    },
+                    queue_url,
+                    &mapping.event_source_arn,
+                    creds,
+                    target_size - batch.len(),
+                    wait_secs,
+                    visibility_timeout_secs,
                     cancel,
                 )
                 .await?;
@@ -450,49 +444,51 @@ where
 
     async fn receive_once(
         &self,
-        req: ReceiveOnceReq<'_>,
+        queue_url: &str,
+        queue_arn: &str,
+        creds: &Arc<TemporaryCredentials>,
+        max_messages: usize,
+        wait_secs: u32,
+        visibility_timeout_secs: u32,
         cancel: &CancellationToken,
     ) -> Result<Vec<SqsWireMessage>, String> {
         if cancel.is_cancelled() {
             return Ok(Vec::new());
         }
         let body = serde_json::to_vec(&json!({
-            "QueueUrl": req.queue_url,
+            "QueueUrl": queue_url,
             "AttributeNames": ["All"],
             "MessageSystemAttributeNames": ["All"],
             "MessageAttributeNames": ["All"],
-            "MaxNumberOfMessages": req.max_messages.clamp(1, 10),
-            "WaitTimeSeconds": req.wait_secs.min(MAX_WAIT_TIME_SECS),
-            "VisibilityTimeout": req.visibility_timeout_secs,
+            "MaxNumberOfMessages": max_messages.clamp(1, 10),
+            "WaitTimeSeconds": wait_secs.min(MAX_WAIT_TIME_SECS),
+            "VisibilityTimeout": visibility_timeout_secs,
         }))
         .map_err(|e| format!("PROBLEM: Encode ReceiveMessage failed: {e}"))?;
 
-        let timeout =
-            Duration::from_secs(u64::from(req.wait_secs)) + self.config.http_timeout_buffer;
+        let timeout = Duration::from_secs(u64::from(wait_secs)) + self.config.http_timeout_buffer;
         // A short-poll ReceiveMessage (`wait_secs == 0`) is a non-blocking stateful lease on SQS:
         // dropping the future mid-flight after SQS locks messages strands them until
         // VisibilityTimeout expires. Let an already-dispatched short poll finish and settle its
         // batch during graceful drain (`force_abort` still aborts the task on hard deadline).
         let never_cancel = CancellationToken::new();
-        let call_cancel = if req.wait_secs == 0 {
+        let call_cancel = if wait_secs == 0 {
             &never_cancel
         } else {
             cancel
         };
-        let resp = self
+        let Some(resp) = self
             .call_sqs(
-                SqsCall {
-                    target: SQS_RECEIVE_TARGET,
-                    op_name: "ReceiveMessage",
-                    queue_arn: req.queue_arn,
-                    body: Bytes::from(body),
-                    creds: req.creds,
-                    timeout,
-                },
+                SQS_RECEIVE_TARGET,
+                "ReceiveMessage",
+                queue_arn,
+                Bytes::from(body),
+                creds,
+                timeout,
                 call_cancel,
             )
-            .await?;
-        let Some(resp) = resp else {
+            .await?
+        else {
             return Ok(Vec::new());
         };
         let decoded: ReceiveMessageJsonResp = serde_json::from_slice(&resp.body)
@@ -526,14 +522,12 @@ where
         let never_cancel = CancellationToken::new();
         let Some(resp) = self
             .call_sqs(
-                SqsCall {
-                    target: SQS_DELETE_BATCH_TARGET,
-                    op_name: "DeleteMessageBatch",
-                    queue_arn,
-                    body: Bytes::from(body),
-                    creds,
-                    timeout: self.config.delete_timeout,
-                },
+                SQS_DELETE_BATCH_TARGET,
+                "DeleteMessageBatch",
+                queue_arn,
+                Bytes::from(body),
+                creds,
+                self.config.delete_timeout,
                 &never_cancel,
             )
             .await?
@@ -555,21 +549,24 @@ where
 
     async fn call_sqs(
         &self,
-        call: SqsCall<'_>,
+        target: HeaderValue,
+        op_name: &str,
+        queue_arn: &str,
+        body: Bytes,
+        creds: &Arc<TemporaryCredentials>,
+        timeout: Duration,
         cancel: &CancellationToken,
     ) -> Result<Option<InternalCallResponse>, String> {
         let res = json_call(
             self.service.runtime().internal_bridge().as_ref(),
             InternalService::Sqs,
-            call.target,
-            call.body,
-            call.creds,
-            call.timeout,
+            target,
+            body,
+            creds,
+            timeout,
             cancel,
         )
         .await;
-        let op_name = call.op_name;
-        let queue_arn = call.queue_arn;
         let resp = match res {
             Ok(resp) => resp,
             Err(_) if cancel.is_cancelled() => return Ok(None),
@@ -599,22 +596,4 @@ where
             resp.status.as_u16()
         ))
     }
-}
-
-struct ReceiveOnceReq<'a> {
-    queue_url: &'a str,
-    queue_arn: &'a str,
-    creds: &'a Arc<TemporaryCredentials>,
-    max_messages: usize,
-    wait_secs: u32,
-    visibility_timeout_secs: u32,
-}
-
-struct SqsCall<'a> {
-    target: HeaderValue,
-    op_name: &'a str,
-    queue_arn: &'a str,
-    body: Bytes,
-    creds: &'a Arc<TemporaryCredentials>,
-    timeout: Duration,
 }

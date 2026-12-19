@@ -137,7 +137,7 @@ impl PlatformFunctionMetadataStore {
         ))
     }
 
-    fn put(
+    pub(super) fn put(
         &self,
         table: &RowTable,
         item: contracts::table::Item,
@@ -594,7 +594,7 @@ impl PlatformFunctionMetadataStore {
         next: Option<FunctionRecord>,
         replace_code: bool,
     ) -> FunctionResult<contracts::stack_rpc::function::Projection> {
-        use contracts::stack_rpc::function::{Child, Projection, Row as Image};
+        use contracts::stack_rpc::function::{Child, Projection};
         let key = FunctionKey::new(ns, name);
         let expected = expected.map(|(id, rev)| (id.to_owned(), rev.to_owned()));
         self.blocking(move |store| {
@@ -663,23 +663,12 @@ impl PlatformFunctionMetadataStore {
                     .instance_id
                     .clone()
             };
-            let image = |mut item: Item| -> FunctionResult<Image> {
-                let mut take = |attr: &str| match item.remove(attr) {
-                    Some(AttributeValue::S(s)) => Ok(s),
-                    _ => Err(service_error("invalid function projection")),
-                };
-                Ok(Image {
-                    payload: take("record")?,
-                    revision: take("revision_id")?,
-                    etag: take("row_etag")?,
-                })
-            };
             let next = next
-                .map(|r| image(store.function_item(key.parent(&store), &r)?))
+                .map(|r| super::rows::row_image(&store.function_item(key.parent(&store), &r)?))
                 .transpose()?;
             let cleanup = cleanup
                 .map(|r| {
-                    image(store.versions.item(
+                    super::rows::row_image(&store.versions.item(
                         store.versions.key(super::cleanup::CLEANUP_PARTITION, &r.id),
                         &r,
                         &r.id,

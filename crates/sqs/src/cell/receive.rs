@@ -8,7 +8,7 @@ use super::{
     codec::{MoveClaim, StoredMessageRecord},
     enqueue_ready_in_shard,
     peek::{build_system_attributes, filter_requested_attrs, filter_requested_msg_attrs},
-    wheel::{TimerKind, TimerSpec},
+    wheel::TimerKind,
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::{
@@ -87,7 +87,7 @@ impl QueueRuntime {
         };
         let _attempt_guard = if let Some(id) = attempt_id {
             validate_receive_request_attempt_id(queue.fifo, id)?;
-            let guard = self.attempt_gates.lock(id);
+            let guard = self.attempt_gates.lock_key(id);
             if let Some(existing) = self.receive_attempts.get(id, self.clock.now_ms())
                 && let Some(replayed) =
                     self.try_replay_attempt(queue, req, id, &existing, vis_timeout)?
@@ -154,15 +154,13 @@ impl QueueRuntime {
         }
     }
 
-    fn visibility_timer_spec(&self, cell: u16, seq: u64, receipt_gen: u64) -> TimerSpec {
-        TimerSpec {
-            queue_pk: self.pk.clone(),
-            queue_generation: self.generation,
-            cell,
-            seq,
-            receipt_gen,
-            kind: TimerKind::VisibilityExpire,
-        }
+    fn visibility_timer_spec(
+        &self,
+        cell: u16,
+        seq: u64,
+        receipt_gen: u64,
+    ) -> super::wheel::TimerSpec {
+        self.timer_spec(cell, seq, receipt_gen, TimerKind::VisibilityExpire)
     }
 
     fn receive_fresh(
@@ -439,12 +437,7 @@ impl QueueRuntime {
                         receipt_gen = idx.receipt_gen;
                         idx.state = MsgState::Ready;
                         idx.visible_at_ms = vis_deadline;
-                        if queue.fifo
-                            && let Some(ref g) = group_id
-                            && let Some(lane) = shard.fifo_groups.get_mut(g)
-                        {
-                            lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                        }
+                        shard.release_fifo_inflight(queue.fifo, group_id.as_deref());
                         enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
                     }
                     reservation.release_in_shard(&mut shard, 1);
@@ -628,12 +621,7 @@ impl QueueRuntime {
                     idx.state = MsgState::Ready;
                     idx.receipt_gen = stored.receipt_gen;
                     let group_id = idx.group_id.clone();
-                    if queue.fifo
-                        && let Some(ref g) = group_id
-                        && let Some(lane) = shard.fifo_groups.get_mut(g)
-                    {
-                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                    }
+                    shard.release_fifo_inflight(queue.fifo, group_id.as_deref());
                     enqueue_ready_in_shard(&mut shard, queue.fifo, item.seq, group_id.as_deref());
                     if let Some(tid) = old_timer {
                         self.wheel.lock().cancel(tid);
@@ -684,19 +672,8 @@ impl QueueRuntime {
             let removed = shard.msgs.remove(&seq);
             let existed = removed.is_some();
             let was_claim = removed.is_some_and(|idx| idx.move_claim != MoveClaim::None);
-            if existed
-                && fifo
-                && let Some(g) = group_id
-                && let Some(lane) = shard.fifo_groups.get_mut(g)
-            {
-                lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                if lane.inflight_count == 0
-                    && (!lane.ready.is_empty()
-                        || shard.spill_cursor_seq.is_some()
-                        || shard.delayed_retry_seq.is_some())
-                {
-                    notify_fifo = true;
-                }
+            if existed {
+                notify_fifo = shard.release_fifo_inflight(fifo, group_id);
             }
             reservation.release_in_shard(&mut shard, 1);
             (existed, was_claim)

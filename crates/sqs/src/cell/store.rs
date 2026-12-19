@@ -35,51 +35,41 @@ pub fn queue_hash(queue_pk: &str) -> [u8; 8] {
     out
 }
 
-pub fn msg_prefix(qhash: &[u8; 8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8);
+fn qkey(tag: &[u8; 2], qhash: &[u8; 8], tail: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8 + tail.len());
     k.extend_from_slice(SQS_KEY_PREFIX);
-    k.extend_from_slice(b"m\0");
+    k.extend_from_slice(tag);
     k.extend_from_slice(qhash);
+    k.extend_from_slice(tail);
     k
+}
+
+pub fn msg_prefix(qhash: &[u8; 8]) -> Vec<u8> {
+    qkey(b"m\0", qhash, &[])
 }
 
 pub fn cell_prefix(qhash: &[u8; 8], cell: u16) -> Vec<u8> {
-    let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8 + 2);
-    k.extend_from_slice(SQS_KEY_PREFIX);
-    k.extend_from_slice(b"m\0");
-    k.extend_from_slice(qhash);
-    k.extend_from_slice(&cell.to_be_bytes());
-    k
+    qkey(b"m\0", qhash, &cell.to_be_bytes())
 }
 
 pub fn msg_key(qhash: &[u8; 8], cell: u16, seq: u64) -> Vec<u8> {
-    let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8 + 2 + 8);
-    k.extend_from_slice(SQS_KEY_PREFIX);
-    k.extend_from_slice(b"m\0");
-    k.extend_from_slice(qhash);
-    k.extend_from_slice(&cell.to_be_bytes());
-    k.extend_from_slice(&seq.to_be_bytes());
-    k
+    let mut tail = [0u8; 10];
+    tail[..2].copy_from_slice(&cell.to_be_bytes());
+    tail[2..].copy_from_slice(&seq.to_be_bytes());
+    qkey(b"m\0", qhash, &tail)
 }
 
 pub fn dedup_prefix(qhash: &[u8; 8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8);
-    k.extend_from_slice(SQS_KEY_PREFIX);
-    k.extend_from_slice(b"d\0");
-    k.extend_from_slice(qhash);
-    k
+    qkey(b"d\0", qhash, &[])
 }
 
 pub fn dedup_key(qhash: &[u8; 8], scope_key: &str, dedup_id: &str) -> Vec<u8> {
     let scope_hash = blake3::hash(scope_key.as_bytes());
     let dedup_hash = blake3::hash(dedup_id.as_bytes());
-    let mut k = Vec::with_capacity(SQS_KEY_PREFIX.len() + 2 + 8 + 32);
-    k.extend_from_slice(SQS_KEY_PREFIX);
-    k.extend_from_slice(b"d\0");
-    k.extend_from_slice(qhash);
-    k.extend_from_slice(&scope_hash.as_bytes()[..16]);
-    k.extend_from_slice(&dedup_hash.as_bytes()[..16]);
-    k
+    let mut tail = [0u8; 32];
+    tail[..16].copy_from_slice(&scope_hash.as_bytes()[..16]);
+    tail[16..].copy_from_slice(&dedup_hash.as_bytes()[..16]);
+    qkey(b"d\0", qhash, &tail)
 }
 
 pub(super) fn transfer_key(qhash: &[u8; 8], transfer_id: &str) -> Vec<u8> {
@@ -426,17 +416,23 @@ impl CellDurableStore {
         cell: u16,
         seq: u64,
     ) -> SqsResult<Option<StoredMessageRecord>> {
-        let mkey = msg_key(qhash, cell, seq);
+        Ok(self.get_message_raw(qhash, cell, seq)?.map(|(m, _)| m))
+    }
+
+    pub(crate) fn get_record_raw<T>(
+        &self,
+        key: &[u8],
+        err_msg: &'static str,
+        extract: impl FnOnce(CellKvRecord) -> Option<T>,
+    ) -> SqsResult<Option<(T, Vec<u8>)>> {
         let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let out = snap
-            .get_with(&mkey, |slice| match decode_cell_record(slice)? {
-                CellKvRecord::Message(m) => Ok(*m),
-                CellKvRecord::Dedup(_) | CellKvRecord::GroupHead(_) => {
-                    Err(model::Error::corruption("expected SQS message record"))
-                }
-            })
-            .map_err(SqsError::from_model_error)?;
-        Ok(out)
+        snap.get_with(key, |slice| {
+            let rec = decode_cell_record(slice)?;
+            extract(rec)
+                .map(|val| (val, slice.to_vec()))
+                .ok_or_else(|| model::Error::corruption(err_msg))
+        })
+        .map_err(SqsError::from_model_error)
     }
 
     /// Read a message record together with its encoded bytes for a guarded rewrite/delete.
@@ -446,41 +442,25 @@ impl CellDurableStore {
         cell: u16,
         seq: u64,
     ) -> SqsResult<Option<(StoredMessageRecord, Vec<u8>)>> {
-        let mkey = msg_key(qhash, cell, seq);
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        snap.get_with(&mkey, |slice| match decode_cell_record(slice)? {
-            CellKvRecord::Message(m) => Ok((*m, slice.to_vec())),
-            CellKvRecord::Dedup(_) | CellKvRecord::GroupHead(_) => {
-                Err(model::Error::corruption("expected SQS message record"))
-            }
-        })
-        .map_err(SqsError::from_model_error)
+        self.get_record_raw(
+            &msg_key(qhash, cell, seq),
+            "expected SQS message record",
+            |rec| match rec {
+                CellKvRecord::Message(m) => Some(*m),
+                _ => None,
+            },
+        )
     }
 
     pub fn get_dedup(&self, dkey: &[u8]) -> SqsResult<Option<StoredDedupRecord>> {
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let out = snap
-            .get_with(dkey, |slice| match decode_cell_record(slice)? {
-                CellKvRecord::Dedup(d) => Ok(d),
-                CellKvRecord::Message(_) | CellKvRecord::GroupHead(_) => {
-                    Err(model::Error::corruption("expected SQS dedup record"))
-                }
-            })
-            .map_err(SqsError::from_model_error)?;
-        Ok(out)
+        Ok(self.get_dedup_raw(dkey)?.map(|(d, _)| d))
     }
 
     pub fn get_dedup_raw(&self, dkey: &[u8]) -> SqsResult<Option<(StoredDedupRecord, Vec<u8>)>> {
-        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
-        let out = snap
-            .get_with(dkey, |slice| match decode_cell_record(slice)? {
-                CellKvRecord::Dedup(d) => Ok((d, slice.to_vec())),
-                CellKvRecord::Message(_) | CellKvRecord::GroupHead(_) => {
-                    Err(model::Error::corruption("expected SQS dedup record"))
-                }
-            })
-            .map_err(SqsError::from_model_error)?;
-        Ok(out)
+        self.get_record_raw(dkey, "expected SQS dedup record", |rec| match rec {
+            CellKvRecord::Dedup(d) => Some(d),
+            _ => None,
+        })
     }
 
     /// Scan durable messages for `qhash` and return `(max_seq, max_fifo_seq)`.
