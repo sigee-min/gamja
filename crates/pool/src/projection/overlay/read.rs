@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 //! Read-only and COW-branch-merged virtual POSIX metadata lookup and `readdir` traversal.
 
-use super::{MAX_MERGED_SCAN, decode_inode_id};
+use super::decode_inode_id;
 use crate::projection::keys::{self, ProjectionCatalogRecord};
-use branch::view::OverlaySnapshot;
+use branch::view::View;
 use contracts::files::{FilesError, ROOT_INODE};
 use contracts::unified_view::{
     ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
     validate_entry_name,
 };
-use model::{Error, Result};
+use model::{Error, Result, binary::prefix_end};
 use std::{collections::HashSet, sync::Arc};
 use volume::Store;
 
@@ -19,123 +19,146 @@ const MAX_SCAN: usize = volume::tree::MAX_SCAN;
 /// branch resolution, directory traversal, and inode resolution share a single pinned snapshot.
 enum ProjectionReader {
     ReadOnly(volume::Snapshot),
-    CowBranch(OverlaySnapshot<'static>),
-}
-
-struct DentryScanBatch {
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
-    next_after: Option<Vec<u8>>,
+    CowBranch {
+        snapshot: volume::Snapshot,
+        view: View,
+    },
 }
 
 impl ProjectionReader {
     fn from_snapshot(snapshot: volume::Snapshot, mode: &ProjectionMode) -> Result<Self> {
         match mode {
             ProjectionMode::ReadOnly => Ok(Self::ReadOnly(snapshot)),
-            ProjectionMode::CowBranchOverlay { branch_id } => Ok(Self::CowBranch(
-                OverlaySnapshot::from_snapshot(snapshot, branch_id, None)?,
-            )),
+            ProjectionMode::CowBranchOverlay { branch_id } => {
+                let view = View::open_branch(&snapshot, branch_id, None)?;
+                Ok(Self::CowBranch { snapshot, view })
+            }
         }
     }
 
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn get_with<R>(&self, key: &[u8], f: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
         match self {
-            Self::ReadOnly(snap) => Ok(snap.get(key)?.map(|v| v.as_slice().to_vec())),
-            Self::CowBranch(view) => view.get(key),
+            Self::ReadOnly(snap) => snap.get_with(key, f),
+            Self::CowBranch { snapshot, view } => match view.get_key(snapshot, key)? {
+                Some(bytes) => Ok(Some(f(&bytes)?)),
+                None => Ok(None),
+            },
         }
     }
 
-    fn load_inode(
+    fn get_inode(&self, m: &ProjectionCatalogRecord, id: u64) -> Result<ProjectedInode> {
+        let key = keys::proj_inode_key(&m.record.projection_id, m.incarnation, id);
+        self.get_with(&key, |bytes| decode_checked_inode(id, bytes))?
+            .ok_or(Error::NotFound)
+    }
+
+    fn load_inode(&self, m: &ProjectionCatalogRecord, id: u64) -> Result<ProjectedInode> {
+        let inode = self.get_inode(m, id)?;
+        resolve_inode_from(inode, id, None, |parent| self.get_inode(m, parent))
+    }
+
+    fn load_child_inode(
         &self,
-        projection_id: &ProjectionId,
-        incarnation: u128,
-        inode: u64,
+        m: &ProjectionCatalogRecord,
+        dir: &ProjectedInode,
+        child_id: u64,
     ) -> Result<ProjectedInode> {
-        resolve_inode(projection_id, incarnation, inode, None, |key| self.get(key))
-    }
-
-    fn max_scan_batch(&self) -> usize {
-        match self {
-            Self::ReadOnly(_) => MAX_SCAN,
-            Self::CowBranch(_) => MAX_MERGED_SCAN,
+        let mut child = self.get_inode(m, child_id)?;
+        if child_id != ROOT_INODE && child_id != dir.inode && child.parent_inode == dir.inode {
+            validate_persisted_name(&child.name)?;
+            let base = dir.full_path.strip_suffix('/').unwrap_or(&dir.full_path);
+            let mut path = String::with_capacity(base.len() + 1 + child.name.len());
+            path.push_str(base);
+            path.push('/');
+            path.push_str(&child.name);
+            child.full_path = path;
+            return Ok(child);
         }
+        resolve_inode_from(child, child_id, None, |parent| self.get_inode(m, parent))
     }
 
-    fn scan_prefix_batch(
+    fn scan_dentry_ids(
         &self,
         prefix: &[u8],
-        after: Option<&[u8]>,
-        want: usize,
-    ) -> Result<DentryScanBatch> {
-        match self {
+        after_key: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<u64>, bool)> {
+        let mut child_ids = Vec::with_capacity(limit.map_or(0, |lim| lim.min(MAX_SCAN)));
+        let eof = match self {
             Self::ReadOnly(snap) => {
-                let batch = want.clamp(1, MAX_SCAN);
-                let page = snap.scan_prefix(prefix, after, batch)?;
-                if page.entries.is_empty() {
-                    return Ok(DentryScanBatch {
-                        entries: Vec::new(),
-                        next_after: None,
-                    });
-                }
-                let mut entries = Vec::with_capacity(page.entries.len());
-                for (key, value) in &page.entries {
-                    if !key.starts_with(prefix) {
-                        return Ok(DentryScanBatch {
-                            entries,
-                            next_after: None,
-                        });
+                let mut cursor: Option<Vec<u8>> = None;
+                loop {
+                    let ask = limit.map_or(MAX_SCAN, |lim| (lim - child_ids.len()).min(MAX_SCAN));
+                    let page = snap.scan_prefix(prefix, cursor.as_deref().or(after_key), ask)?;
+                    if page.entries.is_empty() {
+                        break true;
                     }
-                    entries.push((key.clone(), value.as_slice().to_vec()));
-                }
-                Ok(DentryScanBatch {
-                    entries,
-                    next_after: page.next_cursor.clone(),
-                })
-            }
-            Self::CowBranch(view) => {
-                let ask = want.saturating_add(1).min(MAX_MERGED_SCAN);
-                let rows = view.scan_merged(prefix, after, ask)?;
-                if rows.is_empty() {
-                    return Ok(DentryScanBatch {
-                        entries: Vec::new(),
-                        next_after: None,
-                    });
-                }
-                let row_count = rows.len();
-                let take_count = row_count.min(want);
-                let mut entries = Vec::with_capacity(take_count);
-                for (key, value) in rows.iter().take(take_count) {
-                    if !key.starts_with(prefix) {
-                        return Ok(DentryScanBatch {
-                            entries,
-                            next_after: None,
-                        });
+                    for (key, value) in &page.entries {
+                        let Some(id) = decode_dentry_id(prefix, key, value.as_slice())? else {
+                            return Ok((child_ids, true));
+                        };
+                        child_ids.push(id);
                     }
-                    entries.push((key.clone(), value.clone()));
+                    let Some(next) = &page.next_cursor else {
+                        break true;
+                    };
+                    if limit.is_some_and(|lim| child_ids.len() >= lim) {
+                        break false;
+                    }
+                    let buf = cursor.get_or_insert_with(|| Vec::with_capacity(next.len()));
+                    buf.clear();
+                    buf.extend_from_slice(next);
                 }
-                let next_after = if row_count > want {
-                    rows[want]
-                        .0
-                        .starts_with(prefix)
-                        .then(|| entries.last().map(|(k, _)| k.clone()))
-                        .flatten()
-                } else if row_count < ask {
-                    None
-                } else {
-                    let probe_after = entries.last().map(|(k, _)| k.as_slice());
-                    let probe = view.scan_merged(prefix, probe_after, 1)?;
-                    probe
-                        .first()
-                        .is_some_and(|(k, _)| k.starts_with(prefix))
-                        .then(|| entries.last().map(|(k, _)| k.clone()))
-                        .flatten()
-                };
-                Ok(DentryScanBatch {
-                    entries,
-                    next_after,
-                })
             }
-        }
+            Self::CowBranch { snapshot, view } => {
+                let end = prefix_end(prefix);
+                let mut eof = true;
+                view.scan_merged_range(
+                    snapshot,
+                    prefix,
+                    end.as_deref(),
+                    after_key,
+                    true,
+                    |key, value| {
+                        if limit.is_some_and(|lim| child_ids.len() >= lim) {
+                            if key.starts_with(prefix) {
+                                eof = false;
+                            }
+                            return Ok(false);
+                        }
+                        let Some(id) = decode_dentry_id(prefix, key, value)? else {
+                            return Ok(false);
+                        };
+                        child_ids.push(id);
+                        Ok(true)
+                    },
+                )?;
+                eof
+            }
+        };
+        Ok((child_ids, eof))
     }
+}
+
+fn decode_dentry_id(prefix: &[u8], key: &[u8], value: &[u8]) -> Result<Option<u64>> {
+    if !key.starts_with(prefix) {
+        return Ok(None);
+    }
+    keys::decode_dentry_name(key, prefix)?;
+    Ok(Some(decode_inode_id(value)?))
+}
+
+fn decode_checked_inode(id: u64, bytes: &[u8]) -> Result<ProjectedInode> {
+    let inode = keys::decode_inode(bytes)?;
+    if inode.inode != id {
+        return Err(Error::Corruption("projected inode id mismatch".into()));
+    }
+    Ok(inode)
+}
+
+fn validate_persisted_name(name: &str) -> Result<()> {
+    validate_entry_name(name)
+        .map_err(|_| Error::Corruption("invalid persisted projected inode name".into()))
 }
 
 /// Resolve the current path from the canonical parent/name links in one pinned namespace.
@@ -150,27 +173,33 @@ pub(super) fn resolve_inode(
 ) -> Result<ProjectedInode> {
     let load = |id| {
         let key = keys::proj_inode_key(projection_id, incarnation, id);
-        let inode = keys::decode_inode(&get(&key)?.ok_or(Error::NotFound)?)?;
-        if inode.inode != id {
-            return Err(Error::Corruption("projected inode id mismatch".into()));
-        }
-        Ok(inode)
+        decode_checked_inode(id, &get(&key)?.ok_or(Error::NotFound)?)
     };
-    let mut inode = load(inode_id)?;
+    resolve_inode_from(load(inode_id)?, inode_id, forbidden_ancestor, load)
+}
+
+fn resolve_inode_from(
+    mut inode: ProjectedInode,
+    inode_id: u64,
+    forbidden_ancestor: Option<u64>,
+    load: impl Fn(u64) -> Result<ProjectedInode>,
+) -> Result<ProjectedInode> {
     let mut current = inode_id;
     let mut parent = inode.parent_inode;
-    let mut name = inode.name.clone();
     let mut kind = inode.kind;
     let mut seen = HashSet::new();
-    let mut names = Vec::new();
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut pending_name: Option<String> = None;
+    let mut total_len = 0usize;
     loop {
         if forbidden_ancestor == Some(current) {
             return Err(Error::InvalidArgument(
                 "cannot move directory into its own descendant".into(),
             ));
         }
+        let cur_name = pending_name.as_deref().unwrap_or(&inode.name);
         if current == ROOT_INODE {
-            if parent != ROOT_INODE || name != "/" || kind != ProjectedInodeKind::Directory {
+            if parent != ROOT_INODE || cur_name != "/" || kind != ProjectedInodeKind::Directory {
                 return Err(Error::Corruption("invalid projected root inode".into()));
             }
             break;
@@ -180,9 +209,11 @@ pub(super) fn resolve_inode(
                 "projected directory hierarchy cycle".into(),
             ));
         }
-        validate_entry_name(&name)
-            .map_err(|_| Error::Corruption("invalid persisted projected inode name".into()))?;
-        names.push(name);
+        validate_persisted_name(cur_name)?;
+        total_len += 1 + cur_name.len();
+        if let Some(name) = pending_name.take() {
+            ancestors.push(name);
+        }
         current = parent;
         let ancestor = load(current).map_err(|err| match err {
             Error::NotFound => Error::Corruption("missing projected parent inode".into()),
@@ -194,13 +225,19 @@ pub(super) fn resolve_inode(
             ));
         }
         parent = ancestor.parent_inode;
-        name = ancestor.name;
+        pending_name = Some(ancestor.name);
         kind = ancestor.kind;
     }
-    inode.full_path = names
-        .iter()
-        .rev()
-        .fold("/".to_owned(), |path, name| join_child_path(path, name));
+    let mut full_path = String::with_capacity(total_len.max(1));
+    for name in ancestors.iter().rev() {
+        full_path.push('/');
+        full_path.push_str(name);
+    }
+    full_path.push('/');
+    if inode_id != ROOT_INODE {
+        full_path.push_str(&inode.name);
+    }
+    inode.full_path = full_path;
     Ok(inode)
 }
 
@@ -228,8 +265,7 @@ pub(in crate::projection) fn load_inode(
     mounted: &ProjectionCatalogRecord,
     inode: u64,
 ) -> Result<ProjectedInode> {
-    let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
-    reader.load_inode(&mounted.record.projection_id, mounted.incarnation, inode)
+    ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?.load_inode(mounted, inode)
 }
 
 pub(in crate::projection) fn lookup_child(
@@ -241,13 +277,39 @@ pub(in crate::projection) fn lookup_child(
     let pid = &mounted.record.projection_id;
     let dkey = keys::proj_dentry_key(pid, mounted.incarnation, parent_inode, name)?;
     let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
-    let parent = reader.load_inode(pid, mounted.incarnation, parent_inode)?;
+    let parent = reader.load_inode(mounted, parent_inode)?;
     if parent.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
     }
-    let child_bytes = reader.get(&dkey)?.ok_or(Error::NotFound)?;
-    let child_inode = decode_inode_id(&child_bytes)?;
-    reader.load_inode(pid, mounted.incarnation, child_inode)
+    let child_inode = reader
+        .get_with(&dkey, decode_inode_id)?
+        .ok_or(Error::NotFound)?;
+    reader.load_child_inode(mounted, &parent, child_inode)
+}
+
+fn read_dir_page(
+    snapshot: volume::Snapshot,
+    m: &ProjectionCatalogRecord,
+    dir_inode: u64,
+    after_key: Option<&[u8]>,
+    limit: Option<usize>,
+) -> Result<ProjectedDirPage> {
+    let reader = ProjectionReader::from_snapshot(snapshot, &m.record.mode)?;
+    let directory = reader.load_inode(m, dir_inode)?;
+    if directory.kind != ProjectedInodeKind::Directory {
+        return Err(FilesError::NotDirectory.into());
+    }
+    let prefix = keys::proj_dentry_prefix(&m.record.projection_id, m.incarnation, dir_inode);
+    let (child_ids, eof) = reader.scan_dentry_ids(&prefix, after_key, limit)?;
+    let mut entries = Vec::with_capacity(child_ids.len());
+    for child_id in child_ids {
+        entries.push(reader.load_child_inode(m, &directory, child_id)?);
+    }
+    Ok(ProjectedDirPage {
+        directory,
+        entries,
+        eof,
+    })
 }
 
 pub(in crate::projection) fn list_dir(
@@ -255,19 +317,7 @@ pub(in crate::projection) fn list_dir(
     mounted: &ProjectionCatalogRecord,
     dir_inode: u64,
 ) -> Result<Vec<ProjectedInode>> {
-    let pid = &mounted.record.projection_id;
-    let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
-    let dir = reader.load_inode(pid, mounted.incarnation, dir_inode)?;
-    if dir.kind != ProjectedInodeKind::Directory {
-        return Err(FilesError::NotDirectory.into());
-    }
-    let prefix = keys::proj_dentry_prefix(pid, mounted.incarnation, dir_inode);
-    let child_inodes = collect_dentries(&reader, &prefix)?;
-    let mut entries = Vec::with_capacity(child_inodes.len());
-    for (_, child_id) in child_inodes {
-        entries.push(reader.load_inode(pid, mounted.incarnation, child_id)?);
-    }
-    Ok(entries)
+    Ok(read_dir_page(snapshot, mounted, dir_inode, None, None)?.entries)
 }
 
 pub(in crate::projection) fn list_dir_page(
@@ -283,68 +333,9 @@ pub(in crate::projection) fn list_dir_page(
         ));
     }
     let pid = &mounted.record.projection_id;
-    let prefix = keys::proj_dentry_prefix(pid, mounted.incarnation, dir_inode);
     let after_key = after
         .map(|name| keys::proj_dentry_key(pid, mounted.incarnation, dir_inode, name))
         .transpose()?;
-    let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
-    let dir = reader.load_inode(pid, mounted.incarnation, dir_inode)?;
-    if dir.kind != ProjectedInodeKind::Directory {
-        return Err(FilesError::NotDirectory.into());
-    }
-    let (child_ids, eof) = collect_dentries_page(&reader, &prefix, after_key.as_deref(), limit)?;
-    let mut entries = Vec::with_capacity(child_ids.len());
-    for child_id in child_ids {
-        entries.push(reader.load_inode(pid, mounted.incarnation, child_id)?);
-    }
-    Ok(ProjectedDirPage {
-        directory: dir,
-        entries,
-        eof,
-    })
-}
-
-fn collect_dentries_page(
-    reader: &ProjectionReader,
-    prefix: &[u8],
-    after_key: Option<&[u8]>,
-    limit: usize,
-) -> Result<(Vec<u64>, bool)> {
-    let mut child_ids = Vec::with_capacity(limit.min(reader.max_scan_batch()));
-    let mut cursor: Option<Vec<u8>> = after_key.map(|k| k.to_vec());
-    loop {
-        let want = (limit - child_ids.len()).min(reader.max_scan_batch());
-        let batch = reader.scan_prefix_batch(prefix, cursor.as_deref(), want)?;
-        if batch.entries.is_empty() {
-            return Ok((child_ids, true));
-        }
-        for (key, value) in &batch.entries {
-            keys::decode_dentry_name(key, prefix)?;
-            child_ids.push(decode_inode_id(value)?);
-        }
-        if child_ids.len() >= limit || batch.next_after.is_none() {
-            return Ok((child_ids, batch.next_after.is_none()));
-        }
-        cursor = batch.next_after;
-    }
-}
-
-fn collect_dentries(reader: &ProjectionReader, prefix: &[u8]) -> Result<Vec<(String, u64)>> {
-    let mut out = Vec::new();
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let batch = reader.scan_prefix_batch(prefix, cursor.as_deref(), reader.max_scan_batch())?;
-        if batch.entries.is_empty() {
-            break;
-        }
-        for (key, value) in &batch.entries {
-            let name = keys::decode_dentry_name(key, prefix)?.to_owned();
-            out.push((name, decode_inode_id(value)?));
-        }
-        if batch.next_after.is_none() {
-            break;
-        }
-        cursor = batch.next_after;
-    }
-    Ok(out)
+    let after = after_key.as_deref();
+    read_dir_page(snapshot, mounted, dir_inode, after, Some(limit))
 }
