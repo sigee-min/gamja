@@ -11,7 +11,7 @@ use super::{
     },
     writer::StripeDir,
 };
-use contracts::slab::{ExtentPtr, SlabId, SlabLoc};
+use contracts::slab::{SlabId, SlabLoc};
 use model::{
     ChunkId, Error, Result,
     binary::{BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
@@ -169,7 +169,7 @@ pub(super) fn replay_ring_and_checkpoint(
             ckpt_seq = head.checkpoint_seq;
             if let Some(bytes) = payload {
                 let ops = decode_wal_ops(&bytes, &mut replayed_locations)?;
-                apply_checkpoint_ops(ops, directory, cas, pending_deletes, &mut acc)?;
+                apply_wal_batch(ops, true, directory, cas, pending_deletes, &mut acc)?;
             }
             checkpoint_loaded = true;
         }
@@ -181,21 +181,26 @@ pub(super) fn replay_ring_and_checkpoint(
             continue;
         }
         let ops = decode_wal_ops(&payload, &mut replayed_locations)?;
-        if is_checkpoint_frame(&ops) {
+        let is_ckpt = matches!(ops.first(), Some(WalOp::CheckpointBegin))
+            || ops.iter().any(|op| {
+                matches!(
+                    op,
+                    WalOp::RestoreLive(_, _) | WalOp::RegisterSlabTotal(_, _)
+                )
+            });
+        if is_ckpt {
             if checkpoint_loaded || applied_incremental {
                 return Err(Error::Corruption(
                     "ring-fallback MetaWal checkpoint cannot merge onto an active checkpoint or tail"
                         .into(),
                 ));
             }
-            apply_checkpoint_ops(ops, directory, cas, pending_deletes, &mut acc)?;
+            apply_wal_batch(ops, true, directory, cas, pending_deletes, &mut acc)?;
             checkpoint_loaded = true;
             continue;
         }
         applied_incremental = true;
-        for op in ops {
-            apply_incremental_wal_op(op, directory, cas, pending_deletes, &mut acc)?;
-        }
+        apply_wal_batch(ops, false, directory, cas, pending_deletes, &mut acc)?;
     }
 
     // Complete any tail advance interrupted after persisting a volume_store checkpoint.
@@ -212,49 +217,40 @@ pub(super) fn replay_ring_and_checkpoint(
     })
 }
 
-fn is_checkpoint_frame(ops: &[WalOp]) -> bool {
-    matches!(ops.first(), Some(WalOp::CheckpointBegin))
-        || ops.iter().any(|op| {
-            matches!(
-                op,
-                WalOp::RestoreLive(_, _) | WalOp::RegisterSlabTotal(_, _)
-            )
-        })
-}
-
-fn apply_checkpoint_ops(
+fn apply_wal_batch(
     ops: Vec<WalOp>,
+    checkpoint: bool,
     directory: &StripeDir,
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
     acc: &mut ReplayAcc,
 ) -> Result<()> {
-    let mut restore_entries: Vec<(ExtentPtr, u64)> = Vec::new();
+    let mut restore_entries = Vec::new();
     for op in ops {
         match op {
             WalOp::Settlement(token, item) => {
-                restore_settlement(cas, token, item)?;
-                // A checkpoint already includes the decrement in its absolute counts.
-                cas.release_tokens.lock().insert(token);
+                if token == item
+                    || !cas.acquisitions.lock().contains_key(&token)
+                    || !cas.release_tokens.lock().insert(item)
+                    || cas.settlements.lock().insert(token, item).is_some()
+                {
+                    return Err(Error::corruption("invalid MetaWal settlement"));
+                }
+                if checkpoint {
+                    // A checkpoint already includes the decrement in its absolute counts.
+                    cas.release_tokens.lock().insert(token);
+                }
             }
-            WalOp::Acquisition(token, ptr) => restore_marker(cas, token, ptr)?,
-            WalOp::CheckpointBegin => {}
-            WalOp::AllocationFence(id) => acc.observe(id),
+            WalOp::Acquisition(token, ptr) => {
+                if cas.acquisitions.lock().insert(token, ptr).is_some() {
+                    return Err(Error::corruption("duplicate MetaWal acquisition"));
+                }
+            }
             WalOp::CheckpointStripe(record) => {
                 let slab_id = record.header.slab_id;
                 acc.resolve(slab_id);
                 acc.logged_slabs.insert(slab_id);
                 directory.insert(record);
-            }
-            WalOp::RegisterSlabTotal(slab_id, total_bytes) => {
-                acc.observe(slab_id);
-                if cas.slab_usage(slab_id).is_none() {
-                    cas.register_slab_bytes(slab_id, total_bytes);
-                }
-            }
-            WalOp::RestoreLive(ptr, rc) => {
-                acc.observe(ptr.slab_id);
-                restore_entries.push((ptr, rc));
             }
             WalOp::ReleaseToken(token) => {
                 cas.release_tokens.lock().insert(token);
@@ -264,107 +260,73 @@ fn apply_checkpoint_ops(
                 pending_deletes.lock().insert(loc.slab_id, Arc::new(loc));
             }
             WalOp::ReserveSlab(loc) => acc.reserve(loc),
-            other => {
+            WalOp::CheckpointBegin if checkpoint => {}
+            WalOp::AllocationFence(id) if checkpoint => acc.observe(id),
+            WalOp::RegisterSlabTotal(slab_id, total_bytes) if checkpoint => {
+                acc.observe(slab_id);
+                if cas.slab_usage(slab_id).is_none() {
+                    cas.register_slab_bytes(slab_id, total_bytes);
+                }
+            }
+            WalOp::RestoreLive(ptr, rc) if checkpoint => {
+                acc.observe(ptr.slab_id);
+                restore_entries.push((ptr, rc));
+            }
+            WalOp::Stripe(record) if !checkpoint => {
+                let slab_id = record.header.slab_id;
+                acc.resolve(slab_id);
+                acc.logged_slabs.insert(slab_id);
+                let payload_bytes = u64::from(record.header.payload_bytes);
+                directory.insert(record);
+                cas.register_slab_bytes(slab_id, payload_bytes);
+            }
+            WalOp::CommitLive(ptr, refs) if !checkpoint => {
+                acc.observe(ptr.slab_id);
+                cas.insert_live(ptr, None, refs)?;
+            }
+            WalOp::Pin(cid, count) if !checkpoint => {
+                if cas.pin_n(cid, count).is_none() {
+                    return Err(Error::corruption(
+                        "MetaWal pin references missing or closed CAS extent",
+                    ));
+                }
+            }
+            WalOp::Release(ptr) if !checkpoint => {
+                cas.release(&ptr)?;
+            }
+            WalOp::RetireSlab(slab_id) if !checkpoint => {
+                acc.resolve(slab_id);
+                acc.logged_slabs.remove(&slab_id);
+                let _ = directory.remove_slab(slab_id);
+                cas.mark_slab_retired(slab_id);
+            }
+            WalOp::Relocated(old_ptr, new_ptr) if !checkpoint => {
+                acc.observe(new_ptr.slab_id);
+                cas.commit_relocated(&old_ptr, new_ptr)?;
+            }
+            WalOp::ReleaseIdempotent(token, ptr) if !checkpoint => {
+                if cas.release_tokens.lock().insert(token) {
+                    cas.release(&ptr)?;
+                }
+            }
+            WalOp::CompleteDeleteSlab(slab_id) if !checkpoint => {
+                acc.resolve(slab_id);
+                pending_deletes.lock().remove(&slab_id);
+            }
+            other if checkpoint => {
                 return Err(Error::Corruption(
                     format!("unexpected non-checkpoint op in MetaWal checkpoint: {other:?}").into(),
                 ));
             }
-        }
-    }
-    cas.restore_checkpoint_entries(&restore_entries)
-}
-
-fn restore_settlement(cas: &CasIndex, token: [u8; 32], item: [u8; 32]) -> Result<()> {
-    if token == item
-        || !cas.acquisitions.lock().contains_key(&token)
-        || !cas.release_tokens.lock().insert(item)
-        || cas.settlements.lock().insert(token, item).is_some()
-    {
-        return Err(Error::corruption("invalid MetaWal settlement"));
-    }
-    Ok(())
-}
-
-fn restore_marker(cas: &CasIndex, token: [u8; 32], ptr: ExtentPtr) -> Result<()> {
-    if cas.acquisitions.lock().insert(token, ptr).is_some() {
-        return Err(Error::corruption("duplicate MetaWal acquisition"));
-    }
-    Ok(())
-}
-
-fn apply_incremental_wal_op(
-    op: WalOp,
-    directory: &StripeDir,
-    cas: &CasIndex,
-    pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
-    acc: &mut ReplayAcc,
-) -> Result<()> {
-    match op {
-        WalOp::Settlement(token, item) => restore_settlement(cas, token, item)?,
-        WalOp::Acquisition(token, ptr) => restore_marker(cas, token, ptr)?,
-        WalOp::Stripe(record) => {
-            let slab_id = record.header.slab_id;
-            acc.resolve(slab_id);
-            acc.logged_slabs.insert(slab_id);
-            let payload_bytes = u64::from(record.header.payload_bytes);
-            directory.insert(record);
-            cas.register_slab_bytes(slab_id, payload_bytes);
-        }
-        WalOp::CheckpointStripe(record) => {
-            let slab_id = record.header.slab_id;
-            acc.resolve(slab_id);
-            acc.logged_slabs.insert(slab_id);
-            directory.insert(record);
-        }
-        WalOp::CommitLive(ptr, refs) => {
-            acc.observe(ptr.slab_id);
-            cas.insert_live(ptr, None, refs)?;
-        }
-        WalOp::Pin(cid, count) => {
-            if cas.pin_n(cid, count).is_none() {
-                return Err(Error::corruption(
-                    "MetaWal pin references missing or closed CAS extent",
+            _ => {
+                return Err(Error::Corruption(
+                    "checkpoint-only op encountered in incremental MetaWal tail".into(),
                 ));
             }
         }
-        WalOp::Release(ptr) => {
-            cas.release(&ptr)?;
-        }
-        WalOp::RetireSlab(slab_id) => {
-            acc.resolve(slab_id);
-            acc.logged_slabs.remove(&slab_id);
-            let _ = directory.remove_slab(slab_id);
-            cas.mark_slab_retired(slab_id);
-        }
-        WalOp::Relocated(old_ptr, new_ptr) => {
-            acc.observe(new_ptr.slab_id);
-            cas.commit_relocated(&old_ptr, new_ptr)?;
-        }
-        WalOp::ReleaseIdempotent(token, ptr) => {
-            if cas.release_tokens.lock().insert(token) {
-                cas.release(&ptr)?;
-            }
-        }
-        WalOp::ReleaseToken(token) => {
-            cas.release_tokens.lock().insert(token);
-        }
-        WalOp::PendingDeleteSlab(loc) => {
-            acc.resolve(loc.slab_id);
-            pending_deletes.lock().insert(loc.slab_id, Arc::new(loc));
-        }
-        WalOp::CompleteDeleteSlab(slab_id) => {
-            acc.resolve(slab_id);
-            pending_deletes.lock().remove(&slab_id);
-        }
-        WalOp::ReserveSlab(loc) => acc.reserve(loc),
-        WalOp::RestoreLive(_, _)
-        | WalOp::RegisterSlabTotal(_, _)
-        | WalOp::CheckpointBegin
-        | WalOp::AllocationFence(_) => {
-            return Err(Error::Corruption(
-                "checkpoint-only op encountered in incremental MetaWal tail".into(),
-            ));
-        }
+    }
+    if checkpoint {
+        cas.restore_checkpoint_entries(&restore_entries)?;
     }
     Ok(())
 }

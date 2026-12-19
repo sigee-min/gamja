@@ -221,8 +221,7 @@ impl Runtime {
             end: 1,
             write: true,
         }]);
-        let pending = self.admit(footprint, None, batch.payload_len())?;
-        pending
+        self.admit(footprint, None, batch.payload_len())?
             .submit(
                 Action::TableKvBatch(table_id, batch, Arc::clone(&applied)),
                 0,
@@ -340,19 +339,14 @@ impl contracts::storage::KvDurabilityPort for Runtime {
     ) -> Result<contracts::storage::KvCommitStatus> {
         self.require_writable()?;
         let standalone = matches!(self.quorum_mode()?, QuorumMode::Standalone);
-        let applied = table_kv::commit_before(
+        kv_commit_status(table_kv::commit_before(
             self,
             scope_id,
             Bytes::copy_from_slice(encoded_ops),
             deadline,
             standalone,
             None,
-        )?;
-        Ok(if applied {
-            contracts::storage::KvCommitStatus::Committed
-        } else {
-            contracts::storage::KvCommitStatus::ConditionFailed
-        })
+        )?)
     }
 
     fn commit_conditional_kv_ops(
@@ -360,14 +354,18 @@ impl contracts::storage::KvDurabilityPort for Runtime {
         scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<contracts::storage::KvCommitStatus> {
-        let applied =
-            self.commit_table_kv_batch_conditional(scope_id, Bytes::copy_from_slice(encoded_ops))?;
-        Ok(if applied {
-            contracts::storage::KvCommitStatus::Committed
-        } else {
-            contracts::storage::KvCommitStatus::ConditionFailed
-        })
+        kv_commit_status(
+            self.commit_table_kv_batch_conditional(scope_id, Bytes::copy_from_slice(encoded_ops))?,
+        )
     }
+}
+
+fn kv_commit_status(applied: bool) -> Result<contracts::storage::KvCommitStatus> {
+    Ok(if applied {
+        contracts::storage::KvCommitStatus::Committed
+    } else {
+        contracts::storage::KvCommitStatus::ConditionFailed
+    })
 }
 
 impl replication::ApprovalApplyPort for Runtime {

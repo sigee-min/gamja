@@ -26,13 +26,14 @@ impl Runtime {
         }
         self.scoped_footprint(dataset, key)
     }
-    pub(in crate::approval) fn scoped_footprint(
+
+    fn object_access(
         &self,
         dataset: DatasetId,
         key: &str,
-    ) -> Result<Footprint> {
+    ) -> Result<volume::journal::approval::Access<Resource>> {
         contracts::validation::validate_object_key_len(key)?;
-        Ok(Footprint::Single([volume::journal::approval::Access {
+        Ok(volume::journal::approval::Access {
             resource: Resource::Object(
                 dataset.0,
                 ObjectKey::new(&self.bound.pool.store, key.to_owned())?,
@@ -40,7 +41,15 @@ impl Runtime {
             start: 0,
             end: 1,
             write: true,
-        }]))
+        })
+    }
+
+    pub(in crate::approval) fn scoped_footprint(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Result<Footprint> {
+        Ok(Footprint::Single([self.object_access(dataset, key)?]))
     }
 
     pub(crate) fn object_pair_footprint(
@@ -49,32 +58,15 @@ impl Runtime {
         first: &str,
         second: &str,
     ) -> Result<Footprint> {
-        contracts::validation::validate_object_key_len(first)?;
-        contracts::validation::validate_object_key_len(second)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
                 "dataset is reserved for protocol state".into(),
             ));
         }
-        let a = volume::journal::approval::Access {
-            resource: Resource::Object(
-                dataset.0,
-                ObjectKey::new(&self.bound.pool.store, first.to_owned())?,
-            ),
-            start: 0,
-            end: 1,
-            write: true,
-        };
-        let b = volume::journal::approval::Access {
-            resource: Resource::Object(
-                dataset.0,
-                ObjectKey::new(&self.bound.pool.store, second.to_owned())?,
-            ),
-            start: 0,
-            end: 1,
-            write: true,
-        };
-        Ok(Footprint::two(a, b))
+        Ok(Footprint::two(
+            self.object_access(dataset, first)?,
+            self.object_access(dataset, second)?,
+        ))
     }
 
     pub fn admit_file(

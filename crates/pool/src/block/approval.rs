@@ -100,28 +100,6 @@ impl Range {
     fn end(self) -> u64 {
         self.first + self.count as u64
     }
-
-    fn encoded_len(self, data: bool) -> usize {
-        RANGE_BYTES + if data { self.count * DIGEST_BYTES } else { 0 }
-    }
-
-    fn encode(self, input: Option<&[u8]>, out: &mut [u8]) {
-        out[..4].copy_from_slice(KIND);
-        out[4..8].copy_from_slice(&self.shard.0.to_be_bytes());
-        out[8..24].copy_from_slice(&self.volume.0);
-        out[24..32].copy_from_slice(&self.first.to_be_bytes());
-        out[32..36].copy_from_slice(&(self.count as u32).to_be_bytes());
-        if let Some(input) = input {
-            for (sector, slot) in input
-                .as_chunks::<SECTOR_BYTES>()
-                .0
-                .iter()
-                .zip(out[RANGE_BYTES..].as_chunks_mut::<DIGEST_BYTES>().0)
-            {
-                slot.copy_from_slice(&digest(sector));
-            }
-        }
-    }
 }
 
 pub(crate) fn validate_range(access: Access, offset: u64, bytes: usize) -> Result<Range> {
@@ -181,14 +159,35 @@ pub(crate) fn stage_write(
             "Block",
         ));
     }
-    let size = Decision::HEADER_BYTES + span.encoded_len(body.is_some());
+    let size = Decision::HEADER_BYTES
+        + RANGE_BYTES
+        + if body.is_some() {
+            span.count * DIGEST_BYTES
+        } else {
+            0
+        };
     let memory = owner.store.reserve_memory(size)?;
     let mut encoded = Vec::new();
     encoded.try_reserve_exact(size).map_err(|_| {
         Error::ResourceExhausted("Block approval descriptor allocation failed".into())
     })?;
     encoded.resize(size, 0);
-    span.encode(body.as_deref(), &mut encoded[Decision::HEADER_BYTES..]);
+    let out = &mut encoded[Decision::HEADER_BYTES..];
+    out[..4].copy_from_slice(KIND);
+    out[4..8].copy_from_slice(&span.shard.0.to_be_bytes());
+    out[8..24].copy_from_slice(&span.volume.0);
+    out[24..32].copy_from_slice(&span.first.to_be_bytes());
+    out[32..36].copy_from_slice(&(span.count as u32).to_be_bytes());
+    if let Some(input) = body.as_deref() {
+        for (sector, slot) in input
+            .as_chunks::<SECTOR_BYTES>()
+            .0
+            .iter()
+            .zip(out[RANGE_BYTES..].as_chunks_mut::<DIGEST_BYTES>().0)
+        {
+            slot.copy_from_slice(&digest(sector));
+        }
+    }
     Ok(StagedWrite {
         owner,
         access,

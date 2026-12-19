@@ -431,6 +431,36 @@ pub(crate) fn accumulate_pending_dataset_deltas(
     Ok(())
 }
 
+fn describe_committed(
+    pool: &Pool,
+    snapshot: Snapshot,
+    dataset: DatasetId,
+    key: &str,
+) -> Result<(ObjectInfo, model::PreparedReceipt, Snapshot)> {
+    let (object, metadata, snapshot) = pool
+        .object_storage(dataset)
+        .metadata
+        .describe_at(snapshot, dataset, key)?;
+    let receipt = object.receipt.clone();
+    Ok((ObjectInfo::from_blob(object, metadata)?, receipt, snapshot))
+}
+
+fn find_pending_reference(
+    slots: &[Option<Arc<ProjectedEntry>>],
+    object: &ObjectInfo,
+) -> Option<Arc<ProjectedEntry>> {
+    slots
+        .iter()
+        .flatten()
+        .find(|entry| {
+            entry.as_object().is_some_and(|row| {
+                row.object.dataset_id == object.dataset_id
+                    && row.object.reference == object.reference
+            })
+        })
+        .cloned()
+}
+
 pub(crate) fn is_pending_reference(
     projection: &ProjectionWindow,
     object: &ObjectInfo,
@@ -439,26 +469,18 @@ pub(crate) fn is_pending_reference(
     let (snapshot, row) = projection.read_slots(
         || (None, None),
         |slots| {
-            let row = slots
-                .iter()
-                .flatten()
-                .find(|entry| {
-                    entry.as_object().is_some_and(|row| {
-                        row.object.dataset_id == object.dataset_id
-                            && row.object.reference == object.reference
-                    })
-                })
-                .cloned();
+            let row = find_pending_reference(slots, object);
             let snapshot = row.as_ref().map(|_| store.snapshot()).transpose()?;
             Ok((snapshot, row))
         },
     )?;
-    let Some(entry) = row else {
-        return Ok(false);
-    };
-    let snapshot = snapshot
-        .ok_or_else(|| Error::Corruption("snapshot missing for pending reference".into()))?;
-    entry.is_pending_at(store, &snapshot)
+    match (row, snapshot) {
+        (None, _) => Ok(false),
+        (Some(entry), Some(snapshot)) => entry.is_pending_at(store, &snapshot),
+        (Some(_), None) => Err(Error::Corruption(
+            "snapshot missing for pending reference".into(),
+        )),
+    }
 }
 
 fn capture(
@@ -492,11 +514,7 @@ pub(crate) fn head(
     if let Some(row) = selected.as_deref().and_then(ProjectedEntry::as_object) {
         return Ok(row.object.clone());
     }
-    let (object, metadata, _) = pool
-        .object_storage(dataset)
-        .metadata
-        .describe_at(snapshot, dataset, key)?;
-    ObjectInfo::from_blob(object, metadata)
+    describe_committed(pool, snapshot, dataset, key).map(|(object, _, _)| object)
 }
 
 pub(crate) fn open_read(
@@ -513,11 +531,12 @@ pub(crate) fn open_read(
         if !matches!(row.object.reference, ObjectReference::Blob(_)) {
             return Err(Error::corruption("S3 projection has no Blob identity"));
         }
-        let retained = row.object.key.capacity()
-            + row.object.application_metadata.capacity()
-            + size_of::<ObjectInfo>()
-            + 1024;
-        let memory = projection.store().reserve_memory(retained)?;
+        let memory = projection.store().reserve_memory(
+            row.object.key.capacity()
+                + row.object.application_metadata.capacity()
+                + size_of::<ObjectInfo>()
+                + 1024,
+        )?;
         let object = row.object.clone();
         let body: Box<dyn ReadBody> = Box::new(ApprovedReadBody {
             blob: pool.blob.clone(),
@@ -529,24 +548,14 @@ pub(crate) fn open_read(
     let mut memory = pool
         .store
         .reserve_memory(MAX_META_BYTES + 4 * MAX_OBJECT_KEY_BYTES)?;
-    let (object, metadata, snapshot) = pool
-        .object_storage(dataset)
-        .metadata
-        .describe_at(snapshot, dataset, key)?;
-    let object = ObjectInfo::from_blob(object, metadata)?;
-    let retained = object.key.capacity()
-        + object.application_metadata.capacity()
-        + size_of::<ObjectInfo>()
-        + 1024;
-    memory.resize(retained)?;
-    let ObjectReference::Blob(receipt) = &object.reference else {
-        return Err(Error::Corruption(
-            "native namespace is not Blob data".into(),
-        ));
-    };
-    let body = pool
-        .blob
-        .pinned_body(snapshot, receipt.clone(), memory, true)?;
+    let (object, receipt, snapshot) = describe_committed(pool, snapshot, dataset, key)?;
+    memory.resize(
+        object.key.capacity()
+            + object.application_metadata.capacity()
+            + size_of::<ObjectInfo>()
+            + 1024,
+    )?;
+    let body = pool.blob.pinned_body(snapshot, receipt, memory, true)?;
     Ok(ReadReply { object, body })
 }
 
@@ -575,16 +584,7 @@ pub(crate) fn get_range(
         .filter(|&end| end <= object.size)
         .ok_or(Error::InvalidArgument("read range exceeds object".into()))?;
     let (snapshot, selected) = projection.snapshot_pending_one(object.dataset_id, |slots| {
-        slots
-            .iter()
-            .flatten()
-            .find(|entry| {
-                entry.as_object().is_some_and(|row| {
-                    row.object.dataset_id == object.dataset_id
-                        && row.object.reference == object.reference
-                })
-            })
-            .cloned()
+        find_pending_reference(slots, object)
     })?;
     if let Some(row) = selected.as_deref().and_then(ProjectedEntry::as_object) {
         return read_installed(&pool.blob, row, offset..end, output);
@@ -682,18 +682,10 @@ pub(crate) fn copy(
         read_installed(&pool.blob, row, 0..row.object.size, output)?;
         return Ok(row.object.clone());
     }
-    let (object, metadata, snapshot) = pool
-        .object_storage(dataset)
-        .metadata
-        .describe_at(snapshot, dataset, key)?;
-    pool.blob.read_range_at(
-        &snapshot,
-        &object.receipt,
-        0,
-        object.receipt.logical_bytes,
-        output,
-    )?;
-    ObjectInfo::from_blob(object, metadata)
+    let (object, receipt, snapshot) = describe_committed(pool, snapshot, dataset, key)?;
+    pool.blob
+        .read_range_at(&snapshot, &receipt, 0, receipt.logical_bytes, output)?;
+    Ok(object)
 }
 
 struct ApprovedReadBody {

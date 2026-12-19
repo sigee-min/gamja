@@ -365,7 +365,7 @@ impl ApprovalJournal {
         }
         let mut cuts: [Option<u64>; 2] = [None, None];
         {
-            let mut streams = self.streams()?;
+            let mut streams = durable_streams(&self.lanes)?;
             merge(&mut streams, usize::MAX, |payload, record, decision| {
                 let lane = payload.lane();
                 if decision.order > order && cuts[lane].is_none() {
@@ -411,24 +411,16 @@ impl ApprovalJournal {
         })
     }
 
-    fn streams(&self) -> Result<[Replay<'_>; 2]> {
-        durable_streams(&self.lanes)
-    }
-
-    fn lane_incarnations(&self) -> [[u8; 16]; 2] {
-        [
-            self.lanes[0].identity.incarnation,
-            self.lanes[1].identity.incarnation,
-        ]
-    }
-
     fn position(&self, order: u64, term: u64, lanes: [Cursor; 2]) -> LogReadCursor {
         LogReadCursor {
             order,
             term,
             instance: self.instance,
             generation: self.truncation_generation.load(Ordering::Acquire),
-            incarnations: self.lane_incarnations(),
+            incarnations: [
+                self.lanes[0].identity.incarnation,
+                self.lanes[1].identity.incarnation,
+            ],
             lanes,
         }
     }
@@ -439,14 +431,18 @@ impl ApprovalJournal {
         cursor: Option<LogReadCursor>,
     ) -> Result<([Replay<'_>; 2], Option<LogReadCursor>)> {
         let Some(candidate) = cursor else {
-            return Ok((self.streams()?, None));
+            return Ok((durable_streams(&self.lanes)?, None));
         };
         if candidate.order != after_order
             || candidate.instance != self.instance
             || candidate.generation != self.truncation_generation.load(Ordering::Acquire)
-            || candidate.incarnations != self.lane_incarnations()
+            || candidate.incarnations
+                != [
+                    self.lanes[0].identity.incarnation,
+                    self.lanes[1].identity.incarnation,
+                ]
         {
-            return Ok((self.streams()?, None));
+            return Ok((durable_streams(&self.lanes)?, None));
         }
         let first = {
             let state = self.lanes[0].state()?;
@@ -465,7 +461,7 @@ impl ApprovalJournal {
                     (checkpointed..=committed).contains(&lane.sequence)
                 });
         if !in_window {
-            return Ok((self.streams()?, None));
+            return Ok((durable_streams(&self.lanes)?, None));
         }
         Ok((
             [

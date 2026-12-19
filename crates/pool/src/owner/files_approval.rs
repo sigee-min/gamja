@@ -13,7 +13,7 @@ use bytes::Bytes;
 use contracts::files::{FileAttributes, FileTime};
 use filesystem::{
     ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, BLOCK_BYTES,
-    WriteFragment, WriteSource,
+    WriteSource,
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use std::{
@@ -36,13 +36,42 @@ const HEADER: usize = 56;
 const FRAGMENTS: usize = ApprovedWrite::MAX_BYTES.div_ceil(BLOCK_BYTES) + 1;
 const MAX_DESCRIPTOR: usize = HEADER + FRAGMENTS * 32;
 
-pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
-    Ok(Footprint::Single([inode_access(dataset, inode, false)?]))
+fn valid_inode(dataset: DatasetId, inode: u64) -> Result<()> {
+    if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
+        return Err(Error::InvalidArgument(
+            "invalid Files approval inode".into(),
+        ));
+    }
+    Ok(())
 }
 
-pub(crate) fn inode_cow_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
+pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
+    valid_inode(dataset, inode)?;
+    Ok(Footprint::Single([Access {
+        resource: Resource::FilesInode(dataset.0),
+        start: inode,
+        end: inode + 1,
+        write: false,
+    }]))
+}
+
+pub(crate) fn cow_barrier(dataset: DatasetId, inode: Option<u64>) -> Result<Footprint> {
+    let Some(inode) = inode else {
+        return Ok(Footprint::Single([Access {
+            resource: Resource::FilesInode(dataset.0),
+            start: 0,
+            end: u64::MAX,
+            write: true,
+        }]));
+    };
+    valid_inode(dataset, inode)?;
     Ok(Footprint::InodeAndData([
-        inode_access(dataset, inode, true)?,
+        Access {
+            resource: Resource::FilesInode(dataset.0),
+            start: inode,
+            end: inode + 1,
+            write: true,
+        },
         Access {
             resource: Resource::FilesData(dataset.0, inode),
             start: 0,
@@ -52,33 +81,10 @@ pub(crate) fn inode_cow_barrier(dataset: DatasetId, inode: u64) -> Result<Footpr
     ]))
 }
 
-pub(crate) fn dataset_cow_barrier(dataset: DatasetId) -> Footprint {
-    Footprint::Single([Access {
-        resource: Resource::FilesInode(dataset.0),
-        start: 0,
-        end: u64::MAX,
-        write: true,
-    }])
-}
-
 pub(crate) fn validate_commit(files: &Files, inode: u64, offset: u64, count: u32) -> Result<()> {
     files
         .validate_commit(inode, offset, count)
         .map_err(Error::from)
-}
-
-fn inode_access(dataset: DatasetId, inode: u64, write: bool) -> Result<Access<Resource>> {
-    if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
-        return Err(Error::InvalidArgument(
-            "invalid Files approval inode".into(),
-        ));
-    }
-    Ok(Access {
-        resource: Resource::FilesInode(dataset.0),
-        start: inode,
-        end: inode + 1,
-        write,
-    })
 }
 
 fn check_range(offset: u64, bytes: usize) -> Result<u64> {
@@ -97,25 +103,13 @@ fn fragment_count(offset: u64, bytes: usize) -> usize {
     ((offset % BLOCK_BYTES as u64) as usize + bytes).div_ceil(BLOCK_BYTES)
 }
 
-fn stored_hashes(fragments: usize) -> usize {
-    if fragments == 1 { 0 } else { fragments }
-}
-
-fn descriptor_bytes(fragments: usize) -> usize {
-    HEADER + 32 * stored_hashes(fragments)
-}
-
 pub(crate) fn validate_write(
     dataset: DatasetId,
     inode: u64,
     offset: u64,
     bytes: usize,
 ) -> Result<()> {
-    if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
-        return Err(Error::InvalidArgument(
-            "invalid Files approval inode".into(),
-        ));
-    }
+    valid_inode(dataset, inode)?;
     check_range(offset, bytes)?;
     Ok(())
 }
@@ -205,7 +199,7 @@ pub(crate) fn prepare_write(
         ));
     }
     let now = FileTime::now();
-    let (snapshot, pending) = capture(projection, staged.dataset, staged.inode)?;
+    let (snapshot, pending) = capture(projection, staged.dataset, Some(staged.inode))?;
     Pool::check_files_move_with(staged.dataset, |key| snapshot.get(key))?;
     let range = staged.offset..staged.offset + staged.bytes as u64;
     let (edit, prev_size) = match files.describe_approved_write_with_size(
@@ -228,21 +222,30 @@ pub(crate) fn prepare_write(
         delta,
     )?;
     let fragments = fragment_count(staged.offset, staged.bytes);
-    let cost = checkpoint_cost(files, edit)?;
-    if !cost.fits(pool.store.limits().write_limit()) {
+    let stored = if fragments == 1 { 0 } else { fragments };
+    if !checkpoint_cost(files, edit)?.fits(pool.store.limits().write_limit()) {
         return Err(volume::journal::approval::ApprovalJournal::request_unfit(
             "Files",
         ));
     }
     let memory = reserve_range(&pool.store)?;
-    let encoded_len = Decision::HEADER_BYTES + descriptor_bytes(fragments);
+    let encoded_len = Decision::HEADER_BYTES + HEADER + 32 * stored;
     let mut encoded = [0u8; Decision::HEADER_BYTES + MAX_DESCRIPTOR];
-    encode_descriptor(
-        staged.dataset,
-        edit,
-        &staged.hashes[..stored_hashes(fragments)],
-        &mut encoded[Decision::HEADER_BYTES..encoded_len],
-    );
+    let dst = &mut encoded[Decision::HEADER_BYTES..encoded_len];
+    dst[..4].copy_from_slice(KIND);
+    dst[4..12].copy_from_slice(&staged.dataset.0.to_be_bytes());
+    dst[12..20].copy_from_slice(&edit.inode.to_be_bytes());
+    dst[20..28].copy_from_slice(&edit.generation.to_be_bytes());
+    dst[28..36].copy_from_slice(&edit.predecessor_change.to_be_bytes());
+    dst[36..44].copy_from_slice(&edit.offset.to_be_bytes());
+    dst[44..52].copy_from_slice(&edit.timestamp.seconds.to_be_bytes());
+    dst[52..56].copy_from_slice(&edit.timestamp.nanos.to_be_bytes());
+    for (hash, target) in staged.hashes[..stored]
+        .iter()
+        .zip(dst[HEADER..].as_chunks_mut::<32>().0)
+    {
+        *target = hash.0;
+    }
     Ok(Some(PreparedWrite {
         epoch: edit.generation,
         encoded: EncodedDecision::from_slice(&encoded[..encoded_len]),
@@ -281,50 +284,94 @@ pub fn checkpoint<'store>(
         return Err(corrupt());
     }
     Pool::check_files_move_with(dataset, |key| tx.get_committed(key))?;
-    let (edit, hashes) = decode_descriptor(record, decision.mutation, decision.epoch)?;
+    let (edit, mut hashes) = decode_descriptor(record, decision.mutation, decision.epoch)?;
     if !(tx.write_cost() + checkpoint_cost(files, edit)?).fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
-    stage_checkpoint(tx, pool, files, payload, &decision, edit, hashes).map(|tx| (tx, true))
-}
-
-fn encode_descriptor(
-    dataset: DatasetId,
-    edit: ApprovedWrite,
-    hashes: &[ChunkId],
-    bytes: &mut [u8],
-) {
-    bytes[..4].copy_from_slice(KIND);
-    bytes[4..12].copy_from_slice(&dataset.0.to_be_bytes());
-    bytes[12..20].copy_from_slice(&edit.inode.to_be_bytes());
-    bytes[20..28].copy_from_slice(&edit.generation.to_be_bytes());
-    bytes[28..36].copy_from_slice(&edit.predecessor_change.to_be_bytes());
-    bytes[36..44].copy_from_slice(&edit.offset.to_be_bytes());
-    bytes[44..52].copy_from_slice(&edit.timestamp.seconds.to_be_bytes());
-    bytes[52..56].copy_from_slice(&edit.timestamp.nanos.to_be_bytes());
-    for (hash, target) in hashes.iter().zip(bytes[HEADER..].as_chunks_mut::<32>().0) {
-        *target = hash.0;
-    }
-}
-
-struct Hashes<'a> {
-    singleton: Option<ChunkId>,
-    explicit: &'a [[u8; 32]],
-}
-
-impl Hashes<'_> {
-    fn iter(&self) -> impl Iterator<Item = ChunkId> {
-        self.singleton
-            .into_iter()
-            .chain(self.explicit.iter().copied().map(ChunkId))
-    }
+    let writer = files.adopt_journal_checkpoint(tx)?;
+    let mut part = 0u8;
+    let mut edge_scratch: Option<(Vec<u8>, MemoryLease)> = None;
+    files.stage_approved_write(&writer, edit, |fragment, source| {
+        let hash = hashes
+            .next()
+            .ok_or_else(|| filesystem::model::Error::Storage(corrupt()))?;
+        let current_part = part;
+        part = part.saturating_add(1);
+        let scratch = &mut edge_scratch;
+        writer
+            .with_native(|raw| {
+                let (mut block, memory) = match scratch.take() {
+                    Some((mut reused, lease)) => {
+                        if !fragment.is_full() {
+                            reused.fill(0);
+                        }
+                        (reused, lease)
+                    }
+                    None => (
+                        vec![0; BLOCK_BYTES],
+                        pool.store.reserve_memory(BLOCK_BYTES)?,
+                    ),
+                };
+                if !fragment.is_full() {
+                    match source {
+                        Some(WriteSource::Block(old)) => {
+                            let arr: &mut [u8; BLOCK_BYTES] =
+                                block.as_mut_slice().try_into().map_err(|_| corrupt())?;
+                            pool.blob.read_files_block_in(raw, &old, arr)?;
+                        }
+                        Some(WriteSource::Base {
+                            receipt,
+                            offset,
+                            visible,
+                        }) => {
+                            let view = pool.store.snapshot()?;
+                            pool.blob.read_range_at(
+                                &view,
+                                &receipt,
+                                offset,
+                                visible as u64,
+                                &mut std::io::Cursor::new(&mut block[..visible]),
+                            )?;
+                        }
+                        None => {}
+                    }
+                }
+                let modified =
+                    &mut block[fragment.within..fragment.within + fragment.payload.len()];
+                payload.read_part(fragment.payload.start as u64, modified)?;
+                if ChunkId::from_bytes(modified) != hash {
+                    return Err(corrupt());
+                }
+                let encoded =
+                    pool.blob
+                        .encode_checkpoint_block(files.dataset_id(), block, memory)?;
+                let receipt = PreparedReceipt {
+                    dataset_id: files.dataset_id(),
+                    operation_id: OperationId(payload.operation_id_for(&decision, current_part)),
+                    content_hash: encoded.content_hash(),
+                    logical_bytes: BLOCK_BYTES as u64,
+                };
+                let prepared = pool.blob.prepare_files_encoded_in(
+                    raw,
+                    &[&encoded],
+                    &[receipt.operation_id],
+                )?;
+                *scratch = encoded.reclaim_checkpoint_block();
+                if prepared.as_slice() != std::slice::from_ref(&receipt) {
+                    return Err(corrupt());
+                }
+                Ok(receipt)
+            })
+            .map_err(filesystem::model::Error::from)
+    })?;
+    writer.into_staged_native().map(|tx| (tx, true))
 }
 
 fn decode_descriptor<'a>(
     record: &Record,
     bytes: &'a [u8],
     epoch: u64,
-) -> Result<(ApprovedWrite, Hashes<'a>)> {
+) -> Result<(ApprovedWrite, impl Iterator<Item = ChunkId> + use<'a>)> {
     if bytes.len() < HEADER || !bytes.starts_with(KIND) {
         return Err(corrupt());
     }
@@ -351,15 +398,15 @@ fn decode_descriptor<'a>(
         return Err(corrupt());
     }
     let fragments = fragment_count(edit.offset, edit.bytes as usize);
-    if hashes.len() != stored_hashes(fragments) {
+    if hashes.len() != if fragments == 1 { 0 } else { fragments } {
         return Err(corrupt());
     }
+    let singleton = (fragments == 1).then(|| ChunkId(record.extent().hash()));
     Ok((
         edit,
-        Hashes {
-            singleton: (fragments == 1).then(|| ChunkId(record.extent().hash())),
-            explicit: hashes,
-        },
+        singleton
+            .into_iter()
+            .chain(hashes.iter().copied().map(ChunkId)),
     ))
 }
 
@@ -368,27 +415,6 @@ struct RangeBody {
     address: Address,
     hashes: [ChunkId; FRAGMENTS],
     _memory: MemoryLease,
-}
-
-impl RangeBody {
-    fn new(
-        edit: ApprovedWrite,
-        payload: &Payload<'_>,
-        hashes: Hashes<'_>,
-        memory: MemoryLease,
-    ) -> Result<Self> {
-        let address = payload.segment_address(0, edit.bytes as usize)?;
-        let mut retained = [ChunkId([0; 32]); FRAGMENTS];
-        for (target, hash) in retained.iter_mut().zip(hashes.iter()) {
-            *target = hash;
-        }
-        Ok(Self {
-            edit,
-            address,
-            hashes: retained,
-            _memory: memory,
-        })
-    }
 }
 
 impl ApprovedPayload for RangeBody {
@@ -416,20 +442,14 @@ impl ApprovedPayload for RangeBody {
             address.offset += fragment.payload.start as u32;
             let bytes = &mut block[..fragment.payload.len()];
             snapshot.read_bytes(address, bytes)?;
-            verify(bytes, *hash)?;
+            if ChunkId::from_bytes(bytes) != *hash {
+                return Err(corrupt());
+            }
             output.write_all(
                 &bytes[from - fragment.payload.start..through - fragment.payload.start],
             )?;
         }
         Ok(())
-    }
-}
-
-fn verify(bytes: &[u8], hash: ChunkId) -> Result<()> {
-    if ChunkId::from_bytes(bytes) == hash {
-        Ok(())
-    } else {
-        Err(corrupt())
     }
 }
 
@@ -460,108 +480,6 @@ fn checkpoint_cost(files: &Files, edit: ApprovedWrite) -> Result<WriteCost> {
         + edge_cost)
 }
 
-fn stage_checkpoint<'store>(
-    tx: Transaction<'store>,
-    pool: &Pool,
-    files: &Files,
-    payload: Payload<'_>,
-    decision: &Decision<'_>,
-    edit: ApprovedWrite,
-    hashes: Hashes<'_>,
-) -> Result<Transaction<'store>> {
-    let writer = files.adopt_journal_checkpoint(tx)?;
-    let mut hashes = hashes.iter().enumerate();
-    let mut edge_scratch: Option<(Vec<u8>, MemoryLease)> = None;
-    files.stage_approved_write(&writer, edit, |fragment, source| {
-        let (part, hash) = hashes
-            .next()
-            .ok_or_else(|| filesystem::model::Error::Storage(corrupt()))?;
-        writer
-            .with_native(|raw| {
-                stage_fragment(
-                    raw,
-                    pool,
-                    &payload,
-                    fragment,
-                    source,
-                    PreparedReceipt {
-                        dataset_id: files.dataset_id(),
-                        operation_id: OperationId(payload.operation_id_for(decision, part as u8)),
-                        content_hash: hash,
-                        logical_bytes: BLOCK_BYTES as u64,
-                    },
-                    &mut edge_scratch,
-                )
-            })
-            .map_err(filesystem::model::Error::from)
-    })?;
-    writer.into_staged_native()
-}
-
-fn stage_fragment(
-    tx: &mut Transaction<'_>,
-    pool: &Pool,
-    payload: &Payload<'_>,
-    fragment: WriteFragment,
-    source: Option<WriteSource>,
-    mut receipt: PreparedReceipt,
-    edge_scratch: &mut Option<(Vec<u8>, MemoryLease)>,
-) -> Result<PreparedReceipt> {
-    let start = fragment.payload.start as u64;
-    let hash = receipt.content_hash;
-    let (mut block, memory) = match edge_scratch.take() {
-        Some((mut reused, lease)) => {
-            if !fragment.is_full() {
-                reused.fill(0);
-            }
-            (reused, lease)
-        }
-        None => {
-            let lease = pool.store.reserve_memory(BLOCK_BYTES)?;
-            (vec![0; BLOCK_BYTES], lease)
-        }
-    };
-    if !fragment.is_full() {
-        match source {
-            Some(WriteSource::Block(old)) => {
-                let block_arr: &mut [u8; BLOCK_BYTES] =
-                    block.as_mut_slice().try_into().map_err(|_| corrupt())?;
-                pool.blob.read_files_block_in(tx, &old, block_arr)?;
-            }
-            Some(WriteSource::Base {
-                receipt,
-                offset,
-                visible,
-            }) => {
-                let view = pool.store.snapshot()?;
-                pool.blob.read_range_at(
-                    &view,
-                    &receipt,
-                    offset,
-                    visible as u64,
-                    &mut std::io::Cursor::new(&mut block[..visible]),
-                )?;
-            }
-            None => {}
-        }
-    }
-    let modified = &mut block[fragment.within..fragment.within + fragment.payload.len()];
-    payload.read_part(start, modified)?;
-    verify(modified, hash)?;
-    let encoded = pool
-        .blob
-        .encode_checkpoint_block(receipt.dataset_id, block, memory)?;
-    receipt.content_hash = encoded.content_hash();
-    let prepared = pool
-        .blob
-        .prepare_files_encoded_in(tx, &[&encoded], &[receipt.operation_id])?;
-    *edge_scratch = encoded.reclaim_checkpoint_block();
-    if prepared.as_slice() != std::slice::from_ref(&receipt) {
-        return Err(corrupt());
-    }
-    Ok(receipt)
-}
-
 pub(crate) struct Installed {
     pub(crate) dataset: DatasetId,
     pub(crate) inode: u64,
@@ -570,39 +488,37 @@ pub(crate) struct Installed {
     batch: ApprovedBatch,
 }
 
-pub(crate) fn project(
-    projection: &ProjectionWindow,
-    payload: Payload<'_>,
-    record: &Record,
-    decision: Decision<'_>,
-) -> Result<()> {
-    let memory = reserve_range(projection.store())?;
-    install(projection, payload, record, decision, memory)
-}
-
 pub(crate) fn install(
     projection: &ProjectionWindow,
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-    memory: MemoryLease,
+    memory: Option<MemoryLease>,
 ) -> Result<()> {
     if !payload.belongs_to(projection.store()) {
         return Err(corrupt());
     }
     let dataset = dataset(&decision)?;
-    let (edit, hashes) = decode_descriptor(record, decision.mutation, decision.epoch)?;
-    let body = RangeBody::new(edit, &payload, hashes, memory)?;
-    let inode = edit.inode;
-    let end = edit.offset + u64::from(edit.bytes);
-    let edit = ApprovedEdit::write(edit, Arc::new(body))?;
-    let installed = Installed {
-        dataset,
-        inode,
-        end,
-        order: decision.order,
-        batch: Arc::new([edit]),
+    let (edit, parsed_hashes) = decode_descriptor(record, decision.mutation, decision.epoch)?;
+    let address = payload.segment_address(0, edit.bytes as usize)?;
+    let memory = match memory {
+        Some(lease) => lease,
+        None => reserve_range(projection.store())?,
     };
+    let mut hashes = [ChunkId([0; 32]); FRAGMENTS];
+    for (target, hash) in hashes.iter_mut().zip(parsed_hashes) {
+        *target = hash;
+    }
+    let (inode, end) = (edit.inode, edit.offset + u64::from(edit.bytes));
+    let edit = ApprovedEdit::write(
+        edit,
+        Arc::new(RangeBody {
+            edit,
+            address,
+            hashes,
+            _memory: memory,
+        }),
+    )?;
     projection.insert(
         &payload,
         record,
@@ -610,7 +526,13 @@ pub(crate) fn install(
             payload.incarnation(),
             record.sequence(),
             payload.checkpoint_reader(),
-            ProjectedKind::Files(installed),
+            ProjectedKind::Files(Installed {
+                dataset,
+                inode,
+                end,
+                order: decision.order,
+                batch: Arc::new([edit]),
+            }),
         )),
     )
 }
@@ -626,103 +548,28 @@ pub(crate) fn checkpoint_datasets(
     Ok(datasets)
 }
 
-pub(crate) fn has_pending_inode(
+pub(crate) fn has_pending(
     projection: &ProjectionWindow,
     dataset: DatasetId,
-    inode: u64,
+    inode: Option<u64>,
 ) -> Result<bool> {
     projection.any(|row| {
         row.as_files()
-            .is_some_and(|f| f.dataset == dataset && f.inode == inode)
+            .is_some_and(|f| f.dataset == dataset && inode.is_none_or(|id| f.inode == id))
     })
-}
-
-pub(crate) fn has_pending_dataset(
-    projection: &ProjectionWindow,
-    dataset: DatasetId,
-) -> Result<bool> {
-    projection.any(|row| row.as_files().is_some_and(|f| f.dataset == dataset))
 }
 
 pub(crate) fn capture(
     projection: &ProjectionWindow,
     dataset: DatasetId,
-    inode: u64,
-) -> Result<(Snapshot, Option<ApprovedView>)> {
-    capture_matching(projection, dataset, |row| {
-        row.dataset == dataset && row.inode == inode
-    })
-}
-
-pub(crate) fn capture_dataset(
-    projection: &ProjectionWindow,
-    dataset: DatasetId,
-) -> Result<(Snapshot, Option<ApprovedView>)> {
-    capture_matching(projection, dataset, |row| row.dataset == dataset)
-}
-
-/// Snapshot-atomic `(snapshot, pending_edit_count)` for `FileSystem::live_epoch`.
-pub(crate) fn pending_dataset_count(
-    projection: &ProjectionWindow,
-    dataset: DatasetId,
-) -> Result<(Snapshot, u64)> {
-    let pending = projection.snapshot_dataset_entries(
-        dataset,
-        |row| row.as_files().is_some_and(|f| f.dataset == dataset),
-        "Files",
-    )?;
-    let count = if pending.retired {
-        0
-    } else {
-        pending.rows.len() as u64
-    };
-    Ok((pending.snapshot, count))
-}
-
-/// Accumulate pending file-size growth deltas per dataset from an already-captured snapshot.
-pub(crate) fn accumulate_pending_dataset_deltas(
-    pool: &Pool,
-    snapshot: &Snapshot,
-    rows: &[Arc<ProjectedEntry>],
-    deltas: &mut BTreeMap<DatasetId, i64>,
-    seen: &mut BTreeSet<DatasetId>,
-) -> Result<()> {
-    let mut max_end = BTreeMap::<(DatasetId, u64), u64>::new();
-    for entry in rows {
-        let Some(row) = entry.as_files() else {
-            continue;
-        };
-        if is_dataset_retired(snapshot, row.dataset)? {
-            continue;
-        }
-        seen.insert(row.dataset);
-        max_end
-            .entry((row.dataset, row.inode))
-            .and_modify(|cur| *cur = (*cur).max(row.end))
-            .or_insert(row.end);
-    }
-    for ((dataset, inode), end) in max_end {
-        let base_size = match pool.filesystem_for_checkpoint(dataset) {
-            Ok(files) => files
-                .live_file_size_at(snapshot, inode)
-                .map_err(Error::from)?,
-            Err(Error::NotFound) => None,
-            Err(err) => return Err(err),
-        };
-        let Some(base_size) = base_size else { continue };
-        record_pending_usage_delta(deltas, dataset, base_size.max(end), base_size);
-    }
-    Ok(())
-}
-
-fn capture_matching(
-    projection: &ProjectionWindow,
-    dataset: DatasetId,
-    predicate: impl Fn(&Installed) -> bool,
+    inode: Option<u64>,
 ) -> Result<(Snapshot, Option<ApprovedView>)> {
     let pending = projection.snapshot_dataset_entries(
         dataset,
-        |row| row.as_files().is_some_and(&predicate),
+        |row| {
+            row.as_files()
+                .is_some_and(|f| f.dataset == dataset && inode.is_none_or(|id| f.inode == id))
+        },
         "Files approval",
     )?;
     if pending.retired {
@@ -748,6 +595,60 @@ fn capture_matching(
     Ok((snapshot, ApprovedView::budgeted(batches, memory)))
 }
 
+/// Snapshot-atomic `(snapshot, pending_edit_count)` for `FileSystem::live_epoch`.
+pub(crate) fn pending_dataset_count(
+    projection: &ProjectionWindow,
+    dataset: DatasetId,
+) -> Result<(Snapshot, u64)> {
+    let pending = projection.snapshot_dataset_entries(
+        dataset,
+        |row| row.as_files().is_some_and(|f| f.dataset == dataset),
+        "Files",
+    )?;
+    Ok((
+        pending.snapshot,
+        if pending.retired {
+            0
+        } else {
+            pending.rows.len() as u64
+        },
+    ))
+}
+
+/// Accumulate pending file-size growth deltas per dataset from an already-captured snapshot.
+pub(crate) fn accumulate_pending_dataset_deltas(
+    pool: &Pool,
+    snapshot: &Snapshot,
+    rows: &[Arc<ProjectedEntry>],
+    deltas: &mut BTreeMap<DatasetId, i64>,
+    seen: &mut BTreeSet<DatasetId>,
+) -> Result<()> {
+    let mut max_end = BTreeMap::<(DatasetId, u64), u64>::new();
+    for row in rows.iter().filter_map(|entry| entry.as_files()) {
+        if is_dataset_retired(snapshot, row.dataset)? {
+            continue;
+        }
+        seen.insert(row.dataset);
+        max_end
+            .entry((row.dataset, row.inode))
+            .and_modify(|cur| *cur = (*cur).max(row.end))
+            .or_insert(row.end);
+    }
+    for ((dataset, inode), end) in max_end {
+        let base_size = match pool.filesystem_for_checkpoint(dataset) {
+            Ok(files) => files
+                .live_file_size_at(snapshot, inode)
+                .map_err(Error::from)?,
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
+        };
+        if let Some(base_size) = base_size {
+            record_pending_usage_delta(deltas, dataset, base_size.max(end), base_size);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn read(
     projection: &ProjectionWindow,
     files: &Files,
@@ -756,7 +657,7 @@ pub(crate) fn read(
     output: &mut [u8],
     check: impl FnOnce(&FileAttributes) -> filesystem::model::Result<()>,
 ) -> Result<usize> {
-    let (snapshot, pending) = capture(projection, files.dataset_id(), inode)?;
+    let (snapshot, pending) = capture(projection, files.dataset_id(), Some(inode))?;
     files
         .read_approved_at(snapshot, pending, inode, offset, output, check)
         .map_err(Error::from)

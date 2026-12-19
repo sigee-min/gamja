@@ -61,45 +61,55 @@ impl Group {
     }
     /// Destructive, explicit self-contained 4-region formatting of an existing Linux block device.
     pub fn format_self_contained_raw(path: impl AsRef<Path>) -> Result<Self> {
-        let replica_id = uuid()?;
-        let disk_id = default_disk_id(path.as_ref());
-        Self::format_self_contained_raw_with(path, replica_id, disk_id)
+        Self::format_raw_inner(
+            path.as_ref(),
+            uuid()?,
+            default_disk_id(path.as_ref()),
+            false,
+        )
     }
     pub fn format_self_contained_raw_with(
         path: impl AsRef<Path>,
         replica_id: [u8; 16],
         disk_id: impl Into<String>,
     ) -> Result<Self> {
-        let physical = Physical::open(path.as_ref())?;
-        if physical.image {
-            return Err(Error::InvalidArgument(
-                "format_self_contained_raw requires a Linux block device".into(),
-            ));
-        }
-        Self::initialize_self_contained(physical, replica_id, disk_id.into(), uuid()?)
+        Self::format_raw_inner(path.as_ref(), replica_id, disk_id.into(), false)
     }
     /// Deployment initialization guard, checked while exclusive ownership is held.
     pub fn format_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
         Self::format_self_contained_raw_if_blank(path)
     }
     pub fn format_self_contained_raw_if_blank(path: impl AsRef<Path>) -> Result<Self> {
-        let replica_id = uuid()?;
-        let disk_id = default_disk_id(path.as_ref());
-        Self::format_self_contained_raw_if_blank_with(path, replica_id, disk_id)
+        Self::format_raw_inner(path.as_ref(), uuid()?, default_disk_id(path.as_ref()), true)
     }
     pub fn format_self_contained_raw_if_blank_with(
         path: impl AsRef<Path>,
         replica_id: [u8; 16],
         disk_id: impl Into<String>,
     ) -> Result<Self> {
-        let physical = Physical::open(path.as_ref())?;
+        Self::format_raw_inner(path.as_ref(), replica_id, disk_id.into(), true)
+    }
+    fn format_raw_inner(
+        path: &Path,
+        replica_id: [u8; 16],
+        disk_id: String,
+        require_blank: bool,
+    ) -> Result<Self> {
+        let physical = Physical::open(path)?;
         if physical.image {
             return Err(Error::InvalidArgument(
-                "blank raw formatting requires a Linux block device".into(),
+                if require_blank {
+                    "blank raw formatting requires a Linux block device"
+                } else {
+                    "format_self_contained_raw requires a Linux block device"
+                }
+                .into(),
             ));
         }
-        physical.require_blank()?;
-        Self::initialize_self_contained(physical, replica_id, disk_id.into(), uuid()?)
+        if require_blank {
+            physical.require_blank()?;
+        }
+        Self::initialize_self_contained(physical, replica_id, disk_id, uuid()?)
     }
     #[cfg(test)]
     fn initialize_if_blank(physical: Physical) -> Result<Self> {
@@ -298,29 +308,29 @@ impl Group {
             committed,
             witness,
             offsets,
-            valid_witnesses,
+            valid_witnesses: [wa, wb],
         } = RootSelection::read(&devices[0].header, |offset, page| {
             io::read(&devices[0].physical.file, offset, page)
         })?;
-        bind_committed_members(&mut devices, &committed)?;
-
-        let mut result = Self::from_recovered(devices, committed, root_slot, block_container);
-        for i in 0..result.devices.len() {
-            result.verify_bank(i)?;
+        if committed.members.len() != devices.len() {
+            return Err(Error::Conflict(
+                "device set does not match authoritative membership; no implicit join".into(),
+            ));
         }
-        result.repair_witness_pair(&witness, offsets, valid_witnesses, repair)?;
-        result.verify_and_repair_device_transitions(repair)?;
-        Ok(result)
-    }
-
-    fn from_recovered(
-        devices: Vec<Device>,
-        committed: Root,
-        root_slot: usize,
-        block_container: Arc<crate::block_container::BlockContainer>,
-    ) -> Self {
+        for (device, member) in devices.iter_mut().zip(&committed.members) {
+            if device.header.id != member.id
+                || device.header.uuid != member.uuid
+                || device.physical.capacity < member.capacity
+                || member.capacity < device.header.initial_capacity
+            {
+                return Err(Error::Corruption(
+                    "member missing, shrunk, or identity mismatch".into(),
+                ));
+            }
+            device.restore_committed(member);
+        }
         let initial_gen = committed.generation;
-        Self {
+        let mut result = Self {
             devices,
             committed,
             root_slot,
@@ -334,86 +344,68 @@ impl Group {
                 last_bank_swap_gen: initial_gen,
             },
             block_container,
-        }
-    }
-
-    fn repair_witness_pair(
-        &mut self,
-        witness: &Witness,
-        offsets: [u64; 2],
-        valid_witnesses: [bool; 2],
-        repair: Repair,
-    ) -> Result<()> {
-        let [a, b] = valid_witnesses;
-        if a && b {
-            return Ok(());
-        }
-        debug_assert!(a || b, "selected root must have at least one valid witness");
-        repair.apply_required(|| {
-            // Leave the sole valid witness intact if repair is interrupted.
-            let page = witness.encode();
-            self.write_page(0, if a { offsets[1] } else { offsets[0] }, &page)?;
-            self.flush(0)
-        })
-    }
-
-    fn verify_and_repair_device_transitions(&mut self, repair: Repair) -> Result<()> {
-        for i in 0..self.devices.len() {
-            self.verify_replacement_transition(i, repair)?;
-            self.verify_device_activation(i, repair)?;
-        }
-        Ok(())
-    }
-
-    fn verify_replacement_transition(&mut self, index: usize, repair: Repair) -> Result<()> {
-        let mut transition = [0; PAGE_BYTES];
-        io::read(
-            &self.devices[index].physical.file,
-            format::transition::TARGET_OFFSET,
-            &mut transition,
-        )?;
-        let Ok(mut record) = format::transition::Record::decode(&transition) else {
-            return Ok(());
         };
-        if !self.devices[index].header.replacement
-            || !matches!(
-                record.phase,
-                format::transition::Phase::PendingTarget
-                    | format::transition::Phase::ActivatedTarget
-            )
-        {
-            return Ok(());
+        for i in 0..result.devices.len() {
+            result.verify_bank(i)?;
         }
-        if !record.matches_target(&self.devices[index].header, self.generation()) {
-            return Err(Error::Corruption(
-                "replacement activation identity mismatch".into(),
-            ));
-        }
-        if record.phase == format::transition::Phase::PendingTarget {
+        if !(wa && wb) {
+            debug_assert!(
+                wa || wb,
+                "selected root must have at least one valid witness"
+            );
             repair.apply_required(|| {
-                record.phase = format::transition::Phase::ActivatedTarget;
-                self.write_page(index, format::transition::TARGET_OFFSET, &record.encode()?)?;
-                self.flush(index)
+                // Leave the sole valid witness intact if repair is interrupted.
+                let page = witness.encode();
+                result.write_page(0, if wa { offsets[1] } else { offsets[0] }, &page)?;
+                result.flush(0)
             })?;
         }
-        Ok(())
-    }
-
-    fn verify_device_activation(&mut self, index: usize, repair: Repair) -> Result<()> {
-        let mut activation = [0; PAGE_BYTES];
-        io::read(
-            &self.devices[index].physical.file,
-            format::ACTIVATION_OFFSET,
-            &mut activation,
-        )?;
-        if !format::activated(&activation, &self.devices[index].header) {
-            repair.apply_required(|| {
-                let encoded = format::activation(&self.devices[index].header);
-                self.write_page(index, format::ACTIVATION_OFFSET, &encoded)?;
-                self.flush(index)
-            })?;
+        for i in 0..result.devices.len() {
+            let mut page = [0; PAGE_BYTES];
+            io::read(
+                &result.devices[i].physical.file,
+                format::transition::TARGET_OFFSET,
+                &mut page,
+            )?;
+            if let Ok(mut record) = format::transition::Record::decode(&page)
+                && result.devices[i].header.replacement
+                && matches!(
+                    record.phase,
+                    format::transition::Phase::PendingTarget
+                        | format::transition::Phase::ActivatedTarget
+                )
+            {
+                if !record.matches_target(&result.devices[i].header, result.generation()) {
+                    return Err(Error::Corruption(
+                        "replacement activation identity mismatch".into(),
+                    ));
+                }
+                if record.phase == format::transition::Phase::PendingTarget {
+                    repair.apply_required(|| {
+                        record.phase = format::transition::Phase::ActivatedTarget;
+                        result.write_page(
+                            i,
+                            format::transition::TARGET_OFFSET,
+                            &record.encode()?,
+                        )?;
+                        result.flush(i)
+                    })?;
+                }
+            }
+            io::read(
+                &result.devices[i].physical.file,
+                format::ACTIVATION_OFFSET,
+                &mut page,
+            )?;
+            if !format::activated(&page, &result.devices[i].header) {
+                repair.apply_required(|| {
+                    let encoded = format::activation(&result.devices[i].header);
+                    result.write_page(i, format::ACTIVATION_OFFSET, &encoded)?;
+                    result.flush(i)
+                })?;
+            }
         }
-        Ok(())
+        Ok(result)
     }
 }
 
@@ -514,27 +506,6 @@ fn open_member_devices(
         Error::Corruption("missing mandatory 4-region BlockContainer on control device".into())
     })?;
     Ok((devices, block_container))
-}
-
-fn bind_committed_members(devices: &mut [Device], committed: &Root) -> Result<()> {
-    if committed.members.len() != devices.len() {
-        return Err(Error::Conflict(
-            "device set does not match authoritative membership; no implicit join".into(),
-        ));
-    }
-    for (device, member) in devices.iter_mut().zip(&committed.members) {
-        if device.header.id != member.id
-            || device.header.uuid != member.uuid
-            || device.physical.capacity < member.capacity
-            || member.capacity < device.header.initial_capacity
-        {
-            return Err(Error::Corruption(
-                "member missing, shrunk, or identity mismatch".into(),
-            ));
-        }
-        device.restore_committed(member);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

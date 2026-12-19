@@ -59,38 +59,117 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         let Some((plan, lane)) = self.claim_next_work(wait)? else {
             return Ok(None);
         };
-        let (receipts, count) = collect_plan_receipts(&plan);
+        let mut receipts = [None; MAX_BATCH];
+        let count = match &plan {
+            DispatchPlan::Barrier(receipt, _) => {
+                receipts[0] = Some(*receipt);
+                1
+            }
+            DispatchPlan::Mutations(batch) => {
+                for (idx, (receipt, _)) in batch.iter().enumerate() {
+                    receipts[idx] = Some(*receipt);
+                }
+                batch.len()
+            }
+        };
         let mut unsettled = UnsettledBatch {
             executor: self,
             receipts,
             len: count,
             armed: true,
         };
-
         let is_mutation = lane.is_some();
         let published_mask = Cell::new(0u8);
         let attempted_mask = Cell::new(0u8);
-        let work = self.build_work(plan, lane.as_ref(), count, &published_mask, &attempted_mask)?;
+        let work = match (plan, lane.as_ref()) {
+            (DispatchPlan::Mutations(batch), Some(lane)) => Work::Mutations(
+                batch,
+                BatchPublication {
+                    lane,
+                    batch_len: count,
+                    published_mask: &published_mask,
+                    attempted_mask: &attempted_mask,
+                    journal: &self.journal,
+                },
+            ),
+            (DispatchPlan::Barrier(receipt, decision), None) => Work::Barrier(receipt, decision),
+            _ => {
+                return Err(Error::OutcomeUnknown(
+                    "invalid approval dispatch state".into(),
+                ));
+            }
+        };
 
         let mut outcomes = run(work);
-        if !outcomes_match_receipts(&outcomes, &receipts[..count]) {
+        let expected = &receipts[..count];
+        if outcomes.len() != count
+            || outcomes
+                .iter()
+                .enumerate()
+                .any(|(idx, (receipt, _))| Some(*receipt) != expected[idx])
+        {
             self.journal.fence();
-            return Ok(Some(mismatched_outcomes(&receipts[..count])));
+            let mut failed = BatchOutcomes::new();
+            for receipt in expected.iter().flatten() {
+                failed.push((
+                    *receipt,
+                    Err(Error::OutcomeUnknown(
+                        "approval worker returned mismatched batch outcomes".into(),
+                    )),
+                ));
+            }
+            return Ok(Some(failed));
         }
 
-        self.reconcile_outcomes(
-            &mut outcomes,
-            count,
-            is_mutation,
-            published_mask.get(),
-            attempted_mask.get(),
-        );
-        if self.journal.healthy().is_err() {
+        let (published, attempted) = (published_mask.get(), attempted_mask.get());
+        for idx in 0..count {
+            let bit = 1u8 << idx;
+            let phase = item_phase(is_mutation, published & bit != 0, attempted & bit != 0);
+            match &outcomes[idx].1 {
+                Ok(_) if is_mutation && phase != WritePhase::Published => {
+                    outcomes[idx].1 = Err(Error::Conflict(
+                        "approval worker returned without publishing".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if must_fence(error, phase) {
+                        self.journal.fence_with("reconcile", error);
+                    }
+                    if phase == WritePhase::Published {
+                        outcomes[idx].1 = Err(Error::OutcomeUnknown(
+                            format!("worker failed after approval: {error}").into(),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Err(fence_error) = self.journal.healthy() {
+            for idx in 0..count {
+                let bit = 1u8 << idx;
+                if (!is_mutation || (attempted & bit != 0) || outcomes[idx].1.is_ok())
+                    && !matches!(outcomes[idx].1, Err(Error::OutcomeUnknown(_)))
+                {
+                    outcomes[idx].1 = Err(Error::OutcomeUnknown(fence_error.to_string().into()));
+                }
+            }
             // Drop `unsettled` armed to fence queued successors and release all batch footprints.
             return Ok(Some(outcomes));
         }
 
-        self.settle_batch(&receipts[..count], lane, &mut unsettled)?;
+        let mut footprints: [Option<F>; MAX_BATCH] = std::array::from_fn(|_| None);
+        let mut schedule = self.lock()?;
+        for (idx, receipt) in expected.iter().enumerate() {
+            let receipt = receipt
+                .ok_or_else(|| Error::OutcomeUnknown("missing approval batch receipt".into()))?;
+            footprints[idx] = Some(schedule.finish(receipt)?);
+        }
+        // Release the lane and signal waiters under the same schedule lock.
+        drop(lane);
+        unsettled.armed = false;
+        self.notify_all();
+        drop(schedule);
+        drop(footprints);
         Ok(Some(outcomes))
     }
 
@@ -139,98 +218,6 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 .0;
         }
     }
-
-    fn build_work<'a>(
-        &'a self,
-        plan: DispatchPlan<D>,
-        lane: Option<&'a Lane<'a>>,
-        count: usize,
-        published_mask: &'a Cell<u8>,
-        attempted_mask: &'a Cell<u8>,
-    ) -> Result<Work<'a, D>> {
-        match (plan, lane) {
-            (DispatchPlan::Mutations(batch), Some(lane)) => Ok(Work::Mutations(
-                batch,
-                BatchPublication {
-                    lane,
-                    batch_len: count,
-                    published_mask,
-                    attempted_mask,
-                    journal: &self.journal,
-                },
-            )),
-            (DispatchPlan::Barrier(receipt, decision), None) => {
-                Ok(Work::Barrier(receipt, decision))
-            }
-            _ => Err(Error::OutcomeUnknown(
-                "invalid approval dispatch state".into(),
-            )),
-        }
-    }
-
-    fn reconcile_outcomes<T>(
-        &self,
-        outcomes: &mut BatchOutcomes<T>,
-        count: usize,
-        is_mutation: bool,
-        published: u8,
-        attempted: u8,
-    ) {
-        for idx in 0..count {
-            let bit = 1u8 << idx;
-            let phase = item_phase(is_mutation, published & bit != 0, attempted & bit != 0);
-            match &outcomes[idx].1 {
-                Ok(_) if is_mutation && phase != WritePhase::Published => {
-                    outcomes[idx].1 = Err(Error::Conflict(
-                        "approval worker returned without publishing".into(),
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    if must_fence(error, phase) {
-                        self.journal.fence_with("reconcile", error);
-                    }
-                    if phase == WritePhase::Published {
-                        let message = format!("worker failed after approval: {error}");
-                        outcomes[idx].1 = Err(Error::OutcomeUnknown(message.into()));
-                    }
-                }
-            }
-        }
-
-        if let Err(fence_error) = self.journal.healthy() {
-            for idx in 0..count {
-                let bit = 1u8 << idx;
-                let uncertain_item =
-                    !is_mutation || (attempted & bit != 0) || outcomes[idx].1.is_ok();
-                if uncertain_item && !matches!(outcomes[idx].1, Err(Error::OutcomeUnknown(_))) {
-                    outcomes[idx].1 = Err(Error::OutcomeUnknown(fence_error.to_string().into()));
-                }
-            }
-        }
-    }
-
-    fn settle_batch(
-        &self,
-        receipts: &[Option<Receipt>],
-        lane: Option<Lane<'_>>,
-        unsettled: &mut UnsettledBatch<'_, F, D, SLOTS>,
-    ) -> Result<()> {
-        let mut footprints: [Option<F>; MAX_BATCH] = std::array::from_fn(|_| None);
-        let mut schedule = self.lock()?;
-        for (idx, receipt) in receipts.iter().enumerate() {
-            let receipt = receipt
-                .ok_or_else(|| Error::OutcomeUnknown("missing approval batch receipt".into()))?;
-            footprints[idx] = Some(schedule.finish(receipt)?);
-        }
-        // Release the lane and signal waiters under the same schedule lock.
-        drop(lane);
-        unsettled.armed = false;
-        self.notify_all();
-        drop(schedule);
-        drop(footprints);
-        Ok(())
-    }
 }
 
 /// Write phase a worker outcome reached, as observed through its publication handle.
@@ -248,42 +235,4 @@ pub(super) fn item_phase(is_mutation: bool, published: bool, attempted: bool) ->
     } else {
         WritePhase::Admission
     }
-}
-
-fn collect_plan_receipts<D>(plan: &DispatchPlan<D>) -> ([Option<Receipt>; MAX_BATCH], usize) {
-    let mut receipts = [None; MAX_BATCH];
-    let count = match plan {
-        DispatchPlan::Barrier(receipt, _) => {
-            receipts[0] = Some(*receipt);
-            1
-        }
-        DispatchPlan::Mutations(batch) => {
-            for (idx, (receipt, _)) in batch.iter().enumerate() {
-                receipts[idx] = Some(*receipt);
-            }
-            batch.len()
-        }
-    };
-    (receipts, count)
-}
-
-fn outcomes_match_receipts<T>(outcomes: &BatchOutcomes<T>, expected: &[Option<Receipt>]) -> bool {
-    outcomes.len() == expected.len()
-        && outcomes
-            .iter()
-            .enumerate()
-            .all(|(idx, (receipt, _))| Some(*receipt) == expected[idx])
-}
-
-fn mismatched_outcomes<T>(expected: &[Option<Receipt>]) -> BatchOutcomes<T> {
-    let mut failed = BatchOutcomes::new();
-    for receipt in expected.iter().flatten() {
-        failed.push((
-            *receipt,
-            Err(Error::OutcomeUnknown(
-                "approval worker returned mismatched batch outcomes".into(),
-            )),
-        ));
-    }
-    failed
 }

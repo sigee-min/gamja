@@ -332,7 +332,7 @@ fn project_decision(
         {
             return Ok(());
         }
-        files_approval::project(projection, payload, record, decision)
+        files_approval::install(projection, payload, record, decision, None)
     } else if object_approval::matches(&decision) {
         object_approval::project(projection, payload, record, decision)
     } else if object_merge::matches(&decision) {
