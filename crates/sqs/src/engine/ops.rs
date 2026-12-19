@@ -203,16 +203,18 @@ impl SqsPort for SqsEngine {
         self.storage_operation(req.clone(), |engine, req| {
             validate_batch_structure(req.entries.iter().map(|e| e.id.as_str()), req.entries.len())?;
             let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
+            let total_bytes = req
+                .entries
+                .iter()
+                .try_fold(0usize, |acc, e| acc.checked_add(e.message_body.len()));
+            if total_bytes.is_none_or(|total| total > engine.config.max_message_size_cap) {
+                return Err(SqsError::new(
+                    SqsErrorCode::BatchRequestTooLong,
+                    "Batch requests cannot be longer than maximum allowed bytes.",
+                ));
+            }
             let mut resp = SendMessageBatchResp::default();
-            let mut total_bytes = 0usize;
             for entry in &req.entries {
-                total_bytes = total_bytes.saturating_add(entry.message_body.len());
-                if total_bytes > engine.config.max_message_size_cap {
-                    return Err(SqsError::new(
-                        SqsErrorCode::BatchRequestTooLong,
-                        "Batch requests cannot be longer than maximum allowed bytes.",
-                    ));
-                }
                 match rt.send_message(
                     &queue,
                     crate::cell::SendMessageInput::from_batch_entry(entry),
