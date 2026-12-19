@@ -1,49 +1,12 @@
 //! Exact AWS `RDSDataService` REST JSON error types and HTTP status mapping.
 
 use bytes::Bytes;
-use contracts::rdb::{RdbError, RdbErrorCode};
+pub use contracts::rdb::DataApiErrorKind;
+use contracts::rdb::{AMZN_ERROR_TYPE, RdbError, RdbErrorCode};
 use gateway_kit::http::{BodyCollectError, BodyReadError};
 use http::{HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
 use serde::Serialize;
-
-/// Canonical AWS RDS Data API error exception names (`x-amzn-errortype`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DataApiErrorKind {
-    BadRequestException,
-    AccessDeniedException,
-    NotFoundException,
-    ThrottlingException,
-    StatementTimeoutException,
-    DatabaseErrorException,
-    InternalServerErrorException,
-}
-
-impl DataApiErrorKind {
-    pub const fn aws_type(self) -> &'static str {
-        match self {
-            Self::BadRequestException => "BadRequestException",
-            Self::AccessDeniedException => "AccessDeniedException",
-            Self::NotFoundException => "NotFoundException",
-            Self::ThrottlingException => "ThrottlingException",
-            Self::StatementTimeoutException => "StatementTimeoutException",
-            Self::DatabaseErrorException => "DatabaseErrorException",
-            Self::InternalServerErrorException => "InternalServerErrorException",
-        }
-    }
-
-    pub const fn status_code(self) -> StatusCode {
-        match self {
-            Self::BadRequestException
-            | Self::StatementTimeoutException
-            | Self::DatabaseErrorException => StatusCode::BAD_REQUEST,
-            Self::AccessDeniedException => StatusCode::FORBIDDEN,
-            Self::NotFoundException => StatusCode::NOT_FOUND,
-            Self::ThrottlingException => StatusCode::TOO_MANY_REQUESTS,
-            Self::InternalServerErrorException => StatusCode::INTERNAL_SERVER_ERROR,
-        }
-    }
-}
 
 /// Structured AWS RDS Data API error.
 #[derive(Clone, Debug)]
@@ -138,12 +101,9 @@ struct AwsErrorBody<'a> {
 
 /// Render a [`DataApiError`] into an AWS REST JSON HTTP response.
 pub fn to_http_error(err: &DataApiError, req_id: &str) -> Response<Full<Bytes>> {
-    let mut resp = to_http_error_with_status(
-        err.kind.status_code(),
-        err.kind.aws_type(),
-        &err.message,
-        req_id,
-    );
+    let status =
+        StatusCode::from_u16(err.kind.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut resp = to_http_error_with_status(status, err.kind.aws_type(), &err.message, req_id);
     if let Some(secs) = err.retry_after_secs
         && let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string())
     {
@@ -206,7 +166,7 @@ fn to_http_error_with_status(
         HeaderValue::from_static("application/json"),
     );
     resp.headers_mut()
-        .insert("x-amzn-errortype", HeaderValue::from_static(aws_type));
+        .insert(AMZN_ERROR_TYPE, HeaderValue::from_static(aws_type));
     if let Ok(v) = HeaderValue::from_str(req_id) {
         resp.headers_mut().insert("x-amzn-requestid", v);
     }

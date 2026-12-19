@@ -1,7 +1,7 @@
 //! Extension header parsing and response byte-cap framing for Data API `ExecuteStatement`.
 
 use super::{
-    error::{DataApiError, DataApiErrorKind},
+    error::DataApiError,
     types::{
         ExecuteStatementRequest, ExecuteStatementResponse, column_metadata_from_rdb,
         field_from_rdb, format_records_as_json,
@@ -230,9 +230,5 @@ fn build_execute_json(
         number_of_records_updated: num_updated,
         generated_fields,
     })
-    .map_err(|e| DataApiError {
-        kind: DataApiErrorKind::InternalServerErrorException,
-        message: format!("response encode error: {e}"),
-        retry_after_secs: None,
-    })
+    .map_err(|e| DataApiError::internal(format!("response encode error: {e}")))
 }

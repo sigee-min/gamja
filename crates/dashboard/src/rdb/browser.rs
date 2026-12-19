@@ -20,6 +20,7 @@ use crate::data_source::{
     PageRequest, PageResult, Value,
 };
 use async_trait::async_trait;
+use contracts::rdb::ExecuteStatementRequest;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -78,7 +79,7 @@ impl RdbBrowser {
             .transport
             .begin_transaction(&DataApiBeginTxRequest {
                 resource_arn: self.target.resource_arn.clone(),
-                secret_arn: self.target.secret_arn.clone(),
+                secret_arn: Some(self.target.secret_arn.clone()),
                 database: Some(db.clone()),
                 schema: Some(sch.clone()),
             })
@@ -94,6 +95,7 @@ impl RdbBrowser {
         match (exec_result, rollback_result) {
             (Ok(resp), Ok(())) => {
                 let columns = resp
+                    .response
                     .column_metadata
                     .unwrap_or_default()
                     .into_iter()
@@ -103,7 +105,7 @@ impl RdbBrowser {
                         nullable: c.nullable != 0,
                     })
                     .collect();
-                let rows = decode_records(resp.records);
+                let rows = decode_records(resp.response.records);
                 let row_count = rows.len();
                 let truncated = resp.truncated;
                 let truncation_notice = truncated.then(|| {
@@ -163,14 +165,18 @@ impl RdbBrowser {
         parameters: Vec<DataApiSqlParameter>,
     ) -> DataApiExecuteRequest {
         DataApiExecuteRequest {
-            resource_arn: self.target.resource_arn.clone(),
-            secret_arn: self.target.secret_arn.clone(),
-            sql,
-            database: Some(database.to_owned()),
-            schema: Some(schema.to_owned()),
-            parameters,
-            transaction_id: None,
-            include_result_metadata: true,
+            request: ExecuteStatementRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: Some(self.target.secret_arn.clone()),
+                sql,
+                database: Some(database.to_owned()),
+                schema: Some(schema.to_owned()),
+                parameters,
+                transaction_id: None,
+                include_result_metadata: true,
+                continue_after_timeout: false,
+                format_records_as: None,
+            },
             result_cap: None,
         }
     }
@@ -188,8 +194,8 @@ impl RdbBrowser {
             "SET TRANSACTION READ ONLY".to_owned(),
             Vec::new(),
         );
-        set_ro.transaction_id = Some(tx_id.to_owned());
-        set_ro.include_result_metadata = false;
+        set_ro.request.transaction_id = Some(tx_id.to_owned());
+        set_ro.request.include_result_metadata = false;
         self.transport.execute_statement(&set_ro).await?;
 
         let mut set_timeout = self.query_request(
@@ -198,12 +204,12 @@ impl RdbBrowser {
             format!("SET LOCAL statement_timeout = '{SQL_RUNNER_TIMEOUT_SECS}s'"),
             Vec::new(),
         );
-        set_timeout.transaction_id = Some(tx_id.to_owned());
-        set_timeout.include_result_metadata = false;
+        set_timeout.request.transaction_id = Some(tx_id.to_owned());
+        set_timeout.request.include_result_metadata = false;
         self.transport.execute_statement(&set_timeout).await?;
 
         let mut stmt = self.query_request(database, schema, sql.to_owned(), Vec::new());
-        stmt.transaction_id = Some(tx_id.to_owned());
+        stmt.request.transaction_id = Some(tx_id.to_owned());
         stmt.result_cap = Some(DataApiResultCap {
             max_rows: Some(SQL_RUNNER_MAX_ROWS),
             max_bytes: Some(SQL_RUNNER_MAX_BYTES),
@@ -219,7 +225,7 @@ impl RdbBrowser {
     ) -> Result<Vec<Vec<Value>>, DataSourceError> {
         let req = self.query_request(database, &self.target.schema, sql.to_owned(), parameters);
         let resp = self.transport.execute_statement(&req).await?;
-        Ok(decode_records(resp.records))
+        Ok(decode_records(resp.response.records))
     }
 }
 
@@ -469,7 +475,7 @@ impl DataSource for RdbBrowser {
             self.query_request(&req.collection.container_id, schema_name, sql, parameters);
         let resp = self.transport.execute_statement(&exec_req).await?;
 
-        let mut rows = decode_records(resp.records);
+        let mut rows = decode_records(resp.response.records);
 
         let limit = req.limit as usize;
         let has_more = rows.len() > limit;
@@ -566,6 +572,6 @@ impl DataSource for RdbBrowser {
         let exec_req = self.query_request(&collection.container_id, schema_name, sql, parameters);
         let resp = self.transport.execute_statement(&exec_req).await?;
 
-        Ok(decode_records(resp.records).into_iter().next())
+        Ok(decode_records(resp.response.records).into_iter().next())
     }
 }

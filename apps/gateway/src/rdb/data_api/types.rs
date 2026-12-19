@@ -1,125 +1,15 @@
-//! Official AWS `RDSDataService` REST JSON request/response payloads and `Field` codec.
+//! Official AWS `RDSDataService` REST JSON conversion helpers and re-exported canonical payloads.
 
 use super::error::DataApiError;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 pub use contracts::rdb::{
-    AwsArrayValue, AwsField, BatchExecuteStatementResponse, BeginTransactionResponse,
+    AwsArrayValue, AwsField, BatchExecuteStatementRequest, BatchExecuteStatementResponse,
+    BeginTransactionRequest, BeginTransactionResponse, ColumnMetadata, CommitTransactionRequest,
+    CommitTransactionResponse, ExecuteStatementRequest, ExecuteStatementResponse,
     RollbackTransactionRequest, RollbackTransactionResponse, SqlParameter, UpdateResult,
 };
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbRow, RdbValue};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
-
-/// `POST /Execute` (`ExecuteStatement`) request payload.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExecuteStatementRequest {
-    pub resource_arn: String,
-    #[serde(default)]
-    pub secret_arn: Option<String>,
-    pub sql: String,
-    #[serde(default)]
-    pub database: Option<String>,
-    #[serde(default)]
-    pub schema: Option<String>,
-    #[serde(default)]
-    pub parameters: Vec<SqlParameter>,
-    #[serde(default)]
-    pub transaction_id: Option<String>,
-    #[serde(default = "default_true")]
-    pub include_result_metadata: bool,
-    #[serde(default)]
-    pub continue_after_timeout: bool,
-    #[serde(default)]
-    pub format_records_as: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// Official AWS `ColumnMetadata` entry.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ColumnMetadata {
-    pub name: String,
-    pub label: String,
-    pub type_name: String,
-    #[serde(rename = "type")]
-    pub jdbc_type: i32,
-    pub nullable: i32,
-    pub array_base_column_type: i32,
-    pub is_auto_increment: bool,
-    pub is_case_sensitive: bool,
-    pub is_currency: bool,
-    pub is_signed: bool,
-    pub precision: i32,
-    pub scale: i32,
-    pub schema_name: String,
-    pub table_name: String,
-}
-
-/// `POST /Execute` (`ExecuteStatement`) response payload.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExecuteStatementResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub column_metadata: Option<Vec<ColumnMetadata>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub records: Option<Vec<Vec<AwsField>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub formatted_records: Option<String>,
-    pub number_of_records_updated: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub generated_fields: Option<Vec<AwsField>>,
-}
-
-/// `POST /BatchExecute` (`BatchExecuteStatement`) request payload.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BatchExecuteStatementRequest {
-    pub resource_arn: String,
-    #[serde(default)]
-    pub secret_arn: Option<String>,
-    pub sql: String,
-    #[serde(default)]
-    pub database: Option<String>,
-    #[serde(default)]
-    pub schema: Option<String>,
-    #[serde(default)]
-    pub parameter_sets: Vec<Vec<SqlParameter>>,
-    #[serde(default)]
-    pub transaction_id: Option<String>,
-}
-
-/// `POST /BeginTransaction` request payload.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BeginTransactionRequest {
-    pub resource_arn: String,
-    #[serde(default)]
-    pub secret_arn: Option<String>,
-    #[serde(default)]
-    pub database: Option<String>,
-    #[serde(default)]
-    pub schema: Option<String>,
-}
-
-/// `POST /CommitTransaction` request payload.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommitTransactionRequest {
-    pub resource_arn: String,
-    #[serde(default)]
-    pub secret_arn: Option<String>,
-    pub transaction_id: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommitTransactionResponse {
-    pub transaction_status: String,
-}
 
 /// Convert an [`RdbValue`] into an official AWS `RDSDataService` [`AwsField`].
 pub fn field_from_rdb(val: &RdbValue) -> AwsField {
