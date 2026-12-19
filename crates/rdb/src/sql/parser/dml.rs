@@ -338,9 +338,9 @@ impl Parser<'_> {
         } else {
             return Err(RdbError::syntax("COPY requires FROM STDIN or TO STDOUT"));
         };
-        let mut format = CopyFormat::Text;
+        let mut format = None;
         let mut explicit_delimiter = None;
-        let mut header = false;
+        let mut header = None;
         if self.consume_kw("WITH")
             || self.peek() == &Token::LParen
             || self.peek().is_kw("DELIMITER")
@@ -348,8 +348,13 @@ impl Parser<'_> {
             let in_parens = self.consume_if(&Token::LParen);
             loop {
                 if self.consume_kw("FORMAT") {
+                    if format.is_some() {
+                        return Err(RdbError::syntax(
+                            "conflicting or redundant COPY FORMAT option",
+                        ));
+                    }
                     let fmt = self.expect_ident()?;
-                    format = match fmt.as_str() {
+                    format = Some(match fmt.as_str() {
                         "csv" => CopyFormat::Csv,
                         "text" => CopyFormat::Text,
                         other => {
@@ -357,10 +362,20 @@ impl Parser<'_> {
                                 "unsupported COPY format '{other}'"
                             )));
                         }
-                    };
+                    });
                 } else if self.consume_kw("CSV") {
-                    format = CopyFormat::Csv;
+                    if format.is_some() {
+                        return Err(RdbError::syntax(
+                            "conflicting or redundant COPY FORMAT option",
+                        ));
+                    }
+                    format = Some(CopyFormat::Csv);
                 } else if self.consume_kw("DELIMITER") {
+                    if explicit_delimiter.is_some() {
+                        return Err(RdbError::syntax(
+                            "conflicting or redundant COPY DELIMITER option",
+                        ));
+                    }
                     let s = match self.advance() {
                         Token::StringLit(s) => s,
                         other => {
@@ -377,8 +392,21 @@ impl Parser<'_> {
                     };
                     explicit_delimiter = Some(ch);
                 } else if self.consume_kw("HEADER") {
-                    header = self.consume_kw("TRUE") || !self.consume_kw("FALSE");
-                } else if !self.consume_if(&Token::Comma) {
+                    if header.is_some() {
+                        return Err(RdbError::syntax(
+                            "conflicting or redundant COPY HEADER option",
+                        ));
+                    }
+                    header = Some(self.consume_kw("TRUE") || !self.consume_kw("FALSE"));
+                } else if in_parens {
+                    return Err(RdbError::syntax(format!(
+                        "expected COPY option, found {:?}",
+                        self.peek()
+                    )));
+                } else {
+                    break;
+                }
+                if in_parens && !self.consume_if(&Token::Comma) {
                     break;
                 }
             }
@@ -386,6 +414,8 @@ impl Parser<'_> {
                 self.expect(&Token::RParen)?;
             }
         }
+        let format = format.unwrap_or(CopyFormat::Text);
+        let header = header.unwrap_or(false);
         let delimiter = explicit_delimiter.unwrap_or(match format {
             CopyFormat::Csv => ',',
             CopyFormat::Text => '\t',
