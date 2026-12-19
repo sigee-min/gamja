@@ -1478,6 +1478,39 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
     h.assert_branch_absent("pr-bad")?;
     assert!(!h.queue_exists("work--pr-bad").await?);
 
+    let main = ("shop".into(), "shop".into());
+    h.cluster.lock().stacks.get_mut(&main).expect("main")["spec"]["tables"]["orders"]["partitionKey"]
+        ["name"] = json!("id");
+    assert_eq!(
+        StackController {
+            cluster_uid: CLUSTER_UID.into(),
+        }
+        .reconcile(&h.ctx, "shop", "shop")
+        .await,
+        Err("ImmutableChange")
+    );
+    {
+        let c = h.cluster.lock();
+        let conds = c.stacks[&main]["status"]["conditions"]
+            .as_array()
+            .expect("conditions");
+        assert_eq!(
+            (
+                conds[0]["status"].as_str(),
+                conds[1]["status"].as_str(),
+                conds[2]["status"].as_str()
+            ),
+            (Some("False"), Some("False"), Some("True"))
+        );
+        assert!(
+            conds
+                .iter()
+                .all(|v| v["reason"] == "ImmutableChange" && v["message"] == "ImmutableChange")
+        );
+        assert_eq!(c.events.last().expect("event")["type"], "Warning");
+        assert_eq!(c.events.last().expect("event")["reason"], "ImmutableChange");
+    }
+
     h.shutdown().await
 }
 

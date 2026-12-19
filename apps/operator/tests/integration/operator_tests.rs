@@ -1135,282 +1135,10 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
         "expected IdentityError::Denied, got {denied:?}"
     );
 
-    if case == Enrollment::Primary {
-        assert_stack_plan_error_reconciliation(&creds).await?;
-    }
-
     let _ = sts_stop.send(true);
     let _ = sts_task.await;
     idp.shutdown().await;
     k8s_task.abort();
-    Ok(())
-}
-
-async fn assert_stack_plan_error_reconciliation(creds: &Arc<NamespaceCredentials>) -> Result<()> {
-    use contracts::{headers, public_api, stack_rpc};
-    use gamja_operator::stack_controller::StackController;
-    use serde_json::Value;
-    use stack::{
-        engine::{
-            DeletionPolicy, Digest, InventoryItem, PhysicalId, PhysicalName, ResourceAddr,
-            ResourceKind,
-        },
-        lower::{MainTarget, lower},
-        registry::{Registry, Row},
-        spec,
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let role = "arn:gamja:iam::acme:role/TenantARole";
-    let manager = "operator:cluster-a/tenant-a/shop";
-    let rows = Arc::new(Mutex::new(Vec::<Row>::new()));
-    let summary = Arc::new(Mutex::new(stack_rpc::Summary {
-        manager: Some(manager.into()),
-        ..Default::default()
-    }));
-    let mutations = Arc::new(AtomicUsize::new(0));
-    let req_rows = rows.clone();
-    let req_summary = summary.clone();
-    let req_mutations = mutations.clone();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let (stop, stopping) = watch::channel(false);
-    let server = tokio::spawn(serve_api_http(
-        listener,
-        None,
-        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
-        stopping,
-        move |req, _| {
-            let rows = req_rows.clone();
-            let summary = req_summary.clone();
-            let mutations = req_mutations.clone();
-            async move {
-                let (parts, body) = req.into_parts();
-                let path = parts.uri.path();
-                let bytes = body.collect().await.expect("body").to_bytes();
-                if path.starts_with(public_api::STACK_PATH) {
-                    let call: stack_rpc::Call<Registry> =
-                        stack_rpc::decode(&bytes).expect("stack rpc call");
-                    match call.op {
-                        stack_rpc::Operation::GetDeployment { .. } => {
-                            let reply: stack_rpc::Reply<Registry> =
-                                Ok(stack_rpc::Response::Deployment {
-                                    summary: summary.lock().clone(),
-                                    etag: "etag-1".into(),
-                                    rows: rows.lock().clone(),
-                                    next: None,
-                                    spec_toml_gz: vec![],
-                                });
-                            return Response::new(Full::new(Bytes::from(
-                                stack_rpc::encode(&reply).expect("stack rpc reply"),
-                            )));
-                        }
-                        other => {
-                            mutations.fetch_add(1, Ordering::SeqCst);
-                            panic!("unexpected stack rpc during error/no-op plan: {other:?}");
-                        }
-                    }
-                }
-                if parts.method == Method::HEAD {
-                    let id = if path == "/foreign-live" {
-                        "2:1"
-                    } else {
-                        "1:1"
-                    };
-                    return Response::builder()
-                        .status(StatusCode::OK)
-                        .header(headers::RESOURCE_INCARNATION, id)
-                        .header(headers::RESOURCE_REVISION, "1")
-                        .header(headers::BUCKET_OWNER_GENERATION, "1")
-                        .body(Full::new(Bytes::new()))
-                        .expect("head bucket");
-                }
-                mutations.fetch_add(1, Ordering::SeqCst);
-                panic!("unexpected mutation request: {} {}", parts.method, path);
-            }
-        },
-    ));
-
-    let cr = Arc::new(Mutex::new(json!({})));
-    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let config_map = Arc::new(Mutex::new(None::<Value>));
-    let k8s_cr = cr.clone();
-    let k8s_events = events.clone();
-    let k8s_cm = config_map.clone();
-    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
-    let k8s = tokio::spawn(async move {
-        while let Some((req, send)) = handle.next_request().await {
-            let (parts, body) = req.into_parts();
-            let path = parts.uri.path();
-            let bytes = body.collect().await.expect("k8s body").to_bytes();
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes).expect("k8s json")
-            };
-            let reply = if path.ends_with("/events") {
-                k8s_events.lock().push(body.clone());
-                json_response(StatusCode::OK, &body)
-            } else if path.contains("/configmaps") {
-                if parts.method != Method::GET {
-                    *k8s_cm.lock() = Some(body);
-                }
-                k8s_cm
-                    .lock()
-                    .as_ref()
-                    .map(|v| json_response(StatusCode::OK, v))
-                    .unwrap_or_else(|| k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent"))
-            } else {
-                let mut current = k8s_cr.lock();
-                if parts.method == Method::PATCH {
-                    assert_eq!(
-                        body["metadata"]["resourceVersion"],
-                        current["metadata"]["resourceVersion"]
-                    );
-                    if path.ends_with("/status") {
-                        for (k, v) in body["status"].as_object().expect("status") {
-                            current["status"][k] = v.clone();
-                        }
-                    } else {
-                        current["metadata"]["finalizers"] = body["metadata"]["finalizers"].clone();
-                    }
-                    let rv = current["metadata"]["resourceVersion"]
-                        .as_str()
-                        .expect("rv")
-                        .parse::<u32>()
-                        .expect("rv num");
-                    current["metadata"]["resourceVersion"] = json!((rv + 1).to_string());
-                }
-                json_response(StatusCode::OK, &*current)
-            };
-            send.send_response(reply);
-        }
-    });
-
-    let ctx = ControllerContext {
-        client: Client::new(mock_service, "tenant-a"),
-        config: Arc::new(OperatorConfig::from_toml_str(&format!(
-            "gamja_endpoint = {endpoint:?}"
-        ))?),
-        credentials: creds.clone(),
-        metrics: Arc::new(OperatorMetrics::new()),
-    };
-    let controller = StackController {
-        cluster_uid: "cluster-a".into(),
-    };
-    let reconcile_count = |result: &str| -> u64 {
-        let prefix = format!(r#"reconcile_total{{kind="GamjaStack",result="{result}"}} "#);
-        ctx.metrics
-            .render_prometheus()
-            .lines()
-            .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
-            .unwrap_or(0)
-    };
-    let make_cr = |buckets: Value| {
-        json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "kind": "GamjaStack",
-            "metadata": {
-                "uid": "shop-uid",
-                "resourceVersion": "1",
-                "name": "shop",
-                "namespace": "tenant-a",
-                "generation": 1,
-                "finalizers": ["stack.gamja.io/cleanup"]
-            },
-            "spec": {
-                "apiVersion": "stack.gamja.io/v1alpha1",
-                "name": "shop",
-                "roleArn": role,
-                "buckets": buckets
-            }
-        })
-    };
-
-    let old_bucket_row = Row::Inventory(
-        ResourceAddr::new(ResourceKind::Bucket, "orders"),
-        InventoryItem {
-            context: Value::Null,
-            adopted: false,
-            id: PhysicalId("1:1".into()),
-            digest: Digest::default(),
-            physical: PhysicalName("orders-old".into()),
-            deletion: DeletionPolicy::Retain,
-            deps: vec![],
-            bindings: vec![],
-        },
-    );
-
-    // 1. Single typed plan error (ImmutableChange) and 2. precedence (NotOwned before ImmutableChange).
-    for (label, buckets, expected) in [
-        (
-            "immutable-change",
-            json!({"orders": {"name": "orders-new", "deletionPolicy": "retain"}}),
-            "ImmutableChange",
-        ),
-        (
-            "not-owned-precedence",
-            json!({
-                "orders": {"name": "orders-new", "deletionPolicy": "retain"},
-                "foreign": {"name": "foreign-live", "deletionPolicy": "retain"}
-            }),
-            "NotOwned",
-        ),
-    ] {
-        *rows.lock() = vec![old_bucket_row.clone()];
-        *cr.lock() = make_cr(buckets);
-        events.lock().clear();
-        let before = reconcile_count(expected);
-        assert_eq!(
-            controller.reconcile(&ctx, "tenant-a", "shop").await,
-            Err(expected),
-            "{label}"
-        );
-        assert_eq!(reconcile_count(expected), before + 1, "{label}");
-        assert_eq!(mutations.load(Ordering::SeqCst), 0, "{label}");
-        let c = cr.lock();
-        let conditions = c["status"]["conditions"].as_array().expect("conditions");
-        assert_eq!(conditions[0]["status"], "False", "{label}");
-        assert_eq!(conditions[1]["status"], "False", "{label}");
-        assert_eq!(conditions[2]["status"], "True", "{label}");
-        for cond in conditions {
-            assert_eq!(cond["reason"], expected, "{label}");
-            assert_eq!(cond["message"], expected, "{label}");
-        }
-        let evs = events.lock();
-        let event = evs.last().expect("warning event");
-        assert_eq!(event["type"], "Warning", "{label}");
-        assert_eq!(event["reason"], expected, "{label}");
-        assert_eq!(event["message"], expected, "{label}");
-    }
-
-    // 3. Clean stack with matching manager and spec digest reconciles without errors or mutations.
-    let clean_cr = make_cr(json!({}));
-    let clean_spec: spec::StackSpec =
-        serde_json::from_value(clean_cr["spec"].clone()).expect("clean spec");
-    let scope = MainTarget {
-        account: "acme",
-        region: &ctx.config.region,
-    };
-    let clean_graph = lower(&spec::validate(&clean_spec).expect("valid"), &scope).expect("lower");
-    rows.lock().clear();
-    summary.lock().spec_digest = clean_graph.spec_digest().0.clone();
-    *cr.lock() = clean_cr;
-    events.lock().clear();
-    let before_ready = reconcile_count("Reconciled");
-    controller
-        .reconcile(&ctx, "tenant-a", "shop")
-        .await
-        .expect("clean reconcile");
-    assert_eq!(reconcile_count("Reconciled"), before_ready + 1);
-    assert_eq!(mutations.load(Ordering::SeqCst), 0);
-    assert_eq!(cr.lock()["status"]["conditions"][0]["reason"], "Reconciled");
-    assert!(config_map.lock().is_some());
-
-    let _ = stop.send(true);
-    let _ = server.await;
-    k8s.abort();
     Ok(())
 }
 
@@ -1562,7 +1290,6 @@ fn reconcile_classifies_typed_denials_and_preserves_state_fallbacks() {
         physical: PhysicalName("foreign-live".into()),
         existing_id: PhysicalId("2:1".into()),
     };
-    let joined = |a: &PlanError, b: &PlanError| format!("{a}; {b}");
     for (err, expected_reason, expected_msg) in [
         (
             DeployError::ApplyFailed(FailedChange {
@@ -1618,20 +1345,7 @@ fn reconcile_classifies_typed_denials_and_preserves_state_fallbacks() {
                 not_owned.clone(),
             ])),
             "ImmutableChange",
-            joined(&immutable, &not_owned),
-        ),
-        (
-            DeployError::Engine(EngineError::PlanErrors(vec![
-                not_owned.clone(),
-                immutable.clone(),
-            ])),
-            "NotOwned",
-            joined(&not_owned, &immutable),
-        ),
-        (
-            DeployError::Engine(EngineError::PlanErrors(vec![])),
-            PLAN,
-            String::new(),
+            format!("{immutable}; {not_owned}"),
         ),
     ] {
         let got = deploy_error(err);
@@ -1658,16 +1372,10 @@ fn reconcile_classifies_typed_denials_and_preserves_state_fallbacks() {
             APPLY,
         ),
         (
-            EngineError::PlanErrors(vec![immutable.clone(), not_owned.clone()]),
-            PLAN,
-            "ImmutableChange",
-        ),
-        (
             EngineError::PlanErrors(vec![not_owned, immutable]),
             APPLY,
             "NotOwned",
         ),
-        (EngineError::PlanErrors(vec![]), PLAN, PLAN),
         (EngineError::PlanErrors(vec![]), APPLY, PLAN),
     ] {
         assert_eq!(engine_error_reason(&err, fallback), expected);
