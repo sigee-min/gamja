@@ -234,12 +234,12 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None, 0usize);
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if pi < p.len() && p[pi] == '%' {
+        if pi < p.len() && p[pi] == '%' {
             star_pi = Some(pi);
             star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
+            ti += 1;
             pi += 1;
         } else if let Some(sp) = star_pi {
             pi = sp + 1;
