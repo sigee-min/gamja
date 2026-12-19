@@ -151,13 +151,13 @@ impl RdbEngine {
                         format!("schema \"{name}\" does not exist"),
                     ));
                 }
+                let tables: Vec<_> = self
+                    .catalog
+                    .list_tables(db.db_id)?
+                    .into_iter()
+                    .filter(|t| t.schema_name.eq_ignore_ascii_case(&name))
+                    .collect();
                 if cascade {
-                    let tables: Vec<_> = self
-                        .catalog
-                        .list_tables(db.db_id)?
-                        .into_iter()
-                        .filter(|t| t.schema_name.eq_ignore_ascii_case(&name))
-                        .collect();
                     if !tables.is_empty() {
                         self.reclaim_table_storage(&db, &tables, true, false)?;
                         for t in tables {
@@ -177,6 +177,17 @@ impl RdbEngine {
                             )?;
                         }
                     }
+                } else if !tables.is_empty()
+                    || self
+                        .catalog
+                        .list_indexes(db.db_id)?
+                        .iter()
+                        .any(|ix| ix.schema_name.eq_ignore_ascii_case(&name))
+                {
+                    return Err(RdbError::new(
+                        RdbErrorCode::DependentObjectsStillExist,
+                        format!("cannot drop schema \"{name}\" because other objects depend on it"),
+                    ));
                 }
                 self.catalog.delete_schema(db.db_id, &name)?;
                 Ok(empty_result(RdbCommandTag::DropSchema, session.tx_id))
@@ -584,13 +595,17 @@ impl RdbEngine {
                 name: col_name,
                 if_exists,
             } => {
-                if let Some(pos) = tbl.column_index(&col_name) {
-                    tbl.columns.remove(pos);
-                } else if !if_exists {
-                    return Err(RdbError::undefined_column(format!(
-                        "column \"{col_name}\" does not exist"
-                    )));
+                if tbl.column_index(&col_name).is_some() {
+                    return Err(RdbError::feature_not_supported(
+                        "ALTER TABLE DROP COLUMN is not supported",
+                    ));
                 }
+                if if_exists {
+                    return Ok(empty_result(RdbCommandTag::AlterTable, session.tx_id));
+                }
+                return Err(RdbError::undefined_column(format!(
+                    "column \"{col_name}\" does not exist"
+                )));
             }
             AlterTableAction::RenameColumn { old, new } => {
                 let pos = tbl.column_index(&old).ok_or_else(|| {

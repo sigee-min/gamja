@@ -1499,3 +1499,269 @@ async fn vector_topk_preserves_sql_window_distinct_and_grouped_results() {
         assert_eq!(ids(&res.rows), want_ids, "capped rows mismatch for {sql}");
     }
 }
+
+#[tokio::test]
+async fn drop_column_rejects_and_preserves_rows_keys_indexes_and_reopen() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // 1. Three distinct same-type columns: drop middle column, read back, append column.
+    h.exec(&s, "CREATE TABLE cols3 (a TEXT, b TEXT, c TEXT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO cols3 (a, b, c) VALUES ('alpha', 'beta', 'gamma')",
+    )
+    .await;
+
+    let drop_err = h.err(&s, "ALTER TABLE cols3 DROP COLUMN b").await;
+    assert_eq!(
+        (drop_err.code, drop_err.sqlstate()),
+        (RdbErrorCode::FeatureNotSupported, "0A000")
+    );
+    let col_names = |res: &contracts::rdb::RdbQueryResult| -> Vec<String> {
+        res.columns.iter().map(|c| c.name.clone()).collect()
+    };
+    let r_star = h.exec(&s, "SELECT * FROM cols3").await;
+    assert_eq!(col_names(&r_star), vec!["a", "b", "c"]);
+    assert_eq!(r_star.rows.len(), 1);
+    assert_eq!(
+        r_star.rows[0].values,
+        vec![t("alpha"), t("beta"), t("gamma")]
+    );
+    let r_reordered = h.exec(&s, "SELECT c, a, b FROM cols3").await;
+    assert_eq!(
+        r_reordered.rows[0].values,
+        vec![t("gamma"), t("alpha"), t("beta")]
+    );
+
+    h.exec(&s, "ALTER TABLE cols3 ADD COLUMN d TEXT").await;
+    let r_after_add = h.exec(&s, "SELECT a, b, c, d FROM cols3").await;
+    assert_eq!(col_names(&r_after_add), vec!["a", "b", "c", "d"]);
+    assert_eq!(
+        r_after_add.rows[0].values,
+        vec![t("alpha"), t("beta"), t("gamma"), Null]
+    );
+
+    assert_eq!(
+        h.err(&s, "ALTER TABLE cols3 DROP COLUMN missing_col")
+            .await
+            .code,
+        RdbErrorCode::UndefinedColumn
+    );
+    h.exec(&s, "ALTER TABLE cols3 DROP COLUMN IF EXISTS missing_col")
+        .await;
+
+    let h = h.reopen();
+    let r_reopen = h.exec(&s, "SELECT a, b, c, d FROM cols3").await;
+    assert_eq!(col_names(&r_reopen), vec!["a", "b", "c", "d"]);
+    assert_eq!(
+        r_reopen.rows[0].values,
+        vec![t("alpha"), t("beta"), t("gamma"), Null]
+    );
+
+    // 2. Column preceding PK, PK column, unique column, and indexed column across reopen.
+    let mut h = h;
+    h.exec(
+        &s,
+        "CREATE TABLE guarded (lead TEXT NOT NULL, id INT4 PRIMARY KEY, email TEXT UNIQUE NOT NULL, tag TEXT NOT NULL)",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_guarded_tag ON guarded (tag)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO guarded (lead, id, email, tag) VALUES ('l1', 1, 'a@x.io', 't1'), ('l2', 2, 'b@x.io', 't2')",
+    )
+    .await;
+
+    for (idx, col, label) in [
+        (0, "lead", "before-pk"),
+        (1, "id", "pk"),
+        (2, "email", "unique"),
+        (3, "tag", "indexed"),
+    ] {
+        let e = h
+            .err(&s, &format!("ALTER TABLE guarded DROP COLUMN {col}"))
+            .await;
+        assert_eq!(e.code, RdbErrorCode::FeatureNotSupported, "{label}");
+
+        let next_id = 10 + idx;
+        h.exec(
+            &s,
+            &format!(
+                "INSERT INTO guarded (lead, id, email, tag) VALUES ('ok{idx}', {next_id}, 'u{idx}@x.io', 'k{idx}')"
+            ),
+        )
+        .await;
+        h = h.reopen();
+
+        let star = h.exec(&s, "SELECT * FROM guarded WHERE id = 2").await;
+        assert_eq!(
+            col_names(&star),
+            vec!["lead", "id", "email", "tag"],
+            "{label}"
+        );
+        assert_eq!(
+            star.rows[0].values,
+            vec![t("l2"), I4(2), t("b@x.io"), t("t2")],
+            "{label}"
+        );
+        let pk_dup = h
+            .err(
+                &s,
+                "INSERT INTO guarded (lead, id, email, tag) VALUES ('x', 1, 'fresh@x.io', 'tx')",
+            )
+            .await;
+        assert_eq!(pk_dup.code, RdbErrorCode::UniqueViolation, "{label} pk");
+        let uq_dup = h
+            .err(
+                &s,
+                "INSERT INTO guarded (lead, id, email, tag) VALUES ('x', 999, 'a@x.io', 'tx')",
+            )
+            .await;
+        assert_eq!(uq_dup.code, RdbErrorCode::UniqueViolation, "{label} unique");
+        let by_idx = h
+            .exec(
+                &s,
+                &format!("SELECT id, lead, email, tag FROM guarded WHERE tag = 'k{idx}'"),
+            )
+            .await;
+        assert_eq!(
+            by_idx.rows[0].values,
+            vec![
+                I4(next_id),
+                t(&format!("ok{idx}")),
+                t(&format!("u{idx}@x.io")),
+                t(&format!("k{idx}")),
+            ],
+            "{label} indexed read"
+        );
+    }
+}
+
+#[tokio::test]
+async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_reopen() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    let schema_oid = async |h: &RdbHarness, name: &str| -> Option<i32> {
+        let res = h
+            .exec(
+                &s,
+                &format!("SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = '{name}'"),
+            )
+            .await;
+        res.rows.first().and_then(|r| match r.values[0] {
+            I4(v) => Some(v),
+            _ => None,
+        })
+    };
+    let rel_exists = async |h: &RdbHarness, nsp_oid: i32, rel: &str, kind: &str| -> bool {
+        let res = h
+            .exec(
+                &s,
+                &format!(
+                    "SELECT relname FROM pg_catalog.pg_class WHERE relnamespace = {nsp_oid} AND relname = '{rel}' AND relkind = '{kind}'"
+                ),
+            )
+            .await;
+        !res.rows.is_empty()
+    };
+
+    h.exec(&s, "CREATE SCHEMA app").await;
+    h.exec(
+        &s,
+        "CREATE TABLE app.items (id INT4 PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_items_label ON app.items (label)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO app.items (id, label) VALUES (1, 'one'), (2, 'two')",
+    )
+    .await;
+    let oid = schema_oid(&h, "app").await.expect("app schema exists");
+
+    for sql in [
+        "DROP SCHEMA app",
+        "DROP SCHEMA app RESTRICT",
+        "DROP SCHEMA IF EXISTS app",
+        "DROP SCHEMA IF EXISTS app RESTRICT",
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::DependentObjectsStillExist, "2BP01"),
+            "{sql}"
+        );
+        assert_eq!(schema_oid(&h, "app").await, Some(oid), "{sql}");
+        assert!(rel_exists(&h, oid, "items", "r").await, "{sql} table");
+        assert!(
+            rel_exists(&h, oid, "idx_items_label", "i").await,
+            "{sql} index"
+        );
+        let rows = h
+            .exec(&s, "SELECT id, label FROM app.items ORDER BY id")
+            .await;
+        assert_eq!(rows.rows.len(), 2, "{sql} rows");
+        let idx_rows = h
+            .exec(&s, "SELECT id FROM app.items WHERE label = 'two'")
+            .await;
+        assert_eq!(idx_rows.rows[0].values, vec![I4(2)], "{sql} index read");
+    }
+
+    // Empty schema and missing + IF EXISTS controls.
+    for (setup, drop_sql) in [
+        (
+            Some("CREATE SCHEMA empty_default"),
+            "DROP SCHEMA empty_default",
+        ),
+        (
+            Some("CREATE SCHEMA empty_restrict"),
+            "DROP SCHEMA empty_restrict RESTRICT",
+        ),
+        (None, "DROP SCHEMA IF EXISTS missing_schema"),
+        (None, "DROP SCHEMA IF EXISTS missing_schema RESTRICT"),
+    ] {
+        if let Some(sql) = setup {
+            h.exec(&s, sql).await;
+        }
+        h.exec(&s, drop_sql).await;
+    }
+    assert_eq!(schema_oid(&h, "empty_default").await, None);
+    assert_eq!(schema_oid(&h, "empty_restrict").await, None);
+    assert_eq!(
+        h.err(&s, "DROP SCHEMA missing_schema").await.code,
+        RdbErrorCode::InvalidSchemaName
+    );
+
+    // Explicit CASCADE cleanup, reopen, recreate, reopen.
+    h.exec(&s, "DROP SCHEMA app CASCADE").await;
+    assert_eq!(schema_oid(&h, "app").await, None);
+    assert!(!rel_exists(&h, oid, "items", "r").await);
+    assert!(!rel_exists(&h, oid, "idx_items_label", "i").await);
+
+    let h = h.reopen();
+    assert_eq!(schema_oid(&h, "app").await, None);
+    h.exec(&s, "CREATE SCHEMA app").await;
+    h.exec(
+        &s,
+        "CREATE TABLE app.items (id INT4 PRIMARY KEY, label TEXT NOT NULL)",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_items_label ON app.items (label)")
+        .await;
+    h.exec(&s, "INSERT INTO app.items (id, label) VALUES (9, 'fresh')")
+        .await;
+
+    let h = h.reopen();
+    let new_oid = schema_oid(&h, "app").await.expect("recreated app schema");
+    assert!(rel_exists(&h, new_oid, "items", "r").await);
+    assert!(rel_exists(&h, new_oid, "idx_items_label", "i").await);
+    let rows = h
+        .exec(&s, "SELECT id, label FROM app.items WHERE label = 'fresh'")
+        .await;
+    assert_eq!(rows.rows[0].values, vec![I4(9), t("fresh")]);
+}
