@@ -2,7 +2,7 @@
 //! DAG layer cannot depend on `gamja-agent`. All mutating admin operations fail
 //! closed with `Error::FeatureNotActive`.
 
-use crate::{
+use contracts::{
     agent::{
         AgentAdmin, AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome,
         DeviceOpRequest, DiskGcStats, ElasticMemoryStats, IoCounterEpoch, IoTelemetryCounters,

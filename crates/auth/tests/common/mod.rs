@@ -12,7 +12,7 @@ use auth::{
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::test_support::MemTable;
+use contracts_test_support::MemTable;
 use model::Result;
 use ring::{
     rand::SystemRandom,

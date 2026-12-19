@@ -1,4 +1,4 @@
-use crate::containers::{Container, Create, Directory, Kind, bucket_creation_token};
+use contracts::containers::{Container, Create, Directory, Kind, bucket_creation_token};
 use model::{DatasetId, Error, Result};
 use parking_lot::{RwLock, RwLockWriteGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};

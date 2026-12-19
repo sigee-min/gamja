@@ -5,8 +5,8 @@ use contracts::{
         ReceiveMessageReq, SendMessageReq, SqsMessage, SqsPort, SqsResult,
     },
     table::PlatformTableEnsurePort,
-    test_support::{ContentSlab, LocalDurability},
 };
+use contracts_test_support::{ContentSlab, LocalDurability};
 use model::time::{Clock, ManualClock};
 use parking_lot::Mutex;
 use sqs::{

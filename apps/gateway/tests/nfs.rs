@@ -9,12 +9,12 @@ use contracts::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
         platform_specs::shield_quarantine_spec,
     },
-    test_support::{MemCatalog, MemFiles, MemProjection, MemTable},
     unified_view::{
         CreateProjectionReq, MountProjectionSpec, ProjectedChunkSpan, ProjectionActor,
         ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionSource,
     },
 };
+use contracts_test_support::{MemCatalog, MemFiles, MemProjection, MemTable};
 use gamja_gateway::nfs::{
     NfsGatewayConfig, NfsGatewayNode, ProjectionMountContext, config::BootstrapSettings,
 };
@@ -920,7 +920,7 @@ fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()>
     let fq_get = Arc::clone(&fail_queries);
     let fq_q = Arc::clone(&fail_queries);
     let hooked = Arc::new(
-        contracts::test_support::HookedTable::new(mem_tables.clone())
+        contracts_test_support::HookedTable::new(mem_tables.clone())
             .on_get(move |port, req| {
                 if req.table_id == quarantine_tid
                     && fq_get.load(std::sync::atomic::Ordering::Acquire)

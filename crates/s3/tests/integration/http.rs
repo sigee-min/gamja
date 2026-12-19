@@ -19,8 +19,8 @@ use std::{
 use contracts::{
     ObjectService,
     table::{AttributeValue, PlatformTableClient, TransactWriteAction, TransactWriteReq},
-    test_support::{MemObjects, MemTable},
 };
+use contracts_test_support::{MemObjects, MemTable};
 use md5::{Digest, Md5};
 use model::*;
 use s3::{Config, PersistentState};
@@ -47,7 +47,7 @@ impl CountingTable {
         let s_q = Arc::clone(self);
         let s_bg = Arc::clone(self);
         let s_snap = Arc::clone(self);
-        contracts::test_support::HookedTable::new(self.inner.clone())
+        contracts_test_support::HookedTable::new(self.inner.clone())
             .on_get(move |port, req| {
                 s_get.reads.fetch_add(1, Ordering::SeqCst);
                 port.get_item(req)

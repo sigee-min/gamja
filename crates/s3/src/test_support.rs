@@ -2,7 +2,8 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use contracts::{table::PlatformTableClient, test_support::MemTable};
+use contracts::table::PlatformTableClient;
+use contracts_test_support::MemTable;
 use model::{DatasetId, Error, Result};
 
 use crate::PersistentState;
@@ -14,7 +15,7 @@ pub fn mem_tables() -> PlatformTableClient {
 pub fn in_memory_persistent_state() -> PersistentState {
     PersistentState {
         tables: mem_tables(),
-        parts: Arc::new(contracts::test_support::MemObjects::default()),
+        parts: Arc::new(contracts_test_support::MemObjects::default()),
     }
 }
 
@@ -144,7 +145,7 @@ impl crate::CredentialProvider for AllowAllTestProvider {
 }
 
 #[cfg(feature = "test-support")]
-impl crate::notification::SqsEventDispatcher for contracts::test_support::RecordingSqs {
+impl crate::notification::SqsEventDispatcher for contracts_test_support::RecordingSqs {
     fn dispatch_event(
         &self,
         queue_arn: String,

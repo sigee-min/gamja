@@ -1,6 +1,6 @@
 //! Binary `/v1/ctrl/watch-delta` full-snapshot responder for controller test doubles.
 
-use crate::{
+use contracts::{
     agent::NodeState,
     controller::{
         AgentRecord, ClusterMapEpoch, ReplicaGroupRecord, WatchTopologyDeltaReply,

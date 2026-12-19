@@ -6,8 +6,8 @@ use contracts::{
         PlatformTableClient, PutItemReq, PutItemResp, TablePort, TransactWriteReq,
         TransactWriteResp,
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use nfs::{
     Config, RunningServer, Server,
     filesystem::*,
@@ -43,7 +43,7 @@ impl MemoryTableStore {
     }
 }
 
-impl contracts::test_support::TestTablePort for MemoryTableStore {
+impl contracts_test_support::TestTablePort for MemoryTableStore {
     fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
         Some(&self.inner)
     }
@@ -62,9 +62,9 @@ impl contracts::test_support::TestTablePort for MemoryTableStore {
         Ok(resp)
     }
 }
-contracts::test_support::impl_table_port!(MemoryTableStore);
+contracts_test_support::impl_table_port!(MemoryTableStore);
 
-contracts::delegate_table_metadata!(MemoryTableStore, inner);
+contracts_test_support::delegate_table_metadata!(MemoryTableStore, inner);
 
 #[derive(Default)]
 pub struct WriteGate {

@@ -252,7 +252,8 @@ impl Registry for Console {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use contracts::{table::PlatformTableClient, test_support::MemTable};
+    use contracts::table::PlatformTableClient;
+    use contracts_test_support::MemTable;
     use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage};
     use parking_lot::Mutex;
     use std::io::{Read, Write};
@@ -322,7 +323,7 @@ pub(crate) mod tests {
         pub(crate) fn client(self: &Arc<Self>) -> PlatformTableClient {
             let s_put = Arc::clone(self);
             let s_del = Arc::clone(self);
-            contracts::test_support::HookedTable::new(self.inner.clone())
+            contracts_test_support::HookedTable::new(self.inner.clone())
                 .on_put(move |port, req| {
                     s_put.check_write()?;
                     port.put_item(req)

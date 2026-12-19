@@ -9,8 +9,8 @@ use contracts::{
         AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
     },
     table::*,
-    test_support::TestTablePort,
 };
+use contracts_test_support::TestTablePort;
 use gamja_controller::{
     ControllerNode, api,
     config::{ClusterInitOutput, ControllerConfig, ControllerPeerConfig, init_cluster},
@@ -904,7 +904,7 @@ impl TestTablePort for TestTableAgent {
         Ok(PutItemResp { attributes: None })
     }
 }
-contracts::impl_table_port!(TestTableAgent);
+contracts_test_support::impl_table_port!(TestTableAgent);
 
 impl VectorSearchPort for TestTableAgent {
     fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {

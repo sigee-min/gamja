@@ -1,7 +1,7 @@
 //! Namespace and handle implementation for [`MemFiles`].
 
 use super::{MemFiles, State};
-use crate::files::{
+use contracts::files::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
     FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesResult,
     NameDirPage,

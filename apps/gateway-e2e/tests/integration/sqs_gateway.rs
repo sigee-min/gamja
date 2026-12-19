@@ -3,22 +3,19 @@
 
 use auth::sigv4::SigV4Credentials;
 use bytes::Bytes;
-use contracts::{
-    sqs::{
-        AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
-        ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
-        ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
-        DeleteMessageBatchResp, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
-        GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
-        ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
-        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PurgeQueueReq,
-        QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq,
-        SendMessageBatchReq, SendMessageBatchResp, SendMessageReq, SendMessageResp,
-        SetQueueAttributesReq, SqsError, SqsFuture, SqsPort, StartMessageMoveTaskReq,
-        StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
-    },
-    test_support::{MemSlab, MemTable},
+use contracts::sqs::{
+    AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
+    ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp, ChangeMessageVisibilityReq,
+    CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp,
+    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
+    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
+    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
+    ListQueuesReq, ListQueuesResp, PurgeQueueReq, QueueAuthzInfo, ReceiveMessageReq,
+    ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq, SendMessageBatchResp,
+    SendMessageReq, SendMessageResp, SetQueueAttributesReq, SqsError, SqsFuture, SqsPort,
+    StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
 };
+use contracts_test_support::{MemSlab, MemTable};
 use gamja_gateway::sqs::{
     SqsGatewayConfig,
     auth_sigv4::SigV4Verifier,
@@ -417,7 +414,7 @@ struct FaultableAuthTable {
 impl FaultableAuthTable {
     fn client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
         let s = Arc::clone(self);
-        contracts::test_support::HookedTable::new(self.inner.clone())
+        contracts_test_support::HookedTable::new(self.inner.clone())
             .on_get(move |port, req| {
                 if let Some(detail) = *s.fail_authz_detail.lock()
                     && *s.sessions_table.lock() != Some(req.table_id)

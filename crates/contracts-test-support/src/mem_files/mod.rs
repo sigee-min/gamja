@@ -1,11 +1,11 @@
-//! Thread-safe in-memory [`FilesPort`](crate::files::FilesPort) fake for tests.
+//! Thread-safe in-memory [`FilesPort`](contracts::files::FilesPort) fake for tests.
 #![allow(clippy::disallowed_types)]
 
 mod ext_ports;
 mod io_port;
 mod meta_port;
 
-use crate::{
+use contracts::{
     FileProperty,
     files::{
         EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime, FilesError,
@@ -18,7 +18,7 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-use crate::files::ROOT_INODE;
+use contracts::files::ROOT_INODE;
 const DEFAULT_MTIME: FileTime = FileTime {
     seconds: 1_700_000_000,
     nanos: 0,
@@ -312,7 +312,7 @@ impl State {
     }
 }
 
-/// Complete in-memory [`FilesPort`](crate::files::FilesPort) fake.
+/// Complete in-memory [`FilesPort`](contracts::files::FilesPort) fake.
 ///
 /// Designed as a single reusable test double for `gw-nfs`, `gw-webdav`, `console`, and `nfs`
 /// tests without needing per-test stub macros.

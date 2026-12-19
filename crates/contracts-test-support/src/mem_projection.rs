@@ -1,6 +1,6 @@
 //! Shared in-memory [`ProjectionPort`] test fixture for filesystem adapter and NFS projection tests.
 
-use crate::{
+use contracts::{
     files::{FilesError, ROOT_INODE},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectedChunkSpan, ProjectedDirPage,

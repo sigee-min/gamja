@@ -1,4 +1,4 @@
-use crate::storage::KvDurabilityPort;
+use contracts::storage::KvDurabilityPort;
 use model::Result;
 use parking_lot::Mutex;
 use std::sync::{

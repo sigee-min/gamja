@@ -269,7 +269,7 @@ mod tests {
     pub(crate) fn test_state() -> State {
         let config = Config::stateless(DatasetId(1));
         let client =
-            PlatformTableClient::from_unified(Arc::new(contracts::test_support::MemTable::new()));
+            PlatformTableClient::from_unified(Arc::new(contracts_test_support::MemTable::new()));
         let tables = RegistryTables::ensure(client).unwrap();
         State {
             workers: Arc::new(Semaphore::new(config.storage_workers)),

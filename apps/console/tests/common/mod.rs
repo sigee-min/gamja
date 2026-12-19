@@ -10,8 +10,8 @@ use contracts::{
     events::{HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry, HookUpsertRequest},
     replication::ReplicaId,
     table::*,
-    test_support::{MemCatalog, MemFiles, MemObjects, MemTable, StaticAgentTelemetry},
 };
+use contracts_test_support::{MemCatalog, MemFiles, MemObjects, MemTable, StaticAgentTelemetry};
 use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
     config::{AuthSettings, BootstrapSettings},
@@ -922,7 +922,7 @@ impl TlsClusterHarness {
                 };
                 let z32 = [0u8; 32];
                 match req.path.as_str() {
-                    "/v1/ctrl/watch-delta" => Chr::binary(200, contracts::test_support::watch_delta_snapshot_body(&req.body, 1, &agents, &groups).unwrap()),
+                    "/v1/ctrl/watch-delta" => Chr::binary(200, contracts_test_support::watch_delta_snapshot_body(&req.body, 1, &agents, &groups).unwrap()),
                     "/v1/ctrl/events/outbox" => { let p: transport::control::OutboxListRequest = js(&req.body); ok(&outbox.lock().unwrap().iter().filter(|r| r.seq > p.since_seq).take(p.limit).cloned().collect::<Vec<_>>()) }
                     "/v1/ctrl/cluster/snapshot" => ok(&json!({"cluster_id":"tls-cluster","revision":1,"term":1,"committed_order":1,"applied_order":1,"leader_id":rep1,"leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":agents,"replica_groups":groups,"ca_sha256_pin":z32,"active_join_tokens":0,"issued_certs_count":3,"audit_head_seq":1,"audit_head_hash":z32,"captured_at_ms":1700000000000u64})),
                     "/v1/ctrl/tables/create" => { let p: CreateTableRequest = js(&req.body); let schema = ctrl_tables.create_table_spec(p.spec).unwrap(); ok(&json!({"schema": schema, "directory": mk_dir(schema.id)})) }

@@ -19,12 +19,12 @@ use table::engine::TableEngine;
 use volume::{KvOp, Limits, Store, device::Group};
 
 /// Constitutional default multi-shard count (`Law 4`: `K >= 4`).
-pub use contracts::test_support::k4::SHARDS as DEFAULT_TEST_SHARD_COUNT;
-use contracts::test_support::k4::{Fixture, K4};
+pub use contracts_test_support::k4::SHARDS as DEFAULT_TEST_SHARD_COUNT;
+use contracts_test_support::k4::{Fixture, K4};
 
 /// Refcount-exact compaction-aware `SlabPort` tracking live refcounts and dead extents
 /// so any Use-After-Free or leaked TOAST extent fails deterministically.
-use contracts::test_support::MemSlab;
+use contracts_test_support::MemSlab;
 
 struct K4RdbRouter {
     stores: Vec<Arc<Store>>,

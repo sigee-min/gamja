@@ -14,7 +14,7 @@ use contracts::table::{
     ScanReq, TableId, TableKey, TablePort, TableRpcRequest, TableScanPort, TransactWriteAction,
     TransactWriteReq, TransactWriteResp, encode_rpc_request, platform_specs::kvstore_data_spec,
 };
-use contracts::test_support::{MemSlab, TestTablePort, impl_table_port};
+use contracts_test_support::{MemSlab, TestTablePort, impl_table_port};
 use kvstore::{KvEngine, PubSubBroker, PubSubScope, RespValue, SessionState};
 use model::{Error, Result};
 use parking_lot::Mutex;

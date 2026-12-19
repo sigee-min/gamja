@@ -15,7 +15,7 @@ serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-contracts = { path = "../contracts", features = ["test-support"] }
+contracts-test-support = { path = "../contracts-test-support", features = ["table"] }
 parking_lot = { workspace = true }
 table = { path = "../table" }
 tempfile.workspace = true

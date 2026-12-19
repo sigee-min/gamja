@@ -15,7 +15,7 @@ use auth::{
     test_support::MockOidcIdp,
     user::storage::{Directory, MoveOutcome, Node, Share, Storage},
 };
-use contracts::test_support::MemTable;
+use contracts_test_support::MemTable;
 use gamja_console::{
     console_http::ConsoleHttpHandler,
     user_storage::{Catalog, Entry, Page},

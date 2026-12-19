@@ -22,7 +22,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 pool = { path = "../pool" }
-contracts = { path = "../contracts", features = ["test-support"] }
+contracts-test-support = { path = "../contracts-test-support", features = ["sqs"] }
 table = { path = "../table" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

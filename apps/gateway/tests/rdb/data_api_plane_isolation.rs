@@ -6,7 +6,8 @@
 use super::common::StubRdbPort;
 use auth::{Authority, Config, static_key::CreateStaticKeyRequest};
 use bytes::Bytes;
-use contracts::{rdb::RdbTxId, table::PlatformTableClient, test_support::MemTable};
+use contracts::{rdb::RdbTxId, table::PlatformTableClient};
+use contracts_test_support::MemTable;
 use gamja_gateway::rdb::{
     auth::RdsDataVerifier,
     data_api::{DataApiOptions, RdsDataApiApp, secret::SecretResolver},

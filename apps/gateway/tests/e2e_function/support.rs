@@ -14,8 +14,8 @@ use contracts::{
         PlatformTableClient, TablePort,
         platform_specs::{FUNCTION_INVOCATIONS_TABLE, function_platform_table_specs},
     },
-    test_support::{MemObjects, MemTable},
 };
+use contracts_test_support::{MemObjects, MemTable};
 use function::{
     FunctionResult,
     dlq::{

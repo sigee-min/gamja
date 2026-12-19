@@ -142,8 +142,15 @@ build_images() {
     -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
     -v "${CARGO_HOME_DIR}:/cargo-home" \
     -e CARGO_HOME=/cargo-home -e HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
-    -w /source "${toolchain}" bash -c 'rc=0; cargo build --locked --profile ci-smoke "$@" || rc=$?
-      exit "${rc}"' smoke-build "${pkgs[@]}"
+    -w /source "${toolchain}" bash -c '
+      set -euo pipefail
+      roles="$1"; shift
+      cargo build --locked --profile ci-smoke "$@"
+      for role in ${roles}; do
+        cargo build --locked --profile ci-smoke --package gamja-gateway --no-default-features --features "${role}" --bin gamja-gateway
+        cp /target/ci-smoke/gamja-gateway "/target/ci-smoke/gamja-gateway-${role}"
+      done
+    ' smoke-build "${GATEWAY_ROLES[*]}" "${pkgs[@]}"
   for entry in "${COMPONENTS[@]}"; do
     IFS=: read -r comp pkg bin image <<<"${entry}"
     ctx="${WORK}/img-${comp}"
@@ -163,15 +170,9 @@ build_images() {
   for role in "${GATEWAY_ROLES[@]}"; do
     comp="gw-${role}"
     image="gamja-${comp}:local"
-    docker run --rm --user "$(id -u):$(id -g)" \
-      -v "${ROOT}:/source:ro" -v "${TARGET_DIR}:/target" \
-      -v "${CARGO_HOME_DIR}:/cargo-home" \
-      -e CARGO_HOME=/cargo-home -e HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
-      -w /source "${toolchain}" \
-      cargo build --locked --profile ci-smoke --package gamja-gateway --no-default-features --features "${role}" --bin gamja-gateway
     ctx="${WORK}/img-${comp}"
     mkdir -p "${ctx}"
-    cp "${TARGET_DIR}/ci-smoke/gamja-gateway" "${ctx}/gamja-gateway"
+    cp "${TARGET_DIR}/ci-smoke/gamja-gateway-${role}" "${ctx}/gamja-gateway"
     awk -v bin="gamja-gateway" '
       /^FROM .* AS toolchain$/ { skip=1; next }
       /^FROM .* AS build$/ { print "FROM scratch AS build"; print "COPY " bin " /out/" bin; skip=1; next }

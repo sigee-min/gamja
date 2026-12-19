@@ -29,6 +29,7 @@ parking_lot.workspace = true
 [dev-dependencies]
 table = { path = "../table" }
 replication = { path = "../replication" }
+contracts-test-support = { path = "../contracts-test-support", features = ["object", "table"] }
 contracts = { path = "../contracts", features = ["test-support"] }
 pool = { path = "../pool", features = ["test-raw-store"] }
 volume = { path = "../volume", features = ["test-fast-sync"] }

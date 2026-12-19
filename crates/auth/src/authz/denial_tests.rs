@@ -28,8 +28,8 @@ use contracts::{
         denial::{AccessDenialRecord, MAX_DENIAL_PAGE_BYTES},
         platform_specs::auth_denials_spec,
     },
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use http::Request;
 use http_body_util::{BodyExt, Full};
 use model::{Error, Result, time::ManualClock};

@@ -43,6 +43,7 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 auth = { path = ".", features = ["test-support"] }
+contracts-test-support = { path = "../contracts-test-support", features = ["table"] }
 contracts = { path = "../contracts", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 tempfile.workspace = true

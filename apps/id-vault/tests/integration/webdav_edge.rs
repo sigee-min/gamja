@@ -12,8 +12,8 @@ use bytes::Bytes;
 use contracts::{
     containers::{Container, Kind as ContainerKind},
     table::PlatformTableClient,
-    test_support::{MemFiles, MemTable},
 };
+use contracts_test_support::{MemFiles, MemTable};
 use gamja_edge::{
     config::UpstreamTarget,
     router::{EdgeRole, RouterConfig},
@@ -43,8 +43,8 @@ const DAV_HOST: &str = "dav.gamja.test";
 const ORIGIN: &str = "https://dav.gamja.test";
 const ADMIN_PW: &str = "Webdav-Edge-Pass-1234!";
 
-fn dav_share_catalog(share: Container) -> contracts::test_support::MemCatalog {
-    contracts::test_support::MemCatalog::read_only(vec![share]).with_strict_enter(true)
+fn dav_share_catalog(share: Container) -> contracts_test_support::MemCatalog {
+    contracts_test_support::MemCatalog::read_only(vec![share]).with_strict_enter(true)
 }
 
 struct Session {

@@ -1,6 +1,6 @@
 //! In-memory `TablePort` + `PartitionDirectoryPort` + `PlatformTableEnsurePort` fake for tests.
 
-use crate::table::{
+use contracts::table::{
     AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchWriteOp,
     BatchWriteReq, BatchWriteResp, CommitTransactReq, ConditionExpr, DeleteItemReq, DeleteItemResp,
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemReq,
@@ -809,7 +809,10 @@ impl TablePort for MemTable {
         query_rows(schema, rows, req)
     }
 
-    fn batch_get_snapshot(&self, entry: &crate::table::BatchGetTableKeys) -> Result<BatchGetResp> {
+    fn batch_get_snapshot(
+        &self,
+        entry: &contracts::table::BatchGetTableKeys,
+    ) -> Result<BatchGetResp> {
         self.batch_get(&BatchGetReq {
             tables: vec![entry.clone()],
             page_bytes: None,
@@ -921,7 +924,7 @@ impl TablePort for MemTable {
         if let Some(&holder) = st.locked_keys.get(&(table_id, entry.enc_key.clone()))
             && holder != req.tx_id
         {
-            return Err(crate::table::TableConflict::ItemLocked.into());
+            return Err(contracts::table::TableConflict::ItemLocked.into());
         }
         st.locked_keys
             .insert((table_id, entry.enc_key.clone()), req.tx_id);

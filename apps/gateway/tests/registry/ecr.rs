@@ -20,8 +20,8 @@ use contracts::{
     headers::amz,
     security_shield::{QuarantineTarget, QuarantinedPrincipal},
     table::{PlatformTableClient, TablePort, platform_specs::shield_quarantine_spec},
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use gamja_gateway::registry::{
     RegistryGatewayConfig, RegistryGatewayNode, config::BootstrapSettings,
 };

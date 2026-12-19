@@ -46,7 +46,7 @@ bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 stack-client = { path = "../../crates/stack-client", features = ["conformance"] }
-contracts = { path = "../../crates/contracts", features = ["test-support"] }
+contracts-test-support = { path = "../../crates/contracts-test-support", features = ["control"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 tempfile.workspace = true
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }

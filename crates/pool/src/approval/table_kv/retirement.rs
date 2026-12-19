@@ -47,8 +47,8 @@ mod tests {
             release_intent::{RDB_VECTOR_PREFIX, build_release_intent_entry},
         },
         storage::{KvBatchOp, NoopKvDurabilityPort},
-        test_support::MemSlab,
     };
+    use contracts_test_support::MemSlab;
     use volume::{Limits, device::Group};
 
     #[test]

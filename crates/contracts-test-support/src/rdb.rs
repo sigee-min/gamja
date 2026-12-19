@@ -1,4 +1,4 @@
-use crate::rdb::*;
+use contracts::rdb::*;
 
 pub struct NoopRdbPort;
 

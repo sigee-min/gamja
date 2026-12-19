@@ -14,8 +14,8 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{ReplicaGroupId, ReplicaId},
     table::{AttributeValue, PlatformTableClient, TransactWriteAction},
-    test_support::MemTable,
 };
+use contracts_test_support::MemTable;
 use gamja_autopilot::{AutopilotService, ControllerBackend, EventSubscriberHandle, SetModeRequest};
 use gamja_controller::{
     ControllerNode,
@@ -53,7 +53,7 @@ impl FaultableMemTable {
 
     fn client(self: &Arc<Self>) -> PlatformTableClient {
         let s = Arc::clone(self);
-        let hooked = contracts::test_support::HookedTable::new(self.inner.clone())
+        let hooked = contracts_test_support::HookedTable::new(self.inner.clone())
             .on_transact_write_before(move |port, req, before| {
                 if s.fail_cursor_write.load(Ordering::Acquire)
                     && req.items.iter().any(|action| {

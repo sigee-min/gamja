@@ -522,6 +522,10 @@
    "durability": 0.0,
    "durability_max": 0.0
   },
+  "contracts-test-support": {
+   "fast": 9.8,
+   "durability": 11.6
+  },
   "dashboard": {
    "fast": 0.2,
    "fast_max": 0.1,

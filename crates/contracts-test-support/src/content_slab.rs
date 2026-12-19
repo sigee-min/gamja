@@ -1,5 +1,5 @@
-use crate::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
 use bytes::Bytes;
+use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{

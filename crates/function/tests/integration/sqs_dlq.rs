@@ -53,8 +53,8 @@ mod real_storage {
         slab::SlabPort,
         sqs::{GetQueueAttributesReq, ListMessageMoveTasksReq, PurgeQueueReq},
         storage::KvDurabilityPort,
-        test_support::InlineOnly,
     };
+    use contracts_test_support::InlineOnly;
     use model::{
         Result,
         time::{Clock, ManualClock},
@@ -115,7 +115,7 @@ mod real_storage {
         move_task_updated: Arc<tokio::sync::Notify>,
     ) -> Arc<dyn contracts::table::TablePort> {
         Arc::new(
-            contracts::test_support::HookedTable::new(inner).on_put(move |port, req| {
+            contracts_test_support::HookedTable::new(inner).on_put(move |port, req| {
                 let resp = port.put_item(req)?;
                 if req.item.contains_key("task_handle") {
                     move_task_updated.notify_waiters();
@@ -727,7 +727,7 @@ mod real_storage {
                 res
             })
         }
-        contracts::reject_sqs_management!();
+        contracts_test_support::reject_sqs_management!();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

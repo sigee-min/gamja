@@ -194,7 +194,7 @@ pub async fn h2_send(
 /// Returns `(authority, access_key, secret_key)`.
 pub async fn static_key_authority(policy_json: &str) -> (Arc<auth::Authority>, String, String) {
     let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
-        contracts::test_support::MemTable::new(),
+        contracts_test_support::MemTable::new(),
     ));
     static_key_with_tables(policy_json, tables).await
 }

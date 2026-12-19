@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-test-support = ["contracts/test-support", "dep:hmac", "dep:http-body-util"]
+test-support = ["dep:contracts-test-support", "dep:hmac", "dep:http-body-util"]
 
 [dependencies]
 hmac = { workspace = true, optional = true }
@@ -14,6 +14,7 @@ http-body-util = { workspace = true, optional = true }
 gateway-kit = { path = "../gateway-kit", features = ["authority", "http-mtls"] }
 auth = { path = "../auth" }
 contracts = { path = "../contracts", features = ["object", "control", "async-admission", "sqs", "table"] }
+contracts-test-support = { path = "../contracts-test-support", optional = true, features = ["object", "table", "sqs"] }
 model = { path = "../model" }
 streaming = { path = "../streaming" }
 # The ordinary SigV4 PUT path relies on UploadStream verifying the literal body digest.
@@ -42,7 +43,8 @@ zeroize.workspace = true
 gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
 s3 = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
-contracts = { path = "../contracts", features = ["files", "test-support"] }
+contracts = { path = "../contracts", features = ["files"] }
+contracts-test-support = { path = "../contracts-test-support", features = ["object", "table", "sqs"] }
 http-body-util.workspace = true
 
 [lints]

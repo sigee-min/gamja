@@ -15,8 +15,8 @@ use contracts::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
         platform_specs::shield_quarantine_spec,
     },
-    test_support::{MemCatalog, MemObjects, MemTable},
 };
+use contracts_test_support::{MemCatalog, MemObjects, MemTable};
 use model::{DatasetId, Error, Result};
 use std::{
     io::{Read, Write},

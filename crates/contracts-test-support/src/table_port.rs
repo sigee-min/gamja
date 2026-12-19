@@ -1,5 +1,5 @@
 //! Shared table test doubles. The scan capability requires an explicit opt-in.
-use crate::table::*;
+use contracts::table::*;
 use model::{Error, Result};
 use std::sync::Arc;
 
@@ -10,57 +10,57 @@ use std::sync::Arc;
 macro_rules! impl_table_port {
     ($ty:ty, scan) => {
         $crate::impl_table_port!($ty);
-        impl $crate::table::TableScanPort for $ty {
-            fn scan(&self, req: &$crate::table::ScanReq) -> model::Result<$crate::table::ScanResp> {
-                $crate::test_support::TestTablePort::scan(self, req)
+        impl $crate::contracts::table::TableScanPort for $ty {
+            fn scan(&self, req: &$crate::contracts::table::ScanReq) -> $crate::model::Result<$crate::contracts::table::ScanResp> {
+                $crate::TestTablePort::scan(self, req)
             }
             fn with_schema_fences(
                 &self,
-                fences: &[($crate::table::TableId, u64)],
-            ) -> Option<std::sync::Arc<dyn $crate::table::TableScanPort>> {
-                $crate::test_support::TestTablePort::with_scan_schema_fences(self, fences)
+                fences: &[($crate::contracts::table::TableId, u64)],
+            ) -> Option<std::sync::Arc<dyn $crate::contracts::table::TableScanPort>> {
+                $crate::TestTablePort::with_scan_schema_fences(self, fences)
             }
         }
     };
     ($ty:ty) => {
-        impl $crate::table::TablePort for $ty {
+        impl $crate::contracts::table::TablePort for $ty {
             $crate::impl_table_port!();
         }
     };
     () => {
         $crate::impl_table_port!(@methods forward);
-        fn table_metrics(&self, id: $crate::table::TableId) -> model::Result<$crate::table::TableMetricsSnapshot> {
-            $crate::test_support::TestTablePort::table_metrics(self, id)
+        fn table_metrics(&self, id: $crate::contracts::table::TableId) -> $crate::model::Result<$crate::contracts::table::TableMetricsSnapshot> {
+            $crate::TestTablePort::table_metrics(self, id)
         }
         fn with_schema_fences(
             &self,
-            fences: &[($crate::table::TableId, u64)],
-        ) -> Option<std::sync::Arc<dyn $crate::table::TablePort>> {
-            $crate::test_support::TestTablePort::with_schema_fences(self, fences)
+            fences: &[($crate::contracts::table::TableId, u64)],
+        ) -> Option<std::sync::Arc<dyn $crate::contracts::table::TablePort>> {
+            $crate::TestTablePort::with_schema_fences(self, fences)
         }
     };
     (@methods $mode:ident) => {
         $crate::impl_table_port!(@$mode
-            put_item(PutItemReq) -> $crate::table::PutItemResp,
-            get_item(GetItemReq) -> $crate::table::GetItemResp,
-            update_item(UpdateItemReq) -> $crate::table::UpdateItemResp,
-            delete_item(DeleteItemReq) -> $crate::table::DeleteItemResp,
-            query(QueryReq) -> $crate::table::QueryResp,
-            batch_get(BatchGetReq) -> $crate::table::BatchGetResp,
-            batch_write(BatchWriteReq) -> $crate::table::BatchWriteResp,
-            transact_write(TransactWriteReq) -> $crate::table::TransactWriteResp,
-            prepare_transact_item(PrepareTransactReq) -> $crate::table::PrepareTransactResp,
+            put_item(PutItemReq) -> $crate::contracts::table::PutItemResp,
+            get_item(GetItemReq) -> $crate::contracts::table::GetItemResp,
+            update_item(UpdateItemReq) -> $crate::contracts::table::UpdateItemResp,
+            delete_item(DeleteItemReq) -> $crate::contracts::table::DeleteItemResp,
+            query(QueryReq) -> $crate::contracts::table::QueryResp,
+            batch_get(BatchGetReq) -> $crate::contracts::table::BatchGetResp,
+            batch_write(BatchWriteReq) -> $crate::contracts::table::BatchWriteResp,
+            transact_write(TransactWriteReq) -> $crate::contracts::table::TransactWriteResp,
+            prepare_transact_item(PrepareTransactReq) -> $crate::contracts::table::PrepareTransactResp,
             commit_transact(CommitTransactReq) -> (),
             abort_transact(AbortTransactReq) -> (),
         );
     };
     (@forward $($name:ident($req:ident) -> $resp:ty,)+) => {$(
-        fn $name(&self, req: &$crate::table::$req) -> model::Result<$resp> {
-            $crate::test_support::TestTablePort::$name(self, req)
+        fn $name(&self, req: &$crate::contracts::table::$req) -> $crate::model::Result<$resp> {
+            $crate::TestTablePort::$name(self, req)
         }
     )+};
     (@defaults $($name:ident($req:ident) -> $resp:ty,)+) => {$(
-        fn $name(&self, req: &$crate::table::$req) -> model::Result<$resp> {
+        fn $name(&self, req: &$crate::contracts::table::$req) -> $crate::model::Result<$resp> {
             self.delegate().ok_or_else(|| self.unexpected_call())?.$name(req)
         }
     )+};
@@ -259,33 +259,33 @@ crate::reject_vector_search!(HookedTable);
 #[macro_export]
 macro_rules! delegate_table_metadata {
     ($ty:ty, $inner:ident $(.$access:ident())?) => {
-        impl $crate::table::PartitionDirectoryPort for $ty {
+        impl $crate::contracts::table::PartitionDirectoryPort for $ty {
             fn get_table_schema(
                 &self,
-                id: $crate::table::TableId,
-            ) -> model::Result<$crate::table::TableSchema> {
+                id: $crate::contracts::table::TableId,
+            ) -> $crate::model::Result<$crate::contracts::table::TableSchema> {
                 self.$inner$(.$access())?.get_table_schema(id)
             }
             fn get_table_schema_by_name(
                 &self,
-                n: &$crate::table::TableName,
-            ) -> model::Result<$crate::table::TableSchema> {
+                n: &$crate::contracts::table::TableName,
+            ) -> $crate::model::Result<$crate::contracts::table::TableSchema> {
                 self.$inner$(.$access())?.get_table_schema_by_name(n)
             }
             fn get_directory(
                 &self,
-                id: $crate::table::TableId,
-            ) -> model::Result<$crate::table::PartitionDirectorySnapshot> {
+                id: $crate::contracts::table::TableId,
+            ) -> $crate::model::Result<$crate::contracts::table::PartitionDirectorySnapshot> {
                 self.$inner$(.$access())?.get_directory(id)
             }
             fn route_key(
                 &self,
-                id: $crate::table::TableId,
+                id: $crate::contracts::table::TableId,
                 pk: &[u8],
-            ) -> model::Result<$crate::table::PartitionRange> {
+            ) -> $crate::model::Result<$crate::contracts::table::PartitionRange> {
                 self.$inner$(.$access())?.route_key(id, pk)
             }
-            fn is_platform_managed_table(&self, id: $crate::table::TableId) -> Option<bool> {
+            fn is_platform_managed_table(&self, id: $crate::contracts::table::TableId) -> Option<bool> {
                 self.$inner$(.$access())?.is_platform_managed_table(id)
             }
         }
@@ -296,11 +296,11 @@ macro_rules! delegate_table_metadata {
 #[macro_export]
 macro_rules! delegate_platform_ensure {
     ($ty:ty, $inner:tt $(.$access:ident())?) => {
-        impl $crate::table::PlatformTableEnsurePort for $ty {
+        impl $crate::contracts::table::PlatformTableEnsurePort for $ty {
             fn ensure_platform_tables(
                 &self,
-                req: &$crate::table::EnsurePlatformTablesRequest,
-            ) -> model::Result<$crate::table::EnsurePlatformTablesReply> {
+                req: &$crate::contracts::table::EnsurePlatformTablesRequest,
+            ) -> $crate::model::Result<$crate::contracts::table::EnsurePlatformTablesReply> {
                 self.$inner$(.$access())?.ensure_platform_tables(req)
             }
         }
@@ -312,7 +312,7 @@ macro_rules! delegate_platform_ensure {
 #[macro_export]
 macro_rules! reject_vector_search {
     ($ty:ty) => {
-        impl $crate::table::VectorSearchPort for $ty {
+        impl $crate::contracts::table::VectorSearchPort for $ty {
             $crate::reject_vector_search!(@methods
                 vector_query(VectorQueryReq) -> VectorQueryResp,
                 compact_vectors(CompactVectorsReq) -> CompactVectorsResp,
@@ -322,7 +322,7 @@ macro_rules! reject_vector_search {
         }
     };
     (@methods $($method:ident($req:ident) -> $resp:ident,)+) => {$(
-        fn $method(&self, _: &$crate::table::$req) -> model::Result<$crate::table::$resp> {
+        fn $method(&self, _: &$crate::contracts::table::$req) -> $crate::model::Result<$crate::contracts::table::$resp> {
             panic!("unexpected vector operation {}", stringify!($method))
         }
     )+};

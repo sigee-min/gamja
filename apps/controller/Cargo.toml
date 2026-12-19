@@ -32,7 +32,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time"
 zeroize.workspace = true
 
 [dev-dependencies]
-contracts = { path = "../../crates/contracts", features = ["test-support"] }
+contracts-test-support = { path = "../../crates/contracts-test-support", features = ["table"] }
 pki = { path = "../../crates/pki", features = ["test-support"] }
 streaming = { path = "../../crates/streaming" }
 base64.workspace = true

@@ -73,7 +73,7 @@ fn rep(n: u8) -> ReplicaId {
 }
 // The incident group can lose quorum while Autopilot still needs its tables.
 fn platform_group() -> ReplicaGroupId {
-    contracts::test_support::MemTable::GROUP_ID
+    contracts_test_support::MemTable::GROUP_ID
 }
 fn grp(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
@@ -241,18 +241,18 @@ async fn start_mock_llm(
     (format!("http://{addr}/v1"), cap, h)
 }
 
-/// Thin port adapter over `contracts::test_support::MemTable` adding only the
+/// Thin port adapter over `contracts_test_support::MemTable` adding only the
 /// `transact_write_before` deadline gate and one-shot expiration hook needed by
 /// `delayed_snapshot_rpc_expires_without_publishing_rejection`.
 struct ExpiringTablePort {
-    table: Arc<contracts::test_support::MemTable>,
+    table: Arc<contracts_test_support::MemTable>,
     expire_snapshot: AtomicBool,
 }
 
 impl ExpiringTablePort {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            table: Arc::new(contracts::test_support::MemTable::new()),
+            table: Arc::new(contracts_test_support::MemTable::new()),
             expire_snapshot: AtomicBool::new(false),
         })
     }
@@ -266,7 +266,7 @@ impl ExpiringTablePort {
     fn table_port(self: &Arc<Self>) -> Arc<dyn contracts::table::TablePort> {
         let s = Arc::clone(self);
         Arc::new(
-            contracts::test_support::HookedTable::new(self.table.clone()).on_transact_write_before(
+            contracts_test_support::HookedTable::new(self.table.clone()).on_transact_write_before(
                 move |port, req, before| {
                     let mut decision_ms = model::time::now_ms();
                     let is_engine_state = matches!(
@@ -537,7 +537,7 @@ fn start_mock_controller(
                     let leaf = ca.sign_leaf(&LeafCertSpec { serial: 10, role: PeerRole::Autopilot, node_id: &p.node_id, dns_names: &p.dns_names, ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)], pubkey_sec1: &p.pubkey_sec1, ttl_secs: LEAF_CERT_TTL_SECS, now_unix_secs: s }).unwrap();
                     raw_ok(format!(r#"{{"cluster_id":{},"role":"autopilot","node_id":{},"serial":10,"ca_cert_pem":{},"cert_pem":{},"issued_at_ms":{},"expires_at_ms":{}}}"#, to_j(&ca.cluster_id()), to_j(&p.node_id), to_j(&st.ca_pem), to_j(&leaf.cert_pem), s * 1000, (s + LEAF_CERT_TTL_SECS) * 1000))
                 }
-                "/v1/ctrl/watch-delta" => Chr::binary(200, contracts::test_support::watch_delta_snapshot_body(&req.body, 5, &g.agents, &g.groups).unwrap()),
+                "/v1/ctrl/watch-delta" => Chr::binary(200, contracts_test_support::watch_delta_snapshot_body(&req.body, 5, &g.agents, &g.groups).unwrap()),
                 "/v1/ctrl/cluster/snapshot" => {
                     let mut agents = g.agents.clone();
                     if st.maint_active.load(Ordering::Acquire) { for a in agents.iter_mut().filter(|a| a.node_id == "node-maint") { if let Some(ls) = a.last_status.as_mut() { ls.in_flight_maintenance = vec![MaintenanceKind::Scrub]; } } }

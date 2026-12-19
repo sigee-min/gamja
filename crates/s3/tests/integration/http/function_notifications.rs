@@ -1,6 +1,6 @@
 use super::*;
 use async_trait::async_trait;
-use contracts::test_support::RecordingSqs;
+use contracts_test_support::RecordingSqs;
 use s3::notification::{
     BucketNotificationConfig, FunctionEventDispatcher, NotificationConfigStore, NotificationFuture,
     SqsEventDispatcher,
@@ -477,7 +477,7 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
 
 #[tokio::test]
 async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
-    let table = Arc::new(contracts::test_support::MemTable::new());
+    let table = Arc::new(contracts_test_support::MemTable::new());
     let client = contracts::table::PlatformTableClient::from_unified(table);
     let mut auth_cfg = auth::Config::new("http://127.0.0.1:8087").unwrap();
     auth_cfg.network.allow_insecure_loopback = true;

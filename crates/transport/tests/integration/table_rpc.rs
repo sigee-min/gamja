@@ -107,11 +107,11 @@ fn put_req(tid: TableId, pk: &str, sk: &str, val: &str, rv: ReturnValues) -> Put
     }
 }
 
-/// Thin transport-boundary wrapper over `contracts::test_support::MemTable`, preserving real
+/// Thin transport-boundary wrapper over `contracts_test_support::MemTable`, preserving real
 /// item storage, update/condition evaluation and 2PC while exposing transport fault/spy controls
 /// and wire-level vector/CDC/split stubs.
 struct TableRpcBoundary {
-    inner: contracts::test_support::MemTable,
+    inner: contracts_test_support::MemTable,
     schema: TableSchema,
     dir: PartitionDirectorySnapshot,
     moved: Mutex<Option<Vec<u8>>>,
@@ -122,7 +122,7 @@ struct TableRpcBoundary {
 impl TableRpcBoundary {
     fn with_schema(schema: TableSchema, gid: ReplicaGroupId, pid: PartitionId) -> Self {
         let tid = schema.id;
-        let inner = contracts::test_support::MemTable::new();
+        let inner = contracts_test_support::MemTable::new();
         inner.create_table(&schema).unwrap();
         let dir = PartitionDirectorySnapshot {
             table_id: tid,
@@ -171,7 +171,7 @@ impl TableRpcBoundary {
     }
 }
 
-impl contracts::test_support::TestTablePort for TableRpcBoundary {
+impl contracts_test_support::TestTablePort for TableRpcBoundary {
     fn delegate(&self) -> Option<&dyn TablePort> {
         Some(&self.inner)
     }
@@ -193,7 +193,7 @@ impl contracts::test_support::TestTablePort for TableRpcBoundary {
 }
 
 impl TablePort for TableRpcBoundary {
-    contracts::test_support::impl_table_port!();
+    contracts_test_support::impl_table_port!();
     fn transact_write_before(&self, r: &TransactWriteReq, before_ms: u64) -> Result<()> {
         self.deadlines.lock().unwrap().push(before_ms);
         self.inner.transact_write(r).map(|_| ())
@@ -1041,7 +1041,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
             match req.path.as_str() {
                 "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
-                    contracts::test_support::watch_delta_snapshot_body(&req.body, 2, ag, gr)
+                    contracts_test_support::watch_delta_snapshot_body(&req.body, 2, ag, gr)
                         .unwrap(),
                 ),
                 "/v1/ctrl/tables/create" => {

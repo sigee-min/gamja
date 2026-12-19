@@ -230,7 +230,7 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
             match req.path.as_str() {
                 "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
-                    contracts::test_support::watch_delta_snapshot_body(&req.body, rev, &[], &[])
+                    contracts_test_support::watch_delta_snapshot_body(&req.body, rev, &[], &[])
                         .unwrap(),
                 ),
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(

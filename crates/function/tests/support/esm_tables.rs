@@ -199,7 +199,7 @@ impl PlatformTableEnsurePort for ShardedEsmTables {
     }
 }
 
-impl contracts::test_support::TestTablePort for ShardedEsmTables {
+impl contracts_test_support::TestTablePort for ShardedEsmTables {
     fn unexpected_call(&self) -> model::Error {
         unreachable!()
     }
@@ -329,4 +329,4 @@ impl contracts::test_support::TestTablePort for ShardedEsmTables {
         self.engine(table_id).table_metrics(table_id)
     }
 }
-contracts::test_support::impl_table_port!(ShardedEsmTables);
+contracts_test_support::impl_table_port!(ShardedEsmTables);

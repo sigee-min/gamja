@@ -12,8 +12,8 @@ use contracts::{
         SqsMessageAttributeValue, SqsPort,
     },
     table::{PlatformTableClient, TablePort},
-    test_support::{InlineOnly, MemObjects, MemTable},
 };
+use contracts_test_support::{InlineOnly, MemObjects, MemTable};
 use function::{
     FunctionError, FunctionResult, FunctionService,
     aws::{
