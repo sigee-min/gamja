@@ -152,6 +152,54 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
             .await;
         assert_eq!(ins.rows[0].values[0], I4(1), "{tbl}");
     }
+
+    // Repeated write targets (case-insensitive) must be rejected before evaluation or row scanning.
+    h.exec(&s, "CREATE TABLE dup_target_t (id INT PRIMARY KEY, v INT)")
+        .await;
+    for sql in [
+        "INSERT INTO dup_target_t (id, v, v) VALUES (1, 10, 20)",
+        "INSERT INTO dup_target_t (id, v, V) VALUES (1 / 0, 10, 20)",
+        "INSERT INTO dup_target_t (id, v) VALUES (1 / 0, 10) ON CONFLICT (id) DO UPDATE SET v = 20, V = 30",
+        "UPDATE dup_target_t SET v = 10, v = 20 WHERE 1 / 0 = 1",
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::SyntaxError, "42601"),
+            "{sql}"
+        );
+    }
+    let rows = h
+        .exec(&s, "SELECT id, v FROM dup_target_t ORDER BY id")
+        .await;
+    assert!(rows.rows.is_empty(), "rejected writes on empty table");
+
+    h.exec(&s, "INSERT INTO dup_target_t (id, v) VALUES (1, 10)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO dup_target_t (id, v) VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, id = 1",
+    )
+    .await;
+    for sql in [
+        "UPDATE dup_target_t SET v = 10, V = 20 WHERE id = 1",
+        "UPDATE dup_target_t SET v = 10, v = 20 WHERE id = 999",
+        "INSERT INTO dup_target_t (id, v) VALUES (1, 50) ON CONFLICT (id) DO UPDATE SET v = 20, v = 30",
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(
+            (e.code, e.sqlstate()),
+            (RdbErrorCode::SyntaxError, "42601"),
+            "{sql}"
+        );
+    }
+    let rows = h
+        .exec(&s, "SELECT id, v FROM dup_target_t ORDER BY id")
+        .await;
+    assert_eq!(
+        rows.rows.iter().map(|r| &r.values).collect::<Vec<_>>(),
+        vec![&vec![I4(1), I4(99)]]
+    );
 }
 
 #[tokio::test]
