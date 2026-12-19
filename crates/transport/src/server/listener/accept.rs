@@ -101,19 +101,26 @@ async fn run_server_loop(mut ctx: ServerLoopParams) -> Result<()> {
                 }
             }
             (stream, peer_addr) = streaming::net::accept_resilient(&listener) => {
-                spawn_tcp_connection(
-                    &mut tasks,
-                    stream,
-                    peer_addr,
-                    AcceptConnCtx {
-                        connections: &connections,
-                        shared_tls: ctx.shared_tls.as_deref(),
-                        state: &ctx.state,
-                        is_http_controller: ctx.is_http_controller,
-                        allow_unauthenticated_client: ctx.allow_unauthenticated_client,
-                        stopping: stopping_rx.clone(),
-                    },
-                );
+                while tasks.try_join_next().is_some() {}
+                if let Ok(permit) = connections.clone().try_acquire_owned() {
+                    let state = ctx.state.clone();
+                    let acceptor = ctx.shared_tls.as_deref().map(|slot| (**slot.load()).clone());
+                    let is_http = ctx.is_http_controller;
+                    let allow_unauth = ctx.allow_unauthenticated_client;
+                    let stopping = stopping_rx.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        match acceptor {
+                            Some(tls) => {
+                                accept_tls_connection(
+                                    stream, peer_addr, tls, state, is_http, allow_unauth, stopping,
+                                )
+                                .await;
+                            }
+                            None => tcp_mux::serve_connection(stream, state, None, stopping).await,
+                        }
+                    });
+                }
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
@@ -128,70 +135,6 @@ fn make_periodic_timer(period: Duration) -> tokio::time::Interval {
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     timer
-}
-
-struct AcceptConnCtx<'a> {
-    connections: &'a Arc<Semaphore>,
-    shared_tls: Option<&'a ArcSwap<tokio_rustls::TlsAcceptor>>,
-    state: &'a Arc<ServerState>,
-    is_http_controller: bool,
-    allow_unauthenticated_client: bool,
-    stopping: watch::Receiver<bool>,
-}
-
-fn spawn_tcp_connection(
-    tasks: &mut tokio::task::JoinSet<()>,
-    stream: tokio::net::TcpStream,
-    peer_addr: std::net::SocketAddr,
-    ctx: AcceptConnCtx<'_>,
-) {
-    while tasks.try_join_next().is_some() {}
-    let Ok(permit) = ctx.connections.clone().try_acquire_owned() else {
-        return;
-    };
-    let state = ctx.state.clone();
-    let acceptor = ctx.shared_tls.map(|slot| (**slot.load()).clone());
-    let is_http_controller = ctx.is_http_controller;
-    let allow_unauthenticated_client = ctx.allow_unauthenticated_client;
-    let stopping = ctx.stopping;
-    tasks.spawn(async move {
-        let _permit = permit;
-        serve_accepted_tcp(
-            stream,
-            peer_addr,
-            acceptor,
-            state,
-            is_http_controller,
-            allow_unauthenticated_client,
-            stopping,
-        )
-        .await;
-    });
-}
-
-async fn serve_accepted_tcp(
-    stream: tokio::net::TcpStream,
-    peer_addr: std::net::SocketAddr,
-    acceptor: Option<tokio_rustls::TlsAcceptor>,
-    state: Arc<ServerState>,
-    is_http_controller: bool,
-    allow_unauthenticated_client: bool,
-    stopping: watch::Receiver<bool>,
-) {
-    let Some(tls) = acceptor else {
-        tcp_mux::serve_connection(stream, state, None, stopping).await;
-        return;
-    };
-    accept_tls_connection(
-        stream,
-        peer_addr,
-        tls,
-        state,
-        is_http_controller,
-        allow_unauthenticated_client,
-        stopping,
-    )
-    .await;
 }
 
 async fn shutdown_server_loop(

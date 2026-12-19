@@ -37,6 +37,19 @@ fn build_prefixed_key(prefix: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> {
     out
 }
 
+fn policy_prefix(prefix: &[u8], policy_id: &str) -> Vec<u8> {
+    [prefix, policy_id.as_bytes(), b"/"].concat()
+}
+
+fn generation_prefix(prefix: &[u8], policy_id: &str, generation: u64) -> Vec<u8> {
+    [
+        prefix,
+        policy_id.as_bytes(),
+        format!("/g{generation}/").as_bytes(),
+    ]
+    .concat()
+}
+
 pub(crate) fn policy_key(policy_id: &str) -> Vec<u8> {
     build_prefixed_key(AUTO_RAG_POLICY_PREFIX, policy_id.as_bytes(), b"")
 }
@@ -46,15 +59,7 @@ pub(crate) fn stats_key(policy_id: &str) -> Vec<u8> {
 }
 
 pub(crate) fn idx_policy_prefix(policy_id: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 1);
-    out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
-    out.extend_from_slice(policy_id.as_bytes());
-    out.push(b'/');
-    out
-}
-
-pub(crate) fn idx_key(policy_id: &str, bucket: &str, object_key: &str) -> Vec<u8> {
-    idx_key_for_generation(policy_id, 0, bucket, object_key)
+    policy_prefix(AUTO_RAG_IDX_PREFIX, policy_id)
 }
 
 /// Generation-aware chunk manifest key under `\x82rag_idx/<policy_id>/g<gen>/<digest>`.
@@ -64,18 +69,13 @@ pub(crate) fn idx_key_for_generation(
     bucket: &str,
     object_key: &str,
 ) -> Vec<u8> {
-    let digest = object_digest_hex(bucket, object_key);
     let mut out = idx_generation_prefix(policy_id, generation);
-    out.extend_from_slice(digest.as_bytes());
+    out.extend_from_slice(object_digest_hex(bucket, object_key).as_bytes());
     out
 }
 
 pub(crate) fn idx_generation_prefix(policy_id: &str, generation: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 24);
-    out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
-    out.extend_from_slice(policy_id.as_bytes());
-    out.extend_from_slice(format!("/g{generation}/").as_bytes());
-    out
+    generation_prefix(AUTO_RAG_IDX_PREFIX, policy_id, generation)
 }
 
 /// Returns `true` when `key` belongs specifically to `(policy_id, generation)`.
@@ -86,19 +86,11 @@ pub(crate) fn is_idx_key_for_generation(policy_id: &str, generation: u64, key: &
 }
 
 pub(crate) fn doc_policy_prefix(policy_id: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AUTO_RAG_DOC_PREFIX.len() + policy_id.len() + 1);
-    out.extend_from_slice(AUTO_RAG_DOC_PREFIX);
-    out.extend_from_slice(policy_id.as_bytes());
-    out.push(b'/');
-    out
+    policy_prefix(AUTO_RAG_DOC_PREFIX, policy_id)
 }
 
 pub(crate) fn doc_generation_prefix(policy_id: &str, generation: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AUTO_RAG_DOC_PREFIX.len() + policy_id.len() + 24);
-    out.extend_from_slice(AUTO_RAG_DOC_PREFIX);
-    out.extend_from_slice(policy_id.as_bytes());
-    out.extend_from_slice(format!("/g{generation}/").as_bytes());
-    out
+    generation_prefix(AUTO_RAG_DOC_PREFIX, policy_id, generation)
 }
 
 pub(crate) fn doc_key(policy_id: &str, generation: u64, object_key: &str) -> Vec<u8> {
@@ -124,11 +116,7 @@ pub(crate) fn job_key(bucket: &str) -> Vec<u8> {
 }
 
 pub(crate) fn dlq_policy_prefix(policy_id: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(AUTO_RAG_DLQ_PREFIX.len() + policy_id.len() + 1);
-    out.extend_from_slice(AUTO_RAG_DLQ_PREFIX);
-    out.extend_from_slice(policy_id.as_bytes());
-    out.push(b'/');
-    out
+    policy_prefix(AUTO_RAG_DLQ_PREFIX, policy_id)
 }
 
 pub(crate) fn dlq_key(policy_id: &str, entry_id: &str) -> Vec<u8> {
@@ -310,8 +298,7 @@ pub(crate) fn load_idx_snap(
     bucket: &str,
     object_key: &str,
 ) -> Result<Option<DocChunkIndexRecord>> {
-    let key = idx_key(policy_id, bucket, object_key);
-    snap.get_with(&key, |raw| read_tagged_index_snap(slab, raw))
+    load_idx_snap_for_generation(snap, slab, policy_id, 0, bucket, object_key)
 }
 
 pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRagStats> {

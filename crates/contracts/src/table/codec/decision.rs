@@ -12,23 +12,19 @@ use model::{Error, Result};
 
 const PARTICIPANT_BYTES: usize = 8 + 8 + 16;
 
-impl ProjectionClaim {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        encode_framed(FrameKind::Decision, |w| w.write_serde(self))
-    }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        decode_framed(bytes, FrameKind::Decision, |r| r.read_serde())
-    }
+macro_rules! impl_decision_frame {
+    ($($ty:ident),+) => {$(
+        impl $ty {
+            pub fn encode(&self) -> Result<Vec<u8>> {
+                encode_framed(FrameKind::Decision, |w| w.write_serde(self))
+            }
+            pub fn decode(bytes: &[u8]) -> Result<Self> {
+                decode_framed(bytes, FrameKind::Decision, |r| r.read_serde())
+            }
+        }
+    )+};
 }
-
-impl BranchReservation {
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        encode_framed(FrameKind::Decision, |w| w.write_serde(self))
-    }
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        decode_framed(bytes, FrameKind::Decision, |r| r.read_serde())
-    }
-}
+impl_decision_frame!(ProjectionClaim, BranchReservation);
 
 impl DecisionRecord {
     /// A full replacement removes the sparse LSI entry in the final acknowledgment CAS.
@@ -177,34 +173,26 @@ impl DecisionRequest {
 
 impl DecisionReply {
     fn check(&self, decode: bool) -> Result<()> {
-        let err = |msg: &'static str| {
-            if decode {
-                Error::corruption(msg)
-            } else {
-                Error::InvalidArgument(msg.into())
-            }
-        };
-        match self {
-            Self::Record(r) | Self::Expired(r) => r.validate().map_err(|e| {
+        let check_rec = |r: &DecisionRecord| {
+            r.validate().map_err(|e| {
                 if decode {
                     Error::corruption("invalid decision record")
                 } else {
                     e
                 }
-            }),
+            })
+        };
+        match self {
+            Self::Record(r) | Self::Expired(r) => check_rec(r),
             Self::Page { records, next } => {
                 if records.len() > MAX_DECISION_PAGE || next.is_some_and(|c| !c.is_valid()) {
-                    return Err(err("invalid decision page"));
+                    return Err(if decode {
+                        Error::corruption("invalid decision page")
+                    } else {
+                        Error::InvalidArgument("invalid decision page".into())
+                    });
                 }
-                records.iter().try_for_each(|r| {
-                    r.validate().map_err(|e| {
-                        if decode {
-                            Error::corruption("invalid decision record")
-                        } else {
-                            e
-                        }
-                    })
-                })
+                records.iter().try_for_each(check_rec)
             }
             Self::Absent
             | Self::Rejected

@@ -571,12 +571,10 @@ impl Serialize for DecisionId {
         if s.is_human_readable() {
             return DecisionIdJson::serialize(self, s);
         }
-        let mut auth = [0u8; 24];
-        if let Some(a) = self.authority {
-            auth[..16].copy_from_slice(&a.group.0);
-            auth[16..24].copy_from_slice(&a.term.get().to_be_bytes());
-        }
-        (self.scope, self.transaction.0, auth).serialize(s)
+        let (group, term) = self.authority.map_or(([0; 16], [0; 8]), |a| {
+            (a.group.0, a.term.get().to_be_bytes())
+        });
+        (self.scope, self.transaction.0, group, term).serialize(s)
     }
 }
 
@@ -585,12 +583,8 @@ impl<'de> Deserialize<'de> for DecisionId {
         if d.is_human_readable() {
             return DecisionIdJson::deserialize(d);
         }
-        let (scope, tx, auth) = <([u8; 32], [u8; 16], [u8; 24])>::deserialize(d)?;
-        let mut bytes = [0u8; Self::ENCODED_LEN];
-        bytes[..32].copy_from_slice(&scope);
-        bytes[32..48].copy_from_slice(&tx);
-        bytes[48..72].copy_from_slice(&auth);
-        Self::decode_from(&mut model::binary::ByteCursor::new(&bytes))
+        let (scope, tx, group, term) = <([u8; 32], [u8; 16], [u8; 16], [u8; 8])>::deserialize(d)?;
+        Self::from_parts(scope, tx, group, u64::from_be_bytes(term))
             .map_err(serde::de::Error::custom)
     }
 }
@@ -649,20 +643,28 @@ impl DecisionId {
     pub const ENCODED_LEN: usize = 32 + 16 + 24;
 
     pub fn decode_from(cur: &mut model::binary::ByteCursor<'_>) -> Result<Self> {
-        let scope = cur.read_bytes()?;
-        let transaction = TransactId(cur.read_bytes()?);
-        let group = ReplicaGroupId(cur.read_bytes()?);
-        let term = AuthorityTerm(cur.read_u64_be()?);
-        let authority = if group.0 == [0; 16] && term == AuthorityTerm::ZERO {
+        Self::from_parts(
+            cur.read_bytes()?,
+            cur.read_bytes()?,
+            cur.read_bytes()?,
+            cur.read_u64_be()?,
+        )
+    }
+
+    fn from_parts(scope: [u8; 32], tx: [u8; 16], group: [u8; 16], term: u64) -> Result<Self> {
+        let authority = if group == [0; 16] && term == 0 {
             None
         } else {
-            group.validate()?;
-            term.validate()?;
-            Some(DecisionAuthority { group, term })
+            let a = DecisionAuthority {
+                group: ReplicaGroupId(group),
+                term: AuthorityTerm(term),
+            };
+            a.validate()?;
+            Some(a)
         };
         Ok(Self {
             scope,
-            transaction,
+            transaction: TransactId(tx),
             authority,
         })
     }

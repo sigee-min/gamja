@@ -8,15 +8,12 @@ mod capture;
 
 use super::{
     BranchStore,
-    history_pins::{fork_timestamp_op, release_pins, stage_pins},
+    history_pins::{release_pins, stage_pins},
     query::check_table_scope_branchable,
     read_main_last_write_gen_snap,
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
-use branch::{
-    codec::{State, decode_ref},
-    keys,
-};
+use branch::{codec::decode_ref, keys};
 use contracts::{
     branch::{AsOfPoint, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq},
     branch_cow::pins::HistoryPinKind,
@@ -275,60 +272,31 @@ impl BranchStore {
         // Only an activated latest cut has a frontier proof. Its timestamp
         // belongs to the member pin and expires with it in mark_deleted.
         let latest = snap.get(&frontier::proof_key(stack_id))?.is_some();
-        let base_generation = anchor.base_generation;
-        let base_timestamp_ms = anchor.base_timestamp_ms;
-        let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
+        let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(anchor.base_generation);
         drop(snap);
-
-        let branch_ref = BranchRef {
-            branch_id: req.branch_id.clone(),
-            parent_branch: None,
-            scope: req.scope.clone(),
-            base_generation,
-            base_timestamp_ms,
-            created_at_ms: now_ms,
-            overlay_key_count: 0,
-            status: BranchStatus::Active,
-            owner: req.owner.clone(),
-        };
-        let state = State {
-            base_main_write_gen,
-            base_target_overlay_gen: 0,
-            last_overlay_gen: 0,
-        };
-        let mut ops = Vec::with_capacity(6);
-        if latest {
-            ops.push(fork_timestamp_op(&branch_ref));
-        }
-        self.stage_branch_frame(
-            &mut ops,
-            &branch_ref,
-            state,
+        let anchor_bytes = anchor.encode();
+        self.pin_cache.note_pin_created();
+        match self.commit_staged_branch(
+            Vec::with_capacity(6),
+            req,
+            None,
+            (anchor.base_generation, anchor.base_timestamp_ms, now_ms),
+            (base_main_write_gen, 0),
             dataset,
             Some(stack_id),
-            initialize_children,
-            hold,
-        )?;
-        let prior = previous
-            .as_ref()
-            .map(BranchReservation::encode)
-            .transpose()?;
-        self.pin_cache.note_pin_created();
-        if let Err(err) = self.commit_catalog_changes(
-            dataset.as_slice(),
-            &[
-                KvGuard::Equal(&anchor_key, &anchor.encode()),
-                KvGuard::Absent(&meta_key),
-                prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
-                    KvGuard::Equal(&stamp_key, v)
-                }),
-            ],
-            &ops.iter().map(OwnedKvOp::as_kv_op).collect::<Vec<_>>(),
+            (initialize_children, latest),
+            (
+                previous.as_ref(),
+                hold,
+                Some(KvGuard::Equal(&anchor_key, &anchor_bytes)),
+            ),
         ) {
-            self.pin_cache.note_pin_deleted();
-            return Err(err);
+            Ok(branch_ref) => Ok(branch_ref),
+            Err(err) => {
+                self.pin_cache.note_pin_deleted();
+                Err(err)
+            }
         }
-        Ok(branch_ref)
     }
 
     /// Delete a stack member branch fenced by `(stack_id, expected_epoch, required_phase)`.

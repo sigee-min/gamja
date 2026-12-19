@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    format::{ErasureProfile, StripeHeader},
+    format::{StripeHeader, decode_slab_loc, encode_slab_loc_into},
     writer::StripeRecord,
 };
 use contracts::slab::{ContentId, ExtentPtr, ShardLoc, SlabId, SlabLoc};
@@ -101,24 +101,13 @@ pub(super) fn encode_pending_delete_slab(w: &mut BinaryWriter, loc: &SlabLoc) ->
 
 /// Encode a complete slab layout op (`OP_PENDING_DELETE_SLAB` or `OP_RESERVE_SLAB`).
 pub(super) fn encode_slab_loc_op(w: &mut BinaryWriter, tag: u8, loc: &SlabLoc) -> Result<()> {
-    if loc.primary_node.is_empty() || loc.shards.is_empty() {
+    if loc.shards.is_empty() {
         return Err(Error::InvalidArgument(
             "slab layout op requires non-empty SlabLoc".into(),
         ));
     }
     w.write_u8(tag);
-    w.write_u64_be(loc.slab_id.0);
-    w.write_str_u16(&loc.primary_node, 256, "primary_node", Endian::Big)?;
-    w.write_bytes(&loc.primary_replica);
-    let shard_count = u8::try_from(loc.shards.len())
-        .map_err(|_| Error::InvalidArgument("shard count exceeds u8".into()))?;
-    w.write_u8(shard_count);
-    for shard in &loc.shards {
-        w.write_u8(shard.index);
-        w.write_bytes(&shard.replica);
-        w.write_str_u16(&shard.node, 256, "shard_node", Endian::Big)?;
-    }
-    Ok(())
+    encode_slab_loc_into(w, loc)
 }
 
 pub(super) fn encode_allocation_fence(w: &mut BinaryWriter, id: SlabId) {
@@ -129,35 +118,6 @@ pub(super) fn encode_allocation_fence(w: &mut BinaryWriter, id: SlabId) {
 pub(super) fn encode_complete_delete_slab(w: &mut BinaryWriter, slab_id: SlabId) {
     w.write_u8(OP_COMPLETE_DELETE_SLAB);
     w.write_u64_be(slab_id.0);
-}
-
-fn decode_slab_loc(r: &mut BinaryReader<'_>) -> Result<SlabLoc> {
-    let slab_id = SlabId(r.read_u64_be()?);
-    let primary_node = r.read_str_u16(256, "primary_node", Endian::Big)?;
-    let primary_replica = r.read_bytes::<16>()?;
-    let shard_count = r.read_u8()? as usize;
-    if primary_node.is_empty() || shard_count == 0 {
-        return Err(Error::Corruption(
-            "MetaWal slab layout op SlabLoc empty".into(),
-        ));
-    }
-    let mut shards = Vec::with_capacity(shard_count);
-    for _ in 0..shard_count {
-        let index = r.read_u8()?;
-        let replica = r.read_bytes::<16>()?;
-        let node = r.read_str_u16(256, "shard_node", Endian::Big)?;
-        shards.push(ShardLoc {
-            index,
-            replica,
-            node: node.to_string(),
-        });
-    }
-    Ok(SlabLoc {
-        slab_id,
-        primary_node: primary_node.to_string(),
-        primary_replica,
-        shards,
-    })
 }
 
 pub(super) fn encode_release_token(w: &mut BinaryWriter, token: &[u8; 32]) {
@@ -292,14 +252,7 @@ pub(super) fn encode_stripe_record(
     } else {
         STRIPE_REC_COMPACT
     });
-    w.write_u16_be(rec.header.version);
-    w.write_u64_be(rec.header.slab_id.0);
-    w.write_u32_be(rec.header.stripe_index);
-    w.write_u32_be(rec.header.logical_offset);
-    w.write_u32_be(rec.header.payload_bytes);
-    w.write_u32_be(rec.header.padded_stripe_bytes);
-    w.write_u32_be(rec.header.shard_bytes);
-    rec.header.profile.encode_fields(w);
+    rec.header.encode_fields(w);
 
     if include_location {
         w.write_str_u16(&rec.location.primary_node, 256, "primary_node", Endian::Big)?;
@@ -339,16 +292,7 @@ fn decode_stripe_record(
             ));
         }
     };
-    let header = StripeHeader {
-        version: r.read_u16_be()?,
-        slab_id: SlabId(r.read_u64_be()?),
-        stripe_index: r.read_u32_be()?,
-        logical_offset: r.read_u32_be()?,
-        payload_bytes: r.read_u32_be()?,
-        padded_stripe_bytes: r.read_u32_be()?,
-        shard_bytes: r.read_u32_be()?,
-        profile: ErasureProfile::decode_fields(r)?,
-    };
+    let header = StripeHeader::decode_fields(r)?;
 
     let existing_loc = if !include_location {
         Some(Arc::clone(locations.get(&header.slab_id).ok_or_else(
@@ -460,10 +404,12 @@ pub(super) fn decode_wal_ops(
             }
             OP_SETTLEMENT => WalOp::Settlement(r.read_bytes()?, r.read_bytes()?),
             OP_RELEASE_TOKEN => WalOp::ReleaseToken(r.read_bytes::<32>()?),
-            OP_PENDING_DELETE_SLAB => WalOp::PendingDeleteSlab(decode_slab_loc(&mut r)?),
+            OP_PENDING_DELETE_SLAB => {
+                WalOp::PendingDeleteSlab(decode_slab_loc(&mut r, "primary_node")?)
+            }
             OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabId(r.read_u64_be()?)),
             OP_CHECKPOINT_BEGIN => WalOp::CheckpointBegin,
-            OP_RESERVE_SLAB => WalOp::ReserveSlab(decode_slab_loc(&mut r)?),
+            OP_RESERVE_SLAB => WalOp::ReserveSlab(decode_slab_loc(&mut r, "primary_node")?),
             OP_ALLOCATION_FENCE => WalOp::AllocationFence(SlabId(r.read_u64_be()?)),
             _ => return Err(Error::Corruption("unknown MetaWal op tag".into())),
         };
