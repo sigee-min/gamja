@@ -37,7 +37,6 @@ pub use crate::impl_table_port;
 pub use table_port::{HookedTable, TestTablePort};
 #[cfg(feature = "control")]
 mod agent_admin;
-pub mod prop;
 #[cfg(feature = "control")]
 mod watch_delta;
 
@@ -51,8 +50,8 @@ pub use mem_objects::MemObjects;
 pub use mem_projection::MemProjection;
 #[cfg(feature = "table")]
 pub use mem_table::MemTable;
+pub use model::hash::splitmix64;
 pub use model::time::ManualClock;
-pub use prop::{PropRng, assert_no_panic, prop_cases, prop_seed, run_prop, splitmix64};
 #[cfg(feature = "control")]
 pub use watch_delta::watch_delta_snapshot_body;
 

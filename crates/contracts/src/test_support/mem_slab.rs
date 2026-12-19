@@ -14,16 +14,9 @@ pub struct MemSlab {
     pub reads: Spy,
     pub before_batch: Fault,
     pub before_release: Fault,
-    after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MemSlab {
-    pub fn after_next_read(&self, hook: impl FnOnce() + Send + 'static) {
-        assert!(self.after_read.lock().replace(Box::new(hook)).is_none());
-    }
-    pub fn live_offsets(&self) -> std::collections::BTreeSet<u32> {
-        self.live.lock().keys().copied().collect()
-    }
     pub fn dead_count(&self) -> usize {
         self.dead.lock().len()
     }
@@ -81,17 +74,11 @@ impl SlabPort for MemSlab {
 
     fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
         self.reads.record();
-        let bytes = self
-            .live
+        self.live
             .lock()
             .get(&ptr.byte_offset)
             .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)?;
-        let hook = self.after_read.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-        Ok(bytes)
+            .ok_or(Error::NotFound)
     }
 
     fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {

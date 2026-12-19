@@ -74,8 +74,6 @@ pub struct LocalDurability {
     pub before: Fault,
     pub commit: Fault,
     pub after: Fault,
-    on_before_once: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    on_after_once: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl LocalDurability {
     pub fn counts(&self) -> (usize, usize, usize) {
@@ -91,12 +89,6 @@ impl LocalDurability {
         self.approvals.reset();
         self.reads.reset();
     }
-    pub fn set_before_once(&self, f: impl FnOnce() + Send + 'static) {
-        assert!(self.on_before_once.lock().replace(Box::new(f)).is_none());
-    }
-    pub fn set_after_once(&self, f: impl FnOnce() + Send + 'static) {
-        assert!(self.on_after_once.lock().replace(Box::new(f)).is_none());
-    }
 }
 impl KvDurabilityPort for LocalDurability {
     fn read_fence(&self, _: u64, _: Option<&[u8]>) -> Result<()> {
@@ -105,12 +97,7 @@ impl KvDurabilityPort for LocalDurability {
     }
     fn before_write(&self, _: u64) -> Result<()> {
         self.writes.record();
-        self.before.check()?;
-        let hook = self.on_before_once.lock().take();
-        if let Some(f) = hook {
-            f();
-        }
-        Ok(())
+        self.before.check()
     }
     fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
         self.commits.record();
@@ -119,11 +106,6 @@ impl KvDurabilityPort for LocalDurability {
     }
     fn after_commit(&self, _: u64, _: u64) -> Result<()> {
         self.approvals.record();
-        self.after.check()?;
-        let hook = self.on_after_once.lock().take();
-        if let Some(f) = hook {
-            f();
-        }
-        Ok(())
+        self.after.check()
     }
 }

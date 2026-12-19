@@ -4,9 +4,6 @@ mod base;
 mod limits;
 mod security;
 
-#[cfg(feature = "config-test-support")]
-pub mod test_support;
-
 pub use base::{
     BaseConfig, BaseConfigWire, BaseSpec, MAX_DRAIN_TIMEOUT_SECS, MIN_DRAIN_TIMEOUT_SECS,
 };

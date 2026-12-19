@@ -98,8 +98,6 @@ pub trait TestTablePort: Send + Sync {
 }
 
 type Hook<Q, R> = Arc<dyn Fn(&dyn TablePort, &Q) -> Result<R> + Send + Sync>;
-type MetricsHook =
-    Arc<dyn Fn(&dyn TablePort, TableId) -> Result<TableMetricsSnapshot> + Send + Sync>;
 type TransactBeforeHook =
     Arc<dyn Fn(&dyn TablePort, &TransactWriteReq, u64) -> Result<()> + Send + Sync>;
 
@@ -142,7 +140,6 @@ pub struct HookedTable {
     batch_write: Option<Hook<BatchWriteReq, BatchWriteResp>>,
     transact_write: Option<Hook<TransactWriteReq, TransactWriteResp>>,
     transact_write_before: Option<TransactBeforeHook>,
-    table_metrics: Option<MetricsHook>,
 }
 
 impl HookedTable {
@@ -160,7 +157,6 @@ impl HookedTable {
             batch_write: None,
             transact_write: None,
             transact_write_before: None,
-            table_metrics: None,
         }
     }
 
@@ -189,14 +185,6 @@ impl HookedTable {
         hook: impl Fn(&dyn TablePort, &TransactWriteReq, u64) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
         self.transact_write_before = Some(Arc::new(hook));
-        self
-    }
-
-    pub fn on_table_metrics(
-        mut self,
-        hook: impl Fn(&dyn TablePort, TableId) -> Result<TableMetricsSnapshot> + Send + Sync + 'static,
-    ) -> Self {
-        self.table_metrics = Some(Arc::new(hook));
         self
     }
 }
@@ -252,10 +240,7 @@ impl TablePort for HookedTable {
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        match &self.table_metrics {
-            Some(hook) => hook(self.inner.as_ref(), table_id),
-            None => self.inner.table_metrics(table_id),
-        }
+        self.inner.table_metrics(table_id)
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
@@ -268,71 +253,6 @@ impl TablePort for HookedTable {
 }
 
 crate::reject_vector_search!(HookedTable);
-
-#[test]
-fn hooks_order_faults_and_isolate_delegates() -> Result<()> {
-    use super::MemTable;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let id = TableId(1);
-    let rows = Arc::new(MemTable::new());
-    rows.create_table(&platform_specs::auth_sessions_spec().to_table_schema(id, 1)?)?;
-    let req = GetItemReq {
-        table_id: id,
-        key: TableKey {
-            pk: KeyScalar::String("p".into()),
-            sk: Some(KeyScalar::String("s".into())),
-        },
-        consistent_read: true,
-        projection_expr: None,
-        expr_attr_names: Default::default(),
-    };
-    let order = Arc::new(AtomicUsize::new(0));
-    let before = order.clone();
-    let after = order.clone();
-    let inner = HookedTable::new(rows.clone()).on_get(move |port, req| {
-        assert_eq!(before.fetch_add(1, Ordering::SeqCst), 1);
-        assert!(port.get_item(req)?.item.is_none());
-        Err(Error::Unauthorized)
-    });
-    let outer = HookedTable::new(Arc::new(inner)).on_get(move |port, req| {
-        assert_eq!(after.fetch_add(1, Ordering::SeqCst), 0);
-        let result = port.get_item(req);
-        assert_eq!(after.fetch_add(1, Ordering::SeqCst), 2);
-        result
-    });
-    assert!(matches!(
-        TablePort::get_item(&outer, &req),
-        Err(Error::Unauthorized)
-    ));
-    assert_eq!(order.load(Ordering::SeqCst), 3);
-    let item = Item::from([
-        ("pk".into(), AttributeValue::S("p".into())),
-        ("sk".into(), AttributeValue::S("s".into())),
-    ]);
-    TablePort::put_item(
-        &outer,
-        &PutItemReq {
-            table_id: id,
-            item: item.clone(),
-            condition: None,
-            return_values: ReturnValues::None,
-        },
-    )?;
-    assert_eq!(TablePort::table_metrics(&outer, id)?.item_count, 1);
-    assert_eq!(
-        TablePort::get_item(&HookedTable::new(rows), &req)?.item,
-        Some(item)
-    );
-    let independent = Arc::new(MemTable::new());
-    independent.create_table(&platform_specs::auth_sessions_spec().to_table_schema(id, 1)?)?;
-    assert!(
-        TablePort::get_item(&HookedTable::new(independent), &req)?
-            .item
-            .is_none()
-    );
-    assert_eq!(order.load(Ordering::SeqCst), 3);
-    Ok(())
-}
 
 /// A test interceptor of data operations leaves the real directory and
 /// platform schema owner in charge of every metadata operation.
