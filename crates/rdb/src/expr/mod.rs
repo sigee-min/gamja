@@ -28,19 +28,27 @@ impl<'a> EvalRow<'a> {
     }
 
     pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
-        resolve_column_index(self.columns, table, col)
-            .and_then(|idx| self.values.get(idx))
-            .cloned()
-            .ok_or_else(|| {
-                RdbError::undefined_column(format!(
-                    "column \"{}\" does not exist",
-                    match table {
-                        Some(t) => format!("{t}.{col}"),
-                        None => col.to_owned(),
-                    }
-                ))
-            })
+        lookup_split(self.columns, self.values, &[], table, col)
     }
+}
+
+fn lookup_split(
+    columns: &[(Option<String>, String)],
+    left: &[RdbValue],
+    right: &[RdbValue],
+    table: Option<&str>,
+    col: &str,
+) -> RdbResult<RdbValue> {
+    resolve_column_index(columns, table, col)
+        .and_then(|i| {
+            left.get(i)
+                .or_else(|| right.get(i.checked_sub(left.len())?))
+        })
+        .cloned()
+        .ok_or_else(|| {
+            let name = table.map_or_else(|| col.to_owned(), |t| format!("{t}.{col}"));
+            RdbError::undefined_column(format!("column \"{name}\" does not exist"))
+        })
 }
 
 pub(crate) fn resolve_column_index(
@@ -71,8 +79,21 @@ pub(crate) type AggEvalFn<'a> =
 
 /// Evaluate `expr` against `row` and `ctx`.
 pub fn eval_expr(expr: &Expr, row: &EvalRow<'_>, ctx: &mut EvalContext<'_>) -> RdbResult<RdbValue> {
+    eval_expr_joined(expr, row.columns, row.values, &[], ctx)
+}
+
+/// Evaluate `expr` against split left/right row slices without materializing a combined row.
+pub(crate) fn eval_expr_joined(
+    expr: &Expr,
+    columns: &[(Option<String>, String)],
+    left: &[RdbValue],
+    right: &[RdbValue],
+    ctx: &mut EvalContext<'_>,
+) -> RdbResult<RdbValue> {
     Evaluator {
-        row,
+        columns,
+        left,
+        right,
         ctx,
         agg: None,
     }
@@ -87,20 +108,24 @@ pub(crate) fn eval_expr_with_agg(
     eval_agg: &mut AggEvalFn<'_>,
 ) -> RdbResult<RdbValue> {
     Evaluator {
-        row,
+        columns: row.columns,
+        left: row.values,
+        right: &[],
         ctx,
         agg: Some(eval_agg),
     }
     .eval(expr)
 }
 
-struct Evaluator<'a, 'row, 'ctx, 'agg> {
-    row: &'a EvalRow<'row>,
+struct Evaluator<'a, 'ctx, 'agg> {
+    columns: &'a [(Option<String>, String)],
+    left: &'a [RdbValue],
+    right: &'a [RdbValue],
     ctx: &'a mut EvalContext<'ctx>,
     agg: Option<&'a mut AggEvalFn<'agg>>,
 }
 
-impl Evaluator<'_, '_, '_, '_> {
+impl Evaluator<'_, '_, '_> {
     fn eval(&mut self, expr: &Expr) -> RdbResult<RdbValue> {
         match expr {
             Expr::Literal(v) => Ok(v.clone()),
@@ -112,7 +137,9 @@ impl Evaluator<'_, '_, '_, '_> {
                 .ok_or_else(|| {
                     RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))
                 }),
-            Expr::Column { table, name } => self.row.lookup(table.as_deref(), name),
+            Expr::Column { table, name } => {
+                lookup_split(self.columns, self.left, self.right, table.as_deref(), name)
+            }
             Expr::Unary { op, expr } => {
                 let v = self.eval(expr)?;
                 if v.is_null() {
