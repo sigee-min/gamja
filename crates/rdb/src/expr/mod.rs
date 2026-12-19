@@ -5,7 +5,7 @@
 pub mod cast;
 pub mod jsonb;
 
-use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
+use crate::sql::ast::{AggCall, BinaryOp, Expr, UnaryOp};
 use cast::{cast_value, compare_values, like_match, to_f64, to_i64, to_vector};
 use contracts::rdb::{
     RdbError, RdbErrorCode, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue,
@@ -66,15 +66,8 @@ pub struct EvalContext<'a> {
     pub outbox: &'a mut Vec<RdbOutboxMessage>,
 }
 
-pub(crate) type AggEvalFn<'a> = dyn FnMut(
-        Option<&str>,
-        &str,
-        &[Expr],
-        bool,
-        bool,
-        &mut EvalContext<'_>,
-    ) -> RdbResult<Option<RdbValue>>
-    + 'a;
+pub(crate) type AggEvalFn<'a> =
+    dyn FnMut(&AggCall, &mut EvalContext<'_>) -> RdbResult<RdbValue> + 'a;
 
 /// Evaluate `expr` against `row` and `ctx`.
 pub fn eval_expr(expr: &Expr, row: &EvalRow<'_>, ctx: &mut EvalContext<'_>) -> RdbResult<RdbValue> {
@@ -242,21 +235,18 @@ impl Evaluator<'_, '_, '_, '_> {
                 "row-value constructors are only supported in comparisons",
             )),
             Expr::Binary { left, op, right } => self.eval_binary(*op, left, right),
-            Expr::Function {
-                schema,
-                name,
-                args,
-                star,
-                distinct,
-            } => {
-                if let Some(hook) = self.agg.as_deref_mut()
-                    && let Some(val) =
-                        hook(schema.as_deref(), name, args, *star, *distinct, self.ctx)?
-                {
-                    return Ok(val);
+            Expr::Aggregate(call) => {
+                if let Some(hook) = self.agg.as_deref_mut() {
+                    return hook(call, self.ctx);
                 }
-                self.eval_function(schema.as_deref(), name, args)
+                Err(RdbError::new(
+                    RdbErrorCode::UndefinedFunction,
+                    format!("function {}() does not exist", call.func().as_str()),
+                ))
             }
+            Expr::Function {
+                schema, name, args, ..
+            } => self.eval_function(schema.as_deref(), name, args),
         }
     }
 

@@ -583,6 +583,7 @@ pub(super) fn default_expr_name(expr: &Expr) -> String {
     match expr {
         Expr::Column { name, .. } => name.clone(),
         Expr::Function { name, .. } => name.clone(),
+        Expr::Aggregate(call) => call.func().as_str().to_owned(),
         _ => "?column?".into(),
     }
 }

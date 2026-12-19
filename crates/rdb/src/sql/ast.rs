@@ -327,6 +327,58 @@ pub enum Expr {
         star: bool,
         distinct: bool,
     },
+    Aggregate(AggCall),
     Array(Vec<Expr>),
     Row(Vec<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFunc {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+impl AggFunc {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "count" => Some(Self::Count),
+            "sum" => Some(Self::Sum),
+            "avg" => Some(Self::Avg),
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Sum => "sum",
+            Self::Avg => "avg",
+            Self::Min => "min",
+            Self::Max => "max",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AggCall {
+    CountStar,
+    Expr {
+        func: AggFunc,
+        expr: Box<Expr>,
+        distinct: bool,
+    },
+}
+
+impl AggCall {
+    pub const fn func(&self) -> AggFunc {
+        match self {
+            Self::CountStar => AggFunc::Count,
+            Self::Expr { func, .. } => *func,
+        }
+    }
 }
