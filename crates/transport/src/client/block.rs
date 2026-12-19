@@ -1,4 +1,4 @@
-use super::{ClientConfig, Connection};
+use super::{ClientConfig, Connection, impl_peer_client};
 use crate::{
     rpc::RpcResponse,
     wire::{self, Encoder, block},
@@ -23,19 +23,7 @@ impl BlockClient {
         Self::connect(Connection::peer(config, None)?)
     }
 
-    pub fn with_tls(
-        config: ClientConfig,
-        server_ca_pem: &[u8],
-        client_certificate_pem: &[u8],
-        client_key_pem: &[u8],
-    ) -> Result<Self> {
-        Self::connect(Connection::peer_tls(
-            config,
-            server_ca_pem,
-            client_certificate_pem,
-            client_key_pem,
-        )?)
-    }
+    impl_peer_client!(BlockClient, tls_via | c | Self::connect(c));
 
     fn connect(connection: Connection) -> Result<Self> {
         let request = Encoder::request(block::LIMIT).finish()?;

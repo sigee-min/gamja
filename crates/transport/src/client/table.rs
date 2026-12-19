@@ -1,7 +1,7 @@
 //! Binary `:7000` client for `TablePort`, `VectorSearchPort`, `StreamConsumerPort`,
 //! `PartitionDirectoryPort`, and `TableSplitPort` (`/v1/table/*`).
 
-use super::{ClientConfig, Connection};
+use super::{ClientConfig, Connection, impl_peer_client};
 use crate::{server::TableSplitPort, wire::table as table_wire};
 use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::kv_branch::{Binding, KvBranchPort, Operation, Read, Selector};
@@ -36,19 +36,10 @@ impl TableClient {
         crate::BranchTableClient::from_connection(self.connection.clone()).call(req)
     }
 
-    pub fn with_config(config: ClientConfig) -> Result<Self> {
-        Self::with_tls_config(config, None)
-    }
+    impl_peer_client!(TableClient, config_only);
 
     pub fn platform_with_config(config: ClientConfig) -> Result<Self> {
         Ok(Self::with_config(config)?.with_platform())
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        tls: Option<pki::tls::ClientTlsConfig>,
-    ) -> Result<Self> {
-        Ok(Self::from_connection(Connection::peer(config, tls)?))
     }
 
     pub(crate) fn from_connection(connection: Connection) -> Self {

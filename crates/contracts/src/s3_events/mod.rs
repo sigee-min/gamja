@@ -130,7 +130,7 @@ pub fn with_publication_kind<T>(kind: Option<ObjectCreatedKind>, f: impl FnOnce(
 }
 
 /// The bucket owner verified at publication, with the generation used by notification rules.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum S3EventOwner {
     #[default]
     Unverified,

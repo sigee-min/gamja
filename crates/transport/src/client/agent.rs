@@ -1,6 +1,6 @@
 //! Remote `contracts::agent::AgentAdmin` client over `/v1/agent/{status,telemetry,admin}`.
 
-use super::{AgentPool, ClientConfig, Connection, Target};
+use super::{ClientConfig, Connection, Target, impl_peer_client};
 use crate::server::agent::{PATH_ADMIN, PATH_STATUS, PATH_TELEMETRY, for_each_agent_op};
 use contracts::agent::AgentAdmin;
 use model::Result;
@@ -11,47 +11,8 @@ pub struct AgentClient {
 }
 
 impl AgentClient {
-    pub fn with_config(config: ClientConfig) -> Result<Self> {
-        Self::with_tls_config(config, None)
-    }
-
-    pub fn with_tls(
-        config: ClientConfig,
-        server_ca_pem: &[u8],
-        client_certificate_pem: &[u8],
-        client_key_pem: &[u8],
-    ) -> Result<Self> {
-        Ok(Self::from_connection(Connection::peer_tls(
-            config,
-            server_ca_pem,
-            client_certificate_pem,
-            client_key_pem,
-        )?))
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        tls: Option<pki::tls::ClientTlsConfig>,
-    ) -> Result<Self> {
-        Ok(Self::from_connection(Connection::peer(config, tls)?))
-    }
-
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self {
-            target: Target::Direct(connection),
-        }
-    }
-
-    pub(crate) fn from_pool(pool: AgentPool) -> Self {
-        Self {
-            target: Target::Pooled(pool),
-        }
-    }
-
-    /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
-    pub fn shares_connection(&self, other: &Self) -> bool {
-        self.target.shares_connection(&other.target)
-    }
+    impl_peer_client!(AgentClient, target);
+    impl_peer_client!(AgentClient, tls_via | c | Ok(Self::from_connection(c)));
 }
 
 macro_rules! impl_agent_client_one {

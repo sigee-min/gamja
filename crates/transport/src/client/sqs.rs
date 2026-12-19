@@ -1,6 +1,6 @@
 //! Binary `:7000` `/v1/sqs/*` keep-alive RPC client over `Connection` / `DirectPeerPool` / `AgentPool`.
 
-use super::{ClientConfig, Connection, Target, shard_key};
+use super::{ClientConfig, Connection, Target, impl_peer_client, shard_key};
 use contracts::sqs::{
     ChangeMessageVisibilityReq, ExecutionAdmission, ListQueuesReq, ListQueuesResp,
     MAX_SQS_WIRE_FRAME_BYTES, QueueAuthzInfo, SqsError, SqsFuture, SqsOperation, SqsPort,
@@ -8,7 +8,6 @@ use contracts::sqs::{
     parse_queue_arn, parse_queue_url_parts,
 };
 use model::Result;
-use pki::tls::ClientTlsConfig;
 
 /// Keep-alive `:7000` `/v1/sqs/*` RPC client implementing [`SqsPort`].
 #[derive(Clone)]
@@ -17,39 +16,13 @@ pub struct SqsRpcClient {
 }
 
 impl SqsRpcClient {
-    pub fn with_config(config: ClientConfig) -> Result<Self> {
-        Self::with_tls_config(config, None)
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        tls: Option<ClientTlsConfig>,
-    ) -> Result<Self> {
-        Ok(Self::from_connection(Connection::peer(config, tls)?))
-    }
-
-    pub(crate) fn from_connection(connection: Connection) -> Self {
-        Self {
-            target: Target::Direct(connection),
-        }
-    }
-
-    pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
-        Self {
-            target: Target::Pooled(pool),
-        }
-    }
+    impl_peer_client!(SqsRpcClient, target);
 
     fn connection_for_request(&self, req: &SqsRpcRequest) -> Result<Connection> {
         match sqs_shard_key(req) {
             Some(key) => self.target.for_key(&key),
             None => self.target.primary(),
         }
-    }
-
-    /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
-    pub fn shares_connection(&self, other: &Self) -> bool {
-        self.target.shares_connection(&other.target)
     }
 
     async fn call_on(

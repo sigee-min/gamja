@@ -169,11 +169,8 @@ impl PreparedBatch {
 
     fn cut_guard(&self) -> Option<StackCutProof> {
         // Guarded cuts are admitted as singletons during preparation.
-        if self.survivors.is_empty() {
-            return None;
-        }
-        match &self.survivors[0].payload {
-            PreparedPayload::TableKv { cut_guard, .. } => *cut_guard,
+        match self.survivors.iter().next().map(|s| &s.payload) {
+            Some(PreparedPayload::TableKv { cut_guard, .. }) => *cut_guard,
             _ => None,
         }
     }
@@ -224,25 +221,14 @@ impl Runtime {
         let mut replies: [Option<Reply>; MAX_BATCH] = std::array::from_fn(|_| None);
         let mut fallback_cow = [false; MAX_BATCH];
         let result = catch_unwind(AssertUnwindSafe(|| {
-            executor.dispatch_batch(wait, |work| {
-                self.execute_work(work, &mut replies, &mut fallback_cow)
+            executor.dispatch_batch(wait, |work| match work {
+                Work::Barrier(receipt, job) => self.dispatch_barrier(receipt, job, &mut replies),
+                Work::Mutations(items, publication) => {
+                    self.dispatch_mutations(items, publication, &mut replies, &mut fallback_cow)
+                }
             })
         }));
         self.finish_dispatch(result, &mut replies, &fallback_cow)
-    }
-
-    fn execute_work(
-        &self,
-        work: Work<'_, Job>,
-        replies: &mut [Option<Reply>; MAX_BATCH],
-        fallback_cow: &mut [bool; MAX_BATCH],
-    ) -> BatchOutcomes<Outcome> {
-        match work {
-            Work::Barrier(receipt, job) => self.dispatch_barrier(receipt, job, replies),
-            Work::Mutations(items, publication) => {
-                self.dispatch_mutations(items, publication, replies, fallback_cow)
-            }
-        }
     }
 
     fn dispatch_barrier(
@@ -304,7 +290,15 @@ impl Runtime {
     ) -> BatchOutcomes<Outcome> {
         let active_quorum = match self.acquire_batch_quorum(&publication) {
             Ok(quorum) => quorum,
-            Err(error) => return fail_all_mutations(items, replies, &error),
+            Err(error) => {
+                let mut outcomes = BatchOutcomes::new();
+                for (idx, (receipt, job)) in items.into_iter().enumerate() {
+                    replies[idx] = Some(job.reply);
+                    drop(job.queued);
+                    outcomes.push((receipt, Err(error.duplicate())));
+                }
+                return outcomes;
+            }
         };
         let mut prepared = self.prepare_mutations(items, &publication, replies, fallback_cow);
         self.commit_and_project_mutations(&mut prepared, publication, active_quorum);
@@ -749,29 +743,14 @@ impl Runtime {
     }
 }
 
-fn fail_all_mutations(
-    items: BatchItems<(Receipt, Job)>,
-    replies: &mut [Option<Reply>; MAX_BATCH],
-    error: &Error,
-) -> BatchOutcomes<Outcome> {
-    let mut batch_outcomes = BatchOutcomes::new();
-    for (idx, (receipt, job)) in items.into_iter().enumerate() {
-        replies[idx] = Some(job.reply);
-        drop(job.queued);
-        batch_outcomes.push((receipt, Err(error.duplicate())));
-    }
-    batch_outcomes
-}
-
 fn replicated_payload_bytes(records: &[BatchRecord<'_>]) -> usize {
-    let mut payload_bytes = 0usize;
-    for rec in records {
-        payload_bytes = payload_bytes.saturating_add(rec.descriptor.len());
-        for frame in rec.frames {
-            payload_bytes = payload_bytes.saturating_add(frame.len());
-        }
-    }
-    payload_bytes
+    records.iter().fold(0usize, |acc, rec| {
+        rec.frames
+            .iter()
+            .fold(acc.saturating_add(rec.descriptor.len()), |n, f| {
+                n.saturating_add(f.len())
+            })
+    })
 }
 
 fn build_wire_payloads(

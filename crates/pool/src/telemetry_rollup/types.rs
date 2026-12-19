@@ -1,9 +1,7 @@
+use contracts::binary_serde::{LenWidth, WireConfig, decode_sealed, encode_sealed};
 use model::{
     Error, Result,
-    binary::{
-        BinaryReader, BinaryWriter, Decode, Encode, Endian, Magic, decode_sealed_frame,
-        encode_sealed_frame,
-    },
+    binary::{Endian, Magic},
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +29,22 @@ const ROLLUP_BUCKET_MAGIC: &[u8; 4] = &Magic::PoolTelemetryRollupBucket.as_4();
 const ROLLUP_BUCKET_VERSION: u16 = 2;
 const RING_ENVELOPE_MAGIC: &[u8; 4] = &Magic::PoolTelemetryRingEnvelope.as_4();
 const RING_ENVELOPE_VERSION: u16 = 2;
-const MAX_ROLLUP_RECORD_BYTES: usize = 4096;
+const ROLLUP_WIRE: WireConfig = WireConfig {
+    endian: Endian::Little,
+    str_len: LenWidth::U16,
+    seq_len: LenWidth::U16,
+    max_str_bytes: MAX_METRIC_NAME_BYTES,
+    max_bytes: MAX_METRIC_NAME_BYTES,
+    max_seq_len: 0,
+    max_depth: 4,
+    reject_non_finite_floats: false,
+    label: "rollup bucket record",
+};
+
+const RING_ENV_WIRE: WireConfig = WireConfig {
+    label: "ring rollup envelope",
+    ..ROLLUP_WIRE
+};
 
 /// Resolution tier for `_gamja_ops` telemetry rollups under `b"\x82ops/"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -68,22 +81,7 @@ impl RollupResolution {
     }
 
     pub(super) const fn to_wire_tag(self) -> u8 {
-        match self {
-            Self::OneMinute => 0,
-            Self::FiveMinutes => 1,
-            Self::OneHour => 2,
-        }
-    }
-
-    pub(super) fn from_wire_tag(tag: u8) -> Result<Self> {
-        match tag {
-            0 => Ok(Self::OneMinute),
-            1 => Ok(Self::FiveMinutes),
-            2 => Ok(Self::OneHour),
-            _ => Err(Error::Corruption(
-                "corrupt rollup bucket: invalid resolution tag".into(),
-            )),
-        }
+        self as u8
     }
 }
 
@@ -187,60 +185,13 @@ impl RollupBucket {
         }
         Ok(())
     }
-}
-
-impl Encode for RollupBucket {
-    fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
-        self.validate_observation_timestamp()?;
-        w.write_str_u16(
-            &self.metric,
-            MAX_METRIC_NAME_BYTES,
-            "rollup metric",
-            Endian::Little,
-        )?;
-        w.write_u8(self.resolution.to_wire_tag());
-        w.write_u64_le(self.bucket_start_ms);
-        w.write_u64_le(self.count);
-        w.write_u64_le(self.sum);
-        w.write_u64_le(self.min);
-        w.write_u64_le(self.max);
-        w.write_u64_le(self.last);
-        w.write_u64_le(self.last_observed_at_ms);
-        Ok(())
-    }
-}
-
-impl Decode for RollupBucket {
-    fn decode(r: &mut BinaryReader<'_>) -> Result<Self> {
-        let metric = r
-            .read_str_u16(MAX_METRIC_NAME_BYTES, "rollup metric", Endian::Little)?
-            .to_owned();
-        if metric.is_empty() || metric.contains('\0') {
+    fn validate_decoded(&self) -> Result<()> {
+        if self.metric.is_empty() || self.metric.contains('\0') {
             return Err(Error::Corruption(
                 "corrupt rollup bucket: invalid metric name".into(),
             ));
         }
-        let resolution = RollupResolution::from_wire_tag(r.read_u8()?)?;
-        let bucket_start_ms = r.read_u64_le()?;
-        let count = r.read_u64_le()?;
-        let sum = r.read_u64_le()?;
-        let min = r.read_u64_le()?;
-        let max = r.read_u64_le()?;
-        let last = r.read_u64_le()?;
-        let last_observed_at_ms = r.read_u64_le()?;
-        let bucket = Self {
-            metric,
-            resolution,
-            bucket_start_ms,
-            count,
-            sum,
-            min,
-            max,
-            last,
-            last_observed_at_ms,
-        };
-        bucket.validate_observation_timestamp()?;
-        Ok(bucket)
+        self.validate_observation_timestamp()
     }
 }
 
@@ -271,25 +222,10 @@ pub struct DownsampleReport {
     pub corrupt_ring_envelopes: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RingRollupEnvelope {
     pub(super) kind: u8,
     pub(super) bucket: RollupBucket,
-}
-
-impl Encode for RingRollupEnvelope {
-    fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
-        w.write_u8(self.kind);
-        self.bucket.encode(w)
-    }
-}
-
-impl Decode for RingRollupEnvelope {
-    fn decode(r: &mut BinaryReader<'_>) -> Result<Self> {
-        let kind = r.read_u8()?;
-        let bucket = RollupBucket::decode(r)?;
-        Ok(Self { kind, bucket })
-    }
 }
 
 pub(super) fn encode_prefixed_key(prefix: &[u8], bucket_start_ms: u64, metric: &str) -> Vec<u8> {
@@ -331,53 +267,57 @@ pub fn decode_rollup_key(resolution: RollupResolution, key: &[u8]) -> Option<(u6
 }
 
 pub(super) fn encode_bucket(bucket: &RollupBucket) -> Result<Vec<u8>> {
-    encode_sealed_frame(
+    bucket.validate_observation_timestamp()?;
+    encode_sealed(
         ROLLUP_BUCKET_MAGIC,
         ROLLUP_BUCKET_VERSION,
-        Endian::Little,
         BUCKET_FIXED_BODY_BYTES + bucket.metric.len(),
         bucket,
+        ROLLUP_WIRE,
     )
 }
 
 pub(super) fn decode_bucket(bytes: &[u8]) -> Result<RollupBucket> {
-    if bytes.len() > MAX_ROLLUP_RECORD_BYTES {
+    if bytes.len() > 4096 {
         return Err(Error::Corruption(
             "corrupt rollup bucket record: exceeds bound".into(),
         ));
     }
-    decode_sealed_frame(
+    let bucket: RollupBucket = decode_sealed(
         bytes,
         ROLLUP_BUCKET_MAGIC,
         ROLLUP_BUCKET_VERSION,
-        Endian::Little,
-        "rollup bucket record",
-    )
+        ROLLUP_WIRE,
+    )?;
+    bucket.validate_decoded()?;
+    Ok(bucket)
 }
 
 pub(super) fn encode_ring_envelope(env: &RingRollupEnvelope) -> Result<Vec<u8>> {
-    encode_sealed_frame(
+    env.bucket.validate_observation_timestamp()?;
+    encode_sealed(
         RING_ENVELOPE_MAGIC,
         RING_ENVELOPE_VERSION,
-        Endian::Little,
         60 + env.bucket.metric.len(),
         env,
+        RING_ENV_WIRE,
     )
 }
 
 pub(super) fn decode_ring_envelope(bytes: &[u8]) -> Result<RingRollupEnvelope> {
-    if bytes.len() > MAX_ROLLUP_RECORD_BYTES {
+    if bytes.len() > 4096 {
         return Err(Error::Corruption(
             "corrupt ring rollup envelope: exceeds bound".into(),
         ));
     }
-    decode_sealed_frame(
+    let env: RingRollupEnvelope = decode_sealed(
         bytes,
         RING_ENVELOPE_MAGIC,
         RING_ENVELOPE_VERSION,
-        Endian::Little,
-        "ring rollup envelope",
-    )
+        RING_ENV_WIRE,
+    )?;
+    env.bucket.validate_decoded()?;
+    Ok(env)
 }
 
 pub(super) fn is_expired(resolution: RollupResolution, bucket_start_ms: u64, now_ms: u64) -> bool {

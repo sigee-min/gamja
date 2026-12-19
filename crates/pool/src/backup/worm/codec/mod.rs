@@ -14,8 +14,16 @@ pub(super) use encode::{
     encode_worm_objects, resolve_worm_lock_replay, sort_and_validate_objects,
 };
 
-use contracts::slab::ExtentPtr;
-use model::{PreparedReceipt, binary::Magic};
+use contracts::{
+    binary_serde::{LenWidth, WireConfig},
+    security_shield::MAX_SHIELD_TEXT_BYTES,
+    slab::ExtentPtr,
+};
+use model::{
+    PreparedReceipt,
+    binary::{Endian, Magic},
+};
+use serde::{Deserialize, Serialize};
 
 pub(super) const WORM_LOCK_MAGIC: &[u8; 4] = &Magic::PoolWormLock.as_4();
 pub(super) const WORM_LOCK_VERSION: u16 = 1;
@@ -27,11 +35,36 @@ pub(super) const WORM_OBJ_VERSION: u16 = 2;
 const MAX_WORM_LOCK_BYTES: usize = 16 * 1024;
 const MAX_WORM_SNAP_HEADER_BYTES: usize = 4 * 1024;
 const MAX_WORM_OBJ_ENTRY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_WORM_BRANCH_ID_BYTES: usize = 256;
 const MAX_WORM_OBJECT_KEY_BYTES: usize = 4096;
 pub(super) const MAX_INLINE_WORM_EXTENTS: usize = 16_384;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) const WORM_LOCK_WIRE: WireConfig = WireConfig {
+    endian: Endian::Little,
+    str_len: LenWidth::U16,
+    seq_len: LenWidth::U16,
+    max_str_bytes: MAX_SHIELD_TEXT_BYTES,
+    max_bytes: MAX_SHIELD_TEXT_BYTES,
+    max_seq_len: 0,
+    max_depth: 4,
+    reject_non_finite_floats: false,
+    label: "WORM lock record",
+};
+
+pub(super) const WORM_SNAP_WIRE: WireConfig = WireConfig {
+    label: "WORM snapshot manifest header",
+    ..WORM_LOCK_WIRE
+};
+
+pub(super) const WORM_OBJ_WIRE: WireConfig = WireConfig {
+    seq_len: LenWidth::U32,
+    max_str_bytes: MAX_WORM_OBJECT_KEY_BYTES,
+    max_bytes: model::MAX_META_BYTES,
+    max_seq_len: MAX_INLINE_WORM_EXTENTS,
+    label: "WORM object entry",
+    ..WORM_LOCK_WIRE
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct WormSnapshotHeader {
     pub(super) lock_id: String,
     pub(super) snapshot_id: String,

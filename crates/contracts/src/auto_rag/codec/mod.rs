@@ -28,12 +28,9 @@ pub use stats::{AUTO_RAG_STATS_MAGIC, decode_stats, encode_stats};
 
 use crate::{
     auto_rag::MAX_AUTO_RAG_OBJECT_BYTES,
-    binary_serde::{LenWidth, WireConfig, WireInput, decode_exact, encode_into},
+    binary_serde::{LenWidth, WireConfig},
 };
-use model::{
-    Error, Result,
-    binary::{Endian, open_sealed_frame, seal_versioned_frame, seal_versioned_frame_with_prefix},
-};
+use model::{Error, Result, binary::Endian};
 use serde::{Deserialize, Serialize};
 
 const CODEC_VERSION: u16 = 1;
@@ -100,9 +97,7 @@ pub(super) fn encode_sealed<T: Serialize>(
     hint: usize,
     value: &T,
 ) -> Result<Vec<u8>> {
-    seal_versioned_frame(magic, version, ENDIAN, hint, |w| {
-        encode_into(w.as_mut_vec(), value, AUTO_RAG_WIRE_CONFIG)
-    })
+    crate::binary_serde::encode_sealed(magic, version, hint, value, AUTO_RAG_WIRE_CONFIG)
 }
 
 pub(super) fn encode_sealed_with_prefix<T: Serialize>(
@@ -112,9 +107,14 @@ pub(super) fn encode_sealed_with_prefix<T: Serialize>(
     hint: usize,
     value: &T,
 ) -> Result<Vec<u8>> {
-    seal_versioned_frame_with_prefix(prefix, magic, version, ENDIAN, hint, |w| {
-        encode_into(w.as_mut_vec(), value, AUTO_RAG_WIRE_CONFIG)
-    })
+    crate::binary_serde::encode_sealed_with_prefix(
+        prefix,
+        magic,
+        version,
+        hint,
+        value,
+        AUTO_RAG_WIRE_CONFIG,
+    )
 }
 
 pub(super) fn decode_sealed<'a, T: Deserialize<'a>>(
@@ -123,9 +123,13 @@ pub(super) fn decode_sealed<'a, T: Deserialize<'a>>(
     version: u16,
     label: &'static str,
 ) -> Result<T> {
-    let reader = open_sealed_frame(bytes, magic, version, ENDIAN, label)?;
-    decode_exact(
-        WireInput::from_slice(reader.remaining()),
-        AUTO_RAG_WIRE_CONFIG,
+    crate::binary_serde::decode_sealed(
+        bytes,
+        magic,
+        version,
+        WireConfig {
+            label,
+            ..AUTO_RAG_WIRE_CONFIG
+        },
     )
 }

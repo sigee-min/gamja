@@ -1,12 +1,11 @@
 //! Direct `1-hop` keep-alive RPC client for immutable `SlabFabric` shard reads and appends.
 
-use super::{ClientConfig, Connection};
+use super::{ClientConfig, Connection, impl_peer_client};
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian},
 };
-use pki::ClientTlsConfig;
 
 use crate::wire::{
     MAX_MESSAGE as MAX_BATCH_RPC_BYTES, MAX_SLAB_HEADER_BYTES as MAX_HEADER_BYTES,
@@ -39,16 +38,7 @@ pub struct SlabClient {
 }
 
 impl SlabClient {
-    pub fn with_config(config: ClientConfig) -> Result<Self> {
-        Self::with_tls_config(config, None)
-    }
-
-    pub(crate) fn with_tls_config(
-        config: ClientConfig,
-        tls: Option<ClientTlsConfig>,
-    ) -> Result<Self> {
-        Ok(Self::from_connection(Connection::peer(config, tls)?))
-    }
+    impl_peer_client!(SlabClient, config_only);
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self { connection }

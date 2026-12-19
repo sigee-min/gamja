@@ -584,3 +584,51 @@ impl Read for HashingInput<'_> {
         Ok(n)
     }
 }
+
+macro_rules! impl_peer_client {
+    ($ty:ident, config_only) => {
+        pub fn with_config(config: ClientConfig) -> Result<Self> {
+            Self::with_tls_config(config, None)
+        }
+        pub(crate) fn with_tls_config(
+            config: ClientConfig,
+            tls: Option<pki::tls::ClientTlsConfig>,
+        ) -> Result<Self> {
+            Ok(Self::from_connection(Connection::peer(config, tls)?))
+        }
+    };
+    ($ty:ident, target) => {
+        impl_peer_client!($ty, config_only);
+        pub(crate) fn from_connection(connection: Connection) -> Self {
+            Self {
+                target: Target::Direct(connection),
+            }
+        }
+        pub(crate) fn from_pool(pool: crate::AgentPool) -> Self {
+            Self {
+                target: Target::Pooled(pool),
+            }
+        }
+        /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
+        pub fn shares_connection(&self, other: &Self) -> bool {
+            self.target.shares_connection(&other.target)
+        }
+    };
+    ($ty:ident, tls_via |$c:ident| $body:expr) => {
+        pub fn with_tls(
+            config: ClientConfig,
+            server_ca_pem: &[u8],
+            client_certificate_pem: &[u8],
+            client_key_pem: &[u8],
+        ) -> Result<Self> {
+            let $c = Connection::peer_tls(
+                config,
+                server_ca_pem,
+                client_certificate_pem,
+                client_key_pem,
+            )?;
+            $body
+        }
+    };
+}
+pub(super) use impl_peer_client;

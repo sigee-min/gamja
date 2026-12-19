@@ -5,19 +5,31 @@ use super::{
     ObjectCreatedKind, ObjectRemovedKind, S3EventOwner, S3EventPublicationSource, S3ObjectEvent,
     S3ObjectEventKind,
 };
+use crate::binary_serde::{LenWidth, WireConfig, decode_sealed, encode_sealed};
 use model::{
     DatasetId, Error, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{BinaryReader, BinaryWriter, Endian, Magic},
 };
 
 const CODEC_VERSION: u16 = 3;
-const LABEL: &str = "S3ObjectEvent";
 const MAX_BUCKET_BYTES: usize = 256;
 const MAX_KEY_BYTES: usize = 4096;
 const MAX_VERSION_ID_BYTES: usize = 256;
 const MAX_ETAG_BYTES: usize = 256;
 pub const MAX_CONTENT_TYPE_BYTES: usize = 1024;
 const MAX_PRINCIPAL_BYTES: usize = 512;
+
+const S3_EVENT_WIRE: WireConfig = WireConfig {
+    endian: Endian::Big,
+    str_len: LenWidth::U16,
+    seq_len: LenWidth::U16,
+    max_str_bytes: MAX_KEY_BYTES,
+    max_bytes: MAX_KEY_BYTES,
+    max_seq_len: 0,
+    max_depth: 4,
+    reject_non_finite_floats: false,
+    label: "S3ObjectEvent",
+};
 
 pub const MAX_SOURCE_BYTES: usize =
     4 + MAX_BUCKET_BYTES + crate::shield::MAX_CALLER_PRINCIPAL_BYTES + MAX_ENCODED_OWNER_BYTES;
@@ -78,36 +90,6 @@ pub(super) fn tag_to_event_kind(tag: u8) -> Result<S3ObjectEventKind> {
     }
 }
 
-fn write_opt_str(
-    w: &mut BinaryWriter,
-    value: Option<&str>,
-    max_len: usize,
-    field: &'static str,
-) -> Result<()> {
-    match value {
-        None => w.write_u8(0),
-        Some(s) => {
-            w.write_u8(1);
-            w.write_str_u16(s, max_len, field, Endian::Big)?;
-        }
-    }
-    Ok(())
-}
-
-fn read_opt_str(
-    r: &mut BinaryReader<'_>,
-    max_len: usize,
-    field: &'static str,
-) -> Result<Option<String>> {
-    match r.read_u8()? {
-        0 => Ok(None),
-        1 => Ok(Some(
-            r.read_str_u16(max_len, field, Endian::Big)?.to_owned(),
-        )),
-        _ => Err(Error::corruption("invalid S3ObjectEvent option tag")),
-    }
-}
-
 /// Encode the event owner in durable event and approval records.
 pub fn write_owner(w: &mut BinaryWriter, owner: &S3EventOwner) -> Result<()> {
     match owner {
@@ -156,95 +138,108 @@ pub fn read_owner(r: &mut BinaryReader<'_>) -> Result<S3EventOwner> {
 
 pub const MAX_ENCODED_OWNER_BYTES: usize = 5 + MAX_PRINCIPAL_BYTES + MAX_BUCKET_BYTES;
 
+fn check_event_bounds(e: &S3ObjectEvent, decode: bool) -> Result<()> {
+    let err = |msg: &'static str| {
+        if decode {
+            Error::corruption(msg)
+        } else {
+            Error::InvalidArgument(msg.into())
+        }
+    };
+    if e.bucket.is_empty()
+        || e.bucket.len() > MAX_BUCKET_BYTES
+        || e.key.is_empty()
+        || e.key.len() > MAX_KEY_BYTES
+        || e.version_id
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_VERSION_ID_BYTES)
+        || e.etag.as_deref().is_some_and(|s| s.len() > MAX_ETAG_BYTES)
+        || e.content_type
+            .as_deref()
+            .is_some_and(|s| s.len() > MAX_CONTENT_TYPE_BYTES)
+        || e.principal.len() > MAX_PRINCIPAL_BYTES
+    {
+        return Err(err("invalid S3ObjectEvent field"));
+    }
+    if let S3EventOwner::Verified {
+        namespace,
+        bucket_generation,
+    } = &e.owner
+    {
+        if namespace.len() > MAX_PRINCIPAL_BYTES || bucket_generation.len() > MAX_BUCKET_BYTES {
+            return Err(err("S3ObjectEvent owner field exceeds bound"));
+        }
+        crate::authz::validate_namespace(namespace).map_err(|e| {
+            if decode {
+                Error::corruption("invalid event owner namespace")
+            } else {
+                e
+            }
+        })?;
+    }
+    Ok(())
+}
+
 /// Encode [`S3ObjectEvent`] into a BLAKE3-sealed `GJS3EV01` binary frame.
-pub fn encode_s3_object_event(event: &S3ObjectEvent) -> Result<Vec<u8>> {
-    if event.bucket.is_empty() || event.bucket.len() > MAX_BUCKET_BYTES {
-        return Err(Error::InvalidArgument(
-            "invalid S3ObjectEvent bucket".into(),
-        ));
-    }
-    if event.key.is_empty() || event.key.len() > MAX_KEY_BYTES {
-        return Err(Error::InvalidArgument("invalid S3ObjectEvent key".into()));
-    }
-    let hint = 64 + event.bucket.len() + event.key.len() + event.principal.len();
-    seal_versioned_frame(
+pub fn encode_s3_object_event(e: &S3ObjectEvent) -> Result<Vec<u8>> {
+    check_event_bounds(e, false)?;
+    encode_sealed(
         Magic::S3ObjectEvent.as_bytes(),
         CODEC_VERSION,
-        Endian::Big,
-        hint,
-        |w| {
-            w.write_u64(event.seq, Endian::Big);
-            w.write_u64(event.dataset.0, Endian::Big);
-            w.write_str_u16(&event.bucket, MAX_BUCKET_BYTES, "bucket", Endian::Big)?;
-            w.write_str_u16(&event.key, MAX_KEY_BYTES, "key", Endian::Big)?;
-            write_opt_str(
-                w,
-                event.version_id.as_deref(),
-                MAX_VERSION_ID_BYTES,
-                "version_id",
-            )?;
-            write_opt_str(w, event.etag.as_deref(), MAX_ETAG_BYTES, "etag")?;
-            write_opt_str(
-                w,
-                event.content_type.as_deref(),
-                MAX_CONTENT_TYPE_BYTES,
-                "content_type",
-            )?;
-            w.write_u64(event.size, Endian::Big);
-            w.write_u8(event_kind_to_tag(event.event));
-            w.write_str_u16(
-                &event.principal,
-                MAX_PRINCIPAL_BYTES,
-                "principal",
-                Endian::Big,
-            )?;
-            w.write_u64(event.at_ms, Endian::Big);
-            write_owner(w, &event.owner)?;
-            Ok(())
-        },
+        64 + e.bucket.len() + e.key.len() + e.principal.len(),
+        &(
+            e.seq,
+            e.dataset.0,
+            &e.bucket,
+            &e.key,
+            &e.version_id,
+            &e.etag,
+            &e.content_type,
+            e.size,
+            event_kind_to_tag(e.event),
+            &e.principal,
+            e.at_ms,
+            &e.owner,
+        ),
+        S3_EVENT_WIRE,
     )
 }
 
 /// Decode a BLAKE3-sealed `GJS3EV01` binary frame into an [`S3ObjectEvent`].
 pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
-    let mut r = open_sealed_frame(
-        raw,
-        Magic::S3ObjectEvent.as_bytes(),
-        CODEC_VERSION,
-        Endian::Big,
-        LABEL,
-    )?;
-    let seq = r.read_u64(Endian::Big)?;
-    let dataset = DatasetId(r.read_u64(Endian::Big)?);
-    let bucket = r.read_str_u16(MAX_BUCKET_BYTES, "bucket", Endian::Big)?;
-    if bucket.is_empty() {
-        return Err(Error::corruption("empty S3ObjectEvent bucket"));
-    }
-    let key = r.read_str_u16(MAX_KEY_BYTES, "key", Endian::Big)?;
-    if key.is_empty() {
-        return Err(Error::corruption("empty S3ObjectEvent key"));
-    }
-    let version_id = read_opt_str(&mut r, MAX_VERSION_ID_BYTES, "version_id")?;
-    let etag = read_opt_str(&mut r, MAX_ETAG_BYTES, "etag")?;
-    let content_type = read_opt_str(&mut r, MAX_CONTENT_TYPE_BYTES, "content_type")?;
-    let size = r.read_u64(Endian::Big)?;
-    let event = tag_to_event_kind(r.read_u8()?)?;
-    let principal = r.read_str_u16(MAX_PRINCIPAL_BYTES, "principal", Endian::Big)?;
-    let at_ms = r.read_u64(Endian::Big)?;
-    let owner = read_owner(&mut r)?;
-    r.finish()?;
-    Ok(S3ObjectEvent {
+    let (
         seq,
         dataset,
-        bucket: bucket.to_owned(),
-        key: key.to_owned(),
+        bucket,
+        key,
         version_id,
         etag,
         content_type,
         size,
-        event,
-        principal: principal.to_owned(),
+        tag,
+        principal,
+        at_ms,
+        owner,
+    ) = decode_sealed(
+        raw,
+        Magic::S3ObjectEvent.as_bytes(),
+        CODEC_VERSION,
+        S3_EVENT_WIRE,
+    )?;
+    let event = S3ObjectEvent {
+        seq,
+        dataset: DatasetId(dataset),
+        bucket,
+        key,
+        version_id,
+        etag,
+        content_type,
+        size,
+        event: tag_to_event_kind(tag)?,
+        principal,
         owner,
         at_ms,
-    })
+    };
+    check_event_bounds(&event, true)?;
+    Ok(event)
 }

@@ -3,12 +3,16 @@
 //! The durable batch number, unlike the row count, is identical across replicas.
 use super::{Runtime, table_kv};
 use crate::{BlobPurgeBatch, Pool};
-use contracts::storage::{KvBatchOp, encode_tkv1_ops};
+use contracts::{
+    binary_serde::{LenWidth, WireConfig, decode_exact, encode_into},
+    storage::{KvBatchOp, encode_tkv1_ops},
+};
 use filesystem::metadata::MetadataStore;
 use model::{
     DatasetId, Error, Result,
-    binary::{BinaryReader, BinaryWriter, seal_blake3_frame, verify_blake3_frame},
+    binary::{Endian, seal_blake3_frame, verify_blake3_frame},
 };
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use volume::journal::approval::ProjectionOrigin;
 
@@ -33,7 +37,7 @@ fn command_key(ds: DatasetId) -> Vec<u8> {
     [PREFIX, &ds.0.to_be_bytes()].concat()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 enum Stage {
     Outbox,
@@ -43,7 +47,7 @@ enum Stage {
     Finish,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Cursor {
     shard: u32,
     sequence: u64,
@@ -51,38 +55,30 @@ struct Cursor {
     deleted: u8,
 }
 
+const CURSOR_WIRE: WireConfig = WireConfig {
+    endian: Endian::Big,
+    str_len: LenWidth::U16,
+    seq_len: LenWidth::U16,
+    max_str_bytes: 0,
+    max_bytes: 0,
+    max_seq_len: 0,
+    max_depth: 2,
+    reject_non_finite_floats: false,
+    label: "dataset purge cursor",
+};
+
 impl Cursor {
     fn encode(self, key: &[u8]) -> Vec<u8> {
-        let mut w = BinaryWriter::with_capacity(14);
-        w.write_u32_be(self.shard);
-        w.write_u64_be(self.sequence);
-        w.write_u8(self.stage as u8);
-        w.write_u8(self.deleted);
-        seal_blake3_frame(key, w.as_bytes())
+        let mut buf = Vec::with_capacity(14);
+        let _ = encode_into(&mut buf, &self, CURSOR_WIRE);
+        seal_blake3_frame(key, &buf)
     }
     fn decode(key: &[u8], value: &[u8]) -> Result<Self> {
-        let mut r = BinaryReader::new(verify_blake3_frame(value, key, 14)?, "dataset purge cursor");
-        let shard = r.read_u32_be()?;
-        let sequence = r.read_u64_be()?;
-        let stage = match r.read_u8()? {
-            0 => Stage::Outbox,
-            1 => Stage::Metadata,
-            2 => Stage::Filesystem,
-            3 => Stage::Blobs,
-            4 => Stage::Finish,
-            _ => return Err(Error::corruption("unknown purge stage")),
-        };
-        let deleted = r.read_u8()?;
-        r.finish()?;
-        if sequence == 0 || usize::from(deleted) > LIMIT {
+        let cursor: Self = decode_exact(verify_blake3_frame(value, key, 14)?, CURSOR_WIRE)?;
+        if cursor.sequence == 0 || usize::from(cursor.deleted) > LIMIT {
             return Err(Error::corruption("invalid purge cursor"));
         }
-        Ok(Self {
-            shard,
-            sequence,
-            stage,
-            deleted,
-        })
+        Ok(cursor)
     }
 }
 

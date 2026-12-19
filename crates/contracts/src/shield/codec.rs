@@ -1,12 +1,11 @@
 #![forbid(unsafe_code)]
 //! Sealed binary codec and `_gamja.shield.quarantine` key/item builders for [`QuarantinedPrincipal`].
 
-use super::types::{
-    MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, QuarantineTarget, QuarantinedPrincipal,
-};
+use super::types::{MAX_SHIELD_TEXT_BYTES, QuarantineTarget, QuarantinedPrincipal};
+use crate::binary_serde::{LenWidth, WireConfig, decode_sealed, encode_sealed};
 use model::{
     Result,
-    binary::{Endian, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{Endian, Magic},
 };
 
 /// Partition key value in `_gamja.shield.quarantine` (`(scope, principal_id)`).
@@ -25,73 +24,47 @@ pub const SHIELD_QUARANTINE_REVISION_ATTR: &str = "revision";
 pub const SHIELD_QUARANTINE_MAGIC: &[u8; 6] = &Magic::ShieldQuarantineRecord.as_6();
 
 const CODEC_VERSION: u16 = 1;
-const ENDIAN: Endian = Endian::Little;
+const QUARANTINE_WIRE: WireConfig = WireConfig {
+    endian: Endian::Little,
+    str_len: LenWidth::U16,
+    seq_len: LenWidth::U16,
+    max_str_bytes: MAX_SHIELD_TEXT_BYTES,
+    max_bytes: MAX_SHIELD_TEXT_BYTES,
+    max_seq_len: 0,
+    max_depth: 4,
+    reject_non_finite_floats: false,
+    label: "shield quarantine record",
+};
 
 /// Encode a validated [`QuarantinedPrincipal`] into a BLAKE3-sealed binary frame (`GJSHQ1`).
 pub fn encode_quarantined_principal(record: &QuarantinedPrincipal) -> Result<Vec<u8>> {
     record.validate()?;
-    seal_versioned_frame(SHIELD_QUARANTINE_MAGIC, CODEC_VERSION, ENDIAN, 160, |w| {
-        w.write_str_u16(
-            &record.target.principal_id,
-            MAX_SHIELD_ID_BYTES,
-            "quarantine_principal_id",
-            ENDIAN,
-        )?;
-        w.write_str_u16(
-            &record.target.reason,
-            MAX_SHIELD_TEXT_BYTES,
-            "quarantine_reason",
-            ENDIAN,
-        )?;
-        w.write_opt_str_u16(
-            record.target.worm_lock_id.as_deref(),
-            MAX_SHIELD_ID_BYTES,
-            "quarantine_worm_lock_id",
-            ENDIAN,
-        )?;
-        w.write_str_u16(
+    let t = &record.target;
+    encode_sealed(
+        SHIELD_QUARANTINE_MAGIC,
+        CODEC_VERSION,
+        160,
+        &(
+            &t.principal_id,
+            &t.reason,
+            &t.worm_lock_id,
             &record.incident_id,
-            MAX_SHIELD_ID_BYTES,
-            "quarantine_incident_id",
-            ENDIAN,
-        )?;
-        w.write_u64(record.quarantined_at_ms, ENDIAN);
-        w.write_str_u16(
+            record.quarantined_at_ms,
             &record.quarantined_by,
-            MAX_SHIELD_ID_BYTES,
-            "quarantined_by",
-            ENDIAN,
-        )?;
-        Ok(())
-    })
+        ),
+        QUARANTINE_WIRE,
+    )
 }
 
 /// Decode and validate a BLAKE3-sealed [`QuarantinedPrincipal`] binary frame (`GJSHQ1`).
 pub fn decode_quarantined_principal(bytes: &[u8]) -> Result<QuarantinedPrincipal> {
-    let mut r = open_sealed_frame(
-        bytes,
-        SHIELD_QUARANTINE_MAGIC,
-        CODEC_VERSION,
-        ENDIAN,
-        "shield quarantine record",
-    )?;
-    let principal_id = r
-        .read_str_u16(MAX_SHIELD_ID_BYTES, "quarantine_principal_id", ENDIAN)?
-        .to_owned();
-    let reason = r
-        .read_str_u16(MAX_SHIELD_TEXT_BYTES, "quarantine_reason", ENDIAN)?
-        .to_owned();
-    let worm_lock_id = r
-        .read_opt_str_u16(MAX_SHIELD_ID_BYTES, "quarantine_worm_lock_id", ENDIAN)?
-        .map(str::to_owned);
-    let incident_id = r
-        .read_str_u16(MAX_SHIELD_ID_BYTES, "quarantine_incident_id", ENDIAN)?
-        .to_owned();
-    let quarantined_at_ms = r.read_u64(ENDIAN)?;
-    let quarantined_by = r
-        .read_str_u16(MAX_SHIELD_ID_BYTES, "quarantined_by", ENDIAN)?
-        .to_owned();
-    r.finish()?;
+    let (principal_id, reason, worm_lock_id, incident_id, quarantined_at_ms, quarantined_by) =
+        decode_sealed(
+            bytes,
+            SHIELD_QUARANTINE_MAGIC,
+            CODEC_VERSION,
+            QUARANTINE_WIRE,
+        )?;
     let record = QuarantinedPrincipal {
         target: QuarantineTarget {
             principal_id,
