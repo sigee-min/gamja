@@ -2,9 +2,16 @@
 
 use super::DmlTableCtx;
 use crate::{
-    catalog::{IndexMeta, IndexMethod, TableConstraint},
-    exec::{RdbEngine, plan::ParentKeyLookup, table_eval_columns, transaction::StatementSession},
-    expr::{EvalContext, EvalRow, eval_expr, is_truthy},
+    catalog::{
+        IndexMeta, IndexMethod, RdbCatalog, TableConstraint, TableMeta, types::fk_targets_table,
+    },
+    exec::{
+        RdbEngine,
+        plan::{ParentKeyLookup, fk_ref_reservation_key, is_pk_or_unique_index_key},
+        table_eval_columns,
+        transaction::StatementSession,
+    },
+    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr, is_truthy},
     mvcc::{ReservationMode, UniqueConflictPolicy},
     sql::{
         ast::{OnConflictAction, OnConflictClause},
@@ -15,8 +22,154 @@ use crate::{
         tuple::decode_tuple,
     },
 };
-use contracts::rdb::{RdbError, RdbResult, RdbValue};
-use std::collections::BTreeSet;
+use contracts::rdb::{RdbError, RdbResult, RdbTxId, RdbValue};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug)]
+pub(super) struct InboundFkTarget {
+    child_tbl: TableMeta,
+    constraint_name: String,
+    child_indices: Vec<usize>,
+    ref_indices: Vec<usize>,
+    fallback_reservation: bool,
+}
+
+struct ParentPendingFks {
+    parent_tbl: TableMeta,
+    targets: Vec<InboundFkTarget>,
+    removed: Vec<(usize, Vec<RdbValue>)>,
+}
+
+/// Removed or replaced parent reference keys collected during a statement (or branch merge page)
+/// and validated against the transaction-visible state before commit/statement completion.
+#[derive(Default)]
+pub(crate) struct PendingInboundFkChecks {
+    by_parent: BTreeMap<u32, ParentPendingFks>,
+}
+
+impl PendingInboundFkChecks {
+    fn record(
+        &mut self,
+        parent_tbl: &TableMeta,
+        targets: &[InboundFkTarget],
+        entries: Vec<(usize, Vec<RdbValue>)>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let group = self
+            .by_parent
+            .entry(parent_tbl.table_oid)
+            .or_insert_with(|| ParentPendingFks {
+                parent_tbl: parent_tbl.clone(),
+                targets: targets.to_vec(),
+                removed: Vec::new(),
+            });
+        for entry in entries {
+            if !group.removed.contains(&entry) {
+                group.removed.push(entry);
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_inbound_fks(
+    catalog: &RdbCatalog,
+    db_id: u32,
+    tbl: &TableMeta,
+    indexes: &[IndexMeta],
+) -> RdbResult<Vec<InboundFkTarget>> {
+    let mut out = Vec::new();
+    for child_tbl in catalog.list_inbound_fk_tables(db_id, &tbl.schema_name, &tbl.name)? {
+        for con in &child_tbl.constraints {
+            if !fk_targets_table(con, &tbl.schema_name, &tbl.name) {
+                continue;
+            }
+            let TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_columns,
+                ..
+            } = con
+            else {
+                continue;
+            };
+            let ref_indices: Vec<usize> = if ref_columns.is_empty() {
+                tbl.primary_key_cols.clone()
+            } else {
+                let mut resolved = Vec::with_capacity(ref_columns.len());
+                for c in ref_columns {
+                    let idx = tbl.column_index(c).ok_or_else(|| {
+                        RdbError::foreign_key_violation(format!(
+                            "foreign key \"{name}\" on table \"{}\" references missing column \"{c}\" on \"{}\"",
+                            child_tbl.name, tbl.name
+                        ))
+                    })?;
+                    resolved.push(idx);
+                }
+                resolved
+            };
+            let mut child_indices = Vec::with_capacity(columns.len());
+            for c in columns {
+                let idx = child_tbl.column_index(c).ok_or_else(|| {
+                    RdbError::foreign_key_violation(format!(
+                        "foreign key \"{name}\" references missing column \"{c}\" on table \"{}\"",
+                        child_tbl.name
+                    ))
+                })?;
+                child_indices.push(idx);
+            }
+            if ref_indices.is_empty() || ref_indices.len() != child_indices.len() {
+                return Err(RdbError::foreign_key_violation(format!(
+                    "foreign key \"{name}\" on table \"{}\" has mismatched column count for \"{}\"",
+                    child_tbl.name, tbl.name
+                )));
+            }
+            let fallback_reservation = !is_pk_or_unique_index_key(tbl, indexes, &ref_indices);
+            out.push(InboundFkTarget {
+                child_tbl: child_tbl.clone(),
+                constraint_name: name.clone(),
+                child_indices,
+                ref_indices,
+                fallback_reservation,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn cast_ref_vals_for_child(
+    parent_tbl: &TableMeta,
+    child_tbl: &TableMeta,
+    ref_indices: &[usize],
+    child_indices: &[usize],
+    ref_vals: &[RdbValue],
+) -> RdbResult<Option<Vec<RdbValue>>> {
+    let mut out = Vec::with_capacity(ref_vals.len());
+    for ((&ri, &ci), val) in ref_indices
+        .iter()
+        .zip(child_indices.iter())
+        .zip(ref_vals.iter())
+    {
+        let ptype = &parent_tbl.columns[ri].col_type;
+        let ctype = &child_tbl.columns[ci].col_type;
+        if ptype == ctype {
+            out.push(val.clone());
+            continue;
+        }
+        let Ok(casted) = cast_value(val, ctype) else {
+            return Ok(None);
+        };
+        let Ok(roundtrip) = cast_value(&casted, ptype) else {
+            return Ok(None);
+        };
+        if roundtrip != *val {
+            return Ok(None);
+        }
+        out.push(casted);
+    }
+    Ok(Some(out))
+}
 
 pub(super) type ConflictRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<RdbValue>);
 
@@ -197,11 +350,11 @@ impl RdbEngine {
                     }
                 }
                 TableConstraint::ForeignKey {
+                    name,
                     columns,
                     ref_schema,
                     ref_table,
                     ref_columns,
-                    ..
                 } => {
                     let vals: Vec<RdbValue> = columns
                         .iter()
@@ -227,7 +380,7 @@ impl RdbEngine {
                             .filter_map(|c| target_tbl.column_index(c))
                             .collect()
                     };
-                    let found = self.check_parent_key_exists(
+                    let found = self.reserve_and_check_parent_key(
                         session,
                         &ParentKeyLookup {
                             tx_id: Some(dctx.tx_id),
@@ -236,6 +389,14 @@ impl RdbEngine {
                             target_tbl: &target_tbl,
                             target_indices: &target_indices,
                             vals: &vals,
+                        },
+                        |rkey| {
+                            self.tx_manager.reserve_unique_keys(
+                                dctx.tx_id,
+                                &[(rkey.to_vec(), name.clone())],
+                                ReservationMode::Shared,
+                                UniqueConflictPolicy::SerializationFailure,
+                            )
                         },
                     )?;
                     session.check_timeout()?;
@@ -425,6 +586,126 @@ impl RdbEngine {
         Ok(())
     }
 
+    fn reserve_and_record_removed_fk_refs(
+        &self,
+        dctx: &DmlTableCtx<'_>,
+        old_vals: &[RdbValue],
+        new_vals: Option<&[RdbValue]>,
+        pending_fks: &mut PendingInboundFkChecks,
+    ) -> RdbResult<()> {
+        if dctx.inbound_fks.is_empty() {
+            return Ok(());
+        }
+        let mut fallback_keys = Vec::new();
+        let mut entries = Vec::new();
+        for (fk_idx, target) in dctx.inbound_fks.iter().enumerate() {
+            let old_ref_vals: Vec<RdbValue> = target
+                .ref_indices
+                .iter()
+                .map(|&i| old_vals[i].clone())
+                .collect();
+            if old_ref_vals.iter().any(RdbValue::is_null) {
+                continue;
+            }
+            if let Some(nv) = new_vals {
+                let unchanged = target
+                    .ref_indices
+                    .iter()
+                    .zip(old_ref_vals.iter())
+                    .all(|(&i, ov)| nv[i] == *ov);
+                if unchanged {
+                    continue;
+                }
+            }
+            if target.fallback_reservation {
+                fallback_keys.push((
+                    fk_ref_reservation_key(
+                        dctx.root_db_id,
+                        dctx.tbl.table_oid,
+                        &target.ref_indices,
+                        &old_ref_vals,
+                    ),
+                    target.constraint_name.clone(),
+                ));
+            }
+            entries.push((fk_idx, old_ref_vals));
+        }
+        if !fallback_keys.is_empty() {
+            self.tx_manager.reserve_unique_keys(
+                dctx.tx_id,
+                &fallback_keys,
+                ReservationMode::Exclusive,
+                UniqueConflictPolicy::SerializationFailure,
+            )?;
+        }
+        pending_fks.record(dctx.tbl, dctx.inbound_fks, entries);
+        Ok(())
+    }
+
+    pub(super) fn validate_pending_inbound_fks(
+        &self,
+        session: &StatementSession<'_>,
+        db: &crate::catalog::DatabaseMeta,
+        root_db_id: u32,
+        tx_id: RdbTxId,
+        pending_fks: &PendingInboundFkChecks,
+    ) -> RdbResult<()> {
+        for group in pending_fks.by_parent.values() {
+            for (fk_idx, ref_vals) in &group.removed {
+                session.check_timeout()?;
+                let target = &group.targets[*fk_idx];
+                if self.check_parent_key_exists(
+                    session,
+                    &ParentKeyLookup {
+                        tx_id: Some(tx_id),
+                        db,
+                        root_db_id,
+                        target_tbl: &group.parent_tbl,
+                        target_indices: &target.ref_indices,
+                        vals: ref_vals,
+                    },
+                )? {
+                    continue;
+                }
+                let Some(child_vals) = cast_ref_vals_for_child(
+                    &group.parent_tbl,
+                    &target.child_tbl,
+                    &target.ref_indices,
+                    &target.child_indices,
+                    ref_vals,
+                )?
+                else {
+                    continue;
+                };
+                if self.check_parent_key_exists(
+                    session,
+                    &ParentKeyLookup {
+                        tx_id: Some(tx_id),
+                        db,
+                        root_db_id,
+                        target_tbl: &target.child_tbl,
+                        target_indices: &target.child_indices,
+                        vals: &child_vals,
+                    },
+                )? {
+                    let msg = if target.constraint_name.is_empty() {
+                        format!(
+                            "update or delete on table \"{}\" violates foreign key constraint on table \"{}\"",
+                            group.parent_tbl.name, target.child_tbl.name
+                        )
+                    } else {
+                        format!(
+                            "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
+                            group.parent_tbl.name, target.constraint_name, target.child_tbl.name
+                        )
+                    };
+                    return Err(RdbError::foreign_key_violation(msg));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn replace_row_in_tx(
         &self,
         dctx: &DmlTableCtx<'_>,
@@ -433,6 +714,7 @@ impl RdbEngine {
         old_bytes: &[u8],
         old_vals: &[RdbValue],
         new_vals: &[RdbValue],
+        pending_fks: &mut PendingInboundFkChecks,
     ) -> RdbResult<()> {
         let new_pk = if !dctx.tbl.primary_key_cols.is_empty() {
             let pk_vals: Vec<RdbValue> = dctx
@@ -496,6 +778,7 @@ impl RdbEngine {
             ReservationMode::Exclusive,
             UniqueConflictPolicy::SerializationFailure,
         )?;
+        self.reserve_and_record_removed_fk_refs(dctx, old_vals, Some(new_vals), pending_fks)?;
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &claimed_unique_keys,
@@ -538,6 +821,7 @@ impl RdbEngine {
         pk_bytes: &[u8],
         old_bytes: &[u8],
         old_vals: &[RdbValue],
+        pending_fks: &mut PendingInboundFkChecks,
     ) -> RdbResult<()> {
         // Always reserve `row_key` exclusively and revalidate the scanned row bytes so DELETE
         // serializes with concurrent PK-unchanged / PK-changing UPDATEs and never leaves stale
@@ -550,6 +834,7 @@ impl RdbEngine {
             ReservationMode::Exclusive,
             UniqueConflictPolicy::SerializationFailure,
         )?;
+        self.reserve_and_record_removed_fk_refs(dctx, old_vals, None, pending_fks)?;
         self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
             tx.stage_delete(row_key.to_vec());
             Ok(())

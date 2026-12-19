@@ -107,6 +107,18 @@ impl TableMeta {
     }
 }
 
+/// Returns `true` when `con` is a foreign-key constraint referencing `schema.table` (case-insensitive).
+pub(crate) fn fk_targets_table(con: &TableConstraint, schema: &str, table: &str) -> bool {
+    matches!(
+        con,
+        TableConstraint::ForeignKey {
+            ref_schema,
+            ref_table,
+            ..
+        } if ref_schema.eq_ignore_ascii_case(schema) && ref_table.eq_ignore_ascii_case(table)
+    )
+}
+
 /// Index access method (`USING btree|hnsw|spfresh`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

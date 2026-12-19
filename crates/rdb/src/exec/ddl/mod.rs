@@ -8,7 +8,7 @@ use super::{RdbEngine, empty_result, plan::ParentKeyLookup, transaction::Stateme
 use crate::{
     catalog::{
         ColumnDef, DatabaseMeta, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, TableConstraint,
-        TableMeta, scram::hash_scram_sha256,
+        TableMeta, scram::hash_scram_sha256, types::fk_targets_table,
     },
     expr::{
         EvalContext, EvalRow, eval_expr, eval_immutable_default, is_truthy, validate_immutable_expr,
@@ -989,17 +989,6 @@ struct DependentUpdates {
     indexes: Vec<(IndexMeta, IndexMeta)>,
 }
 
-fn fk_targets_table(con: &TableConstraint, schema: &str, table: &str) -> bool {
-    matches!(
-        con,
-        TableConstraint::ForeignKey {
-            ref_schema,
-            ref_table,
-            ..
-        } if ref_schema.eq_ignore_ascii_case(schema) && ref_table.eq_ignore_ascii_case(table)
-    )
-}
-
 fn rewrite_inbound_fk_targets(
     catalog: &RdbCatalog,
     db_id: u32,
@@ -1014,7 +1003,7 @@ fn rewrite_inbound_fk_targets(
         }
     }
     let mut dep_tables = Vec::new();
-    for other in catalog.list_tables(db_id)? {
+    for other in catalog.list_inbound_fk_tables(db_id, old_schema, old_table)? {
         if other.table_oid == tbl.table_oid {
             continue;
         }

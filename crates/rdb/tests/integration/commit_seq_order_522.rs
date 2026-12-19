@@ -866,6 +866,77 @@ mod branch_port {
     }
 
     #[tokio::test]
+    async fn merge_enforces_inbound_foreign_keys() {
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE parents (id INT PRIMARY KEY, label TEXT)",
+        )
+        .await;
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE children (id INT PRIMARY KEY, pid INT REFERENCES parents(id))",
+        )
+        .await;
+        sql(
+            &c,
+            "postgres",
+            "INSERT INTO parents VALUES (1, 'a'), (2, 'b')",
+        )
+        .await;
+        let port = RdbBranchAdapter::new(&c.engine, &main);
+        let (create, _, merge) = requests();
+        port.create_branch(&create).unwrap();
+
+        // Branch deletes parent 1 and updates non-key column of parent 2.
+        sql(&c, "dev", "DELETE FROM parents WHERE id = 1").await;
+        sql(&c, "dev", "UPDATE parents SET label = 'b2' WHERE id = 2").await;
+        // Main inserts children referencing both parents after branch creation.
+        sql(
+            &c,
+            "postgres",
+            "INSERT INTO children VALUES (10, 1), (20, 2)",
+        )
+        .await;
+
+        let err = port.merge_branch(&merge).unwrap_err();
+        assert!(
+            err.to_string().contains("foreign key") || err.to_string().contains("23503"),
+            "expected FK violation on merge, got: {err}"
+        );
+        // Reject leaves parent 1, parent 2, and children intact.
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT label FROM parents WHERE id=1").await,
+            "a"
+        );
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT label FROM parents WHERE id=2").await,
+            "b"
+        );
+
+        // Removing the referencing child lets the merge succeed, including the non-key update on parent 2.
+        sql(&c, "postgres", "DELETE FROM children WHERE id = 10").await;
+        let report = port.merge_branch(&merge).unwrap();
+        assert_eq!(report.applied, 2);
+        assert_eq!(
+            query_single_text(&c.engine, &main, "SELECT label FROM parents WHERE id=2").await,
+            "b2"
+        );
+        assert_eq!(
+            c.engine
+                .execute_statement(&main, "SELECT id FROM parents WHERE id = 1", &[])
+                .await
+                .unwrap()
+                .rows
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn interrupted_clone_and_purge_resume_after_reopen() {
         let c = TestCluster::new();
         let main = sess("postgres");

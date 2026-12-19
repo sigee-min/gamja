@@ -4,6 +4,7 @@
 mod constraints;
 mod copy;
 mod merge;
+pub(crate) use constraints::PendingInboundFkChecks;
 pub(crate) use merge::MergeRow;
 
 use super::{
@@ -34,6 +35,7 @@ pub(super) struct DmlTableCtx<'a> {
     pub(super) col_types: &'a [RdbColumnType],
     pub(super) missing_values: &'a [RdbValue],
     pub(super) indexes: &'a [IndexMeta],
+    inbound_fks: &'a [constraints::InboundFkTarget],
 }
 
 enum ScanMutation<'a> {
@@ -105,6 +107,8 @@ impl RdbEngine {
                     .with_tx_mut(tx_id, |tx| Ok(tx.checkpoint_statement()))?,
             )
         };
+        let inbound_fks =
+            constraints::resolve_inbound_fks(&self.catalog, db.db_id, &tbl, &indexes)?;
         let dctx = DmlTableCtx {
             tx_id,
             db: &db,
@@ -113,6 +117,7 @@ impl RdbEngine {
             col_types: &col_types,
             missing_values: &missing_values,
             indexes: &indexes,
+            inbound_fks: &inbound_fks,
         };
         // Check before publication, never report a timeout after a durable commit.
         let res = run(&dctx).and_then(|r| {
@@ -216,6 +221,7 @@ impl RdbEngine {
             let mut affected = 0u64;
             let mut ret_cols = Vec::new();
             let mut ret_rows = Vec::new();
+            let mut pending_fks = PendingInboundFkChecks::default();
 
             for (row_key, raw_bytes, old_vals) in rows {
                 session.check_timeout()?;
@@ -237,12 +243,25 @@ impl RdbEngine {
                         )?;
                         self.validate_row_constraints(session, dctx, &new_vals, params)?;
                         self.replace_row_in_tx(
-                            dctx, &row_key, old_pk, &raw_bytes, &old_vals, &new_vals,
+                            dctx,
+                            &row_key,
+                            old_pk,
+                            &raw_bytes,
+                            &old_vals,
+                            &new_vals,
+                            &mut pending_fks,
                         )?;
                         new_vals
                     }
                     ScanMutation::Delete => {
-                        self.delete_row_in_tx(dctx, &row_key, old_pk, &raw_bytes, &old_vals)?;
+                        self.delete_row_in_tx(
+                            dctx,
+                            &row_key,
+                            old_pk,
+                            &raw_bytes,
+                            &old_vals,
+                            &mut pending_fks,
+                        )?;
                         old_vals
                     }
                 };
@@ -260,6 +279,13 @@ impl RdbEngine {
                     ret_rows.push(row);
                 }
             }
+            self.validate_pending_inbound_fks(
+                session,
+                dctx.db,
+                dctx.root_db_id,
+                dctx.tx_id,
+                &pending_fks,
+            )?;
 
             Ok(RdbQueryResult {
                 columns: ret_cols,
@@ -304,6 +330,7 @@ impl RdbEngine {
             let mut ret_cols: Vec<RdbColumnMeta> = Vec::new();
             let mut ret_rows: Vec<RdbRow> = Vec::new();
             let eval_cols = table_eval_columns(dctx.tbl, None);
+            let mut pending_fks = PendingInboundFkChecks::default();
 
             for raw_row in &stmt.rows {
                 session.check_timeout()?;
@@ -392,6 +419,7 @@ impl RdbEngine {
                                     &conflict_bytes,
                                     &conflict_vals,
                                     &updated,
+                                    &mut pending_fks,
                                 )?;
                                 updated
                             }
@@ -414,6 +442,13 @@ impl RdbEngine {
                     ret_rows.push(row);
                 }
             }
+            self.validate_pending_inbound_fks(
+                session,
+                dctx.db,
+                dctx.root_db_id,
+                dctx.tx_id,
+                &pending_fks,
+            )?;
 
             Ok(RdbQueryResult {
                 columns: ret_cols,
