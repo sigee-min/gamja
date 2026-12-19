@@ -1,7 +1,17 @@
 //! Internal transaction authority. Logical keys never include a route, term or retry attempt.
+mod authority;
+mod branch;
+
+pub use self::authority::DecisionAuthority;
+use self::branch::branch_decision_bin;
+pub use self::branch::{
+    BranchDecision, BranchPhase, BranchPlacement, BranchReservation, InventoryHold,
+    ProjectionClaim, TableForkBinding,
+};
 use super::{MAX_TRANSACT_WRITE_ITEMS, PartitionId, TableId, TransactId, ensure};
 use crate::{
     binary_serde::skip_none_in_human_readable as skip_none,
+    projection_id::ProjectionId,
     replication::{AuthorityTerm, ReplicaGroupId},
 };
 use model::{Error, Result};
@@ -14,205 +24,7 @@ pub const RESERVATION_TTL_MS: u64 = 300_000;
 
 pub const MAX_DECISION_PAGE: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionAuthority {
-    pub group: ReplicaGroupId,
-    pub term: AuthorityTerm,
-}
-
-impl DecisionAuthority {
-    fn validate(self) -> Result<()> {
-        self.group.validate()?;
-        self.term.validate()
-    }
-}
-
-/// A durable branch ID has exactly one decision row across all storage engines.
-/// Revisions are never reset, including after deletion. No clock releases a hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BranchPhase {
-    Inspect,
-    Creating,
-    Live,
-    Deleting,
-    Vacant,
-}
-
-/// Physical participant and the topology under which it was selected.
-/// During Inspect this is the coordinator, never evidence of historic location.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BranchPlacement {
-    pub participant: DecisionAuthority,
-    pub shard: u32,
-    pub epoch: u64,
-    pub revision: u64,
-}
-
-impl BranchPlacement {
-    fn same_owner_monotone(self, old: Self) -> bool {
-        self.shard == old.shard
-            && self.participant.group == old.participant.group
-            && self.participant.term >= old.participant.term
-    }
-}
-
-/// Original partition ownership is part of the durable decision, independent
-/// of the currently reachable leaders. Retain every range for reconciliation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TableForkBinding {
-    pub created_ms: u64,
-    pub schema: u64,
-    pub directory: super::PartitionDirectorySnapshot,
-}
-
-impl TableForkBinding {
-    pub fn owners(&self) -> Result<std::collections::BTreeSet<ReplicaGroupId>> {
-        self.directory.validate()?;
-        Ok(self
-            .directory
-            .partitions
-            .iter()
-            .map(|range| range.group_id)
-            .collect())
-    }
-}
-
-macro_rules! versioned_struct {
-    (
-        $(#[$meta:meta])*
-        pub struct $ty:ident ($ty_str:literal, $remote:ident, $remote_str:literal, $ver:literal, $ver_err:literal, $val_err:literal) {
-            $( $(#[$fmeta:meta])* pub $field:ident: $fty:ty, )*
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        pub struct $ty {
-            $( $(#[$fmeta])* pub $field: $fty, )*
-        }
-        #[derive(Serialize, Deserialize)]
-        #[serde(remote = $ty_str)]
-        struct $remote {
-            $( $field: $fty, )*
-        }
-        impl Serialize for $ty {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-                if s.is_human_readable() {
-                    $remote::serialize(self, s)
-                } else {
-                    self.validate().map_err(serde::ser::Error::custom)?;
-                    #[derive(Serialize)]
-                    struct V<'a>(u8, #[serde(with = $remote_str)] &'a $ty);
-                    V($ver, self).serialize(s)
-                }
-            }
-        }
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-                if d.is_human_readable() {
-                    $remote::deserialize(d)
-                } else {
-                    #[derive(Deserialize)]
-                    struct V(u8, #[serde(with = $remote_str)] $ty);
-                    let V(ver, val) = V::deserialize(d)?;
-                    if ver != $ver {
-                        return Err(serde::de::Error::custom($ver_err));
-                    }
-                    val.validate().map_err(|_| serde::de::Error::custom($val_err))?;
-                    Ok(val)
-                }
-            }
-        }
-    };
-}
-
-versioned_struct! {
-    pub struct BranchReservation ("BranchReservation", BranchReservationSerde, "BranchReservationSerde", 3, "invalid branch reservation version", "invalid branch reservation") {
-        pub branch: String,
-        pub revision: u64,
-        pub incarnation: u64,
-        pub operation: [u8; 16],
-        pub placement: BranchPlacement,
-        pub phase: BranchPhase,
-        /// None for a single physical owner. The coordinator group remains
-        /// stable across leadership changes for a distributed table fork.
-        pub fork: Option<Box<TableForkBinding>>,
-    }
-}
-
 impl BranchReservation {
-    /// Physical high water survives frame removal. A delayed install must never
-    /// observe the same empty slot twice, even on the same shard.
-    #[cfg(feature = "object")]
-    pub fn stamp_key(id: &crate::branch::BranchId) -> Vec<u8> {
-        [
-            crate::branch_cow::BRANCH_STATE_PREFIX,
-            b"\0reservation/",
-            id.as_bytes(),
-        ]
-        .concat()
-    }
-
-    #[cfg(feature = "object")]
-    pub fn check_install(
-        id: &crate::branch::BranchId,
-        previous: Option<&Self>,
-        hold: Option<&Self>,
-    ) -> Result<()> {
-        if previous
-            .is_some_and(|old| old.branch != id.as_str() || old.phase != BranchPhase::Deleting)
-            || hold.is_some_and(|h| {
-                h.branch != id.as_str()
-                    || h.phase != BranchPhase::Creating
-                    || h.validate().is_err()
-                    || previous.is_some_and(|old| old.revision >= h.incarnation)
-            })
-        {
-            return Err(Error::conflict("stale branch installation"));
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "object")]
-    pub fn check_release(
-        id: &crate::branch::BranchId,
-        stamp: Option<&Self>,
-        hold: Option<&Self>,
-        deleting: bool,
-    ) -> Result<()> {
-        match (stamp, hold) {
-            (Some(old), Some(next))
-                if next.branch == id.as_str()
-                    && next.phase == BranchPhase::Deleting
-                    && (if deleting {
-                        old == next
-                    } else {
-                        old.phase == BranchPhase::Creating
-                            && next.follows(Some(&old.successor(BranchPhase::Live)?))
-                    }) =>
-            {
-                Ok(())
-            }
-            (None, None) => Ok(()),
-            (Some(old), None)
-                if old.phase == BranchPhase::Deleting && old.branch == id.as_str() =>
-            {
-                Ok(())
-            }
-            _ => Err(Error::conflict("stale branch release")),
-        }
-    }
-
-    pub fn successor(&self, phase: BranchPhase) -> Result<Self> {
-        Ok(Self {
-            revision: self
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| Error::conflict("branch revision exhausted"))?,
-            phase,
-            ..self.clone()
-        })
-    }
-
     pub fn publish(self, port: &dyn BranchReservationPort, prior: Option<&Self>) -> Result<Self> {
         if !self.follows(prior) {
             return Err(Error::conflict("invalid branch transition"));
@@ -226,90 +38,10 @@ impl BranchReservation {
         }
         Ok(self)
     }
-
-    pub fn validate(&self) -> Result<()> {
-        crate::validation::validate_branch_id(&self.branch)?;
-        self.placement.participant.validate()?;
-        if let Some(fork) = &self.fork {
-            let owners = fork.owners()?;
-            ensure(
-                fork.created_ms != 0
-                    && owners.len() >= 2
-                    && owners.contains(&self.placement.participant.group),
-                "invalid table fork coordinator",
-            )?;
-        }
-        ensure(
-            self.branch != "main"
-                && self.incarnation != 0
-                && self.incarnation <= self.revision
-                && self.operation != [0; 16]
-                && self.placement.epoch != 0
-                && self.placement.revision != 0,
-            "invalid branch reservation",
-        )
-    }
-
-    /// A previously unseen ID must be held during inventory before a writer
-    /// can claim it. A tombstone preserves the revision high-water mark.
-    pub fn follows(&self, prior: Option<&Self>) -> bool {
-        use BranchPhase::*;
-        if self.validate().is_err() {
-            return false;
-        }
-        let Some(old) = prior else {
-            return self.phase == Inspect && self.revision == 1 && self.incarnation == 1;
-        };
-        if old.validate().is_err()
-            || self.branch != old.branch
-            || (old.phase != Vacant
-                && (self.fork != old.fork
-                    || (old.fork.is_some() && !self.placement.same_owner_monotone(old.placement))))
-            || old.revision.checked_add(1) != Some(self.revision)
-            || self.placement.epoch < old.placement.epoch
-            || self.placement.revision < old.placement.revision
-        {
-            return false;
-        }
-        match (old.phase, self.phase) {
-            (Vacant, Inspect) => {
-                self.incarnation == self.revision && self.operation != old.operation
-            }
-            (Live, Deleting) => {
-                self.incarnation == old.incarnation
-                    && self.operation != old.operation
-                    && self.placement.same_owner_monotone(old.placement)
-            }
-            (Inspect, Creating) | (Creating, Live) | (Deleting, Vacant) => {
-                self.operation == old.operation
-                    && self.incarnation == old.incarnation
-                    && self.placement == old.placement
-            }
-            _ => false,
-        }
-    }
-}
-
-versioned_struct! {
-    /// A projection ID has one claim regardless of requested mode or origin.
-    /// A vacant row remains as the high water mark for delayed deletes.
-    pub struct ProjectionClaim ("ProjectionClaim", ProjectionClaimSerde, "ProjectionClaimSerde", 3, "invalid projection claim version", "invalid projection claim") {
-        pub id: crate::projection_id::ProjectionId,
-        pub revision: u64,
-        pub incarnation: u64,
-        pub operation: [u8; 16],
-        pub fingerprint: [u8; 32],
-        pub placement: BranchPlacement,
-        pub phase: BranchPhase,
-        pub origin: Option<Box<BranchReservation>>,
-    }
 }
 
 impl ProjectionClaim {
-    pub fn lookup(
-        port: &dyn DecisionPort,
-        id: &crate::projection_id::ProjectionId,
-    ) -> Result<Option<Self>> {
+    pub fn lookup(port: &dyn DecisionPort, id: &ProjectionId) -> Result<Option<Self>> {
         match branch_call(port, BranchDecision::ProjectionRead(id.clone()))? {
             DecisionReply::Projection(row)
                 if row
@@ -336,66 +68,6 @@ impl ProjectionClaim {
             _ => Err(Error::outcome_unknown("projection transition unresolved")),
         }
     }
-
-    pub fn validate(&self) -> Result<()> {
-        let p = self.placement;
-        p.participant.validate()?;
-        ensure(
-            self.incarnation != 0
-                && self.revision >= self.incarnation
-                && p.epoch != 0
-                && p.revision != 0
-                && self.operation != [0; 16]
-                && self.fingerprint != [0; 32],
-            "invalid projection claim",
-        )?;
-        if let Some(origin) = &self.origin {
-            origin.validate()?;
-            if origin.phase != BranchPhase::Live
-                || origin.fork.is_some()
-                || !p.same_owner_monotone(origin.placement)
-                || origin.placement.epoch > p.epoch
-                || origin.placement.revision > p.revision
-            {
-                return Err(Error::conflict("projection origin placement mismatch"));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn follows(&self, prior: Option<&Self>) -> bool {
-        use BranchPhase::*;
-        if self.validate().is_err() {
-            return false;
-        }
-        let Some(old) = prior else {
-            return self.phase == Inspect && self.revision == 1;
-        };
-        if old.validate().is_err()
-            || self.id != old.id
-            || old.revision.checked_add(1) != Some(self.revision)
-            || self.placement.epoch < old.placement.epoch
-            || self.placement.revision < old.placement.revision
-        {
-            return false;
-        }
-        if old.phase == Vacant {
-            return self.phase == Inspect
-                && self.incarnation == self.revision
-                && self.operation != old.operation;
-        }
-        self.incarnation == old.incarnation
-            && self.origin == old.origin
-            && self.fingerprint == old.fingerprint
-            && self.placement.same_owner_monotone(old.placement)
-            && match (old.phase, self.phase) {
-                (Inspect, Creating | Vacant) | (Creating, Live | Vacant) | (Deleting, Vacant) => {
-                    self.operation == old.operation
-                }
-                (Live, Deleting) => self.operation != old.operation,
-                _ => false,
-            }
-    }
 }
 
 fn branch_call<T: DecisionPort + ?Sized>(
@@ -406,148 +78,6 @@ fn branch_call<T: DecisionPort + ?Sized>(
         authority: None,
         request: Box::new(request),
     })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InventoryHold {
-    Branch(BranchReservation),
-    Projection(ProjectionClaim),
-}
-
-impl InventoryHold {
-    fn valid_at(&self, epoch: u64, revision: u64) -> bool {
-        let (phase, p) = match self {
-            Self::Branch(b) if b.validate().is_ok() => (b.phase, b.placement),
-            Self::Projection(p) if p.validate().is_ok() => (p.phase, p.placement),
-            _ => return false,
-        };
-        phase != BranchPhase::Vacant && epoch >= p.epoch && revision >= p.revision
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BranchDecision {
-    ProjectionRead(crate::projection_id::ProjectionId),
-    ProjectionCas {
-        expected: Option<Box<ProjectionClaim>>,
-        next: Box<ProjectionClaim>,
-    },
-    /// Address the physical participant directly, never the decision bucket.
-    Probe {
-        hold: Box<InventoryHold>,
-        epoch: u64,
-        revision: u64,
-    },
-    Read(String),
-    CompareExchange {
-        expected: Option<Box<BranchReservation>>,
-        next: BranchReservation,
-    },
-}
-
-mod branch_decision_bin {
-    use super::{BranchDecision, BranchReservation, InventoryHold, ProjectionClaim};
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::borrow::Cow::{self, Borrowed};
-
-    #[derive(Serialize, Deserialize)]
-    enum Bin<'a> {
-        Read(Cow<'a, str>),
-        CompareExchange(
-            Option<Cow<'a, BranchReservation>>,
-            Cow<'a, BranchReservation>,
-        ),
-        ProbeBranch(Cow<'a, BranchReservation>, u64, u64),
-        ProjectionRead(Cow<'a, crate::projection_id::ProjectionId>),
-        ProjectionCas(Option<Cow<'a, ProjectionClaim>>, Cow<'a, ProjectionClaim>),
-        ProbeProjection(Cow<'a, ProjectionClaim>, u64, u64),
-    }
-
-    pub fn serialize<S: Serializer>(v: &BranchDecision, s: S) -> Result<S::Ok, S::Error> {
-        if s.is_human_readable() {
-            return v.serialize(s);
-        }
-        match v {
-            BranchDecision::Read(id) => Bin::Read(Borrowed(id)),
-            BranchDecision::CompareExchange { expected, next } => {
-                Bin::CompareExchange(expected.as_deref().map(Borrowed), Borrowed(next))
-            }
-            BranchDecision::Probe {
-                hold,
-                epoch,
-                revision,
-            } => match hold.as_ref() {
-                InventoryHold::Branch(b) => Bin::ProbeBranch(Borrowed(b), *epoch, *revision),
-                InventoryHold::Projection(p) => {
-                    Bin::ProbeProjection(Borrowed(p), *epoch, *revision)
-                }
-            },
-            BranchDecision::ProjectionRead(id) => Bin::ProjectionRead(Borrowed(id)),
-            BranchDecision::ProjectionCas { expected, next } => {
-                Bin::ProjectionCas(expected.as_deref().map(Borrowed), Borrowed(next))
-            }
-        }
-        .serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<BranchDecision>, D::Error> {
-        if d.is_human_readable() {
-            return Box::<BranchDecision>::deserialize(d);
-        }
-        Ok(Box::new(match Bin::deserialize(d)? {
-            Bin::Read(id) => BranchDecision::Read(id.into_owned()),
-            Bin::CompareExchange(e, n) => BranchDecision::CompareExchange {
-                expected: e.map(|b| Box::new(b.into_owned())),
-                next: n.into_owned(),
-            },
-            Bin::ProbeBranch(b, epoch, revision) => BranchDecision::Probe {
-                hold: Box::new(InventoryHold::Branch(b.into_owned())),
-                epoch,
-                revision,
-            },
-            Bin::ProjectionRead(id) => BranchDecision::ProjectionRead(id.into_owned()),
-            Bin::ProjectionCas(e, n) => BranchDecision::ProjectionCas {
-                expected: e.map(|p| Box::new(p.into_owned())),
-                next: Box::new(n.into_owned()),
-            },
-            Bin::ProbeProjection(p, epoch, revision) => BranchDecision::Probe {
-                hold: Box::new(InventoryHold::Projection(p.into_owned())),
-                epoch,
-                revision,
-            },
-        }))
-    }
-}
-
-impl BranchDecision {
-    pub fn logical_id(&self) -> &str {
-        match self {
-            Self::ProjectionRead(id) => id.as_str(),
-            Self::ProjectionCas { next, .. } => next.id.as_str(),
-            Self::Probe { hold, .. } => match hold.as_ref() {
-                InventoryHold::Branch(b) => &b.branch,
-                InventoryHold::Projection(p) => p.id.as_str(),
-            },
-            Self::Read(id) => id,
-            Self::CompareExchange { next, .. } => &next.branch,
-        }
-    }
-
-    /// A version byte plus the full digest is disjoint from all 48-byte 2PC keys.
-    pub fn key(&self) -> Vec<u8> {
-        let (version, domain) = match self {
-            Self::ProjectionRead(_) | Self::ProjectionCas { .. } => {
-                (2, b"gamja/projection/reservation/v1".as_slice())
-            }
-            _ => (1, b"gamja/branch/reservation/v1".as_slice()),
-        };
-        let digest = model::ChunkId::from_parts([domain, self.logical_id().as_bytes()]);
-        [&[version][..], &digest.0].concat()
-    }
-
-    pub fn bucket(&self) -> u8 {
-        self.key()[1]
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -571,9 +101,7 @@ impl Serialize for DecisionId {
         if s.is_human_readable() {
             return DecisionIdJson::serialize(self, s);
         }
-        let (group, term) = self.authority.map_or(([0; 16], [0; 8]), |a| {
-            (a.group.0, a.term.get().to_be_bytes())
-        });
+        let (group, term) = self.authority_bytes();
         (self.scope, self.transaction.0, group, term).serialize(s)
     }
 }
@@ -590,23 +118,23 @@ impl<'de> Deserialize<'de> for DecisionId {
 }
 
 impl DecisionId {
-    /// The table namespace is shared by local and gateway coordinators.
-    pub fn table(transaction: TransactId) -> Self {
+    fn from_domain(domain: &[u8], transaction: TransactId) -> Self {
         Self {
             authority: None,
-            scope: model::ChunkId::from_bytes(b"gamja/table/2pc/v1").0,
+            scope: model::ChunkId::from_bytes(domain).0,
             transaction,
         }
+    }
+
+    /// The table namespace is shared by local and gateway coordinators.
+    pub fn table(transaction: TransactId) -> Self {
+        Self::from_domain(b"gamja/table/2pc/v1", transaction)
     }
 
     /// An owner outside the table engine can retain a prepared reference.
     /// Allocate a fresh identity per publication, even for a retry after abort.
     pub fn publication(transaction: TransactId) -> Self {
-        Self {
-            authority: None,
-            scope: model::ChunkId::from_bytes(b"gamja/stack/publication/v1").0,
-            transaction,
-        }
+        Self::from_domain(b"gamja/stack/publication/v1", transaction)
     }
 
     fn validate(&self) -> Result<()> {
@@ -628,15 +156,17 @@ impl DecisionId {
         root.derive_sub_tx_id(index)
     }
 
+    fn authority_bytes(self) -> ([u8; 16], [u8; 8]) {
+        self.authority.map_or(([0; 16], [0; 8]), |a| {
+            (a.group.0, a.term.get().to_be_bytes())
+        })
+    }
+
     /// Shared durable identity for participant locks, GC evidence and Table RPC.
     pub fn encode_into(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.scope);
-        out.extend_from_slice(&self.transaction.0);
-        if let Some(a) = self.authority {
-            out.extend_from_slice(&a.group.0);
-            out.extend_from_slice(&a.term.get().to_be_bytes());
-        } else {
-            out.extend_from_slice(&[0; 24]);
+        let (group, term) = self.authority_bytes();
+        for part in [self.scope.as_slice(), &self.transaction.0, &group, &term] {
+            out.extend_from_slice(part);
         }
     }
 
@@ -731,24 +261,16 @@ pub fn guarded_identity_with_limit(
     })?;
     let domain = guarded_domain();
     let transaction = guarded_transaction(token);
-    let digest = model::ChunkId::from_bytes(
-        &[
-            domain.as_slice(),
-            &super::hash_transact_write_req_with_limit(req, limit)?,
-            &before_ms.to_be_bytes(),
-        ]
-        .concat(),
-    )
-    .0;
+    let hash = super::hash_transact_write_req_with_limit(req, limit)?;
+    let before = before_ms.to_be_bytes();
+    let digest = model::ChunkId::from_parts([domain.as_slice(), &hash, &before]).0;
     Ok((transaction, digest))
 }
 
 impl Reservation {
     pub fn commit_guard(&self) -> Option<model::KvCommitDeadline> {
         let before_ms = self.commit_before_ms?;
-        let action = self
-            .id
-            .action(self.attempt, super::MAX_TRANSACT_WRITE_ITEMS);
+        let action = self.id.action(self.attempt, MAX_TRANSACT_WRITE_ITEMS);
         Some(model::KvCommitDeadline {
             operation: model::OperationId(u128::from_be_bytes(action.0)),
             before_ms,
@@ -995,23 +517,7 @@ impl DecisionRequest {
         match self {
             Branch { authority, request } => {
                 authority.is_none_or(|a| a.validate().is_ok())
-                    && match request.as_ref() {
-                        BranchDecision::ProjectionRead(_) => true,
-                        BranchDecision::ProjectionCas { expected, next } => {
-                            next.follows(expected.as_deref())
-                        }
-                        BranchDecision::Probe {
-                            hold,
-                            epoch,
-                            revision,
-                        } => authority.is_some() && hold.valid_at(*epoch, *revision),
-                        BranchDecision::Read(id) => {
-                            id != "main" && crate::validation::validate_branch_id(id).is_ok()
-                        }
-                        BranchDecision::CompareExchange { expected, next } => {
-                            next.follows(expected.as_deref())
-                        }
-                    }
+                    && request.is_valid(authority.is_some())
             }
             Lookup(id) => id.validate().is_ok(),
             Unresolved { cursor, limit } => {
@@ -1116,13 +622,11 @@ impl<T: DecisionPort + ?Sized> BranchReservationPort for T {
         match branch_call(self, request.clone())? {
             DecisionReply::Branch(row)
                 if match &request {
-                    BranchDecision::ProjectionRead(_)
-                    | BranchDecision::ProjectionCas { .. }
-                    | BranchDecision::Probe { .. } => false,
                     BranchDecision::Read(id) => row
                         .as_ref()
                         .is_none_or(|r| r.branch == *id && r.validate().is_ok()),
                     BranchDecision::CompareExchange { next, .. } => row.as_ref() == Some(next),
+                    _ => false,
                 } =>
             {
                 Ok(row)
