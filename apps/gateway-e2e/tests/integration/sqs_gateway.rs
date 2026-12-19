@@ -1481,3 +1481,266 @@ async fn fifo_receive_request_attempt_id_json_and_query_through_gateway() {
         );
     }
 }
+
+#[tokio::test]
+async fn sqs_json_checked_strings_and_lists_before_dispatch() {
+    let backend = Arc::new(RealSqsBackend::new());
+    let (authority, ak, sk) = make_sqs_test_authority().await;
+    let app = make_sqs_app(
+        Arc::clone(&backend) as Arc<dyn SqsPort>,
+        authority,
+        PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(32)).unwrap(),
+    );
+    let call = |op: &'static str, body: serde_json::Value| {
+        let (app, ak, sk) = (Arc::clone(&app), ak.clone(), sk.clone());
+        async move {
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let (st, raw) = resp_bytes(
+                app.handle_http_body(signed_sqs_json_req(op, &bytes, &ak, &sk))
+                    .await,
+            )
+            .await;
+            let val: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                panic!(
+                    "{op} non-JSON response ({st}): {}",
+                    String::from_utf8_lossy(&raw)
+                )
+            });
+            (st, val)
+        }
+    };
+    let assert_invalid = |op: &str, st: StatusCode, val: &serde_json::Value| {
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{op}: {val}");
+        assert!(
+            val.to_string().contains("InvalidParameterValue"),
+            "{op}: {val}"
+        );
+    };
+
+    // 1. StartMessageMoveTask: invalid destination creates no task; omitted & explicit destinations succeed.
+    let (st, v) = call("CreateQueue", serde_json::json!({"QueueName": "mv-dlq"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let dlq_url = v["QueueUrl"].as_str().unwrap().to_owned();
+    let (st, v) = call("CreateQueue", serde_json::json!({"QueueName": "mv-dlq-2"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let dlq2_url = v["QueueUrl"].as_str().unwrap().to_owned();
+    let (st, v) = call("CreateQueue", serde_json::json!({"QueueName": "mv-dest"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let dest_url = v["QueueUrl"].as_str().unwrap().to_owned();
+
+    let queue_arn = |url: String| async move {
+        let (st, v) = call(
+            "GetQueueAttributes",
+            serde_json::json!({"QueueUrl": url, "AttributeNames": ["QueueArn"]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v["Attributes"]["QueueArn"].as_str().unwrap().to_owned()
+    };
+    let dlq_arn = queue_arn(dlq_url.clone()).await;
+    let dlq2_arn = queue_arn(dlq2_url.clone()).await;
+    let dest_arn = queue_arn(dest_url.clone()).await;
+
+    let redrive =
+        serde_json::json!({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": 3}).to_string();
+    let (st, v) = call(
+        "CreateQueue",
+        serde_json::json!({"QueueName": "mv-src", "Attributes": {"RedrivePolicy": redrive}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let (st, v) = call(
+        "StartMessageMoveTask",
+        serde_json::json!({"SourceArn": dlq_arn, "DestinationArn": 12345}),
+    )
+    .await;
+    assert_invalid("StartMessageMoveTask", st, &v);
+    let (st, v) = call(
+        "ListMessageMoveTasks",
+        serde_json::json!({"SourceArn": dlq_arn}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["Results"].as_array().unwrap().len(), 0, "{v}");
+
+    let (st, v) = call(
+        "StartMessageMoveTask",
+        serde_json::json!({"SourceArn": dlq_arn}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        v["TaskHandle"].as_str().is_some_and(|h| !h.is_empty()),
+        "{v}"
+    );
+    let (st, v) = call(
+        "ListMessageMoveTasks",
+        serde_json::json!({"SourceArn": dlq_arn}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let results = v["Results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{v}");
+    assert!(results[0].get("DestinationArn").is_none(), "{v}");
+
+    let (st, v) = call(
+        "StartMessageMoveTask",
+        serde_json::json!({"SourceArn": dlq2_arn, "DestinationArn": dest_arn}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = call(
+        "ListMessageMoveTasks",
+        serde_json::json!({"SourceArn": dlq2_arn}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["Results"][0]["DestinationArn"].as_str(),
+        Some(dest_arn.as_str())
+    );
+
+    // 2. UntagQueue: mixed or non-array TagKeys removes no tags; valid list removes only requested tag.
+    let (st, v) = call(
+        "CreateQueue",
+        serde_json::json!({"QueueName": "tag-checked", "tags": {"keep": "1", "drop": "2"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let tag_url = v["QueueUrl"].as_str().unwrap().to_owned();
+    for bad_keys in [serde_json::json!(["keep", 42]), serde_json::json!("keep")] {
+        let (st, v) = call(
+            "UntagQueue",
+            serde_json::json!({"QueueUrl": tag_url, "TagKeys": bad_keys}),
+        )
+        .await;
+        assert_invalid("UntagQueue", st, &v);
+    }
+    let (st, v) = call("ListQueueTags", serde_json::json!({"QueueUrl": tag_url})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["Tags"], serde_json::json!({"keep": "1", "drop": "2"}));
+    let (st, v) = call(
+        "UntagQueue",
+        serde_json::json!({"QueueUrl": tag_url, "TagKeys": ["drop"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = call("ListQueueTags", serde_json::json!({"QueueUrl": tag_url})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["Tags"], serde_json::json!({"keep": "1"}));
+
+    // 3. FIFO single & batch: malformed identifiers / nested attributes never enqueue or consume dedup state;
+    //    legitimate content-based deduplication succeeds.
+    let (st, v) = call(
+        "CreateQueue",
+        serde_json::json!({
+            "QueueName": "fifo-checked.fifo",
+            "Attributes": {"FifoQueue": "true", "ContentBasedDeduplication": "true"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let fifo_url = v["QueueUrl"].as_str().unwrap().to_owned();
+
+    for bad_send in [
+        serde_json::json!({"QueueUrl": fifo_url, "MessageBody": "single-body", "MessageGroupId": "g1", "MessageDeduplicationId": 123}),
+        serde_json::json!({"QueueUrl": fifo_url, "MessageBody": "single-body", "MessageGroupId": 99}),
+        serde_json::json!({
+            "QueueUrl": fifo_url,
+            "MessageBody": "single-body",
+            "MessageGroupId": "g1",
+            "MessageAttributes": {"b": {"DataType": "Binary", "BinaryListValues": ["YQ==", 7]}}
+        }),
+    ] {
+        let (st, v) = call("SendMessage", bad_send).await;
+        assert_invalid("SendMessage", st, &v);
+    }
+    let (st, v) = call(
+        "ReceiveMessage",
+        serde_json::json!({"QueueUrl": fifo_url, "MaxNumberOfMessages": 10}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        v.get("Messages")
+            .and_then(|m| m.as_array())
+            .is_none_or(Vec::is_empty),
+        "{v}"
+    );
+
+    let valid_single = serde_json::json!({
+        "QueueUrl": fifo_url,
+        "MessageBody": "single-body",
+        "MessageGroupId": "g1"
+    });
+    let (st, v1) = call("SendMessage", valid_single.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v1}");
+    let (st, v2) = call("SendMessage", valid_single).await;
+    assert_eq!(st, StatusCode::OK, "{v2}");
+    assert_eq!(v1["MessageId"], v2["MessageId"], "content-based dedup");
+    let (st, v) = call(
+        "ReceiveMessage",
+        serde_json::json!({"QueueUrl": fifo_url, "MaxNumberOfMessages": 10}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let msgs = v["Messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "{v}");
+    assert_eq!(msgs[0]["MessageId"], v1["MessageId"]);
+
+    for bad_batch in [
+        serde_json::json!({
+            "QueueUrl": fifo_url,
+            "Entries": [
+                {"Id": "ok", "MessageBody": "batch-body", "MessageGroupId": "g2"},
+                {"Id": "bad", "MessageBody": "bad-body", "MessageGroupId": "g2", "MessageDeduplicationId": 123}
+            ]
+        }),
+        serde_json::json!({
+            "QueueUrl": fifo_url,
+            "Entries": [
+                {"Id": "bad-attr", "MessageBody": "batch-body", "MessageGroupId": "g2", "MessageAttributes": {"b": {"DataType": "Binary", "BinaryListValues": ["YQ==", null]}}}
+            ]
+        }),
+    ] {
+        let (st, v) = call("SendMessageBatch", bad_batch).await;
+        assert_invalid("SendMessageBatch", st, &v);
+    }
+    let (st, v) = call(
+        "ReceiveMessage",
+        serde_json::json!({"QueueUrl": fifo_url, "MaxNumberOfMessages": 10}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        v.get("Messages")
+            .and_then(|m| m.as_array())
+            .is_none_or(Vec::is_empty),
+        "{v}"
+    );
+
+    let valid_batch = serde_json::json!({
+        "QueueUrl": fifo_url,
+        "Entries": [{"Id": "ok", "MessageBody": "batch-body", "MessageGroupId": "g2"}]
+    });
+    let (st, b1) = call("SendMessageBatch", valid_batch.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{b1}");
+    let (st, b2) = call("SendMessageBatch", valid_batch).await;
+    assert_eq!(st, StatusCode::OK, "{b2}");
+    assert_eq!(
+        b1["Successful"][0]["MessageId"],
+        b2["Successful"][0]["MessageId"]
+    );
+    let (st, v) = call(
+        "ReceiveMessage",
+        serde_json::json!({"QueueUrl": fifo_url, "MaxNumberOfMessages": 10}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let msgs = v["Messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "{v}");
+    assert_eq!(msgs[0]["MessageId"], b1["Successful"][0]["MessageId"]);
+
+    backend.engine.shutdown().await;
+}
