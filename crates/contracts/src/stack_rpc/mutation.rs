@@ -11,24 +11,88 @@ use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Kind {
-    Bucket,
-    BucketPolicy,
-    Table,
-    Queue,
-    Function,
+#[derive(Clone, Copy)]
+enum Rev {
+    Never,
+    NonZero,
+    AllowZero,
+    AlwaysZero,
+}
+
+macro_rules! define_kinds {
+    ($( $(#[$doc:meta])* $v:ident: $svc:ident, $rev:ident $(, $mo:ident)?
+        { $($p:ident => $perm:expr),+ $(,)? }; )+) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub enum Kind {
+            $( $(#[$doc])* $v, )+
+        }
+        impl Kind {
+            fn meta(self) -> (ServiceId, Rev, bool) {
+                match self {
+                    $( Self::$v => (ServiceId::$svc, Rev::$rev, define_kinds!(@flag $($mo)?)), )+
+                }
+            }
+            fn permission(self, action: &Action) -> Result<&'static str> {
+                match self {
+                    $( Self::$v => match action { $( define_kinds!(@act $p) => $perm, )+ }, )+
+                }
+            }
+            pub fn iam_read_permission(self) -> Result<&'static str> {
+                if self.meta().0 == ServiceId::Iam {
+                    self.permission(&Action::Recover)
+                } else {
+                    Err(Error::Unauthorized)
+                }
+            }
+        }
+    };
+    (@flag main_only) => { true };
+    (@flag) => { false };
+    (@act create) => { Action::Create };
+    (@act update) => { Action::Update(_) };
+    (@act delete) => { Action::Delete(_) };
+    (@act recover) => { Action::Recover };
+    (@act write) => { Action::Create | Action::Update(_) };
+    (@act any) => { _ };
+}
+
+define_kinds! {
+    Bucket: S3, Never {
+        create => Ok(s3::CREATE_BUCKET), update => Err(Error::FeatureNotActive),
+        delete => Ok(s3::DELETE_BUCKET), recover => Ok(s3::GET_BUCKET_LOCATION) };
+    BucketPolicy: S3, NonZero { write => Ok(s3::PUT_BUCKET_POLICY),
+        delete => Ok(s3::DELETE_BUCKET_POLICY), recover => Ok(s3::GET_BUCKET_POLICY) };
+    Table: DynamoDb, AllowZero {
+        create => Ok(dynamodb::CREATE_TABLE), update => Ok(dynamodb::UPDATE_TABLE),
+        delete => Ok(dynamodb::DELETE_TABLE), recover => Ok(dynamodb::DESCRIBE_TABLE) };
+    Queue: Sqs, NonZero {
+        create => Ok(sqs::CREATE_QUEUE), update => Ok(sqs::SET_QUEUE_ATTRIBUTES),
+        delete => Ok(sqs::DELETE_QUEUE), recover => Ok(sqs::GET_QUEUE_ATTRIBUTES) };
+    Function: Lambda, Never {
+        create => Ok(lambda::CREATE_FUNCTION), update => Ok(lambda::UPDATE_FUNCTION_CONFIGURATION),
+        delete => Ok(lambda::DELETE_FUNCTION), recover => Ok(lambda::GET_FUNCTION) };
     /// The code subresource requires a different Lambda permission.
-    FunctionCode,
-    EventSourceMapping,
-    IamPolicy,
-    IamRole,
-    RdbDatabase,
-    RdbRole,
-    KvCluster,
-    AutoIndex,
-    Trigger,
+    FunctionCode: Lambda, Never {
+        update => Ok(lambda::UPDATE_FUNCTION_CODE), any => Err(Error::FeatureNotActive) };
+    EventSourceMapping: Lambda, Never {
+        create => Ok(lambda::CREATE_EVENT_SOURCE_MAPPING),
+        update => Ok(lambda::UPDATE_EVENT_SOURCE_MAPPING),
+        delete => Ok(lambda::DELETE_EVENT_SOURCE_MAPPING),
+        recover => Ok(lambda::GET_EVENT_SOURCE_MAPPING) };
+    IamPolicy: Iam, NonZero { create => Ok("iam:CreatePolicy"), update => Ok("iam:UpdatePolicy"),
+        delete => Ok("iam:DeletePolicy"), recover => Ok("iam:GetPolicy") };
+    IamRole: Iam, NonZero { create => Ok("iam:CreateRole"), update => Ok("iam:UpdateRole"),
+        delete => Ok("iam:DeleteRole"), recover => Ok("iam:GetRole") };
+    RdbDatabase: RdsData, NonZero, main_only { any => Ok(rds_data::EXECUTE_STATEMENT) };
+    RdbRole: RdsData, NonZero, main_only { any => Ok(rds_data::EXECUTE_STATEMENT) };
+    KvCluster: Kvstore, NonZero, main_only {
+        create => Ok(kvstore::CREATE_CLUSTER), update => Ok(kvstore::MODIFY_CLUSTER),
+        delete => Ok(kvstore::DELETE_CLUSTER), recover => Ok(kvstore::DESCRIBE_CLUSTERS) };
+    AutoIndex: S3, NonZero {
+        recover => Ok(s3::GET_BUCKET_AUTO_INDEX), any => Ok(s3::PUT_BUCKET_AUTO_INDEX) };
+    Trigger: S3, AlwaysZero {
+        write => Ok(s3::PUT_BUCKET_NOTIFICATION), any => Err(Error::Unauthorized) };
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,16 +120,6 @@ pub struct MutationContext {
     pub payload: [u8; 32],
 }
 
-impl Kind {
-    pub fn iam_read_permission(self) -> Result<&'static str> {
-        match self {
-            Self::IamPolicy => Ok("iam:GetPolicy"),
-            Self::IamRole => Ok("iam:GetRole"),
-            _ => Err(Error::Unauthorized),
-        }
-    }
-}
-
 impl MutationContext {
     /// Check the same signed parent at gateway admission and at the catalog owner.
     pub fn check_bucket_binding(&self, instance: crate::containers::BucketInstance) -> Result<()> {
@@ -84,72 +138,18 @@ impl MutationContext {
     }
 
     pub fn service(&self) -> ServiceId {
-        match self.kind {
-            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex | Kind::Trigger => ServiceId::S3,
-            Kind::Table => ServiceId::DynamoDb,
-            Kind::Queue => ServiceId::Sqs,
-            Kind::Function | Kind::FunctionCode | Kind::EventSourceMapping => ServiceId::Lambda,
-            Kind::IamPolicy | Kind::IamRole => ServiceId::Iam,
-            Kind::RdbDatabase | Kind::RdbRole => ServiceId::RdsData,
-            Kind::KvCluster => ServiceId::Kvstore,
-        }
+        self.kind.meta().0
     }
 
     pub fn permission(&self) -> Result<&'static str> {
-        use Action::*;
-        Ok(match (self.kind, &self.action) {
-            (Kind::RdbDatabase | Kind::RdbRole, _) => rds_data::EXECUTE_STATEMENT,
-            (Kind::KvCluster, Create) => kvstore::CREATE_CLUSTER,
-            (Kind::KvCluster, Update(_)) => kvstore::MODIFY_CLUSTER,
-            (Kind::KvCluster, Delete(_)) => kvstore::DELETE_CLUSTER,
-            (Kind::KvCluster, Recover) => kvstore::DESCRIBE_CLUSTERS,
-            (Kind::Bucket, Create) => s3::CREATE_BUCKET,
-            (Kind::Bucket, Delete(_)) => s3::DELETE_BUCKET,
-            (Kind::Bucket, Recover) => s3::GET_BUCKET_LOCATION,
-            (Kind::Bucket, Update(_)) => return Err(Error::FeatureNotActive),
-            (Kind::BucketPolicy, Create | Update(_)) => s3::PUT_BUCKET_POLICY,
-            (Kind::BucketPolicy, Delete(_)) => s3::DELETE_BUCKET_POLICY,
-            (Kind::BucketPolicy, Recover) => s3::GET_BUCKET_POLICY,
-            (Kind::Trigger, Create | Update(_)) => s3::PUT_BUCKET_NOTIFICATION,
-            (Kind::Trigger, _) => return Err(Error::Unauthorized),
-            (Kind::AutoIndex, Recover) => s3::GET_BUCKET_AUTO_INDEX,
-            (Kind::AutoIndex, Create | Update(_) | Delete(_)) => s3::PUT_BUCKET_AUTO_INDEX,
-            (Kind::Table, Create) => dynamodb::CREATE_TABLE,
-            (Kind::Table, Update(_)) => dynamodb::UPDATE_TABLE,
-            (Kind::Table, Delete(_)) => dynamodb::DELETE_TABLE,
-            (Kind::Table, Recover) => dynamodb::DESCRIBE_TABLE,
-            (Kind::Queue, Create) => sqs::CREATE_QUEUE,
-            (Kind::Queue, Update(_)) => sqs::SET_QUEUE_ATTRIBUTES,
-            (Kind::Queue, Delete(_)) => sqs::DELETE_QUEUE,
-            (Kind::Queue, Recover) => sqs::GET_QUEUE_ATTRIBUTES,
-            (Kind::Function, Create) => lambda::CREATE_FUNCTION,
-            (Kind::Function, Recover) => lambda::GET_FUNCTION,
-            (Kind::Function, Update(_)) => lambda::UPDATE_FUNCTION_CONFIGURATION,
-            (Kind::Function, Delete(_)) => lambda::DELETE_FUNCTION,
-            (Kind::FunctionCode, Update(_)) => lambda::UPDATE_FUNCTION_CODE,
-            (Kind::FunctionCode, _) => return Err(Error::FeatureNotActive),
-            (Kind::EventSourceMapping, Create) => lambda::CREATE_EVENT_SOURCE_MAPPING,
-            (Kind::EventSourceMapping, Recover) => lambda::GET_EVENT_SOURCE_MAPPING,
-            (Kind::EventSourceMapping, Update(_)) => lambda::UPDATE_EVENT_SOURCE_MAPPING,
-            (Kind::EventSourceMapping, Delete(_)) => lambda::DELETE_EVENT_SOURCE_MAPPING,
-            (Kind::IamPolicy, Create) => "iam:CreatePolicy",
-            (Kind::IamPolicy | Kind::IamRole, Recover) => self.kind.iam_read_permission()?,
-            (Kind::IamPolicy, Update(_)) => "iam:UpdatePolicy",
-            (Kind::IamPolicy, Delete(_)) => "iam:DeletePolicy",
-            (Kind::IamRole, Create) => "iam:CreateRole",
-            (Kind::IamRole, Update(_)) => "iam:UpdateRole",
-            (Kind::IamRole, Delete(_)) => "iam:DeleteRole",
-        })
+        self.kind.permission(&self.action)
     }
 
     pub fn validate_shape(&self) -> Result<()> {
+        let (service, revision, main_only) = self.kind.meta();
         self.permission()?;
         self.target.validate_target()?;
-        if matches!(
-            self.kind,
-            Kind::RdbRole | Kind::RdbDatabase | Kind::KvCluster
-        ) && self.target.target != "main"
-        {
+        if main_only && self.target.target != "main" {
             return Err(Error::Unauthorized);
         }
         validate_segment_id(&self.target.account)?;
@@ -162,40 +162,38 @@ impl MutationContext {
             validate_segment_id(&self.logical)?;
         }
         model::hex::decode_array_lower::<32>(&self.operation_id, "invalid operation id")?;
-        if matches!(self.kind, Kind::RdbDatabase | Kind::RdbRole) {
+        if service == ServiceId::RdsData {
             validate_segment_id(
                 self.dependencies
                     .get("cluster")
                     .ok_or(Error::Unauthorized)?,
             )?;
         }
-        let function = matches!(self.kind, Kind::Function | Kind::FunctionCode);
-        let esm = self.kind == Kind::EventSourceMapping;
-        if function
-            && self.dependencies.contains_key("RevisionId")
-                != matches!(self.action, Action::Update(_) | Action::Delete(_))
+        let is_mutation = matches!(self.action, Action::Update(_) | Action::Delete(_));
+        if matches!(self.kind, Kind::Function | Kind::FunctionCode)
+            && self.dependencies.contains_key("RevisionId") != is_mutation
         {
             return Err(Error::Unauthorized);
         }
-        if esm
+        if self.kind == Kind::EventSourceMapping
             && (!self.dependencies.contains_key("sourceArn")
-                || (matches!(
-                    self.action,
-                    Action::Create | Action::Recover | Action::Update(_)
-                ) && !self.dependencies.contains_key("functionId"))
-                || (matches!(self.action, Action::Delete(_)) && self.dependencies.len() != 1)
+                || (if matches!(self.action, Action::Delete(_)) {
+                    self.dependencies.len() != 1
+                } else {
+                    !self.dependencies.contains_key("functionId")
+                })
                 || matches!(&self.action, Action::Update(uuid) | Action::Delete(uuid)
                     if !super::function::valid_esm_uuid(uuid)))
         {
             return Err(Error::Unauthorized);
         }
-        let needs_revision = self.kind == Kind::Trigger
-            || !(function || esm)
-                && self.kind != Kind::Bucket
-                && matches!(self.action, Action::Update(_) | Action::Delete(_));
-        if needs_revision != self.expected_revision.is_some()
-            || (!matches!(self.kind, Kind::Table | Kind::Trigger)
-                && self.expected_revision == Some(0))
+        let rev_ok = match (revision, self.expected_revision) {
+            (Rev::Never, None) | (Rev::AlwaysZero, Some(_)) => true,
+            (Rev::NonZero, Some(1..)) | (Rev::AllowZero, Some(_)) => is_mutation,
+            (Rev::NonZero | Rev::AllowZero, None) => !is_mutation,
+            _ => false,
+        };
+        if !rev_ok
             || self.lease.token.trim().is_empty()
             || self.lease.holder.trim().is_empty()
             || self.lease.expires_at_ms == 0
