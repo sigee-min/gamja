@@ -127,21 +127,38 @@ pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
         }
 
         let (read_indices, write_indices) = Self::parallel_indices(plan);
+        let total_shards = shards.len();
         let codec = self.clone();
         let plan_owned = plan.clone();
-        run_stripe_reconstruct(
+        run_stripe_windows(
             shards,
-            StripeReconstructSpec {
-                read_indices,
-                write_indices: &write_indices,
-                shard_len,
-                workers,
+            shard_len,
+            workers,
+            || {
+                let mut part_shards = vec![Vec::new(); total_shards];
+                for &idx in read_indices.iter().chain(write_indices.iter()) {
+                    if part_shards[idx].is_empty() {
+                        part_shards[idx] = vec![0u8; FANOUT_CHUNK_BYTES];
+                    }
+                }
+                part_shards
             },
-            |range, local_shards| {
-                self.reconstruct_chunk_range(plan, local_shards, range);
+            |shards, part_shards, range| {
+                let len = range.len();
+                for &idx in read_indices {
+                    part_shards[idx][..len].copy_from_slice(&shards[idx].as_mut()[range.clone()]);
+                }
             },
-            move |remote_shards, len| {
-                codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
+            |shards, range| self.reconstruct_chunk_range(plan, shards, range),
+            move |part_shards, len| {
+                codec.reconstruct_chunk_range(&plan_owned, part_shards, 0..len);
+            },
+            |shards, part_shards, range| {
+                let len = range.len();
+                for &dst_idx in &write_indices {
+                    shards[dst_idx].as_mut()[range.clone()]
+                        .copy_from_slice(&part_shards[dst_idx][..len]);
+                }
             },
         )
     }
@@ -159,24 +176,93 @@ struct EncodeScratch {
     outputs: Vec<Vec<u8>>,
 }
 
-impl EncodeScratch {
-    fn new(input_count: usize, output_count: usize) -> Self {
-        Self {
-            inputs: (0..input_count)
-                .map(|_| vec![0u8; FANOUT_CHUNK_BYTES])
-                .collect(),
-            outputs: (0..output_count)
-                .map(|_| vec![0u8; FANOUT_CHUNK_BYTES])
-                .collect(),
-        }
-    }
+fn alloc_chunk_buffers(count: usize) -> Vec<Vec<u8>> {
+    (0..count).map(|_| vec![0u8; FANOUT_CHUNK_BYTES]).collect()
 }
 
-/// Runs a stripe encode/repair pass across `0..shard_len` in bounded windows of
+/// Runs a stripe pass across `0..shard_len` in bounded windows of
 /// `workers * FANOUT_CHUNK_BYTES`, executing the first chunk of each window inline on
 /// the caller's slices without copying and fanning the remaining chunks across
-/// [`global_fanout_pool`] using fixed-size per-worker scratch buffers reused across
-/// every window.
+/// [`global_fanout_pool`] using fixed-size per-worker scratch buffers recycled in
+/// order across every window.
+fn run_stripe_windows<State, Scratch, FM, FG, FL, FR, FS>(
+    mut state: State,
+    shard_len: usize,
+    workers: usize,
+    make_scratch: FM,
+    mut gather: FG,
+    mut run_local: FL,
+    run_remote: FR,
+    mut scatter: FS,
+) -> Result<()>
+where
+    Scratch: Send + 'static,
+    FM: Fn() -> Scratch,
+    FG: FnMut(&mut State, &mut Scratch, Range<usize>),
+    FL: FnMut(&mut State, Range<usize>),
+    FR: Fn(&mut Scratch, usize) + Send + Sync + 'static,
+    FS: FnMut(&mut State, &Scratch, Range<usize>),
+{
+    if shard_len == 0 {
+        return Ok(());
+    }
+    let workers = workers.min(MAX_STRIPE_WORKERS);
+    if workers <= 1 {
+        run_local(&mut state, 0..shard_len);
+        return Ok(());
+    }
+
+    let remote_workers = workers - 1;
+    let mut scratch_pool: Vec<Scratch> = (0..remote_workers).map(|_| make_scratch()).collect();
+    let run_remote = Arc::new(run_remote);
+    let pool = global_fanout_pool();
+    let window_bytes = workers * FANOUT_CHUNK_BYTES;
+
+    for window_start in (0..shard_len).step_by(window_bytes) {
+        let window_end = (window_start + window_bytes).min(shard_len);
+        let window_len = window_end - window_start;
+        if window_len <= FANOUT_CHUNK_BYTES {
+            run_local(&mut state, window_start..window_end);
+            continue;
+        }
+
+        let active_workers = window_len.div_ceil(FANOUT_CHUNK_BYTES).min(workers);
+        let remote_count = active_workers - 1;
+        let local_range = window_start..(window_start + FANOUT_CHUNK_BYTES);
+
+        let mut remote_ranges = [const { 0..0 }; MAX_STRIPE_WORKERS - 1];
+        let mut tasks = Vec::with_capacity(remote_count);
+        for (slot, mut scratch) in scratch_pool.drain(..remote_count).enumerate() {
+            let start = window_start + (slot + 1) * FANOUT_CHUNK_BYTES;
+            let end = (start + FANOUT_CHUNK_BYTES).min(window_end);
+            let len = end - start;
+            gather(&mut state, &mut scratch, start..end);
+            remote_ranges[slot] = start..end;
+            tasks.push((scratch, len));
+        }
+
+        let run_remote_window = Arc::clone(&run_remote);
+        let ((), remote_res) = pool.join(
+            || run_local(&mut state, local_range),
+            move || {
+                pool.map(tasks, move |(mut scratch, len)| {
+                    run_remote_window(&mut scratch, len);
+                    scratch
+                })
+            },
+        )?;
+        let completed = remote_res?;
+
+        for (range, scratch) in remote_ranges[..remote_count].iter().zip(completed) {
+            scatter(&mut state, &scratch, range.clone());
+            scratch_pool.push(scratch);
+        }
+    }
+    Ok(())
+}
+
+/// Runs a stripe encode/repair pass with separate input and output slices over
+/// [`run_stripe_windows`].
 pub(crate) fn run_stripe_encode<D, P, FL, FR>(
     inputs: &[D],
     outputs: &mut [P],
@@ -191,178 +277,30 @@ where
     FL: FnMut(Range<usize>, &[D], &mut [P]),
     FR: Fn(&[Vec<u8>], &mut [Vec<u8>], usize) + Send + Sync + 'static,
 {
-    if shard_len == 0 {
-        return Ok(());
-    }
-    let workers = workers.min(MAX_STRIPE_WORKERS);
-    if workers <= 1 {
-        run_local(0..shard_len, inputs, outputs);
-        return Ok(());
-    }
-
-    let remote_workers = workers - 1;
-    let mut scratch_pool: Vec<EncodeScratch> = (0..remote_workers)
-        .map(|_| EncodeScratch::new(inputs.len(), outputs.len()))
-        .collect();
-    let run_remote = Arc::new(run_remote);
-    let pool = global_fanout_pool();
-    let window_bytes = workers * FANOUT_CHUNK_BYTES;
-
-    for window_start in (0..shard_len).step_by(window_bytes) {
-        let window_end = (window_start + window_bytes).min(shard_len);
-        let window_len = window_end - window_start;
-        if window_len <= FANOUT_CHUNK_BYTES {
-            run_local(window_start..window_end, inputs, outputs);
-            continue;
-        }
-
-        let active_workers = window_len.div_ceil(FANOUT_CHUNK_BYTES).min(workers);
-        let remote_count = active_workers - 1;
-        let local_range = window_start..(window_start + FANOUT_CHUNK_BYTES);
-
-        let mut remote_ranges = [const { 0..0 }; MAX_STRIPE_WORKERS - 1];
-        let mut tasks = Vec::with_capacity(remote_count);
-        for (slot, mut scratch) in scratch_pool.drain(..remote_count).enumerate() {
-            let start = window_start + (slot + 1) * FANOUT_CHUNK_BYTES;
-            let end = (start + FANOUT_CHUNK_BYTES).min(window_end);
-            let len = end - start;
+    let (input_count, output_count) = (inputs.len(), outputs.len());
+    run_stripe_windows(
+        (inputs, outputs),
+        shard_len,
+        workers,
+        || EncodeScratch {
+            inputs: alloc_chunk_buffers(input_count),
+            outputs: alloc_chunk_buffers(output_count),
+        },
+        |(inputs, _), scratch, range| {
+            let len = range.len();
             for (dst_buf, src) in scratch.inputs.iter_mut().zip(inputs.iter()) {
-                dst_buf[..len].copy_from_slice(&src.as_ref()[start..end]);
+                dst_buf[..len].copy_from_slice(&src.as_ref()[range.clone()]);
             }
-            remote_ranges[slot] = start..end;
-            tasks.push((scratch, len));
-        }
-
-        let run_remote_window = Arc::clone(&run_remote);
-        let ((), remote_res) = pool.join(
-            || run_local(local_range, inputs, outputs),
-            move || {
-                pool.map(tasks, move |(mut scratch, len)| {
-                    run_remote_window(&scratch.inputs, &mut scratch.outputs, len);
-                    scratch
-                })
-            },
-        )?;
-        let completed = remote_res?;
-
-        for (range, scratch) in remote_ranges[..remote_count].iter().zip(completed) {
+        },
+        |(inputs, outputs), range| run_local(range, inputs, outputs),
+        move |scratch, len| run_remote(&scratch.inputs, &mut scratch.outputs, len),
+        |(_, outputs), scratch, range| {
             let len = range.len();
             for (dst, src_buf) in outputs.iter_mut().zip(scratch.outputs.iter()) {
                 dst.as_mut()[range.clone()].copy_from_slice(&src_buf[..len]);
             }
-            scratch_pool.push(scratch);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) struct StripeReconstructSpec<'a> {
-    pub(crate) read_indices: &'a [usize],
-    pub(crate) write_indices: &'a [usize],
-    pub(crate) shard_len: usize,
-    pub(crate) workers: usize,
-}
-
-fn new_reconstruct_scratch(
-    total_shards: usize,
-    read_indices: &[usize],
-    write_indices: &[usize],
-) -> Vec<Vec<u8>> {
-    let mut part_shards = vec![Vec::new(); total_shards];
-    for &idx in read_indices {
-        if part_shards[idx].is_empty() {
-            part_shards[idx] = vec![0u8; FANOUT_CHUNK_BYTES];
-        }
-    }
-    for &idx in write_indices {
-        if part_shards[idx].is_empty() {
-            part_shards[idx] = vec![0u8; FANOUT_CHUNK_BYTES];
-        }
-    }
-    part_shards
-}
-
-/// Runs an in-place stripe reconstruction across `0..spec.shard_len` in bounded
-/// windows of `spec.workers * FANOUT_CHUNK_BYTES`, executing the first chunk of each
-/// window inline on the caller's shard buffers without copying and fanning the
-/// remaining chunks across [`global_fanout_pool`] using fixed-size per-worker scratch
-/// buffers reused across every window.
-pub(crate) fn run_stripe_reconstruct<S, FL, FR>(
-    shards: &mut [S],
-    spec: StripeReconstructSpec<'_>,
-    mut run_local: FL,
-    run_remote: FR,
-) -> Result<()>
-where
-    S: AsMut<[u8]>,
-    FL: FnMut(Range<usize>, &mut [S]),
-    FR: Fn(&mut [Vec<u8>], usize) + Send + Sync + 'static,
-{
-    if spec.shard_len == 0 {
-        return Ok(());
-    }
-    let workers = spec.workers.min(MAX_STRIPE_WORKERS);
-    if workers <= 1 {
-        run_local(0..spec.shard_len, shards);
-        return Ok(());
-    }
-
-    let remote_workers = workers - 1;
-    let total_shards = shards.len();
-    let mut scratch_pool: Vec<Vec<Vec<u8>>> = (0..remote_workers)
-        .map(|_| new_reconstruct_scratch(total_shards, spec.read_indices, spec.write_indices))
-        .collect();
-    let run_remote = Arc::new(run_remote);
-    let pool = global_fanout_pool();
-    let window_bytes = workers * FANOUT_CHUNK_BYTES;
-
-    for window_start in (0..spec.shard_len).step_by(window_bytes) {
-        let window_end = (window_start + window_bytes).min(spec.shard_len);
-        let window_len = window_end - window_start;
-        if window_len <= FANOUT_CHUNK_BYTES {
-            run_local(window_start..window_end, shards);
-            continue;
-        }
-
-        let active_workers = window_len.div_ceil(FANOUT_CHUNK_BYTES).min(workers);
-        let remote_count = active_workers - 1;
-        let local_range = window_start..(window_start + FANOUT_CHUNK_BYTES);
-
-        let mut remote_ranges = [const { 0..0 }; MAX_STRIPE_WORKERS - 1];
-        let mut tasks = Vec::with_capacity(remote_count);
-        for (slot, mut part_shards) in scratch_pool.drain(..remote_count).enumerate() {
-            let start = window_start + (slot + 1) * FANOUT_CHUNK_BYTES;
-            let end = (start + FANOUT_CHUNK_BYTES).min(window_end);
-            let len = end - start;
-            for &idx in spec.read_indices {
-                part_shards[idx][..len].copy_from_slice(&shards[idx].as_mut()[start..end]);
-            }
-            remote_ranges[slot] = start..end;
-            tasks.push((part_shards, len));
-        }
-
-        let run_remote_window = Arc::clone(&run_remote);
-        let ((), remote_res) = pool.join(
-            || run_local(local_range, shards),
-            move || {
-                pool.map(tasks, move |(mut part_shards, len)| {
-                    run_remote_window(&mut part_shards, len);
-                    part_shards
-                })
-            },
-        )?;
-        let completed = remote_res?;
-
-        for (range, part_shards) in remote_ranges[..remote_count].iter().zip(completed) {
-            let len = range.len();
-            for &dst_idx in spec.write_indices {
-                shards[dst_idx].as_mut()[range.clone()]
-                    .copy_from_slice(&part_shards[dst_idx][..len]);
-            }
-            scratch_pool.push(part_shards);
-        }
-    }
-    Ok(())
+        },
+    )
 }
 
 pub(crate) fn gf_mul_acc_slices<D: AsRef<[u8]>>(
@@ -430,5 +368,127 @@ pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
     } else {
         let (left, right) = shards.split_at_mut(dst_idx);
         (right[0].as_mut(), left[src_idx].as_mut())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Error, LocalReconstructionCode, ReedSolomon};
+    use model::STRIPE_CHUNK_BYTES;
+
+    fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = (seed ^ 0x9E37_79B9_7F4A_7C15).max(1);
+        let mut out = vec![0u8; len];
+        for c in out.chunks_mut(8) {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let b = s.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+            c.copy_from_slice(&b[..c.len()]);
+        }
+        out
+    }
+
+    #[test]
+    fn multi_worker_boundaries_selective_reconstruct_and_errors() {
+        let c = STRIPE_CHUNK_BYTES;
+        let lengths = [4 * c, 4 * c + 1, 5 * c, 5 * c + 1, 6 * c + 13, 8 * c + 137];
+        let rs = ReedSolomon::new(4, 2).unwrap();
+        let lrc = LocalReconstructionCode::new(6, 2, 2).unwrap();
+        let rs_plan = rs
+            .plan_reconstruct(&[false, true, true, true, false, true])
+            .unwrap();
+        let lrc_local_plan = lrc
+            .plan_reconstruct(&[true, false, true, true, true, true, true, true, true, true])
+            .unwrap();
+        let lrc_full_plan = lrc
+            .plan_reconstruct(&[
+                false, true, true, false, true, true, false, true, false, true,
+            ])
+            .unwrap();
+
+        for &len in &lengths {
+            let rs_data: Vec<Vec<u8>> = (0..4).map(|i| det_bytes(100 + i, len)).collect();
+            let mut rs_ref_p = vec![vec![0u8; len]; 2];
+            rs.encode_with_workers(&rs_data, &mut rs_ref_p, 1).unwrap();
+            let mut rs_orig = rs_data.clone();
+            rs_orig.extend(rs_ref_p.clone());
+
+            let lrc_data: Vec<Vec<u8>> = (0..6).map(|i| det_bytes(200 + i, len)).collect();
+            let mut lrc_ref_p = vec![vec![0u8; len]; 4];
+            lrc.encode_with_workers(&lrc_data, &mut lrc_ref_p, 1)
+                .unwrap();
+            let mut lrc_orig = lrc_data.clone();
+            lrc_orig.extend(lrc_ref_p.clone());
+            let peers_idx = lrc.local_repair_inputs(2).unwrap();
+            let peers: Vec<&[u8]> = peers_idx.iter().map(|&i| lrc_orig[i].as_slice()).collect();
+
+            for workers in [2, 3, 4, 8] {
+                let mut rs_p = vec![vec![0u8; len]; 2];
+                rs.encode_with_workers(&rs_data, &mut rs_p, workers)
+                    .unwrap();
+                assert_eq!(rs_p, rs_ref_p, "rs encode len={len} workers={workers}");
+
+                let mut rs_shards = rs_orig.clone();
+                rs_shards[0].fill(0xA5);
+                rs_shards[4].fill(0xA5);
+                rs.reconstruct_with_plan_workers(&rs_plan, &mut rs_shards, workers)
+                    .unwrap();
+                assert_eq!(rs_shards, rs_orig, "rs rec len={len} workers={workers}");
+
+                let mut lrc_p = vec![vec![0u8; len]; 4];
+                lrc.encode_with_workers(&lrc_data, &mut lrc_p, workers)
+                    .unwrap();
+                assert_eq!(lrc_p, lrc_ref_p, "lrc encode len={len} workers={workers}");
+
+                let mut local_dst = vec![0x5Au8; len];
+                lrc.reconstruct_local_with_workers(2, &peers, &mut local_dst, workers)
+                    .unwrap();
+                assert_eq!(
+                    local_dst, lrc_orig[2],
+                    "lrc local len={len} workers={workers}"
+                );
+
+                // Unread healthy shard outside group 0 keeps sentinel bytes untouched.
+                let mut sel = lrc_orig.clone();
+                sel[1].fill(0xC3);
+                sel[4].fill(0xEE);
+                lrc.reconstruct_with_plan_workers(&lrc_local_plan, &mut sel, workers)
+                    .unwrap();
+                assert_eq!(sel[1], lrc_orig[1], "lrc sel len={len} workers={workers}");
+                assert!(sel[4].iter().all(|&b| b == 0xEE));
+
+                let mut full = lrc_orig.clone();
+                for &idx in &[0usize, 3, 6, 8] {
+                    full[idx].fill(0x3C);
+                }
+                lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut full, workers)
+                    .unwrap();
+                assert_eq!(full, lrc_orig, "lrc full len={len} workers={workers}");
+            }
+        }
+
+        // No-ops and fail-closed validation paths.
+        let other_lrc = LocalReconstructionCode::new(4, 2, 1).unwrap();
+        let mut zero_lrc = vec![Vec::<u8>::new(); 10];
+        let all_present = lrc.plan_reconstruct(&[true; 10]).unwrap();
+        lrc.reconstruct_with_plan_workers(&all_present, &mut zero_lrc, 4)
+            .unwrap();
+        let mut short_shards = vec![vec![0u8; 4 * c]; 9];
+        assert!(matches!(
+            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut short_shards, 4),
+            Err(Error::InvalidArgument(_))
+        ));
+        let mut bad_len = vec![vec![0u8; 4 * c]; 10];
+        bad_len[5].push(0);
+        assert!(matches!(
+            lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut bad_len, 4),
+            Err(Error::InvalidArgument(_))
+        ));
+        let mut mismatch_plan_shards = vec![vec![0u8; 4 * c]; 7];
+        assert!(matches!(
+            other_lrc.reconstruct_with_plan_workers(&lrc_full_plan, &mut mismatch_plan_shards, 4),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }
