@@ -488,6 +488,31 @@ mod tests {
             (CopyFormat::Text, ',', false)
         );
         assert_eq!(
+            copy_opts("COPY t FROM STDIN WITH (FORMAT text, DELIMITER '§')"),
+            (CopyFormat::Text, '§', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t FROM STDIN WITH (FORMAT text, DELIMITER '|')"),
+            (CopyFormat::Text, '|', false)
+        );
+        for (delim_lit, expected) in [
+            (r"'\'", '\\'),
+            ("E'\\\\'", '\\'),
+            ("'t'", 't'),
+            ("'n'", 'n'),
+            ("'r'", 'r'),
+            ("'N'", 'N'),
+            ("'.'", '.'),
+        ] {
+            for opts in [
+                format!("WITH (FORMAT csv, DELIMITER {delim_lit})"),
+                format!("WITH (DELIMITER {delim_lit}, FORMAT csv)"),
+            ] {
+                let sql = format!("COPY t FROM STDIN {opts}");
+                assert_eq!(copy_opts(&sql), (CopyFormat::Csv, expected, false), "{sql}");
+            }
+        }
+        assert_eq!(
             copy_opts("COPY t FROM STDIN WITH (DELIMITER '\"', FORMAT text)"),
             (CopyFormat::Text, '"', false)
         );
@@ -546,6 +571,25 @@ mod tests {
                     RdbErrorCode::SyntaxError,
                     "input: {sql}"
                 );
+            }
+            for delim_lit in [
+                r"'\'", "'\n'", "'\r'", "E'\\n'", "E'\\r'", "'t'", "'n'", "'r'", "'N'", "'.'",
+            ] {
+                for opts in [
+                    format!("WITH (FORMAT text, DELIMITER {delim_lit})"),
+                    format!("WITH (DELIMITER {delim_lit}, FORMAT text)"),
+                    format!("WITH (DELIMITER {delim_lit})"),
+                    format!("DELIMITER {delim_lit}"),
+                ] {
+                    let sql = format!("COPY t {dir} {opts}");
+                    let err = parse_sql(&sql).expect_err(&sql);
+                    assert_eq!(err.code, RdbErrorCode::SyntaxError, "input: {sql}");
+                    assert!(
+                        err.message.contains("invalid text COPY delimiter"),
+                        "input: {sql}, message: {}",
+                        err.message
+                    );
+                }
             }
         }
     }
@@ -611,6 +655,38 @@ mod tests {
                 "COPY t FROM STDIN WITH (DELIMITER '', FORMAT text)",
                 b"4\td\n".as_slice(),
             ),
+            (
+                "COPY t FROM STDIN WITH (DELIMITER 'n', FORMAT text)",
+                b"5na\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER '\\')",
+                b"6\\a\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER '.')",
+                b"7.a\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER 'N')",
+                b"8Na\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER 't')",
+                b"9ta\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER 'r')",
+                b"10ra\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER E'\\n')",
+                b"11\na\n".as_slice(),
+            ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT text, DELIMITER E'\\r')",
+                b"12\ra\n".as_slice(),
+            ),
         ] {
             assert_eq!(
                 engine.copy_in(&s, sql, payload).await.unwrap_err().code,
@@ -637,6 +713,14 @@ mod tests {
             "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER 7)",
             "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '||')",
             "COPY t TO STDOUT WITH (DELIMITER '||', FORMAT text)",
+            "COPY t TO STDOUT WITH (DELIMITER 'n', FORMAT text)",
+            "COPY t TO STDOUT WITH (FORMAT text, DELIMITER '\\')",
+            "COPY t TO STDOUT WITH (FORMAT text, DELIMITER '.')",
+            "COPY t TO STDOUT WITH (FORMAT text, DELIMITER 'N')",
+            "COPY t TO STDOUT WITH (FORMAT text, DELIMITER 't')",
+            "COPY t TO STDOUT WITH (FORMAT text, DELIMITER 'r')",
+            "COPY t TO STDOUT WITH (FORMAT text, DELIMITER E'\\n')",
+            "COPY t TO STDOUT WITH (FORMAT text, DELIMITER E'\\r')",
         ] {
             assert_eq!(
                 engine.copy_out(&s, sql).await.unwrap_err().code,
