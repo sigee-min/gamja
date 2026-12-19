@@ -1925,6 +1925,172 @@ async fn vector_topk_preserves_sql_window_distinct_and_grouped_results() {
             assert_eq!(ids(&h.exec(&s, &sql).await.rows), vec![1]);
         }
     }
+
+    // Distance probes that are NULL or row-dependent must decline VectorTopK and match
+    // ordinary scan baselines; valid constant/bound probes keep VectorTopK and real errors.
+    h.exec(
+        &s,
+        "CREATE TABLE probe_docs (id INT PRIMARY KEY, emb VECTOR(2), probe VECTOR(2))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO probe_docs VALUES (1, '[3,0]', '[0,0]'), (2, '[1,0]', '[1,0]')",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE INDEX probe_docs_emb ON probe_docs USING hnsw (emb vector_l2_ops)",
+    )
+    .await;
+
+    for (sql, baseline_sql, params, expected, want_plan) in [
+        (
+            "SELECT id FROM probe_docs ORDER BY emb <-> probe LIMIT 1",
+            "SELECT id FROM probe_docs WHERE true ORDER BY emb <-> probe LIMIT 1",
+            vec![],
+            vec![2],
+            "StreamingSeqScan",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY probe <-> emb LIMIT 1",
+            "SELECT id FROM probe_docs WHERE true ORDER BY probe <-> emb LIMIT 1",
+            vec![],
+            vec![2],
+            "StreamingSeqScan",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY emb <-> NULL, id LIMIT 2",
+            "SELECT id FROM probe_docs WHERE true ORDER BY emb <-> NULL, id LIMIT 2",
+            vec![],
+            vec![1, 2],
+            "StreamingSeqScan",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY NULL <-> emb, id LIMIT 2",
+            "SELECT id FROM probe_docs WHERE true ORDER BY NULL <-> emb, id LIMIT 2",
+            vec![],
+            vec![1, 2],
+            "StreamingSeqScan",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY emb <-> NULL::vector(2), id LIMIT 2",
+            "SELECT id FROM probe_docs WHERE true ORDER BY emb <-> NULL::vector(2), id LIMIT 2",
+            vec![],
+            vec![1, 2],
+            "StreamingSeqScan",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY emb <-> $1, id LIMIT 2",
+            "SELECT id FROM probe_docs WHERE true ORDER BY emb <-> $1, id LIMIT 2",
+            vec![RdbValue::Null],
+            vec![1, 2],
+            "StreamingSeqScan",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY emb <-> (CASE WHEN id = 1 THEN '[0,0]' ELSE '[1,0]' END) LIMIT 1",
+            "SELECT id FROM probe_docs WHERE true ORDER BY emb <-> (CASE WHEN id = 1 THEN '[0,0]' ELSE '[1,0]' END) LIMIT 1",
+            vec![],
+            vec![2],
+            "StreamingSeqScan",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY emb <-> '[1,0]' LIMIT 1",
+            "SELECT id FROM probe_docs WHERE true ORDER BY emb <-> '[1,0]' LIMIT 1",
+            vec![],
+            vec![2],
+            "VectorTopK",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY '[1,0]' <-> emb LIMIT 1",
+            "SELECT id FROM probe_docs WHERE true ORDER BY '[1,0]' <-> emb LIMIT 1",
+            vec![],
+            vec![2],
+            "VectorTopK",
+        ),
+        (
+            "SELECT id FROM probe_docs ORDER BY emb <-> $1 LIMIT 1",
+            "SELECT id FROM probe_docs WHERE true ORDER BY emb <-> $1 LIMIT 1",
+            vec![RdbValue::Vector(vec![1.0, 0.0])],
+            vec![2],
+            "VectorTopK",
+        ),
+        (
+            "SELECT id FROM probe_docs p ORDER BY p.emb <-> '[1,0]' LIMIT 1",
+            "SELECT id FROM probe_docs p WHERE true ORDER BY p.emb <-> '[1,0]' LIMIT 1",
+            vec![],
+            vec![2],
+            "VectorTopK",
+        ),
+    ] {
+        let got = ids(&h.exec_p(&s, sql, &params).await.rows);
+        let baseline = ids(&h.exec_p(&s, baseline_sql, &params).await.rows);
+        assert_eq!(got, baseline, "probe parity mismatch for {sql}");
+        assert_eq!(got, expected, "probe rows mismatch for {sql}");
+        let explain = h.exec_p(&s, &format!("EXPLAIN {sql}"), &params).await;
+        let Text(plan) = &explain.rows[0].values[0] else {
+            panic!(
+                "unexpected EXPLAIN value for {sql}: {:?}",
+                explain.rows[0].values[0]
+            );
+        };
+        assert!(
+            plan.contains(want_plan),
+            "probe plan mismatch for {sql}: expected {want_plan}, got {plan}"
+        );
+    }
+
+    // Invalid qualifiers must decline VectorTopK and still fail with UndefinedColumn.
+    for sql in [
+        "SELECT id FROM probe_docs ORDER BY other.emb <-> '[1,0]' LIMIT 1",
+        "SELECT id FROM probe_docs p ORDER BY probe_docs.emb <-> '[1,0]' LIMIT 1",
+    ] {
+        let plan = explain_plan(&h, &s, sql).await;
+        assert!(
+            plan.contains("StreamingSeqScan"),
+            "invalid qualifier must decline VectorTopK for {sql}, got {plan}"
+        );
+        let err = h.err(&s, sql).await;
+        assert_eq!(
+            err.code,
+            RdbErrorCode::UndefinedColumn,
+            "expected UndefinedColumn for {sql}"
+        );
+    }
+
+    // Real binding, malformed vector, and dimension errors must stay intact.
+    let missing = h
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT id FROM probe_docs ORDER BY emb <-> $1 LIMIT 1",
+            &[],
+        )
+        .await
+        .expect_err("missing bind parameter must fail");
+    assert_eq!(missing.code, RdbErrorCode::InvalidTextRepresentation);
+    assert!(missing.message.contains("missing bind parameter"));
+
+    let malformed = h
+        .err(
+            &s,
+            "SELECT id FROM probe_docs ORDER BY emb <-> 'not-a-vector' LIMIT 1",
+        )
+        .await;
+    assert_eq!(malformed.code, RdbErrorCode::InvalidTextRepresentation);
+
+    let dim_err = h
+        .err(
+            &s,
+            "SELECT id FROM probe_docs ORDER BY emb <-> '[1,0,0]' LIMIT 1",
+        )
+        .await;
+    assert_eq!(dim_err.code, RdbErrorCode::InvalidTextRepresentation);
+    assert!(
+        dim_err.message.contains("dimension"),
+        "expected dimension error, got: {}",
+        dim_err.message
+    );
 }
 
 #[tokio::test]

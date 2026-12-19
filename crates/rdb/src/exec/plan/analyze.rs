@@ -422,14 +422,24 @@ pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<Rd
         BinaryOp::VecInner => (vector::DistanceMetric::Dot, VectorOpClass::InnerProduct),
         _ => return Ok(None),
     };
-    let (col_name, q_expr) = match (left.as_ref(), right.as_ref()) {
-        (Expr::Column { name, .. }, q) => (name.as_str(), q),
-        (q, Expr::Column { name, .. }) => (name.as_str(), q),
+    let (col_idx, q_expr) = match (left.as_ref(), right.as_ref()) {
+        (Expr::Column { table, name }, q) => (
+            resolve_table_col(req.tbl, req.alias, table.as_deref(), name),
+            q,
+        ),
+        (q, Expr::Column { table, name }) => (
+            resolve_table_col(req.tbl, req.alias, table.as_deref(), name),
+            q,
+        ),
         _ => return Ok(None),
     };
-    let Some(col_idx) = req.tbl.column_index(col_name) else {
+    let Some(col_idx) = col_idx else {
         return Ok(None);
     };
+    if !is_const_expr(q_expr) {
+        return Ok(None);
+    }
+    let col_name = req.tbl.columns[col_idx].name.as_str();
     let nullable = req.tbl.columns[col_idx].nullable;
     if nullable && first_order.nulls_first.unwrap_or(first_order.desc) {
         return Ok(None);
@@ -459,7 +469,11 @@ pub(super) fn try_plan_vector_topk(req: &PlanRequest<'_>) -> RdbResult<Option<Rd
         region: req.region,
         outbox: &mut dummy,
     };
-    let qv = to_vector(&eval_expr(q_expr, &EvalRow::empty(), &mut ctx)?)?;
+    let q_val = eval_expr(q_expr, &EvalRow::empty(), &mut ctx)?;
+    if q_val.is_null() {
+        return Ok(None);
+    }
+    let qv = to_vector(&q_val)?;
     Ok(Some(RdbAccessPlan::VectorTopK {
         index_oid: ix.index_oid,
         query: qv,
