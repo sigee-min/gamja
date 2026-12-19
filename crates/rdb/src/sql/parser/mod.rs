@@ -229,8 +229,12 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_statement(&mut self) -> RdbResult<Statement> {
-        if self.consume_kw("BEGIN") || self.consume_kw("START") {
+        if self.consume_kw("BEGIN") {
             let _ = self.consume_kw("TRANSACTION") || self.consume_kw("WORK");
+            return self.parse_begin_options();
+        }
+        if self.consume_kw("START") {
+            self.expect_kw("TRANSACTION")?;
             return self.parse_begin_options();
         }
         if self.consume_kw("COMMIT") || self.consume_kw("END") {
@@ -318,8 +322,9 @@ impl Parser<'_> {
     fn parse_begin_options(&mut self) -> RdbResult<Statement> {
         let mut isolation = None;
         let mut read_only = false;
+        let mut seen_mode = false;
         loop {
-            let _ = self.consume_if(&Token::Comma);
+            let had_comma = seen_mode && self.consume_if(&Token::Comma);
             if self.consume_kw("ISOLATION") {
                 self.expect_kw("LEVEL")?;
                 if self.consume_kw("READ") {
@@ -336,6 +341,7 @@ impl Parser<'_> {
                 } else {
                     return Err(RdbError::syntax("unsupported isolation level"));
                 }
+                seen_mode = true;
             } else if self.consume_kw("READ") {
                 if self.consume_kw("ONLY") {
                     read_only = true;
@@ -344,6 +350,12 @@ impl Parser<'_> {
                 } else {
                     return Err(RdbError::syntax("expected ONLY or WRITE after READ"));
                 }
+                seen_mode = true;
+            } else if had_comma {
+                return Err(RdbError::syntax(format!(
+                    "expected transaction mode after ',', found {:?}",
+                    self.peek()
+                )));
             } else {
                 break;
             }
@@ -371,25 +383,44 @@ impl Parser<'_> {
             let _ = self.consume_kw("SESSION");
         }
         let name = self.expect_ident()?;
-        let _ = self.consume_if(&Token::Eq) || self.consume_kw("TO");
-        let mut parts = Vec::new();
-        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-            match self.advance() {
-                Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => parts.push(s),
-                Token::IntLit(n) => parts.push(n.to_string()),
-                Token::FloatLit(f) => parts.push(f.to_string()),
-                Token::Comma => parts.push(",".into()),
-                token if name.eq_ignore_ascii_case("statement_timeout") => {
+        if !self.consume_if(&Token::Eq) && !self.consume_kw("TO") {
+            return Err(RdbError::syntax(format!(
+                "expected '=' or TO after SET parameter '{name}', found {:?}",
+                self.peek()
+            )));
+        }
+        let mut values = Vec::new();
+        loop {
+            let value = match self.advance() {
+                Token::StringLit(s) | Token::Ident(s) | Token::QuotedIdent(s) => s,
+                Token::IntLit(n) => n.to_string(),
+                Token::FloatLit(f) => f.to_string(),
+                sign @ (Token::Plus | Token::Minus) => {
+                    let prefix = if sign == Token::Minus { "-" } else { "+" };
+                    match self.advance() {
+                        Token::IntLit(n) => format!("{prefix}{n}"),
+                        Token::FloatLit(f) => format!("{prefix}{f}"),
+                        other => {
+                            return Err(RdbError::syntax(format!(
+                                "expected numeric literal after '{prefix}', found {other:?}"
+                            )));
+                        }
+                    }
+                }
+                other => {
                     return Err(RdbError::syntax(format!(
-                        "invalid statement_timeout token {token:?}"
+                        "expected value in SET assignment, found {other:?}"
                     )));
                 }
-                _ => {}
+            };
+            values.push(value);
+            if !self.consume_if(&Token::Comma) {
+                break;
             }
         }
         Ok(Statement::Set {
             name,
-            value: parts.join(" "),
+            value: values.join(", "),
             local,
         })
     }
@@ -448,6 +479,41 @@ mod tests {
             "WITH c AS (SELECT 1 LIMIT 1 OFFSET 2) SELECT * FROM c LIMIT 3 OFFSET 4",
         ] {
             assert!(matches!(parse_sql(sql), Ok(Statement::Select(_))), "{sql}");
+        }
+        for sql in [
+            "START",
+            "START WORK",
+            "BEGIN , READ ONLY",
+            "BEGIN READ WRITE,",
+            "SET statement_timeout 0",
+            "SET foo = 1 + 2",
+            "SET foo =",
+            "SET foo = 1,",
+            "SET foo = , 1",
+            "SET foo = -",
+            "SET foo = 1 2",
+        ] {
+            assert_eq!(parse_sql(sql).unwrap_err().sqlstate(), "42601", "{sql}");
+        }
+        for sql in [
+            "START TRANSACTION",
+            "BEGIN WORK READ ONLY",
+            "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE",
+            "SET TRANSACTION READ ONLY",
+            "SET TRANSACTION READ WRITE",
+        ] {
+            assert!(parse_sql(sql).is_ok(), "{sql}");
+        }
+        for (sql, val, loc) in [
+            ("SET LOCAL statement_timeout = 0", "0", true),
+            ("SET statement_timeout TO '2s'", "2s", false),
+            ("SET foo = +1, -2.5", "+1, -2.5", false),
+        ] {
+            assert!(
+                matches!(parse_sql(sql), Ok(Statement::Set { value, local, .. }) if value == val && local == loc),
+                "{sql}"
+            );
         }
     }
 }
