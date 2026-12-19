@@ -770,18 +770,35 @@ async fn list_limits_and_continuation_gating() {
     use parking_lot::Mutex;
 
     // Table-boundary invariants not observable over HTTP: limit=1000 on omission,
-    // zero query_settled calls on invalid bounds, and empty-token rejection on DLQ list.
-    struct PageTable(Arc<dyn TablePort>, Mutex<(usize, usize, Option<TableKey>)>);
+    // zero query_settled calls on invalid bounds/tokens, deleting-row exclusion,
+    // mismatched continuation key kinds, and InvalidArgument error parity.
+    #[derive(Default)]
+    struct Hook {
+        limit: usize,
+        calls: usize,
+        forced_key: Option<TableKey>,
+        mark_deleting: bool,
+        fail_invalid: bool,
+    }
+    struct PageTable(Arc<dyn TablePort>, Mutex<Hook>);
     macro_rules! fwd { ($($m:ident($r:ty) -> $o:ty),* $(,)?) => { $(fn $m(&self, r: &$r) -> model::Result<$o> { self.0.$m(r) })* }; }
     impl TablePort for PageTable {
         fwd!(put_item(PutItemReq)->PutItemResp, get_item(GetItemReq)->GetItemResp, get_settled_item(GetItemReq)->GetItemResp, update_item(UpdateItemReq)->UpdateItemResp, delete_item(DeleteItemReq)->DeleteItemResp, query(QueryReq)->QueryResp, batch_get(BatchGetReq)->BatchGetResp, batch_write(BatchWriteReq)->BatchWriteResp, transact_write(TransactWriteReq)->TransactWriteResp, prepare_transact_item(PrepareTransactReq)->PrepareTransactResp, commit_transact(CommitTransactReq)->(), abort_transact(AbortTransactReq)->());
         fn query_settled(&self, req: &QueryReq) -> model::Result<QueryResp> {
-            let forced = {
+            let (forced, deleting, fail) = {
                 let mut s = self.1.lock();
-                (s.0, s.1) = (req.limit, s.1 + 1);
-                s.2.clone()
+                (s.limit, s.calls) = (req.limit, s.calls + 1);
+                (s.forced_key.clone(), s.mark_deleting, s.fail_invalid)
             };
+            if fail {
+                return Err(model::Error::InvalidArgument("bad".into()));
+            }
             let mut r = self.0.query_settled(req)?;
+            if deleting {
+                for item in &mut r.items {
+                    item.insert("deleting".into(), AttributeValue::Bool(true));
+                }
+            }
             if forced.is_some() {
                 r.last_evaluated_key = forced;
             }
@@ -796,7 +813,7 @@ async fn list_limits_and_continuation_gating() {
     let store = open_store(&dir.path().join("s.img"), 64 << 20, Limits::default());
     let slab = Arc::new(ContentSlab::default());
     let raw = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
-    let table = Arc::new(PageTable(raw.clone(), Mutex::new((0, 0, None))));
+    let table = Arc::new(PageTable(raw.clone(), Mutex::new(Hook::default())));
     let eng = SqsEngine::open_with_clock(
         store,
         slab,
@@ -806,21 +823,38 @@ async fn list_limits_and_continuation_gating() {
         Arc::new(model::time::SystemClock),
     );
     let dlq = create_q(&eng, "lim-dlq", BTreeMap::new()).await;
-    let _src = create_q(&eng, "lim-src", redrive_attrs(&dlq.queue_arn, 1, false)).await;
+    let src = create_q(&eng, "lim-src", redrive_attrs(&dlq.queue_arn, 1, false)).await;
+
+    for (pfx, want) in [
+        (Some("lim-d"), vec![dlq.queue_url.clone()]),
+        (Some(""), vec![dlq.queue_url.clone(), src.queue_url.clone()]),
+        (Some("none-"), vec![]),
+    ] {
+        let got = eng
+            .list_queues(&ListQueuesReq {
+                queue_name_prefix: pfx.map(str::to_owned),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(got.queue_urls, want, "prefix={pfx:?}");
+    }
 
     let pos = vec![1, 2, 3];
-    for (dlq_op, pk, sk, want_t) in [
+    for (dlq_op, pk, sk, want_t, bad_sk) in [
         (
             false,
             "root",
             KeyScalar::String("lim-dlq".into()),
             "lim-dlq".into(),
+            KeyScalar::Binary(pos.clone()),
         ),
         (
             true,
             dlq.queue_arn.as_str(),
             KeyScalar::Binary(pos.clone()),
             model::hex::encode(&pos),
+            KeyScalar::String("lim-dlq".into()),
         ),
     ] {
         let list = |max: Option<u32>, next_token: Option<String>| {
@@ -833,7 +867,7 @@ async fn list_limits_and_continuation_gating() {
                         max_results: max,
                     })
                     .await
-                    .map(|r| r.next_token)
+                    .map(|r| (r.queue_urls, r.next_token))
                 } else {
                     eng.list_queues(&ListQueuesReq {
                         next_token,
@@ -841,33 +875,64 @@ async fn list_limits_and_continuation_gating() {
                         ..Default::default()
                     })
                     .await
-                    .map(|r| r.next_token)
+                    .map(|r| (r.queue_urls, r.next_token))
                 }
             }
         };
-        table.1.lock().2 = Some(TableKey {
+        table.1.lock().forced_key = Some(TableKey {
             pk: KeyScalar::String(pk.into()),
             sk: Some(sk),
         });
         for (max, wt) in [(None, None), (Some(1000), Some(want_t.as_str()))] {
-            let nt = list(max, None).await.unwrap();
-            assert_eq!((table.1.lock().0, nt.as_deref()), (1000, wt));
+            let (_, nt) = list(max, None).await.unwrap();
+            assert_eq!((table.1.lock().limit, nt.as_deref()), (1000, wt));
         }
-        table.1.lock().2 = None;
-        let calls = table.1.lock().1;
+        table.1.lock().forced_key = Some(TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: Some(bad_sk),
+        });
+        let mismatch = list(Some(1000), None).await;
+        if dlq_op {
+            assert_eq!(mismatch.unwrap_err().code, SqsErrorCode::InternalError);
+        } else {
+            assert_eq!(mismatch.unwrap().1, None);
+        }
+        table.1.lock().forced_key = None;
+        table.1.lock().mark_deleting = true;
+        assert!(list(None, None).await.unwrap().0.is_empty());
+        table.1.lock().mark_deleting = false;
+        let calls = table.1.lock().calls;
         for bad in [0, 1001] {
             assert_eq!(
                 list(Some(bad), None).await.unwrap_err().code,
                 SqsErrorCode::InvalidParameterValue
             );
         }
-        assert_eq!(table.1.lock().1, calls);
         if dlq_op {
+            let overlong = "00".repeat(contracts::table::item::MAX_INDEX_POSITION_BYTES + 1);
+            for tok in [String::new(), "zz".into(), overlong] {
+                assert_eq!(
+                    list(None, Some(tok)).await.unwrap_err().code,
+                    SqsErrorCode::InvalidParameterValue
+                );
+            }
+        }
+        assert_eq!(table.1.lock().calls, calls);
+        table.1.lock().fail_invalid = true;
+        for (tok, want_msg) in [
+            (None, "bad"),
+            (
+                Some("0102".into()),
+                if dlq_op { "Invalid NextToken" } else { "bad" },
+            ),
+        ] {
+            let err = list(None, tok).await.unwrap_err();
             assert_eq!(
-                list(None, Some(String::new())).await.unwrap_err().code,
-                SqsErrorCode::InvalidParameterValue
+                (err.code, err.message.as_str()),
+                (SqsErrorCode::InvalidParameterValue, want_msg)
             );
         }
+        table.1.lock().fail_invalid = false;
     }
     eng.shutdown().await;
 }
