@@ -183,11 +183,6 @@ fn owner_window(
     Ok(BranchGsiData::Delta { entries, exhausted })
 }
 
-struct Window {
-    entries: Vec<(Vec<u8>, bool)>,
-    more: bool,
-}
-
 struct Merge<'a> {
     engine: &'a TableEngine,
     route: &'a dyn GsiPage,
@@ -294,13 +289,17 @@ impl Merge<'_> {
 
     // A prefix of N entries from every owner covers the first N distinct
     // global keys. Discard lookahead, never resume at an owner's private tail.
-    fn window(&self, query: &QueryReq, plan: &PreparedQuery<'_>, limit: usize) -> Result<Window> {
+    fn window(
+        &self,
+        query: &QueryReq,
+        plan: &PreparedQuery<'_>,
+        (start, end): (&[u8], Option<&[u8]>),
+        limit: usize,
+    ) -> Result<(BTreeMap<Vec<u8>, bool>, bool)> {
         let forward = query.scan_index_forward;
         let mut merged = BTreeMap::new();
         let mut more = false;
         let after = secondary_start_after(query, plan, self.index_id)?;
-        let prefix = keys::gsi_pk_prefix(query.table_id, self.index_id, &plan.parsed.pk)?;
-        let (start, end) = gsi_sk_bounds(&prefix, plan.parsed.sk.as_ref())?;
         let groups = std::iter::once(self.index_group)
             .chain(self.pins.keys().copied().filter(|g| *g != self.index_group));
         for group in groups {
@@ -316,10 +315,10 @@ impl Merge<'_> {
             }
             more |= !exhausted;
             let mut previous = after;
-            for (key, live) in &entries {
+            for (key, _) in &entries {
                 let k = key.as_slice();
-                if k < start.as_ref()
-                    || end.as_deref().is_some_and(|e| k >= e)
+                if k < start
+                    || end.is_some_and(|e| k >= e)
                     || previous.is_some_and(|prev| if forward { k <= prev } else { k >= prev })
                 {
                     return Err(incomplete());
@@ -331,26 +330,21 @@ impl Merge<'_> {
                 {
                     return Err(stale());
                 }
-                merged.insert(key.clone(), *live);
+            }
+            for (key, live) in entries {
+                merged.insert(key, live);
                 if merged.len() > limit {
                     more = true;
-                    if forward {
-                        merged.pop_last();
+                    let _ = if forward {
+                        merged.pop_last()
                     } else {
-                        merged.pop_first();
-                    }
+                        merged.pop_first()
+                    };
                 }
             }
         }
-        let mut keys: Vec<_> = merged.into_iter().collect();
-        if !forward {
-            keys.reverse()
-        }
         // Even a window of tombstones must advance the internal scan.
-        Ok(Window {
-            entries: keys,
-            more,
-        })
+        Ok((merged, more))
     }
 }
 
@@ -378,34 +372,40 @@ pub(in crate::engine) fn scan(
         index_group,
         index_id,
     };
-    let revision = merge.capture(req.scan_index_forward)?;
+    let forward = req.scan_index_forward;
+    let revision = merge.capture(forward)?;
     let mut query = req.clone();
     if let Some(cursor) = &mut query.exclusive_start_key {
         let Some(KeyScalar::Binary(bytes)) = &mut cursor.sk else {
             return Err(Error::InvalidArgument("invalid branch cursor".into()));
         };
-        *bytes = bytes
-            .strip_prefix(revision.as_bytes().as_slice())
-            .ok_or_else(stale)?
-            .to_vec();
+        if !bytes.starts_with(revision.as_bytes()) {
+            return Err(stale());
+        }
+        bytes.drain(..revision.as_bytes().len());
     }
+    let prefix = keys::gsi_pk_prefix(req.table_id, index_id, &plan.parsed.pk)?;
+    let (start, end) = gsi_sk_bounds(&prefix, plan.parsed.sk.as_ref())?;
     let limit = batch_size(&plan.schema).min(req.limit.saturating_add(1));
     let now_secs = (engine.now_ms)() / 1000;
     loop {
-        let Window {
-            entries: window,
-            more,
-        } = merge.window(&query, plan, limit)?;
+        let (window, more) = merge.window(&query, plan, (start.as_ref(), end.as_deref()), limit)?;
+        let mut iter = window.into_iter();
         let mut batch = Vec::new();
-        for (key, live) in &window {
-            if !live {
-                continue;
+        let mut tail = None;
+        while let Some((key, live)) = if forward {
+            iter.next()
+        } else {
+            iter.next_back()
+        } {
+            if live {
+                let (pk, sk, base) = keys::decode_gsi_key(req.table_id, index_id, &key)?;
+                batch.push(GsiCandidate {
+                    index: TableKey { pk, sk },
+                    base,
+                });
             }
-            let (pk, sk, base) = keys::decode_gsi_key(req.table_id, index_id, key)?;
-            batch.push(GsiCandidate {
-                index: TableKey { pk, sk },
-                base,
-            });
+            tail = Some(key);
         }
         let rows = merge.rows(&batch)?;
         for (candidate, row) in batch.into_iter().zip(rows) {
@@ -433,9 +433,7 @@ pub(in crate::engine) fn scan(
         }
         query.exclusive_start_key = Some(TableKey {
             pk: plan.parsed.pk.clone(),
-            sk: Some(KeyScalar::Binary(
-                window.last().ok_or_else(incomplete)?.0.clone(),
-            )),
+            sk: Some(KeyScalar::Binary(tail.ok_or_else(incomplete)?)),
         });
     }
     merge.verify()

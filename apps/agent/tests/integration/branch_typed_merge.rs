@@ -271,6 +271,372 @@ fn ac1_table_branch_merge_updates_every_gsi_emits_100_cdc_inserts_and_vector_que
     })?;
     assert!(!vq.hits.is_empty());
     assert_eq!(vq.hits[0].key.pk, KeyScalar::String("doc-042".into()));
+    assert_branch_gsi_merge_contracts(&rt, tid, &schema.name)
+}
+
+fn assert_branch_gsi_merge_contracts(rt: &TableRuntime, tid: TableId, name: &str) -> Result<()> {
+    use contracts::table::{
+        BranchGsiData, BranchGsiOp, BranchGsiPin, BranchGsiReply, BranchGsiRequest,
+        PartitionDirectorySnapshot,
+    };
+    use model::Error;
+    use table::engine::projection::{GsiCandidate, GsiOwner, GsiPage, GsiResolver};
+
+    type RawDelta = (ReplicaGroupId, Vec<(Vec<u8>, bool)>, bool);
+    struct MultiOwner {
+        dir: PartitionDirectorySnapshot,
+        deltas: BTreeMap<ReplicaGroupId, Vec<(Vec<u8>, bool)>>,
+        rows: BTreeMap<Vec<u8>, Item>,
+        pin: BranchGsiPin,
+        raw_override: Option<RawDelta>,
+    }
+    struct MultiPage<'a>(&'a MultiOwner);
+    impl GsiResolver for MultiOwner {
+        fn begin(&self, _: TableId, _: GsiOwner<'_>) -> Result<Box<dyn GsiPage + '_>> {
+            Ok(Box::new(MultiPage(self)))
+        }
+    }
+    impl GsiPage for MultiPage<'_> {
+        fn epoch(&self) -> u64 {
+            self.0.dir.epoch
+        }
+        fn branch_directory(
+            &self,
+            _: &table::engine::TableEngine,
+            _: TableId,
+        ) -> Result<PartitionDirectorySnapshot> {
+            Ok(self.0.dir.clone())
+        }
+        fn branch_call(
+            &self,
+            req: &BranchGsiRequest,
+            _: &dyn Fn() -> Result<BranchGsiReply>,
+        ) -> Result<BranchGsiReply> {
+            let data = match &req.op {
+                BranchGsiOp::Pin => BranchGsiData::Pin,
+                BranchGsiOp::Delta { query, limit } => {
+                    if let Some((g, entries, exhausted)) = &self.0.raw_override
+                        && *g == req.group
+                    {
+                        return Ok(BranchGsiReply {
+                            group: req.group,
+                            pin: self.0.pin,
+                            data: BranchGsiData::Delta {
+                                entries: entries.clone(),
+                                exhausted: *exhausted,
+                            },
+                        });
+                    }
+                    let after = query
+                        .exclusive_start_key
+                        .as_ref()
+                        .and_then(|k| match &k.sk {
+                            Some(KeyScalar::Binary(b)) => Some(b.as_slice()),
+                            _ => None,
+                        });
+                    let empty = Vec::new();
+                    let all = self.0.deltas.get(&req.group).unwrap_or(&empty);
+                    let mut entries = Vec::new();
+                    let mut exhausted = true;
+                    let pick: Box<dyn Iterator<Item = &(Vec<u8>, bool)>> =
+                        if query.scan_index_forward {
+                            Box::new(all.iter())
+                        } else {
+                            Box::new(all.iter().rev())
+                        };
+                    for (k, live) in pick {
+                        if after.is_some_and(|a| {
+                            if query.scan_index_forward {
+                                k.as_slice() <= a
+                            } else {
+                                k.as_slice() >= a
+                            }
+                        }) {
+                            continue;
+                        }
+                        if entries.len() == *limit {
+                            exhausted = false;
+                            break;
+                        }
+                        entries.push((k.clone(), *live));
+                    }
+                    BranchGsiData::Delta { entries, exhausted }
+                }
+                BranchGsiOp::Rows(keys) => BranchGsiData::Rows(
+                    keys.iter()
+                        .map(|k| Ok(self.0.rows.get(&k.encode_composite_key()?).cloned()))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+            };
+            Ok(BranchGsiReply {
+                group: req.group,
+                pin: self.0.pin,
+                data,
+            })
+        }
+        fn resolve(
+            &self,
+            _: &TableSchema,
+            _: &[GsiCandidate],
+            _: &dyn Fn(&TableKey) -> Result<Option<Item>>,
+        ) -> Result<Vec<Option<Item>>> {
+            unreachable!()
+        }
+        fn revalidate(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let br = BranchId::parse("feat/gsi-merge")?;
+    rt.branch_store().create_branch(&CreateBranchReq {
+        branch_id: br.clone(),
+        parent_branch: None,
+        scope: BranchScope::Table(name.into()),
+        as_of: None,
+        owner: None,
+    })?;
+    let ctx = TableBranchContext {
+        branch_name: Some(br.as_str().into()),
+        as_of_ms: None,
+    };
+    let meta = rt.branch_store().get_branch(&br)?;
+    let pin = BranchGsiPin {
+        fork_ms: meta.base_timestamp_ms,
+        created_ms: meta.created_at_ms,
+        base: rt.branch_store().store().snapshot()?.generation(),
+        overlay: 0,
+    };
+    let g1 = ReplicaGroupId([1; 16]);
+    let g2 = ReplicaGroupId([2; 16]);
+    let split = KeyScalar::String("m-".into()).encode_order_key()?;
+    let dir = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![
+            contracts::table::PartitionRange {
+                id: PartitionId(1),
+                table_id: tid,
+                start_key: vec![],
+                end_key: Some(split.clone()),
+                group_id: g1,
+                epoch: 1,
+            },
+            contracts::table::PartitionRange {
+                id: PartitionId(2),
+                table_id: tid,
+                start_key: split,
+                end_key: None,
+                group_id: g2,
+                epoch: 1,
+            },
+        ],
+    };
+    let idx_group = GsiOwner::Index("gsi_tag", &KeyScalar::String("batch-a".into()))
+        .locate(&dir)?
+        .group_id;
+    let other_group = if idx_group == g1 { g2 } else { g1 };
+    let (idx_pfx, other_pfx) = if idx_group == g1 {
+        ("a-", "z-")
+    } else {
+        ("z-", "a-")
+    };
+    let idx_id = table::keys::deterministic_index_id("gsi_tag");
+    let entry = |pk: &str, sk: i64| -> Result<(Vec<u8>, Item, Vec<u8>)> {
+        let base = TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: Some(KeyScalar::Number(sk.to_string())),
+        };
+        let raw = table::keys::gsi_key(
+            tid,
+            idx_id,
+            &KeyScalar::String("batch-a".into()),
+            Some(&KeyScalar::Number(sk.to_string())),
+            &base,
+        )?;
+        let item = make_row(pk, sk, "batch-a", "cat-x", [0.0, 1.0, 0.0, 0.0]);
+        Ok((raw, item, base.encode_composite_key()?))
+    };
+    // Rows 1,2 live on idx_group; 3,4 masked by tombstones from other_group; 5,6 tombstone-only window;
+    // 7 live on other_group; 8 live on idx_group; 9,10 trailing tombstones.
+    let mut deltas: BTreeMap<ReplicaGroupId, Vec<(Vec<u8>, bool)>> = BTreeMap::new();
+    let mut rows = BTreeMap::new();
+    for (sk, pk, owner, inherited_live, owner_live) in [
+        (1, format!("{idx_pfx}1"), idx_group, true, true),
+        (2, format!("{other_pfx}2"), other_group, true, true),
+        (3, format!("{other_pfx}3"), other_group, true, false),
+        (4, format!("{other_pfx}4"), other_group, true, false),
+        (5, format!("{other_pfx}5"), other_group, false, false),
+        (6, format!("{other_pfx}6"), other_group, false, false),
+        (7, format!("{other_pfx}7"), other_group, false, true),
+        (8, format!("{idx_pfx}8"), idx_group, true, true),
+        (9, format!("{other_pfx}9"), other_group, false, false),
+        (10, format!("{other_pfx}10"), other_group, false, false),
+    ] {
+        let (raw, item, comp) = entry(&pk, sk)?;
+        if owner == idx_group {
+            deltas.entry(idx_group).or_default().push((raw, owner_live));
+        } else {
+            if inherited_live {
+                deltas
+                    .entry(idx_group)
+                    .or_default()
+                    .push((raw.clone(), true));
+            }
+            deltas
+                .entry(other_group)
+                .or_default()
+                .push((raw, owner_live));
+        }
+        if owner_live {
+            rows.insert(comp, item);
+        }
+    }
+    for v in deltas.values_mut() {
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let query_req = |limit: usize, forward: bool, cursor: Option<TableKey>| QueryReq {
+        table_id: tid,
+        index_name: Some("gsi_tag".into()),
+        key_condition: KeyCondition {
+            expression: "tag = :v".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S("batch-a".into()))]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: forward,
+        limit,
+        exclusive_start_key: cursor,
+    };
+
+    let base_eng = rt.engine().clone().with_gsi_resolver(Arc::new(MultiOwner {
+        dir: dir.clone(),
+        deltas: deltas.clone(),
+        rows: rows.clone(),
+        pin,
+        raw_override: None,
+    }));
+    // Complete page sequence, cursor monotonicity, tombstone advancement, and owner masking in both directions.
+    for (forward, expected) in [
+        (true, vec!["1", "2", "7", "8"]),
+        (false, vec!["8", "7", "2", "1"]),
+    ] {
+        let mut cursor: Option<TableKey> = None;
+        let mut prev_pos: Option<Vec<u8>> = None;
+        let mut got = Vec::new();
+        let mut first_cursor = None;
+        loop {
+            let resp = base_eng.query_branch(&query_req(2, forward, cursor), Some(&ctx))?;
+            for item in &resp.items {
+                if let Some(AttributeValue::N(n)) = item.get("sk") {
+                    got.push(n.clone());
+                }
+            }
+            if let Some(lek) = &resp.last_evaluated_key {
+                let Some(KeyScalar::Binary(bytes)) = &lek.sk else {
+                    panic!("branch cursor must be binary");
+                };
+                assert!(
+                    bytes.len() > 32,
+                    "cursor must carry 32-byte revision prefix"
+                );
+                if let Some(prev) = &prev_pos {
+                    assert_eq!(
+                        &prev[..32],
+                        &bytes[..32],
+                        "revision prefix must remain pinned"
+                    );
+                    if forward {
+                        assert!(bytes[32..] > prev[32..]);
+                    } else {
+                        assert!(bytes[32..] < prev[32..]);
+                    }
+                }
+                prev_pos = Some(bytes.clone());
+                if first_cursor.is_none() {
+                    first_cursor = Some(lek.clone());
+                }
+            }
+            if resp.last_evaluated_key.is_none() {
+                break;
+            }
+            cursor = resp.last_evaluated_key;
+        }
+        assert_eq!(got, expected, "forward={forward}");
+
+        // Stale revision prefix and non-binary cursor must be rejected.
+        let mut stale_cursor = first_cursor.expect("must have at least one continuation cursor");
+        if let Some(KeyScalar::Binary(bytes)) = &mut stale_cursor.sk {
+            bytes[0] ^= 0xff;
+        }
+        assert!(matches!(
+            base_eng.query_branch(&query_req(2, forward, Some(stale_cursor)), Some(&ctx)),
+            Err(Error::Conflict(_))
+        ));
+        let bad_cursor = TableKey {
+            pk: KeyScalar::String("batch-a".into()),
+            sk: Some(KeyScalar::Number("1".into())),
+        };
+        assert!(matches!(
+            base_eng.query_branch(&query_req(2, forward, Some(bad_cursor)), Some(&ctx)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+
+    // Invalid ordering, wrong owner, and malformed key in discarded lookahead (beyond limit=1) must fail.
+    let (k_a, _, _) = entry(&format!("{other_pfx}20"), 20)?;
+    let (k_b, _, _) = entry(&format!("{other_pfx}21"), 21)?;
+    let (k_wrong_owner, _, _) = entry(&format!("{idx_pfx}22"), 22)?;
+    for (label, entries, fwd, is_conflict) in [
+        (
+            "fwd-dup",
+            vec![(k_a.clone(), true), (k_a.clone(), true)],
+            true,
+            false,
+        ),
+        (
+            "fwd-desc",
+            vec![(k_b.clone(), true), (k_a.clone(), true)],
+            true,
+            false,
+        ),
+        (
+            "bwd-asc",
+            vec![(k_a.clone(), true), (k_b.clone(), true)],
+            false,
+            false,
+        ),
+        (
+            "wrong-owner",
+            vec![(k_a.clone(), true), (k_wrong_owner, true)],
+            true,
+            true,
+        ),
+        (
+            "malformed",
+            vec![(k_a, true), (b"bad-gsi-key".to_vec(), true)],
+            true,
+            false,
+        ),
+    ] {
+        let bad_eng = rt.engine().clone().with_gsi_resolver(Arc::new(MultiOwner {
+            dir: dir.clone(),
+            deltas: deltas.clone(),
+            rows: rows.clone(),
+            pin,
+            raw_override: Some((other_group, entries, false)),
+        }));
+        let err = bad_eng
+            .query_branch(&query_req(1, fwd, None), Some(&ctx))
+            .expect_err(label);
+        if is_conflict {
+            assert!(matches!(err, Error::Conflict(_)), "{label}: {err:?}");
+        } else {
+            assert!(matches!(err, Error::Corruption(_)), "{label}: {err:?}");
+        }
+    }
     Ok(())
 }
 
