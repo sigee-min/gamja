@@ -5,7 +5,7 @@ use crate::{
     mvcc::RowLockMode,
     sql::{
         ast::{
-            CteDef, DeleteStmt, InsertStmt, JoinClause, JoinKind, OnConflictAction,
+            CopyFormat, CteDef, DeleteStmt, InsertStmt, JoinClause, JoinKind, OnConflictAction,
             OnConflictClause, OrderByItem, SelectItem, SelectStmt, Statement, TableRef, UpdateStmt,
         },
         token::Token,
@@ -332,7 +332,8 @@ impl Parser {
         } else {
             return Err(RdbError::syntax("COPY requires FROM STDIN or TO STDOUT"));
         };
-        let mut delimiter = '\t';
+        let mut format = CopyFormat::Text;
+        let mut explicit_delimiter = None;
         let mut header = false;
         if self.consume_kw("WITH")
             || self.peek() == &Token::LParen
@@ -342,16 +343,22 @@ impl Parser {
             loop {
                 if self.consume_kw("FORMAT") {
                     let fmt = self.expect_ident()?;
-                    if fmt == "csv" {
-                        delimiter = ',';
-                    }
+                    format = match fmt.as_str() {
+                        "csv" => CopyFormat::Csv,
+                        "text" => CopyFormat::Text,
+                        other => {
+                            return Err(RdbError::feature_not_supported(format!(
+                                "unsupported COPY format '{other}'"
+                            )));
+                        }
+                    };
                 } else if self.consume_kw("CSV") {
-                    delimiter = ',';
+                    format = CopyFormat::Csv;
                 } else if self.consume_kw("DELIMITER") {
                     if let Token::StringLit(s) = self.advance()
                         && let Some(ch) = s.chars().next()
                     {
-                        delimiter = ch;
+                        explicit_delimiter = Some(ch);
                     }
                 } else if self.consume_kw("HEADER") {
                     header = self.consume_kw("TRUE") || !self.consume_kw("FALSE");
@@ -363,11 +370,21 @@ impl Parser {
                 self.expect(&Token::RParen)?;
             }
         }
+        let delimiter = explicit_delimiter.unwrap_or(match format {
+            CopyFormat::Csv => ',',
+            CopyFormat::Text => '\t',
+        });
+        if format == CopyFormat::Csv && matches!(delimiter, '"' | '\n' | '\r') {
+            return Err(RdbError::syntax(format!(
+                "invalid CSV COPY delimiter {delimiter:?}"
+            )));
+        }
         Ok(Statement::Copy {
             schema,
             table,
             columns,
             from_stdin,
+            format,
             delimiter,
             header,
         })

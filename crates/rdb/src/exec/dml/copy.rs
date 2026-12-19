@@ -2,20 +2,232 @@
 
 use crate::{
     exec::{RdbEngine, transaction::StatementSession},
-    sql::ast::{Expr, InsertStmt},
+    sql::ast::{CopyFormat, Expr, InsertStmt},
 };
 use contracts::rdb::{
     RdbCommandTag, RdbCopyOutResp, RdbError, RdbQueryResult, RdbResult, RdbValue,
 };
 use std::ops::ControlFlow;
 
+const NULL_MARKER: &str = "\\N";
+const END_OF_COPY_MARKER: &str = "\\.";
+
+fn needs_csv_quoting(value: &str, delimiter: char) -> bool {
+    value.is_empty()
+        || value == NULL_MARKER
+        || value == END_OF_COPY_MARKER
+        || value.contains([delimiter, '"', '\n', '\r'])
+}
+
+fn push_checked(out: &mut Vec<u8>, bytes: &[u8], max_bytes: usize) -> RdbResult<()> {
+    if out.len().saturating_add(bytes.len()) > max_bytes {
+        return Err(RdbError::out_of_memory(format!(
+            "COPY TO STDOUT export buffer exceeded {max_bytes} byte ceiling"
+        )));
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn encode_csv_record<'a>(
+    out: &mut Vec<u8>,
+    fields: impl IntoIterator<Item = Option<&'a str>>,
+    delimiter: char,
+    max_bytes: usize,
+) -> RdbResult<()> {
+    let mut delim_buf = [0u8; 4];
+    let delim = delimiter.encode_utf8(&mut delim_buf).as_bytes();
+    for (idx, field) in fields.into_iter().enumerate() {
+        if idx > 0 {
+            push_checked(out, delim, max_bytes)?;
+        }
+        match field {
+            None => push_checked(out, NULL_MARKER.as_bytes(), max_bytes)?,
+            Some(value) if needs_csv_quoting(value, delimiter) => {
+                push_checked(out, b"\"", max_bytes)?;
+                for (i, part) in value.split('"').enumerate() {
+                    if i > 0 {
+                        push_checked(out, b"\"\"", max_bytes)?;
+                    }
+                    push_checked(out, part.as_bytes(), max_bytes)?;
+                }
+                push_checked(out, b"\"", max_bytes)?;
+            }
+            Some(value) => push_checked(out, value.as_bytes(), max_bytes)?,
+        }
+    }
+    push_checked(out, b"\n", max_bytes)
+}
+
+fn encode_text_record<'a>(
+    out: &mut Vec<u8>,
+    fields: impl IntoIterator<Item = Option<&'a str>>,
+    delimiter: char,
+    max_bytes: usize,
+) -> RdbResult<()> {
+    let mut delim_buf = [0u8; 4];
+    let delim = delimiter.encode_utf8(&mut delim_buf).as_bytes();
+    for (idx, field) in fields.into_iter().enumerate() {
+        if idx > 0 {
+            push_checked(out, delim, max_bytes)?;
+        }
+        push_checked(out, field.unwrap_or(NULL_MARKER).as_bytes(), max_bytes)?;
+    }
+    push_checked(out, b"\n", max_bytes)
+}
+
+fn encode_copy_record<'a>(
+    format: CopyFormat,
+    out: &mut Vec<u8>,
+    fields: impl IntoIterator<Item = Option<&'a str>>,
+    delimiter: char,
+    max_bytes: usize,
+) -> RdbResult<()> {
+    match format {
+        CopyFormat::Csv => encode_csv_record(out, fields, delimiter, max_bytes),
+        CopyFormat::Text => encode_text_record(out, fields, delimiter, max_bytes),
+    }
+}
+
+fn decode_csv_records(
+    text: &str,
+    delimiter: char,
+    mut on_record: impl FnMut(Vec<Option<String>>) -> RdbResult<()>,
+) -> RdbResult<()> {
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let line_end = match bytes[pos] {
+            b'\n' => Some(pos + 1),
+            b'\r' if bytes.get(pos + 1) == Some(&b'\n') => Some(pos + 2),
+            _ => None,
+        };
+        if let Some(next_pos) = line_end {
+            pos = next_pos;
+            continue;
+        }
+        if text[pos..].starts_with(END_OF_COPY_MARKER) {
+            let after = pos + END_OF_COPY_MARKER.len();
+            if after == bytes.len() {
+                break;
+            }
+            if bytes[after] == b'\n' {
+                pos = after + 1;
+                continue;
+            }
+            if bytes[after] == b'\r' && bytes.get(after + 1) == Some(&b'\n') {
+                pos = after + 2;
+                continue;
+            }
+        }
+
+        let mut fields = Vec::new();
+        loop {
+            if pos < bytes.len() && bytes[pos] == b'"' {
+                pos += 1;
+                let mut value = String::new();
+                let mut closed = false;
+                while let Some(ch) = text[pos..].chars().next() {
+                    pos += ch.len_utf8();
+                    if ch == '"' {
+                        if bytes.get(pos) == Some(&b'"') {
+                            pos += 1;
+                            value.push('"');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        value.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err(RdbError::invalid_text_rep("unterminated CSV quoted field"));
+                }
+                fields.push(Some(value));
+                if pos == bytes.len() {
+                    break;
+                }
+                let next = text[pos..].chars().next().unwrap_or('\0');
+                if next == delimiter {
+                    pos += next.len_utf8();
+                    continue;
+                }
+                if next == '\n' {
+                    pos += 1;
+                    break;
+                }
+                if next == '\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                    pos += 2;
+                    break;
+                }
+                return Err(RdbError::invalid_text_rep(
+                    "unexpected character after closing quote in CSV field",
+                ));
+            }
+
+            let start = pos;
+            let mut term = None;
+            while let Some(ch) = text[pos..].chars().next() {
+                if ch == '"' {
+                    return Err(RdbError::invalid_text_rep(
+                        "unexpected quote in unquoted CSV field",
+                    ));
+                }
+                if ch == delimiter {
+                    term = Some((pos, pos + ch.len_utf8(), true));
+                    break;
+                }
+                if ch == '\n' {
+                    term = Some((pos, pos + 1, false));
+                    break;
+                }
+                if ch == '\r' && bytes.get(pos + 1) == Some(&b'\n') {
+                    term = Some((pos, pos + 2, false));
+                    break;
+                }
+                pos += ch.len_utf8();
+            }
+            let (end, next_pos, more) = term.unwrap_or((pos, pos, false));
+            let raw = &text[start..end];
+            fields.push((raw != NULL_MARKER).then(|| raw.to_owned()));
+            pos = next_pos;
+            if !more {
+                break;
+            }
+        }
+        on_record(fields)?;
+    }
+    Ok(())
+}
+
+fn decode_text_records(
+    text: &str,
+    delimiter: char,
+    mut on_record: impl FnMut(Vec<Option<String>>) -> RdbResult<()>,
+) -> RdbResult<()> {
+    for line in text.lines() {
+        if line.is_empty() || line == END_OF_COPY_MARKER {
+            continue;
+        }
+        let fields = line
+            .split(delimiter)
+            .map(|field| (field != NULL_MARKER).then(|| field.to_owned()))
+            .collect();
+        on_record(fields)?;
+    }
+    Ok(())
+}
+
 impl RdbEngine {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::exec) async fn exec_copy_in(
         &self,
         session: &StatementSession<'_>,
         schema: Option<String>,
         table: String,
         columns: Option<Vec<String>>,
+        format: CopyFormat,
         delimiter: char,
         header: bool,
         payload: &[u8],
@@ -24,26 +236,26 @@ impl RdbEngine {
             .map_err(|_| RdbError::invalid_text_rep("COPY payload must be valid UTF-8"))?;
         let mut rows = Vec::new();
         let mut skip_header = header;
-        for line in text.lines() {
+        let collect_row = |fields: Vec<Option<String>>| -> RdbResult<()> {
             session.check_timeout()?;
-            if line.is_empty() || line == "\\." {
-                continue;
-            }
             if skip_header {
                 skip_header = false;
-                continue;
+                return Ok(());
             }
-            let fields: Vec<Expr> = line
-                .split(delimiter)
-                .map(|field| {
-                    if field == "\\N" {
-                        Expr::Literal(RdbValue::Null)
-                    } else {
-                        Expr::Literal(RdbValue::Text(field.to_owned()))
-                    }
-                })
-                .collect();
-            rows.push(fields);
+            rows.push(
+                fields
+                    .into_iter()
+                    .map(|field| match field {
+                        None => Expr::Literal(RdbValue::Null),
+                        Some(value) => Expr::Literal(RdbValue::Text(value)),
+                    })
+                    .collect(),
+            );
+            Ok(())
+        };
+        match format {
+            CopyFormat::Csv => decode_csv_records(text, delimiter, collect_row)?,
+            CopyFormat::Text => decode_text_records(text, delimiter, collect_row)?,
         }
         let insert = InsertStmt {
             schema,
@@ -60,12 +272,14 @@ impl RdbEngine {
         Ok(res)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::exec) fn exec_copy_out(
         &self,
         session: &StatementSession<'_>,
         schema: Option<String>,
         table: String,
         columns: Option<Vec<String>>,
+        format: CopyFormat,
         delimiter: char,
         header: bool,
     ) -> RdbResult<RdbCopyOutResp> {
@@ -84,25 +298,16 @@ impl RdbEngine {
         let max_bytes = self.config.max_copy_out_bytes;
         let mut out: Vec<u8> = Vec::new();
         let mut rows_exported = 0u64;
-        let delim = delimiter.to_string();
-        let push_line = |out: &mut Vec<u8>, line: &str| -> RdbResult<()> {
-            let next_len = out.len().saturating_add(line.len()).saturating_add(1);
-            if next_len > max_bytes {
-                return Err(RdbError::out_of_memory(format!(
-                    "COPY TO STDOUT export buffer exceeded {max_bytes} byte ceiling"
-                )));
-            }
-            out.extend_from_slice(line.as_bytes());
-            out.push(b'\n');
-            Ok(())
-        };
         if header {
-            let header_line = col_indices
-                .iter()
-                .map(|&i| tbl.columns[i].name.as_str())
-                .collect::<Vec<_>>()
-                .join(&delim);
-            push_line(&mut out, &header_line)?;
+            encode_copy_record(
+                format,
+                &mut out,
+                col_indices
+                    .iter()
+                    .map(|&i| Some(tbl.columns[i].name.as_str())),
+                delimiter,
+                max_bytes,
+            )?;
         }
         self.visit_table_rows_stream(
             session,
@@ -111,11 +316,15 @@ impl RdbEngine {
             &tbl,
             session.as_of,
             |_, vals| {
-                let line: Vec<String> = col_indices
-                    .iter()
-                    .map(|&i| vals[i].to_pg_text().unwrap_or_else(|| "\\N".into()))
-                    .collect();
-                push_line(&mut out, &line.join(&delim))?;
+                let fields: Vec<Option<String>> =
+                    col_indices.iter().map(|&i| vals[i].to_pg_text()).collect();
+                encode_copy_record(
+                    format,
+                    &mut out,
+                    fields.iter().map(Option::as_deref),
+                    delimiter,
+                    max_bytes,
+                )?;
                 rows_exported += 1;
                 Ok(ControlFlow::Continue(()))
             },
@@ -124,5 +333,127 @@ impl RdbEngine {
             payload: out,
             rows_exported,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::{Statement, parse_sql};
+    use contracts::rdb::RdbErrorCode;
+
+    fn copy_opts(sql: &str) -> (CopyFormat, char, bool) {
+        match parse_sql(sql).expect(sql) {
+            Statement::Copy {
+                format,
+                delimiter,
+                header,
+                ..
+            } => (format, delimiter, header),
+            other => panic!("expected COPY statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copy_parser_preserves_format_and_delimiter_order() {
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT WITH (FORMAT csv)"),
+            (CopyFormat::Csv, ',', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT WITH (CSV, HEADER)"),
+            (CopyFormat::Csv, ',', true)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT WITH (DELIMITER '|', FORMAT csv)"),
+            (CopyFormat::Csv, '|', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '|')"),
+            (CopyFormat::Csv, '|', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT WITH (DELIMITER ',', FORMAT text)"),
+            (CopyFormat::Text, ',', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT WITH (FORMAT text, DELIMITER ',')"),
+            (CopyFormat::Text, ',', false)
+        );
+        assert_eq!(
+            parse_sql("COPY t TO STDOUT WITH (FORMAT binary)")
+                .unwrap_err()
+                .code,
+            RdbErrorCode::FeatureNotSupported
+        );
+        assert_eq!(
+            parse_sql("COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '\"')")
+                .unwrap_err()
+                .code,
+            RdbErrorCode::SyntaxError
+        );
+    }
+
+    #[test]
+    fn csv_codec_round_trips_special_markers_and_rejects_malformed() {
+        let mut out = Vec::new();
+        encode_csv_record(
+            &mut out,
+            [None, Some("\\N"), Some("\\."), Some("")],
+            ',',
+            1024,
+        )
+        .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            "\\N,\"\\N\",\"\\.\",\"\"\n"
+        );
+
+        let mut rows = Vec::new();
+        decode_csv_records(std::str::from_utf8(&out).unwrap(), ',', |r| {
+            rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![vec![
+                None,
+                Some("\\N".into()),
+                Some("\\.".into()),
+                Some(String::new())
+            ]]
+        );
+
+        let mut single_empty = Vec::new();
+        encode_csv_record(&mut single_empty, [Some("")], ',', 1024).unwrap();
+        let mut empty_rows = Vec::new();
+        decode_csv_records(std::str::from_utf8(&single_empty).unwrap(), ',', |r| {
+            empty_rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(empty_rows, vec![vec![Some(String::new())]]);
+
+        for bad in ["\"unterminated", "a\"b,c\n", "\"a\"x,c\n"] {
+            let err = decode_csv_records(bad, ',', |_| Ok(())).unwrap_err();
+            assert_eq!(
+                err.code,
+                RdbErrorCode::InvalidTextRepresentation,
+                "input: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn csv_encoder_enforces_byte_cap_on_escaped_output() {
+        // Raw "a\"b\n" is 4 bytes, but escaped "\"a\"\"b\"\n" is 7 bytes.
+        let mut out = Vec::new();
+        let err = encode_csv_record(&mut out, [Some("a\"b")], ',', 6).unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+
+        let mut fits = Vec::new();
+        encode_csv_record(&mut fits, [Some("a\"b")], ',', 7).unwrap();
+        assert_eq!(fits, b"\"a\"\"b\"\n");
     }
 }
