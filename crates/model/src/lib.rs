@@ -7,6 +7,7 @@ pub mod binary;
 pub mod cache;
 pub mod cache_padded;
 pub mod cdc;
+pub mod completion;
 pub mod crypto;
 pub mod encoding;
 pub mod env;
