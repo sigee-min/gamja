@@ -35,13 +35,23 @@ pub fn split_hybrid_legs(req: &HybridQueryReq) -> (HybridQueryReq, HybridQueryRe
     (dense_req, sparse_req)
 }
 
-/// Returns `true` when the effective hybrid query modality is dense-only (a dense query vector
-/// is active and neither a sparse vector nor a text query is active).
-fn is_dense_only_hybrid(req: &HybridQueryReq) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingleLeg {
+    Dense,
+    Sparse,
+}
+
+/// Returns the active modality when the effective hybrid query runs a single leg
+/// (dense-only or sparse/text-only), or `None` for two-leg fusion.
+fn single_leg_hybrid(req: &HybridQueryReq) -> Option<SingleLeg> {
     let has_dense = req.dense_index.is_some() && req.dense_vector.is_some();
     let has_sparse =
         req.sparse_index.is_some() && (req.sparse_vector.is_some() || req.text_query.is_some());
-    has_dense && !has_sparse
+    match (has_dense, has_sparse) {
+        (true, false) => Some(SingleLeg::Dense),
+        (false, true) => Some(SingleLeg::Sparse),
+        _ => None,
+    }
 }
 
 /// Stateless global scatter-gather merge for [`VectorQueryResp`] across partitions.
@@ -153,19 +163,21 @@ pub fn fuse_global_hybrid_legs(
 
 /// Stateless global scatter-gather merge for [`HybridQueryResp`] across partitions.
 ///
-/// Derives the effective query modality from `req`. Dense-only queries deduplicate by canonical
-/// composite key bytes (keeping the smallest raw distance and winning/hydrated item), sort
-/// ascending by `(score asc, canonical_key asc)`, truncate to `req.top_k`, preserve raw distances,
-/// and assign global `dense_rank` `1..=n`. Sparse-only and dual-leg RRF queries retain the
-/// maximum score and best per-modality rank, optionally recompute global [`FusionStrategy::Rrf`]
-/// ranks and scores via [`apply_global_rrf`], order by `(score desc, canonical_key asc)`, and
-/// truncate to `req.top_k`. Per-partition [`QueryPlanInfo`] summaries are aggregated via
-/// [`aggregate_query_plans`].
+/// Derives the effective query modality from `req`. Single-leg queries deduplicate by canonical
+/// composite key bytes (keeping the best raw score and winning/hydrated item), preserve raw scores
+/// regardless of `req.fusion`, sort by `(score asc, canonical_key asc)` for dense-only or
+/// `(score desc, canonical_key asc)` for sparse/text-only, truncate to `req.top_k`, and assign
+/// global `1..=n` ranks on the active leg while keeping the inactive leg's rank `None`. Two-leg
+/// queries retain the maximum score and best per-modality rank, recompute global
+/// [`FusionStrategy::Rrf`] ranks and scores via [`apply_global_rrf`], order by
+/// `(score desc, canonical_key asc)`, and truncate to `req.top_k`. Per-partition [`QueryPlanInfo`]
+/// summaries are aggregated via [`aggregate_query_plans`].
 pub fn merge_hybrid_responses(
     resps: Vec<HybridQueryResp>,
     req: &HybridQueryReq,
 ) -> HybridQueryResp {
-    let dense_only = is_dense_only_hybrid(req);
+    let single_leg = single_leg_hybrid(req);
+    let ascending = single_leg == Some(SingleLeg::Dense);
     let mut plans = Vec::with_capacity(resps.len());
     let mut dedup: HashMap<Vec<u8>, HybridScoredItem> = HashMap::new();
 
@@ -176,11 +188,13 @@ pub fn merge_hybrid_responses(
         for hit in resp.items {
             let key_bytes = canonical_key_bytes(&hit.key);
             if let Some(existing) = dedup.get_mut(&key_bytes) {
-                let better = cmp_score(hit.score, existing.score, dense_only) == Ordering::Less;
+                let better = cmp_score(hit.score, existing.score, ascending) == Ordering::Less;
                 if better {
                     existing.score = hit.score;
                 }
-                if hit.item.is_some() && (existing.item.is_none() || (dense_only && better)) {
+                if hit.item.is_some()
+                    && (existing.item.is_none() || (single_leg.is_some() && better))
+                {
                     existing.item = hit.item;
                 }
                 existing.dense_rank = min_opt_rank(existing.dense_rank, hit.dense_rank);
@@ -193,17 +207,29 @@ pub fn merge_hybrid_responses(
 
     let mut entries: Vec<(HybridScoredItem, Vec<u8>)> =
         dedup.into_iter().map(|(k, h)| (h, k)).collect();
-    if !dense_only && let FusionStrategy::Rrf { k } = req.fusion {
+    if single_leg.is_none()
+        && let FusionStrategy::Rrf { k } = req.fusion
+    {
         apply_global_rrf(&mut entries, k);
     }
 
     entries.sort_by(|(a, ak), (b, bk)| {
-        cmp_score(a.score, b.score, dense_only).then_with(|| ak.cmp(bk))
+        cmp_score(a.score, b.score, ascending).then_with(|| ak.cmp(bk))
     });
     entries.truncate(req.top_k);
-    if dense_only {
+    if let Some(leg) = single_leg {
         for (idx, (item, _)) in entries.iter_mut().enumerate() {
-            item.dense_rank = Some((idx as u32).saturating_add(1));
+            let rank = Some((idx as u32).saturating_add(1));
+            match leg {
+                SingleLeg::Dense => {
+                    item.dense_rank = rank;
+                    item.sparse_rank = None;
+                }
+                SingleLeg::Sparse => {
+                    item.dense_rank = None;
+                    item.sparse_rank = rank;
+                }
+            }
         }
     }
     HybridQueryResp {
@@ -403,4 +429,244 @@ fn min_opt_rank(a: Option<u32>, b: Option<u32>) -> Option<u32> {
 fn canonical_key_bytes(key: &TableKey) -> Vec<u8> {
     key.encode_composite_key()
         .unwrap_or_else(|_| format!("{key:?}").into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::{ExecutionPath, Item, KeyScalar, TableId};
+
+    fn sparse_hit(
+        pk: &str,
+        score: f32,
+        dense_rank: Option<u32>,
+        sparse_rank: Option<u32>,
+        hydrated: bool,
+    ) -> HybridScoredItem {
+        HybridScoredItem {
+            key: TableKey {
+                pk: KeyScalar::String(pk.into()),
+                sk: Some(KeyScalar::String("s1".into())),
+            },
+            item: hydrated.then(Item::new),
+            score,
+            dense_rank,
+            sparse_rank,
+        }
+    }
+
+    fn sparse_req(
+        top_k: usize,
+        fusion: FusionStrategy,
+        dense_index: Option<&str>,
+    ) -> HybridQueryReq {
+        HybridQueryReq {
+            table_id: TableId(1),
+            dense_index: dense_index.map(str::to_owned),
+            dense_vector: None,
+            sparse_index: Some("sp_idx".into()),
+            sparse_vector: Some(vec![(1, 1.0)]),
+            text_query: None,
+            fusion,
+            payload_filter: None,
+            top_k,
+            nprobe: None,
+            ef_search: None,
+            consistent_read: false,
+            include_item: true,
+            explain: true,
+        }
+    }
+
+    #[test]
+    fn merge_hybrid_sparse_only_preserves_raw_scores_and_global_ranks() {
+        let cases = [
+            ("rrf_60", FusionStrategy::Rrf { k: 60 }, None),
+            (
+                "rrf_60_inactive_dense",
+                FusionStrategy::Rrf { k: 60 },
+                Some("emb_idx"),
+            ),
+            (
+                "sparse_weighted_linear",
+                FusionStrategy::WeightedLinear {
+                    dense_weight: 0.0,
+                    sparse_weight: 1.0,
+                },
+                None,
+            ),
+        ];
+        let part_a = HybridQueryResp {
+            items: vec![
+                sparse_hit("a_top", 10.0, None, Some(1), true),
+                sparse_hit("b_mid", 8.0, None, Some(2), true),
+            ],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::SparseWand,
+                estimated_candidates: 2,
+                selectivity_bps: 10_000,
+            }),
+        };
+        let part_b = HybridQueryResp {
+            items: vec![sparse_hit("z_low", 1.0, None, Some(1), true)],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::SparseWand,
+                estimated_candidates: 1,
+                selectivity_bps: 10_000,
+            }),
+        };
+        let expected = [
+            ("a_top", 10.0_f32, None, Some(1_u32)),
+            ("b_mid", 8.0_f32, None, Some(2_u32)),
+            ("z_low", 1.0_f32, None, Some(3_u32)),
+        ];
+
+        for (label, fusion, dense_index) in cases {
+            for (placement, resps) in [
+                ("normal", vec![part_a.clone(), part_b.clone()]),
+                ("swapped", vec![part_b.clone(), part_a.clone()]),
+            ] {
+                for top_k in [1, 2, 3] {
+                    let merged = merge_hybrid_responses(
+                        resps.clone(),
+                        &sparse_req(top_k, fusion, dense_index),
+                    );
+                    let got: Vec<(&str, u32, Option<u32>, Option<u32>)> = merged
+                        .items
+                        .iter()
+                        .map(|h| {
+                            let pk = match &h.key.pk {
+                                KeyScalar::String(s) => s.as_str(),
+                                other => panic!("unexpected pk {other:?}"),
+                            };
+                            (pk, h.score.to_bits(), h.dense_rank, h.sparse_rank)
+                        })
+                        .collect();
+                    let want: Vec<(&str, u32, Option<u32>, Option<u32>)> = expected[..top_k]
+                        .iter()
+                        .map(|&(pk, score, dr, sr)| (pk, score.to_bits(), dr, sr))
+                        .collect();
+                    assert_eq!(got, want, "{label} {placement} top_k={top_k}");
+                    assert!(
+                        merged.items.iter().all(|h| h.item.is_some()),
+                        "{label} {placement} top_k={top_k} hydration"
+                    );
+                    assert_eq!(
+                        merged.plan.map(|p| p.execution_path),
+                        Some(ExecutionPath::SparseWand),
+                        "{label} {placement} top_k={top_k} plan"
+                    );
+                }
+            }
+        }
+
+        // Dedup keeps the highest raw sparse score and its hydrated item; ties break by key.
+        let dedup = merge_hybrid_responses(
+            vec![
+                HybridQueryResp {
+                    items: vec![
+                        sparse_hit("dup", 4.25, Some(9), Some(2), false),
+                        sparse_hit("z_tie", 5.0, None, Some(1), true),
+                    ],
+                    plan: None,
+                },
+                HybridQueryResp {
+                    items: vec![
+                        sparse_hit("dup", 7.5, None, Some(1), true),
+                        sparse_hit("a_tie", 5.0, None, Some(1), true),
+                    ],
+                    plan: None,
+                },
+            ],
+            &sparse_req(3, FusionStrategy::Rrf { k: 60 }, None),
+        );
+        let dedup_got: Vec<_> = dedup
+            .items
+            .iter()
+            .map(|h| {
+                let pk = match &h.key.pk {
+                    KeyScalar::String(s) => s.as_str(),
+                    other => panic!("unexpected pk {other:?}"),
+                };
+                (
+                    pk,
+                    h.score.to_bits(),
+                    h.dense_rank,
+                    h.sparse_rank,
+                    h.item.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            dedup_got,
+            vec![
+                ("dup", 7.5_f32.to_bits(), None, Some(1), true),
+                ("a_tie", 5.0_f32.to_bits(), None, Some(2), true),
+                ("z_tie", 5.0_f32.to_bits(), None, Some(3), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_hybrid_two_leg_rrf_and_dense_only_controls() {
+        let two_leg_req = HybridQueryReq {
+            table_id: TableId(1),
+            dense_index: Some("emb_idx".into()),
+            dense_vector: Some(vec![1.0, 0.0]),
+            sparse_index: Some("sp_idx".into()),
+            sparse_vector: Some(vec![(1, 1.0)]),
+            text_query: None,
+            fusion: FusionStrategy::Rrf { k: 60 },
+            payload_filter: None,
+            top_k: 2,
+            nprobe: None,
+            ef_search: None,
+            consistent_read: false,
+            include_item: true,
+            explain: true,
+        };
+        let rrf = merge_hybrid_responses(
+            vec![
+                HybridQueryResp {
+                    items: vec![sparse_hit("a", 0.0, Some(1), Some(2), true)],
+                    plan: None,
+                },
+                HybridQueryResp {
+                    items: vec![sparse_hit("b", 0.0, Some(2), Some(1), true)],
+                    plan: None,
+                },
+            ],
+            &two_leg_req,
+        );
+        let want_rrf = ((1.0_f64 / 61.0) + (1.0_f64 / 62.0)) as f32;
+        assert_eq!(rrf.items.len(), 2);
+        assert!((rrf.items[0].score - want_rrf).abs() < 1e-6);
+        assert_eq!(rrf.items[0].dense_rank, Some(1));
+        assert_eq!(rrf.items[0].sparse_rank, Some(2));
+
+        let dense_req = HybridQueryReq {
+            sparse_index: None,
+            sparse_vector: None,
+            ..two_leg_req
+        };
+        let dense = merge_hybrid_responses(
+            vec![
+                HybridQueryResp {
+                    items: vec![sparse_hit("z_far", 2.0, Some(1), None, true)],
+                    plan: None,
+                },
+                HybridQueryResp {
+                    items: vec![sparse_hit("a_near", 0.25, Some(1), None, true)],
+                    plan: None,
+                },
+            ],
+            &dense_req,
+        );
+        assert_eq!(dense.items[0].score, 0.25);
+        assert_eq!(dense.items[0].dense_rank, Some(1));
+        assert_eq!(dense.items[0].sparse_rank, None);
+        assert_eq!(dense.items[1].score, 2.0);
+        assert_eq!(dense.items[1].dense_rank, Some(2));
+        assert_eq!(dense.items[1].sparse_rank, None);
+    }
 }

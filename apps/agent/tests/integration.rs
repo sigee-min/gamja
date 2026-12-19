@@ -688,15 +688,23 @@ mod dense_partition_order {
                 quantization: QuantizationKind::Float32,
                 nlist: 2,
             }],
-            sparse_indexes: vec![SparseIndexSpec {
-                name: "bm25_idx".into(),
-                attribute: "body".into(),
-                metric: SparseMetric::Bm25 {
-                    k1_millis: 1200,
-                    b_millis: 750,
+            sparse_indexes: vec![
+                SparseIndexSpec {
+                    name: "bm25_idx".into(),
+                    attribute: "body".into(),
+                    metric: SparseMetric::Bm25 {
+                        k1_millis: 1200,
+                        b_millis: 750,
+                    },
+                    tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
                 },
-                tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
-            }],
+                SparseIndexSpec {
+                    name: "sp_idx".into(),
+                    attribute: "sp_vec".into(),
+                    metric: SparseMetric::DotProduct,
+                    tokenizer: SparseTokenizerMode::PreTokenizedSparse,
+                },
+            ],
             payload_indexes: vec![],
             multi_vector_indexes: vec![],
             ttl: None,
@@ -777,6 +785,117 @@ mod dense_partition_order {
                 condition: None,
                 return_values: ReturnValues::None,
             })?;
+        }
+        Ok(())
+    }
+
+    fn seed_sparse(
+        node: &AgentNode,
+        table_id: TableId,
+        rows: &[(&str, &[(u32, f32)])],
+    ) -> Result<()> {
+        let rt = node.table_router().unwrap();
+        for &(pk, terms) in rows {
+            rt.put_item(&PutItemReq {
+                table_id,
+                item: BTreeMap::from([
+                    ("pk".into(), AttributeValue::S(pk.into())),
+                    (
+                        "sp_vec".into(),
+                        AttributeValue::SparseVector(terms.to_vec()),
+                    ),
+                ]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn sparse_hybrid_req(
+        table_id: TableId,
+        top_k: usize,
+        fusion: Option<FusionStrategy>,
+        dense_index: Option<&str>,
+    ) -> HybridQueryReq {
+        match fusion {
+            Some(fusion) => HybridQueryReq {
+                table_id,
+                dense_index: dense_index.map(str::to_owned),
+                dense_vector: None,
+                sparse_index: Some("sp_idx".into()),
+                sparse_vector: Some(vec![(1, 1.0)]),
+                text_query: None,
+                fusion,
+                payload_filter: None,
+                top_k,
+                nprobe: None,
+                ef_search: None,
+                consistent_read: false,
+                include_item: true,
+                explain: true,
+            },
+            None => serde_json::from_value(serde_json::json!({
+                "table_id": table_id,
+                "dense_index": dense_index,
+                "sparse_index": "sp_idx",
+                "sparse_vector": [[1, 1.0]],
+                "top_k": top_k,
+                "include_item": true,
+                "explain": true,
+            }))
+            .expect("omitted fusion HybridQueryReq"),
+        }
+    }
+
+    fn assert_sparse_order(
+        client: &PooledTableClient,
+        table_id: TableId,
+        label: &str,
+        expected: &[(&str, f32)],
+    ) -> Result<()> {
+        let modes = [
+            ("omitted", None, None),
+            ("rrf60", Some(FusionStrategy::Rrf { k: 60 }), None),
+            (
+                "rrf60_inactive_dense",
+                Some(FusionStrategy::Rrf { k: 60 }),
+                Some("emb_idx"),
+            ),
+            (
+                "sparse_linear",
+                Some(FusionStrategy::WeightedLinear {
+                    dense_weight: 0.0,
+                    sparse_weight: 1.0,
+                }),
+                None,
+            ),
+        ];
+        for top_k in [1, 2, 3] {
+            let want: Vec<(&str, f32, Option<u32>, Option<u32>)> = expected[..top_k]
+                .iter()
+                .enumerate()
+                .map(|(i, &(id, score))| (id, score, None, Some((i as u32) + 1)))
+                .collect();
+            for (fname, fusion, dense_idx) in modes {
+                let hq =
+                    client.hybrid_query(&sparse_hybrid_req(table_id, top_k, fusion, dense_idx))?;
+                let got: Vec<(&str, f32, Option<u32>, Option<u32>)> = hq
+                    .items
+                    .iter()
+                    .map(|h| (pk_str(&h.key), h.score, h.dense_rank, h.sparse_rank))
+                    .collect();
+                assert_eq!(got, want, "{label} sparse {fname} top_k={top_k}");
+                assert!(
+                    hq.items.iter().all(|h| h.item.is_some()),
+                    "{label} sparse {fname} top_k={top_k} missing hydrated item"
+                );
+                assert_eq!(
+                    hq.plan.map(|p| p.execution_path),
+                    Some(ExecutionPath::SparseWand),
+                    "{label} sparse {fname} top_k={top_k} plan"
+                );
+            }
         }
         Ok(())
     }
@@ -1145,6 +1264,56 @@ mod dense_partition_order {
                     .all(|h| h.dense_rank.is_some() && h.sparse_rank.is_some())
             );
             assert_eq!(dual.plan.map(|p| p.execution_path), Some(want_path));
+        }
+
+        // Sparse-only single-leg matrix: single-partition control, normal, and swapped placement.
+        type SparseRow = (&'static str, &'static [(u32, f32)]);
+        type SparseCase = (
+            &'static str,
+            bool,
+            &'static [SparseRow],
+            &'static [SparseRow],
+            &'static [(&'static str, f32)],
+        );
+        let sparse_cases: &[SparseCase] = &[
+            (
+                "single_partition_control",
+                false,
+                &[
+                    ("a_top", &[(1, 10.0)]),
+                    ("b_mid", &[(1, 8.0)]),
+                    ("z_low", &[(1, 1.0)]),
+                ],
+                &[],
+                &[("a_top", 10.0), ("b_mid", 8.0), ("z_low", 1.0)],
+            ),
+            (
+                "normal",
+                true,
+                &[("a_top", &[(1, 10.0)]), ("b_mid", &[(1, 8.0)])],
+                &[("z_low", &[(1, 1.0)])],
+                &[("a_top", 10.0), ("b_mid", 8.0), ("z_low", 1.0)],
+            ),
+            (
+                "swapped",
+                true,
+                &[("a_low", &[(1, 1.0)])],
+                &[("n_top", &[(1, 10.0)]), ("p_mid", &[(1, 8.0)])],
+                &[("n_top", 10.0), ("p_mid", 8.0), ("a_low", 1.0)],
+            ),
+        ];
+        for &(label, two_parts, p1_rows, p2_rows, expected) in sparse_cases {
+            let sspec = spec(&format!("sparse_{label}"));
+            let sa = node_a.table_router().unwrap().create_table(&sspec)?;
+            let sb = node_b.table_router().unwrap().create_table(&sspec)?;
+            assert_eq!(sa.id, sb.id);
+            seed_sparse(&node_a, sa.id, p1_rows)?;
+            if two_parts {
+                seed_sparse(&node_b, sb.id, p2_rows)?;
+            }
+            client.put_cached_schema(sa.clone())?;
+            client.put_cached_directory(dir(sa.id, two_parts)?)?;
+            assert_sparse_order(&client, sa.id, label, expected)?;
         }
 
         node_b.shutdown()?;
