@@ -6,12 +6,12 @@ use super::{
     format::{ErasureProfile, SegmentHeader, SlabShardStripeFrame, StripeHeader},
     packer::PackedStripe,
     topology::PlacementPlan,
-    transport::{ShardAppendItem, ShardTransport},
+    transport::ShardTransport,
 };
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{ExtentPtr, SlabId, SlabLoc},
+    slab::{ExtentPtr, SlabAppendItem, SlabId, SlabLoc},
 };
 use erasure::{LocalReconstructionCode, ReedSolomon};
 use model::{ChunkId, Error, Result, exec::global_fanout_pool};
@@ -202,9 +202,9 @@ pub(super) fn write_packed_stripes_batch(
             .collect();
         let _ = tx_ref;
         global_fanout_pool().map(owned_jobs, |(rep, coords, payloads, tx)| {
-            let items: Vec<ShardAppendItem<'_>> = payloads
+            let items: Vec<SlabAppendItem<'_>> = payloads
                 .iter()
-                .map(|p| ShardAppendItem {
+                .map(|p| SlabAppendItem {
                     replica: p.replica,
                     slab_id: p.slab_id,
                     shard_index: p.shard_index,
@@ -305,11 +305,11 @@ fn run_peer_append_batch(
     prepared: &[PreparedStripeWrite],
     coords: &[(usize, usize)],
 ) -> Result<Vec<u64>> {
-    let items: Vec<ShardAppendItem<'_>> = coords
+    let items: Vec<SlabAppendItem<'_>> = coords
         .iter()
         .map(|&(si, sh)| {
             let prep = &prepared[si];
-            ShardAppendItem {
+            SlabAppendItem {
                 replica: prep.plan.targets[sh].replica,
                 slab_id: prep.header.slab_id,
                 shard_index: sh as u8,

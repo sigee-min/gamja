@@ -1,12 +1,9 @@
 //! `:7000` `RpcServiceExtension` handlers for direct `1-hop` `SlabFabric` shard transport.
 
 use crate::{
-    client::{
-        SlabAppendItem,
-        slab::{
-            PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE, PATH_SLAB_DELETE_SHARD,
-            PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_READ_RANGE, PATH_SLAB_REPAIR_RANGE,
-        },
+    client::slab::{
+        PATH_SLAB_APPEND_BATCH, PATH_SLAB_APPEND_STRIPE, PATH_SLAB_DELETE_SHARD,
+        PATH_SLAB_DESCRIBE_SLAB, PATH_SLAB_READ_RANGE, PATH_SLAB_REPAIR_RANGE,
     },
     rpc::frame::QosTier,
     server::{
@@ -19,7 +16,10 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{
+    replication::ReplicaId,
+    slab::{SlabAppendItem, SlabId},
+};
 use model::{
     Error, Result,
     binary::{BinaryReader, Endian},

@@ -43,6 +43,18 @@ pub const PTR_DELTA_BYTES: usize = 114;
 #[serde(transparent)]
 pub struct SlabId(pub u64);
 
+/// One borrowed shard stripe append operation shared across replication and slab RPC boundaries.
+#[cfg(feature = "control")]
+#[derive(Clone, Copy, Debug)]
+pub struct SlabAppendItem<'a> {
+    pub replica: crate::replication::ReplicaId,
+    pub slab_id: SlabId,
+    pub shard_index: u8,
+    pub segment_header: &'a [u8],
+    pub stripe_header: &'a [u8],
+    pub data: &'a [u8],
+}
+
 impl SlabId {
     /// Sentinel slab identifier for `ZERO_EXTENT`.
     pub const ZERO: Self = Self(0);

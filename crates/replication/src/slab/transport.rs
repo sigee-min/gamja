@@ -2,9 +2,14 @@
 #![forbid(unsafe_code)]
 
 use super::format::{SegmentHeader, SlabDescribePayload};
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{
+    replication::ReplicaId,
+    slab::{SlabAppendItem, SlabId},
+};
 use model::{Error, Result};
 use std::path::PathBuf;
+
+pub use contracts::slab::SlabAppendItem as ShardAppendItem;
 
 /// Physical shard segment discovered on local block storage by [`ShardTransport::list_local_shards`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,17 +20,6 @@ pub struct LocalSlabShard {
     pub path: PathBuf,
     pub size_bytes: u64,
     pub modified_ms: u64,
-}
-
-/// One shard stripe append operation inside [`ShardTransport::append_batch`].
-#[derive(Clone, Copy, Debug)]
-pub struct ShardAppendItem<'a> {
-    pub replica: ReplicaId,
-    pub slab_id: SlabId,
-    pub shard_index: u8,
-    pub segment_header: &'a [u8],
-    pub stripe_header: &'a [u8],
-    pub data: &'a [u8],
 }
 
 /// Transport abstraction for appending and `1-hop` range-reading slab shards.
@@ -46,7 +40,7 @@ pub trait ShardTransport: Send + Sync {
     ) -> Result<u64>;
 
     /// Coalesced batch append of shard stripes, returning `data` byte offsets in input order.
-    fn append_batch(&self, items: &[ShardAppendItem<'_>]) -> Result<Vec<u64>> {
+    fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             out.push(self.append_stripe(

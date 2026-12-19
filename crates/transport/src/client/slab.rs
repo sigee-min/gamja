@@ -1,6 +1,7 @@
 //! Direct `1-hop` keep-alive RPC client for immutable `SlabFabric` shard reads and appends.
 
 use super::{ClientConfig, Connection, impl_peer_client};
+pub use contracts::slab::SlabAppendItem;
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::{
     Error, Result,
@@ -19,17 +20,6 @@ pub(crate) const PATH_SLAB_REPAIR_RANGE: &str = "/v1/slab/repair_range";
 pub(crate) const PATH_SLAB_DELETE_SHARD: &str = "/v1/slab/delete_shard";
 pub(crate) const PATH_SLAB_DESCRIBE_SLAB: &str = "/v1/slab/describe_slab";
 const MAX_DESCRIBE_REPLY_BYTES: usize = 2 * 1024 * 1024;
-
-/// One shard stripe append operation inside [`SlabClient::append_batch`].
-#[derive(Clone, Copy, Debug)]
-pub struct SlabAppendItem<'a> {
-    pub replica: ReplicaId,
-    pub slab_id: SlabId,
-    pub shard_index: u8,
-    pub segment_header: &'a [u8],
-    pub stripe_header: &'a [u8],
-    pub data: &'a [u8],
-}
 
 /// Keep-alive RPC client targeting a single owning shard peer for `1-hop` slab operations.
 #[derive(Clone)]

@@ -23,8 +23,8 @@ use pool::{
 };
 use replication::{
     ApprovalApplyPort, BlockTransport, CatchupLog, QuorumConfig, QuorumCoordinator, QuorumPeer,
-    ReplState, ReplicaApplier, ReplicatedLog, ShardAppendItem, ShardTransport, SlabConfig,
-    SlabFabric, slab::SlabDescribePayload,
+    ReplState, ReplicaApplier, ReplicatedLog, ShardTransport, SlabConfig, SlabFabric,
+    slab::SlabDescribePayload,
 };
 use std::{
     collections::HashMap,
@@ -216,13 +216,13 @@ impl QuorumTcpCluster {
 }
 
 pub(crate) struct CountingSlabHandler {
-    inner: Arc<BlockTransport>,
+    inner: gamja_agent::runtime::SlabRpcService,
     reads: AtomicUsize,
 }
 impl CountingSlabHandler {
     pub(crate) fn new(inner: Arc<BlockTransport>) -> Arc<Self> {
         Arc::new(Self {
-            inner,
+            inner: gamja_agent::runtime::SlabRpcService::new(inner),
             reads: AtomicUsize::new(0),
         })
     }
@@ -253,18 +253,7 @@ impl SlabRpcHandler for CountingSlabHandler {
         )
     }
     fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
-        let local: Vec<ShardAppendItem<'_>> = items
-            .iter()
-            .map(|i| ShardAppendItem {
-                replica: i.replica,
-                slab_id: i.slab_id,
-                shard_index: i.shard_index,
-                segment_header: i.segment_header,
-                stripe_header: i.stripe_header,
-                data: i.data,
-            })
-            .collect();
-        self.inner.append_batch(&local)
+        self.inner.append_batch(items)
     }
     fn read_range(
         &self,
@@ -293,10 +282,7 @@ impl SlabRpcHandler for CountingSlabHandler {
         self.inner.delete_shard(replica, slab_id, shard_index)
     }
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
-        match self.inner.describe_slab(replica, slab_id)? {
-            Some(payload) => payload.encode(),
-            None => Ok(Vec::new()),
-        }
+        self.inner.describe_slab(replica, slab_id)
     }
 }
 
@@ -770,16 +756,21 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
         let (_, lrc_ca) = CaAuthority::generate("lrc-test-ca", now)?;
         let lrc_ca_pem = lrc_ca.cert_pem().as_bytes().to_vec();
         let (lrc_cert, lrc_key) = sign_leaf(&lrc_ca, now, 2, PeerRole::Agent, "lrc-agent")?;
-        let (mut cs, mut ss, mut ts, mut addrs) = (vec![], vec![], vec![], HashMap::new());
-        for i in 1..=16u8 {
-            let l = Arc::new(BlockTransport::new());
-            l.open_or_format_disk(
+        let (mut blks, mut cs, mut ss, mut ts, mut addrs) =
+            (vec![], vec![], vec![], vec![], HashMap::new());
+        let open_disk = |b: &BlockTransport, i: u8| {
+            b.open_or_format_disk(
                 rid(i),
                 dir.path().join(format!("s-{i:02}.img")),
                 volume::block_container::MIN_CONTAINER_CAPACITY,
                 format!("s-{i:02}"),
-            )?;
-            let c = CountingSlabHandler::new(l);
+            )
+        };
+        for i in 1..=16u8 {
+            let l = Arc::new(BlockTransport::new());
+            open_disk(&l, i)?;
+            let c = CountingSlabHandler::new(Arc::clone(&l));
+            blks.push(l);
             let s = transport::start_multiplex_tls(
                 ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
                 MultiplexServices::builder()
@@ -797,8 +788,9 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             cs.push(c);
             ss.push(Some(s));
         }
+        let pool = Arc::new(DirectPeerPool::new_mtls(&lrc_ca_pem, &lrc_cert, &lrc_key)?);
         let transport = Arc::new(TcpSlabClientTransport {
-            pool: Arc::new(DirectPeerPool::new_mtls(&lrc_ca_pem, &lrc_cert, &lrc_key)?),
+            pool: Arc::clone(&pool),
             addrs,
             timeout: Duration::from_secs(5),
         });
@@ -843,8 +835,76 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             recovered.extend_from_slice(&fabric.get_extent_bypass_cache(p)?);
         }
         assert_eq!(recovered, data);
+        // 3. Canonical SlabAppendItem roundtrip through PeerTransport and SlabRpcService.
+        use std::any::TypeId;
+        assert_eq!(
+            TypeId::of::<replication::ShardAppendItem<'static>>(),
+            TypeId::of::<contracts::slab::SlabAppendItem<'static>>()
+        );
+        assert_eq!(
+            TypeId::of::<SlabAppendItem<'static>>(),
+            TypeId::of::<contracts::slab::SlabAppendItem<'static>>()
+        );
+        let mut live = (0..16).filter(|&i| ss[i].is_some());
+        let (li, ri) = (live.next().unwrap(), live.next().unwrap());
+        let (lr, rr) = (rid(li as u8 + 1), rid(ri as u8 + 1));
+        let peer = gamja_agent::runtime::PeerTransport::from_backend(
+            Arc::new(gamja_agent::runtime::LocalSlabBackend::from_block(
+                Arc::clone(&blks[li]),
+            )),
+            HashMap::from([(rr, ss[ri].as_ref().unwrap().address())]),
+            pool,
+            Duration::from_secs(5),
+        );
+        let (sid, seg, sh) = (SlabId(7), b"seg-hdr", b"str-hdr");
+        let it = |r, idx, s, d| SlabAppendItem {
+            replica: r,
+            slab_id: sid,
+            shard_index: idx,
+            segment_header: s,
+            stripe_header: sh,
+            data: d,
+        };
+        assert!(peer.append_batch(&[])?.is_empty());
+        let rem = peer.append_batch(&[it(rr, 0, seg, b"p0"), it(rr, 0, seg, b"p1")])?;
+        for (off, want) in rem.iter().zip([b"p0", b"p1"]) {
+            assert_eq!(peer.read_range(rr, sid, 0, *off, want.len())?, want);
+        }
+        let mix = peer.append_batch(&[
+            it(lr, 0, seg, b"p0"),
+            it(rr, 1, seg, b"p1"),
+            it(lr, 1, seg, b"p2"),
+        ])?;
+        assert_eq!((rem.len(), mix.len()), (2, 3));
+        assert!(matches!(
+            peer.append_batch(&[it(lr, 2, seg, b"p0"), it(rid(99), 0, seg, b"p1")]),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            peer.append_batch(&[it(rr, 2, &[0u8; 4097], b"p0")]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(blks[li].fence_disk(lr, "test-fence"));
+        assert!(matches!(
+            peer.append_batch(&[it(lr, 0, seg, b"p0")]),
+            Err(Error::Conflict(_))
+        ));
         for s in ss.into_iter().flatten() {
             s.shutdown()?;
+        }
+        drop((peer, blks, cs));
+        let reopened = BlockTransport::new();
+        for i in [li as u8 + 1, ri as u8 + 1] {
+            open_disk(&reopened, i)?;
+        }
+        for (r, idx, off, want) in [
+            (lr, 0, mix[0], b"p0".as_slice()),
+            (rr, 1, mix[1], b"p1"),
+            (lr, 1, mix[2], b"p2"),
+            (rr, 0, rem[0], b"p0"),
+            (rr, 0, rem[1], b"p1"),
+        ] {
+            assert_eq!(reopened.read_range(r, sid, idx, off, want.len())?, want);
         }
     }
     Ok(())
