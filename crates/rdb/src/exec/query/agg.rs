@@ -6,7 +6,7 @@ use crate::{
     expr::{
         BoundExprFn, EvalContext, EvalRow,
         cast::{compare_values, to_f64, to_i64},
-        eval_expr, eval_expr_with_agg, is_truthy, resolve_column_index,
+        eval_expr, eval_expr_joined, eval_expr_with_agg, is_truthy, resolve_column_index,
     },
     sql::ast::{AggCall, AggFunc, Expr, OrderByItem, SelectItem, SelectStmt},
 };
@@ -592,20 +592,6 @@ impl<'a> OrderByScope<'a> {
                 OrderKey::Output(idx) => projected[*idx].clone(),
                 OrderKey::Fallback(idx) => fallback[*idx].clone(),
                 OrderKey::Expr { expr, group_keys } => {
-                    let row_vals = values.get_or_insert_with(|| {
-                        let mut v = Vec::with_capacity(self.columns.len());
-                        v.extend_from_slice(projected);
-                        if group.is_some() {
-                            v.extend(self.group_key_indices.iter().map(|&i| fallback[i].clone()));
-                        } else {
-                            v.extend_from_slice(fallback);
-                        }
-                        v
-                    });
-                    let sort_erow = EvalRow {
-                        columns: &self.columns,
-                        values: row_vals,
-                    };
                     let mut ctx = EvalContext {
                         session,
                         params: self.params,
@@ -614,6 +600,18 @@ impl<'a> OrderByScope<'a> {
                     };
                     match group {
                         Some((cols, rows)) => {
+                            let row_vals = values.get_or_insert_with(|| {
+                                let mut v = Vec::with_capacity(self.columns.len());
+                                v.extend_from_slice(projected);
+                                v.extend(
+                                    self.group_key_indices.iter().map(|&i| fallback[i].clone()),
+                                );
+                                v
+                            });
+                            let sort_erow = EvalRow {
+                                columns: &self.columns,
+                                values: row_vals,
+                            };
                             let lookup_bound = |sub: &Expr| {
                                 group_keys
                                     .iter()
@@ -632,7 +630,9 @@ impl<'a> OrderByScope<'a> {
                                 &mut ctx,
                             )?
                         }
-                        None => eval_expr(expr, &sort_erow, &mut ctx)?,
+                        None => {
+                            eval_expr_joined(expr, &self.columns, projected, fallback, &mut ctx)?
+                        }
                     }
                 }
             };
