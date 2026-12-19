@@ -240,19 +240,11 @@ pub(super) fn cmd_zrange(
         false
     };
 
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::ZSet) {
+        Ok(Some(found)) => found,
+        Ok(None) => return budget.empty(RespValue::Array(Vec::new())),
         Err(e) => return e,
     };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return budget.empty(RespValue::Array(Vec::new()));
-    };
-    if meta.kind != KeyType::ZSet {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
     let Some((lo, hi)) = schema::normalize_range(start, stop, meta.len) else {
         return budget.empty(RespValue::Array(Vec::new()));
     };
@@ -332,44 +324,15 @@ pub fn cmd_zscore(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
     if args.len() != 2 {
         return arity_err("ZSCORE");
     }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
+    let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::ZSet) {
+        Ok(Some(found)) => found,
+        Ok(None) => return RespValue::Null,
         Err(e) => return e,
     };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::Null;
-    };
-    if meta.kind != KeyType::ZSet {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
     let reply = match members::score(engine, &pk, meta.version, &args[1]) {
         Ok(Some(score)) => RespValue::Double(score),
         Ok(None) => RespValue::Null,
         Err(e) => e,
     };
     engine.finish_collection(&pk, &meta, reply)
-}
-
-/// `ZCARD key`
-pub fn cmd_zcard(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.len() != 1 {
-        return arity_err("ZCARD");
-    }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-    let Some(meta) = (match engine.get_live_meta(&pk) {
-        Ok(m) => m,
-        Err(e) => return e,
-    }) else {
-        return RespValue::integer(0);
-    };
-    if meta.kind != KeyType::ZSet {
-        return RespValue::error(ERR_WRONGTYPE);
-    }
-    RespValue::integer(meta.len as i64)
 }

@@ -500,21 +500,56 @@ impl KvEngine {
             "LPOP" => list::cmd_pop(self, &ks, args, true, budget),
             "RPOP" => list::cmd_pop(self, &ks, args, false, budget),
             "LRANGE" => list::cmd_lrange(self, &ks, args, budget),
-            "LLEN" => list::cmd_llen(self, &ks, args),
+            "LLEN" => self.cmd_cardinality(&ks, args, &name, KeyType::List),
             // Set commands
             "SADD" => set::cmd_sadd(self, &ks, args),
             "SREM" => set::cmd_srem(self, &ks, args),
             "SMEMBERS" => set::cmd_smembers(self, &ks, args, budget),
             "SISMEMBER" => set::cmd_sismember(self, &ks, args),
-            "SCARD" => set::cmd_scard(self, &ks, args),
+            "SCARD" => self.cmd_cardinality(&ks, args, &name, KeyType::Set),
             // ZSet commands
             "ZADD" => zset::cmd_zadd(self, &ks, args),
             "ZREM" => zset::cmd_zrem(self, &ks, args),
             "ZRANGE" => zset::cmd_zrange(self, &ks, args, budget),
             "ZSCORE" => zset::cmd_zscore(self, &ks, args),
-            "ZCARD" => zset::cmd_zcard(self, &ks, args),
+            "ZCARD" => self.cmd_cardinality(&ks, args, &name, KeyType::ZSet),
             // Explicit unsupported boundary
             _ => RespValue::error(format!("ERR unsupported command '{name}'")),
+        }
+    }
+
+    /// Encode `key`, load its live metadata once, and reject wrong key kinds.
+    pub(super) fn read_collection_meta(
+        &self,
+        ks: &Keyspace,
+        key: &[u8],
+        expected: KeyType,
+    ) -> Result<Option<(String, KeyMeta)>, RespValue> {
+        let pk = schema::data_pk(ks, key)?;
+        let Some(meta) = self.get_live_meta(&pk)? else {
+            return Ok(None);
+        };
+        if meta.kind != expected {
+            return Err(RespValue::error(ERR_WRONGTYPE));
+        }
+        Ok(Some((pk, meta)))
+    }
+
+    /// Shared cardinality dispatch for `LLEN`, `SCARD`, and `ZCARD`.
+    fn cmd_cardinality(
+        &self,
+        ks: &Keyspace,
+        args: &[Bytes],
+        cmd: &str,
+        expected: KeyType,
+    ) -> RespValue {
+        if args.len() != 1 {
+            return arity_err(cmd);
+        }
+        match self.read_collection_meta(ks, &args[0], expected) {
+            Ok(Some((_, meta))) => RespValue::integer(meta.len as i64),
+            Ok(None) => RespValue::integer(0),
+            Err(e) => e,
         }
     }
 }
