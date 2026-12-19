@@ -12,6 +12,12 @@ use std::ops::ControlFlow;
 const NULL_MARKER: &str = "\\N";
 const END_OF_COPY_MARKER: &str = "\\.";
 
+fn at_end_of_copy_marker(bytes: &[u8]) -> bool {
+    bytes
+        .strip_prefix(END_OF_COPY_MARKER.as_bytes())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
+}
+
 fn needs_csv_quoting(value: &str, delimiter: char) -> bool {
     value.is_empty()
         || value == NULL_MARKER
@@ -115,19 +121,8 @@ fn decode_csv_records(
             pos = next_pos;
             continue;
         }
-        if text[pos..].starts_with(END_OF_COPY_MARKER) {
-            let after = pos + END_OF_COPY_MARKER.len();
-            if after == bytes.len() {
-                break;
-            }
-            if bytes[after] == b'\n' {
-                pos = after + 1;
-                continue;
-            }
-            if bytes[after] == b'\r' && bytes.get(after + 1) == Some(&b'\n') {
-                pos = after + 2;
-                continue;
-            }
+        if at_end_of_copy_marker(&bytes[pos..]) {
+            break;
         }
 
         let mut fields = Vec::new();
@@ -218,14 +213,8 @@ fn decode_text_records(
     let bytes = text.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() {
-        if text[pos..].starts_with(END_OF_COPY_MARKER) {
-            let after = pos + END_OF_COPY_MARKER.len();
-            if after == bytes.len()
-                || bytes[after] == b'\n'
-                || (bytes[after] == b'\r' && bytes.get(after + 1) == Some(&b'\n'))
-            {
-                break;
-            }
+        if at_end_of_copy_marker(&bytes[pos..]) {
+            break;
         }
 
         let mut fields = Vec::new();
@@ -755,6 +744,25 @@ mod tests {
         let got = q("SELECT id, name FROM t ORDER BY id", &[]).await.unwrap();
         let got_vals: Vec<_> = got.rows.iter().map(|r| &r.values[1]).collect();
         assert_eq!((n, got_vals), (5, vals.iter().collect()));
+
+        // One-column CSV COPY FROM stops at an unquoted end marker with the exact prefix count.
+        q("CREATE TABLE c1 (v TEXT)", &[]).await.unwrap();
+        let csv_in = "COPY c1 FROM STDIN WITH (FORMAT csv)";
+        for (p, exp) in [
+            (b"1\n\\.\n2\n".as_slice(), &["1"][..]),
+            (b"1\r\n\\.\r\n\"unterminated".as_slice(), &["1"]),
+            (
+                b"\"\\.\"\n\"a\n\\.\nb\"\n\\.".as_slice(),
+                &["\\.", "a\n\\.\nb"],
+            ),
+        ] {
+            q("DELETE FROM c1", &[]).await.unwrap();
+            let n = engine.copy_in(&s, csv_in, p).await.unwrap().rows_affected;
+            let got = q("SELECT v FROM c1 ORDER BY v", &[]).await.unwrap();
+            let vals: Vec<_> = got.rows.iter().map(|r| &r.values[0]).collect();
+            let exp: Vec<_> = exp.iter().map(|&v| RdbValue::Text(v.into())).collect();
+            assert_eq!((n, vals), (exp.len() as u64, exp.iter().collect()));
+        }
     }
 
     #[test]
@@ -798,6 +806,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(empty_rows, vec![vec![Some(String::new())]]);
+
+        for (input, exp) in [
+            ("1\n\\.\n2\n", &[&[Some("1")][..]][..]),
+            ("1\r\n\\.\r\n2\r\n", &[&[Some("1")]]),
+            ("1\n\\.\n\"unterminated", &[&[Some("1")]]),
+            ("1\r\n\\.\r\n\"unterminated", &[&[Some("1")]]),
+            ("1\n\\.", &[&[Some("1")]]),
+            ("\"\\.\"\n1\n", &[&[Some("\\.")], &[Some("1")]]),
+            ("\"a\n\\.\nb\"\n\\.\n2\n", &[&[Some("a\n\\.\nb")]]),
+            ("\\.,a\n\\.\n2\n", &[&[Some("\\."), Some("a")]]),
+        ] {
+            let mut got = Vec::new();
+            decode_csv_records(input, ',', |r| {
+                got.push(r);
+                Ok(())
+            })
+            .unwrap();
+            let exp: Vec<Vec<_>> = exp
+                .iter()
+                .map(|r| r.iter().map(|v| v.map(str::to_owned)).collect())
+                .collect();
+            assert_eq!(got, exp, "input: {input:?}");
+        }
 
         for bad in ["\"unterminated", "a\"b,c\n", "\"a\"x,c\n"] {
             let err = decode_csv_records(bad, ',', |_| Ok(())).unwrap_err();
