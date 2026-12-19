@@ -194,3 +194,195 @@ fn descriptor_hash_mismatch_rejected() {
     item.descriptor_hash ^= 1;
     assert!(matches!(item.validate(), Err(Error::InvalidArgument(_))));
 }
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn codec_fixture_bytes_and_boundaries() {
+    use crate::binary_serde::{
+        WireInput, decode_exact, decode_prefix, encode_into, encode_sealed, encoded_len,
+        skip_none_in_human_readable,
+    };
+
+    let hb = HeartbeatBatchRequest {
+        entries: vec![
+            sample_heartbeat_item(2, true),
+            sample_heartbeat_item(3, false),
+        ],
+    };
+    let hb_bytes = encode_heartbeat_batch_request(&hb).unwrap();
+    let watch_req = WatchTopologyDeltaRequest {
+        since_revision: 42,
+        wait_timeout_ms: 1_500,
+        max_delta_entries: Some(16),
+        snapshot_cursor: None,
+    };
+    let watch_bytes = encode_watch_topology_delta_request(&watch_req).unwrap();
+
+    // Prefix consumption + trailing bytes + exact length sizing.
+    let pair = (String::from("alpha"), 0x0102_0304_u32);
+    let mut framed = Vec::new();
+    encode_into(&mut framed, &pair, CTRL_WIRE_CONFIG).unwrap();
+    assert_eq!(framed.len(), encoded_len(&pair, CTRL_WIRE_CONFIG).unwrap());
+    let mut with_tail = framed.clone();
+    with_tail.extend_from_slice(&[0xde, 0xad]);
+    let mut cursor = WireInput::from_slice(&with_tail);
+    let decoded_pair: (String, u32) = decode_prefix(&mut cursor, CTRL_WIRE_CONFIG).unwrap();
+    assert_eq!(decoded_pair, pair);
+    assert_eq!(cursor.remaining_slice(), Some(&[0xde, 0xad][..]));
+    assert!(matches!(
+        decode_exact::<(String, u32)>(with_tail.as_slice(), CTRL_WIRE_CONFIG),
+        Err(Error::Corruption(_))
+    ));
+
+    // Sealed frame + invalid length rejection.
+    let sealed = encode_sealed(b"TSTFRAME", 1, 32, &pair, CTRL_WIRE_CONFIG).unwrap();
+    let opened: (String, u32) =
+        crate::binary_serde::decode_sealed(&sealed, b"TSTFRAME", 1, CTRL_WIRE_CONFIG).unwrap();
+    assert_eq!(opened, pair);
+    let mut bad_len = vec![0xff, 0xff];
+    bad_len.extend_from_slice(b"abc");
+    assert!(matches!(
+        decode_exact::<String>(bad_len.as_slice(), CTRL_WIRE_CONFIG),
+        Err(Error::Corruption(_))
+    ));
+
+    // Encode guard across nested calls and error exits.
+    struct GuardProbe {
+        nested: bool,
+        fail: bool,
+    }
+    impl serde::Serialize for GuardProbe {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            let none: Option<u8> = None;
+            assert!(!skip_none_in_human_readable(&none));
+            if self.nested {
+                let mut inner = Vec::new();
+                encode_into(
+                    &mut inner,
+                    &GuardProbe {
+                        nested: false,
+                        fail: true,
+                    },
+                    CTRL_WIRE_CONFIG,
+                )
+                .unwrap_err();
+                assert!(!skip_none_in_human_readable(&none));
+            }
+            if self.fail {
+                return Err(serde::ser::Error::custom("boom"));
+            }
+            s.serialize_u8(7)
+        }
+    }
+    let none: Option<u8> = None;
+    assert!(skip_none_in_human_readable(&none));
+    let mut probe_buf = Vec::new();
+    encode_into(
+        &mut probe_buf,
+        &GuardProbe {
+            nested: true,
+            fail: false,
+        },
+        CTRL_WIRE_CONFIG,
+    )
+    .unwrap();
+    assert!(skip_none_in_human_readable(&none));
+    assert!(
+        encode_into(
+            &mut probe_buf,
+            &GuardProbe {
+                nested: false,
+                fail: true,
+            },
+            CTRL_WIRE_CONFIG,
+        )
+        .is_err()
+    );
+    assert!(skip_none_in_human_readable(&none));
+
+    assert_eq!(hb_bytes.len(), 483);
+    assert_eq!(
+        hex_of(&hb_bytes),
+        "474a434842510200020000000000000000000000000000000000000271f2beb2bd3ba17b0107006167656e742d320600706f6f6c2d3206007261636b2d320d0031302e302e302e323a37303030010d0031302e302e302e323a39313030010a0075732d656173742d31610104006e766d65010300686f7402000300656e76040070726f6409007261636b2d736c6f7402007532016401030303030303030303030303030303030500302e322e3000000c000000000000008a130000000000000500000000040000000000000001000000000000200000000000000080000000000e0000000700000001000000020000006600000000000000010000010000000000000000000000000000000304007065657201050000000000000001410000000000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003d6d70f90dd7f30790005010d000000000000008b130000000000000500000000040000000000000001000000000000200000000000000080000000000f000000080000000100000002000000670000000000000000002c769e7b74a6293779d58e070899ec5f669df2c3120f72d946e5c1202e0bff9f"
+    );
+    assert_eq!(watch_bytes.len(), 62);
+    assert_eq!(
+        hex_of(&watch_bytes),
+        "474a4357445101002a00000000000000dc05000000000000011000000000cf203d82d2e1fbe411cc3c0174773347652c9875359dc2cf0d1daa21060f5071"
+    );
+    assert_eq!(framed.len(), 11);
+    assert_eq!(hex_of(&framed), "0500616c70686104030201");
+    assert_eq!(sealed.len(), 53);
+    assert_eq!(
+        hex_of(&sealed),
+        "5453544652414d4501000500616c70686104030201511b1da5c0c9d7a8b9d4b9f37050177c0e0acc6729ddaa0bed9f80c230c91b24"
+    );
+
+    #[cfg(feature = "table")]
+    {
+        use crate::auto_rag::{
+            AutoRagDocMeta, BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord,
+            codec::{
+                decode_bucket_creation_intent, decode_bucket_job, decode_doc_meta,
+                encode_bucket_creation_intent, encode_bucket_job, encode_doc_meta,
+            },
+        };
+        let intent = BucketAutoIndexCreationIntent {
+            target_table: "idx_docs".into(),
+            incarnation: 7,
+            provider_fingerprint: "fp-v1".into(),
+        };
+        let intent_bytes = encode_bucket_creation_intent(&intent).unwrap();
+        assert_eq!(intent_bytes.len(), 67);
+        assert_eq!(
+            hex_of(&intent_bytes),
+            "474a524147433031000100086964785f646f63730000000000000007000566702d76315a0ad34e6d741d278aa27763eb638dd01bfa7b1e205ccec80f64745154b55e0a"
+        );
+        assert_eq!(
+            decode_bucket_creation_intent(&intent_bytes).unwrap(),
+            intent
+        );
+
+        let doc = AutoRagDocMeta {
+            etag: Some("etag-1".into()),
+            indexed_at_ms: 1_700_000_000_123,
+        };
+        let doc_bytes = encode_doc_meta(&doc).unwrap();
+        assert_eq!(doc_bytes.len(), 59);
+        assert_eq!(
+            hex_of(&doc_bytes),
+            "474a5241474d30310001010006657461672d310000018bcfe5687b52247db0308cb3989a7531583573fc4157dc798720bc377e44cd1b325ae9f73c"
+        );
+        assert_eq!(decode_doc_meta(&doc_bytes).unwrap(), doc);
+
+        let job = BucketAutoIndexJobRecord {
+            bucket: "docs".into(),
+            policy_id: "pol-1".into(),
+            target_table: "idx_docs".into(),
+            active_generation: 2,
+            active_table_id: crate::table::TableId(42),
+            owned: true,
+            activated_at: 100,
+            active_provider_fingerprint: "fp-v1".into(),
+            backfill_cursor_after_key: Some("a/b".into()),
+            backfill_done: false,
+            backfill_indexed: 5,
+            backfill_pending: 2,
+            backfill_failed: 0,
+            pending_generation: None,
+            retiring_generations: Vec::new(),
+            last_reconciled_ms: Some(200),
+            updated_at_ms: 300,
+        };
+        let job_bytes = encode_bucket_job(&job).unwrap();
+        assert_eq!(job_bytes.len(), 150);
+        assert_eq!(
+            hex_of(&job_bytes),
+            "474a5241474a303100010004646f63730005706f6c2d3100086964785f646f63730000000000000002000000000000002a000566702d7631010003612f620000000000000000050000000000000002000000000000000000000000000100000000000000c8000000000000012c0100000000000000649086f41240727b69d45a5c721a0bf2a791effd5f84233ffa83cb9bbdf66276af"
+        );
+        assert_eq!(decode_bucket_job(&job_bytes).unwrap(), job);
+    }
+}
