@@ -9,7 +9,7 @@ mod join;
 
 use super::{
     RdbEngine,
-    pg_catalog::scan_virtual_table,
+    pg_catalog::{VirtualTableData, scan_virtual_table},
     plan::{
         PlanExecSpec, PlanRequest, StreamCapConfig, expr_is_side_effect_free, order_by_matches_pk,
         plan_table_access,
@@ -18,7 +18,7 @@ use super::{
     transaction::StatementSession,
 };
 use crate::{
-    catalog::DatabaseMeta,
+    catalog::{DatabaseMeta, IndexMeta, TableMeta},
     expr::{
         EvalContext, EvalRow, as_bool,
         cast::{compare_values, to_i64},
@@ -90,6 +90,40 @@ pub(super) struct MaterializedRelation {
     /// Optional physical row lock identities per row (`None` on the unlocked hot path).
     pub(super) row_locks: Option<RelationRowLocks>,
     pub(super) rows: Vec<Vec<RdbValue>>,
+}
+
+pub(crate) enum ResolvedRelation {
+    Cte,
+    Virtual(VirtualTableData),
+    Table {
+        tbl: TableMeta,
+        indexes: Vec<IndexMeta>,
+    },
+}
+
+pub(crate) fn base_plan_selection(stmt: &SelectStmt) -> Option<&Expr> {
+    (!stmt.joins.iter().any(|j| j.kind == JoinKind::Right))
+        .then_some(stmt.selection.as_ref())
+        .flatten()
+}
+
+pub(crate) type RelationSchema = (Vec<(Option<String>, String)>, Vec<RdbColumnType>);
+
+pub(crate) fn relation_schema(rel: &ResolvedRelation, alias: &str) -> Option<RelationSchema> {
+    match rel {
+        ResolvedRelation::Cte => None,
+        ResolvedRelation::Virtual(virt) => Some((
+            virt.columns
+                .iter()
+                .map(|c| (Some(alias.to_owned()), c.name.clone()))
+                .collect(),
+            virt.columns.iter().map(|c| c.col_type.clone()).collect(),
+        )),
+        ResolvedRelation::Table { tbl, .. } => Some((
+            table_eval_columns(tbl, Some(alias)),
+            tbl.columns.iter().map(|c| c.col_type.clone()).collect(),
+        )),
+    }
 }
 
 pub(super) struct SelectExecCtx<'a> {
@@ -294,11 +328,8 @@ impl RdbEngine {
             }
         } else {
             let base_ref = &stmt.from[0];
-            let has_right_join = stmt.joins.iter().any(|j| j.kind == JoinKind::Right);
             let base_opts = TableScanOpts {
-                plan_selection: (!has_right_join)
-                    .then_some(stmt.selection.as_ref())
-                    .flatten(),
+                plan_selection: base_plan_selection(stmt),
                 inline_filter: stmt
                     .joins
                     .is_empty()
@@ -310,7 +341,14 @@ impl RdbEngine {
                 result_cap: can_pushdown_single_table.then_some(result_cap).flatten(),
                 allow_vector_topk: select_allows_vector_topk(stmt, session),
             };
-            let outcome = self.scan_table_ref(&sctx, base_ref, &base_opts, outbox_collected)?;
+            let base_rel = self.resolve_table_ref(
+                session,
+                &db,
+                base_ref,
+                ctes.contains_key(&base_ref.name.to_ascii_lowercase()),
+            )?;
+            let outcome =
+                self.scan_table_ref(&sctx, base_ref, base_rel, &base_opts, outbox_collected)?;
             filter_applied = outcome.filter_applied;
             order_applied = outcome.order_applied;
             offset_limit_applied = outcome.offset_limit_applied;
@@ -321,7 +359,15 @@ impl RdbEngine {
 
             for join in &stmt.joins {
                 session.check_timeout()?;
-                if let Some(joined) = self.try_indexed_join(&cur, join, &sctx, outbox_collected)? {
+                let rhs_rel = self.resolve_table_ref(
+                    session,
+                    &db,
+                    &join.table,
+                    ctes.contains_key(&join.table.name.to_ascii_lowercase()),
+                )?;
+                if let Some(joined) =
+                    self.try_indexed_join(&cur, join, &rhs_rel, &sctx, outbox_collected)?
+                {
                     cur = joined;
                     continue;
                 }
@@ -335,7 +381,7 @@ impl RdbEngine {
                     allow_vector_topk: false,
                 };
                 let rhs = self
-                    .scan_table_ref(&sctx, &join.table, &rhs_opts, outbox_collected)?
+                    .scan_table_ref(&sctx, &join.table, rhs_rel, &rhs_opts, outbox_collected)?
                     .rel;
                 let mut jctx = JoinEvalCtx {
                     session,
@@ -506,76 +552,94 @@ impl RdbEngine {
         Ok(result)
     }
 
-    fn scan_table_ref(
+    pub(crate) fn resolve_table_ref(
         &self,
-        sctx: &SelectExecCtx<'_>,
+        session: &RdbSessionContext,
+        db: &DatabaseMeta,
         tref: &TableRef,
-        opts: &TableScanOpts<'_>,
-        outbox: &mut Vec<RdbOutboxMessage>,
-    ) -> RdbResult<TableScanOutcome> {
-        let alias = tref.alias.as_deref().unwrap_or(&tref.name);
-        if tref.schema.is_none()
-            && let Some(cte) = sctx.ctes.get(&tref.name.to_ascii_lowercase())
-        {
-            reject_relation_as_of(tref, "CTE")?;
-            return Ok(TableScanOutcome {
-                rel: MaterializedRelation {
-                    columns: cte
-                        .columns
-                        .iter()
-                        .map(|(_, c)| (Some(alias.to_owned()), c.clone()))
-                        .collect(),
-                    col_types: cte.col_types.clone(),
-                    row_locks: None,
-                    rows: cte.rows.clone(),
-                },
-                filter_applied: false,
-                order_applied: false,
-                offset_limit_applied: false,
-                streamed_result: None,
-            });
+        is_cte: bool,
+    ) -> RdbResult<ResolvedRelation> {
+        if tref.schema.is_none() && is_cte {
+            return Ok(ResolvedRelation::Cte);
         }
         if let Some(virt) = scan_virtual_table(
             &self.catalog,
-            &sctx.session.cluster,
-            sctx.db,
+            &session.cluster,
+            db,
             tref.schema.as_deref(),
             &tref.name,
         )? {
-            reject_relation_as_of(tref, "virtual relation")?;
-            if sctx.stmt.lock_mode.is_some() {
-                return Err(RdbError::feature_not_supported(format!(
-                    "FOR UPDATE/SHARE is not allowed with virtual relation \"{}\"",
-                    tref.name
-                )));
-            }
-            return Ok(TableScanOutcome {
-                rel: MaterializedRelation {
-                    columns: virt
-                        .columns
-                        .iter()
-                        .map(|c| (Some(alias.to_owned()), c.name.clone()))
-                        .collect(),
-                    col_types: virt.columns.iter().map(|c| c.col_type.clone()).collect(),
-                    row_locks: None,
-                    rows: virt.rows.into_iter().map(|r| r.values).collect(),
-                },
-                filter_applied: false,
-                order_applied: false,
-                offset_limit_applied: false,
-                streamed_result: None,
-            });
+            return Ok(ResolvedRelation::Virtual(virt));
         }
-        let s = tref.schema.as_deref().unwrap_or(&sctx.session.schema);
+        let s = tref.schema.as_deref().unwrap_or(&session.schema);
         let tbl = self
             .catalog
-            .get_table(sctx.db.db_id, s, &tref.name)?
+            .get_table(db.db_id, s, &tref.name)?
             .ok_or_else(|| {
                 RdbError::undefined_table(format!("relation \"{s}.{}\" does not exist", tref.name))
             })?;
         let indexes = self
             .catalog
-            .list_indexes_for_table(sctx.db.db_id, tbl.table_oid)?;
+            .list_indexes_for_table(db.db_id, tbl.table_oid)?;
+        Ok(ResolvedRelation::Table { tbl, indexes })
+    }
+
+    fn scan_table_ref(
+        &self,
+        sctx: &SelectExecCtx<'_>,
+        tref: &TableRef,
+        resolved: ResolvedRelation,
+        opts: &TableScanOpts<'_>,
+        outbox: &mut Vec<RdbOutboxMessage>,
+    ) -> RdbResult<TableScanOutcome> {
+        let alias = tref.alias.as_deref().unwrap_or(&tref.name);
+        let schema = relation_schema(&resolved, alias);
+        let (tbl, indexes) = match resolved {
+            ResolvedRelation::Cte => {
+                let cte = &sctx.ctes[&tref.name.to_ascii_lowercase()];
+                reject_relation_as_of(tref, "CTE")?;
+                return Ok(TableScanOutcome {
+                    rel: MaterializedRelation {
+                        columns: cte
+                            .columns
+                            .iter()
+                            .map(|(_, c)| (Some(alias.to_owned()), c.clone()))
+                            .collect(),
+                        col_types: cte.col_types.clone(),
+                        row_locks: None,
+                        rows: cte.rows.clone(),
+                    },
+                    filter_applied: false,
+                    order_applied: false,
+                    offset_limit_applied: false,
+                    streamed_result: None,
+                });
+            }
+            ResolvedRelation::Virtual(virt) => {
+                reject_relation_as_of(tref, "virtual relation")?;
+                if sctx.stmt.lock_mode.is_some() {
+                    return Err(RdbError::feature_not_supported(format!(
+                        "FOR UPDATE/SHARE is not allowed with virtual relation \"{}\"",
+                        tref.name
+                    )));
+                }
+                let (columns, col_types) = schema.unwrap_or_default();
+                return Ok(TableScanOutcome {
+                    rel: MaterializedRelation {
+                        columns,
+                        col_types,
+                        row_locks: None,
+                        rows: virt.rows.into_iter().map(|r| r.values).collect(),
+                    },
+                    filter_applied: false,
+                    order_applied: false,
+                    offset_limit_applied: false,
+                    streamed_result: None,
+                });
+            }
+            ResolvedRelation::Table { tbl, indexes } => (tbl, indexes),
+        };
+        let (columns, col_types) = schema.unwrap_or_default();
         let root_db_id = sctx.db.parent_db_id.unwrap_or(sctx.db.db_id);
         let as_of = resolve_as_of_clause(
             tref.as_of_system_time.as_ref(),
@@ -661,11 +725,9 @@ impl RdbEngine {
                 self.execute_access_plan(&plan, &spec, outbox)?;
             (None, rows, streamed_result)
         };
-        let col_types: Vec<RdbColumnType> =
-            tbl.columns.iter().map(|c| c.col_type.clone()).collect();
         Ok(TableScanOutcome {
             rel: MaterializedRelation {
-                columns: table_eval_columns(&tbl, Some(alias)),
+                columns,
                 col_types,
                 row_locks,
                 rows,
