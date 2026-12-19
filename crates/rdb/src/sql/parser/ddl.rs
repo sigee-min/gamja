@@ -380,31 +380,16 @@ impl Parser<'_> {
                         "multiple default values specified for column \"{name}\""
                     )));
                 }
-                default_sql = Some(self.capture_expr_sql()?);
+                default_sql = Some(self.capture_sql(false)?);
             } else if self.consume_kw("GENERATED") {
                 self.parse_generated_identity()?;
                 is_identity = true;
             } else if self.consume_kw("CHECK") {
-                self.expect(&Token::LParen)?;
-                let expr_sql = self.capture_balanced_parens_sql()?;
-                extra.push(TableConstraint::Check {
-                    name: format!("{name}_check"),
-                    expr_sql,
-                });
+                extra.push(self.parse_check_constraint(format!("{name}_check"))?);
             } else if self.consume_kw("REFERENCES") {
-                let (ref_schema, ref_table) = self.parse_qualified_name()?;
-                let ref_cols = if self.peek() == &Token::LParen {
-                    self.parse_ident_list_parens()?
-                } else {
-                    Vec::new()
-                };
-                extra.push(TableConstraint::ForeignKey {
-                    name: format!("{name}_fkey"),
-                    columns: vec![name.clone()],
-                    ref_schema: ref_schema.unwrap_or_else(|| self.default_schema.to_owned()),
-                    ref_table,
-                    ref_columns: ref_cols,
-                });
+                extra.push(
+                    self.parse_foreign_key_constraint(format!("{name}_fkey"), vec![name.clone()])?,
+                );
             } else {
                 break;
             }
@@ -440,29 +425,41 @@ impl Parser<'_> {
             let columns = self.parse_ident_list_parens()?;
             Ok(TableConstraint::Unique { name, columns })
         } else if self.consume_kw("CHECK") {
-            self.expect(&Token::LParen)?;
-            let expr_sql = self.capture_balanced_parens_sql()?;
-            Ok(TableConstraint::Check { name, expr_sql })
+            self.parse_check_constraint(name)
         } else if self.consume_kw("FOREIGN") {
             self.expect_kw("KEY")?;
             let columns = self.parse_ident_list_parens()?;
             self.expect_kw("REFERENCES")?;
-            let (ref_schema, ref_table) = self.parse_qualified_name()?;
-            let ref_columns = if self.peek() == &Token::LParen {
-                self.parse_ident_list_parens()?
-            } else {
-                Vec::new()
-            };
-            Ok(TableConstraint::ForeignKey {
-                name,
-                columns,
-                ref_schema: ref_schema.unwrap_or_else(|| self.default_schema.to_owned()),
-                ref_table,
-                ref_columns,
-            })
+            self.parse_foreign_key_constraint(name, columns)
         } else {
             Err(RdbError::syntax("unsupported table constraint"))
         }
+    }
+
+    fn parse_check_constraint(&mut self, name: String) -> RdbResult<TableConstraint> {
+        self.expect(&Token::LParen)?;
+        let expr_sql = self.capture_sql(true)?;
+        Ok(TableConstraint::Check { name, expr_sql })
+    }
+
+    fn parse_foreign_key_constraint(
+        &mut self,
+        name: String,
+        columns: Vec<String>,
+    ) -> RdbResult<TableConstraint> {
+        let (ref_schema, ref_table) = self.parse_qualified_name()?;
+        let ref_columns = if self.peek() == &Token::LParen {
+            self.parse_ident_list_parens()?
+        } else {
+            Vec::new()
+        };
+        Ok(TableConstraint::ForeignKey {
+            name,
+            columns,
+            ref_schema: ref_schema.unwrap_or_else(|| self.default_schema.to_owned()),
+            ref_table,
+            ref_columns,
+        })
     }
 
     fn validate_extension_with_schema(&mut self, name: &str) -> RdbResult<()> {
@@ -523,7 +520,7 @@ impl Parser<'_> {
     fn reject_index_with_options(&mut self) -> RdbResult<()> {
         if self.consume_kw("WITH") {
             self.expect(&Token::LParen)?;
-            let opts = self.capture_balanced_parens_sql()?;
+            let opts = self.capture_sql(true)?;
             if opts.trim().is_empty() {
                 return Err(RdbError::syntax("expected option inside WITH (...)"));
             }
@@ -670,13 +667,15 @@ impl Parser<'_> {
         Ok(cols)
     }
 
-    /// Capture raw SQL tokens for a column `DEFAULT` expression up to the next constraint/comma/`)`.
-    fn capture_expr_sql(&mut self) -> RdbResult<String> {
-        let mut depth = 0usize;
+    /// Capture raw SQL tokens for a column `DEFAULT` expression (`inside_parens = false`)
+    /// or inside an already-opened `(` until its matching `)` (`inside_parens = true`).
+    fn capture_sql(&mut self, inside_parens: bool) -> RdbResult<String> {
+        let mut depth = usize::from(inside_parens);
         let mut parts = Vec::new();
         loop {
             let tok = self.peek();
-            if depth == 0
+            if !inside_parens
+                && depth == 0
                 && (matches!(tok, Token::Comma | Token::RParen | Token::Eof)
                     || tok.is_kw("NOT")
                     || (!parts.is_empty() && tok.is_kw("NULL"))
@@ -695,37 +694,18 @@ impl Parser<'_> {
                     parts.push("(".into());
                 }
                 Token::RParen => {
-                    depth = depth.saturating_sub(1);
-                    parts.push(")".into());
-                }
-                other => parts.push(other.to_sql()),
-            }
-        }
-        if parts.is_empty() {
-            return Err(RdbError::syntax("expected expression after DEFAULT"));
-        }
-        Ok(parts.join(" "))
-    }
-
-    /// Capture raw SQL inside an already-opened `(` until its matching `)`.
-    fn capture_balanced_parens_sql(&mut self) -> RdbResult<String> {
-        let mut depth = 1usize;
-        let mut parts = Vec::new();
-        while depth > 0 {
-            match self.advance() {
-                Token::LParen => {
-                    depth += 1;
-                    parts.push("(".into());
-                }
-                Token::RParen => {
                     depth -= 1;
-                    if depth > 0 {
-                        parts.push(")".into());
+                    if inside_parens && depth == 0 {
+                        break;
                     }
+                    parts.push(")".into());
                 }
                 Token::Eof => return Err(RdbError::syntax("unterminated '(' in DDL")),
                 other => parts.push(other.to_sql()),
             }
+        }
+        if !inside_parens && parts.is_empty() {
+            return Err(RdbError::syntax("expected expression after DEFAULT"));
         }
         Ok(parts.join(" "))
     }
@@ -941,5 +921,37 @@ mod tests {
                 "{sql}: {stmt:?}"
             );
         }
+        let s = (RdbErrorCode::SyntaxError, "42601");
+        for sql in [
+            "CREATE TABLE t (a INT DEFAULT (1 + 2",
+            "CREATE TABLE t (a INT CHECK (a > 0",
+            "CREATE TABLE t (a INT DEFAULT CHECK (a > 0))",
+        ] {
+            let err = parse_sql(sql).expect_err(sql);
+            assert_eq!((err.code, err.sqlstate()), s, "{sql}");
+        }
+        let stmt = super::super::parse_sql_in_schema(
+            "CREATE TABLE t (a INT DEFAULT NULL NOT NULL REFERENCES p, b TEXT DEFAULT coalesce(f('a, b)', 1), (2)) CHECK (b != 'x)y'), FOREIGN KEY (b, a) REFERENCES s.q (y, x))",
+            "app",
+        )
+        .unwrap();
+        let Statement::CreateTable {
+            columns,
+            constraints,
+            ..
+        } = stmt
+        else {
+            panic!("{stmt:?}");
+        };
+        assert_eq!(columns[0].default_sql.as_deref(), Some("NULL"));
+        assert!(!columns[0].nullable);
+        assert_eq!(
+            columns[1].default_sql.as_deref(),
+            Some("coalesce ( f ( 'a, b)' , 1 ) , ( 2 ) )")
+        );
+        assert_eq!(
+            format!("{constraints:?}"),
+            r#"[ForeignKey { name: "a_fkey", columns: ["a"], ref_schema: "app", ref_table: "p", ref_columns: [] }, Check { name: "b_check", expr_sql: "b != 'x)y'" }, ForeignKey { name: "", columns: ["b", "a"], ref_schema: "s", ref_table: "q", ref_columns: ["y", "x"] }]"#
+        );
     }
 }
