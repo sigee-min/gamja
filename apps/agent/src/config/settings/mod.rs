@@ -95,16 +95,6 @@ impl StorageSettings {
         }
     }
 
-    /// Apply a cohesive [`StoragePlacementSettings`] block.
-    pub fn with_placement(mut self, placement: StoragePlacementSettings) -> Self {
-        self.media_class = placement.media_class;
-        self.zone = placement.zone;
-        self.tier_role = placement.tier_role;
-        self.labels = placement.labels;
-        self.primary_affinity = placement.primary_affinity;
-        self
-    }
-
     /// Snapshot the optional explicit Zero-Knob runtime tuning overrides.
     pub const fn zero_knob_overrides(&self) -> StorageZeroKnobOverrides {
         StorageZeroKnobOverrides {
@@ -114,16 +104,6 @@ impl StorageSettings {
             scrub_iops_cap: self.scrub_iops_cap,
             background_worker_threads: self.background_worker_threads,
         }
-    }
-
-    /// Apply a cohesive [`StorageZeroKnobOverrides`] block.
-    pub const fn with_zero_knob_overrides(mut self, overrides: StorageZeroKnobOverrides) -> Self {
-        self.max_connections = overrides.max_connections;
-        self.memtable_budget_bytes = overrides.memtable_budget_bytes;
-        self.wal_group_commit_max = overrides.wal_group_commit_max;
-        self.scrub_iops_cap = overrides.scrub_iops_cap;
-        self.background_worker_threads = overrides.background_worker_threads;
-        self
     }
 
     pub fn build_microstore_config(

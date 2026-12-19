@@ -415,14 +415,6 @@ impl Catalog {
     }
 
     /// Resolve a `DatasetId` into a `FilesPort` for `/v1/files*` RPCs.
-    pub fn is_active_share(&self, dataset: DatasetId) -> bool {
-        self.active
-            .load()
-            .datasets
-            .get(&dataset.0)
-            .is_some_and(|d| d.share.is_some())
-    }
-
     pub fn files_port(&self, dataset: DatasetId) -> Result<Arc<dyn FilesPort>> {
         let active_share = self
             .active

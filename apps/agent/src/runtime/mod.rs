@@ -7,7 +7,6 @@ mod live_events;
 mod maintenance;
 pub mod microstore_routing;
 mod node;
-mod node_bucket;
 mod projection_rpc;
 pub mod quota;
 pub mod rdb;
@@ -38,11 +37,11 @@ pub use s3_events::{
     FunctionEventInvoker, FunctionInvocation, S3EventDispatcherMetrics, S3EventDispatcherRuntime,
     S3EventMetricsSnapshot, S3EventSubscriberRegistry, ShardDispatchReport,
 };
-pub use shield::{AgentShieldRuntime, ShieldEventSink, with_principal as with_shield_principal};
+pub use shield::{AgentShieldRuntime, ShieldEventSink};
 pub use shield_service::AgentShieldRpc;
 pub use slab::PeerTransport;
 pub use slab_rpc::SlabRpcService;
-pub use telemetry::{AgentTelemetryEngine, resolve_telemetry_state_dir};
+pub use telemetry::AgentTelemetryEngine;
 pub use tree::{HeartbeatTarget, TreeSyncState};
 
 use model::{Error, Result};

@@ -16,17 +16,13 @@ use super::{
 use crate::{
     catalog::Catalog,
     config::encode_hex,
-    lifecycle::{
-        AgentIlmRuntime, AgentSnapshotRuntime, ApprovalWorkers, IlmTickReport, OrphanGcTickReport,
-        ReplicationCluster, SnapshotTickReport,
-    },
+    lifecycle::{ApprovalWorkers, ReplicationCluster},
     table_runtime::TableRuntime,
 };
 use contracts::{
-    agent::{MaintenanceKind, NodeState, SealSegmentReport},
+    agent::{MaintenanceKind, NodeState},
     controller::TreePosition,
     replication::ReplicaId,
-    slab::SlabId,
 };
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
@@ -51,15 +47,12 @@ pub(super) struct AgentIdentity {
 /// Owned data-plane storage engines, catalogs, and replication handles.
 pub(super) struct DataPlaneHandles {
     pub(super) microstore: Arc<MicroStoreRouter>,
-    pub(super) id_vault_client: Option<gateway_kit::http::IdVaultStsClient>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_admin: Option<Arc<MicroStoreBlockStripeAdmin>>,
     pub(super) block_router: Option<Arc<MicroStoreBlockRouter>>,
     pub(super) table_router: Option<Arc<MicroStoreTableRouter>>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
-    pub(super) ilm: Arc<AgentIlmRuntime>,
-    pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) s3_event_dispatcher: Option<Arc<S3EventDispatcherRuntime>>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
@@ -91,41 +84,6 @@ pub struct AgentNode {
 }
 
 impl AgentNode {
-    /// The single peer client used for Auto-RAG credentials. Missing configuration is a
-    /// per-policy credential failure, not a process startup failure.
-    pub fn id_vault_client(
-        &self,
-    ) -> std::result::Result<
-        &gateway_kit::http::IdVaultStsClient,
-        transport::public_client::credentials::CredentialError,
-    > {
-        self.data.id_vault_client.as_ref().ok_or(
-            transport::public_client::credentials::CredentialError::Configuration(
-                "id-vault endpoint is not configured",
-            ),
-        )
-    }
-
-    fn replication_ref(&self) -> Result<&Arc<ReplicationCluster>> {
-        self.data
-            .replication
-            .as_ref()
-            .ok_or_else(|| Error::Conflict("replication is not enabled on this agent".into()))
-    }
-
-    /// The mounted multi-stripe router and the configured stripe authority, while running.
-    fn block_plane(&self) -> Result<(&Arc<MicroStoreBlockRouter>, &MicroStoreBlockStripeAdmin)> {
-        if self.runtime.shut_down {
-            return Err(Error::Conflict("agent pool store is stopped".into()));
-        }
-        match (&self.data.block_router, &self.data.block_admin) {
-            (Some(router), Some(admin)) => Ok((router, admin)),
-            _ => Err(Error::Conflict(
-                "block service is not configured on this agent".into(),
-            )),
-        }
-    }
-
     pub fn node_id(&self) -> &str {
         &self.identity.node_id
     }
@@ -163,10 +121,6 @@ impl AgentNode {
         (!self.runtime.shut_down).then(|| self.data.microstore.primary_shard().read_snapshot())
     }
 
-    pub fn telemetry_view(&self) -> Option<Arc<dyn pool::StoreTelemetryView>> {
-        (!self.runtime.shut_down).then(|| self.data.microstore.primary_shard().telemetry_view())
-    }
-
     pub fn retire_pending_datasets(&self, max_steps: usize) -> Result<usize> {
         let Some(catalog) = &self.data.catalog else {
             return Ok(0);
@@ -178,47 +132,12 @@ impl AgentNode {
         Ok(steps)
     }
 
-    pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {
-        self.runtime.admin.online_gc_snapshot()
-    }
-
-    pub fn cold_stats(&self) -> Option<pool::block::ColdStats> {
-        self.data
-            .block_router
-            .as_ref()
-            .and_then(|router| router.cold_stats())
-    }
-
-    pub fn auto_seal_stats(&self) -> Option<contracts::replication::AutoSealStats> {
-        self.data.replication.as_ref().map(|r| r.auto_seal_stats())
-    }
-
-    pub fn orphan_gc_stats(&self) -> Option<contracts::replication::OrphanShardGcStats> {
-        self.data.replication.as_ref().map(|r| r.orphan_gc_stats())
-    }
-
-    pub fn trigger_auto_seal(&self) -> Result<SealSegmentReport> {
-        self.replication_ref()?.trigger_auto_seal()
-    }
-
-    pub fn trigger_orphan_gc(&self) -> Result<OrphanGcTickReport> {
-        self.replication_ref()?.trigger_orphan_gc()
-    }
-
-    pub fn retire_slab(&self, slab_id: SlabId) -> Result<replication::RetireSlabReport> {
-        self.replication_ref()?.retire_slab(slab_id)
-    }
-
     pub fn slab_fabric(&self) -> &Arc<replication::SlabFabric> {
         &self.data.slab_plane.fabric
     }
 
     pub fn peer_pool(&self) -> Arc<DirectPeerPool> {
         Arc::clone(&self.data.peer_pool)
-    }
-
-    pub fn slab_peer_pool(&self) -> Arc<DirectPeerPool> {
-        self.data.slab_plane.peer_pool()
     }
 
     pub fn local_backend(&self) -> &Arc<super::LocalSlabBackend> {
@@ -267,46 +186,12 @@ impl AgentNode {
             .and_then(|r| r.all_shard_engines().ok()?.pop())
     }
 
-    pub fn shield_detector(&self) -> &Arc<pool::shield::ShieldDetector> {
-        self.data.shield.detector()
-    }
-
-    pub fn shield_runtime(&self) -> &Arc<AgentShieldRuntime> {
-        &self.data.shield
-    }
-
     pub fn quota_enforcer(&self) -> &Arc<pool::QuotaEnforcer> {
         self.data.quota.enforcer()
     }
 
     pub fn quota_runtime(&self) -> &Arc<AgentQuotaRuntime> {
         &self.data.quota
-    }
-
-    pub fn ilm_runtime(&self) -> &Arc<AgentIlmRuntime> {
-        &self.data.ilm
-    }
-
-    pub fn snapshot_runtime(&self) -> &Arc<AgentSnapshotRuntime> {
-        &self.data.snapshot_scheduler
-    }
-
-    pub fn trigger_ilm_tick(&self) -> Result<IlmTickReport> {
-        self.data.ilm.tick_once()
-    }
-
-    pub fn trigger_snapshot_tick(&self) -> Result<SnapshotTickReport> {
-        self.data.snapshot_scheduler.tick_once()
-    }
-
-    pub fn subscribe_shield_events(
-        &self,
-    ) -> tokio::sync::broadcast::Receiver<contracts::events::CloudEvent> {
-        self.data.shield.subscribe_events()
-    }
-
-    pub fn attach_shield_event_sink(&self, sink: Arc<dyn super::shield::ShieldEventSink>) {
-        self.data.shield.attach_event_sink(sink);
     }
 
     pub fn is_quarantined(&self, principal_id: &str) -> bool {
@@ -342,48 +227,12 @@ impl AgentNode {
         self.data.block_router.clone()
     }
 
-    pub fn clone_volume_cow_branch(
-        &self,
-        volume: contracts::block::VolumeId,
-        branch_id: contracts::branch::BranchId,
-        as_of: Option<contracts::branch::AsOfPoint>,
-    ) -> Result<pool::block::BlockBranchVolume> {
-        let (router, admin) = self.block_plane()?;
-        router.clone_volume_cow_branch(
-            self.table_router().ok_or(model::Error::FeatureNotActive)?,
-            volume,
-            contracts::block::BlockAdmin::shard(admin),
-            branch_id,
-            as_of,
-        )
-    }
-
-    pub fn open_volume_cow_branch(
-        &self,
-        volume: contracts::block::VolumeId,
-        branch_id: contracts::branch::BranchId,
-        as_of: Option<contracts::branch::AsOfPoint>,
-    ) -> Result<pool::block::BlockBranchVolume> {
-        let (router, admin) = self.block_plane()?;
-        router.open_volume_cow_branch(
-            self.table_router().ok_or(model::Error::FeatureNotActive)?,
-            volume,
-            contracts::block::BlockAdmin::shard(admin),
-            branch_id,
-            as_of,
-        )
-    }
-
     pub fn replication_cluster(&self) -> Option<&Arc<ReplicationCluster>> {
         self.data.replication.as_ref()
     }
 
     pub fn maintenance_tracker(&self) -> &Arc<ActiveMaintenanceTracker> {
         &self.runtime.maintenance
-    }
-
-    pub fn tree_state(&self) -> &Arc<TreeSyncState> {
-        &self.runtime.tree_state
     }
 
     pub fn tree_position(&self) -> Option<TreePosition> {

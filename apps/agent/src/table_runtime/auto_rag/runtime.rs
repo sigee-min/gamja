@@ -7,13 +7,13 @@ use contracts::{
     auto_rag::{
         AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
         AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord, DEFAULT_BACKFILL_CONCURRENCY,
-        DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS, PolicyBinding, PolicyOwner,
-        bucket_auto_index_policy_id, is_bucket_auto_index_policy_id,
+        DEFAULT_RECONCILE_INTERVAL_MS, PolicyBinding, PolicyOwner, bucket_auto_index_policy_id,
+        is_bucket_auto_index_policy_id,
     },
     table::{TableId, TableSchema},
 };
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
+use model::{DatasetId, Error, Result, io};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -121,11 +121,9 @@ pub struct AutoRagRuntime {
     pub(crate) secrets: ArcSwapOption<crate::table_runtime::EmbeddingSecrets>,
     pub(super) tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     pub(super) process_lock: Mutex<()>,
-    fastcdc: ArcSwap<FastCdcParams>,
     pub(super) policy_gate: Arc<RwLock<u64>>,
     pub(super) policy_epoch: AtomicU64,
     backfill_concurrency: AtomicUsize,
-    generation_drain_ms: AtomicU64,
     reconcile_interval_ms: AtomicU64,
     pub(super) enqueued_total: AtomicU64,
     pub(super) dropped_full_total: AtomicU64,
@@ -152,11 +150,9 @@ impl AutoRagRuntime {
             secrets: ArcSwapOption::empty(),
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
-            fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
             policy_gate: Arc::new(RwLock::new(1)),
             policy_epoch: AtomicU64::new(1),
             backfill_concurrency: AtomicUsize::new(DEFAULT_BACKFILL_CONCURRENCY),
-            generation_drain_ms: AtomicU64::new(DEFAULT_GENERATION_DRAIN_MS),
             reconcile_interval_ms: AtomicU64::new(DEFAULT_RECONCILE_INTERVAL_MS),
             enqueued_total: AtomicU64::new(0),
             dropped_full_total: AtomicU64::new(0),
@@ -204,16 +200,8 @@ impl AutoRagRuntime {
         self.backfill_concurrency.load(Ordering::Relaxed)
     }
 
-    pub fn set_generation_drain_ms(&self, drain_ms: u64) {
-        self.generation_drain_ms.store(drain_ms, Ordering::Relaxed);
-    }
-
     pub(super) fn generation_activation_time(&self) -> u64 {
         model::time::now_ms()
-    }
-
-    pub(super) fn generation_drain_ms(&self) -> u64 {
-        self.generation_drain_ms.load(Ordering::Relaxed)
     }
 
     pub fn set_reconcile_interval_ms(&self, interval_ms: u64) {
@@ -242,10 +230,6 @@ impl AutoRagRuntime {
         self.secrets.store(None);
     }
 
-    pub fn set_fastcdc_params(&self, params: FastCdcParams) {
-        self.fastcdc.store(Arc::new(params));
-    }
-
     fn attach_target_to_worker(&self, worker: AutoRagWorker) -> AutoRagWorker {
         let worker = match self
             .reader
@@ -262,10 +246,7 @@ impl AutoRagRuntime {
     }
 
     pub(super) fn zero_egress_worker(&self) -> AutoRagWorker {
-        let cdc = **self.fastcdc.load();
-        self.attach_target_to_worker(
-            AutoRagWorker::zero_egress(self.engine.clone()).with_fastcdc_params(cdc),
-        )
+        self.attach_target_to_worker(AutoRagWorker::zero_egress(self.engine.clone()))
     }
 
     pub(super) fn bucket_job_for_policy(
@@ -302,11 +283,8 @@ impl AutoRagRuntime {
             #[cfg(test)]
             calls: self.calls.load_full(),
         });
-        self.attach_target_to_worker(
-            AutoRagWorker::new(self.engine.clone(), embedder)
-                .with_fastcdc_params(**self.fastcdc.load()),
-        )
-        .bind_bucket(&policy.source_bucket)
+        self.attach_target_to_worker(AutoRagWorker::new(self.engine.clone(), embedder))
+            .bind_bucket(&policy.source_bucket)
     }
 
     pub(super) fn worker_for_policy_event(

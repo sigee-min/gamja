@@ -24,7 +24,7 @@ pub use gsi_router::{
     ClusterGsiPartitionRouter, DynamicGsiPartitionRouter, GsiPartitionRouter, GsiPartitionTarget,
     GsiPeer, LocalPartitionRouter, RoutedGsiRecordSink,
 };
-pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
+pub use metrics::TableRuntimeMetrics;
 pub use workers::GsiRecordSink;
 
 use crate::runtime::ActiveMaintenanceTracker;
@@ -255,11 +255,6 @@ impl TableRuntime {
 
     pub fn metrics(&self) -> &Arc<TableRuntimeMetrics> {
         &self.metrics
-    }
-
-    pub fn metrics_snapshot(&self) -> TableRuntimeMetricsSnapshot {
-        self.metrics.sync_vector_perf(&self.engine);
-        self.metrics.snapshot()
     }
 
     /// Builds a `:9090` [`TableTelemetrySummary`] snapshot combining `:7000` RPC counters,

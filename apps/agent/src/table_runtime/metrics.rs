@@ -5,10 +5,7 @@ use contracts::table::{
     TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary, platform_specs,
 };
 use parking_lot::Mutex;
-use std::{
-    ops::Deref,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use table::{
     engine::{TableEngine, codec::VecIndexManifest},
     keys,
@@ -16,27 +13,6 @@ use table::{
 use volume::Snapshot;
 
 const MAX_METRICS_TABLES: usize = 64;
-
-/// Point-in-time snapshot of agent-local Table + Vector metrics.
-///
-/// Embeds canonical [`TableTelemetrySummary`] via [`Deref`] for shared counters/gauges
-/// alongside runtime-local diagnostic counters.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TableRuntimeMetricsSnapshot {
-    pub summary: TableTelemetrySummary,
-    pub errors_total: u64,
-    pub latency_ns_total: u64,
-    pub ttl_reaped_total: u64,
-    pub gsi_applied_total: u64,
-}
-
-impl Deref for TableRuntimeMetricsSnapshot {
-    type Target = TableTelemetrySummary;
-
-    fn deref(&self) -> &Self::Target {
-        &self.summary
-    }
-}
 
 macro_rules! define_atomic_counters {
     ($(
@@ -373,42 +349,5 @@ impl TableRuntimeMetrics {
         rpc_table.vector_rabitq4_fastscan_queries_total = perf.rabitq4_fastscan_queries_total;
         rpc_table.tables = tables;
         rpc_table
-    }
-
-    pub fn snapshot(&self) -> TableRuntimeMetricsSnapshot {
-        let (ops, vs, vq) = (&self.ops, &self.vector_storage, &self.vector_query);
-        let (vector_segments, vector_segment_bytes) = self.vector_inventory_totals();
-        let summary = TableTelemetrySummary {
-            read_ops_total: ops.read_ops_total.load(Ordering::Relaxed),
-            write_ops_total: ops.write_ops_total.load(Ordering::Relaxed),
-            items_total: ops.items_total.load(Ordering::Relaxed),
-            total_bytes: ops.total_bytes.load(Ordering::Relaxed),
-            partition_splits_total: ops.partition_splits_total.load(Ordering::Relaxed),
-            cdc_events_pending: ops.cdc_events_pending.load(Ordering::Relaxed),
-            vector_queries_total: vq.queries_total.load(Ordering::Relaxed),
-            vector_segments,
-            vector_segment_bytes,
-            vector_compacted_delta_total: vs.compacted_vectors_total.load(Ordering::Relaxed),
-            vector_hot_extent_bytes: vs.hot_extent_bytes.load(Ordering::Relaxed),
-            vector_cold_lrc_range_bytes_total: vs
-                .cold_lrc_range_bytes_total
-                .load(Ordering::Relaxed),
-            vector_cold_lrc_segment_bytes: vs.cold_lrc_segment_bytes.load(Ordering::Relaxed),
-            vector_cold_cache_hits_total: vs.cold_cache_hits_total.load(Ordering::Relaxed),
-            vector_cold_cache_misses_total: vs.cold_cache_misses_total.load(Ordering::Relaxed),
-            vector_spfresh_splits_total: vs.spfresh_splits_total.load(Ordering::Relaxed),
-            vector_spfresh_merges_total: vs.spfresh_merges_total.load(Ordering::Relaxed),
-            vector_rabitq4_fastscan_queries_total: vq
-                .rabitq4_fastscan_queries_total
-                .load(Ordering::Relaxed),
-            ..Default::default()
-        };
-        TableRuntimeMetricsSnapshot {
-            summary,
-            errors_total: ops.errors_total.load(Ordering::Relaxed),
-            latency_ns_total: ops.latency_ns_total.load(Ordering::Relaxed),
-            ttl_reaped_total: ops.ttl_reaped_total.load(Ordering::Relaxed),
-            gsi_applied_total: ops.gsi_applied_total.load(Ordering::Relaxed),
-        }
     }
 }

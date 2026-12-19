@@ -15,7 +15,6 @@ use contracts::{
         MAX_BLOCK_IO_BYTES, Relocation, RelocationAction, RelocationChange, RelocationImport,
         RelocationRequest, RelocationRow, RelocationState, RelocationTicket, VolumeId,
     },
-    branch::{AsOfPoint, BranchId},
     routing::{OwnerEpoch, ShardId},
 };
 use model::Result;
@@ -116,66 +115,6 @@ impl MicroStoreBlockRouter {
             }
         }
         Ok(out)
-    }
-
-    /// Aggregate cold-tier statistics across every mounted `(MicroStoreShard, ShardId)` owner.
-    pub fn cold_stats(&self) -> Option<pool::block::ColdStats> {
-        self.config.cold?;
-        let owners: Vec<_> = self.owners.lock().values().cloned().collect();
-        let mut total = pool::block::ColdStats::default();
-        for stats in owners.iter().filter_map(|owner| owner.cold_stats()) {
-            total.frames_published = total
-                .frames_published
-                .saturating_add(stats.frames_published);
-            total.frames_reclaimed = total
-                .frames_reclaimed
-                .saturating_add(stats.frames_reclaimed);
-        }
-        Some(total)
-    }
-
-    /// Create a zero-copy COW branch clone of `(volume, shard)` on its owning [`MicroStoreShard`].
-    pub fn clone_volume_cow_branch(
-        &self,
-        writer: Arc<dyn contracts::table::decision::BranchWriterPort>,
-        volume: VolumeId,
-        shard: ShardId,
-        branch_id: BranchId,
-        as_of: Option<AsOfPoint>,
-    ) -> Result<pool::block::BlockBranchVolume> {
-        let ms = self.shard_for_volume(volume)?;
-        let owner = self.shard_owner(&ms, shard)?;
-        pool::block::BlockBranchVolume::clone_routed(
-            ms.branch_store(),
-            shard,
-            volume,
-            branch_id,
-            as_of,
-            Arc::clone(owner.slab_port()),
-            Some(writer),
-        )
-    }
-
-    /// Open an existing zero-copy COW branch clone of `(volume, shard)`.
-    pub fn open_volume_cow_branch(
-        &self,
-        writer: Arc<dyn contracts::table::decision::BranchWriterPort>,
-        volume: VolumeId,
-        shard: ShardId,
-        branch_id: BranchId,
-        as_of: Option<AsOfPoint>,
-    ) -> Result<pool::block::BlockBranchVolume> {
-        let ms = self.shard_for_volume(volume)?;
-        let owner = self.shard_owner(&ms, shard)?;
-        pool::block::BlockBranchVolume::open_routed(
-            ms.branch_store(),
-            shard,
-            volume,
-            branch_id,
-            as_of,
-            Arc::clone(owner.slab_port()),
-            Some(writer),
-        )
     }
 
     /// Fan out block volume enumeration across all healthy [`MicroStoreShard`]s.

@@ -25,10 +25,6 @@ impl LocalSlabBackend {
         Self { block }
     }
 
-    pub fn block_transport(&self) -> &Arc<BlockTransport> {
-        &self.block
-    }
-
     pub fn owns_replica(&self, replica: ReplicaId) -> bool {
         self.block.owns_replica(replica)
     }
@@ -154,10 +150,6 @@ impl PeerTransport {
             rpc_timeout,
             degraded_until_ms: ShardedCache::new(256),
         }
-    }
-
-    pub fn peer_pool(&self) -> Arc<DirectPeerPool> {
-        Arc::clone(&self.pool)
     }
 
     pub fn update_peers(&self, peers: HashMap<ReplicaId, SocketAddr>) {

@@ -103,12 +103,6 @@ impl Catalog {
         Ok(())
     }
 
-    /// Execute one bounded crash-resumable retirement step for the next pending `retire/*` entry.
-    pub fn retire_step(&self) -> Result<()> {
-        let _ = self.retire_step_once()?;
-        Ok(())
-    }
-
     fn list_all_retire_keys(&self) -> Result<Vec<String>> {
         let mut all = Vec::new();
         let mut after: Option<String> = None;
