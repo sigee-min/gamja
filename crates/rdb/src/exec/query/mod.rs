@@ -393,6 +393,7 @@ impl RdbEngine {
         if tref.schema.is_none()
             && let Some(cte) = sctx.ctes.get(&tref.name.to_ascii_lowercase())
         {
+            reject_relation_as_of(tref, "CTE")?;
             return Ok(TableScanOutcome {
                 rel: MaterializedRelation {
                     columns: cte
@@ -417,6 +418,7 @@ impl RdbEngine {
             tref.schema.as_deref(),
             &tref.name,
         )? {
+            reject_relation_as_of(tref, "virtual relation")?;
             return Ok(TableScanOutcome {
                 rel: MaterializedRelation {
                     columns: virt
@@ -597,6 +599,16 @@ pub(crate) fn eval_page_clause(
     usize::try_from(v)
         .map(Some)
         .map_err(|_| RdbError::invalid_text_rep(format!("value out of range for type bigint: {v}")))
+}
+
+fn reject_relation_as_of(tref: &TableRef, kind: &str) -> RdbResult<()> {
+    if tref.as_of_system_time.is_some() {
+        return Err(RdbError::feature_not_supported(format!(
+            "AS OF SYSTEM TIME is not supported on {kind} \"{}\"",
+            tref.name
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn resolve_as_of_clause(
