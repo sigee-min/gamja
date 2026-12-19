@@ -1,39 +1,81 @@
-mod recorders {
-    use contracts::{
+mod prelude {
+    pub(super) use crate::common::TestCerts;
+    pub(super) use bytes::Bytes;
+    pub(super) use contracts::{
         ObjectService,
-        auto_rag::AutoRagPolicy,
-        branch::{BranchId, BranchRef},
+        auto_rag::{
+            AutoRagPolicy, AutoRagStatusReply,
+            rpc::{
+                AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
+                decode_autorag_rpc_req, encode_autorag_rpc_resp,
+            },
+        },
+        branch::{BranchId, BranchOwner, BranchRef, BranchScope, BranchStatus, CreateBranchReq},
+        branch_rpc::{
+            BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
+            encode_branch_rpc_resp,
+        },
+        controller::ReplicaGroupRecord,
+        events::{CloudEvent, EventSeverity},
         files::{
             DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
             FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
             FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult,
             FilesTreePort, FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest,
-            WriteGroupError, WriteOp,
+            WriteGroupError, WriteOp, WriteSlice,
+        },
+        projection::DeleteProjectionReq,
+        projection_rpc::{
+            MountedProjection, PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq,
+            ProjectionRpcResp, decode_projection_rpc_req, encode_projection_rpc_resp,
         },
         rdb::{
             RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError,
             RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap, RdbRoleAuthInfo,
             RdbRow, RdbSessionContext, RdbTxId, RdbValue,
         },
-        unified_view::{ProjectionId, ProjectionRef},
+        replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+        sqs::{
+            CreateQueueReq, CreateQueueResp, GetQueueAttributesReq, GetQueueAttributesResp,
+            GetQueueUrlReq, GetQueueUrlResp, ListQueuesReq, ListQueuesResp, SendMessageReq,
+            SendMessageResp, SqsError, SqsOperation, SqsPort, SqsRpcRequest, SqsRpcResponse,
+            decode_rpc_request, encode_rpc_response,
+        },
+        unified_view::{
+            CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
+            ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        },
     };
-    use model::{
+    pub(super) use model::{
         DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, PutOutcome,
         Result,
     };
-    use parking_lot::Mutex;
-    use std::{
+    pub(super) use parking_lot::Mutex;
+    pub(super) use pki::PeerRole;
+    pub(super) use std::{
         collections::{BTreeMap, BTreeSet, VecDeque},
         io::{Read, Write},
+        net::{Ipv4Addr, SocketAddr},
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         },
     };
+    pub(super) use transport::{
+        AgentEndpoint, AgentPool, AgentPoolConfig, AutoRagClient, CustomRouteFuture,
+        CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, FilesServices,
+        MultiplexRouter, MultiplexServices, ObjectServices, RdbRpcExtension, RpcServiceExtension,
+        ServerConfig, ServerHandle,
+        ext_rpc::{PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ},
+    };
+}
+
+mod recorders {
+    use super::prelude::*;
 
     pub(super) struct RecordingObjects {
         group_tag: &'static str,
-        pub(super) hits: Arc<Mutex<Vec<DatasetId>>>,
+        pub(super) hits: Mutex<Vec<DatasetId>>,
         stored: Mutex<BTreeMap<(DatasetId, String), Vec<u8>>>,
     }
 
@@ -41,30 +83,34 @@ mod recorders {
         pub(super) fn new(group_tag: &'static str) -> Arc<Self> {
             Arc::new(Self {
                 group_tag,
-                hits: Arc::new(Mutex::new(Vec::new())),
+                hits: Mutex::new(Vec::new()),
                 stored: Mutex::new(BTreeMap::new()),
             })
+        }
+
+        fn load(&self, dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
+            self.hits.lock().push(dataset);
+            self.stored
+                .lock()
+                .get(&(dataset, key.to_owned()))
+                .cloned()
+                .ok_or(Error::NotFound)
         }
     }
 
     impl ObjectService for RecordingObjects {
         fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-            self.hits.lock().push(dataset);
-            let bytes = self
-                .stored
-                .lock()
-                .get(&(dataset, key.to_owned()))
-                .cloned()
-                .ok_or(Error::NotFound)?;
+            let bytes = self.load(dataset, key)?;
+            let file_ref = FileReference {
+                export_id: [7; 16],
+                inode: 1,
+                generation: 1,
+                change: 1,
+            };
             ObjectInfo::from_file(
                 dataset,
                 key.to_owned(),
-                FileReference {
-                    export_id: [7; 16],
-                    inode: 1,
-                    generation: 1,
-                    change: 1,
-                },
+                file_ref,
                 bytes.len() as u64,
                 None,
                 self.group_tag.as_bytes().to_vec(),
@@ -77,31 +123,18 @@ mod recorders {
             dataset: DatasetId,
             key: &str,
             input: &mut dyn Read,
-            condition: ObjectCondition,
-            metadata: &[u8],
+            _: ObjectCondition,
+            _: &[u8],
         ) -> Result<PutOutcome> {
             let mut buf = Vec::new();
             input.read_to_end(&mut buf)?;
-            self.put_object_bytes(dataset, key, &buf, condition, metadata)
-        }
-
-        fn put_object_bytes(
-            &self,
-            dataset: DatasetId,
-            key: &str,
-            input: &[u8],
-            _condition: ObjectCondition,
-            _metadata: &[u8],
-        ) -> Result<PutOutcome> {
+            let stored_bytes = buf.len() as u64;
             self.hits.lock().push(dataset);
-            self.stored
-                .lock()
-                .insert((dataset, key.to_owned()), input.to_vec());
-            self.head_object(dataset, key)
-                .map(|info| PutOutcome::Committed {
-                    stored_bytes: input.len() as u64,
-                    info,
-                })
+            self.stored.lock().insert((dataset, key.to_owned()), buf);
+            Ok(PutOutcome::Committed {
+                stored_bytes,
+                info: self.head_object(dataset, key)?,
+            })
         }
 
         fn get_range(
@@ -111,25 +144,14 @@ mod recorders {
             length: u64,
             output: &mut dyn Write,
         ) -> Result<()> {
-            self.hits.lock().push(object.dataset_id);
-            let bytes = self
-                .stored
-                .lock()
-                .get(&(object.dataset_id, object.key.clone()))
-                .cloned()
-                .ok_or(Error::NotFound)?;
+            let bytes = self.load(object.dataset_id, &object.key)?;
             let start = offset as usize;
             let end = (start + length as usize).min(bytes.len());
             output.write_all(&bytes[start..end])?;
             Ok(())
         }
 
-        fn delete_object(
-            &self,
-            dataset: DatasetId,
-            key: &str,
-            _condition: ObjectCondition,
-        ) -> Result<()> {
+        fn delete_object(&self, dataset: DatasetId, key: &str, _: ObjectCondition) -> Result<()> {
             self.hits.lock().push(dataset);
             self.stored.lock().remove(&(dataset, key.to_owned()));
             Ok(())
@@ -138,9 +160,9 @@ mod recorders {
         fn list_objects(
             &self,
             dataset: DatasetId,
-            _prefix: &str,
-            _after: Option<&str>,
-            _limit: usize,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
         ) -> Result<ObjectPage> {
             self.hits.lock().push(dataset);
             Ok(ObjectPage {
@@ -149,7 +171,7 @@ mod recorders {
             })
         }
 
-        fn rename_object(&self, dataset: DatasetId, _src: &str, _dst: &str) -> Result<()> {
+        fn rename_object(&self, dataset: DatasetId, _: &str, _: &str) -> Result<()> {
             self.hits.lock().push(dataset);
             Ok(())
         }
@@ -169,6 +191,12 @@ mod recorders {
         }
     }
 
+    macro_rules! stubs {
+        ($ret:expr; $($name:ident($($arg:ty),*) -> $ty:ty;)*) => {
+            $(fn $name(&self, $(_: $arg),*) -> FilesResult<$ty> { $ret })*
+        };
+    }
+
     impl FilesNamespaceReadPort for RecordingFiles {
         fn export_info(&self) -> FilesResult<FilesExportInfo> {
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -179,18 +207,6 @@ mod recorders {
                 write_batch_limit: None,
             })
         }
-        fn getattr(&self, _inode: u64) -> FilesResult<FileAttributes> {
-            Err(FilesError::NotFound)
-        }
-        fn lookup(&self, _dir: u64, _name: &str) -> FilesResult<u64> {
-            Err(FilesError::NotFound)
-        }
-        fn parent(&self, _inode: u64) -> FilesResult<u64> {
-            Err(FilesError::NotFound)
-        }
-        fn readdir(&self, _dir: u64, _after: u64, _limit: usize) -> FilesResult<DirPage> {
-            Err(FilesError::NotFound)
-        }
         fn readdir_plus(&self, dir: u64, after: u64, limit: usize) -> FilesResult<DirPage> {
             assert_eq!((dir, after, limit), (7, 8, 9));
             self.hits.fetch_add(1, Ordering::Relaxed);
@@ -199,81 +215,37 @@ mod recorders {
                 eof: true,
             })
         }
-        fn readdir_names(
-            &self,
-            _dir: u64,
-            _after: Option<&str>,
-            _limit: usize,
-        ) -> FilesResult<NameDirPage> {
-            Err(FilesError::NotFound)
-        }
-        fn readlink(&self, _inode: u64) -> FilesResult<String> {
-            Err(FilesError::NotFound)
-        }
+        stubs!(Err(FilesError::NotFound);
+            getattr(u64) -> FileAttributes;
+            lookup(u64, &str) -> u64;
+            parent(u64) -> u64;
+            readdir(u64, u64, usize) -> DirPage;
+            readdir_names(u64, Option<&str>, usize) -> NameDirPage;
+            readlink(u64) -> String;
+        );
     }
 
     impl FilesNamespaceWritePort for RecordingFiles {
-        fn create(
-            &self,
-            _dir: u64,
-            _name: &str,
-            _kind: FileKind,
-            _attrs: &FileSetAttributes,
-            _excl: Option<[u8; 8]>,
-        ) -> FilesResult<u64> {
-            Err(FilesError::ReadOnly)
-        }
-        fn remove(&self, _dir: u64, _name: &str) -> FilesResult<()> {
-            Err(FilesError::ReadOnly)
-        }
-        fn remove_checked(&self, _dir: u64, _name: &str, _cond: EntryCondition) -> FilesResult<()> {
-            Err(FilesError::ReadOnly)
-        }
-        fn rename(&self, _sd: u64, _s: &str, _td: u64, _t: &str) -> FilesResult<()> {
-            Err(FilesError::ReadOnly)
-        }
-        fn rename_checked(
-            &self,
-            _sd: u64,
-            _s: &str,
-            _td: u64,
-            _t: &str,
-            _sc: EntryCondition,
-            _tc: EntryCondition,
-        ) -> FilesResult<()> {
-            Err(FilesError::ReadOnly)
-        }
-        fn setattr(&self, _inode: u64, _attrs: &FileSetAttributes) -> FilesResult<()> {
-            Err(FilesError::ReadOnly)
-        }
-        fn link(&self, _inode: u64, _dir: u64, _name: &str) -> FilesResult<()> {
-            Err(FilesError::ReadOnly)
-        }
+        stubs!(Err(FilesError::ReadOnly);
+            create(u64, &str, FileKind, &FileSetAttributes, Option<[u8; 8]>) -> u64;
+            remove(u64, &str) -> ();
+            remove_checked(u64, &str, EntryCondition) -> ();
+            rename(u64, &str, u64, &str) -> ();
+            rename_checked(u64, &str, u64, &str, EntryCondition, EntryCondition) -> ();
+            setattr(u64, &FileSetAttributes) -> ();
+            link(u64, u64, &str) -> ();
+        );
     }
 
     impl FilesHandlePort for RecordingFiles {
-        fn open(&self, _inode: u64) -> FilesResult<()> {
-            Ok(())
-        }
-        fn close(&self, _inode: u64) -> FilesResult<()> {
-            Ok(())
-        }
+        stubs!(Ok(()); open(u64) -> (); close(u64) -> (););
     }
 
     impl FilesReadIoPort for RecordingFiles {
-        fn read(&self, _inode: u64, _offset: u64, _out: &mut [u8]) -> FilesResult<usize> {
-            Ok(0)
-        }
-        fn read_version(
-            &self,
-            _inode: u64,
-            _gen: u64,
-            _chg: u64,
-            _offset: u64,
-            _out: &mut [u8],
-        ) -> FilesResult<usize> {
-            Ok(0)
-        }
+        stubs!(Ok(0);
+            read(u64, u64, &mut [u8]) -> usize;
+            read_version(u64, u64, u64, u64, &mut [u8]) -> usize;
+        );
         fn read_stream(
             &self,
             inode: u64,
@@ -293,12 +265,15 @@ mod recorders {
     }
 
     impl FilesWriteIoPort for RecordingFiles {
-        fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
+        fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
             Ok(())
         }
-        fn write(&self, _inode: u64, _offset: u64, _input: &[u8]) -> FilesResult<usize> {
-            Err(FilesError::ReadOnly)
-        }
+        stubs!(Err(FilesError::ReadOnly);
+            write(u64, u64, &[u8]) -> usize;
+            replace_file(
+                u64, &str, EntryCondition, &[u8], Option<&[FileProperty]>, &mut dyn Read
+            ) -> FileAttributes;
+        );
         fn write_checked(
             &self,
             inode: u64,
@@ -312,66 +287,32 @@ mod recorders {
             self.hits.fetch_add(1, Ordering::Relaxed);
             Ok(input.len())
         }
-        fn replace_file(
-            &self,
-            _parent: u64,
-            _name: &str,
-            _cond: EntryCondition,
-            _meta: &[u8],
-            _props: Option<&[FileProperty]>,
-            _input: &mut dyn Read,
-        ) -> FilesResult<FileAttributes> {
-            Err(FilesError::ReadOnly)
-        }
         fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-            assert_eq!(ops.len(), 2);
-            assert_eq!(
-                (ops[0].inode, ops[0].offset, ops[0].data.as_slice()),
-                (7, 4, &b"abc"[..])
-            );
-            assert_eq!(
-                (ops[1].inode, ops[1].offset, ops[1].data.as_slice()),
-                (8, 5, &b"de"[..])
-            );
+            let got: Vec<_> = ops
+                .iter()
+                .map(|op| (op.inode, op.offset, op.data.as_slice()))
+                .collect();
+            assert_eq!(got, [(7, 4, b"abc".as_slice()), (8, 5, b"de".as_slice())]);
             self.hits.fetch_add(1, Ordering::Relaxed);
             Ok(vec![3, 2])
         }
     }
 
     impl FilesPropertyPort for RecordingFiles {
-        fn properties_get(&self, _inode: u64) -> FilesResult<Vec<FileProperty>> {
-            Ok(Vec::new())
-        }
-        fn properties_patch(
-            &self,
-            _parent: u64,
-            _name: &str,
-            _cond: EntryCondition,
-            _changes: &[PropertyChange],
-        ) -> FilesResult<FileAttributes> {
-            Err(FilesError::ReadOnly)
-        }
-        fn metadata_for_version(
-            &self,
-            _inode: u64,
-            _gen: u64,
-            _chg: u64,
-        ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-            Ok((None, Vec::new()))
-        }
+        stubs!(Ok(Vec::new()); properties_get(u64) -> Vec<FileProperty>;);
+        stubs!(Err(FilesError::ReadOnly);
+            properties_patch(u64, &str, EntryCondition, &[PropertyChange]) -> FileAttributes;
+        );
+        stubs!(Ok((None, Vec::new()));
+            metadata_for_version(u64, u64, u64) -> (Option<[u8; 32]>, Vec<u8>);
+        );
     }
 
     impl FilesTreePort for RecordingFiles {
-        fn tree_epoch(&self) -> FilesResult<u64> {
-            Ok(1)
-        }
-        fn tree_edit(
-            &self,
-            _req: &TreeEditRequest,
-            _cancel: &AtomicBool,
-        ) -> FilesResult<FileAttributes> {
-            Err(FilesError::ReadOnly)
-        }
+        stubs!(Ok(1); tree_epoch() -> u64;);
+        stubs!(Err(FilesError::ReadOnly);
+            tree_edit(&TreeEditRequest, &AtomicBool) -> FileAttributes;
+        );
     }
 
     pub(super) struct RecordingRdb {
@@ -388,15 +329,27 @@ mod recorders {
                 active_txs: Mutex::new(BTreeSet::new()),
             })
         }
+
+        fn finish_tx<'a>(&'a self, op: &'static str, tx_id: RdbTxId) -> RdbFuture<'a, ()> {
+            Box::pin(async move {
+                if !self.active_txs.lock().remove(&tx_id) {
+                    return Err(RdbError::internal(format!(
+                        "{op} tx {} missed group {}",
+                        tx_id.0, self.tag
+                    )));
+                }
+                Ok(())
+            })
+        }
     }
 
     impl RdbPort for RecordingRdb {
         fn execute_statement_capped<'a>(
             &'a self,
             session: &'a RdbSessionContext,
-            _sql: &'a str,
-            _params: &'a [RdbValue],
-            _result_cap: Option<RdbResultCap>,
+            _: &'a str,
+            _: &'a [RdbValue],
+            _: Option<RdbResultCap>,
         ) -> RdbFuture<'a, RdbQueryResult> {
             Box::pin(async move {
                 if let Some(tx) = session.tx_id
@@ -422,22 +375,18 @@ mod recorders {
 
         fn batch_execute<'a>(
             &'a self,
-            _session: &'a RdbSessionContext,
-            _sql: &'a str,
-            _param_sets: &'a [Vec<RdbValue>],
+            _: &'a RdbSessionContext,
+            _: &'a str,
+            _: &'a [Vec<RdbValue>],
         ) -> RdbFuture<'a, RdbBatchExecuteResp> {
-            Box::pin(async move {
-                Ok(RdbBatchExecuteResp {
-                    results: Vec::new(),
-                })
-            })
+            Box::pin(async { Ok(RdbBatchExecuteResp { results: vec![] }) })
         }
 
         fn begin_tx<'a>(
             &'a self,
-            _session: &'a RdbSessionContext,
-            _isolation: RdbIsolationLevel,
-            _read_only: bool,
+            _: &'a RdbSessionContext,
+            _: RdbIsolationLevel,
+            _: bool,
         ) -> RdbFuture<'a, RdbBeginTxResp> {
             Box::pin(async move {
                 let tx_id = RdbTxId(self.next_tx.fetch_add(1, Ordering::Relaxed));
@@ -446,55 +395,35 @@ mod recorders {
             })
         }
 
-        fn commit_tx<'a>(
-            &'a self,
-            _session: &'a RdbSessionContext,
-            tx_id: RdbTxId,
-        ) -> RdbFuture<'a, ()> {
-            Box::pin(async move {
-                if !self.active_txs.lock().remove(&tx_id) {
-                    return Err(RdbError::internal(format!(
-                        "commit tx {} missed group {}",
-                        tx_id.0, self.tag
-                    )));
-                }
-                Ok(())
-            })
+        fn commit_tx<'a>(&'a self, _: &'a RdbSessionContext, tx_id: RdbTxId) -> RdbFuture<'a, ()> {
+            self.finish_tx("commit", tx_id)
         }
 
         fn rollback_tx<'a>(
             &'a self,
-            _session: &'a RdbSessionContext,
+            _: &'a RdbSessionContext,
             tx_id: RdbTxId,
         ) -> RdbFuture<'a, ()> {
-            Box::pin(async move {
-                if !self.active_txs.lock().remove(&tx_id) {
-                    return Err(RdbError::internal(format!(
-                        "rollback tx {} missed group {}",
-                        tx_id.0, self.tag
-                    )));
-                }
-                Ok(())
-            })
+            self.finish_tx("rollback", tx_id)
         }
 
         fn copy_in<'a>(
             &'a self,
-            _session: &'a RdbSessionContext,
-            _sql: &'a str,
-            _payload: &'a [u8],
+            _: &'a RdbSessionContext,
+            _: &'a str,
+            _: &'a [u8],
         ) -> RdbFuture<'a, RdbQueryResult> {
-            Box::pin(async move { Ok(RdbQueryResult::empty(RdbCommandTag::Copy(0), None)) })
+            Box::pin(async { Ok(RdbQueryResult::empty(RdbCommandTag::Copy(0), None)) })
         }
 
         fn copy_out<'a>(
             &'a self,
-            _session: &'a RdbSessionContext,
-            _sql: &'a str,
+            _: &'a RdbSessionContext,
+            _: &'a str,
         ) -> RdbFuture<'a, RdbCopyOutResp> {
-            Box::pin(async move {
+            Box::pin(async {
                 Ok(RdbCopyOutResp {
-                    payload: Vec::new(),
+                    payload: vec![],
                     rows_exported: 0,
                 })
             })
@@ -502,7 +431,7 @@ mod recorders {
 
         fn get_role_auth_info<'a>(
             &'a self,
-            _cluster: &'a str,
+            _: &'a str,
             role_name: &'a str,
         ) -> RdbFuture<'a, RdbRoleAuthInfo> {
             Box::pin(async move {
@@ -531,42 +460,7 @@ mod recorders {
 }
 
 mod dispatch {
-    use super::recorders::RecordingGroupState;
-    use bytes::Bytes;
-    use contracts::{
-        auto_rag::{
-            AutoRagPolicy, AutoRagStatusReply,
-            rpc::{
-                AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
-                decode_autorag_rpc_req, encode_autorag_rpc_resp,
-            },
-        },
-        branch::{BranchRef, BranchStatus},
-        branch_rpc::{
-            BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
-            encode_branch_rpc_resp,
-        },
-        projection_rpc::{
-            MountedProjection, PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq,
-            ProjectionRpcResp, decode_projection_rpc_req, encode_projection_rpc_resp,
-        },
-        sqs::{
-            CreateQueueResp, GetQueueAttributesResp, GetQueueUrlResp, ListQueuesResp,
-            SendMessageResp, SqsError, SqsOperation, SqsRpcRequest, SqsRpcResponse,
-            decode_rpc_request, encode_rpc_response,
-        },
-        unified_view::ProjectionRef,
-    };
-    use model::{Error, Result};
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, atomic::Ordering},
-    };
-    use transport::{
-        CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
-        ExtensionRoute, MultiplexRouter, RpcServiceExtension,
-        ext_rpc::{PATH_AUTORAG_ADMIN, PATH_AUTORAG_EVENT, PATH_AUTORAG_READ},
-    };
+    use super::{prelude::*, recorders::RecordingGroupState};
 
     struct SyncFnHandler<F>(F);
 
@@ -613,9 +507,10 @@ mod dispatch {
             let req = decode_rpc_request(body)?;
             let mut queues = state.sqs_queues.lock();
             let missing = || SqsRpcResponse::SqsErr(SqsError::non_existent_queue());
+            let url_for = |ns: &str, name: &str| format!("https://sqs.local/{ns}/{name}");
             let resp = match req {
                 SqsRpcRequest::CreateQueue(r) => {
-                    let url = format!("https://sqs.local/{}/{}", r.namespace, r.queue_name);
+                    let url = url_for(&r.namespace, &r.queue_name);
                     let arn = format!("arn:aws:sqs:us-east-1:{}:{}", r.namespace, r.queue_name);
                     queues.insert(url.clone(), arn.clone());
                     SqsRpcResponse::CreateQueue(CreateQueueResp {
@@ -624,7 +519,7 @@ mod dispatch {
                     })
                 }
                 SqsRpcRequest::GetQueueUrl(r) => {
-                    let url = format!("https://sqs.local/{}/{}", r.namespace, r.queue_name);
+                    let url = url_for(&r.namespace, &r.queue_name);
                     if queues.contains_key(&url) {
                         SqsRpcResponse::GetQueueUrl(GetQueueUrlResp { queue_url: url })
                     } else {
@@ -847,38 +742,10 @@ mod dispatch {
 }
 
 mod checks {
-    use super::recorders::{RecordingFiles, RecordingGroupState, RecordingObjects};
-    use contracts::{
-        ObjectService,
-        auto_rag::{
-            AutoRagPolicy,
-            rpc::{AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH},
-        },
-        branch::{BranchId, BranchOwner, BranchScope, CreateBranchReq},
-        branch_rpc::{BranchRpcReq, BranchRpcResp},
-        controller::ReplicaGroupRecord,
-        events::{CloudEvent, EventSeverity},
-        files::{FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort, WriteSlice},
-        projection::DeleteProjectionReq,
-        projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
-        rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
-        replication::{ReplicaGroupId, ReplicaId},
-        sqs::{
-            CreateQueueReq, GetQueueAttributesReq, GetQueueUrlReq, ListQueuesReq, SendMessageReq,
-            SqsPort,
-        },
-        unified_view::{
-            CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
-            ProjectionRbacScope, ProjectionSource,
-        },
+    use super::{
+        prelude::*,
+        recorders::{RecordingFiles, RecordingGroupState, RecordingObjects},
     };
-    use model::{DatasetId, Error, ObjectCondition, Result};
-    use std::{
-        collections::BTreeSet,
-        net::{Ipv4Addr, SocketAddr},
-        sync::{Arc, atomic::Ordering},
-    };
-    use transport::{AgentEndpoint, AgentPool, AutoRagClient};
 
     pub(super) fn verify_objects(
         pool: &AgentPool,
@@ -956,22 +823,15 @@ mod checks {
         );
         assert_eq!(out, b"versioned");
         assert_eq!(files.write_checked(7, 2, 3, 4, b"checked").unwrap(), 7);
+        let slice = |inode, offset, data| WriteSlice {
+            inode,
+            offset,
+            data,
+            precondition: None,
+        };
         assert_eq!(
             files
-                .write_group_slices(&[
-                    WriteSlice {
-                        inode: 7,
-                        offset: 4,
-                        data: b"abc",
-                        precondition: None
-                    },
-                    WriteSlice {
-                        inode: 8,
-                        offset: 5,
-                        data: b"de",
-                        precondition: None
-                    },
-                ])
+                .write_group_slices(&[slice(7, 4, b"abc"), slice(8, 5, b"de")])
                 .unwrap(),
             [3, 2]
         );
@@ -1039,8 +899,10 @@ mod checks {
                 })
                 .await
                 .unwrap();
-            let listed_set: BTreeSet<String> = listed.queue_urls.into_iter().collect();
-            assert_eq!(listed_set, expected_urls);
+            assert_eq!(
+                listed.queue_urls.into_iter().collect::<BTreeSet<_>>(),
+                expected_urls
+            );
         });
         Ok(())
     }
@@ -1323,8 +1185,11 @@ mod checks {
         let deleted_id = &policy_ids[CATALOG_SIZE / 2];
         first.policies.lock().remove(deleted_id);
         second.policies.lock().remove(deleted_id);
-        let point_reads_before = first.point_status_reads.load(Ordering::Relaxed)
-            + second.point_status_reads.load(Ordering::Relaxed);
+        let point_reads = || {
+            first.point_status_reads.load(Ordering::Relaxed)
+                + second.point_status_reads.load(Ordering::Relaxed)
+        };
+        let point_reads_before = point_reads();
 
         let AutoRagRpcResp::Statuses(statuses) = client.call(&AutoRagRpcReq::GetStatuses {
             policy_ids: policy_ids.clone(),
@@ -1332,8 +1197,8 @@ mod checks {
         else {
             panic!("expected Statuses");
         };
-        let first_batches = first.status_batches.lock();
-        let second_batches = second.status_batches.lock();
+        let (first_batches, second_batches) =
+            (first.status_batches.lock(), second.status_batches.lock());
         assert!(!first_batches.is_empty() && !second_batches.is_empty());
         assert_eq!(
             first_batches
@@ -1347,13 +1212,8 @@ mod checks {
             first_batches.len() + second_batches.len()
                 <= CATALOG_SIZE.div_ceil(MAX_AUTORAG_STATUS_BATCH) + 1
         );
-        drop(first_batches);
-        drop(second_batches);
-        assert_eq!(
-            first.point_status_reads.load(Ordering::Relaxed)
-                + second.point_status_reads.load(Ordering::Relaxed),
-            point_reads_before,
-        );
+        drop((first_batches, second_batches));
+        assert_eq!(point_reads(), point_reads_before);
         assert_eq!(statuses.len(), CATALOG_SIZE);
         for (expected, status) in policy_ids.iter().zip(statuses) {
             assert_eq!(
@@ -1423,24 +1283,9 @@ mod checks {
     }
 }
 
-use crate::common::TestCerts;
-use contracts::{
-    controller::ReplicaGroupRecord,
-    rdb::RdbPort,
-    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
-};
 use dispatch::GroupMockExtension;
-use model::Result;
-use pki::PeerRole;
+use prelude::*;
 use recorders::{RecordingFiles, RecordingGroupState, RecordingObjects, RecordingRdb};
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-};
-use transport::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, FilesServices, MultiplexServices, ObjectServices,
-    RdbRpcExtension, ServerConfig, ServerHandle,
-};
 
 struct LeaderNode {
     server: ServerHandle,
