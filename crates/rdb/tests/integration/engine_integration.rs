@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crate::support::RdbHarness;
-use RdbValue::{Int4 as I4, Int8 as I8, Text};
+use RdbValue::{Int4 as I4, Int8 as I8, Null, Text};
 use contracts::rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue};
 
 fn t(s: &str) -> RdbValue {
@@ -310,4 +310,142 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
                 .as_deref()
                 .is_some_and(|v| v.starts_with("SCRAM-SHA-256$4096:"))
     );
+}
+
+#[tokio::test]
+async fn aggregates_inside_scalar_expressions_in_select_and_having() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(&s, "CREATE TABLE orders (amount INT)").await;
+
+    // Empty global group.
+    for (sql, expected) in [
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT CAST(COUNT(*) AS TEXT) FROM orders",
+            vec![vec![t("0")]],
+        ),
+        ("SELECT -SUM(amount) FROM orders", vec![vec![Null]]),
+        (
+            "SELECT CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(amount) / 0 END FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders HAVING SUM(amount) IS NOT NULL",
+            vec![],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "empty: {sql}");
+    }
+
+    // All-NULL global group.
+    h.exec(&s, "INSERT INTO orders (amount) VALUES (NULL), (NULL)")
+        .await;
+    for (sql, expected) in [
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT CAST(COUNT(*) AS TEXT) FROM orders",
+            vec![vec![t("2")]],
+        ),
+        ("SELECT -SUM(amount) FROM orders", vec![vec![Null]]),
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders HAVING SUM(amount) IS NOT NULL",
+            vec![],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "all-null: {sql}");
+    }
+
+    // Populated orders(amount INT) with 10 and 20.
+    h.exec(&s, "DELETE FROM orders").await;
+    h.exec(&s, "INSERT INTO orders (amount) VALUES (10), (20)")
+        .await;
+    for (sql, expected) in [
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders",
+            vec![vec![I8(30)]],
+        ),
+        (
+            "SELECT COALESCE(SUM(amount), 1 / 0) FROM orders",
+            vec![vec![I8(30)]],
+        ),
+        (
+            "SELECT CAST(COUNT(*) AS TEXT) FROM orders",
+            vec![vec![t("2")]],
+        ),
+        ("SELECT -SUM(amount) FROM orders", vec![vec![I8(-30)]]),
+        (
+            "SELECT CASE WHEN SUM(amount) > 20 THEN 'big' ELSE 'small' END FROM orders",
+            vec![vec![t("big")]],
+        ),
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders HAVING SUM(amount) IS NOT NULL",
+            vec![vec![I8(30)]],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "populated: {sql}");
+    }
+
+    // Grouped projection, DISTINCT inside wrapper, and HAVING filtering NULL groups.
+    h.exec(&s, "CREATE TABLE grouped_orders (grp TEXT, amount INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO grouped_orders (grp, amount) VALUES ('a', 10), ('a', 10), ('a', 20), ('b', NULL)",
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT grp, COALESCE(SUM(amount), 0), COALESCE(SUM(DISTINCT amount), 0), CAST(COUNT(DISTINCT amount) AS TEXT) FROM grouped_orders GROUP BY grp ORDER BY grp",
+            vec![
+                vec![t("a"), I8(40), I8(30), t("2")],
+                vec![t("b"), I8(0), I8(0), t("0")],
+            ],
+        ),
+        (
+            "SELECT grp, COALESCE(SUM(amount), 0) FROM grouped_orders GROUP BY grp HAVING SUM(amount) IS NOT NULL ORDER BY grp",
+            vec![vec![t("a"), I8(40)]],
+        ),
+    ] {
+        let rows: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected, "grouped: {sql}");
+    }
+
+    // Nested aggregates stay rejected with the existing UndefinedFunction diagnostic.
+    let e = h.err(&s, "SELECT SUM(COUNT(*)) FROM orders").await;
+    assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
+    assert_eq!(e.message, "function count() does not exist");
 }
