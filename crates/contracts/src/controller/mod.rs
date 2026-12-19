@@ -139,80 +139,68 @@ pub fn derive_join_token_id(request_id: &str) -> Result<[u8; 16]> {
     Ok(token_id)
 }
 
-/// Authenticated cluster workload role encoded in a peer's SPIFFE URI SAN.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PeerRole {
-    Agent,
-    Controller,
-    Console,
-    GatewayS3,
-    GatewayNfs,
-    GatewayTable,
-    GatewayRegistry,
-    GatewayWebdav,
-    GatewaySqs,
-    GatewayRdb,
-    GatewayFunction,
-    GatewayKvstore,
-    IdVault,
-    Autopilot,
-    CsiNode,
-    CsiController,
-    CliAdmin,
-    Edge,
+macro_rules! define_peer_roles {
+    ($(
+        $variant:ident => ($token:literal, $server_auth:literal)
+    ),+ $(,)?) => {
+        /// Authenticated cluster workload role encoded in a peer's SPIFFE URI SAN.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum PeerRole {
+            $($variant,)+
+        }
+
+        impl PeerRole {
+            /// All cluster workload roles in canonical declaration order.
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            /// Canonical lowercase SPIFFE path token for this role.
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $token,)+
+                }
+            }
+
+            /// Parse a SPIFFE role token (strict lowercase canonical kebab-case).
+            pub fn parse(input: &str) -> Option<Self> {
+                match input {
+                    $($token => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            /// Whether certificates issued for this role include `serverAuth` EKU in addition to `clientAuth`.
+            pub const fn needs_server_auth(self) -> bool {
+                match self {
+                    $(Self::$variant => $server_auth,)+
+                }
+            }
+        }
+    };
+}
+
+define_peer_roles! {
+    Agent => ("agent", true),
+    Controller => ("controller", true),
+    Console => ("console", true),
+    GatewayS3 => ("gateway-s3", true),
+    GatewayNfs => ("gateway-nfs", false),
+    GatewayTable => ("gateway-table", true),
+    GatewayRegistry => ("gateway-registry", true),
+    GatewayWebdav => ("gateway-webdav", true),
+    GatewaySqs => ("gateway-sqs", true),
+    GatewayRdb => ("gateway-rdb", true),
+    GatewayFunction => ("gateway-function", true),
+    GatewayKvstore => ("gateway-kvstore", true),
+    IdVault => ("id-vault", true),
+    Autopilot => ("autopilot", true),
+    CsiNode => ("csi-node", false),
+    CsiController => ("csi-controller", false),
+    CliAdmin => ("cli-admin", false),
+    Edge => ("edge", false),
 }
 
 impl PeerRole {
-    /// Canonical lowercase SPIFFE path token for this role.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Agent => "agent",
-            Self::Controller => "controller",
-            Self::Console => "console",
-            Self::GatewayS3 => "gateway-s3",
-            Self::GatewayNfs => "gateway-nfs",
-            Self::GatewayTable => "gateway-table",
-            Self::GatewayRegistry => "gateway-registry",
-            Self::GatewayWebdav => "gateway-webdav",
-            Self::GatewaySqs => "gateway-sqs",
-            Self::GatewayRdb => "gateway-rdb",
-            Self::GatewayFunction => "gateway-function",
-            Self::GatewayKvstore => "gateway-kvstore",
-            Self::IdVault => "id-vault",
-            Self::Autopilot => "autopilot",
-            Self::CsiNode => "csi-node",
-            Self::CsiController => "csi-controller",
-            Self::CliAdmin => "cli-admin",
-            Self::Edge => "edge",
-        }
-    }
-
-    /// Parse a SPIFFE role token (strict lowercase canonical kebab-case).
-    pub fn parse(input: &str) -> Option<Self> {
-        match input {
-            "agent" => Some(Self::Agent),
-            "controller" => Some(Self::Controller),
-            "console" => Some(Self::Console),
-            "gateway-s3" => Some(Self::GatewayS3),
-            "gateway-nfs" => Some(Self::GatewayNfs),
-            "gateway-table" => Some(Self::GatewayTable),
-            "gateway-registry" => Some(Self::GatewayRegistry),
-            "gateway-webdav" => Some(Self::GatewayWebdav),
-            "gateway-sqs" => Some(Self::GatewaySqs),
-            "gateway-rdb" => Some(Self::GatewayRdb),
-            "gateway-function" => Some(Self::GatewayFunction),
-            "gateway-kvstore" => Some(Self::GatewayKvstore),
-            "id-vault" => Some(Self::IdVault),
-            "autopilot" => Some(Self::Autopilot),
-            "csi-node" => Some(Self::CsiNode),
-            "csi-controller" => Some(Self::CsiController),
-            "cli-admin" => Some(Self::CliAdmin),
-            "edge" => Some(Self::Edge),
-            _ => None,
-        }
-    }
-
     /// Format the canonical SPIFFE URI SAN for this role and node identifier.
     pub fn spiffe_uri(self, node_id: &str) -> Result<String> {
         validate_node_id(node_id)?;
@@ -220,26 +208,6 @@ impl PeerRole {
             "{SPIFFE_ROLE_PREFIX}{}/id/{node_id}",
             self.as_str()
         ))
-    }
-
-    /// Whether certificates issued for this role include `serverAuth` EKU in addition to `clientAuth`.
-    pub const fn needs_server_auth(self) -> bool {
-        matches!(
-            self,
-            Self::Agent
-                | Self::Controller
-                | Self::Autopilot
-                | Self::Console
-                | Self::GatewayS3
-                | Self::GatewayTable
-                | Self::GatewayRegistry
-                | Self::GatewayWebdav
-                | Self::GatewaySqs
-                | Self::GatewayRdb
-                | Self::GatewayFunction
-                | Self::GatewayKvstore
-                | Self::IdVault
-        )
     }
 }
 
@@ -319,5 +287,117 @@ pub(crate) mod hex32_serde {
         let text = String::deserialize(deserializer)?;
         decode_array_lower::<32>(&text, "expected 64 lowercase hex digits")
             .map_err(de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASELINE: &[(PeerRole, &str, &str, bool)] = &[
+        (PeerRole::Agent, "agent", "agent", true),
+        (PeerRole::Controller, "controller", "controller", true),
+        (PeerRole::Console, "console", "console", true),
+        (PeerRole::GatewayS3, "gateway-s3", "gateway_s3", true),
+        (PeerRole::GatewayNfs, "gateway-nfs", "gateway_nfs", false),
+        (
+            PeerRole::GatewayTable,
+            "gateway-table",
+            "gateway_table",
+            true,
+        ),
+        (
+            PeerRole::GatewayRegistry,
+            "gateway-registry",
+            "gateway_registry",
+            true,
+        ),
+        (
+            PeerRole::GatewayWebdav,
+            "gateway-webdav",
+            "gateway_webdav",
+            true,
+        ),
+        (PeerRole::GatewaySqs, "gateway-sqs", "gateway_sqs", true),
+        (PeerRole::GatewayRdb, "gateway-rdb", "gateway_rdb", true),
+        (
+            PeerRole::GatewayFunction,
+            "gateway-function",
+            "gateway_function",
+            true,
+        ),
+        (
+            PeerRole::GatewayKvstore,
+            "gateway-kvstore",
+            "gateway_kvstore",
+            true,
+        ),
+        (PeerRole::IdVault, "id-vault", "id_vault", true),
+        (PeerRole::Autopilot, "autopilot", "autopilot", true),
+        (PeerRole::CsiNode, "csi-node", "csi_node", false),
+        (
+            PeerRole::CsiController,
+            "csi-controller",
+            "csi_controller",
+            false,
+        ),
+        (PeerRole::CliAdmin, "cli-admin", "cli_admin", false),
+        (PeerRole::Edge, "edge", "edge", false),
+    ];
+
+    #[test]
+    fn peer_role_contract_matches_baseline() {
+        assert_eq!(PeerRole::ALL.len(), BASELINE.len());
+        for (idx, &(role, token, serde_name, server_auth)) in BASELINE.iter().enumerate() {
+            assert_eq!(PeerRole::ALL[idx], role);
+            assert_eq!(role as usize, idx);
+            assert_eq!(role.as_str(), token);
+            assert_eq!(role.to_string(), token);
+            assert_eq!(PeerRole::parse(token), Some(role));
+            assert_eq!(PeerRole::from_str(token).unwrap(), role);
+            assert_eq!(role.needs_server_auth(), server_auth);
+            assert_eq!(
+                role.spiffe_uri("node-1").unwrap(),
+                format!("{SPIFFE_ROLE_PREFIX}{token}/id/node-1")
+            );
+            let quoted = format!("\"{serde_name}\"");
+            assert_eq!(serde_json::to_string(&role).unwrap(), quoted);
+            assert_eq!(serde_json::from_str::<PeerRole>(&quoted).unwrap(), role);
+            if token != serde_name {
+                assert_eq!(PeerRole::parse(serde_name), None);
+                assert!(serde_json::from_str::<PeerRole>(&format!("\"{token}\"")).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn peer_role_rejects_aliases_case_variants_and_unknowns() {
+        for bad in [
+            "",
+            "agent ",
+            " agent",
+            "Agent",
+            "AGENT",
+            "GATEWAY-S3",
+            "gw-s3",
+            "s3",
+            "vault",
+            "cli",
+            "admin",
+            "gateway_s3",
+            "unknown",
+        ] {
+            assert_eq!(PeerRole::parse(bad), None, "parse should reject {bad:?}");
+            let err = PeerRole::from_str(bad).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument(ref msg) if msg == "unknown SPIFFE peer role"),
+                "unexpected error for {bad:?}: {err:?}"
+            );
+            assert!(
+                serde_json::from_str::<PeerRole>(&format!("\"{bad}\"")).is_err()
+                    || bad == "gateway_s3",
+                "serde should reject {bad:?}"
+            );
+        }
     }
 }
