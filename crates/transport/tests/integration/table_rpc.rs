@@ -196,7 +196,7 @@ impl TablePort for TableRpcBoundary {
     contracts_test_support::impl_table_port!();
     fn transact_write_before(&self, r: &TransactWriteReq, before_ms: u64) -> Result<()> {
         self.deadlines.lock().unwrap().push(before_ms);
-        self.inner.transact_write(r).map(|_| ())
+        self.inner.transact_write_before(r, before_ms)
     }
 }
 
@@ -882,7 +882,8 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         key_schema: ms.key_schema.clone(),
         projection: Projection::All,
     });
-    let mem = contracts_test_support::MemTable::new();
+    let clock = contracts_test_support::ManualClock::arc(1_000);
+    let mem = contracts_test_support::MemTable::with_clock(clock.clone());
     mem.create_table(&ms)?;
     for (pk, sk, val, lsi) in [
         ("p0", "a", "drop", None),
@@ -980,6 +981,54 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         let (t, len) = (&resp.tables[0], enc(&Bg(resp.clone()))?.len());
         assert!(len <= grant && t.items == fit && t.unprocessed_keys == uk);
         breq.tables[0].keys = uk;
+    }
+    let (t, tx) = (decision::TX_TOKEN_TTL_MS, TransactId([9; 16]));
+    let cur = || (mem.snapshot_rows(), mem.row_write_count(ms.id));
+    let put = |(s, v, f)| TransactWriteAction::Put {
+        table_id: ms.id,
+        item: item("p", s, v),
+        condition: (f == 1).then(|| ConditionExpr {
+            expression: "attribute_exists(pk)".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        }),
+    };
+    mem.prepare_transact_item(&PrepareTransactReq {
+        decision_id: decision::DecisionId::table(tx),
+        tx_id: tx,
+        partition_id: PartitionId(1),
+        action: Arc::new(put(("lock", "x", 0))),
+    })?;
+    use TableConflict as Tc;
+    for (now, lim, tok, spec, exp) in [
+        (0, 0, "t", &[("a", "1", 0)][..], Ok((0, 1))),
+        (t - 1, 0, "t", &[("a", "1", 0)], Ok((0, 0))),
+        (t - 1, 0, "t", &[("a", "2", 0)], Err(2)),
+        (t - 1, t + 50, "t", &[("a", "1", 0)], Ok((0, 1))),
+        (t + 50, t + 50, "t", &[("a", "1", 0)], Ok((0, 0))),
+        (t + 50, 0, "t", &[("a", "1", 0)], Ok((t + 50, 1))),
+        (t, 0, "r1", &[], Err(1)),
+        (t, 0, "r2", &[("d", "1", 0), ("d", "2", 1)], Err(1)),
+        (t, 0, "r3", &[("lock", "1", 1)], Err(3)),
+        (t, 0, "r4", &[("m", "1", 0), ("n", "2", 1)], Err(4)),
+        (t, 0, "r4", &[("m", "1", 0), ("n", "2", 0)], Ok((t, 2))),
+    ] {
+        clock.set_ms(1_000 + now);
+        let mut req = TransactWriteReq::untokenized(spec.iter().map(|&x| put(x)).collect());
+        req.client_request_token = Some(tok.into());
+        let s = cur();
+        let got = match match lim {
+            0 => mem.transact_write(&req).map(|r| r.committed_at_ms - 1_000),
+            b => mem.transact_write_before(&req, 1_000 + b).map(|()| 0),
+        } {
+            Ok(ts) => Ok((ts, cur().1 - s.1)),
+            Err(Error::InvalidArgument(_)) => Err(1),
+            Err(x) if Tc::of(&x) == Some(Tc::ClientRequestTokenReused) => Err(2),
+            Err(x) if Tc::of(&x) == Some(Tc::ItemLocked) => Err(3),
+            Err(Error::Conflict(_)) => Err(4),
+            Err(x) => panic!("{tok}: {x:?}"),
+        };
+        assert!(got == exp && (exp.is_ok() || cur() == s));
     }
     Ok(())
 }
