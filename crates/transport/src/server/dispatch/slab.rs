@@ -18,7 +18,7 @@ use crate::{
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabId},
+    slab::{SlabAppendItem, SlabId, SlabShardIo},
 };
 use model::{
     Error, Result,
@@ -31,52 +31,7 @@ use std::sync::Arc;
 const MAX_BATCH_ITEMS: usize = 4096;
 
 /// Storage-agnostic server handler implemented by `gamja-agent` over `BlockTransport`.
-pub trait SlabRpcHandler: Send + Sync + 'static {
-    fn append_stripe(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        segment_header: &[u8],
-        stripe_header: &[u8],
-        data: &[u8],
-    ) -> Result<u64>;
-
-    fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            out.push(self.append_stripe(
-                item.replica,
-                item.slab_id,
-                item.shard_index,
-                item.segment_header,
-                item.stripe_header,
-                item.data,
-            )?);
-        }
-        Ok(out)
-    }
-
-    fn read_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>>;
-
-    fn repair_range(
-        &self,
-        replica: ReplicaId,
-        slab_id: SlabId,
-        shard_index: u8,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<()>;
-
-    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()>;
-
+pub trait SlabRpcHandler: SlabShardIo + 'static {
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>>;
 }
 

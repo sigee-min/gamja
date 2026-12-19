@@ -9,7 +9,7 @@ use super::{
 use arc_swap::ArcSwap;
 use contracts::{
     replication::ReplicaId,
-    slab::{SlabAppendItem, SlabId},
+    slab::{SlabAppendItem, SlabId, SlabShardIo},
 };
 use model::{Error, ErrorKind, Result};
 use parking_lot::Mutex;
@@ -246,7 +246,7 @@ impl BlockTransport {
     }
 }
 
-impl ShardTransport for BlockTransport {
+impl SlabShardIo for BlockTransport {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -333,7 +333,9 @@ impl ShardTransport for BlockTransport {
             entry.slab_region.delete_shard(slab_id.0, shard_index)
         })
     }
+}
 
+impl ShardTransport for BlockTransport {
     fn describe_slab(
         &self,
         replica: ReplicaId,

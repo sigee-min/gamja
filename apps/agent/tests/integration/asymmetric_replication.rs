@@ -11,7 +11,7 @@ use contracts::{
         ReplicaRole,
     },
     routing::{OwnerEpoch, ShardId},
-    slab::{SlabId, SlabPort},
+    slab::{SlabId, SlabPort, SlabShardIo},
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
@@ -233,7 +233,7 @@ impl CountingSlabHandler {
         self.reads.load(Ordering::Acquire)
     }
 }
-impl SlabRpcHandler for CountingSlabHandler {
+impl SlabShardIo for CountingSlabHandler {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -281,6 +281,9 @@ impl SlabRpcHandler for CountingSlabHandler {
     fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
         self.inner.delete_shard(replica, slab_id, shard_index)
     }
+}
+
+impl SlabRpcHandler for CountingSlabHandler {
     fn describe_slab(&self, replica: ReplicaId, slab_id: SlabId) -> Result<Vec<u8>> {
         self.inner.describe_slab(replica, slab_id)
     }
@@ -299,7 +302,7 @@ impl TcpSlabClientTransport {
             .ok_or_else(|| Error::NotFound)
     }
 }
-impl ShardTransport for TcpSlabClientTransport {
+impl SlabShardIo for TcpSlabClientTransport {
     fn append_stripe(
         &self,
         replica: ReplicaId,
@@ -359,6 +362,9 @@ impl ShardTransport for TcpSlabClientTransport {
             .slab_client(addr, self.timeout)?
             .delete_shard(replica, slab_id, shard_index)
     }
+}
+
+impl ShardTransport for TcpSlabClientTransport {
     fn describe_slab(
         &self,
         replica: ReplicaId,
@@ -884,6 +890,145 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             peer.append_batch(&[it(rr, 2, &[0u8; 4097], b"p0")]),
             Err(Error::InvalidArgument(_))
         ));
+        // Trait-object dispatch: default append_batch ordering + first-error stop,
+        // optimized override preservation through SlabRpcService, and describe_slab encoding.
+        struct DefaultBatchIo(AtomicUsize);
+        impl SlabShardIo for DefaultBatchIo {
+            fn append_stripe(
+                &self,
+                _: ReplicaId,
+                _: SlabId,
+                idx: u8,
+                _: &[u8],
+                _: &[u8],
+                _: &[u8],
+            ) -> Result<u64> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                if idx == 1 {
+                    return Err(Error::InvalidArgument("stop".into()));
+                }
+                Ok(u64::from(idx) * 10)
+            }
+            fn read_range(
+                &self,
+                _: ReplicaId,
+                _: SlabId,
+                _: u8,
+                _: u64,
+                _: usize,
+            ) -> Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn repair_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn delete_shard(&self, _: ReplicaId, _: SlabId, _: u8) -> Result<()> {
+                Ok(())
+            }
+        }
+        let def = DefaultBatchIo(AtomicUsize::new(0));
+        let def_io: &dyn SlabShardIo = &def;
+        assert_eq!(
+            def_io.append_batch(&[it(lr, 0, seg, b"a"), it(lr, 2, seg, b"b")])?,
+            vec![0, 20]
+        );
+        def.0.store(0, Ordering::Release);
+        assert!(matches!(
+            def_io.append_batch(&[
+                it(lr, 0, seg, b"a"),
+                it(lr, 1, seg, b"b"),
+                it(lr, 2, seg, b"c"),
+            ]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(def.0.load(Ordering::Acquire), 2);
+        struct BatchOverrideIo {
+            batches: AtomicUsize,
+            stripes: AtomicUsize,
+            desc: Option<SlabDescribePayload>,
+        }
+        impl SlabShardIo for BatchOverrideIo {
+            fn append_stripe(
+                &self,
+                _: ReplicaId,
+                _: SlabId,
+                _: u8,
+                _: &[u8],
+                _: &[u8],
+                _: &[u8],
+            ) -> Result<u64> {
+                self.stripes.fetch_add(1, Ordering::AcqRel);
+                Ok(0)
+            }
+            fn append_batch(&self, items: &[SlabAppendItem<'_>]) -> Result<Vec<u64>> {
+                self.batches.fetch_add(1, Ordering::AcqRel);
+                Ok((0..items.len() as u64).collect())
+            }
+            fn read_range(
+                &self,
+                _: ReplicaId,
+                _: SlabId,
+                _: u8,
+                _: u64,
+                _: usize,
+            ) -> Result<Vec<u8>> {
+                Ok(vec![42])
+            }
+            fn repair_range(&self, _: ReplicaId, _: SlabId, _: u8, _: u64, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn delete_shard(&self, _: ReplicaId, _: SlabId, _: u8) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl ShardTransport for BatchOverrideIo {
+            fn describe_slab(
+                &self,
+                _: ReplicaId,
+                _: SlabId,
+            ) -> Result<Option<SlabDescribePayload>> {
+                Ok(self.desc.clone())
+            }
+        }
+        let sample_desc = SlabDescribePayload {
+            location: (**loc).clone(),
+            stripes: vec![],
+        };
+        let ov_none = Arc::new(BatchOverrideIo {
+            batches: AtomicUsize::new(0),
+            stripes: AtomicUsize::new(0),
+            desc: None,
+        });
+        let svc_none = gamja_agent::runtime::SlabRpcService::new(
+            Arc::clone(&ov_none) as Arc<dyn ShardTransport>
+        );
+        let rpc_none: &dyn SlabRpcHandler = &svc_none;
+        let rpc_io: &dyn SlabShardIo = rpc_none;
+        assert_eq!(
+            rpc_io.append_batch(&[it(lr, 0, seg, b"a"), it(lr, 1, seg, b"b")])?,
+            vec![0, 1]
+        );
+        assert_eq!(
+            (
+                ov_none.batches.load(Ordering::Acquire),
+                ov_none.stripes.load(Ordering::Acquire)
+            ),
+            (1, 0)
+        );
+        assert!(rpc_none.describe_slab(lr, sid)?.is_empty());
+        let ov_some = Arc::new(BatchOverrideIo {
+            batches: AtomicUsize::new(0),
+            stripes: AtomicUsize::new(0),
+            desc: Some(sample_desc.clone()),
+        });
+        let svc_some =
+            gamja_agent::runtime::SlabRpcService::new(ov_some as Arc<dyn ShardTransport>);
+        assert_eq!(svc_some.describe_slab(lr, sid)?, sample_desc.encode()?);
+        let peer_io: &dyn SlabShardIo = &peer;
+        peer_io.repair_range(rr, sid, 0, rem[0], b"q0")?;
+        assert_eq!(peer_io.read_range(rr, sid, 0, rem[0], 2)?, b"q0");
+        assert!(peer.describe_slab(rr, SlabId(9999))?.is_none());
+        peer_io.delete_shard(rr, sid, 1)?;
         assert!(blks[li].fence_disk(lr, "test-fence"));
         assert!(matches!(
             peer.append_batch(&[it(lr, 0, seg, b"p0")]),
@@ -899,9 +1044,8 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
         }
         for (r, idx, off, want) in [
             (lr, 0, mix[0], b"p0".as_slice()),
-            (rr, 1, mix[1], b"p1"),
             (lr, 1, mix[2], b"p2"),
-            (rr, 0, rem[0], b"p0"),
+            (rr, 0, rem[0], b"q0"),
             (rr, 0, rem[1], b"p1"),
         ] {
             assert_eq!(reopened.read_range(r, sid, idx, off, want.len())?, want);
