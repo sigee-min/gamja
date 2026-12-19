@@ -428,6 +428,30 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn parse_index_direction(&mut self) -> RdbResult<()> {
+        if self.consume_kw("DESC") {
+            return Err(RdbError::feature_not_supported(
+                "INDEX DESC ordering is not supported",
+            ));
+        }
+        let _ = self.consume_kw("ASC");
+        Ok(())
+    }
+
+    fn reject_index_with_options(&mut self) -> RdbResult<()> {
+        if self.consume_kw("WITH") {
+            self.expect(&Token::LParen)?;
+            let opts = self.capture_balanced_parens_sql()?;
+            if opts.trim().is_empty() {
+                return Err(RdbError::syntax("expected option inside WITH (...)"));
+            }
+            return Err(RdbError::feature_not_supported(format!(
+                "INDEX WITH options ({opts}) are not supported"
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_create_index(&mut self, unique: bool) -> RdbResult<Statement> {
         self.reject_concurrently()?;
         let if_not_exists = self.parse_if_not_exists()?;
@@ -454,7 +478,7 @@ impl Parser<'_> {
         loop {
             let col = self.expect_ident()?;
             columns.push(col);
-            // Optional operator class (e.g. vector_l2_ops / vector_cosine_ops / vector_ip_ops) or ASC/DESC
+            // Optional operator class (e.g. vector_l2_ops / vector_cosine_ops / vector_ip_ops)
             if let Some(op_ident) = self.peek().as_ident().map(str::to_ascii_lowercase) {
                 match op_ident.as_str() {
                     "vector_l2_ops" => {
@@ -469,21 +493,16 @@ impl Parser<'_> {
                         self.advance();
                         vector_op_class = Some(VectorOpClass::InnerProduct);
                     }
-                    "asc" | "desc" => {
-                        self.advance();
-                    }
                     _ => {}
                 }
             }
+            self.parse_index_direction()?;
             if !self.consume_if(&Token::Comma) {
                 break;
             }
         }
         self.expect(&Token::RParen)?;
-        // Optional WITH (m = 16, ef_construction = 64)
-        if self.consume_kw("WITH") && self.consume_if(&Token::LParen) {
-            let _ = self.capture_balanced_parens_sql()?;
-        }
+        self.reject_index_with_options()?;
         if matches!(method, IndexMethod::Hnsw | IndexMethod::Spfresh) && vector_op_class.is_none() {
             vector_op_class = Some(VectorOpClass::L2);
         }
@@ -629,6 +648,7 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::parse_sql;
+    use crate::catalog::{IndexMethod, VectorOpClass};
     use crate::sql::ast::Statement;
     use contracts::rdb::RdbErrorCode;
 
@@ -659,5 +679,48 @@ mod tests {
             parse_sql("DROP INDEX ix").unwrap(),
             Statement::DropIndex { .. }
         ));
+    }
+
+    #[test]
+    fn validates_create_index_direction_and_with_options() {
+        let u = (RdbErrorCode::FeatureNotSupported, "0A000");
+        let s = (RdbErrorCode::SyntaxError, "42601");
+        for (sql, want) in [
+            ("CREATE INDEX ix ON t (k DESC)", u),
+            (
+                "CREATE INDEX ix ON t USING hnsw (emb vector_l2_ops desc)",
+                u,
+            ),
+            ("CREATE INDEX ix ON t (k) WITH (fillfactor = 70)", u),
+            ("CREATE INDEX ix ON t (k) WITH", s),
+            ("CREATE INDEX ix ON t (k) WITH (fillfactor = 70", s),
+            ("CREATE INDEX ix ON t (k) WITH ()", s),
+        ] {
+            let err = parse_sql(sql).expect_err(sql);
+            assert_eq!((err.code, err.sqlstate()), want, "{sql}");
+        }
+        use IndexMethod::{BTree, Spfresh};
+        for (sql, method, col, op) in [
+            ("CREATE INDEX ix ON t (k ASC)", BTree, "k", None),
+            (
+                "CREATE INDEX ix ON t USING spfresh (emb vector_cosine_ops)",
+                Spfresh,
+                "emb",
+                Some(VectorOpClass::Cosine),
+            ),
+        ] {
+            let stmt = parse_sql(sql).expect(sql);
+            assert!(
+                matches!(
+                    &stmt,
+                    Statement::CreateIndex {
+                        name, if_not_exists: false, unique: false, schema: None,
+                        table, method: m, columns, vector_op_class,
+                    } if name == "ix" && table == "t" && *m == method
+                        && *columns == [col] && *vector_op_class == op
+                ),
+                "{sql}: {stmt:?}"
+            );
+        }
     }
 }
