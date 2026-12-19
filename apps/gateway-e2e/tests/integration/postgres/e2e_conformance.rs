@@ -9,13 +9,26 @@
 
 use super::common;
 
+use bytes::{BufMut, BytesMut};
 use common::{
     DataApiClient, LiveRdbStack, PgTestClient, generate_rds_auth_token, mint_akia_key,
     mint_asia_sts_creds, send_rds_data_request,
 };
 use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
+use gamja_gateway::rdb::pgwire::sql_util::{CopyDirection, classify_copy};
 use pki::now_secs;
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+};
 use serde_json::json;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
 
 #[tokio::test]
 async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
@@ -561,6 +574,252 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         "text mode must keep raw \\N: {text_out:?}"
     );
 
+    // 10. Lexical COPY routing across simple and extended portal dispatch with bounded timeouts.
+    let copy_cases: &[(&str, Option<CopyDirection>)] = &[
+        // Three base failures from #3113:
+        ("COPY t TO\nSTDOUT", Some(CopyDirection::ToStdout)),
+        ("COPY t FROM  STDIN", Some(CopyDirection::FromStdin)),
+        (
+            "COPY \"x FROM STDIN\" TO STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        // Whitespace and options:
+        ("COPY t FROM STDIN", Some(CopyDirection::FromStdin)),
+        ("COPY t TO STDOUT", Some(CopyDirection::ToStdout)),
+        ("COPY\r\nt\tTO\r\nSTDOUT", Some(CopyDirection::ToStdout)),
+        (
+            "  copy  public.t ( a , b )  from\tstdin  ",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY t FROM STDIN\nWITH (FORMAT csv)",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY t FROM STDIN (FORMAT csv)",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY t FROM STDIN DELIMITER ','",
+            Some(CopyDirection::FromStdin),
+        ),
+        ("COPY t FROM STDIN;", Some(CopyDirection::FromStdin)),
+        ("COPY t FROM STDIN;;", Some(CopyDirection::FromStdin)),
+        (
+            "COPY t FROM STDIN WITH (FORMAT bogus)",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY t TO STDOUT WITH (FORMAT bogus)",
+            Some(CopyDirection::ToStdout),
+        ),
+        (
+            "COPY t FROM STDIN WITH (DELIMITER ';')",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY t FROM STDIN WITH (DELIMITER E'\\'')",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY t FROM STDIN WITH (DELIMITER $tag$;$tag$)",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY t TO STDOUT WITH (DELIMITER ' FROM STDIN')",
+            Some(CopyDirection::ToStdout),
+        ),
+        // Quoted identifiers:
+        (
+            "COPY \"x TO STDOUT\" FROM STDIN",
+            Some(CopyDirection::FromStdin),
+        ),
+        (
+            "COPY \"from stdin\".\"to stdout\" (\"FROM STDIN\", \"TO STDOUT\") TO STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        (
+            "COPY \"a\"\"b FROM STDIN\" TO STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        ("COPY \"FROM\" TO STDOUT", Some(CopyDirection::ToStdout)),
+        ("COPY t (\"FROM\") TO STDOUT", Some(CopyDirection::ToStdout)),
+        ("COPY \"COPY\" TO STDOUT", Some(CopyDirection::ToStdout)),
+        ("\"COPY\" t TO STDOUT", None),
+        ("COPY t FROM \"STDIN\"", None),
+        ("COPY t TO \"STDOUT\"", None),
+        // Comments:
+        (
+            "-- leading\nCOPY t TO STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        (
+            "/* FROM STDIN */ COPY t TO STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        (
+            "/* outer /* nested */ */ COPY /* c1 */ t /* c2 */ TO /* FROM STDIN */ STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        (
+            "COPY t -- FROM STDIN\nTO STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        (
+            "COPY/*c*/t/*c*/TO/*c*/STDOUT",
+            Some(CopyDirection::ToStdout),
+        ),
+        (
+            "COPY t FROM /* TO STDOUT */ STDIN WITH (FORMAT csv, HEADER TRUE); /* tail */",
+            Some(CopyDirection::FromStdin),
+        ),
+        // Malformed and non-COPY controls:
+        ("COPY", None),
+        ("COPY t", None),
+        ("COPY t FROM", None),
+        ("COPY t TO", None),
+        ("COPY t FROM STDOUT", None),
+        ("COPY t TO STDIN", None),
+        ("COPY t FROM '/tmp/x'", None),
+        ("COPY t TO 'STDOUT'", None),
+        ("COPY t FROM 'x' WITH (DELIMITER ' FROM STDIN')", None),
+        ("COPY t (a, b FROM STDIN", None),
+        ("COPY t (a,) FROM STDIN", None),
+        ("COPY t (a b) FROM STDIN", None),
+        ("COPY a.b.c FROM STDIN", None),
+        ("COPY a. FROM STDIN", None),
+        ("COPY .a FROM STDIN", None),
+        ("COPY (SELECT 1) TO STDOUT", None),
+        ("COPY t FROM STDIN garbage", None),
+        ("COPY t FROM STDIN; SELECT 1", None),
+        ("COPY t FROM STDIN WITH (FORMAT csv); SELECT 1", None),
+        ("COPY t FROM STDIN WITH (unclosed", None),
+        ("COPY t FROM STDIN WITH (FORMAT csv) extra", None),
+        ("COPY t /* unclosed", None),
+        ("COPY \"unterminated FROM STDIN", None),
+        ("COPY t FROM STDIN WITH (DELIMITER E'\\'", None),
+        ("COPY t FROM STDIN WITH (DELIMITER $$ FROM STDIN", None),
+        ("SELECT 'COPY t FROM STDIN'", None),
+        ("SELECT \"COPY t TO STDOUT\"", None),
+        ("/* COPY t FROM STDIN */ SELECT 1", None),
+        ("COPY_TABLE t FROM STDIN", None),
+        ("EXPLAIN COPY t TO STDOUT", None),
+    ];
+    let mismatches: Vec<String> = copy_cases
+        .iter()
+        .filter_map(|&(sql, want)| {
+            let got = classify_copy(sql);
+            (got != want).then(|| format!("{sql:?}: got {got:?}, want {want:?}"))
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "classify_copy mismatches:\n{}",
+        mismatches.join("\n")
+    );
+
+    let mut copy_wire = CopyWireClient::connect_tls_iam(
+        pg_addr,
+        &stack.ca_pem,
+        &stack.edge_cert_pem,
+        &stack.edge_key_pem,
+        "iam_user",
+        "postgres",
+        &akia_tok,
+    )
+    .await;
+    copy_wire
+        .expect_no_copy(false, "CREATE TABLE \"x FROM STDIN\" (id INT, label TEXT)")
+        .await;
+    for (extended, mode) in [(false, "simple"), (true, "portal")] {
+        let import_sql = format!(
+            "COPY \"x FROM STDIN\" (id, label) FROM  STDIN{}",
+            if extended { ";" } else { "" }
+        );
+        let payload: &[u8] = if extended {
+            b"2\tbeta\n"
+        } else {
+            b"1\talpha\n"
+        };
+        let import_tags = copy_wire.copy_in(extended, &import_sql, payload).await;
+        assert_eq!(import_tags, vec!["COPY 1".to_owned()], "{mode} import tag");
+        let want_rows = if extended { "2" } else { "1" };
+        let want_payload = if extended {
+            "1\talpha\n2\tbeta\n"
+        } else {
+            "1\talpha\n"
+        };
+        for export_sql in [
+            "COPY \"x FROM STDIN\" (id, label) TO STDOUT",
+            "COPY \"x FROM STDIN\" (id, label) TO\nSTDOUT",
+            "/* FROM STDIN */ COPY \"x FROM STDIN\" /* c */ (id, label) TO -- FROM STDIN\nSTDOUT",
+        ] {
+            let (out, tags) = copy_wire.copy_out(extended, export_sql).await;
+            assert_eq!(
+                (tags, String::from_utf8(out).unwrap()),
+                (vec![format!("COPY {want_rows}")], want_payload.to_owned()),
+                "{mode} export for {export_sql:?}"
+            );
+        }
+        let (csv_out, csv_tags) = copy_wire
+            .copy_out(
+                extended,
+                "COPY \"x FROM STDIN\" (id, label) TO STDOUT WITH (FORMAT csv, HEADER TRUE)",
+            )
+            .await;
+        assert_eq!(
+            (csv_tags, String::from_utf8(csv_out).unwrap()),
+            (
+                vec![format!("COPY {want_rows}")],
+                format!("id,label\n{}", want_payload.replace('\t', ","))
+            ),
+            "{mode} csv export"
+        );
+        // Backend validation error must still route through copy_out, not execute_statement.
+        let (err_code, err_msg, _) = copy_wire
+            .expect_no_copy(
+                extended,
+                "COPY \"x FROM STDIN\" TO STDOUT WITH (FORMAT bogus)",
+            )
+            .await;
+        assert_eq!(err_code.as_deref(), Some("0A000"), "{mode}: {err_msg:?}");
+        assert!(
+            err_msg
+                .as_deref()
+                .is_some_and(|m| m.contains("unsupported COPY format 'bogus'")),
+            "{mode}: {err_msg:?}"
+        );
+        // Malformed and non-COPY controls must never initiate CopyInResponse or CopyOutResponse.
+        for (bad_sql, want_code, want_rows) in [
+            ("COPY \"x FROM STDIN\" FROM STDOUT", Some("42601"), 0),
+            ("COPY \"x FROM STDIN\" FROM STDIN garbage", Some("42601"), 0),
+            ("SELECT 'COPY t FROM STDIN'", None, 1),
+        ] {
+            let (code, _, rows) = copy_wire.expect_no_copy(extended, bad_sql).await;
+            assert_eq!(
+                (code.as_deref(), rows),
+                (want_code, want_rows),
+                "{mode}: {bad_sql:?}"
+            );
+        }
+        if extended {
+            // Simple query splits on `;` before dispatch, whereas extended portal executes raw SQL.
+            let (code, _, rows) = copy_wire
+                .expect_no_copy(true, "COPY \"x FROM STDIN\" FROM STDIN; SELECT 1")
+                .await;
+            assert_eq!((code.as_deref(), rows), (Some("42601"), 0));
+        }
+        let (follow_err, _, follow_rows) = copy_wire
+            .expect_no_copy(
+                extended,
+                "SELECT id, label FROM \"x FROM STDIN\" ORDER BY id ASC",
+            )
+            .await;
+        assert_eq!(follow_err, None, "{mode} follow-up query");
+        assert_eq!(follow_rows, want_rows.parse::<usize>().unwrap());
+    }
+    copy_wire.terminate().await;
+
     // Unqualified REFERENCES resolve against active pgwire search_path.
     for sql in [
         "CREATE SCHEMA tenant",
@@ -871,4 +1130,249 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
     stack.shutdown().await;
+}
+
+const COPY_WIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct CopyWireClient {
+    stream: TlsStream<TcpStream>,
+}
+
+impl CopyWireClient {
+    async fn connect_tls_iam(
+        addr: SocketAddr,
+        ca_pem: &[u8],
+        client_cert_pem: &[u8],
+        client_key_pem: &[u8],
+        user: &str,
+        database: &str,
+        token: &str,
+    ) -> Self {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let mut ssl_req = BytesMut::with_capacity(8);
+        ssl_req.put_i32(8);
+        ssl_req.put_i32(80_877_103);
+        tcp.write_all(&ssl_req).await.unwrap();
+        let mut reply = [0u8; 1];
+        tcp.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[0], b'S');
+
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(ca_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let certs = pki::tls::parse_cert_chain(client_cert_pem).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(client_key_pem).unwrap();
+        let cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(certs, key)
+            .unwrap();
+        let stream = TlsConnector::from(Arc::new(cfg))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let mut client = Self { stream };
+
+        let mut startup = BytesMut::new();
+        startup.put_i32(0);
+        startup.put_i32(196_608);
+        for (k, v) in [("user", user), ("database", database)] {
+            startup.put_slice(k.as_bytes());
+            startup.put_u8(0);
+            startup.put_slice(v.as_bytes());
+            startup.put_u8(0);
+        }
+        startup.put_u8(0);
+        let len = startup.len() as i32;
+        startup[0..4].copy_from_slice(&len.to_be_bytes());
+        client.stream.write_all(&startup).await.unwrap();
+        client.stream.flush().await.unwrap();
+
+        loop {
+            let (tag, body) = client.read_frame().await;
+            match tag {
+                b'R' => {
+                    let kind = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                    if kind == 3 {
+                        let mut pw = token.as_bytes().to_vec();
+                        pw.push(0);
+                        client.write_frame(b'p', &pw).await;
+                    } else if kind != 0 {
+                        panic!("unexpected auth kind {kind}");
+                    }
+                }
+                b'S' | b'K' => {}
+                b'Z' => return client,
+                other => panic!("unexpected startup frame 0x{other:02x}"),
+            }
+        }
+    }
+
+    async fn send_sql(&mut self, extended: bool, sql: &str, flush_only: bool) {
+        if !extended {
+            let mut q = sql.as_bytes().to_vec();
+            q.push(0);
+            self.write_frame(b'Q', &q).await;
+            return;
+        }
+        let mut parse = BytesMut::new();
+        parse.put_slice(b"copy_s\0");
+        parse.put_slice(sql.as_bytes());
+        parse.put_u8(0);
+        parse.put_i16(0);
+        self.write_frame(b'P', &parse).await;
+
+        let mut bind = BytesMut::new();
+        bind.put_slice(b"copy_p\0copy_s\0");
+        bind.put_i16(0);
+        bind.put_i16(0);
+        bind.put_i16(0);
+        self.write_frame(b'B', &bind).await;
+
+        self.write_frame(b'D', b"Pcopy_p\0").await;
+
+        let mut exec = BytesMut::new();
+        exec.put_slice(b"copy_p\0");
+        exec.put_i32(0);
+        self.write_frame(b'E', &exec).await;
+
+        if flush_only {
+            self.write_frame(b'H', &[]).await;
+        } else {
+            self.write_frame(b'C', b"Scopy_s\0").await;
+            self.write_frame(b'S', &[]).await;
+        }
+    }
+
+    async fn copy_in(&mut self, extended: bool, sql: &str, payload: &[u8]) -> Vec<String> {
+        self.send_sql(extended, sql, extended).await;
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'G' => break,
+                b'1' | b'2' | b'3' | b'n' => {}
+                b'E' => panic!("unexpected error before CopyInResponse for {sql:?}: {body:?}"),
+                other => panic!("expected CopyInResponse for {sql:?}, got 0x{other:02x}"),
+            }
+        }
+        self.write_frame(b'd', payload).await;
+        self.write_frame(b'c', &[]).await;
+        if extended {
+            self.write_frame(b'C', b"Scopy_s\0").await;
+            self.write_frame(b'S', &[]).await;
+        }
+        let mut tags = Vec::new();
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'C' => tags.push(
+                    std::str::from_utf8(&body[..body.len() - 1])
+                        .unwrap()
+                        .to_owned(),
+                ),
+                b'Z' => return tags,
+                b'3' => {}
+                b'E' => panic!("unexpected error during COPY IN for {sql:?}: {body:?}"),
+                other => panic!("unexpected COPY IN frame 0x{other:02x} for {sql:?}"),
+            }
+        }
+    }
+
+    async fn copy_out(&mut self, extended: bool, sql: &str) -> (Vec<u8>, Vec<String>) {
+        self.send_sql(extended, sql, false).await;
+        let mut saw_copy_out = false;
+        let mut out = Vec::new();
+        let mut tags = Vec::new();
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'G' => panic!("false CopyInResponse emitted for export {sql:?}"),
+                b'H' => saw_copy_out = true,
+                b'd' => out.extend_from_slice(&body),
+                b'c' => {}
+                b'C' => tags.push(
+                    std::str::from_utf8(&body[..body.len() - 1])
+                        .unwrap()
+                        .to_owned(),
+                ),
+                b'1' | b'2' | b'3' | b'n' => {}
+                b'Z' => {
+                    assert!(saw_copy_out, "missing CopyOutResponse for {sql:?}");
+                    return (out, tags);
+                }
+                b'E' => panic!("unexpected error during COPY OUT for {sql:?}: {body:?}"),
+                other => panic!("unexpected COPY OUT frame 0x{other:02x} for {sql:?}"),
+            }
+        }
+    }
+
+    async fn expect_no_copy(
+        &mut self,
+        extended: bool,
+        sql: &str,
+    ) -> (Option<String>, Option<String>, usize) {
+        self.send_sql(extended, sql, false).await;
+        let mut err_code = None;
+        let mut err_msg = None;
+        let mut rows = 0usize;
+        loop {
+            let (tag, body) = self.read_frame().await;
+            match tag {
+                b'G' | b'H' => panic!("unexpected COPY handshake 0x{tag:02x} for {sql:?}"),
+                b'D' => rows += 1,
+                b'E' => {
+                    let mut pos = 0;
+                    while pos < body.len() && body[pos] != 0 {
+                        let kind = body[pos];
+                        pos += 1;
+                        let nul = body[pos..].iter().position(|&b| b == 0).unwrap();
+                        let val = std::str::from_utf8(&body[pos..pos + nul]).unwrap();
+                        pos += nul + 1;
+                        if kind == b'C' {
+                            err_code = Some(val.to_owned());
+                        } else if kind == b'M' {
+                            err_msg = Some(val.to_owned());
+                        }
+                    }
+                }
+                b'Z' => return (err_code, err_msg, rows),
+                _ => {}
+            }
+        }
+    }
+
+    async fn terminate(mut self) {
+        self.write_frame(b'X', &[]).await;
+    }
+
+    async fn write_frame(&mut self, tag: u8, payload: &[u8]) {
+        let mut frame = BytesMut::with_capacity(5 + payload.len());
+        frame.put_u8(tag);
+        frame.put_i32((4 + payload.len()) as i32);
+        frame.put_slice(payload);
+        timeout(COPY_WIRE_TIMEOUT, self.stream.write_all(&frame))
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(COPY_WIRE_TIMEOUT, self.stream.flush())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn read_frame(&mut self) -> (u8, Vec<u8>) {
+        timeout(COPY_WIRE_TIMEOUT, async {
+            let tag = self.stream.read_u8().await.unwrap();
+            let len = self.stream.read_i32().await.unwrap() as usize;
+            let mut body = vec![0u8; len - 4];
+            if !body.is_empty() {
+                self.stream.read_exact(&mut body).await.unwrap();
+            }
+            (tag, body)
+        })
+        .await
+        .expect("timed out waiting for pgwire frame")
+    }
 }

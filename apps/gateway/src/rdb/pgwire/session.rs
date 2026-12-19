@@ -311,10 +311,7 @@ impl PgSession {
     ) -> RdbResult<()> {
         self.check_failed_tx_gate(sql)?;
         if let Some(dir) = classify_copy(sql) {
-            return match dir {
-                CopyDirection::FromStdin => self.handle_copy_in(stream, sql).await,
-                CopyDirection::ToStdout => self.handle_copy_out(sql).await,
-            };
+            return self.dispatch_copy(stream, sql, dir).await;
         }
         let res = self.execute_and_update_session(sql, params).await?;
         self.emit_query_result(stream, &res, result_formats, 0, None, false)
@@ -392,6 +389,18 @@ impl PgSession {
         }
         self.out.check_overflow()?;
         Ok((end, suspended))
+    }
+
+    async fn dispatch_copy<S: AsyncRead + AsyncWrite + Unpin>(
+        &mut self,
+        stream: &mut S,
+        sql: &str,
+        dir: CopyDirection,
+    ) -> RdbResult<()> {
+        match dir {
+            CopyDirection::FromStdin => self.handle_copy_in(stream, sql).await,
+            CopyDirection::ToStdout => self.handle_copy_out(sql).await,
+        }
     }
 
     async fn handle_copy_in<S: AsyncRead + AsyncWrite + Unpin>(
@@ -508,10 +517,7 @@ impl PgSession {
             Some(r) => (r, true),
             None => {
                 if let Some(dir) = classify_copy(&portal.sql) {
-                    return match dir {
-                        CopyDirection::FromStdin => self.handle_copy_in(stream, &portal.sql).await,
-                        CopyDirection::ToStdout => self.handle_copy_out(&portal.sql).await,
-                    };
+                    return self.dispatch_copy(stream, &portal.sql, dir).await;
                 }
                 let r = self
                     .execute_and_update_session(&portal.sql, &portal.params)
