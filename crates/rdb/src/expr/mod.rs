@@ -77,6 +77,8 @@ pub struct EvalContext<'a> {
 pub(crate) type AggEvalFn<'a> =
     dyn FnMut(&AggCall, &mut EvalContext<'_>) -> RdbResult<RdbValue> + 'a;
 
+pub(crate) type BoundExprFn<'a> = dyn Fn(&Expr) -> Option<RdbValue> + 'a;
+
 /// Evaluate `expr` against `row` and `ctx`.
 pub fn eval_expr(expr: &Expr, row: &EvalRow<'_>, ctx: &mut EvalContext<'_>) -> RdbResult<RdbValue> {
     eval_expr_joined(expr, row.columns, row.values, &[], ctx)
@@ -95,16 +97,19 @@ pub(crate) fn eval_expr_joined(
         left,
         right,
         ctx,
+        resolve_bound: None,
         agg: None,
     }
     .eval(expr)
 }
 
-/// Evaluate `expr` using scalar semantics while resolving aggregate calls via `eval_agg`.
+/// Evaluate `expr` using scalar semantics while resolving aggregate calls via `eval_agg`
+/// and optional prebound subtrees via `resolve_bound`.
 pub(crate) fn eval_expr_with_agg(
     expr: &Expr,
     row: &EvalRow<'_>,
     ctx: &mut EvalContext<'_>,
+    resolve_bound: Option<&BoundExprFn<'_>>,
     eval_agg: &mut AggEvalFn<'_>,
 ) -> RdbResult<RdbValue> {
     Evaluator {
@@ -112,21 +117,26 @@ pub(crate) fn eval_expr_with_agg(
         left: row.values,
         right: &[],
         ctx,
+        resolve_bound,
         agg: Some(eval_agg),
     }
     .eval(expr)
 }
 
-struct Evaluator<'a, 'ctx, 'agg> {
+struct Evaluator<'a, 'ctx, 'agg, 'bound> {
     columns: &'a [(Option<String>, String)],
     left: &'a [RdbValue],
     right: &'a [RdbValue],
     ctx: &'a mut EvalContext<'ctx>,
+    resolve_bound: Option<&'a BoundExprFn<'bound>>,
     agg: Option<&'a mut AggEvalFn<'agg>>,
 }
 
-impl Evaluator<'_, '_, '_> {
+impl Evaluator<'_, '_, '_, '_> {
     fn eval(&mut self, expr: &Expr) -> RdbResult<RdbValue> {
+        if let Some(val) = self.resolve_bound.and_then(|f| f(expr)) {
+            return Ok(val);
+        }
         match expr {
             Expr::Literal(v) => Ok(v.clone()),
             Expr::Param(idx) => self
