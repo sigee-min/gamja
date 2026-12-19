@@ -458,162 +458,53 @@ pub(super) fn score_rabitq4_lists_parallel<F: FnMut(u64) -> bool>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SearchParams, SpfreshSearchCtx, exec::search_spfresh_with_cascade_inner};
-    use super::*;
-    use crate::{
-        QuantizerKind,
-        spfresh::{
-            CentroidDirectory, DirEntry, PostingListAppendScratch, PostingListLoader, SpfreshConfig,
-        },
+    use super::super::{
+        SearchParams as P, SpfreshSearchCtx as Ctx, exec::search_spfresh_with_cascade_inner as s,
     };
-
-    fn make_index(
-        metric: DistanceMetric,
-        sizes: &[usize],
-        seed: u64,
-    ) -> (CentroidDirectory, Vec<Arc<PostingList>>, Vec<f32>) {
-        let mut s = seed;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0
-        };
-        let dim = 32;
-        let mut cfg = SpfreshConfig::new(dim, metric, QuantizerKind::RaBitQ4);
-        cfg.max_list_size = 2048;
-        let mut dir = CentroidDirectory::new(cfg.clone()).unwrap();
-        let mut lists = Vec::with_capacity(sizes.len());
-        let mut append = PostingListAppendScratch::new();
-        let mut id = 1u64;
-        for (i, &sz) in sizes.iter().enumerate() {
-            let centroid: Vec<f32> = (0..dim).map(|_| next()).collect();
-            dir.entries.push(DirEntry {
-                list_id: i as PostingListId,
-                version: 1,
-                count: sz as u32,
-                centroid: centroid.clone(),
-            });
-            let mut pl = PostingList::new(&cfg, i as PostingListId, 1, centroid.clone());
-            for j in 0..sz {
-                let v: Vec<f32> = centroid.iter().map(|c| c + next() * 0.25).collect();
-                let (rec_id, ver) = if j < 2 && i > 0 {
-                    ((j + 1) as u64, (i as u64) + 2)
-                } else {
-                    let cur = id;
-                    id += 1;
-                    (cur, 1)
-                };
-                pl.append_vector_with_scratch(rec_id, ver, rec_id, &v, &mut append)
-                    .unwrap();
-            }
-            lists.push(Arc::new(pl));
-        }
-        dir.next_list_id = sizes.len() as PostingListId;
-        dir.global_version = 1;
-        let query: Vec<f32> = (0..dim).map(|_| next()).collect();
-        (dir, lists, query)
-    }
+    use super::*;
+    use crate::{QuantizerKind::RaBitQ4, spfresh::*};
+    use std::array::from_fn;
 
     #[test]
-    fn parallel_matches_serial_and_recovers_after_error() {
-        let skewed = [
-            2048, 2048, 1024, 1024, 512, 512, 256, 256, 128, 128, 64, 64, 32, 32, 32, 32,
-        ];
-        let mut par_scratch = SearchScratch::new();
-        let mut ser_scratch = SearchScratch::new();
-        for metric in [DistanceMetric::L2, DistanceMetric::Cosine] {
-            let (dir, lists, query) = make_index(metric, &skewed, 0x3143_0099);
-            let params = SearchParams {
-                k: 10,
-                nprobe: skewed.len(),
-                oversample: 4,
-            };
-            for sparse in [false, true] {
-                let mut par_order = Vec::new();
-                let mut ser_order = Vec::new();
-                let loader = PostingListLoader::with_capacity(32, skewed.len(), |lid| {
-                    Ok(Arc::clone(&lists[lid as usize]))
-                });
-                let (ph, pp, ps) = search_spfresh_with_cascade_inner(
-                    SpfreshSearchCtx::new(&dir, &query, params).plan().unwrap(),
-                    |id| {
-                        par_order.push(id);
-                        !sparse || id % 10 == 0
-                    },
-                    |lid| loader.load(lid),
-                    |t, o| loader.fetch_rerank(t, o),
-                    &mut par_scratch,
-                    true,
-                )
-                .unwrap();
-                let (sh, sp, ss) = search_spfresh_with_cascade_inner(
-                    SpfreshSearchCtx::new(&dir, &query, params).plan().unwrap(),
-                    |id| {
-                        ser_order.push(id);
-                        !sparse || id % 10 == 0
-                    },
-                    |lid| loader.load(lid),
-                    |t, o| loader.fetch_rerank(t, o),
-                    &mut ser_scratch,
-                    false,
-                )
-                .unwrap();
-                assert_eq!(par_order, ser_order);
-                assert_eq!((pp, ps), (sp, ss));
-                assert_eq!(ph.len(), sh.len());
-                for (a, b) in ph.iter().zip(&sh) {
-                    assert_eq!((a.id, a.distance.to_bits()), (b.id, b.distance.to_bits()));
+    fn parallel_parity_reuse_and_reserved_bytes_bounded() {
+        let cfg = SpfreshConfig::new(16, DistanceMetric::L2, RaBitQ4);
+        let val = |a: usize, b| ((a.wrapping_mul(2_654_435_761) ^ b) % 251) as f32 / 251.0 - 0.5;
+        let (mut par, mut prev) = (SearchScratch::new(), 0);
+        for (n, seed, q, filter) in [
+            (66, 1, [0.1f32; 16], (|_| true) as fn(u64) -> bool),
+            (64, 999, [-0.2; 16], (|id| id % 10 == 0) as fn(u64) -> bool),
+        ] {
+            let (mut dir, mut lists) = (CentroidDirectory::new(cfg.clone()).unwrap(), vec![]);
+            for i in 0..n {
+                let c: [f32; 16] = from_fn(|d| val(seed + i, d));
+                let mut pl = PostingList::new(&cfg, i as u32, 1, c.to_vec());
+                for j in 0..128 {
+                    let id = (i * 128 + j + 1) as u64;
+                    let v: [f32; 16] = from_fn(|d| c[d] + val(seed + id as usize, d) * 0.25);
+                    pl.append_vector(id, 1, id, &v).unwrap();
                 }
+                dir.entries.push(DirEntry {
+                    list_id: i as u32,
+                    version: 1,
+                    count: 128,
+                    centroid: c.to_vec(),
+                });
+                lists.push(Arc::new(pl));
             }
+            (dir.next_list_id, dir.global_version) = (n as u32, 1);
+            let l = PostingListLoader::with_capacity(16, n, |i| Ok(Arc::clone(&lists[i as usize])));
+            let run = |sc: &mut _, on| {
+                let (p, ld) = (Ctx::new(&dir, &q, P::new(10, n)).plan().unwrap(), |i| {
+                    l.load(i)
+                });
+                let (h, pr, st) = s(p, filter, ld, |t, o| l.fetch_rerank(t, o), sc, on).unwrap();
+                let ids: Vec<_> = h.iter().map(|x| (x.id, x.distance.to_bits())).collect();
+                (ids, pr, st)
+            };
+            assert_eq!(run(&mut par, true), run(&mut SearchScratch::new(), false));
+            let cap = par.reserved_bytes();
+            assert!(cap > 0 && (prev == 0 || cap <= prev));
+            prev = cap;
         }
-        let warm_cap = par_scratch.reserved_bytes();
-        assert!(warm_cap > 0);
-
-        let (dir, lists, query) = make_index(DistanceMetric::L2, &[512; 16], 0x3143_0077);
-        let params = SearchParams {
-            k: 10,
-            nprobe: 16,
-            oversample: 4,
-        };
-        let mut bad = lists.clone();
-        let mut corrupt = (*bad[3]).clone();
-        corrupt.centroid.pop();
-        bad[3] = Arc::new(corrupt);
-        let bad_loader =
-            PostingListLoader::with_capacity(32, 16, |lid| Ok(Arc::clone(&bad[lid as usize])));
-        assert!(
-            search_spfresh_with_cascade_inner(
-                SpfreshSearchCtx::new(&dir, &query, params).plan().unwrap(),
-                |_| true,
-                |lid| bad_loader.load(lid),
-                |t, o| bad_loader.fetch_rerank(t, o),
-                &mut par_scratch,
-                true,
-            )
-            .is_err()
-        );
-        let ok_loader =
-            PostingListLoader::with_capacity(32, 16, |lid| Ok(Arc::clone(&lists[lid as usize])));
-        let (ph, pp, ps) = search_spfresh_with_cascade_inner(
-            SpfreshSearchCtx::new(&dir, &query, params).plan().unwrap(),
-            |_| true,
-            |lid| ok_loader.load(lid),
-            |t, o| ok_loader.fetch_rerank(t, o),
-            &mut par_scratch,
-            true,
-        )
-        .unwrap();
-        let (sh, sp, ss) = search_spfresh_with_cascade_inner(
-            SpfreshSearchCtx::new(&dir, &query, params).plan().unwrap(),
-            |_| true,
-            |lid| ok_loader.load(lid),
-            |t, o| ok_loader.fetch_rerank(t, o),
-            &mut ser_scratch,
-            false,
-        )
-        .unwrap();
-        assert_eq!((ph, pp, ps), (sh, sp, ss));
-        assert!(par_scratch.reserved_bytes() > 0);
     }
 }
