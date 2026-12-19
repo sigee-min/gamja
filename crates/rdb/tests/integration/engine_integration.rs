@@ -7434,3 +7434,66 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
         RdbErrorCode::UndefinedTable
     );
 }
+
+#[tokio::test]
+async fn like_and_ilike_treat_pattern_percent_as_wildcard_with_literal_percent_input() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    let mut failures = Vec::new();
+    for (sql, expected) in [
+        // Core bug: leading literal '%' in input with wildcard '%' in pattern.
+        ("SELECT '%abc' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT 'abc' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT '%' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT '%abc' LIKE '%abc'", RdbValue::Bool(true)),
+        // Case-insensitive suffix requiring backtracking past literal '%' and partial matches.
+        ("SELECT '%xAbC' ILIKE '%abc'", RdbValue::Bool(true)),
+        ("SELECT '%a%xy%XyZ' ILIKE '%XYZ'", RdbValue::Bool(true)),
+        // Repeated '%'.
+        ("SELECT '%%%' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT 'a%b' LIKE 'a%%b'", RdbValue::Bool(true)),
+        ("SELECT '%%xabc' LIKE '%%abc'", RdbValue::Bool(true)),
+        ("SELECT '%a%' LIKE '%%%a%'", RdbValue::Bool(true)),
+        ("SELECT 'a' LIKE 'a%%'", RdbValue::Bool(true)),
+        // Empty text.
+        ("SELECT '' LIKE ''", RdbValue::Bool(true)),
+        ("SELECT '' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT '' ILIKE '%%%'", RdbValue::Bool(true)),
+        ("SELECT '' LIKE '_'", RdbValue::Bool(false)),
+        ("SELECT '' LIKE '%%%_%'", RdbValue::Bool(false)),
+        // '_' single-character wildcard.
+        ("SELECT '%' LIKE '_'", RdbValue::Bool(true)),
+        ("SELECT '%a' LIKE '_a'", RdbValue::Bool(true)),
+        ("SELECT '%a' LIKE '_'", RdbValue::Bool(false)),
+        ("SELECT '%' LIKE '__'", RdbValue::Bool(false)),
+        ("SELECT '%%' LIKE '%_%'", RdbValue::Bool(true)),
+        ("SELECT '%%xy' LIKE '%_y'", RdbValue::Bool(true)),
+        // Unicode matching and case folding.
+        ("SELECT '%한글%αβ' LIKE '%글%α%'", RdbValue::Bool(true)),
+        ("SELECT '%cafÉ%' ILIKE '%é%'", RdbValue::Bool(true)),
+        ("SELECT '%😀%' LIKE '%😀_'", RdbValue::Bool(true)),
+        ("SELECT '%한글' LIKE '%%글'", RdbValue::Bool(true)),
+        ("SELECT '%한글' LIKE '_글'", RdbValue::Bool(false)),
+        // Negative matches.
+        ("SELECT '%abc' LIKE '%abd'", RdbValue::Bool(false)),
+        ("SELECT '%abc' LIKE 'a%'", RdbValue::Bool(false)),
+        ("SELECT '%abc' LIKE 'abc'", RdbValue::Bool(false)),
+        ("SELECT '%abc' ILIKE '%XYZ'", RdbValue::Bool(false)),
+        // NULL propagation.
+        ("SELECT NULL LIKE '%'", Null),
+        ("SELECT '%abc' LIKE NULL", Null),
+        ("SELECT NULL ILIKE '%'", Null),
+        ("SELECT '%abc' ILIKE NULL", Null),
+    ] {
+        let got = h.exec(&s, sql).await.rows[0].values[0].clone();
+        if got != expected {
+            failures.push(format!("{sql}: got {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "LIKE/ILIKE mismatches:\n{}",
+        failures.join("\n")
+    );
+}
