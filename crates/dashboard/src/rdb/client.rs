@@ -328,16 +328,15 @@ impl RdsDataApiTransport for HttpRdsDataApiClient {
 }
 
 fn map_transport_error(e: HttpClientError) -> DataSourceError {
-    if e.to_string().to_ascii_lowercase().contains("timeout") {
-        DataSourceError::Timeout {
+    match e {
+        HttpClientError::Timeout => DataSourceError::Timeout {
             message: format!("Data API request timed out: {e}"),
             request_id: None,
-        }
-    } else {
-        DataSourceError::Backend {
-            message: format!("Data API transport error: {e}"),
+        },
+        other => DataSourceError::Backend {
+            message: format!("Data API transport error: {other}"),
             request_id: None,
-        }
+        },
     }
 }
 
@@ -423,6 +422,36 @@ mod tests {
 
     type WireResp = (u16, Option<&'static str>, String, bool);
 
+    fn read_http_req(sock: &mut std::net::TcpStream) -> (String, String) {
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 2048]);
+        let end = loop {
+            let n = sock.read(&mut tmp).expect("read");
+            assert!(n > 0, "eof");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let cl = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        while buf.len() < end + cl {
+            let n = sock.read(&mut tmp).expect("read body");
+            assert!(n > 0, "eof");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        (
+            head,
+            String::from_utf8_lossy(&buf[end..end + cl]).into_owned(),
+        )
+    }
+
     fn spawn_http(
         resps: Vec<WireResp>,
     ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
@@ -433,30 +462,7 @@ mod tests {
                 .into_iter()
                 .map(|(status, err_type, body, exec_hdrs)| {
                     let (mut sock, _) = listener.accept().expect("accept");
-                    let (mut buf, mut tmp) = (Vec::new(), [0u8; 2048]);
-                    let end = loop {
-                        let n = sock.read(&mut tmp).expect("read");
-                        assert!(n > 0, "eof");
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break i + 4;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-                    let cl = head
-                        .lines()
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())?
-                        })
-                        .unwrap_or(0);
-                    while buf.len() < end + cl {
-                        let n = sock.read(&mut tmp).expect("read body");
-                        assert!(n > 0, "eof");
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let req_body = String::from_utf8_lossy(&buf[end..end + cl]).into_owned();
+                    let (head, req_body) = read_http_req(&mut sock);
                     let mut raw = format!(
                         "HTTP/1.1 {status} T\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
                         body.len()
@@ -522,24 +528,85 @@ mod tests {
             assert_eq!(parse_sqlstate_prefix(msg), want, "{msg}");
         }
 
-        // Transport errors preserve main's Display substring("timeout") mapping.
-        for (err, want) in [
-            (E::Timeout, db),
-            (E::InvalidRequest("bad".into()), db),
-            (E::InvalidRequest("timeout".into()), to),
-            (E::InvalidUrl("bad"), db),
-            (E::InvalidUrl("timeout"), to),
-            (E::Tls("handshake".into()), db),
-            (E::Tls("timeout".into()), to),
-            (E::Untrusted("cert".into()), db),
-            (E::Untrusted("timeout".into()), to),
-            (E::Connect("refused".into()), db),
-            (E::Connect("timeout".into()), to),
-            (E::BodyTooLarge(10), db),
-            (E::Transport("reset".into()), db),
-            (E::Transport("timeout".into()), to),
+        // Transport errors classify strictly by HttpClientError variant (only Timeout maps to Timeout).
+        for (err, want_code, want_status, want_prefix) in [
+            (E::Timeout, to, 408, "Data API request timed out: "),
+            (
+                E::InvalidRequest("bad".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::InvalidRequest("timeout".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (E::InvalidUrl("bad"), db, 502, "Data API transport error: "),
+            (
+                E::InvalidUrl("timeout"),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::Tls("handshake".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::Tls("timeout".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::Untrusted("cert".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::Untrusted("timeout".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::Connect("refused".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::Connect("timeout".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (E::BodyTooLarge(10), db, 502, "Data API transport error: "),
+            (
+                E::Transport("reset".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
+            (
+                E::Transport("timeout".into()),
+                db,
+                502,
+                "Data API transport error: ",
+            ),
         ] {
-            assert_eq!(map_transport_error(err.clone()).code(), want, "{err:?}");
+            let mapped = map_transport_error(err.clone());
+            assert_eq!(
+                (mapped.code(), mapped.http_status(), mapped.request_id()),
+                (want_code, want_status, None),
+                "{err:?}"
+            );
+            assert_eq!(mapped.to_string(), format!("{want_prefix}{err}"), "{err:?}");
         }
 
         // Canonical payload shape round trips & omission/default semantics.
@@ -642,5 +709,132 @@ mod tests {
         assert!(head_l.contains("x-gamja-result-max-bytes: 1024"));
         let batch_json: J = serde_json::from_str(&captured[1].1).expect("batch");
         assert!(batch_json.get("parameterSets").is_none());
+    }
+
+    #[tokio::test]
+    async fn data_api_loopback_timeout_and_rollback() {
+        use crate::rdb::{RdbBrowser, RdbTarget};
+        use std::sync::{Arc, mpsc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            let mut stalled_holders = Vec::new();
+            let mut rollback_attempts = 0usize;
+            for _ in 0..7 {
+                let (mut sock, _) = listener.accept().expect("accept");
+                let (head, _) = read_http_req(&mut sock);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .expect("path")
+                    .to_owned();
+                paths.push(path.clone());
+                let body = match (paths.len(), path.as_str()) {
+                    // Direct client call stalls; browser SELECT 1 stalls.
+                    (1, "/Execute") | (5, "/Execute") => None,
+                    (_, "/BeginTransaction") => Some(r#"{"transactionId":"tx-1"}"#),
+                    (_, "/Execute") => Some(r#"{"numberOfRecordsUpdated":0}"#),
+                    (_, "/RollbackTransaction") => {
+                        rollback_attempts += 1;
+                        if rollback_attempts == 1 {
+                            None
+                        } else {
+                            Some(r#"{"transactionStatus":"Rollback Complete"}"#)
+                        }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                if let Some(body) = body {
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(raw.as_bytes());
+                } else {
+                    // Keep stalled sockets open until the client finishes, without blocking accept().
+                    stalled_holders.push(sock);
+                }
+            }
+            let _ = done_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(stalled_holders);
+            paths
+        });
+
+        let mut cfg = HttpRdsDataApiConfig::new(format!("http://{addr}"), "us-east-1");
+        cfg.allow_insecure_http = true;
+        cfg.request_timeout = Duration::from_millis(150);
+        let cli = Arc::new(
+            HttpRdsDataApiClient::new(cfg, RdbSigningCredential::new("AK", "SK", None))
+                .expect("client"),
+        );
+        let exec_req = DataApiExecuteRequest {
+            request: serde_json::from_value(serde_json::json!({
+                "resourceArn": "arn:gamja:rdb:us-east-1:ns:cluster:c1",
+                "secretArn": "arn:s",
+                "sql": "SELECT 1"
+            }))
+            .expect("exec req"),
+            result_cap: None,
+        };
+
+        // 1. Direct delayed loopback request hits client timeout (not the outer 5s guard).
+        let err = tokio::time::timeout(Duration::from_secs(5), cli.execute_statement(&exec_req))
+            .await
+            .expect("outer test guard expired before client timeout")
+            .expect_err("delayed execute should time out");
+        assert_eq!(
+            (err.code(), err.http_status(), err.request_id()),
+            ("StatementTimeout", 408, None)
+        );
+        assert_eq!(
+            err.to_string(),
+            "Data API request timed out: HTTP request timed out"
+        );
+
+        // 2. RdbBrowser still rolls back after statement timeout and retries a timed-out rollback.
+        let browser = RdbBrowser::new(
+            cli,
+            RdbTarget {
+                resource_arn: "arn:gamja:rdb:us-east-1:ns:cluster:c1".into(),
+                secret_arn: "arn:s".into(),
+                database: "db".into(),
+                schema: "public".into(),
+            },
+        );
+        let run_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            browser.run_sql_readonly(None, None, "SELECT 1"),
+        )
+        .await
+        .expect("outer test guard expired before browser timeout")
+        .expect_err("stalled SELECT should time out");
+        assert_eq!(
+            (run_err.code(), run_err.http_status(), run_err.request_id()),
+            ("StatementTimeout", 408, None)
+        );
+
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server did not observe all requests");
+        let _ = release_tx.send(());
+        let paths = srv.join().expect("server");
+        assert_eq!(
+            paths,
+            vec![
+                "/Execute",
+                "/BeginTransaction",
+                "/Execute",
+                "/Execute",
+                "/Execute",
+                "/RollbackTransaction",
+                "/RollbackTransaction",
+            ]
+        );
     }
 }
