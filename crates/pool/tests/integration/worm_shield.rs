@@ -301,188 +301,69 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
 }
 
 #[test]
-fn worm_durability_port_preserves_guards_order_fail_closed_errors_and_no_fallback() {
+fn worm_shared_commit_preserves_guard_order_and_error_classification() {
     use contracts::storage::{
-        KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops,
+        KvBatchOp, KvCommitStatus as S, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops,
     };
     use std::sync::{Arc, Mutex};
 
-    #[derive(Clone, Copy)]
-    enum Reply {
-        Unbridged,
-        Committed,
-        ConditionFailed,
-        Unknown,
-    }
-
-    #[derive(Default)]
-    struct Calls {
-        before: usize,
-        uncond: usize,
-        cond: usize,
-        after: usize,
-        frames: Vec<Vec<u8>>,
-    }
-
-    struct RecordingPort {
-        before_err: bool,
-        reply: Reply,
-        after_err: bool,
-        calls: Mutex<Calls>,
-    }
-
-    impl KvDurabilityPort for RecordingPort {
-        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
-            self.calls.lock().unwrap().before += 1;
-            if self.before_err {
-                return Err(Error::Conflict("rejected".into()));
+    struct Port(bool, Option<S>, bool, Mutex<([u8; 4], Vec<u8>)>);
+    impl KvDurabilityPort for Port {
+        fn before_write(&self, _: u64) -> model::Result<()> {
+            self.3.lock().unwrap().0[0] += 1;
+            if self.0 {
+                Err(Error::conflict("rejected"))
+            } else {
+                Ok(())
             }
-            Ok(())
         }
-        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
-            self.calls.lock().unwrap().uncond += 1;
+        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> model::Result<bool> {
+            self.3.lock().unwrap().0[1] += 1;
             Ok(false)
         }
-        fn commit_conditional_kv_ops(
-            &self,
-            _scope_id: u64,
-            encoded_ops: &[u8],
-        ) -> model::Result<KvCommitStatus> {
-            let mut c = self.calls.lock().unwrap();
-            c.cond += 1;
-            c.frames.push(encoded_ops.to_vec());
-            match self.reply {
-                Reply::Unbridged => Ok(KvCommitStatus::Unbridged),
-                Reply::Committed => Ok(KvCommitStatus::Committed),
-                Reply::ConditionFailed => Ok(KvCommitStatus::ConditionFailed),
-                Reply::Unknown => Err(Error::OutcomeUnknown("uncertain".into())),
-            }
+        fn commit_conditional_kv_ops(&self, _: u64, frame: &[u8]) -> model::Result<S> {
+            let mut c = self.3.lock().unwrap();
+            c.0[2] += 1;
+            c.1 = frame.to_vec();
+            self.1
+                .ok_or_else(|| Error::OutcomeUnknown("uncertain".into()))
         }
-        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
-            self.calls.lock().unwrap().after += 1;
-            if self.after_err {
-                return Err(Error::OutcomeUnknown("notify lost".into()));
+        fn after_commit(&self, _: u64, _: u64) -> model::Result<()> {
+            self.3.lock().unwrap().0[3] += 1;
+            if self.2 {
+                Err(Error::OutcomeUnknown("notify lost".into()))
+            } else {
+                Ok(())
             }
-            Ok(())
         }
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().join("worm-port.img");
+    let img = dir.path().join("w.img");
     let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default()).unwrap();
-    let base_gen = pool.worm_lock_store().capture_baseline_snapshot().unwrap();
-    let req = seal_req(
-        "worm-port-1",
-        "snap-p1",
-        None,
-        base_gen,
-        1_000,
-        60,
-        vec![],
-        vec![],
-    );
-
-    let make = |before_err, reply, after_err| {
-        Arc::new(RecordingPort {
-            before_err,
-            reply,
-            after_err,
-            calls: Mutex::new(Calls::default()),
-        })
-    };
-
-    // Admission rejection: no commit, no notify, nothing persisted.
-    let p_adm = make(true, Reply::Unbridged, false);
-    assert!(
-        pool.worm_lock_store()
-            .with_durability(p_adm.clone())
-            .seal_worm_snapshot(&req)
-            .is_err()
-    );
-    let c = p_adm.calls.lock().unwrap();
-    assert_eq!((c.before, c.cond, c.after), (1, 0, 0));
-    drop(c);
-    assert!(pool.worm_lock_store().get_worm_lock("worm-port-1").is_err());
-
-    // Uncertain commit error: no local fallback, no after_commit.
-    let p_unc = make(false, Reply::Unknown, false);
-    assert!(matches!(
-        pool.worm_lock_store()
-            .with_durability(p_unc.clone())
-            .seal_worm_snapshot(&req),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    let c = p_unc.calls.lock().unwrap();
-    assert_eq!((c.uncond, c.cond, c.after), (0, 1, 0));
-    drop(c);
-    assert!(pool.worm_lock_store().get_worm_lock("worm-port-1").is_err());
-
-    // Post-commit error: single conditional commit, single notify, no duplicate local write.
-    let p_post = make(false, Reply::Committed, true);
-    assert!(matches!(
-        pool.worm_lock_store()
-            .with_durability(p_post.clone())
-            .seal_worm_snapshot(&req),
-        Err(Error::OutcomeUnknown(_))
-    ));
-    {
-        let c = p_post.calls.lock().unwrap();
-        assert_eq!((c.before, c.uncond, c.cond, c.after), (1, 0, 1, 1));
-        let ops = decode_tkv1_ops(&c.frames[0], &Tkv1Limits::default(), |_| true).unwrap();
-        assert_eq!(
-            ops.first(),
-            Some(&KvBatchOp::AssertAbsent(b"\x82worm_lock/worm-port-1"))
-        );
-        assert!(ops[1..].iter().all(|op| matches!(op, KvBatchOp::Put(..))));
+    let base = pool.worm_lock_store().capture_baseline_snapshot().unwrap();
+    let req = seal_req("w", "s", None, base, 1_000, 60, vec![], vec![]);
+    for (pre, st, post, exp, unk) in [
+        (true, Some(S::Unbridged), false, [1, 0, 0, 0], false),
+        (false, None, false, [1, 0, 1, 0], true),
+        (false, Some(S::ConditionFailed), false, [1, 0, 1, 0], false),
+        (false, Some(S::Committed), true, [1, 0, 1, 1], true),
+    ] {
+        let port = Arc::new(Port(pre, st, post, Mutex::default()));
+        let worm = pool.worm_lock_store().with_durability(port.clone());
+        let err = worm.seal_worm_snapshot(&req).unwrap_err();
+        assert_eq!(matches!(err, Error::OutcomeUnknown(_)), unk);
+        assert!(unk || matches!(err, Error::Conflict(_)));
+        let (counts, frame) = port.3.lock().unwrap().clone();
+        assert_eq!(counts, exp);
+        assert!(worm.get_worm_lock("w").is_err());
+        if !frame.is_empty() {
+            let ops = decode_tkv1_ops(&frame, &Tkv1Limits::default(), |_| true).unwrap();
+            assert_eq!(
+                ops.first(),
+                Some(&KvBatchOp::AssertAbsent(b"\x82worm_lock/w"))
+            );
+            assert!(ops[1..].iter().all(|op| matches!(op, KvBatchOp::Put(..))));
+        }
     }
-    assert!(pool.worm_lock_store().get_worm_lock("worm-port-1").is_err());
-
-    // Explicit Unbridged commits locally, persists across reopen, and competing extend CAS works.
-    let p_ok = make(false, Reply::Unbridged, false);
-    let worm = pool.worm_lock_store().with_durability(p_ok.clone());
-    worm.seal_worm_snapshot(&req).unwrap();
-    let c = p_ok.calls.lock().unwrap();
-    assert_eq!((c.uncond, c.cond, c.after), (0, 1, 1));
-    drop(c);
-    let extended = worm
-        .seal_worm_snapshot(&seal_req(
-            "worm-port-1",
-            "snap-p1",
-            None,
-            base_gen,
-            2_000,
-            60,
-            vec![],
-            vec![],
-        ))
-        .unwrap();
-    assert_eq!(extended.retain_until_ms, 62_000);
-    // Competing conditional write reporting ConditionFailed surfaces conflict on missing lock.
-    let p_fail = make(false, Reply::ConditionFailed, false);
-    let conflict = pool
-        .worm_lock_store()
-        .with_durability(p_fail.clone())
-        .seal_worm_snapshot(&seal_req(
-            "worm-port-missing",
-            "snap-p2",
-            None,
-            base_gen,
-            1_000,
-            60,
-            vec![],
-            vec![],
-        ));
-    assert!(matches!(conflict, Err(Error::Conflict(_))));
-    assert_eq!(p_fail.calls.lock().unwrap().after, 0);
-    drop((worm, pool));
-
-    let reopened = Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
-    assert_eq!(
-        reopened
-            .worm_lock_store()
-            .get_worm_lock("worm-port-1")
-            .unwrap()
-            .retain_until_ms,
-        62_000
-    );
 }

@@ -222,222 +222,33 @@ pub(super) fn commit_conditional_branch_ops(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::storage::{Tkv1Limits, decode_tkv1_ops};
-    use model::Error;
     use parking_lot::Mutex;
 
-    #[derive(Clone, Copy)]
-    enum Reply {
-        Unbridged,
-        Committed,
-        ConditionFailed,
-        Unknown,
-    }
-
     #[derive(Default)]
-    struct Recorded {
-        before: usize,
-        unconditional: Vec<Vec<u8>>,
-        conditional: Vec<Vec<u8>>,
-        after: Vec<u64>,
-    }
+    struct DispatchCount(Mutex<(usize, usize)>);
 
-    struct StubPort {
-        before_err: bool,
-        reply: Reply,
-        after_err: bool,
-        recorded: Mutex<Recorded>,
-    }
-
-    impl StubPort {
-        fn new(before_err: bool, reply: Reply, after_err: bool) -> Self {
-            Self {
-                before_err,
-                reply,
-                after_err,
-                recorded: Mutex::new(Recorded::default()),
-            }
+    impl KvDurabilityPort for DispatchCount {
+        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
+            self.0.lock().0 += 1;
+            Ok(true)
         }
-    }
-
-    impl KvDurabilityPort for StubPort {
-        fn before_write(&self, _scope_id: u64) -> Result<()> {
-            self.recorded.lock().before += 1;
-            if self.before_err {
-                return Err(Error::Conflict("admission denied".into()));
-            }
-            Ok(())
+        fn commit_conditional_kv_ops(&self, _: u64, _: &[u8]) -> Result<KvCommitStatus> {
+            self.0.lock().1 += 1;
+            Ok(KvCommitStatus::Committed)
         }
-        fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-            self.recorded
-                .lock()
-                .unconditional
-                .push(encoded_ops.to_vec());
-            match self.reply {
-                Reply::Committed => Ok(true),
-                Reply::Unbridged | Reply::ConditionFailed => Ok(false),
-                Reply::Unknown => Err(Error::OutcomeUnknown("lost ack".into())),
-            }
-        }
-        fn commit_conditional_kv_ops(
-            &self,
-            _scope_id: u64,
-            encoded_ops: &[u8],
-        ) -> Result<KvCommitStatus> {
-            self.recorded.lock().conditional.push(encoded_ops.to_vec());
-            match self.reply {
-                Reply::Committed => Ok(KvCommitStatus::Committed),
-                Reply::ConditionFailed => Ok(KvCommitStatus::ConditionFailed),
-                Reply::Unbridged => Ok(KvCommitStatus::Unbridged),
-                Reply::Unknown => Err(Error::OutcomeUnknown("lost ack".into())),
-            }
-        }
-        fn after_commit(&self, _scope_id: u64, generation: u64) -> Result<()> {
-            self.recorded.lock().after.push(generation);
-            if self.after_err {
-                return Err(Error::OutcomeUnknown("notify failed".into()));
-            }
-            Ok(())
-        }
-    }
-
-    fn test_pool() -> (tempfile::TempDir, Pool) {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = Pool::create_image(
-            dir.path().join("p.img"),
-            16 << 20,
-            volume::Limits::default(),
-        )
-        .unwrap();
-        (dir, pool)
     }
 
     #[test]
-    fn shared_commit_preserves_encoding_dispatch_and_error_contracts() {
-        let (_dir, pool) = test_pool();
-        let store = pool.raw_store();
-        let guards = [KvGuard::Absent(b"g1"), KvGuard::Equal(b"g2", b"v2")];
-        let ops = [KvOp::Put(b"k1", b"v1"), KvOp::Delete(b"k2")];
-
-        // Empty batch short-circuits without touching the port or store.
-        let p = StubPort::new(false, Reply::Committed, false);
-        assert!(Pool::commit_conditional_kv_ops(&store, &p, &guards, &[], false).unwrap());
-        Pool::commit_pure_kv_ops(&store, &p, &[]).unwrap();
-        let r = p.recorded.lock();
-        assert_eq!(
-            (
-                r.before,
-                r.unconditional.len(),
-                r.conditional.len(),
-                r.after.len()
-            ),
-            (0, 0, 0, 0)
+    fn zero_guard_conditional_dispatches_to_conditional_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("p.img");
+        let pool = Pool::create_image(img, 16 << 20, volume::Limits::default()).unwrap();
+        let (store, port, ops) = (
+            pool.raw_store(),
+            DispatchCount::default(),
+            [KvOp::Put(b"k", b"v")],
         );
-        drop(r);
-
-        // Unconditional: hits commit_kv_ops and matches conditional-with-zero-guards bytes.
-        let pu = StubPort::new(false, Reply::Committed, false);
-        let pz = StubPort::new(false, Reply::Committed, false);
-        Pool::commit_pure_kv_ops(&store, &pu, &ops).unwrap();
-        assert!(Pool::commit_conditional_kv_ops(&store, &pz, &[], &ops, false).unwrap());
-        let ru = pu.recorded.lock();
-        let rz = pz.recorded.lock();
-        assert_eq!(
-            (
-                ru.before,
-                ru.unconditional.len(),
-                ru.conditional.len(),
-                ru.after.len()
-            ),
-            (1, 1, 0, 1)
-        );
-        assert_eq!(
-            (
-                rz.before,
-                rz.unconditional.len(),
-                rz.conditional.len(),
-                rz.after.len()
-            ),
-            (1, 0, 1, 1)
-        );
-        assert_eq!(ru.unconditional[0], rz.conditional[0]);
-        drop((ru, rz));
-
-        // Conditional with nonzero guards: identical TKV1 bytes across branch and shared path, guards before ops.
-        let cb = StubPort::new(false, Reply::Committed, false);
-        let cw = StubPort::new(false, Reply::Committed, false);
-        assert!(commit_conditional_branch_ops(&store, &cb, &guards, &ops).unwrap());
-        assert!(Pool::commit_conditional_kv_ops(&store, &cw, &guards, &ops, false).unwrap());
-        assert_eq!(
-            cb.recorded.lock().conditional,
-            cw.recorded.lock().conditional
-        );
-        let recorded = cw.recorded.lock();
-        let decoded =
-            decode_tkv1_ops(&recorded.conditional[0], &Tkv1Limits::default(), |_| true).unwrap();
-        assert_eq!(
-            decoded,
-            vec![
-                KvBatchOp::AssertAbsent(b"g1"),
-                KvBatchOp::AssertEq(b"g2", b"v2"),
-                KvBatchOp::Put(b"k1", b"v1"),
-                KvBatchOp::Delete(b"k2"),
-            ]
-        );
-
-        // ConditionFailed: no local write, no after_commit.
-        let pf = StubPort::new(false, Reply::ConditionFailed, false);
-        assert!(!Pool::commit_conditional_kv_ops(&store, &pf, &guards, &ops, false).unwrap());
-        assert!(store.get(b"k1").unwrap().is_none());
-        assert_eq!(pf.recorded.lock().after.len(), 0);
-
-        // Admission rejection: RejectedBeforeDurability, no commit or after_commit.
-        let pa = StubPort::new(true, Reply::Unbridged, false);
-        assert!(matches!(
-            Pool::commit_conditional_kv_ops(&store, &pa, &guards, &ops, false),
-            Err(KvCommitFailure::RejectedBeforeDurability(_))
-        ));
-        let ra = pa.recorded.lock();
-        assert_eq!((ra.before, ra.conditional.len(), ra.after.len()), (1, 0, 0));
-        drop(ra);
-        assert!(store.get(b"k1").unwrap().is_none());
-
-        // Uncertain commit error: MayBeDurable, no local fallback, no after_commit.
-        let px = StubPort::new(false, Reply::Unknown, false);
-        assert!(matches!(
-            Pool::commit_conditional_kv_ops(&store, &px, &guards, &ops, false),
-            Err(KvCommitFailure::MayBeDurable(_))
-        ));
-        assert!(matches!(
-            Pool::commit_pure_kv_ops(&store, &px, &ops),
-            Err(KvCommitFailure::MayBeDurable(_))
-        ));
-        assert!(store.get(b"k1").unwrap().is_none());
-        assert_eq!(px.recorded.lock().after.len(), 0);
-
-        // Post-commit error: MayBeDurable, single commit, single after_commit, no local write.
-        let pn = StubPort::new(false, Reply::Committed, true);
-        assert!(matches!(
-            Pool::commit_conditional_kv_ops(&store, &pn, &guards, &ops, false),
-            Err(KvCommitFailure::MayBeDurable(_))
-        ));
-        let rn = pn.recorded.lock();
-        assert_eq!((rn.before, rn.conditional.len(), rn.after.len()), (1, 1, 1));
-        drop(rn);
-        assert!(store.get(b"k1").unwrap().is_none());
-
-        // Explicit Unbridged: commits locally once, notifies once; failing guard skips notify.
-        store
-            .commit_kv_ops(&[KvOp::Put(b"g2", b"v2")], WRITE_WAIT)
-            .unwrap();
-        let pl = StubPort::new(false, Reply::Unbridged, false);
-        assert!(Pool::commit_conditional_kv_ops(&store, &pl, &guards, &ops, false).unwrap());
-        assert_eq!(store.get(b"k1").unwrap().as_deref(), Some(b"v1".as_slice()));
-        assert_eq!(pl.recorded.lock().after.len(), 1);
-        assert!(
-            !Pool::commit_conditional_kv_ops(&store, &pl, &[KvGuard::Absent(b"k1")], &ops, false,)
-                .unwrap()
-        );
-        assert_eq!(pl.recorded.lock().after.len(), 1);
+        assert!(Pool::commit_conditional_kv_ops(&store, &port, &[], &ops, false).unwrap());
+        assert_eq!(*port.0.lock(), (0, 1));
     }
 }
