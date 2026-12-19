@@ -1501,6 +1501,275 @@ async fn vector_topk_preserves_sql_window_distinct_and_grouped_results() {
 }
 
 #[tokio::test]
+async fn vector_index_rejects_unique_and_multicolumn_definitions() {
+    use contracts::slab::release_intent::RDB_VECTOR_PREFIX;
+
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    h.exec(
+        &s,
+        "CREATE TABLE docs (id INT PRIMARY KEY, grp TEXT, emb VECTOR(2), alt VECTOR(2))",
+    )
+    .await;
+    let db = h
+        .engine
+        .catalog()
+        .get_database(&s.cluster, &s.database)
+        .unwrap()
+        .unwrap();
+
+    let unsupported_cases = [
+        (
+            "uq_hnsw",
+            "CREATE UNIQUE INDEX uq_hnsw ON docs USING hnsw (emb vector_l2_ops)",
+            "hnsw",
+        ),
+        (
+            "uq_spfresh",
+            "CREATE UNIQUE INDEX uq_spfresh ON docs USING spfresh (emb vector_l2_ops)",
+            "spfresh",
+        ),
+        (
+            "pair_hnsw",
+            "CREATE INDEX pair_hnsw ON docs USING hnsw (emb, alt)",
+            "hnsw",
+        ),
+        (
+            "pair_spfresh",
+            "CREATE INDEX pair_spfresh ON docs USING spfresh (emb, alt)",
+            "spfresh",
+        ),
+        (
+            "uq_pair_hnsw",
+            "CREATE UNIQUE INDEX uq_pair_hnsw ON docs USING hnsw (emb, alt)",
+            "hnsw",
+        ),
+        (
+            "uq_pair_spfresh",
+            "CREATE UNIQUE INDEX uq_pair_spfresh ON docs USING spfresh (emb, alt)",
+            "spfresh",
+        ),
+    ];
+
+    // 1. Empty table: every unsupported shape fails before catalog or vector publication.
+    for (name, sql, method) in unsupported_cases {
+        let err = h.err(&s, sql).await;
+        assert_eq!(
+            (err.code, err.sqlstate()),
+            (RdbErrorCode::FeatureNotSupported, "0A000"),
+            "empty table {name}: {err:?}"
+        );
+        assert!(
+            err.message.contains(method),
+            "empty table {name} error should name {method}: {}",
+            err.message
+        );
+    }
+    assert!(
+        h.engine
+            .catalog()
+            .list_indexes(db.db_id)
+            .unwrap()
+            .is_empty(),
+        "empty table rejections must not publish catalog entries"
+    );
+    assert!(
+        h.store
+            .scan_prefix(RDB_VECTOR_PREFIX, None, 10)
+            .unwrap()
+            .entries
+            .is_empty(),
+        "empty table rejections must not persist vector state"
+    );
+
+    let h = h.reopen();
+    assert!(
+        h.engine
+            .catalog()
+            .list_indexes(db.db_id)
+            .unwrap()
+            .is_empty(),
+        "catalog must remain empty after reopen"
+    );
+    assert!(
+        h.store
+            .scan_prefix(RDB_VECTOR_PREFIX, None, 10)
+            .unwrap()
+            .entries
+            .is_empty(),
+        "vector state must remain empty after reopen"
+    );
+
+    // 2. Duplicate vectors: same rejections, no catalog entry, no vector state, no OID gap.
+    h.exec(
+        &s,
+        "INSERT INTO docs VALUES (1, 'a', '[1,0]', '[0,1]'), (2, 'a', '[1,0]', '[1,1]')",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX anchor_btree ON docs (id, grp)")
+        .await;
+    let anchor_oid = h
+        .engine
+        .catalog()
+        .list_indexes(db.db_id)
+        .unwrap()
+        .into_iter()
+        .find(|ix| ix.name == "anchor_btree")
+        .unwrap()
+        .index_oid;
+
+    for (name, sql, method) in unsupported_cases {
+        let err = h.err(&s, sql).await;
+        assert_eq!(
+            (err.code, err.sqlstate()),
+            (RdbErrorCode::FeatureNotSupported, "0A000"),
+            "duplicate vectors {name}: {err:?}"
+        );
+        assert!(
+            err.message.contains(method),
+            "duplicate vectors {name} error should name {method}: {}",
+            err.message
+        );
+    }
+
+    let h = h.reopen();
+    let names_after_dup: Vec<String> = h
+        .engine
+        .catalog()
+        .list_indexes(db.db_id)
+        .unwrap()
+        .into_iter()
+        .map(|ix| ix.name)
+        .collect();
+    assert_eq!(
+        names_after_dup,
+        vec!["anchor_btree"],
+        "duplicate vector rejections must not publish catalog entries"
+    );
+    assert!(
+        h.store
+            .scan_prefix(RDB_VECTOR_PREFIX, None, 10)
+            .unwrap()
+            .entries
+            .is_empty(),
+        "duplicate vector rejections must not persist vector state"
+    );
+
+    // Table resolution still runs before shape validation.
+    let missing_err = h
+        .err(
+            &s,
+            "CREATE UNIQUE INDEX uq_missing ON no_such_table USING hnsw (emb vector_l2_ops)",
+        )
+        .await;
+    assert_eq!(missing_err.code, RdbErrorCode::UndefinedTable);
+
+    // 3. Reuse rejected names for valid single-vector indexes (hnsw and spfresh).
+    let mut h = h;
+    for (expected_next_oid, (idx_name, method, probe_id, target_vec)) in (anchor_oid + 1..).zip([
+        ("uq_hnsw", "hnsw", 3, "[0,2]"),
+        ("pair_spfresh", "spfresh", 4, "[0,3]"),
+    ]) {
+        h.exec(
+            &s,
+            &format!("CREATE INDEX {idx_name} ON docs USING {method} (emb vector_l2_ops)"),
+        )
+        .await;
+        let created = h
+            .engine
+            .catalog()
+            .list_indexes(db.db_id)
+            .unwrap()
+            .into_iter()
+            .find(|ix| ix.name == idx_name)
+            .unwrap();
+        assert_eq!(
+            created.index_oid, expected_next_oid,
+            "rejected CREATE INDEX statements must not consume OIDs"
+        );
+
+        // Existing name resolution and IF NOT EXISTS stay intact on duplicate names.
+        h.exec(
+            &s,
+            &format!(
+                "CREATE UNIQUE INDEX IF NOT EXISTS {idx_name} ON docs USING {method} (emb vector_l2_ops)"
+            ),
+        )
+        .await;
+        let dup_err = h
+            .err(
+                &s,
+                &format!(
+                    "CREATE UNIQUE INDEX {idx_name} ON docs USING {method} (emb vector_l2_ops)"
+                ),
+            )
+            .await;
+        assert_eq!(dup_err.code, RdbErrorCode::DuplicateObject);
+
+        // Indexed reads reflect both INSERT and UPDATE across reopen.
+        h.exec(
+            &s,
+            &format!("INSERT INTO docs VALUES ({probe_id}, 'b', '[0,1]', '[0,0]')"),
+        )
+        .await;
+        h.exec(
+            &s,
+            &format!("UPDATE docs SET emb = '{target_vec}' WHERE id = {probe_id}"),
+        )
+        .await;
+        h = h.reopen();
+
+        let query = format!("SELECT id FROM docs ORDER BY emb <-> '{target_vec}' LIMIT 1");
+        let plan = explain_plan(&h, &s, &query).await;
+        assert!(
+            plan.contains("VectorTopK"),
+            "{method} expected VectorTopK plan, got: {plan}"
+        );
+        let rows = h.exec(&s, &query).await.rows;
+        assert_eq!(
+            rows.iter().map(|r| r.values.clone()).collect::<Vec<_>>(),
+            vec![vec![I4(probe_id)]],
+            "{method} indexed read after insert+update+reopen"
+        );
+
+        h.exec(&s, &format!("DROP INDEX {idx_name}")).await;
+    }
+
+    // 4. Composite B-tree stays valid and unique B-tree duplicates still raise 23505.
+    h.exec(&s, "CREATE INDEX btree_pair ON docs (grp, id)")
+        .await;
+    let btree_dup = h
+        .err(&s, "CREATE UNIQUE INDEX btree_uq ON docs (grp)")
+        .await;
+    assert_eq!(
+        (btree_dup.code, btree_dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505"),
+        "CREATE UNIQUE INDEX on duplicate B-tree values must raise 23505"
+    );
+    h.exec(
+        &s,
+        "CREATE TABLE btree_uq_docs (id INT PRIMARY KEY, code TEXT)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE UNIQUE INDEX btree_uq_ok ON btree_uq_docs (code)",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO btree_uq_docs VALUES (1, 'k1')")
+        .await;
+    let ins_dup = h
+        .err(&s, "INSERT INTO btree_uq_docs VALUES (2, 'k1')")
+        .await;
+    assert_eq!(
+        (ins_dup.code, ins_dup.sqlstate()),
+        (RdbErrorCode::UniqueViolation, "23505"),
+        "duplicate unique B-tree insert must raise 23505"
+    );
+}
+
+#[tokio::test]
 async fn drop_column_rejects_and_preserves_rows_keys_indexes_and_reopen() {
     let h = RdbHarness::new();
     let s = RdbSessionContext::default();
