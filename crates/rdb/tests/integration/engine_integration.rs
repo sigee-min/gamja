@@ -935,3 +935,79 @@ async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
     assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
     assert_eq!(e.message, "function unknown() does not exist");
 }
+
+#[tokio::test]
+async fn order_by_prefers_output_alias_and_allows_unprojected_group_key() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(&s, "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO t VALUES (1, 1, 30), (2, 2, 10), (3, 2, 20)",
+    )
+    .await;
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g ORDER BY g DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY id DESC",
+            vec!["id"],
+            vec![vec![I4(30)], vec![I4(20)], vec![I4(10)]],
+        ),
+        (
+            "SELECT x AS v FROM t ORDER BY v DESC",
+            vec!["v"],
+            vec![vec![I4(30)], vec![I4(20)], vec![I4(10)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY t.id DESC",
+            vec!["id"],
+            vec![vec![I4(20)], vec![I4(10)], vec![I4(30)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY id ASC LIMIT 2",
+            vec!["id"],
+            vec![vec![I4(10)], vec![I4(20)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY t.id ASC LIMIT 2",
+            vec!["id"],
+            vec![vec![I4(30)], vec![I4(10)]],
+        ),
+        (
+            "SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY g DESC",
+            vec!["g", "count"],
+            vec![vec![I4(2), I8(2)], vec![I4(1), I8(1)]],
+        ),
+        (
+            "SELECT MIN(x) AS g FROM t GROUP BY g ORDER BY g DESC",
+            vec!["g"],
+            vec![vec![I4(30)], vec![I4(10)]],
+        ),
+        (
+            "SELECT MIN(x) AS g FROM t GROUP BY g ORDER BY t.g DESC",
+            vec!["g"],
+            vec![vec![I4(10)], vec![I4(30)]],
+        ),
+    ] {
+        let res = h.exec(&s, sql).await;
+        let cols: Vec<_> = res.columns.iter().map(|c| c.name.as_str()).collect();
+        let rows: Vec<_> = res.rows.into_iter().map(|r| r.values).collect();
+        assert_eq!(cols, expected_cols, "cols: {sql}");
+        assert_eq!(rows, expected_rows, "rows: {sql}");
+    }
+
+    for sql in [
+        "SELECT COUNT(*) FROM t GROUP BY g ORDER BY x",
+        "SELECT COUNT(*) FROM t GROUP BY g ORDER BY x DESC",
+        "SELECT COUNT(*) FROM t ORDER BY g",
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
+    }
+}

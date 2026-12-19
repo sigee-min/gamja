@@ -16,7 +16,7 @@ pub(crate) use scan::ParentKeyLookup;
 
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
-    sql::ast::{BinaryOp, Expr, OrderByItem},
+    sql::ast::{BinaryOp, Expr, OrderByItem, SelectItem},
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
 use analyze::{
@@ -104,6 +104,7 @@ pub(crate) struct PlanRequest<'a> {
     pub(crate) alias: Option<&'a str>,
     pub(crate) indexes: &'a [IndexMeta],
     pub(crate) selection: Option<&'a Expr>,
+    pub(crate) projection: &'a [SelectItem],
     pub(crate) order_by: &'a [OrderByItem],
     pub(crate) limit: Option<&'a Expr>,
     pub(crate) allow_vector_topk: bool,
@@ -201,7 +202,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
 
     // When ORDER BY matches PK ASC and a PK keyset/range bound exists, prefer PkRange over
     // non-unique secondary index lookups so LIMIT pushdown & sort elision stay active.
-    let pk_ordered_query = order_by_matches_pk(req.order_by, req.tbl, req.alias);
+    let pk_ordered_query = order_by_matches_pk(req.order_by, req.projection, req.tbl, req.alias);
     if pk_ordered_query && let Some(r) = pk_range.clone() {
         return Ok(RdbAccessPlan::PkRange {
             start_key: r.start_key,
