@@ -877,6 +877,11 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         sort_key,
         projection: Projection::All,
     });
+    ms.gsis.push(GlobalSecondaryIndex {
+        name: "by_gsi".into(),
+        key_schema: ms.key_schema.clone(),
+        projection: Projection::All,
+    });
     let mem = contracts_test_support::MemTable::new();
     mem.create_table(&ms)?;
     for (pk, sk, val, lsi) in [
@@ -894,7 +899,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     }
     let keep = Some(FilterExpr {
         expression: "val = :v".into(),
-        expr_attr_names: BTreeMap::new(),
+        expr_attr_names: BTreeMap::from([("#f".into(), "val".into()), ("#o".into(), "lsi".into())]),
         expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S("keep".into()))]),
     });
     let s1 = expr::scan_segment(&KeyScalar::String("p1".into()).encode_order_key()?, 2);
@@ -925,9 +930,57 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         assert_eq!((p.scanned_count, p.last_evaluated_key.is_some()), (1, more));
         qreq.exclusive_start_key = p.last_evaluated_key;
     }
-    (sreq.index_name, qreq.index_name) = (Some("missing".into()), Some("missing".into()));
-    assert!(matches!(mem.scan(&sreq), Err(Error::InvalidArgument(_))));
+    for idx in ["by_lsi", "by_gsi", "missing"] {
+        sreq.index_name = Some(idx.into());
+        assert!(matches!(mem.scan(&sreq), Err(Error::InvalidArgument(_))));
+    }
+    (qreq.index_name, qreq.exclusive_start_key) = (sreq.index_name.clone(), None);
     assert!(matches!(mem.query(&qreq), Err(Error::InvalidArgument(_))));
+    for (i, c) in [("by_gsi", true), ("by_gsi", false), ("by_lsi", true)] {
+        (qreq.index_name, qreq.consistent_read) = (Some(i.into()), c);
+        let r = mem.query(&qreq);
+        if i == "by_gsi" && c {
+            assert!(matches!(r, Err(Error::InvalidArgument(_))));
+        } else {
+            assert!(r.is_ok());
+        }
+    }
+    (qreq.index_name, qreq.consistent_read) = (None, false);
+    qreq.projection_expr = Some("#k, #f, #o".into());
+    qreq.key_condition.expr_attr_names =
+        BTreeMap::from([("#k".into(), "pk".into()), ("#o".into(), "pk".into())]);
+    for w in [["lsi", "pk", "val"], ["pk", "sk", "val"]] {
+        assert!(mem.query(&qreq)?.items[0].keys().eq(w));
+        qreq.expr_attr_names.insert("#o".into(), "sk".into());
+    }
+    let mut breq = BatchGetReq {
+        page_bytes: Some(0),
+        tables: vec![BatchGetTableKeys {
+            table_id: ms.id,
+            keys: ["k1", "k1", "miss", "k2"].map(|s| tkey("p1", s)).into(),
+            consistent_read: false,
+            projection_expr: Some("pk, sk, val".into()),
+            expr_attr_names: BTreeMap::new(),
+        }],
+    };
+    let r = mem.batch_get(&breq);
+    assert!(matches!(r, Err(Error::InvalidArgument(_))));
+    breq.page_bytes = None;
+    let mut resp = mem.batch_get(&breq)?;
+    let full = resp.tables[0].items.clone();
+    let sks = ["k1", "k1", "k2"].map(|s| AttributeValue::S(s.into()));
+    assert!(full.iter().map(|i| &i["sk"]).eq(&sks) && full[0].keys().eq(["pk", "sk", "val"]));
+    use codec::{TableRpcResponse::BatchGet as Bg, encode_rpc_response as enc};
+    for (range, from) in [(0..1, 1), (1..3, 3)] {
+        let (fit, uk) = (&full[range], breq.tables[0].keys[from..].to_vec());
+        (resp.tables[0].items, resp.tables[0].unprocessed_keys) = (fit.to_vec(), uk.clone());
+        let grant = enc(&Bg(resp))?.len();
+        breq.page_bytes = Some(grant as u32);
+        resp = mem.batch_get(&breq)?;
+        let (t, len) = (&resp.tables[0], enc(&Bg(resp.clone()))?.len());
+        assert!(len <= grant && t.items == fit && t.unprocessed_keys == uk);
+        breq.tables[0].keys = uk;
+    }
     Ok(())
 }
 

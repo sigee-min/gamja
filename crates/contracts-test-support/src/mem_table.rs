@@ -10,7 +10,7 @@ use contracts::table::{
     PartitionRange, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
     PutItemResp, QueryReq, QueryResp, ReplicaGroupId, ScanReq, ScanResp, TableConflict, TableId,
     TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema, TableSpec, TransactId,
-    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, codec::BatchGetBudget,
 };
 use model::{Error, Result, time::now_ms};
 use parking_lot::Mutex;
@@ -532,6 +532,7 @@ mod row {
     fn resolve_index<'a>(
         schema: &'a TableSchema,
         index_name: Option<&str>,
+        consistent_read: bool,
     ) -> Result<(Cow<'a, KeySchema>, bool)> {
         let Some(idx) = index_name else {
             return Ok((Cow::Borrowed(&schema.key_schema), false));
@@ -543,12 +544,17 @@ mod row {
             };
             return Ok((Cow::Owned(ks), true));
         }
-        schema
+        let gsi = schema
             .gsis
             .iter()
             .find(|g| g.name == idx)
-            .map(|g| (Cow::Borrowed(&g.key_schema), true))
-            .ok_or_else(|| Error::InvalidArgument("secondary index not found".into()))
+            .ok_or_else(|| Error::InvalidArgument("secondary index not found".into()))?;
+        if consistent_read {
+            return Err(Error::InvalidArgument(
+                "consistent read is not supported on global secondary indexes".into(),
+            ));
+        }
+        Ok((Cow::Borrowed(&gsi.key_schema), true))
     }
 
     fn cursor_pos(cursor: &TableKey, ks: &KeySchema, secondary: bool) -> Result<Vec<u8>> {
@@ -588,9 +594,10 @@ mod row {
         rows: &TableRows,
         mode: ReadMode<'_>,
     ) -> Result<(Vec<Item>, Option<TableKey>, usize)> {
-        let (index, kc, filter, proj, names, start, limit, fwd, seg) = match mode {
+        let (index, consistent_read, kc, filter, proj, names, start, limit, fwd, seg) = match mode {
             ReadMode::Query(r) => (
                 r.index_name.as_deref(),
+                r.consistent_read,
                 Some(&r.key_condition),
                 r.filter.as_ref(),
                 r.projection_expr.as_deref(),
@@ -600,19 +607,35 @@ mod row {
                 r.scan_index_forward,
                 None,
             ),
-            ReadMode::Scan(r) => (
-                r.index_name.as_deref(),
-                None,
-                r.filter.as_ref(),
-                r.projection_expr.as_deref(),
-                &r.expr_attr_names,
-                r.exclusive_start_key.as_ref(),
-                r.limit.min(MAX_QUERY_LIMIT),
-                true,
-                (r.total_segments > 1).then_some((r.segment, r.total_segments)),
-            ),
+            ReadMode::Scan(r) => {
+                if r.index_name.is_some() {
+                    return Err(Error::InvalidArgument(
+                        "secondary index scan is not supported; use Query or base Scan".into(),
+                    ));
+                }
+                (
+                    None,
+                    r.consistent_read,
+                    None,
+                    r.filter.as_ref(),
+                    r.projection_expr.as_deref(),
+                    &r.expr_attr_names,
+                    r.exclusive_start_key.as_ref(),
+                    r.limit.min(MAX_QUERY_LIMIT),
+                    true,
+                    (r.total_segments > 1).then_some((r.segment, r.total_segments)),
+                )
+            }
         };
-        let (ks, secondary) = resolve_index(schema, index)?;
+        let (ks, secondary) = resolve_index(schema, index, consistent_read)?;
+        let proj_names = proj.map(|_| {
+            let mut merged = kc.map_or_else(BTreeMap::new, |c| c.expr_attr_names.clone());
+            if let Some(f) = filter {
+                merged.extend(f.expr_attr_names.clone());
+            }
+            merged.extend(names.clone());
+            merged
+        });
         let after = start.map(|k| cursor_pos(k, &ks, secondary)).transpose()?;
         let mut keyed = Vec::new();
         for item in rows.values() {
@@ -670,7 +693,11 @@ mod row {
                 base_key
             });
             if expr::matches_filter(filter, item)? {
-                items.push(project_item(item, proj, names));
+                items.push(project_item(
+                    item,
+                    proj,
+                    proj_names.as_ref().unwrap_or(names),
+                ));
             }
         }
         let keep = if kc.is_some() { more } else { scanned >= limit };
@@ -934,23 +961,41 @@ impl TablePort for MemTable {
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
         let st = self.state.lock();
+        let mut max_item_bytes = 0usize;
+        for entry in &req.tables {
+            max_item_bytes = max_item_bytes.max(st.table(entry.table_id)?.0.max_item_bytes());
+        }
+        let mut budget = BatchGetBudget::new(req, max_item_bytes, usize::MAX)?;
         let mut tables = Vec::with_capacity(req.tables.len());
         for entry in &req.tables {
             let (schema, rows) = st.table(entry.table_id)?;
             let mut items = Vec::new();
+            let mut pos = 0;
             for k in &entry.keys {
-                if let Some(it) = rows.get(&key::encode_table_key(schema, k)?) {
-                    items.push(row::project_item(
-                        it,
-                        entry.projection_expr.as_deref(),
-                        &entry.expr_attr_names,
-                    ));
+                let enc_key = key::encode_table_key(schema, k)?;
+                if budget.stopped() {
+                    continue;
                 }
+                let projected = rows.get(&enc_key).map(|it| {
+                    row::project_item(it, entry.projection_expr.as_deref(), &entry.expr_attr_names)
+                });
+                let bytes = projected
+                    .as_ref()
+                    .map(BatchGetBudget::item_bytes)
+                    .transpose()?
+                    .unwrap_or_default();
+                if !budget.admit(bytes)? {
+                    continue;
+                }
+                if let Some(it) = projected {
+                    items.push(it);
+                }
+                pos += 1;
             }
             tables.push(BatchGetTableItems {
                 table_id: entry.table_id,
                 items,
-                unprocessed_keys: Vec::new(),
+                unprocessed_keys: entry.keys[pos..].to_vec(),
             });
         }
         Ok(BatchGetResp { tables })
