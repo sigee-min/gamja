@@ -688,7 +688,6 @@ impl RdbEngine {
                     )));
                 }
                 let default_val = eval_immutable_default(&column)?;
-                let mut fk_constraints = Vec::new();
                 for con in &constraints {
                     match con {
                         TableConstraint::PrimaryKey { .. } => {
@@ -719,8 +718,7 @@ impl RdbEngine {
                                 )));
                             }
                         }
-                        TableConstraint::ForeignKey { .. } => fk_constraints.push(con.clone()),
-                        TableConstraint::Unique { .. } => {}
+                        TableConstraint::ForeignKey { .. } | TableConstraint::Unique { .. } => {}
                     }
                 }
                 let is_unique = column.is_unique;
@@ -728,9 +726,28 @@ impl RdbEngine {
                 let need_null_check = !column.nullable && default_val.is_null();
                 let need_unique_backfill = is_unique && !default_val.is_null();
                 let col_name = column.name.clone();
+                let first_new_con = tbl.constraints.len();
                 tbl.columns.push(column);
                 tbl.constraints.extend(constraints);
                 tbl.schema_version = tbl.schema_version.saturating_add(1);
+                let mut bound_fks = Vec::new();
+                let new_constraints = &tbl.constraints[first_new_con..];
+                if new_constraints
+                    .iter()
+                    .any(|c| matches!(c, TableConstraint::ForeignKey { .. }))
+                {
+                    let eval_cols = table_eval_columns(&tbl, Some(&tbl.name));
+                    for con in new_constraints {
+                        if matches!(con, TableConstraint::ForeignKey { .. }) {
+                            session.check_timeout()?;
+                            if let Some(PendingConstraintCheck::ForeignKey(bound)) =
+                                self.bind_ddl_constraint(db.db_id, &tbl, &eval_cols, con)?
+                            {
+                                bound_fks.push(bound);
+                            }
+                        }
+                    }
+                }
                 if is_unique {
                     let existing = self.catalog.list_indexes(db.db_id)?;
                     if let Some(ix) = self.prepare_backing_unique_index(
@@ -744,14 +761,14 @@ impl RdbEngine {
                         new_indexes.push(ix);
                     }
                 }
-                let need_fk_check = !fk_constraints.is_empty() && !default_val.is_null();
+                let need_fk_check = !bound_fks.is_empty() && !default_val.is_null();
                 if need_null_check || is_seq || need_unique_backfill || need_fk_check {
                     add_col_check = Some(AddColumnCheck {
                         default_val,
                         need_null_check,
                         is_seq,
                         need_unique_backfill,
-                        fk_constraints,
+                        bound_fks: if need_fk_check { bound_fks } else { Vec::new() },
                     });
                 }
             }
@@ -1144,6 +1161,46 @@ impl RdbEngine {
             None
         };
 
+        // Pre-fetch bound parent metadata before holding `store_commit_lock`.
+        let mut fk_contexts = Vec::new();
+        if !check.is_seq && !check.need_unique_backfill && !check.need_null_check {
+            for fk in &check.bound_fks {
+                let is_self = fk.target_tbl.table_oid == original.table_oid;
+                let self_has_new_col = is_self
+                    && fk
+                        .ref_indices
+                        .iter()
+                        .any(|&idx| idx >= original.columns.len());
+                let target_tbl = if is_self && !self_has_new_col {
+                    original
+                } else {
+                    &fk.target_tbl
+                };
+                let target_indexes = self
+                    .catalog
+                    .list_indexes_for_table(db.db_id, target_tbl.table_oid)?;
+                let target_col_types: Vec<_> = target_tbl
+                    .columns
+                    .iter()
+                    .map(|c| c.col_type.clone())
+                    .collect();
+                let target_missing = if self_has_new_col {
+                    // Avoid poisoning `missing_defaults_cache` for `updated.schema_version`
+                    // before `updated` is published.
+                    crate::expr::prepare_missing_defaults(target_tbl).into()
+                } else {
+                    self.missing_defaults(target_tbl)
+                };
+                fk_contexts.push((
+                    fk,
+                    target_tbl,
+                    target_indexes,
+                    target_col_types,
+                    target_missing,
+                ));
+            }
+        }
+
         let has_rows = {
             // Wait for any commit that already passed `TxManager::inner` before the fence.
             let store_lock = store_commit_lock(&store);
@@ -1155,9 +1212,32 @@ impl RdbEngine {
                 Ok(ControlFlow::Break(()))
             })
             .map_err(RdbError::from_model_error)?;
-            drop(snap);
-            if has_rows && !check.is_seq && !check.need_unique_backfill && !check.need_null_check {
-                self.validate_add_column_fks(session, db, root_db_id, original, updated, check)?;
+            if has_rows && !fk_contexts.is_empty() {
+                for (fk, target_tbl, target_indexes, target_col_types, target_missing) in
+                    &fk_contexts
+                {
+                    let found = self.check_parent_key_exists_in_snapshot(
+                        session,
+                        &snap,
+                        &ParentKeyLookup {
+                            tx_id: None,
+                            db,
+                            root_db_id,
+                            target_tbl,
+                            target_indices: &fk.ref_indices,
+                            vals: std::slice::from_ref(&check.default_val),
+                        },
+                        target_indexes,
+                        target_col_types,
+                        target_missing,
+                    )?;
+                    if !found {
+                        return Err(RdbError::foreign_key_violation(format!(
+                            "ALTER TABLE on table \"{}\" violates foreign key constraint \"{}\" referencing \"{}\"",
+                            updated.name, fk.name, fk.target_tbl.name
+                        )));
+                    }
+                }
             }
             has_rows
         };
@@ -1186,71 +1266,6 @@ impl RdbEngine {
             .update_table_with_dependents(cluster, primary, &[], &[], new_indexes)?;
         if let Some(fence) = fence {
             fence.commit(updated.schema_version);
-        }
-        Ok(())
-    }
-
-    fn validate_add_column_fks(
-        &self,
-        session: &StatementSession<'_>,
-        db: &DatabaseMeta,
-        root_db_id: u32,
-        original: &TableMeta,
-        updated: &TableMeta,
-        check: &AddColumnCheck,
-    ) -> RdbResult<()> {
-        for con in &check.fk_constraints {
-            if let TableConstraint::ForeignKey {
-                ref_schema,
-                ref_table,
-                ref_columns,
-                ..
-            } = con
-            {
-                let target_tbl = if ref_schema.eq_ignore_ascii_case(&updated.schema_name)
-                    && ref_table.eq_ignore_ascii_case(&updated.name)
-                {
-                    original.clone()
-                } else {
-                    self.catalog
-                        .get_table(db.db_id, ref_schema, ref_table)?
-                        .ok_or_else(|| {
-                            RdbError::foreign_key_violation(format!(
-                                "referenced table \"{ref_schema}.{ref_table}\" does not exist"
-                            ))
-                        })?
-                };
-                let target_indices: Vec<usize> = if ref_columns.is_empty() {
-                    target_tbl.primary_key_cols.clone()
-                } else {
-                    let mut out = Vec::with_capacity(ref_columns.len());
-                    for c in ref_columns {
-                        out.push(target_tbl.column_index(c).ok_or_else(|| {
-                            RdbError::feature_not_supported(format!(
-                                "foreign key references unavailable column \"{c}\" on \"{ref_table}\""
-                            ))
-                        })?);
-                    }
-                    out
-                };
-                let found = self.check_parent_key_exists(
-                    session,
-                    &ParentKeyLookup {
-                        tx_id: None,
-                        db,
-                        root_db_id,
-                        target_tbl: &target_tbl,
-                        target_indices: &target_indices,
-                        vals: std::slice::from_ref(&check.default_val),
-                    },
-                )?;
-                if !found {
-                    return Err(RdbError::foreign_key_violation(format!(
-                        "ALTER TABLE on table \"{}\" violates foreign key constraint referencing \"{ref_table}\"",
-                        updated.name
-                    )));
-                }
-            }
         }
         Ok(())
     }
@@ -1303,7 +1318,7 @@ struct AddColumnCheck {
     need_null_check: bool,
     is_seq: bool,
     need_unique_backfill: bool,
-    fk_constraints: Vec<TableConstraint>,
+    bound_fks: Vec<BoundForeignKey>,
 }
 
 enum PendingConstraintCheck {

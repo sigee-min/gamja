@@ -4894,6 +4894,246 @@ async fn add_column_enforces_defaults_nullability_and_atomic_publication_across_
             .collect::<Vec<_>>(),
         vec![vec![I4(1), I4(7)], vec![I4(2), I4(7)]]
     );
+
+    // Inline ADD COLUMN REFERENCES must bind against the candidate schema even for NULL defaults
+    // and empty tables, matching CREATE TABLE diagnostics without publishing partial metadata.
+    h.exec(&s, "CREATE TABLE empty_fk_child (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "CREATE TABLE pop_fk_child (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO pop_fk_child (id) VALUES (1)").await;
+    let empty_fk_before = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "empty_fk_child")
+        .unwrap()
+        .unwrap();
+    let pop_fk_before = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "pop_fk_child")
+        .unwrap()
+        .unwrap();
+    let pop_fk_raw_before = raw_rows(&h, db.db_id, pop_fk_before.table_oid);
+
+    let create_missing_tbl_err = h
+        .err(
+            &s,
+            "CREATE TABLE probe_missing_tbl (id INT PRIMARY KEY, pid INT REFERENCES public.missing_parent(id))",
+        )
+        .await;
+    assert_eq!(
+        (
+            create_missing_tbl_err.code,
+            create_missing_tbl_err.sqlstate()
+        ),
+        (RdbErrorCode::UndefinedTable, "42P01")
+    );
+    let create_missing_col_err = h
+        .err(
+            &s,
+            "CREATE TABLE probe_missing_col (id INT PRIMARY KEY, pid INT REFERENCES public.fk_parent(missing_col))",
+        )
+        .await;
+    assert_eq!(
+        (
+            create_missing_col_err.code,
+            create_missing_col_err.sqlstate()
+        ),
+        (RdbErrorCode::UndefinedColumn, "42703")
+    );
+    for (bad_sql, expected) in [
+        (
+            "ALTER TABLE empty_fk_child ADD COLUMN pid INT REFERENCES public.missing_parent(id)",
+            (
+                create_missing_tbl_err.code,
+                create_missing_tbl_err.sqlstate(),
+            ),
+        ),
+        (
+            "ALTER TABLE pop_fk_child ADD COLUMN pid INT REFERENCES public.missing_parent(id)",
+            (
+                create_missing_tbl_err.code,
+                create_missing_tbl_err.sqlstate(),
+            ),
+        ),
+        (
+            "ALTER TABLE empty_fk_child ADD COLUMN pid INT UNIQUE REFERENCES public.missing_parent(id)",
+            (
+                create_missing_tbl_err.code,
+                create_missing_tbl_err.sqlstate(),
+            ),
+        ),
+        (
+            "ALTER TABLE pop_fk_child ADD COLUMN pid INT DEFAULT 1 REFERENCES public.missing_parent(id)",
+            (
+                create_missing_tbl_err.code,
+                create_missing_tbl_err.sqlstate(),
+            ),
+        ),
+        (
+            "ALTER TABLE empty_fk_child ADD COLUMN pid INT REFERENCES public.fk_parent(missing_col)",
+            (
+                create_missing_col_err.code,
+                create_missing_col_err.sqlstate(),
+            ),
+        ),
+        (
+            "ALTER TABLE pop_fk_child ADD COLUMN pid INT REFERENCES public.fk_parent(missing_col)",
+            (
+                create_missing_col_err.code,
+                create_missing_col_err.sqlstate(),
+            ),
+        ),
+        (
+            "ALTER TABLE pop_fk_child ADD COLUMN pid INT DEFAULT 1 REFERENCES public.fk_parent(missing_col)",
+            (
+                create_missing_col_err.code,
+                create_missing_col_err.sqlstate(),
+            ),
+        ),
+    ] {
+        let e = h.err(&s, bad_sql).await;
+        assert_eq!((e.code, e.sqlstate()), expected, "{bad_sql}");
+    }
+    let h = h.reopen();
+    for (tname, before) in [
+        ("empty_fk_child", &empty_fk_before),
+        ("pop_fk_child", &pop_fk_before),
+    ] {
+        let after = h
+            .engine
+            .catalog()
+            .get_table(db.db_id, "public", tname)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.columns.len(), 1, "{tname}");
+        assert_eq!(after.constraints, before.constraints, "{tname}");
+        assert_eq!(after.schema_version, before.schema_version, "{tname}");
+        assert!(
+            h.engine
+                .catalog()
+                .list_indexes_for_table(db.db_id, after.table_oid)
+                .unwrap()
+                .is_empty(),
+            "{tname} must have no stray index"
+        );
+    }
+
+    // Valid nullable FK with existing rows, non-NULL missing-parent rejection, IF NOT EXISTS,
+    // and valid self-reference (including referencing the newly added column).
+    h.exec(
+        &s,
+        "ALTER TABLE pop_fk_child ADD COLUMN pid INT REFERENCES public.fk_parent(id)",
+    )
+    .await;
+    assert_eq!(
+        raw_rows(&h, db.db_id, pop_fk_before.table_oid),
+        pop_fk_raw_before
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM pop_fk_child").await.rows[0].values,
+        vec![I4(1), RdbValue::Null]
+    );
+    h.exec(
+        &s,
+        "ALTER TABLE pop_fk_child ADD COLUMN IF NOT EXISTS pid INT REFERENCES public.missing_parent(id)",
+    )
+    .await;
+    let missing_parent_val_err = h
+        .err(
+            &s,
+            "ALTER TABLE pop_fk_child ADD COLUMN pid2 INT DEFAULT 999 REFERENCES public.fk_parent(id)",
+        )
+        .await;
+    assert_eq!(
+        (
+            missing_parent_val_err.code,
+            missing_parent_val_err.sqlstate()
+        ),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.exec(&s, "CREATE TABLE fk_self (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO fk_self (id) VALUES (1)").await;
+    let bad_self_err = h
+        .err(
+            &s,
+            "ALTER TABLE fk_self ADD COLUMN parent_id INT REFERENCES public.fk_self(missing_col)",
+        )
+        .await;
+    assert_eq!(
+        (bad_self_err.code, bad_self_err.sqlstate()),
+        (
+            create_missing_col_err.code,
+            create_missing_col_err.sqlstate()
+        )
+    );
+    h.exec(
+        &s,
+        "ALTER TABLE fk_self ADD COLUMN parent_id INT REFERENCES public.fk_self(id)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "ALTER TABLE fk_self ADD COLUMN peer_id INT REFERENCES public.fk_self(peer_id)",
+    )
+    .await;
+    let bad_self_def = h
+        .err(
+            &s,
+            "ALTER TABLE fk_self ADD COLUMN def_bad INT DEFAULT 999 REFERENCES public.fk_self(id)",
+        )
+        .await;
+    assert_eq!(
+        (bad_self_def.code, bad_self_def.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.exec(
+        &s,
+        "ALTER TABLE fk_self ADD COLUMN def_ok INT DEFAULT 1 REFERENCES public.fk_self(id)",
+    )
+    .await;
+    let h = h.reopen();
+    let pop_fk_after = h
+        .engine
+        .catalog()
+        .get_table(db.db_id, "public", "pop_fk_child")
+        .unwrap()
+        .unwrap();
+    assert!(pop_fk_after.column_index("pid2").is_none());
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM pop_fk_child ORDER BY id")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(1), RdbValue::Null]
+    );
+    let dml_fk_err = h
+        .err(&s, "INSERT INTO pop_fk_child (id, pid) VALUES (2, 999)")
+        .await;
+    assert_eq!(
+        (dml_fk_err.code, dml_fk_err.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.exec(&s, "INSERT INTO pop_fk_child (id, pid) VALUES (2, NULL)")
+        .await;
+    h.exec(&s, "INSERT INTO pop_fk_child (id, pid) VALUES (3, 1)")
+        .await;
+    let self_fk_err = h
+        .err(&s, "INSERT INTO fk_self (id, parent_id) VALUES (2, 999)")
+        .await;
+    assert_eq!(
+        (self_fk_err.code, self_fk_err.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
+    h.exec(&s, "INSERT INTO fk_self (id, parent_id) VALUES (2, 1)")
+        .await;
+    let self_del_err = h.err(&s, "DELETE FROM fk_self WHERE id = 1").await;
+    assert_eq!(
+        (self_del_err.code, self_del_err.sqlstate()),
+        (RdbErrorCode::ForeignKeyViolation, "23503")
+    );
 }
 
 #[tokio::test]
