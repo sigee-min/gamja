@@ -446,6 +446,78 @@ mod query_and_agg {
             (del.rows_affected, &del.rows[0].values, &del.rows[1].values),
             (2, &vec![I4(50)], &vec![I4(70)])
         );
+        // RETURNING binds schema/aliases/wildcards before writes; preserves types on 0 rows/NULL.
+        let (all, am) = (
+            &[("id", 20), ("user_id", 20), ("amount", 23)][..],
+            &[("amount", 23)][..],
+        );
+        let (u9, d9) = (
+            "UPDATE orders AS o SET amount=amount WHERE user_id=999 RETURNING",
+            "DELETE FROM orders WHERE user_id=999 RETURNING",
+        );
+        let i0 = "INSERT INTO users(email,dept,salary) VALUES('alice@x.io','eng',1) ON CONFLICT(email) DO NOTHING RETURNING id,email";
+        let ok_cases = [
+            (
+                "UPDATE orders SET amount=1 WHERE user_id=999 RETURNING amount".to_string(),
+                am,
+                0,
+            ),
+            (format!("{d9} amount"), am, 0),
+            (i0.into(), &[("id", 20), ("email", 25)][..], 0),
+            (format!("{u9} o.amount AS amt"), &[("amt", 23)], 0),
+            (
+                "DELETE FROM orders AS o WHERE user_id=999 RETURNING o.*".to_string(),
+                all,
+                0,
+            ),
+            (format!("{u9} *"), all, 0),
+            (
+                format!("{d9} aws_sqs.send_message('arn:bad','x')"),
+                &[("send_message", 25)],
+                0,
+            ),
+            (
+                "UPDATE users SET meta=NULL WHERE email='carol@x.io' RETURNING id,meta".into(),
+                &[("id", 20), ("meta", 3802)],
+                1,
+            ),
+        ];
+        for (sql, want, n) in ok_cases {
+            let r = h.exec(&s, &sql).await;
+            let got: Vec<_> = r
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.type_oid))
+                .collect();
+            assert_eq!(
+                (got.as_slice(), r.rows.len(), r.rows_affected),
+                (want, n, n as u64),
+                "{sql}"
+            );
+        }
+        for (sql, st) in [
+            (format!("{d9} missing"), "42703"),
+            (
+                "UPDATE orders SET amount=1 WHERE user_id=2 RETURNING missing".into(),
+                "42703",
+            ),
+            (format!("{u9} orders.amount"), "42703"),
+            (
+                format!("{d9} aws_sqs.send_message('arn:bad',missing)"),
+                "42703",
+            ),
+            (format!("{d9} bad.*"), "42P01"),
+            (format!("{u9} orders.*"), "42P01"),
+        ] {
+            assert_eq!(h.err(&s, &sql).await.sqlstate(), st, "{sql}");
+        }
+        assert_eq!(
+            h.exec(&s, "SELECT amount FROM orders WHERE user_id=2")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(25)]
+        );
 
         // Explicit NULL (literal, bound parameter, expression) must not allocate a sequence value.
         for (tbl, col_def) in [

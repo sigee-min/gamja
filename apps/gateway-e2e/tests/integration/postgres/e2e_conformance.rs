@@ -294,6 +294,96 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         ]
     );
 
+    // 4b. DML RETURNING zero-row RowDescription + transactional outbox staging.
+    let rq = sqs
+        .create_queue(&CreateQueueReq {
+            queue_name: "pgwire-ret-q".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .queue_url;
+    let rx = async || -> Vec<String> {
+        let mut b: Vec<_> = sqs
+            .receive_message(&ReceiveMessageReq {
+                queue_url: rq.clone(),
+                max_number_of_messages: Some(10),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|m| m.body)
+            .collect();
+        b.sort();
+        b
+    };
+    let z = prod
+        .query_ok("DELETE FROM items WHERE id=-1 RETURNING id,label")
+        .await;
+    assert_eq!(
+        (z.columns, z.rows.len(), z.tags),
+        (
+            vec![("id".into(), 23), ("label".into(), 25)],
+            0,
+            vec!["DELETE 0".into()]
+        )
+    );
+    let ret = |dml: &str| format!("{dml} RETURNING aws_sqs.send_message('{rq}',label)");
+    let ins = |vals: &str, oc: &str| format!("INSERT INTO items(id,label,emb) VALUES {vals} {oc}");
+    prod.query_ok("BEGIN").await;
+    for (dml, n) in [
+        (
+            ins(
+                "(50,'r1','[0,0,1]'::vector(3)),(51,'r2','[0,0,1]'::vector(3))",
+                "ON CONFLICT(id) DO NOTHING",
+            ),
+            2,
+        ),
+        (
+            ins(
+                "(50,'skip','[0,0,1]'::vector(3))",
+                "ON CONFLICT(id) DO NOTHING",
+            ),
+            0,
+        ),
+        (
+            ins(
+                "(50,'x','[0,0,1]'::vector(3))",
+                "ON CONFLICT(id) DO UPDATE SET label='r1-c'",
+            ),
+            1,
+        ),
+        ("UPDATE items SET label='r1-u' WHERE id=50".into(), 1),
+        ("DELETE FROM items WHERE id IN(50,51)".into(), 2),
+    ] {
+        assert_eq!(prod.query_ok(&ret(&dml)).await.rows.len(), n, "{dml}");
+    }
+    assert!(rx().await.is_empty());
+    prod.query_ok("COMMIT").await;
+    assert_eq!(rx().await, vec!["r1", "r1-c", "r1-u", "r1-u", "r2", "r2"]);
+    prod.query_ok("BEGIN").await;
+    prod.query_ok(&ret(&ins("(52,'rb','[0,0,1]'::vector(3))", "")))
+        .await;
+    prod.query_ok("ROLLBACK").await;
+    let bad = prod
+        .simple_query(&format!(
+            "{} RETURNING aws_sqs.send_message('arn:invalid',label)",
+            ins("(53,'bad','[0,0,1]'::vector(3))", "")
+        ))
+        .await;
+    assert_eq!(
+        (bad.error_sqlstate.as_deref(), rx().await.is_empty()),
+        (Some("22P02"), true)
+    );
+    assert!(
+        prod.query_ok("SELECT id FROM items WHERE id IN(52,53)")
+            .await
+            .rows
+            .is_empty()
+    );
+
     // 5. pgvector `<->` (L2) and `<=>` (cosine) nearest-neighbor ordering.
     let nn = prod.query_ok("SELECT id, emb <-> '[0.9, 0.1, 0.0]'::vector(3) AS l2, emb <=> '[0.9, 0.1, 0.0]'::vector(3) AS cos FROM items ORDER BY emb <-> '[0.9, 0.1, 0.0]'::vector(3) ASC LIMIT 1").await;
     assert_eq!(nn.rows[0][0], Some("1".into()));
