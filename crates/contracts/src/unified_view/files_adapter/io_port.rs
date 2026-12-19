@@ -6,8 +6,7 @@ use crate::{
     FileProperty,
     files::{
         EntryCondition, FileAttributes, FileKind, FilesError, FilesNamespaceReadPort,
-        FilesReadIoPort, FilesResult, FilesWriteIoPort, MAX_WRITE_GROUP_OPS, WriteGroupError,
-        WriteOp, WriteSlice,
+        FilesReadIoPort, FilesResult, FilesWriteIoPort, WriteGroupError, WriteOp, WriteSlice,
     },
     unified_view::{ProjectedInodeKind, ProjectionActor},
 };
@@ -190,16 +189,7 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
     }
 
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        let slices: Vec<WriteSlice<'_>> = ops
-            .iter()
-            .map(|op| WriteSlice {
-                inode: op.inode,
-                offset: op.offset,
-                data: &op.data,
-                precondition: op.precondition.as_ref(),
-            })
-            .collect();
-        self.write_group_slices(&slices)
+        WriteSlice::with_ops(ops, |slices| self.write_group_slices(slices))
     }
 
     fn write_group_slices(
@@ -209,11 +199,7 @@ impl FilesWriteIoPort for ProjectedFilesAdapter {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        if ops.len() > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::invalid("write group exceeds MAX_WRITE_GROUP_OPS"),
-            });
-        }
+        WriteSlice::check_len(ops.len())?;
         self.ensure_writable()
             .map_err(|error| WriteGroupError::Failed { error })?;
         for op in ops {

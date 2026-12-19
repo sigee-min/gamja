@@ -5,7 +5,7 @@ use super::{
 use crate::wire::files as files_wire;
 use contracts::files::{
     EntryCondition, FileAttributes, FileProperty, FilesError, FilesReadIoPort, FilesResult,
-    FilesWriteIoPort, MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
+    FilesWriteIoPort, WriteGroupError, WriteOp, WriteSlice,
 };
 use std::io::{Cursor, Read, Write};
 
@@ -150,29 +150,7 @@ impl FilesWriteIoPort for FilesClient {
     }
 
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        if ops.is_empty() {
-            return Ok(Vec::new());
-        }
-        if ops.len() > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::invalid("write_group exceeds MAX_WRITE_GROUP_OPS"),
-            });
-        }
-        let mut slices = [WriteSlice {
-            inode: 0,
-            offset: 0,
-            data: &[],
-            precondition: None,
-        }; MAX_WRITE_GROUP_OPS];
-        for (dst, op) in slices.iter_mut().zip(ops) {
-            *dst = WriteSlice {
-                inode: op.inode,
-                offset: op.offset,
-                data: &op.data,
-                precondition: op.precondition.as_ref(),
-            };
-        }
-        self.write_group_slices(&slices[..ops.len()])
+        WriteSlice::with_ops(ops, |slices| self.write_group_slices(slices))
     }
 
     fn write_group_slices(
@@ -182,11 +160,7 @@ impl FilesWriteIoPort for FilesClient {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        if ops.len() > MAX_WRITE_GROUP_OPS {
-            return Err(WriteGroupError::Failed {
-                error: FilesError::invalid("write_group exceeds MAX_WRITE_GROUP_OPS"),
-            });
-        }
+        WriteSlice::check_len(ops.len())?;
         let mut headers = Vec::with_capacity(ops.len());
         let mut total_payload = 0usize;
         for op in ops {

@@ -1,4 +1,4 @@
-use super::{FilesError, FilesResult};
+use super::{FilesError, FilesResult, WriteGroupError};
 use crate::FileProperty;
 use model::DatasetId;
 use serde::{Deserialize, Serialize};
@@ -239,6 +239,44 @@ pub struct WriteSlice<'a> {
     pub offset: u64,
     pub data: &'a [u8],
     pub precondition: Option<&'a WritePrecondition>,
+}
+
+impl<'a> WriteSlice<'a> {
+    /// Rejects batches larger than [`MAX_WRITE_GROUP_OPS`] before allocation or I/O.
+    pub fn check_len(len: usize) -> Result<(), WriteGroupError> {
+        if len > MAX_WRITE_GROUP_OPS {
+            return Err(WriteGroupError::failed(FilesError::invalid(
+                "write group exceeds MAX_WRITE_GROUP_OPS",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Borrows up to [`MAX_WRITE_GROUP_OPS`] owned writes as stack slices without copying payloads.
+    pub fn with_ops<R>(
+        ops: &'a [WriteOp],
+        f: impl FnOnce(&[Self]) -> Result<R, WriteGroupError>,
+    ) -> Result<R, WriteGroupError> {
+        Self::check_len(ops.len())?;
+        if ops.is_empty() {
+            return f(&[]);
+        }
+        let mut slices = [Self {
+            inode: 0,
+            offset: 0,
+            data: &[],
+            precondition: None,
+        }; MAX_WRITE_GROUP_OPS];
+        for (dst, op) in slices.iter_mut().zip(ops) {
+            *dst = Self {
+                inode: op.inode,
+                offset: op.offset,
+                data: &op.data,
+                precondition: op.precondition.as_ref(),
+            };
+        }
+        f(&slices[..ops.len()])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
