@@ -280,8 +280,14 @@ impl Parser<'_> {
         let mut offset = None;
         loop {
             if self.consume_kw("LIMIT") {
+                if limit.is_some() {
+                    return Err(RdbError::syntax("multiple LIMIT clauses not allowed"));
+                }
                 limit = Some(self.parse_expr()?);
             } else if self.consume_kw("OFFSET") {
+                if offset.is_some() {
+                    return Err(RdbError::syntax("multiple OFFSET clauses not allowed"));
+                }
                 offset = Some(self.parse_expr()?);
             } else {
                 break;

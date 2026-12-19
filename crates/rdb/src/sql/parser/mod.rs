@@ -424,4 +424,30 @@ mod tests {
             Statement::Explain(s) if matches!(*s, Statement::Update(_))
         ));
     }
+
+    #[test]
+    fn rejects_duplicate_limit_and_offset_clauses() {
+        for sql in [
+            "SELECT 1 LIMIT 0 LIMIT 1",
+            "SELECT 1 OFFSET 1 OFFSET 0",
+            "SELECT 1 LIMIT 1 OFFSET 2 limit 3",
+            "SELECT 1 OFFSET 1 LIMIT 1 OFFSET 0",
+            "SELECT 1 LIMIT $1 LIMIT $2",
+            "SELECT 1 OFFSET $1 OFFSET $2",
+            "SELECT 1 LIMIT $1 OFFSET $2 LIMIT $3",
+            "SELECT 1 OFFSET $1 LIMIT $2 OFFSET $3",
+            "WITH c AS (SELECT 1 LIMIT 1 LIMIT 2) SELECT * FROM c",
+        ] {
+            assert_eq!(parse_sql(sql).unwrap_err().sqlstate(), "42601", "{sql}");
+        }
+        for sql in [
+            "SELECT 1 LIMIT 1",
+            "SELECT 1 OFFSET 2",
+            "SELECT 1 LIMIT 1 OFFSET 2",
+            "SELECT 1 OFFSET $1 LIMIT $2",
+            "WITH c AS (SELECT 1 LIMIT 1 OFFSET 2) SELECT * FROM c LIMIT 3 OFFSET 4",
+        ] {
+            assert!(matches!(parse_sql(sql), Ok(Statement::Select(_))), "{sql}");
+        }
+    }
 }
