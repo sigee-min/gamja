@@ -255,7 +255,9 @@ impl DeltaCut {
         images: Option<&mut Vec<DiffImages>>,
     ) -> Result<Option<(BranchDiffEntry, Option<Vec<SqlValue>>)>> {
         let types: Vec<_> = t.columns.iter().map(|c| c.col_type.clone()).collect();
-        let decode = |bytes: &[u8]| decode_tuple(bytes, &types, adapter.engine.slab.as_ref());
+        let missing = adapter.engine.missing_defaults(t);
+        let decode =
+            |bytes: &[u8]| decode_tuple(bytes, &types, &missing, adapter.engine.slab.as_ref());
         let read_at = |seq| {
             read_base_at(&self.snap, None, seq, key)?
                 .as_deref()

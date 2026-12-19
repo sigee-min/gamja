@@ -64,6 +64,7 @@ impl RdbEngine {
         let pfx = table_row_prefix(root_db_id, tbl.table_oid);
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let missing_values = self.missing_defaults(tbl);
         let target = TxScanTarget {
             tx_id,
             db,
@@ -72,7 +73,7 @@ impl RdbEngine {
         };
         self.visit_prefix_in_tx(&target, &pfx, volume::tree::MAX_SCAN, |k, raw| {
             session.check_timeout()?;
-            let vals = decode_tuple(raw, &col_types, self.slab.as_ref())
+            let vals = decode_tuple(raw, &col_types, &missing_values, self.slab.as_ref())
                 .map_err(RdbError::from_model_error)?;
             session.check_timeout()?;
             visit(k, &vals)

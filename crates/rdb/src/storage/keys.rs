@@ -14,6 +14,18 @@ pub fn is_rdb_row_key(key: &[u8]) -> bool {
     key.starts_with(RDB_NS_PREFIX) && key.get(RDB_NS_PREFIX.len()) == Some(&b'r')
 }
 
+/// Extract `(root_db_id, table_oid)` from a primary RDB row key (`\x83rdb/r<db><oid>...`).
+#[inline]
+pub fn parse_row_key_table(key: &[u8]) -> Option<(u32, u32)> {
+    let base = RDB_NS_PREFIX.len() + 1;
+    if !is_rdb_row_key(key) || key.len() < base + 8 {
+        return None;
+    }
+    let db = u32::from_be_bytes(key[base..base + 4].try_into().ok()?);
+    let oid = u32::from_be_bytes(key[base + 4..base + 8].try_into().ok()?);
+    Some((db, oid))
+}
+
 /// Prefix covering all primary rows across every table of `root_db_id`.
 pub fn db_row_prefix(root_db_id: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 4);

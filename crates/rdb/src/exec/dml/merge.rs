@@ -30,12 +30,14 @@ impl RdbEngine {
             .iter()
             .map(|c| c.col_type.clone())
             .collect::<Vec<_>>();
+        let missing_values = self.missing_defaults(tbl);
         let ctx = DmlTableCtx {
             tx_id,
             db,
             root_db_id: db.db_id,
             tbl,
             col_types: &types,
+            missing_values: &missing_values,
             indexes: &indexes,
         };
         let pk = crate::storage::keys::encode_order_key(pk);
@@ -48,7 +50,12 @@ impl RdbEngine {
             self.find_conflict_row(&ctx, &key, values, None)?;
             self.stage_insert(&ctx, &key, &pk, values)?;
         } else if let Some(raw) = self.read_kv_in_tx(Some(tx_id), db, db.db_id, &key, None)? {
-            let old = crate::storage::tuple::decode_tuple(&raw, &types, self.slab.as_ref())?;
+            let old = crate::storage::tuple::decode_tuple(
+                &raw,
+                &types,
+                &missing_values,
+                self.slab.as_ref(),
+            )?;
             if let MergeRow::ReleaseTransfers(cut) = row {
                 // Leave unrelated rows fully visible until their ordinary page.
                 let mut transfer = false;

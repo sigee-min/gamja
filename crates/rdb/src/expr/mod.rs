@@ -638,3 +638,142 @@ pub fn as_bool(v: &RdbValue) -> RdbResult<bool> {
 pub fn is_truthy(v: &RdbValue) -> bool {
     matches!(v, RdbValue::Bool(true))
 }
+
+/// Validate that `expr` is a pure immutable expression (no parameters, aggregates,
+/// volatile/session functions, or side effects). When `allow_col` is `Some(name)`,
+/// unqualified references to that single column are permitted (for `ADD COLUMN CHECK`).
+pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> RdbResult<()> {
+    let label = if allow_col.is_some() {
+        "CHECK"
+    } else {
+        "DEFAULT"
+    };
+    match expr {
+        Expr::Literal(_) => Ok(()),
+        Expr::Param(_) => Err(RdbError::feature_not_supported(format!(
+            "ALTER TABLE ADD COLUMN {label} cannot contain parameters"
+        ))),
+        Expr::Column { table, name } => {
+            if table.is_none() && allow_col.is_some_and(|c| c.eq_ignore_ascii_case(name)) {
+                Ok(())
+            } else {
+                Err(RdbError::feature_not_supported(format!(
+                    "ALTER TABLE ADD COLUMN {label} cannot reference column \"{name}\""
+                )))
+            }
+        }
+        Expr::Aggregate(_) => Err(RdbError::feature_not_supported(format!(
+            "ALTER TABLE ADD COLUMN {label} cannot contain aggregate functions"
+        ))),
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+            validate_immutable_expr(expr, allow_col)
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_immutable_expr(left, allow_col)?;
+            validate_immutable_expr(right, allow_col)
+        }
+        Expr::InList { expr, list, .. } => {
+            validate_immutable_expr(expr, allow_col)?;
+            list.iter()
+                .try_for_each(|e| validate_immutable_expr(e, allow_col))
+        }
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_immutable_expr(expr, allow_col)?;
+            validate_immutable_expr(low, allow_col)?;
+            validate_immutable_expr(high, allow_col)
+        }
+        Expr::Case {
+            operand,
+            when_then,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                validate_immutable_expr(op, allow_col)?;
+            }
+            for (w, t) in when_then {
+                validate_immutable_expr(w, allow_col)?;
+                validate_immutable_expr(t, allow_col)?;
+            }
+            if let Some(el) = else_expr {
+                validate_immutable_expr(el, allow_col)?;
+            }
+            Ok(())
+        }
+        Expr::Array(args) | Expr::Row(args) => args
+            .iter()
+            .try_for_each(|e| validate_immutable_expr(e, allow_col)),
+        Expr::Function {
+            schema, name, args, ..
+        } => {
+            let lname = name.to_ascii_lowercase();
+            let allowed = schema.is_none()
+                && matches!(
+                    lname.as_str(),
+                    "coalesce"
+                        | "nullif"
+                        | "lower"
+                        | "upper"
+                        | "length"
+                        | "char_length"
+                        | "character_length"
+                        | "octet_length"
+                        | "trim"
+                        | "btrim"
+                        | "abs"
+                );
+            if !allowed {
+                return Err(RdbError::feature_not_supported(format!(
+                    "ALTER TABLE ADD COLUMN {label} uses non-immutable or unsupported function \"{name}\""
+                )));
+            }
+            args.iter()
+                .try_for_each(|e| validate_immutable_expr(e, allow_col))
+        }
+    }
+}
+
+/// Evaluate a column's `default_sql` as a pure immutable constant typed to `col.col_type`.
+/// Returns `RdbValue::Null` when `default_sql` is absent.
+pub(crate) fn eval_immutable_default(col: &crate::catalog::ColumnDef) -> RdbResult<RdbValue> {
+    let Some(def_sql) = &col.default_sql else {
+        return Ok(RdbValue::Null);
+    };
+    let expr = crate::sql::parse_expr_str(def_sql)?;
+    validate_immutable_expr(&expr, None)?;
+    // `validate_immutable_expr` guarantees no session/param/region/outbox/clock access.
+    let session = RdbSessionContext::default();
+    let mut outbox = Vec::new();
+    let mut ctx = EvalContext {
+        session: &session,
+        params: &[],
+        region: "",
+        outbox: &mut outbox,
+    };
+    let val = eval_expr(&expr, &EvalRow::empty(), &mut ctx)?;
+    cast_value(&val, &col.col_type)
+}
+
+/// Precompute once-evaluated immutable missing-column values for `tbl`.
+/// Dynamic/volatile defaults and sequence columns resolve to `RdbValue::Null` here and are
+/// never materialized as fake constants (they are physically stored on every row that uses them).
+pub(crate) fn prepare_missing_defaults(tbl: &crate::catalog::TableMeta) -> Vec<RdbValue> {
+    if tbl
+        .columns
+        .iter()
+        .all(|c| c.default_sql.is_none() || c.is_serial || c.is_identity)
+    {
+        return Vec::new();
+    }
+    tbl.columns
+        .iter()
+        .map(|col| {
+            if col.is_serial || col.is_identity || col.default_sql.is_none() {
+                RdbValue::Null
+            } else {
+                eval_immutable_default(col).unwrap_or(RdbValue::Null)
+            }
+        })
+        .collect()
+}

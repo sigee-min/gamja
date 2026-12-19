@@ -126,9 +126,14 @@ pub(crate) fn encode_row(
 }
 
 /// Decode a positional `GJRDT1` tuple, rehydrating any `SlabFabric` TOAST pointers via `slab`.
+///
+/// Trailing columns physically absent from `bytes` (`idx >= stored_cols`) are filled from
+/// `missing_values` (`RdbValue::Null` when absent); physically present fields (including explicit
+/// `NULL`s) are never replaced.
 pub fn decode_tuple(
     bytes: &[u8],
     col_types: &[RdbColumnType],
+    missing_values: &[RdbValue],
     slab: &dyn SlabPort,
 ) -> Result<Vec<RdbValue>> {
     let (mut r, version) = toast::open(bytes)?;
@@ -152,9 +157,14 @@ pub fn decode_tuple(
             out.push(read_typed_field(&mut r, col_ty, &toast_table, slab)?);
         }
     }
-    // Support online ADD COLUMN by padding trailing schema columns with NULL.
+    // Support online ADD COLUMN by filling physically absent trailing columns from the
+    // schema's once-evaluated immutable defaults (NULL when none).
     while out.len() < col_types.len() {
-        out.push(RdbValue::Null);
+        let fill = missing_values
+            .get(out.len())
+            .cloned()
+            .unwrap_or(RdbValue::Null);
+        out.push(fill);
     }
     r.finish()?;
     Ok(out)

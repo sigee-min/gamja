@@ -294,7 +294,10 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
         assert_ne!(pin.id.token(), source.id.token());
         assert_eq!(pin.ptr, source.ptr);
     }
-    assert_eq!(tuple::decode_tuple(&copy, &types, slab.as_ref())?, values);
+    assert_eq!(
+        tuple::decode_tuple(&copy, &types, &[], slab.as_ref())?,
+        values
+    );
     counts(&pair, cid, 4, 4);
     let id = begin();
     tx.with_tx_mut(id, |tx| {
@@ -336,7 +339,7 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     let bytes = original.as_slice();
     assert_eq!(tuple::collect_toast_acquisitions(bytes)?, refs);
     assert_eq!(
-        tuple::decode_tuple(bytes, &types, pair.primary().slab_fabric())?,
+        tuple::decode_tuple(bytes, &types, &[], pair.primary().slab_fabric())?,
         values
     );
     use contracts::slab::release_intent::{
