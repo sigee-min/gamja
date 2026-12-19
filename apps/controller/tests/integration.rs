@@ -88,6 +88,26 @@ mod integration {
 
     #[test]
     fn shield_lifecycle_reopen_rbac_and_purged_ops_routes_404() -> Result<()> {
+        for raw in [
+            r#"{"cmd":"noop","extra":1}"#,
+            r#"{"extra":1,"cmd":"noop"}"#,
+            r#"{"cmd":"batch","commands":[{"cmd":"noop","extra":1}]}"#,
+            r#"{"cmd":"deduplicated","request_id":"r1","command":{"cmd":"noop","extra":1}}"#,
+            r#"{"cmd":"pin_hook_batch","first":7,"extra":1}"#,
+        ] {
+            let err = serde_json::from_str::<ControllerCommand>(raw).unwrap_err();
+            assert!(err.to_string().contains("unknown field"), "{raw}: {err}");
+        }
+        for raw in [
+            r#"{"cmd":"noop"}"#,
+            r#"{"cmd":"pin_hook_batch","first":7}"#,
+            r#"{"cmd":"set_outbox_dispatch_cursor","seq":42}"#,
+            r#"{"cmd":"batch","commands":[{"cmd":"noop"},{"cmd":"pin_hook_batch","first":7}]}"#,
+            r#"{"cmd":"deduplicated","request_id":"r1","command":{"cmd":"noop"}}"#,
+        ] {
+            let cmd: ControllerCommand = de(raw);
+            assert_eq!(serde_json::to_string(&cmd).unwrap(), raw);
+        }
         let mut c = SingleNode::start("catalog-ops-cluster")?;
         let api1 = c.api();
         let (agent, admin) = (

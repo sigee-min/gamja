@@ -217,7 +217,7 @@ fn apply_command_in_tx(
 
     let saved_meta = meta.clone();
     let (outcome, delta) = match cmd {
-        ControllerCommand::Noop => (
+        ControllerCommand::Noop {} => (
             ApplyOutcome::Ok {
                 revision: meta.revision,
                 audit: None,

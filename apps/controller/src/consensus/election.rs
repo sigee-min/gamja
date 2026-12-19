@@ -213,7 +213,7 @@ impl ConsensusEngine {
         }
 
         if needs_barrier {
-            match self.propose(ControllerCommand::Noop) {
+            match self.propose(ControllerCommand::Noop {}) {
                 Ok(_) => {
                     let mut st = self.state.lock();
                     if st.role == ConsensusRole::Leader && st.current_term == term {
