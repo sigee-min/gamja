@@ -589,6 +589,14 @@ fn set_if_nonempty<T>(desc: &mut Value, key: &str, items: &[T], encode: impl Fn(
     }
 }
 
+fn encode_stream_spec(stream: &StreamSpecification) -> Value {
+    let mut spec = json!({ "StreamEnabled": stream.enabled });
+    if let Some(view_type) = stream.view_type {
+        spec["StreamViewType"] = json!(view_type);
+    }
+    spec
+}
+
 /// Encode a `TableSchema` as a DynamoDB JSON 1.0 `TableDescription` payload.
 pub fn encode_table_description(
     schema: &TableSchema,
@@ -605,22 +613,19 @@ pub fn encode_table_description(
     if let Some(arn) = &table_arn {
         desc["TableArn"] = json!(arn);
     }
-    if let Some(stream) = &schema.stream_specification {
-        let mut spec = json!({ "StreamEnabled": stream.enabled });
-        if let Some(view_type) = stream.view_type {
-            spec["StreamViewType"] = json!(view_type);
+    desc["StreamSpecification"] = match &schema.stream_specification {
+        Some(stream) => {
+            if stream.enabled
+                && let Some(arn) = &table_arn
+            {
+                let label = stream.label();
+                desc["LatestStreamArn"] = json!(format!("{arn}/stream/{label}"));
+                desc["LatestStreamLabel"] = json!(label);
+            }
+            encode_stream_spec(stream)
         }
-        desc["StreamSpecification"] = spec;
-        if stream.enabled
-            && let Some(arn) = &table_arn
-        {
-            let label = stream.label();
-            desc["LatestStreamArn"] = json!(format!("{arn}/stream/{label}"));
-            desc["LatestStreamLabel"] = json!(label);
-        }
-    } else {
-        desc["StreamSpecification"] = json!({ "StreamEnabled": false });
-    }
+        None => json!({ "StreamEnabled": false }),
+    };
     if let Some(ttl) = &schema.ttl {
         desc["TimeToLiveDescription"] = json!({
             "AttributeName": ttl.attr_name,
@@ -638,10 +643,7 @@ pub fn encode_create_table(schema: &TableSpec) -> Value {
             json!({ "AttributeName": ttl.attr_name, "Enabled": ttl.enabled });
     }
     if let Some(stream) = &schema.stream_specification {
-        desc["StreamSpecification"] = json!({ "StreamEnabled": stream.enabled });
-        if let Some(view) = stream.view_type {
-            desc["StreamSpecification"]["StreamViewType"] = json!(view);
-        }
+        desc["StreamSpecification"] = encode_stream_spec(stream);
     }
     desc
 }

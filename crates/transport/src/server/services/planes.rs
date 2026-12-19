@@ -211,11 +211,7 @@ impl DataPlaneServices {
     }
 
     pub(in crate::server) fn wants_keep_alive(&self) -> bool {
-        self.objects.is_some()
-            || self.files.is_some()
-            || self.catalog.is_some()
-            || self.block.is_some()
-            || self.table.is_some()
+        !self.is_empty()
     }
 }
 

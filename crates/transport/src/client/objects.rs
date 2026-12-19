@@ -198,6 +198,13 @@ impl ObjectClient {
         }
         Ok(object)
     }
+
+    fn send_clone(&self, dataset: DatasetId, target: &str, e: Encoder) -> Result<ObjectInfo> {
+        let object =
+            self.connection_for(Some(dataset))?
+                .message(wire::OBJECT_CLONE_PATH, e, |d| d.publication_result())?;
+        verify(object, dataset, target)
+    }
 }
 
 fn request(command: u8, dataset: DatasetId, key: &str) -> Result<Encoder> {
@@ -381,6 +388,18 @@ impl ObjectService for ObjectClient {
     }
 }
 
+fn encode_sources(e: &mut Encoder, domain: [u8; 16], sources: &[ObjectInfo]) -> Result<()> {
+    e.fixed(&domain);
+    e.u16(model::binary::checked_u16_len(
+        sources.len(),
+        "compose source count",
+    )?);
+    for source in sources {
+        e.publication_result(source)?;
+    }
+    Ok(())
+}
+
 impl ObjectCloning for ObjectClient {
     fn domain_id(&self) -> [u8; 16] {
         self.cached_or_probe_cloning()
@@ -407,12 +426,7 @@ impl ObjectCloning for ObjectClient {
         e.string(target)?;
         e.condition(condition);
         e.metadata(application_metadata)?;
-        let object = self.connection_for(Some(source.dataset_id))?.message(
-            wire::OBJECT_CLONE_PATH,
-            e,
-            |d| d.publication_result(),
-        )?;
-        verify(object, source.dataset_id, target)
+        self.send_clone(source.dataset_id, target, e)
     }
 
     fn compose_objects(
@@ -428,23 +442,11 @@ impl ObjectCloning for ObjectClient {
         })?;
         let mut e = Encoder::request(wire::CLONE_OBJECT);
         e.u8(2);
-        e.fixed(&domain);
-        e.u16(model::binary::checked_u16_len(
-            sources.len(),
-            "compose source count",
-        )?);
-        for source in sources {
-            e.publication_result(source)?;
-        }
+        encode_sources(&mut e, domain, sources)?;
         e.string(target)?;
         e.condition(condition);
         e.metadata(application_metadata)?;
-        let object = self.connection_for(Some(first.dataset_id))?.message(
-            wire::OBJECT_CLONE_PATH,
-            e,
-            |d| d.publication_result(),
-        )?;
-        verify(object, first.dataset_id, target)
+        self.send_clone(first.dataset_id, target, e)
     }
 }
 
@@ -487,19 +489,7 @@ impl ObjectPublication for ObjectClient {
         let mut e = Encoder::request(wire::CLONE_OBJECT);
         e.u8(3);
         e.publication_request(request)?;
-        e.fixed(&domain);
-        e.u16(model::binary::checked_u16_len(
-            sources.len(),
-            "compose source count",
-        )?);
-        for source in sources {
-            e.publication_result(source)?;
-        }
-        let object = self.connection_for(Some(request.dataset_id))?.message(
-            wire::OBJECT_CLONE_PATH,
-            e,
-            |d| d.publication_result(),
-        )?;
-        verify(object, request.dataset_id, &request.key)
+        encode_sources(&mut e, domain, sources)?;
+        self.send_clone(request.dataset_id, &request.key, e)
     }
 }

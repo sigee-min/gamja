@@ -1,12 +1,9 @@
 //! Binary `:7000` `/v1/rdb/*` keep-alive RPC client over `Connection` / `DirectPeerPool` / `AgentPool`.
 
 use super::{ClientConfig, Connection, Target, impl_peer_client, shard_key};
-use crate::ext_rpc::rdb::rdb_request_path;
 use contracts::rdb::{
-    MAX_RDB_WIRE_FRAME_BYTES, RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbError,
-    RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult, RdbRequest, RdbResponse, RdbResult,
-    RdbResultCap, RdbRoleAuthInfo, RdbSessionContext, RdbTxId, RdbValue, decode_rdb_response,
-    encode_rdb_request,
+    MAX_RDB_WIRE_FRAME_BYTES, RdbError, RdbFuture, RdbPort, RdbRequest, RdbResponse, RdbResult,
+    RdbTxId, decode_rdb_response, encode_rdb_request,
 };
 use model::{Result, cache::ShardedCache};
 use std::{net::SocketAddr, sync::Arc};
@@ -63,7 +60,7 @@ impl RdbPeerClient {
             .map_err(RdbError::from_model_error)?;
         let resp = connection
             .call_raw_binary_async(
-                rdb_request_path(req),
+                req.rpc_path(),
                 payload,
                 MAX_RDB_WIRE_FRAME_BYTES,
                 decode_rdb_response,
@@ -90,125 +87,71 @@ impl RdbPeerClient {
     }
 }
 
-fn request_tx_id(req: &RdbRequest) -> Option<RdbTxId> {
-    match req {
-        RdbRequest::ExecuteStatement { session, .. }
-        | RdbRequest::BatchExecute { session, .. }
-        | RdbRequest::CopyIn { session, .. }
-        | RdbRequest::CopyOut { session, .. } => session.tx_id,
-        RdbRequest::CommitTx { tx_id, .. } | RdbRequest::RollbackTx { tx_id, .. } => Some(*tx_id),
-        RdbRequest::BeginTx { .. } | RdbRequest::GetRoleAuthInfo { .. } => None,
-    }
-}
-
-fn rdb_shard_key(req: &RdbRequest) -> Vec<u8> {
-    let (cluster, database) = match req {
-        RdbRequest::ExecuteStatement { session, .. }
-        | RdbRequest::BatchExecute { session, .. }
-        | RdbRequest::BeginTx { session, .. }
-        | RdbRequest::CommitTx { session, .. }
-        | RdbRequest::RollbackTx { session, .. }
-        | RdbRequest::CopyIn { session, .. }
-        | RdbRequest::CopyOut { session, .. } => {
-            (session.cluster.as_str(), session.database.as_str())
+macro_rules! rdb_client_glue {
+    ($(
+        $var:ident, $method:ident, $path:path, $qos:ident, $class:ident, $shard:ident, $tx:ident,
+        $resp_var:ident($resp_ty:ty)
+        { $( $(#[$fmeta:meta])* $field:ident : $fty:ty = $mode:ident($aty:ty), )+ };
+    )+) => {
+        fn request_tx_id(req: &RdbRequest) -> Option<RdbTxId> {
+            $( if let Some(tx) = rdb_client_glue!(@tx_of req, $var, $tx) { return Some(tx); } )+
+            None
         }
-        RdbRequest::GetRoleAuthInfo { cluster, .. } => (cluster.as_str(), "postgres"),
+
+        fn rdb_shard_key(req: &RdbRequest) -> Vec<u8> {
+            let (cluster, database) = match req {
+                $( RdbRequest::$var { .. } => rdb_client_glue!(@shard_of req, $var, $shard), )+
+            };
+            let cluster = if cluster.is_empty() { "default" } else { cluster };
+            let database = if database.is_empty() { "postgres" } else { database };
+            shard_key(&[b"rdb", cluster.as_bytes(), database.as_bytes()])
+        }
+
+        impl RdbPort for RdbPeerClient {
+            $(
+                fn $method<'a>(
+                    &'a self,
+                    $( $field: $aty, )+
+                ) -> RdbFuture<'a, $resp_ty> {
+                    Box::pin(async move {
+                        let req = RdbRequest::$var {
+                            $( $field: rdb_client_glue!(@to_owned $mode, $field), )+
+                        };
+                        rdb_client_glue!(@unpack $resp_var, self.call_raw(&req).await?)
+                    })
+                }
+            )+
+        }
     };
-    let cluster = if cluster.is_empty() {
-        "default"
-    } else {
-        cluster
+    (@tx_of $req:expr, $var:ident, opt_tx) => {
+        if let RdbRequest::$var { session, .. } = $req { session.tx_id } else { None }
     };
-    let database = if database.is_empty() {
-        "postgres"
-    } else {
-        database
+    (@tx_of $req:expr, $var:ident, tx_id) => {
+        if let RdbRequest::$var { tx_id, .. } = $req { Some(*tx_id) } else { None }
     };
-    shard_key(&[b"rdb", cluster.as_bytes(), database.as_bytes()])
-}
-
-fn unexpected_resp() -> RdbError {
-    RdbError::internal("unexpected RDB RPC response variant")
-}
-
-macro_rules! rdb_call {
-    ($self:ident, $req:expr, $pat:pat => $out:expr) => {
-        Box::pin(async move {
-            match $self.call_raw(&$req).await? {
-                $pat => Ok($out),
-                _ => Err(unexpected_resp()),
-            }
-        })
+    (@tx_of $req:expr, $var:ident, no_tx) => {{ let _ = $req; None::<RdbTxId> }};
+    (@shard_of $req:expr, $var:ident, session) => {
+        if let RdbRequest::$var { session, .. } = $req { (session.cluster.as_str(), session.database.as_str()) } else { unreachable!() }
+    };
+    (@shard_of $req:expr, $var:ident, cluster) => {
+        if let RdbRequest::$var { cluster, .. } = $req { (cluster.as_str(), "postgres") } else { unreachable!() }
+    };
+    (@to_owned clone, $f:ident) => { $f.clone() };
+    (@to_owned owned, $f:ident) => { $f.to_owned() };
+    (@to_owned slice, $f:ident) => { $f.to_vec() };
+    (@to_owned bytes, $f:ident) => { $f.to_vec() };
+    (@to_owned val, $f:ident) => { $f };
+    (@unpack Ack, $res:expr) => {
+        match $res {
+            RdbResponse::Ack => Ok(()),
+            _ => Err(RdbError::internal("unexpected RDB RPC response variant")),
+        }
+    };
+    (@unpack $rv:ident, $res:expr) => {
+        match $res {
+            RdbResponse::$rv(r) => Ok(r),
+            _ => Err(RdbError::internal("unexpected RDB RPC response variant")),
+        }
     };
 }
-
-impl RdbPort for RdbPeerClient {
-    fn execute_statement_capped<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-        params: &'a [RdbValue],
-        result_cap: Option<RdbResultCap>,
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        rdb_call!(self, RdbRequest::ExecuteStatement { session: session.clone(), sql: sql.to_owned(), params: params.to_vec(), result_cap }, RdbResponse::Query(r) => r)
-    }
-
-    fn batch_execute<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-        param_sets: &'a [Vec<RdbValue>],
-    ) -> RdbFuture<'a, RdbBatchExecuteResp> {
-        rdb_call!(self, RdbRequest::BatchExecute { session: session.clone(), sql: sql.to_owned(), param_sets: param_sets.to_vec() }, RdbResponse::Batch(r) => r)
-    }
-
-    fn begin_tx<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        isolation: RdbIsolationLevel,
-        read_only: bool,
-    ) -> RdbFuture<'a, RdbBeginTxResp> {
-        rdb_call!(self, RdbRequest::BeginTx { session: session.clone(), isolation, read_only }, RdbResponse::BeginTx(r) => r)
-    }
-
-    fn commit_tx<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        tx_id: RdbTxId,
-    ) -> RdbFuture<'a, ()> {
-        rdb_call!(self, RdbRequest::CommitTx { session: session.clone(), tx_id }, RdbResponse::Ack => ())
-    }
-
-    fn rollback_tx<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        tx_id: RdbTxId,
-    ) -> RdbFuture<'a, ()> {
-        rdb_call!(self, RdbRequest::RollbackTx { session: session.clone(), tx_id }, RdbResponse::Ack => ())
-    }
-
-    fn copy_in<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-        payload: &'a [u8],
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        rdb_call!(self, RdbRequest::CopyIn { session: session.clone(), sql: sql.to_owned(), payload: payload.to_vec() }, RdbResponse::Query(r) => r)
-    }
-
-    fn copy_out<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-    ) -> RdbFuture<'a, RdbCopyOutResp> {
-        rdb_call!(self, RdbRequest::CopyOut { session: session.clone(), sql: sql.to_owned() }, RdbResponse::CopyOut(r) => r)
-    }
-
-    fn get_role_auth_info<'a>(
-        &'a self,
-        cluster: &'a str,
-        role_name: &'a str,
-    ) -> RdbFuture<'a, RdbRoleAuthInfo> {
-        rdb_call!(self, RdbRequest::GetRoleAuthInfo { cluster: cluster.to_owned(), role_name: role_name.to_owned() }, RdbResponse::RoleAuthInfo(r) => r)
-    }
-}
+contracts::for_each_rdb_op!(rdb_client_glue);

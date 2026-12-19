@@ -10,27 +10,10 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use contracts::rdb::{
-    PATH_RDB_BATCH, PATH_RDB_BEGIN, PATH_RDB_COMMIT, PATH_RDB_COPY_IN, PATH_RDB_COPY_OUT,
-    PATH_RDB_EXECUTE, PATH_RDB_ROLE_INFO, PATH_RDB_ROLLBACK, RdbPort, RdbRequest, RdbResponse,
-    RdbResult, decode_rdb_request, encode_rdb_response,
-};
+use contracts::rdb::{RdbPort, RdbRequest, RdbResponse, decode_rdb_request, encode_rdb_response};
 use model::{Error, Result, io::Class};
 use pki::PeerRole;
 use std::sync::Arc;
-
-pub(crate) fn rdb_request_path(req: &RdbRequest) -> &'static str {
-    match req {
-        RdbRequest::ExecuteStatement { .. } => PATH_RDB_EXECUTE,
-        RdbRequest::BatchExecute { .. } => PATH_RDB_BATCH,
-        RdbRequest::BeginTx { .. } => PATH_RDB_BEGIN,
-        RdbRequest::CommitTx { .. } => PATH_RDB_COMMIT,
-        RdbRequest::RollbackTx { .. } => PATH_RDB_ROLLBACK,
-        RdbRequest::CopyIn { .. } => PATH_RDB_COPY_IN,
-        RdbRequest::CopyOut { .. } => PATH_RDB_COPY_OUT,
-        RdbRequest::GetRoleAuthInfo { .. } => PATH_RDB_ROLE_INFO,
-    }
-}
 
 /// Allowed SPIFFE peer roles for internal `:7000` `/v1/rdb/*` RPC endpoints.
 const RDB_RPC_ALLOWED_ROLES: [PeerRole; 4] = [
@@ -40,16 +23,36 @@ const RDB_RPC_ALLOWED_ROLES: [PeerRole; 4] = [
     PeerRole::Console,
 ];
 
-const RDB_ROUTE_TABLE: &[(&str, QosTier, Class)] = &[
-    (PATH_RDB_EXECUTE, QosTier::P1, Class::Other),
-    (PATH_RDB_BATCH, QosTier::P1, Class::Other),
-    (PATH_RDB_BEGIN, QosTier::P0, Class::Control),
-    (PATH_RDB_COMMIT, QosTier::P0, Class::Other),
-    (PATH_RDB_ROLLBACK, QosTier::P0, Class::Control),
-    (PATH_RDB_COPY_IN, QosTier::P1, Class::Other),
-    (PATH_RDB_COPY_OUT, QosTier::P1, Class::Other),
-    (PATH_RDB_ROLE_INFO, QosTier::P0, Class::Control),
-];
+macro_rules! rdb_server_glue {
+    ($(
+        $var:ident, $method:ident, $path:path, $qos:ident, $class:ident, $shard:ident, $tx:ident,
+        $resp_var:ident($resp_ty:ty)
+        { $( $(#[$fmeta:meta])* $field:ident : $fty:ty = $mode:ident($aty:ty), )+ };
+    )+) => {
+        const RDB_ROUTE_TABLE: &[(&str, QosTier, Class)] = &[
+            $( ($path, QosTier::$qos, Class::$class), )+
+        ];
+
+        async fn dispatch_rdb_request(engine: &dyn RdbPort, req: RdbRequest) -> RdbResponse {
+            match req {
+                $( RdbRequest::$var { $($field,)+ } => {
+                    match engine.$method($(rdb_server_glue!(@arg $mode, $field)),+).await {
+                        Ok(v) => rdb_server_glue!(@wrap $resp_var, v),
+                        Err(e) => RdbResponse::RdbErr(e),
+                    }
+                } )+
+            }
+        }
+    };
+    (@arg owned, $f:ident) => { &$f };
+    (@arg slice, $f:ident) => { &$f };
+    (@arg bytes, $f:ident) => { &$f };
+    (@arg clone, $f:ident) => { &$f };
+    (@arg val, $f:ident) => { $f };
+    (@wrap Ack, $v:ident) => {{ let () = $v; RdbResponse::Ack }};
+    (@wrap $rv:ident, $v:ident) => { RdbResponse::$rv($v) };
+}
+contracts::for_each_rdb_op!(rdb_server_glue);
 
 /// `:7000` `RpcServiceExtension` exposing `/v1/rdb/*` backed by [`RdbPort`].
 pub type RdbRpcExtension = ServiceExtension<dyn RdbPort>;
@@ -66,7 +69,7 @@ impl ExtService for dyn RdbPort {
                     let engine = Arc::clone(&engine);
                     Box::pin(async move {
                         let req = decode_rdb_request(&ctx.body)?;
-                        if rdb_request_path(&req) != path {
+                        if req.rpc_path() != path {
                             return Err(Error::Unauthorized);
                         }
                         let resp = dispatch_rdb_request(engine.as_ref(), req).await;
@@ -76,69 +79,5 @@ impl ExtService for dyn RdbPort {
             router.register(extension_route(path, qos, io_class, rbac.clone(), handler))?;
         }
         Ok(())
-    }
-}
-
-fn map_res<T>(res: RdbResult<T>, ok: impl FnOnce(T) -> RdbResponse) -> RdbResponse {
-    match res {
-        Ok(v) => ok(v),
-        Err(e) => RdbResponse::RdbErr(e),
-    }
-}
-
-async fn dispatch_rdb_request(engine: &dyn RdbPort, req: RdbRequest) -> RdbResponse {
-    match req {
-        RdbRequest::ExecuteStatement {
-            session,
-            sql,
-            params,
-            result_cap,
-        } => map_res(
-            engine
-                .execute_statement_capped(&session, &sql, &params, result_cap)
-                .await,
-            RdbResponse::Query,
-        ),
-        RdbRequest::BatchExecute {
-            session,
-            sql,
-            param_sets,
-        } => map_res(
-            engine.batch_execute(&session, &sql, &param_sets).await,
-            RdbResponse::Batch,
-        ),
-        RdbRequest::BeginTx {
-            session,
-            isolation,
-            read_only,
-        } => map_res(
-            engine.begin_tx(&session, isolation, read_only).await,
-            RdbResponse::BeginTx,
-        ),
-        RdbRequest::CommitTx { session, tx_id } => {
-            map_res(engine.commit_tx(&session, tx_id).await, |()| {
-                RdbResponse::Ack
-            })
-        }
-        RdbRequest::RollbackTx { session, tx_id } => {
-            map_res(engine.rollback_tx(&session, tx_id).await, |()| {
-                RdbResponse::Ack
-            })
-        }
-        RdbRequest::CopyIn {
-            session,
-            sql,
-            payload,
-        } => map_res(
-            engine.copy_in(&session, &sql, &payload).await,
-            RdbResponse::Query,
-        ),
-        RdbRequest::CopyOut { session, sql } => {
-            map_res(engine.copy_out(&session, &sql).await, RdbResponse::CopyOut)
-        }
-        RdbRequest::GetRoleAuthInfo { cluster, role_name } => map_res(
-            engine.get_role_auth_info(&cluster, &role_name).await,
-            RdbResponse::RoleAuthInfo,
-        ),
     }
 }

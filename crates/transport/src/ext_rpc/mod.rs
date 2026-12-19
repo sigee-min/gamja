@@ -201,6 +201,17 @@ pub(super) trait ExtRpcBinding {
     }
 }
 
+macro_rules! fanout_pages {
+    ($svc:ty, $target:expr, $req:expr, $pat:pat => $val:expr, $label:literal) => {
+        <$svc>::fanout($target, $req)?
+            .into_iter()
+            .map(|page| match page {
+                $pat => Ok($val),
+                _ => Err(unexpected_rpc_reply($label)),
+            })
+    };
+}
+
 macro_rules! ext_rpc_service {
     (
         $vis:vis $marker:ident, $req:ty, $resp:ty,
@@ -325,11 +336,9 @@ impl BranchClient {
         match req {
             BranchRpcReq::ListBranches { .. } => {
                 let mut by_id = BTreeMap::new();
-                for page in BranchService::fanout(&self.target, req)? {
-                    let BranchRpcResp::Branches(items) = page else {
-                        return Err(unexpected_rpc_reply("Branches"));
-                    };
-                    for item in items {
+                for items in fanout_pages!(BranchService, &self.target, req, BranchRpcResp::Branches(items) => items, "Branches")
+                {
+                    for item in items? {
                         // Partitioned forks can report different local generations
                         // and overlay counts, but must agree on identity.
                         match by_id.entry(item.branch_id.clone()) {
@@ -361,11 +370,9 @@ impl BranchClient {
             }
             BranchRpcReq::ListBlockVolumes => {
                 let mut by_key = BTreeMap::new();
-                for page in BranchService::fanout(&self.target, req)? {
-                    let BranchRpcResp::BlockVolumes(items) = page else {
-                        return Err(unexpected_rpc_reply("BlockVolumes"));
-                    };
-                    for item in items {
+                for items in fanout_pages!(BranchService, &self.target, req, BranchRpcResp::BlockVolumes(items) => items, "BlockVolumes")
+                {
+                    for item in items? {
                         by_key
                             .entry((item.volume_id.clone(), item.shard.0))
                             .or_insert(item);
@@ -504,11 +511,9 @@ impl ProjectionClient {
         match req {
             ProjectionRpcReq::List => {
                 let mut by_id = BTreeMap::new();
-                for page in ProjectionService::fanout(&self.target, req)? {
-                    let ProjectionRpcResp::List(items) = page else {
-                        return Err(unexpected_rpc_reply("ProjectionList"));
-                    };
-                    for item in items {
+                for items in fanout_pages!(ProjectionService, &self.target, req, ProjectionRpcResp::List(items) => items, "ProjectionList")
+                {
+                    for item in items? {
                         if by_id.insert(item.projection_id.clone(), item).is_some() {
                             return Err(Error::conflict("multiple projection owners"));
                         }
@@ -569,11 +574,9 @@ impl AutoRagClient {
         match req {
             AutoRagRpcReq::ListPolicies => {
                 let mut by_id = BTreeMap::new();
-                for page in AutoRagService::fanout(&self.target, req)? {
-                    let AutoRagRpcResp::Policies(items) = page else {
-                        return Err(unexpected_rpc_reply("Policies"));
-                    };
-                    for item in items {
+                for items in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::Policies(items) => items, "Policies")
+                {
+                    for item in items? {
                         match by_id.entry(item.policy_id.clone()) {
                             Entry::Vacant(slot) => {
                                 slot.insert(item);
@@ -596,10 +599,9 @@ impl AutoRagClient {
                 let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
                 let mut by_cursor = BTreeMap::new();
                 let mut has_more = false;
-                for page in AutoRagService::fanout(&self.target, req)? {
-                    let AutoRagRpcResp::Dlq(page) = page else {
-                        return Err(unexpected_rpc_reply("Dlq"));
-                    };
+                for page in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::Dlq(page) => page, "Dlq")
+                {
+                    let page = page?;
                     has_more |= page.next_cursor.is_some();
                     for item in page.entries {
                         by_cursor.entry(item.cursor()).or_insert(item);
@@ -621,10 +623,9 @@ impl AutoRagClient {
             }
             AutoRagRpcReq::QueueStats => {
                 let mut total = AutoRagQueueStats::default();
-                for page in AutoRagService::fanout(&self.target, req)? {
-                    let AutoRagRpcResp::QueueStats(s) = page else {
-                        return Err(unexpected_rpc_reply("QueueStats"));
-                    };
+                for s in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::QueueStats(s) => s, "QueueStats")
+                {
+                    let s = s?;
                     total.enqueued_total = total.enqueued_total.saturating_add(s.enqueued_total);
                     total.dropped_full_total = total
                         .dropped_full_total
@@ -641,11 +642,9 @@ impl AutoRagClient {
             }
             AutoRagRpcReq::DrainNow => {
                 let mut drained = 0usize;
-                for page in AutoRagService::fanout(&self.target, req)? {
-                    let AutoRagRpcResp::Drained(n) = page else {
-                        return Err(unexpected_rpc_reply("Drained"));
-                    };
-                    drained = drained.saturating_add(n);
+                for n in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::Drained(n) => n, "Drained")
+                {
+                    drained = drained.saturating_add(n?);
                 }
                 Ok(AutoRagRpcResp::Drained(drained))
             }
@@ -653,10 +652,9 @@ impl AutoRagClient {
                 policy_id: None, ..
             } => {
                 let mut report = AutoRagDlqReplayReport::default();
-                for page in AutoRagService::fanout(&self.target, req)? {
-                    let AutoRagRpcResp::ReplayReport(r) = page else {
-                        return Err(unexpected_rpc_reply("ReplayReport"));
-                    };
+                for r in fanout_pages!(AutoRagService, &self.target, req, AutoRagRpcResp::ReplayReport(r) => r, "ReplayReport")
+                {
+                    let r = r?;
                     report.attempted = report.attempted.saturating_add(r.attempted);
                     report.recovered = report.recovered.saturating_add(r.recovered);
                     report.still_failing = report.still_failing.saturating_add(r.still_failing);

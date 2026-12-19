@@ -319,3 +319,47 @@ impl<'de> serde::Deserialize<'de> for RejectUnknownFields {
         deserializer.deserialize_map(Visitor)
     }
 }
+
+/// Declare a public `Serialize + Deserialize` struct that combines `#[serde(flatten)]`
+/// with strict unknown-field rejection via [`RejectUnknownFields`].
+#[macro_export]
+macro_rules! deny_unknown_flattened {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident ($wire:ident, $wire_str:literal) {
+            $(
+                $(#[$sattr:meta])*
+                @field $(#[$wattr:meta])*
+                $fvis:vis $field:ident : $fty:ty
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+        #[serde(from = $wire_str)]
+        $vis struct $name {
+            $(
+                $(#[$sattr])*
+                $fvis $field : $fty,
+            )*
+        }
+
+        #[derive(serde::Deserialize)]
+        struct $wire {
+            $(
+                $(#[$wattr])*
+                $field : $fty,
+            )*
+            #[serde(flatten)]
+            _deny_unknown: $crate::validation::RejectUnknownFields,
+        }
+
+        impl From<$wire> for $name {
+            fn from(w: $wire) -> Self {
+                Self {
+                    $( $field: w.$field, )*
+                }
+            }
+        }
+    };
+}

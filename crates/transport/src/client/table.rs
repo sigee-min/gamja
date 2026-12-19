@@ -305,7 +305,7 @@ impl PartitionDirectoryPort for TableClient {
 
 macro_rules! impl_table_split_client {
     ($(
-        $req_var:ident, $method:ident ( $( $arg:ident : $mode:ident $port_ty:ty => $wire_ty:ty ),* $(,)? )
+        $tag:literal => $req_var:ident, $method:ident ( $( $arg:ident : $mode:ident $port_ty:ty => $wire_ty:ty ),* $(,)? )
         $( => resp $resp_var:ident($resp_wire_ty:ty $(=> $resp_port_ty:ty)?) )?
         | $exec_kind:ident $(($($exec_args:tt)*))?;
     )*) => {

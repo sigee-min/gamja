@@ -60,28 +60,16 @@ impl SlabClient {
         stripe_header: &[u8],
         data: &[u8],
     ) -> Result<u64> {
-        validate_append_parts(segment_header, stripe_header, data)?;
-        let mut w = BinaryWriter::with_capacity(
-            35 + segment_header.len() + stripe_header.len() + data.len(),
-        );
-        encode_append_item(
-            &mut w,
-            &SlabAppendItem {
-                replica,
-                slab_id,
-                shard_index,
-                segment_header,
-                stripe_header,
-                data,
-            },
-        )?;
-        let reply = self
-            .connection
-            .raw_binary(PATH_SLAB_APPEND_STRIPE, w.into_bytes(), 16)?;
-        let mut r = BinaryReader::new(&reply, "slab_append_reply");
-        let offset = r.read_u64_be()?;
-        r.finish()?;
-        Ok(offset)
+        let mut out = self.append_batch(&[SlabAppendItem {
+            replica,
+            slab_id,
+            shard_index,
+            segment_header,
+            stripe_header,
+            data,
+        }])?;
+        out.pop()
+            .ok_or_else(|| Error::Corruption("slab append returned empty reply".into()))
     }
 
     /// Coalesced 1-RPC batch shard append, automatically splitting only when payload > 1 MiB.
@@ -89,19 +77,33 @@ impl SlabClient {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        for item in items {
+            if item.segment_header.len() > MAX_HEADER_BYTES
+                || item.stripe_header.len() > MAX_HEADER_BYTES
+            {
+                return Err(Error::InvalidArgument(
+                    "slab segment/stripe header exceeds 4 KiB RPC bound".into(),
+                ));
+            }
+            if item.data.len() > MAX_INLINE_STRIPE_BYTES {
+                return Err(Error::InvalidArgument(
+                    "slab stripe append exceeds single RPC frame limit".into(),
+                ));
+            }
+        }
         if items.len() == 1 {
             let item = &items[0];
-            return Ok(vec![self.append_stripe(
-                item.replica,
-                item.slab_id,
-                item.shard_index,
-                item.segment_header,
-                item.stripe_header,
-                item.data,
-            )?]);
-        }
-        for item in items {
-            validate_append_parts(item.segment_header, item.stripe_header, item.data)?;
+            let mut w = BinaryWriter::with_capacity(
+                35 + item.segment_header.len() + item.stripe_header.len() + item.data.len(),
+            );
+            encode_append_item(&mut w, item)?;
+            let reply = self
+                .connection
+                .raw_binary(PATH_SLAB_APPEND_STRIPE, w.into_bytes(), 16)?;
+            let mut r = BinaryReader::new(&reply, "slab_append_reply");
+            let offset = r.read_u64_be()?;
+            r.finish()?;
+            return Ok(vec![offset]);
         }
 
         let mut all_offsets = Vec::with_capacity(items.len());
@@ -223,20 +225,6 @@ fn slab_prefix(
         w.write_u8(idx);
     }
     w
-}
-
-fn validate_append_parts(segment_header: &[u8], stripe_header: &[u8], data: &[u8]) -> Result<()> {
-    if segment_header.len() > MAX_HEADER_BYTES || stripe_header.len() > MAX_HEADER_BYTES {
-        return Err(Error::InvalidArgument(
-            "slab segment/stripe header exceeds 4 KiB RPC bound".into(),
-        ));
-    }
-    if data.len() > MAX_INLINE_STRIPE_BYTES {
-        return Err(Error::InvalidArgument(
-            "slab stripe append exceeds single RPC frame limit".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn encode_append_item(w: &mut BinaryWriter, item: &SlabAppendItem<'_>) -> Result<()> {

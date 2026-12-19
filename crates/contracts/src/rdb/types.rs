@@ -291,48 +291,77 @@ pub struct RdbCopyOutResp {
     pub rows_exported: u64,
 }
 
-/// `:7000` `/v1/rdb/*` RPC request envelope.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RdbRequest {
-    ExecuteStatement {
-        session: RdbSessionContext,
-        sql: String,
-        params: Vec<RdbValue>,
-        #[serde(default)]
-        result_cap: Option<RdbResultCap>,
-    },
-    BatchExecute {
-        session: RdbSessionContext,
-        sql: String,
-        param_sets: Vec<Vec<RdbValue>>,
-    },
-    BeginTx {
-        session: RdbSessionContext,
-        isolation: RdbIsolationLevel,
-        read_only: bool,
-    },
-    CommitTx {
-        session: RdbSessionContext,
-        tx_id: RdbTxId,
-    },
-    RollbackTx {
-        session: RdbSessionContext,
-        tx_id: RdbTxId,
-    },
-    CopyIn {
-        session: RdbSessionContext,
-        sql: String,
-        payload: Vec<u8>,
-    },
-    CopyOut {
-        session: RdbSessionContext,
-        sql: String,
-    },
-    GetRoleAuthInfo {
-        cluster: String,
-        role_name: String,
-    },
+/// Single canonical declaration of `:7000` `/v1/rdb/*` operations shared across
+/// `contracts::rdb`, `transport::ext_rpc::rdb`, and `transport::client::rdb`.
+#[macro_export]
+macro_rules! for_each_rdb_op {
+    ($cb:ident) => {
+        $cb! {
+            ExecuteStatement, execute_statement_capped, $crate::rdb::PATH_RDB_EXECUTE, P1, Other, session, opt_tx, Query($crate::rdb::RdbQueryResult) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                sql: String = owned(&'a str),
+                params: Vec<$crate::rdb::RdbValue> = slice(&'a [$crate::rdb::RdbValue]),
+                #[serde(default)]
+                result_cap: Option<$crate::rdb::RdbResultCap> = val(Option<$crate::rdb::RdbResultCap>),
+            };
+            BatchExecute, batch_execute, $crate::rdb::PATH_RDB_BATCH, P1, Other, session, opt_tx, Batch($crate::rdb::RdbBatchExecuteResp) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                sql: String = owned(&'a str),
+                param_sets: Vec<Vec<$crate::rdb::RdbValue>> = slice(&'a [Vec<$crate::rdb::RdbValue>]),
+            };
+            BeginTx, begin_tx, $crate::rdb::PATH_RDB_BEGIN, P0, Control, session, no_tx, BeginTx($crate::rdb::RdbBeginTxResp) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                isolation: $crate::rdb::RdbIsolationLevel = val($crate::rdb::RdbIsolationLevel),
+                read_only: bool = val(bool),
+            };
+            CommitTx, commit_tx, $crate::rdb::PATH_RDB_COMMIT, P0, Other, session, tx_id, Ack(()) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                tx_id: $crate::rdb::RdbTxId = val($crate::rdb::RdbTxId),
+            };
+            RollbackTx, rollback_tx, $crate::rdb::PATH_RDB_ROLLBACK, P0, Control, session, tx_id, Ack(()) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                tx_id: $crate::rdb::RdbTxId = val($crate::rdb::RdbTxId),
+            };
+            CopyIn, copy_in, $crate::rdb::PATH_RDB_COPY_IN, P1, Other, session, opt_tx, Query($crate::rdb::RdbQueryResult) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                sql: String = owned(&'a str),
+                payload: Vec<u8> = bytes(&'a [u8]),
+            };
+            CopyOut, copy_out, $crate::rdb::PATH_RDB_COPY_OUT, P1, Other, session, opt_tx, CopyOut($crate::rdb::RdbCopyOutResp) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                sql: String = owned(&'a str),
+            };
+            GetRoleAuthInfo, get_role_auth_info, $crate::rdb::PATH_RDB_ROLE_INFO, P0, Control, cluster, no_tx, RoleAuthInfo($crate::rdb::RdbRoleAuthInfo) {
+                cluster: String = owned(&'a str),
+                role_name: String = owned(&'a str),
+            };
+        }
+    };
 }
+
+macro_rules! define_rdb_request {
+    ($(
+        $var:ident, $method:ident, $path:path, $qos:ident, $class:ident, $shard:ident, $tx:ident,
+        $resp_var:ident($resp_ty:ty)
+        { $( $(#[$fmeta:meta])* $field:ident : $fty:ty = $mode:ident($aty:ty), )+ };
+    )+) => {
+        /// `:7000` `/v1/rdb/*` RPC request envelope.
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum RdbRequest {
+            $( $var { $( $(#[$fmeta])* $field: $fty, )+ }, )+
+        }
+
+        impl RdbRequest {
+            /// Internal `:7000` `/v1/rdb/*` RPC route path for this request.
+            pub const fn rpc_path(&self) -> &'static str {
+                match self {
+                    $( Self::$var { .. } => $path, )+
+                }
+            }
+        }
+    };
+}
+crate::for_each_rdb_op!(define_rdb_request);
 
 /// `:7000` `/v1/rdb/*` RPC response envelope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

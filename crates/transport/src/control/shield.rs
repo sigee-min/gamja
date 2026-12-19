@@ -12,50 +12,15 @@ use contracts::security_shield::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-/// Request payload for `POST /v1/ctrl/ops/shield/worm/seal`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "SealWormRequestWire")]
-pub struct SealWormRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lock_id: Option<String>,
-    #[serde(flatten)]
-    pub target: WormLockTarget,
-    pub retain_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retain_until_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_by: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SealWormRequestWire {
-    #[serde(default)]
-    lock_id: Option<String>,
-    #[serde(flatten)]
-    target: WormLockTarget,
-    retain_secs: u64,
-    #[serde(default)]
-    sealed_at_ms: Option<u64>,
-    #[serde(default)]
-    retain_until_ms: Option<u64>,
-    #[serde(default)]
-    sealed_by: Option<String>,
-    #[serde(flatten)]
-    _deny_unknown: contracts::validation::RejectUnknownFields,
-}
-
-impl From<SealWormRequestWire> for SealWormRequest {
-    fn from(w: SealWormRequestWire) -> Self {
-        Self {
-            lock_id: w.lock_id,
-            target: w.target,
-            retain_secs: w.retain_secs,
-            sealed_at_ms: w.sealed_at_ms,
-            retain_until_ms: w.retain_until_ms,
-            sealed_by: w.sealed_by,
-        }
+contracts::deny_unknown_flattened! {
+    /// Request payload for `POST /v1/ctrl/ops/shield/worm/seal`.
+    pub struct SealWormRequest(SealWormRequestWire, "SealWormRequestWire") {
+        #[serde(default, skip_serializing_if = "Option::is_none")] @field #[serde(default)] pub lock_id: Option<String>,
+        #[serde(flatten)] @field #[serde(flatten)] pub target: WormLockTarget,
+        @field pub retain_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")] @field #[serde(default)] pub sealed_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] @field #[serde(default)] pub retain_until_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] @field #[serde(default)] pub sealed_by: Option<String>,
     }
 }
 
@@ -126,37 +91,12 @@ impl DeleteWormRequest {
     }
 }
 
-/// Request payload for `POST /v1/ctrl/ops/shield/quarantine`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "QuarantineRequestWire")]
-pub struct QuarantineRequest {
-    #[serde(flatten)]
-    pub target: QuarantineTarget,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incident_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quarantined_by: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct QuarantineRequestWire {
-    #[serde(flatten)]
-    target: QuarantineTarget,
-    #[serde(default)]
-    incident_id: Option<String>,
-    #[serde(default)]
-    quarantined_by: Option<String>,
-    #[serde(flatten)]
-    _deny_unknown: contracts::validation::RejectUnknownFields,
-}
-
-impl From<QuarantineRequestWire> for QuarantineRequest {
-    fn from(w: QuarantineRequestWire) -> Self {
-        Self {
-            target: w.target,
-            incident_id: w.incident_id,
-            quarantined_by: w.quarantined_by,
-        }
+contracts::deny_unknown_flattened! {
+    /// Request payload for `POST /v1/ctrl/ops/shield/quarantine`.
+    pub struct QuarantineRequest(QuarantineRequestWire, "QuarantineRequestWire") {
+        #[serde(flatten)] @field #[serde(flatten)] pub target: QuarantineTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")] @field #[serde(default)] pub incident_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] @field #[serde(default)] pub quarantined_by: Option<String>,
     }
 }
 
