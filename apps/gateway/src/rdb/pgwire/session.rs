@@ -134,7 +134,11 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    apply_startup_params(startup_params, &mut session.session);
+    if let Err(err) = apply_startup_params(startup_params, &mut session.session) {
+        session.out.error_response(&err);
+        let _ = run_before_deadline(handshake_deadline, session.out.flush_to(&mut stream)).await;
+        return;
+    }
     session.send_startup_ready();
     if !matches!(
         run_before_deadline(handshake_deadline, session.out.flush_to(&mut stream)).await,

@@ -1,7 +1,10 @@
 //! Lexer-safe SQL statement splitting, COPY direction detection, and session option helpers.
 
 use crate::rdb::sql_scan::{Marker, markers};
-use contracts::{branch::AsOfPoint, rdb::RdbSessionContext};
+use contracts::{
+    branch::AsOfPoint,
+    rdb::{RdbError, RdbResult, RdbSessionContext},
+};
 use std::collections::BTreeMap;
 
 /// Direction of a PostgreSQL `COPY` statement.
@@ -330,7 +333,10 @@ pub fn is_describable_query(sql: &str) -> bool {
 ///
 /// Moves the remaining parameter map directly into `session.params` when empty so no
 /// overlapping `BTreeMap` allocation occurs during session conversion.
-pub fn apply_startup_params(mut params: BTreeMap<String, String>, session: &mut RdbSessionContext) {
+pub fn apply_startup_params(
+    mut params: BTreeMap<String, String>,
+    session: &mut RdbSessionContext,
+) -> RdbResult<()> {
     if let Some(v) = params.remove("user")
         && !v.is_empty()
     {
@@ -346,21 +352,19 @@ pub fn apply_startup_params(mut params: BTreeMap<String, String>, session: &mut 
     {
         session.branch = Some(v);
     }
-    if let Some(v) = params.remove("as_of")
-        && let Ok(seq) = v.parse::<u64>()
-    {
-        session.as_of = Some(AsOfPoint::Generation(seq));
+    if let Some(v) = params.remove("as_of") {
+        session.as_of = Some(parse_as_of_generation(&v)?);
     }
     if session.params.is_empty() {
         let options = params.remove("options");
         session.params = params;
         if let Some(v) = options {
-            parse_pg_options_with_direct_precedence(&v, session);
+            parse_pg_options_with_direct_precedence(&v, session)?;
         }
     } else {
         for (k, v) in params {
             if k == "options" {
-                parse_pg_options(&v, session);
+                parse_pg_options(&v, session)?;
             } else {
                 session.params.insert(k, v);
             }
@@ -369,6 +373,7 @@ pub fn apply_startup_params(mut params: BTreeMap<String, String>, session: &mut 
     if session.database.is_empty() && !session.user.is_empty() {
         session.database = "postgres".to_owned();
     }
+    Ok(())
 }
 
 fn iter_pg_options(options: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -394,10 +399,11 @@ fn iter_pg_options(options: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn parse_pg_options(options: &str, session: &mut RdbSessionContext) {
+fn parse_pg_options(options: &str, session: &mut RdbSessionContext) -> RdbResult<()> {
     for (k, v) in iter_pg_options(options) {
-        apply_session_kv(k, v, session);
+        apply_session_kv(k, v, session)?;
     }
+    Ok(())
 }
 
 /// Apply `options` onto a `session` whose `session.params` already holds the direct startup
@@ -405,14 +411,17 @@ fn parse_pg_options(options: &str, session: &mut RdbSessionContext) {
 /// parameters lexicographically greater than `"options"` (e.g. `work_mem`, `statement_timeout`)
 /// take precedence over `options`, while `options` overrides direct parameters less than or equal
 /// to `"options"` (e.g. `application_name`, `branch`, `as_of`).
-fn parse_pg_options_with_direct_precedence(options: &str, session: &mut RdbSessionContext) {
+fn parse_pg_options_with_direct_precedence(
+    options: &str,
+    session: &mut RdbSessionContext,
+) -> RdbResult<()> {
     let mut deferred_after_options: Vec<(String, &str)> = Vec::new();
     for (k, v) in iter_pg_options(options) {
         let lower = k.to_ascii_lowercase();
         if matches!(lower.as_str(), "search_path" | "branch" | "as_of")
             || lower.as_str() <= "options"
         {
-            apply_session_kv(k, v, session);
+            apply_session_kv(k, v, session)?;
         } else if !session.params.contains_key(&lower) {
             deferred_after_options.push((lower, v));
         }
@@ -420,6 +429,7 @@ fn parse_pg_options_with_direct_precedence(options: &str, session: &mut RdbSessi
     for (k, v) in deferred_after_options {
         session.params.insert(k, v.to_owned());
     }
+    Ok(())
 }
 
 /// Apply a parser-validated `SET` assignment to persistent session state.
@@ -436,7 +446,13 @@ pub fn apply_parsed_set(
     session.apply_set_assignment(name, values);
 }
 
-fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) {
+fn parse_as_of_generation(raw: &str) -> RdbResult<AsOfPoint> {
+    raw.parse::<u64>()
+        .map(AsOfPoint::Generation)
+        .map_err(|_| RdbError::invalid_text_rep(format!("invalid as_of generation: \"{raw}\"")))
+}
+
+fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) -> RdbResult<()> {
     match key.to_ascii_lowercase().as_str() {
         "search_path" => {
             let paths: Vec<String> = val
@@ -453,12 +469,11 @@ fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) {
             session.branch = (!val.is_empty()).then(|| val.to_owned());
         }
         "as_of" => {
-            if let Ok(seq) = val.parse::<u64>() {
-                session.as_of = Some(AsOfPoint::Generation(seq));
-            }
+            session.as_of = Some(parse_as_of_generation(val)?);
         }
         other => {
             session.params.insert(other.to_owned(), val.to_owned());
         }
     }
+    Ok(())
 }

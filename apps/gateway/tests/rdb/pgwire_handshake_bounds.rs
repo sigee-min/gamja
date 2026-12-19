@@ -2,7 +2,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::common::*;
-use contracts::rdb::{RdbErrorCode, RdbPort, RdbSessionContext};
+use contracts::{
+    branch::AsOfPoint,
+    rdb::{RdbErrorCode, RdbPort, RdbSessionContext},
+};
 use gamja_gateway::rdb::{
     PgTlsMode,
     auth::RdsIamVerifier,
@@ -602,7 +605,7 @@ async fn sparse_startup_param_map_and_session_conversion_accounting() {
     let pre_buf_ptr: *const u8 = params.get("application_name").unwrap().as_ptr();
 
     let mut sess_ctx = RdbSessionContext::default();
-    apply_startup_params(params, &mut sess_ctx);
+    apply_startup_params(params, &mut sess_ctx).unwrap();
 
     let post_slot_ptr: *const String = sess_ctx.params.get("application_name").unwrap();
     let post_buf_ptr: *const u8 = sess_ctx.params.get("application_name").unwrap().as_ptr();
@@ -614,10 +617,24 @@ async fn sparse_startup_param_map_and_session_conversion_accounting() {
     assert_eq!(sess_ctx.user, "alice");
     assert_eq!(sess_ctx.database, "mydb");
     assert_eq!(sess_ctx.branch.as_deref(), Some("pr_9"));
+    assert_eq!(sess_ctx.as_of, Some(AsOfPoint::Generation(42)));
     assert_eq!(
         sess_ctx.params.get("work_mem").map(String::as_str),
         Some("4MB")
     );
+    for (opt, want) in [("-c as_of=bad", None), ("-c as_of=0", Some(0))] {
+        let m = BTreeMap::from([("options".into(), opt.into())]);
+        let r = apply_startup_params(m, &mut sess_ctx).map_err(|e| e.code);
+        assert_eq!(
+            r,
+            want.map(|_| ())
+                .ok_or(RdbErrorCode::InvalidTextRepresentation)
+        );
+        assert_eq!(
+            sess_ctx.as_of,
+            Some(AsOfPoint::Generation(want.unwrap_or(42)))
+        );
+    }
     assert_eq!(conv_budget.used(), expected_conv_bytes);
     drop(lease);
     assert_eq!(conv_budget.used(), 0);
@@ -707,45 +724,50 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
         write_frontend_frame(c, b'X', &[]).await;
     };
 
-    let run_case = |delay_lookup: bool, expire_before: bool, flush_at_dl: bool| {
-        let budget = Arc::clone(&budget);
-        let mk_ctx = &mk_ctx;
-        async move {
-            let dl = Instant::now() + Duration::from_millis(100);
-            let mut stub = StubRdbPort::new("test-secret");
-            if delay_lookup {
-                stub = stub.with_lookup_delay(dl);
+    let run_case =
+        |delay_lookup: bool, expire_before: bool, flush_at_dl: bool, extra: &[(&str, &str)]| {
+            let budget = Arc::clone(&budget);
+            let mk_ctx = &mk_ctx;
+            let mut params = BTreeMap::from([("user".into(), "iam_user".into())]);
+            for &(k, v) in extra {
+                params.insert(k.into(), v.into());
             }
-            let b = Arc::new(stub);
-            let (mut c, s) = duplex(4096);
-            pipeline(&mut c).await;
-            if expire_before {
-                tokio::time::advance(Duration::from_millis(100)).await;
-            }
-            let mut lease = budget.lease();
-            assert!(lease.try_reserve(16));
-            let user = BTreeMap::from([("user".into(), "iam_user".into())]);
-            if flush_at_dl {
-                run_session(
-                    FlushAtDeadlineStream::new(s, 2, dl),
-                    mk_ctx(b.clone()),
-                    user,
-                    lease,
-                    dl,
+            async move {
+                let dl = Instant::now() + Duration::from_millis(100);
+                let mut stub = StubRdbPort::new("test-secret");
+                if delay_lookup {
+                    stub = stub.with_lookup_delay(dl);
+                }
+                let b = Arc::new(stub);
+                let (mut c, s) = duplex(4096);
+                pipeline(&mut c).await;
+                if expire_before {
+                    tokio::time::advance(Duration::from_millis(100)).await;
+                }
+                let mut lease = budget.lease();
+                assert!(lease.try_reserve(16));
+                if flush_at_dl {
+                    run_session(
+                        FlushAtDeadlineStream::new(s, 2, dl),
+                        mk_ctx(b.clone()),
+                        params,
+                        lease,
+                        dl,
+                    )
+                    .await;
+                } else {
+                    run_session(s, mk_ctx(b.clone()), params, lease, dl).await;
+                }
+                let mut out = Vec::new();
+                c.read_to_end(&mut out).await.unwrap();
+                (
+                    b.lookups.load(Ordering::SeqCst),
+                    b.queries.load(Ordering::SeqCst),
+                    out,
+                    b.calls.lock().first().and_then(|c| c.as_of),
                 )
-                .await;
-            } else {
-                run_session(s, mk_ctx(b.clone()), user, lease, dl).await;
             }
-            let mut out = Vec::new();
-            c.read_to_end(&mut out).await.unwrap();
-            (
-                b.lookups.load(Ordering::SeqCst),
-                b.queries.load(Ordering::SeqCst),
-                out,
-            )
-        }
-    };
+        };
 
     // Control, expired before auth, auth resolves at deadline, ready flush completes at deadline.
     for (delay_lookup, expire_before, flush_at_dl, expected, check_no_ready) in [
@@ -754,11 +776,49 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
         (true, false, false, (1, 0), true),
         (false, false, true, (1, 0), false),
     ] {
-        let (lookups, queries, out) = run_case(delay_lookup, expire_before, flush_at_dl).await;
+        let (lookups, queries, out, _) =
+            run_case(delay_lookup, expire_before, flush_at_dl, &[]).await;
         assert_eq!((lookups, queries), expected);
         if check_no_ready {
             assert!(!out.contains(&b'Z'));
         }
+    }
+    for (direct, opts, want) in [
+        (None, None, Some(None)),
+        (Some("0"), None, Some(Some(0))),
+        (None, Some("-c as_of=7"), Some(Some(7))),
+        (Some("42"), Some("-c as_of=9"), Some(Some(9))),
+        (Some("bad"), None, None),
+        (Some("-1"), None, None),
+        (Some(""), None, None),
+        (Some("18446744073709551616"), None, None),
+        (None, Some("-c as_of=bad"), None),
+        (None, Some("-c as_of="), None),
+        (None, Some("-c as_of=-1"), None),
+        (None, Some("-c as_of=18446744073709551616"), None),
+        (Some("42"), Some("-c as_of=-1"), None),
+        (Some("bad"), Some("-c as_of=7"), None),
+    ] {
+        let extra: Vec<_> = [("as_of", direct), ("options", opts)]
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v)))
+            .collect();
+        let (_, queries, out, got) = run_case(false, false, false, &extra).await;
+        let (mut cur, mut sqlstate, mut ready) = (&out[..], None, false);
+        while let Some((tag, body)) = try_read_backend_frame(&mut cur).await {
+            if tag == b'E' {
+                sqlstate = extract_sqlstate(&body);
+            }
+            ready |= tag == b'Z';
+        }
+        let want_wire = want.map_or((0, None, false, Some("22P02")), |g| {
+            (1, g.map(AsOfPoint::Generation), true, None)
+        });
+        assert_eq!(
+            (queries, got, ready, sqlstate.as_deref()),
+            want_wire,
+            "{extra:?}"
+        );
     }
     assert_eq!(budget.used(), 0);
 }
