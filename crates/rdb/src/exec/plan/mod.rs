@@ -119,17 +119,11 @@ pub(crate) struct PlanRequest<'a> {
 
 /// Indexed equijoin lookup descriptor for `INNER` / `LEFT` joins against a physical RHS table.
 #[derive(Clone, Debug)]
-pub(crate) enum JoinLookupPlan {
-    Pk {
-        lhs_col_indices: Vec<usize>,
-        rhs_col_types: Vec<RdbColumnType>,
-    },
-    BTreeIndex {
-        index_oid: u32,
-        unique: bool,
-        lhs_col_indices: Vec<usize>,
-        rhs_col_types: Vec<RdbColumnType>,
-    },
+pub(crate) struct JoinLookupPlan {
+    /// `None` for primary-key lookup; `Some((index_oid, unique))` for a secondary B-tree index.
+    pub(crate) index: Option<(u32, bool)>,
+    pub(crate) lhs_col_indices: Vec<usize>,
+    pub(crate) rhs_col_types: Vec<RdbColumnType>,
 }
 
 /// Select the lowest-cost [`RdbAccessPlan`] for `req`.
@@ -142,14 +136,24 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
         .selection
         .and_then(|sel| extract_pk_tuple_bounds(sel, req, &mut bounds));
 
-    if bounds.values().any(ColBounds::is_empty) {
+    let empty_pk_range = || {
         let pfx = table_row_prefix(req.root_db_id, req.tbl.table_oid);
-        return Ok(RdbAccessPlan::PkRange {
+        RdbAccessPlan::PkRange {
             start_key: pfx.clone(),
             start_inclusive: false,
             end_key: Some(pfx),
             end_inclusive: false,
-        });
+        }
+    };
+    let pk_range_plan = |r: ByteRange| RdbAccessPlan::PkRange {
+        start_key: r.start_key,
+        start_inclusive: r.start_inclusive,
+        end_key: r.end_key,
+        end_inclusive: r.end_inclusive,
+    };
+
+    if bounds.values().any(ColBounds::is_empty) {
+        return Ok(empty_pk_range());
     }
 
     if !req.tbl.primary_key_cols.is_empty()
@@ -178,58 +182,38 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
     if let Some(r) = &pk_range
         && r.is_empty()
     {
-        let pfx = table_row_prefix(req.root_db_id, req.tbl.table_oid);
-        return Ok(RdbAccessPlan::PkRange {
-            start_key: pfx.clone(),
-            start_inclusive: false,
-            end_key: Some(pfx),
-            end_inclusive: false,
-        });
+        return Ok(empty_pk_range());
     }
 
+    let index_point = |unique: bool| {
+        req.indexes
+            .iter()
+            .filter(|ix| ix.method == IndexMethod::BTree && ix.unique == unique)
+            .find_map(|ix| {
+                let cols = resolve_index_col_indices(req.tbl, ix)?;
+                let vals = collect_all_eq(&cols, &bounds)?;
+                Some(RdbAccessPlan::BTreeIndexPoint {
+                    index_oid: ix.index_oid,
+                    unique,
+                    encoded_prefix: encode_order_key(&vals),
+                })
+            })
+    };
+
     // Unique secondary index point lookup returns at most 1 row (always PK-ordered).
-    for ix in req
-        .indexes
-        .iter()
-        .filter(|ix| ix.method == IndexMethod::BTree && ix.unique)
-    {
-        if let Some(cols) = resolve_index_col_indices(req.tbl, ix)
-            && let Some(vals) = collect_all_eq(&cols, &bounds)
-        {
-            return Ok(RdbAccessPlan::BTreeIndexPoint {
-                index_oid: ix.index_oid,
-                unique: true,
-                encoded_prefix: encode_order_key(&vals),
-            });
-        }
+    if let Some(plan) = index_point(true) {
+        return Ok(plan);
     }
 
     // When ORDER BY matches PK ASC and a PK keyset/range bound exists, prefer PkRange over
     // non-unique secondary index lookups so LIMIT pushdown & sort elision stay active.
     let pk_ordered_query = order_by_matches_pk(req.order_by, req.projection, req.tbl, req.alias);
     if pk_ordered_query && let Some(r) = pk_range.clone() {
-        return Ok(RdbAccessPlan::PkRange {
-            start_key: r.start_key,
-            start_inclusive: r.start_inclusive,
-            end_key: r.end_key,
-            end_inclusive: r.end_inclusive,
-        });
+        return Ok(pk_range_plan(r));
     }
 
-    for ix in req
-        .indexes
-        .iter()
-        .filter(|ix| ix.method == IndexMethod::BTree && !ix.unique)
-    {
-        if let Some(cols) = resolve_index_col_indices(req.tbl, ix)
-            && let Some(vals) = collect_all_eq(&cols, &bounds)
-        {
-            return Ok(RdbAccessPlan::BTreeIndexPoint {
-                index_oid: ix.index_oid,
-                unique: false,
-                encoded_prefix: encode_order_key(&vals),
-            });
-        }
+    if let Some(plan) = index_point(false) {
+        return Ok(plan);
     }
 
     if req.allow_vector_topk
@@ -240,12 +224,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
     }
 
     if let Some(r) = pk_range {
-        return Ok(RdbAccessPlan::PkRange {
-            start_key: r.start_key,
-            start_inclusive: r.start_inclusive,
-            end_key: r.end_key,
-            end_inclusive: r.end_inclusive,
-        });
+        return Ok(pk_range_plan(r));
     }
 
     for ix in req
@@ -273,6 +252,69 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
     Ok(RdbAccessPlan::StreamingSeqScan)
 }
 
+fn resolve_join_eq_pair<'a>(
+    lhs_columns: &[(Option<String>, String)],
+    lhs_col_types: &[RdbColumnType],
+    expr: &Expr,
+    resolve_rhs: impl Fn(Option<&str>, &str) -> Option<(usize, &'a RdbColumnType)>,
+) -> Option<(usize, usize)> {
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Eq,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    let (
+        Expr::Column {
+            table: lt,
+            name: ln,
+        },
+        Expr::Column {
+            table: rt,
+            name: rn,
+        },
+    ) = (left.as_ref(), right.as_ref())
+    else {
+        return None;
+    };
+    let rhs = |q: Option<&str>, n: &str| {
+        resolve_column_index(lhs_columns, q, n)
+            .is_none()
+            .then(|| resolve_rhs(q, n))
+            .flatten()
+    };
+    let (l, (r, rty)) = resolve_lhs_col(lhs_columns, lt.as_deref(), ln)
+        .zip(rhs(rt.as_deref(), rn))
+        .or_else(|| resolve_lhs_col(lhs_columns, rt.as_deref(), rn).zip(rhs(lt.as_deref(), ln)))?;
+    is_order_pushdown_pair(lhs_col_types.get(l)?, rty).then_some((l, r))
+}
+
+/// Extract unambiguous opposite-side safe equijoin column pairs when every conjunct of `on`
+/// qualifies (no residual expressions, ambiguous names, or unsafe numeric coercions).
+pub(crate) fn plan_materialized_equijoin(
+    lhs_columns: &[(Option<String>, String)],
+    lhs_col_types: &[RdbColumnType],
+    rhs_columns: &[(Option<String>, String)],
+    rhs_col_types: &[RdbColumnType],
+    on: &Expr,
+) -> Option<Vec<(usize, usize)>> {
+    let mut conjuncts = Vec::new();
+    flatten_and(on, &mut conjuncts);
+    let mut pairs = Vec::with_capacity(conjuncts.len());
+    for expr in conjuncts {
+        let pair = resolve_join_eq_pair(lhs_columns, lhs_col_types, expr, |q, n| {
+            let r = resolve_lhs_col(rhs_columns, q, n)?;
+            Some((r, rhs_col_types.get(r)?))
+        })?;
+        if !pairs.contains(&pair) {
+            pairs.push(pair);
+        }
+    }
+    (!pairs.is_empty()).then_some(pairs)
+}
+
 /// Plan an indexed equijoin lookup on `rhs_tbl` for `lhs JOIN rhs ON <on_expr>`.
 pub(crate) fn plan_join_lookup(
     lhs_columns: &[(Option<String>, String)],
@@ -282,101 +324,48 @@ pub(crate) fn plan_join_lookup(
     rhs_indexes: &[IndexMeta],
     on_expr: Option<&Expr>,
 ) -> Option<JoinLookupPlan> {
-    let on = on_expr?;
     let mut conjuncts = Vec::new();
-    flatten_and(on, &mut conjuncts);
+    flatten_and(on_expr?, &mut conjuncts);
 
-    let rhs_col = |qualifier: Option<&str>, name: &str| {
-        if resolve_column_index(lhs_columns, qualifier, name).is_some() {
-            return None;
-        }
-        resolve_table_col(rhs_tbl, Some(rhs_alias), qualifier, name)
-    };
     let mut eq_map: BTreeMap<usize, usize> = BTreeMap::new();
     for expr in conjuncts {
-        let Expr::Binary {
-            left,
-            op: BinaryOp::Eq,
-            right,
-        } = expr
-        else {
-            continue;
-        };
-        let (
-            Expr::Column {
-                table: lt,
-                name: ln,
-            },
-            Expr::Column {
-                table: rt,
-                name: rn,
-            },
-        ) = (left.as_ref(), right.as_ref())
-        else {
-            continue;
-        };
-        let pair = if let (Some(l_idx), Some(r_idx)) = (
-            resolve_lhs_col(lhs_columns, lt.as_deref(), ln),
-            rhs_col(rt.as_deref(), rn),
-        ) {
-            Some((l_idx, r_idx))
-        } else if let (Some(r_idx), Some(l_idx)) = (
-            rhs_col(lt.as_deref(), ln),
-            resolve_lhs_col(lhs_columns, rt.as_deref(), rn),
-        ) {
-            Some((l_idx, r_idx))
-        } else {
-            None
-        };
-        if let Some((l_idx, r_idx)) = pair
-            && lhs_col_types
-                .get(l_idx)
-                .is_some_and(|lty| is_order_pushdown_pair(lty, &rhs_tbl.columns[r_idx].col_type))
-        {
-            eq_map.entry(r_idx).or_insert(l_idx);
+        if let Some((l, r)) = resolve_join_eq_pair(lhs_columns, lhs_col_types, expr, |q, n| {
+            let r = resolve_table_col(rhs_tbl, Some(rhs_alias), q, n)?;
+            Some((r, &rhs_tbl.columns[r].col_type))
+        }) {
+            eq_map.entry(r).or_insert(l);
         }
     }
-    if eq_map.is_empty() {
-        return None;
-    }
+    let build_plan = |index: Option<(u32, bool)>, rcols: &[usize]| -> Option<JoinLookupPlan> {
+        let lhs_col_indices = rcols
+            .iter()
+            .map(|rc| eq_map.get(rc).copied())
+            .collect::<Option<Vec<_>>>()?;
+        let rhs_col_types = rcols
+            .iter()
+            .map(|&rc| rhs_tbl.columns[rc].col_type.clone())
+            .collect();
+        Some(JoinLookupPlan {
+            index,
+            lhs_col_indices,
+            rhs_col_types,
+        })
+    };
 
     if !rhs_tbl.primary_key_cols.is_empty()
-        && rhs_tbl
-            .primary_key_cols
-            .iter()
-            .all(|rc| eq_map.contains_key(rc))
+        && let Some(plan) = build_plan(None, &rhs_tbl.primary_key_cols)
     {
-        return Some(JoinLookupPlan::Pk {
-            lhs_col_indices: rhs_tbl
-                .primary_key_cols
-                .iter()
-                .map(|rc| eq_map[rc])
-                .collect(),
-            rhs_col_types: rhs_tbl
-                .primary_key_cols
-                .iter()
-                .map(|&rc| rhs_tbl.columns[rc].col_type.clone())
-                .collect(),
-        });
+        return Some(plan);
     }
-
     for want_unique in [true, false] {
         for ix in rhs_indexes
             .iter()
             .filter(|ix| ix.method == IndexMethod::BTree && ix.unique == want_unique)
         {
             if let Some(rcols) = resolve_index_col_indices(rhs_tbl, ix)
-                && rcols.iter().all(|rc| eq_map.contains_key(rc))
+                && let Some(plan) = build_plan(Some((ix.index_oid, ix.unique)), &rcols)
             {
-                return Some(JoinLookupPlan::BTreeIndex {
-                    index_oid: ix.index_oid,
-                    unique: ix.unique,
-                    lhs_col_indices: rcols.iter().map(|rc| eq_map[rc]).collect(),
-                    rhs_col_types: rcols
-                        .iter()
-                        .map(|&rc| rhs_tbl.columns[rc].col_type.clone())
-                        .collect(),
-                });
+                return Some(plan);
             }
         }
     }
@@ -470,15 +459,37 @@ mod tests {
                 std::slice::from_ref(&sec_idx),
                 Some(&on),
             );
-            let kind = plan.as_ref().map(|p| match p {
-                JoinLookupPlan::Pk { .. } => "pk",
-                JoinLookupPlan::BTreeIndex { index_oid, .. } => {
-                    assert_eq!(*index_oid, 2);
+            let kind = plan.as_ref().map(|p| match p.index {
+                None => "pk",
+                Some((index_oid, _)) => {
+                    assert_eq!(index_oid, 2);
                     "idx"
                 }
             });
             assert_eq!(kind, expected, "alias={rhs_alias} on={on_sql}");
+            let rhs_cols = [
+                (Some(rhs_alias.into()), "id".into()),
+                (Some(rhs_alias.into()), "val".into()),
+            ];
+            let eq = plan_materialized_equijoin(
+                lhs,
+                &lhs_types,
+                &rhs_cols,
+                &[RdbColumnType::Int4, RdbColumnType::Int4],
+                &on,
+            );
+            assert_eq!(eq.is_some(), expected.is_some() && !on_sql.contains("<>"));
         }
+        assert_eq!(
+            plan_materialized_equijoin(
+                &t_lhs,
+                &[RdbColumnType::Int4, RdbColumnType::Int4],
+                &[(None, "x".into()), (None, "x".into())],
+                &[RdbColumnType::Int4, RdbColumnType::Int4],
+                &parse_expr_str("t.val = x").expect("valid ON"),
+            ),
+            None
+        );
     }
 
     #[test]
@@ -519,13 +530,11 @@ mod tests {
             created_at_ms: 0,
         };
         let plan_kind = |plan: Option<JoinLookupPlan>| {
-            plan.map(|p| match p {
-                JoinLookupPlan::Pk {
-                    lhs_col_indices, ..
-                } => ("pk", lhs_col_indices),
-                JoinLookupPlan::BTreeIndex {
-                    lhs_col_indices, ..
-                } => ("idx", lhs_col_indices),
+            plan.map(|p| {
+                (
+                    if p.index.is_some() { "idx" } else { "pk" },
+                    p.lhs_col_indices,
+                )
             })
         };
 
@@ -625,6 +634,20 @@ mod tests {
                 Some(&on_safe_override),
             )),
             Some(("pk", vec![1, 2]))
+        );
+        let rhs_mix = [
+            (Some("r".into()), "id".into()),
+            (Some("r".into()), "tag".into()),
+        ];
+        let rhs_mix_ty = [RdbColumnType::Int4, RdbColumnType::Int4];
+        assert_eq!(
+            plan_materialized_equijoin(&mix_cols, &mix_types, &rhs_mix, &rhs_mix_ty, &on_unsafe_pk),
+            None
+        );
+        let on_dup = parse_expr_str("l.i = r.id AND l.i = r.id AND l.t = r.tag").expect("valid ON");
+        assert_eq!(
+            plan_materialized_equijoin(&mix_cols, &mix_types, &rhs_mix, &rhs_mix_ty, &on_dup),
+            Some(vec![(1, 0), (2, 1)])
         );
     }
 }
