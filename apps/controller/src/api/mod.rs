@@ -142,7 +142,7 @@ pub(crate) async fn enforce_peer_cert_revocation(
                 // without consuming a linearizable read permit.
                 let engine = Arc::clone(consensus);
                 let barrier = tokio::task::spawn_blocking(move || {
-                    engine.propose(crate::store::ControllerCommand::Noop)
+                    engine.propose(crate::store::ControllerCommand::Noop {})
                 })
                 .await
                 .map_err(|_| error_json(500, "leader barrier worker failed"))?;
