@@ -2237,3 +2237,300 @@ async fn rename_column_preserves_indexes_constraints_and_rejects_check_refs() {
     assert_eq!(col_names(&users_cols), vec!["id", "contact_email", "note"]);
     assert_eq!(users_cols.rows.len(), 2);
 }
+
+#[tokio::test]
+async fn ordinal_order_by_and_group_by_bind_expanded_projection() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(
+        &s,
+        "CREATE TABLE t (id INT PRIMARY KEY, grp TEXT, score INT)",
+    )
+    .await;
+
+    // 1. Invalid references fail even on empty input.
+    for (sql, expected_msg) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 0",
+            "ORDER BY position 0 is not in select list",
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 3",
+            "ORDER BY position 3 is not in select list",
+        ),
+        (
+            "SELECT * FROM t ORDER BY 4",
+            "ORDER BY position 4 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 0",
+            "GROUP BY position 0 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 3",
+            "GROUP BY position 3 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 2",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY 1",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT grp, COALESCE(SUM(score), 0) FROM t GROUP BY 2",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 0",
+            "ORDER BY position 0 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 3",
+            "ORDER BY position 3 is not in select list",
+        ),
+        (
+            "SELECT *, COUNT(*) FROM t GROUP BY 5",
+            "GROUP BY position 5 is not in select list",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::SyntaxError, "code: {sql}");
+        assert_eq!(e.message, expected_msg, "msg: {sql}");
+    }
+
+    // Valid ordinal queries return empty rows and preserve column names on empty input.
+    for (sql, equiv_sql, expected_cols) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC, 1 ASC",
+            "SELECT grp, score FROM t ORDER BY score DESC, grp ASC",
+            vec!["grp", "score"],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1 ASC",
+            "SELECT grp, COUNT(*) FROM t GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC",
+            vec!["grp", "count"],
+        ),
+    ] {
+        let got = h.exec(&s, sql).await;
+        let eq = h.exec(&s, equiv_sql).await;
+        let cols: Vec<_> = got.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cols, expected_cols, "cols: {sql}");
+        assert!(got.rows.is_empty(), "empty rows: {sql}");
+        assert_eq!(
+            got.columns
+                .iter()
+                .map(|c| c.col_type.clone())
+                .collect::<Vec<_>>(),
+            eq.columns
+                .iter()
+                .map(|c| c.col_type.clone())
+                .collect::<Vec<_>>(),
+            "meta: {sql}"
+        );
+    }
+
+    // 2. Populated table matching issue #3032 evidence plus NULL ordering cases.
+    h.exec(
+        &s,
+        "INSERT INTO t (id, grp, score) VALUES (1, 'a', 30), (2, 'b', 10), (3, 'b', 20)",
+    )
+    .await;
+
+    for (sql, equiv_sql, expected) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC, 1 ASC LIMIT 2 OFFSET 1",
+            "SELECT grp, score FROM t ORDER BY score DESC, grp ASC LIMIT 2 OFFSET 1",
+            vec![vec![t("b"), I4(20)], vec![t("b"), I4(10)]],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1 ASC",
+            "SELECT grp, COUNT(*) FROM t GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC",
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT * FROM t ORDER BY 3 DESC, 2 ASC, 1 ASC",
+            "SELECT * FROM t ORDER BY score DESC, grp ASC, id ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30)],
+                vec![I4(3), t("b"), I4(20)],
+                vec![I4(2), t("b"), I4(10)],
+            ],
+        ),
+        (
+            "SELECT t.*, score + 1 AS next_score FROM t ORDER BY 4 DESC, 1 ASC",
+            "SELECT t.*, score + 1 AS next_score FROM t ORDER BY score + 1 DESC, id ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30), I8(31)],
+                vec![I4(3), t("b"), I4(20), I8(21)],
+                vec![I4(2), t("b"), I4(10), I8(11)],
+            ],
+        ),
+        (
+            "SELECT *, COUNT(*) FROM t GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1 ASC",
+            "SELECT id, grp, score, COUNT(*) FROM t GROUP BY id, grp, score ORDER BY COUNT(*) DESC, id ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30), I8(1)],
+                vec![I4(2), t("b"), I4(10), I8(1)],
+                vec![I4(3), t("b"), I4(20), I8(1)],
+            ],
+        ),
+        (
+            "SELECT score AS grp, grp AS score FROM t ORDER BY 1 DESC, 2 ASC",
+            "SELECT score AS grp, grp AS score FROM t ORDER BY t.score DESC, t.grp ASC",
+            vec![
+                vec![I4(30), t("a")],
+                vec![I4(20), t("b")],
+                vec![I4(10), t("b")],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC, id ASC",
+            "SELECT grp, score FROM t ORDER BY score DESC, id ASC",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(20)],
+                vec![t("b"), I4(10)],
+            ],
+        ),
+        (
+            "SELECT grp AS g, COUNT(*) FROM t GROUP BY 1 ORDER BY t.grp DESC",
+            "SELECT grp AS g, COUNT(*) FROM t GROUP BY grp ORDER BY t.grp DESC",
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT score AS grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 1 ASC",
+            "SELECT score AS grp, COUNT(*) FROM t GROUP BY score ORDER BY score ASC",
+            vec![
+                vec![I4(10), I8(1)],
+                vec![I4(20), I8(1)],
+                vec![I4(30), I8(1)],
+            ],
+        ),
+        (
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id ORDER BY 2 DESC",
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id ORDER BY b.id DESC",
+            vec![vec![I4(3), I4(3)], vec![I4(2), I4(2)], vec![I4(1), I4(1)]],
+        ),
+        // Non-bare constants stay scalar expressions, not positional ordinals.
+        (
+            "SELECT grp, score FROM t ORDER BY 1 + 0",
+            "SELECT grp, score FROM t ORDER BY 99 + 0",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY -1",
+            "SELECT grp, score FROM t ORDER BY -99",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 1::int",
+            "SELECT grp, score FROM t ORDER BY 99::int",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY 1 + 0",
+            "SELECT COUNT(*) FROM t GROUP BY 99 + 0",
+            vec![vec![I8(3)]],
+        ),
+        (
+            "SELECT 2, COUNT(*) FROM t GROUP BY 1 ORDER BY 1",
+            "SELECT 2, COUNT(*) FROM t GROUP BY 2 + 0 ORDER BY 2 + 0",
+            vec![vec![I8(2), I8(3)]],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC LIMIT 1",
+            "SELECT grp, score FROM t ORDER BY score DESC LIMIT 1",
+            vec![vec![t("a"), I4(30)]],
+        ),
+    ] {
+        let got = h.exec(&s, sql).await;
+        let eq = h.exec(&s, equiv_sql).await;
+        let got_rows: Vec<_> = got.rows.iter().map(|r| r.values.clone()).collect();
+        let eq_rows: Vec<_> = eq.rows.iter().map(|r| r.values.clone()).collect();
+        assert_eq!(got_rows, expected, "rows: {sql}");
+        assert_eq!(got_rows, eq_rows, "equiv mismatch: {sql} vs {equiv_sql}");
+        assert_eq!(
+            got.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            eq.columns
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            "cols mismatch: {sql} vs {equiv_sql}"
+        );
+    }
+
+    // 3. NULL ordering and paging with ordinals.
+    h.exec(&s, "INSERT INTO t (id, grp, score) VALUES (4, 'c', NULL)")
+        .await;
+    for (sql, equiv_sql, expected) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC NULLS FIRST",
+            "SELECT grp, score FROM t ORDER BY score DESC NULLS FIRST",
+            vec![
+                vec![t("c"), Null],
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(20)],
+                vec![t("b"), I4(10)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC NULLS LAST LIMIT 2 OFFSET 1",
+            "SELECT grp, score FROM t ORDER BY score DESC NULLS LAST LIMIT 2 OFFSET 1",
+            vec![vec![t("b"), I4(20)], vec![t("b"), I4(10)]],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 ASC NULLS FIRST",
+            "SELECT grp, score FROM t ORDER BY score ASC NULLS FIRST",
+            vec![
+                vec![t("c"), Null],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+                vec![t("a"), I4(30)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 ASC NULLS LAST",
+            "SELECT grp, score FROM t ORDER BY score ASC NULLS LAST",
+            vec![
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+                vec![t("a"), I4(30)],
+                vec![t("c"), Null],
+            ],
+        ),
+    ] {
+        let got: Vec<_> = h
+            .exec(&s, sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        let eq: Vec<_> = h
+            .exec(&s, equiv_sql)
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(got, expected, "nulls: {sql}");
+        assert_eq!(got, eq, "nulls equiv: {sql} vs {equiv_sql}");
+    }
+}
