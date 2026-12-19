@@ -21,6 +21,7 @@ use contracts::{
         TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         VectorCompression, VectorIndexSpec, VectorQueryReq, VectorQueryResp, VectorSearchHit,
         VectorSearchPort,
+        expr::scan_segment,
         platform_specs::{
             auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec,
             shield_quarantine_spec,
@@ -608,6 +609,10 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         json!({"ConsistentRead": null}),
         json!({"FilterExpression": 123}),
     ];
+    let hit_seg = scan_segment(
+        &backend.hit_key().unwrap().encode_partition_key().unwrap(),
+        2,
+    );
     for branch in [None, Some(BRANCH)] {
         let base = match branch {
             Some(b) => json!({"TableName": TABLE, "BranchName": b}),
@@ -629,8 +634,8 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
             ("defaults", json!({}), (0, 1, 100, false, true)),
             (
                 "segmented",
-                json!({"Segment": 1, "TotalSegments": 2, "Limit": 5, "ConsistentRead": false}),
-                (1, 2, 5, false, true),
+                json!({"Segment": hit_seg, "TotalSegments": 2, "Limit": 5, "ConsistentRead": false}),
+                (hit_seg, 2, 5, false, true),
             ),
         ] {
             backend.clear();
@@ -660,6 +665,15 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
                 expected
             );
         }
+        let other = client
+            .call_ok(
+                DDB,
+                "DynamoDB_20120810.Scan",
+                with_fields(base, json!({"Segment": 1 - hit_seg, "TotalSegments": 2})),
+                &format!("Scan[{scope}] other-segment"),
+            )
+            .await;
+        assert_eq!(other["Count"], 0);
     }
 
     // 2. GetItem, Query, BatchGetItem
