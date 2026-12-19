@@ -239,10 +239,24 @@ impl fmt::Display for Digest {
     }
 }
 
-/// Prune behavior when a managed resource is removed from the desired graph.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+// Prune behavior when a managed resource is removed from the desired graph.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum DeletionPolicy {
+    #[default]
     Retain,
     Delete,
 }

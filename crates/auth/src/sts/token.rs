@@ -388,12 +388,7 @@ impl Authority {
         cached: &CachedSigningSession,
     ) -> SigningSession {
         SigningSession {
-            credential: SigningCredential {
-                secret_key: cached.secret_key.clone(),
-                session_token: cached.session_token.clone(),
-                expires_at: cached.expires_at,
-                principal: cached.principal.clone(),
-            },
+            credential: cached.credential.clone(),
             authorizer: cached
                 .payload
                 .authz_principal

@@ -486,13 +486,22 @@ pub fn lower(
             }
             _ => {}
         }
+        let spec = stack.as_spec();
         let deletion = if target.force_delete_policy() {
             DeletionPolicy::Delete
         } else {
-            match desired.get("deletionPolicy").and_then(Value::as_str) {
-                Some("retain") => DeletionPolicy::Retain,
-                Some("delete") => DeletionPolicy::Delete,
-                _ => addr.kind.default_deletion_policy(),
+            match addr.kind {
+                K::Bucket => spec.buckets[&addr.logical].deletion_policy,
+                K::Table => spec.tables[&addr.logical].deletion_policy,
+                K::RdbDatabase => spec.rdb[&addr.logical].deletion_policy,
+                K::KvCluster => spec.kv[&addr.logical].deletion_policy,
+                K::Queue => spec.queues[&addr.logical].deletion_policy,
+                K::Function => spec.functions[&addr.logical].deletion_policy,
+                K::Trigger => spec.triggers[&addr.logical].deletion_policy,
+                K::IamRole => spec.iam.roles[&addr.logical].deletion_policy,
+                K::BucketPolicy | K::AutoIndex | K::RdbRole | K::IamPolicy => {
+                    addr.kind.default_deletion_policy()
+                }
             }
         };
         let adopt = desired

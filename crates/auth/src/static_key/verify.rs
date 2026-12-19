@@ -7,7 +7,7 @@ use crate::{
     authz::AuthzStore,
     identity::IdentityProvider,
     records,
-    sts::{CachedSigningSession, CachedStaticKeyInput, SigningSession},
+    sts::{CachedSigningSession, SigningCredential, SigningSession, SigningSessionPayload},
     table_store::AuthTable,
 };
 use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
@@ -89,20 +89,31 @@ impl Authority {
     ) -> Arc<CachedSigningSession> {
         let record = &resolved.record;
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
-        Arc::new(CachedSigningSession::from_static_key(
-            CachedStaticKeyInput {
-                access_key: record.access_key.clone(),
+        let role_arn = record.role_arn.clone().unwrap_or_default();
+        let account_id = crate::sts::role_account_id(&role_arn);
+        Arc::new(CachedSigningSession {
+            credential: SigningCredential {
                 secret_key: contracts::SecretString::new(secret.as_str().to_owned()),
+                session_token: None,
                 expires_at: record.expires_at,
                 principal: format!("static:{}", record.access_key),
-                role_arn: record.role_arn.clone().unwrap_or_default(),
-                identity: record.owner_identity.clone(),
+            },
+            payload: Arc::new(SigningSessionPayload {
+                operator_revision: None,
                 inline_policy_json: resolved.inline_policy_json,
                 session_policy_json: resolved.session_policy_json,
+                identity: Some(record.owner_identity.clone()),
                 authz_principal: Some(resolved.authz_principal),
                 user_revocation_gen,
-            },
-        ))
+                chain_depth: 0,
+                role_arn,
+                wire_caller_arn: None,
+                account_id,
+                user_id: record.access_key.clone(),
+                session_name: None,
+                email_verified: None,
+            }),
+        })
     }
 
     fn cache_static_key_session(
