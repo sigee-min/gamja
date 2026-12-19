@@ -25,15 +25,11 @@ fn extract_filter(el: &Element) -> Result<(Option<String>, Option<String>)> {
     let Some(filter) = el.get_child("Filter") else {
         return Ok((None, None));
     };
-    let mut prefix = None;
-    let mut suffix = None;
-    let Some(s3_key) = filter.get_child("S3Key") else {
-        return Err(invalid("unsupported S3 notification filter"));
-    };
-    for child in &s3_key.children {
-        let Some(rule) = child.as_element() else {
-            continue;
-        };
+    let s3_key = filter
+        .get_child("S3Key")
+        .ok_or_else(|| invalid("unsupported S3 notification filter"))?;
+    let (mut prefix, mut suffix) = (None, None);
+    for rule in s3_key.children.iter().filter_map(|c| c.as_element()) {
         if rule.name != "FilterRule" {
             return Err(invalid("unexpected S3Key filter element"));
         }
@@ -51,19 +47,17 @@ fn extract_filter(el: &Element) -> Result<(Option<String>, Option<String>)> {
 }
 
 fn extract_events(el: &Element) -> Result<Vec<String>> {
-    let mut events = Vec::new();
-    for child in &el.children {
-        if let Some(ev) = child.as_element()
-            && ev.name == "Event"
-        {
-            let text = ev
-                .get_text()
+    let events: Vec<String> = el
+        .children
+        .iter()
+        .filter_map(|c| c.as_element().filter(|ev| ev.name == "Event"))
+        .map(|ev| {
+            ev.get_text()
                 .map(|s| s.into_owned())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| invalid("empty Event in S3 notification"))?;
-            events.push(text);
-        }
-    }
+                .ok_or_else(|| invalid("empty Event in S3 notification"))
+        })
+        .collect::<Result<_>>()?;
     if events.is_empty() {
         return Err(invalid("S3 notification rule missing Event"));
     }
@@ -89,14 +83,14 @@ pub(super) fn parse_notification_xml(xml: &[u8]) -> Result<BucketNotificationCon
         };
         match el.name.as_str() {
             "QueueConfiguration" => {
-                let raw_arn = child_text(el, "Queue")
+                let raw = child_text(el, "Queue")
                     .ok_or_else(|| invalid("QueueConfiguration missing Queue ARN"))?;
-                let queue_arn = canonical_queue_arn(&raw_arn)
+                let queue_arn = canonical_queue_arn(&raw)
                     .map_err(|_| invalid("invalid Queue ARN in S3 notification XML"))?;
-                let events = extract_events(el)?;
-                let (prefix, suffix) = extract_filter(el)?;
+                let (events, (prefix, suffix)) = (extract_events(el)?, extract_filter(el)?);
+                let id = child_text(el, "Id");
                 queue_configurations.push(BucketNotificationRule {
-                    id: child_text(el, "Id"),
+                    id,
                     queue_arn,
                     events,
                     prefix,
@@ -104,14 +98,14 @@ pub(super) fn parse_notification_xml(xml: &[u8]) -> Result<BucketNotificationCon
                 });
             }
             "CloudFunctionConfiguration" => {
-                let raw_arn = child_text(el, "CloudFunction")
+                let raw = child_text(el, "CloudFunction")
                     .ok_or_else(|| invalid("CloudFunctionConfiguration missing CloudFunction"))?;
-                let function_arn = canonical_function_target(&raw_arn)
+                let function_arn = canonical_function_target(&raw)
                     .ok_or_else(|| invalid("invalid CloudFunction ARN in S3 notification XML"))?;
-                let events = extract_events(el)?;
-                let (prefix, suffix) = extract_filter(el)?;
+                let (events, (prefix, suffix)) = (extract_events(el)?, extract_filter(el)?);
+                let id = child_text(el, "Id");
                 function_configurations.push(FunctionNotificationRule {
-                    id: child_text(el, "Id"),
+                    id,
                     function_arn,
                     events,
                     prefix,
@@ -135,23 +129,19 @@ pub(super) fn parse_notification_xml(xml: &[u8]) -> Result<BucketNotificationCon
 
 fn check_ownership_conflicts(cfg: &BucketNotificationConfig, owned_id: &str) -> Result<()> {
     let mut seen = BTreeSet::new();
-    for id in cfg
+    let q_dup = cfg
         .queue_configurations
         .iter()
         .filter_map(|r| r.id.as_deref())
+        .any(|id| id == owned_id || !seen.insert(id));
+    if q_dup
+        || cfg
+            .function_configurations
+            .iter()
+            .filter_map(|r| r.id.as_deref())
+            .any(|id| !seen.insert(id))
     {
-        if id == owned_id || !seen.insert(id) {
-            return Err(DriverError::Conflict);
-        }
-    }
-    for id in cfg
-        .function_configurations
-        .iter()
-        .filter_map(|r| r.id.as_deref())
-    {
-        if !seen.insert(id) {
-            return Err(DriverError::Conflict);
-        }
+        return Err(DriverError::Conflict);
     }
     Ok(())
 }
@@ -176,26 +166,18 @@ pub(super) fn merge_owned(
     desired: Option<FunctionNotificationRule>,
 ) -> Result<bool> {
     check_ownership_conflicts(cfg, owned_id)?;
-    let pos = cfg
-        .function_configurations
-        .iter()
-        .position(|r| r.id.as_deref() == Some(owned_id));
-    match (pos, desired) {
-        (Some(idx), Some(rule)) => {
-            if cfg.function_configurations[idx] == rule {
-                return Ok(false);
-            }
-            cfg.function_configurations[idx] = rule;
-            Ok(true)
+    let rules = &mut cfg.function_configurations;
+    match (
+        rules.iter().position(|r| r.id.as_deref() == Some(owned_id)),
+        desired,
+    ) {
+        (Some(i), Some(r)) if rules[i] == r => return Ok(false),
+        (Some(i), Some(r)) => rules[i] = r,
+        (None, Some(r)) => rules.push(r),
+        (Some(i), None) => {
+            rules.remove(i);
         }
-        (None, Some(rule)) => {
-            cfg.function_configurations.push(rule);
-            Ok(true)
-        }
-        (Some(idx), None) => {
-            cfg.function_configurations.remove(idx);
-            Ok(true)
-        }
-        (None, None) => Ok(false),
+        (None, None) => return Ok(false),
     }
+    Ok(true)
 }
