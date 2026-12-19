@@ -29,224 +29,15 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
-/// Durable phase of an in-flight online table partition split persisted in Raft.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TableSplitPhase {
-    /// Split allocated and persisted before source fencing / target cutover.
-    Preparing,
-    /// Authoritative catch-up finished. Only idempotent target sealing remains before flip.
-    Sealing,
-    /// `FlipPartitionDirectory` committed atomically in Raft; source range purge must drain.
-    Purging,
-    /// Split aborted in Raft (flip guaranteed not committed); conditional source unfence pending.
-    Aborting,
-}
+mod macros;
+mod table;
 
-/// Durable pending schema revision committed in Raft before primary fan-out activation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TableSchemaPublication {
-    pub table_id: TableId,
-    pub target_schema: TableSchema,
-}
-
-/// Durable controller Raft record for an in-flight online table partition split (B5).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TableSplitOp {
-    pub op_id: u64,
-    pub owner_token: u64,
-    pub table_id: TableId,
-    pub expected_epoch: u64,
-    pub expected_schema_version: u64,
-    pub source_partition: contracts::table::PartitionRange,
-    pub source_group: ReplicaGroupRecord,
-    pub split_key: Vec<u8>,
-    pub new_partition_id: contracts::table::PartitionId,
-    pub target_group: ReplicaGroupRecord,
-    pub phase: TableSplitPhase,
-    pub started_at_ms: u64,
-}
-
-impl TableSplitOp {
-    pub fn validate(&self) -> Result<()> {
-        if self.op_id == 0 || self.owner_token == 0 {
-            return Err(Error::InvalidArgument(
-                "table split op_id and owner_token must be nonzero".into(),
-            ));
-        }
-        self.table_id.validate()?;
-        self.source_partition.validate()?;
-        self.source_group.validate()?;
-        self.new_partition_id.validate()?;
-        self.target_group.validate()?;
-        if self.source_partition.table_id != self.table_id {
-            return Err(Error::InvalidArgument(
-                "table split source_partition table_id mismatch".into(),
-            ));
-        }
-        if self.split_key.is_empty()
-            || self.split_key.len() > contracts::table::MAX_BOUNDARY_BYTES
-            || self.split_key.as_slice() <= self.source_partition.start_key.as_slice()
-            || self
-                .source_partition
-                .end_key
-                .as_deref()
-                .is_some_and(|end| self.split_key.as_slice() >= end)
-        {
-            return Err(Error::InvalidArgument(
-                "table split_key must lie strictly inside source partition".into(),
-            ));
-        }
-        if self.source_partition.group_id != self.source_group.group_id
-            || self.source_group.group_id == self.target_group.group_id
-            || self
-                .source_group
-                .members
-                .iter()
-                .any(|m| self.target_group.members.contains(m))
-            || self.owner_token != self.op_id
-            || self.expected_epoch == u64::MAX
-            || self.source_partition.id == self.new_partition_id
-        {
-            return Err(Error::InvalidArgument(
-                "invalid split ownership, epoch or group binding".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-macro_rules! is_table_group {
-    (table) => {
-        true
-    };
-    (leaf) => {
-        false
-    };
-}
-
-macro_rules! define_controller_commands {
-    (
-        struct_variants {
-            $(
-                $(#[$smeta:meta])*
-                $sgroup:ident $svariant:ident ($stag:literal) {
-                    $( $(#[$sfmeta:meta])* $sfield:ident : $sfty:ty ),* $(,)?
-                }
-                $(validate [$($svp:ident),+] => $svbody:expr;)?
-                => |$satx:ident, $sameta:ident, $sactx:ident| $sabody:expr
-            ),+ $(,)?
-        }
-        tuple_variants {
-            $(
-                $(#[$tmeta:meta])*
-                $tgroup:ident $tvariant:ident ($ttag:literal) ($tty:ty)
-                $(validate [$tvp:ident] => $tvbody:expr;)?
-                => |$tatx:ident, $tameta:ident, $tactx:ident, $tcmd:ident| $tabody:expr
-            ),+ $(,)?
-        }
-    ) => {
-        /// Deterministic state-machine command replicated inside `ReplicatedBatch`.
-        ///
-        /// Oversized payloads and `AuditInput` fields are heap-boxed to keep
-        /// `size_of::<ControllerCommand>()` within a single 64-byte cache line across group-commit
-        /// queues and `Batch` vectors while preserving byte-for-byte identical internally tagged
-        /// (`cmd`) JSON wire format.
-        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-        #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
-        pub enum ControllerCommand {
-            /// No-op barrier entry committed when a new leader takes office.
-            Noop,
-            /// Deduplicate execution of `command` by client `request_id` inside `ControllerStore` apply.
-            Deduplicated(Box<DeduplicatedCommand>),
-            /// Coalesced group-commit batch executed inside a single Raft replication + single KV commit.
-            Batch { commands: Vec<ControllerCommand> },
-            $(
-                $(#[$smeta])*
-                $svariant {
-                    $( $(#[$sfmeta])* $sfield: $sfty, )*
-                },
-            )+
-            $(
-                $(#[$tmeta])*
-                $tvariant($tty),
-            )+
-        }
-
-        impl ControllerCommand {
-            const fn is_table_command(&self) -> bool {
-                match self {
-                    Self::Noop | Self::Deduplicated(_) | Self::Batch { .. } => false,
-                    $(Self::$svariant { .. } => is_table_group!($sgroup),)+
-                    $(Self::$tvariant(_) => is_table_group!($tgroup),)+
-                }
-            }
-
-            /// Validate stateless command invariants, returning a structured rejection reason on failure.
-            pub(in crate::store) fn validate_payload(
-                &self,
-            ) -> std::result::Result<(), (RejectedKind, String)> {
-                match self {
-                    Self::Noop => Ok(()),
-                    Self::Deduplicated(inner) => validate_deduplicated(inner),
-                    Self::Batch { commands } => {
-                        for cmd in commands {
-                            cmd.validate_payload()?;
-                        }
-                        Ok(())
-                    }
-                    $(
-                        Self::$svariant { $($( $svp, )+)? .. } => {
-                            let res: Result<()> = Ok(()) $(.and_then(|()| $svbody))?;
-                            res.map_err(map_invalid_arg)
-                        }
-                    )+
-                    $(
-                        Self::$tvariant(_v) => {
-                            $(let $tvp = _v;)?
-                            let res: Result<()> = Ok(()) $(.and_then(|()| $tvbody))?;
-                            res.map_err(map_invalid_arg)
-                        }
-                    )+
-                }
-            }
-
-            /// Public validation entrypoint returning `model::Result<()>`.
-            pub fn validate(&self) -> Result<()> {
-                self.validate_payload()
-                    .map_err(|(kind, message)| kind.into_error(message))
-            }
-
-            /// Dispatch a single leaf command inside an active write transaction.
-            pub(in crate::store) fn apply_leaf(
-                self,
-                tx: &volume::kv::WriteTransaction<'_>,
-                meta: &mut RaftMeta,
-                ctx: ApplyContext<'_>,
-            ) -> ApplyResult {
-                if self.is_table_command() {
-                    tables::pre_apply_table_guards(tx, &self)?;
-                }
-                match self {
-                    Self::Noop | Self::Deduplicated(_) | Self::Batch { .. } => {
-                        unreachable!("structural commands are handled in apply_command_in_tx")
-                    }
-                    $(
-                        Self::$svariant { $($sfield),* } => {
-                            let ($satx, $sameta, $sactx) = (tx, meta, ctx);
-                            $sabody
-                        }
-                    )+
-                    $(
-                        Self::$tvariant($tcmd) => {
-                            let ($tatx, $tameta, $tactx) = (tx, meta, ctx);
-                            $tabody
-                        }
-                    )+
-                }
-            }
-        }
-    };
-}
+use macros::define_controller_commands;
+pub use table::{TableSchemaPublication, TableSplitOp, TableSplitPhase};
+use table::{
+    validate_directory_and_groups, validate_platform_table_id_batch, validate_split_op_ref,
+    validate_table_and_directory,
+};
 
 define_controller_commands! {
     struct_variants {
@@ -282,10 +73,10 @@ define_controller_commands! {
             audit: Box<AuditInput>,
         } validate [source_cert] => match source_cert.as_deref() {
                 None => Ok(()),
-                Some(src) if src.serial == 0 || src.fingerprint == [0; 16] => Err(Error::InvalidArgument(
-                    "renew source certificate serial and fingerprint must be nonzero".into(),
-                )),
-                Some(src) => contracts::controller::validate_node_id(&src.node_id),
+                Some(src) => {
+                    reject_if(src.serial == 0 || src.fingerprint == [0; 16], "renew source certificate serial and fingerprint must be nonzero")?;
+                    contracts::controller::validate_node_id(&src.node_id)
+                }
             };
             => |tx, meta, _ctx| pki::apply_renew_cert(tx, meta, *cert_record, source_cert.map(|s| *s), *audit),
 
@@ -399,14 +190,7 @@ define_controller_commands! {
             expected_directory_epoch: u64,
         } validate [table_id, schema_version, expected_directory_epoch] => {
                 table_id.validate()?;
-                if *schema_version == 0 || *expected_directory_epoch == 0 {
-                    Err(Error::InvalidArgument(
-                        "complete_table_schema_publication requires nonzero schema_version and directory epoch"
-                            .into(),
-                    ))
-                } else {
-                    Ok(())
-                }
+                reject_if(*schema_version == 0 || *expected_directory_epoch == 0, "complete_table_schema_publication requires nonzero schema_version and directory epoch")
             };
             => |tx, meta, _ctx| tables::schema_pub::apply_complete_table_schema_publication(
                 tx,
@@ -458,13 +242,7 @@ define_controller_commands! {
                 contracts::table::TableName::validate_str(table_name)?;
                 expected_old_table_id.validate()?;
                 new_table_id.validate()?;
-                if expected_old_table_id == new_table_id {
-                    Err(Error::InvalidArgument(
-                        "swap_table_generation requires distinct old and new table_ids".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
+                reject_if(expected_old_table_id == new_table_id, "swap_table_generation requires distinct old and new table_ids")
             };
             => |tx, meta, _ctx| table_generations::apply_swap_table_generation(
                 tx,
@@ -503,10 +281,7 @@ define_controller_commands! {
             table_id: TableId,
             op_id: u64,
             groups: Box<[ReplicaGroupRecord; 2]>,
-        } validate [table_id, op_id] => {
-                table_id.validate()?;
-                (*op_id != 0).then_some(()).ok_or_else(|| Error::InvalidArgument("table split op_id must be nonzero".into()))
-            };
+        } validate [table_id, op_id] => validate_split_op_ref(table_id, *op_id);
             => |tx, meta, _ctx| tables::split::apply_split_transition(
                 tx,
                 meta,
@@ -518,19 +293,13 @@ define_controller_commands! {
         table AbortTableSplit("abort_table_split") {
             table_id: TableId,
             op_id: u64,
-        } validate [table_id, op_id] => {
-                table_id.validate()?;
-                (*op_id != 0).then_some(()).ok_or_else(|| Error::InvalidArgument("table split op_id must be nonzero".into()))
-            };
+        } validate [table_id, op_id] => validate_split_op_ref(table_id, *op_id);
             => |tx, meta, _ctx| tables::split::apply_split_transition(tx, meta, table_id, op_id, None),
         /// Remove a completed or aborted split operation record after cleanup finishes.
         table CompleteTableSplit("complete_table_split") {
             table_id: TableId,
             op_id: u64,
-        } validate [table_id, op_id] => {
-                table_id.validate()?;
-                (*op_id != 0).then_some(()).ok_or_else(|| Error::InvalidArgument("table split op_id must be nonzero".into()))
-            };
+        } validate [table_id, op_id] => validate_split_op_ref(table_id, *op_id);
             => |tx, meta, _ctx| tables::split::apply_complete_table_split(tx, meta, table_id, op_id),
         /// Atomically flip a table's partition directory epoch (e.g., after online partition split).
         table FlipPartitionDirectory("flip_partition_directory") {
@@ -686,26 +455,17 @@ define_controller_commands! {
             principal_id: String,
             now_ms: u64,
             audit: Box<AuditInput>,
-        } validate [principal_id] => if principal_id.trim().is_empty() {
-                Err(Error::InvalidArgument("principal_id must be non-empty".into()))
-            } else {
-                Ok(())
-            };
+        } validate [principal_id] => reject_if(principal_id.trim().is_empty(), "principal_id must be non-empty");
             => |tx, meta, _ctx| shield::apply_unquarantine_principal(tx, meta, principal_id, now_ms, *audit),
     }
     tuple_variants {
         /// Irreversibly revoke an issued peer certificate matching the active CA and persisted
         /// issuance record, committing the state transition and audit entry atomically.
         leaf RevokeCert("revoke_cert")(Box<RevokeCertCmd>) validate [cmd] => {
-                if cmd.issuer_ca_sha256_pin == [0; 32] {
-                    Err(Error::InvalidArgument("issuer CA SHA-256 pin must be nonzero".into()))
-                } else if cmd.serial == 0 {
-                    Err(Error::InvalidArgument("certificate serial must be nonzero".into()))
-                } else if cmd.fingerprint == [0; 16] {
-                    Err(Error::InvalidArgument("certificate fingerprint must be nonzero".into()))
-                } else {
-                    contracts::controller::validate_node_id(&cmd.node_id)
-                }
+                reject_if(cmd.issuer_ca_sha256_pin == [0; 32], "issuer CA SHA-256 pin must be nonzero")?;
+                reject_if(cmd.serial == 0, "certificate serial must be nonzero")?;
+                reject_if(cmd.fingerprint == [0; 16], "certificate fingerprint must be nonzero")?;
+                contracts::controller::validate_node_id(&cmd.node_id)
             };
             => |tx, meta, _ctx, cmd| pki::apply_revoke_cert(tx, meta, *cmd),
         /// Conditionally clear `sub_quorum_fail_closed` on a Tier 1 replica group when its
@@ -740,12 +500,16 @@ define_controller_commands! {
         /// Persist rotated hashed SCIM 2.0 bearer token (`OPS_STATE`) with masked preview and audit trail.
         leaf RotateScimToken("rotate_scim_token")(Box<RotateScimTokenCmd>) => |tx, meta, _ctx, cmd| ops::topology::apply_rotate_scim_token(tx, meta, *cmd),
         /// Record an audited human-approved restoration from a verified WORM snapshot lock.
-        leaf RestoreWormSnapshot("restore_worm_snapshot")(Box<RestoreWormSnapshotCmd>) validate [cmd] => if cmd.target_scope.trim().is_empty() || cmd.reason.trim().is_empty() {
-                Err(Error::InvalidArgument("restore target_scope and reason must be non-empty".into()))
-            } else {
-                Ok(())
-            };
+        leaf RestoreWormSnapshot("restore_worm_snapshot")(Box<RestoreWormSnapshotCmd>) validate [cmd] => reject_if(cmd.target_scope.trim().is_empty() || cmd.reason.trim().is_empty(), "restore target_scope and reason must be non-empty");
             => |tx, meta, _ctx, cmd| shield::apply_restore_worm_snapshot(tx, meta, *cmd),
+    }
+}
+
+fn reject_if(cond: bool, msg: &'static str) -> Result<()> {
+    if cond {
+        Err(Error::InvalidArgument(msg.into()))
+    } else {
+        Ok(())
     }
 }
 
@@ -780,75 +544,21 @@ fn validate_restore_group_quorum(cmd: &RestoreGroupQuorumCmd) -> Result<()> {
     cmd.group_id.validate()?;
     cmd.expected_leader.validate()?;
     cmd.expected_term.validate()?;
-    if cmd.expected_members.is_empty()
-        || cmd.expected_members.len() > contracts::replication::MAX_REPLICAS_PER_GROUP
-    {
-        return Err(Error::InvalidArgument(
-            "restore_group_quorum expected_members count out of bounds".into(),
-        ));
-    }
+    reject_if(
+        cmd.expected_members.is_empty()
+            || cmd.expected_members.len() > contracts::replication::MAX_REPLICAS_PER_GROUP,
+        "restore_group_quorum expected_members count out of bounds",
+    )?;
     let mut seen = std::collections::HashSet::with_capacity(cmd.expected_members.len());
     for member in &cmd.expected_members {
         member.validate()?;
-        if !seen.insert(*member) {
-            return Err(Error::InvalidArgument(
-                "restore_group_quorum expected_members contains duplicate replica_id".into(),
-            ));
-        }
+        reject_if(
+            !seen.insert(*member),
+            "restore_group_quorum expected_members contains duplicate replica_id",
+        )?;
     }
-    if !seen.contains(&cmd.expected_leader) {
-        return Err(Error::InvalidArgument(
-            "restore_group_quorum expected_leader must be listed in expected_members".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_directory_and_groups(
-    expected_table_id: TableId,
-    directory: &PartitionDirectorySnapshot,
-    replica_groups: &[ReplicaGroupRecord],
-    mismatch_label: &str,
-) -> Result<()> {
-    directory.validate()?;
-    if directory.table_id != expected_table_id {
-        return Err(Error::InvalidArgument(
-            format!("partition directory table_id mismatches {mismatch_label}").into(),
-        ));
-    }
-    replica_groups
-        .iter()
-        .try_for_each(ReplicaGroupRecord::validate)
-}
-
-fn validate_table_and_directory(
-    schema: &TableSchema,
-    directory: &PartitionDirectorySnapshot,
-    replica_groups: &[ReplicaGroupRecord],
-) -> Result<()> {
-    schema.validate()?;
-    validate_directory_and_groups(schema.id, directory, replica_groups, "table schema id")
-}
-
-fn validate_platform_table_id_batch(records: &[PlatformTableIdRecord]) -> Result<()> {
-    use contracts::table::MAX_ENSURE_PLATFORM_TABLES;
-    if records.is_empty() || records.len() > MAX_ENSURE_PLATFORM_TABLES {
-        return Err(Error::InvalidArgument(
-            format!(
-                "platform table id batch must contain 1..={MAX_ENSURE_PLATFORM_TABLES} entries"
-            )
-            .into(),
-        ));
-    }
-    let mut names = std::collections::BTreeSet::new();
-    let mut ids = std::collections::BTreeSet::new();
-    for record in records {
-        record.validate()?;
-        if !names.insert(record.name()) || !ids.insert(record.table_id()) {
-            return Err(Error::InvalidArgument(
-                format!("duplicate platform table '{}' in id batch", record.name()).into(),
-            ));
-        }
-    }
-    Ok(())
+    reject_if(
+        !seen.contains(&cmd.expected_leader),
+        "restore_group_quorum expected_leader must be listed in expected_members",
+    )
 }
