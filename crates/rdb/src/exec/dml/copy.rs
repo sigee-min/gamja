@@ -457,6 +457,14 @@ mod tests {
             (CopyFormat::Csv, ',', true)
         );
         assert_eq!(
+            copy_opts("COPY t FROM STDIN WITH (HEADER FALSE, FORMAT csv)"),
+            (CopyFormat::Csv, ',', false)
+        );
+        assert_eq!(
+            copy_opts("COPY t TO STDOUT WITH CSV HEADER"),
+            (CopyFormat::Csv, ',', true)
+        );
+        assert_eq!(
             copy_opts("COPY t TO STDOUT WITH (DELIMITER '|', FORMAT csv)"),
             (CopyFormat::Csv, '|', false)
         );
@@ -553,6 +561,21 @@ mod tests {
                 "DELIMITER ''",
                 "DELIMITER '||'",
                 "DELIMITER 7",
+                "WITH (FORMAT csv, FORMAT text)",
+                "WITH (CSV, FORMAT text)",
+                "WITH (FORMAT csv, CSV)",
+                "WITH (DELIMITER '|', DELIMITER ';')",
+                "WITH (DELIMITER 't', FORMAT text, DELIMITER ',')",
+                "WITH (HEADER TRUE, HEADER FALSE)",
+                "WITH (HEADER FALSE, HEADER TRUE)",
+                "WITH (HEADER, HEADER)",
+                "WITH (, FORMAT csv)",
+                "WITH (FORMAT csv,, HEADER)",
+                "WITH (FORMAT csv,)",
+                "WITH ()",
+                "WITH (FORMAT csv HEADER)",
+                "DELIMITER ';' DELIMITER '|'",
+                "WITH CSV, HEADER",
             ] {
                 let sql = format!("COPY t {dir} {opts}");
                 assert_eq!(
@@ -670,6 +693,10 @@ mod tests {
                 "COPY t FROM STDIN WITH (FORMAT text, DELIMITER E'\\r')",
                 b"12\ra\n".as_slice(),
             ),
+            (
+                "COPY t FROM STDIN WITH (FORMAT csv, FORMAT text, HEADER TRUE, HEADER FALSE)",
+                b"13,a\n".as_slice(),
+            ),
         ] {
             assert_eq!(
                 engine.copy_in(&s, sql, payload).await.unwrap_err().code,
@@ -704,6 +731,8 @@ mod tests {
             "COPY t TO STDOUT WITH (FORMAT text, DELIMITER 'r')",
             "COPY t TO STDOUT WITH (FORMAT text, DELIMITER E'\\n')",
             "COPY t TO STDOUT WITH (FORMAT text, DELIMITER E'\\r')",
+            "COPY t TO STDOUT WITH (CSV, FORMAT text)",
+            "COPY t TO STDOUT WITH (FORMAT csv,)",
         ] {
             assert_eq!(
                 engine.copy_out(&s, sql).await.unwrap_err().code,
