@@ -95,14 +95,19 @@ impl Authorizer for AllowAll {
     }
 }
 
-#[tokio::test]
-async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pull() -> Result<()> {
-    let objs = registry_objects();
-    let mem_tables = Arc::new(MemTable::new());
+fn spawn_registry_agent(
+    mem_tables: &Arc<MemTable>,
+    objs: Arc<contracts::test_support::MemObjects>,
+) -> Result<(
+    tempfile::TempDir,
+    pki::test_support::TestMtls,
+    std::path::PathBuf,
+    transport::ServerHandle,
+)> {
     let services = MultiplexServices::default()
-        .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs.clone()))
-        .with_table(mount_tables(&mem_tables));
-    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
+        .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs))
+        .with_table(mount_tables(mem_tables));
+    let (mtls_dir, mtls, client_tls_dir) = test_mtls()?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         services,
@@ -110,25 +115,40 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
         &mtls.srv_key,
         &mtls.ca,
     )?;
+    Ok((mtls_dir, mtls, client_tls_dir, agent))
+}
+
+fn registry_cfg(
+    agent_addr: SocketAddr,
+    client_tls_dir: &std::path::Path,
+    metrics: bool,
+) -> RegistryGatewayConfig {
+    let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut cfg = RegistryGatewayConfig::default();
+    cfg.base.bind = lo;
+    cfg.base.metrics_bind = metrics.then_some(lo);
+    cfg.origin.public_origin = "http://127.0.0.1:5000".into();
+    cfg.origin.allow_insecure_loopback = true;
+    cfg.base.bootstrap = Some(BootstrapSettings {
+        controller_seeds: Vec::new(),
+        join_token: None,
+        pki_dir: None,
+        node_id: None,
+        agent_addr: Some(agent_addr.to_string()),
+        tls_dir: Some(client_tls_dir.to_path_buf()),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
+    });
+    cfg
+}
+
+#[tokio::test]
+async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pull() -> Result<()> {
+    let objs = registry_objects();
+    let mem_tables = Arc::new(MemTable::new());
+    let (_mtls_dir, mtls, client_tls_dir, agent) = spawn_registry_agent(&mem_tables, objs.clone())?;
     seed_credential_authority(&mem_tables).await?;
-    let make_cfg = || {
-        let mut cfg = RegistryGatewayConfig::default();
-        cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        cfg.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        cfg.origin.public_origin = "http://127.0.0.1:5000".into();
-        cfg.origin.allow_insecure_loopback = true;
-        cfg.base.bootstrap = Some(BootstrapSettings {
-            controller_seeds: Vec::new(),
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(client_tls_dir.clone()),
-            cert_dns: Vec::new(),
-            cert_ips: Vec::new(),
-        });
-        cfg
-    };
+    let make_cfg = || registry_cfg(agent.address(), &client_tls_dir, true);
     let gw =
         RegistryGatewayNode::start_with_authorizer(make_cfg(), Some(Arc::new(AllowAll))).await?;
     let gw_b =
@@ -370,38 +390,13 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     let mem_tables = Arc::new(MemTable::new());
     let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
     let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;
-    let services = MultiplexServices::default()
-        .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs))
-        .with_table(mount_tables(&mem_tables));
-    let (_mtls_dir, mtls, client_tls_dir) = test_mtls()?;
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        services,
-        &mtls.srv_cert,
-        &mtls.srv_key,
-        &mtls.ca,
-    )?;
-
-    let mut cfg = RegistryGatewayConfig::default();
-    cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    cfg.base.metrics_bind = None;
-    cfg.origin.public_origin = "http://127.0.0.1:5000".into();
-    cfg.origin.allow_insecure_loopback = true;
+    let (_mtls_dir, mtls, client_tls_dir, agent) = spawn_registry_agent(&mem_tables, objs)?;
+    let mut cfg = registry_cfg(agent.address(), &client_tls_dir, false);
     cfg.auth.oidc = Some(gamja_gateway::registry::config::OidcSettings {
         issuer: issuer.clone(),
         client_id: "gamja-registry".into(),
         allowed_algorithms: vec!["RS256".into()],
         approved_endpoint_origins: vec![],
-    });
-    cfg.base.bootstrap = Some(BootstrapSettings {
-        controller_seeds: vec![],
-        join_token: None,
-        pki_dir: None,
-        node_id: None,
-        agent_addr: Some(agent.address().to_string()),
-        tls_dir: Some(client_tls_dir.clone()),
-        cert_dns: Vec::new(),
-        cert_ips: Vec::new(),
     });
 
     let authority = auth::Authority::new(

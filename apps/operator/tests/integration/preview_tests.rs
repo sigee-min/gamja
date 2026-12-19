@@ -13,8 +13,9 @@
 
 use crate::support::{
     TestAgent, ensure_auth_platform_tables, execute_sqs_gateway_op, json_response, k8s_status,
-    open_readonly_authority, open_readonly_gateway, replace_cluster_oidc_issuer,
-    static_credentials_provider, upsert_namespace_and_policy, upsert_web_identity_role,
+    mint_token_response, open_readonly_authority, open_readonly_gateway,
+    replace_cluster_oidc_issuer, sign_sa_jwt, static_credentials_provider,
+    upsert_namespace_and_policy, upsert_web_identity_role,
 };
 use auth::{
     Authority, Config as AuthConfig,
@@ -56,7 +57,7 @@ use id_vault::{
     idp::InMemoryMailSender,
     tables::{VaultStore, ensure_vault_tables},
 };
-use k8s_openapi::api::authentication::v1::{TokenRequest, TokenRequestStatus};
+use k8s_openapi::api::authentication::v1::TokenRequest;
 use kube::{Client, client::Body as KubeBody};
 use model::{
     Result,
@@ -135,19 +136,14 @@ impl MockCluster {
     }
 
     fn sign_sa_jwt(&self, namespace: &str, sa_name: &str, audience: &str) -> String {
-        let now = self.clock.now_secs();
-        let claims = json!({
-            "iss": self.issuer,
-            "sub": format!("system:serviceaccount:{namespace}:{sa_name}"),
-            "aud": audience,
-            "kubernetes.io": {
-                "namespace": namespace,
-                "serviceaccount": {"name": sa_name}
-            },
-            "iat": now,
-            "exp": now + 900,
-        });
-        self.signing_key.sign(&claims)
+        sign_sa_jwt(
+            &self.issuer,
+            &self.signing_key,
+            self.clock.now_secs(),
+            namespace,
+            sa_name,
+            audience,
+        )
     }
 
     fn respond(&mut self, method: &Method, path: &str, body: Value) -> Response<KubeBody> {
@@ -156,25 +152,15 @@ impl MockCluster {
         // 1. ServiceAccount TokenRequest
         if method == Method::POST && path.ends_with("/token") {
             let parts: Vec<&str> = path.split('/').collect();
-            let ns = parts[4];
-            let sa = parts[6];
-            let mut token_req: TokenRequest =
-                serde_json::from_value(body).expect("TokenRequest body");
-            let aud = token_req
-                .spec
-                .audiences
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "gamja-sts".into());
-            let jwt = self.sign_sa_jwt(ns, sa, &aud);
-            let exp = self.clock.now_secs() + 900;
-            token_req.status = Some(TokenRequestStatus {
-                token: jwt,
-                expiration_timestamp: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
-                    k8s_openapi::jiff::Timestamp::from_second(exp as i64).expect("ts"),
-                ),
-            });
-            return json_response(StatusCode::CREATED, &token_req);
+            let token_req: TokenRequest = serde_json::from_value(body).expect("TokenRequest body");
+            return mint_token_response(
+                &self.issuer,
+                &self.signing_key,
+                self.clock.now_secs(),
+                parts[4],
+                parts[6],
+                token_req,
+            );
         }
 
         // 2. Events
@@ -203,21 +189,23 @@ impl MockCluster {
             }
         }
 
-        // 5. Cluster-wide list of GamjaStack / GamjaPreview
-        if method == Method::GET && path == "/apis/stack.gamja.io/v1alpha1/gamjastacks" {
-            let items: Vec<Value> = self.stacks.values().cloned().collect();
+        // 4. Cluster-wide list of GamjaStack / GamjaPreview
+        if method == Method::GET
+            && let Some((kind, items)) = match path {
+                "/apis/stack.gamja.io/v1alpha1/gamjastacks" => Some((
+                    "GamjaStackList",
+                    self.stacks.values().cloned().collect::<Vec<_>>(),
+                )),
+                "/apis/stack.gamja.io/v1alpha1/gamjapreviews" => Some((
+                    "GamjaPreviewList",
+                    self.previews.values().cloned().collect::<Vec<_>>(),
+                )),
+                _ => None,
+            }
+        {
             return ok(&json!({
                 "apiVersion": "stack.gamja.io/v1alpha1",
-                "kind": "GamjaStackList",
-                "metadata": {"resourceVersion": "1"},
-                "items": items
-            }));
-        }
-        if method == Method::GET && path == "/apis/stack.gamja.io/v1alpha1/gamjapreviews" {
-            let items: Vec<Value> = self.previews.values().cloned().collect();
-            return ok(&json!({
-                "apiVersion": "stack.gamja.io/v1alpha1",
-                "kind": "GamjaPreviewList",
+                "kind": kind,
                 "metadata": {"resourceVersion": "1"},
                 "items": items
             }));
@@ -588,6 +576,77 @@ impl PreviewHarness {
         })
     }
 
+    async fn start_with_main(namespaces: &[&str]) -> Result<(Self, Arc<ManualClock>, String)> {
+        let h = Self::start(namespaces).await?;
+        deploy_main_stack(&h).await?;
+        let t0_ms = now_secs() * 1000;
+        let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
+            .expect("ts")
+            .to_string();
+        Ok((h, ManualClock::arc(t0_ms), created_ts))
+    }
+
+    fn set_deletion(&self, ns: &str, name: &str, ts: &str) {
+        self.cluster
+            .lock()
+            .previews
+            .get_mut(&(ns.into(), name.into()))
+            .expect("cr")["metadata"]["deletionTimestamp"] = json!(ts);
+    }
+
+    fn put_branch_item(
+        &self,
+        table_id: contracts::table::TableId,
+        branch_ctx: &TableBranchContext,
+        pk: &str,
+        v: &str,
+    ) -> Result<()> {
+        let mut item = BTreeMap::new();
+        item.insert("pk".into(), AttributeValue::S(pk.into()));
+        item.insert("v".into(), AttributeValue::S(v.into()));
+        let req = PutItemReq {
+            table_id,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        };
+        assert!(matches!(
+            self.table_pool
+                .branch_table_client()?
+                .call(BranchTableRpcReqRef::PutItem {
+                    req: &req,
+                    ctx: branch_ctx,
+                })?,
+            BranchTableRpcResp::PutItem(_)
+        ));
+        Ok(())
+    }
+
+    fn assert_cleaned_preview(&self, ns: &str, name: &str) -> Result<()> {
+        let c = self.cluster.lock();
+        let cr = &c.previews[&(ns.into(), name.into())];
+        assert_eq!(cr["metadata"]["finalizers"], json!([]));
+        assert!(
+            !c.configmaps
+                .contains_key(&(ns.into(), format!("{name}-gamja")))
+        );
+        assert!(
+            !c.secrets
+                .contains_key(&(ns.into(), format!("{name}-gamja")))
+        );
+        drop(c);
+        self.assert_branch_absent(name)
+    }
+
+    fn assert_condition(&self, ns: &str, name: &str, idx: usize, ty: &str, status: &str) {
+        let c = self.cluster.lock();
+        let cond = &c.previews[&(ns.into(), name.into())]["status"]["conditions"][idx];
+        assert_eq!(
+            (cond["type"].as_str(), cond["status"].as_str()),
+            (Some(ty), Some(status))
+        );
+    }
+
     fn insert_preview(
         &self,
         ns: &str,
@@ -644,22 +703,25 @@ impl PreviewHarness {
     async fn assert_preview_expired(&self, ns: &str, name: &str) -> Result<()> {
         {
             let c = self.cluster.lock();
-            let cr = c
-                .previews
-                .get(&(ns.into(), name.into()))
-                .expect("CR must remain after TTL expiry");
-            let conds = cr["status"]["conditions"].as_array().expect("conditions");
-            assert_eq!(conds[0]["type"], "Ready");
-            assert_eq!(conds[0]["status"], "False");
-            assert_eq!(conds[0]["reason"], "Expired");
-            assert_eq!(conds[2]["type"], "Degraded");
-            assert_eq!(conds[2]["status"], "False");
-            assert_eq!(cr["status"]["expired"], true);
+            assert!(
+                c.previews.contains_key(&(ns.into(), name.into())),
+                "CR must remain after TTL expiry"
+            );
+            assert_eq!(
+                c.previews[&(ns.into(), name.into())]["status"]["conditions"][0]["reason"],
+                "Expired"
+            );
+            assert_eq!(
+                c.previews[&(ns.into(), name.into())]["status"]["expired"],
+                true
+            );
             assert!(
                 !c.configmaps
                     .contains_key(&(ns.into(), format!("{name}-gamja")))
             );
         }
+        self.assert_condition(ns, name, 0, "Ready", "False");
+        self.assert_condition(ns, name, 2, "Degraded", "False");
         assert!(!self.queue_exists(&format!("work--{name}")).await?);
         self.assert_branch_absent(name)
     }
@@ -1106,17 +1168,9 @@ async fn snapshot_main(h: &PreviewHarness) -> Result<(String, Value)> {
 
 #[tokio::test]
 async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Result<()> {
-    let h = PreviewHarness::start(&["shop", "preview-42"]).await?;
-    deploy_main_stack(&h).await?;
+    let (h, clock, created_ts) = PreviewHarness::start_with_main(&["shop", "preview-42"]).await?;
     let (main_digest_before, main_snapshot_before) = snapshot_main(&h).await?;
-
-    let t0_ms = now_secs() * 1000;
-    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
-
-    let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
-        .expect("ts")
-        .to_string();
     h.insert_preview(
         "preview-42",
         "pr-42",
@@ -1284,25 +1338,11 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
         branch_name: Some(cm_data["GAMJA_TABLE_ORDERS_BRANCH_ID"].clone()),
         as_of_ms: None,
     };
-    let tc = h.table_pool.table_client()?;
-    let schema = tc.get_table_schema_by_name(&TableName::parse("orders")?)?;
-    let btc = h.table_pool.branch_table_client()?;
-    let mut preview_item = BTreeMap::new();
-    preview_item.insert("pk".into(), AttributeValue::S("preview-only".into()));
-    preview_item.insert("v".into(), AttributeValue::S("from-pr-42".into()));
-    let put_req = PutItemReq {
-        table_id: schema.id,
-        item: preview_item,
-        condition: None,
-        return_values: ReturnValues::None,
-    };
-    match btc.call(BranchTableRpcReqRef::PutItem {
-        req: &put_req,
-        ctx: &branch_ctx,
-    })? {
-        BranchTableRpcResp::PutItem(_) => {}
-        other => panic!("unexpected branch put response: {other:?}"),
-    }
+    let schema = h
+        .table_pool
+        .table_client()?
+        .get_table_schema_by_name(&TableName::parse("orders")?)?;
+    h.put_branch_item(schema.id, &branch_ctx, "preview-only", "from-pr-42")?;
     h.assert_branch_items(
         schema.id,
         &branch_ctx,
@@ -1355,36 +1395,14 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
     }
 
     // 6. Delete preview -> removes branch resources, stack branch, deployment record, ConfigMap & Secret!
-    {
-        let mut c = h.cluster.lock();
-        let cr = c
-            .previews
-            .get_mut(&("preview-42".into(), "pr-42".into()))
-            .expect("cr");
-        cr["metadata"]["deletionTimestamp"] = json!("2026-12-17T06:00:00Z");
+    h.set_deletion("preview-42", "pr-42", "2026-12-17T06:00:00Z");
+    for _ in 0..2 {
+        controller
+            .reconcile(&h.ctx, "preview-42", "pr-42")
+            .await
+            .expect("delete preview");
     }
-    controller
-        .reconcile(&h.ctx, "preview-42", "pr-42")
-        .await
-        .expect("delete preview");
-    controller
-        .reconcile(&h.ctx, "preview-42", "pr-42")
-        .await
-        .expect("idempotent delete");
-
-    {
-        let c = h.cluster.lock();
-        let cr = &c.previews[&("preview-42".into(), "pr-42".into())];
-        assert_eq!(cr["metadata"]["finalizers"], json!([]));
-        assert!(
-            !c.configmaps
-                .contains_key(&("preview-42".into(), "pr-42-gamja".into()))
-        );
-        assert!(
-            !c.secrets
-                .contains_key(&("preview-42".into(), "pr-42-gamja".into()))
-        );
-    }
+    h.assert_cleaned_preview("preview-42", "pr-42")?;
     assert!(!h.queue_exists("work--pr-42").await?);
     assert!(
         h.svc
@@ -1393,7 +1411,6 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
             .get_role(ACCOUNT, "app--pr-42")?
             .is_none()
     );
-    h.assert_branch_absent("pr-42")?;
     let (branch_summary, branch_record, _) = registry
         .get(&StackTarget::new(ACCOUNT, "shop", "branch/pr-42"))
         .await
@@ -1410,8 +1427,7 @@ async fn preview_lifecycle_outputs_trust_isolation_and_main_invariance() -> Resu
 
 #[tokio::test]
 async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy() -> Result<()> {
-    let h = PreviewHarness::start(&["shop", "preview-bad"]).await?;
-    deploy_main_stack(&h).await?;
+    let (h, _, _) = PreviewHarness::start_with_main(&["shop", "preview-bad"]).await?;
 
     let controller = PreviewController::new(CLUSTER_UID);
     let mut bad_spec = base_stack_spec_json(false);
@@ -1467,16 +1483,9 @@ async fn preview_branch_policy_refusal_fails_degraded_with_zero_partial_deploy()
 
 #[tokio::test]
 async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys() -> Result<()> {
-    let h = PreviewHarness::start(&["shop", "preview-ttl"]).await?;
-    deploy_main_stack(&h).await?;
+    let (h, clock, created_ts) = PreviewHarness::start_with_main(&["shop", "preview-ttl"]).await?;
     let (main_digest_before, _) = snapshot_main(&h).await?;
-
-    let t0_ms = now_secs() * 1000;
-    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
-    let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
-        .expect("ts")
-        .to_string();
 
     h.insert_preview(
         "preview-ttl",
@@ -1546,12 +1555,8 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
 #[tokio::test]
 async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_and_cli() -> Result<()>
 {
-    let h = PreviewHarness::start(&["shop", "preview-orphan"]).await?;
-    deploy_main_stack(&h).await?;
+    let (h, clock, _) = PreviewHarness::start_with_main(&["shop", "preview-orphan"]).await?;
     let (main_digest_before, _) = snapshot_main(&h).await?;
-
-    let t0_ms = now_secs() * 1000;
-    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID)
         .with_clock(clock.clone())
         .with_sweep_config(Duration::from_secs(600), Duration::from_secs(3600));
@@ -1677,7 +1682,9 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
 
 #[tokio::test]
 async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table() -> Result<()> {
-    let h = PreviewHarness::start(&["shop", "preview-peer", "preview-fin", "preview-ttl"]).await?;
+    let (h, clock, created_ts) =
+        PreviewHarness::start_with_main(&["shop", "preview-peer", "preview-fin", "preview-ttl"])
+            .await?;
     assert_eq!(
         h.agent
             .node
@@ -1688,15 +1695,8 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         1,
         "shared-shard test requires branched user tables and platform tables on the same shard"
     );
-    deploy_main_stack(&h).await?;
     let (main_digest_before, main_snapshot_before) = snapshot_main(&h).await?;
-
-    let t0_ms = now_secs() * 1000;
-    let clock = ManualClock::arc(t0_ms);
     let controller = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
-    let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
-        .expect("ts")
-        .to_string();
 
     let insert_preview = |ns: &str, name: &str, uid: &str, ttl: &str| {
         h.insert_preview(
@@ -1728,28 +1728,16 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         branch_name: Some(peer_branch_id),
         as_of_ms: None,
     };
-    let tc = h.table_pool.table_client()?;
-    let orders_schema = tc.get_table_schema_by_name(&TableName::parse("orders")?)?;
-    let btc = h.table_pool.branch_table_client()?;
-    let mut peer_item = BTreeMap::new();
-    peer_item.insert("pk".into(), AttributeValue::S("peer-only".into()));
-    peer_item.insert(
-        "v".into(),
-        AttributeValue::S("alive-on-shared-shard".into()),
-    );
-    let peer_put = PutItemReq {
-        table_id: orders_schema.id,
-        item: peer_item,
-        condition: None,
-        return_values: ReturnValues::None,
-    };
-    assert!(matches!(
-        btc.call(BranchTableRpcReqRef::PutItem {
-            req: &peer_put,
-            ctx: &peer_branch_ctx,
-        })?,
-        BranchTableRpcResp::PutItem(_)
-    ));
+    let orders_schema = h
+        .table_pool
+        .table_client()?
+        .get_table_schema_by_name(&TableName::parse("orders")?)?;
+    h.put_branch_item(
+        orders_schema.id,
+        &peer_branch_ctx,
+        "peer-only",
+        "alive-on-shared-shard",
+    )?;
 
     // 2. Preview deploy + finalizer cleanup while `pr-peer`'s branched user table shares shard 0.
     insert_preview("preview-fin", "pr-fin", "preview-fin-uid", "24h");
@@ -1757,43 +1745,22 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
         .reconcile(&h.ctx, "preview-fin", "pr-fin")
         .await
         .expect("deploy pr-fin on shared shard");
-    {
-        let c = h.cluster.lock();
-        let cr = &c.previews[&("preview-fin".into(), "pr-fin".into())];
-        assert_eq!(cr["status"]["conditions"][0]["type"], "Ready");
-        assert_eq!(cr["status"]["conditions"][0]["status"], "True");
-        assert!(
-            c.configmaps
-                .contains_key(&("preview-fin".into(), "pr-fin-gamja".into()))
-        );
+    h.assert_condition("preview-fin", "pr-fin", 0, "Ready", "True");
+    assert!(
+        h.cluster
+            .lock()
+            .configmaps
+            .contains_key(&("preview-fin".into(), "pr-fin-gamja".into()))
+    );
+    h.set_deletion("preview-fin", "pr-fin", "2026-12-17T06:00:00Z");
+    for _ in 0..2 {
+        controller
+            .reconcile(&h.ctx, "preview-fin", "pr-fin")
+            .await
+            .expect("finalizer cleanup on shared shard");
     }
-    {
-        let mut c = h.cluster.lock();
-        let cr = c
-            .previews
-            .get_mut(&("preview-fin".into(), "pr-fin".into()))
-            .expect("pr-fin cr");
-        cr["metadata"]["deletionTimestamp"] = json!("2026-12-17T06:00:00Z");
-    }
-    controller
-        .reconcile(&h.ctx, "preview-fin", "pr-fin")
-        .await
-        .expect("finalizer cleanup on shared shard");
-    controller
-        .reconcile(&h.ctx, "preview-fin", "pr-fin")
-        .await
-        .expect("idempotent finalizer cleanup on shared shard");
-    {
-        let c = h.cluster.lock();
-        let cr = &c.previews[&("preview-fin".into(), "pr-fin".into())];
-        assert_eq!(cr["metadata"]["finalizers"], json!([]));
-        assert!(
-            !c.configmaps
-                .contains_key(&("preview-fin".into(), "pr-fin-gamja".into()))
-        );
-    }
+    h.assert_cleaned_preview("preview-fin", "pr-fin")?;
     assert!(!h.queue_exists("work--pr-fin").await?);
-    h.assert_branch_absent("pr-fin")?;
 
     // 3. Preview deploy + TTL expiry cleanup while `pr-peer`'s branched user table still shares shard 0.
     insert_preview("preview-ttl", "pr-ttl", "preview-ttl-shared-uid", "1h");
@@ -1827,14 +1794,7 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
     assert_eq!(main_digest_after, main_digest_before);
 
     // 5. Clean up `pr-peer` cleanly as well.
-    {
-        let mut c = h.cluster.lock();
-        let cr = c
-            .previews
-            .get_mut(&("preview-peer".into(), "pr-peer".into()))
-            .expect("pr-peer cr");
-        cr["metadata"]["deletionTimestamp"] = json!("2026-12-17T08:00:00Z");
-    }
+    h.set_deletion("preview-peer", "pr-peer", "2026-12-17T08:00:00Z");
     controller
         .reconcile(&h.ctx, "preview-peer", "pr-peer")
         .await
