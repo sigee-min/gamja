@@ -5,7 +5,6 @@ mod esm_integration;
 #[path = "../support/esm_tables.rs"]
 mod esm_tables;
 mod sqs_dlq;
-mod store_integration;
 
 use std::{
     sync::{

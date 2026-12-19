@@ -699,10 +699,6 @@ impl SingleNode {
         Self::start_with(cid, |_| {})
     }
 
-    pub fn manual(cid: &str) -> Result<Self> {
-        Self::start_with(cid, |c| c.failover_grace_ms = 0)
-    }
-
     pub fn start_with(cid: &str, f: impl FnOnce(&mut ControllerConfig)) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let (mut cfg, init) = build_single_node_cluster(dir.path(), cid)?;

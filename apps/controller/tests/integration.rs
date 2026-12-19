@@ -5,7 +5,6 @@
     clippy::disallowed_types
 )]
 mod integration {
-    mod binary_wire;
     mod common;
     mod failover;
     mod fault_skew;

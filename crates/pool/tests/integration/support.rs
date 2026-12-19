@@ -1,15 +1,9 @@
-use bytes::Bytes;
-use contracts::{
-    ObjectService,
-    frames::{FrameCredit, FrameSink},
-};
-use model::{Error, ObjectInfo, Result};
-use pool::{Pool, approval::Runtime};
+use contracts::ObjectService;
+use model::{ObjectInfo, Result};
+use pool::Pool;
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    thread,
-    time::Duration,
 };
 use volume::Limits;
 
@@ -69,74 +63,5 @@ pub struct Unreadable;
 impl Read for Unreadable {
     fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
         panic!("must not consume body")
-    }
-}
-
-#[derive(Default)]
-pub struct CountingSink {
-    pub data: Vec<u8>,
-    pub copied: usize,
-}
-impl FrameSink for CountingSink {
-    fn frame_bytes(&self) -> usize {
-        65536
-    }
-    fn reserve_credit(&mut self) -> Result<FrameCredit> {
-        Ok(Box::new(()))
-    }
-    fn push(&mut self, _: FrameCredit, bytes: Bytes) -> Result<()> {
-        self.data.extend_from_slice(&bytes);
-        Ok(())
-    }
-    fn push_copy(&mut self, c: FrameCredit, bytes: &[u8]) -> Result<()> {
-        self.copied += bytes.len();
-        self.push(c, Bytes::copy_from_slice(bytes))
-    }
-}
-
-pub struct Workers {
-    pub runtime: std::sync::Arc<Runtime>,
-    handles: Vec<thread::JoinHandle<Result<()>>>,
-}
-impl Workers {
-    pub fn start(runtime: &std::sync::Arc<Runtime>, dispatchers: usize, checkpoint: bool) -> Self {
-        let mut handles = Vec::with_capacity(dispatchers + usize::from(checkpoint));
-        for _ in 0..dispatchers {
-            let rt = runtime.clone();
-            handles.push(thread::spawn(move || -> Result<()> {
-                while !rt.is_closed_and_idle()? {
-                    rt.dispatch_batch(Duration::from_millis(10))?;
-                }
-                Ok(())
-            }));
-        }
-        if checkpoint {
-            let rt = runtime.clone();
-            handles.push(thread::spawn(move || -> Result<()> {
-                let batch = rt.checkpoint_batch_limit();
-                while !rt.is_closed_and_idle()? {
-                    if !rt.pending_status()?.is_empty() {
-                        match rt.checkpoint(batch) {
-                            Ok(_) | Err(Error::ResourceExhausted(_)) => {}
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        rt.wait_checkpoint(Duration::from_millis(20));
-                    }
-                }
-                Ok(())
-            }));
-        }
-        Self {
-            runtime: runtime.clone(),
-            handles,
-        }
-    }
-    pub fn shutdown(self) -> Result<()> {
-        self.runtime.close_admission()?;
-        for h in self.handles {
-            h.join().expect("approval worker panicked")?;
-        }
-        Ok(())
     }
 }
