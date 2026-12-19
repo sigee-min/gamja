@@ -9,7 +9,7 @@ use crate::sql::{
 };
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
 
-impl Parser {
+impl Parser<'_> {
     pub(super) fn parse_expr(&mut self) -> RdbResult<Expr> {
         self.parse_or()
     }

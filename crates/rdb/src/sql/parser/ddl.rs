@@ -11,7 +11,7 @@ use crate::{
 };
 use contracts::rdb::{RdbError, RdbResult};
 
-impl Parser {
+impl Parser<'_> {
     pub(super) fn parse_create(&mut self) -> RdbResult<Statement> {
         if self.consume_kw("DATABASE") {
             return self.parse_create_database();
@@ -356,7 +356,7 @@ impl Parser {
                 extra.push(TableConstraint::ForeignKey {
                     name: format!("{name}_fkey"),
                     columns: vec![name.clone()],
-                    ref_schema: ref_schema.unwrap_or_else(|| "public".into()),
+                    ref_schema: ref_schema.unwrap_or_else(|| self.default_schema.to_owned()),
                     ref_table,
                     ref_columns: ref_cols,
                 });
@@ -410,7 +410,7 @@ impl Parser {
             Ok(TableConstraint::ForeignKey {
                 name,
                 columns,
-                ref_schema: ref_schema.unwrap_or_else(|| "public".into()),
+                ref_schema: ref_schema.unwrap_or_else(|| self.default_schema.to_owned()),
                 ref_table,
                 ref_columns,
             })

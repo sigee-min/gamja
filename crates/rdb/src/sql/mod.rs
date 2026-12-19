@@ -5,4 +5,5 @@ pub mod parser;
 pub mod token;
 
 pub use ast::Statement;
+pub(crate) use parser::parse_sql_in_schema;
 pub use parser::{parse_expr_str, parse_sql};

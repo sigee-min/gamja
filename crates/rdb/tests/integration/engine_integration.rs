@@ -5718,4 +5718,264 @@ async fn add_constraint_validates_existing_rows_and_fences_publication() {
         .await;
     h.exec(&s, "INSERT INTO create_self_cc VALUES (2, 1, 1, 1)")
         .await;
+
+    // 8. Unqualified REFERENCES resolve against the active session schema across inline,
+    //    table-level, and ALTER TABLE declarations; explicit schemas stay pinned, later
+    //    session schema changes cannot retarget existing FKs, and inbound restrictions
+    //    hit the resolved parent.
+    let mut tenant_s = s.clone();
+    tenant_s.schema = "tenant".into();
+    tenant_s.search_path = vec!["tenant".into()];
+    let mut other_s = s.clone();
+    other_s.schema = "other".into();
+    other_s.search_path = vec!["other".into()];
+    h.exec(&s, "CREATE SCHEMA tenant").await;
+    h.exec(&s, "CREATE SCHEMA other").await;
+    h.exec(&s, "CREATE TABLE public.p_s (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO public.p_s VALUES (1)").await;
+    h.exec(&s, "CREATE TABLE tenant.p_s (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO tenant.p_s VALUES (2)").await;
+
+    let cases = [
+        (
+            &s,
+            "public",
+            "pub_inline",
+            "CREATE TABLE pub_inline (id INT PRIMARY KEY, pid INT REFERENCES p_s(id))",
+            None,
+            "public",
+            1,
+            2,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_inline_omit",
+            "CREATE TABLE t_inline_omit (id INT PRIMARY KEY, pid INT REFERENCES p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_tbl_omit",
+            "CREATE TABLE t_tbl_omit (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_alt_omit",
+            "CREATE TABLE t_alt_omit (id INT PRIMARY KEY, pid INT)",
+            Some("ALTER TABLE t_alt_omit ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES p_s(id)"),
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_addcol_omit",
+            "CREATE TABLE t_addcol_omit (id INT PRIMARY KEY)",
+            Some("ALTER TABLE t_addcol_omit ADD COLUMN pid INT REFERENCES p_s(id)"),
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_inline_ten",
+            "CREATE TABLE t_inline_ten (id INT PRIMARY KEY, pid INT REFERENCES tenant.p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_tbl_ten",
+            "CREATE TABLE t_tbl_ten (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES tenant.p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_alt_ten",
+            "CREATE TABLE t_alt_ten (id INT PRIMARY KEY, pid INT)",
+            Some(
+                "ALTER TABLE t_alt_ten ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES tenant.p_s(id)",
+            ),
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_inline_pub",
+            "CREATE TABLE t_inline_pub (id INT PRIMARY KEY, pid INT REFERENCES public.p_s(id))",
+            None,
+            "public",
+            1,
+            2,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_tbl_pub",
+            "CREATE TABLE t_tbl_pub (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES public.p_s(id))",
+            None,
+            "public",
+            1,
+            2,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_alt_pub",
+            "CREATE TABLE t_alt_pub (id INT PRIMARY KEY, pid INT)",
+            Some(
+                "ALTER TABLE t_alt_pub ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES public.p_s(id)",
+            ),
+            "public",
+            1,
+            2,
+        ),
+    ];
+    for (sess, child_schema, child_name, create_sql, alter_sql, want_ref_schema, ok_key, bad_key) in
+        cases
+    {
+        h.exec(sess, create_sql).await;
+        if let Some(sql) = alter_sql {
+            h.exec(sess, sql).await;
+        }
+        let meta = h
+            .engine
+            .catalog()
+            .get_table(db.db_id, child_schema, child_name)
+            .unwrap()
+            .unwrap();
+        assert!(
+            meta.constraints.iter().any(|c| matches!(
+                c,
+                rdb::catalog::TableConstraint::ForeignKey {
+                    ref_schema,
+                    ref_table,
+                    ..
+                } if ref_schema == want_ref_schema && ref_table == "p_s"
+            )),
+            "expected {child_schema}.{child_name} FK -> {want_ref_schema}.p_s, got {:?}",
+            meta.constraints
+        );
+        h.exec(
+            sess,
+            &format!("INSERT INTO {child_schema}.{child_name} VALUES (10, {ok_key})"),
+        )
+        .await;
+        assert_eq!(
+            h.err(
+                sess,
+                &format!("INSERT INTO {child_schema}.{child_name} VALUES (11, {bad_key})")
+            )
+            .await
+            .sqlstate(),
+            "23503",
+            "wrong FK target for {child_schema}.{child_name}"
+        );
+    }
+
+    // Reopen and verify later session schema changes cannot retarget existing FKs.
+    let h = h.reopen();
+    for (sess, child_schema, child_name, ok_key, bad_key) in [
+        (&tenant_s, "public", "pub_inline", 1, 2),
+        (&s, "tenant", "t_inline_omit", 2, 1),
+        (&other_s, "tenant", "t_tbl_omit", 2, 1),
+        (&s, "tenant", "t_alt_omit", 2, 1),
+        (&other_s, "tenant", "t_addcol_omit", 2, 1),
+        (&s, "tenant", "t_inline_pub", 1, 2),
+        (&other_s, "tenant", "t_alt_pub", 1, 2),
+    ] {
+        h.exec(
+            sess,
+            &format!("INSERT INTO {child_schema}.{child_name} VALUES (20, {ok_key})"),
+        )
+        .await;
+        assert_eq!(
+            h.err(
+                sess,
+                &format!("INSERT INTO {child_schema}.{child_name} VALUES (21, {bad_key})")
+            )
+            .await
+            .sqlstate(),
+            "23503",
+            "retargeted FK for {child_schema}.{child_name}"
+        );
+    }
+
+    // Inbound restrictions hit the resolved parent (and leave the unrelated same-named table free).
+    h.exec(&s, "CREATE TABLE public.p_inb (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO public.p_inb VALUES (1)").await;
+    h.exec(&s, "CREATE TABLE tenant.p_inb (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO tenant.p_inb VALUES (2)").await;
+    h.exec(
+        &tenant_s,
+        "CREATE TABLE c_inb (id INT PRIMARY KEY, pid INT REFERENCES p_inb(id))",
+    )
+    .await;
+    h.exec(&tenant_s, "INSERT INTO c_inb VALUES (1, 2)").await;
+    assert_eq!(
+        h.err(&tenant_s, "DELETE FROM tenant.p_inb WHERE id = 2")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    assert_eq!(
+        h.err(&tenant_s, "DROP TABLE tenant.p_inb").await.code,
+        RdbErrorCode::DependentObjectsStillExist
+    );
+    h.exec(&s, "DELETE FROM public.p_inb WHERE id = 1").await;
+    h.exec(&s, "DROP TABLE public.p_inb").await;
+
+    // Valid self-reference in non-public schema.
+    h.exec(
+        &tenant_s,
+        "CREATE TABLE t_self (id INT PRIMARY KEY, pid INT REFERENCES t_self(id))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&tenant_s, "INSERT INTO t_self VALUES (1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&tenant_s, "INSERT INTO t_self VALUES (1, NULL)")
+        .await;
+    h.exec(&tenant_s, "INSERT INTO t_self VALUES (2, 1)").await;
+
+    // No fallback to public when the parent only exists in public.
+    h.exec(&s, "CREATE TABLE public.p_pub_only (id INT PRIMARY KEY)")
+        .await;
+    assert_eq!(
+        h.err(
+            &tenant_s,
+            "CREATE TABLE t_no_fallback (id INT PRIMARY KEY, pid INT REFERENCES p_pub_only(id))"
+        )
+        .await
+        .code,
+        RdbErrorCode::UndefinedTable
+    );
 }

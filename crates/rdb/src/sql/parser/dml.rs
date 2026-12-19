@@ -13,7 +13,7 @@ use crate::{
 };
 use contracts::rdb::{RdbError, RdbResult};
 
-impl Parser {
+impl Parser<'_> {
     pub(super) fn parse_insert(&mut self) -> RdbResult<InsertStmt> {
         self.expect_kw("INTO")?;
         let (schema, table) = self.parse_qualified_name()?;

@@ -10,10 +10,21 @@ use super::{
 };
 use contracts::rdb::{RdbColumnType, RdbError, RdbIsolationLevel, RdbResult};
 
-/// Parse one SQL string into a [`Statement`].
+/// Parse one SQL string into a [`Statement`], resolving omitted DDL `REFERENCES`
+/// schemas to `public`.
 pub fn parse_sql(sql: &str) -> RdbResult<Statement> {
+    parse_sql_in_schema(sql, "public")
+}
+
+/// Parse one SQL string into a [`Statement`], resolving omitted DDL `REFERENCES`
+/// schemas against `default_schema`.
+pub(crate) fn parse_sql_in_schema(sql: &str, default_schema: &str) -> RdbResult<Statement> {
     let tokens = tokenize(sql)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        default_schema,
+    };
     if (parser.peek() == &Token::Eof || parser.consume_if(&Token::Semicolon))
         && parser.peek() == &Token::Eof
     {
@@ -33,7 +44,11 @@ pub fn parse_sql(sql: &str) -> RdbResult<Statement> {
 /// Parse a standalone SQL expression (for column `DEFAULT` and `CHECK` evaluation).
 pub fn parse_expr_str(raw: &str) -> RdbResult<super::ast::Expr> {
     let tokens = tokenize(raw)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        default_schema: "public",
+    };
     let e = parser.parse_expr()?;
     if parser.peek() != &Token::Eof {
         return Err(RdbError::syntax("unexpected trailing token in expression"));
@@ -41,12 +56,13 @@ pub fn parse_expr_str(raw: &str) -> RdbResult<super::ast::Expr> {
     Ok(e)
 }
 
-pub(super) struct Parser {
+pub(super) struct Parser<'a> {
     pub(super) tokens: Vec<Token>,
     pub(super) pos: usize,
+    pub(super) default_schema: &'a str,
 }
 
-impl Parser {
+impl Parser<'_> {
     pub(super) fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or(&Token::Eof)
     }
