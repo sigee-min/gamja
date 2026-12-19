@@ -84,7 +84,7 @@ impl RdbEngine {
             jctx.session.check_timeout()?;
             let mut any_match = false;
             if let Some(plan) = build_join_row_plan(&lookup, lrow) {
-                let (matches, _) = self.execute_access_plan(
+                let (matches, _): (Vec<Vec<RdbValue>>, _) = self.execute_access_plan(
                     &plan,
                     &PlanExecSpec {
                         tx_id: jctx.session.tx_id,
@@ -102,7 +102,7 @@ impl RdbEngine {
                     },
                     jctx.outbox,
                 )?;
-                for (_, _, rrow) in matches {
+                for rrow in matches {
                     jctx.session.check_timeout()?;
                     if eval_join_on(join.on.as_ref(), &columns, lrow, &rrow, &mut jctx)? {
                         any_match = true;
