@@ -26,7 +26,9 @@ impl Parser<'_> {
         let mut rows = Vec::new();
         loop {
             self.expect(&Token::LParen)?;
-            rows.push(self.parse_nonempty_expr_list()?);
+            let mut row = Vec::new();
+            self.parse_nonempty_expr_list_into(&mut row)?;
+            rows.push(row);
             self.expect(&Token::RParen)?;
             if !self.consume_if(&Token::Comma) {
                 break;
@@ -168,12 +170,11 @@ impl Parser<'_> {
 
         let selection = self.parse_optional_where()?;
 
-        let group_by = if self.consume_kw("GROUP") {
+        let mut group_by = Vec::new();
+        if self.consume_kw("GROUP") {
             self.expect_kw("BY")?;
-            self.parse_nonempty_expr_list()?
-        } else {
-            Vec::new()
-        };
+            self.parse_nonempty_expr_list_into(&mut group_by)?;
+        }
 
         let having = if self.consume_kw("HAVING") {
             Some(self.parse_expr()?)
@@ -258,17 +259,6 @@ impl Parser<'_> {
             offset,
             lock_mode,
         })
-    }
-
-    fn parse_nonempty_expr_list(&mut self) -> RdbResult<Vec<Expr>> {
-        let mut exprs = Vec::new();
-        loop {
-            exprs.push(self.parse_expr()?);
-            if !self.consume_if(&Token::Comma) {
-                break;
-            }
-        }
-        Ok(exprs)
     }
 
     fn parse_set_assignments(&mut self) -> RdbResult<Vec<(String, Expr)>> {
