@@ -54,13 +54,7 @@ impl ExtentRootVisitor for RdbExtentRootVisitor {
 pub fn visit_rdb_snapshot_extents(snap: &Snapshot, sink: &mut dyn ExtentRootSink) -> Result<()> {
     branch::require_ordered_history(snap)?;
     // 1. Live main-trunk RDB primary rows (`\x83rdb/r*`).
-    scan_prefix(snap, RDB_ROW_PREFIX, |_, val| {
-        for ptr in collect_toast_ptrs_raw(val)? {
-            emit_rdb_ptr(sink, ptr)?;
-        }
-        Ok(())
-    })?;
-
+    scan_prefix(snap, RDB_ROW_PREFIX, |_, val| emit_row_ptrs(sink, val))?;
     // 2. Persisted pgvector HNSW/SPFresh manifests (`\x83rdb/v<db_id:4><index_oid:4>m`).
     scan_prefix(snap, RDB_VEC_PREFIX, |key, val| {
         if key.len() == RDB_VEC_PREFIX.len() + 9 && key.last() == Some(&b'm') {
@@ -68,46 +62,41 @@ pub fn visit_rdb_snapshot_extents(snap: &Snapshot, sink: &mut dyn ExtentRootSink
         }
         Ok(())
     })?;
-
     // 3. COW branch overlays (`\x82br/<id>\0\x83rdb/r*`).
     scan_prefix(snap, bkeys::OVERLAY, |key, val| {
         let (_, uk) = bkeys::decode_branch_overlay_key(key)?;
-        if is_rdb_row_key(uk)
-            && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
-        {
-            for ptr in collect_toast_ptrs_raw(raw)? {
-                emit_rdb_ptr(sink, ptr)?;
-            }
-        }
-        Ok(())
+        emit_overlay_ptrs(sink, uk, val)
     })?;
-
     // 4. Pinned COW history pre-images (`\x82branch_hi2/\x83rdb/r*` and `\x82branch_oh2/`).
     let rdb_hist_row_pfx = bkeys::history_namespace(RDB_ROW_PREFIX);
     scan_prefix(snap, &rdb_hist_row_pfx, |key, val| {
         let (uk, _) = bkeys::decode_branch_hist_key(key)?;
-        if is_rdb_row_key(&uk)
-            && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
-        {
-            for ptr in collect_toast_ptrs_raw(raw)? {
-                emit_rdb_ptr(sink, ptr)?;
-            }
-        }
-        Ok(())
+        emit_overlay_ptrs(sink, &uk, val)
     })?;
-
     scan_prefix(snap, bkeys::OHIST, |key, val| {
         let (_, uk, _) = bkeys::decode_branch_ohist_key(key)?;
         if is_rdb_row_key(&uk)
             && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(val)?
         {
-            for ptr in collect_toast_ptrs_raw(raw)? {
-                emit_rdb_ptr(sink, ptr)?;
-            }
+            emit_row_ptrs(sink, raw)?;
         }
         Ok(())
-    })?;
+    })
+}
 
+fn emit_overlay_ptrs(sink: &mut dyn ExtentRootSink, uk: &[u8], val: &[u8]) -> Result<()> {
+    if is_rdb_row_key(uk)
+        && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
+    {
+        return emit_row_ptrs(sink, raw);
+    }
+    Ok(())
+}
+
+fn emit_row_ptrs(sink: &mut dyn ExtentRootSink, raw: &[u8]) -> Result<()> {
+    for ptr in collect_toast_ptrs_raw(raw)? {
+        emit_rdb_ptr(sink, ptr)?;
+    }
     Ok(())
 }
 
