@@ -149,8 +149,8 @@ Certified output must exit `0` with `pending_row_rewrites=0`,
 | Code | Label | Meaning / stop condition |
 | --- | --- | --- |
 | `0` | `ok` | Completed and verified. |
-| `2` | `missing_input` | Missing flag, source image, catalog pin, inventory report, or destination parent dir. |
-| `3` | `invalid_input` | Bad CLI option, malformed/unsealed report, bad catalog pin, or zero mapping bound. |
+| `2` | `missing_input` | Omitted required flag, source image, catalog pin, inventory report, or destination parent dir. |
+| `3` | `invalid_input` | Unknown or wrong-command flag, duplicate flag, stray operand, missing option value (including a following flag), invalid `--mode` or `--capacity-bytes`, malformed/unsealed report, bad catalog pin, or zero mapping bound. All CLI arguments are validated before any store, pin, inventory, or report I/O. |
 | `4` | `duplicate_destination` | Destination equals source, destination/staging/report already exists, report aliases a protected input, or destination appeared before no-replace link. |
 | `5` | `source_unsafe` | Non-quiescent store (pending clone/drop/merge/release-intent/outbox-claim/history-index), unknown key prefix/coverage, corrupt tuple, mismatched source key, stale/orphan index, or missing catalog table. |
 | `6` | `stale_inventory` | Source generation, `commit_seq`, `main_last_gen`, `catalog_epoch`, or fingerprint drifted since inventory. |
