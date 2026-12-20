@@ -26,12 +26,13 @@ pub(crate) fn table_eval_columns(
         .collect()
 }
 
-enum ProjectionValue<'a> {
+#[derive(Clone, Copy)]
+pub(super) enum ProjectionValue<'a> {
     Input(usize),
     Expr { expr: &'a Expr, infer_type: bool },
 }
 
-/// Plain SELECT projection shared by materialized queries and capped scans.
+/// Bound SELECT/RETURNING projection shared by plain, grouped, and capped queries.
 pub(super) struct PlainProjection<'a> {
     pub(super) columns: Vec<RdbColumnMeta>,
     values: Vec<ProjectionValue<'a>>,
@@ -146,6 +147,10 @@ impl<'a> PlainProjection<'a> {
             }
         }
         Ok(Self { columns, values })
+    }
+
+    pub(super) fn values(&self) -> &[ProjectionValue<'a>] {
+        &self.values
     }
 
     pub(super) fn eval_row(
