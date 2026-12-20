@@ -2,14 +2,16 @@
 //! TOAST extent release for `DROP TABLE`, `TRUNCATE TABLE`, `DROP SCHEMA CASCADE`,
 //! `DROP DATABASE`, and `DROP INDEX`.
 
+use super::dependencies::{format_table_list, plan_drop_fk_dependents};
 use crate::{
-    catalog::{DatabaseMeta, IndexMeta, IndexMethod, TableMeta},
-    exec::RdbEngine,
+    catalog::{DatabaseMeta, IndexMeta, IndexMethod, SchemaMeta, TableMeta},
+    exec::{RdbEngine, transaction::StatementSession},
+    sql::ast::Statement,
     storage::{
         branch_io::{
-            LogicalMutation, ReclaimFence, ReclaimPage, Retirement, StoreCommitGuard,
-            has_reclaim_page, preflight, prune_unpinned_rdb_history_durable, scan_prefix_all,
-            store_commit_lock,
+            LogicalMutation, RdbBranchAdapter, ReclaimFence, ReclaimPage, Retirement,
+            StoreCommitGuard, has_reclaim_page, preflight, prune_unpinned_rdb_history_durable,
+            scan_prefix_all, store_commit_lock,
         },
         keys::{
             db_index_prefix, db_row_prefix, db_sequence_prefix, index_prefix, is_rdb_row_key,
@@ -19,40 +21,232 @@ use crate::{
 };
 use branch::pin_cache_for_store;
 use contracts::{
-    rdb::{RdbColumnType, RdbError, RdbResult},
+    rdb::{RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbResult},
     slab::SlabPort,
     storage::KvDurabilityPort,
     table::TransactWriteAction as Write,
 };
-use std::sync::Arc;
+use std::{collections::HashSet, slice, sync::Arc};
 use volume::{KvOp, Store};
 
 const RECLAIM_BATCH_LIMIT: usize = volume::tree::MAX_SCAN;
 
 impl RdbEngine {
-    /// Read-only storage preflight run before atomic catalog mutations so `store_commit_lock`
-    /// is never held across `TableEngine::transact_write`.
-    pub(super) fn preflight_table_storage(
-        &self,
-        db: &DatabaseMeta,
-        tables: &[TableMeta],
-    ) -> RdbResult<()> {
+    fn database_store(&self, db: &DatabaseMeta) -> RdbResult<(u32, Arc<Store>)> {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_database(root_db_id)?;
+        Ok((root_db_id, self.store_for_database(root_db_id)?))
+    }
+
+    pub(super) fn exec_drop_ddl(
+        &self,
+        session: &StatementSession<'_>,
+        db: &DatabaseMeta,
+        stmt: Statement,
+    ) -> RdbResult<RdbCommandTag> {
+        let cluster = &session.cluster;
+        let (tag, schema, name, if_exists, restart_identity, cascade) = match stmt {
+            Statement::DropSchema {
+                name,
+                if_exists,
+                cascade,
+            } => {
+                self.drop_schema(cluster, db, &name, if_exists, cascade)?;
+                return Ok(RdbCommandTag::DropSchema);
+            }
+            Statement::DropTable {
+                schema,
+                name,
+                if_exists,
+                cascade,
+            } => (
+                RdbCommandTag::DropTable,
+                schema,
+                name,
+                if_exists,
+                true,
+                cascade,
+            ),
+            Statement::TruncateTable {
+                schema,
+                name,
+                restart_identity,
+                cascade,
+            } => (
+                RdbCommandTag::TruncateTable,
+                schema,
+                name,
+                false,
+                restart_identity,
+                cascade,
+            ),
+            _ => return Err(RdbError::internal("non-drop DDL passed to exec_drop_ddl")),
+        };
+        let s = schema.unwrap_or_else(|| session.schema.clone());
+        let Some(tbl) = self.catalog.get_table(db.db_id, &s, &name)? else {
+            if !if_exists {
+                return Err(RdbError::undefined_table(format!(
+                    "table \"{s}.{name}\" does not exist"
+                )));
+            }
+            return Ok(tag);
+        };
+        let dependents: Vec<_> = self
+            .catalog
+            .list_inbound_fk_tables(db.db_id, &tbl.schema_name, &tbl.name)?
+            .into_iter()
+            .filter(|t| t.table_oid != tbl.table_oid)
+            .collect();
+        let targets = slice::from_ref(&tbl);
+        if !dependents.is_empty() {
+            let refs = format_table_list(&dependents);
+            if tag == RdbCommandTag::TruncateTable {
+                return Err(RdbError::feature_not_supported(if cascade {
+                    format!(
+                        "TRUNCATE ... CASCADE for table \"{s}.{name}\" is not supported because referencing tables ({refs}) cannot be truncated atomically"
+                    )
+                } else {
+                    format!(
+                        "cannot truncate a table referenced in a foreign key constraint: table \"{s}.{name}\" is referenced by {refs}"
+                    )
+                }));
+            }
+            if !cascade {
+                return Err(RdbError::new(
+                    RdbErrorCode::DependentObjectsStillExist,
+                    format!(
+                        "cannot drop table \"{s}.{name}\" because other objects depend on it: {refs}"
+                    ),
+                ));
+            }
+        }
+        if tag == RdbCommandTag::TruncateTable {
+            self.reclaim_table_storage(db, targets, restart_identity, true, None)?;
+        } else {
+            let dependent_updates = plan_drop_fk_dependents(dependents, targets);
+            let indexes = self
+                .catalog
+                .list_indexes_for_table(db.db_id, tbl.table_oid)?;
+            self.drop_tables_and_reclaim(cluster, db, targets, &dependent_updates, &indexes, None)?;
+        }
+        Ok(tag)
+    }
+
+    fn drop_schema(
+        &self,
+        cluster: &str,
+        db: &DatabaseMeta,
+        name: &str,
+        if_exists: bool,
+        cascade: bool,
+    ) -> RdbResult<()> {
+        let Some(schema_meta) = self.catalog.get_schema(db.db_id, name)? else {
+            if !if_exists {
+                return Err(RdbError::new(
+                    RdbErrorCode::InvalidSchemaName,
+                    format!("schema \"{name}\" does not exist"),
+                ));
+            }
+            return Ok(());
+        };
+        let all_tables = self.catalog.list_tables(db.db_id)?;
+        let dropped_tables: Vec<_> = all_tables
+            .iter()
+            .filter(|t| t.schema_name.eq_ignore_ascii_case(name))
+            .cloned()
+            .collect();
+        let all_indexes = self.catalog.list_indexes(db.db_id)?;
+        if !cascade {
+            if !dropped_tables.is_empty()
+                || all_indexes
+                    .iter()
+                    .any(|ix| ix.schema_name.eq_ignore_ascii_case(name))
+            {
+                return Err(RdbError::new(
+                    RdbErrorCode::DependentObjectsStillExist,
+                    format!("cannot drop schema \"{name}\" because other objects depend on it"),
+                ));
+            }
+            return self.drop_tables_and_reclaim(cluster, db, &[], &[], &[], Some(&schema_meta));
+        }
+        let dropped_oids: HashSet<u32> = dropped_tables.iter().map(|t| t.table_oid).collect();
+        let indexes: Vec<_> = all_indexes
+            .into_iter()
+            .filter(|ix| dropped_oids.contains(&ix.table_oid))
+            .collect();
+        let dependent_updates = plan_drop_fk_dependents(all_tables, &dropped_tables);
+        self.drop_tables_and_reclaim(
+            cluster,
+            db,
+            &dropped_tables,
+            &dependent_updates,
+            &indexes,
+            Some(&schema_meta),
+        )
+    }
+
+    pub(super) fn drop_root_database(&self, cluster: &str, db: &DatabaseMeta) -> RdbResult<()> {
+        if let Some(child) = self
+            .catalog
+            .list_databases(cluster)?
+            .into_iter()
+            .find(|d| d.db_id != db.db_id && d.parent_db_id == Some(db.db_id))
+        {
+            return Err(RdbError::new(
+                RdbErrorCode::InvalidCatalogName,
+                format!(
+                    "cannot drop database \"{}\" while COW child database \"{}\" exists",
+                    db.name, child.name
+                ),
+            ));
+        }
+        let store = self.store_for_database(db.db_id)?;
         let lock = store_commit_lock(&store);
-        let _guard = lock.lock();
-        let snap = store.snapshot()?;
-        let branch = db.branch_id.as_deref();
-        let _ = preflight_main(&store, &snap, branch)?;
-        for tbl in tables {
-            preflight::rows(&snap, branch, &table_row_prefix(root_db_id, tbl.table_oid))?;
+        let indexes = self.reclaim_database_storage(&lock.lock(), db)?;
+        self.delete_database_catalog(cluster, db, &indexes)
+    }
+
+    fn drop_tables_and_reclaim(
+        &self,
+        cluster: &str,
+        db: &DatabaseMeta,
+        targets: &[TableMeta],
+        dependent_updates: &[(TableMeta, TableMeta)],
+        indexes: &[IndexMeta],
+        schema: Option<&SchemaMeta>,
+    ) -> RdbResult<()> {
+        let total_writes =
+            targets.len() + dependent_updates.len() + indexes.len() + usize::from(schema.is_some());
+        if total_writes > contracts::table::MAX_TRANSACT_WRITE_ITEMS {
+            return Err(RdbError::feature_not_supported(format!(
+                "too many dependent catalog objects ({total_writes} > {})",
+                contracts::table::MAX_TRANSACT_WRITE_ITEMS
+            )));
+        }
+        // Validate storage before publishing the atomic catalog deletion so a storage
+        // preflight error never leaves catalog metadata mutated, and release the store
+        // commit lock before `transact_write`.
+        if !targets.is_empty() {
+            let (root_db_id, store) = self.database_store(db)?;
+            let lock = store_commit_lock(&store);
+            let _guard = lock.lock();
+            preflight_tables(&store, root_db_id, db.branch_id.as_deref(), targets)?;
+        }
+        self.catalog.drop_tables_with_dependents(
+            cluster,
+            targets,
+            dependent_updates,
+            indexes,
+            schema,
+        )?;
+        if !targets.is_empty() {
+            self.reclaim_table_storage(db, targets, true, false, Some(indexes))?;
         }
         Ok(())
     }
 
     /// Reclaim all storage keys (primary rows, secondary BTree indexes, vector indexes,
     /// sequences, and unpinned history) + unpinned TOAST extents for the entire statement.
-    pub(super) fn reclaim_table_storage(
+    fn reclaim_table_storage(
         &self,
         db: &DatabaseMeta,
         tables: &[TableMeta],
@@ -60,17 +254,11 @@ impl RdbEngine {
         reinit_vector_indexes: bool,
         known_indexes: Option<&[IndexMeta]>,
     ) -> RdbResult<()> {
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_database(root_db_id)?;
+        let (root_db_id, store) = self.database_store(db)?;
         let lock = store_commit_lock(&store);
         let guard = lock.lock();
-        let snap = store.snapshot()?;
         let branch = db.branch_id.as_deref();
-        let pinned = preflight_main(&store, &snap, branch)?;
-        for tbl in tables {
-            preflight::rows(&snap, branch, &table_row_prefix(root_db_id, tbl.table_oid))?;
-        }
-        drop(snap);
+        let pinned = preflight_tables(&store, root_db_id, branch, tables)?;
         let mut prefixes = Vec::new();
         for tbl in tables {
             let fetched;
@@ -84,35 +272,33 @@ impl RdbEngine {
                 }
             };
 
-            for ix in indexes {
-                if ix.table_oid != tbl.table_oid {
-                    continue;
-                }
-                if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-                    self.vector_indexes.drop_index(
-                        (db.db_id, ix.index_oid),
+            for ix in indexes.iter().filter(|ix| {
+                ix.table_oid == tbl.table_oid
+                    && matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh)
+            }) {
+                self.vector_indexes.drop_index(
+                    (db.db_id, ix.index_oid),
+                    &store,
+                    self.slab.as_ref(),
+                )?;
+                if reinit_vector_indexes {
+                    let dim = ix
+                        .columns
+                        .first()
+                        .and_then(|c| tbl.column_index(c))
+                        .and_then(|ci| match tbl.columns[ci].col_type {
+                            RdbColumnType::Vector(Some(d)) => Some(d as usize),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    self.vector_indexes.build_index(
+                        ix,
+                        dim,
+                        &[],
+                        None,
                         &store,
                         self.slab.as_ref(),
                     )?;
-                    if reinit_vector_indexes {
-                        let dim = ix
-                            .columns
-                            .first()
-                            .and_then(|c| tbl.column_index(c))
-                            .and_then(|ci| match tbl.columns[ci].col_type {
-                                RdbColumnType::Vector(Some(d)) => Some(d as usize),
-                                _ => None,
-                            })
-                            .unwrap_or(0);
-                        self.vector_indexes.build_index(
-                            ix,
-                            dim,
-                            &[],
-                            None,
-                            &store,
-                            self.slab.as_ref(),
-                        )?;
-                    }
                 }
             }
 
@@ -124,41 +310,43 @@ impl RdbEngine {
                 prefixes.push(table_sequence_prefix(root_db_id, tbl.table_oid));
             }
         }
-        if let Some(branch_name) = branch {
-            self.tombstone_branch_prefixes(&guard, &store, branch_name, &prefixes)?;
-        } else {
-            self.reclaim_main_prefixes(
-                Some(&guard),
-                pinned,
-                &store,
-                &prefixes,
-                &mut ReclaimFence::default(),
-            )?;
-        }
-        Ok(())
+        self.reclaim_store_prefixes(&guard, pinned, &store, branch, &prefixes)
     }
 
-    /// Reclaim all KV entries belonging to a single BTree secondary index.
-    pub(super) fn reclaim_btree_index_storage(
-        &self,
-        db: &DatabaseMeta,
-        table_oid: u32,
-        index_oid: u32,
-    ) -> RdbResult<()> {
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let store = self.store_for_database(root_db_id)?;
+    /// Reclaim storage belonging to a single vector or BTree secondary index.
+    pub(super) fn reclaim_index_storage(&self, db: &DatabaseMeta, ix: &IndexMeta) -> RdbResult<()> {
+        let (root_db_id, store) = self.database_store(db)?;
+        if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
+            return self.vector_indexes.drop_index(
+                (db.db_id, ix.index_oid),
+                &store,
+                self.slab.as_ref(),
+            );
+        }
         let lock = store_commit_lock(&store);
         let guard = lock.lock();
-        let pinned = preflight_main(&store, &store.snapshot()?, db.branch_id.as_deref())?;
-        let pfx = index_prefix(root_db_id, table_oid, index_oid);
-        if let Some(branch_name) = db.branch_id.as_deref() {
-            self.tombstone_branch_prefixes(&guard, &store, branch_name, &[pfx])
+        let branch = db.branch_id.as_deref();
+        let pinned = preflight_main(&store, &store.snapshot()?, branch)?;
+        let pfx = index_prefix(root_db_id, ix.table_oid, ix.index_oid);
+        self.reclaim_store_prefixes(&guard, pinned, &store, branch, &[pfx])
+    }
+
+    fn reclaim_store_prefixes(
+        &self,
+        guard: &StoreCommitGuard<'_>,
+        pinned: bool,
+        store: &Arc<Store>,
+        branch: Option<&str>,
+        prefixes: &[Vec<u8>],
+    ) -> RdbResult<()> {
+        if let Some(branch_name) = branch {
+            self.tombstone_branch_prefixes(guard, store, branch_name, prefixes)
         } else {
             self.reclaim_main_prefixes(
-                Some(&guard),
+                Some(guard),
                 pinned,
-                &store,
-                &[pfx],
+                store,
+                prefixes,
                 &mut ReclaimFence::default(),
             )
         }
@@ -196,7 +384,7 @@ impl RdbEngine {
         if let Some(close) = plan.close {
             let guard = lock.lock();
             let snap = store.snapshot()?;
-            super::RdbBranchAdapter::check_no_pending_children(&snap, db)?;
+            RdbBranchAdapter::check_no_pending_children(&snap, db)?;
             preflight_main(&store, &snap, None)?;
             preflight::rows(&snap, None, &db_row_prefix(db.db_id))?;
             drop(snap);
@@ -244,9 +432,8 @@ impl RdbEngine {
         db: &DatabaseMeta,
         fence: &mut ReclaimFence<'_>,
     ) -> RdbResult<Vec<IndexMeta>> {
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let indexes = self.catalog.list_indexes(db.db_id)?;
-        let store = self.store_for_database(root_db_id)?;
+        let (root_db_id, store) = self.database_store(db)?;
 
         if guard.is_some_and(|g| g.store_id() != store.id()) {
             return Err(model::Error::conflict("wrong database store guard").into());
@@ -350,32 +537,17 @@ impl RdbEngine {
         prefixes: &[Vec<u8>],
         fence: &mut ReclaimFence<'_>,
     ) -> RdbResult<()> {
-        let durability = self
-            .store_router
-            .durability_for_store(store)
-            .map_err(RdbError::from_model_error)?;
+        let durability = self.store_router.durability_for_store(store)?;
         if pins_active || fence.checkpoint.is_some() {
             // The serialized commit preserves pinned pre-images and can
             // atomically publish signed progress alongside release intents.
             for prefix in prefixes {
-                loop {
-                    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-                    if !snap.may_contain_prefix(prefix) {
-                        break;
-                    }
-                    let page = snap
-                        .scan_prefix(prefix, None, RECLAIM_BATCH_LIMIT)
-                        .map_err(RdbError::from_model_error)?;
-                    if page.entries.is_empty() {
-                        break;
-                    }
-                    let mutations: Vec<LogicalMutation> = page
-                        .entries
+                while let Some(mutations) = next_prefix_page(store, prefix)?.map(|(_, page)| {
+                    page.entries
                         .iter()
                         .map(|(k, _)| LogicalMutation::Delete(k.clone()))
-                        .collect();
-                    drop(page);
-                    drop(snap);
+                        .collect::<Vec<_>>()
+                }) {
                     let checkpoint = fence.checkpoint.clone();
                     fence.run(|deadline| {
                         // Table preparation takes the shared side of the cut
@@ -429,8 +601,7 @@ impl RdbEngine {
             self.slab.as_ref(),
             durability.as_ref(),
             None,
-        )
-        .map_err(RdbError::from_model_error)?;
+        )?;
         Ok(())
     }
 
@@ -441,19 +612,13 @@ impl RdbEngine {
         branch_name: &str,
         prefixes: &[Vec<u8>],
     ) -> RdbResult<()> {
-        let durability = self
-            .store_router
-            .durability_for_store(store)
-            .map_err(RdbError::from_model_error)?;
+        let durability = self.store_router.durability_for_store(store)?;
         for prefix in prefixes {
-            let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-            let visible = scan_prefix_all(&snap, Some(branch_name), None, prefix)
-                .map_err(RdbError::from_model_error)?;
-            drop(snap);
+            let visible = scan_prefix_all(&store.snapshot()?, Some(branch_name), None, prefix)?;
             let mut remaining = visible.as_slice();
             while !remaining.is_empty() {
                 let chunk = &remaining[..remaining.len().min(RECLAIM_BATCH_LIMIT)];
-                let mutations: Vec<LogicalMutation> = chunk
+                let mutations: Vec<_> = chunk
                     .iter()
                     .map(|(k, _)| LogicalMutation::Delete(k.clone()))
                     .collect();
@@ -471,6 +636,32 @@ impl RdbEngine {
         }
         Ok(())
     }
+}
+
+fn next_prefix_page(
+    store: &Store,
+    prefix: &[u8],
+) -> model::Result<Option<(volume::Snapshot, volume::Scan)>> {
+    let snap = store.snapshot()?;
+    let page = snap
+        .may_contain_prefix(prefix)
+        .then(|| snap.scan_prefix(prefix, None, RECLAIM_BATCH_LIMIT))
+        .transpose()?;
+    Ok(page.filter(|p| !p.entries.is_empty()).map(|p| (snap, p)))
+}
+
+fn preflight_tables(
+    store: &Store,
+    root_db_id: u32,
+    branch: Option<&str>,
+    tables: &[TableMeta],
+) -> RdbResult<bool> {
+    let snap = store.snapshot()?;
+    let pinned = preflight_main(store, &snap, branch)?;
+    for tbl in tables {
+        preflight::rows(&snap, branch, &table_row_prefix(root_db_id, tbl.table_oid))?;
+    }
+    Ok(pinned)
 }
 
 // Root DDL also sweeps the store's residual history when no pins remain.
@@ -492,17 +683,7 @@ fn delete_main_prefix_and_toast(
     prefix: &[u8],
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
-    loop {
-        let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-        if !snap.may_contain_prefix(prefix) {
-            break;
-        }
-        let page = snap
-            .scan_prefix(prefix, None, RECLAIM_BATCH_LIMIT)
-            .map_err(RdbError::from_model_error)?;
-        if page.entries.is_empty() {
-            break;
-        }
+    while let Some((snap, page)) = next_prefix_page(store, prefix)? {
         let mut retired = Retirement::default();
         let mut budget = ReclaimPage::default();
         let mut ops = Vec::with_capacity(page.entries.len());
