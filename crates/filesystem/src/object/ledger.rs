@@ -21,10 +21,7 @@ fn decode(bytes: &[u8], request: &PublicationRequest) -> Result<Option<ObjectInf
         0 if bytes.len() == 34 => Ok(None),
         1 => {
             let object = decode_publication_result(&bytes[34..])?;
-            if object.dataset_id != request.dataset_id
-                || object.key != request.key
-                || object.application_metadata != request.application_metadata
-            {
+            if object.dataset_id != request.dataset_id || object.key != request.key {
                 return Err(corrupt("publication result identity mismatch"));
             }
             Ok(Some(object))
@@ -49,6 +46,7 @@ pub(crate) fn commit_in(
     request: &PublicationRequest,
     attributes: &FileAttributes,
     hash: ChunkId,
+    effective_metadata: &[u8],
 ) -> Result<ObjectInfo> {
     let object = ObjectInfo::from_file(
         request.dataset_id,
@@ -61,7 +59,7 @@ pub(crate) fn commit_in(
         },
         attributes.size,
         Some(hash),
-        request.application_metadata.clone(),
+        effective_metadata.to_vec(),
         u64::try_from(attributes.mtime.seconds).ok(),
     )?;
     let mut bytes = vec![1];

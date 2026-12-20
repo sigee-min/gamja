@@ -121,6 +121,9 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
+        if contracts::object_meta::active_metadata_finalizer() {
+            return self.put_streaming(dataset, key, &mut Cursor::new(body), condition, metadata);
+        }
         if publication_kind() == Some(ObjectCreatedKind::Copy) {
             // A streamed Copy must publish its namespace entry and outbox record before it
             // returns, just like a native clone. The PUT journal publishes at checkpoint.
@@ -200,8 +203,13 @@ impl SharedObjects {
                 },
                 input,
                 |namespace, request, receipt| {
+                    let effective = contracts::object_meta::finalize_metadata(
+                        metadata,
+                        receipt.logical_bytes,
+                        receipt.content_hash,
+                    )?;
                     self.with_settled_key(dataset, key, true, || {
-                        namespace.commit_object(request, receipt, condition, metadata)
+                        namespace.commit_object(request, receipt, condition, &effective)
                     })
                 },
             )

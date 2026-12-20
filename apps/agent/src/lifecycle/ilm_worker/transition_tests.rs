@@ -230,5 +230,32 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
     obj_svc.get_range(&v2, 0, v2.size, &mut got)?;
     let r4 = ilm.tick_at(now_ms, None)?;
     assert!(got == payload && r4.transitioned_objects == 0 && r4.recovered_transitions >= 1);
+
+    // Empty and non-empty all-zero payloads transition with no invented slabs and converge idempotently.
+    for (key, body) in [
+        ("empty.bin", Vec::new()),
+        ("zero.bin", vec![0u8; 128 * 1024]),
+    ] {
+        let _ = obj_svc.put_object_bytes(ds, key, &body, ObjectCondition::Missing, &legacy_meta)?;
+        let t = ilm.tick_at(now_ms, None)?;
+        assert_eq!(t.transitioned_objects, 1, "{key}");
+        let moved = obj_svc.head_object(ds, key)?;
+        let zsp = object_meta::decode_object(&moved)?.storage_profile.unwrap();
+        let want = model::hex::encode(&ChunkId::from_bytes(&body).0);
+        assert!(
+            zsp.slab_ids.is_empty()
+                && zsp.disk_ids.is_empty()
+                && zsp.shard_nodes.is_empty()
+                && zsp.shard_replicas.is_empty()
+                && (zsp.profile_id.as_str(), zsp.tier_role.as_str()) == ("cold-ec21", "cold")
+                && zsp.verified_checksum.as_deref() == Some(want.as_str()),
+            "{key}: {zsp:?}"
+        );
+        let t2 = ilm.tick_at(now_ms, None)?;
+        assert_eq!(
+            t2.transitioned_objects, 0,
+            "{key} must converge idempotently"
+        );
+    }
     Ok(())
 }

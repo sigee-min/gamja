@@ -174,7 +174,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 add_entry(&tx, parent, name, inode)?;
                 parent_node.touch(true)?;
                 save_node(&tx, &parent_node)?;
-                let meta_bytes = encode_metadata(node.data_change, hash, metadata)?;
+                let finalized_metadata =
+                    contracts::object_meta::finalize_metadata(metadata, node.attrs.size, hash)?;
+                let meta_bytes = encode_metadata(node.data_change, hash, &finalized_metadata)?;
                 tx.open_table(OBJECT_META)
                     .map_err(backend)?
                     .insert(inode, meta_bytes.as_slice())
@@ -198,6 +200,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             request,
                             &attributes,
                             hash,
+                            &finalized_metadata,
                         )?
                         .with_mutation(mutation),
                         stored_bytes: staged.stored_bytes(),

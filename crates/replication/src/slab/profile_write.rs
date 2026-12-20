@@ -32,7 +32,7 @@ struct ProfileWriteState {
     slab_id: SlabId,
     plan: Arc<PlacementPlan>,
     packer: StripePacker,
-    written_slab_ids: Vec<SlabId>,
+    written_placements: Vec<(SlabId, Arc<PlacementPlan>)>,
     fail_after_verify: bool,
 }
 
@@ -63,7 +63,18 @@ impl ProfileWriteScope {
 
     /// Every [`SlabId`] that actually received a committed stripe during this scope.
     pub fn written_slab_ids(&self) -> Vec<SlabId> {
-        self.state.lock().written_slab_ids.clone()
+        self.state
+            .lock()
+            .written_placements
+            .iter()
+            .map(|(sid, _)| *sid)
+            .collect()
+    }
+
+    /// Every committed [`SlabId`] paired with the actual verified [`PlacementPlan`] used to
+    /// write it, in commit order across any slab rotations.
+    pub fn written_placements(&self) -> Vec<(SlabId, Arc<PlacementPlan>)> {
+        self.state.lock().written_placements.clone()
     }
 
     /// Enable uncached readback verification of every committed stripe before returning
@@ -163,7 +174,7 @@ impl SlabFabric {
                 slab_id,
                 plan,
                 packer,
-                written_slab_ids: Vec::new(),
+                written_placements: Vec::new(),
                 fail_after_verify: false,
             })),
         })
@@ -281,8 +292,8 @@ impl SlabFabric {
                     let sid = rec.header.slab_id;
                     profiles.insert(sid, profile.clone());
                     plans.insert(sid, Arc::clone(plan));
-                    if !st.written_slab_ids.contains(&sid) {
-                        st.written_slab_ids.push(sid);
+                    if !st.written_placements.iter().any(|(id, _)| *id == sid) {
+                        st.written_placements.push((sid, Arc::clone(plan)));
                     }
                 }
                 Ok(())
@@ -320,10 +331,10 @@ impl SlabFabric {
                                 cas.insert_profile_live(ptr, refs)?;
                             }
                             self.slab_profiles.lock().insert(sid, profile.clone());
-                            self.slab_plans.lock().insert(sid, plan_slice);
+                            self.slab_plans.lock().insert(sid, Arc::clone(&plan_slice));
                             let mut st = scope.state.lock();
-                            if !st.written_slab_ids.contains(&sid) {
-                                st.written_slab_ids.push(sid);
+                            if !st.written_placements.iter().any(|(id, _)| *id == sid) {
+                                st.written_placements.push((sid, plan_slice));
                             }
                             Ok(())
                         },

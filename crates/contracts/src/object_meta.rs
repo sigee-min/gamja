@@ -1,8 +1,96 @@
 //! Shared `GAMJA_S3_META\0` object application-metadata wire codec.
 
-use model::{Error, ObjectInfo, Result, time::now_secs, validate_meta};
+use model::{ChunkId, Error, ObjectInfo, Result, time::now_secs, validate_meta};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+
+/// Inputs supplied to an active metadata finalizer immediately before atomic namespace publish.
+pub struct FinalizeMetadataInput<'a> {
+    pub caller_metadata: &'a [u8],
+    pub logical_bytes: u64,
+    pub content_hash: ChunkId,
+}
+
+/// Callback that derives final server-side effective metadata from actual committed storage state.
+pub type MetadataFinalizer =
+    dyn Fn(&FinalizeMetadataInput<'_>) -> Result<Vec<u8>> + Send + Sync + 'static;
+
+thread_local! {
+    static ACTIVE_METADATA_FINALIZER: RefCell<Option<Arc<MetadataFinalizer>>> =
+        const { RefCell::new(None) };
+}
+
+struct ResetMetadataFinalizer(Option<Arc<MetadataFinalizer>>);
+
+impl Drop for ResetMetadataFinalizer {
+    fn drop(&mut self) {
+        ACTIVE_METADATA_FINALIZER.with(|slot| {
+            *slot.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+/// Execute `f` with `finalizer` installed on the current thread so atomic namespace commits
+/// finalize server-derived storage metadata without mutating immutable caller request inputs.
+pub fn with_metadata_finalizer<R>(finalizer: Arc<MetadataFinalizer>, f: impl FnOnce() -> R) -> R {
+    let prev = ACTIVE_METADATA_FINALIZER.with(|slot| slot.borrow_mut().replace(finalizer));
+    let _reset = ResetMetadataFinalizer(prev);
+    f()
+}
+
+/// True when a server-side metadata finalizer scope is active on the current thread.
+pub fn active_metadata_finalizer() -> bool {
+    ACTIVE_METADATA_FINALIZER.with(|slot| slot.borrow().is_some())
+}
+
+/// Finalize `caller_metadata` using the active thread-local finalizer, if any.
+/// Returns `caller_metadata` unchanged when no finalizer is active.
+pub fn finalize_metadata(
+    caller_metadata: &[u8],
+    logical_bytes: u64,
+    content_hash: ChunkId,
+) -> Result<Vec<u8>> {
+    let finalizer = ACTIVE_METADATA_FINALIZER.with(|slot| slot.borrow().clone());
+    let Some(finalizer) = finalizer else {
+        return Ok(caller_metadata.to_vec());
+    };
+    let finalized = finalizer(&FinalizeMetadataInput {
+        caller_metadata,
+        logical_bytes,
+        content_hash,
+    })?;
+    validate_application_metadata(&finalized)?;
+    Ok(finalized)
+}
+
+/// Compute the flat BLAKE3 digest of `len` zero bytes with zero heap allocation.
+pub fn blake3_of_zeros(mut len: u64) -> ChunkId {
+    static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    while len > 0 {
+        let take = len.min(ZEROS.len() as u64) as usize;
+        hasher.update(&ZEROS[..take]);
+        len -= take as u64;
+    }
+    ChunkId(*hasher.finalize().as_bytes())
+}
+
+/// True when `object` and `sp` carry a consistent placement record without invented slabs or
+/// targets for empty/zero-only payloads.
+pub fn has_consistent_storage_placement(object: &ObjectInfo, sp: &EffectiveObjectStorage) -> bool {
+    if !sp.slab_ids.is_empty() {
+        return true;
+    }
+    if !sp.disk_ids.is_empty() || !sp.shard_nodes.is_empty() || !sp.shard_replicas.is_empty() {
+        return false;
+    }
+    if object.size == 0 {
+        return true;
+    }
+    let zero_hash = blake3_of_zeros(object.size);
+    let zero_hex = model::hex::encode(&zero_hash.0);
+    object.content_hash == Some(zero_hash) && sp.verified_checksum.as_deref() == Some(&zero_hex)
+}
 
 /// Wire prefix identifying JSON-encoded S3/WebDAV object application metadata.
 pub const S3_METADATA_MAGIC: &[u8] = model::binary::Magic::S3Metadata.as_bytes();
