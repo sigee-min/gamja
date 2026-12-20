@@ -59,11 +59,7 @@ impl RdbCatalog {
     pub(crate) fn put_database_if_absent(&self, db: &DatabaseMeta) -> RdbResult<bool> {
         let tables = self.ensure_tables()?;
         let item = build_database_item(db)?;
-        let cond = ConditionExpr {
-            expression: "attribute_not_exists(cluster_id)".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        };
+        let cond = attribute_not_exists("cluster_id");
         match self.put_raw_conditional(tables.databases, item, Some(cond)) {
             Ok(()) => {
                 self.bump_epoch(&db.cluster_id)?;
@@ -199,9 +195,8 @@ impl RdbCatalog {
         table_name: &str,
     ) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
-        let s = schema_name.to_ascii_lowercase();
-        let t = table_name.to_ascii_lowercase();
-        self.delete_raw(tables.tables, &db_id.to_string(), Some(&format!("{s}.{t}")))?;
+        let sk = qualified_key(schema_name, table_name);
+        self.delete_raw(tables.tables, &db_id.to_string(), Some(&sk))?;
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
@@ -258,34 +253,24 @@ impl RdbCatalog {
             + dependent_tables.len()
             + indexes_to_update.len()
             + new_indexes.len();
-        if total_writes > MAX_TRANSACT_WRITE_ITEMS {
-            return Err(RdbError::feature_not_supported(format!(
-                "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
-            )));
-        }
+        ensure_batch_limit(total_writes)?;
         let tables = self.ensure_tables()?;
         let mut actions = Vec::with_capacity(total_writes);
-        let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
-            .map_err(RdbError::from_model_error)?;
         if is_rename {
-            actions.push(TransactWriteAction::Delete {
-                table_id: tables.tables,
-                key: super::publication::key(
-                    &expected.db_id.to_string(),
-                    Some(&format!("{old_s}.{old_t}")),
-                ),
-                condition: Some(payload_eq_condition(old_payload)),
-            });
+            actions.push(conditional_delete(
+                tables.tables,
+                expected.db_id,
+                &format!("{old_s}.{old_t}"),
+                CatalogRecord::Table(expected.clone()),
+            )?);
             actions.push(TransactWriteAction::Put {
                 table_id: tables.tables,
                 item: build_table_item(updated)?,
-                condition: Some(ConditionExpr {
-                    expression: "attribute_not_exists(db_id)".into(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::new(),
-                }),
+                condition: Some(attribute_not_exists("db_id")),
             });
         } else {
+            let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
+                .map_err(RdbError::from_model_error)?;
             actions.push(TransactWriteAction::Put {
                 table_id: tables.tables,
                 item: build_table_item(updated)?,
@@ -306,27 +291,14 @@ impl RdbCatalog {
             actions.push(TransactWriteAction::Put {
                 table_id: tables.indexes,
                 item: build_index_item(ix_new)?,
-                condition: Some(ConditionExpr {
-                    expression: "attribute_not_exists(db_id)".into(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::new(),
-                }),
+                condition: Some(attribute_not_exists("db_id")),
             });
         }
-        self.client
-            .tables()
-            .transact_write(&TransactWriteReq::untokenized(actions))
-            .map_err(RdbError::from_model_error)?;
-        let epoch = self.bump_epoch(cluster_id)?;
-        let cid = normalize_ident(cluster_id, "default");
-        for meta in std::iter::once(updated).chain(dependent_tables.iter().map(|(_, u)| u)) {
-            self.db_cluster_cache.insert(meta.db_id, cid.clone());
-            let s = meta.schema_name.to_ascii_lowercase();
-            let t = meta.name.to_ascii_lowercase();
-            self.table_cache
-                .insert((epoch, meta.db_id, s, t), meta.clone());
-        }
-        Ok(())
+        self.commit_table_catalog_batch(
+            cluster_id,
+            actions,
+            std::iter::once(updated).chain(dependent_tables.iter().map(|(_, u)| u)),
+        )
     }
 
     pub(crate) fn drop_tables_with_dependents(
@@ -344,70 +316,65 @@ impl RdbCatalog {
         if total_writes == 0 {
             return Ok(());
         }
-        if total_writes > MAX_TRANSACT_WRITE_ITEMS {
-            return Err(RdbError::feature_not_supported(format!(
-                "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
-            )));
-        }
+        ensure_batch_limit(total_writes)?;
         let tables = self.ensure_tables()?;
         let mut actions = Vec::with_capacity(total_writes);
         for target in targets {
-            let old_s = target.schema_name.to_ascii_lowercase();
-            let old_t = target.name.to_ascii_lowercase();
-            let old_payload = encode_catalog_record(&CatalogRecord::Table(target.clone()))
-                .map_err(RdbError::from_model_error)?;
-            actions.push(TransactWriteAction::Delete {
-                table_id: tables.tables,
-                key: super::publication::key(
-                    &target.db_id.to_string(),
-                    Some(&format!("{old_s}.{old_t}")),
-                ),
-                condition: Some(payload_eq_condition(old_payload)),
-            });
+            let sk = qualified_key(&target.schema_name, &target.name);
+            actions.push(conditional_delete(
+                tables.tables,
+                target.db_id,
+                &sk,
+                CatalogRecord::Table(target.clone()),
+            )?);
         }
         push_dependent_table_puts(tables.tables, dependent_tables, &mut actions)?;
         for ix in indexes_to_delete {
-            let ix_sk = format!(
-                "{}.{}",
-                ix.schema_name.to_ascii_lowercase(),
-                ix.name.to_ascii_lowercase()
-            );
-            let ix_payload = encode_catalog_record(&CatalogRecord::Index(ix.clone()))
-                .map_err(RdbError::from_model_error)?;
-            actions.push(TransactWriteAction::Delete {
-                table_id: tables.indexes,
-                key: super::publication::key(&ix.db_id.to_string(), Some(&ix_sk)),
-                condition: Some(payload_eq_condition(ix_payload)),
-            });
+            let sk = qualified_key(&ix.schema_name, &ix.name);
+            actions.push(conditional_delete(
+                tables.indexes,
+                ix.db_id,
+                &sk,
+                CatalogRecord::Index(ix.clone()),
+            )?);
         }
         if let Some(schema) = schema {
-            let schema_payload = encode_catalog_record(&CatalogRecord::Schema(schema.clone()))
-                .map_err(RdbError::from_model_error)?;
-            actions.push(TransactWriteAction::Delete {
-                table_id: tables.schemas,
-                key: super::publication::key(
-                    &schema.db_id.to_string(),
-                    Some(&schema.name.to_ascii_lowercase()),
-                ),
-                condition: Some(payload_eq_condition(schema_payload)),
-            });
+            actions.push(conditional_delete(
+                tables.schemas,
+                schema.db_id,
+                &schema.name.to_ascii_lowercase(),
+                CatalogRecord::Schema(schema.clone()),
+            )?);
         }
+        self.commit_table_catalog_batch(
+            cluster_id,
+            actions,
+            dependent_tables.iter().map(|(_, u)| u),
+        )
+    }
+
+    fn commit_table_catalog_batch<'a>(
+        &self,
+        cluster_id: &str,
+        actions: Vec<TransactWriteAction>,
+        surviving_tables: impl IntoIterator<Item = &'a TableMeta>,
+    ) -> RdbResult<()> {
         self.client
             .tables()
             .transact_write(&TransactWriteReq::untokenized(actions))
             .map_err(RdbError::from_model_error)?;
         let epoch = self.bump_epoch(cluster_id)?;
         let cid = normalize_ident(cluster_id, "default");
-        for (_, u) in dependent_tables {
-            self.db_cluster_cache.insert(u.db_id, cid.clone());
+        for meta in surviving_tables {
+            self.db_cluster_cache.insert(meta.db_id, cid.clone());
             self.table_cache.insert(
                 (
                     epoch,
-                    u.db_id,
-                    u.schema_name.to_ascii_lowercase(),
-                    u.name.to_ascii_lowercase(),
+                    meta.db_id,
+                    meta.schema_name.to_ascii_lowercase(),
+                    meta.name.to_ascii_lowercase(),
                 ),
-                u.clone(),
+                meta.clone(),
             );
         }
         Ok(())
@@ -428,11 +395,7 @@ impl RdbCatalog {
         index_name: &str,
     ) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
-        let sk = format!(
-            "{}.{}",
-            schema_name.to_ascii_lowercase(),
-            index_name.to_ascii_lowercase()
-        );
+        let sk = qualified_key(schema_name, index_name);
         self.delete_raw(tables.indexes, &db_id.to_string(), Some(&sk))?;
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
@@ -486,11 +449,7 @@ impl RdbCatalog {
     pub(super) fn put_role_if_absent(&self, role: &RoleMeta) -> RdbResult<bool> {
         let tables = self.ensure_tables()?;
         let item = build_role_item(role)?;
-        let cond = ConditionExpr {
-            expression: "attribute_not_exists(cluster_id)".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        };
+        let cond = attribute_not_exists("cluster_id");
         match self.put_raw_conditional(tables.roles, item, Some(cond)) {
             Ok(()) => Ok(true),
             Err(Error::Conflict(_)) => Ok(false),
@@ -590,6 +549,45 @@ fn push_dependent_table_puts(
     Ok(())
 }
 
+fn qualified_key(schema: &str, name: &str) -> String {
+    format!(
+        "{}.{}",
+        schema.to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    )
+}
+
+fn ensure_batch_limit(total_writes: usize) -> RdbResult<()> {
+    if total_writes > MAX_TRANSACT_WRITE_ITEMS {
+        return Err(RdbError::feature_not_supported(format!(
+            "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
+        )));
+    }
+    Ok(())
+}
+
+fn conditional_delete(
+    table_id: contracts::table::TableId,
+    db_id: u32,
+    sk: &str,
+    expected: CatalogRecord,
+) -> RdbResult<TransactWriteAction> {
+    let payload = encode_catalog_record(&expected).map_err(RdbError::from_model_error)?;
+    Ok(TransactWriteAction::Delete {
+        table_id,
+        key: super::publication::key(&db_id.to_string(), Some(sk)),
+        condition: Some(payload_eq_condition(payload)),
+    })
+}
+
+fn attribute_not_exists(attr: &str) -> ConditionExpr {
+    ConditionExpr {
+        expression: format!("attribute_not_exists({attr})"),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::new(),
+    }
+}
+
 fn payload_eq_condition(old_payload: Vec<u8>) -> ConditionExpr {
     ConditionExpr {
         expression: "payload = :old".into(),
@@ -599,11 +597,7 @@ fn payload_eq_condition(old_payload: Vec<u8>) -> ConditionExpr {
 }
 
 fn build_index_item(index: &IndexMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let sk = format!(
-        "{}.{}",
-        index.schema_name.to_ascii_lowercase(),
-        index.name.to_ascii_lowercase()
-    );
+    let sk = qualified_key(&index.schema_name, &index.name);
     let payload = encode_catalog_record(&CatalogRecord::Index(index.clone()))
         .map_err(RdbError::from_model_error)?;
     let mut item = BTreeMap::new();
@@ -614,13 +608,12 @@ fn build_index_item(index: &IndexMeta) -> RdbResult<BTreeMap<String, AttributeVa
 }
 
 fn build_table_item(table: &TableMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let s = table.schema_name.to_ascii_lowercase();
-    let t = table.name.to_ascii_lowercase();
+    let sk = qualified_key(&table.schema_name, &table.name);
     let payload = encode_catalog_record(&CatalogRecord::Table(table.clone()))
         .map_err(RdbError::from_model_error)?;
     let mut item = BTreeMap::new();
     item.insert("db_id".into(), AttributeValue::S(table.db_id.to_string()));
-    item.insert("table_key".into(), AttributeValue::S(format!("{s}.{t}")));
+    item.insert("table_key".into(), AttributeValue::S(sk));
     item.insert("payload".into(), AttributeValue::B(payload));
     Ok(item)
 }
