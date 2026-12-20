@@ -2068,14 +2068,29 @@ async fn add_column_enforces_defaults_nullability_and_cas_reopen() {
             RdbErrorCode::FeatureNotSupported,
         ),
         (
+            "ALTER TABLE items ADD COLUMN probe INT DEFAULT 7 CHECK (\"PROBE\" > 0)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN probe INT DEFAULT 7 CHECK (COALESCE(1, \"PROBE\") > 0)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN \"Probe\" INT DEFAULT 7 CHECK (probe > 0)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
             "ALTER TABLE items ADD COLUMN dup_u INT NOT NULL DEFAULT 7 UNIQUE",
             RdbErrorCode::FeatureNotSupported,
         ),
     ] {
         let e = h.err(&s, bad_sql).await;
         assert_eq!(e.code, expected_code, "{bad_sql}");
-        if expected_code == RdbErrorCode::NotNullViolation {
-            assert_eq!(e.sqlstate(), "23502", "{bad_sql}");
+        match expected_code {
+            RdbErrorCode::NotNullViolation => assert_eq!(e.sqlstate(), "23502", "{bad_sql}"),
+            RdbErrorCode::CheckViolation => assert_eq!(e.sqlstate(), "23514", "{bad_sql}"),
+            RdbErrorCode::FeatureNotSupported => assert_eq!(e.sqlstate(), "0A000", "{bad_sql}"),
+            _ => {}
         }
     }
     for tail in [
@@ -2158,6 +2173,26 @@ async fn add_column_enforces_defaults_nullability_and_cas_reopen() {
             .sqlstate(),
         "23502"
     );
+    h.exec_all(
+        &s,
+        &[
+            "ALTER TABLE empty_t ADD COLUMN fold INT DEFAULT 7 CHECK (COALESCE(NULL, FOLD) > 0)",
+            "ALTER TABLE empty_t ADD COLUMN \"MixCol\" INT DEFAULT 7 CHECK (COALESCE(NULL, \"MixCol\") > 0)",
+            "INSERT INTO empty_t (id, nn, fold, \"MixCol\") VALUES (3, 7, 1, 2)",
+        ],
+    )
+    .await;
+    assert_eq!(
+        h.rows(&s, "SELECT fold, \"MixCol\" FROM empty_t WHERE id = 3")
+            .await,
+        vec![vec![I4(1), I4(2)]]
+    );
+    for sql in [
+        "INSERT INTO empty_t (id, nn, fold) VALUES (4, 7, 0)",
+        "INSERT INTO empty_t (id, nn, \"MixCol\") VALUES (4, 7, 0)",
+    ] {
+        assert_eq!(h.err(&s, sql).await.sqlstate(), "23514", "{sql}");
+    }
     h.exec(&s, "CREATE TABLE empty_t2 (id INT PRIMARY KEY)")
         .await;
     assert_eq!(

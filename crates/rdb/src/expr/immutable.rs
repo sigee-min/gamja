@@ -20,7 +20,7 @@ pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> R
     match expr {
         Expr::Param(_) => reject("cannot contain parameters".into()),
         Expr::Column { table, name } => {
-            if table.is_none() && allow_col.is_some_and(|c| c.eq_ignore_ascii_case(name)) {
+            if table.is_none() && allow_col == Some(name.as_str()) {
                 Ok(())
             } else {
                 reject(format!("cannot reference column \"{name}\""))
