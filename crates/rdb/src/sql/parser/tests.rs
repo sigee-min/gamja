@@ -229,9 +229,22 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             "SET:From",
         ),
         (r#"SELECT 1 "FROM" FROM t WHERE id=1 ORDER BY id"#, "FROM"),
-        ("SELECT a.id FROM t a JOIN u b ON a.id=b.id", "a.id:a:b"),
+        (
+            "SELECT a.id FROM t a JOIN u b ON a.id=b.id",
+            "a.id:a:Inner:b",
+        ),
+        (r#"SELECT * FROM a{a} "FULL" JOIN b ON TRUE"#, "FULL:Inner"),
+        ("SELECT * FROM a LEFT JOIN b ON TRUE", "Left"),
+        ("SELECT * FROM a RIGHT JOIN b ON TRUE", "Right"),
+        ("SELECT * FROM a CROSS JOIN b", "Cross"),
         ("SELECT id FROM t AS OF SYSTEM TIME 1 WHERE id=1", ""),
+        (
+            "SELECT id FROM t AS OF SYSTEM TIME 1 AS of WHERE id=1",
+            "of",
+        ),
         ("UPDATE t SET a=1 WHERE id=1", ""),
+        ("UPDATE t AS of SET k=1", "of"),
+        ("DELETE FROM t AS of WHERE k=1", "of"),
         ("SELECT 1 AS of", "of"),
     ] {
         let al = &["", " AS"][..usize::from(tpl.contains("{a}")) + 1];
@@ -242,7 +255,10 @@ fn rejects_duplicate_limit_and_offset_clauses() {
                     let f = s.from.first();
                     let as_of = f.is_some_and(|x| x.as_of_system_time.is_some());
                     got.extend(f.and_then(|x| x.alias.clone()));
-                    got.extend(s.joins.first().and_then(|j| j.table.alias.clone()));
+                    if let Some(j) = s.joins.first() {
+                        got.push(format!("{:?}", j.kind));
+                        got.extend(j.table.alias.clone());
+                    }
                     assert_eq!(as_of, sql.contains("AS OF"), "{sql}");
                     (s.projection, s.selection.is_some(), s.order_by.len())
                 }
@@ -250,6 +266,10 @@ fn rejects_duplicate_limit_and_offset_clauses() {
                 Statement::Update(u) => {
                     got.extend(u.alias);
                     (u.returning, u.selection.is_some(), 0)
+                }
+                Statement::Delete(d) => {
+                    got.extend(d.alias);
+                    (d.returning, d.selection.is_some(), 0)
                 }
                 other => panic!("{sql}: {other:?}"),
             };
@@ -267,5 +287,20 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             }
             assert_eq!(got.join(":"), want, "{sql}");
         }
+    }
+    for sql in [
+        "SELECT * FROM a FULL JOIN b ON TRUE",
+        "SELECT * FROM a fUlL jOiN b ON TRUE",
+        "SELECT * FROM a FULL OUTER JOIN b ON TRUE",
+        "SELECT * FROM a x FULL JOIN b ON TRUE",
+        "SELECT * FROM a AS x FULL JOIN b ON TRUE",
+        "SELECT * FROM a JOIN b ON TRUE FULL JOIN c ON TRUE",
+    ] {
+        let err = parse_sql(sql).expect_err(sql);
+        assert_eq!(
+            (err.code, err.sqlstate()),
+            (RdbErrorCode::FeatureNotSupported, "0A000"),
+            "{sql}"
+        );
     }
 }
