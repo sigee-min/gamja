@@ -1,6 +1,8 @@
 //! Pure SQL boolean-logic, comparison, arithmetic, unary, and vector distance operations.
 
-use super::cast::{compare_values, invalid_numeric, parse_decimal, to_f64, to_i64, to_vector};
+use super::cast::{
+    compare_values, invalid_numeric, parse_decimal, to_f64_checked, to_i64, to_vector,
+};
 use super::decimal::{division_by_zero, eval_decimal_binary};
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue, check_float_range};
@@ -209,7 +211,7 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
     if (is_num(lv) || is_num(rv)) && (is_num(lv) || is_int(lv)) && (is_num(rv) || is_int(rv)) {
         return eval_decimal_binary(op, lv, rv);
     }
-    let (a, b) = (to_f64(lv)?, to_f64(rv)?);
+    let (a, b) = (to_f64_checked(lv)?, to_f64_checked(rv)?);
     if b == 0.0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
         return Err(division_by_zero());
     }
