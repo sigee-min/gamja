@@ -1,19 +1,20 @@
 //! CRUD operations on `_gamja.rdb.{databases,schemas,tables,indexes,roles,snapshots}`.
 
+mod batch;
+mod items;
+
+pub(super) use items::{build_database_item, build_role_item, build_schema_item};
+
 use super::{
-    DatabaseMeta, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, SnapshotMeta, TableMeta,
-    codec::{CatalogRecord, encode_catalog_record},
-    decode_item_record, normalize_ident,
+    DatabaseMeta, EnsuredRdbTables, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, SnapshotMeta,
+    TableMeta, codec::CatalogRecord, decode_item_record, normalize_ident,
 };
 use contracts::{
     rdb::{RdbError, RdbResult},
-    table::{
-        AttributeValue, ConditionExpr, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
-        TransactWriteReq,
-    },
+    table::TableId,
 };
+use items::{build_item, qualified_key};
 use model::Error;
-use std::collections::BTreeMap;
 
 macro_rules! variant {
     ($name:ident) => {
@@ -46,19 +47,17 @@ impl RdbCatalog {
             return Ok(None);
         };
         super::publication::require_open(&item)?;
-        match decode_item_record(&item)? {
-            CatalogRecord::Database(d) => {
-                self.db_cluster_cache.insert(d.db_id, cid);
-                Ok(Some(d))
-            }
-            _ => Err(RdbError::internal("corrupt database catalog record")),
-        }
+        let CatalogRecord::Database(db) = decode_item_record(&item)? else {
+            return Err(RdbError::internal("corrupt database catalog record"));
+        };
+        self.db_cluster_cache.insert(db.db_id, cid);
+        Ok(Some(db))
     }
 
     pub fn put_database(&self, db: &DatabaseMeta) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
+        let t = self.ensure_tables()?;
         let item = build_database_item(db)?;
-        self.put_catalog_object(tables.databases, &db.cluster_id, &db.name, item)?;
+        self.put_catalog_object(t.databases, &db.cluster_id, &db.name, item)?;
         self.bump_epoch(&db.cluster_id)?;
         self.db_cluster_cache
             .insert(db.db_id, db.cluster_id.clone());
@@ -66,10 +65,9 @@ impl RdbCatalog {
     }
 
     pub(crate) fn put_database_if_absent(&self, db: &DatabaseMeta) -> RdbResult<bool> {
-        let tables = self.ensure_tables()?;
-        let item = build_database_item(db)?;
-        let cond = attribute_not_exists("cluster_id");
-        match self.put_raw_conditional(tables.databases, item, Some(cond)) {
+        let t = self.ensure_tables()?;
+        let cond = batch::attribute_not_exists("cluster_id");
+        match self.put_raw_conditional(t.databases, build_database_item(db)?, Some(cond)) {
             Ok(()) => {
                 self.bump_epoch(&db.cluster_id)?;
                 self.db_cluster_cache
@@ -116,34 +114,23 @@ impl RdbCatalog {
     }
 
     pub fn get_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<Option<SchemaMeta>> {
-        let tables = self.ensure_tables()?;
-        let Some(item) = self.get_raw(
-            tables.schemas,
+        let sk = schema_name.to_ascii_lowercase();
+        self.get_record(
+            |t| t.schemas,
             &db_id.to_string(),
-            Some(&schema_name.to_ascii_lowercase()),
-        )?
-        else {
-            return Ok(None);
-        };
-        match decode_item_record(&item)? {
-            CatalogRecord::Schema(s) => Ok(Some(s)),
-            _ => Err(RdbError::internal("corrupt schema catalog record")),
-        }
+            &sk,
+            variant!(Schema),
+            "schema",
+        )
     }
 
     pub fn put_schema(&self, schema: &SchemaMeta) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
-        let item = build_schema_item(schema)?;
-        self.put_raw(tables.schemas, item)
+        self.put_raw(self.ensure_tables()?.schemas, build_schema_item(schema)?)
     }
 
     pub fn delete_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
-        self.delete_raw(
-            tables.schemas,
-            &db_id.to_string(),
-            Some(&schema_name.to_ascii_lowercase()),
-        )
+        let sk = schema_name.to_ascii_lowercase();
+        self.delete_raw(self.ensure_tables()?.schemas, &db_id.to_string(), Some(&sk))
     }
 
     pub fn list_schemas(&self, db_id: u32) -> RdbResult<Vec<SchemaMeta>> {
@@ -163,30 +150,25 @@ impl RdbCatalog {
         if let Some(hit) = self.table_cache.get(&cache_key) {
             return Ok(Some(hit));
         }
-        let tables = self.ensure_tables()?;
         let sk = format!("{s}.{t}");
-        let Some(item) = self.get_raw(tables.tables, &db_id.to_string(), Some(&sk))? else {
-            return Ok(None);
-        };
-        match decode_item_record(&item)? {
-            CatalogRecord::Table(meta) => {
-                self.table_cache.insert(cache_key, meta.clone());
-                Ok(Some(meta))
-            }
-            _ => Err(RdbError::internal("corrupt table catalog record")),
+        let meta = self.get_record(
+            |t| t.tables,
+            &db_id.to_string(),
+            &sk,
+            variant!(Table),
+            "table",
+        )?;
+        if let Some(ref m) = meta {
+            self.table_cache.insert(cache_key, m.clone());
         }
+        Ok(meta)
     }
 
     pub fn put_table(&self, cluster_id: &str, table: &TableMeta) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
-        let s = table.schema_name.to_ascii_lowercase();
-        let t = table.name.to_ascii_lowercase();
-        self.put_raw(tables.tables, build_table_item(table)?)?;
+        let t = self.ensure_tables()?;
+        self.put_raw(t.tables, build_item(CatalogRecord::Table(table.clone()))?)?;
         let epoch = self.bump_epoch(cluster_id)?;
-        self.db_cluster_cache
-            .insert(table.db_id, normalize_ident(cluster_id, "default"));
-        self.table_cache
-            .insert((epoch, table.db_id, s, t), table.clone());
+        self.cache_tables(cluster_id, epoch, [table]);
         Ok(())
     }
 
@@ -197,9 +179,8 @@ impl RdbCatalog {
         schema_name: &str,
         table_name: &str,
     ) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
         let sk = qualified_key(schema_name, table_name);
-        self.delete_raw(tables.tables, &db_id.to_string(), Some(&sk))?;
+        self.delete_raw(self.ensure_tables()?.tables, &db_id.to_string(), Some(&sk))?;
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
@@ -227,157 +208,9 @@ impl RdbCatalog {
             .collect())
     }
 
-    pub(crate) fn update_table_with_dependents(
-        &self,
-        cluster_id: &str,
-        primary: (&TableMeta, &TableMeta),
-        dependent_tables: &[(TableMeta, TableMeta)],
-        indexes_to_update: &[(IndexMeta, IndexMeta)],
-        new_indexes: &[IndexMeta],
-    ) -> RdbResult<()> {
-        let (expected, updated) = primary;
-        let old_s = expected.schema_name.to_ascii_lowercase();
-        let old_t = expected.name.to_ascii_lowercase();
-        let new_s = updated.schema_name.to_ascii_lowercase();
-        let new_t = updated.name.to_ascii_lowercase();
-        if expected.db_id != updated.db_id || expected.table_oid != updated.table_oid {
-            return Err(RdbError::internal("table update changed table identity"));
-        }
-        let is_rename = old_s != new_s || old_t != new_t;
-        let total_writes = (if is_rename { 2 } else { 1 })
-            + dependent_tables.len()
-            + indexes_to_update.len()
-            + new_indexes.len();
-        ensure_batch_limit(total_writes)?;
-        let tables = self.ensure_tables()?;
-        let mut actions = Vec::with_capacity(total_writes);
-        if is_rename {
-            actions.push(conditional_delete(
-                tables.tables,
-                expected.db_id,
-                &format!("{old_s}.{old_t}"),
-                CatalogRecord::Table(expected.clone()),
-            )?);
-            actions.push(TransactWriteAction::Put {
-                table_id: tables.tables,
-                item: build_table_item(updated)?,
-                condition: Some(attribute_not_exists("db_id")),
-            });
-        } else {
-            let old_payload = encode_catalog_record(&CatalogRecord::Table(expected.clone()))
-                .map_err(RdbError::from_model_error)?;
-            actions.push(TransactWriteAction::Put {
-                table_id: tables.tables,
-                item: build_table_item(updated)?,
-                condition: Some(payload_eq_condition(old_payload)),
-            });
-        }
-        push_dependent_table_puts(tables.tables, dependent_tables, &mut actions)?;
-        for (ix_expected, ix_updated) in indexes_to_update {
-            let ix_payload = encode_catalog_record(&CatalogRecord::Index(ix_expected.clone()))
-                .map_err(RdbError::from_model_error)?;
-            actions.push(TransactWriteAction::Put {
-                table_id: tables.indexes,
-                item: build_index_item(ix_updated)?,
-                condition: Some(payload_eq_condition(ix_payload)),
-            });
-        }
-        for ix_new in new_indexes {
-            actions.push(TransactWriteAction::Put {
-                table_id: tables.indexes,
-                item: build_index_item(ix_new)?,
-                condition: Some(attribute_not_exists("db_id")),
-            });
-        }
-        self.commit_table_catalog_batch(
-            cluster_id,
-            actions,
-            std::iter::once(updated).chain(dependent_tables.iter().map(|(_, u)| u)),
-        )
-    }
-
-    pub(crate) fn drop_tables_with_dependents(
-        &self,
-        cluster_id: &str,
-        targets: &[TableMeta],
-        dependent_tables: &[(TableMeta, TableMeta)],
-        indexes_to_delete: &[IndexMeta],
-        schema: Option<&SchemaMeta>,
-    ) -> RdbResult<()> {
-        let total_writes = targets.len()
-            + dependent_tables.len()
-            + indexes_to_delete.len()
-            + usize::from(schema.is_some());
-        if total_writes == 0 {
-            return Ok(());
-        }
-        ensure_batch_limit(total_writes)?;
-        let tables = self.ensure_tables()?;
-        let mut actions = Vec::with_capacity(total_writes);
-        for target in targets {
-            let sk = qualified_key(&target.schema_name, &target.name);
-            actions.push(conditional_delete(
-                tables.tables,
-                target.db_id,
-                &sk,
-                CatalogRecord::Table(target.clone()),
-            )?);
-        }
-        push_dependent_table_puts(tables.tables, dependent_tables, &mut actions)?;
-        for ix in indexes_to_delete {
-            let sk = qualified_key(&ix.schema_name, &ix.name);
-            actions.push(conditional_delete(
-                tables.indexes,
-                ix.db_id,
-                &sk,
-                CatalogRecord::Index(ix.clone()),
-            )?);
-        }
-        if let Some(schema) = schema {
-            actions.push(conditional_delete(
-                tables.schemas,
-                schema.db_id,
-                &schema.name.to_ascii_lowercase(),
-                CatalogRecord::Schema(schema.clone()),
-            )?);
-        }
-        self.commit_table_catalog_batch(
-            cluster_id,
-            actions,
-            dependent_tables.iter().map(|(_, u)| u),
-        )
-    }
-
-    fn commit_table_catalog_batch<'a>(
-        &self,
-        cluster_id: &str,
-        actions: Vec<TransactWriteAction>,
-        surviving_tables: impl IntoIterator<Item = &'a TableMeta>,
-    ) -> RdbResult<()> {
-        self.client
-            .tables()
-            .transact_write(&TransactWriteReq::untokenized(actions))
-            .map_err(RdbError::from_model_error)?;
-        let epoch = self.bump_epoch(cluster_id)?;
-        let cid = normalize_ident(cluster_id, "default");
-        for meta in surviving_tables {
-            self.db_cluster_cache.insert(meta.db_id, cid.clone());
-            self.table_cache.insert(
-                (
-                    epoch,
-                    meta.db_id,
-                    meta.schema_name.to_ascii_lowercase(),
-                    meta.name.to_ascii_lowercase(),
-                ),
-                meta.clone(),
-            );
-        }
-        Ok(())
-    }
-
     pub fn put_index(&self, cluster_id: &str, index: &IndexMeta) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
-        self.put_raw(tables.indexes, build_index_item(index)?)?;
+        let t = self.ensure_tables()?;
+        self.put_raw(t.indexes, build_item(CatalogRecord::Index(index.clone()))?)?;
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
@@ -389,9 +222,8 @@ impl RdbCatalog {
         schema_name: &str,
         index_name: &str,
     ) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
         let sk = qualified_key(schema_name, index_name);
-        self.delete_raw(tables.indexes, &db_id.to_string(), Some(&sk))?;
+        self.delete_raw(self.ensure_tables()?.indexes, &db_id.to_string(), Some(&sk))?;
         let _ = self.bump_epoch(cluster_id)?;
         Ok(())
     }
@@ -417,28 +249,20 @@ impl RdbCatalog {
 
     pub fn get_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<Option<RoleMeta>> {
         let cid = normalize_ident(cluster_id, "default");
-        let tables = self.ensure_tables()?;
-        let Some(item) = self.get_raw(tables.roles, &cid, Some(&role_name.to_ascii_lowercase()))?
-        else {
-            return Ok(None);
-        };
-        match decode_item_record(&item)? {
-            CatalogRecord::Role(role) => Ok(Some(role)),
-            _ => Err(RdbError::internal("corrupt role catalog record")),
-        }
+        let sk = role_name.to_ascii_lowercase();
+        self.get_record(|t| t.roles, &cid, &sk, variant!(Role), "role")
     }
 
     pub fn put_role(&self, role: &RoleMeta) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
+        let t = self.ensure_tables()?;
         let item = build_role_item(role)?;
-        self.put_catalog_object(tables.roles, &role.cluster_id, &role.name, item)
+        self.put_catalog_object(t.roles, &role.cluster_id, &role.name, item)
     }
 
     pub(super) fn put_role_if_absent(&self, role: &RoleMeta) -> RdbResult<bool> {
-        let tables = self.ensure_tables()?;
-        let item = build_role_item(role)?;
-        let cond = attribute_not_exists("cluster_id");
-        match self.put_raw_conditional(tables.roles, item, Some(cond)) {
+        let t = self.ensure_tables()?;
+        let cond = batch::attribute_not_exists("cluster_id");
+        match self.put_raw_conditional(t.roles, build_role_item(role)?, Some(cond)) {
             Ok(()) => Ok(true),
             Err(Error::Conflict(_)) => Ok(false),
             Err(err) => Err(RdbError::from_model_error(err)),
@@ -447,8 +271,8 @@ impl RdbCatalog {
 
     pub fn delete_role(&self, cluster_id: &str, role_name: &str) -> RdbResult<()> {
         let cid = normalize_ident(cluster_id, "default");
-        let tables = self.ensure_tables()?;
-        self.delete_raw(tables.roles, &cid, Some(&role_name.to_ascii_lowercase()))
+        let sk = role_name.to_ascii_lowercase();
+        self.delete_raw(self.ensure_tables()?.roles, &cid, Some(&sk))
     }
 
     pub fn list_roles(&self, cluster_id: &str) -> RdbResult<Vec<RoleMeta>> {
@@ -456,172 +280,43 @@ impl RdbCatalog {
         self.list_records(|t| t.roles, "cluster_id", &cid, variant!(Role))
     }
 
+    fn get_record<T>(
+        &self,
+        table: fn(EnsuredRdbTables) -> TableId,
+        pk: &str,
+        sk: &str,
+        project: impl FnOnce(CatalogRecord) -> Option<T>,
+        kind: &str,
+    ) -> RdbResult<Option<T>> {
+        let Some(item) = self.get_raw(table(self.ensure_tables()?), pk, Some(sk))? else {
+            return Ok(None);
+        };
+        project(decode_item_record(&item)?)
+            .map(Some)
+            .ok_or_else(|| RdbError::internal(format!("corrupt {kind} catalog record")))
+    }
+
     fn list_records<T>(
         &self,
-        table: fn(super::EnsuredRdbTables) -> contracts::table::TableId,
+        table: fn(EnsuredRdbTables) -> TableId,
         pk_attr: &str,
         pk_val: &str,
         mut project: impl FnMut(CatalogRecord) -> Option<T>,
     ) -> RdbResult<Vec<T>> {
-        let items = self.query_pk(table(self.ensure_tables()?), pk_attr, pk_val)?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in &items {
-            if let Some(record) = project(decode_item_record(item)?) {
-                out.push(record);
-            }
-        }
-        Ok(out)
+        self.query_pk(table(self.ensure_tables()?), pk_attr, pk_val)?
+            .iter()
+            .filter_map(|item| match decode_item_record(item) {
+                Ok(rec) => project(rec).map(Ok),
+                Err(e) => Some(Err(e)),
+            })
+            .collect()
     }
 
     pub fn put_snapshot(&self, snap: &SnapshotMeta) -> RdbResult<()> {
-        let tables = self.ensure_tables()?;
-        let item = build_catalog_item(
-            "db_id",
-            snap.db_id.to_string(),
-            "snapshot_id",
-            snap.snapshot_id.clone(),
-            CatalogRecord::Snapshot(snap.clone()),
-        )?;
-        self.put_raw(tables.snapshots, item)
+        let t = self.ensure_tables()?;
+        self.put_raw(
+            t.snapshots,
+            build_item(CatalogRecord::Snapshot(snap.clone()))?,
+        )
     }
-}
-
-pub(super) fn build_database_item(
-    db: &DatabaseMeta,
-) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    build_catalog_item(
-        "cluster_id",
-        db.cluster_id.clone(),
-        "db_name",
-        db.name.to_ascii_lowercase(),
-        CatalogRecord::Database(db.clone()),
-    )
-}
-
-pub(super) fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    build_catalog_item(
-        "cluster_id",
-        role.cluster_id.clone(),
-        "role_name",
-        role.name.to_ascii_lowercase(),
-        CatalogRecord::Role(role.clone()),
-    )
-}
-
-fn push_dependent_table_puts(
-    table_id: contracts::table::TableId,
-    dependent_tables: &[(TableMeta, TableMeta)],
-    actions: &mut Vec<TransactWriteAction>,
-) -> RdbResult<()> {
-    for (dep_expected, dep_updated) in dependent_tables {
-        if dep_expected.db_id != dep_updated.db_id
-            || dep_expected.table_oid != dep_updated.table_oid
-        {
-            return Err(RdbError::internal(
-                "dependent table update changed table identity",
-            ));
-        }
-        let dep_payload = encode_catalog_record(&CatalogRecord::Table(dep_expected.clone()))
-            .map_err(RdbError::from_model_error)?;
-        actions.push(TransactWriteAction::Put {
-            table_id,
-            item: build_table_item(dep_updated)?,
-            condition: Some(payload_eq_condition(dep_payload)),
-        });
-    }
-    Ok(())
-}
-
-fn qualified_key(schema: &str, name: &str) -> String {
-    format!(
-        "{}.{}",
-        schema.to_ascii_lowercase(),
-        name.to_ascii_lowercase()
-    )
-}
-
-fn ensure_batch_limit(total_writes: usize) -> RdbResult<()> {
-    if total_writes > MAX_TRANSACT_WRITE_ITEMS {
-        return Err(RdbError::feature_not_supported(format!(
-            "too many dependent catalog objects ({total_writes} > {MAX_TRANSACT_WRITE_ITEMS})"
-        )));
-    }
-    Ok(())
-}
-
-fn conditional_delete(
-    table_id: contracts::table::TableId,
-    db_id: u32,
-    sk: &str,
-    expected: CatalogRecord,
-) -> RdbResult<TransactWriteAction> {
-    let payload = encode_catalog_record(&expected).map_err(RdbError::from_model_error)?;
-    Ok(TransactWriteAction::Delete {
-        table_id,
-        key: super::publication::key(&db_id.to_string(), Some(sk)),
-        condition: Some(payload_eq_condition(payload)),
-    })
-}
-
-fn attribute_not_exists(attr: &str) -> ConditionExpr {
-    ConditionExpr {
-        expression: format!("attribute_not_exists({attr})"),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::new(),
-    }
-}
-
-fn payload_eq_condition(old_payload: Vec<u8>) -> ConditionExpr {
-    ConditionExpr {
-        expression: "payload = :old".into(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::from([(":old".into(), AttributeValue::B(old_payload))]),
-    }
-}
-
-fn build_catalog_item(
-    pk_attr: &str,
-    pk_val: String,
-    sk_attr: &str,
-    sk_val: String,
-    record: CatalogRecord,
-) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let payload = encode_catalog_record(&record).map_err(RdbError::from_model_error)?;
-    Ok(BTreeMap::from([
-        (pk_attr.into(), AttributeValue::S(pk_val)),
-        (sk_attr.into(), AttributeValue::S(sk_val)),
-        ("payload".into(), AttributeValue::B(payload)),
-    ]))
-}
-
-fn build_index_item(index: &IndexMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    build_catalog_item(
-        "db_id",
-        index.db_id.to_string(),
-        "index_key",
-        qualified_key(&index.schema_name, &index.name),
-        CatalogRecord::Index(index.clone()),
-    )
-}
-
-fn build_table_item(table: &TableMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    build_catalog_item(
-        "db_id",
-        table.db_id.to_string(),
-        "table_key",
-        qualified_key(&table.schema_name, &table.name),
-        CatalogRecord::Table(table.clone()),
-    )
-}
-
-pub(super) fn build_schema_item(
-    schema: &SchemaMeta,
-) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    build_catalog_item(
-        "db_id",
-        schema.db_id.to_string(),
-        "schema_name",
-        schema.name.to_ascii_lowercase(),
-        CatalogRecord::Schema(schema.clone()),
-    )
 }
