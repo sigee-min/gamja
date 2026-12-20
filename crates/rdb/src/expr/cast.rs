@@ -109,37 +109,34 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
 }
 
 pub fn to_vector(val: &RdbValue) -> RdbResult<Vec<f32>> {
-    let nonempty = |len: usize| {
-        (len != 0)
-            .then_some(())
-            .ok_or_else(|| RdbError::invalid_text_rep("vector must have at least 1 dimension"))
-    };
-    let finite = |f: f32| {
-        f.is_finite()
-            .then_some(f)
-            .ok_or_else(|| RdbError::invalid_text_rep("vector components must be finite"))
-    };
-    match val {
+    to_vector_cow(val).map(Cow::into_owned)
+}
+
+pub(super) fn to_vector_cow(val: &RdbValue) -> RdbResult<Cow<'_, [f32]>> {
+    let nonfinite = || RdbError::invalid_text_rep("vector components must be finite");
+    let out = match val {
         RdbValue::Vector(v) => {
-            nonempty(v.len())?;
-            for &f in v {
-                finite(f)?;
+            if !v.iter().all(|f| f.is_finite()) {
+                return Err(nonfinite());
             }
-            Ok(v.clone())
+            Cow::Borrowed(v.as_slice())
         }
-        RdbValue::Text(s) => parse_vector_text(s),
-        RdbValue::Array(elems) => {
-            nonempty(elems.len())?;
+        RdbValue::Text(s) => Cow::Owned(parse_vector_text(s)?),
+        RdbValue::Array(elems) => Cow::Owned(
             elems
                 .iter()
                 .map(|e| match cast_float(e, true, false)? {
-                    RdbValue::Float4(f) => finite(f),
+                    RdbValue::Float4(f) if f.is_finite() => Ok(f),
+                    RdbValue::Float4(_) => Err(nonfinite()),
                     _ => unreachable!(),
                 })
-                .collect()
-        }
-        _ => Err(RdbError::datatype_mismatch("expected vector value")),
-    }
+                .collect::<RdbResult<_>>()?,
+        ),
+        _ => return Err(RdbError::datatype_mismatch("expected vector value")),
+    };
+    (!out.is_empty())
+        .then_some(out)
+        .ok_or_else(|| RdbError::invalid_text_rep("vector must have at least 1 dimension"))
 }
 
 pub fn parse_uuid(raw: &str) -> RdbResult<[u8; 16]> {
