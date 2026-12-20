@@ -206,6 +206,40 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
     let rf = ilm.tick_at(now_ms, None)?;
     assert_eq!((rf.transitioned_objects, rf.failed_transitions), (0, 1));
     ilm.sync_policies(&[mk_pol(Some("cold-ec21"), Some(1))])?;
+    // Duplicate rule IDs reject before replacing the active policy across orders, actions, and prefixes.
+    let dis_b = |id: &str| IlmRule {
+        id: id.into(),
+        prefix: "".into(),
+        enabled: false,
+        action: IlmAction::TransitionCold {
+            after_days: 1,
+            target_profile_id: Some("cold-b".into()),
+            target_profile_revision: Some(1),
+        },
+    };
+    let en_a = mk_pol(Some("cold-ec21"), Some(1)).rules.pop().unwrap();
+    for bad in [
+        vec![dis_b("r1"), en_a.clone()],
+        vec![en_a.clone(), dis_b("r1")],
+        vec![
+            en_a.clone(),
+            IlmRule {
+                id: "r1".into(),
+                prefix: "other/".into(),
+                enabled: true,
+                action: IlmAction::Expire { after_days: 1 },
+            },
+        ],
+    ] {
+        let res = ilm.sync_policies(&[IlmPolicy {
+            rules: bad,
+            ..mk_pol(None, None)
+        }]);
+        assert!(
+            matches!(res, Err(model::Error::InvalidArgument(_))),
+            "{res:?}"
+        );
+    }
     for fault in [
         TransitionFaultPoint::DuringCopy,
         TransitionFaultPoint::AfterVerification,
@@ -241,6 +275,21 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
             && (r4.transitioned_objects, r4.failed_transitions) == (0, 0)
             && r4.recovered_transitions >= 1
             && obj_svc.head_object(ds, "a.bin")?.version == v2.version
+    );
+    assert_eq!(
+        ilm.sync_policies(&[
+            IlmPolicy {
+                rules: vec![dis_b("r0"), en_a.clone()],
+                ..mk_pol(None, None)
+            },
+            IlmPolicy {
+                policy_id: "p2".into(),
+                dataset: "other-b".into(),
+                rules: vec![en_a],
+                updated_at_ms: 0,
+            },
+        ])?,
+        2
     );
 
     // Retarget cold-ec21@1 -> cold-b@1, revision bump -> cold-b@2, stale pin, invalid, ties.
