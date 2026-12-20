@@ -4,258 +4,28 @@
 //! [`SUPPORTED_BRANCH_MEMBER_KINDS`] so future services (#1483 RDB, #1486 KV) add a
 //! kind in one place.
 
+mod members;
+mod names;
+
+pub use self::members::{
+    BranchMemberKind, SUPPORTED_BRANCH_MEMBER_KINDS, is_supported_branch_member_kind,
+    member_selector_hint, member_spec_for,
+};
+pub use self::names::{
+    BranchName, MAX_BRANCH_NAME_LEN, Target, TargetError, branch_physical_name,
+    parse_stack_branch_name, stack_branch_name,
+};
+
+use self::members::kind_matches_service;
 use crate::{
     branch_policy::{MainDataResource, bind_branch_iam_policy},
-    engine::{DeploymentRecord, PlanError, ResourceAddr, ResourceKind, ResourceKind as K},
+    engine::{DeploymentRecord, PlanError, ResourceAddr, ResourceKind as K},
     lower::TargetResolver,
     spec::{OnBranch, StackSpec, Trust, ValidatedStack},
 };
 use contracts::branch_stack::{MemberService, MemberSpec, StackRef};
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, fmt};
-
-/// Maximum length of a branch target name (`[a-z0-9-]{1,20}`, no leading/trailing `-`, no `--`).
-pub const MAX_BRANCH_NAME_LEN: usize = 20;
-
-/// Error returned when parsing a [`BranchName`] or [`Target`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TargetError(pub String);
-
-impl fmt::Display for TargetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for TargetError {}
-
-/// Validated branch target name matching `[a-z0-9-]{1,20}` with no leading/trailing `-`,
-/// no `--`, and excluding `"main"`.
-#[derive(
-    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
-#[serde(transparent)]
-pub struct BranchName(String);
-
-impl BranchName {
-    pub fn parse(raw: &str) -> Result<Self, TargetError> {
-        if raw.is_empty() || raw.len() > MAX_BRANCH_NAME_LEN {
-            return Err(TargetError(format!(
-                "branch name must be 1..={MAX_BRANCH_NAME_LEN} characters matching [a-z0-9-] with no leading/trailing '-' or '--'"
-            )));
-        }
-        if raw == "main" {
-            return Err(TargetError("branch name cannot be 'main'".into()));
-        }
-        if raw.starts_with('-') || raw.ends_with('-') {
-            return Err(TargetError(
-                "branch name cannot start or end with '-'".into(),
-            ));
-        }
-        if raw.contains("--") {
-            return Err(TargetError("branch name cannot contain '--'".into()));
-        }
-        if !raw
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return Err(TargetError("branch name must match [a-z0-9-]{1,20}".into()));
-        }
-        Ok(Self(raw.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Registry target coordinate (`"branch/<name>"`).
-    pub fn registry_target(&self) -> String {
-        format!("branch/{}", self.0)
-    }
-}
-
-impl AsRef<str> for BranchName {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for BranchName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Deployment target: either `main` or `branch/<name>`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Target {
-    Main,
-    Branch(BranchName),
-}
-
-impl Target {
-    pub fn parse(raw: &str) -> Result<Self, TargetError> {
-        if raw == "main" {
-            return Ok(Self::Main);
-        }
-        if let Some(name) = raw.strip_prefix("branch/") {
-            return Ok(Self::Branch(BranchName::parse(name)?));
-        }
-        Err(TargetError(format!(
-            "unsupported target '{raw}': expected 'main' or 'branch/<name>'"
-        )))
-    }
-
-    pub fn as_registry_target(&self) -> String {
-        match self {
-            Self::Main => "main".to_owned(),
-            Self::Branch(branch) => branch.registry_target(),
-        }
-    }
-
-    pub fn branch(&self) -> Option<&BranchName> {
-        match self {
-            Self::Main => None,
-            Self::Branch(branch) => Some(branch),
-        }
-    }
-}
-
-impl fmt::Display for Target {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Main => f.write_str("main"),
-            Self::Branch(branch) => write!(f, "branch/{branch}"),
-        }
-    }
-}
-
-/// Canonical stack-branch name stored in `StackBranchPort` for a `(stack, branch)` pair.
-pub fn stack_branch_name(stack: &str, branch: &BranchName) -> String {
-    format!("{stack}--{branch}")
-}
-
-/// Parses a canonical stack-branch name (`{stack}--{branch}`) back into `(stack, branch)`.
-///
-/// Because [`BranchName`] rejects `--` and leading/trailing `-`, splitting on the final `--`
-/// has a single unambiguous answer even when `stack` itself contains `-` or `--`.
-pub fn parse_stack_branch_name(raw: &str) -> Result<(&str, BranchName), TargetError> {
-    let Some((stack, raw_branch)) = raw.rsplit_once("--") else {
-        return Err(TargetError(format!(
-            "invalid stack branch name '{raw}': expected '<stack>--<branch>'"
-        )));
-    };
-    if contracts::validation::validate_segment_id(stack).is_err() {
-        return Err(TargetError(format!(
-            "invalid stack name '{stack}' in stack branch name '{raw}'"
-        )));
-    }
-    let branch = BranchName::parse(raw_branch)?;
-    Ok((stack, branch))
-}
-
-/// Canonical branch-local physical name for a resource not backed by a CoW stack-branch member.
-///
-/// FIFO SQS queues must retain their `.fifo` suffix, so `--{branch}` is inserted before `.fifo`.
-pub fn branch_physical_name(
-    kind: ResourceKind,
-    base: &str,
-    branch: &BranchName,
-    fifo: bool,
-) -> String {
-    if kind == K::Queue
-        && fifo
-        && let Some(stem) = base.strip_suffix(".fifo")
-    {
-        return format!("{stem}--{branch}.fifo");
-    }
-    format!("{base}--{branch}")
-}
-
-/// Single-source descriptor for a data resource kind supported as a CoW stack-branch member.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BranchMemberKind {
-    pub kind: ResourceKind,
-    pub service: MemberService,
-    pub selector_hint: &'static str,
-}
-
-/// Supported CoW stack-branch member kinds.
-///
-/// RDB (#1483) and KV (#1486) add their kinds here in one place.
-pub const SUPPORTED_BRANCH_MEMBER_KINDS: &[BranchMemberKind] = &[
-    BranchMemberKind {
-        kind: K::Bucket,
-        service: MemberService::S3,
-        selector_hint: "x-gamja-branch: ",
-    },
-    BranchMemberKind {
-        kind: K::Table,
-        service: MemberService::Table,
-        selector_hint: "BranchName=",
-    },
-    BranchMemberKind {
-        kind: K::Table,
-        service: MemberService::Vector,
-        selector_hint: "BranchName=",
-    },
-];
-
-/// Returns `true` if `kind` is declared as a supported stack-branch member kind.
-pub fn is_supported_branch_member_kind(kind: ResourceKind) -> bool {
-    SUPPORTED_BRANCH_MEMBER_KINDS
-        .iter()
-        .any(|entry| entry.kind == kind)
-}
-
-/// Returns the data-plane branch selector prefix for `service` from [`SUPPORTED_BRANCH_MEMBER_KINDS`].
-pub fn member_selector_hint(service: MemberService) -> &'static str {
-    SUPPORTED_BRANCH_MEMBER_KINDS
-        .iter()
-        .find(|entry| entry.service == service)
-        .map_or("", |entry| entry.selector_hint)
-}
-
-fn table_has_vector_indexes(spec: &StackSpec, logical: &str) -> bool {
-    spec.tables.get(logical).is_some_and(|table| {
-        !table.vector_indexes.is_empty()
-            || !table.sparse_indexes.is_empty()
-            || !table.multi_vector_indexes.is_empty()
-    })
-}
-
-/// Resolves the [`MemberSpec`] for a data resource in `main`'s inventory using
-/// [`SUPPORTED_BRANCH_MEMBER_KINDS`]. Returns `None` if the kind is not yet supported.
-pub fn member_spec_for(
-    spec: &StackSpec,
-    addr: &ResourceAddr,
-    physical: &str,
-) -> Option<MemberSpec> {
-    let entry = if addr.kind == K::Table && table_has_vector_indexes(spec, &addr.logical) {
-        SUPPORTED_BRANCH_MEMBER_KINDS
-            .iter()
-            .find(|e| e.kind == K::Table && e.service == MemberService::Vector)
-            .or_else(|| {
-                SUPPORTED_BRANCH_MEMBER_KINDS
-                    .iter()
-                    .find(|e| e.kind == K::Table)
-            })
-    } else {
-        SUPPORTED_BRANCH_MEMBER_KINDS
-            .iter()
-            .find(|e| e.kind == addr.kind)
-    }?;
-    Some(MemberSpec::new(entry.service, physical))
-}
-
-/// Returns `true` if `service` is one of the declared member services for `kind`.
-fn kind_matches_service(kind: ResourceKind, service: MemberService) -> bool {
-    SUPPORTED_BRANCH_MEMBER_KINDS
-        .iter()
-        .any(|e| e.kind == kind && e.service == service)
-}
+use std::collections::BTreeMap;
 
 /// How a logical resource in a spec maps onto a target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,77 +63,52 @@ pub(crate) fn resource_info<'a>(
     spec: &'a StackSpec,
     addr: &'a ResourceAddr,
 ) -> (&'a str, bool, bool, OnBranch) {
-    fn meta<'a>(
-        name: Option<&'a str>,
-        logical: &'a str,
-        fifo: bool,
-        on_branch: OnBranch,
-    ) -> (&'a str, bool, bool, OnBranch) {
-        (name.unwrap_or(logical), name.is_some(), fifo, on_branch)
-    }
     let l = addr.logical.as_str();
-    match addr.kind {
+    let found = match addr.kind {
         K::Bucket | K::BucketPolicy | K::AutoIndex => spec
             .buckets
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |b| {
-                meta(b.name.as_deref(), l, false, b.on_branch)
-            }),
+            .map(|b| (b.name.as_deref(), false, b.on_branch)),
         K::Table => spec
             .tables
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |t| {
-                meta(t.name.as_deref(), l, false, t.on_branch)
-            }),
+            .map(|t| (t.name.as_deref(), false, t.on_branch)),
         K::RdbDatabase => spec
             .rdb
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |d| {
-                meta(d.name.as_deref(), l, false, d.on_branch)
-            }),
+            .map(|d| (d.name.as_deref(), false, d.on_branch)),
         K::RdbRole => {
             let (db, role) = l.split_once(':').unwrap_or(("", l));
             let on_branch = spec.rdb.get(db).map_or(OnBranch::Deploy, |d| d.on_branch);
-            (role, false, false, on_branch)
+            return (role, false, false, on_branch);
         }
         K::KvCluster => spec
             .kv
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |k| {
-                meta(k.name.as_deref(), l, false, k.on_branch)
-            }),
+            .map(|k| (k.name.as_deref(), false, k.on_branch)),
         K::Queue => spec
             .queues
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |q| {
-                meta(q.name.as_deref(), l, q.fifo, q.on_branch)
-            }),
+            .map(|q| (q.name.as_deref(), q.fifo, q.on_branch)),
         K::Function => spec
             .functions
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |f| {
-                meta(f.name.as_deref(), l, false, f.on_branch)
-            }),
+            .map(|f| (f.name.as_deref(), false, f.on_branch)),
         K::Trigger => spec
             .triggers
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |t| {
-                meta(t.name.as_deref(), l, false, t.on_branch)
-            }),
+            .map(|t| (t.name.as_deref(), false, t.on_branch)),
         K::IamRole => spec
             .iam
             .roles
             .get(l)
-            .map_or((l, false, false, OnBranch::Deploy), |r| {
-                meta(r.name.as_deref(), l, false, r.on_branch)
-            }),
-        K::IamPolicy => (l, false, false, OnBranch::Deploy),
-    }
-}
-
-/// Returns the `onBranch` setting governing `addr` (nested sub-resources inherit their parent's).
-pub(crate) fn resource_on_branch(spec: &StackSpec, addr: &ResourceAddr) -> OnBranch {
-    resource_info(spec, addr).3
+            .map(|r| (r.name.as_deref(), false, r.on_branch)),
+        K::IamPolicy => None,
+    };
+    found.map_or(
+        (l, false, false, OnBranch::Deploy),
+        |(name, fifo, on_branch)| (name.unwrap_or(l), name.is_some(), fifo, on_branch),
+    )
 }
 
 /// Collects the canonical, sorted list of [`MemberSpec`]s to include in `StackBranchPort::create`
@@ -379,7 +124,7 @@ pub fn collect_branch_members(
         let Ok(addr) = crate::lower::address(path) else {
             continue;
         };
-        if !addr.kind.is_data_kind() || resource_on_branch(spec, &addr) == OnBranch::Skip {
+        if !addr.kind.is_data_kind() || resource_info(spec, &addr).3 == OnBranch::Skip {
             continue;
         }
         let Some(main_item) = main.inventory().get(&addr) else {
@@ -475,45 +220,44 @@ impl BranchTarget {
             if matches!(addr.kind, K::BucketPolicy | K::AutoIndex | K::RdbRole) {
                 continue;
             }
-            if addr.kind.is_data_kind() {
-                if let Some(main_item) = main.inventory().get(&addr) {
-                    let main_physical = main_item.physical.as_str();
-                    if let Some(member_spec) = member_spec_for(spec, &addr, main_physical) {
-                        let branch_id = branch.and_then(|s| {
-                            s.members
-                                .iter()
-                                .find(|m| {
-                                    m.resource == main_physical
-                                        && kind_matches_service(addr.kind, m.service)
-                                })
-                                .map(|m| m.branch_id.as_str().to_owned())
-                        });
-                        if let Some(id) = &branch_id {
-                            selectors.insert(addr.clone(), id.clone());
-                        }
-                        dispositions.insert(addr.clone(), ResourceDisposition::BranchMember);
-                        physicals.insert(addr.clone(), main_physical.to_owned());
-                        members.push(BranchMemberEntry {
-                            addr,
-                            physical: main_physical.to_owned(),
-                            service: member_spec.service,
-                            branch_id,
-                        });
-                    } else {
-                        errors.push(PlanError::BranchMemberUnsupported {
-                            addr: addr.clone(),
-                            kind: addr.kind,
-                        });
-                        dispositions.insert(addr.clone(), ResourceDisposition::BranchMember);
-                        physicals.insert(addr, main_physical.to_owned());
+            if addr.kind.is_data_kind()
+                && let Some(main_item) = main.inventory().get(&addr)
+            {
+                let main_physical = main_item.physical.as_str();
+                if let Some(member_spec) = member_spec_for(spec, &addr, main_physical) {
+                    let branch_id = branch.and_then(|s| {
+                        s.members
+                            .iter()
+                            .find(|m| {
+                                m.resource == main_physical
+                                    && kind_matches_service(addr.kind, m.service)
+                            })
+                            .map(|m| m.branch_id.as_str().to_owned())
+                    });
+                    if let Some(id) = &branch_id {
+                        selectors.insert(addr.clone(), id.clone());
                     }
+                    members.push(BranchMemberEntry {
+                        addr: addr.clone(),
+                        physical: main_physical.to_owned(),
+                        service: member_spec.service,
+                        branch_id,
+                    });
                 } else {
-                    let phys = branch_physical_name(addr.kind, base, branch_name, false);
-                    dispositions.insert(addr.clone(), ResourceDisposition::Deploy);
-                    physicals.insert(addr, phys);
+                    errors.push(PlanError::BranchMemberUnsupported {
+                        addr: addr.clone(),
+                        kind: addr.kind,
+                    });
                 }
+                dispositions.insert(addr.clone(), ResourceDisposition::BranchMember);
+                physicals.insert(addr, main_physical.to_owned());
             } else {
-                let phys = branch_physical_name(addr.kind, base, branch_name, fifo);
+                let phys = branch_physical_name(
+                    addr.kind,
+                    base,
+                    branch_name,
+                    !addr.kind.is_data_kind() && fifo,
+                );
                 dispositions.insert(addr.clone(), ResourceDisposition::Deploy);
                 physicals.insert(addr, phys);
             }
