@@ -344,7 +344,7 @@ impl RdbEngine {
                             }
                         }
                         self.stage_outbox_in_tx(dctx.tx_id, staged_outbox)?;
-                        self.validate_row_constraints(session, dctx, &values, params)?;
+                        self.validate_candidate_constraints(session, dctx, &values, params)?;
 
                         let pk_bytes = self.compute_pk_bytes(dctx, &values)?;
                         let row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &pk_bytes);
@@ -381,6 +381,7 @@ impl RdbEngine {
                                 )?,
                             }
                         } else {
+                            self.validate_foreign_keys(session, dctx, &values)?;
                             self.stage_insert(dctx, &row_key, &pk_bytes, &values)?;
                             values
                         };
