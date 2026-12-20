@@ -27,6 +27,14 @@ use contracts::table::{
 use model::{Error, Result};
 use std::sync::Arc;
 
+pub(super) struct PutDeleteOp<'a, 'b> {
+    pub(super) key: &'a TableKey,
+    pub(super) new_item: Option<&'a Item>,
+    pub(super) return_values: ReturnValues,
+    pub(super) cond: Option<&'a CompiledCondition<'b>>,
+    pub(super) row_key: Option<Vec<u8>>,
+}
+
 pub(crate) struct PreparedPut<'a> {
     pub schema: Arc<TableSchema>,
     pub key: TableKey,
@@ -168,7 +176,19 @@ impl TableEngine {
         self.execute_item_write_combinable(
             schema,
             kind,
-            |tx| self.apply_put_delete_tx(tx, schema, key, item, rv, cond, None),
+            |tx| {
+                self.apply_put_delete_tx(
+                    tx,
+                    schema,
+                    PutDeleteOp {
+                        key,
+                        new_item: item,
+                        return_values: rv,
+                        cond,
+                        row_key: None,
+                    },
+                )
+            },
             || {
                 let (s, k, it, rc) = (
                     Arc::clone(schema),
@@ -181,7 +201,17 @@ impl TableEngine {
                         .as_ref()
                         .map(|c| CompiledCondition::compile_with_limit(c, max))
                         .transpose()?;
-                    eng.apply_put_delete_tx(tx, &s, &k, it.as_ref(), rv, c.as_ref(), None)
+                    eng.apply_put_delete_tx(
+                        tx,
+                        &s,
+                        PutDeleteOp {
+                            key: &k,
+                            new_item: it.as_ref(),
+                            return_values: rv,
+                            cond: c.as_ref(),
+                            row_key: None,
+                        },
+                    )
                 })
             },
         )
@@ -222,11 +252,13 @@ impl TableEngine {
                 self.apply_put_delete_tx(
                     tx,
                     &schema,
-                    &key,
-                    Some(&req.item),
-                    req.return_values,
-                    cond.as_ref(),
-                    Some(r_key),
+                    PutDeleteOp {
+                        key: &key,
+                        new_item: Some(&req.item),
+                        return_values: req.return_values,
+                        cond: cond.as_ref(),
+                        row_key: Some(r_key),
+                    },
                 )
                 .map(drop)
             })?;
@@ -245,20 +277,21 @@ impl TableEngine {
         new_item: Option<&Item>,
         timestamp_ms: u64,
     ) -> Result<()> {
-        self.stage_demand_gated(tx, schema, key, old, new_item, timestamp_ms, None)
+        apply_item_transition(
+            tx,
+            self.demand_gated_transition(schema, key, old, new_item, timestamp_ms),
+        )
     }
 
-    fn stage_demand_gated(
+    fn demand_gated_transition<'a>(
         &self,
-        tx: &mut TableWriteTx,
-        schema: &TableSchema,
-        key: &TableKey,
-        old: &RowPreimage,
-        new_item: Option<&Item>,
+        schema: &'a TableSchema,
+        key: &'a TableKey,
+        old: &'a RowPreimage,
+        new_item: Option<&'a Item>,
         timestamp_ms: u64,
-        row_key: Option<Vec<u8>>,
-    ) -> Result<()> {
-        let transition = ItemTransition {
+    ) -> ItemTransition<'a> {
+        ItemTransition {
             schema,
             partition_id: self.default_partition_id,
             key,
@@ -267,10 +300,6 @@ impl TableEngine {
             preencoded_raw: None,
             timestamp_ms,
             cdc: CdcEmission::DemandGated,
-        };
-        match row_key {
-            Some(k) => apply_item_transition_with_row_key(tx, transition, k),
-            None => apply_item_transition(tx, transition),
         }
     }
 
@@ -278,24 +307,22 @@ impl TableEngine {
         &self,
         tx: &mut TableWriteTx,
         prepared: &TableSchema,
-        key: &TableKey,
-        new_item: Option<&Item>,
-        return_values: ReturnValues,
-        cond: Option<&CompiledCondition<'_>>,
-        row_key: Option<Vec<u8>>,
+        op: PutDeleteOp<'_, '_>,
     ) -> Result<Option<Item>> {
-        let check = if new_item.is_some() {
+        let check = if op.new_item.is_some() {
             ConditionCheck::Put
         } else {
             ConditionCheck::Delete
         };
         let now_ms = (self.now_ms)();
         let (schema, r_key, old) =
-            self.prepare_item_write_tx(tx, prepared, key, row_key, cond, check)?;
-        if new_item.is_some() || old.item.is_some() {
-            self.stage_demand_gated(tx, &schema, key, &old, new_item, now_ms, Some(r_key))?;
+            self.prepare_item_write_tx(tx, prepared, op.key, op.row_key, op.cond, check)?;
+        if op.new_item.is_some() || old.item.is_some() {
+            let transition =
+                self.demand_gated_transition(&schema, op.key, &old, op.new_item, now_ms);
+            apply_item_transition_with_row_key(tx, transition, r_key)?;
         }
-        compute_put_delete_return(return_values, old.logical_item(), new_item)
+        compute_put_delete_return(op.return_values, old.logical_item(), op.new_item)
     }
 
     pub(crate) fn update_item_impl(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
@@ -351,15 +378,9 @@ impl TableEngine {
             req.return_values,
             schema.max_item_bytes(),
         )?;
-        self.stage_demand_gated(
-            tx,
-            &schema,
-            &req.key,
-            &old,
-            Some(&new_item),
-            now_ms,
-            Some(r_key),
-        )?;
+        let transition =
+            self.demand_gated_transition(&schema, &req.key, &old, Some(&new_item), now_ms);
+        apply_item_transition_with_row_key(tx, transition, r_key)?;
         Ok(returned)
     }
 

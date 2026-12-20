@@ -97,21 +97,25 @@ impl KeyedReq for DeleteItemReq {
     }
 }
 
+struct KeyedEnv<'a> {
+    table_name: &'a str,
+    schema: Arc<TableSchema>,
+    branch_ctx: Option<&'a TableBranchContext>,
+    executor: &'a dyn PartitionExecutor,
+}
+
 /// Shared keyed single-item execution envelope: partition-key encoding, admission, branch/live
 /// routing, and fail-closed stale-table retry (key schema is invariant across retry).
 fn exec_keyed_op<R: KeyedReq, T>(
-    table_name: &str,
-    schema: Arc<TableSchema>,
+    env: KeyedEnv<'_>,
     mut req: R,
-    branch_ctx: Option<&TableBranchContext>,
-    executor: &dyn PartitionExecutor,
     admit: impl Fn(&TableSchema) -> Result<(), DynamoError>,
     run_branch: impl Fn(&dyn TableBranchPort, &R, &TableBranchContext) -> Result<T, DynamoError>,
     run_live: impl Fn(&dyn TablePort, &R) -> model::Result<T>,
 ) -> Result<T, DynamoError> {
-    let retry_name = branch_ctx.is_none().then_some(table_name);
+    let retry_name = env.branch_ctx.is_none().then_some(env.table_name);
     let mut pk_bytes: Option<Vec<u8>> = None;
-    let (_, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
+    let (_, resp) = exec_with_stale_table_retry(env.executor, retry_name, env.schema, |s| {
         admit(s)?;
         req.set_table_id(s.id);
         let pk = match &pk_bytes {
@@ -124,9 +128,9 @@ fn exec_keyed_op<R: KeyedReq, T>(
                 )
                 .as_slice(),
         };
-        match branch_ctx {
-            Some(ctx) => run_branch(ensure_branch_port(executor.branch_port())?, &req, ctx),
-            None => exec_for_key(executor, s.id, pk, |port| run_live(port, &req)),
+        match env.branch_ctx {
+            Some(ctx) => run_branch(ensure_branch_port(env.executor.branch_port())?, &req, ctx),
+            None => exec_for_key(env.executor, s.id, pk, |port| run_live(port, &req)),
         }
     })?;
     Ok(resp)
@@ -176,11 +180,13 @@ pub(super) fn handle_put_item(
         return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
     let resp = exec_keyed_op(
-        table_name,
-        schema,
+        KeyedEnv {
+            table_name,
+            schema,
+            branch_ctx,
+            executor,
+        },
         (req, key),
-        branch_ctx,
-        executor,
         |s| admission.admit_write(s.id, s.throughput, wcu),
         |port, (req, _), ctx| port.put_item_branch(req, ctx),
         |port, (req, _)| port.put_item(req),
@@ -212,11 +218,13 @@ pub(super) fn handle_get_item(
         expr_attr_names: decode_attr_names(obj.get("ExpressionAttributeNames"))?,
     };
     let resp = exec_keyed_op(
-        table_name,
-        schema,
+        KeyedEnv {
+            table_name,
+            schema,
+            branch_ctx,
+            executor,
+        },
         req,
-        branch_ctx,
-        executor,
         |s| admission.admit_read(s.id, s.throughput, rcu),
         |port, req, ctx| port.get_item_branch(req, ctx),
         |port, req| port.get_item(req),
@@ -265,11 +273,13 @@ pub(super) fn handle_update_item(
         return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
     let resp = exec_keyed_op(
-        table_name,
-        schema,
+        KeyedEnv {
+            table_name,
+            schema,
+            branch_ctx,
+            executor,
+        },
         req,
-        branch_ctx,
-        executor,
         |s| admission.admit_write(s.id, s.throughput, write_cost_wcu(1024)),
         |port, req, ctx| port.update_item_branch(req, ctx),
         |port, req| port.update_item(req),
@@ -298,11 +308,13 @@ pub(super) fn handle_delete_item(
         return_values: decode_return_values(obj.get("ReturnValues"))?,
     };
     let resp = exec_keyed_op(
-        table_name,
-        schema,
+        KeyedEnv {
+            table_name,
+            schema,
+            branch_ctx,
+            executor,
+        },
         req,
-        branch_ctx,
-        executor,
         |s| admission.admit_write(s.id, s.throughput, write_cost_wcu(1024)),
         |port, req, ctx| port.delete_item_branch(req, ctx),
         |port, req| port.delete_item(req),

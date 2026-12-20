@@ -8,7 +8,9 @@
 mod binding;
 mod keys;
 
-pub(crate) use binding::{BoundForeignKey, bind_check_constraint, bind_foreign_key};
+pub(crate) use binding::{
+    BoundForeignKey, FkDef, FkErrors, bind_check_constraint, bind_foreign_key,
+};
 pub(super) use binding::{InboundFkTarget, resolve_inbound_fks};
 pub(super) use keys::collect_unique_btree_keys;
 
@@ -71,15 +73,26 @@ impl PendingInboundFkChecks {
     }
 }
 
+pub(crate) struct CheckConstraintCtx<'a> {
+    pub(crate) table: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) subject: &'a str,
+}
+
+pub(super) struct ExistingRow<'a> {
+    pub(super) key: &'a [u8],
+    pub(super) pk: &'a [u8],
+    pub(super) bytes: &'a [u8],
+    pub(super) vals: &'a [RdbValue],
+}
+
 pub(crate) fn eval_check_expr(
     session: &StatementSession<'_>,
     expr: &Expr,
     erow: &EvalRow<'_>,
     params: &[RdbValue],
     region: &str,
-    table_name: &str,
-    constraint_name: &str,
-    violation_subject: &str,
+    target: CheckConstraintCtx<'_>,
 ) -> RdbResult<()> {
     let mut outbox = Vec::new();
     let mut ctx = EvalContext {
@@ -92,7 +105,8 @@ pub(crate) fn eval_check_expr(
     session.check_timeout()?;
     if as_bool(&val)? == Some(false) {
         return Err(RdbError::check_violation(format!(
-            "{violation_subject} for relation \"{table_name}\" violates check constraint \"{constraint_name}\""
+            "{} for relation \"{}\" violates check constraint \"{}\"",
+            target.subject, target.table, target.name
         )));
     }
     Ok(())
@@ -302,9 +316,11 @@ impl RdbEngine {
                         &erow,
                         params,
                         &self.config.region,
-                        &dctx.tbl.name,
-                        name,
-                        "new row",
+                        CheckConstraintCtx {
+                            table: &dctx.tbl.name,
+                            name,
+                            subject: "new row",
+                        },
                     )?;
                 }
                 TableConstraint::ForeignKey {
@@ -318,14 +334,18 @@ impl RdbEngine {
                         &self.catalog,
                         dctx.db.db_id,
                         dctx.tbl,
-                        name,
-                        columns,
-                        ref_schema,
-                        ref_table,
-                        ref_columns,
-                        RdbError::foreign_key_violation,
-                        RdbError::foreign_key_violation,
-                        RdbError::foreign_key_violation,
+                        FkDef {
+                            name,
+                            columns,
+                            ref_schema,
+                            ref_table,
+                            ref_columns,
+                        },
+                        FkErrors {
+                            missing_parent: RdbError::foreign_key_violation,
+                            missing_col: RdbError::foreign_key_violation,
+                            invalid_def: RdbError::foreign_key_violation,
+                        },
                     )?;
                     session.check_timeout()?;
                     let vals: Vec<RdbValue> = fk
@@ -585,16 +605,13 @@ impl RdbEngine {
     pub(super) fn replace_row_in_tx(
         &self,
         dctx: &DmlTableCtx<'_>,
-        old_row_key: &[u8],
-        old_pk: &[u8],
-        old_bytes: &[u8],
-        old_vals: &[RdbValue],
+        old: ExistingRow<'_>,
         new_vals: &[RdbValue],
         pending_fks: &mut PendingInboundFkChecks,
     ) -> RdbResult<()> {
-        let new_pk = keys::encode_pk_values(dctx.tbl, new_vals).unwrap_or_else(|| old_pk.to_vec());
+        let new_pk = keys::encode_pk_values(dctx.tbl, new_vals).unwrap_or_else(|| old.pk.to_vec());
         let new_row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &new_pk);
-        let pk_changed = new_row_key != old_row_key;
+        let pk_changed = new_row_key != old.key;
         let has_btree_index = dctx
             .indexes
             .iter()
@@ -612,7 +629,7 @@ impl RdbEngine {
         } else {
             ReservationMode::Shared
         };
-        self.reserve_and_revalidate_row(dctx, old_row_key, old_bytes, row_mode)?;
+        self.reserve_and_revalidate_row(dctx, old.key, old.bytes, row_mode)?;
 
         let mut freed_unique_keys = Vec::new();
         let mut claimed_unique_keys = Vec::new();
@@ -621,7 +638,7 @@ impl RdbEngine {
         }
         let mut unchanged_unique_oids = BTreeSet::new();
         for ix in keys::unique_btree_indexes(dctx.indexes) {
-            let old_ik = keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, &[], old_vals)?;
+            let old_ik = keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, &[], old.vals)?;
             let new_ik = keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, &[], new_vals)?;
             if !pk_changed && old_ik == new_ik {
                 unchanged_unique_oids.insert(ix.index_oid);
@@ -640,7 +657,7 @@ impl RdbEngine {
             ReservationMode::Exclusive,
             UniqueConflictPolicy::SerializationFailure,
         )?;
-        self.reserve_and_record_removed_fk_refs(dctx, old_vals, Some(new_vals), pending_fks)?;
+        self.reserve_and_record_removed_fk_refs(dctx, old.vals, Some(new_vals), pending_fks)?;
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &claimed_unique_keys,
@@ -654,11 +671,11 @@ impl RdbEngine {
             )));
         }
 
-        self.stage_index_entries(dctx, old_pk, old_vals, &unchanged_unique_oids, false)?;
+        self.stage_index_entries(dctx, old.pk, old.vals, &unchanged_unique_oids, false)?;
         self.tx_manager.stage_row(
             dctx.tx_id,
             new_row_key,
-            pk_changed.then_some(old_row_key),
+            pk_changed.then_some(old.key),
             dctx.tbl.schema_version,
             dctx.col_types,
             new_vals,

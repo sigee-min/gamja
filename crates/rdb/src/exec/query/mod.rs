@@ -310,9 +310,12 @@ impl RdbEngine {
             has_aggs,
             eval_order_by,
             session,
-            params,
-            &self.config.region,
-            outbox_collected,
+            &mut EvalContext {
+                session,
+                params,
+                region: &self.config.region,
+                outbox: outbox_collected,
+            },
         )?;
 
         // 4. ORDER BY, DISTINCT, OFFSET/LIMIT, and row locking over final surviving rows.

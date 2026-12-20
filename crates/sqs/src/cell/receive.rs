@@ -103,11 +103,13 @@ impl QueueRuntime {
             self,
             queue,
             req,
-            exact,
-            move_claim,
-            max,
-            vis_timeout,
-            record_attempt,
+            fresh::FreshReceivePlan {
+                exact,
+                move_claim,
+                max,
+                vis_timeout,
+                record_attempt,
+            },
         )?;
         if let Some(id) = attempt_id
             && !delivered.is_empty()

@@ -119,11 +119,13 @@ impl TableMergePort for TableEngine {
                     self.apply_put_delete_tx(
                         tx,
                         &prepared_schema,
-                        write_key,
-                        new_item,
-                        ReturnValues::None,
-                        None,
-                        Some(row_key),
+                        super::PutDeleteOp {
+                            key: write_key,
+                            new_item,
+                            return_values: ReturnValues::None,
+                            cond: None,
+                            row_key: Some(row_key),
+                        },
                     )?;
                     ApplyReport::Applied
                 };

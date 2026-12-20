@@ -434,12 +434,14 @@ pub(super) fn pop_exact_standard(
     let receipt_gen = stored.recovered_ready_gen();
     shard.insert_msg(
         stored.seq,
-        None,
-        MsgState::Inflight,
-        receipt_gen,
-        None,
-        stored.visible_at_ms,
-        move_claim,
+        super::super::MsgIndex {
+            group_id: None,
+            state: MsgState::Inflight,
+            receipt_gen,
+            visibility_timer_id: None,
+            visible_at_ms: stored.visible_at_ms,
+            move_claim,
+        },
     );
     vec![(stored.seq, receipt_gen, None)]
 }

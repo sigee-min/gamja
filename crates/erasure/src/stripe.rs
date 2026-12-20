@@ -134,31 +134,40 @@ pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
             shards,
             shard_len,
             workers,
-            || {
-                let mut part_shards = vec![Vec::new(); total_shards];
-                for &idx in read_indices.iter().chain(write_indices.iter()) {
-                    if part_shards[idx].is_empty() {
-                        part_shards[idx] = vec![0u8; FANOUT_CHUNK_BYTES];
+            StripeWindowOps {
+                make_scratch: || {
+                    let mut part_shards = vec![Vec::new(); total_shards];
+                    for &idx in read_indices.iter().chain(write_indices.iter()) {
+                        if part_shards[idx].is_empty() {
+                            part_shards[idx] = vec![0u8; FANOUT_CHUNK_BYTES];
+                        }
                     }
-                }
-                part_shards
-            },
-            |shards, part_shards, range| {
-                let len = range.len();
-                for &idx in read_indices {
-                    part_shards[idx][..len].copy_from_slice(&shards[idx].as_mut()[range.clone()]);
-                }
-            },
-            |shards, range| self.reconstruct_chunk_range(plan, shards, range),
-            move |part_shards, len| {
-                codec.reconstruct_chunk_range(&plan_owned, part_shards, 0..len);
-            },
-            |shards, part_shards, range| {
-                let len = range.len();
-                for &dst_idx in &write_indices {
-                    shards[dst_idx].as_mut()[range.clone()]
-                        .copy_from_slice(&part_shards[dst_idx][..len]);
-                }
+                    part_shards
+                },
+                gather: |shards: &mut &mut [S],
+                         part_shards: &mut Vec<Vec<u8>>,
+                         range: Range<usize>| {
+                    let len = range.len();
+                    for &idx in read_indices {
+                        part_shards[idx][..len]
+                            .copy_from_slice(&shards[idx].as_mut()[range.clone()]);
+                    }
+                },
+                run_local: |shards: &mut &mut [S], range: Range<usize>| {
+                    self.reconstruct_chunk_range(plan, shards, range)
+                },
+                run_remote: move |part_shards: &mut Vec<Vec<u8>>, len| {
+                    codec.reconstruct_chunk_range(&plan_owned, part_shards, 0..len);
+                },
+                scatter: |shards: &mut &mut [S],
+                          part_shards: &Vec<Vec<u8>>,
+                          range: Range<usize>| {
+                    let len = range.len();
+                    for &dst_idx in &write_indices {
+                        shards[dst_idx].as_mut()[range.clone()]
+                            .copy_from_slice(&part_shards[dst_idx][..len]);
+                    }
+                },
             },
         )
     }
@@ -180,6 +189,14 @@ fn alloc_chunk_buffers(count: usize) -> Vec<Vec<u8>> {
     (0..count).map(|_| vec![0u8; FANOUT_CHUNK_BYTES]).collect()
 }
 
+struct StripeWindowOps<FM, FG, FL, FR, FS> {
+    make_scratch: FM,
+    gather: FG,
+    run_local: FL,
+    run_remote: FR,
+    scatter: FS,
+}
+
 /// Runs a stripe pass across `0..shard_len` in bounded windows of
 /// `workers * FANOUT_CHUNK_BYTES`, executing the first chunk of each window inline on
 /// the caller's slices without copying and fanning the remaining chunks across
@@ -189,11 +206,7 @@ fn run_stripe_windows<State, Scratch, FM, FG, FL, FR, FS>(
     mut state: State,
     shard_len: usize,
     workers: usize,
-    make_scratch: FM,
-    mut gather: FG,
-    mut run_local: FL,
-    run_remote: FR,
-    mut scatter: FS,
+    mut ops: StripeWindowOps<FM, FG, FL, FR, FS>,
 ) -> Result<()>
 where
     Scratch: Send + 'static,
@@ -208,13 +221,14 @@ where
     }
     let workers = workers.min(MAX_STRIPE_WORKERS);
     if workers <= 1 {
-        run_local(&mut state, 0..shard_len);
+        (ops.run_local)(&mut state, 0..shard_len);
         return Ok(());
     }
 
     let remote_workers = workers - 1;
-    let mut scratch_pool: Vec<Scratch> = (0..remote_workers).map(|_| make_scratch()).collect();
-    let run_remote = Arc::new(run_remote);
+    let mut scratch_pool: Vec<Scratch> =
+        (0..remote_workers).map(|_| (ops.make_scratch)()).collect();
+    let run_remote = Arc::new(ops.run_remote);
     let pool = global_fanout_pool();
     let window_bytes = workers * FANOUT_CHUNK_BYTES;
 
@@ -222,7 +236,7 @@ where
         let window_end = (window_start + window_bytes).min(shard_len);
         let window_len = window_end - window_start;
         if window_len <= FANOUT_CHUNK_BYTES {
-            run_local(&mut state, window_start..window_end);
+            (ops.run_local)(&mut state, window_start..window_end);
             continue;
         }
 
@@ -236,14 +250,14 @@ where
             let start = window_start + (slot + 1) * FANOUT_CHUNK_BYTES;
             let end = (start + FANOUT_CHUNK_BYTES).min(window_end);
             let len = end - start;
-            gather(&mut state, &mut scratch, start..end);
+            (ops.gather)(&mut state, &mut scratch, start..end);
             remote_ranges[slot] = start..end;
             tasks.push((scratch, len));
         }
 
         let run_remote_window = Arc::clone(&run_remote);
         let ((), remote_res) = pool.join(
-            || run_local(&mut state, local_range),
+            || (ops.run_local)(&mut state, local_range),
             move || {
                 pool.map(tasks, move |(mut scratch, len)| {
                     run_remote_window(&mut scratch, len);
@@ -254,7 +268,7 @@ where
         let completed = remote_res?;
 
         for (range, scratch) in remote_ranges[..remote_count].iter().zip(completed) {
-            scatter(&mut state, &scratch, range.clone());
+            (ops.scatter)(&mut state, &scratch, range.clone());
             scratch_pool.push(scratch);
         }
     }
@@ -282,23 +296,33 @@ where
         (inputs, outputs),
         shard_len,
         workers,
-        || EncodeScratch {
-            inputs: alloc_chunk_buffers(input_count),
-            outputs: alloc_chunk_buffers(output_count),
-        },
-        |(inputs, _), scratch, range| {
-            let len = range.len();
-            for (dst_buf, src) in scratch.inputs.iter_mut().zip(inputs.iter()) {
-                dst_buf[..len].copy_from_slice(&src.as_ref()[range.clone()]);
-            }
-        },
-        |(inputs, outputs), range| run_local(range, inputs, outputs),
-        move |scratch, len| run_remote(&scratch.inputs, &mut scratch.outputs, len),
-        |(_, outputs), scratch, range| {
-            let len = range.len();
-            for (dst, src_buf) in outputs.iter_mut().zip(scratch.outputs.iter()) {
-                dst.as_mut()[range.clone()].copy_from_slice(&src_buf[..len]);
-            }
+        StripeWindowOps {
+            make_scratch: || EncodeScratch {
+                inputs: alloc_chunk_buffers(input_count),
+                outputs: alloc_chunk_buffers(output_count),
+            },
+            gather: |(inputs, _): &mut (&[D], &mut [P]),
+                     scratch: &mut EncodeScratch,
+                     range: Range<usize>| {
+                let len = range.len();
+                for (dst_buf, src) in scratch.inputs.iter_mut().zip(inputs.iter()) {
+                    dst_buf[..len].copy_from_slice(&src.as_ref()[range.clone()]);
+                }
+            },
+            run_local: |(inputs, outputs): &mut (&[D], &mut [P]), range: Range<usize>| {
+                run_local(range, inputs, outputs)
+            },
+            run_remote: move |scratch: &mut EncodeScratch, len| {
+                run_remote(&scratch.inputs, &mut scratch.outputs, len)
+            },
+            scatter: |(_, outputs): &mut (&[D], &mut [P]),
+                      scratch: &EncodeScratch,
+                      range: Range<usize>| {
+                let len = range.len();
+                for (dst, src_buf) in outputs.iter_mut().zip(scratch.outputs.iter()) {
+                    dst.as_mut()[range.clone()].copy_from_slice(&src_buf[..len]);
+                }
+            },
         },
     )
 }

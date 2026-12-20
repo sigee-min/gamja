@@ -537,12 +537,14 @@ impl RdbPort for RdbEngine {
                     let result = self
                         .exec_copy_in(
                             &stmt_session,
-                            schema,
-                            table,
-                            columns,
-                            format,
-                            delimiter,
-                            header,
+                            dml::CopyRequest {
+                                schema,
+                                table,
+                                columns,
+                                format,
+                                delimiter,
+                                header,
+                            },
                             payload,
                         )
                         .await;
@@ -574,12 +576,14 @@ impl RdbPort for RdbEngine {
                     let stmt_session = self.statement_session(session, false, true)?;
                     let result = self.exec_copy_out(
                         &stmt_session,
-                        schema,
-                        table,
-                        columns,
-                        format,
-                        delimiter,
-                        header,
+                        dml::CopyRequest {
+                            schema,
+                            table,
+                            columns,
+                            format,
+                            delimiter,
+                            header,
+                        },
                     );
                     self.abort_on_timeout(session.tx_id, result)
                 }

@@ -1,7 +1,7 @@
 //! Demand-paged bounded refill of SQS cell working sets from durable KV storage.
 
 use super::{
-    CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgState, NUM_CELLS, QueueRuntime,
+    CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
     codec::{MoveClaim, PayloadStorage},
     enqueue_ready_in_shard,
     store::{CellDurableStore, msg_key, queue_hash},
@@ -61,6 +61,14 @@ fn flush_cold_open_expired(
     }
 }
 
+pub(crate) struct RuntimeDeps {
+    pub(crate) wheel: Arc<Mutex<TimingWheel>>,
+    pub(crate) wheel_wake: Arc<Notify>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) max_resident_per_cell: usize,
+    pub(crate) max_receive_attempts: usize,
+}
+
 impl QueueRuntime {
     /// Streaming bounded-memory cold open: populates at most `max_resident_per_cell` non-inflight
     /// entries per cell shard and records `spill_cursor_seq` for demand-paged refill.
@@ -77,11 +85,13 @@ impl QueueRuntime {
             queue,
             durable,
             live,
-            wheel,
-            wheel_wake,
-            clock,
-            max_resident_per_cell,
-            super::DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE,
+            RuntimeDeps {
+                wheel,
+                wheel_wake,
+                clock,
+                max_resident_per_cell,
+                max_receive_attempts: super::DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE,
+            },
         )
     }
 
@@ -89,15 +99,11 @@ impl QueueRuntime {
         queue: &QueueRecord,
         durable: CellDurableStore,
         live: super::store::LiveGeneration,
-        wheel: Arc<Mutex<TimingWheel>>,
-        wheel_wake: Arc<Notify>,
-        clock: Arc<dyn Clock>,
-        max_resident_per_cell: usize,
-        max_receive_attempts: usize,
+        deps: RuntimeDeps,
     ) -> SqsResult<Self> {
-        let cap = max_resident_per_cell.max(1);
+        let cap = deps.max_resident_per_cell.max(1);
         let qhash = live.qhash;
-        let now = clock.now_ms();
+        let now = deps.clock.now_ms();
         let retention_ms = u64::from(queue.message_retention_period) * 1000;
 
         let cells: Vec<Mutex<CellShard>> = (0..NUM_CELLS)
@@ -153,7 +159,7 @@ impl QueueRuntime {
             let mut shard = cells[cell_idx].lock();
             if msg.is_active_inflight(now) {
                 let recovered_gen = msg.receipt_gen.max(1);
-                let tid = wheel.lock().schedule(
+                let tid = deps.wheel.lock().schedule(
                     msg.visible_at_ms,
                     spec(
                         msg.cell,
@@ -180,12 +186,14 @@ impl QueueRuntime {
                 }
                 shard.insert_msg(
                     msg.seq,
-                    msg.group_id,
-                    MsgState::Inflight,
-                    recovered_gen,
-                    Some(tid),
-                    msg.visible_at_ms,
-                    msg.move_claim,
+                    MsgIndex {
+                        group_id: msg.group_id,
+                        state: MsgState::Inflight,
+                        receipt_gen: recovered_gen,
+                        visibility_timer_id: Some(tid),
+                        visible_at_ms: msg.visible_at_ms,
+                        move_claim: msg.move_claim,
+                    },
                 );
                 inflight_cnt += 1;
             } else if shard.spill_cursor_seq.is_none() && shard.non_inflight_count() < cap {
@@ -204,7 +212,7 @@ impl QueueRuntime {
                     (MsgState::Ready, recovered_gen, None)
                 } else {
                     let recovered_gen = msg.receipt_gen.max(1);
-                    let tid = wheel.lock().schedule(
+                    let tid = deps.wheel.lock().schedule(
                         msg.visible_at_ms,
                         spec(msg.cell, msg.seq, recovered_gen, TimerKind::DelayPromote),
                     );
@@ -213,12 +221,14 @@ impl QueueRuntime {
                 };
                 shard.insert_msg(
                     msg.seq,
-                    msg.group_id,
-                    state,
-                    receipt_gen,
-                    vis_timer,
-                    msg.visible_at_ms,
-                    MoveClaim::None,
+                    MsgIndex {
+                        group_id: msg.group_id,
+                        state,
+                        receipt_gen,
+                        visibility_timer_id: vis_timer,
+                        visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
+                    },
                 );
             } else {
                 shard.spill_cursor_seq = Some(
@@ -252,7 +262,8 @@ impl QueueRuntime {
         for (cell_idx, cell_lock) in cells.iter().enumerate() {
             let mut shard = cell_lock.lock();
             if let Some(deadline) = shard.earliest_spilled_delay_ms {
-                let tid = wheel
+                let tid = deps
+                    .wheel
                     .lock()
                     .schedule(deadline, spec(cell_idx as u16, 0, 0, TimerKind::CellRefill));
                 shard.refill_timer_id = Some(tid);
@@ -260,7 +271,7 @@ impl QueueRuntime {
         }
 
         if inflight_cnt > 0 || delayed_cnt > 0 {
-            wheel_wake.notify_one();
+            deps.wheel_wake.notify_one();
         }
 
         Ok(Self {
@@ -271,16 +282,16 @@ impl QueueRuntime {
             live,
             durable,
             cells,
-            wheel,
-            wheel_wake,
-            clock,
+            wheel: deps.wheel,
+            wheel_wake: deps.wheel_wake,
+            clock: deps.clock,
             waiters: Arc::new(Notify::new()),
             max_resident_per_cell: cap,
             next_seq: AtomicU64::new(max_seq.max(max_fifo_seq).saturating_add(1)),
             writer_id: super::fifo_order::new_writer_id(&queue.pk, now),
             fifo_publish: super::msg_gate::MsgOpStripes::new(),
             attempt_gates: super::msg_gate::MsgOpStripes::new(),
-            receive_attempts: super::attempt::ReceiveAttemptTable::new(max_receive_attempts),
+            receive_attempts: super::attempt::ReceiveAttemptTable::new(deps.max_receive_attempts),
             msg_ops: super::msg_gate::MsgOpStripes::new(),
             rr_cell: AtomicUsize::new(0),
             ready_count: AtomicUsize::new(ready_cnt),
@@ -491,12 +502,14 @@ impl QueueRuntime {
                 enqueue_ready_in_shard(&mut shard, queue.fifo, msg.seq, msg.group_id.as_deref());
                 shard.insert_msg(
                     msg.seq,
-                    msg.group_id,
-                    MsgState::Ready,
-                    recovered_gen,
-                    None,
-                    msg.visible_at_ms,
-                    MoveClaim::None,
+                    MsgIndex {
+                        group_id: msg.group_id,
+                        state: MsgState::Ready,
+                        receipt_gen: recovered_gen,
+                        visibility_timer_id: None,
+                        visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
+                    },
                 );
                 loaded_ready += 1;
             }
@@ -519,12 +532,14 @@ impl QueueRuntime {
                 delay_timers_to_schedule.push((msg.seq, recovered_gen, msg.visible_at_ms));
                 shard.insert_msg(
                     msg.seq,
-                    msg.group_id,
-                    MsgState::Delayed,
-                    recovered_gen,
-                    None,
-                    msg.visible_at_ms,
-                    MoveClaim::None,
+                    MsgIndex {
+                        group_id: msg.group_id,
+                        state: MsgState::Delayed,
+                        receipt_gen: recovered_gen,
+                        visibility_timer_id: None,
+                        visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
+                    },
                 );
             }
 

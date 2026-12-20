@@ -20,23 +20,27 @@ fn format_spec(format: CopyFormat) -> &'static wire::FormatSpec {
     }
 }
 
+pub(in crate::exec) struct CopyRequest {
+    pub(in crate::exec) schema: Option<String>,
+    pub(in crate::exec) table: String,
+    pub(in crate::exec) columns: Option<Vec<String>>,
+    pub(in crate::exec) format: CopyFormat,
+    pub(in crate::exec) delimiter: char,
+    pub(in crate::exec) header: bool,
+}
+
 impl RdbEngine {
     pub(in crate::exec) async fn exec_copy_in(
         &self,
         session: &StatementSession<'_>,
-        schema: Option<String>,
-        table: String,
-        columns: Option<Vec<String>>,
-        format: CopyFormat,
-        delimiter: char,
-        header: bool,
+        req: CopyRequest,
         payload: &[u8],
     ) -> RdbResult<RdbQueryResult> {
         let text = std::str::from_utf8(payload)
             .map_err(|_| RdbError::invalid_text_rep("COPY payload must be valid UTF-8"))?;
         let mut rows = Vec::new();
-        let mut skip_header = header;
-        wire::decode_records(text, delimiter, format_spec(format), |fields| {
+        let mut skip_header = req.header;
+        wire::decode_records(text, req.delimiter, format_spec(req.format), |fields| {
             session.check_timeout()?;
             if skip_header {
                 skip_header = false;
@@ -51,9 +55,9 @@ impl RdbEngine {
             Ok(())
         })?;
         let insert = InsertStmt {
-            schema,
-            table,
-            columns,
+            schema: req.schema,
+            table: req.table,
+            columns: req.columns,
             rows,
             on_conflict: None,
             returning: Vec::new(),
@@ -68,15 +72,11 @@ impl RdbEngine {
     pub(in crate::exec) fn exec_copy_out(
         &self,
         session: &StatementSession<'_>,
-        schema: Option<String>,
-        table: String,
-        columns: Option<Vec<String>>,
-        format: CopyFormat,
-        delimiter: char,
-        header: bool,
+        req: CopyRequest,
     ) -> RdbResult<RdbCopyOutResp> {
-        let (db, tbl, _) = self.resolve_table_and_indexes(session, schema.as_deref(), &table)?;
-        let col_indices: Vec<usize> = match columns {
+        let (db, tbl, _) =
+            self.resolve_table_and_indexes(session, req.schema.as_deref(), &req.table)?;
+        let col_indices: Vec<usize> = match req.columns {
             Some(names) => {
                 super::resolve_unique_target_slots(&tbl, names.iter().map(String::as_str), "COPY")?
             }
@@ -85,12 +85,12 @@ impl RdbEngine {
         let mut out = Vec::new();
         let mut writer = wire::BoundedWriter::new(
             &mut out,
-            delimiter,
+            req.delimiter,
             self.config.max_copy_out_bytes,
-            format_spec(format),
+            format_spec(req.format),
         );
         let mut rows_exported = 0u64;
-        if header {
+        if req.header {
             writer.write_record(col_indices.iter().map(|&i| Some(&tbl.columns[i].name)))?;
         }
         self.visit_table_rows_stream(

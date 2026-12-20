@@ -96,6 +96,24 @@ fn validate_stack_id(stack_id: &str) -> Result<contracts::branch::BranchId> {
 mod frontier;
 pub use frontier::StackCutSample;
 
+pub(in crate::branch::catalog) struct StagedBranch<'a> {
+    pub(super) ops: Vec<OwnedKvOp>,
+    pub(super) req: &'a CreateBranchReq,
+    pub(super) parent_branch: Option<contracts::branch::BranchId>,
+    pub(super) base_generation: u64,
+    pub(super) base_timestamp_ms: u64,
+    pub(super) created_at_ms: u64,
+    pub(super) base_main_write_gen: u64,
+    pub(super) base_target_overlay_gen: u64,
+    pub(super) dataset: Option<DatasetId>,
+    pub(super) stack: Option<&'a str>,
+    pub(super) initialize_children: bool,
+    pub(super) record_fork_ts: bool,
+    pub(super) previous: Option<&'a BranchReservation>,
+    pub(super) hold: Option<&'a BranchReservation>,
+    pub(super) extra_guard: Option<KvGuard<'a>>,
+}
+
 impl BranchStore {
     /// Advance the durable shard fence epoch/phase for `stack_id` so any stale worker holding
     /// an earlier `lease_epoch` (or attempting creation during compensation/deletion) is rejected
@@ -250,21 +268,23 @@ impl BranchStore {
         drop(snap);
         let anchor_bytes = anchor.encode();
         self.pin_cache.note_pin_created();
-        match self.commit_staged_branch(
-            Vec::with_capacity(6),
+        match self.commit_staged_branch(StagedBranch {
+            ops: Vec::with_capacity(6),
             req,
-            None,
-            (anchor.base_generation, anchor.base_timestamp_ms, now_ms),
-            (base_main_write_gen, 0),
+            parent_branch: None,
+            base_generation: anchor.base_generation,
+            base_timestamp_ms: anchor.base_timestamp_ms,
+            created_at_ms: now_ms,
+            base_main_write_gen,
+            base_target_overlay_gen: 0,
             dataset,
-            Some(stack_id),
-            (initialize_children, latest),
-            (
-                previous.as_ref(),
-                hold,
-                Some(KvGuard::Equal(&anchor_key, &anchor_bytes)),
-            ),
-        ) {
+            stack: Some(stack_id),
+            initialize_children,
+            record_fork_ts: latest,
+            previous: previous.as_ref(),
+            hold,
+            extra_guard: Some(KvGuard::Equal(&anchor_key, &anchor_bytes)),
+        }) {
             Ok(branch_ref) => Ok(branch_ref),
             Err(err) => {
                 self.pin_cache.note_pin_deleted();

@@ -1,6 +1,6 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
-too-many-arguments-threshold = 10
+too-many-arguments-threshold = 7
 
 disallowed-types = [
   { path = "std::sync::mpsc::SyncSender", reason = "Use tokio::sync::mpsc in async paths to avoid blocking Tokio worker threads; annotate genuine sync-only bridges with #[allow(clippy::disallowed_types)]." },

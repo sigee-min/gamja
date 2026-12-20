@@ -13,7 +13,7 @@ use crate::{
     },
     sql::ast::{AggCall, AggFunc, Expr, OrderByItem, SelectItem, SelectStmt},
 };
-use contracts::rdb::{RdbColumnMeta, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
+use contracts::rdb::{RdbColumnMeta, RdbError, RdbResult, RdbValue};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
@@ -124,10 +124,10 @@ pub(super) fn eval_select_rows(
     has_aggs: bool,
     eval_order_by: bool,
     session: &StatementSession<'_>,
-    params: &[RdbValue],
-    region: &str,
-    outbox: &mut Vec<RdbOutboxMessage>,
+    ctx: &mut EvalContext<'_>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
+    let params = ctx.params;
+    let region = ctx.region;
     let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
     let group_keys: Vec<GroupExpr<'_>> = if has_aggs {
         stmt.group_by
@@ -172,12 +172,6 @@ pub(super) fn eval_select_rows(
             )
         })
         .transpose()?;
-    let mut ctx = EvalContext {
-        session,
-        params,
-        region,
-        outbox,
-    };
     let mut out_rows = Vec::with_capacity(if has_aggs { 0 } else { rel.rows.len() });
     let mut order_keys = order_scope.as_ref().map_or_else(
         || OrderKeys::Output(Vec::new()),
@@ -190,7 +184,7 @@ pub(super) fn eval_select_rows(
                 columns: &rel.columns,
                 values: row,
             };
-            let projected = projection.eval_row(&erow, &mut ctx)?;
+            let projected = projection.eval_row(&erow, ctx)?;
             if let Some(cols) = projection.inferred_columns(&projected) {
                 projection.columns = cols;
             }
@@ -221,7 +215,7 @@ pub(super) fn eval_select_rows(
             for ge in &group_keys {
                 key.push(match ge {
                     GroupExpr::Column(col_idx) => Cow::Borrowed(&row[*col_idx]),
-                    GroupExpr::Expr(expr) => Cow::Owned(eval_expr(expr, &erow, &mut ctx)?),
+                    GroupExpr::Expr(expr) => Cow::Owned(eval_expr(expr, &erow, ctx)?),
                 });
             }
             let hash = index.hash(key.iter().map(Cow::as_ref));
@@ -253,7 +247,7 @@ pub(super) fn eval_select_rows(
             eval_agg_expr(e, &group_erow, &rel.columns, group_rows, None, session, ctx)
         };
         if let Some(having) = &stmt.having
-            && as_bool(&eval_agg(having, &mut ctx)?)? != Some(true)
+            && as_bool(&eval_agg(having, ctx)?)? != Some(true)
         {
             continue;
         }
@@ -268,7 +262,7 @@ pub(super) fn eval_select_rows(
                         ))
                     })?
                 }
-                ProjectionValue::Expr { expr, .. } => eval_agg(expr, &mut ctx)?,
+                ProjectionValue::Expr { expr, .. } => eval_agg(expr, ctx)?,
             });
         }
         if let Some(cols) = projection.inferred_columns(&projected) {
