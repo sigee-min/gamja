@@ -649,6 +649,11 @@ impl ObjectCloning for MicroStoreObjectRouter {
         application_metadata: &[u8],
     ) -> Result<ObjectInfo> {
         let svc = self.resolve_for_write(source.dataset_id)?;
+        let cloner = svc
+            .cloning()
+            .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
+        let shard_domain = cloner.domain_id();
+        self.validate_domain(domain, shard_domain, "native clone domain differs")?;
         let native_finalizer = if let Some(enforcer) = &self.profile_enforcer
             && let Some((profile, _, transitioned_from)) =
                 enforcer.resolve_profile_for_write(source.dataset_id, application_metadata)?
@@ -682,11 +687,6 @@ impl ObjectCloning for MicroStoreObjectRouter {
         } else {
             None
         };
-        let cloner = svc
-            .cloning()
-            .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
-        let shard_domain = cloner.domain_id();
-        self.validate_domain(domain, shard_domain, "native clone domain differs")?;
         match native_finalizer {
             Some(finalizer) => object_meta::with_metadata_finalizer(finalizer, || {
                 cloner.clone_object(
@@ -725,6 +725,11 @@ impl ObjectCloning for MicroStoreObjectRouter {
             ));
         }
         let svc = self.resolve_for_write(dataset)?;
+        let cloner = svc
+            .cloning()
+            .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
+        let shard_domain = cloner.domain_id();
+        self.validate_domain(domain, shard_domain, "native compose domain differs")?;
         let native_finalizer = if let Some(enforcer) = &self.profile_enforcer
             && let Some((profile, _, transitioned_from)) =
                 enforcer.resolve_profile_for_write(dataset, application_metadata)?
@@ -761,11 +766,6 @@ impl ObjectCloning for MicroStoreObjectRouter {
         } else {
             None
         };
-        let cloner = svc
-            .cloning()
-            .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
-        let shard_domain = cloner.domain_id();
-        self.validate_domain(domain, shard_domain, "native compose domain differs")?;
         match native_finalizer {
             Some(finalizer) => object_meta::with_metadata_finalizer(finalizer, || {
                 cloner.compose_objects(
@@ -842,6 +842,8 @@ impl ObjectPublication for MicroStoreObjectRouter {
         let pub_svc = svc
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?;
+        let shard_domain = svc.cloning().map_or(shard.store_id(), |c| c.domain_id());
+        self.validate_domain(domain, shard_domain, "native compose domain differs")?;
         let native_finalizer = if let Some(enforcer) = &self.profile_enforcer
             && let Some((profile, _, transitioned_from)) = enforcer
                 .resolve_profile_for_write(request.dataset_id, &request.application_metadata)?
@@ -870,8 +872,6 @@ impl ObjectPublication for MicroStoreObjectRouter {
         } else {
             None
         };
-        let shard_domain = svc.cloning().map_or(shard.store_id(), |c| c.domain_id());
-        self.validate_domain(domain, shard_domain, "native compose domain differs")?;
         match native_finalizer {
             Some(finalizer) => object_meta::with_metadata_finalizer(finalizer, || {
                 pub_svc.put_composed_once(request, shard_domain, sources)
