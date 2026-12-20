@@ -1042,6 +1042,85 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
     let ee = e.execute_statement(&ro, bad, &[]).await.unwrap_err();
     assert_eq!((de.sqlstate(), ee.sqlstate()), ("42804", "42804"));
 
+    // #3676: Describe shares SELECT GROUP BY / HAVING / ORDER BY binding with Execute.
+    let sqs0 = fix.sqs.messages().len();
+    for (want, sqls) in [
+        ("42703", [
+            "SELECT COUNT(*) FROM good_t GROUP BY missing",
+            "SELECT COUNT(*) FROM good_t HAVING missing > 0",
+            "SELECT COUNT(*) FROM good_t ORDER BY missing",
+            "SELECT COUNT(*) FROM good_t ORDER BY missing + 1",
+            "SELECT id FROM good_t WHERE 1 = 0 ORDER BY missing_col",
+            "SELECT id FROM good_t GROUP BY id HAVING 1 = 0 ORDER BY missing_col",
+            "SELECT id FROM good_t GROUP BY id ORDER BY 1/0, missing_col",
+            "SELECT COUNT(*) FROM good_t WHERE FALSE GROUP BY id HAVING missing > 0",
+            "WITH a AS (WITH b AS (SELECT COUNT(*) FROM good_t GROUP BY missing) SELECT * FROM b) SELECT * FROM a",
+            "SELECT COUNT(*), aws_sqs.send_message('https://sqs.us-east-1.gamja.local/q', 'x') FROM good_t GROUP BY missing",
+        ].as_slice()),
+        ("42803", ["SELECT id, COUNT(*) FROM good_t", "SELECT COUNT(*) FROM good_t HAVING id > 0"].as_slice()),
+        ("42883", [
+            "SELECT SUM(COUNT(*)) FROM good_t",
+            "SELECT COUNT(*) FROM good_t WHERE FALSE GROUP BY id HAVING SUM(COUNT(*)) > 0",
+            "SELECT COUNT(*) FROM good_t WHERE FALSE ORDER BY SUM(COUNT(*))",
+        ].as_slice()),
+        ("42601", [
+            "SELECT COUNT(*) FROM good_t GROUP BY 99",
+            "SELECT COUNT(*) FROM good_t ORDER BY 99",
+            "SELECT COUNT(*) FROM good_t GROUP BY COUNT(*)",
+        ].as_slice()),
+    ] {
+        for &sql in sqls {
+            let de = e.describe_statement(&ro, sql, &[]).await.unwrap_err();
+            let ee = e.execute_statement(&ro, sql, &[]).await.unwrap_err();
+            assert_eq!((de.sqlstate(), ee.sqlstate()), (want, want), "{sql}");
+        }
+    }
+    for (sql, oids, ps, wt, wr) in [
+        (
+            "SELECT id AS k, COUNT(*) AS n FROM good_t GROUP BY 1 ORDER BY n DESC, k",
+            &[][..],
+            &[][..],
+            &[T::Int4, T::Int8][..],
+            vec![vec![V::Int4(1), V::Int8(1)]],
+        ),
+        (
+            "SELECT id AS k, COUNT(*) AS n FROM good_t WHERE id = $1 GROUP BY id HAVING COUNT(*) >= $2 ORDER BY 2, 1",
+            &[23, 20],
+            &[V::Int4(1), V::Int8(1)],
+            &[T::Int4, T::Int8],
+            vec![vec![V::Int4(1), V::Int8(1)]],
+        ),
+        (
+            "SELECT id AS k FROM good_t WHERE FALSE ORDER BY k",
+            &[],
+            &[],
+            &[T::Int4],
+            vec![],
+        ),
+        (
+            "WITH c AS (SELECT id FROM good_t) SELECT id + 1 AS k, COUNT(*) AS n FROM c GROUP BY id + 1 HAVING COUNT(*) = 1 ORDER BY (id + 1) * 2",
+            &[],
+            &[],
+            &[T::Int8, T::Int8],
+            vec![vec![V::Int8(2), V::Int8(1)]],
+        ),
+    ] {
+        let d = e.describe_statement(&ro, sql, oids).await.unwrap();
+        let r = e
+            .execute_statement_typed(&ro, sql, ps, oids, None)
+            .await
+            .unwrap();
+        let dt: Vec<_> = d.columns.iter().map(|c| c.col_type.clone()).collect();
+        let rt: Vec<_> = r.columns.iter().map(|c| c.col_type.clone()).collect();
+        let got: Vec<_> = r.rows.into_iter().map(|r| r.values).collect();
+        assert_eq!(
+            (d.param_oids.as_slice(), dt.as_slice(), rt.as_slice(), got),
+            (oids, wt, wt, wr),
+            "{sql}"
+        );
+    }
+    assert_eq!(fix.sqs.messages().len(), sqs0);
+
     // #3302/#3315: EXPLAIN validates lexical WITH scopes and joined relations in order.
     let e = &fix.engine;
     for sql in [

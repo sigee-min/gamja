@@ -27,6 +27,7 @@ use crate::{
     },
     sql::ast::{Expr, JoinKind, SelectStmt},
 };
+pub(super) use agg::bind_select;
 use agg::{KeyIndex, eval_select_rows, select_order_indices, stmt_has_agg};
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbOutboxMessage, RdbQueryResult,
