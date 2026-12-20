@@ -25,7 +25,7 @@ use crate::{
         eval_expr,
     },
     mvcc::RowLockMode,
-    sql::ast::{Expr, JoinKind, OrderByItem, SelectItem, SelectStmt, TableRef},
+    sql::ast::{CteDef, Expr, JoinKind, OrderByItem, SelectItem, SelectStmt, TableRef},
 };
 use agg::{KeyIndex, eval_grouped_select, eval_plain_select, sort_projected_rows, stmt_has_agg};
 use contracts::{
@@ -204,19 +204,8 @@ impl RdbEngine {
                 .exec_select_body(session, stmt, params, ctes, result_cap, outbox_collected)
                 .await;
         }
-        let mut names = Vec::with_capacity(stmt.ctes.len());
-        let mut seen = BTreeSet::new();
-        for cte in &stmt.ctes {
-            let key = cte.name.to_ascii_lowercase();
-            if !seen.insert(key.clone()) {
-                return Err(RdbError::new(
-                    RdbErrorCode::DuplicateAlias,
-                    format!("WITH query name \"{key}\" specified more than once"),
-                ));
-            }
-            names.push(key);
-        }
-        let mut saved = Vec::with_capacity(stmt.ctes.len());
+        let names = validate_cte_names(&stmt.ctes)?;
+        let mut saved = Vec::with_capacity(names.len());
         let res = async {
             for (cte, key) in stmt.ctes.iter().zip(names) {
                 let res = Box::pin(self.exec_select_with_ctes(
@@ -552,6 +541,55 @@ impl RdbEngine {
         Ok(result)
     }
 
+    /// Validates `ctes` duplicates and resolves each defining query's relations in
+    /// lexical order without materializing rows or evaluating expressions, leaving
+    /// the declared lowercased names in `scope` and returning entries to restore.
+    pub(crate) fn validate_cte_defs(
+        &self,
+        session: &RdbSessionContext,
+        ctes: &[CteDef],
+        scope: &mut BTreeSet<String>,
+    ) -> RdbResult<Vec<(String, bool)>> {
+        let names = validate_cte_names(ctes)?;
+        let mut saved = Vec::with_capacity(names.len());
+        let res = (|| {
+            for (cte, key) in ctes.iter().zip(names) {
+                let inner_saved = self.validate_cte_defs(session, &cte.query.ctes, scope)?;
+                let body_res: RdbResult<()> = (|| {
+                    self.catalog.ensure_bootstrap(&session.cluster)?;
+                    let db = self
+                        .catalog
+                        .require_database(&session.cluster, &session.database)?;
+                    for tref in cte
+                        .query
+                        .from
+                        .iter()
+                        .chain(cte.query.joins.iter().map(|j| &j.table))
+                    {
+                        self.resolve_table_ref(
+                            session,
+                            &db,
+                            tref,
+                            scope.contains(&tref.name.to_ascii_lowercase()),
+                        )?;
+                    }
+                    Ok(())
+                })();
+                restore_cte_names(scope, inner_saved);
+                body_res?;
+                saved.push((key.clone(), scope.insert(key)));
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => Ok(saved),
+            Err(err) => {
+                restore_cte_names(scope, saved);
+                Err(err)
+            }
+        }
+    }
+
     pub(crate) fn resolve_table_ref(
         &self,
         session: &RdbSessionContext,
@@ -560,6 +598,7 @@ impl RdbEngine {
         is_cte: bool,
     ) -> RdbResult<ResolvedRelation> {
         if tref.schema.is_none() && is_cte {
+            reject_relation_as_of(tref, "CTE")?;
             return Ok(ResolvedRelation::Cte);
         }
         if let Some(virt) = scan_virtual_table(
@@ -569,6 +608,7 @@ impl RdbEngine {
             tref.schema.as_deref(),
             &tref.name,
         )? {
+            reject_relation_as_of(tref, "virtual relation")?;
             return Ok(ResolvedRelation::Virtual(virt));
         }
         let s = tref.schema.as_deref().unwrap_or(&session.schema);
@@ -597,7 +637,6 @@ impl RdbEngine {
         let (tbl, indexes) = match resolved {
             ResolvedRelation::Cte => {
                 let cte = &sctx.ctes[&tref.name.to_ascii_lowercase()];
-                reject_relation_as_of(tref, "CTE")?;
                 return Ok(TableScanOutcome {
                     rel: MaterializedRelation {
                         columns: cte
@@ -616,7 +655,6 @@ impl RdbEngine {
                 });
             }
             ResolvedRelation::Virtual(virt) => {
-                reject_relation_as_of(tref, "virtual relation")?;
                 if sctx.stmt.lock_mode.is_some() {
                     return Err(RdbError::feature_not_supported(format!(
                         "FOR UPDATE/SHARE is not allowed with virtual relation \"{}\"",
@@ -927,6 +965,30 @@ fn cmp_order_keys(order_by: &[OrderByItem], ka: &[RdbValue], kb: &[RdbValue]) ->
         }
     }
     Ordering::Equal
+}
+
+fn restore_cte_names(scope: &mut BTreeSet<String>, saved: Vec<(String, bool)>) {
+    for (key, inserted) in saved.into_iter().rev() {
+        if inserted {
+            scope.remove(&key);
+        }
+    }
+}
+
+fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<Vec<String>> {
+    let mut names = Vec::with_capacity(ctes.len());
+    let mut seen = BTreeSet::new();
+    for cte in ctes {
+        let key = cte.name.to_ascii_lowercase();
+        if !seen.insert(key.clone()) {
+            return Err(RdbError::new(
+                RdbErrorCode::DuplicateAlias,
+                format!("WITH query name \"{key}\" specified more than once"),
+            ));
+        }
+        names.push(key);
+    }
+    Ok(names)
 }
 
 fn reject_relation_as_of(tref: &TableRef, kind: &str) -> RdbResult<()> {

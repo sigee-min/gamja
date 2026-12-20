@@ -14,7 +14,7 @@ use crate::{
     },
 };
 use contracts::rdb::{RdbResult, RdbSessionContext, RdbValue};
-use std::fmt::Write;
+use std::{collections::BTreeSet, fmt::Write};
 
 impl RdbEngine {
     pub(crate) fn explain_statement(
@@ -24,7 +24,7 @@ impl RdbEngine {
         params: &[RdbValue],
     ) -> RdbResult<String> {
         let (label, schema, table, alias, selection) = match inner {
-            Statement::Select(sel) if !sel.from.is_empty() => {
+            Statement::Select(sel) => {
                 return self.explain_select(session, sel, params);
             }
             Statement::Update(upd) => (
@@ -72,12 +72,17 @@ impl RdbEngine {
         sel: &SelectStmt,
         params: &[RdbValue],
     ) -> RdbResult<String> {
+        let mut scope = BTreeSet::new();
+        self.validate_cte_defs(session, &sel.ctes, &mut scope)?;
         self.catalog.ensure_bootstrap(&session.cluster)?;
         let db = self
             .catalog
             .require_database(&session.cluster, &session.database)?;
+        let Some(base_ref) = sel.from.first() else {
+            return Ok(format!("GamjaRdbPlan: Select({sel:?})"));
+        };
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let is_cte = |name: &str| sel.ctes.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+        let is_cte = |name: &str| scope.contains(&name.to_ascii_lowercase());
         let target = |name: &str, alias: Option<&str>| match alias {
             Some(a) if a != name => format!("{name} AS {a}"),
             _ => name.to_owned(),
@@ -96,7 +101,6 @@ impl RdbEngine {
             ),
         };
 
-        let base_ref = &sel.from[0];
         let base_rel = self.resolve_table_ref(session, &db, base_ref, is_cte(&base_ref.name))?;
         let base_alias = base_ref.alias.as_deref().unwrap_or(&base_ref.name);
         let base_access = match &base_rel {
