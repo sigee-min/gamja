@@ -26,15 +26,8 @@ impl Parser<'_> {
         let mut rows = Vec::new();
         loop {
             self.expect(&Token::LParen)?;
-            let mut vals = Vec::new();
-            loop {
-                vals.push(self.parse_expr()?);
-                if !self.consume_if(&Token::Comma) {
-                    break;
-                }
-            }
+            rows.push(self.parse_nonempty_expr_list()?);
             self.expect(&Token::RParen)?;
-            rows.push(vals);
             if !self.consume_if(&Token::Comma) {
                 break;
             }
@@ -42,13 +35,7 @@ impl Parser<'_> {
         let on_conflict = if self.consume_kw("ON") {
             self.expect_kw("CONFLICT")?;
             let target_columns = if self.peek() == &Token::LParen {
-                let cols = self.parse_ident_list_parens()?;
-                if cols.is_empty() {
-                    return Err(RdbError::syntax(
-                        "ON CONFLICT target column list cannot be empty",
-                    ));
-                }
-                cols
+                self.parse_nonempty_ident_list_parens()?
             } else {
                 Vec::new()
             };
@@ -181,16 +168,12 @@ impl Parser<'_> {
 
         let selection = self.parse_optional_where()?;
 
-        let mut group_by = Vec::new();
-        if self.consume_kw("GROUP") {
+        let group_by = if self.consume_kw("GROUP") {
             self.expect_kw("BY")?;
-            loop {
-                group_by.push(self.parse_expr()?);
-                if !self.consume_if(&Token::Comma) {
-                    break;
-                }
-            }
-        }
+            self.parse_nonempty_expr_list()?
+        } else {
+            Vec::new()
+        };
 
         let having = if self.consume_kw("HAVING") {
             Some(self.parse_expr()?)
@@ -275,6 +258,17 @@ impl Parser<'_> {
             offset,
             lock_mode,
         })
+    }
+
+    fn parse_nonempty_expr_list(&mut self) -> RdbResult<Vec<Expr>> {
+        let mut exprs = Vec::new();
+        loop {
+            exprs.push(self.parse_expr()?);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(exprs)
     }
 
     fn parse_set_assignments(&mut self) -> RdbResult<Vec<(String, Expr)>> {
