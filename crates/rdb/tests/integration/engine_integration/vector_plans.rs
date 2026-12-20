@@ -1143,8 +1143,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         storage::{
             branch_io::pin_time_travel_point,
             keys::{
-                encode_order_key, encode_target_order_key, index_entry_key, ordered_vector_f32,
-                table_row_key,
+                encode_legacy_order_key, encode_order_key, encode_target_order_key,
+                index_entry_key, ordered_vector_f32, table_row_key,
             },
         },
     };
@@ -1195,12 +1195,13 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         std::process::exit(99);
     }
 
-    // 1. Runtime writer unchanged; shared target leaf distinguishes -0.0 in vectors/arrays only.
-    assert_eq!(encode_order_key(&[v(-0.0)]), encode_order_key(&[v(0.0)]));
+    // 1. Runtime writer matches shared target leaf and distinguishes -0.0 in vectors/arrays only.
     let (neg_k, pos_k) = (
         encode_target_order_key(&[v(-0.0)]),
         encode_target_order_key(&[v(0.0)]),
     );
+    assert_eq!(encode_order_key(&[v(-0.0)]), neg_k);
+    assert_eq!(encode_legacy_order_key(&[v(-0.0)]), pos_k);
     assert!(neg_k < pos_k && ordered_vector_f32(-0.0) == 0x7fff_ffff_ffff_ffff);
     assert_eq!(ordered_vector_f32(0.0), 0x8000_0000_0000_0000);
     let nested = RdbValue::Array(vec![RdbValue::Array(vec![v(-0.0)])]);
@@ -1209,33 +1210,112 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             && !value_has_vector_neg_zero(&RdbValue::Float4(-0.0))
             && !value_has_vector_neg_zero(&RdbValue::Float8(-0.0))
     );
-    assert_ne!(
+    assert_eq!(
         encode_order_key(std::slice::from_ref(&nested)),
         encode_target_order_key(std::slice::from_ref(&nested))
     );
+    let rekey_legacy = |st: &volume::Store| {
+        let esc = |b: &[u8]| {
+            let mut o = Vec::with_capacity(b.len() + 8);
+            for &x in b {
+                o.push(x);
+                if x == 0 {
+                    o.push(0xff);
+                }
+            }
+            o
+        };
+        let rep = |src: &[u8], from: &[u8], to: &[u8]| -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            let (mut i, mut hit) = (0, false);
+            while i + from.len() <= src.len() {
+                if &src[i..i + from.len()] == from {
+                    out.extend_from_slice(to);
+                    i += from.len();
+                    hit = true;
+                } else {
+                    out.push(src[i]);
+                    i += 1;
+                }
+            }
+            hit.then(|| {
+                out.extend_from_slice(&src[i..]);
+                out
+            })
+        };
+        let (neg_e, pos_e) = (esc(&neg_k), esc(&pos_k));
+        let mut dels = Vec::new();
+        let mut puts = Vec::new();
+        for pfx in [
+            b"\x83rdb/r".as_slice(),
+            b"\x83rdb/i",
+            branch::keys::OVERLAY,
+            branch::keys::HIST,
+            branch::keys::OHIST,
+        ] {
+            let (from, to) = if pfx == branch::keys::HIST || pfx == branch::keys::OHIST {
+                (neg_e.as_slice(), pos_e.as_slice())
+            } else {
+                (neg_k.as_slice(), pos_k.as_slice())
+            };
+            for (k, val) in &st.scan_prefix(pfx, None, 128).unwrap().entries {
+                let nk = rep(k, from, to);
+                let nv = (pfx == b"\x83rdb/i")
+                    .then(|| rep(val, &neg_k, &pos_k))
+                    .flatten();
+                if nk.is_some() || nv.is_some() {
+                    if let Some(nk) = nk {
+                        dels.push(k.clone());
+                        puts.push((nk, nv.unwrap_or_else(|| val.clone())));
+                    } else if let Some(nv) = nv {
+                        puts.push((k.clone(), nv));
+                    }
+                }
+            }
+        }
+        let (neg_h, pos_h) = (
+            u64::from_le_bytes(blake3::hash(&neg_k).as_bytes()[..8].try_into().unwrap()),
+            u64::from_le_bytes(blake3::hash(&pos_k).as_bytes()[..8].try_into().unwrap()),
+        );
+        for (k, val) in &st
+            .scan_prefix(RDB_VECTOR_PREFIX, None, 128)
+            .unwrap()
+            .entries
+        {
+            let tag = k.get(RDB_VECTOR_PREFIX.len() + 8).copied();
+            if tag == Some(b'k') && val.len() >= 18 && &val[18..] == neg_k.as_slice() {
+                let mut nv = val.clone();
+                nv[18..].copy_from_slice(&pos_k);
+                puts.push((k.clone(), nv));
+            } else if tag == Some(b'p') {
+                let mut list = vector::spfresh::PostingList::decode(val).unwrap();
+                let mut rk = k.clone();
+                rk[RDB_VECTOR_PREFIX.len() + 8] = b'v';
+                list.restore_raw(st.get(&rk).unwrap().unwrap().to_vec())
+                    .unwrap();
+                let mut changed = false;
+                for ph in &mut list.slot_meta.pk_hashes {
+                    if *ph == neg_h {
+                        *ph = pos_h;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    puts.push((k.clone(), list.encode().unwrap()));
+                }
+            }
+        }
+        let mut ops: Vec<volume::KvOp<'_>> = dels.iter().map(|k| volume::KvOp::Delete(k)).collect();
+        ops.extend(puts.iter().map(|(k, v)| volume::KvOp::Put(k, v)));
+        if !ops.is_empty() {
+            st.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+                .unwrap();
+        }
+    };
 
-    // 2. Separate legacy fixtures (-0.0 and +0.0) where old uniqueness blocks coexistence.
+    // 2. Rich legacy fixture + acknowledged write replay before backup (both-persist vz is in constraints.rs).
     let s = RdbSessionContext::default();
     let big = "z".repeat(4200);
-    for (sign, dup) in [("-0.0", "0.0"), ("0.0", "-0.0")] {
-        let h = RdbHarness::new();
-        h.exec_all(
-            &s,
-            &[
-                "CREATE TABLE vp (v vector(1) PRIMARY KEY, tag TEXT)",
-                &format!("INSERT INTO vp VALUES ('[{sign}]', 'seed')"),
-            ],
-        )
-        .await;
-        assert_eq!(
-            h.err(&s, &format!("INSERT INTO vp VALUES ('[{dup}]', 'opp')"))
-                .await
-                .sqlstate(),
-            "23505"
-        );
-    }
-
-    // 3. Rich legacy fixture + acknowledged write replay before backup.
     let h = RdbHarness::new();
     h.exec_all(
         &s,
@@ -1295,6 +1375,7 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     // Replay acknowledged writes by reopening legacy store before capture/backup.
     h.exec(&s, "INSERT INTO vf VALUES (2, 1.25)").await;
     let h = h.reopen();
+    rekey_legacy(&h.store);
     assert!(
         h.store
             .get(&table_row_key(db, vp_oid, &neg_k))
@@ -1427,6 +1508,7 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     let c_src = ch._dir.path().join("rdb-test.img");
     let c_cat = CatalogPin::capture(ch.engine.catalog(), &s.cluster).unwrap();
     let c_slab = Arc::clone(&ch.slab);
+    rekey_legacy(&ch.store);
     drop(ch.engine);
     drop(ch.store);
     let c_src_dst = crash_fixture.path().join("src.img");
@@ -1728,54 +1810,157 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             .code,
         ExitCode::VerificationFailed
     );
-    let dst_store = open_store(&dst_path, 32 << 20, false);
-
-    // Reopen under RdbEngine: verify acknowledged replay row, TOAST bits, branch delete, AS OF.
-    let plat = new_platform_client(&dst_store, &slab);
-    let eng = RdbEngine::open(
-        Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&dst_store))),
+    // Unrebuilt store fails closed under target verification and blocks [0.0] with 23505 under the new writer.
+    let unrebuilt_path = _dir.path().join("unrebuilt.img");
+    fs::copy(&src_path, &unrebuilt_path).unwrap();
+    assert_eq!(
+        verify_store(&unrebuilt_path, &independent_cat, slab.as_ref(), 1024)
+            .unwrap_err()
+            .code,
+        ExitCode::MixedState
+    );
+    let u_store = open_store(&unrebuilt_path, 32 << 20, false);
+    let u_eng = RdbEngine::open(
+        Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&u_store))),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
-        plat,
+        new_platform_client(&u_store, &slab),
         None,
         rdb::RdbConfig::default(),
     );
     assert_eq!(
-        row_values(
-            eng.execute_statement(&s, "SELECT tag, note FROM vp", &[])
-                .await
-                .unwrap()
-        ),
-        vec![vec![t("neg_after"), t(&big)]]
-    );
-    assert_eq!(
-        row_values(
-            eng.execute_statement(&s, "SELECT id FROM vf ORDER BY id", &[])
-                .await
-                .unwrap()
-        ),
-        vec![vec![I4(1)], vec![I4(2)]]
-    );
-    assert!(
-        row_values(
-            eng.execute_statement(&b_s, "SELECT tag FROM vp", &[])
-                .await
-                .unwrap()
-        )
-        .is_empty()
-    );
-    assert_eq!(
-        row_values(
-            eng.execute_statement(
-                &s,
-                &format!("SELECT tag FROM vp AS OF SYSTEM TIME {snap_seq}"),
-                &[],
-            )
+        u_eng
+            .execute_statement(&s, "INSERT INTO vu VALUES (3, '[0.0]')", &[])
             .await
-            .unwrap()
-        ),
-        vec![vec![t("neg")]]
+            .unwrap_err()
+            .sqlstate(),
+        "23505"
     );
-    drop((eng, dst_store));
+    drop((u_eng, u_store));
+
+    // Reopen rebuilt store and an independently rebuilt backup copy under RdbEngine.
+    let restored_path = _dir.path().join("restored.img");
+    let r_cfg = RebuildConfig::new(
+        backup.clone(),
+        restored_path.clone(),
+        backup_inv.pin.clone(),
+    );
+    rebuild_store(&r_cfg, &independent_cat, slab.as_ref(), None).unwrap();
+    for (label, path) in [("rebuilt", &dst_path), ("restored", &restored_path)] {
+        let st = open_store(path, 32 << 20, false);
+        let eng = RdbEngine::open(
+            Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&st))),
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+            new_platform_client(&st, &slab),
+            None,
+            rdb::RdbConfig::default(),
+        );
+        assert_eq!(
+            row_values(
+                eng.execute_statement(&s, "SELECT tag, note FROM vp", &[])
+                    .await
+                    .unwrap()
+            ),
+            vec![vec![t("neg_after"), t(&big)]],
+            "{label}"
+        );
+        assert_eq!(
+            row_values(
+                eng.execute_statement(&s, "SELECT id FROM vf ORDER BY id", &[])
+                    .await
+                    .unwrap()
+            ),
+            vec![vec![I4(1)], vec![I4(2)]],
+            "{label}"
+        );
+        assert!(
+            row_values(
+                eng.execute_statement(&b_s, "SELECT tag FROM vp", &[])
+                    .await
+                    .unwrap()
+            )
+            .is_empty(),
+            "{label}"
+        );
+        assert_eq!(
+            row_values(
+                eng.execute_statement(
+                    &s,
+                    &format!("SELECT tag FROM vp AS OF SYSTEM TIME {snap_seq}"),
+                    &[],
+                )
+                .await
+                .unwrap()
+            ),
+            vec![vec![t("neg")]],
+            "{label}"
+        );
+        for sql in [
+            "INSERT INTO vu VALUES (3, '[0.0]')",
+            "INSERT INTO vp VALUES ('[0.0]', 'pos', 'p')",
+            "INSERT INTO fk_child VALUES (2, '[0.0]')",
+            "INSERT INTO vs VALUES ('[-0.0]', 'x') ON CONFLICT (v) DO UPDATE SET tag = 'upd2'",
+            "INSERT INTO vs VALUES ('[0.0]', 'pos')",
+        ] {
+            eng.execute_statement(&s, sql, &[])
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {sql}: {e:?}"));
+        }
+        for (sql, code) in [
+            ("INSERT INTO vu VALUES (4, '[-0.0]')", "23505"),
+            ("INSERT INTO vu VALUES (5, '[0.0]')", "23505"),
+            ("INSERT INTO fk_child VALUES (3, '[9.0]')", "23503"),
+        ] {
+            assert_eq!(
+                eng.execute_statement(&s, sql, &[])
+                    .await
+                    .unwrap_err()
+                    .sqlstate(),
+                code,
+                "{label}: {sql}"
+            );
+        }
+        eng.execute_statement(&s, "UPDATE vu SET v = '[1.5]' WHERE id = 3", &[])
+            .await
+            .unwrap();
+        eng.execute_statement(&s, "DELETE FROM vu WHERE id = 3", &[])
+            .await
+            .unwrap();
+        eng.execute_statement(&s, "INSERT INTO vu VALUES (3, '[0.0]')", &[])
+            .await
+            .unwrap();
+        drop((eng, st));
+        let st2 = open_store(path, 32 << 20, false);
+        let eng2 = RdbEngine::open(
+            Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&st2))),
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+            new_platform_client(&st2, &slab),
+            None,
+            rdb::RdbConfig::default(),
+        );
+        assert_eq!(
+            row_values(
+                eng2.execute_statement(
+                    &s,
+                    "SELECT id, v FROM vu WHERE v IS NOT NULL ORDER BY id",
+                    &[]
+                )
+                .await
+                .unwrap()
+            ),
+            vec![vec![I4(1), v(-0.0)], vec![I4(3), v(0.0)]],
+            "{label}"
+        );
+        assert_eq!(
+            row_values(
+                eng2.execute_statement(&s, "SELECT v, tag FROM vs ORDER BY v", &[])
+                    .await
+                    .unwrap()
+            ),
+            vec![vec![v(-0.0), t("upd2")], vec![v(0.0), t("pos")]],
+            "{label}"
+        );
+        drop((eng2, st2));
+    }
 
     // 10. Negative inventory matrix (mixed state, unknown prefix, ambiguous tombstone, orphan index, pending clone).
     let vc_oid = independent_cat
@@ -1887,7 +2072,7 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
             CatalogPin, ExitCode, InspectionMode, RebuildConfig, inventory_image, rebuild_store,
             rebuild_to_port,
         },
-        storage::keys::{encode_target_order_key, table_row_key},
+        storage::keys::{encode_legacy_order_key, encode_target_order_key, table_row_key},
     };
     use std::sync::Arc;
     use table::engine::TableEngine;
@@ -2077,6 +2262,81 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         .unwrap()
         .table_oid;
     let cat_pin = CatalogPin::capture(eng.catalog(), &s.cluster).unwrap();
+    let neg_k = encode_target_order_key(&[RdbValue::Vector(vec![-0.0])]);
+    let pos_k = encode_legacy_order_key(&[RdbValue::Vector(vec![-0.0])]);
+    {
+        let esc = |b: &[u8]| {
+            let mut o = Vec::with_capacity(b.len() + 8);
+            for &x in b {
+                o.push(x);
+                if x == 0 {
+                    o.push(0xff);
+                }
+            }
+            o
+        };
+        let (neg_e, pos_e) = (esc(&neg_k), esc(&pos_k));
+        let mut dels = Vec::new();
+        let mut puts = Vec::new();
+        let mut owners = Vec::new();
+        for pfx in [
+            b"\x83rdb/r".as_slice(),
+            branch::keys::OVERLAY,
+            branch::keys::HIST,
+            branch::keys::OHIST,
+        ] {
+            let (from, to) = if pfx == branch::keys::HIST || pfx == branch::keys::OHIST {
+                (neg_e.as_slice(), pos_e.as_slice())
+            } else {
+                (neg_k.as_slice(), pos_k.as_slice())
+            };
+            for (k, val) in &s0_store.scan_prefix(pfx, None, 128).unwrap().entries {
+                if let Some(i) = k.windows(from.len()).position(|w| w == from) {
+                    let mut nk = k[..i].to_vec();
+                    nk.extend_from_slice(to);
+                    nk.extend_from_slice(&k[i + from.len()..]);
+                    let (old_o, new_o) = (
+                        model::ChunkId::from_bytes(k).0,
+                        model::ChunkId::from_bytes(&nk).0,
+                    );
+                    owners.push((old_o, new_o));
+                    let mut nv = val.clone();
+                    if let Some(j) = nv.windows(32).position(|w| w == old_o) {
+                        nv[j..j + 32].copy_from_slice(&new_o);
+                        let m = nv
+                            .windows(6)
+                            .position(|w| w == rdb::storage::tuple::RDB_TUPLE_MAGIC)
+                            .unwrap();
+                        let split = nv.len() - 32;
+                        let digest = *blake3::hash(&nv[m..split]).as_bytes();
+                        nv[split..].copy_from_slice(&digest);
+                    }
+                    dels.push(k.clone());
+                    puts.push((nk, nv));
+                }
+            }
+        }
+        for (k, val) in &s0_store
+            .scan_prefix(contracts::slab::acquisition::PREFIX, None, 128)
+            .unwrap()
+            .entries
+        {
+            let mut rec = contracts::slab::acquisition::Receipt::decode(k, val).unwrap();
+            if let Some(&(_, new_o)) = owners.iter().find(|&&(o, _)| o == rec.0.owner.0) {
+                rec.0.owner = model::ChunkId(new_o);
+                dels.push(k.clone());
+                puts.push((
+                    contracts::slab::acquisition::key(rec.0),
+                    rec.encode().unwrap(),
+                ));
+            }
+        }
+        let mut ops: Vec<volume::KvOp<'_>> = dels.iter().map(|k| volume::KvOp::Delete(k)).collect();
+        ops.extend(puts.iter().map(|(k, v)| volume::KvOp::Put(k, v)));
+        s0_store
+            .commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+            .unwrap();
+    }
     drop((eng, tbl, s0_dur, s0_store, _src0_pump, src0));
 
     let inv = inventory_image(
@@ -2194,7 +2454,6 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         dst_store.get(&dst_owner_k).unwrap().as_deref(),
         Some(b"dst".as_slice())
     );
-    let neg_k = encode_target_order_key(&[RdbValue::Vector(vec![-0.0])]);
     assert!(
         dst_store
             .get(&table_row_key(db, bt_oid, &neg_k))

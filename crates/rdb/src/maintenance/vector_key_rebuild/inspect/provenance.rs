@@ -9,7 +9,7 @@ use super::{
 use crate::{
     expr::prepare_missing_defaults,
     storage::{
-        keys::{encode_order_key, encode_target_order_key},
+        keys::{encode_legacy_order_key, encode_target_order_key},
         tuple::{collect_toast_ptrs_raw, decode_tuple, toast},
     },
 };
@@ -339,7 +339,7 @@ pub(super) fn hydrate_and_plan_rows(
                         .map(|&i| values[i].clone())
                         .collect();
                     (
-                        encode_order_key(&pk_vals),
+                        encode_legacy_order_key(&pk_vals),
                         encode_target_order_key(&pk_vals),
                     )
                 };
