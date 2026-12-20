@@ -1391,11 +1391,46 @@ def _to_openapi_v3(node):
             assert len(non_null) == 1 and "null" in v, f"unsupported union type: {v}"
             out["type"] = non_null[0]
             out["nullable"] = True
+        elif k == "additionalProperties" and "properties" in node:
+            assert v is False, f"additionalProperties cannot coexist with properties: {v!r}"
+        elif k == "uniqueItems":
+            if v:
+                items = node.get("items")
+                assert node.get("type") == "array" and isinstance(items, dict) and items.get("type") in (
+                    "string", "integer", "number", "boolean"
+                ), f"uniqueItems=true requires scalar array items for K8s set semantics: {node!r}"
+                out["x-kubernetes-list-type"] = "set"
         else:
             out[k] = _to_openapi_v3(v)
     if out.get("type") == "object" and "properties" not in out and "additionalProperties" not in out:
         out["x-kubernetes-preserve-unknown-fields"] = True
     return out
+
+
+def _check_k8s_crd_schema(node, path="openAPIV3Schema", unknown_paths=None):
+    """Reject K8s apiextensions/v1 openAPIV3Schema constructs forbidden by the API server."""
+    if unknown_paths is None:
+        unknown_paths = set()
+    assert not ("properties" in node and "additionalProperties" in node), (
+        f"{path}: properties and additionalProperties are mutually exclusive"
+    )
+    assert node.get("uniqueItems") is not True, f"{path}: uniqueItems=true is forbidden"
+    if node.get("x-kubernetes-preserve-unknown-fields"):
+        unknown_paths.add(path)
+    if node.get("x-kubernetes-list-type") == "set":
+        items = node.get("items")
+        assert node.get("type") == "array" and isinstance(items, dict) and items.get("type") in (
+            "string", "integer", "number", "boolean"
+        ), f"{path}: x-kubernetes-list-type=set requires scalar array items"
+    for prop, child in node.get("properties", {}).items():
+        _check_k8s_crd_schema(child, f"{path}.properties[{prop}]", unknown_paths)
+    for kw in ("additionalProperties", "items", "not"):
+        if isinstance(node.get(kw), dict):
+            _check_k8s_crd_schema(node[kw], f"{path}.{kw}", unknown_paths)
+    for kw in ("allOf", "anyOf", "oneOf"):
+        for i, child in enumerate(node.get(kw, ())):
+            _check_k8s_crd_schema(child, f"{path}.{kw}[{i}]", unknown_paths)
+    return unknown_paths
 
 
 def generate_storage_topology_crd() -> dict:
@@ -1493,7 +1528,7 @@ def _make_hetero_topology(node_ids=("node-a", "node-b", "node-c", "node-d")) -> 
                     "devicePath": f"/dev/gamja{e}",
                     "mediaClass": "hdd",
                     "diskClass": "archive-hdd",
-                    "backingDevices": [f"phys-{nid}-{e}"],
+                    "backingDevices": [f"phys-{nid}-{e}", f"phys-{nid}-{e}b"] if e == 2 else [f"phys-{nid}-{e}"],
                     "labels": {"idx": str(e)},
                 }
             disks["spare-1"] = {
@@ -1534,10 +1569,24 @@ def _agent_docs(docs):
 
 
 def check_storage_topology(bin_dir: Path, binaries: tuple[str, ...]) -> int:
-    # 1. Single-schema-source parity between values.schema.json and crds/gamjastoragetopologies.yaml.
+    # 1. Independent K8s CRD schema checks and single-schema-source parity.
     crd_path = HELM_CHART / "crds" / "gamjastoragetopologies.yaml"
-    expected_crd = generate_storage_topology_crd()
     actual_crd, = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=crd_path.read_text()).stdout)
+    actual_schema = actual_crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+    sched_path = "openAPIV3Schema.properties[spec].properties[nodes].additionalProperties.properties[scheduling]"
+    assert _check_k8s_crd_schema(actual_schema) == {
+        f"{sched_path}.properties[affinity]",
+        f"{sched_path}.properties[tolerations].items",
+    }
+    crd_nodes = actual_schema["properties"]["spec"]["properties"]["nodes"]["additionalProperties"]
+    crd_disk = crd_nodes["properties"]["disks"]["additionalProperties"]
+    assert crd_disk["properties"]["backingDevices"]["x-kubernetes-list-type"] == "set"
+    assert isinstance(crd_nodes["properties"]["scheduling"]["properties"]["nodeSelector"]["additionalProperties"], dict)
+    assert isinstance(crd_disk["properties"]["labels"]["additionalProperties"], dict)
+    raw_topo = json.loads((HELM_CHART / "values.schema.json").read_text())["definitions"]["storageTopology"]
+    raw_disk = raw_topo["properties"]["nodes"]["additionalProperties"]["properties"]["disks"]["additionalProperties"]
+    assert raw_topo["additionalProperties"] is False and raw_disk["properties"]["backingDevices"]["uniqueItems"] is True
+    expected_crd = generate_storage_topology_crd()
     assert actual_crd == expected_crd, "crds/gamjastoragetopologies.yaml drifted from values.schema.json"
 
     # 2. Homogeneous renders: 1, 3, 4, 5, 7 and generated larger N=15.
@@ -1589,7 +1638,7 @@ def check_storage_topology(bin_dir: Path, binaries: tuple[str, ...]) -> int:
             assert [d["disk_id"] for d in cfg["storage"]["microstore_disks"]] == ["primary", "extra-1", "extra-2"]
             assert cfg["storage"]["microstore_disks"][1]["disk_class"] == "archive-hdd"
             assert cfg["storage"]["microstore_disks"][1]["backing_devices"] == ["phys-node-d-1"]
-            assert cfg["storage"]["microstore_disks"][2]["backing_devices"] == ["phys-node-d-2"]
+            assert cfg["storage"]["microstore_disks"][2]["backing_devices"] == ["phys-node-d-2", "phys-node-d-2b"]
             assert cfg["storage"]["microstore_disks"][1]["labels"] == {"idx": "1"}
         else:
             assert "claim-node-d-spare-1" not in vol_claims
