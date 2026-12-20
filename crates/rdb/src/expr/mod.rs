@@ -14,8 +14,8 @@ pub(crate) use immutable::validate_immutable_expr;
 use jsonb::eval_jsonb_arrow;
 pub use operators::as_bool;
 use operators::{
-    eval_logic, eval_numeric_unary, eval_row_comparison, eval_scalar_binary, eval_unary,
-    undefined_function,
+    NumericUnaryOp, eval_logic, eval_numeric_unary, eval_row_comparison, eval_scalar_binary,
+    eval_unary, undefined_function,
 };
 use std::cmp::Ordering;
 
@@ -478,7 +478,7 @@ impl Evaluator<'_, '_, '_, '_> {
                 if args.len() != 1 {
                     return Err(RdbError::syntax("abs requires 1 argument"));
                 }
-                eval_numeric_unary(self.eval(&args[0])?, true)
+                eval_numeric_unary(self.eval(&args[0])?, NumericUnaryOp::Abs)
             }
             _ => Err(undefined_function(name)),
         }
@@ -548,7 +548,10 @@ mod tests {
     #[test]
     fn length_and_octet_length_semantics() {
         let session = RdbSessionContext::default();
-        let params = [RdbValue::Bytea(vec![0x00, 0x7f, 0xff])];
+        let params = [
+            RdbValue::Bytea(vec![0x00, 0x7f, 0xff]),
+            RdbValue::Text("x".into()),
+        ];
         let mut outbox = Vec::new();
         let mut ctx = EvalContext {
             session: &session,
@@ -611,6 +614,11 @@ mod tests {
                 "CASE WHEN 1 THEN 7 ELSE aws_sqs.send_message('q','b') END",
                 "42804",
             ),
+            ("+TRUE", "42804"),
+            ("+$2", "42804"),
+            ("-$2", "42804"),
+            ("-(CAST('-9223372036854775808' AS int8))", "22P02"),
+            ("abs(CAST('-9223372036854775808' AS int8))", "22P02"),
         ] {
             let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
             assert_eq!(
@@ -620,6 +628,14 @@ mod tests {
             );
         }
         assert!(ctx.outbox.is_empty());
+        assert_eq!(
+            crate::sql::parse_expr_str("+aws_sqs.send_message('q','b')")
+                .and_then(|e| eval_expr(&e, &row, &mut ctx))
+                .unwrap_err()
+                .sqlstate(),
+            "42804"
+        );
+        assert_eq!(ctx.outbox.drain(..).count(), 1);
         for (sql, want) in [
             ("CASE WHEN NULL THEN 1 WHEN TRUE THEN 2 ELSE 3 END", 2),
             ("CASE 1 WHEN 1 THEN 7 END", 7),
@@ -718,6 +734,21 @@ mod tests {
             let expr = crate::sql::parse_expr_str(sql).unwrap();
             let got = eval_expr(&expr, &row, &mut ctx).unwrap();
             assert_eq!(got, want.map_or(RdbValue::Null, RdbValue::Bool), "{sql}");
+        }
+        for (sql, want) in [
+            ("+CAST(7 AS int4)", RdbValue::Int4(7)),
+            ("+1.5", RdbValue::Float8(1.5)),
+            (
+                "+CAST('12.50' AS numeric)",
+                RdbValue::Numeric("12.50".into()),
+            ),
+            ("+CAST('-0.0' AS float8)", RdbValue::Float8(-0.0)),
+            ("+NULL", RdbValue::Null),
+            ("-CAST('-0.0' AS float8)", RdbValue::Float8(0.0)),
+            ("abs(CAST('-0.0' AS float8))", RdbValue::Float8(0.0)),
+        ] {
+            let expr = crate::sql::parse_expr_str(sql).unwrap();
+            assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
         }
     }
 }
