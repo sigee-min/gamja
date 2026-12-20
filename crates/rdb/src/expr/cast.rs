@@ -396,6 +396,95 @@ fn compare_exact_numeric(a: &RdbValue, b: &RdbValue) -> Option<Ordering> {
     }
 }
 
+fn next_array_leaf<'a>(
+    cur: &mut std::slice::Iter<'a, RdbValue>,
+    stack: &mut Vec<std::slice::Iter<'a, RdbValue>>,
+) -> Option<&'a RdbValue> {
+    loop {
+        match cur.next() {
+            Some(RdbValue::Array(inner)) => {
+                stack.push(std::mem::replace(cur, inner.iter()));
+            }
+            Some(leaf) => return Some(leaf),
+            None => *cur = stack.pop()?,
+        }
+    }
+}
+
+fn array_depth(root: &[RdbValue]) -> usize {
+    let mut max_depth = 1;
+    let mut stack = vec![(root, 1usize)];
+    while let Some((elems, depth)) = stack.pop() {
+        max_depth = max_depth.max(depth);
+        for elem in elems {
+            if let RdbValue::Array(inner) = elem {
+                stack.push((inner, depth + 1));
+            }
+        }
+    }
+    max_depth
+}
+
+fn compare_array_shape(a: &[RdbValue], b: &[RdbValue]) -> Ordering {
+    let mut stack = vec![(Some(a), Some(b))];
+    while let Some((x, y)) = stack.pop() {
+        match (x, y) {
+            (Some(xs), Some(ys)) => {
+                let ord = xs.len().cmp(&ys.len());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                for (ex, ey) in xs.iter().zip(ys.iter()).rev() {
+                    let ox = match ex {
+                        RdbValue::Array(inner) => Some(inner.as_slice()),
+                        _ => None,
+                    };
+                    let oy = match ey {
+                        RdbValue::Array(inner) => Some(inner.as_slice()),
+                        _ => None,
+                    };
+                    if ox.is_some() || oy.is_some() {
+                        stack.push((ox, oy));
+                    }
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => {}
+        }
+    }
+    Ordering::Equal
+}
+
+fn compare_arrays(a: &[RdbValue], b: &[RdbValue]) -> Ordering {
+    let (mut ca, mut cb) = (a.iter(), b.iter());
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+    loop {
+        match (
+            next_array_leaf(&mut ca, &mut sa),
+            next_array_leaf(&mut cb, &mut sb),
+        ) {
+            (Some(la), Some(lb)) => {
+                let ord = compare_values(la, lb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (None, None) => break,
+        }
+    }
+    if a.iter().all(|v| !matches!(v, RdbValue::Array(_)))
+        && b.iter().all(|v| !matches!(v, RdbValue::Array(_)))
+    {
+        return Ordering::Equal;
+    }
+    array_depth(a)
+        .cmp(&array_depth(b))
+        .then_with(|| compare_array_shape(a, b))
+}
+
 /// Compare two SQL values (treating numeric types uniformly; NULL sorts last by default).
 pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
     match (a, b) {
@@ -424,6 +513,7 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
             RdbValue::Timestamp(x) | RdbValue::Timestamptz(x),
             RdbValue::Timestamp(y) | RdbValue::Timestamptz(y),
         ) => x.cmp(y),
+        (RdbValue::Array(x), RdbValue::Array(y)) => compare_arrays(x, y),
         _ => a
             .to_pg_text()
             .unwrap_or_default()
