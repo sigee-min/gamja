@@ -343,7 +343,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     // 3d. Bind preflight validates format counts, codes (0|1), and NULL (-1) before reservation.
     {
         use gamja_gateway::rdb::pgwire::codec::{
-            FrontendMessage::{Bind, Sync},
+            FrontendMessage::{Bind, Execute, Sync},
             PgFrameReader as R,
         };
         use gateway_kit::http::BodyByteBudget as B;
@@ -410,17 +410,43 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         let e = r.read_message(&mut &okf[..]).await.unwrap_err();
         assert_eq!((e.sqlstate(), drop(r), tb.in_use()), ("53200", (), 0));
         let mut r = R::new(65536, Duration::from_secs(1), bdg.clone());
-        let ok_sync = [okf.as_slice(), &fr(b'S', &[])].concat();
+        let ok_sync = [okf.as_slice(), &fr(b'E', b"a\0\0\0\0\0"), &fr(b'S', &[])].concat();
         let mut cur = &ok_sync[..];
         let f = r.read_message(&mut cur).await.unwrap().unwrap();
         assert!(
             f.leased_bytes() > 0
                 && matches!(&f.message, Bind { params, result_formats, .. } if *params == [None, Some(vec![])] && *result_formats == [0, 1])
         );
+        let ex = r.read_message(&mut cur).await.unwrap().unwrap();
         let s = r.read_message(&mut cur).await.unwrap().unwrap();
+        assert!(matches!(&ex.message, Execute { portal, max_rows: 0 } if portal == "a"));
         assert!(matches!(s.message, Sync));
-        drop((f, s, r));
+        drop((f, ex, s, r));
         assert_eq!(bdg.in_use(), 0);
+        let mut tr = vec![];
+        for (t, b) in [
+            (b'Q', b"SELECT 1\0x".as_slice()),
+            (b'P', b"p\0SELECT 1\0\0\0\0"),
+            (b'D', b"Sa\0\0"),
+            (b'E', b"a\0\0\0\0\0\0"),
+            (b'C', b"Sa\0\0"),
+            (b'H', b"\0"),
+            (b'S', b"\0"),
+            (b'c', b"\0"),
+            (b'f', b"x\0\0"),
+            (b'X', b"\0"),
+        ] {
+            let cap = b.len() * (1 + usize::from(matches!(t, b'Q' | b'f')));
+            let (bg, rd) = (Arc::new(B::new(cap)), fr(t, b));
+            let mut r = R::new(65536, Duration::from_secs(1), bg.clone());
+            let st = r
+                .read_message(&mut &rd[..])
+                .await
+                .err()
+                .map_or("ok", |e| e.sqlstate());
+            tr.push((st, drop(r), bg.in_use()));
+        }
+        assert_eq!(tr, [("42601", (), 0); 10]);
         let (n, em, o1, s1, s2): (Option<&[u8]>, _, _, _, _) = (
             None,
             Some(&b""[..]),

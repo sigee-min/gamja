@@ -236,36 +236,54 @@ pub(super) fn parse_frontend_message_with_budget<G, F>(
 where
     F: FnOnce(usize) -> RdbResult<G>,
 {
+    if matches!(tag, b'p' | b'd') {
+        let guard = reserve(body.len())?;
+        let msg = if tag == b'p' {
+            FrontendMessage::Password(body.to_vec())
+        } else {
+            FrontendMessage::CopyData(body.to_vec())
+        };
+        return Ok((msg, guard));
+    }
+    let reserve_exact = |end: usize, heap_bytes: usize| {
+        if end != body.len() {
+            return Err(RdbError::syntax("trailing bytes in PostgreSQL message"));
+        }
+        reserve(heap_bytes)
+    };
     match tag {
-        b'p' => {
-            let guard = reserve(body.len())?;
-            Ok((FrontendMessage::Password(body.to_vec()), guard))
+        b'Q' | b'f' => {
+            let (text, pos) = read_cstr_slice(body, 0)?;
+            let guard = reserve_exact(pos, text.len())?;
+            let text = text.to_owned();
+            let msg = if tag == b'Q' {
+                FrontendMessage::Query(text)
+            } else {
+                FrontendMessage::CopyFail(text)
+            };
+            Ok((msg, guard))
         }
-        b'Q' => {
-            let (sql, _) = read_cstr_slice(body, 0)?;
-            let guard = reserve(sql.len())?;
-            Ok((FrontendMessage::Query(sql.to_owned()), guard))
-        }
-        b'P' => parse_parse_message_with_budget(body, reserve),
-        b'B' => parse_bind_message_with_budget(body, reserve),
-        b'D' => {
+        b'P' => parse_parse_message_with_budget(body, reserve_exact),
+        b'B' => parse_bind_message_with_budget(body, reserve_exact),
+        b'D' | b'C' => {
+            let label = if tag == b'D' { "Describe" } else { "Close" };
             let kind = *body
                 .first()
-                .ok_or_else(|| RdbError::syntax("empty Describe message"))?;
-            let (name, _) = read_cstr_slice(body, 1)?;
-            let guard = reserve(name.len())?;
-            Ok((
-                FrontendMessage::Describe {
-                    kind,
-                    name: name.to_owned(),
-                },
-                guard,
-            ))
+                .ok_or_else(|| RdbError::syntax(format!("empty {label} message")))?;
+            let (name, pos) = read_cstr_slice(body, 1)?;
+            let guard = reserve_exact(pos, name.len())?;
+            let name = name.to_owned();
+            let msg = if tag == b'D' {
+                FrontendMessage::Describe { kind, name }
+            } else {
+                FrontendMessage::Close { kind, name }
+            };
+            Ok((msg, guard))
         }
         b'E' => {
             let (portal, mut pos) = read_cstr_slice(body, 0)?;
             let max_rows = read_i32(body, &mut pos)?;
-            let guard = reserve(portal.len())?;
+            let guard = reserve_exact(pos, portal.len())?;
             Ok((
                 FrontendMessage::Execute {
                     portal: portal.to_owned(),
@@ -274,33 +292,10 @@ where
                 guard,
             ))
         }
-        b'C' => {
-            let kind = *body
-                .first()
-                .ok_or_else(|| RdbError::syntax("empty Close message"))?;
-            let (name, _) = read_cstr_slice(body, 1)?;
-            let guard = reserve(name.len())?;
-            Ok((
-                FrontendMessage::Close {
-                    kind,
-                    name: name.to_owned(),
-                },
-                guard,
-            ))
-        }
-        b'H' => Ok((FrontendMessage::Flush, reserve(0)?)),
-        b'S' => Ok((FrontendMessage::Sync, reserve(0)?)),
-        b'd' => {
-            let guard = reserve(body.len())?;
-            Ok((FrontendMessage::CopyData(body.to_vec()), guard))
-        }
-        b'c' => Ok((FrontendMessage::CopyDone, reserve(0)?)),
-        b'f' => {
-            let (msg, _) = read_cstr_slice(body, 0)?;
-            let guard = reserve(msg.len())?;
-            Ok((FrontendMessage::CopyFail(msg.to_owned()), guard))
-        }
-        b'X' => Ok((FrontendMessage::Terminate, reserve(0)?)),
+        b'H' => Ok((FrontendMessage::Flush, reserve_exact(0, 0)?)),
+        b'S' => Ok((FrontendMessage::Sync, reserve_exact(0, 0)?)),
+        b'c' => Ok((FrontendMessage::CopyDone, reserve_exact(0, 0)?)),
+        b'X' => Ok((FrontendMessage::Terminate, reserve_exact(0, 0)?)),
         other => Err(RdbError::feature_not_supported(format!(
             "unsupported PostgreSQL frontend message tag 0x{other:02x}"
         ))),
@@ -309,7 +304,7 @@ where
 
 fn parse_parse_message_with_budget<G, F>(body: &[u8], reserve: F) -> RdbResult<(FrontendMessage, G)>
 where
-    F: FnOnce(usize) -> RdbResult<G>,
+    F: FnOnce(usize, usize) -> RdbResult<G>,
 {
     let (name, pos) = read_cstr_slice(body, 0)?;
     let (sql, mut pos) = read_cstr_slice(body, pos)?;
@@ -324,7 +319,7 @@ where
         .len()
         .saturating_add(sql.len())
         .saturating_add(nparams.saturating_mul(std::mem::size_of::<u32>()));
-    let guard = reserve(heap_bytes)?;
+    let guard = reserve(pos, heap_bytes)?;
     let mut param_oids = Vec::with_capacity(nparams);
     for &chunk in oids_bytes.as_chunks::<4>().0 {
         param_oids.push(u32::from_be_bytes(chunk));
@@ -341,7 +336,7 @@ where
 
 fn parse_bind_message_with_budget<G, F>(body: &[u8], reserve: F) -> RdbResult<(FrontendMessage, G)>
 where
-    F: FnOnce(usize) -> RdbResult<G>,
+    F: FnOnce(usize, usize) -> RdbResult<G>,
 {
     let (portal, pos) = read_cstr_slice(body, 0)?;
     let (statement, mut pos) = read_cstr_slice(body, pos)?;
@@ -380,9 +375,6 @@ where
         "truncated Bind result format codes",
     )?;
     validate_format_codes(res_bytes, "Bind result format")?;
-    if pos != body.len() {
-        return Err(RdbError::syntax("trailing bytes in Bind message"));
-    }
 
     let heap_bytes = portal
         .len()
@@ -391,7 +383,7 @@ where
         .saturating_add(nparams.saturating_mul(std::mem::size_of::<Option<Vec<u8>>>()))
         .saturating_add(param_payload_bytes)
         .saturating_add(nres.saturating_mul(std::mem::size_of::<i16>()));
-    let guard = reserve(heap_bytes)?;
+    let guard = reserve(pos, heap_bytes)?;
 
     let mut param_formats = Vec::with_capacity(nfmt);
     for &chunk in fmt_bytes.as_chunks::<2>().0 {
