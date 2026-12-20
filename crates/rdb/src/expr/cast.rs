@@ -105,9 +105,13 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
 }
 
 fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
-    let f = match *val {
-        RdbValue::Float4(f) => f64::from(f),
-        RdbValue::Float8(f) => f,
+    let n = match *val {
+        RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_) => Some(to_i64(val)?),
+        RdbValue::Float4(_) | RdbValue::Float8(_) => {
+            // `-2^63` and `+2^63` are both exact in IEEE 754 `f64`; `i64::MAX` is not.
+            let (rounded, lo) = (to_f64(val)?.round_ties_even(), i64::MIN as f64);
+            (lo..-lo).contains(&rounded).then_some(rounded as i64)
+        }
         _ => {
             let n = to_i64(val)?;
             return (min..=max)
@@ -116,18 +120,12 @@ fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
                 .ok_or_else(|| RdbError::invalid_text_rep(format!("{ty} out of range")));
         }
     };
-    // `-2^63` and `+2^63` are both exact in IEEE 754 `f64`; `i64::MAX` is not.
-    let (rounded, lo) = (f.round_ties_even(), i64::MIN as f64);
-    (lo..-lo)
-        .contains(&rounded)
-        .then_some(rounded as i64)
-        .filter(|n| (min..=max).contains(n))
-        .ok_or_else(|| {
-            RdbError::new(
-                RdbErrorCode::NumericValueOutOfRange,
-                format!("{ty} out of range"),
-            )
-        })
+    n.filter(|v| (min..=max).contains(v)).ok_or_else(|| {
+        RdbError::new(
+            RdbErrorCode::NumericValueOutOfRange,
+            format!("{ty} out of range"),
+        )
+    })
 }
 
 pub fn to_i64(val: &RdbValue) -> RdbResult<i64> {
