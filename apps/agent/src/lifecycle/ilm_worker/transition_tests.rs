@@ -30,7 +30,7 @@ impl UploadActivity for NoUploads {
 fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<()> {
     let (dir, cap, bt) = (
         tempfile::tempdir()?,
-        32 << 20,
+        64 << 20,
         Arc::new(BlockTransport::new()),
     );
     let mut targets = Vec::new();
@@ -86,6 +86,7 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
     )?);
     let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     cfg.datasets.buckets_enabled = true;
+    cfg.datasets.shares_enabled = true;
     let reg = Arc::new(StorageProfileRegistry::new());
     let open_rt = || -> Result<_> {
         let owner = Arc::new(Owner::open_for_serving_with_fabric(
@@ -124,18 +125,16 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
         Ok((owner, workers, cat, obj_svc, ilm))
     };
     let (owner, _workers, cat, obj_svc, ilm) = open_rt()?;
-    let ds = DatasetId(
-        cat.create(Create {
-            kind: ContainerKind::Bucket,
-            name: "ilm-b".into(),
-            read_only: false,
-            uid: None,
-            gid: None,
-            mode: None,
-            creation_token: None,
-        })?
-        .dataset,
-    );
+    let mut bc = Create {
+        kind: ContainerKind::Bucket,
+        name: "ilm-b".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    };
+    let ds = DatasetId(cat.create(bc.clone())?.dataset);
     let mk_prof = |id: &str, rev, class: &str, tier| StorageProfile {
         profile_id: id.into(),
         revision: rev,
@@ -471,6 +470,80 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
             }
         }
     }
+
+    // Container identity binding: reject corrupt/missing/recreated, keep valid bucket, isolate share.
+    use crate::lifecycle::dataset::{ResolvedContainer as RC, ResolvedDataset as RD};
+    use contracts::storage::{CATALOG_PROTOCOL_KV_PREFIX as CP, KvBatchOp};
+    let (dflt, mut def_p) = (super::profiles::DEFAULT_COLD_PROFILE_ID, cold_a.clone());
+    def_p.profile_id = dflt.into();
+    bc.kind = ContainerKind::Share;
+    let sds = DatasetId(cat.create(bc.clone())?.dataset);
+    (bc.kind, bc.name) = (ContainerKind::Bucket, "other".into());
+    let oi = cat.create(bc)?.bucket_instance();
+    let mut bo = cold_b_bind.clone();
+    (bo.bucket_name, bo.bucket_incarnation) = ("other".into(), oi.id());
+    (bo.dataset_id, bo.owner_generation) = (oi.dataset.0, oi.owner_generation);
+    (bo.profile_id, bo.profile_revision) = ("cold-ec21".into(), 1);
+    reg.replace(&[cold_a, cold_b2, def_p, hot_p], &[cold_b_bind, bo])?;
+    let put =
+        |d, k| obj_svc.put_object_bytes(d, k, &payload, ObjectCondition::Missing, &legacy_meta);
+    let id_v0 = put(ds, "id.bin")?.info().version;
+    put(sds, "s.bin")?;
+    let act = [pool::IlmPlannedAction {
+        dataset_id: ds.0,
+        key: "id.bin".into(),
+        rule_id: "r1".into(),
+        age_days: 3,
+        size_bytes: payload.len() as u64,
+    }];
+    let vers = [("id.bin".into(), id_v0)].into_iter().collect();
+    let sh = ilm.router.primary_shard();
+    let ctl_k = [CP, b"control"].concat();
+    let ctl_ok = sh.get(&ctl_k)?.unwrap();
+    for (tag, sel, tds, key, want) in [
+        ("gone", "err", ds, "id.bin", None),
+        ("gone", "", ds, "id.bin", None),
+        ("other", "", ds, "id.bin", None),
+        ("", "bucket:ilm-b", ds, "id.bin", Some("cold-b")),
+        ("", "share:ilm-b", sds, "s.bin", Some(dflt)),
+    ] {
+        let mut p = mk_pol(None, None);
+        let (exp, nm) = if want.is_some() {
+            ((1, 0), sel)
+        } else {
+            ((0, 1), tag)
+        };
+        (p.dataset, p.rules[0].prefix) = (nm.into(), key.into());
+        let mut r = super::IlmTickReport::default();
+        if let Some(pid) = want {
+            ilm.sync_policies(&[p])?;
+            r = ilm.tick_at(now_ms, None)?;
+            let got = object_meta::decode_object(&obj_svc.head_object(tds, key)?)?;
+            assert_eq!(got.storage_profile.unwrap().profile_id, pid, "{sel}");
+        } else {
+            if sel == "err" {
+                sh.commit_replicated_kv(0, &[KvBatchOp::Put(&ctl_k, b"bad")])?;
+            }
+            let s0 = fabric.meta_wal_logged_slab_count();
+            let rd = RD {
+                name: tag.into(),
+                dataset_id: ds,
+                container: RC::Bucket(inst),
+            };
+            ilm.execute_transitions(&p, &rd, &act, &vers, now_ms, &mut r);
+            if sel == "err" {
+                sh.commit_replicated_kv(0, &[KvBatchOp::Put(&ctl_k, &ctl_ok)])?;
+            }
+            assert_eq!(fabric.meta_wal_logged_slab_count(), s0, "{tag}/{sel}");
+            assert_eq!(obj_svc.head_object(ds, key)?.version, id_v0, "{tag}/{sel}");
+        }
+        assert_eq!(
+            (r.transitioned_objects, r.failed_transitions),
+            exp,
+            "{tag}/{sel}"
+        );
+    }
+    drop(sh);
 
     // Verify durable nonzero Cold B placement and bytes after reopen, then expiry precedence.
     drop((ilm, cat, obj_svc, owner, _workers));

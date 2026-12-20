@@ -83,6 +83,45 @@ impl AgentIlmRuntime {
         Ok(())
     }
 
+    fn verify_live_bucket_instance(
+        &self,
+        target: &ResolvedDataset,
+    ) -> Result<Option<contracts::containers::BucketInstance>> {
+        use crate::lifecycle::dataset::ResolvedContainer;
+        use contracts::containers::Directory;
+        match target.container {
+            ResolvedContainer::Share => Ok(None),
+            ResolvedContainer::Bucket(planned) => {
+                if planned.dataset != target.dataset_id {
+                    return Err(Error::Conflict(
+                        format!(
+                            "planned bucket '{}' dataset mismatch (target {}, instance {})",
+                            target.name, target.dataset_id.0, planned.dataset.0
+                        )
+                        .into(),
+                    ));
+                }
+                let live = self.catalog.bucket_instance(&target.name)?;
+                if live != planned {
+                    return Err(Error::Conflict(
+                        format!(
+                            "bucket '{}' identity changed between selection and execution (planned {}:{}:{}, live {}:{}:{})",
+                            target.name,
+                            planned.dataset.0,
+                            planned.revision,
+                            planned.owner_generation,
+                            live.dataset.0,
+                            live.revision,
+                            live.owner_generation,
+                        )
+                        .into(),
+                    ));
+                }
+                Ok(Some(live))
+            }
+        }
+    }
+
     pub(super) fn execute_transitions(
         &self,
         policy: &IlmPolicy,
@@ -92,14 +131,7 @@ impl AgentIlmRuntime {
         now_ms: u64,
         report: &mut IlmTickReport,
     ) {
-        use contracts::{containers::Directory, ops::IlmAction};
-        let bucket_instance = self.catalog.bucket_instance(&target.name).unwrap_or(
-            contracts::containers::BucketInstance {
-                dataset: target.dataset_id,
-                revision: 0,
-                owner_generation: 0,
-            },
-        );
+        use contracts::ops::IlmAction;
         for action in actions {
             if is_internal_system_key(action.key.as_bytes()) {
                 report.skipped_internal += 1;
@@ -107,6 +139,25 @@ impl AgentIlmRuntime {
             }
             let Some(&version) = versions.get(&action.key) else {
                 continue;
+            };
+            let bucket_instance = match self.verify_live_bucket_instance(target) {
+                Ok(instance) => instance,
+                Err(err) => {
+                    report.failed_transitions += 1;
+                    model::log::warn(
+                        "gamja-agent",
+                        "ilm cold-tier transition rejected: bucket identity verification failed",
+                        &[
+                            model::log::Field::str("policy_id", &policy.policy_id),
+                            model::log::Field::str("rule_id", &action.rule_id),
+                            model::log::Field::str("dataset", &target.name),
+                            model::log::Field::u64("dataset_id", target.dataset_id.0),
+                            model::log::Field::str("key", &action.key),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                    continue;
+                }
             };
             let explicit_dest = policy
                 .rules
