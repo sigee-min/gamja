@@ -14,20 +14,22 @@ impl Parser<'_> {
         self.expect(&Token::LParen)?;
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
-        while self.peek() != &Token::RParen {
-            if ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
-                .into_iter()
-                .any(|kw| self.peek().is_kw(kw))
-            {
-                let has_name = self.consume_kw("CONSTRAINT");
-                constraints.push(self.parse_table_constraint(has_name)?);
-            } else {
-                let (col, extra_constraints) = self.parse_column_def()?;
-                columns.push(col);
-                constraints.extend(extra_constraints);
-            }
-            if !self.consume_if(&Token::Comma) {
-                break;
+        if self.peek() != &Token::RParen {
+            loop {
+                if ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"]
+                    .into_iter()
+                    .any(|kw| self.peek().is_kw(kw))
+                {
+                    let has_name = self.consume_kw("CONSTRAINT");
+                    constraints.push(self.parse_table_constraint(has_name)?);
+                } else {
+                    let (col, extra_constraints) = self.parse_column_def()?;
+                    columns.push(col);
+                    constraints.extend(extra_constraints);
+                }
+                if !self.consume_if(&Token::Comma) {
+                    break;
+                }
             }
         }
         self.expect(&Token::RParen)?;
