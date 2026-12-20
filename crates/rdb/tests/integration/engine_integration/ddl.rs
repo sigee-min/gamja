@@ -2345,4 +2345,34 @@ async fn dangling_comma_create_leaves_no_relation() {
     ] {
         assert_eq!(q(sql).await.unwrap_err().sqlstate(), state, "{sql}");
     }
+    q("CREATE TABLE ins_e (id SERIAL PRIMARY KEY, v INT DEFAULT 7)")
+        .await
+        .unwrap();
+    for bad in [
+        "INSERT INTO ins_e () VALUES () RETURNING id",
+        "INSERT INTO ins_e () VALUES (1)",
+        "INSERT INTO ins_e (/* empty */) VALUES (/* empty */)",
+        "INSERT INTO ins_e (-- c\n) VALUES (1)",
+        "INSERT INTO ins_e VALUES ()",
+        "INSERT INTO ins_e VALUES (/* empty */)",
+        "INSERT INTO ins_e (v) VALUES (1), ()",
+        "INSERT INTO ins_e (v) VALUES (1), (/* empty */)",
+        "INSERT INTO no_such () VALUES (1)",
+        "INSERT INTO no_such VALUES ()",
+        "INSERT INTO no_such (v) VALUES (1), ()",
+    ] {
+        let e = q(bad).await.unwrap_err();
+        assert_eq!((e.code, e.sqlstate()), syn, "{bad}");
+    }
+    assert!(q("SELECT id, v FROM ins_e").await.unwrap().rows.is_empty());
+    let ret = q("INSERT INTO ins_e (v) VALUES (10), (20) RETURNING id, v")
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        [ret[0].values.as_slice(), ret[1].values.as_slice()],
+        [[I4(1), I4(10)].as_slice(), [I4(2), I4(20)].as_slice()]
+    );
+    q("INSERT INTO ins_e VALUES (3, 30)").await.unwrap();
+    assert_eq!(q("SELECT id FROM ins_e").await.unwrap().rows.len(), 3);
 }
