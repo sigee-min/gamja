@@ -48,6 +48,9 @@ fn length_and_octet_length_semantics() {
         ("session_user(1)", "42883"),
         ("version(1)", "42883"),
         ("row(*)", "42601"),
+        (r#""ROW"(1, 2) = "ROW"(1, 2)"#, "42883"),
+        (r#""row"(1, 2) = "row"(1, 2)"#, "42883"),
+        ("public.row(1, 2) = public.row(1, 2)", "42883"),
         ("aws_commons.create_sqs_queue_arn(DISTINCT 'q')", "42883"),
         ("bogus.lower('ABC')", "42883"),
         ("bogus.now()", "42883"),
@@ -173,10 +176,26 @@ fn length_and_octet_length_semantics() {
         crate::sql::parse_expr_str("COUNT(DISTINCT x)"),
         Ok(Expr::Aggregate(AggCall::Expr { distinct: true, .. }))
     ));
-    assert!(matches!(
-        crate::sql::parse_expr_str("row(1, 2)"),
-        Ok(Expr::Row(_))
-    ));
+    for sql in ["row(1, 2)", "RoW(1, 2)"] {
+        assert!(
+            matches!(crate::sql::parse_expr_str(sql), Ok(Expr::Row(_))),
+            "{sql}"
+        );
+    }
+    for (sql, want_schema, want_name) in [
+        (r#""ROW"(1, 2)"#, None, "ROW"),
+        (r#""row"(1, 2)"#, None, "row"),
+        ("public.row(1, 2)", Some("public"), "row"),
+    ] {
+        assert!(
+            matches!(
+                crate::sql::parse_expr_str(sql),
+                Ok(Expr::Function { ref schema, ref name, .. })
+                    if schema.as_deref() == want_schema && name == want_name
+            ),
+            "{sql}"
+        );
+    }
     let bad = Expr::Function {
         schema: None,
         name: "lower".into(),
@@ -235,6 +254,7 @@ fn length_and_octet_length_semantics() {
         ("ARRAY['[2]'::vector] < ARRAY['[10]'::vector]", Some(true)),
         ("NULL::vector < '[1]'::vector", None),
         ("'[1]'::vector = NULL::vector", None),
+        ("RoW(1, 2) = (1, 2)", Some(true)),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         let got = eval_expr(&expr, &row, &mut ctx).unwrap();
