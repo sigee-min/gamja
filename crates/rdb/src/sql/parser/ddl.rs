@@ -1,9 +1,12 @@
 //! Recursive-descent parser for SQL DDL statements (`DATABASE`, `SCHEMA`, `TABLE`,
 //! `INDEX`, `EXTENSION`, `ROLE`, `GRANT`, `REVOKE`).
 
+mod index;
+mod table;
+
 use super::Parser;
 use crate::{
-    catalog::{ColumnDef, ExtensionMeta, IndexMethod, TableConstraint, VectorOpClass},
+    catalog::ExtensionMeta,
     sql::{
         ast::{AlterTableAction, Statement},
         token::Token,
@@ -44,7 +47,17 @@ impl Parser<'_> {
         if self.consume_kw("EXTENSION") {
             let if_not_exists = self.parse_if_not_exists()?;
             let name = self.expect_ident()?;
-            self.validate_extension_with_schema(&name)?;
+            if self.consume_kw("WITH") {
+                self.expect_kw("SCHEMA")?;
+                let schema = self.expect_ident()?;
+                let supported = ExtensionMeta::supported(&name.to_ascii_lowercase())?;
+                if schema != supported.schema {
+                    return Err(RdbError::feature_not_supported(format!(
+                        "extension \"{name}\" cannot be installed in schema \"{schema}\"; only \"{}\" is supported",
+                        supported.schema
+                    )));
+                }
+            }
             return Ok(Statement::CreateExtension {
                 name,
                 if_not_exists,
@@ -217,17 +230,13 @@ impl Parser<'_> {
 
     pub(super) fn parse_grant_or_revoke(&mut self, is_grant: bool) -> RdbResult<Statement> {
         let role = self.expect_ident()?;
-        if is_grant {
-            self.expect_kw("TO")?;
-        } else {
-            self.expect_kw("FROM")?;
-        }
+        self.expect_kw(if is_grant { "TO" } else { "FROM" })?;
         let member = self.expect_ident()?;
-        if is_grant {
-            Ok(Statement::GrantRole { role, member })
+        Ok(if is_grant {
+            Statement::GrantRole { role, member }
         } else {
-            Ok(Statement::RevokeRole { role, member })
-        }
+            Statement::RevokeRole { role, member }
+        })
     }
 
     fn parse_create_database(&mut self) -> RdbResult<Statement> {
@@ -250,15 +259,16 @@ impl Parser<'_> {
                 unsupported.get_or_insert("OWNER");
             } else if self.consume_kw("ENCODING") {
                 let _ = self.consume_if(&Token::Eq);
-                match self.advance() {
-                    Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_) => {
-                        unsupported.get_or_insert("ENCODING");
-                    }
-                    other => {
-                        return Err(RdbError::syntax(format!(
-                            "expected encoding name after ENCODING, found {other:?}"
-                        )));
-                    }
+                let tok = self.advance();
+                if matches!(
+                    tok,
+                    Token::StringLit(_) | Token::Ident(_) | Token::QuotedIdent(_)
+                ) {
+                    unsupported.get_or_insert("ENCODING");
+                } else {
+                    return Err(RdbError::syntax(format!(
+                        "expected encoding name after ENCODING, found {tok:?}"
+                    )));
                 }
             } else {
                 break;
@@ -288,202 +298,6 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_create_table(&mut self) -> RdbResult<Statement> {
-        let if_not_exists = self.parse_if_not_exists()?;
-        let (schema, name) = self.parse_qualified_name()?;
-        self.expect(&Token::LParen)?;
-        let mut columns = Vec::new();
-        let mut constraints = Vec::new();
-        if self.peek() != &Token::RParen {
-            loop {
-                if self.peek().is_kw("CONSTRAINT")
-                    || self.peek().is_kw("PRIMARY")
-                    || self.peek().is_kw("UNIQUE")
-                    || self.peek().is_kw("CHECK")
-                    || self.peek().is_kw("FOREIGN")
-                {
-                    let has_name = self.consume_kw("CONSTRAINT");
-                    constraints.push(self.parse_table_constraint(has_name)?);
-                } else {
-                    let (col, extra_constraints) = self.parse_column_def()?;
-                    columns.push(col);
-                    constraints.extend(extra_constraints);
-                }
-                if !self.consume_if(&Token::Comma) {
-                    break;
-                }
-                if self.peek() == &Token::RParen {
-                    break;
-                }
-            }
-        }
-        self.expect(&Token::RParen)?;
-        Ok(Statement::CreateTable {
-            schema,
-            name,
-            if_not_exists,
-            columns,
-            constraints,
-        })
-    }
-
-    fn parse_column_def(&mut self) -> RdbResult<(ColumnDef, Vec<TableConstraint>)> {
-        let name = self.expect_ident()?;
-        let is_serial = self.peek().is_kw("SERIAL")
-            || self.peek().is_kw("BIGSERIAL")
-            || self.peek().is_kw("SMALLSERIAL");
-        let col_type = self.parse_column_type()?;
-        let mut nullability = None;
-        let mut default_sql = None;
-        let mut is_identity = false;
-        let mut is_primary_key = false;
-        let mut is_unique = false;
-        let mut extra = Vec::new();
-
-        loop {
-            let next_nullable = if self.consume_kw("NOT") {
-                self.expect_kw("NULL")?;
-                Some(false)
-            } else if self.consume_kw("NULL") {
-                Some(true)
-            } else {
-                None
-            };
-            if let Some(next) = next_nullable {
-                if matches!(nullability, Some(prev) if prev != next) {
-                    return Err(RdbError::syntax(format!(
-                        "conflicting NULL/NOT NULL declarations for column \"{name}\""
-                    )));
-                }
-                nullability = Some(next);
-            } else if self.consume_kw("PRIMARY") {
-                self.expect_kw("KEY")?;
-                is_primary_key = true;
-            } else if self.consume_kw("UNIQUE") {
-                is_unique = true;
-            } else if self.consume_kw("DEFAULT") {
-                if default_sql.is_some() {
-                    return Err(RdbError::syntax(format!(
-                        "multiple default values specified for column \"{name}\""
-                    )));
-                }
-                default_sql = Some(self.capture_default_sql()?);
-            } else if self.consume_kw("GENERATED") {
-                self.parse_generated_identity()?;
-                is_identity = true;
-            } else if self.consume_kw("CHECK") {
-                extra.push(self.parse_check_constraint(format!("{name}_check"))?);
-            } else if self.consume_kw("REFERENCES") {
-                extra.push(
-                    self.parse_foreign_key_constraint(format!("{name}_fkey"), vec![name.clone()])?,
-                );
-            } else {
-                break;
-            }
-        }
-
-        Ok((
-            ColumnDef {
-                name,
-                col_type,
-                nullable: !(is_serial || is_identity || is_primary_key)
-                    && nullability.unwrap_or(true),
-                default_sql,
-                is_serial,
-                is_identity,
-                is_primary_key,
-                is_unique,
-            },
-            extra,
-        ))
-    }
-
-    fn parse_table_constraint(&mut self, has_name: bool) -> RdbResult<TableConstraint> {
-        let name = if has_name {
-            self.expect_ident()?
-        } else {
-            String::new()
-        };
-        if self.consume_kw("PRIMARY") {
-            self.expect_kw("KEY")?;
-            let columns = self.parse_ident_list_parens()?;
-            Ok(TableConstraint::PrimaryKey { name, columns })
-        } else if self.consume_kw("UNIQUE") {
-            let columns = self.parse_ident_list_parens()?;
-            Ok(TableConstraint::Unique { name, columns })
-        } else if self.consume_kw("CHECK") {
-            self.parse_check_constraint(name)
-        } else if self.consume_kw("FOREIGN") {
-            self.expect_kw("KEY")?;
-            let columns = self.parse_ident_list_parens()?;
-            self.expect_kw("REFERENCES")?;
-            self.parse_foreign_key_constraint(name, columns)
-        } else {
-            Err(RdbError::syntax("unsupported table constraint"))
-        }
-    }
-
-    fn parse_check_constraint(&mut self, name: String) -> RdbResult<TableConstraint> {
-        let expr_sql = self.capture_paren_sql("expression inside CHECK (...)")?;
-        Ok(TableConstraint::Check { name, expr_sql })
-    }
-
-    fn parse_foreign_key_constraint(
-        &mut self,
-        name: String,
-        columns: Vec<String>,
-    ) -> RdbResult<TableConstraint> {
-        let (ref_schema, ref_table) = self.parse_qualified_name()?;
-        let ref_columns = if self.peek() == &Token::LParen {
-            self.parse_ident_list_parens()?
-        } else {
-            Vec::new()
-        };
-        Ok(TableConstraint::ForeignKey {
-            name,
-            columns,
-            ref_schema: ref_schema.unwrap_or_else(|| self.default_schema.to_owned()),
-            ref_table,
-            ref_columns,
-        })
-    }
-
-    fn validate_extension_with_schema(&mut self, name: &str) -> RdbResult<()> {
-        if self.consume_kw("WITH") {
-            self.expect_kw("SCHEMA")?;
-            let schema = self.expect_ident()?;
-            let supported = ExtensionMeta::supported(&name.to_ascii_lowercase())?;
-            if schema != supported.schema {
-                return Err(RdbError::feature_not_supported(format!(
-                    "extension \"{name}\" cannot be installed in schema \"{schema}\"; only \"{}\" is supported",
-                    supported.schema
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_generated_identity(&mut self) -> RdbResult<()> {
-        let always = if self.consume_kw("ALWAYS") {
-            true
-        } else if self.consume_kw("BY") {
-            self.expect_kw("DEFAULT")?;
-            false
-        } else {
-            return Err(RdbError::syntax(
-                "expected ALWAYS or BY DEFAULT after GENERATED",
-            ));
-        };
-        self.expect_kw("AS")?;
-        self.expect_kw("IDENTITY")?;
-        if always {
-            return Err(RdbError::feature_not_supported(
-                "GENERATED ALWAYS AS IDENTITY is not supported",
-            ));
-        }
-        Ok(())
-    }
-
     fn reject_concurrently(&mut self) -> RdbResult<()> {
         if self.consume_kw("CONCURRENTLY") {
             return Err(RdbError::feature_not_supported(
@@ -491,95 +305,6 @@ impl Parser<'_> {
             ));
         }
         Ok(())
-    }
-
-    fn parse_index_direction(&mut self) -> RdbResult<()> {
-        if self.consume_kw("DESC") {
-            return Err(RdbError::feature_not_supported(
-                "INDEX DESC ordering is not supported",
-            ));
-        }
-        let _ = self.consume_kw("ASC");
-        Ok(())
-    }
-
-    fn reject_index_with_options(&mut self) -> RdbResult<()> {
-        if self.consume_kw("WITH") {
-            let opts = self.capture_paren_sql("option inside WITH (...)")?;
-            return Err(RdbError::feature_not_supported(format!(
-                "INDEX WITH options ({opts}) are not supported"
-            )));
-        }
-        Ok(())
-    }
-
-    fn parse_create_index(&mut self, unique: bool) -> RdbResult<Statement> {
-        self.reject_concurrently()?;
-        let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.expect_ident()?;
-        self.expect_kw("ON")?;
-        let (schema, table) = self.parse_qualified_name()?;
-        let mut method = IndexMethod::BTree;
-        if self.consume_kw("USING") {
-            let m = self.expect_ident()?;
-            method = match m.as_str() {
-                "btree" => IndexMethod::BTree,
-                "hnsw" => IndexMethod::Hnsw,
-                "spfresh" => IndexMethod::Spfresh,
-                other => {
-                    return Err(RdbError::feature_not_supported(format!(
-                        "unsupported index method '{other}'"
-                    )));
-                }
-            };
-        }
-        self.expect(&Token::LParen)?;
-        let mut columns = Vec::new();
-        let mut vector_op_class = None;
-        loop {
-            let col = self.expect_ident()?;
-            columns.push(col);
-            // Optional operator class (e.g. vector_l2_ops / vector_cosine_ops / vector_ip_ops)
-            if let Some(op) = self.peek().as_ident().and_then(|s| {
-                if s.eq_ignore_ascii_case("vector_l2_ops") {
-                    Some(VectorOpClass::L2)
-                } else if s.eq_ignore_ascii_case("vector_cosine_ops") {
-                    Some(VectorOpClass::Cosine)
-                } else if s.eq_ignore_ascii_case("vector_ip_ops") {
-                    Some(VectorOpClass::InnerProduct)
-                } else {
-                    None
-                }
-            }) {
-                self.advance();
-                vector_op_class = Some(op);
-            }
-            self.parse_index_direction()?;
-            if !self.consume_if(&Token::Comma) {
-                break;
-            }
-        }
-        self.expect(&Token::RParen)?;
-        self.reject_index_with_options()?;
-        let vector_op_class = match (method, vector_op_class) {
-            (IndexMethod::BTree, Some(_)) => {
-                return Err(RdbError::feature_not_supported(
-                    "vector operator class is not supported for btree indexes",
-                ));
-            }
-            (IndexMethod::BTree, None) => None,
-            (IndexMethod::Hnsw | IndexMethod::Spfresh, op) => Some(op.unwrap_or(VectorOpClass::L2)),
-        };
-        Ok(Statement::CreateIndex {
-            name,
-            if_not_exists,
-            unique,
-            schema,
-            table,
-            method,
-            columns,
-            vector_op_class,
-        })
     }
 
     fn parse_role_options(&mut self) -> RdbResult<RoleOptions> {
@@ -648,58 +373,32 @@ impl Parser<'_> {
         Ok(cols)
     }
 
-    /// Parse a column `DEFAULT` expression using the expression grammar and retain its SQL span.
-    fn capture_default_sql(&mut self) -> RdbResult<String> {
-        let tok = self.peek();
-        if (tok.is_kw("NOT") && self.peek_at(1).is_kw("NULL"))
-            || [
-                "PRIMARY",
-                "UNIQUE",
-                "DEFAULT",
-                "CHECK",
-                "REFERENCES",
-                "GENERATED",
-            ]
-            .into_iter()
-            .any(|kw| tok.is_kw(kw))
-        {
-            return Err(RdbError::syntax("expected expression after DEFAULT"));
-        }
-        let start = self.pos;
-        let _ = self.parse_expr()?;
-        Ok(self.tokens[start..self.pos]
+    /// Format a consumed token span back into space-separated SQL.
+    fn span_sql(&self, start: usize, end: usize) -> String {
+        self.tokens[start..end]
             .iter()
             .map(Token::to_sql)
             .collect::<Vec<_>>()
-            .join(" "))
+            .join(" ")
     }
 
     /// Capture non-empty raw SQL tokens inside `(...)`.
     fn capture_paren_sql(&mut self, expected: &str) -> RdbResult<String> {
         self.expect(&Token::LParen)?;
+        let start = self.pos;
         let mut depth = 1usize;
-        let mut parts = Vec::new();
-        loop {
+        while depth > 0 {
             match self.advance() {
-                Token::LParen => {
-                    depth += 1;
-                    parts.push("(".into());
-                }
-                Token::RParen => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    parts.push(")".into());
-                }
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
                 Token::Eof => return Err(RdbError::syntax("unterminated '(' in DDL")),
-                other => parts.push(other.to_sql()),
+                _ => {}
             }
         }
-        if parts.is_empty() {
+        if start == self.pos - 1 {
             return Err(RdbError::syntax(format!("expected {expected}")));
         }
-        Ok(parts.join(" "))
+        Ok(self.span_sql(start, self.pos - 1))
     }
 }
 
