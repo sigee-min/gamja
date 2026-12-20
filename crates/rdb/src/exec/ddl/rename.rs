@@ -4,7 +4,10 @@ use crate::{
     catalog::{TableConstraint, TableMeta},
     exec::{dml::bind_check_constraint, table_eval_columns},
     expr::resolve_column_index,
-    sql::ast::{AggCall, BinaryOp, Expr, UnaryOp},
+    sql::{
+        ast::{AggCall, BinaryOp, Expr, UnaryOp},
+        token::Token,
+    },
 };
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
 
@@ -98,10 +101,6 @@ fn rewrite_table_qualifiers(
     changed
 }
 
-fn quote_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
 fn format_expr_list(args: &[Expr]) -> RdbResult<String> {
     let mut parts = Vec::with_capacity(args.len());
     for arg in args {
@@ -115,8 +114,8 @@ fn format_expr_sql(expr: &Expr) -> RdbResult<String> {
         Expr::Literal(val) => format_literal_sql(val),
         Expr::Param(idx) => Ok(format!("${idx}")),
         Expr::Column { table, name } => Ok(match table {
-            Some(t) => format!("{}.{}", quote_ident(t), quote_ident(name)),
-            None => quote_ident(name),
+            Some(t) => format!("{}.{}", Token::quote_ident(t), Token::quote_ident(name)),
+            None => Token::quote_ident(name),
         }),
         Expr::Unary { op, expr } => {
             let prefix = match op {
@@ -219,8 +218,8 @@ fn format_expr_sql(expr: &Expr) -> RdbResult<String> {
             distinct,
         } => {
             let fn_name = match schema {
-                Some(s) => format!("{}.{}", quote_ident(s), quote_ident(name)),
-                None => quote_ident(name),
+                Some(s) => format!("{}.{}", Token::quote_ident(s), Token::quote_ident(name)),
+                None => Token::quote_ident(name),
             };
             let inner = if *star {
                 "*".to_owned()
