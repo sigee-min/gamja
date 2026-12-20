@@ -20,7 +20,7 @@ use crate::{
         eval_expr_joined,
     },
     sql::ast::{Expr, JoinClause, JoinKind},
-    storage::keys::encode_order_key,
+    storage::keys::encode_order_key_into,
 };
 use contracts::rdb::{RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
 use std::{
@@ -101,11 +101,26 @@ impl RdbEngine {
             rhs_tbl.columns.len(),
             lock_width,
         );
+        let mut plan = match lookup.index {
+            None => RdbAccessPlan::PkPoint {
+                encoded_pk: Vec::new(),
+            },
+            Some((index_oid, unique)) => RdbAccessPlan::BTreeIndexPoint {
+                index_oid,
+                unique,
+                encoded_prefix: Vec::new(),
+            },
+        };
         let root_db_id = sctx.db.parent_db_id.unwrap_or(sctx.db.db_id);
         for (li, lrow) in lhs.rows.iter().enumerate() {
             jctx.session.check_timeout()?;
             let mut any_match = false;
-            if let Some(plan) = build_join_row_plan(&lookup, lrow) {
+            let encoded = match &mut plan {
+                RdbAccessPlan::PkPoint { encoded_pk } => encoded_pk,
+                RdbAccessPlan::BTreeIndexPoint { encoded_prefix, .. } => encoded_prefix,
+                _ => unreachable!(),
+            };
+            if encode_join_row_key(&lookup, lrow, encoded) {
                 let spec = PlanExecSpec {
                     tx_id: jctx.session.tx_id,
                     db: sctx.db,
@@ -654,28 +669,36 @@ fn eval_join_on(
     })
 }
 
-fn build_join_row_plan(lookup: &JoinLookupPlan, lrow: &[RdbValue]) -> Option<RdbAccessPlan> {
-    let encoded = lookup
-        .lhs_col_indices
-        .iter()
-        .zip(&lookup.rhs_col_types)
-        .map(|(&li, rty)| {
-            let raw = lrow.get(li).filter(|v| !v.is_null())?;
-            let casted = cast_value(raw, rty).ok()?;
-            (compare_values(raw, &casted) == Ordering::Equal).then_some(casted)
-        })
-        .collect::<Option<Vec<_>>>()
-        .map(|vals| encode_order_key(&vals))?;
-    Some(match lookup.index {
-        None => RdbAccessPlan::PkPoint {
-            encoded_pk: encoded,
-        },
-        Some((index_oid, unique)) => RdbAccessPlan::BTreeIndexPoint {
-            index_oid,
-            unique,
-            encoded_prefix: encoded,
-        },
-    })
+fn encode_join_row_key(lookup: &JoinLookupPlan, lrow: &[RdbValue], out: &mut Vec<u8>) -> bool {
+    use {RdbColumnType as T, RdbValue as V};
+    out.clear();
+    for (&li, rty) in lookup.lhs_col_indices.iter().zip(&lookup.rhs_col_types) {
+        let Some(raw) = lrow.get(li).filter(|v| !v.is_null()) else {
+            return false;
+        };
+        let casted = match (raw, rty) {
+            (V::Bool(_), T::Bool)
+            | (V::Int2(_), T::Int2)
+            | (V::Int4(_), T::Int4)
+            | (V::Int8(_), T::Int8)
+            | (V::Text(_), T::Text)
+            | (V::Bytea(_), T::Bytea)
+            | (V::Uuid(_), T::Uuid)
+            | (V::Timestamp(_), T::Timestamp)
+            | (V::Timestamptz(_), T::Timestamptz) => None,
+            _ => {
+                let Ok(val) = cast_value(raw, rty) else {
+                    return false;
+                };
+                if compare_values(raw, &val) != Ordering::Equal {
+                    return false;
+                }
+                Some(val)
+            }
+        };
+        encode_order_key_into(out, std::iter::once(casted.as_ref().unwrap_or(raw)));
+    }
+    true
 }
 
 struct BoundedRows {
