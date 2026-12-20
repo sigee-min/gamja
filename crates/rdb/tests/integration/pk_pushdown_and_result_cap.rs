@@ -1316,6 +1316,26 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             "42703",
             "CREATE TABLE pkt (a INT, b INT, PRIMARY KEY (missing))",
         ),
+        ("42703", r#"CREATE TABLE pkt ("ID" INT, PRIMARY KEY (id))"#),
+        ("42703", r#"CREATE TABLE pkt (id INT, PRIMARY KEY ("ID"))"#),
+        (
+            "42703",
+            r#"CREATE TABLE pkt (a INT, "B" INT, PRIMARY KEY (a, b))"#,
+        ),
+        (
+            "42703",
+            r#"CREATE TABLE pkt ("A" INT, b INT, PRIMARY KEY ("A", "B"))"#,
+        ),
+        ("42703", r#"CREATE TABLE pkt ("ID" INT, UNIQUE (id))"#),
+        ("42703", r#"CREATE TABLE pkt (id INT, UNIQUE ("ID"))"#),
+        (
+            "42703",
+            r#"CREATE TABLE pkt (a INT, "B" INT, UNIQUE (a, b))"#,
+        ),
+        (
+            "42703",
+            r#"CREATE TABLE pkt ("A" INT, b INT, UNIQUE ("A", "B"))"#,
+        ),
     ] {
         let got = e.execute_statement(&s, sql, &[]).await.unwrap_err();
         assert_eq!(got.sqlstate(), want, "{sql}");
@@ -1327,9 +1347,42 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         "CREATE TABLE pkt (a INT, b INT, c INT UNIQUE, PRIMARY KEY (b, a))",
         "CREATE TABLE IF NOT EXISTS pkt (a INT PRIMARY KEY, b INT PRIMARY KEY)",
         "INSERT INTO pkt VALUES (1, 10, 100), (2, 10, 101), (1, 20, 102)",
+        r#"CREATE TABLE pkq ("B" INT, a INT, "U" INT, PRIMARY KEY ("B", A), UNIQUE ("U", a))"#,
+        "INSERT INTO pkq VALUES (10, 1, 100)",
     ] {
         e.execute_statement(&s, sql, &[]).await.unwrap();
     }
+    let pkq0 = e
+        .catalog()
+        .get_table(db.db_id, "public", "pkq")
+        .unwrap()
+        .unwrap();
+    for sql in [
+        "ALTER TABLE pkq ADD CONSTRAINT uq_bad UNIQUE (u)",
+        r#"ALTER TABLE pkq ADD CONSTRAINT uq_bad UNIQUE ("A")"#,
+        "ALTER TABLE pkq ADD CONSTRAINT uq_bad UNIQUE (u, a)",
+        r#"ALTER TABLE pkq ADD CONSTRAINT uq_bad UNIQUE ("U", "A")"#,
+    ] {
+        let got = e.execute_statement(&s, sql, &[]).await.unwrap_err();
+        assert_eq!(got.sqlstate(), "42703", "{sql}");
+        let cat = e.catalog();
+        let cur = cat.get_table(db.db_id, "public", "pkq").unwrap().unwrap();
+        assert_eq!(cur.constraints, pkq0.constraints, "{sql}");
+        assert_eq!(
+            cat.list_indexes_for_table(db.db_id, cur.table_oid)
+                .unwrap()
+                .len(),
+            1,
+            "{sql}"
+        );
+    }
+    e.execute_statement(
+        &s,
+        r#"ALTER TABLE pkq ADD CONSTRAINT uq_ok UNIQUE (A, "U")"#,
+        &[],
+    )
+    .await
+    .unwrap();
     for (want, sql) in [
         ("42P07", "CREATE TABLE pkt (a INT)"),
         ("23505", "INSERT INTO pkt VALUES (1, 10, 103)"),
@@ -1377,6 +1430,29 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         .map(|r| (int8(&r.values[0]), int8(&r.values[1])))
         .collect();
     assert_eq!(got, [(1, 10), (2, 10), (1, 20)]);
+    let pkq = cat.get_table(db.db_id, "public", "pkq").unwrap().unwrap();
+    assert_eq!(pkq.primary_key_cols, [0, 1]);
+    let pkq_ix: Vec<_> = cat
+        .list_indexes_for_table(db.db_id, pkq.table_oid)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.columns)
+        .collect();
+    assert_eq!(pkq_ix, [vec!["U", "a"], vec!["a", "U"]]);
+    for (want, sql) in [
+        ("23505", "INSERT INTO pkq VALUES (10, 1, 101)"),
+        ("23505", "INSERT INTO pkq VALUES (20, 1, 100)"),
+        ("23502", "INSERT INTO pkq VALUES (NULL, 1, 102)"),
+    ] {
+        assert_eq!(
+            e.execute_statement(&s, sql, &[])
+                .await
+                .unwrap_err()
+                .sqlstate(),
+            want,
+            "{sql}"
+        );
+    }
 
     // #3440: exact decimal Numeric rounding (ties away from zero), bounds, SQLSTATE, and direct to_i64.
     use RdbValue::{

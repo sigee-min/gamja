@@ -312,9 +312,14 @@ fn resolve_primary_key(
         }
         let mut resolved = Vec::with_capacity(names.len());
         for name in names {
-            let slot = slots.get_mut(&AsciiKey(name)).ok_or_else(|| {
-                RdbError::undefined_column(format!("PRIMARY KEY column \"{name}\" does not exist"))
-            })?;
+            let slot = slots
+                .get_mut(&AsciiKey(name))
+                .filter(|slot| columns[**slot & !PK_SEEN].name == *name)
+                .ok_or_else(|| {
+                    RdbError::undefined_column(format!(
+                        "PRIMARY KEY column \"{name}\" does not exist"
+                    ))
+                })?;
             if *slot >= PK_SEEN {
                 return Err(RdbError::new(
                     RdbErrorCode::DuplicateColumn,
