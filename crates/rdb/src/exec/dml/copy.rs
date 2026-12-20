@@ -369,14 +369,9 @@ impl RdbEngine {
     ) -> RdbResult<RdbCopyOutResp> {
         let (db, tbl, _) = self.resolve_table_and_indexes(session, schema.as_deref(), &table)?;
         let col_indices: Vec<usize> = match columns {
-            Some(names) => names
-                .iter()
-                .map(|n| {
-                    tbl.column_index(n).ok_or_else(|| {
-                        RdbError::undefined_column(format!("column \"{n}\" does not exist"))
-                    })
-                })
-                .collect::<RdbResult<Vec<_>>>()?,
+            Some(names) => {
+                super::resolve_unique_target_slots(&tbl, names.iter().map(String::as_str), "COPY")?
+            }
             None => (0..tbl.columns.len()).collect(),
         };
         let encode_field = match format {
@@ -564,6 +559,12 @@ mod tests {
                         "input: {sql}"
                     );
                 }
+                let sql = format!("COPY t () {dir}");
+                assert_eq!(
+                    parse_sql(&sql).expect_err(&sql).sqlstate(),
+                    "42601",
+                    "{sql}"
+                );
                 for delim_lit in [
                     r"'\'", "'\n'", "'\r'", "E'\\n'", "E'\\r'", "'t'", "'n'", "'r'", "'N'", "'.'",
                 ] {
@@ -893,19 +894,41 @@ mod tests {
                     "input: {sql}"
                 );
             }
-            assert_eq!(
-                q("SELECT COUNT(*) FROM t", &[]).await.unwrap().rows[0].values[0],
-                RdbValue::Int8(0)
-            );
-
-            assert_eq!(
-                engine
-                    .copy_in(&s, "COPY t FROM STDIN WITH (FORMAT csv)", b"1,a\n")
-                    .await
-                    .unwrap()
-                    .rows_affected,
-                1
-            );
+            for populated in [false, true] {
+                if populated {
+                    assert_eq!(
+                        engine
+                            .copy_in(&s, "COPY t FROM STDIN WITH (FORMAT csv)", b"1,a\n")
+                            .await
+                            .unwrap()
+                            .rows_affected,
+                        1
+                    );
+                }
+                for (sql, payload, state) in [
+                    ("COPY t () FROM STDIN", Some(""), "42601"),
+                    ("COPY t (id, id) FROM STDIN", Some("2,2\n"), "42601"),
+                    ("COPY t (id, \"ID\") FROM STDIN", Some("2,2\n"), "42601"),
+                    ("COPY t (id, nope) FROM STDIN", Some("2,x\n"), "42703"),
+                    ("COPY t () TO STDOUT", None, "42601"),
+                    ("COPY t () TO STDOUT WITH (HEADER)", None, "42601"),
+                    ("COPY t (id, id) TO STDOUT", None, "42601"),
+                    ("COPY t (id, \"ID\") TO STDOUT WITH (HEADER)", None, "42601"),
+                    ("COPY t (nope) TO STDOUT", None, "42703"),
+                ] {
+                    let e = match payload {
+                        Some(p) => engine.copy_in(&s, sql, p.as_bytes()).await.unwrap_err(),
+                        None => engine.copy_out(&s, sql).await.unwrap_err(),
+                    };
+                    assert_eq!(e.sqlstate(), state, "{populated} {sql}");
+                }
+                let rows = q("SELECT id, name FROM t", &[]).await.unwrap().rows;
+                assert_eq!(rows.len(), usize::from(populated));
+                assert!(
+                    rows.iter()
+                        .all(|r| r.values == [RdbValue::Int4(1), RdbValue::Text("a".into())])
+                );
+            }
             for sql in [
                 "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '')",
                 "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER 'N')",
@@ -935,14 +958,23 @@ mod tests {
                     e.message
                 );
             }
-            let ok = engine
-                .copy_out(&s, "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '|')")
-                .await
-                .unwrap();
-            assert_eq!(
-                (ok.rows_exported, ok.payload.as_slice()),
-                (1, b"1|a\n".as_slice())
-            );
+            for (sql, exp) in [
+                (
+                    "COPY t TO STDOUT WITH (FORMAT csv, DELIMITER '|')",
+                    &b"1|a\n"[..],
+                ),
+                (
+                    "COPY t (name, id) TO STDOUT WITH (HEADER)",
+                    b"name\tid\na\t1\n",
+                ),
+                (
+                    "COPY t (name, id) TO STDOUT WITH (FORMAT csv, HEADER)",
+                    b"name,id\na,1\n",
+                ),
+            ] {
+                let ok = engine.copy_out(&s, sql).await.unwrap();
+                assert_eq!((ok.rows_exported, ok.payload.as_slice()), (1, exp), "{sql}");
+            }
 
             // Text COPY OUT -> COPY IN preserves markers, escapes, multibyte delimiter, and empty strings.
             let vals = [
