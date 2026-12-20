@@ -74,38 +74,33 @@ impl RdbEngine {
         params: &[RdbValue],
     ) -> RdbResult<String> {
         let mut scope = BTreeSet::new();
-        self.validate_cte_defs(session, &sel.ctes, &mut scope)?;
-        self.catalog.ensure_bootstrap(&session.cluster)?;
-        let db = self
-            .catalog
-            .require_database(&session.cluster, &session.database)?;
+        let mut db = None;
+        self.validate_cte_defs(session, &sel.ctes, &mut scope, &mut db)?;
+        let db = self.resolve_explain_db(session, &mut db)?;
         let is_cte = |name: &str| scope.contains(&name.to_ascii_lowercase());
         validate_locking_stmt(sel, session, is_cte)?;
         let Some(base_ref) = sel.from.first() else {
             return Ok(format!("GamjaRdbPlan: Select({sel:?})"));
         };
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let target = |name: &str, alias: Option<&str>| match alias {
-            Some(a) if a != name => format!("{name} AS {a}"),
-            _ => name.to_owned(),
-        };
-        let rel_desc = |rel: &ResolvedRelation, tref: &TableRef, access: Option<String>| match rel {
-            ResolvedRelation::Cte => {
-                format!("CTE on {}", target(&tref.name, tref.alias.as_deref()))
+        let rel_desc = |rel: &ResolvedRelation, tref: &TableRef, access: Option<String>| {
+            let (kind, name) = match rel {
+                ResolvedRelation::Cte => ("CTE", tref.name.as_str()),
+                ResolvedRelation::Virtual(_) => ("Virtual", tref.name.as_str()),
+                ResolvedRelation::Table { tbl, .. } => (
+                    access.as_deref().unwrap_or("StreamingSeqScan"),
+                    tbl.name.as_str(),
+                ),
+            };
+            match tref.alias.as_deref() {
+                Some(a) if a != name => format!("{kind} on {name} AS {a}"),
+                _ => format!("{kind} on {name}"),
             }
-            ResolvedRelation::Virtual(_) => {
-                format!("Virtual on {}", target(&tref.name, tref.alias.as_deref()))
-            }
-            ResolvedRelation::Table { tbl, .. } => format!(
-                "{} on {}",
-                access.unwrap_or_else(|| "StreamingSeqScan".to_owned()),
-                target(&tbl.name, tref.alias.as_deref())
-            ),
         };
 
         let locking = sel.lock_mode.is_some();
         let base_rel =
-            self.resolve_table_ref(session, &db, base_ref, is_cte(&base_ref.name), locking)?;
+            self.resolve_table_ref(session, db, base_ref, is_cte(&base_ref.name), locking)?;
         let base_alias = base_ref.alias.as_deref().unwrap_or(&base_ref.name);
         let base_access = match &base_rel {
             ResolvedRelation::Table { tbl, indexes } => {
@@ -124,14 +119,11 @@ impl RdbEngine {
                     params,
                     region: &self.config.region,
                 })?;
+                let desc = access.describe();
                 if sel.joins.is_empty() {
-                    return Ok(format!(
-                        "GamjaRdbPlan: {} on {}",
-                        access.describe(),
-                        tbl.name
-                    ));
+                    return Ok(format!("GamjaRdbPlan: {desc} on {}", tbl.name));
                 }
-                Some(access.describe())
+                Some(desc)
             }
             ResolvedRelation::Cte | ResolvedRelation::Virtual(_) if sel.joins.is_empty() => {
                 return Ok(format!("GamjaRdbPlan: Select({sel:?})"));
@@ -147,7 +139,7 @@ impl RdbEngine {
         for join in &sel.joins {
             let rhs_ref = &join.table;
             let rhs_rel =
-                self.resolve_table_ref(session, &db, rhs_ref, is_cte(&rhs_ref.name), locking)?;
+                self.resolve_table_ref(session, db, rhs_ref, is_cte(&rhs_ref.name), locking)?;
             let rhs_alias = rhs_ref.alias.as_deref().unwrap_or(&rhs_ref.name);
             let rhs_access = match &rhs_rel {
                 ResolvedRelation::Table { tbl, indexes } => {
