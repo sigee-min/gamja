@@ -316,6 +316,13 @@ pub struct RdbRoleAuthInfo {
     pub scram_verifier: Option<String>,
 }
 
+/// Metadata-only `Describe` result containing parameter OIDs and output column definitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdbDescribeResp {
+    pub param_oids: Vec<u32>,
+    pub columns: Vec<RdbColumnMeta>,
+}
+
 /// Result of `BatchExecuteStatement`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdbBatchExecuteResp {
@@ -341,10 +348,16 @@ pub struct RdbCopyOutResp {
 macro_rules! for_each_rdb_op {
     ($cb:ident) => {
         $cb! {
-            ExecuteStatement, execute_statement_capped, $crate::rdb::PATH_RDB_EXECUTE, P1, Other, session, opt_tx, Query($crate::rdb::RdbQueryResult) {
+            DescribeStatement, describe_statement, $crate::rdb::PATH_RDB_DESCRIBE, P1, Other, session, opt_tx, Describe($crate::rdb::RdbDescribeResp) {
+                session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
+                sql: String = owned(&'a str),
+                param_oids: Vec<u32> = slice(&'a [u32]),
+            };
+            ExecuteStatement, execute_statement_typed, $crate::rdb::PATH_RDB_EXECUTE, P1, Other, session, opt_tx, Query($crate::rdb::RdbQueryResult) {
                 session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
                 sql: String = owned(&'a str),
                 params: Vec<$crate::rdb::RdbValue> = slice(&'a [$crate::rdb::RdbValue]),
+                param_oids: Vec<u32> = slice(&'a [u32]),
                 #[serde(default)]
                 result_cap: Option<$crate::rdb::RdbResultCap> = val(Option<$crate::rdb::RdbResultCap>),
             };
@@ -411,6 +424,7 @@ crate::for_each_rdb_op!(define_rdb_request);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RdbResponse {
     Ack,
+    Describe(RdbDescribeResp),
     Query(RdbQueryResult),
     Batch(RdbBatchExecuteResp),
     BeginTx(RdbBeginTxResp),

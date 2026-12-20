@@ -426,11 +426,21 @@ impl BoundedSlotRdbPort {
 }
 
 impl RdbPort for BoundedSlotRdbPort {
-    fn execute_statement_capped<'a>(
+    fn describe_statement<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _param_oids: &'a [u32],
+    ) -> RdbFuture<'a, contracts::rdb::RdbDescribeResp> {
+        Box::pin(async { Err(RdbError::internal("unexpected describe_statement")) })
+    }
+
+    fn execute_statement_typed<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         _sql: &'a str,
         _params: &'a [RdbValue],
+        _param_oids: &'a [u32],
         _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         let tx_id = session.tx_id;

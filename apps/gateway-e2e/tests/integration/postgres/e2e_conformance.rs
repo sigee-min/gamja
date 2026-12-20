@@ -650,6 +650,156 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     assert_eq!(b.error_sqlstate.as_deref(), Some("22P02"));
     assert!(rx().await.iter().all(|m| m.body == t0) && r.rows.is_empty());
 
+    // 4c. Describe is metadata-only: no execution or outbox delivery (#3639).
+    {
+        let q = CreateQueueReq {
+            queue_name: "pgwire-desc-q".into(),
+            ..Default::default()
+        };
+        let dq = sqs.create_queue(&q).await.unwrap().queue_url;
+        let dr = ReceiveMessageReq {
+            queue_url: dq.clone(),
+            ..rr.clone()
+        };
+        type Xf = (Vec<u8>, Vec<Vec<(String, u32, i16)>>, Vec<Vec<u8>>, Vec<u8>);
+        async fn xf<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+            c: &mut PgTestClient<S>,
+            fs: &[(u8, &[u8])],
+        ) -> Xf {
+            for &(t, b) in fs {
+                c.write_frame(t, b).await;
+            }
+            c.write_frame(b'S', &[]).await;
+            let (mut tg, mut ts, mut ds, mut pd) = (vec![], vec![], vec![], vec![]);
+            loop {
+                let (t, b) = c.read_frame().await;
+                if t == b'T' {
+                    let (mut p, mut cs) = (2, vec![]);
+                    for _ in 0..i16::from_be_bytes([b[0], b[1]]) {
+                        let n = b[p..].iter().position(|&x| x == 0).unwrap();
+                        let s = String::from_utf8(b[p..p + n].to_vec()).unwrap();
+                        let o = u32::from_be_bytes([
+                            b[p + n + 7],
+                            b[p + n + 8],
+                            b[p + n + 9],
+                            b[p + n + 10],
+                        ]);
+                        let f = i16::from_be_bytes([b[p + n + 17], b[p + n + 18]]);
+                        cs.push((s, o, f));
+                        p += n + 19;
+                    }
+                    ts.push(cs);
+                } else if t == b'D' {
+                    ds.push(b);
+                } else if t == b't' {
+                    pd = b;
+                }
+                tg.push(t);
+                if t == b'Z' {
+                    return (tg, ts, ds, pd);
+                }
+            }
+        }
+        let ds = format!("ds\0SELECT aws_sqs.send_message('{dq}','d')\0\0\0");
+        let (p, dp, s, d) = (ds.as_bytes(), b"dp\0ds\0\0\0\0\0\0\0", b"Sds\0", b"Pdp\0");
+        let (t1, s1, _, _) = xf(&mut prod, &[(b'P', p), (b'D', s), (b'D', s)]).await;
+        let (t2, s2, _, _) = xf(&mut prod, &[(b'B', dp), (b'D', d), (b'D', d)]).await;
+        assert!(!t1.contains(&b'E') && !t2.contains(&b'E') && s1.len() == 2 && s2.len() == 2);
+        let want_sm = &[("send_message".into(), 25, 0)];
+        assert!(s1.iter().chain(&s2).all(|c| c == want_sm));
+        assert!(sqs.receive_message(&dr).await.unwrap().messages.is_empty());
+        for (ex, cm, want) in [(false, true, 0), (true, true, 1), (true, false, 0)] {
+            prod.query_ok("BEGIN").await;
+            let tl = if ex {
+                (b'E', &b"dp\0\0\0\0\0"[..])
+            } else {
+                (b'C', &d[..])
+            };
+            let (tg, ts, _, _) = xf(
+                &mut prod,
+                &[(b'D', s), (b'B', dp), (b'D', d), (b'D', d), tl],
+            )
+            .await;
+            assert!(!tg.contains(&b'E') && ts.len() == 3);
+            prod.query_ok(if cm { "COMMIT" } else { "ROLLBACK" }).await;
+            assert_eq!(sqs.receive_message(&dr).await.unwrap().messages.len(), want);
+        }
+        let (b0, ir, lr) = (
+            &b"m\0m\0\0\0\0\0\0\0"[..],
+            ("id", 23u32, 0i16),
+            ("label", 25, 0),
+        );
+        let p1 = b"m\0SELECT id,label FROM items WHERE id=$1\0\0\x01\0\0\0\x17";
+        let b1 = &b"m\0m\0\0\0\0\x01\0\0\0\x011\0\x02\0\x01\0\0"[..];
+        let agg = &[("count", 20, 0), ("min", 23, 0), ("avg", 701, 0)][..];
+        let (ret, cte) = (&[ir, ("length", 23, 0)][..], &[ir, lr][..]);
+        let sqls = [
+            ("/*c*/SELECT id FROM items WHERE id=1", &[ir][..], 1),
+            ("--c\nSELECT 1", &[("?column?", 20, 0)], 1),
+            (
+                "WITH c AS(SELECT id,label FROM items)SELECT id,label FROM c",
+                cte,
+                2,
+            ),
+            ("SELECT id,label FROM items WHERE false", cte, 0),
+            (
+                "SELECT count(*),min(id),avg(id) FROM items WHERE false",
+                agg,
+                1,
+            ),
+            (
+                "DELETE FROM items WHERE false RETURNING id,length(label)",
+                ret,
+                0,
+            ),
+        ];
+        let (ct, cf) = (
+            &b"m\0SELECT CASE WHEN TRUE THEN 1::int4 ELSE 2::int8 END\0\0\0"[..],
+            &b"m\0SELECT CASE WHEN FALSE THEN 1::int4 ELSE 2::int8 END\0\0\0"[..],
+        );
+        let bb = &b"m\0m\0\0\0\0\0\0\x01\0\x01"[..];
+        let mut cases = vec![
+            (p1.to_vec(), b1, vec![("id", 23, 1), lr], 1),
+            (ct.to_vec(), bb, vec![("?column?", 20, 1)], 1),
+            (cf.to_vec(), bb, vec![("?column?", 20, 1)], 1),
+        ];
+        cases.extend(
+            sqls.into_iter()
+                .map(|(q, w, n)| (format!("m\0{q}\0\0\0").into_bytes(), b0, w.to_vec(), n)),
+        );
+        for (ps, bs, w, nr) in cases {
+            let (ta, sa, _, pd) = xf(&mut prod, &[(b'P', &ps), (b'D', b"Sm\0")]).await;
+            let (tb, sb, ds, _) = xf(
+                &mut prod,
+                &[(b'B', bs), (b'D', b"Pm\0"), (b'E', b"m\0\0\0\0\0")],
+            )
+            .await;
+            let sw: Vec<_> = w.iter().map(|&(n, o, _)| (n.into(), o, 0)).collect();
+            let pw: Vec<_> = w.iter().map(|&(n, o, f)| (n.into(), o, f)).collect();
+            assert!(!ta.contains(&b'E') && !tb.contains(&b'E') && ds.len() == nr);
+            assert!(sa == [sw] && sb == [pw]);
+            if ps == p1 {
+                assert_eq!(
+                    (&pd[..], &ds[0][6..10]),
+                    (&[0, 1, 0, 0, 0, 23][..], &[0, 0, 0, 1][..])
+                );
+            } else if ps == ct || ps == cf {
+                let want = if ps == ct { 1i64 } else { 2i64 };
+                assert_eq!(
+                    &ds[0][2..],
+                    &[&[0, 0, 0, 8][..], &want.to_be_bytes()].concat()
+                );
+            }
+        }
+        let sc = b"sc\0SELECT id FROM items ORDER BY id\0\0\0";
+        xf(&mut prod, &[(b'P', sc), (b'B', b"sc\0sc\0\0\0\0\0\0\0")]).await;
+        let (t1, _, d1, _) = xf(&mut prod, &[(b'D', b"Psc\0"), (b'E', b"sc\0\0\0\0\x01")]).await;
+        let (t2, _, d2, _) = xf(&mut prod, &[(b'D', b"Psc\0"), (b'E', b"sc\0\0\0\0\x01")]).await;
+        assert!(
+            t1.contains(&b's') && t2.contains(&b'C') && d1[0][6..] == *b"1" && d2[0][6..] == *b"2"
+        );
+    }
+
     // 5. pgvector `<->` (L2) and `<=>` (cosine) nearest-neighbor ordering.
     let nn = prod.query_ok("SELECT id, emb <-> '[0.9, 0.1, 0.0]'::vector(3) AS l2, emb <=> '[0.9, 0.1, 0.0]'::vector(3) AS cos FROM items ORDER BY emb <-> '[0.9, 0.1, 0.0]'::vector(3) ASC LIMIT 1").await;
     assert_eq!(nn.rows[0][0], Some("1".into()));

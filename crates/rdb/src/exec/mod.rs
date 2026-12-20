@@ -1,6 +1,7 @@
 //! `RdbEngine`: top-level distributed MVCC SQL engine implementing [`contracts::rdb::RdbPort`].
 
 pub mod ddl;
+mod describe;
 mod dispatch;
 pub mod dml;
 mod index_key;

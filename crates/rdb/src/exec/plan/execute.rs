@@ -258,8 +258,13 @@ impl RdbEngine {
             .stream_cap
             .as_ref()
             .map(|cfg| {
-                PlainProjection::new(cfg.projection, &eval_cols, &col_types)
-                    .map(|p| CappedProjection::new(p, cfg.cap, spec.tx_id))
+                PlainProjection::new(
+                    cfg.projection,
+                    &eval_cols,
+                    &col_types,
+                    spec.session.param_oids(),
+                )
+                .map(|p| CappedProjection::new(p, cfg.cap, spec.tx_id))
             })
             .transpose()?;
         let mut acc = RowAccumulator::<O> {

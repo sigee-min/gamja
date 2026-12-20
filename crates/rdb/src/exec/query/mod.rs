@@ -10,6 +10,7 @@ mod locking;
 mod page;
 mod relation;
 
+pub(crate) use cte::{restore_cte_entries, validate_cte_names};
 pub(crate) use locking::validate_locking_stmt;
 use locking::{NO_LOCK_KEY, RelationRowLocks, acquire_selected_row_locks};
 use page::eval_scalar_expr;
@@ -57,7 +58,7 @@ impl MaterializedRelation {
     }
 }
 
-pub(super) fn columns_schema(alias: &str, cols: &[RdbColumnMeta]) -> RelationSchema {
+pub(crate) fn columns_schema(alias: &str, cols: &[RdbColumnMeta]) -> RelationSchema {
     (
         cols.iter()
             .map(|c| (Some(alias.to_owned()), c.name.clone()))

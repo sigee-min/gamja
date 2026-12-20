@@ -21,6 +21,7 @@ impl RdbEngine {
         session: &RdbSessionContext,
         sql: &str,
         params: &[RdbValue],
+        param_oids: &[u32],
         result_cap: Option<RdbResultCap>,
     ) -> RdbResult<RdbQueryResult> {
         let _ = self.reap_idle_transactions();
@@ -90,7 +91,7 @@ impl RdbEngine {
                 self.set_parameter(session, &name, values, local)
             }
             stmt => {
-                self.execute_data_statement(session, stmt, params, result_cap)
+                self.execute_data_statement(session, stmt, params, param_oids, result_cap)
                     .await
             }
         }

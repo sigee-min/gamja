@@ -26,6 +26,7 @@ pub struct PreparedStmt {
 #[derive(Clone, Debug)]
 pub struct BoundPortal {
     pub sql: String,
+    pub param_oids: Vec<u32>,
     pub params: Vec<RdbValue>,
     pub result_formats: Vec<i16>,
     pub buffered: Option<RdbQueryResult>,
@@ -124,10 +125,12 @@ impl ExtendedState {
             params.push(decode_pg_param(raw.as_deref(), oid, fmt)?);
         }
         let sql = stmt.sql.clone();
+        let param_oids = stmt.param_oids.clone();
         if let Some(old) = self.portals.insert(
             portal,
             BoundPortal {
                 sql,
+                param_oids,
                 params,
                 result_formats,
                 buffered: None,

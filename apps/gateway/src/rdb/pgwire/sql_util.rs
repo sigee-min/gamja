@@ -78,17 +78,6 @@ pub fn classify_copy(sql: &str) -> Option<CopyDirection> {
     parse_copy(sql).ok().flatten().map(|spec| spec.direction)
 }
 
-/// Return `true` when `sql` is a read-only statement that can safely be pre-executed on `Describe`.
-pub fn is_describable_query(sql: &str) -> bool {
-    let trimmed = sql.trim_start();
-    let first = trimmed
-        .split(|c: char| c.is_ascii_whitespace() || c == '(')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    matches!(first.as_str(), "SELECT" | "SHOW" | "EXPLAIN" | "VALUES")
-}
-
 /// Apply PostgreSQL startup parameters (including `database`, `user`, `application_name`,
 /// `options` like `-c branch=pr_123 -c as_of=42 -c search_path=tenant,public`, or direct
 /// `branch` / `as_of` / `search_path` params).

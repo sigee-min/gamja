@@ -56,13 +56,7 @@ impl RdbEngine {
                 .await
         }
         .await;
-        for (key, prev) in saved.into_iter().rev() {
-            if let Some(rel) = prev {
-                ctes.insert(key, rel);
-            } else {
-                ctes.remove(&key);
-            }
-        }
+        restore_cte_entries(ctes, saved);
         res
     }
 
@@ -126,7 +120,7 @@ impl RdbEngine {
     }
 }
 
-fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<()> {
+pub(crate) fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<()> {
     let mut seen = BTreeSet::new();
     for cte in ctes {
         let name = cte.name.as_str();
@@ -138,6 +132,19 @@ fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn restore_cte_entries<T>(
+    ctes: &mut BTreeMap<String, T>,
+    saved: Vec<(String, Option<T>)>,
+) {
+    for (key, prev) in saved.into_iter().rev() {
+        if let Some(entry) = prev {
+            ctes.insert(key, entry);
+        } else {
+            ctes.remove(&key);
+        }
+    }
 }
 
 fn restore_cte_names(scope: &mut BTreeSet<String>, saved: Vec<(String, bool)>) {
