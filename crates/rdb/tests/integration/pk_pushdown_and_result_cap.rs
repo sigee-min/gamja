@@ -1136,7 +1136,9 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
     assert_eq!(got, [(1, 10), (2, 10), (1, 20)]);
 
     // #3440: exact decimal Numeric rounding (ties away from zero), bounds, SQLSTATE, and direct to_i64.
-    use RdbValue::{Int2 as I2, Int4 as I4, Int8 as I8, Null as Nu, Numeric as N};
+    use RdbValue::{
+        Float4 as F4, Float8 as F8, Int2 as I2, Int4 as I4, Int8 as I8, Null as Nu, Numeric as N,
+    };
     for (expr, ty, want) in [
         ("'1.75'::numeric", "int", Ok(I4(2))),
         ("'1.0'::numeric", "int", Ok(I4(1))),
@@ -1173,6 +1175,27 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         ("'Infinity'::float8", "numeric", Err("22P02")),
         ("'1..2'::text", "numeric", Err("22P02")),
         ("NULL::numeric", "int", Ok(Nu)),
+        ("'1e39'::float8", "real", Err("22003")),
+        ("'-1e39'::float8", "real", Err("22003")),
+        ("'1e-60'::float8", "real", Err("22003")),
+        ("'-1e-60'::float8", "real", Err("22003")),
+        ("'1e39'::text", "real", Err("22003")),
+        ("'1e-60'::text", "real", Err("22003")),
+        ("'1e309'::text", "float8", Err("22003")),
+        ("'-1e309'::text", "float8", Err("22003")),
+        ("'1e309'::numeric", "float8", Err("22003")),
+        ("'1e-400'::text", "float8", Err("22003")),
+        ("'1e-400'::numeric", "float8", Err("22003")),
+        ("'1e-45'::float8", "real", Ok(F4(1e-45_f64 as f32))),
+        ("'5e-324'::text", "float8", Ok(F8(5e-324))),
+        ("'-0.0'::float8", "real", Ok(F4(-0.0))),
+        ("'-0e999999'::text", "float8", Ok(F8(-0.0))),
+        ("'Infinity'::float8", "real", Ok(F4(f32::INFINITY))),
+        ("'-inf'::text", "float8", Ok(F8(f64::NEG_INFINITY))),
+        ("'NaN'::text", "real", Ok(F4(f32::NAN))),
+        ("'abc'::text", "float8", Err("22P02")),
+        ("'abc'::text", "real", Err("22P02")),
+        ("NULL::float8", "real", Ok(Nu)),
     ] {
         for q in [
             format!("SELECT CAST({expr} AS {ty})"),
