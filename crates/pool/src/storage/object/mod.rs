@@ -72,7 +72,13 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
                 return Err(error);
             }
         };
-        outcome.describe(metadata.to_vec())
+        let out_meta = if contracts::object_meta::active_metadata_finalizer() {
+            self.metadata
+                .object_metadata(dataset, outcome.object.receipt.operation_id)?
+        } else {
+            metadata.to_vec()
+        };
+        outcome.describe(out_meta)
     }
 
     /// Idempotently publish an object with caller-supplied hooks around
@@ -128,6 +134,24 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
                 return Err(error);
             }
         };
+        if (outcome.mutation == Some(ObjectMutation::Replayed)
+            || contracts::object_meta::active_metadata_finalizer())
+            && let Some(object) = publication.lookup_publication(request)?
+        {
+            return Ok(match outcome.mutation {
+                Some(ObjectMutation::Replayed) => PutOutcome::Replayed {
+                    info: object.replayed(),
+                },
+                Some(mutation) => PutOutcome::Committed {
+                    info: object.with_mutation(mutation),
+                    stored_bytes: outcome.stored_bytes,
+                },
+                None => PutOutcome::Committed {
+                    info: object,
+                    stored_bytes: outcome.stored_bytes,
+                },
+            });
+        }
         outcome.describe(request.application_metadata.clone())
     }
 }
@@ -204,7 +228,12 @@ where
             },
             input,
             |namespace, request, receipt| {
-                namespace.commit_object(request, receipt, condition, metadata)
+                let effective = contracts::object_meta::finalize_metadata(
+                    metadata,
+                    receipt.logical_bytes,
+                    receipt.content_hash,
+                )?;
+                namespace.commit_object(request, receipt, condition, &effective)
             },
         )
     }

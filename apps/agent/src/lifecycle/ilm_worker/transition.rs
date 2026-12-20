@@ -17,7 +17,7 @@
 use super::{AgentIlmRuntime, IlmTickReport};
 use crate::lifecycle::dataset::ResolvedDataset;
 use contracts::{
-    object_meta::{self, EffectiveObjectStorage, ObjectMeta},
+    object_meta::{self, EffectiveObjectStorage},
     ops::{OPS_KEY_PREFIX, StorageProfile},
     storage::KvBatchOp,
 };
@@ -70,39 +70,62 @@ pub(super) fn transition_intent_key(dataset: DatasetId, key: &str) -> Vec<u8> {
     out
 }
 
-/// Convert a verified [`PlacementPlan`] and profile slab ID(s) into canonical
+/// Convert actual committed `(SlabId, PlacementPlan)` pairs into canonical
 /// [`EffectiveObjectStorage`] metadata persisted on the admitted object version.
+///
+/// Empty and zero-only payloads pass an empty `placements` slice and record no invented
+/// slab IDs or placement targets while preserving the resolved profile intent.
 pub(crate) fn effective_storage_from_plan(
-    plan: &PlacementPlan,
-    slab_ids: Vec<u64>,
+    placements: &[(contracts::slab::SlabId, std::sync::Arc<PlacementPlan>)],
     profile: &StorageProfile,
     verified_checksum: Option<String>,
     transitioned_from_version: Option<String>,
 ) -> EffectiveObjectStorage {
+    let mut slab_ids = Vec::new();
+    let mut disk_ids = Vec::new();
+    let mut shard_nodes = Vec::new();
+    let mut shard_replicas = Vec::new();
+    let mut write_quorum: Option<u8> = None;
+    for (sid, plan) in placements {
+        if !slab_ids.contains(&sid.0) {
+            slab_ids.push(sid.0);
+        }
+        let q = plan.write_quorum as u8;
+        write_quorum = Some(write_quorum.map_or(q, |cur| cur.min(q)));
+        for t in &plan.targets {
+            let disk_id = t.disk_id.clone().unwrap_or_else(|| t.replica.to_hex());
+            if !disk_ids.contains(&disk_id) {
+                disk_ids.push(disk_id);
+            }
+            if !shard_nodes.contains(&t.node) {
+                shard_nodes.push(t.node.clone());
+            }
+            let replica = t.replica.to_hex();
+            if !shard_replicas.contains(&replica) {
+                shard_replicas.push(replica);
+            }
+        }
+    }
     EffectiveObjectStorage {
         coding: profile.protection.coding_label(),
         disk_class: profile.disk_class.clone(),
-        disk_ids: plan
-            .targets
-            .iter()
-            .map(|t| t.disk_id.clone().unwrap_or_else(|| t.replica.to_hex()))
-            .collect(),
+        disk_ids,
         profile_id: profile.profile_id.clone(),
         profile_revision: profile.revision,
         rf1_risk_ack: profile.is_explicit_cold_rf1(),
-        shard_nodes: plan.targets.iter().map(|t| t.node.clone()).collect(),
-        shard_replicas: plan.targets.iter().map(|t| t.replica.to_hex()).collect(),
+        shard_nodes,
+        shard_replicas,
         slab_ids,
         tier_role: profile.tier_role.as_str().to_owned(),
         transitioned_from_version,
         verified_checksum,
-        write_quorum: plan.write_quorum as u8,
+        write_quorum: write_quorum.unwrap_or(0),
     }
 }
 
-/// True ONLY when `object` carries a verified physical `EffectiveObjectStorage` matching
-/// `dest_profile`. Historical marker-only state is NEVER treated as verified and cannot suppress
-/// real relocation.
+/// True ONLY when `object` carries a verified physical `EffectiveObjectStorage` (or a
+/// verified empty/zero-only record without invented storage) matching `dest_profile`.
+/// Historical marker-only state is NEVER treated as verified and cannot suppress real relocation.
 pub(super) fn is_physically_at_profile(object: &ObjectInfo, dest_profile: &StorageProfile) -> bool {
     let Ok(Some(meta)) = object_meta::decode(&object.application_metadata) else {
         return false;
@@ -115,8 +138,8 @@ pub(super) fn is_physically_at_profile(object: &ObjectInfo, dest_profile: &Stora
         && sp.disk_class == dest_profile.disk_class
         && sp.tier_role == dest_profile.tier_role.as_str()
         && sp.coding == dest_profile.protection.coding_label()
-        && (!sp.slab_ids.is_empty() || object.size == 0)
         && sp.verified_checksum.is_some()
+        && object_meta::has_consistent_storage_placement(object, &sp)
 }
 
 /// Bounded streaming reader over an object version that computes a streaming BLAKE3 digest
@@ -286,42 +309,64 @@ impl AgentIlmRuntime {
             .with_verify_after_write(true)
             .with_fail_after_verify(self.take_fault(TransitionFaultPoint::AfterVerification));
         let staged_slab_id = scope.initial_slab_id();
-        let plan = scope.initial_plan();
         intent.staged_slab_id = Some(staged_slab_id.0);
         persist_intent(&shard, ctx.target.dataset_id, &intent_key, &intent)?;
 
-        // 3. Preserve ALL existing ObjectMeta fields and record EffectiveObjectStorage pointing
-        //    to the exact destination profile slab(s).
+        // 3. Preserve ALL existing ObjectMeta fields; EffectiveObjectStorage is finalized
+        //    atomically at commit time from actual written placements and verified checksum.
         let mut meta = object_meta::decode_object(&source_obj)?;
-        let slab_ids = if source_obj.size == 0 {
-            Vec::new()
-        } else {
-            vec![staged_slab_id.0]
-        };
-        meta.storage_profile = Some(effective_storage_from_plan(
-            &plan,
-            slab_ids,
-            ctx.dest_profile,
-            (!source_checksum.is_empty()).then_some(source_checksum),
-            Some(source_version_hex),
-        ));
+        let source_verified_flat = meta
+            .storage_profile
+            .as_ref()
+            .and_then(|sp| sp.verified_checksum.clone());
+        meta.storage_profile = None;
         meta.metadata.insert(
             super::STORAGE_CLASS_META_KEY.to_owned(),
             ctx.dest_profile.tier_role.as_str().to_owned(),
         );
-        let new_meta_bytes = object_meta::encode(&meta)?;
+        let base_meta_bytes = object_meta::encode(&meta)?;
 
         // 4. Stream source payload in bounded 1 MiB windows directly into the destination
         //    profile slab and atomically compare-and-publish bound to the exact source version.
+        let finalizer_scope = scope.clone();
+        let finalizer_profile = ctx.dest_profile.clone();
+        let expected_size = source_obj.size;
+        let finalizer: std::sync::Arc<object_meta::MetadataFinalizer> =
+            std::sync::Arc::new(move |input| {
+                if input.logical_bytes != expected_size {
+                    return Err(Error::Corruption(
+                        "ILM transition payload length mismatch before publication".into(),
+                    ));
+                }
+                let actual_checksum = model::hex::encode(&input.content_hash.0);
+                if let Some(ref expected) = source_verified_flat
+                    && expected != &actual_checksum
+                {
+                    return Err(Error::Corruption(
+                        "ILM transition source checksum mismatch before publication".into(),
+                    ));
+                }
+                let mut finalized = object_meta::decode(input.caller_metadata)?
+                    .ok_or_else(|| Error::Corruption("missing base ILM object metadata".into()))?;
+                finalized.storage_profile = Some(effective_storage_from_plan(
+                    &finalizer_scope.written_placements(),
+                    &finalizer_profile,
+                    Some(actual_checksum),
+                    Some(source_version_hex.clone()),
+                ));
+                object_meta::encode(&finalized)
+            });
         let mut reader = HashingObjectReader::new(self.objects.as_ref(), &source_obj);
         let put_res = with_profile_write_scope(scope, || {
-            self.objects.put_object(
-                ctx.target.dataset_id,
-                ctx.key,
-                &mut reader,
-                ObjectCondition::Version(ctx.expected_version),
-                &new_meta_bytes,
-            )
+            object_meta::with_metadata_finalizer(finalizer, || {
+                self.objects.put_object(
+                    ctx.target.dataset_id,
+                    ctx.key,
+                    &mut reader,
+                    ObjectCondition::Version(ctx.expected_version),
+                    &base_meta_bytes,
+                )
+            })
         });
         match put_res {
             Ok(outcome) => {
@@ -347,7 +392,6 @@ impl AgentIlmRuntime {
                     published_version,
                     ctx.now_ms,
                 );
-                let _ = validate_meta_after_publish(&meta);
                 model::log::info(
                     "gamja-agent",
                     "ilm object physically transitioned to cold storage profile",
@@ -394,8 +438,4 @@ fn persist_intent(
 
 fn clear_intent(shard: &pool::MicroStoreShard, dataset: DatasetId, key: &[u8]) -> Result<()> {
     shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(key)])
-}
-
-fn validate_meta_after_publish(meta: &ObjectMeta) -> Result<Option<&EffectiveObjectStorage>> {
-    Ok(meta.storage_profile.as_ref())
 }

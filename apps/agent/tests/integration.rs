@@ -19,6 +19,8 @@ pub use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{bind_ephemeral_listeners, gid, rid, sign_leaf, test_pki};
 #[path = "integration/platform_tables.rs"]
 mod platform_tables;
+#[path = "integration/profile_publication.rs"]
+mod profile_publication;
 #[path = "integration/quota_enforcement.rs"]
 mod quota_enforcement;
 #[path = "integration/runtime_features.rs"]

@@ -1,5 +1,6 @@
 use super::*;
 use crate::blob::ComposedPins;
+use contracts::NamespacePort;
 
 struct ComposePinGuard<'a> {
     blob: &'a NativeBlob,
@@ -60,7 +61,6 @@ impl SmallObjects {
         &self,
         dataset: DatasetId,
         receipts: &[PreparedReceipt],
-        application_metadata: &[u8],
         retry_exhausted_msg: &'static str,
         mut commit: F,
     ) -> Result<ObjectInfo>
@@ -82,7 +82,10 @@ impl SmallObjects {
             match result {
                 Ok(NativeCommit::Published(object)) => {
                     guard.disarm();
-                    return ObjectInfo::from_blob(object, application_metadata.to_vec());
+                    let meta = self
+                        .metadata
+                        .object_metadata(object.dataset_id, object.receipt.operation_id)?;
+                    return ObjectInfo::from_blob(object, meta);
                 }
                 Ok(NativeCommit::OperationCollision(_)) => {
                     drop(guard);
@@ -142,7 +145,13 @@ impl contracts::ObjectCloning for SmallObjects {
             );
             match result {
                 Ok(NativeCommit::Published(object)) => {
-                    return ObjectInfo::from_blob(object, metadata.to_vec());
+                    let meta = if contracts::object_meta::active_metadata_finalizer() {
+                        self.metadata
+                            .object_metadata(object.dataset_id, object.receipt.operation_id)?
+                    } else {
+                        metadata.to_vec()
+                    };
+                    return ObjectInfo::from_blob(object, meta);
                 }
                 Ok(NativeCommit::OperationCollision(_)) => {
                     self.blob.allocate_operation(source.dataset_id)?;
@@ -174,7 +183,6 @@ impl contracts::ObjectCloning for SmallObjects {
         self.commit_composed_with_retry(
             dataset,
             &receipts,
-            metadata,
             "native compose retry limit reached",
             |prepare| {
                 self.metadata
@@ -221,7 +229,6 @@ impl ObjectPublication for SmallObjects {
         self.commit_composed_with_retry(
             dataset,
             &receipts,
-            &request.application_metadata,
             "native composed publication retry limit reached",
             |prepare| {
                 self.metadata

@@ -203,6 +203,15 @@ impl MetadataStore {
                 }
             }
         };
+        let finalized_metadata = contracts::object_meta::finalize_metadata(
+            target.metadata,
+            receipt.logical_bytes,
+            receipt.content_hash,
+        )?;
+        let target = NativeObjectTarget {
+            metadata: &finalized_metadata,
+            ..target
+        };
         let result =
             target.publish_in(&tx, &encoded, post_previous, receipt, reserved_for_publish)?;
         if let NativeCommit::Published(ref object) = result {
@@ -224,7 +233,7 @@ impl MetadataStore {
             let _s3_event_guard = self.stage_s3_created_event_in(
                 &tx,
                 object,
-                &request.application_metadata,
+                &finalized_metadata,
                 contracts::s3_events::ObjectCreatedKind::CompleteMultipartUpload,
             )?;
             tx.commit()?;
@@ -260,7 +269,15 @@ impl MetadataStore {
         let (previous, prev_size, preimage) = target.previous_state(&tx, &encoded, capture_cow)?;
         let receipt = prepare(&tx)?;
         let dataset = target.dataset;
-        let metadata_bytes = target.metadata;
+        let finalized_metadata = contracts::object_meta::finalize_metadata(
+            target.metadata,
+            receipt.logical_bytes,
+            receipt.content_hash,
+        )?;
+        let target = NativeObjectTarget {
+            metadata: &finalized_metadata,
+            ..target
+        };
         let result = target.publish_in(&tx, &encoded, previous, receipt, None)?;
         if let NativeCommit::Published(ref object) = result {
             if let Some(pre) = preimage {
@@ -275,7 +292,7 @@ impl MetadataStore {
                     .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put)
             };
             let _s3_event_guard =
-                self.stage_s3_created_event_in(&tx, object, metadata_bytes, kind)?;
+                self.stage_s3_created_event_in(&tx, object, &finalized_metadata, kind)?;
             tx.commit()?;
         }
         Ok(result)

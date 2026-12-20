@@ -34,10 +34,7 @@ pub(crate) fn validate_record(
     record: &OperationRecord,
     request: &PublicationRequest,
 ) -> Result<()> {
-    if record.request.key != request.key
-        || (matches!(record.outcome, Outcome::Committed { .. })
-            && record.application_metadata != request.application_metadata)
-    {
+    if record.request.key != request.key {
         return Err(Error::corruption("publication key mismatch"));
     }
     Ok(())
@@ -164,17 +161,40 @@ impl NamespacePublication for MetadataStore {
         receipt: &PreparedReceipt,
     ) -> Result<ObjectCommit> {
         let fingerprint = request.fingerprint()?;
+        let mut finalized_metadata: Option<Vec<u8>> = None;
         for _ in 0..super::database::COUNTER_CAS_RETRIES {
             let (tx, capture_cow) = self.begin_object_mutation_tx(request.dataset_id)?;
             let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;
             record.check_request(upload)?;
+            if let Outcome::Committed {
+                receipt: existing, ..
+            } = &record.outcome
+            {
+                if existing != receipt {
+                    return Err(Error::conflict(
+                        "operation was committed with different content",
+                    ));
+                }
+                return Ok(ObjectCommit::replayed(record.committed_object()?));
+            }
+            let metadata = match &finalized_metadata {
+                Some(bytes) => bytes.as_slice(),
+                None => {
+                    let bytes = contracts::object_meta::finalize_metadata(
+                        &request.application_metadata,
+                        receipt.logical_bytes,
+                        receipt.content_hash,
+                    )?;
+                    finalized_metadata.insert(bytes).as_slice()
+                }
+            };
             match self.commit_object_record_in(
                 &tx,
                 super::operation::CommitRecordParams {
                     request: upload,
                     receipt,
                     condition: request.condition,
-                    metadata: &request.application_metadata,
+                    metadata,
                     policy: super::operation::PreconditionRejectionPolicy::AbortPending,
                     capture_cow,
                 },
@@ -184,7 +204,7 @@ impl NamespacePublication for MetadataStore {
                         self.stage_s3_created_event_in(
                             &tx,
                             &committed.object,
-                            &request.application_metadata,
+                            metadata,
                             contracts::s3_events::publication_kind()
                                 .unwrap_or(contracts::s3_events::ObjectCreatedKind::Put),
                         )?
