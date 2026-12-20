@@ -29,7 +29,12 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use std::{cmp::Ordering, collections::BinaryHeap, fmt, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BinaryHeap, HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 use vector::payload::index::matches_payload_eq;
 use volume::Snapshot;
 
@@ -212,10 +217,11 @@ pub(in crate::engine) fn build_delta_payload_mask(
         return Ok(Some(Vec::new()));
     }
     let attrs = delta.payload_attrs(schema)?;
+    let (prepared, mut scratch) = PreparedPredicate::compile(pred);
     Ok(Some(
         attrs
             .iter()
-            .map(|row_attrs| matches_payload_pred(row_attrs, pred))
+            .map(|row_attrs| prepared.matches(row_attrs, &mut scratch))
             .collect(),
     ))
 }
@@ -301,52 +307,247 @@ pub(in crate::engine) fn push_top_k<const HIGHER_IS_BETTER: bool, P>(
     }
 }
 
-pub(in crate::engine) fn matches_payload_pred(
-    attrs: &[(String, PayloadValue)],
-    pred: &PayloadPredicate,
-) -> bool {
-    let find = |attribute: &str| attrs.iter().find(|(f, _)| f == attribute).map(|(_, v)| v);
-    match pred {
-        PayloadPredicate::Eq { attribute, value } => {
-            find(attribute).is_some_and(|v| matches_payload_eq(v, value))
-        }
-        PayloadPredicate::In { attribute, values } => {
-            find(attribute).is_some_and(|v| values.iter().any(|q| matches_payload_eq(v, q)))
-        }
-        PayloadPredicate::Range {
-            attribute,
-            min,
-            max,
-        } => matches_range(find(attribute), *min, true, *max, true),
-        PayloadPredicate::RangeBounds {
-            attribute,
-            min,
-            min_inclusive,
-            max,
-            max_inclusive,
-        } => matches_range(
-            find(attribute),
-            *min,
-            *min_inclusive,
-            *max,
-            *max_inclusive,
-        ),
-        PayloadPredicate::BoolEq { attribute, value } => {
-            find(attribute).is_some_and(|v| matches!(v, PayloadValue::Bool(b) if b == value))
-        }
-        PayloadPredicate::TagContainsAny { attribute, tags } => find(attribute).is_some_and(|v| {
-            matches!(v, PayloadValue::TagSet(doc_tags) if doc_tags.iter().any(|t| tags.contains(t)))
-        }),
-        PayloadPredicate::TagContainsAll { attribute, tags } => find(attribute).is_some_and(|v| {
-            matches!(v, PayloadValue::TagSet(doc_tags) if tags.iter().all(|t| doc_tags.contains(t)))
-        }),
-        PayloadPredicate::And(children) => {
-            children.iter().all(|c| matches_payload_pred(attrs, c))
-        }
-        PayloadPredicate::Or(children) => {
-            children.iter().any(|c| matches_payload_pred(attrs, c))
+/// Maximum query tag count kept as a borrowed slice instead of building a HashSet/HashMap.
+/// Avoids SipHash and heap-allocation overhead on tiny predicates while keeping per-row work O(D).
+const SMALL_TAG_LIMIT: usize = 4;
+
+enum PreparedTagAny<'a> {
+    Empty,
+    Small(&'a [String]),
+    Set(HashSet<&'a str>),
+}
+
+enum PreparedTagAll<'a> {
+    Empty,
+    Small(&'a [String]),
+    Map(HashMap<&'a str, usize>),
+}
+
+enum PreparedPredicate<'a> {
+    Leaf(&'a PayloadPredicate),
+    TagAny {
+        attribute: &'a str,
+        tags: PreparedTagAny<'a>,
+    },
+    TagAll {
+        attribute: &'a str,
+        tags: PreparedTagAll<'a>,
+    },
+    And(Vec<PreparedPredicate<'a>>),
+    Or(Vec<PreparedPredicate<'a>>),
+}
+
+struct TagAllScratch {
+    seen: Vec<u32>,
+    stamp: u32,
+}
+
+impl TagAllScratch {
+    fn new(max_tags: usize) -> Self {
+        Self {
+            seen: vec![0; max_tags],
+            stamp: 0,
         }
     }
+
+    #[inline]
+    fn next_stamp(&mut self) -> u32 {
+        if self.stamp == u32::MAX {
+            self.seen.fill(0);
+            self.stamp = 1;
+        } else {
+            self.stamp += 1;
+        }
+        self.stamp
+    }
+}
+
+impl<'a> PreparedPredicate<'a> {
+    fn compile(pred: &'a PayloadPredicate) -> (Self, TagAllScratch) {
+        let mut max_all_tags = 0;
+        let prepared = Self::compile_node(pred, &mut max_all_tags);
+        let scratch_len = if max_all_tags > u64::BITS as usize {
+            max_all_tags
+        } else {
+            0
+        };
+        (prepared, TagAllScratch::new(scratch_len))
+    }
+
+    fn compile_node(pred: &'a PayloadPredicate, max_all_tags: &mut usize) -> Self {
+        match pred {
+            PayloadPredicate::TagContainsAny { attribute, tags } => Self::TagAny {
+                attribute,
+                tags: match tags.as_slice() {
+                    [] => PreparedTagAny::Empty,
+                    small if small.len() <= SMALL_TAG_LIMIT => PreparedTagAny::Small(small),
+                    many => {
+                        let mut set = HashSet::with_capacity(many.len());
+                        for tag in many {
+                            set.insert(tag.as_str());
+                        }
+                        if set.len() <= 1 {
+                            PreparedTagAny::Small(&many[..1])
+                        } else {
+                            PreparedTagAny::Set(set)
+                        }
+                    }
+                },
+            },
+            PayloadPredicate::TagContainsAll { attribute, tags } => Self::TagAll {
+                attribute,
+                tags: match tags.as_slice() {
+                    [] => PreparedTagAll::Empty,
+                    small if small.len() <= SMALL_TAG_LIMIT => PreparedTagAll::Small(small),
+                    many => {
+                        let mut map = HashMap::with_capacity(many.len());
+                        for tag in many {
+                            let next = map.len();
+                            map.entry(tag.as_str()).or_insert(next);
+                        }
+                        if map.len() <= 1 {
+                            PreparedTagAll::Small(&many[..1])
+                        } else {
+                            *max_all_tags = (*max_all_tags).max(map.len());
+                            PreparedTagAll::Map(map)
+                        }
+                    }
+                },
+            },
+            PayloadPredicate::And(children) => Self::And(
+                children
+                    .iter()
+                    .map(|c| Self::compile_node(c, max_all_tags))
+                    .collect(),
+            ),
+            PayloadPredicate::Or(children) => Self::Or(
+                children
+                    .iter()
+                    .map(|c| Self::compile_node(c, max_all_tags))
+                    .collect(),
+            ),
+            leaf => Self::Leaf(leaf),
+        }
+    }
+
+    fn matches(&self, attrs: &[(String, PayloadValue)], scratch: &mut TagAllScratch) -> bool {
+        let find = |attribute: &str| attrs.iter().find(|(f, _)| f == attribute).map(|(_, v)| v);
+        match self {
+            Self::TagAny { attribute, tags } => {
+                if matches!(tags, PreparedTagAny::Empty) {
+                    return false;
+                }
+                find(attribute).is_some_and(|v| {
+                    let PayloadValue::TagSet(doc_tags) = v else {
+                        return false;
+                    };
+                    match tags {
+                        PreparedTagAny::Empty => false,
+                        PreparedTagAny::Small(targets) => {
+                            doc_tags.iter().any(|t| targets.contains(t))
+                        }
+                        PreparedTagAny::Set(set) => {
+                            doc_tags.iter().any(|t| set.contains(t.as_str()))
+                        }
+                    }
+                })
+            }
+            Self::TagAll { attribute, tags } => find(attribute).is_some_and(|v| {
+                let PayloadValue::TagSet(doc_tags) = v else {
+                    return false;
+                };
+                match tags {
+                    PreparedTagAll::Empty => true,
+                    PreparedTagAll::Small(targets) => matches_small_all(doc_tags, targets),
+                    PreparedTagAll::Map(map) => matches_all_map(doc_tags, map, scratch),
+                }
+            }),
+            Self::And(children) => children.iter().all(|c| c.matches(attrs, scratch)),
+            Self::Or(children) => children.iter().any(|c| c.matches(attrs, scratch)),
+            Self::Leaf(pred) => match pred {
+                PayloadPredicate::Eq { attribute, value } => {
+                    find(attribute).is_some_and(|v| matches_payload_eq(v, value))
+                }
+                PayloadPredicate::In { attribute, values } => {
+                    find(attribute).is_some_and(|v| values.iter().any(|q| matches_payload_eq(v, q)))
+                }
+                PayloadPredicate::Range {
+                    attribute,
+                    min,
+                    max,
+                } => matches_range(find(attribute), *min, true, *max, true),
+                PayloadPredicate::RangeBounds {
+                    attribute,
+                    min,
+                    min_inclusive,
+                    max,
+                    max_inclusive,
+                } => matches_range(find(attribute), *min, *min_inclusive, *max, *max_inclusive),
+                PayloadPredicate::BoolEq { attribute, value } => find(attribute)
+                    .is_some_and(|v| matches!(v, PayloadValue::Bool(b) if b == value)),
+                PayloadPredicate::TagContainsAny { .. }
+                | PayloadPredicate::TagContainsAll { .. }
+                | PayloadPredicate::And(_)
+                | PayloadPredicate::Or(_) => false,
+            },
+        }
+    }
+}
+
+fn matches_small_all(doc_tags: &[String], targets: &[String]) -> bool {
+    let mut seen = 0u8;
+    let full = (1u8 << targets.len()) - 1;
+    for tag in doc_tags {
+        for (i, target) in targets.iter().enumerate() {
+            if tag == target {
+                seen |= 1u8 << i;
+            }
+        }
+        if seen == full {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_all_map(
+    doc_tags: &[String],
+    map: &HashMap<&str, usize>,
+    scratch: &mut TagAllScratch,
+) -> bool {
+    let mut remaining = map.len();
+    if doc_tags.len() < remaining {
+        return false;
+    }
+    if remaining <= u64::BITS as usize {
+        let mut seen = 0u64;
+        for tag in doc_tags {
+            if let Some(&idx) = map.get(tag.as_str()) {
+                let bit = 1u64 << idx;
+                if seen & bit == 0 {
+                    seen |= bit;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    let stamp = scratch.next_stamp();
+    for tag in doc_tags {
+        if let Some(&idx) = map.get(tag.as_str())
+            && scratch.seen[idx] != stamp
+        {
+            scratch.seen[idx] = stamp;
+            remaining -= 1;
+            if remaining == 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn matches_range(
@@ -361,4 +562,67 @@ fn matches_range(
         let hi_ok = max.is_none_or(|hi| if max_inclusive { n <= hi } else { n < hi });
         lo_ok && hi_ok
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PayloadPredicate::*, PayloadValue::TagSet, *};
+
+    #[test]
+    fn prepared_tag_predicates_match_contract() {
+        let attr = "tags".to_string();
+        let row = |v: Vec<String>| vec![(attr.clone(), TagSet(v))];
+        let sv = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let t64: Vec<String> = (0..64).map(|i| format!("t{i}")).collect();
+        let t65: Vec<String> = (0..65).map(|i| format!("t{i}")).collect();
+        let mut t65_miss = t65.clone();
+        t65_miss[64] = "zzz".into();
+        let mut t64_dup = t64[..63].to_vec();
+        t64_dup.push("t0".into());
+        let mut t65_dup = t65[..64].to_vec();
+        t65_dup.push("t0".into());
+        let rows = [
+            row(sv(&["a", "b"])),
+            row(sv(&["a", "a"])),
+            row(sv(&["A"])),
+            row(vec![]),
+            vec![(attr.clone(), PayloadValue::Bool(true))],
+            vec![],
+            row(t64_dup),
+            row(t64.clone()),
+            row(t65_dup),
+            row(t65.clone()),
+        ];
+        let any = |tags| TagContainsAny {
+            attribute: attr.clone(),
+            tags,
+        };
+        let all = |tags| TagContainsAll {
+            attribute: attr.clone(),
+            tags,
+        };
+        let mask = |p| {
+            let (prep, mut s) = PreparedPredicate::compile(&p);
+            rows.iter().enumerate().fold(0u16, |m, (i, r)| {
+                m | (u16::from(prep.matches(r, &mut s)) << i)
+            })
+        };
+        for (pred, want) in [
+            (any(vec![]), 0),
+            (all(vec![]), 0b11_1100_1111),
+            (any(vec!["A".into(); 5]), 0b00_0000_0100),
+            (all(sv(&["a", "b", "a"])), 0b00_0000_0001),
+            (all(t64), 0b11_1000_0000),
+            (
+                And(vec![
+                    all(t65.clone()),
+                    Or(vec![all(t65_miss), all(t65.clone())]),
+                ]),
+                0b10_0000_0000,
+            ),
+            (all([&t65[..], &t65[..5]].concat()), 0b10_0000_0000),
+        ] {
+            assert_eq!(mask(pred), want);
+        }
+    }
 }
