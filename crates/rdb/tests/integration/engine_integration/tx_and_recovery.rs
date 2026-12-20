@@ -256,6 +256,57 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
         (skew.code, skew.sqlstate()),
         (RdbErrorCode::SerializationFailure, "40001")
     );
+
+    // 4. Staged checkpoint/savepoint boundaries (outbox, vector, TOAST, reservations, schema, settings, commit & reopen).
+    let q = "https://sqs.us-east-1.gamja.local/q";
+    let b = Text("A".repeat(12_000));
+    for s in "CREATE TABLE spx(id INT4 PRIMARY KEY,body TEXT,v VECTOR(2));CREATE INDEX spx_v ON spx USING hnsw(v vector_l2_ops);CREATE TABLE st(id INT4 PRIMARY KEY)".split(';') { h.exec(&base, s).await; }
+    let r0 = h.slab.live_refcounts();
+    let (sx, _) = h.begin(&base, rc).await;
+    let ins = "INSERT INTO spx VALUES($1,$2,$3)";
+    let (v1, v2) = (
+        RdbValue::Vector(vec![1.0, 0.0]),
+        RdbValue::Vector(vec![0.0, 1.0]),
+    );
+    h.exec_p(&sx, ins, &[I4(1), b.clone(), v1]).await;
+    for s in format!("SELECT aws_sqs.send_message('{q}','pre');UPDATE accounts SET bal=101 WHERE id=2;SET search_path=public;SAVEPOINT sp;DELETE FROM accounts WHERE id=2").split(';') { h.exec(&sx, s).await; }
+    h.exec_p(&sx, ins, &[I4(2), b.clone(), v2.clone()]).await;
+    for s in format!("SELECT aws_sqs.send_message('{q}','post');INSERT INTO st VALUES(1);SET LOCAL statement_timeout=123;SET search_path=other;SET TRANSACTION READ ONLY").split(';') { h.exec(&sx, s).await; }
+    assert_eq!(h.slab.live_refcounts(), r0 + 2);
+    let ro = h.err_p(&sx, ins, &[I4(99), t("x"), v2]).await;
+    assert_eq!(ro.sqlstate(), "25006");
+    let up = "UPDATE accounts SET bal=102 WHERE id=2";
+    for (clash, ok) in [(up, ""), ("DELETE FROM accounts WHERE id=2", up)] {
+        let (sc, tc) = h.begin(&base, rc).await;
+        assert_eq!(h.err(&sc, clash).await.sqlstate(), "40001");
+        if !ok.is_empty() {
+            h.exec(&sc, ok).await;
+        }
+        h.engine.rollback_tx(&sc, tc).await.unwrap();
+        if ok.is_empty() {
+            h.exec(&sx, "ROLLBACK TO SAVEPOINT sp").await;
+        }
+    }
+    assert_eq!(h.slab.live_refcounts(), r0 + 1);
+    assert_eq!(h.rows(&sx, "SHOW statement_timeout").await, [[t("0")]]);
+    h.exec(&base, "ALTER TABLE st ADD COLUMN x INT4 NOT NULL")
+        .await;
+    let f = format!(
+        "INSERT INTO spx VALUES(3,$1,'[0,1]'),(1,aws_sqs.send_message('{q}','fail'),'[0,1]')"
+    );
+    let fe = h.err_p(&sx, &f, std::slice::from_ref(&b)).await;
+    assert_eq!(fe.code, RdbErrorCode::UniqueViolation);
+    let tag = h.exec(&sx, "COMMIT").await.command_tag;
+    let want = [("search_path".into(), vec!["public".into()])].into();
+    assert_eq!(tag, contracts::rdb::RdbCommandTag::CommitWithSettings(want));
+    let m = h.sqs.messages();
+    assert_eq!((m.len(), m[0].message_body.as_str()), (1, "pre"));
+    let h = h.reopen();
+    assert_eq!(h.slab.live_refcounts(), r0 + 1);
+    let qv = "SELECT id,body FROM spx ORDER BY v<->'[0,1]'";
+    assert_eq!(h.rows(&base, qv).await, [[I4(1), b]]);
+    let qa = "SELECT bal FROM accounts WHERE id=2";
+    assert_eq!(h.rows(&base, qa).await, [[I4(101)]]);
 }
 
 #[tokio::test]
