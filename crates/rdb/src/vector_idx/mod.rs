@@ -123,6 +123,42 @@ fn build_spfresh_config(dim: usize, metric: DistanceMetric) -> SpfreshConfig {
     cfg
 }
 
+fn project_moved_records(
+    id_to_pk: &BTreeMap<u64, Vec<u8>>,
+    moved_records: &[(u64, PostingListId, u64)],
+    target_id: u64,
+    allow_target: bool,
+    put_records: &mut Vec<(u64, RecordMapping)>,
+) -> RdbResult<Option<PostingListId>> {
+    let mut target_list = None;
+    put_records.reserve(moved_records.len() + usize::from(allow_target));
+    for &(moved_id, list_id, moved_ver) in moved_records {
+        if moved_id == target_id {
+            if !allow_target {
+                return Err(RdbError::from_model_error(model::Error::corruption(
+                    format!("deleted vector record {target_id} reported as moved"),
+                )));
+            }
+            target_list = Some(list_id);
+        } else {
+            let pk = id_to_pk.get(&moved_id).ok_or_else(|| {
+                RdbError::from_model_error(model::Error::corruption(format!(
+                    "missing vector record mapping for moved id {moved_id}"
+                )))
+            })?;
+            put_records.push((
+                moved_id,
+                RecordMapping {
+                    list_id: Some(list_id),
+                    version: moved_ver,
+                    pk: pk.clone(),
+                },
+            ));
+        }
+    }
+    Ok(target_list)
+}
+
 impl VectorIndexRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -427,26 +463,18 @@ impl VectorIndexRegistry {
         )
         .map_err(RdbError::from_model_error)?;
 
-        let mut updated_list = old_list_id;
-        let mut put_records = Vec::with_capacity(outcome.moved_records.len() + 1);
-        for &(moved_id, list_id, moved_ver) in &outcome.moved_records {
-            if moved_id == rec_id {
-                updated_list = Some(list_id);
-            } else if let Some(mpk) = live.id_to_pk.get(&moved_id) {
-                put_records.push((
-                    moved_id,
-                    RecordMapping {
-                        list_id: Some(list_id),
-                        version: moved_ver,
-                        pk: mpk.clone(),
-                    },
-                ));
-            }
-        }
+        let mut put_records = Vec::new();
+        let moved_list = project_moved_records(
+            &live.id_to_pk,
+            &outcome.moved_records,
+            rec_id,
+            true,
+            &mut put_records,
+        )?;
         put_records.push((
             rec_id,
             RecordMapping {
-                list_id: updated_list,
+                list_id: moved_list.or(old_list_id),
                 version,
                 pk: pk.clone(),
             },
@@ -484,9 +512,10 @@ impl VectorIndexRegistry {
         let Some(&(rec_id, list_id, _)) = live.pk_to_meta.get(pk) else {
             return Ok(());
         };
+        let mut put_records = Vec::new();
         let outcome = list_id
             .map(|lid| {
-                apply_mutations(
+                let outcome = apply_mutations(
                     &live.directory,
                     &mut live.storage,
                     &[],
@@ -495,14 +524,22 @@ impl VectorIndexRegistry {
                         list_id: lid,
                     }],
                 )
-                .map_err(RdbError::from_model_error)
+                .map_err(RdbError::from_model_error)?;
+                project_moved_records(
+                    &live.id_to_pk,
+                    &outcome.moved_records,
+                    rec_id,
+                    false,
+                    &mut put_records,
+                )?;
+                Ok::<_, RdbError>(outcome)
             })
             .transpose()?;
         let delta = PendingDelta {
             dim: live.dim,
             next_id: live.next_id,
             outcome,
-            put_records: Vec::new(),
+            put_records,
             delete_record_ids: &[rec_id],
         };
         self.publish_delta(entry, store, slab, delta, |live| {
