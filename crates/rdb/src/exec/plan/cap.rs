@@ -147,49 +147,21 @@ impl<'a> CappedProjection<'a> {
 }
 
 pub(crate) fn expr_is_side_effect_free(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => true,
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
-            expr_is_side_effect_free(expr)
-        }
-        Expr::Binary { left, right, .. } => {
-            expr_is_side_effect_free(left) && expr_is_side_effect_free(right)
-        }
-        Expr::InList { expr, list, .. } => {
-            expr_is_side_effect_free(expr) && list.iter().all(expr_is_side_effect_free)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_is_side_effect_free(expr)
-                && expr_is_side_effect_free(low)
-                && expr_is_side_effect_free(high)
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            operand.as_deref().is_none_or(expr_is_side_effect_free)
-                && when_then
-                    .iter()
-                    .all(|(c, r)| expr_is_side_effect_free(c) && expr_is_side_effect_free(r))
-                && else_expr.as_deref().is_none_or(expr_is_side_effect_free)
-        }
-        Expr::Array(elems) | Expr::Row(elems) => elems.iter().all(expr_is_side_effect_free),
-        Expr::Aggregate(call) => match call {
-            crate::sql::ast::AggCall::CountStar => true,
-            crate::sql::ast::AggCall::Expr { expr, .. } => expr_is_side_effect_free(expr),
-        },
-        Expr::Function {
-            schema, args, name, ..
-        } => {
-            schema
-                .as_deref()
-                .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog"))
-                && !name.eq_ignore_ascii_case("nextval")
-                && !name.eq_ignore_ascii_case("setval")
-                && args.iter().all(expr_is_side_effect_free)
-        }
+    if let Expr::Function { schema, name, .. } = expr
+        && (schema
+            .as_deref()
+            .is_some_and(|s| !s.eq_ignore_ascii_case("pg_catalog"))
+            || name.eq_ignore_ascii_case("nextval")
+            || name.eq_ignore_ascii_case("setval"))
+    {
+        return false;
     }
+    expr.try_for_each_child(|child| {
+        if expr_is_side_effect_free(child) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
+    .is_ok()
 }

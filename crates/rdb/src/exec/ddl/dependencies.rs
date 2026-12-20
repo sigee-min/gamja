@@ -2,10 +2,7 @@
 
 use crate::{
     catalog::{IndexMeta, TableConstraint, TableMeta, types::fk_targets_table},
-    sql::{
-        ast::{AggCall, Expr},
-        parse_expr_str,
-    },
+    sql::{ast::Expr, parse_expr_str},
 };
 use contracts::rdb::{RdbError, RdbResult};
 use std::collections::HashSet;
@@ -182,34 +179,18 @@ fn rewrite_col_names(cols: &mut [String], old: &str, new: &str) -> bool {
 }
 
 fn expr_references_column(expr: &Expr, table_name: &str, col_name: &str) -> bool {
-    let has = |e: &Expr| expr_references_column(e, table_name, col_name);
-    match expr {
-        Expr::Literal(_) | Expr::Param(_) => false,
-        Expr::Column { table, name } => {
-            name == col_name
-                && table
-                    .as_deref()
-                    .is_none_or(|t| t.eq_ignore_ascii_case(table_name))
-        }
-        Expr::Unary { expr, .. }
-        | Expr::IsNull { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Aggregate(AggCall::Expr { expr, .. }) => has(expr),
-        Expr::Aggregate(AggCall::CountStar) => false,
-        Expr::Binary { left, right, .. } => has(left) || has(right),
-        Expr::InList { expr, list, .. } => has(expr) || list.iter().any(has),
-        Expr::Between {
-            expr, low, high, ..
-        } => has(expr) || has(low) || has(high),
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            operand.as_deref().is_some_and(has)
-                || when_then.iter().any(|(w, t)| has(w) || has(t))
-                || else_expr.as_deref().is_some_and(has)
-        }
-        Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => args.iter().any(has),
+    if let Expr::Column { table, name } = expr {
+        return name == col_name
+            && table
+                .as_deref()
+                .is_none_or(|t| t.eq_ignore_ascii_case(table_name));
     }
+    expr.try_for_each_child(|child| {
+        if expr_references_column(child, table_name, col_name) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    })
+    .is_err()
 }
