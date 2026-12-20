@@ -475,15 +475,13 @@ impl RdbCatalog {
 
     pub fn put_snapshot(&self, snap: &SnapshotMeta) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
-        let payload = encode_catalog_record(&CatalogRecord::Snapshot(snap.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let mut item = BTreeMap::new();
-        item.insert("db_id".into(), AttributeValue::S(snap.db_id.to_string()));
-        item.insert(
-            "snapshot_id".into(),
-            AttributeValue::S(snap.snapshot_id.clone()),
-        );
-        item.insert("payload".into(), AttributeValue::B(payload));
+        let item = build_catalog_item(
+            "db_id",
+            snap.db_id.to_string(),
+            "snapshot_id",
+            snap.snapshot_id.clone(),
+            CatalogRecord::Snapshot(snap.clone()),
+        )?;
         self.put_raw(tables.snapshots, item)
     }
 }
@@ -491,35 +489,23 @@ impl RdbCatalog {
 pub(super) fn build_database_item(
     db: &DatabaseMeta,
 ) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let payload = encode_catalog_record(&CatalogRecord::Database(db.clone()))
-        .map_err(RdbError::from_model_error)?;
-    let mut item = BTreeMap::new();
-    item.insert(
-        "cluster_id".into(),
-        AttributeValue::S(db.cluster_id.clone()),
-    );
-    item.insert(
-        "db_name".into(),
-        AttributeValue::S(db.name.to_ascii_lowercase()),
-    );
-    item.insert("payload".into(), AttributeValue::B(payload));
-    Ok(item)
+    build_catalog_item(
+        "cluster_id",
+        db.cluster_id.clone(),
+        "db_name",
+        db.name.to_ascii_lowercase(),
+        CatalogRecord::Database(db.clone()),
+    )
 }
 
 pub(super) fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let payload = encode_catalog_record(&CatalogRecord::Role(role.clone()))
-        .map_err(RdbError::from_model_error)?;
-    let mut item = BTreeMap::new();
-    item.insert(
-        "cluster_id".into(),
-        AttributeValue::S(role.cluster_id.clone()),
-    );
-    item.insert(
-        "role_name".into(),
-        AttributeValue::S(role.name.to_ascii_lowercase()),
-    );
-    item.insert("payload".into(), AttributeValue::B(payload));
-    Ok(item)
+    build_catalog_item(
+        "cluster_id",
+        role.cluster_id.clone(),
+        "role_name",
+        role.name.to_ascii_lowercase(),
+        CatalogRecord::Role(role.clone()),
+    )
 }
 
 fn push_dependent_table_puts(
@@ -593,39 +579,49 @@ fn payload_eq_condition(old_payload: Vec<u8>) -> ConditionExpr {
     }
 }
 
+fn build_catalog_item(
+    pk_attr: &str,
+    pk_val: String,
+    sk_attr: &str,
+    sk_val: String,
+    record: CatalogRecord,
+) -> RdbResult<BTreeMap<String, AttributeValue>> {
+    let payload = encode_catalog_record(&record).map_err(RdbError::from_model_error)?;
+    Ok(BTreeMap::from([
+        (pk_attr.into(), AttributeValue::S(pk_val)),
+        (sk_attr.into(), AttributeValue::S(sk_val)),
+        ("payload".into(), AttributeValue::B(payload)),
+    ]))
+}
+
 fn build_index_item(index: &IndexMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let sk = qualified_key(&index.schema_name, &index.name);
-    let payload = encode_catalog_record(&CatalogRecord::Index(index.clone()))
-        .map_err(RdbError::from_model_error)?;
-    let mut item = BTreeMap::new();
-    item.insert("db_id".into(), AttributeValue::S(index.db_id.to_string()));
-    item.insert("index_key".into(), AttributeValue::S(sk));
-    item.insert("payload".into(), AttributeValue::B(payload));
-    Ok(item)
+    build_catalog_item(
+        "db_id",
+        index.db_id.to_string(),
+        "index_key",
+        qualified_key(&index.schema_name, &index.name),
+        CatalogRecord::Index(index.clone()),
+    )
 }
 
 fn build_table_item(table: &TableMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let sk = qualified_key(&table.schema_name, &table.name);
-    let payload = encode_catalog_record(&CatalogRecord::Table(table.clone()))
-        .map_err(RdbError::from_model_error)?;
-    let mut item = BTreeMap::new();
-    item.insert("db_id".into(), AttributeValue::S(table.db_id.to_string()));
-    item.insert("table_key".into(), AttributeValue::S(sk));
-    item.insert("payload".into(), AttributeValue::B(payload));
-    Ok(item)
+    build_catalog_item(
+        "db_id",
+        table.db_id.to_string(),
+        "table_key",
+        qualified_key(&table.schema_name, &table.name),
+        CatalogRecord::Table(table.clone()),
+    )
 }
 
 pub(super) fn build_schema_item(
     schema: &SchemaMeta,
 ) -> RdbResult<BTreeMap<String, AttributeValue>> {
-    let payload = encode_catalog_record(&CatalogRecord::Schema(schema.clone()))
-        .map_err(RdbError::from_model_error)?;
-    let mut item = BTreeMap::new();
-    item.insert("db_id".into(), AttributeValue::S(schema.db_id.to_string()));
-    item.insert(
-        "schema_name".into(),
-        AttributeValue::S(schema.name.to_ascii_lowercase()),
-    );
-    item.insert("payload".into(), AttributeValue::B(payload));
-    Ok(item)
+    build_catalog_item(
+        "db_id",
+        schema.db_id.to_string(),
+        "schema_name",
+        schema.name.to_ascii_lowercase(),
+        CatalogRecord::Schema(schema.clone()),
+    )
 }
