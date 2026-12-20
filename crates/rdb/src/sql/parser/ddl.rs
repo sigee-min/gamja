@@ -358,20 +358,8 @@ impl Parser<'_> {
         }
     }
 
-    pub(super) fn parse_ident_list_parens(&mut self) -> RdbResult<Vec<String>> {
-        self.expect(&Token::LParen)?;
-        if self.consume_if(&Token::RParen) {
-            return Ok(Vec::new());
-        }
-        self.parse_ident_list_until_rparen()
-    }
-
     pub(super) fn parse_nonempty_ident_list_parens(&mut self) -> RdbResult<Vec<String>> {
         self.expect(&Token::LParen)?;
-        self.parse_ident_list_until_rparen()
-    }
-
-    fn parse_ident_list_until_rparen(&mut self) -> RdbResult<Vec<String>> {
         let mut cols = Vec::new();
         loop {
             cols.push(self.expect_ident()?);
