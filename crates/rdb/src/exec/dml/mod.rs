@@ -185,7 +185,7 @@ struct UpdateTarget<'a, 'b, 'r> {
     lookup: &'b mut ColumnIndex<'a>,
     rhs_alias: &'a str,
     rhs_vals: &'r [RdbValue],
-    immediate_fks: Option<&'a [BoundForeignKey]>,
+    immediate_fks: &'a [BoundForeignKey],
 }
 
 #[derive(Default)]
@@ -227,10 +227,7 @@ impl RdbEngine {
         let old_key = old.key;
         self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
         self.validate_candidate_constraints(session, dctx, &updated, params)?;
-        match target.immediate_fks {
-            Some(fks) => self.validate_bound_fks(session, dctx, fks, &updated)?,
-            None => self.validate_foreign_keys(session, dctx, &updated)?,
-        }
+        self.validate_bound_fks(session, dctx, target.immediate_fks, &updated)?;
         let new_row_key = self.replace_row_in_tx(dctx, old, &updated, &mut pending_fks.inbound)?;
         if pending_fks.self_ref.is_enabled() {
             pending_fks
@@ -272,6 +269,15 @@ impl RdbEngine {
             let mut affected = 0u64;
             let mut rows: Vec<RdbRow> = Vec::new();
             let mut pending_fks = PendingDmlFks::default();
+            let cross_table_fks = match op {
+                DmlOp::Insert(_) | DmlOp::Update(_) => {
+                    let (cross_table, self_ref) =
+                        self.split_statement_foreign_keys(session, dctx)?;
+                    pending_fks.self_ref = self_ref;
+                    cross_table
+                }
+                DmlOp::Delete(_) => Vec::new(),
+            };
             let mut record = |values: &[RdbValue]| -> RdbResult<()> {
                 affected += 1;
                 if let (Some(proj), Some(cols)) = (returning_proj.as_mut(), eval_cols.as_deref()) {
@@ -324,9 +330,6 @@ impl RdbEngine {
                         _ => Vec::new(),
                     };
 
-                    let (cross_table_fks, self_fks) =
-                        self.split_insert_foreign_keys(session, dctx)?;
-                    pending_fks.self_ref = self_fks;
                     let mut conflict_lookup = ColumnIndex::for_table(&dctx.tbl.columns);
                     for raw_row in &stmt.rows {
                         session.check_timeout()?;
@@ -389,7 +392,7 @@ impl RdbEngine {
                                         lookup: &mut conflict_lookup,
                                         rhs_alias: &dctx.tbl.name,
                                         rhs_vals: &values,
-                                        immediate_fks: Some(&cross_table_fks),
+                                        immediate_fks: &cross_table_fks,
                                     },
                                     ExistingRow {
                                         key: &c.0,
@@ -476,7 +479,7 @@ impl RdbEngine {
                                 lookup: &mut update_lookup,
                                 rhs_alias: left_alias,
                                 rhs_vals: &[],
-                                immediate_fks: None,
+                                immediate_fks: &cross_table_fks,
                             },
                             ExistingRow {
                                 key: &row_key,
