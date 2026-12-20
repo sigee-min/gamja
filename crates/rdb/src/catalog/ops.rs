@@ -15,6 +15,15 @@ use contracts::{
 use model::Error;
 use std::collections::BTreeMap;
 
+macro_rules! variant {
+    ($name:ident) => {
+        |record| match record {
+            CatalogRecord::$name(value) => Some(value),
+            _ => None,
+        }
+    };
+}
+
 impl RdbCatalog {
     pub fn get_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<Option<DatabaseMeta>> {
         let cid = normalize_ident(cluster_id, "default");
@@ -92,16 +101,18 @@ impl RdbCatalog {
 
     pub fn list_databases(&self, cluster_id: &str) -> RdbResult<Vec<DatabaseMeta>> {
         let cid = normalize_ident(cluster_id, "default");
-        let tables = self.ensure_tables()?;
-        let items = self.query_pk(tables.databases, "cluster_id", &cid)?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in &items {
-            if let CatalogRecord::Database(d) = decode_item_record(item)? {
+        self.list_records(
+            |t| t.databases,
+            "cluster_id",
+            &cid,
+            |r| {
+                let CatalogRecord::Database(d) = r else {
+                    return None;
+                };
                 self.db_cluster_cache.insert(d.db_id, cid.clone());
-                out.push(d);
-            }
-        }
-        Ok(out)
+                Some(d)
+            },
+        )
     }
 
     pub fn get_schema(&self, db_id: u32, schema_name: &str) -> RdbResult<Option<SchemaMeta>> {
@@ -136,15 +147,7 @@ impl RdbCatalog {
     }
 
     pub fn list_schemas(&self, db_id: u32) -> RdbResult<Vec<SchemaMeta>> {
-        let tables = self.ensure_tables()?;
-        let items = self.query_pk(tables.schemas, "db_id", &db_id.to_string())?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in &items {
-            if let CatalogRecord::Schema(s) = decode_item_record(item)? {
-                out.push(s);
-            }
-        }
-        Ok(out)
+        self.list_records(|t| t.schemas, "db_id", &db_id.to_string(), variant!(Schema))
     }
 
     pub fn get_table(
@@ -202,15 +205,7 @@ impl RdbCatalog {
     }
 
     pub fn list_tables(&self, db_id: u32) -> RdbResult<Vec<TableMeta>> {
-        let tables = self.ensure_tables()?;
-        let items = self.query_pk(tables.tables, "db_id", &db_id.to_string())?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in &items {
-            if let CatalogRecord::Table(t) = decode_item_record(item)? {
-                out.push(t);
-            }
-        }
-        Ok(out)
+        self.list_records(|t| t.tables, "db_id", &db_id.to_string(), variant!(Table))
     }
 
     /// Return all tables in `db_id` that declare at least one foreign key referencing
@@ -407,14 +402,7 @@ impl RdbCatalog {
         if let Some(cached) = self.index_cache.get(&cache_key) {
             return Ok(cached);
         }
-        let tables = self.ensure_tables()?;
-        let items = self.query_pk(tables.indexes, "db_id", &db_id.to_string())?;
-        let mut out = Vec::with_capacity(items.len());
-        for item in &items {
-            if let CatalogRecord::Index(ix) = decode_item_record(item)? {
-                out.push(ix);
-            }
-        }
+        let out = self.list_records(|t| t.indexes, "db_id", &db_id.to_string(), variant!(Index))?;
         self.index_cache.insert(cache_key, out.clone());
         Ok(out)
     }
@@ -465,12 +453,21 @@ impl RdbCatalog {
 
     pub fn list_roles(&self, cluster_id: &str) -> RdbResult<Vec<RoleMeta>> {
         let cid = normalize_ident(cluster_id, "default");
-        let tables = self.ensure_tables()?;
-        let items = self.query_pk(tables.roles, "cluster_id", &cid)?;
+        self.list_records(|t| t.roles, "cluster_id", &cid, variant!(Role))
+    }
+
+    fn list_records<T>(
+        &self,
+        table: fn(super::EnsuredRdbTables) -> contracts::table::TableId,
+        pk_attr: &str,
+        pk_val: &str,
+        mut project: impl FnMut(CatalogRecord) -> Option<T>,
+    ) -> RdbResult<Vec<T>> {
+        let items = self.query_pk(table(self.ensure_tables()?), pk_attr, pk_val)?;
         let mut out = Vec::with_capacity(items.len());
         for item in &items {
-            if let CatalogRecord::Role(r) = decode_item_record(item)? {
-                out.push(r);
+            if let Some(record) = project(decode_item_record(item)?) {
+                out.push(record);
             }
         }
         Ok(out)
