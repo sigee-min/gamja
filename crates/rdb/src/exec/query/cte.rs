@@ -2,6 +2,7 @@
 
 use super::{MaterializedRelation, validate_locking_stmt};
 use crate::{
+    catalog::DatabaseMeta,
     exec::{RdbEngine, transaction::StatementSession},
     sql::ast::{CteDef, SelectStmt},
 };
@@ -64,41 +65,48 @@ impl RdbEngine {
         res
     }
 
+    /// Lazily resolves and caches the session database inside `slot` for one `EXPLAIN` call.
+    pub(crate) fn resolve_explain_db<'a>(
+        &self,
+        session: &RdbSessionContext,
+        slot: &'a mut Option<DatabaseMeta>,
+    ) -> RdbResult<&'a DatabaseMeta> {
+        let meta = match slot.take() {
+            Some(meta) => meta,
+            None => self
+                .catalog
+                .require_database(&session.cluster, &session.database)?,
+        };
+        Ok(slot.insert(meta))
+    }
+
     /// Validates `ctes` duplicates and resolves each defining query's relations in
-    /// lexical order without materializing rows or evaluating expressions, leaving
-    /// the declared lowercased names in `scope` and returning entries to restore.
+    /// lexical order without materializing rows or evaluating expressions, resolving
+    /// `db` lazily at the first demand and leaving declared lowercased names in `scope`.
     pub(crate) fn validate_cte_defs(
         &self,
         session: &RdbSessionContext,
         ctes: &[CteDef],
         scope: &mut BTreeSet<String>,
+        db: &mut Option<DatabaseMeta>,
     ) -> RdbResult<Vec<(String, bool)>> {
         let names = validate_cte_names(ctes)?;
         let mut saved = Vec::with_capacity(names.len());
         let res = (|| {
             for (cte, key) in ctes.iter().zip(names) {
-                let inner_saved = self.validate_cte_defs(session, &cte.query.ctes, scope)?;
+                let inner_saved = self.validate_cte_defs(session, &cte.query.ctes, scope, db)?;
                 let body_res: RdbResult<()> = (|| {
-                    self.catalog.ensure_bootstrap(&session.cluster)?;
-                    let db = self
-                        .catalog
-                        .require_database(&session.cluster, &session.database)?;
-                    validate_locking_stmt(&cte.query, session, |name| {
-                        scope.contains(&name.to_ascii_lowercase())
-                    })?;
-                    for tref in cte
+                    let db = self.resolve_explain_db(session, db)?;
+                    let is_cte = |name: &str| scope.contains(&name.to_ascii_lowercase());
+                    validate_locking_stmt(&cte.query, session, is_cte)?;
+                    let locking = cte.query.lock_mode.is_some();
+                    let refs = cte
                         .query
                         .from
                         .iter()
-                        .chain(cte.query.joins.iter().map(|j| &j.table))
-                    {
-                        self.resolve_table_ref(
-                            session,
-                            &db,
-                            tref,
-                            scope.contains(&tref.name.to_ascii_lowercase()),
-                            cte.query.lock_mode.is_some(),
-                        )?;
+                        .chain(cte.query.joins.iter().map(|j| &j.table));
+                    for tref in refs {
+                        self.resolve_table_ref(session, db, tref, is_cte(&tref.name), locking)?;
                     }
                     Ok(())
                 })();
