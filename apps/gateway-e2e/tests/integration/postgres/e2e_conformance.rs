@@ -1404,8 +1404,8 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         }
     }
     let mut bad_batch = batch.clone();
-    bad_batch["parameterSets"][1][1] =
-        json!({"name": "owner", "value": sv("{"), "typeHint": "JSON"});
+    bad_batch["parameterSets"][1] =
+        json!([p("id", 5), {"name": "owner", "value": sv("{"), "typeHint": "JSON"}, p("bal", 500)]);
     let (st, err, _) = akia_cli.call("/BatchExecute", &bad_batch).await;
     assert_eq!((st, err.as_deref()), (400, Some("BadRequestException")));
     let q = "SELECT id, balance FROM accounts WHERE id = :id OR id = :id ORDER BY id ASC";
