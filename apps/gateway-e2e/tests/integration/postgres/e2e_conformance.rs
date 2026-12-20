@@ -250,29 +250,61 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         (ext_sel.error_sqlstate, ext_sel.rows),
         (None, vec![vec![Some("1".into()), Some("alpha".into())]])
     );
-    // 3b. Binary vector parameter validation (OID 16385, format 1) before portal binding.
-    let want_sub = format!("[1.5,-0,{}]", f32::from_bits(1));
-    for (raw, want) in [
-        (Some(&[0, 0, 0][..]), Err("22P02")),
-        (Some(&[0, 0, 0, 0][..]), Err("22P02")),
-        (Some(&[0, 0, 0, 0, 0][..]), Err("22P02")),
-        (Some(&[0, 1, 0, 0, 0x7f, 0xc0, 0, 0][..]), Err("22P02")),
-        (Some(&[0, 1, 0, 0, 0x7f, 0x80, 0, 0][..]), Err("22P02")),
-        (Some(&[0, 1, 0, 0, 0xff, 0x80, 0, 0][..]), Err("22P02")),
+    // 3b. Binary vector (16385), numeric (1700), and JSONB (3802) validation before binding.
+    let (e22, sub) = (Err("22P02"), format!("[1.5,-0,{}]", f32::from_bits(1)));
+    let (nj, nu): (&[u8], &[u8]) = (br#"{"a":[null,"x\n\"y\u0041"]}"#, b"\x01{\"a\":null}");
+    for (oid, fmt, raw, want) in [
+        (16385, 1, Some(&[0, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 0, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 0, 0, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 1, 0, 0, 0x7f, 0xc0, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 1, 0, 0, 0x7f, 0x80, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 1, 0, 0, 0xff, 0x80, 0, 0][..]), e22),
         (
+            16385,
+            1,
             Some(&[0, 3, 0, 0, 0x3f, 0xc0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 1][..]),
-            Ok(Some(want_sub.as_str())),
+            Ok(Some(sub.as_str())),
         ),
-        (None, Ok(None)),
+        (16385, 1, None, Ok(None)),
+        (1700, 0, Some(&b"1e+"[..]), e22),
+        (
+            1700,
+            0,
+            Some(b"1e999999999999999999999999999999999999999"),
+            e22,
+        ),
+        (
+            1700,
+            0,
+            Some(b"9007199254740993.1234567890"),
+            Ok(Some("9007199254740993.1234567890")),
+        ),
+        (1700, 0, None, Ok(None)),
+        (3802, 0, Some(b"{"), e22),
+        (
+            3802,
+            0,
+            Some(nj),
+            Ok(Some(r#"{"a":[null,"x\n\"y\u0041"]}"#)),
+        ),
+        (3802, 0, Some(b"null"), Ok(Some("null"))),
+        (3802, 0, None, Ok(None)),
+        (3802, 1, Some(b"\x01{"), e22),
+        (3802, 1, Some(b"\x02{}"), e22),
+        (3802, 1, Some(b"\x01\xff"), e22),
+        (3802, 1, Some(nu), Ok(Some(r#"{"a":null}"#))),
+        (25, 0, Some(b"{"), Ok(Some("{"))),
+        (25, 0, Some(b"1e+"), Ok(Some("1e+"))),
     ] {
         let r = prod
-            .extended_query("SELECT $1", &[16385], &[raw], &[1], &[0])
+            .extended_query("SELECT $1", &[oid], &[raw], &[fmt], &[0])
             .await;
         let got = r
             .error_sqlstate
             .as_deref()
             .map_or_else(|| Ok(r.rows[0][0].as_deref()), Err);
-        assert_eq!(got, want, "bin vec {raw:?}");
+        assert_eq!(got, want, "oid={oid} fmt={fmt} {raw:?}");
     }
 
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
@@ -1323,6 +1355,58 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         ]
     });
     let (st, err, _) = akia_cli.call("/BatchExecute", &batch).await;
+    assert_eq!((st, err.as_deref()), (400, Some("BadRequestException")));
+    let (bad, sv) = (Some("BadRequestException"), |x| json!({"stringValue": x}));
+    let (nested, dec) = (
+        r#"{"a":[null,"x\n\"y\u0041"]}"#,
+        "9007199254740993.1234567890",
+    );
+    for (q, val, hint, want) in [
+        ("SELECT :v AS v", sv("{"), Some("JSON"), Err(bad)),
+        ("SELECT $1 AS v", sv("{"), Some("JSON"), Err(bad)),
+        ("SELECT :v AS v", sv("1e+"), Some("DECIMAL"), Err(bad)),
+        ("SELECT $1 AS v", sv("1e+"), Some("DECIMAL"), Err(bad)),
+        (
+            "SELECT :v AS v",
+            sv(nested),
+            Some("JSON"),
+            Ok(json!({"a": [null, "x\n\"yA"]})),
+        ),
+        (
+            "SELECT :v IS NULL AS v",
+            sv("null"),
+            Some("JSON"),
+            Ok(json!(false)),
+        ),
+        (
+            "SELECT :v IS NULL AS v",
+            json!({"isNull": true}),
+            Some("JSON"),
+            Ok(json!(true)),
+        ),
+        ("SELECT :v AS v", sv(dec), Some("DECIMAL"), Ok(json!(dec))),
+        ("SELECT :v AS v", sv("{"), None, Ok(json!("{"))),
+        ("SELECT $1 AS v", sv("1e+"), None, Ok(json!("1e+"))),
+    ] {
+        let mut param = json!({"name": "v", "value": val});
+        if let Some(h) = hint {
+            param["typeHint"] = json!(h);
+        }
+        let ex = json!({"formatRecordsAs": "JSON", "parameters": [param]});
+        let (st, err, body) = akia_cli.execute(q, ex).await;
+        match want {
+            Err(e) => assert_eq!((st, err.as_deref()), (400, e), "{q} {hint:?}"),
+            Ok(w) => {
+                let rows: serde_json::Value =
+                    serde_json::from_str(body["formattedRecords"].as_str().unwrap()).unwrap();
+                assert_eq!((st, &rows[0]["v"]), (200, &w), "{q} {hint:?}");
+            }
+        }
+    }
+    let mut bad_batch = batch.clone();
+    bad_batch["parameterSets"][1] =
+        json!([p("id", 5), {"name": "owner", "value": sv("{"), "typeHint": "JSON"}, p("bal", 500)]);
+    let (st, err, _) = akia_cli.call("/BatchExecute", &bad_batch).await;
     assert_eq!((st, err.as_deref()), (400, Some("BadRequestException")));
     let q = "SELECT id, balance FROM accounts WHERE id = :id OR id = :id ORDER BY id ASC";
     let (st, _, dup_ref) = akia_cli

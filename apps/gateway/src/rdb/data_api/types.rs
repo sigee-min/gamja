@@ -8,7 +8,9 @@ pub use contracts::rdb::{
     CommitTransactionResponse, ExecuteStatementRequest, ExecuteStatementResponse,
     RollbackTransactionRequest, RollbackTransactionResponse, SqlParameter, UpdateResult,
 };
-use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbRow, RdbValue};
+use contracts::rdb::{
+    RdbColumnMeta, RdbColumnType, RdbRow, RdbValue, parse_numeric_text, validate_jsonb,
+};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashSet;
 
@@ -29,18 +31,22 @@ pub fn field_from_rdb(val: &RdbValue) -> AwsField {
 }
 
 /// Convert a validated AWS [`AwsField`] into an [`RdbValue`].
-pub fn field_to_rdb(field: &AwsField, type_hint: Option<&str>) -> RdbValue {
+pub fn field_to_rdb(field: &AwsField, type_hint: Option<&str>) -> Result<RdbValue, DataApiError> {
     match field {
-        AwsField::Null => RdbValue::Null,
-        AwsField::Bool(b) => RdbValue::Bool(*b),
-        AwsField::Long(n) => RdbValue::Int8(*n),
-        AwsField::Double(f) => RdbValue::Float8(*f),
-        AwsField::Blob(bytes) => RdbValue::Bytea(bytes.clone()),
-        AwsField::Array(arr) => RdbValue::Array(array_to_rdb(arr)),
+        AwsField::Null => Ok(RdbValue::Null),
+        AwsField::Bool(b) => Ok(RdbValue::Bool(*b)),
+        AwsField::Long(n) => Ok(RdbValue::Int8(*n)),
+        AwsField::Double(f) => Ok(RdbValue::Float8(*f)),
+        AwsField::Blob(bytes) => Ok(RdbValue::Bytea(bytes.clone())),
+        AwsField::Array(arr) => Ok(RdbValue::Array(array_to_rdb(arr))),
         AwsField::String(s) => match type_hint.map(str::to_ascii_uppercase).as_deref() {
-            Some("JSON") => RdbValue::Jsonb(s.clone()),
-            Some("DECIMAL") => RdbValue::Numeric(s.clone()),
-            _ => RdbValue::Text(s.clone()),
+            Some("JSON") => validate_jsonb(s)
+                .map(RdbValue::Jsonb)
+                .map_err(DataApiError::from_rdb_error),
+            Some("DECIMAL") => parse_numeric_text(s)
+                .map(RdbValue::Numeric)
+                .map_err(DataApiError::from_rdb_error),
+            _ => Ok(RdbValue::Text(s.clone())),
         },
     }
 }
@@ -170,7 +176,7 @@ pub(super) fn serialize_json_records(
         let mut obj = JsonMap::with_capacity(columns.len());
         for (idx, col) in columns.iter().enumerate() {
             let val = row.values.get(idx).unwrap_or(&RdbValue::Null);
-            obj.insert(col.name.clone(), rdb_value_to_json(val));
+            obj.insert(col.name.clone(), rdb_value_to_json(val)?);
         }
         json_rows.push(JsonValue::Object(obj));
     }
@@ -178,20 +184,26 @@ pub(super) fn serialize_json_records(
         .map_err(|e| DataApiError::bad_request(format!("failed to serialize JSON records: {e}")))
 }
 
-fn rdb_value_to_json(val: &RdbValue) -> JsonValue {
+fn rdb_value_to_json(val: &RdbValue) -> Result<JsonValue, DataApiError> {
     match val {
-        RdbValue::Null => JsonValue::Null,
-        RdbValue::Bool(b) => JsonValue::Bool(*b),
-        RdbValue::Int2(v) => JsonValue::from(*v),
-        RdbValue::Int4(v) => JsonValue::from(*v),
-        RdbValue::Int8(v) => JsonValue::from(*v),
-        RdbValue::Float4(v) => JsonValue::from(*v),
-        RdbValue::Float8(v) => JsonValue::from(*v),
-        RdbValue::Bytea(b) => JsonValue::String(B64.encode(b)),
+        RdbValue::Null => Ok(JsonValue::Null),
+        RdbValue::Bool(b) => Ok(JsonValue::Bool(*b)),
+        RdbValue::Int2(v) => Ok(JsonValue::from(*v)),
+        RdbValue::Int4(v) => Ok(JsonValue::from(*v)),
+        RdbValue::Int8(v) => Ok(JsonValue::from(*v)),
+        RdbValue::Float4(v) => Ok(JsonValue::from(*v)),
+        RdbValue::Float8(v) => Ok(JsonValue::from(*v)),
+        RdbValue::Bytea(b) => Ok(JsonValue::String(B64.encode(b))),
         RdbValue::Jsonb(s) => {
-            serde_json::from_str(s).unwrap_or_else(|_| JsonValue::String(s.clone()))
+            let valid = validate_jsonb(s).map_err(DataApiError::from_rdb_error)?;
+            serde_json::from_str(&valid)
+                .map_err(|e| DataApiError::bad_request(format!("invalid jsonb value: {e}")))
         }
-        RdbValue::Array(elems) => JsonValue::Array(elems.iter().map(rdb_value_to_json).collect()),
-        other => JsonValue::String(other.to_pg_text().unwrap_or_default()),
+        RdbValue::Array(elems) => elems
+            .iter()
+            .map(rdb_value_to_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(JsonValue::Array),
+        other => Ok(JsonValue::String(other.to_pg_text().unwrap_or_default())),
     }
 }

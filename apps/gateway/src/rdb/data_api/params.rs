@@ -59,10 +59,10 @@ pub fn bind_parameters(
     params: &[SqlParameter],
 ) -> Result<Vec<RdbValue>, DataApiError> {
     if ordered_names.is_empty() {
-        return Ok(params
+        return params
             .iter()
             .map(|p| field_to_rdb(&p.value, p.type_hint.as_deref()))
-            .collect());
+            .collect();
     }
     let mut by_name = HashMap::with_capacity(params.len());
     for param in params {
@@ -78,7 +78,7 @@ pub fn bind_parameters(
         let param = by_name
             .get(name.as_str())
             .ok_or_else(|| DataApiError::bad_request(format!("missing SQL parameter ':{name}'")))?;
-        out.push(field_to_rdb(&param.value, param.type_hint.as_deref()));
+        out.push(field_to_rdb(&param.value, param.type_hint.as_deref())?);
     }
     Ok(out)
 }

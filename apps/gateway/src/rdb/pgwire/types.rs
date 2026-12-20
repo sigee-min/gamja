@@ -1,7 +1,8 @@
 //! PostgreSQL v3 text/binary value encoding & decoding backed by canonical `RdbColumnType` metadata.
 
 use contracts::rdb::{
-    RdbColumnType, RdbError, RdbResult, RdbValue, parse_timestamp_text, parse_vector_text,
+    RdbColumnType, RdbError, RdbResult, RdbValue, parse_jsonb_binary, parse_numeric_text,
+    parse_timestamp_text, parse_vector_text, validate_jsonb,
 };
 use model::hex;
 
@@ -96,7 +97,7 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
             .parse::<f64>()
             .map(RdbValue::Float8)
             .map_err(|_| RdbError::invalid_text_rep(format!("invalid float8: {text}"))),
-        1700 => Ok(RdbValue::Numeric(text.to_owned())),
+        1700 => parse_numeric_text(text).map(RdbValue::Numeric),
         17 => {
             if let Some(hex_part) = text.strip_prefix("\\x") {
                 hex::decode_vec(hex_part)
@@ -106,7 +107,7 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
                 Ok(RdbValue::Bytea(text.as_bytes().to_vec()))
             }
         }
-        3802 => Ok(RdbValue::Jsonb(text.to_owned())),
+        3802 => validate_jsonb(text).map(RdbValue::Jsonb),
         2950 => parse_uuid_str(text).map(RdbValue::Uuid),
         1114 => parse_timestamp_text(text).map(RdbValue::Timestamp),
         1184 => parse_timestamp_text(text).map(RdbValue::Timestamptz),
@@ -149,16 +150,7 @@ fn decode_binary_param(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
             .try_into()
             .map(RdbValue::Uuid)
             .map_err(|_| RdbError::invalid_text_rep("invalid binary uuid length")),
-        3802 => {
-            if bytes.first() != Some(&1) {
-                return Err(RdbError::invalid_text_rep(
-                    "unsupported binary jsonb version",
-                ));
-            }
-            let s = std::str::from_utf8(&bytes[1..])
-                .map_err(|_| RdbError::invalid_text_rep("invalid binary jsonb UTF-8"))?;
-            Ok(RdbValue::Jsonb(s.to_owned()))
-        }
+        3802 => parse_jsonb_binary(bytes).map(RdbValue::Jsonb),
         1114 => decode_binary_timestamp(bytes, "timestamp").map(RdbValue::Timestamp),
         1184 => decode_binary_timestamp(bytes, "timestamptz").map(RdbValue::Timestamptz),
         16385 => {
