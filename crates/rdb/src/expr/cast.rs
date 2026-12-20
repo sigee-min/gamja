@@ -74,8 +74,7 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
             _ => Err(RdbError::datatype_mismatch("cannot cast value to bytea")),
         },
         RdbColumnType::Jsonb => match val {
-            RdbValue::Jsonb(s) => Ok(RdbValue::Jsonb(validate_jsonb(s)?)),
-            RdbValue::Text(s) => Ok(RdbValue::Jsonb(validate_jsonb(s)?)),
+            RdbValue::Jsonb(s) | RdbValue::Text(s) => Ok(RdbValue::Jsonb(validate_jsonb(s)?)),
             _ => Err(RdbError::datatype_mismatch("cannot cast value to jsonb")),
         },
         RdbColumnType::Uuid => match val {
@@ -221,36 +220,46 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
 
 /// SQL `LIKE` / `ILIKE` matcher supporting `%` and `_` wildcards.
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    let t: Vec<char> = if case_insensitive {
-        text.to_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
+    let t_low = (case_insensitive && !text.is_ascii()).then(|| text.to_lowercase());
+    let p_low = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
+    let fold = case_insensitive && (t_low.is_none() || p_low.is_none());
+    let mut segs = p_low.as_deref().unwrap_or(pattern).split('%');
+    let Some(rest) = strip_like_seg(
+        t_low.as_deref().unwrap_or(text),
+        segs.next().unwrap_or_default(),
+        fold,
+        false,
+    ) else {
+        return false;
     };
-    let p: Vec<char> = if case_insensitive {
-        pattern.to_lowercase().chars().collect()
-    } else {
-        pattern.chars().collect()
+    let Some(last) = segs.next_back() else {
+        return rest.is_empty();
     };
-    let (mut ti, mut pi) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == '%' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < p.len() && (p[pi] == '_' || p[pi] == t[ti]) {
-            ti += 1;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
+    let Some(mut mid) = strip_like_seg(rest, last, fold, true) else {
+        return false;
+    };
+    segs.filter(|s| !s.is_empty()).all(|seg| {
+        loop {
+            if let Some(next) = strip_like_seg(mid, seg, fold, false) {
+                mid = next;
+                return true;
+            }
+            let mut chars = mid.chars();
+            if chars.next().is_none() {
+                return false;
+            }
+            mid = chars.as_str();
+        }
+    })
+}
+
+fn strip_like_seg<'a>(t: &'a str, seg: &str, fold: bool, rev: bool) -> Option<&'a str> {
+    let (mut tc, mut sc) = (t.chars(), seg.chars());
+    while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+        let c = if rev { tc.next_back()? } else { tc.next()? };
+        if p != '_' && p != c && !(fold && p.eq_ignore_ascii_case(&c)) {
+            return None;
         }
     }
-    while pi < p.len() && p[pi] == '%' {
-        pi += 1;
-    }
-    pi == p.len()
+    Some(tc.as_str())
 }

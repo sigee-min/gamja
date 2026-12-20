@@ -28,23 +28,22 @@ impl<'a> EvalRow<'a> {
     }
 
     pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
-        lookup_split(self.columns, self.values, &[], table, col)
+        lookup_split(self.columns, self.values, &[], table, col).cloned()
     }
 }
 
-fn lookup_split(
+fn lookup_split<'a>(
     columns: &[(Option<String>, String)],
-    left: &[RdbValue],
-    right: &[RdbValue],
+    left: &'a [RdbValue],
+    right: &'a [RdbValue],
     table: Option<&str>,
     col: &str,
-) -> RdbResult<RdbValue> {
+) -> RdbResult<&'a RdbValue> {
     resolve_column_index(columns, table, col)
         .and_then(|i| {
             left.get(i)
                 .or_else(|| right.get(i.checked_sub(left.len())?))
         })
-        .cloned()
         .ok_or_else(|| {
             let name = table.map_or_else(|| col.to_owned(), |t| format!("{t}.{col}"));
             RdbError::undefined_column(format!("column \"{name}\" does not exist"))
@@ -148,7 +147,7 @@ impl Evaluator<'_, '_, '_, '_> {
                     RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))
                 }),
             Expr::Column { table, name } => {
-                lookup_split(self.columns, self.left, self.right, table.as_deref(), name)
+                lookup_split(self.columns, self.left, self.right, table.as_deref(), name).cloned()
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval(expr)?;
@@ -209,11 +208,11 @@ impl Evaluator<'_, '_, '_, '_> {
                         return Ok(RdbValue::Bool(!*negated));
                     }
                 }
-                if saw_null {
-                    Ok(RdbValue::Null)
+                Ok(if saw_null {
+                    RdbValue::Null
                 } else {
-                    Ok(RdbValue::Bool(*negated))
-                }
+                    RdbValue::Bool(*negated)
+                })
             }
             Expr::Between {
                 expr,
@@ -260,13 +259,12 @@ impl Evaluator<'_, '_, '_, '_> {
                     None => Ok(RdbValue::Null),
                 }
             }
-            Expr::Array(elems) => {
-                let mut out = Vec::with_capacity(elems.len());
-                for e in elems {
-                    out.push(self.eval(e)?);
-                }
-                Ok(RdbValue::Array(out))
-            }
+            Expr::Array(elems) => Ok(RdbValue::Array(
+                elems
+                    .iter()
+                    .map(|e| self.eval(e))
+                    .collect::<RdbResult<_>>()?,
+            )),
             Expr::Row(_) => Err(RdbError::feature_not_supported(
                 "row-value constructors are only supported in comparisons",
             )),
@@ -318,6 +316,33 @@ impl Evaluator<'_, '_, '_, '_> {
             ));
         }
 
+        if matches!(op, BinaryOp::Like | BinaryOp::ILike) {
+            let (lo, ro);
+            let refs = [left, right].map(|e| match (self.resolve_bound.is_none(), e) {
+                (true, Expr::Literal(v)) => Some(v),
+                (true, Expr::Param(i)) => self.ctx.params.get(i.saturating_sub(1)),
+                (true, Expr::Column { table, name }) => {
+                    lookup_split(self.columns, self.left, self.right, table.as_deref(), name).ok()
+                }
+                _ => None,
+            });
+            let (lv, rv) = match refs {
+                [Some(l), Some(r)] => (l, r),
+                _ => {
+                    lo = self.eval(left)?;
+                    ro = self.eval(right)?;
+                    (&lo, &ro)
+                }
+            };
+            if lv.is_null() || rv.is_null() {
+                return Ok(RdbValue::Null);
+            }
+            return Ok(RdbValue::Bool(like_match(
+                &lv.to_pg_text_cow().unwrap_or_default(),
+                &rv.to_pg_text_cow().unwrap_or_default(),
+                op == BinaryOp::ILike,
+            )));
+        }
         let lv = self.eval(left)?;
         let rv = self.eval(right)?;
         if matches!(op, BinaryOp::JsonArrow | BinaryOp::JsonArrowText) {
@@ -328,26 +353,17 @@ impl Evaluator<'_, '_, '_, '_> {
         }
 
         match op {
-            BinaryOp::Eq => Ok(RdbValue::Bool(compare_values(&lv, &rv) == Ordering::Equal)),
-            BinaryOp::NotEq => Ok(RdbValue::Bool(compare_values(&lv, &rv) != Ordering::Equal)),
-            BinaryOp::Lt => Ok(RdbValue::Bool(compare_values(&lv, &rv) == Ordering::Less)),
-            BinaryOp::LtEq => Ok(RdbValue::Bool(
-                compare_values(&lv, &rv) != Ordering::Greater,
-            )),
-            BinaryOp::Gt => Ok(RdbValue::Bool(
-                compare_values(&lv, &rv) == Ordering::Greater,
-            )),
-            BinaryOp::GtEq => Ok(RdbValue::Bool(compare_values(&lv, &rv) != Ordering::Less)),
+            BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq => Ok(RdbValue::Bool(ord_matches(op, compare_values(&lv, &rv)))),
             BinaryOp::Concat => Ok(RdbValue::Text(format!(
                 "{}{}",
                 lv.to_pg_text().unwrap_or_default(),
                 rv.to_pg_text().unwrap_or_default()
             ))),
-            BinaryOp::Like | BinaryOp::ILike => {
-                let s = lv.to_pg_text().unwrap_or_default();
-                let pat = rv.to_pg_text().unwrap_or_default();
-                Ok(RdbValue::Bool(like_match(&s, &pat, op == BinaryOp::ILike)))
-            }
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                 eval_arithmetic(op, &lv, &rv)
             }
@@ -397,10 +413,10 @@ impl Evaluator<'_, '_, '_, '_> {
                 "aws_commons"
                     if lname == "create_sqs_queue_arn" && (1..=3).contains(&args.len()) =>
                 {
-                    let mut vals = Vec::with_capacity(args.len());
-                    for a in args {
-                        vals.push(self.eval(a)?);
-                    }
+                    let vals: Vec<_> = args
+                        .iter()
+                        .map(|a| self.eval(a))
+                        .collect::<RdbResult<_>>()?;
                     let queue_name =
                         vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
                             RdbError::invalid_text_rep("create_sqs_queue_arn requires queue_name")
@@ -424,10 +440,10 @@ impl Evaluator<'_, '_, '_, '_> {
                     if self.ctx.session.read_only {
                         return Err(RdbError::read_only_transaction());
                     }
-                    let mut vals = Vec::with_capacity(args.len());
-                    for a in args {
-                        vals.push(self.eval(a)?);
-                    }
+                    let vals: Vec<_> = args
+                        .iter()
+                        .map(|a| self.eval(a))
+                        .collect::<RdbResult<_>>()?;
                     let queue = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
                         RdbError::invalid_text_rep("aws_sqs.send_message requires queue_url_or_arn")
                     })?;
@@ -604,23 +620,25 @@ fn eval_row_comparison(
         }
         let ord = compare_values(&lv, &rv);
         if ord != Ordering::Equal {
-            let matched = match op {
-                BinaryOp::Eq => false,
-                BinaryOp::NotEq => true,
-                BinaryOp::Lt | BinaryOp::LtEq => ord == Ordering::Less,
-                BinaryOp::Gt | BinaryOp::GtEq => ord == Ordering::Greater,
-                _ => unreachable!(),
-            };
-            return Ok(RdbValue::Bool(matched));
+            return Ok(RdbValue::Bool(ord_matches(op, ord)));
         }
     }
     if saw_null {
         return Ok(RdbValue::Null);
     }
-    Ok(RdbValue::Bool(matches!(
-        op,
-        BinaryOp::Eq | BinaryOp::LtEq | BinaryOp::GtEq
-    )))
+    Ok(RdbValue::Bool(ord_matches(op, Ordering::Equal)))
+}
+
+fn ord_matches(op: BinaryOp, ord: Ordering) -> bool {
+    match op {
+        BinaryOp::Eq => ord == Ordering::Equal,
+        BinaryOp::NotEq => ord != Ordering::Equal,
+        BinaryOp::Lt => ord == Ordering::Less,
+        BinaryOp::LtEq => ord != Ordering::Greater,
+        BinaryOp::Gt => ord == Ordering::Greater,
+        BinaryOp::GtEq => ord != Ordering::Less,
+        _ => unreachable!(),
+    }
 }
 
 fn integer_overflow() -> RdbError {
@@ -635,71 +653,41 @@ fn undefined_function(name: &str) -> RdbError {
 }
 
 fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
-    let both_int = matches!(
+    let div_by_zero = || RdbError::new(RdbErrorCode::DivisionByZero, "division by zero");
+    if matches!(
         (lv, rv),
         (
             RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_),
             RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_)
         )
-    );
-    if both_int {
-        let a = to_i64(lv)?;
-        let b = to_i64(rv)?;
+    ) {
+        let (a, b) = (to_i64(lv)?, to_i64(rv)?);
+        if b == 0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+            return Err(div_by_zero());
+        }
         let res = match op {
             BinaryOp::Add => a.checked_add(b).ok_or_else(integer_overflow)?,
             BinaryOp::Sub => a.checked_sub(b).ok_or_else(integer_overflow)?,
             BinaryOp::Mul => a.checked_mul(b).ok_or_else(integer_overflow)?,
-            BinaryOp::Div => {
-                if b == 0 {
-                    return Err(RdbError::new(
-                        RdbErrorCode::DivisionByZero,
-                        "division by zero",
-                    ));
-                }
-                a.checked_div(b).ok_or_else(integer_overflow)?
-            }
-            BinaryOp::Mod => {
-                if b == 0 {
-                    return Err(RdbError::new(
-                        RdbErrorCode::DivisionByZero,
-                        "division by zero",
-                    ));
-                }
-                // `b != 0`, so `None` only occurs for `i64::MIN % -1`, whose
-                // mathematical and PostgreSQL remainder is 0.
-                a.checked_rem(b).unwrap_or(0)
-            }
+            BinaryOp::Div => a.checked_div(b).ok_or_else(integer_overflow)?,
+            // `b != 0`, so `None` only occurs for `i64::MIN % -1`, which is 0 in PostgreSQL.
+            BinaryOp::Mod => a.checked_rem(b).unwrap_or(0),
             _ => unreachable!(),
         };
         return Ok(RdbValue::Int8(res));
     }
-    let a = to_f64(lv)?;
-    let b = to_f64(rv)?;
-    let res = match op {
+    let (a, b) = (to_f64(lv)?, to_f64(rv)?);
+    if b == 0.0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+        return Err(div_by_zero());
+    }
+    Ok(RdbValue::Float8(match op {
         BinaryOp::Add => a + b,
         BinaryOp::Sub => a - b,
         BinaryOp::Mul => a * b,
-        BinaryOp::Div => {
-            if b == 0.0 {
-                return Err(RdbError::new(
-                    RdbErrorCode::DivisionByZero,
-                    "division by zero",
-                ));
-            }
-            a / b
-        }
-        BinaryOp::Mod => {
-            if b == 0.0 {
-                return Err(RdbError::new(
-                    RdbErrorCode::DivisionByZero,
-                    "division by zero",
-                ));
-            }
-            a % b
-        }
+        BinaryOp::Div => a / b,
+        BinaryOp::Mod => a % b,
         _ => unreachable!(),
-    };
-    Ok(RdbValue::Float8(res))
+    }))
 }
 
 pub fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
@@ -1008,5 +996,24 @@ mod tests {
             eval_expr(&bad, &row, &mut ctx).unwrap_err().sqlstate(),
             "42601"
         );
+        for (sql, want) in [
+            ("'İ' ILIKE '__'", Some(true)),
+            ("'İ' LIKE '_'", Some(true)),
+            ("'ΑΣ' ILIKE 'ας'", Some(true)),
+            ("'Σ' ILIKE 'ς'", Some(false)),
+            ("'αα' LIKE '%β'", Some(false)),
+            ("'αβ' LIKE '%β'", Some(true)),
+            ("'ab' LIKE 'ab%ab'", Some(false)),
+            ("'AΣ' ILIKE 'A%'", Some(true)),
+            ("'K' ILIKE 'K'", Some(true)),
+            ("12345 LIKE '%34%'", Some(true)),
+            ("'\\x007fff' LIKE $1", Some(true)),
+            ("'AbC' NOT ILIKE 'abc'", Some(false)),
+            ("NULL NOT LIKE '%'", None),
+        ] {
+            let expr = crate::sql::parse_expr_str(sql).unwrap();
+            let got = eval_expr(&expr, &row, &mut ctx).unwrap();
+            assert_eq!(got, want.map_or(RdbValue::Null, RdbValue::Bool), "{sql}");
+        }
     }
 }
