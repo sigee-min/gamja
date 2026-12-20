@@ -4,8 +4,8 @@ use super::accum::eval_agg_expr;
 use crate::{
     exec::transaction::StatementSession,
     expr::{
-        EvalContext, EvalRow, cast::compare_values, eval_expr_joined, resolve_column_index,
-        undefined_column,
+        ColumnIndex, EvalContext, EvalRow, bind_expr_columns, cast::compare_values,
+        eval_expr_joined, resolve_column_index, undefined_column,
     },
     sql::ast::{BinaryOp, Expr, OrderByItem, UnaryOp},
 };
@@ -82,6 +82,7 @@ impl<'a> OrderByScope<'a> {
         out_cols: &[RdbColumnMeta],
         input_cols: &[(Option<String>, String)],
         group_by: Option<&[GroupExpr<'_>]>,
+        input_lookup: &mut ColumnIndex<'_>,
         params: &'a [RdbValue],
         region: &'a str,
     ) -> RdbResult<Self> {
@@ -124,9 +125,14 @@ impl<'a> OrderByScope<'a> {
                 }
                 let mut group_keys = Vec::new();
                 let expr_needs_scope = match group_by {
-                    Some(exprs) => {
-                        bind_group_expr(&item.expr, exprs, input_cols, false, &mut group_keys)?
-                    }
+                    Some(exprs) => bind_group_expr(
+                        &item.expr,
+                        exprs,
+                        input_cols,
+                        input_lookup,
+                        false,
+                        &mut group_keys,
+                    )?,
                     None => true,
                 };
                 if group_keys.len() == 1 && std::ptr::eq(group_keys[0].0, &item.expr) {
@@ -297,19 +303,22 @@ pub(super) fn bind_group_expr<'a>(
     expr: &'a Expr,
     group_by: &[GroupExpr<'_>],
     input_cols: &[(Option<String>, String)],
+    input_lookup: &mut ColumnIndex<'_>,
     strict: bool,
     out: &mut Vec<(&'a Expr, usize)>,
 ) -> RdbResult<bool> {
     // Aggregate arguments remain scoped to group member rows, not outer group slots.
     if matches!(expr, Expr::Aggregate(_)) {
         reject_nested_agg(expr)?;
+        bind_expr_columns(expr, input_lookup)?;
         return Ok(false);
     }
     if let Expr::Column { table, name } = expr {
         if !strict {
             return Ok(true);
         }
-        let col_idx = resolve_column_index(input_cols, table.as_deref(), name)
+        let col_idx = input_lookup
+            .resolve(table.as_deref(), name)
             .ok_or_else(|| undefined_column(table.as_deref(), name))?;
         let key_idx = group_by
             .iter()
@@ -318,15 +327,16 @@ pub(super) fn bind_group_expr<'a>(
         out.push((expr, key_idx));
         return Ok(false);
     }
-    if let Some(key_idx) = group_by.iter().position(|ge| {
-        matches!(ge, GroupExpr::Expr(g) if !matches!(g, Expr::Column { .. }) && bound_expr_eq(expr, g, input_cols))
-    }) {
+    if let Some(key_idx) = group_by
+        .iter()
+        .position(|ge| matches!(ge, GroupExpr::Expr(g) if bound_expr_eq(expr, g, input_cols)))
+    {
         out.push((expr, key_idx));
         return Ok(false);
     }
     let mut unbound = false;
     expr.try_for_each_child(|child| {
-        unbound |= bind_group_expr(child, group_by, input_cols, strict, out)?;
+        unbound |= bind_group_expr(child, group_by, input_cols, input_lookup, strict, out)?;
         Ok::<(), RdbError>(())
     })?;
     Ok(unbound)

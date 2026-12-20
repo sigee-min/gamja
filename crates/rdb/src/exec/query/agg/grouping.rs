@@ -15,8 +15,8 @@ use crate::{
         transaction::StatementSession,
     },
     expr::{
-        BoundExprFn, EvalContext, EvalRow, as_bool, cast::sql_key_eq, eval_expr,
-        resolve_column_index,
+        BoundExprFn, ColumnIndex, EvalContext, EvalRow, as_bool, bind_expr_columns,
+        cast::sql_key_eq, eval_expr, undefined_column,
     },
     sql::ast::{Expr, SelectStmt},
 };
@@ -33,6 +33,7 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys<'a>)> {
     let (params, region) = (ctx.params, ctx.region);
     let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
+    let mut input_lookup = ColumnIndex::new(&rel.columns);
     let group_keys: Vec<GroupExpr<'_>> = if has_aggs {
         stmt.group_by
             .iter()
@@ -44,17 +45,18 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
                     },
                     None => ge,
                 };
-                if let Expr::Column { table, name } = raw
-                    && let Some(col_idx) =
-                        resolve_column_index(&rel.columns, table.as_deref(), name)
-                {
-                    return Ok(GroupExpr::Column(col_idx));
+                if let Expr::Column { table, name } = raw {
+                    return input_lookup
+                        .resolve(table.as_deref(), name)
+                        .map(GroupExpr::Column)
+                        .ok_or_else(|| undefined_column(table.as_deref(), name));
                 }
                 if expr_has_agg(raw) {
                     return Err(RdbError::syntax(
                         "aggregate functions are not allowed in GROUP BY",
                     ));
                 }
+                bind_expr_columns(raw, &mut input_lookup)?;
                 Ok(GroupExpr::Expr(raw))
             })
             .collect::<RdbResult<_>>()?
@@ -68,6 +70,7 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
                 &projection.columns,
                 &rel.columns,
                 has_aggs.then_some(group_keys.as_slice()),
+                &mut input_lookup,
                 params,
                 region,
             )
@@ -117,7 +120,14 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
                 .ok_or_else(|| grouping_error(&rel.columns, *col_idx)),
             ProjectionValue::Expr { expr, .. } => {
                 let mut bound = Vec::new();
-                bind_group_expr(expr, &group_keys, &rel.columns, true, &mut bound)?;
+                bind_group_expr(
+                    expr,
+                    &group_keys,
+                    &rel.columns,
+                    &mut input_lookup,
+                    true,
+                    &mut bound,
+                )?;
                 Ok(BoundProj::Expr {
                     expr,
                     group_keys: bound,
@@ -130,7 +140,14 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
         .as_ref()
         .map(|having| {
             let mut bound = Vec::new();
-            bind_group_expr(having, &group_keys, &rel.columns, true, &mut bound)?;
+            bind_group_expr(
+                having,
+                &group_keys,
+                &rel.columns,
+                &mut input_lookup,
+                true,
+                &mut bound,
+            )?;
             Ok::<_, RdbError>((having, bound))
         })
         .transpose()?;
