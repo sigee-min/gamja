@@ -311,16 +311,12 @@ impl RdbEngine {
             if !filter_bound {
                 bind_expr_columns(pred, &mut ColumnIndex::new(&rel.columns))?;
             }
-            let mut filtered_rows = Vec::with_capacity(rel.rows.len());
-            let mut filtered_entries = rel
-                .row_locks
-                .as_ref()
-                .map(|l| Vec::with_capacity(l.entries.len()));
-            for (ri, row) in rel.rows.into_iter().enumerate() {
+            let mut write = 0;
+            for read in 0..rel.rows.len() {
                 session.check_timeout()?;
                 let erow = EvalRow {
                     columns: &rel.columns,
-                    values: &row,
+                    values: &rel.rows[read],
                 };
                 let mut ctx = EvalContext {
                     session,
@@ -329,17 +325,19 @@ impl RdbEngine {
                     outbox: outbox_collected,
                 };
                 if as_bool(&eval_expr(pred, &erow, &mut ctx)?)? == Some(true) {
-                    if let (Some(dst), Some(locks)) =
-                        (filtered_entries.as_mut(), rel.row_locks.as_ref())
-                    {
-                        dst.extend_from_slice(locks.row_slice(ri));
+                    if write != read {
+                        rel.rows.swap(write, read);
+                        if let Some(locks) = rel.row_locks.as_mut() {
+                            let w = locks.width;
+                            locks.entries.copy_within(read * w..read * w + w, write * w);
+                        }
                     }
-                    filtered_rows.push(row);
+                    write += 1;
                 }
             }
-            rel.rows = filtered_rows;
-            if let (Some(entries), Some(locks)) = (filtered_entries, rel.row_locks.as_mut()) {
-                locks.entries = entries;
+            rel.rows.truncate(write);
+            if let Some(locks) = rel.row_locks.as_mut() {
+                locks.entries.truncate(write * locks.width);
             }
         }
 
