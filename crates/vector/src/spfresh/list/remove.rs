@@ -20,24 +20,13 @@ impl PostingList {
     /// Removes the record matching `id`, swap-repacking compressed codes so `FastScanBlock32`
     /// remains contiguous and valid. Returns `(record_version, pk_hash, raw_f32)` if found.
     pub fn remove_record(&mut self, id: VectorRecordId) -> Option<(u64, u64, Vec<f32>)> {
-        let slot = self.record_ids.iter().position(|&rid| rid == id)?;
-        let mut raw_vec = vec![0.0f32; self.spec.dim];
-        self.extract_raw_f32(slot, &mut raw_vec).ok()?;
-
-        let rec_ver = self.slot_meta.record_versions[slot];
-        let pk_hash = self.slot_meta.pk_hashes[slot];
-        self.remove_slot_at(slot);
-        Some((rec_ver, pk_hash, raw_vec))
+        self.remove_one(id, true)
     }
 
     /// Removes the record matching `id` without decoding or allocating its raw vector.
     /// Returns `true` if a matching record was removed.
     pub fn remove_record_discard(&mut self, id: VectorRecordId) -> bool {
-        let Some(slot) = self.record_ids.iter().position(|&rid| rid == id) else {
-            return false;
-        };
-        self.remove_slot_at(slot);
-        true
+        self.remove_one(id, false).is_some()
     }
 
     /// Removes all records matching any ID in `ids` in a single `O(D + L)` swap-repack pass
@@ -48,60 +37,70 @@ impl PostingList {
             return 0;
         }
         if ids.len() == 1 {
-            return usize::from(self.remove_record_discard(ids[0]));
+            return usize::from(self.remove_one(ids[0], false).is_some());
         }
 
         let targets: IntHashSet<VectorRecordId> = ids.iter().copied().collect();
+        self.remove_slots(0, Some(&targets))
+    }
+
+    fn remove_one(
+        &mut self,
+        id: VectorRecordId,
+        extract_raw: bool,
+    ) -> Option<(u64, u64, Vec<f32>)> {
+        let slot = self.record_ids.iter().position(|&rid| rid == id)?;
+        let mut raw = Vec::new();
+        if extract_raw {
+            raw.resize(self.spec.dim, 0.0);
+            self.extract_raw_f32(slot, &mut raw).ok()?;
+        }
+        let rec_ver = self.slot_meta.record_versions[slot];
+        let pk_hash = self.slot_meta.pk_hashes[slot];
+        self.remove_slots(slot, None);
+        Some((rec_ver, pk_hash, raw))
+    }
+
+    /// Removes matching slots from `i` onward (`None` removes only slot `i`).
+    fn remove_slots(
+        &mut self,
+        mut i: usize,
+        targets: Option<&IntHashSet<VectorRecordId>>,
+    ) -> usize {
         let strides = self.payload_strides();
         let is_rabitq4 = self.spec.quantizer_kind == QuantizerKind::RaBitQ4;
-
         let mut len = self.record_ids.len();
-        let mut i = 0;
         let mut removed = 0;
 
         while i < len {
-            if targets.contains(&self.record_ids[i]) {
-                while len > i + 1 && targets.contains(&self.record_ids[len - 1]) {
-                    len -= 1;
-                    removed += 1;
-                    if is_rabitq4 {
-                        self.clear_fastscan_lane(len);
-                    }
-                }
-                if i == len - 1 {
-                    len -= 1;
-                    removed += 1;
-                    if is_rabitq4 {
-                        self.clear_fastscan_lane(len);
-                    }
-                    break;
-                }
+            if targets.is_some_and(|set| !set.contains(&self.record_ids[i])) {
+                i += 1;
+                continue;
+            }
+            loop {
                 len -= 1;
                 removed += 1;
-                self.copy_slot(i, len, strides);
-                i += 1;
-            } else {
-                i += 1;
+                if i < len && targets.is_none_or(|set| !set.contains(&self.record_ids[len])) {
+                    self.copy_slot(i, len, strides);
+                    break;
+                }
+                if is_rabitq4 {
+                    self.clear_fastscan_lane(len);
+                }
+                if i == len {
+                    break;
+                }
             }
+            if targets.is_none() {
+                break;
+            }
+            i += 1;
         }
-
         if removed > 0 {
             self.truncate_slots(len, strides);
             self.version = self.version.saturating_add(1);
         }
         removed
-    }
-
-    fn remove_slot_at(&mut self, slot: usize) {
-        let last = self.record_ids.len() - 1;
-        let strides = self.payload_strides();
-        if slot != last {
-            self.copy_slot(slot, last, strides);
-        } else if self.spec.quantizer_kind == QuantizerKind::RaBitQ4 {
-            self.clear_fastscan_lane(last);
-        }
-        self.truncate_slots(last, strides);
-        self.version = self.version.saturating_add(1);
     }
 
     fn payload_strides(&self) -> PayloadStrides {
