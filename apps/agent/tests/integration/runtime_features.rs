@@ -549,7 +549,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     }
 
     // 2. 4-node mixed inventory + remote target parity (incl. backing_devices) + MetaWal reopen.
-    let (cap, bt) = (128 << 20, Arc::new(BlockTransport::new()));
+    let (cap, bt) = (96 << 20, Arc::new(BlockTransport::new()));
     let (mut by_node, mut stores) = (
         std::collections::BTreeMap::<String, Vec<DiskInventoryRecord>>::new(),
         std::collections::BTreeMap::new(),
@@ -879,6 +879,68 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     let _ = fabric.compact()?;
     assert_eq!(fabric.cas_index().slab_live_extents(gc_old).unwrap_or(0), 0);
 
+    // Non-profile positive control (< 50% live) alongside a live profile-bound slab (< 50% live):
+    // compact()? must compact the non-profile slab while keeping the live profile slab EXCLUDED
+    // with its binding, placement, and contents intact.
+    let _ = fabric.seal_active_slab()?;
+    let fill_incomp = |seed: u64, len: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut x = seed;
+        for _ in 0..len {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.push((x >> 33) as u8);
+        }
+        out
+    };
+    let pos_dead = fabric.put(&fill_incomp(1, 32 * 1024))?;
+    let pos_keep_bytes = fill_incomp(2, 8 * 1024);
+    let pos_keep = fabric.put(&pos_keep_bytes)?;
+    let pos_slab = pos_dead.slab_id;
+    assert_eq!(pos_keep.slab_id, pos_slab);
+    let _ = fabric.seal_active_slab()?;
+    fabric.release(&pos_dead)?;
+
+    let mut frag_payload = vec![0x41u8; 1024 * 1024];
+    frag_payload.extend(std::iter::repeat_n(0x42u8, 1024 * 1024));
+    frag_payload.extend(std::iter::repeat_n(0x43u8, 1024 * 1024));
+    let frag = fabric.write_bytes_for_profile(&frag_payload, &rf3)?;
+    assert_eq!(frag.extents.len(), 3);
+    let (frag_slab, kept_ptr) = (frag.slab_id, frag.extents[2]);
+    let kept_chunk = &frag_payload[2 * 1024 * 1024..];
+    let kept_sum = model::hex::encode(&ChunkId::from_bytes(kept_chunk).0);
+    fabric.release_batch(&frag.extents[..2])?;
+    let stripe_shards = |fab: &SlabFabric, sid: SlabId| -> Vec<Vec<(u8, [u8; 16], String)>> {
+        fab.directory()
+            .slab_stripes(sid)
+            .into_iter()
+            .map(|r| {
+                r.location
+                    .shards
+                    .iter()
+                    .map(|s| (s.index, s.replica, s.node.clone()))
+                    .collect()
+            })
+            .collect()
+    };
+    let frag_shards = stripe_shards(&fabric, frag_slab);
+    let prof_rep = fabric.compact()?;
+    assert!(
+        prof_rep.eligible_slabs.contains(&pos_slab) && prof_rep.compacted_slabs >= 1,
+        "positive control slab must be compacted: {prof_rep:?}"
+    );
+    assert_eq!(fabric.get(&pos_keep)?.as_ref(), pos_keep_bytes.as_slice());
+    assert!(
+        !prof_rep.eligible_slabs.contains(&frag_slab),
+        "live profile slab must stay excluded from compaction: {prof_rep:?}"
+    );
+    assert!(
+        fabric.slab_storage_profile(frag_slab).as_ref() == Some(&rf3)
+            && stripe_shards(&fabric, frag_slab) == frag_shards
+            && fabric.read_verified_profile_bytes(&[kept_ptr], Some(&kept_sum))? == kept_chunk
+    );
+
     struct BoundedReader {
         rem: usize,
         byte: u8,
@@ -991,9 +1053,14 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         ),
         (Some(&rf3), Some(&ec21))
     );
-    let _ = fab2.compact();
+    let rep2 = fab2.compact()?;
     assert!(
-        fab2.slab_storage_profile(written_slabs[0]).as_ref() == Some(&rf3)
+        !rep2.eligible_slabs.contains(&frag_slab)
+            && rep2.compacted_slabs == 0
+            && fab2.slab_storage_profile(frag_slab).as_ref() == Some(&rf3)
+            && stripe_shards(&fab2, frag_slab) == frag_shards
+            && fab2.read_verified_profile_bytes(&[kept_ptr], Some(&kept_sum))? == kept_chunk
+            && fab2.slab_storage_profile(written_slabs[0]).as_ref() == Some(&rf3)
             && fab2.get(&legacy_ptr)?.as_ref() == vec![0x7Eu8; 16 * 1024].as_slice()
     );
     let (owner2, workers2, router2, obj2) = open_stack(Arc::clone(&fab2))?;
@@ -1058,15 +1125,18 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
                 .all(|t| t.backing_devices == ["phys-restart"] && t.node == "n-ilm")
     );
     let cat = test_pki().catalog(node.rpc_addr())?;
-    let b1 = cat.create(contracts::containers::Create {
-        kind: ContainerKind::Bucket,
-        name: "ilm-b".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
+    let mk_bucket = |name: &str| {
+        cat.create(contracts::containers::Create {
+            kind: ContainerKind::Bucket,
+            name: name.into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })
+    };
+    let b1 = mk_bucket("ilm-b")?;
     let b1_inst = b1.bucket_instance();
     let reg = Arc::new(StorageProfileRegistry::new());
     reg.replace(
@@ -1088,15 +1158,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
     );
     cat.delete(ContainerKind::Bucket, "ilm-b", b1.revision)?;
     let _ = node.retire_pending_datasets(64)?;
-    let b2 = cat.create(contracts::containers::Create {
-        kind: ContainerKind::Bucket,
-        name: "ilm-b".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
+    let b2 = mk_bucket("ilm-b")?;
     assert!(
         b2.bucket_instance().id() != b1_inst.id()
             && reg.resolve_for_bucket(b2.bucket_instance())?.is_none()
