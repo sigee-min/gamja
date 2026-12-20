@@ -2658,6 +2658,98 @@ mod vector_plans {
                 .await;
         }
 
+        // Checked float -> bigint parity for LIMIT and OFFSET (VectorTopK, normal SELECT, EXPLAIN).
+        for (sql, want) in [
+            (
+                "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT (1.75::float8)",
+                Ok(vec![vec![I4(1)], vec![I4(2)]]),
+            ),
+            (
+                "SELECT id FROM docs ORDER BY emb <-> '[1,0]' LIMIT 2 OFFSET ((-0.75)::float4)",
+                Err("2201X"),
+            ),
+        ] {
+            let got = h
+                .engine
+                .execute_statement(&s, sql, &[])
+                .await
+                .map(crate::support::row_values)
+                .map_err(|e| e.sqlstate());
+            assert_eq!(got, want, "{sql}");
+        }
+        let (p63, f4, f8) = (2.0f64.powi(63), RdbValue::Float4, RdbValue::Float8);
+        for (v, want) in [
+            (f8(1.75), Ok(2i64)),
+            (f4(-0.75), Err("neg")),
+            (f8(0.5), Ok(0)),
+            (f8(-0.5), Ok(0)),
+            (f4(1.5), Ok(2)),
+            (f8(2.5), Ok(2)),
+            (f8(3.5), Ok(4)),
+            (f4(f32::NAN), Err("22003")),
+            (f8(f64::INFINITY), Err("22003")),
+            (f8(f64::NEG_INFINITY), Err("22003")),
+            (f8(p63), Err("22003")),
+            (f8(p63 - 1024.0), Ok(i64::MAX - 1023)),
+            (f4(2.0f32.powi(63)), Err("22003")),
+            (f8(-p63), Err("neg")),
+            (RdbValue::Null, Ok(-1)),
+            (I4(-1), Err("neg")),
+        ] {
+            for (q, c, neg, lim) in [
+                ("LIMIT $1", "LIMIT ($1)::bigint", "2201W", true),
+                (
+                    "LIMIT 2 OFFSET $1",
+                    "LIMIT 2 OFFSET ($1)::bigint",
+                    "2201X",
+                    false,
+                ),
+            ] {
+                let exp_err = want.err().map(|e| if e == "neg" { neg } else { e });
+                for pfx in [
+                    "SELECT id FROM docs ORDER BY emb <-> '[1,0]'",
+                    "SELECT id FROM docs WHERE true ORDER BY emb <-> '[1,0]'",
+                    "EXPLAIN SELECT id FROM docs ORDER BY emb <-> '[1,0]'",
+                ] {
+                    let (mut res, ps) = (Vec::with_capacity(2), [v.clone()]);
+                    for tail in [q, c] {
+                        let sql = format!("{pfx} {tail}");
+                        res.push(
+                            h.engine
+                                .execute_statement(&s, &sql, &ps)
+                                .await
+                                .map(crate::support::row_values)
+                                .map_err(|e| e.sqlstate()),
+                        );
+                    }
+                    assert_eq!(
+                        (res[0].as_ref().err().copied(), &res[0]),
+                        (exp_err, &res[1]),
+                        "{pfx} {q} {v:?}"
+                    );
+                    if pfx.starts_with("EXPLAIN")
+                        && let (Ok(n), Ok(rows)) = (want, &res[0])
+                        && let RdbValue::Text(plan) = &rows[0][0]
+                    {
+                        let (tk, ok) = if lim {
+                            (n, (1..=1024).contains(&n))
+                        } else {
+                            (n.max(0).saturating_add(2), n <= 1022)
+                        };
+                        let want_p = if ok {
+                            format!("top_k={tk}")
+                        } else {
+                            "StreamingSeqScan".into()
+                        };
+                        assert!(
+                            plan.contains(&want_p),
+                            "{pfx} {q} {v:?}: {want_p} not in {plan}"
+                        );
+                    }
+                }
+            }
+        }
+
         // Transactions must still bypass VectorTopK.
         let (tx_s, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
         let tx_plan = h
