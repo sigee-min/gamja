@@ -1,0 +1,559 @@
+use super::recorders::{RecordingFiles, RecordingGroupState, RecordingObjects};
+use contracts::{
+    ObjectService,
+    auto_rag::{
+        AutoRagPolicy,
+        rpc::{AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH},
+    },
+    branch::{BranchId, BranchOwner, BranchScope, CreateBranchReq},
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
+    controller::ReplicaGroupRecord,
+    events::{CloudEvent, EventSeverity},
+    files::{FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort, WriteSlice},
+    projection::DeleteProjectionReq,
+    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
+    rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
+    replication::{ReplicaGroupId, ReplicaId},
+    sqs::{
+        CreateQueueReq, GetQueueAttributesReq, GetQueueUrlReq, ListQueuesReq, SendMessageReq,
+        SqsPort,
+    },
+    unified_view::{
+        CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
+        ProjectionRbacScope, ProjectionSource,
+    },
+};
+use model::{DatasetId, Error, ObjectCondition, Result};
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{Arc, atomic::Ordering},
+};
+use transport::{AgentEndpoint, AgentPool, AutoRagClient};
+
+pub(super) fn verify_objects(
+    pool: &AgentPool,
+    primary_addr: SocketAddr,
+    obj_a: &RecordingObjects,
+    obj_b: &RecordingObjects,
+) -> Result<()> {
+    let objects = pool.pooled_objects(None, Some("user"))?;
+    let mut obj_groups_seen = BTreeSet::new();
+    for ds_id in 1..=32u64 {
+        let ds = DatasetId(ds_id);
+        let put = objects
+            .put_object_bytes(ds, "k", b"payload", ObjectCondition::Any, &[])?
+            .into_info();
+        let head = objects.head_object(ds, "k")?;
+        assert_eq!(put.application_metadata, head.application_metadata);
+        let expected_tag =
+            if pool.group_endpoint_for_key(&ds.0.to_be_bytes())?.address == primary_addr {
+                b"group-a".as_slice()
+            } else {
+                b"group-b".as_slice()
+            };
+        assert_eq!(head.application_metadata.as_slice(), expected_tag);
+        obj_groups_seen.insert(head.application_metadata);
+    }
+    assert_eq!(
+        obj_groups_seen.len(),
+        2,
+        "DatasetIds must distribute across both groups"
+    );
+    assert!(!obj_a.hits.lock().is_empty() && !obj_b.hits.lock().is_empty());
+    Ok(())
+}
+
+pub(super) fn verify_files(
+    pool: &AgentPool,
+    primary_addr: SocketAddr,
+    files_a: &RecordingFiles,
+    files_b: &RecordingFiles,
+) -> Result<()> {
+    let base_files = pool.pooled_files(None);
+    let mut roots_seen = BTreeSet::new();
+    for ds_id in 1..=32u64 {
+        let ds = DatasetId(ds_id);
+        let info = base_files.for_dataset(ds).export_info().unwrap();
+        let expected_root =
+            if pool.group_endpoint_for_key(&ds.0.to_be_bytes())?.address == primary_addr {
+                101
+            } else {
+                202
+            };
+        assert_eq!(info.root, expected_root);
+        roots_seen.insert(info.root);
+    }
+    assert_eq!(
+        roots_seen.len(),
+        2,
+        "Files datasets must distribute across both groups"
+    );
+    assert!(files_a.hits.load(Ordering::Relaxed) > 0 && files_b.hits.load(Ordering::Relaxed) > 0);
+
+    // Exercise specialized calls through both Arc and the live pooled client.
+    let files = Arc::new(base_files.for_dataset(DatasetId(1)));
+    let hits = || files_a.hits.load(Ordering::Relaxed) + files_b.hits.load(Ordering::Relaxed);
+    let before = hits();
+    assert!(files.readdir_plus(7, 8, 9).unwrap().eof);
+    let mut out = Vec::new();
+    assert_eq!(
+        files
+            .read_stream(7, Some((2, 3)), 4, 70_000, &mut out)
+            .unwrap(),
+        9
+    );
+    assert_eq!(out, b"versioned");
+    assert_eq!(files.write_checked(7, 2, 3, 4, b"checked").unwrap(), 7);
+    let slice = |inode, offset, data| WriteSlice {
+        inode,
+        offset,
+        data,
+        precondition: None,
+    };
+    assert_eq!(
+        files
+            .write_group_slices(&[slice(7, 4, b"abc"), slice(8, 5, b"de")])
+            .unwrap(),
+        [3, 2]
+    );
+    assert_eq!(hits() - before, 4);
+    Ok(())
+}
+
+pub(super) fn verify_sqs(
+    rt: &tokio::runtime::Runtime,
+    pool: &AgentPool,
+    state_a: &RecordingGroupState,
+    state_b: &RecordingGroupState,
+) -> Result<()> {
+    let sqs = pool.sqs_client()?;
+    rt.block_on(async {
+        let mut expected_urls = BTreeSet::new();
+        for i in 0..20 {
+            let name = format!("orders-queue-{i}");
+            let created = sqs
+                .create_queue(&CreateQueueReq {
+                    namespace: "root".into(),
+                    queue_name: name.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let fetched = sqs
+                .get_queue_url(&GetQueueUrlReq {
+                    namespace: "root".into(),
+                    queue_name: name,
+                    queue_owner_aws_account_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(created.queue_url, fetched.queue_url);
+            let sent = sqs
+                .send_message(&SendMessageReq {
+                    queue_url: created.queue_url.clone(),
+                    message_body: "hello".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let attrs = sqs
+                .get_queue_attributes(&GetQueueAttributesReq {
+                    queue_url: created.queue_url.clone(),
+                    attribute_names: vec!["All".into()],
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                format!("msg-{}", attrs.attributes["GroupTag"]),
+                sent.message_id
+            );
+            expected_urls.insert(created.queue_url);
+        }
+        assert!(
+            !state_a.sqs_queues.lock().is_empty() && !state_b.sqs_queues.lock().is_empty(),
+            "SQS queues must distribute across both leaders"
+        );
+        let listed = sqs
+            .list_queues(&ListQueuesReq {
+                namespace: "root".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            listed.queue_urls.into_iter().collect::<BTreeSet<_>>(),
+            expected_urls
+        );
+    });
+    Ok(())
+}
+
+pub(super) fn verify_rdb(
+    rt: &tokio::runtime::Runtime,
+    pool: &AgentPool,
+    ep_a: &AgentEndpoint,
+    ep_b: &AgentEndpoint,
+    groups: &[ReplicaGroupRecord],
+) -> Result<()> {
+    let rdb = pool.rdb_client()?;
+    rt.block_on(async {
+        let mut rdb_groups = BTreeSet::new();
+        for i in 0..20 {
+            let mut session = RdbSessionContext {
+                cluster: "prod".into(),
+                database: format!("app_db_{i}"),
+                ..Default::default()
+            };
+            let beg = rdb
+                .begin_tx(&session, RdbIsolationLevel::ReadCommitted, false)
+                .await
+                .unwrap();
+            session.tx_id = Some(beg.tx_id);
+            if i == 0 {
+                // Mid-tx topology update adding a 3rd group must NOT break tx affinity!
+                let ep_c = AgentEndpoint {
+                    node_id: "agent-g3".into(),
+                    replica_id: Some(ReplicaId([3; 16])),
+                    address: SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+                    is_primary: false,
+                    ready: true,
+                };
+                let mut expanded_groups = groups.to_vec();
+                expanded_groups.push(ReplicaGroupRecord {
+                    group_id: ReplicaGroupId([3; 16]),
+                    leader_replica: ReplicaId([3; 16]),
+                    members: vec![ReplicaId([3; 16])],
+                    ..groups[0].clone()
+                });
+                pool.replace_topology(2, vec![ep_a.clone(), ep_b.clone(), ep_c], &expanded_groups)
+                    .unwrap();
+            }
+            let res = rdb
+                .execute_statement(&session, "SELECT 1", &[])
+                .await
+                .unwrap();
+            if let RdbValue::Text(tag) = &res.rows[0].values[0] {
+                rdb_groups.insert(tag.clone());
+            }
+            if i % 2 == 0 {
+                rdb.commit_tx(&session, beg.tx_id).await.unwrap();
+            } else {
+                rdb.rollback_tx(&session, beg.tx_id).await.unwrap();
+            }
+            if i == 0 {
+                pool.replace_topology(3, vec![ep_a.clone(), ep_b.clone()], groups)
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            rdb_groups.len(),
+            2,
+            "RDB databases must distribute across both leaders"
+        );
+    });
+    Ok(())
+}
+
+pub(super) fn verify_branches(
+    pool: &AgentPool,
+    state_a: &RecordingGroupState,
+    state_b: &RecordingGroupState,
+) -> Result<()> {
+    let branch_cli = pool.branch_client()?;
+    for i in 0..16 {
+        let id = BranchId::parse(format!("feat/b-{i}"))?;
+        branch_cli.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("photos".into()),
+            as_of: None,
+            owner: None,
+        }))?;
+        let fetched = branch_cli.call(&BranchRpcReq::GetBranch(id))?;
+        assert!(matches!(fetched, BranchRpcResp::Branch(Some(_))));
+    }
+    assert!(!state_a.branches.lock().is_empty() && !state_b.branches.lock().is_empty());
+    let BranchRpcResp::Branches(all_branches) =
+        branch_cli.call(&BranchRpcReq::ListBranches { scope: None })?
+    else {
+        panic!("expected Branches");
+    };
+    assert_eq!(all_branches.len(), 16);
+    let mut duplicate = state_a.branches.lock().values().next().unwrap().clone();
+    duplicate.owner = Some(BranchOwner::parse("v1 https://issuer root sub bob")?);
+    let id = duplicate.branch_id.clone();
+    assert!(
+        state_b
+            .branches
+            .lock()
+            .insert(id.clone(), duplicate)
+            .is_none()
+    );
+    assert!(matches!(
+        branch_cli.call(&BranchRpcReq::ListBranches { scope: None }),
+        Err(Error::Conflict(_))
+    ));
+    state_b.branches.lock().remove(&id);
+    Ok(())
+}
+
+pub(super) fn verify_projections(
+    pool: &AgentPool,
+    state_a: &RecordingGroupState,
+    state_b: &RecordingGroupState,
+) -> Result<()> {
+    let proj_cli = pool.projection_client()?;
+    for i in 0..16 {
+        let pid = ProjectionId::parse(format!("proj-{i}"))?;
+        proj_cli.call(&ProjectionRpcReq::Create(Box::new(
+            CreateProjectionReq::new(MountProjectionSpec {
+                projection_id: pid.clone(),
+                export_path: format!("/mnt/p-{i}"),
+                source: ProjectionSource::S3Bucket {
+                    bucket: "photos".into(),
+                    prefix: String::new(),
+                },
+                mode: ProjectionMode::ReadOnly,
+                rbac: ProjectionRbacScope {
+                    owner_principal: "alice".into(),
+                    allowed_principals: Vec::new(),
+                    allow_read_roles: Vec::new(),
+                    allow_write_roles: Vec::new(),
+                    read_only_for_non_owners: true,
+                },
+                entries: Vec::new(),
+            }),
+        )))?;
+        assert!(matches!(
+            proj_cli.call(&ProjectionRpcReq::Get(pid))?,
+            ProjectionRpcResp::Get(Some(_))
+        ));
+    }
+    assert!(!state_a.projections.lock().is_empty() && !state_b.projections.lock().is_empty());
+    let ProjectionRpcResp::List(all_projs) = proj_cli.call(&ProjectionRpcReq::List)? else {
+        panic!("expected ProjectionList");
+    };
+    assert_eq!(all_projs.len(), 16);
+    let id = all_projs[0].projection_id.clone();
+    let ProjectionRpcResp::Inspect(Some(mount)) =
+        proj_cli.call(&ProjectionRpcReq::Inspect(id.clone()))?
+    else {
+        panic!("missing projection")
+    };
+    assert_eq!(mount.projection, all_projs[0]);
+    assert_eq!(mount.incarnation, 1);
+    let delete = DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    assert!(matches!(
+        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete.clone(), 2)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete, mount.incarnation))?,
+        ProjectionRpcResp::Unit
+    );
+    assert_eq!(
+        proj_cli.call(&ProjectionRpcReq::Get(id))?,
+        ProjectionRpcResp::Get(None)
+    );
+    Ok(())
+}
+
+pub(super) fn verify_autorag(
+    pool: &AgentPool,
+    primary_addr: SocketAddr,
+    state_a: &RecordingGroupState,
+    state_b: &RecordingGroupState,
+) -> Result<()> {
+    let rag_cli = pool.autorag_client()?;
+    for i in 0..16 {
+        let policy_id = format!("policy-{i}");
+        rag_cli.call(&AutoRagRpcReq::UpsertPolicy(AutoRagPolicy {
+            source_owner: None,
+            binding: None,
+            policy_id: policy_id.clone(),
+            source_bucket: "docs".into(),
+            prefix_filter: String::new(),
+            target_table: "rag_chunks".into(),
+            vector_index_name: None,
+            sparse_index_name: None,
+            chunk_tokens: 512,
+            chunk_overlap: 64,
+            sparse_bm25: true,
+            provider_dims: None,
+            provider_id: None,
+            include_prefixes: Vec::new(),
+            include_suffixes: Vec::new(),
+            max_object_bytes: 1 << 20,
+            enabled: true,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }))?;
+        assert!(matches!(
+            rag_cli.call(&AutoRagRpcReq::GetStatus { policy_id })?,
+            AutoRagRpcResp::Status(Some(_))
+        ));
+        rag_cli.call(&AutoRagRpcReq::EnqueueEvent {
+            event: CloudEvent::new(
+                format!("ev-{i}"),
+                "s3",
+                "s3.put",
+                1,
+                format!("docs/doc-{i}.txt"),
+                EventSeverity::Info,
+                serde_json::json!({}),
+            ),
+            dataset_hint_id: Some(i as u64 + 1),
+        })?;
+    }
+    assert!(!state_a.policies.lock().is_empty() && !state_b.policies.lock().is_empty());
+    assert!(!state_a.events.lock().is_empty() && !state_b.events.lock().is_empty());
+    let AutoRagRpcResp::Policies(all_policies) = rag_cli.call(&AutoRagRpcReq::ListPolicies)? else {
+        panic!("expected Policies");
+    };
+    assert_eq!(all_policies.len(), 16);
+    let AutoRagRpcResp::QueueStats(stats) = rag_cli.call(&AutoRagRpcReq::QueueStats)? else {
+        panic!("expected QueueStats");
+    };
+    assert_eq!(stats.enqueued_total, 16);
+    verify_autorag_status_batches(pool, primary_addr, state_a, state_b, &all_policies[0])?;
+    verify_autorag_status_batch_continuations(&rag_cli, state_a)
+}
+
+fn verify_autorag_status_batches(
+    pool: &AgentPool,
+    primary_addr: SocketAddr,
+    first: &RecordingGroupState,
+    second: &RecordingGroupState,
+    template: &AutoRagPolicy,
+) -> Result<()> {
+    // Seed directly so the test measures read calls without issuing 1,024 writes.
+    const CATALOG_SIZE: usize = 1024;
+    first.policies.lock().clear();
+    second.policies.lock().clear();
+    for index in (0..CATALOG_SIZE).rev() {
+        let policy_id = format!("rag-batch-{index:04}");
+        let endpoint = pool.group_endpoint_for_key(format!("autorag\0{policy_id}").as_bytes())?;
+        let owner = if endpoint.address == primary_addr {
+            first
+        } else {
+            second
+        };
+        owner.policies.lock().insert(
+            policy_id.clone(),
+            AutoRagPolicy {
+                policy_id,
+                ..template.clone()
+            },
+        );
+    }
+    let client = pool.autorag_client()?;
+    let AutoRagRpcResp::Policies(policies) = client.call(&AutoRagRpcReq::ListPolicies)? else {
+        panic!("expected Policies");
+    };
+    let mut policy_ids: Vec<_> = policies
+        .into_iter()
+        .map(|policy| policy.policy_id)
+        .collect();
+    assert_eq!(policy_ids.len(), CATALOG_SIZE);
+    let deleted_id = &policy_ids[CATALOG_SIZE / 2];
+    first.policies.lock().remove(deleted_id);
+    second.policies.lock().remove(deleted_id);
+    let point_reads = || {
+        first.point_status_reads.load(Ordering::Relaxed)
+            + second.point_status_reads.load(Ordering::Relaxed)
+    };
+    let point_reads_before = point_reads();
+
+    let AutoRagRpcResp::Statuses(statuses) = client.call(&AutoRagRpcReq::GetStatuses {
+        policy_ids: policy_ids.clone(),
+    })?
+    else {
+        panic!("expected Statuses");
+    };
+    let (first_batches, second_batches) =
+        (first.status_batches.lock(), second.status_batches.lock());
+    assert!(!first_batches.is_empty() && !second_batches.is_empty());
+    assert_eq!(
+        first_batches
+            .iter()
+            .chain(second_batches.iter())
+            .map(Vec::len)
+            .sum::<usize>(),
+        CATALOG_SIZE
+    );
+    assert!(
+        first_batches.len() + second_batches.len()
+            <= CATALOG_SIZE.div_ceil(MAX_AUTORAG_STATUS_BATCH) + 1
+    );
+    drop((first_batches, second_batches));
+    assert_eq!(point_reads(), point_reads_before);
+    assert_eq!(statuses.len(), CATALOG_SIZE);
+    for (expected, status) in policy_ids.iter().zip(statuses) {
+        assert_eq!(
+            status.as_ref().map(|reply| &reply.policy.policy_id),
+            (expected != deleted_id).then_some(expected),
+        );
+    }
+
+    policy_ids.push("rag-read-error".into());
+    assert!(matches!(
+        client.call(&AutoRagRpcReq::GetStatuses { policy_ids }),
+        Err(Error::InvalidArgument(message)) if message.as_ref() == "status read failed"
+    ));
+    Ok(())
+}
+
+fn verify_autorag_status_batch_continuations(
+    client: &AutoRagClient,
+    owner: &RecordingGroupState,
+) -> Result<()> {
+    // All five IDs route to the same agent, including the two deleted below.
+    let policy_ids = {
+        let mut policies = owner.policies.lock();
+        let ids: Vec<_> = policies.keys().take(5).cloned().collect();
+        assert_eq!(ids.len(), 5);
+        policies.remove(&ids[1]);
+        policies.remove(&ids[4]);
+        ids
+    };
+    owner.status_batches.lock().clear();
+    owner.short_status_replies.lock().extend([2, 1]);
+    let point_reads = owner.point_status_reads.load(Ordering::Relaxed);
+
+    let AutoRagRpcResp::Statuses(statuses) = client.call(&AutoRagRpcReq::GetStatuses {
+        policy_ids: policy_ids.clone(),
+    })?
+    else {
+        panic!("expected combined Statuses");
+    };
+
+    assert_eq!(
+        *owner.status_batches.lock(),
+        [
+            policy_ids.clone(),
+            policy_ids[2..].to_vec(),
+            policy_ids[3..].to_vec()
+        ],
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .map(|status| status.as_ref().map(|reply| &reply.policy.policy_id))
+            .collect::<Vec<_>>(),
+        [
+            Some(&policy_ids[0]),
+            None,
+            Some(&policy_ids[2]),
+            Some(&policy_ids[3]),
+            None
+        ],
+    );
+    assert_eq!(
+        owner.point_status_reads.load(Ordering::Relaxed),
+        point_reads
+    );
+    Ok(())
+}
