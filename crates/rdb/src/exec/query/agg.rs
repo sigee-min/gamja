@@ -2,7 +2,10 @@
 
 use super::MaterializedRelation;
 use crate::{
-    exec::{projection::PlainProjection, transaction::StatementSession},
+    exec::{
+        projection::{PlainProjection, ProjectionValue},
+        transaction::StatementSession,
+    },
     expr::{
         BoundExprFn, EvalContext, EvalRow, as_bool,
         cast::{compare_values, to_f64, to_i64},
@@ -10,9 +13,7 @@ use crate::{
     },
     sql::ast::{AggCall, AggFunc, Expr, OrderByItem, SelectItem, SelectStmt},
 };
-use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue,
-};
+use contracts::rdb::{RdbColumnMeta, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, hash_map::Entry, hash_map::RandomState};
@@ -173,43 +174,16 @@ pub(super) fn eval_grouped_select(
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
-    let mut out_cols = Vec::with_capacity(stmt.projection.len());
-    let mut proj = Vec::with_capacity(stmt.projection.len());
-    for item in &stmt.projection {
-        match item {
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                for (idx, ((qualifier, name), ty)) in
-                    rel.columns.iter().zip(&rel.col_types).enumerate()
-                {
-                    if let SelectItem::QualifiedWildcard(wanted) = item
-                        && !qualifier
-                            .as_deref()
-                            .is_some_and(|q| q.eq_ignore_ascii_case(wanted))
-                    {
-                        continue;
-                    }
-                    out_cols.push(RdbColumnMeta::simple(name, ty.clone(), true));
-                    proj.push(GroupExpr::Column(idx));
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                out_cols.push(RdbColumnMeta::simple(
-                    alias
-                        .clone()
-                        .unwrap_or_else(|| super::default_expr_name(expr)),
-                    RdbColumnType::Text,
-                    true,
-                ));
-                proj.push(GroupExpr::Expr(expr));
-            }
-        }
-    }
+    let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
     let group_keys: Vec<GroupExpr<'_>> = stmt
         .group_by
         .iter()
         .map(|ge| {
-            let key = match resolve_ordinal("GROUP BY", ge, proj.len())? {
-                Some(idx) => proj[idx],
+            let key = match resolve_ordinal("GROUP BY", ge, projection.values().len())? {
+                Some(idx) => match projection.values()[idx] {
+                    ProjectionValue::Input(col_idx) => GroupExpr::Column(col_idx),
+                    ProjectionValue::Expr { expr, .. } => GroupExpr::Expr(expr),
+                },
                 None => GroupExpr::Expr(ge),
             };
             let key = match key {
@@ -232,7 +206,7 @@ pub(super) fn eval_grouped_select(
     let order_scope = if !stmt.order_by.is_empty() {
         Some(OrderByScope::new(
             &stmt.order_by,
-            &out_cols,
+            &projection.columns,
             &rel.columns,
             Some(&group_keys),
             params,
@@ -304,10 +278,10 @@ pub(super) fn eval_grouped_select(
         {
             continue;
         }
-        let mut projected = Vec::with_capacity(proj.len());
-        for (idx, item) in proj.iter().enumerate() {
+        let mut projected = Vec::with_capacity(projection.values().len());
+        for item in projection.values() {
             let val = match item {
-                GroupExpr::Column(col_idx) => {
+                ProjectionValue::Input(col_idx) => {
                     group_erow.values.get(*col_idx).cloned().ok_or_else(|| {
                         RdbError::undefined_column(format!(
                             "column \"{}\" does not exist",
@@ -315,7 +289,7 @@ pub(super) fn eval_grouped_select(
                         ))
                     })?
                 }
-                GroupExpr::Expr(expr) => eval_agg_expr(
+                ProjectionValue::Expr { expr, .. } => eval_agg_expr(
                     expr,
                     &group_erow,
                     &rel.columns,
@@ -325,12 +299,10 @@ pub(super) fn eval_grouped_select(
                     &mut ctx,
                 )?,
             };
-            if !val.is_null() {
-                let ty = val.inferred_type();
-                out_cols[idx].type_oid = ty.pg_type_oid();
-                out_cols[idx].col_type = ty;
-            }
             projected.push(val);
+        }
+        if let Some(columns) = projection.inferred_columns(&projected) {
+            projection.columns = columns;
         }
         if let Some(scope) = &order_scope {
             order_keys.push(scope.eval_keys(
@@ -343,7 +315,7 @@ pub(super) fn eval_grouped_select(
         out_rows.push(projected);
     }
 
-    Ok((out_cols, out_rows, order_keys))
+    Ok((projection.columns, out_rows, order_keys))
 }
 
 fn eval_agg_expr(

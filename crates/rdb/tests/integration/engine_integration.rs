@@ -484,6 +484,33 @@ mod query_and_agg {
                 format!("{us}=1 WHERE email='bob@x.io' RETURNING missing::bigint AS v"),
                 Err("42703"),
             ),
+            (
+                "SELECT missing.*, COUNT(*) FROM orders WHERE false".into(),
+                Err("42P01"),
+            ),
+            (
+                "SELECT missing.*, COUNT(*) FROM orders".into(),
+                Err("42P01"),
+            ),
+            (
+                "SELECT missing, COUNT(*) FROM orders WHERE false GROUP BY amount".into(),
+                Err("42703"),
+            ),
+            (
+                "SELECT amount, NULL::bigint AS v FROM orders WHERE false GROUP BY amount".into(),
+                Ok((&[("amount", 23), ("v", 20)][..], 0)),
+            ),
+            (
+                "SELECT amount, NULL::bigint AS v FROM orders GROUP BY amount".into(),
+                Ok((&[("amount", 23), ("v", 20)][..], 3)),
+            ),
+            (
+                "SELECT o.*, COUNT(*) FROM orders AS o GROUP BY o.id, o.user_id, o.amount".into(),
+                Ok((
+                    &[("id", 20), ("user_id", 20), ("amount", 23), ("count", 20)][..],
+                    3,
+                )),
+            ),
         ] {
             match (h.engine.execute_statement(&s, &sql, &[]).await, want) {
                 (Ok(r), Ok((c, n))) => {
