@@ -173,22 +173,21 @@ pub(super) fn resolve_expr_type(
         Expr::Function {
             schema, name, args, ..
         } => {
-            let lname = name.to_ascii_lowercase();
             if let Some(s) = schema.as_deref() {
-                match s.to_ascii_lowercase().as_str() {
+                match s {
                     "pg_catalog" => {}
                     "aws_commons"
-                        if lname == "create_sqs_queue_arn" && (1..=3).contains(&args.len()) =>
+                        if name == "create_sqs_queue_arn" && (1..=3).contains(&args.len()) =>
                     {
                         return Ok(Some(T::Text));
                     }
-                    "aws_sqs" if lname == "send_message" && (2..=4).contains(&args.len()) => {
+                    "aws_sqs" if name == "send_message" && (2..=4).contains(&args.len()) => {
                         return Ok(Some(T::Text));
                     }
                     _ => return Ok(None),
                 }
             }
-            match lname.as_str() {
+            match name.as_str() {
                 "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" => {
                     Ok(Some(T::Timestamptz))
                 }

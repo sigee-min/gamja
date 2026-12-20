@@ -60,7 +60,7 @@ pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> R
         } => {
             let allowed = schema.is_none()
                 && matches!(
-                    name.to_ascii_lowercase().as_str(),
+                    name.as_str(),
                     "coalesce"
                         | "nullif"
                         | "lower"

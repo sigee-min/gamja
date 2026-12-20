@@ -326,20 +326,19 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
         name: &str,
         args: &[Expr],
     ) -> RdbResult<RdbValue> {
-        let lname = name.to_ascii_lowercase();
         // Sequence advancement is a write even when invoked from SELECT. Explicit
         // sequence calls remain unsupported for writable sessions.
         if self.ctx.session.read_only
-            && matches!(lname.as_str(), "nextval" | "setval")
-            && schema.is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog"))
+            && matches!(name, "nextval" | "setval")
+            && schema.is_none_or(|s| s == "pg_catalog")
         {
             return Err(RdbError::read_only_transaction());
         }
         if let Some(s) = schema {
-            match s.to_ascii_lowercase().as_str() {
+            match s {
                 "pg_catalog" => {}
                 "aws_commons"
-                    if lname == "create_sqs_queue_arn" && (1..=3).contains(&args.len()) =>
+                    if name == "create_sqs_queue_arn" && (1..=3).contains(&args.len()) =>
                 {
                     let vals = self.eval_all(args)?;
                     let queue_name =
@@ -359,7 +358,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         &queue_name,
                     )));
                 }
-                "aws_sqs" if lname == "send_message" && (2..=4).contains(&args.len()) => {
+                "aws_sqs" if name == "send_message" && (2..=4).contains(&args.len()) => {
                     if self.ctx.session.read_only {
                         return Err(RdbError::read_only_transaction());
                     }
@@ -380,7 +379,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
             }
         }
 
-        match lname.as_str() {
+        match name {
             "coalesce" => {
                 for a in args {
                     let v = self.eval(a)?;
@@ -426,7 +425,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 self.eval_unary_text(args, |s| RdbValue::Int4(s.chars().count() as i32))
             }
             "length" | "octet_length" => {
-                let is_octet = lname == "octet_length";
+                let is_octet = name == "octet_length";
                 let [arg] = args else {
                     let who = if is_octet { "octet_length" } else { "function" };
                     return Err(RdbError::syntax(format!("{who} requires 1 argument")));
