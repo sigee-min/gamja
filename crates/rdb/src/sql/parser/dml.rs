@@ -325,7 +325,11 @@ impl Parser<'_> {
     pub(super) fn parse_copy(&mut self) -> RdbResult<Statement> {
         let (schema, table) = self.parse_qualified_name()?;
         let columns = if self.peek() == &Token::LParen {
-            Some(self.parse_ident_list_parens()?)
+            let cols = self.parse_ident_list_parens()?;
+            if cols.is_empty() {
+                return Err(RdbError::syntax("COPY column list cannot be empty"));
+            }
+            Some(cols)
         } else {
             None
         };
