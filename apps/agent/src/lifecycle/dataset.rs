@@ -148,7 +148,9 @@ fn insert_matching_dataset(
 ///
 /// Pre-release cutover: unversioned `\x82ops/snap_sched/<raw>` state keys and `schedule:<raw>`
 /// locks are intentionally neither parsed, attributed, migrated, nor pruned; they remain untouched
-/// while post-cutover schedules start fresh under the versioned namespace below.
+/// while post-cutover schedules start fresh under the versioned namespace below. Snapshot IDs use
+/// absolute window start in milliseconds (`-t<ms>ms`) so interval edits cannot reuse old
+/// `-w<ordinal>` IDs or collide across intervals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScheduleIdentity(String);
 
@@ -178,14 +180,14 @@ impl ScheduleIdentity {
         format!("schedule-v1:{}", self.0)
     }
 
-    pub(crate) fn snapshot_id(&self, window_id: u64) -> String {
-        scheduled_snapshot_id(&self.0, window_id)
+    pub(crate) fn snapshot_id(&self, window_start_ms: u64) -> String {
+        scheduled_snapshot_id(&self.0, window_start_ms)
     }
 }
 
 /// Deterministically derive a path-safe, collision-resistant snapshot/lock ID (`<= 128` bytes)
-/// for `(schedule_key, window_id)`.
-pub fn scheduled_snapshot_id(schedule_key: &str, window_id: u64) -> String {
+/// for `(schedule_key, window_start_ms)` using absolute window start in milliseconds.
+pub fn scheduled_snapshot_id(schedule_key: &str, window_start_ms: u64) -> String {
     let prefix: String = schedule_key
         .chars()
         .map(|c| {
@@ -199,7 +201,7 @@ pub fn scheduled_snapshot_id(schedule_key: &str, window_id: u64) -> String {
         .collect();
     let digest = blake3::hash(schedule_key.as_bytes()).to_hex();
     let tag = &digest.as_str()[..16];
-    format!("sched-{prefix}-{tag}-w{window_id}")
+    format!("sched-{prefix}-{tag}-t{window_start_ms}ms")
 }
 
 pub(crate) fn bounded_scope(target: &ResolvedDataset) -> String {
