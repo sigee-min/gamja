@@ -1343,6 +1343,77 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         ("SELECT 9223372036854775806 + 1", Ok(I8(i64::MAX))),
         ("SELECT 1 / 0", Err("22012")),
         ("SELECT CAST('abc' AS int8)", Err("22P02")),
+        (
+            "SELECT SUM('1e308'::float8) FROM ov WHERE id <= 2",
+            Err("22003"),
+        ),
+        (
+            "SELECT AVG('1e308'::float8) FROM ov WHERE id <= 2",
+            Err("22003"),
+        ),
+        (
+            "SELECT SUM('-1e308'::float8) FROM ov WHERE id <= 2",
+            Err("22003"),
+        ),
+        (
+            "SELECT AVG('-1e308'::float8) FROM ov WHERE id <= 2",
+            Err("22003"),
+        ),
+        (
+            "SELECT SUM(CASE WHEN id = 1 THEN '1e308'::float8 ELSE '-1e308'::float8 END) FROM ov WHERE id <= 2",
+            Ok(F8(0.0)),
+        ),
+        (
+            "SELECT AVG(CASE WHEN id = 1 THEN '1e308'::float8 ELSE '-1e308'::float8 END) FROM ov WHERE id <= 2",
+            Ok(F8(0.0)),
+        ),
+        (
+            "SELECT SUM(CASE WHEN id = 1 THEN '1e308'::float8 WHEN id = 2 THEN '1e308'::float8 ELSE '-1e308'::float8 END) FROM ov",
+            Err("22003"),
+        ),
+        (
+            "SELECT SUM(CASE WHEN id = 1 THEN '1e308'::numeric ELSE '1e308'::float8 END) FROM ov WHERE id <= 2",
+            Err("22003"),
+        ),
+        (
+            "SELECT SUM(CASE WHEN id = 1 THEN '1e308'::float8 END) FROM ov WHERE id <= 2",
+            Ok(F8(1e308)),
+        ),
+        ("SELECT SUM('1e308'::float8) FROM ov WHERE id = 0", Ok(Nu)),
+        ("SELECT SUM(1.5::float8) FROM ov WHERE id <= 2", Ok(F8(3.0))),
+        ("SELECT AVG(1.5::float8) FROM ov WHERE id <= 2", Ok(F8(1.5))),
+        (
+            "SELECT SUM(DISTINCT '1e308'::float8) FROM ov WHERE id <= 2",
+            Ok(F8(1e308)),
+        ),
+        (
+            "SELECT AVG(DISTINCT '1e308'::float8) FROM ov WHERE id <= 2",
+            Ok(F8(1e308)),
+        ),
+        (
+            "SELECT SUM('Infinity'::float8) FROM ov WHERE id <= 2",
+            Ok(F8(f64::INFINITY)),
+        ),
+        (
+            "SELECT AVG('-Infinity'::float8) FROM ov WHERE id <= 2",
+            Ok(F8(f64::NEG_INFINITY)),
+        ),
+        (
+            "SELECT SUM('NaN'::float8) FROM ov WHERE id <= 2",
+            Ok(F8(f64::NAN)),
+        ),
+        (
+            "SELECT AVG('NaN'::float8) FROM ov WHERE id <= 2",
+            Ok(F8(f64::NAN)),
+        ),
+        (
+            "SELECT SUM('1.50'::numeric) FROM ov WHERE id <= 2",
+            Ok(N("3.00".into())),
+        ),
+        (
+            "SELECT AVG('1.50'::numeric) FROM ov WHERE id <= 2",
+            Ok(N("1.5000000000000000".into())),
+        ),
     ] {
         let got = e
             .execute_statement(&s, sql, &[])
