@@ -6,11 +6,11 @@ use crate::{
     expr::{
         BoundExprFn, EvalContext, EvalRow,
         cast::{compare_values, sql_key_eq, to_f64, to_i64},
-        eval_expr, eval_expr_with_agg,
+        eval_expr, eval_expr_with_agg, integer_overflow,
     },
     sql::ast::{AggCall, AggFunc, Expr, SelectItem, SelectStmt},
 };
-use contracts::rdb::{RdbError, RdbResult, RdbValue};
+use contracts::rdb::{RdbResult, RdbValue};
 use std::cmp::Ordering;
 
 pub(super) fn eval_agg_expr(
@@ -42,7 +42,7 @@ pub(super) fn eval_agg_expr(
                 {
                     sum_i = sum_i
                         .checked_add(i128::from(to_i64(v)?))
-                        .ok_or_else(|| RdbError::invalid_text_rep("integer overflow"))?;
+                        .ok_or_else(integer_overflow)?;
                 } else {
                     if all_int {
                         sum_f = sum_i as f64;
@@ -94,11 +94,9 @@ pub(super) fn eval_agg_expr(
             AggFunc::Avg => Ok(RdbValue::Float8(
                 if all_int { sum_i as f64 } else { sum_f } / cnt as f64,
             )),
-            AggFunc::Sum if all_int => {
-                Ok(RdbValue::Int8(i64::try_from(sum_i).map_err(|_| {
-                    RdbError::invalid_text_rep("integer overflow")
-                })?))
-            }
+            AggFunc::Sum if all_int => Ok(RdbValue::Int8(
+                i64::try_from(sum_i).map_err(|_| integer_overflow())?,
+            )),
             AggFunc::Sum => Ok(RdbValue::Float8(sum_f)),
         }
     })

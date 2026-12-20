@@ -219,8 +219,8 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
     }))
 }
 
-fn integer_overflow() -> RdbError {
-    RdbError::invalid_text_rep("integer overflow")
+pub(crate) fn integer_overflow() -> RdbError {
+    RdbError::new(RdbErrorCode::NumericValueOutOfRange, "integer overflow")
 }
 
 pub(super) fn undefined_function(name: &str) -> RdbError {
