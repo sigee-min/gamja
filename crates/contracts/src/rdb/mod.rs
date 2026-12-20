@@ -2,10 +2,12 @@
 //! `RdbPort` trait, and `GJRDB1` BLAKE3-sealed binary RPC codec.
 
 pub mod codec;
+pub mod copy;
 pub mod data_api;
 pub mod error;
 pub mod ports;
 pub mod scram;
+pub mod sql_token;
 pub mod types;
 pub mod vector_text;
 
