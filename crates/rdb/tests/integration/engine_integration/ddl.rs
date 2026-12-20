@@ -2083,6 +2083,26 @@ async fn add_column_enforces_defaults_nullability_and_cas_reopen() {
             "ALTER TABLE items ADD COLUMN dup_u INT NOT NULL DEFAULT 7 UNIQUE",
             RdbErrorCode::FeatureNotSupported,
         ),
+        (
+            "ALTER TABLE items ADD COLUMN q_case TEXT DEFAULT \"PG_CATALOG\".upper('ok')",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN q_chk TEXT DEFAULT 'ok' CHECK (\"PG_CATALOG\".length(q_chk) > 0)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN q_bad TIMESTAMPTZ DEFAULT pg_catalog.now()",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN q_arg TEXT DEFAULT pg_catalog.upper(now())",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE items ADD COLUMN q_pub TEXT DEFAULT public.upper('ok')",
+            RdbErrorCode::FeatureNotSupported,
+        ),
     ] {
         let e = h.err(&s, bad_sql).await;
         assert_eq!(e.code, expected_code, "{bad_sql}");
@@ -2178,18 +2198,30 @@ async fn add_column_enforces_defaults_nullability_and_cas_reopen() {
         &[
             "ALTER TABLE empty_t ADD COLUMN fold INT DEFAULT 7 CHECK (COALESCE(NULL, FOLD) > 0)",
             "ALTER TABLE empty_t ADD COLUMN \"MixCol\" INT DEFAULT 7 CHECK (COALESCE(NULL, \"MixCol\") > 0)",
+            "ALTER TABLE empty_t ADD COLUMN qlabel TEXT DEFAULT pg_catalog.upper('ok') CHECK (pg_catalog.length(qlabel) >= 2)",
+            "ALTER TABLE empty_t ADD COLUMN qfold TEXT DEFAULT PG_CATALOG.UPPER('ok')",
             "INSERT INTO empty_t (id, nn, fold, \"MixCol\") VALUES (3, 7, 1, 2)",
+            "INSERT INTO empty_t (id, nn, fold, \"MixCol\", qlabel) VALUES (4, 7, 1, 2, 'abc')",
         ],
     )
     .await;
     assert_eq!(
-        h.rows(&s, "SELECT fold, \"MixCol\" FROM empty_t WHERE id = 3")
-            .await,
-        vec![vec![I4(1), I4(2)]]
+        h.rows(
+            &s,
+            "SELECT id, fold, \"MixCol\", qlabel, qfold FROM empty_t ORDER BY id",
+        )
+        .await,
+        vec![
+            vec![I4(1), I4(7), I4(7), t("OK"), t("OK")],
+            vec![I4(2), I4(7), I4(7), t("OK"), t("OK")],
+            vec![I4(3), I4(1), I4(2), t("OK"), t("OK")],
+            vec![I4(4), I4(1), I4(2), t("abc"), t("OK")],
+        ]
     );
     for sql in [
-        "INSERT INTO empty_t (id, nn, fold) VALUES (4, 7, 0)",
-        "INSERT INTO empty_t (id, nn, \"MixCol\") VALUES (4, 7, 0)",
+        "INSERT INTO empty_t (id, nn, fold) VALUES (5, 7, 0)",
+        "INSERT INTO empty_t (id, nn, \"MixCol\") VALUES (5, 7, 0)",
+        "INSERT INTO empty_t (id, nn, qlabel) VALUES (5, 7, 'x')",
     ] {
         assert_eq!(h.err(&s, sql).await.sqlstate(), "23514", "{sql}");
     }

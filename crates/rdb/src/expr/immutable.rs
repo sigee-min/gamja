@@ -28,7 +28,7 @@ pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> R
         }
         Expr::Aggregate(_) => reject("cannot contain aggregate functions".into()),
         Expr::Function { schema, name, .. }
-            if schema.is_some()
+            if schema.as_deref().is_some_and(|s| s != "pg_catalog")
                 || !matches!(
                     name.as_str(),
                     "coalesce"
