@@ -1,6 +1,10 @@
 //! Failover cluster-epoch advancement and promotion audit apply handlers.
 
-use super::super::{ApplyResult, ops::append_outbox_event_in_tx};
+use super::super::{
+    ApplyResult,
+    agents::{is_effectively_available, is_effectively_fenced},
+    ops::append_outbox_event_in_tx,
+};
 use super::promotion::{PromotionRejection, validate_promotion_batch};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
@@ -69,14 +73,15 @@ pub(in crate::store) fn apply_advance_cluster_epoch(
     let min_term = AuthorityTerm(next_epoch.max(1));
     let failed_set: BTreeSet<ReplicaId> = failed_agents.iter().copied().collect();
 
-    // 1. Mark all newly failed agents Fenced in AGENTS in one pass, and build live unavailable set.
+    // 1. Mark all newly failed agents Fenced in AGENTS in one pass, and build live availability sets.
     let mut unavailable_set = BTreeSet::new();
+    let mut eligible_set = BTreeSet::new();
     {
         let mut agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
         let all_agents = AGENTS_TABLE.scan(&agents_tbl)?;
         for mut rec in all_agents {
             let is_pending_fence = crate::store::pending_fence(&rec);
-            let is_fenced = rec.node_state == NodeState::Fenced || is_pending_fence;
+            let is_fenced = is_effectively_fenced(&rec);
             if failed_set.contains(&rec.replica_id) {
                 if !is_fenced || rec.role == ReplicaRole::Primary {
                     if !is_pending_fence {
@@ -97,7 +102,9 @@ pub(in crate::store) fn apply_advance_cluster_epoch(
                     delta.topology.agents.push(rec.clone());
                 }
                 unavailable_set.insert(rec.replica_id);
-            } else if is_fenced || rec.node_state == NodeState::Maintenance {
+            } else if is_effectively_available(&rec) {
+                eligible_set.insert(rec.replica_id);
+            } else {
                 unavailable_set.insert(rec.replica_id);
             }
         }
@@ -106,6 +113,7 @@ pub(in crate::store) fn apply_advance_cluster_epoch(
 
     // 2. Scan ALL ReplicaGroupRecords in this single transaction, updating affected groups at min_term = E+1
     //    or marking sub-quorum groups fail-closed (0 serial probes, 1 Raft commit for 50+ groups).
+    let mut seen_members = BTreeSet::new();
     let groups_scanned;
     {
         let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
@@ -116,12 +124,13 @@ pub(in crate::store) fn apply_advance_cluster_epoch(
                 continue;
             }
             let quorum = quorum_size(grp.members.len());
+            seen_members.clear();
             let surviving = grp
                 .members
                 .iter()
-                .filter(|id| !unavailable_set.contains(id))
+                .filter(|id| seen_members.insert(**id) && eligible_set.contains(id))
                 .count();
-            let leader_down = unavailable_set.contains(&grp.leader_replica);
+            let leader_down = !eligible_set.contains(&grp.leader_replica);
             let mut changed = false;
 
             if surviving < quorum {
@@ -260,12 +269,14 @@ pub(in crate::store) fn apply_record_promotion_audit(
                 AGENTS_TABLE.get_from(&agents_tbl, replica_id.as_bytes().as_slice())?
             {
                 rec.role = role;
-                if role == ReplicaRole::Primary {
+                let activate = role == ReplicaRole::Primary
+                    && !crate::store::operator_restricted(rec.node_state);
+                if activate {
                     rec.node_state = NodeState::Active;
                 }
                 if let Some(st) = rec.last_status.as_mut() {
                     st.role = role;
-                    if role == ReplicaRole::Primary {
+                    if activate {
                         st.node_state = NodeState::Active;
                     }
                     st.last_term = st.last_term.max(term);

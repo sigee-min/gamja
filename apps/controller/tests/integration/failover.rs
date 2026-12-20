@@ -299,13 +299,16 @@ fn pending_fence_excluded_from_epoch_quorum_and_leader_availability() -> Result<
         (104, 0, Some("draining"), F, false, false),
         (105, 1, None, F, false, true),
         (107, 1, Some("cordoned"), C, false, false),
+        (108, 1, None, A, false, true),
     ];
     for (i, &(g, tgt, op, st, pre, _)) in rows.iter().enumerate() {
         let (gid, b, rl) = (group_id(g), 40 + i as u8 * 3, [Pr, Fl, Fl]);
-        (0..3).try_for_each(|k| up(b + k, gid, rl[k as usize], A))?;
-        if pre {
+        (0..3)
+            .filter(|&k| g != 108 || k != 2)
+            .try_for_each(|k| up(b + k, gid, rl[k as usize], A))?;
+        if pre || g == 108 {
             let mut grp = mk_group(gid, r(b), [b, b + 1, b + 2].map(r).into());
-            grp.sub_quorum_fail_closed = true;
+            grp.sub_quorum_fail_closed = pre;
             let record = Box::new(grp);
             c.propose_ok(Cmd::UpsertReplicaGroup { record })?;
         }
@@ -325,6 +328,69 @@ fn pending_fence_excluded_from_epoch_quorum_and_leader_availability() -> Result<
         .collect();
     let fj = serde_json::to_string(&failed).unwrap();
     c.propose_ok(de(&format!(r#"{{"cmd":"advance_cluster_epoch","failed_agents":{fj},"reason":"pf","now_ms":{ts},"audit":{}}}"#, au("cluster_epoch_advance"))))?;
+    let (ep0, d0, au_r) = (
+        c.node().store().raft_meta().cluster_epoch,
+        NodeState::Draining,
+        |a| au(a).replace("console", "controller"),
+    );
+    // codes per [m0,m1,m2]: 0=A, 1=F, 2=C+F, 3=C, 4=D, 5=M, 6=Fl
+    let r2 = [
+        (true, [0, 1, 0], false, [A, F]),
+        (false, [0, 2, 5], false, [A, F]),
+        (false, [6, 0, 0], false, [A, A]),
+        (true, [3, 4, 0], true, [C, d0]),
+    ];
+    for (i, &(is_p, codes, ok, [el, ef])) in r2.iter().enumerate() {
+        let (gid, b) = (group_id(200 + i as u8), 60 + i as u8 * 3);
+        (0..3).try_for_each(|k| up(b + k, gid, if k == 0 { Pr } else { Fl }, A))?;
+        let mut grp = mk_group(gid, r(b), [b, b + 1, b + 2].map(r).into());
+        grp.sub_quorum_fail_closed = true;
+        let record = Box::new(grp);
+        c.propose_ok(Cmd::UpsertReplicaGroup { record })?;
+        for (k, &cd) in codes.iter().enumerate() {
+            let (n, rl) = (b + k as u8, if k == 0 { Pr } else { Fl });
+            if let Some(s) = ["", "", "cordoned", "cordoned", "draining", "maintenance"]
+                .get(cd)
+                .filter(|s| !s.is_empty())
+            {
+                let (a, t) = (au("node_state_set"), r(n).to_hex());
+                c.propose_ok(de(&format!(r#"{{"cmd":"admin_audit_and_state","audit":{a},"agent_state_update":["{t}","{s}"]}}"#)))?;
+            }
+            if matches!(cd, 1 | 2 | 6) {
+                let (nr, ns) = if cd == 6 { (Fl, A) } else { (rl, F) };
+                up(n, gid, nr, ns)?;
+            }
+        }
+        let (g, l, cons) = (gid.to_hex(), r(b).to_hex(), c.node().consensus());
+        let cmd = if is_p {
+            let (ms, a) = (
+                serde_json::to_string(&[b, b + 1].map(r)).unwrap(),
+                au_r("promotion_audit"),
+            );
+            de(&format!(
+                r#"{{"cmd":"record_promotion_audit","epoch":{ep0},"promotions":[{{"group_id":"{g}","new_leader":"{l}","term":1,"durable_order":10,"surviving_members":{ms}}}],"reported_at_ms":{ts},"audit":{a}}}"#
+            ))
+        } else {
+            let (ms, a) = (
+                serde_json::to_string(&[b, b + 1, b + 2].map(r)).unwrap(),
+                au_r("auto_failover_quorum_restored"),
+            );
+            de(&format!(
+                r#"{{"cmd":"restore_group_quorum","group_id":"{g}","expected_term":1,"expected_leader":"{l}","expected_members":{ms},"audit":{a}}}"#
+            ))
+        };
+        let got = cons.propose(cmd).unwrap().into_result().is_ok();
+        let (st, pa) = (c.node().store(), topology(&c.admin)?.agents);
+        let sq = st.find_replica_group(gid)?.unwrap().sub_quorum_fail_closed;
+        assert_eq!((got, sq), (ok, !ok), "r2={i}");
+        for (o, w) in [(0u8, el), (1, ef)] {
+            let ag = st.find_agent_by_replica_id(r(b + o))?.unwrap();
+            let tp = pa.iter().find(|a| a.replica_id == r(b + o)).unwrap();
+            assert_eq!((ag.node_state, tp.node_state), (w, w), "r2={i} o={o}");
+            assert!(w != F || ag.last_status.as_ref().unwrap().node_state == F);
+            assert!(o != 0 || ag.role == if codes[0] == 6 { Fl } else { Pr });
+        }
+    }
     c.restart()?;
     let d = topology(&c.admin)?;
     let ep = c.node().store().raft_meta().cluster_epoch;

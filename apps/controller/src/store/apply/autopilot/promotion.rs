@@ -7,7 +7,10 @@
 //! batch before a group, agent, outbox, or audit record is written.
 
 use crate::audit::AuditInput;
-use crate::store::{AGENTS_TABLE, REPLICA_GROUPS_TABLE, RaftMeta, RejectedKind, ReplicaTermPolicy};
+use crate::store::{
+    AGENTS_TABLE, REPLICA_GROUPS_TABLE, RaftMeta, RejectedKind, ReplicaTermPolicy,
+    apply::agents::is_effectively_available,
+};
 use contracts::{
     controller::{PeerRole, ReplicaGroupRecord},
     replication::{ReplicaId, quorum_size},
@@ -97,29 +100,58 @@ pub(super) fn validate_promotion_batch(
                 ),
             )));
         }
-        if let Some(reporter) = agent_reporter {
-            let leader_node = AGENTS_TABLE
-                .get_from(&agents_tbl, promo.new_leader.as_bytes().as_slice())?
-                .map(|rec| rec.node_id);
-            if leader_node.as_deref() != Some(reporter) {
-                return Ok(Err(PromotionRejection::new(
-                    RejectedKind::Unauthorized,
-                    format!(
-                        "agent {reporter} is not the reported leader {} of group {group_hex}",
-                        promo.new_leader.to_hex()
-                    ),
-                )));
-            }
+        let leader = AGENTS_TABLE.get_from(&agents_tbl, promo.new_leader.as_bytes().as_slice())?;
+        if let Some(reporter) = agent_reporter
+            && leader.as_ref().map(|rec| rec.node_id.as_str()) != Some(reporter)
+        {
+            return Ok(Err(PromotionRejection::new(
+                RejectedKind::Unauthorized,
+                format!(
+                    "agent {reporter} is not the reported leader {} of group {group_hex}",
+                    promo.new_leader.to_hex()
+                ),
+            )));
         }
-        let survivors = distinct_member_survivors(&grp.members, &promo.surviving_members);
-        let quorum = quorum_size(grp.members.len());
-        if !survivors.contains(&promo.new_leader) || survivors.len() < quorum {
+        if !leader.as_ref().is_some_and(is_effectively_available) {
             return Ok(Err(PromotionRejection::new(
                 RejectedKind::Conflict,
                 format!(
-                    "promotion audit for group {group_hex} lists {} distinct surviving member(s) \
-                     including the leader; quorum requires {quorum}",
-                    survivors.len()
+                    "promotion audit leader {} of group {group_hex} is not eligible",
+                    promo.new_leader.to_hex()
+                ),
+            )));
+        }
+        let survivors = distinct_member_survivors(&grp.members, &promo.surviving_members);
+        let quorum = quorum_size(grp.members.len());
+        if !survivors.contains(&promo.new_leader) {
+            return Ok(Err(PromotionRejection::new(
+                RejectedKind::Conflict,
+                format!(
+                    "promotion audit for group {group_hex} must include leader {} in surviving members",
+                    promo.new_leader.to_hex()
+                ),
+            )));
+        }
+        let mut eligible_survivors = 0usize;
+        for id in &survivors {
+            let eligible = if *id == promo.new_leader {
+                true
+            } else {
+                AGENTS_TABLE
+                    .get_from(&agents_tbl, id.as_bytes().as_slice())?
+                    .as_ref()
+                    .is_some_and(is_effectively_available)
+            };
+            if eligible {
+                eligible_survivors += 1;
+            }
+        }
+        if eligible_survivors < quorum {
+            return Ok(Err(PromotionRejection::new(
+                RejectedKind::Conflict,
+                format!(
+                    "promotion audit for group {group_hex} lists {eligible_survivors} eligible \
+                     distinct surviving member(s) including the leader; quorum requires {quorum}"
                 ),
             )));
         }
