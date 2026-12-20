@@ -10,7 +10,7 @@ use crate::catalog::{
 };
 use model::{
     binary::{Endian, Magic, open_sealed_frame, seal_versioned_frame},
-    fs::{atomic_write, read_bounded},
+    fs::read_bounded,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -215,12 +215,10 @@ impl CatalogPin {
         Ok(pin)
     }
 
-    /// Persist this catalog pin durably using `model::fs::atomic_write`.
+    /// Persist this catalog pin exclusively and durably (never overwrites existing files).
     pub fn write_to_file(&self, path: &Path) -> Result<(), MaintenanceError> {
         let bytes = self.encode()?;
-        atomic_write(path, &bytes, None).map_err(|e| {
-            MaintenanceError::new(ExitCode::IoError, format!("write catalog pin: {e}"))
-        })
+        super::write_exclusive_durable(path, &bytes)
     }
 
     /// Read a persisted catalog pin using `model::fs::read_bounded`.

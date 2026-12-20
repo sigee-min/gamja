@@ -27,17 +27,17 @@ const MAX_EXTENT_PTR_BYTES: usize = 256;
 const MAX_PK_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct VectorIndexMeta {
-    pub(crate) method: IndexMethod,
-    pub(crate) metric: DistanceMetric,
-    pub(crate) dim: usize,
-    pub(crate) next_id: u64,
-    pub(crate) generation: u64,
+pub(in crate::vector_idx) struct VectorIndexMeta {
+    pub(in crate::vector_idx) method: IndexMethod,
+    pub(in crate::vector_idx) metric: DistanceMetric,
+    pub(in crate::vector_idx) dim: usize,
+    pub(in crate::vector_idx) next_id: u64,
+    pub(in crate::vector_idx) generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VectorIndexManifest {
-    pub(crate) meta: VectorIndexMeta,
+pub(in crate::vector_idx) struct VectorIndexManifest {
+    pub(in crate::vector_idx) meta: VectorIndexMeta,
     pub(super) acquisition: [u8; 32],
     pub(super) dir_extent_ptr: ExtentPtr,
 }

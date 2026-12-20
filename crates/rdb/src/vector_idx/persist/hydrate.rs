@@ -4,19 +4,22 @@ use super::codec::{
     VectorIndexManifest, decode_manifest, decode_record, manifest_key, posting_prefix, raw_key,
     record_prefix,
 };
-use crate::vector_idx::VectorIndexKey;
+use crate::vector_idx::{VectorIndexKey, pk_hash64};
 use contracts::{rdb::RdbResult, slab::SlabPort};
 use model::Error;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use vector::spfresh::{CentroidDirectory, NlistTarget, PostingList, PostingListId};
 use volume::{Snapshot, Store};
 
-pub(crate) struct HydratedVectorIndex {
-    pub(crate) manifest: VectorIndexManifest,
-    pub(crate) directory: CentroidDirectory,
-    pub(crate) lists: BTreeMap<PostingListId, Arc<PostingList>>,
-    pub(crate) id_to_pk: BTreeMap<u64, Vec<u8>>,
-    pub(crate) pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
+pub(in crate::vector_idx) struct HydratedVectorIndex {
+    pub(in crate::vector_idx) manifest: VectorIndexManifest,
+    pub(in crate::vector_idx) directory: CentroidDirectory,
+    pub(in crate::vector_idx) lists: BTreeMap<PostingListId, Arc<PostingList>>,
+    pub(in crate::vector_idx) id_to_pk: BTreeMap<u64, Vec<u8>>,
+    pub(in crate::vector_idx) pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
 }
 
 pub(super) fn scan_prefix_entries(
@@ -30,7 +33,7 @@ pub(super) fn scan_prefix_entries(
 
 /// Hydrate a persisted vector index (`CentroidDirectory` from `SlabFabric`, postings & record
 /// mappings from `volume::Store`). Returns `Ok(None)` when no persisted manifest exists.
-pub(crate) fn hydrate_persisted_index(
+pub(in crate::vector_idx) fn hydrate_persisted_index(
     key: VectorIndexKey,
     store: &Store,
     slab: &dyn SlabPort,
@@ -107,4 +110,108 @@ pub(crate) fn hydrate_persisted_index(
         id_to_pk,
         pk_to_meta,
     }))
+}
+
+/// Return the persisted dimension of a vector index without exposing internal hydration DTOs.
+pub(crate) fn persisted_vector_index_dim(
+    key: VectorIndexKey,
+    store: &Store,
+    slab: &dyn SlabPort,
+) -> RdbResult<Option<usize>> {
+    Ok(hydrate_persisted_index(key, store, slab)?.map(|h| h.manifest.meta.dim))
+}
+
+/// Verify a persisted vector index internally against the exact expected live row PK set,
+/// checking record-map bijection, posting membership, record versions, and real `pk_hash64`
+/// values. Returns `Ok(None)` if no manifest exists.
+pub(crate) fn verify_persisted_vector_index(
+    key: VectorIndexKey,
+    store: &Store,
+    slab: &dyn SlabPort,
+    expected_pks: &BTreeSet<Vec<u8>>,
+) -> RdbResult<Option<usize>> {
+    let Some(hydrated) = hydrate_persisted_index(key, store, slab)? else {
+        return Ok(None);
+    };
+    if hydrated.id_to_pk.len() != hydrated.pk_to_meta.len() {
+        return Err(Error::corruption("id_to_pk / pk_to_meta cardinality mismatch").into());
+    }
+    if hydrated.id_to_pk.len() != expected_pks.len() {
+        return Err(Error::corruption(format!(
+            "record count mismatch (indexed {}, expected {})",
+            hydrated.id_to_pk.len(),
+            expected_pks.len()
+        ))
+        .into());
+    }
+    for (&rec_id, pk) in &hydrated.id_to_pk {
+        let Some(&(mapped_id, _, _)) = hydrated.pk_to_meta.get(pk) else {
+            return Err(Error::corruption(format!(
+                "missing reverse pk_to_meta for rec_id {rec_id}"
+            ))
+            .into());
+        };
+        if mapped_id != rec_id {
+            return Err(Error::corruption("id_to_pk <-> pk_to_meta mismatch").into());
+        }
+        if !expected_pks.contains(pk) {
+            return Err(Error::corruption("record pk absent from target table").into());
+        }
+    }
+
+    let mut seen_in_postings = BTreeSet::new();
+    for (&list_id, list) in &hydrated.lists {
+        let count = list.record_ids.len();
+        if count != list.slot_meta.record_versions.len() || count != list.slot_meta.pk_hashes.len()
+        {
+            return Err(Error::corruption(format!(
+                "posting list {list_id} parallel metadata length mismatch"
+            ))
+            .into());
+        }
+        for slot in 0..count {
+            let rid = list.record_ids[slot];
+            let ver = list.slot_meta.record_versions[slot];
+            let stored_hash = list.slot_meta.pk_hashes[slot];
+            if !seen_in_postings.insert(rid) {
+                return Err(
+                    Error::corruption(format!("duplicate rec_id {rid} across postings")).into(),
+                );
+            }
+            let Some(pk) = hydrated.id_to_pk.get(&rid) else {
+                return Err(Error::corruption(format!(
+                    "posting list {list_id} references missing rec_id {rid}"
+                ))
+                .into());
+            };
+            let want_hash = pk_hash64(pk);
+            if stored_hash != want_hash {
+                return Err(Error::corruption(format!(
+                    "posting list {list_id} rec_id {rid} pk_hash mismatch (stored {stored_hash:#x}, expected {want_hash:#x})"
+                ))
+                .into());
+            }
+            let Some(&(mapped_id, mapped_list, mapped_ver)) = hydrated.pk_to_meta.get(pk) else {
+                return Err(Error::corruption("posting record missing pk_to_meta").into());
+            };
+            if mapped_id != rid || mapped_list != Some(list_id) || mapped_ver != ver {
+                return Err(Error::corruption(format!(
+                    "posting list {list_id} rec_id {rid} disagrees with pk_to_meta"
+                ))
+                .into());
+            }
+        }
+    }
+    for (&rid, pk) in &hydrated.id_to_pk {
+        let Some(&(_, mapped_list, _)) = hydrated.pk_to_meta.get(pk) else {
+            return Err(Error::corruption("missing pk_to_meta entry").into());
+        };
+        if mapped_list.is_none() || !seen_in_postings.contains(&rid) {
+            return Err(Error::corruption(format!(
+                "indexed rec_id {rid} absent from posting lists"
+            ))
+            .into());
+        }
+    }
+    Ok(Some(hydrated.id_to_pk.len()))
 }

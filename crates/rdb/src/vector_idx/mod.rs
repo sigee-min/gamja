@@ -14,8 +14,10 @@ use contracts::{
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use parking_lot::RwLock;
-use persist::{VectorIndexMeta, purge_persisted_index};
-pub(crate) use persist::{directory_pointer, hydrate_persisted_index};
+use persist::{VectorIndexMeta, hydrate_persisted_index, purge_persisted_index};
+pub(crate) use persist::{
+    directory_pointer, persisted_vector_index_dim, verify_persisted_vector_index,
+};
 use std::{collections::BTreeMap, sync::Arc};
 use vector::{
     DistanceMetric, QuantizerKind,
@@ -97,7 +99,7 @@ pub struct VectorIndexRegistry {
     store_router: Option<Arc<dyn RdbStoreRouter>>,
 }
 
-pub(crate) fn pk_hash64(pk: &[u8]) -> u64 {
+fn pk_hash64(pk: &[u8]) -> u64 {
     let h = blake3::hash(pk);
     let b = h.as_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])

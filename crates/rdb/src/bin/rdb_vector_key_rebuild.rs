@@ -98,7 +98,7 @@ fn run(args: &[String]) -> std::result::Result<(), MaintenanceError> {
             let pin = CatalogPin::read_from_file(&catalog_path)?;
             let report = inventory_image(&source, &pin, &slab, mode)?;
             if let Some(out) = take_arg(rest, "--report") {
-                report.write_to_file(Path::new(&out))?;
+                report.write_to_file_checked(Path::new(&out), &[&source, &catalog_path])?;
             }
             print!("{}", report.format_sealed());
             Ok(())
@@ -111,6 +111,8 @@ fn run(args: &[String]) -> std::result::Result<(), MaintenanceError> {
             let expected_pin = InventoryReport::read_source_pin(&inventory_path)?;
             let catalog_pin = CatalogPin::read_from_file(&catalog_path)?;
             let mut cfg = RebuildConfig::new(source, dest, expected_pin);
+            cfg.catalog_path = Some(catalog_path);
+            cfg.inventory_path = Some(inventory_path);
             cfg.report_path = take_arg(rest, "--report").map(PathBuf::from);
             if let Some(raw_cap) = take_arg(rest, "--capacity-bytes") {
                 cfg.dest_capacity_bytes = Some(raw_cap.parse::<u64>().map_err(|_| {

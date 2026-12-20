@@ -20,8 +20,9 @@ use contracts::{
     },
     storage::{KvBatchOp as Op, KvDurabilityPort},
 };
-pub(crate) use hydrate::hydrate_persisted_index;
+pub(super) use hydrate::hydrate_persisted_index;
 use hydrate::scan_prefix_entries;
+pub(crate) use hydrate::{persisted_vector_index_dim, verify_persisted_vector_index};
 use model::Error;
 use std::{collections::BTreeMap, sync::Arc};
 use vector::spfresh::{CentroidDirectory, PostingList, PostingListId};

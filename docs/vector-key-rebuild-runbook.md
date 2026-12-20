@@ -46,10 +46,13 @@ CLI entry point: `crates/rdb/src/bin/rdb_vector_key_rebuild.rs`
 (`cargo build --release -p rdb --bin rdb_vector_key_rebuild`).
 
 > Stores containing external `SlabFabric` TOAST pointers or persisted vector
-> index directories require a real `SlabPort` via the Rust API
-> (`rdb::maintenance::vector_key_rebuild::{inventory_store, rebuild_store, verify_store}`).
+> index directories require a real `SlabPort` (and `KvDurabilityPort` with
+> `AcquisitionPort` for moved `BOUND` TOAST) via the Rust API
+> (`rdb::maintenance::vector_key_rebuild::{inventory_store, rebuild_to_port, verify_store}`).
 > The standalone CLI installs a fail-closed `InlineOnlySlab` so it never
-> silently skips external extents.
+> silently skips external extents. `rebuild_store` refuses a caller-supplied
+> durability port with an acquisition ledger so KV and ledger commits never split
+> across two stores.
 
 ### 1. Capture catalog pin (library / operator harness)
 
@@ -99,15 +102,33 @@ Requirements enforced by the tool:
 
 - `--dest` must not match `--source` (canonical path check) and neither
   `--dest` nor `--dest.staging` may already exist.
+- `--report` must be a fresh exclusive file (`O_CREAT | O_EXCL`) and must not
+  alias `--source`, `--catalog`, `--inventory`, `--dest`, or `--dest.staging`
+  (canonical and symlink checks). `<report>.staging` must also be fresh and
+  distinct.
 - `--inventory` must carry a valid BLAKE3 seal whose `store_id`,
   `store_generation`, `commit_seq`, `main_last_gen`, `catalog_epoch`,
   `catalog_fingerprint`, and `source_fingerprint` all match the source.
 - Sufficient capacity for at least `2 * raw_bytes_scanned + 4 MiB` (and at least
   `16 MiB` minimum store image size).
+- Snapshot scanning streams page-by-page under a hard raw-byte bound
+  (`DEFAULT_MAX_RAW_BYTES = 256 MiB`) before hydration and tracks actual peak
+  scratch independently of the final image length.
+- Moved `BOUND` TOAST rows are rebound atomically per canonical scoped owner
+  key (`user_key` for Main/MainHist, `branch_overlay_key` for Branch/BranchHist)
+  with `Pending` guards held across `AcquisitionPort::commit_references` and
+  acknowledged with authoritative published tokens only after commit succeeds;
+  moved history `BOUND` TOAST rows without a live/tombstone scoped owner key in
+  the batch fail closed with exit code `9`.
 - The tool writes to `<dest>.staging`, closes it, reopens it read-only in
-  isolation, verifies it under `InspectionMode::CertifiedTarget`, writes the
-  durable BLAKE3-sealed verification report, and only then atomically renames
-  `<dest>.staging` to `<dest>` and fsyncs the parent directory.
+  isolation, verifies it under `InspectionMode::CertifiedTarget` (including
+  internal `vector_idx` posting membership and real `pk_hash64` checks and
+  `BOUND` TOAST `Committed` ledger receipts), writes `<report>.staging`
+  exclusively with `status=staging_verified` and `publication=pending`,
+  performs no-replace atomic publication (`fsync` staging -> `hard_link` ->
+  checked `sync_dir` -> `unlink` staging -> checked `sync_dir`), and only then
+  writes `--report` exclusively with `status=certified` and
+  `publication=published` before removing `<report>.staging`.
 
 The stdout/report records `rows_rewritten`, `index_entries_rewritten`,
 `vector_indexes_rebuilt`, `peak_scratch_bytes`, and `elapsed_ms`.
@@ -130,7 +151,7 @@ Certified output must exit `0` with `pending_row_rewrites=0`,
 | `0` | `ok` | Completed and verified. |
 | `2` | `missing_input` | Missing flag, source image, catalog pin, inventory report, or destination parent dir. |
 | `3` | `invalid_input` | Bad CLI option, malformed/unsealed report, bad catalog pin, or zero mapping bound. |
-| `4` | `duplicate_destination` | Destination equals source, destination exists, or stale `.staging` exists. |
+| `4` | `duplicate_destination` | Destination equals source, destination/staging/report already exists, report aliases a protected input, or destination appeared before no-replace link. |
 | `5` | `source_unsafe` | Non-quiescent store (pending clone/drop/merge/release-intent/outbox-claim/history-index), unknown key prefix/coverage, corrupt tuple, mismatched source key, stale/orphan index, or missing catalog table. |
 | `6` | `stale_inventory` | Source generation, `commit_seq`, `main_last_gen`, `catalog_epoch`, or fingerprint drifted since inventory. |
 | `7` | `collision_or_ambiguous` | PK/unique-index collision under target encoding, mapping bound exceeded, or ambiguous signed-zero tombstone/marker with 0 or >1 live candidates. |
