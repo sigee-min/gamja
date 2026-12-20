@@ -340,6 +340,106 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         }
     }
 
+    // 3d. Bind preflight validates format counts, codes (0|1), and NULL (-1) before reservation.
+    {
+        use gamja_gateway::rdb::pgwire::codec::{FrontendMessage::Bind, PgFrameReader as R};
+        use gateway_kit::http::BodyByteBudget as B;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let fr = |t: u8, b: &[u8]| [&[t], &((4 + b.len()) as i32).to_be_bytes()[..], b].concat();
+        let bad: [&[u8]; 4] = [
+            b"\0bs\0\0\x02\0\0\0\x01\0\x01\0\0\0\x011\0\0",
+            b"\0bs\0\0\x01\0\x02\0\x01\0\0\0\x011\0\0",
+            b"\0bs\0\0\0\0\x01\0\0\0\x011\0\x01\0\x02",
+            b"\0bs\0\0\0\0\x01\xff\xff\xff\xfe\0\0",
+        ];
+        let (ec, ek, ca) = (&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem);
+        let mat = pki::tls::ClusterPeerMaterial::from_pem(ec, ek, ca).unwrap();
+        let conn = tokio_rustls::TlsConnector::from(mat.client_config().unwrap());
+        let sn = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let st = b"\0\0\0\x25\0\x03\0\0user\0iam_user\0database\0prod\0\0";
+        let pw = fr(b'p', &[akia_tok.as_bytes(), b"\0"].concat());
+        let ps_req = [fr(b'P', b"bs\0SELECT $1\0\0\x01\0\0\0\x17"), fr(b'H', &[])].concat();
+        let (mut gr, mut gw) = (vec![], vec![]);
+        for body in bad {
+            let bdg = Arc::new(B::new(body.len()));
+            let mut r = R::new(65536, Duration::from_secs(1), bdg.clone());
+            let mut rd = fr(b'B', body);
+            gr.push(r.read_message(&mut &rd[..]).await.unwrap_err().sqlstate());
+            drop(r);
+            assert_eq!(bdg.in_use(), 0);
+            let mut tcp = tokio::net::TcpStream::connect(pg_addr).await.unwrap();
+            tcp.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).await.unwrap();
+            assert_eq!(tcp.read_u8().await.unwrap(), b'S');
+            let mut tls = conn.connect(sn.clone(), tcp).await.unwrap();
+            tls.write_all(st).await.unwrap();
+            loop {
+                let tag = tls.read_u8().await.unwrap();
+                let n = tls.read_i32().await.unwrap() as usize - 4;
+                tls.read_exact(&mut vec![0u8; n]).await.unwrap();
+                match tag {
+                    b'R' => tls.write_all(&pw).await.unwrap(),
+                    b'Z' => break,
+                    _ => {}
+                }
+            }
+            tls.write_all(&ps_req).await.unwrap();
+            let h = (tls.read_u8().await.unwrap(), tls.read_i32().await.unwrap());
+            assert_eq!(h, (b'1', 4));
+            rd.extend(fr(b'S', &[]));
+            tls.write_all(&rd).await.unwrap();
+            gw.push(tls.read_u8().await.ok());
+        }
+        assert_eq!(
+            (gr.as_slice(), gw.as_slice()),
+            (&["42601"; 4][..], &[None; 4][..])
+        );
+        let (b1, b2) = (1i32.to_be_bytes(), 2i32.to_be_bytes());
+        let ok = b"\0bs\0\0\0\0\x02\xff\xff\xff\xff\0\0\0\0\0\x02\0\0\0\x01";
+        let (tb, bdg, okf) = (
+            Arc::new(B::new(ok.len())),
+            Arc::new(B::new(1024)),
+            fr(b'B', ok),
+        );
+        let mut r = R::new(65536, Duration::from_secs(1), tb.clone());
+        let e = r.read_message(&mut &okf[..]).await.unwrap_err();
+        assert_eq!((e.sqlstate(), drop(r), tb.in_use()), ("53200", (), 0));
+        let mut r = R::new(65536, Duration::from_secs(1), bdg.clone());
+        let f = r.read_message(&mut &okf[..]).await.unwrap().unwrap();
+        assert!(
+            f.leased_bytes() > 0
+                && matches!(&f.message, Bind { params, result_formats, .. } if *params == [None, Some(vec![])] && *result_formats == [0, 1])
+        );
+        drop((f, r));
+        assert_eq!(bdg.in_use(), 0);
+        let (n, em, o1, s1, s2): (Option<&[u8]>, _, _, _, _) = (
+            None,
+            Some(&b""[..]),
+            Some(&b"1"[..]),
+            Some(&b1[..]),
+            Some(&b2[..]),
+        );
+        for (oids, pf, ps, want) in [
+            (&[25u32, 25][..], &[][..], &[n, em][..], [None, Some("")]),
+            (&[25, 25], &[0], &[o1, em], [Some("1"), Some("")]),
+            (&[23, 23], &[1], &[s1, s2], [Some("1"), Some("2")]),
+            (
+                &[25, 23],
+                &[0, 1],
+                &[Some(&b"a"[..]), s2],
+                [Some("a"), Some("2")],
+            ),
+        ] {
+            let q = prod
+                .extended_query("SELECT $1, $2", oids, ps, pf, &[0, 0])
+                .await;
+            assert_eq!(
+                (q.error_sqlstate, &q.rows[0][..]),
+                (None, &want.map(|s| s.map(str::to_owned))[..])
+            );
+        }
+    }
+
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
     let sqs = stack.sqs_client();
     let q = sqs

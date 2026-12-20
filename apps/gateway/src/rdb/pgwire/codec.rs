@@ -347,22 +347,30 @@ where
     let (statement, mut pos) = read_cstr_slice(body, pos)?;
     let nfmt = read_nonneg_count(body, &mut pos, 2, "Bind format")?;
     let fmt_bytes = take_slice(body, &mut pos, nfmt * 2, "truncated Bind format codes")?;
+    validate_format_codes(fmt_bytes, "Bind format")?;
     let nparams = read_nonneg_count(body, &mut pos, 4, "Bind parameter")?;
+    if nfmt > 1 && nfmt != nparams {
+        return Err(RdbError::syntax(
+            "Bind format code count must be 0, 1, or parameter count",
+        ));
+    }
     let params_start = pos;
     let mut param_payload_bytes = 0usize;
     for _ in 0..nparams {
         let len = read_i32(body, &mut pos)?;
-        if len >= 0 {
-            let len = len as usize;
-            let end = pos
-                .checked_add(len)
-                .ok_or_else(|| RdbError::syntax("truncated Bind parameter value"))?;
-            if end > body.len() {
-                return Err(RdbError::syntax("truncated Bind parameter value"));
-            }
-            param_payload_bytes = param_payload_bytes.saturating_add(len);
-            pos = end;
+        if len == -1 {
+            continue;
         }
+        let len =
+            usize::try_from(len).map_err(|_| RdbError::syntax("invalid Bind parameter length"))?;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| RdbError::syntax("truncated Bind parameter value"))?;
+        if end > body.len() {
+            return Err(RdbError::syntax("truncated Bind parameter value"));
+        }
+        param_payload_bytes = param_payload_bytes.saturating_add(len);
+        pos = end;
     }
     let nres = read_nonneg_count(body, &mut pos, 2, "Bind result format")?;
     let res_bytes = take_slice(
@@ -371,6 +379,7 @@ where
         nres * 2,
         "truncated Bind result format codes",
     )?;
+    validate_format_codes(res_bytes, "Bind result format")?;
 
     let heap_bytes = portal
         .len()
@@ -389,7 +398,7 @@ where
     let mut param_pos = params_start;
     for _ in 0..nparams {
         let len = read_i32(body, &mut param_pos)?;
-        if len < 0 {
+        if len == -1 {
             params.push(None);
         } else {
             let end = param_pos + len as usize;
@@ -465,6 +474,15 @@ fn read_nonneg_count(
         return Err(RdbError::syntax(format!("truncated {label} list")));
     }
     Ok(count)
+}
+
+fn validate_format_codes(bytes: &[u8], label: &str) -> RdbResult<()> {
+    for &chunk in bytes.as_chunks::<2>().0 {
+        if !matches!(i16::from_be_bytes(chunk), 0 | 1) {
+            return Err(RdbError::syntax(format!("invalid {label} code")));
+        }
+    }
+    Ok(())
 }
 
 fn take_slice<'a>(
