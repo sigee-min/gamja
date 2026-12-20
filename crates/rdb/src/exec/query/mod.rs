@@ -21,13 +21,16 @@ use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
     expr::{
         EvalContext, EvalRow, as_bool,
-        cast::{compare_values, sql_key_eq, to_i64},
+        cast::{sql_key_eq, to_i64},
         eval_expr,
     },
     mvcc::RowLockMode,
-    sql::ast::{CteDef, Expr, JoinKind, OrderByItem, SelectItem, SelectStmt, TableRef},
+    sql::ast::{CteDef, Expr, JoinKind, SelectItem, SelectStmt, TableRef},
 };
-use agg::{KeyIndex, eval_grouped_select, eval_plain_select, sort_projected_rows, stmt_has_agg};
+use agg::{
+    KeyIndex, cmp_order_keys, eval_grouped_select, eval_plain_select, sort_projected_rows,
+    stmt_has_agg,
+};
 use contracts::{
     branch::AsOfPoint,
     rdb::{
@@ -38,7 +41,6 @@ use contracts::{
 };
 use join::{JoinEvalCtx, apply_join};
 use std::{
-    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -958,28 +960,6 @@ fn apply_slice<T>(items: &mut Vec<T>, off: Option<usize>, lim: Option<usize>) {
     if let Some(lim) = lim {
         items.truncate(lim);
     }
-}
-
-fn cmp_order_keys(order_by: &[OrderByItem], ka: &[RdbValue], kb: &[RdbValue]) -> Ordering {
-    for (i, item) in order_by.iter().enumerate() {
-        let (va, vb) = (&ka[i], &kb[i]);
-        let nulls_ord = if item.nulls_first.unwrap_or(item.desc) {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-        let ord = match (va.is_null(), vb.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => nulls_ord,
-            (false, true) => nulls_ord.reverse(),
-            (false, false) if item.desc => compare_values(va, vb).reverse(),
-            (false, false) => compare_values(va, vb),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
 }
 
 fn restore_cte_names(scope: &mut BTreeSet<String>, saved: Vec<(String, bool)>) {
