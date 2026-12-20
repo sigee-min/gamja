@@ -4,21 +4,19 @@
 //! bounds significant digits, exponent alignment, and formatted output before expansion, and
 //! matches PostgreSQL 16 scale selection (`select_div_scale`) and half-away-from-zero rounding.
 
+mod limbs;
+
 use crate::sql::ast::BinaryOp;
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue, invalid_numeric, parse_decimal};
+use limbs::{
+    BASE, BASE_DIGITS, MAX_DECIMAL_DIGITS, MAX_LIMBS, POW10, add_aligned, add_one_limb,
+    cmp_rem_ge_half, div_rem_limbs, fmt_limb4, mul_limbs, mul_small, shift_left_checked,
+    sub_aligned, trim_high,
+};
 use std::cmp::Ordering;
 
-const BASE: u32 = 10_000;
-const BASE_U64: u64 = 10_000;
-const BASE_U128: u128 = 10_000;
-const BASE_DIGITS: usize = 4;
-const POW10: [u32; BASE_DIGITS] = [1, 10, 100, 1_000];
 const NUMERIC_MIN_DISPLAY_SCALE: usize = 16;
 const NUMERIC_MIN_SIG_DIGITS: i128 = 16;
-/// Hard bound on significant/aligned decimal digits and formatted output length before expansion.
-const MAX_DECIMAL_DIGITS: usize = 16_384;
-/// Equivalent bound in base-10000 limbs (rounding up).
-const MAX_LIMBS: usize = MAX_DECIMAL_DIGITS.div_ceil(BASE_DIGITS);
 
 /// Canonical arbitrary-precision finite decimal stored in little-endian base-10000 limbs.
 ///
@@ -73,11 +71,12 @@ impl Decimal {
 
     pub(crate) fn from_i128(n: i128) -> Self {
         let neg = n < 0;
+        let base = u128::from(BASE);
         let mut mag = n.unsigned_abs();
         let mut limbs = Vec::new();
         while mag != 0 {
-            limbs.push((mag % BASE_U128) as u16);
-            mag /= BASE_U128;
+            limbs.push((mag % base) as u16);
+            mag /= base;
         }
         Self {
             neg,
@@ -193,18 +192,10 @@ impl Decimal {
         let a_off = (self.exp - min_exp) as usize;
         let b_off = (rhs.exp - min_exp) as usize;
         let (neg, limbs) = if self.neg == rhs_neg {
-            let mut out = Vec::with_capacity(span + 1);
-            let mut carry = 0u32;
-            for i in 0..span {
-                let s =
-                    limb_at_off(&self.limbs, i, a_off) + limb_at_off(&rhs.limbs, i, b_off) + carry;
-                out.push((s % BASE) as u16);
-                carry = s / BASE;
-            }
-            if carry != 0 {
-                out.push(carry as u16);
-            }
-            (self.neg, out)
+            (
+                self.neg,
+                add_aligned(&self.limbs, a_off, &rhs.limbs, b_off, span),
+            )
         } else {
             match self.cmp_mag(rhs) {
                 Ordering::Equal => return Ok(Self::zero(dscale)),
@@ -243,20 +234,9 @@ impl Decimal {
             .checked_add(rhs.limbs.len())
             .filter(|&n| n <= MAX_LIMBS + 2)
             .ok_or_else(numeric_overflow)?;
-        let mut out = vec![0u16; prod_len];
-        for (i, &ai) in self.limbs.iter().enumerate() {
-            let mut carry = 0u64;
-            let ai = u64::from(ai);
-            for (j, &bj) in rhs.limbs.iter().enumerate() {
-                let acc = u64::from(out[i + j]) + ai * u64::from(bj) + carry;
-                out[i + j] = (acc % BASE_U64) as u16;
-                carry = acc / BASE_U64;
-            }
-            out[i + rhs.limbs.len()] = carry as u16;
-        }
         Ok(Self {
             neg: self.neg ^ rhs.neg,
-            limbs: out,
+            limbs: mul_limbs(&self.limbs, &rhs.limbs, prod_len),
             exp,
             dscale,
         }
@@ -281,9 +261,9 @@ impl Decimal {
         let mut num = mul_small(&self.limbs, POW10[extra_dec]);
         let mut den = rhs.limbs.clone();
         if shift >= 0 {
-            shift_left_checked(&mut num, shift)?;
+            shift_left_checked(&mut num, shift).ok_or_else(numeric_overflow)?;
         } else {
-            shift_left_checked(&mut den, -shift)?;
+            shift_left_checked(&mut den, -shift).ok_or_else(numeric_overflow)?;
         }
         let (mut q, rem) = div_rem_limbs(&num, &den);
         if cmp_rem_ge_half(&rem, &den) {
@@ -324,11 +304,13 @@ impl Decimal {
         shift_left_checked(
             &mut sa,
             self.exp.checked_sub(min_exp).ok_or_else(numeric_overflow)?,
-        )?;
+        )
+        .ok_or_else(numeric_overflow)?;
         shift_left_checked(
             &mut sb,
             rhs.exp.checked_sub(min_exp).ok_or_else(numeric_overflow)?,
-        )?;
+        )
+        .ok_or_else(numeric_overflow)?;
         let (_, r) = div_rem_limbs(&sa, &sb);
         Ok(Self {
             neg: self.neg,
@@ -347,23 +329,8 @@ impl Decimal {
             (false, false) => {}
         }
         self.top_exp().cmp(&rhs.top_exp()).then_with(|| {
-            let max_len = self.limbs.len().max(rhs.limbs.len());
-            for k in 0..max_len {
-                let a = self
-                    .limbs
-                    .len()
-                    .checked_sub(1 + k)
-                    .map_or(0, |i| self.limbs[i]);
-                let b = rhs
-                    .limbs
-                    .len()
-                    .checked_sub(1 + k)
-                    .map_or(0, |i| rhs.limbs[i]);
-                if a != b {
-                    return a.cmp(&b);
-                }
-            }
-            Ordering::Equal
+            // Canonical decimals have no trailing zero low limbs, so a shorter prefix is smaller.
+            self.limbs.iter().rev().cmp(rhs.limbs.iter().rev())
         })
     }
 
@@ -493,182 +460,6 @@ fn select_div_scale(a: &Decimal, b: &Decimal) -> RdbResult<usize> {
         .ok()
         .filter(|&d| d <= MAX_DECIMAL_DIGITS)
         .ok_or_else(numeric_overflow)
-}
-
-fn limb_at_off(limbs: &[u16], i: usize, off: usize) -> u32 {
-    i.checked_sub(off)
-        .and_then(|idx| limbs.get(idx))
-        .copied()
-        .map_or(0, u32::from)
-}
-
-fn sub_aligned(hi: &[u16], hi_off: usize, lo: &[u16], lo_off: usize, span: usize) -> Vec<u16> {
-    let mut out = Vec::with_capacity(span);
-    let mut borrow = 0i32;
-    for i in 0..span {
-        let mut diff =
-            limb_at_off(hi, i, hi_off) as i32 - limb_at_off(lo, i, lo_off) as i32 - borrow;
-        if diff < 0 {
-            diff += BASE as i32;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        out.push(diff as u16);
-    }
-    out
-}
-
-fn trim_high(limbs: &mut Vec<u16>) {
-    while limbs.last() == Some(&0) {
-        limbs.pop();
-    }
-}
-
-fn shift_left_checked(limbs: &mut Vec<u16>, shift: i128) -> RdbResult<()> {
-    let s = usize::try_from(shift)
-        .ok()
-        .filter(|&s| {
-            limbs
-                .len()
-                .checked_add(s)
-                .is_some_and(|n| n <= MAX_LIMBS + 2)
-        })
-        .ok_or_else(numeric_overflow)?;
-    if s > 0 && !limbs.is_empty() {
-        limbs.splice(0..0, std::iter::repeat_n(0u16, s));
-    }
-    Ok(())
-}
-
-fn mul_small(limbs: &[u16], k: u32) -> Vec<u16> {
-    if k == 0 || limbs.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(limbs.len() + 1);
-    let mut carry = 0u32;
-    for &l in limbs {
-        let v = u32::from(l) * k + carry;
-        out.push((v % BASE) as u16);
-        carry = v / BASE;
-    }
-    if carry != 0 {
-        out.push(carry as u16);
-    }
-    out
-}
-
-fn add_one_limb(limbs: &mut Vec<u16>) {
-    for limb in limbs.iter_mut() {
-        let v = u32::from(*limb) + 1;
-        if v < BASE {
-            *limb = v as u16;
-            return;
-        }
-        *limb = 0;
-    }
-    limbs.push(1);
-}
-
-fn cmp_limbs(a: &[u16], b: &[u16]) -> Ordering {
-    let al = a.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-    let bl = b.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
-    al.cmp(&bl).then_with(|| {
-        for i in (0..al).rev() {
-            if a[i] != b[i] {
-                return a[i].cmp(&b[i]);
-            }
-        }
-        Ordering::Equal
-    })
-}
-
-fn mul_limb_le(den: &[u16], k: u32, rem: &[u16]) -> bool {
-    let mut carry = 0u32;
-    let mut ord = Ordering::Equal;
-    for i in 0..den.len().max(rem.len()) {
-        let p = u32::from(den.get(i).copied().unwrap_or(0)) * k + carry;
-        let dl = (p % BASE) as u16;
-        carry = p / BASE;
-        let rl = rem.get(i).copied().unwrap_or(0);
-        if dl != rl {
-            ord = dl.cmp(&rl);
-        }
-    }
-    carry == 0 && ord != Ordering::Greater
-}
-
-fn sub_scaled_in_place(rem: &mut Vec<u16>, den: &[u16], k: u32) {
-    let mut mul_carry = 0u32;
-    let mut borrow = 0i32;
-    for (i, r) in rem.iter_mut().enumerate() {
-        let prod = u32::from(den.get(i).copied().unwrap_or(0)) * k + mul_carry;
-        mul_carry = prod / BASE;
-        let mut cur = i32::from(*r) - (prod % BASE) as i32 - borrow;
-        if cur < 0 {
-            cur += BASE as i32;
-            borrow = 1;
-        } else {
-            borrow = 0;
-        }
-        *r = cur as u16;
-    }
-    trim_high(rem);
-}
-
-fn div_rem_limbs(num: &[u16], den: &[u16]) -> (Vec<u16>, Vec<u16>) {
-    if cmp_limbs(num, den) == Ordering::Less {
-        return (Vec::new(), num.to_vec());
-    }
-    let mut q = vec![0u16; num.len()];
-    let mut rem: Vec<u16> = Vec::with_capacity(den.len() + 1);
-    for i in (0..num.len()).rev() {
-        rem.insert(0, num[i]);
-        trim_high(&mut rem);
-        if cmp_limbs(&rem, den) == Ordering::Less {
-            continue;
-        }
-        let (mut lo, mut hi) = (1u32, BASE - 1);
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            if mul_limb_le(den, mid, &rem) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        sub_scaled_in_place(&mut rem, den, lo);
-        q[i] = lo as u16;
-    }
-    trim_high(&mut q);
-    trim_high(&mut rem);
-    (q, rem)
-}
-
-fn cmp_rem_ge_half(rem: &[u16], den: &[u16]) -> bool {
-    if rem.is_empty() {
-        return false;
-    }
-    let mut carry = 0u32;
-    let mut double = Vec::with_capacity(rem.len() + 1);
-    for &r in rem {
-        let v = u32::from(r) * 2 + carry;
-        double.push((v % BASE) as u16);
-        carry = v / BASE;
-    }
-    if carry != 0 {
-        double.push(carry as u16);
-    }
-    cmp_limbs(&double, den) != Ordering::Less
-}
-
-fn fmt_limb4(mut v: u16) -> [u8; BASE_DIGITS] {
-    let mut buf = [b'0'; BASE_DIGITS];
-    for slot in buf.iter_mut().rev() {
-        *slot = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    buf
 }
 
 fn push_ascii(out: &mut String, bytes: &[u8]) {
