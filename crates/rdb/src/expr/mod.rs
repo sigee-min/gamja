@@ -181,18 +181,26 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 list,
                 negated,
             } => {
-                let lhs = self.eval(expr)?;
-                if lhs.is_null() {
+                let mut lhs_slot = None;
+                let Some(lhs) = self
+                    .eval_operand(expr, &mut lhs_slot)?
+                    .or(lhs_slot.as_ref())
+                    .filter(|v| !v.is_null())
+                else {
                     return Ok(RdbValue::Null);
-                }
+                };
                 let mut saw_null = false;
                 for item in list {
-                    let rhs = self.eval(item)?;
-                    if rhs.is_null() {
+                    let mut rhs_slot = None;
+                    let Some(rhs) = self
+                        .eval_operand(item, &mut rhs_slot)?
+                        .or(rhs_slot.as_ref())
+                        .filter(|v| !v.is_null())
+                    else {
                         saw_null = true;
                         continue;
-                    }
-                    if compare_values(&lhs, &rhs) == Ordering::Equal {
+                    };
+                    if compare_values(lhs, rhs) == Ordering::Equal {
                         return Ok(RdbValue::Bool(!*negated));
                     }
                 }
@@ -208,11 +216,17 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 high,
                 negated,
             } => {
-                let (v, lo, hi) = (self.eval(expr)?, self.eval(low)?, self.eval(high)?);
+                let (mut vs, mut ls, mut hs) = (None, None, None);
+                let v = self.eval_operand(expr, &mut vs)?;
+                let lo = self.eval_operand(low, &mut ls)?;
+                let hi = self.eval_operand(high, &mut hs)?;
+                let v = v.or(vs.as_ref()).unwrap_or(&RdbValue::Null);
+                let lo = lo.or(ls.as_ref()).unwrap_or(&RdbValue::Null);
+                let hi = hi.or(hs.as_ref()).unwrap_or(&RdbValue::Null);
                 let ge = (!v.is_null() && !lo.is_null())
-                    .then(|| compare_values(&v, &lo) != Ordering::Less);
+                    .then(|| compare_values(v, lo) != Ordering::Less);
                 let le = (!v.is_null() && !hi.is_null())
-                    .then(|| compare_values(&v, &hi) != Ordering::Greater);
+                    .then(|| compare_values(v, hi) != Ordering::Greater);
                 Ok(
                     eval_logic(BinaryOp::And, ge, le).map_or(RdbValue::Null, |inside| {
                         RdbValue::Bool(if *negated { !inside } else { inside })
