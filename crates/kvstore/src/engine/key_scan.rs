@@ -1,6 +1,6 @@
 //! Key lifecycle and 16-way striped `SCAN` commands.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 
 use bytes::Bytes;
 use contracts::table::TransactWriteAction;
@@ -15,39 +15,55 @@ mod scan;
 
 pub(super) use scan::{cmd_scan, members};
 
-/// `DEL key [key ...]`
-pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+struct PreparedKey<'a> {
+    raw: &'a [u8],
+    pk: String,
+    count: usize,
+}
+
+fn prepare_keys<'a>(
+    cmd: &str,
+    ks: &Keyspace,
+    args: &'a [Bytes],
+) -> Result<Vec<PreparedKey<'a>>, RespValue> {
     if args.is_empty() {
-        return arity_err("DEL");
+        return Err(arity_err(cmd));
     }
     if args.len() > MAX_CMD_KEYS {
-        return RespValue::error(format!("ERR too many keys (max {MAX_CMD_KEYS})"));
+        return Err(RespValue::error(format!(
+            "ERR too many keys (max {MAX_CMD_KEYS})"
+        )));
     }
-
-    let mut seen = HashSet::with_capacity(args.len());
-    let mut unique: Vec<(&[u8], String)> = Vec::with_capacity(args.len());
+    let mut index = HashMap::<_, usize>::with_capacity(args.len());
+    let mut keys: Vec<PreparedKey<'a>> = Vec::with_capacity(args.len());
     for raw in args {
-        if seen.insert(raw.as_ref()) {
-            match schema::data_pk(ks, raw) {
-                Ok(pk) => unique.push((raw.as_ref(), pk)),
-                Err(e) => return e,
+        let raw = raw.as_ref();
+        match index.entry(raw) {
+            Entry::Occupied(entry) => keys[*entry.get()].count += 1,
+            Entry::Vacant(entry) => {
+                let pk = schema::data_pk(ks, raw)?;
+                entry.insert(keys.len());
+                keys.push(PreparedKey { raw, pk, count: 1 });
             }
         }
     }
+    Ok(keys)
+}
 
-    match del_atomic(engine, ks, &unique) {
-        Ok(n) => RespValue::integer(n),
-        Err(e) => e,
-    }
+/// `DEL key [key ...]`
+pub fn cmd_del(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+    prepare_keys("DEL", ks, args)
+        .and_then(|keys| del_atomic(engine, ks, &keys))
+        .map_or_else(|e| e, RespValue::integer)
 }
 
 fn del_atomic(
     engine: &KvEngine,
     ks: &Keyspace,
-    operands: &[(&[u8], String)],
+    operands: &[PreparedKey<'_>],
 ) -> Result<i64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let mut existing = match engine.generation_slots(operands.iter().map(|(_, pk)| pk)) {
+        let mut existing = match engine.generation_slots(operands.iter().map(|k| &k.pk)) {
             Ok(slots) => slots,
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return Err(e),
@@ -56,14 +72,14 @@ fn del_atomic(
         let mut deleted: i64 = 0;
         let mut actions = Vec::with_capacity(operands.len() + existing.len());
 
-        for &(raw_key, ref pk) in operands {
-            let slot = existing.remove(pk).unwrap_or_default();
+        for key in operands {
+            let slot = existing.remove(&key.pk).unwrap_or_default();
             let observed = slot.root.as_ref();
             // Even skipped operands must still be absent at commit.
             let Some(meta) = observed else {
                 actions.push(TransactWriteAction::ConditionCheck {
                     table_id: engine.table_id(),
-                    key: schema::table_key(pk.clone(), META_SK),
+                    key: schema::table_key(key.pk.as_str(), META_SK),
                     condition: schema::meta_cas_condition(observed),
                 });
                 continue;
@@ -72,9 +88,9 @@ fn del_atomic(
                 deleted += 1;
             }
             engine
-                .publication(pk, Some(meta), false)?
-                .retire(engine, pk, &mut actions);
-            let idx_key = schema::key_index_key(ks, raw_key)?;
+                .publication(&key.pk, Some(meta), false)?
+                .retire(engine, &key.pk, &mut actions);
+            let idx_key = schema::key_index_key(ks, key.raw)?;
             actions.push(TransactWriteAction::Delete {
                 table_id: engine.table_id(),
                 key: idx_key,
@@ -93,44 +109,23 @@ fn del_atomic(
 
 /// `EXISTS key [key ...]`
 pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.is_empty() {
-        return arity_err("EXISTS");
-    }
-    if args.len() > MAX_CMD_KEYS {
-        return RespValue::error(format!("ERR too many keys (max {MAX_CMD_KEYS})"));
-    }
-
-    let mut pk_by_arg = Vec::with_capacity(args.len());
-    let mut seen = HashSet::with_capacity(args.len());
-    let mut meta_keys = Vec::with_capacity(args.len());
-    for raw in args {
-        let pk = match schema::data_pk(ks, raw) {
-            Ok(pk) => pk,
-            Err(e) => return e,
-        };
-        if seen.insert(pk.clone()) {
-            meta_keys.push(schema::table_key(pk.clone(), META_SK));
-        }
-        pk_by_arg.push(pk);
-    }
-
-    let mut view = super::multi_get::RootView::default();
-    if let Err(e) = view.collect(engine, &meta_keys, None) {
-        return e;
-    }
-    let now = engine.now_ms();
-    if let Err(e) = view.validate(engine) {
-        return e;
-    }
-    let count = pk_by_arg
-        .iter()
-        .filter(|pk| {
-            view.roots
-                .get(pk.as_str())
-                .is_some_and(|meta| meta.is_live(now))
+    prepare_keys("EXISTS", ks, args)
+        .and_then(|keys| {
+            let meta_keys: Vec<_> = keys
+                .iter()
+                .map(|k| schema::table_key(k.pk.as_str(), META_SK))
+                .collect();
+            let mut view = super::multi_get::RootView::default();
+            view.collect(engine, &meta_keys, None)?;
+            let now = engine.now_ms();
+            view.validate(engine)?;
+            Ok(keys
+                .iter()
+                .filter(|k| view.roots.get(&k.pk).is_some_and(|meta| meta.is_live(now)))
+                .map(|k| k.count as i64)
+                .sum())
         })
-        .count();
-    RespValue::integer(count as i64)
+        .map_or_else(|e| e, RespValue::integer)
 }
 
 /// Bound the absolute deadline so even a clock rollback cannot overflow PTTL.
