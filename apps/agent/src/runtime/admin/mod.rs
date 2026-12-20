@@ -186,7 +186,7 @@ impl AgentAdminService {
                     disk_class,
                     tier_role,
                     labels,
-                    backing_devices: Vec::new(),
+                    backing_devices: meta.map(|m| m.backing_devices.clone()).unwrap_or_default(),
                     capacity_bytes,
                     unavailable_bytes,
                     healthy,

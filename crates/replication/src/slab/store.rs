@@ -452,6 +452,11 @@ impl SlabFabric {
         self.unhealthy_replicas.read().clone()
     }
 
+    /// Snapshot the current placement targets tracked by this fabric.
+    pub fn targets_snapshot(&self) -> Vec<ReplicaTarget> {
+        self.config.read().targets.clone()
+    }
+
     /// Expose the underlying [`CasIndex`] for epoch/state diagnostics.
     pub fn cas_index(&self) -> &CasIndex {
         &self.cas

@@ -221,9 +221,29 @@ pub fn plan_placement_for_storage_profile(
         storage_profile.protection,
         contracts::ops::StorageProtectionPolicy::Adaptive
     ) {
+        let distinct_nodes = targets
+            .iter()
+            .map(|t| t.node.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let effective_targets = if distinct_nodes >= 2 {
+            let known = targets_with_known_backing(targets);
+            if known.is_empty() {
+                return Err(Error::ResourceExhausted(
+                    format!(
+                        "storage profile '{}' requires explicit non-empty disjoint backing_devices across {distinct_nodes} nodes",
+                        storage_profile.profile_id
+                    )
+                    .into(),
+                ));
+            }
+            known
+        } else {
+            std::borrow::Cow::Borrowed(targets)
+        };
         let plan = plan_placement_with_policy(
             slab_id,
-            targets,
+            &effective_targets,
             cluster_map,
             primary_hint,
             fault_tolerance,
@@ -240,31 +260,15 @@ pub fn plan_placement_for_storage_profile(
                 .into(),
             ));
         }
-        if plan.profile == ErasureProfile::Single
-            && targets
-                .iter()
-                .map(|t| t.node.as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                >= 2
-        {
+        if plan.profile == ErasureProfile::Single && distinct_nodes >= 2 {
             return Err(Error::ResourceExhausted(
                 "multi-node adaptive storage profile refuses to degrade to Single".into(),
             ));
         }
+        verify_disjoint_plan_targets(&plan.targets)?;
         return Ok(plan);
     }
 
-    let owned_map;
-    let map = match cluster_map {
-        Some(existing) if existing.matches_targets(targets) => existing,
-        _ => {
-            owned_map = ClusterMap::build(1, targets.to_vec(), Default::default())?;
-            &owned_map
-        }
-    };
-    let required_bytes = SLAB_STRIPE_ALIGN_BYTES as u64;
-    let counts = map.eligible_node_counts(required_bytes, &policy)?;
     let (erasure_profile, write_quorum) = match storage_profile.protection {
         contracts::ops::StorageProtectionPolicy::Adaptive => unreachable!(),
         contracts::ops::StorageProtectionPolicy::Replicated {
@@ -320,6 +324,33 @@ pub fn plan_placement_for_storage_profile(
     let required_nodes = erasure_profile
         .total_shards()
         .max(storage_profile.required_distinct_nodes());
+    let effective_targets = if required_nodes >= 2 {
+        let known = targets_with_known_backing(targets);
+        if known.is_empty() {
+            return Err(Error::ResourceExhausted(
+                format!(
+                    "storage profile '{}' (class={}, coding={}) requires {required_nodes} distinct eligible nodes with explicit non-empty disjoint backing_devices, got 0",
+                    storage_profile.profile_id,
+                    storage_profile.disk_class,
+                    storage_profile.protection.coding_label(),
+                )
+                .into(),
+            ));
+        }
+        known
+    } else {
+        std::borrow::Cow::Borrowed(targets)
+    };
+    let owned_map;
+    let map = match cluster_map {
+        Some(existing) if existing.matches_targets(&effective_targets) => existing,
+        _ => {
+            owned_map = ClusterMap::build(1, effective_targets.into_owned(), Default::default())?;
+            &owned_map
+        }
+    };
+    let required_bytes = SLAB_STRIPE_ALIGN_BYTES as u64;
+    let counts = map.eligible_node_counts(required_bytes, &policy)?;
     if counts.eligible_nodes < required_nodes {
         return Err(Error::ResourceExhausted(
             format!(
@@ -350,6 +381,7 @@ pub fn plan_placement_for_storage_profile(
             "placement selected fewer distinct shards than required by storage profile".into(),
         ));
     }
+    verify_disjoint_plan_targets(&chosen)?;
     let shards = chosen
         .iter()
         .enumerate()
@@ -371,6 +403,43 @@ pub fn plan_placement_for_storage_profile(
         location,
         targets: chosen,
     })
+}
+
+fn targets_with_known_backing(targets: &[ReplicaTarget]) -> std::borrow::Cow<'_, [ReplicaTarget]> {
+    if targets.iter().any(|t| t.backing_devices.is_empty()) {
+        std::borrow::Cow::Owned(
+            targets
+                .iter()
+                .filter(|t| !t.backing_devices.is_empty())
+                .cloned()
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(targets)
+    }
+}
+
+fn verify_disjoint_plan_targets(chosen: &[ReplicaTarget]) -> Result<()> {
+    if chosen.len() < 2 {
+        return Ok(());
+    }
+    let mut seen_nodes = std::collections::BTreeSet::new();
+    let mut seen_devs = std::collections::BTreeSet::new();
+    for target in chosen {
+        if target.backing_devices.is_empty()
+            || !seen_nodes.insert(target.node.as_str())
+            || target
+                .backing_devices
+                .iter()
+                .any(|d| !seen_devs.insert(d.as_str()))
+        {
+            return Err(Error::ResourceExhausted(
+                "selected storage profile targets violate node or backing_devices disjointness"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn slab_placement_key(slab_id: SlabId) -> ChunkId {

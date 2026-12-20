@@ -133,20 +133,23 @@ impl SlabPlane {
                 .first()
                 .and_then(|d| disk_metadata.get(&d.disk_id))
         });
-        let (local_media, local_tier, local_class, mut local_labels) = match primary_meta {
-            Some(meta) => (
-                meta.media_class,
-                meta.tier_role.unwrap_or_default(),
-                meta.disk_class.clone(),
-                meta.labels.clone(),
-            ),
-            None => (
-                config.storage.media_class,
-                config.storage.tier_role.unwrap_or_default(),
-                None,
-                config.storage.labels.clone(),
-            ),
-        };
+        let (local_media, local_tier, local_class, mut local_labels, local_backing) =
+            match primary_meta {
+                Some(meta) => (
+                    meta.media_class,
+                    meta.tier_role.unwrap_or_default(),
+                    meta.disk_class.clone(),
+                    meta.labels.clone(),
+                    meta.backing_devices.clone(),
+                ),
+                None => (
+                    config.storage.media_class,
+                    config.storage.tier_role.unwrap_or_default(),
+                    None,
+                    config.storage.labels.clone(),
+                    Vec::new(),
+                ),
+            };
         if let Some(class) = &local_class {
             local_labels.insert(DISK_CLASS_LABEL_KEY.to_owned(), class.clone());
         }
@@ -156,7 +159,7 @@ impl SlabPlane {
             node: config.identity.node_id.clone(),
             zone: config.storage.zone.clone(),
             rack: (!config.identity.rack.is_empty()).then(|| config.identity.rack.clone()),
-            backing_devices: Vec::new(),
+            backing_devices: local_backing,
             capacity_bytes,
             unavailable_bytes: 0,
             weight: 1,
@@ -304,7 +307,7 @@ impl SlabPlane {
                 node: self.local_target.node.clone(),
                 zone: self.local_target.zone.clone(),
                 rack: self.local_target.rack.clone(),
-                backing_devices: Vec::new(),
+                backing_devices: meta.map(|m| m.backing_devices.clone()).unwrap_or_default(),
                 capacity_bytes: cap.max(1),
                 unavailable_bytes: 0,
                 weight: 1,

@@ -102,7 +102,7 @@ pub(super) fn valid_domain_id(value: &str) -> bool {
 pub(super) fn validate_backing_devices(devices: &[String]) -> Result<()> {
     if devices.len() > MAX_BACKING_DEVICES {
         return Err(Error::InvalidArgument(
-            "replication backing_devices exceeds bound".into(),
+            "backing_devices exceeds bound".into(),
         ));
     }
     let mut seen = BTreeSet::new();

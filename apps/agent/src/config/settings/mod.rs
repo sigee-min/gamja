@@ -32,6 +32,8 @@ pub struct MicroStoreDiskSettings {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards_override: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backing_devices: Vec<String>,
 }
 
 /// Validated per-disk topology metadata exposed to the agent runtime by stable `disk_id`.
@@ -42,6 +44,7 @@ pub struct DiskTopologyMetadata {
     pub disk_class: Option<String>,
     pub tier_role: Option<TierRole>,
     pub labels: BTreeMap<String, String>,
+    pub backing_devices: Vec<String>,
 }
 
 /// Storage engine tuning parameters for `gamja-agent`.
@@ -175,6 +178,7 @@ impl StorageSettings {
                         disk_class: d.disk_class.clone(),
                         tier_role: d.tier_role,
                         labels: d.labels.clone(),
+                        backing_devices: d.backing_devices.clone(),
                     },
                 )
             })
@@ -192,6 +196,7 @@ impl StorageSettings {
                 disk_class: d.disk_class.clone(),
                 tier_role: d.tier_role,
                 labels: d.labels.clone(),
+                backing_devices: d.backing_devices.clone(),
             })
     }
 

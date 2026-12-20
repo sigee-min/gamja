@@ -1,5 +1,4 @@
-//! Contract tests for physical ILM Cold transitions, marker-only unverified state,
-//! age-only failure without RF1 inference, and all three crash/interruption fault points.
+//! Contract tests for physical ILM Cold transitions and all three fault points.
 
 use super::{AgentIlmRuntime, StorageProfileRegistry, TransitionFaultPoint};
 use crate::catalog::Catalog;
@@ -8,7 +7,7 @@ use contracts::{
     controller::{AgentRecord, DiskInventoryRecord},
     object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
     ops::{IlmAction, IlmPolicy, IlmRule, StorageProfile, StorageProtectionPolicy, StorageTier},
-    replication::{ErasureScheme, ReplicaRole},
+    replication::{ErasureScheme, ReplicaId},
 };
 use model::{ChunkId, DatasetId, ObjectCondition, Result};
 use placement::{
@@ -29,70 +28,55 @@ impl UploadActivity for NoUploads {
 
 #[test]
 fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let cap = 32 << 20;
-    let bt = Arc::new(BlockTransport::new());
+    let (dir, cap, bt) = (
+        tempfile::tempdir()?,
+        32 << 20,
+        Arc::new(BlockTransport::new()),
+    );
     let mut targets = Vec::new();
-    for (idx, (node, rep, media, class, role)) in [
-        ("n1", 1u8, MediaClass::Nvme, "nvme-hot", "hot"),
-        ("n1", 11, MediaClass::Hdd, "hdd-cold", "cold"),
-        ("n2", 2, MediaClass::Nvme, "nvme-hot", "hot"),
-        ("n2", 12, MediaClass::Hdd, "hdd-cold", "cold"),
-        ("n3", 3, MediaClass::Nvme, "nvme-hot", "hot"),
-        ("n3", 13, MediaClass::Hdd, "hdd-cold", "cold"),
-        ("n4", 4, MediaClass::Nvme, "nvme-hot", "hot"),
-        ("n4", 14, MediaClass::Hdd, "hdd-cold", "cold"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let p = dir.path().join(format!("d{idx}.img"));
-        let pool = Pool::create_self_contained_image(&p, cap, Limits::default())?;
-        let store = pool.raw_store();
-        let disk = DiskInventoryRecord {
-            disk_id: format!("{node}-{class}"),
-            replica_id: contracts::replication::ReplicaId([rep; 16]),
-            pool_id: model::hex::encode(&store.id()),
-            media_class: media,
-            disk_class: Some(class.into()),
-            tier_role: Some(role.into()),
-            labels: [("disk_class".into(), class.into())].into_iter().collect(),
-            backing_devices: vec![format!("dev-{rep}")],
-            capacity_bytes: cap,
-            unavailable_bytes: 0,
-            healthy: true,
-            generation: 1,
-        };
-        bt.register_container(disk.replica_id, store.block_container());
-        let agent = AgentRecord {
-            replica_id: disk.replica_id,
-            pool_id: disk.pool_id.clone(),
-            node_id: node.into(),
-            rack: "r1".into(),
-            rpc_addr: "127.0.0.1:7000".into(),
-            metrics_addr: None,
-            role: ReplicaRole::Primary,
-            node_state: contracts::agent::NodeState::Active,
-            last_heartbeat_ms: 1,
-            last_status: None,
-            zone: None,
-            media_class: None,
-            tier_role: None,
-            labels: Default::default(),
-            primary_affinity: None,
-            disks: vec![disk],
-        };
-        targets.extend(replica_targets_from_agent(
-            &agent,
-            AgentTargetOptions::default(),
-        )?);
+    for n in 1u8..=4 {
+        for (r, m, c, role) in [
+            (n, MediaClass::Nvme, "nvme-hot", "hot"),
+            (n + 10, MediaClass::Hdd, "hdd-cold", "cold"),
+        ] {
+            let store = Pool::create_self_contained_image(
+                dir.path().join(format!("d{r}.img")),
+                cap,
+                Limits::default(),
+            )?
+            .raw_store();
+            let disk = DiskInventoryRecord {
+                disk_id: format!("n{n}-{c}"),
+                replica_id: ReplicaId([r; 16]),
+                pool_id: model::hex::encode(&store.id()),
+                media_class: m,
+                disk_class: Some(c.into()),
+                tier_role: Some(role.into()),
+                labels: [("disk_class".into(), c.into())].into_iter().collect(),
+                backing_devices: vec![format!("dev-{r}")],
+                capacity_bytes: cap,
+                unavailable_bytes: 0,
+                healthy: true,
+                generation: 1,
+            };
+            bt.register_container(disk.replica_id, store.block_container());
+            let agent = serde_json::from_value::<AgentRecord>(serde_json::json!({
+                "replica_id": disk.replica_id, "pool_id": disk.pool_id, "node_id": format!("n{n}"), "rack": "r1",
+                "rpc_addr": "127.0.0.1:7000", "role": "primary", "node_state": "active", "last_heartbeat_ms": 1, "labels": {},
+                "disks": [disk],
+            }))
+            .unwrap();
+            targets.extend(replica_targets_from_agent(
+                &agent,
+                AgentTargetOptions::default(),
+            )?);
+        }
     }
     assign_unique_target_pools(&mut targets)?;
     let fabric = Arc::new(SlabFabric::new(
         SlabConfig::new(targets),
-        Arc::clone(&bt) as Arc<dyn ShardTransport>,
+        bt as Arc<dyn ShardTransport>,
     )?);
-
     let agent_img = dir.path().join("agent.img");
     drop(Pool::create_self_contained_image(
         &agent_img,
@@ -125,18 +109,19 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
         None,
         Arc::new(NoUploads),
     )?;
-    let bucket = cat.create(Create {
-        kind: ContainerKind::Bucket,
-        name: "ilm-b".into(),
-        read_only: false,
-        uid: None,
-        gid: None,
-        mode: None,
-        creation_token: None,
-    })?;
-    let ds = DatasetId(bucket.dataset);
+    let ds = DatasetId(
+        cat.create(Create {
+            kind: ContainerKind::Bucket,
+            name: "ilm-b".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })?
+        .dataset,
+    );
     let obj_svc = router.primary_shard().user_objects();
-
     let payload = vec![0xA5u8; 96 * 1024];
     let want_sum = model::hex::encode(&ChunkId::from_bytes(&payload).0);
     let legacy_meta = object_meta::encode(&ObjectMeta {
@@ -162,24 +147,25 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
         )?
         .info()
         .version;
-
-    let ec21 = StorageProfile {
-        profile_id: "cold-ec21".into(),
-        revision: 1,
-        disk_class: "hdd-cold".into(),
-        required_tags: Default::default(),
-        strict_tier: true,
-        tier_role: StorageTier::Cold,
-        protection: StorageProtectionPolicy::Erasure {
-            scheme: ErasureScheme::RS_2_1,
-            write_quorum: 3,
-        },
-        rf1_risk_ack: None,
-        min_distinct_nodes: None,
-        updated_at_ms: 0,
-    };
     let reg = Arc::new(StorageProfileRegistry::new());
-    reg.replace(&[ec21], &[])?;
+    reg.replace(
+        &[StorageProfile {
+            profile_id: "cold-ec21".into(),
+            revision: 1,
+            disk_class: "hdd-cold".into(),
+            required_tags: Default::default(),
+            strict_tier: true,
+            tier_role: StorageTier::Cold,
+            protection: StorageProtectionPolicy::Erasure {
+                scheme: ErasureScheme::RS_2_1,
+                write_quorum: 3,
+            },
+            rf1_risk_ack: None,
+            min_distinct_nodes: None,
+            updated_at_ms: 0,
+        }],
+        &[],
+    )?;
     let ilm = AgentIlmRuntime::new(
         Arc::clone(&router),
         owner.runtime().clone(),
@@ -188,93 +174,61 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
         64,
     )
     .with_storage_profiles(reg, fabric);
-    // Unverified historical marker alone must NOT suppress real relocation.
     ilm.write_cold_marker(ds, "a.bin", v1, 1_700_000_000_000)?;
     assert!(ilm.is_marked_cold(ds, "a.bin", v1)?);
-
-    let now_ms = 1_700_000_000_000 + 3 * 86_400_000;
-    // Age-only Cold rule without explicit destination fails visibly (never infers RF1).
-    ilm.sync_policies(&[IlmPolicy {
-        policy_id: "age-only".into(),
-        dataset: "ilm-b".into(),
-        rules: vec![IlmRule {
-            id: "r1".into(),
-            prefix: "".into(),
-            action: IlmAction::TransitionCold {
-                after_days: 1,
-                target_profile_id: None,
-                target_profile_revision: None,
-            },
-            enabled: true,
-        }],
-        updated_at_ms: 0,
-    }])?;
-    let r_fail = ilm.tick_at(now_ms, None)?;
-    assert_eq!(
-        (r_fail.transitioned_objects, r_fail.failed_transitions),
-        (0, 1)
+    let (now_ms, mk_pol) = (
+        1_700_000_000_000 + 3 * 86_400_000,
+        |pid: Option<&str>, rev| IlmPolicy {
+            policy_id: "p".into(),
+            dataset: "ilm-b".into(),
+            updated_at_ms: 0,
+            rules: vec![IlmRule {
+                id: "r1".into(),
+                prefix: "".into(),
+                enabled: true,
+                action: IlmAction::TransitionCold {
+                    after_days: 1,
+                    target_profile_id: pid.map(Into::into),
+                    target_profile_revision: rev,
+                },
+            }],
+        },
     );
-
-    // Explicit destination overrides default & relocates despite historical marker.
-    ilm.sync_policies(&[IlmPolicy {
-        policy_id: "to-ec21".into(),
-        dataset: "ilm-b".into(),
-        rules: vec![IlmRule {
-            id: "r1".into(),
-            prefix: "".into(),
-            action: IlmAction::TransitionCold {
-                after_days: 1,
-                target_profile_id: Some("cold-ec21".into()),
-                target_profile_revision: Some(1),
-            },
-            enabled: true,
-        }],
-        updated_at_ms: 0,
-    }])?;
+    // Age-only Cold fails visibly without inferring RF1; explicit EC 2+1 fails closed at DuringCopy/AfterVerification.
+    ilm.sync_policies(&[mk_pol(None, None)])?;
+    let rf = ilm.tick_at(now_ms, None)?;
+    assert_eq!((rf.transitioned_objects, rf.failed_transitions), (0, 1));
+    ilm.sync_policies(&[mk_pol(Some("cold-ec21"), Some(1))])?;
     for fault in [
         TransitionFaultPoint::DuringCopy,
         TransitionFaultPoint::AfterVerification,
     ] {
         ilm.inject_next_transition_fault(fault);
         let r = ilm.tick_at(now_ms, None)?;
-        assert_eq!((r.transitioned_objects, r.failed_transitions), (0, 1));
-        assert_eq!(obj_svc.head_object(ds, "a.bin")?.version, v1);
+        assert!(
+            (r.transitioned_objects, r.failed_transitions) == (0, 1)
+                && obj_svc.head_object(ds, "a.bin")?.version == v1
+        );
     }
-
     ilm.inject_next_transition_fault(TransitionFaultPoint::AfterPublicationBeforeCleanup);
-    let r3 = ilm.tick_at(now_ms, None)?;
-    assert_eq!(r3.transitioned_objects, 1);
-    let meta = object_meta::decode_object(&obj_svc.head_object(ds, "a.bin")?)?;
-    let sp = meta
+    assert_eq!(ilm.tick_at(now_ms, None)?.transitioned_objects, 1);
+    let v2 = obj_svc.head_object(ds, "a.bin")?;
+    let sp = object_meta::decode_object(&v2)?
         .storage_profile
         .expect("physical storage_profile recorded");
-    assert_eq!(
+    assert!(
         (
             sp.profile_id.as_str(),
             sp.profile_revision,
             sp.tier_role.as_str()
-        ),
-        ("cold-ec21", 1, "cold")
+        ) == ("cold-ec21", 1, "cold")
+            && sp.verified_checksum.as_deref() == Some(want_sum.as_str())
+            && sp.shard_nodes.iter().collect::<BTreeSet<_>>().len() == 3
+            && !sp.slab_ids.is_empty()
     );
-    assert_eq!(sp.verified_checksum.as_deref(), Some(want_sum.as_str()));
-    assert_eq!(sp.shard_nodes.iter().collect::<BTreeSet<_>>().len(), 3);
-    // Readable payload must be served from the Cold profile slab (not a double-written default slab).
-    let mut got_after = Vec::new();
-    let v2_info = obj_svc.head_object(ds, "a.bin")?;
-    obj_svc.get_range(&v2_info, 0, v2_info.size, &mut got_after)?;
-    assert_eq!(got_after, payload);
-    assert_eq!(
-        v2_info.reference,
-        obj_svc.head_object(ds, "a.bin")?.reference
-    );
-    assert!(
-        !sp.slab_ids.is_empty(),
-        "transitioned object must record destination profile slab"
-    );
-
-    // Recovery after publication clears intent without double-counting success.
+    let mut got = Vec::new();
+    obj_svc.get_range(&v2, 0, v2.size, &mut got)?;
     let r4 = ilm.tick_at(now_ms, None)?;
-    assert_eq!(r4.transitioned_objects, 0);
-    assert!(r4.recovered_transitions >= 1);
+    assert!(got == payload && r4.transitioned_objects == 0 && r4.recovered_transitions >= 1);
     Ok(())
 }

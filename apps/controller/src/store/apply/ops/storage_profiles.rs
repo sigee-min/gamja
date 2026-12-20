@@ -95,6 +95,53 @@ pub(in crate::store) fn verify_profile_against_inventory(
             counts.policy_eligible_nodes
         )));
     }
+    let required_disjoint = if matches!(
+        profile.protection,
+        contracts::ops::StorageProtectionPolicy::Adaptive
+    ) && counts.eligible_nodes >= 2
+    {
+        2
+    } else {
+        required_nodes
+    };
+    if required_disjoint >= 2 {
+        let known_targets: Vec<_> = map
+            .targets()
+            .iter()
+            .filter(|t| !t.backing_devices.is_empty())
+            .cloned()
+            .collect();
+        if known_targets.is_empty() {
+            return Err(ApplyRejection::resource_exhausted(format!(
+                "storage profile '{}' (class={}, coding={}) requires {required_disjoint} distinct eligible nodes with explicit non-empty disjoint backing_devices, got 0",
+                profile.profile_id,
+                profile.disk_class,
+                profile.protection.coding_label(),
+            )));
+        }
+        let known_map = if known_targets.len() == map.targets().len() {
+            map
+        } else {
+            ClusterMap::build(1, known_targets, Default::default())
+                .map_err(ApplyRejection::invalid)?
+        };
+        known_map
+            .select_target_indices(
+                model::ChunkId::from_bytes(b"gamja/profile/probe/v1"),
+                required_disjoint,
+                MIN_PROFILE_PROBE_BYTES,
+                &policy,
+                &Default::default(),
+            )
+            .map_err(|_| {
+                ApplyRejection::resource_exhausted(format!(
+                    "storage profile '{}' (class={}, coding={}) requires {required_disjoint} distinct eligible nodes with explicit disjoint backing_devices and >= {MIN_PROFILE_PROBE_BYTES} free bytes",
+                    profile.profile_id,
+                    profile.disk_class,
+                    profile.protection.coding_label(),
+                ))
+            })?;
+    }
     Ok(())
 }
 
