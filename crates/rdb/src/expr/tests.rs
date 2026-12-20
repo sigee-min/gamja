@@ -72,8 +72,17 @@ fn length_and_octet_length_semantics() {
         ("+TRUE", "42804"),
         ("+$2", "42804"),
         ("-$2", "42804"),
-        ("-(CAST('-9223372036854775808' AS int8))", "22P02"),
-        ("abs(CAST('-9223372036854775808' AS int8))", "22P02"),
+        ("-(CAST('-9223372036854775808' AS int8))", "22003"),
+        ("abs(CAST('-9223372036854775808' AS int8))", "22003"),
+        ("9223372036854775807 + 1", "22003"),
+        ("CAST('-9223372036854775808' AS int8) - 1", "22003"),
+        ("9223372036854775807 * 2", "22003"),
+        ("CAST('-9223372036854775808' AS int8) / -1", "22003"),
+        ("-(CAST('-32768' AS int2))", "22003"),
+        ("abs(CAST('-2147483648' AS int4))", "22003"),
+        ("1 / 0", "22012"),
+        ("1 % 0", "22012"),
+        ("CAST('abc' AS int8)", "22P02"),
         ("+CAST('NaN' AS numeric)", "22P02"),
         ("CAST('NaN' AS float8)::bigint", "22003"),
         ("CAST('Infinity' AS float4)::int4", "22003"),
@@ -244,6 +253,11 @@ fn length_and_octet_length_semantics() {
         (
             "CAST('-9223372036854775808' AS float8)::bigint",
             RdbValue::Int8(i64::MIN),
+        ),
+        ("9223372036854775806 + 1", RdbValue::Int8(i64::MAX)),
+        (
+            "CAST('-9223372036854775808' AS int8) % -1",
+            RdbValue::Int8(0),
         ),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();

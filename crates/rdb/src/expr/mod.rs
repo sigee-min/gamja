@@ -19,6 +19,7 @@ use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, R
 pub(crate) use immutable::validate_immutable_expr;
 use jsonb::eval_jsonb_arrow;
 pub use operators::as_bool;
+pub(crate) use operators::integer_overflow;
 use operators::{
     NumericUnaryOp, eval_logic, eval_numeric_unary, eval_row_comparison, eval_scalar_binary,
     eval_unary, undefined_function,

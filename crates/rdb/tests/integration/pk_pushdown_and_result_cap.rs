@@ -1215,6 +1215,28 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             .sqlstate(),
         "22P02"
     );
+
+    for sql in [
+        "CREATE TABLE ov (id INT PRIMARY KEY, v BIGINT)",
+        "INSERT INTO ov VALUES (1, 9223372036854775807), (2, 1), (3, -1)",
+    ] {
+        e.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+    for (sql, want) in [
+        ("SELECT 9223372036854775807 + 1", Err("22003")),
+        ("SELECT SUM(v) FROM ov WHERE id <= 2", Err("22003")),
+        ("SELECT SUM(v) FROM ov", Ok(I8(i64::MAX))),
+        ("SELECT 9223372036854775806 + 1", Ok(I8(i64::MAX))),
+        ("SELECT 1 / 0", Err("22012")),
+        ("SELECT CAST('abc' AS int8)", Err("22P02")),
+    ] {
+        let got = e
+            .execute_statement(&s, sql, &[])
+            .await
+            .map(|r| r.rows[0].values[0].clone())
+            .map_err(|e| e.sqlstate());
+        assert_eq!(got, want, "{sql}");
+    }
 }
 
 #[tokio::test]
