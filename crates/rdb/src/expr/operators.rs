@@ -76,36 +76,56 @@ pub(super) fn eval_row_comparison(
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum NumericUnaryOp {
+    Pos,
+    Neg,
+    Abs,
+}
+
 pub(super) fn eval_unary(op: UnaryOp, v: RdbValue) -> RdbResult<RdbValue> {
     match op {
         UnaryOp::Not => Ok(as_bool(&v)?.map_or(RdbValue::Null, |b| RdbValue::Bool(!b))),
-        UnaryOp::Pos => Ok(v),
-        UnaryOp::Neg => eval_numeric_unary(v, false),
+        UnaryOp::Pos => eval_numeric_unary(v, NumericUnaryOp::Pos),
+        UnaryOp::Neg => eval_numeric_unary(v, NumericUnaryOp::Neg),
     }
 }
 
-pub(super) fn eval_numeric_unary(v: RdbValue, abs: bool) -> RdbResult<RdbValue> {
+pub(super) fn eval_numeric_unary(v: RdbValue, op: NumericUnaryOp) -> RdbResult<RdbValue> {
     macro_rules! int_unary {
-        ($n:expr, $var:ident) => {{
-            let r = if abs {
-                $n.checked_abs()
-            } else {
-                $n.checked_neg()
-            };
-            r.map(RdbValue::$var).ok_or_else(integer_overflow)
-        }};
+        ($n:expr, $var:ident) => {
+            match op {
+                NumericUnaryOp::Pos => Ok(RdbValue::$var($n)),
+                NumericUnaryOp::Neg => $n
+                    .checked_neg()
+                    .map(RdbValue::$var)
+                    .ok_or_else(integer_overflow),
+                NumericUnaryOp::Abs => $n
+                    .checked_abs()
+                    .map(RdbValue::$var)
+                    .ok_or_else(integer_overflow),
+            }
+        };
     }
     match v {
         RdbValue::Null => Ok(RdbValue::Null),
         RdbValue::Int2(n) => int_unary!(n, Int2),
         RdbValue::Int4(n) => int_unary!(n, Int4),
         RdbValue::Int8(n) => int_unary!(n, Int8),
-        RdbValue::Float4(f) => Ok(RdbValue::Float4(if abs { f.abs() } else { -f })),
-        RdbValue::Float8(f) => Ok(RdbValue::Float8(if abs { f.abs() } else { -f })),
-        _ => Err(RdbError::datatype_mismatch(if abs {
-            "abs requires numeric argument"
-        } else {
-            "cannot negate non-numeric value"
+        RdbValue::Float4(f) => Ok(RdbValue::Float4(match op {
+            NumericUnaryOp::Pos => f,
+            NumericUnaryOp::Neg => -f,
+            NumericUnaryOp::Abs => f.abs(),
+        })),
+        RdbValue::Float8(f) => Ok(RdbValue::Float8(match op {
+            NumericUnaryOp::Pos => f,
+            NumericUnaryOp::Neg => -f,
+            NumericUnaryOp::Abs => f.abs(),
+        })),
+        RdbValue::Numeric(_) if matches!(op, NumericUnaryOp::Pos) => Ok(v),
+        _ => Err(RdbError::datatype_mismatch(match op {
+            NumericUnaryOp::Abs => "abs requires numeric argument",
+            NumericUnaryOp::Pos | NumericUnaryOp::Neg => "cannot negate non-numeric value",
         })),
     }
 }
