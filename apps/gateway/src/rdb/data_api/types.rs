@@ -14,19 +14,40 @@ use contracts::rdb::{
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::collections::HashSet;
 
+fn checked_finite_f64(value: f64) -> Result<f64, DataApiError> {
+    if value.is_finite() {
+        return Ok(value);
+    }
+    let label = if value.is_nan() {
+        "NaN"
+    } else if value.is_sign_positive() {
+        "Infinity"
+    } else {
+        "-Infinity"
+    };
+    Err(DataApiError::unrepresentable_result(format!(
+        "non-finite float '{label}'"
+    )))
+}
+
+fn required_pg_text(val: &RdbValue, ctx: &str) -> Result<String, DataApiError> {
+    val.to_pg_text()
+        .ok_or_else(|| DataApiError::unrepresentable_result(ctx))
+}
+
 /// Convert an [`RdbValue`] into an official AWS `RDSDataService` [`AwsField`].
-pub fn field_from_rdb(val: &RdbValue) -> AwsField {
+pub fn field_from_rdb(val: &RdbValue) -> Result<AwsField, DataApiError> {
     match val {
-        RdbValue::Null => AwsField::Null,
-        RdbValue::Bool(b) => AwsField::Bool(*b),
-        RdbValue::Int2(v) => AwsField::Long(i64::from(*v)),
-        RdbValue::Int4(v) => AwsField::Long(i64::from(*v)),
-        RdbValue::Int8(v) => AwsField::Long(*v),
-        RdbValue::Float4(v) => AwsField::Double(f64::from(*v)),
-        RdbValue::Float8(v) => AwsField::Double(*v),
-        RdbValue::Bytea(b) => AwsField::Blob(b.clone()),
-        RdbValue::Array(elems) => AwsField::Array(array_from_rdb(elems)),
-        other => AwsField::String(other.to_pg_text().unwrap_or_default()),
+        RdbValue::Null => Ok(AwsField::Null),
+        RdbValue::Bool(b) => Ok(AwsField::Bool(*b)),
+        RdbValue::Int2(v) => Ok(AwsField::Long(i64::from(*v))),
+        RdbValue::Int4(v) => Ok(AwsField::Long(i64::from(*v))),
+        RdbValue::Int8(v) => Ok(AwsField::Long(*v)),
+        RdbValue::Float4(v) => checked_finite_f64(f64::from(*v)).map(AwsField::Double),
+        RdbValue::Float8(v) => checked_finite_f64(*v).map(AwsField::Double),
+        RdbValue::Bytea(b) => Ok(AwsField::Blob(b.clone())),
+        RdbValue::Array(elems) => array_from_rdb(elems).map(AwsField::Array),
+        other => required_pg_text(other, "NULL value").map(AwsField::String),
     }
 }
 
@@ -51,7 +72,7 @@ pub fn field_to_rdb(field: &AwsField, type_hint: Option<&str>) -> Result<RdbValu
     }
 }
 
-fn array_from_rdb(elems: &[RdbValue]) -> AwsArrayValue {
+fn array_from_rdb(elems: &[RdbValue]) -> Result<AwsArrayValue, DataApiError> {
     if !elems.is_empty() {
         if let Some(v) = elems
             .iter()
@@ -61,7 +82,7 @@ fn array_from_rdb(elems: &[RdbValue]) -> AwsArrayValue {
             })
             .collect()
         {
-            return AwsArrayValue::BooleanValues(v);
+            return Ok(AwsArrayValue::BooleanValues(v));
         }
         if let Some(v) = elems
             .iter()
@@ -73,36 +94,46 @@ fn array_from_rdb(elems: &[RdbValue]) -> AwsArrayValue {
             })
             .collect()
         {
-            return AwsArrayValue::LongValues(v);
+            return Ok(AwsArrayValue::LongValues(v));
         }
-        if let Some(v) = elems
+        if elems
             .iter()
-            .map(|e| match e {
-                RdbValue::Float4(v) => Some(f64::from(*v)),
-                RdbValue::Float8(v) => Some(*v),
-                _ => None,
-            })
-            .collect()
+            .all(|e| matches!(e, RdbValue::Float4(_) | RdbValue::Float8(_)))
         {
-            return AwsArrayValue::DoubleValues(v);
+            return elems
+                .iter()
+                .filter_map(|e| match e {
+                    RdbValue::Float4(v) => Some(checked_finite_f64(f64::from(*v))),
+                    RdbValue::Float8(v) => Some(checked_finite_f64(*v)),
+                    _ => None,
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(AwsArrayValue::DoubleValues);
         }
-        if let Some(v) = elems
-            .iter()
-            .map(|e| match e {
-                RdbValue::Array(inner) => Some(array_from_rdb(inner)),
-                _ => None,
-            })
-            .collect()
-        {
-            return AwsArrayValue::ArrayValues(v);
+        if elems.iter().all(|e| matches!(e, RdbValue::Array(_))) {
+            return elems
+                .iter()
+                .filter_map(|e| match e {
+                    RdbValue::Array(inner) => Some(array_from_rdb(inner)),
+                    _ => None,
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(AwsArrayValue::ArrayValues);
         }
     }
-    AwsArrayValue::StringValues(
-        elems
-            .iter()
-            .map(|e| e.to_pg_text().unwrap_or_default())
-            .collect(),
-    )
+    elems
+        .iter()
+        .map(|e| match e {
+            RdbValue::Float4(v) => checked_finite_f64(f64::from(*v)).map(|_| v.to_string()),
+            RdbValue::Float8(v) => checked_finite_f64(*v).map(|_| v.to_string()),
+            RdbValue::Array(inner) => {
+                array_from_rdb(inner)?;
+                required_pg_text(e, "NULL element in typed array")
+            }
+            other => required_pg_text(other, "NULL element in typed array"),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(AwsArrayValue::StringValues)
 }
 
 fn array_to_rdb(arr: &AwsArrayValue) -> Vec<RdbValue> {
@@ -194,6 +225,13 @@ pub(super) fn serialize_json_records(
         .map_err(|e| DataApiError::bad_request(format!("failed to serialize JSON records: {e}")))
 }
 
+fn finite_json_number(value: f64) -> Result<JsonValue, DataApiError> {
+    let finite = checked_finite_f64(value)?;
+    serde_json::Number::from_f64(finite)
+        .map(JsonValue::Number)
+        .ok_or_else(|| DataApiError::unrepresentable_result("non-finite float"))
+}
+
 fn rdb_value_to_json(val: &RdbValue) -> Result<JsonValue, DataApiError> {
     match val {
         RdbValue::Null => Ok(JsonValue::Null),
@@ -201,8 +239,8 @@ fn rdb_value_to_json(val: &RdbValue) -> Result<JsonValue, DataApiError> {
         RdbValue::Int2(v) => Ok(JsonValue::from(*v)),
         RdbValue::Int4(v) => Ok(JsonValue::from(*v)),
         RdbValue::Int8(v) => Ok(JsonValue::from(*v)),
-        RdbValue::Float4(v) => Ok(JsonValue::from(*v)),
-        RdbValue::Float8(v) => Ok(JsonValue::from(*v)),
+        RdbValue::Float4(v) => finite_json_number(f64::from(*v)),
+        RdbValue::Float8(v) => finite_json_number(*v),
         RdbValue::Bytea(b) => Ok(JsonValue::String(B64.encode(b))),
         RdbValue::Jsonb(s) => {
             let valid = validate_jsonb(s).map_err(DataApiError::from_rdb_error)?;
@@ -214,6 +252,6 @@ fn rdb_value_to_json(val: &RdbValue) -> Result<JsonValue, DataApiError> {
             .map(rdb_value_to_json)
             .collect::<Result<Vec<_>, _>>()
             .map(JsonValue::Array),
-        other => Ok(JsonValue::String(other.to_pg_text().unwrap_or_default())),
+        other => required_pg_text(other, "NULL value").map(JsonValue::String),
     }
 }

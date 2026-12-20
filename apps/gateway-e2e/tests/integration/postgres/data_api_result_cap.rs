@@ -146,6 +146,85 @@ async fn data_api_json_rejects_duplicate_labels() {
     let c: Value = serde_json::from_slice(&cb).unwrap();
     let tr = rh.contains(&(headers::RDB_RESULT_TRUNCATED.into(), "true".into()));
     assert!(st == 200 && tr && cb.len() < raw.len() && c["records"].as_array().unwrap().len() == 2);
+    let bad = |st: u16, rh: &[(String, String)], b: &[u8], msg: &str| {
+        let s = String::from_utf8_lossy(b);
+        let et = ("x-amzn-errortype".into(), "BadRequestException".into());
+        let ok_err = st == 400 && rh.contains(&et) && s.contains(msg);
+        let no_ok = !s.contains("records") && !s.contains("Records") && !s.contains("Fields");
+        let no_tr = !rh.iter().any(|(k, _)| k == headers::RDB_RESULT_TRUNCATED);
+        assert!(
+            ok_err && no_ok && !s.contains("updateResults") && no_tr,
+            "{s}"
+        );
+    };
+    for sql in [
+        "SELECT 'NaN'::float4",
+        "SELECT 'Infinity'::float4",
+        "SELECT '-Infinity'::float4",
+        "SELECT 'NaN'::float8",
+        "SELECT 'Infinity'::float8",
+        "SELECT '-Infinity'::float8",
+        "SELECT ARRAY[ARRAY[1.0::float8, 'NaN'::float8]]",
+        "SELECT ARRAY[ARRAY['Infinity'::float4]]",
+    ] {
+        for jm in [false, true] {
+            let (st, rh, b) = call(sql, jm, &[]).await;
+            bad(st, &rh, &b, "non-finite float");
+        }
+    }
+    for (sql, tw, jw) in [
+        ("SELECT ARRAY[NULL, ''] AS a", None, r#"[{"a":[null,""]}]"#),
+        (
+            "SELECT ARRAY['', ''] AS a",
+            Some(r#"[[{"arrayValue":{"stringValues":["",""]}}]]"#),
+            r#"[{"a":["",""]}]"#,
+        ),
+        (
+            "SELECT ARRAY[ARRAY[NULL, '']] AS a",
+            None,
+            r#"[{"a":[[null,""]]}]"#,
+        ),
+        (
+            "SELECT NULL::float8 AS n, 1.5::float4 AS f4, -0.0::float8 AS z, 'ok' AS s",
+            Some(
+                r#"[[{"isNull":true},{"doubleValue":1.5},{"doubleValue":-0.0},{"stringValue":"ok"}]]"#,
+            ),
+            r#"[{"f4":1.5,"n":null,"s":"ok","z":-0.0}]"#,
+        ),
+    ] {
+        let (st, rh, raw) = call(sql, false, &[]).await;
+        match tw {
+            Some(want) => {
+                let rs = String::from_utf8_lossy(&raw);
+                let rec = serde_json::to_string(
+                    &serde_json::from_slice::<Value>(&raw).unwrap()["records"],
+                )
+                .unwrap();
+                assert!(
+                    st == 200 && rec == want && (!sql.contains("-0.0") || rs.contains("-0.0")),
+                    "{rs}"
+                );
+            }
+            None => bad(st, &rh, &raw, "NULL element"),
+        }
+        let (st, _, fj) = call(sql, true, &[]).await;
+        let fstr = serde_json::from_slice::<Value>(&fj).unwrap()["formattedRecords"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!((st, fstr.as_str()), (200, jw), "{sql}");
+    }
+    let breq = json!({"resourceArn": execute_body("")["resourceArn"], "secretArn": SECRET, "database": "postgres", "sql": "INSERT INTO t VALUES (:id, 'x') RETURNING 'NaN'::float8", "parameterSets": [[{"name": "id", "value": {"longValue": 4}}]]});
+    let (st, rh, bb) = super::common::live_data_request(
+        &stack,
+        addr,
+        "/BatchExecute",
+        &breq,
+        (&ak, &sk, None),
+        &[],
+    )
+    .await;
+    bad(st, &rh, &bb, "non-finite float");
     stack.shutdown().await;
 }
 
