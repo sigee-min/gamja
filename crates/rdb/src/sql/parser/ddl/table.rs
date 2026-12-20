@@ -5,7 +5,7 @@ use crate::{
     catalog::{ColumnDef, TableConstraint},
     sql::{ast::Statement, token::Token},
 };
-use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
+use contracts::rdb::{RdbColumnType, RdbError, RdbErrorCode, RdbResult};
 
 enum ColumnGenerator {
     Serial,
@@ -138,7 +138,17 @@ impl Parser<'_> {
 
         let (is_serial, is_identity, default_sql) = match generator {
             Some(ColumnGenerator::Serial) => (true, false, None),
-            Some(ColumnGenerator::Identity) => (false, true, None),
+            Some(ColumnGenerator::Identity) => {
+                if !matches!(
+                    col_type,
+                    RdbColumnType::Int2 | RdbColumnType::Int4 | RdbColumnType::Int8
+                ) {
+                    return Err(RdbError::datatype_mismatch(
+                        "identity column type must be smallint, integer, or bigint",
+                    ));
+                }
+                (false, true, None)
+            }
             Some(ColumnGenerator::Default(sql)) => (false, false, Some(sql)),
             None => (false, false, None),
         };
