@@ -822,6 +822,18 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
             vec![RdbValue::Float8(1.5)],
         ),
         (
+            "SELECT 'Infinity'::float8 + 1::float8, '-Infinity'::float8 * 2::float8, 'NaN'::float8 + 1::float8, 1::float8 / 'Infinity'::float8",
+            [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0]
+                .map(RdbValue::Float8)
+                .to_vec(),
+        ),
+        (
+            "SELECT 1::float8 - 1::float8, 1::float8 + (-1)::float8, 0::float8 * '1e-300'::float8, 0::float8 / '1e50'::float8, '-0.0'::float8 * 1::float8, '1e-308'::float8 / 10::float8, 4::float8 % 2::float8, '5.5'::float8 % 2::float8",
+            [0.0, 0.0, 0.0, 0.0, -0.0, 1e-308 / 10.0, 0.0, 1.5]
+                .map(RdbValue::Float8)
+                .to_vec(),
+        ),
+        (
             "SELECT SUM(v), AVG(v) FROM np WHERE grp = 'b'",
             vec![n("1"), n(half)],
         ),
@@ -852,6 +864,14 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
         ("SELECT '1'::numeric % '0.0'::numeric", "22012"),
         ("SELECT '1e1000000'::numeric + '1'::numeric", "22003"),
         ("SELECT '1e-20000'::numeric + '0'::numeric", "22003"),
+        ("SELECT '1e308'::float8 * '10'::float8", "22003"),
+        ("SELECT '1e-300'::float8 * '1e-50'::float8", "22003"),
+        ("SELECT '1e-300'::float8 / '1e50'::float8", "22003"),
+        ("SELECT '1e308'::float8 + '1e308'::float8", "22003"),
+        ("SELECT '-1e308'::float8 - '1e308'::float8", "22003"),
+        ("SELECT '1e308'::float8 / '0.1'::float8", "22003"),
+        ("SELECT '1e308'::float8 / 0::float8", "22012"),
+        ("SELECT 1::float8 % 0::float8", "22012"),
     ] {
         assert_eq!(h.err(&s, sql).await.sqlstate(), code, "{sql}");
     }

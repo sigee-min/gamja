@@ -3,7 +3,7 @@
 use super::cast::{compare_values, invalid_numeric, parse_decimal, to_f64, to_i64, to_vector};
 use super::decimal::{division_by_zero, eval_decimal_binary};
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
-use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue};
+use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue, check_float_range};
 use std::cmp::Ordering;
 
 pub fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
@@ -213,14 +213,26 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
     if b == 0.0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
         return Err(division_by_zero());
     }
-    Ok(RdbValue::Float8(match op {
+    let out = match op {
         BinaryOp::Add => a + b,
         BinaryOp::Sub => a - b,
         BinaryOp::Mul => a * b,
         BinaryOp::Div => a / b,
         BinaryOp::Mod => a % b,
         _ => unreachable!(),
-    }))
+    };
+    if !matches!(op, BinaryOp::Mod) {
+        let underflow = matches!(op, BinaryOp::Mul | BinaryOp::Div);
+        let finite_in = a.is_finite() && b.is_finite() && (!underflow || (a != 0.0 && b != 0.0));
+        check_float_range(
+            "double precision",
+            finite_in,
+            out.is_finite(),
+            out == 0.0,
+            underflow,
+        )?;
+    }
+    Ok(RdbValue::Float8(out))
 }
 
 pub(crate) fn integer_overflow() -> RdbError {
