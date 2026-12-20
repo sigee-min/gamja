@@ -304,14 +304,14 @@ impl RdbEngine {
                 None => Ok(ControlFlow::Continue(())),
             }
         };
-        let accept_indexed_pk =
-            |acc: &mut RowAccumulator<'_, O>, seen_pks: &mut BTreeSet<Vec<u8>>, pk_bytes: &[u8]| {
-                spec.session.check_timeout()?;
-                if !seen_pks.insert(pk_bytes.to_vec()) {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                visit_pk(acc, pk_bytes)
-            };
+        let mut seen_pks = BTreeSet::new();
+        let mut accept_indexed_pk = |acc: &mut RowAccumulator<'_, O>, pk_bytes: &[u8]| {
+            spec.session.check_timeout()?;
+            if !seen_pks.insert(pk_bytes.to_vec()) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            visit_pk(acc, pk_bytes)
+        };
 
         match plan {
             RdbAccessPlan::PkPoint { encoded_pk } => {
@@ -322,61 +322,21 @@ impl RdbEngine {
                 start_inclusive,
                 end_key,
                 end_inclusive,
-            } => {
-                let pfx = table_row_prefix(spec.root_db_id, spec.tbl.table_oid);
-                self.visit_range_in_tx(
-                    &target,
-                    &pfx,
-                    RangeScanSpec {
-                        branch_name: spec.db.branch_id.as_deref(),
-                        as_of: spec.as_of,
-                        start_key,
-                        start_inclusive: *start_inclusive,
-                        end_key: end_key.as_deref(),
-                        end_inclusive: *end_inclusive,
-                        page_size,
-                    },
-                    |k, v| acc.accept_raw(k, v, self.slab.as_ref()),
-                )?;
             }
-            RdbAccessPlan::BTreeIndexPoint {
-                index_oid,
-                unique,
-                encoded_prefix,
-            } => {
-                if *unique {
-                    let ik = index_entry_key(
-                        spec.root_db_id,
-                        spec.tbl.table_oid,
-                        *index_oid,
-                        encoded_prefix,
-                        None,
-                    );
-                    if let Some(pk_bytes) =
-                        self.read_kv_in_tx(spec.tx_id, spec.db, spec.root_db_id, &ik, spec.as_of)?
-                    {
-                        let _ = visit_pk(&mut acc, &pk_bytes)?;
-                    }
-                } else {
-                    let mut pfx = index_prefix(spec.root_db_id, spec.tbl.table_oid, *index_oid);
-                    pfx.extend_from_slice(encoded_prefix);
-                    pfx.push(0x00);
-                    let mut seen_pks = BTreeSet::new();
-                    self.visit_prefix_in_tx(&target, &pfx, page_size, |_ik, pk_bytes| {
-                        accept_indexed_pk(&mut acc, &mut seen_pks, pk_bytes)
-                    })?;
-                }
-            }
-            RdbAccessPlan::BTreeIndexRange {
-                index_oid,
+            | RdbAccessPlan::BTreeIndexRange {
                 start_key,
                 start_inclusive,
                 end_key,
                 end_inclusive,
                 ..
             } => {
-                let pfx = index_prefix(spec.root_db_id, spec.tbl.table_oid, *index_oid);
-                let mut seen_pks = BTreeSet::new();
+                let (pfx, is_index) = match plan {
+                    RdbAccessPlan::BTreeIndexRange { index_oid, .. } => (
+                        index_prefix(spec.root_db_id, spec.tbl.table_oid, *index_oid),
+                        true,
+                    ),
+                    _ => (table_row_prefix(spec.root_db_id, spec.tbl.table_oid), false),
+                };
                 self.visit_range_in_tx(
                     &target,
                     &pfx,
@@ -389,8 +349,44 @@ impl RdbEngine {
                         end_inclusive: *end_inclusive,
                         page_size,
                     },
-                    |_ik, pk_bytes| accept_indexed_pk(&mut acc, &mut seen_pks, pk_bytes),
+                    |k, v| {
+                        if is_index {
+                            accept_indexed_pk(&mut acc, v)
+                        } else {
+                            acc.accept_raw(k, v, self.slab.as_ref())
+                        }
+                    },
                 )?;
+            }
+            RdbAccessPlan::BTreeIndexPoint {
+                index_oid,
+                unique: true,
+                encoded_prefix,
+            } => {
+                let ik = index_entry_key(
+                    spec.root_db_id,
+                    spec.tbl.table_oid,
+                    *index_oid,
+                    encoded_prefix,
+                    None,
+                );
+                if let Some(pk_bytes) =
+                    self.read_kv_in_tx(spec.tx_id, spec.db, spec.root_db_id, &ik, spec.as_of)?
+                {
+                    let _ = visit_pk(&mut acc, &pk_bytes)?;
+                }
+            }
+            RdbAccessPlan::BTreeIndexPoint {
+                index_oid,
+                unique: false,
+                encoded_prefix,
+            } => {
+                let mut pfx = index_prefix(spec.root_db_id, spec.tbl.table_oid, *index_oid);
+                pfx.extend_from_slice(encoded_prefix);
+                pfx.push(0x00);
+                self.visit_prefix_in_tx(&target, &pfx, page_size, |_ik, pk_bytes| {
+                    accept_indexed_pk(&mut acc, pk_bytes)
+                })?;
             }
             RdbAccessPlan::VectorTopK {
                 index_oid,
