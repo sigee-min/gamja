@@ -147,6 +147,61 @@ async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
     h.exec(&s, "DELETE FROM tree").await;
     assert_eq!(h.exec(&s, "SELECT id FROM tree").await.rows.len(), 0);
 
+    // Self-referencing INSERT validates against final surviving statement rows.
+    h.exec(&s, "ALTER TABLE tree ADD COLUMN u INT").await;
+    h.exec(&s, "CREATE UNIQUE INDEX idx_tree_u ON tree (u)")
+        .await;
+    h.exec(&s, "INSERT INTO tree (id, parent_id, u) VALUES (1, 1, 10)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO tree (id, parent_id, u) VALUES (2, 3, 20), (3, NULL, 30)",
+    )
+    .await;
+    for bad in [
+        "INSERT INTO tree (id, parent_id, u) VALUES (4, 5, 40), (5, 999, 50) RETURNING id",
+        "INSERT INTO tree (id, parent_id, u) VALUES (6, 7, 60), (7, NULL, 10) ON CONFLICT (u) DO NOTHING RETURNING id",
+    ] {
+        h.assert_err_state(&s, bad, RdbErrorCode::ForeignKeyViolation, "23503")
+            .await;
+    }
+    assert!(
+        h.rows(&s, "SELECT id FROM tree WHERE u IN (40, 60)")
+            .await
+            .is_empty()
+    );
+    let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(
+        &txs,
+        "INSERT INTO tree (id, parent_id, u) VALUES (8, 9, 80), (9, 8, 90)",
+    )
+    .await;
+    h.assert_err_state(
+        &txs,
+        "INSERT INTO tree (id, parent_id, u) VALUES (10, 11, 100), (11, NULL, 20) ON CONFLICT (u) DO NOTHING",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+    h.exec(
+        &txs,
+        "INSERT INTO tree (id, parent_id, u) VALUES (12, 8, 120)",
+    )
+    .await;
+    h.engine.commit_tx(&txs, tx_id).await.unwrap();
+    assert_eq!(
+        h.rows(&s, "SELECT id, parent_id FROM tree ORDER BY id")
+            .await,
+        vec![
+            vec![I4(1), I4(1)],
+            vec![I4(2), I4(3)],
+            vec![I4(3), Null],
+            vec![I4(8), I4(9)],
+            vec![I4(9), I4(8)],
+            vec![I4(12), I4(8)],
+        ]
+    );
+
     // 4. Same-transaction child-first deletion succeeds.
     let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
     h.exec(&txs, "DELETE FROM c WHERE id = 12").await;
