@@ -1036,6 +1036,76 @@ async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
         }
     }
 
+    // SQL truth tests (IS [NOT] TRUE/FALSE) return non-null booleans and evaluate input once.
+    use rdb::sql::ast::{Expr, UnaryOp};
+    for q in [
+        "CREATE TABLE truth_flags (id INT PRIMARY KEY, flag BOOL)",
+        "INSERT INTO truth_flags VALUES (1, TRUE), (2, FALSE), (3, NULL)",
+    ] {
+        h.exec(&s, q).await;
+    }
+    for (op, is_false, neg, tv, fv, nv, ids) in [
+        ("IS TRUE", false, false, true, false, false, &[1][..]),
+        ("IS FALSE", true, false, false, true, false, &[2][..]),
+        ("IS NOT TRUE", false, true, false, true, true, &[2, 3][..]),
+        ("IS NOT FALSE", true, true, true, false, true, &[1, 3][..]),
+    ] {
+        let q = format!("SELECT TRUE {op}, FALSE {op}, NULL {op}");
+        assert_eq!(h.rows(&s, &q).await, vec![vec![b(tv), b(fv), b(nv)]], "{q}");
+        let q = format!("SELECT id, flag {op} FROM truth_flags ORDER BY id");
+        let want = vec![vec![I4(1), b(tv)], vec![I4(2), b(fv)], vec![I4(3), b(nv)]];
+        assert_eq!(h.rows(&s, &q).await, want, "{q}");
+        let q = format!("SELECT id FROM truth_flags WHERE flag {op} ORDER BY id");
+        let want: Vec<_> = ids.iter().map(|&i| vec![I4(i)]).collect();
+        assert_eq!(h.rows(&s, &q).await, want, "{q}");
+        let p = row_values(h.exec_p(&s, &format!("SELECT $1 {op}"), &[Null]).await);
+        assert_eq!(p, vec![vec![b(nv)]], "param: {op}");
+        assert_eq!(
+            h.err(&s, &format!("SELECT 1 {op}")).await.code,
+            RdbErrorCode::DatatypeMismatch,
+            "{op}"
+        );
+        let expr = rdb::sql::parse_expr_str(&format!("flag {op}")).unwrap();
+        let Expr::Case {
+            operand: None,
+            when_then,
+            else_expr: Some(el),
+        } = expr
+        else {
+            panic!("expected searched CASE for {op}: {expr:?}");
+        };
+        let inner = match (is_false, when_then.as_slice()) {
+            (
+                true,
+                [
+                    (
+                        Expr::Unary {
+                            op: UnaryOp::Not,
+                            expr,
+                        },
+                        tv_e,
+                    ),
+                ],
+            ) => (expr.as_ref(), tv_e),
+            (false, [(e, tv_e)]) => (e, tv_e),
+            _ => panic!("unexpected CASE for {op}: {when_then:?}"),
+        };
+        assert!(
+            matches!(inner.0, Expr::Column { name, .. } if name == "flag"),
+            "{op}"
+        );
+        assert!(matches!(inner.1, Expr::Literal(v) if *v == b(!neg)), "{op}");
+        assert!(
+            matches!(el.as_ref(), Expr::Literal(v) if *v == b(neg)),
+            "{op}"
+        );
+    }
+    let ctrl = "SELECT NULL IS NULL, NULL IS NOT NULL, NULL = TRUE, NULL <> TRUE";
+    assert_eq!(
+        h.rows(&s, ctrl).await,
+        vec![vec![b(true), b(false), Null, Null]]
+    );
+
     // All-NULL global input preserves SQL 3-valued BETWEEN/IN semantics.
     h.exec(&s, "DELETE FROM orders").await;
     h.exec(

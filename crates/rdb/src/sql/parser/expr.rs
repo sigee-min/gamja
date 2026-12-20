@@ -63,27 +63,26 @@ impl Parser<'_> {
                     };
                     continue;
                 }
-                if self.consume_kw("TRUE") {
-                    left = Expr::Binary {
-                        left: Box::new(left),
-                        op: if negated {
-                            BinaryOp::NotEq
-                        } else {
-                            BinaryOp::Eq
-                        },
-                        right: Box::new(Expr::Literal(RdbValue::Bool(true))),
+                let expected = if self.consume_kw("TRUE") {
+                    Some(true)
+                } else if self.consume_kw("FALSE") {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(expected) = expected {
+                    let cond = if expected {
+                        left
+                    } else {
+                        Expr::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(left),
+                        }
                     };
-                    continue;
-                }
-                if self.consume_kw("FALSE") {
-                    left = Expr::Binary {
-                        left: Box::new(left),
-                        op: if negated {
-                            BinaryOp::NotEq
-                        } else {
-                            BinaryOp::Eq
-                        },
-                        right: Box::new(Expr::Literal(RdbValue::Bool(false))),
+                    left = Expr::Case {
+                        operand: None,
+                        when_then: vec![(cond, Expr::Literal(RdbValue::Bool(!negated)))],
+                        else_expr: Some(Box::new(Expr::Literal(RdbValue::Bool(negated)))),
                     };
                     continue;
                 }
