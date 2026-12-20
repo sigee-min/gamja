@@ -160,14 +160,6 @@ pub(crate) fn encode_order_key_into<'a>(
     encode_order_key_into_with(out, values, ordered_vector_f32);
 }
 
-/// Append borrowed SQL values into `out` using the target signed-zero vector key encoding.
-pub(crate) fn encode_target_order_key_into<'a>(
-    out: &mut Vec<u8>,
-    values: impl Iterator<Item = &'a RdbValue> + Clone,
-) {
-    encode_order_key_into_with(out, values, ordered_vector_f32);
-}
-
 fn encode_order_key_into_with<'a>(
     out: &mut Vec<u8>,
     values: impl Iterator<Item = &'a RdbValue> + Clone,
@@ -222,26 +214,6 @@ pub(crate) fn encode_legacy_key_with_values<'a>(
     )
 }
 
-/// Same as [`encode_key_with_values`], using [`ordered_vector_f32`] for vector components.
-pub(crate) fn encode_target_key_with_values<'a>(
-    tag: u8,
-    root_db_id: u32,
-    table_oid: u32,
-    index_oid: Option<u32>,
-    values: impl Iterator<Item = &'a RdbValue> + Clone,
-    suffix: Option<&[u8]>,
-) -> Vec<u8> {
-    encode_key_with_values_using(
-        tag,
-        root_db_id,
-        table_oid,
-        index_oid,
-        values,
-        suffix,
-        ordered_vector_f32,
-    )
-}
-
 fn encode_key_with_values_using<'a>(
     tag: u8,
     root_db_id: u32,
@@ -275,12 +247,8 @@ pub fn encode_order_key(values: &[RdbValue]) -> Vec<u8> {
     out
 }
 
-/// Encode a composite tuple of SQL values using the target signed-zero vector key encoding.
-pub fn encode_target_order_key(values: &[RdbValue]) -> Vec<u8> {
-    let mut out = Vec::new();
-    encode_target_order_key_into(&mut out, values.iter());
-    out
-}
+/// Direct binding to [`encode_order_key`] for the canonical signed-zero vector key encoding.
+pub use self::encode_order_key as encode_target_order_key;
 
 /// Offline source-key derivation only (`vector_key_rebuild/inspect`): encode a composite tuple
 /// of SQL values using [`legacy_vector_f32`] for vector components.

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
-    storage::keys::{RDB_NS_PREFIX, encode_legacy_key_with_values, encode_target_key_with_values},
+    storage::keys::{RDB_NS_PREFIX, encode_key_with_values, encode_legacy_key_with_values},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,7 +81,7 @@ fn derive_row_index_entries(
             col_indices.iter().map(|&i| &r.values[i]),
             (!ix.unique).then_some(r.old_pk.as_slice()),
         );
-        let target_key = encode_target_key_with_values(
+        let target_key = encode_key_with_values(
             b'i',
             r.root_db_id,
             r.table_oid,
