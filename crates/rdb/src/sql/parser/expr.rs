@@ -104,12 +104,7 @@ impl Parser<'_> {
             if self.consume_kw("IN") {
                 self.expect(&Token::LParen)?;
                 let mut list = Vec::new();
-                loop {
-                    list.push(self.parse_expr()?);
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
+                self.parse_nonempty_expr_list_into(&mut list)?;
                 self.expect(&Token::RParen)?;
                 left = Expr::InList {
                     expr: Box::new(left),
@@ -291,12 +286,7 @@ impl Parser<'_> {
             let first = self.parse_expr()?;
             if self.consume_if(&Token::Comma) {
                 let mut elems = vec![first];
-                loop {
-                    elems.push(self.parse_expr()?);
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
+                self.parse_nonempty_expr_list_into(&mut elems)?;
                 self.expect(&Token::RParen)?;
                 return Ok(Expr::Row(elems));
             }
@@ -360,12 +350,7 @@ impl Parser<'_> {
             self.expect(&Token::LBracket)?;
             let mut elems = Vec::new();
             if self.peek() != &Token::RBracket {
-                loop {
-                    elems.push(self.parse_expr()?);
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
+                self.parse_nonempty_expr_list_into(&mut elems)?;
             }
             self.expect(&Token::RBracket)?;
             return Ok(Expr::Array(elems));
@@ -412,12 +397,7 @@ impl Parser<'_> {
             let distinct = self.consume_kw("DISTINCT");
             let mut args = Vec::new();
             if self.peek() != &Token::RParen {
-                loop {
-                    args.push(self.parse_expr()?);
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
+                self.parse_nonempty_expr_list_into(&mut args)?;
             }
             self.expect(&Token::RParen)?;
             (args, false, distinct)

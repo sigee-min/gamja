@@ -7,7 +7,7 @@ mod session;
 mod types;
 
 use super::{
-    ast::Statement,
+    ast::{Expr, Statement},
     token::{Token, tokenize},
 };
 use contracts::rdb::{
@@ -171,6 +171,16 @@ impl Parser<'_> {
                 "expected identifier, found {other:?}"
             ))),
         }
+    }
+
+    pub(super) fn parse_nonempty_expr_list_into(&mut self, exprs: &mut Vec<Expr>) -> RdbResult<()> {
+        loop {
+            exprs.push(self.parse_expr()?);
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn parse_qualified_name(&mut self) -> RdbResult<(Option<String>, String)> {
