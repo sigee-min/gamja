@@ -303,6 +303,40 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         (z.rows.len(), z.tags.as_slice()),
         (0, ["DELETE 0".into()].as_slice())
     );
+    for (sql, want_rows) in [
+        (
+            "UPDATE items SET label=label WHERE false RETURNING id::bigint AS v",
+            0,
+        ),
+        (
+            "UPDATE items SET label=label WHERE id=1 RETURNING id::bigint AS v",
+            1,
+        ),
+    ] {
+        prod.write_frame(b'Q', &[sql.as_bytes(), b"\0"].concat())
+            .await;
+        let (mut cols, mut rows) = (vec![], 0);
+        loop {
+            match prod.read_frame().await {
+                (b'T', b) => {
+                    let nul = b[2..].iter().position(|&x| x == 0).unwrap();
+                    let p = 3 + nul + 6;
+                    let oid = u32::from_be_bytes(b[p..p + 4].try_into().unwrap());
+                    let sz = i16::from_be_bytes(b[p + 4..p + 6].try_into().unwrap());
+                    cols.push((String::from_utf8(b[2..2 + nul].to_vec()).unwrap(), oid, sz));
+                }
+                (b'D', _) => rows += 1,
+                (b'Z', _) => break,
+                (b'E', b) => panic!("{sql}: {:?}", parse_error_fields(&b)),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            (cols.as_slice(), rows),
+            ([("v".into(), 20, 8)].as_slice(), want_rows),
+            "{sql}"
+        );
+    }
     let ret = |d| format!("{d} RETURNING aws_sqs.send_message('{rq}',label)");
     let s1 = "INSERT INTO items(id,label) VALUES(50,'skip') ON CONFLICT(id) DO NOTHING";
     let s2 =

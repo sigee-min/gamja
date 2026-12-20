@@ -28,7 +28,7 @@ pub(crate) fn table_eval_columns(
 
 enum ProjectionValue<'a> {
     Input(usize),
-    Expr(&'a Expr),
+    Expr { expr: &'a Expr, infer_type: bool },
 }
 
 /// Plain SELECT projection shared by materialized queries and capped scans.
@@ -135,8 +135,12 @@ impl<'a> PlainProjection<'a> {
                         values.push(ProjectionValue::Input(idx));
                     } else {
                         bind_expr_columns(expr, input_columns)?;
-                        columns.push(RdbColumnMeta::simple(col_name, RdbColumnType::Text, true));
-                        values.push(ProjectionValue::Expr(expr));
+                        let (col_type, infer_type) = match expr {
+                            Expr::Cast { target, .. } => (target.clone(), false),
+                            _ => (RdbColumnType::Text, true),
+                        };
+                        columns.push(RdbColumnMeta::simple(col_name, col_type, true));
+                        values.push(ProjectionValue::Expr { expr, infer_type });
                     }
                 }
             }
@@ -153,16 +157,23 @@ impl<'a> PlainProjection<'a> {
             .iter()
             .map(|value| match value {
                 ProjectionValue::Input(idx) => Ok(row.values[*idx].clone()),
-                ProjectionValue::Expr(expr) => eval_expr(expr, row, ctx),
+                ProjectionValue::Expr { expr, .. } => eval_expr(expr, row, ctx),
             })
             .collect()
     }
 
-    /// Infer expression types from non-NULL values, preserving the header for an empty result.
+    /// Infer unresolved expression types from non-NULL values without overwriting declared types.
     pub(super) fn inferred_columns(&self, row: &[RdbValue]) -> Option<Vec<RdbColumnMeta>> {
         let mut inferred = None;
         for (idx, (source, value)) in self.values.iter().zip(row).enumerate() {
-            if matches!(source, ProjectionValue::Expr(_)) && !value.is_null() {
+            if matches!(
+                source,
+                ProjectionValue::Expr {
+                    infer_type: true,
+                    ..
+                }
+            ) && !value.is_null()
+            {
                 let ty = value.inferred_type();
                 if ty != self.columns[idx].col_type {
                     let columns = inferred.get_or_insert_with(|| self.columns.clone());
