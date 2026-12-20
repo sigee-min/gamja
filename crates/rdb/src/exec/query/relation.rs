@@ -269,27 +269,31 @@ pub(super) fn resolve_as_of_clause(
     let Some(expr) = clause else {
         return Ok(session.as_of);
     };
-    let val = eval_scalar_expr(expr, session, params, region)?;
-    match val {
-        RdbValue::Int2(g) => Ok(Some(AsOfPoint::Generation(g.max(0) as u64))),
-        RdbValue::Int4(g) => Ok(Some(AsOfPoint::Generation(g.max(0) as u64))),
-        RdbValue::Int8(g) => Ok(Some(AsOfPoint::Generation(g.max(0) as u64))),
+    let invalid = |v: &dyn std::fmt::Display| {
+        RdbError::invalid_text_rep(format!("invalid AS OF SYSTEM TIME value '{v}'"))
+    };
+    let g = match eval_scalar_expr(expr, session, params, region)? {
+        RdbValue::Int2(g) => i64::from(g),
+        RdbValue::Int4(g) => i64::from(g),
+        RdbValue::Int8(g) => g,
         RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => {
-            Ok(Some(AsOfPoint::TimestampMs((us / 1000).max(0) as u64)))
+            return Ok(Some(AsOfPoint::TimestampMs((us / 1000).max(0) as u64)));
         }
         RdbValue::Text(s) => {
             if let Ok(g) = s.trim().parse::<u64>() {
-                Ok(Some(AsOfPoint::Generation(g)))
-            } else if let Ok(secs) = model::time::parse_rfc3339_utc(s.trim()) {
-                Ok(Some(AsOfPoint::TimestampMs(secs.saturating_mul(1000))))
-            } else {
-                Err(RdbError::invalid_text_rep(format!(
-                    "invalid AS OF SYSTEM TIME value '{s}'"
-                )))
+                return Ok(Some(AsOfPoint::Generation(g)));
             }
+            return model::time::parse_rfc3339_utc(s.trim())
+                .map(|secs| Some(AsOfPoint::TimestampMs(secs.saturating_mul(1000))))
+                .map_err(|_| invalid(&s));
         }
-        _ => Err(RdbError::invalid_text_rep(
-            "AS OF SYSTEM TIME requires integer snapshot generation or RFC3339 timestamp",
-        )),
-    }
+        _ => {
+            return Err(RdbError::invalid_text_rep(
+                "AS OF SYSTEM TIME requires integer snapshot generation or RFC3339 timestamp",
+            ));
+        }
+    };
+    u64::try_from(g)
+        .map(|g| Some(AsOfPoint::Generation(g)))
+        .map_err(|_| invalid(&g))
 }
