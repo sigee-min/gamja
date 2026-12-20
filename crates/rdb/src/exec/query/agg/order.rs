@@ -10,14 +10,24 @@ use crate::{
     sql::ast::{BinaryOp, Expr, OrderByItem, UnaryOp},
 };
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
-pub(in crate::exec::query) enum OrderKeys {
+pub(in crate::exec::query) enum OrderKeys<'a> {
     Output(Vec<usize>),
-    Eval { width: usize, values: Vec<RdbValue> },
+    Eval {
+        width: usize,
+        values: Vec<Cow<'a, RdbValue>>,
+    },
 }
 
-pub(super) type GroupInput<'a> = (&'a [(Option<String>, String)], &'a [&'a Vec<RdbValue>]);
+pub(super) enum OrderInput<'r, 'b> {
+    Row(&'r [RdbValue]),
+    Group {
+        keys: &'b mut [Cow<'r, RdbValue>],
+        cols: &'b [(Option<String>, String)],
+        rows: &'b [&'r Vec<RdbValue>],
+    },
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum GroupExpr<'a> {
@@ -84,11 +94,7 @@ impl<'a> OrderByScope<'a> {
                 }
             }
         }
-        let has_computed_group_keys = group_by.is_some_and(|exprs| {
-            exprs
-                .iter()
-                .any(|ge| matches!(ge, GroupExpr::Expr(g) if !matches!(g, Expr::Column { .. })))
-        });
+        let mut needs_scope = false;
         let keys: Vec<OrderKey<'a>> = order_by
             .iter()
             .map(|item| {
@@ -110,22 +116,23 @@ impl<'a> OrderByScope<'a> {
                     });
                 }
                 let mut group_keys = Vec::new();
-                if let Some(exprs) = group_by.filter(|_| has_computed_group_keys) {
-                    let _ = bind_group_expr(&item.expr, exprs, input_cols, false, &mut group_keys);
+                let expr_needs_scope = match group_by {
+                    Some(exprs) => {
+                        bind_group_expr(&item.expr, exprs, input_cols, false, &mut group_keys)?
+                    }
+                    None => true,
+                };
+                if group_keys.len() == 1 && std::ptr::eq(group_keys[0].0, &item.expr) {
+                    return Ok(OrderKey::Fallback(group_keys[0].1));
                 }
-                Ok(
-                    if group_keys.len() == 1 && std::ptr::eq(group_keys[0].0, &item.expr) {
-                        OrderKey::Fallback(group_keys[0].1)
-                    } else {
-                        OrderKey::Expr {
-                            expr: &item.expr,
-                            group_keys,
-                        }
-                    },
-                )
+                needs_scope |= expr_needs_scope;
+                Ok(OrderKey::Expr {
+                    expr: &item.expr,
+                    group_keys,
+                })
             })
             .collect::<RdbResult<_>>()?;
-        if !keys.iter().any(|k| matches!(k, OrderKey::Expr { .. })) {
+        if !needs_scope {
             columns.clear();
             group_key_indices.clear();
         }
@@ -138,7 +145,7 @@ impl<'a> OrderByScope<'a> {
         })
     }
 
-    pub(super) fn new_order_keys(&self, cap: usize) -> OrderKeys {
+    pub(super) fn new_order_keys<'r>(&self, cap: usize) -> OrderKeys<'r> {
         self.keys
             .iter()
             .map(|k| match k {
@@ -155,23 +162,38 @@ impl<'a> OrderByScope<'a> {
             )
     }
 
-    pub(super) fn eval_keys(
+    pub(super) fn eval_keys<'r>(
         &self,
         projected: &[RdbValue],
-        fallback: &[RdbValue],
-        group: Option<GroupInput<'_>>,
+        mut input: OrderInput<'r, '_>,
         session: &StatementSession<'_>,
-        out: &mut OrderKeys,
+        out: &mut OrderKeys<'r>,
     ) -> RdbResult<()> {
         let OrderKeys::Eval { values: dst, .. } = out else {
             return Ok(());
         };
         let mut values: Option<Vec<RdbValue>> = None;
         let mut dummy_outbox = Vec::new();
-        for key in &self.keys {
+        for (pos, key) in self.keys.iter().enumerate() {
             dst.push(match key {
-                OrderKey::Output(idx) => projected[*idx].clone(),
-                OrderKey::Fallback(idx) => fallback[*idx].clone(),
+                OrderKey::Output(idx) => Cow::Owned(projected[*idx].clone()),
+                OrderKey::Fallback(idx) => match &mut input {
+                    OrderInput::Row(row) => Cow::Borrowed(&row[*idx]),
+                    OrderInput::Group { keys, .. } => {
+                        let reused = self.keys[pos + 1..].iter().any(|k| match k {
+                            OrderKey::Fallback(i) => i == idx,
+                            OrderKey::Expr { group_keys, .. } => {
+                                group_keys.iter().any(|(_, i)| i == idx)
+                            }
+                            OrderKey::Output(_) => false,
+                        });
+                        if matches!(keys[*idx], Cow::Owned(_)) && !reused {
+                            std::mem::replace(&mut keys[*idx], Cow::Owned(RdbValue::Null))
+                        } else {
+                            keys[*idx].clone()
+                        }
+                    }
+                },
                 OrderKey::Expr { expr, group_keys } => {
                     let mut ctx = EvalContext {
                         session,
@@ -179,25 +201,34 @@ impl<'a> OrderByScope<'a> {
                         region: self.region,
                         outbox: &mut dummy_outbox,
                     };
-                    match group {
-                        Some((cols, rows)) => {
-                            let row_vals = values.get_or_insert_with(|| {
-                                let mut v = Vec::with_capacity(self.columns.len());
-                                v.extend_from_slice(projected);
-                                v.extend(
-                                    self.group_key_indices.iter().map(|&i| fallback[i].clone()),
-                                );
-                                v
-                            });
-                            let sort_erow = EvalRow {
-                                columns: &self.columns,
-                                values: row_vals,
+                    Cow::Owned(match &input {
+                        OrderInput::Row(row) => {
+                            eval_expr_joined(expr, &self.columns, projected, row, &mut ctx)?
+                        }
+                        OrderInput::Group { keys, cols, rows } => {
+                            let sort_erow = if self.columns.is_empty() {
+                                EvalRow::empty()
+                            } else {
+                                let row_vals = values.get_or_insert_with(|| {
+                                    let mut v = Vec::with_capacity(self.columns.len());
+                                    v.extend_from_slice(projected);
+                                    v.extend(
+                                        self.group_key_indices
+                                            .iter()
+                                            .map(|&i| keys[i].as_ref().clone()),
+                                    );
+                                    v
+                                });
+                                EvalRow {
+                                    columns: &self.columns,
+                                    values: row_vals,
+                                }
                             };
                             let lookup_bound = |sub: &Expr| {
                                 group_keys
                                     .iter()
                                     .find(|(bound, _)| std::ptr::eq(*bound, sub))
-                                    .map(|(_, idx)| fallback[*idx].clone())
+                                    .map(|(_, idx)| keys[*idx].as_ref().clone())
                             };
                             eval_agg_expr(
                                 expr,
@@ -209,10 +240,7 @@ impl<'a> OrderByScope<'a> {
                                 &mut ctx,
                             )?
                         }
-                        None => {
-                            eval_expr_joined(expr, &self.columns, projected, fallback, &mut ctx)?
-                        }
-                    }
+                    })
                 }
             });
         }
@@ -237,14 +265,14 @@ pub(super) fn bind_group_expr<'a>(
     input_cols: &[(Option<String>, String)],
     strict: bool,
     out: &mut Vec<(&'a Expr, usize)>,
-) -> RdbResult<()> {
+) -> RdbResult<bool> {
     // Aggregate arguments remain scoped to group member rows, not outer group slots.
     if matches!(expr, Expr::Aggregate(_)) {
-        return Ok(());
+        return Ok(false);
     }
     if let Expr::Column { table, name } = expr {
         if !strict {
-            return Ok(());
+            return Ok(true);
         }
         let col_idx = resolve_column_index(input_cols, table.as_deref(), name)
             .ok_or_else(|| undefined_column(table.as_deref(), name))?;
@@ -253,15 +281,20 @@ pub(super) fn bind_group_expr<'a>(
             .position(|ge| matches!(ge, GroupExpr::Column(c) if *c == col_idx))
             .ok_or_else(|| grouping_error(input_cols, col_idx))?;
         out.push((expr, key_idx));
-        return Ok(());
+        return Ok(false);
     }
     if let Some(key_idx) = group_by.iter().position(|ge| {
         matches!(ge, GroupExpr::Expr(g) if !matches!(g, Expr::Column { .. }) && bound_expr_eq(expr, g, input_cols))
     }) {
         out.push((expr, key_idx));
-        return Ok(());
+        return Ok(false);
     }
-    expr.try_for_each_child(|child| bind_group_expr(child, group_by, input_cols, strict, out))
+    let mut unbound = false;
+    expr.try_for_each_child(|child| {
+        unbound |= bind_group_expr(child, group_by, input_cols, strict, out)?;
+        Ok::<(), RdbError>(())
+    })?;
+    Ok(unbound)
 }
 
 struct Ci<'a>(&'a str);
@@ -360,7 +393,7 @@ fn cmp_order_val(item: &OrderByItem, va: &RdbValue, vb: &RdbValue) -> Ordering {
 
 pub(in crate::exec::query) fn select_order_indices(
     order_by: &[OrderByItem],
-    keys: Option<&OrderKeys>,
+    keys: Option<&OrderKeys<'_>>,
     rows: &[Vec<RdbValue>],
     off: Option<usize>,
     lim: Option<usize>,
@@ -378,9 +411,10 @@ pub(in crate::exec::query) fn select_order_indices(
         for (i, item) in order_by.iter().enumerate() {
             let (va, vb) = match keys {
                 OrderKeys::Output(cols) => (&rows[a][cols[i]], &rows[b][cols[i]]),
-                OrderKeys::Eval { width, values } => {
-                    (&values[a * width + i], &values[b * width + i])
-                }
+                OrderKeys::Eval { width, values } => (
+                    values[a * width + i].as_ref(),
+                    values[b * width + i].as_ref(),
+                ),
             };
             let ord = cmp_order_val(item, va, vb);
             if ord != Ordering::Equal {
@@ -435,9 +469,11 @@ pub(in crate::exec::query) fn select_order_indices(
                 .enumerate()
                 .map(|(i, r)| (&r[cols[0]], i))
                 .collect(),
-            OrderKeys::Eval { values, .. } => {
-                values.iter().enumerate().map(|(i, v)| (v, i)).collect()
-            }
+            OrderKeys::Eval { values, .. } => values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (v.as_ref(), i))
+                .collect(),
         };
         keyed.sort_by(|(va, _), (vb, _)| cmp_order_val(item, va, vb));
         return keyed
