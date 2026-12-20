@@ -36,6 +36,7 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
         metadata: Default::default(),
         modified: now(),
         sse_kms: None,
+        storage_profile: None,
         checksums: Default::default(),
     };
     encode_meta(&attributes).map_err(model::Error::backend)

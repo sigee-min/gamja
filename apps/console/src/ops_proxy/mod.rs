@@ -79,6 +79,16 @@ impl OpsProxyService {
         self.controller()?.upsert_ilm_policy(&policy)
     }
 
+    pub fn list_storage_profiles(&self) -> Result<Vec<contracts::ops::StorageProfile>> {
+        self.controller()?.list_storage_profiles()
+    }
+
+    pub fn list_bucket_profile_bindings(
+        &self,
+    ) -> Result<Vec<contracts::ops::BucketProfileBinding>> {
+        self.controller()?.list_bucket_profile_bindings()
+    }
+
     pub fn list_backup_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
         self.controller()?.list_snapshot_schedules()
     }

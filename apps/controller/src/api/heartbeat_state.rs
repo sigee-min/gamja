@@ -218,5 +218,6 @@ pub(super) fn build_agent_record(
         tier_role: descriptor.tier_role,
         labels: descriptor.labels,
         primary_affinity: descriptor.primary_affinity,
+        disks: descriptor.disks,
     }
 }

@@ -308,7 +308,10 @@ pub(super) fn handle_agent_heartbeat_batch(
             &entry.descriptor,
             expected_role,
             entry.effective_state,
-        );
+        ) || entry
+            .existing
+            .as_deref()
+            .is_some_and(|ex| ex.disks != entry.descriptor.disks);
         if durable_changed
             || group_needs_upsert
             || super::heartbeat_state::quorum_changed(
@@ -316,13 +319,15 @@ pub(super) fn handle_agent_heartbeat_batch(
                 &entry.status,
             )
         {
-            let record = build_agent_record(
+            let disks = entry.descriptor.disks.clone();
+            let mut record = build_agent_record(
                 entry.descriptor.clone(),
                 entry.status.clone(),
                 expected_role,
                 entry.effective_state,
                 now_ms,
             );
+            record.disks = disks;
             if let Err(err) = record.validate() {
                 return error_response(err);
             }

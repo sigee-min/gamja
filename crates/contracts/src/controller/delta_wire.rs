@@ -5,7 +5,8 @@
 //! (`1..=MAX_HEARTBEAT_BATCH`) share a single compact binary wire contract with zero schema change.
 
 use super::{
-    ControlDomainRevisions, MAX_LIVENESS_NODES, topology::validate_hierarchy_metadata,
+    ControlDomainRevisions, DiskInventoryRecord, MAX_LIVENESS_NODES,
+    topology::{validate_disk_inventory, validate_hierarchy_metadata},
     validate_node_id,
 };
 use crate::{
@@ -135,6 +136,8 @@ pub struct NodeDescriptor {
     pub group_id: Option<crate::replication::ReplicaGroupId>,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub disks: Vec<DiskInventoryRecord>,
 }
 
 impl NodeDescriptor {
@@ -171,6 +174,7 @@ impl NodeDescriptor {
             self.tier_role.as_deref(),
             &self.labels,
         )?;
+        validate_disk_inventory(&self.disks)?;
         Ok(())
     }
 

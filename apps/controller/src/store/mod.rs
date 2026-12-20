@@ -43,7 +43,10 @@ use contracts::{
     agent::NodeState,
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, OutboxEventRecord},
-    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{
+        BucketProfileBinding, ClusterFeatureGate, IlmPolicy, SnapshotSchedule, StorageProfile,
+        TenantQuota,
+    },
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableSchema},
@@ -175,6 +178,13 @@ pub(super) const TENANT_QUOTAS_TABLE: TypedStoreTable<TenantQuota> =
     TypedStoreTable::new("tenant_quotas", "corrupt tenant_quotas record");
 pub(super) const ILM_POLICIES_TABLE: TypedStoreTable<IlmPolicy> =
     TypedStoreTable::new("ilm_policies", "corrupt ilm_policies record");
+pub(super) const STORAGE_PROFILES_TABLE: TypedStoreTable<StorageProfile> =
+    TypedStoreTable::new("storage_profiles", "corrupt storage_profiles record");
+pub(super) const BUCKET_PROFILE_BINDINGS_TABLE: TypedStoreTable<BucketProfileBinding> =
+    TypedStoreTable::new(
+        "bucket_profile_bindings",
+        "corrupt bucket_profile_bindings record",
+    );
 pub(super) const SNAPSHOT_SCHEDULES_TABLE: TypedStoreTable<SnapshotSchedule> =
     TypedStoreTable::new("snapshot_schedules", "corrupt snapshot_schedules record");
 pub(super) const CLIENT_DEDUP_TABLE: TypedStoreTable<ClientDedupRecord> =
@@ -284,6 +294,8 @@ impl ControllerStore {
         tx.open_table(HOOK_DLQ_TABLE.def())?;
         tx.open_table(TENANT_QUOTAS_TABLE.def())?;
         tx.open_table(ILM_POLICIES_TABLE.def())?;
+        tx.open_table(STORAGE_PROFILES_TABLE.def())?;
+        tx.open_table(BUCKET_PROFILE_BINDINGS_TABLE.def())?;
         tx.open_table(SNAPSHOT_SCHEDULES_TABLE.def())?;
         tx.open_table(CLIENT_DEDUP_TABLE.def())?;
         tx.open_table(CLIENT_DEDUP_RING)?;

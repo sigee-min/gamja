@@ -127,19 +127,30 @@ pub(super) fn init_data_services(
 
     let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone())?);
 
+    let storage_profiles = Arc::new(crate::lifecycle::StorageProfileRegistry::new());
     let branched_user = build_user_object_router(
         &storage.microstore_router,
         storage.root_files.as_ref(),
         &catalog,
         &quota,
+        Some((
+            Arc::clone(&storage_profiles),
+            Arc::clone(&storage.slab_plane.fabric),
+        )),
     )?;
-    let ilm = Arc::new(AgentIlmRuntime::new(
-        Arc::clone(router),
-        owner.runtime().clone(),
-        catalog.clone(),
-        branched_user.clone(),
-        config.lifecycle.ilm_batch_size,
-    ));
+    let ilm = Arc::new(
+        AgentIlmRuntime::new(
+            Arc::clone(router),
+            owner.runtime().clone(),
+            catalog.clone(),
+            branched_user.clone(),
+            config.lifecycle.ilm_batch_size,
+        )
+        .with_storage_profiles(
+            Arc::clone(&storage_profiles),
+            Arc::clone(&storage.slab_plane.fabric),
+        ),
+    );
     let snapshot_scheduler = Arc::new(AgentSnapshotRuntime::new(
         Arc::clone(router),
         owner.runtime().clone(),
@@ -275,9 +286,16 @@ pub(in crate::runtime) fn build_user_object_router(
     root_files: Option<&Arc<pool::Files>>,
     catalog: &Arc<Catalog>,
     quota: &Arc<AgentQuotaRuntime>,
+    profile_wiring: Option<(
+        Arc<crate::lifecycle::StorageProfileRegistry>,
+        Arc<replication::SlabFabric>,
+    )>,
 ) -> Result<Arc<dyn ObjectService>> {
-    let local_objects: Arc<dyn ObjectService> =
-        Arc::new(MicroStoreObjectRouter::new(Arc::clone(microstore_router)));
+    let mut local = MicroStoreObjectRouter::new(Arc::clone(microstore_router));
+    if let Some((profiles, fabric)) = profile_wiring {
+        local = local.with_storage_profiles(catalog.clone(), profiles, fabric);
+    }
+    let local_objects: Arc<dyn ObjectService> = Arc::new(local);
     let shared_root = root_files
         .map(|files| -> Result<_> {
             let svc: Arc<dyn ObjectService> =
@@ -586,6 +604,7 @@ pub(super) fn init_replication_and_shield(
         tier_role: config.storage.tier_role_str().map(str::to_owned),
         labels: config.storage.labels.clone(),
         primary_affinity: config.storage.primary_affinity,
+        disk_metadata: config.storage.disk_metadata_by_id(),
         microstore_router: Arc::clone(&storage.microstore_router),
         housekeeping: data.housekeeping.clone(),
         replication: replication.clone(),

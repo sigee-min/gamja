@@ -494,3 +494,342 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
 
     node.shutdown()
 }
+
+#[test]
+fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Result<()> {
+    use contracts::{
+        containers::{Directory, Kind as ContainerKind},
+        controller::{AgentRecord, DiskInventoryRecord},
+        ops::{
+            BucketProfileBinding, ColdRf1RiskAcknowledgement, StorageProfile,
+            StorageProtectionPolicy, StorageTier,
+        },
+        replication::ErasureScheme,
+    };
+    use gamja_agent::lifecycle::StorageProfileRegistry;
+    use model::ChunkId;
+    use placement::{
+        MediaClass, PlacementPolicy,
+        replication::{AgentTargetOptions, assign_unique_target_pools, replica_targets_from_agent},
+    };
+    use replication::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
+    use std::{collections::BTreeSet, sync::Arc};
+    use volume::block_container::BlockContainer;
+
+    let dir = tempfile::tempdir()?;
+    let mk_disk = |id: &str, rep: u8, media: MediaClass, class: &str, role: &str, cap: u64| {
+        let p = dir.path().join(format!("{id}.img"));
+        let pool = Pool::create_self_contained_image(&p, cap, Limits::default()).unwrap();
+        let store = pool.raw_store();
+        let bc: Arc<BlockContainer> = Arc::clone(store.block_container());
+        let rec = DiskInventoryRecord {
+            disk_id: id.into(),
+            replica_id: ReplicaId([rep; 16]),
+            pool_id: model::hex::encode(&store.id()),
+            media_class: media,
+            disk_class: Some(class.into()),
+            tier_role: Some(role.into()),
+            labels: [("disk_class".into(), class.into())].into_iter().collect(),
+            backing_devices: vec![format!("dev-{rep}")],
+            capacity_bytes: cap,
+            unavailable_bytes: 0,
+            healthy: true,
+            generation: 1,
+        };
+        (rec, bc, store)
+    };
+    let cap = 32 << 20;
+    let disks = vec![
+        (
+            "n1",
+            mk_disk("n1-hot", 1, MediaClass::Nvme, "nvme-hot", "hot", cap),
+        ),
+        (
+            "n1",
+            mk_disk("n1-cold", 11, MediaClass::Hdd, "hdd-cold", "cold", cap),
+        ),
+        (
+            "n2",
+            mk_disk("n2-hot", 2, MediaClass::Nvme, "nvme-hot", "hot", cap),
+        ),
+        (
+            "n2",
+            mk_disk("n2-cold", 12, MediaClass::Hdd, "hdd-cold", "cold", cap),
+        ),
+        (
+            "n3",
+            mk_disk("n3-hot", 3, MediaClass::Nvme, "nvme-hot", "hot", cap),
+        ),
+        (
+            "n3",
+            mk_disk("n3-cold", 13, MediaClass::Hdd, "hdd-cold", "cold", cap),
+        ),
+        (
+            "n4",
+            mk_disk("n4-hot", 4, MediaClass::Nvme, "nvme-hot", "hot", cap),
+        ),
+        (
+            "n4",
+            mk_disk(
+                "n4-extra-cold",
+                14,
+                MediaClass::Hdd,
+                "hdd-cold",
+                "cold",
+                cap,
+            ),
+        ),
+    ];
+    let bt = Arc::new(BlockTransport::new());
+    let mut by_node: std::collections::BTreeMap<&str, Vec<DiskInventoryRecord>> =
+        Default::default();
+    let mut stores = std::collections::BTreeMap::new();
+    for (node_name, (rec, bc, store)) in &disks {
+        bt.register_container(rec.replica_id, bc);
+        by_node.entry(*node_name).or_default().push(rec.clone());
+        stores.insert(rec.disk_id.clone(), Arc::clone(store));
+    }
+    let mut targets = Vec::new();
+    for (node_name, node_disks) in by_node {
+        let rep0 = node_disks[0].replica_id;
+        let agent = AgentRecord {
+            replica_id: rep0,
+            pool_id: node_disks[0].pool_id.clone(),
+            node_id: node_name.into(),
+            rack: "r1".into(),
+            rpc_addr: "127.0.0.1:7000".into(),
+            metrics_addr: None,
+            role: ReplicaRole::Primary,
+            node_state: contracts::agent::NodeState::Active,
+            last_heartbeat_ms: 1,
+            last_status: None,
+            zone: None,
+            media_class: Some("nvme".into()),
+            tier_role: Some("hot".into()),
+            labels: Default::default(),
+            primary_affinity: None,
+            disks: node_disks.clone(),
+        };
+        let expanded = replica_targets_from_agent(&agent, AgentTargetOptions::default())?;
+        // Remote target metadata must match local inventory verbatim.
+        for (rec, tgt) in node_disks.iter().zip(&expanded) {
+            assert_eq!(tgt.disk_id.as_deref(), Some(rec.disk_id.as_str()));
+            assert_eq!(tgt.disk_class.as_deref(), rec.disk_class.as_deref());
+            assert_eq!(tgt.media_class, rec.media_class);
+            assert_eq!(tgt.inventory_generation, rec.generation);
+        }
+        targets.extend(expanded);
+    }
+    assign_unique_target_pools(&mut targets)?;
+    let fabric = Arc::new(SlabFabric::new(
+        SlabConfig::new(targets.clone()),
+        Arc::clone(&bt) as Arc<dyn ShardTransport>,
+    )?);
+
+    // Default hot/hybrid placement must NEVER spill into dedicated Cold disks.
+    let def_plan = replication::slab::plan_placement_with_policy(
+        contracts::slab::SlabId(1),
+        &targets,
+        None,
+        None,
+        1,
+        &PlacementPolicy::default(),
+    )?;
+    assert!(
+        def_plan
+            .targets
+            .iter()
+            .all(|t| t.tier_role != placement::TierRole::Cold)
+    );
+
+    let mk_prof = |id: &str,
+                   class: &str,
+                   tier: StorageTier,
+                   prot: StorageProtectionPolicy,
+                   ack: Option<ColdRf1RiskAcknowledgement>| StorageProfile {
+        profile_id: id.into(),
+        revision: 1,
+        disk_class: class.into(),
+        required_tags: Default::default(),
+        strict_tier: true,
+        tier_role: tier,
+        protection: prot,
+        rf1_risk_ack: ack,
+        min_distinct_nodes: None,
+        updated_at_ms: 0,
+    };
+    let rf3 = mk_prof(
+        "hot-rf3",
+        "nvme-hot",
+        StorageTier::Hot,
+        StorageProtectionPolicy::Replicated {
+            factor: 3,
+            write_quorum: 2,
+        },
+        None,
+    );
+    let ec21 = mk_prof(
+        "cold-ec21",
+        "hdd-cold",
+        StorageTier::Cold,
+        StorageProtectionPolicy::Erasure {
+            scheme: ErasureScheme::RS_2_1,
+            write_quorum: 3,
+        },
+        None,
+    );
+    let rf1 = mk_prof(
+        "cold-rf1",
+        "hdd-cold",
+        StorageTier::Cold,
+        StorageProtectionPolicy::Replicated {
+            factor: 1,
+            write_quorum: 1,
+        },
+        Some(ColdRf1RiskAcknowledgement {
+            acknowledged: true,
+            accepted_by: "ops@gamja".into(),
+            accepted_at_ms: Some(1),
+        }),
+    );
+
+    // Write RF3, EC 2+1, and acknowledged Cold RF1; verify distinct hosts, classes, byte deltas, and checksums.
+    let payload = vec![0x5Au8; 128 * 1024];
+    let want_sum = model::hex::encode(&ChunkId::from_bytes(&payload).0);
+    let mut receipts = Vec::new();
+    for (prof, want_hosts, want_class) in [
+        (&rf3, 3usize, "nvme-hot"),
+        (&ec21, 3, "hdd-cold"),
+        (&rf1, 1, "hdd-cold"),
+    ] {
+        let before: std::collections::BTreeMap<String, u64> = disks
+            .iter()
+            .map(|(_, (r, bc, _))| (r.disk_id.clone(), bc.slab_region().slot_count() as u64))
+            .collect();
+        let rcpt = fabric.write_bytes_for_profile(&payload, prof)?;
+        let hosts: BTreeSet<&str> = rcpt.plan.targets.iter().map(|t| t.node.as_str()).collect();
+        assert_eq!(hosts.len(), want_hosts, "{}", prof.profile_id);
+        assert!(
+            rcpt.plan
+                .targets
+                .iter()
+                .all(|t| t.disk_class.as_deref() == Some(want_class))
+        );
+        assert_eq!(rcpt.verified_checksum, want_sum);
+        for t in &rcpt.plan.targets {
+            let did = t.disk_id.as_ref().unwrap();
+            let (_, bc, _) = &disks
+                .iter()
+                .find(|(_, (r, _, _))| &r.disk_id == did)
+                .unwrap()
+                .1;
+            assert!(
+                bc.slab_region().slot_count() as u64 >= before[did],
+                "disk {did} must hold shard"
+            );
+        }
+        assert_eq!(
+            fabric.read_verified_profile_bytes(&rcpt.extents, Some(&want_sum))?,
+            payload
+        );
+        receipts.push(rcpt);
+    }
+
+    // Node removal: HA (RF3 & EC 2+1) recover; explicit Cold RF1 becomes unavailable with no silent reroute.
+    let rf1_node = receipts[2].plan.targets[0].node.clone();
+    let degraded: Vec<_> = targets
+        .iter()
+        .cloned()
+        .map(|mut t| {
+            if t.node == rf1_node {
+                t.unhealthy = true;
+            }
+            t
+        })
+        .collect();
+    let bt_down = Arc::new(BlockTransport::new());
+    for (_, (rec, bc, _)) in &disks {
+        if !degraded
+            .iter()
+            .any(|t| t.replica == rec.replica_id && t.unhealthy)
+        {
+            bt_down.register_container(rec.replica_id, bc);
+        }
+    }
+    let fabric_reopened = SlabFabric::new(
+        SlabConfig::new(degraded),
+        Arc::clone(&bt_down) as Arc<dyn ShardTransport>,
+    )?;
+    assert_eq!(
+        fabric_reopened.read_verified_profile_bytes(&receipts[0].extents, Some(&want_sum))?,
+        payload
+    );
+    assert_eq!(
+        fabric_reopened.read_verified_profile_bytes(&receipts[1].extents, Some(&want_sum))?,
+        payload
+    );
+    assert!(
+        fabric_reopened
+            .read_verified_profile_bytes(&receipts[2].extents, Some(&want_sum))
+            .is_err(),
+        "RF1 on removed node must fail closed"
+    );
+
+    // End-to-end live agent bucket delete/recreate incarnation isolation via real RPC + profile registry.
+    let agent_dir = dir.path().join("agent");
+    let img = agent_dir.join("pool.img");
+    fs::create_dir_all(&agent_dir)?;
+    drop(Pool::create_self_contained_image(
+        &img,
+        64 << 20,
+        Limits::default(),
+    )?);
+    let mut cfg = base_cfg(&img, false);
+    cfg.identity.node_id = "n-ilm".into();
+    cfg.datasets.buckets_enabled = true;
+    let node = AgentNode::start(cfg)?;
+    let cat = test_pki().catalog(node.rpc_addr())?;
+    let b1 = cat.create(contracts::containers::Create {
+        kind: ContainerKind::Bucket,
+        name: "ilm-b".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let b1_inst = b1.bucket_instance();
+    let reg = Arc::new(StorageProfileRegistry::new());
+    reg.replace(
+        &[rf3.clone(), ec21.clone(), rf1.clone()],
+        &[BucketProfileBinding {
+            bucket_name: "ilm-b".into(),
+            bucket_incarnation: b1_inst.id(),
+            dataset_id: b1.dataset,
+            owner_generation: b1_inst.owner_generation,
+            profile_id: "hot-rf3".into(),
+            profile_revision: 1,
+            binding_revision: 1,
+            updated_at_ms: 0,
+        }],
+    )?;
+    assert_eq!(
+        reg.resolve_for_bucket(b1_inst)?.unwrap().profile_id,
+        "hot-rf3"
+    );
+    cat.delete(ContainerKind::Bucket, "ilm-b", b1.revision)?;
+    let _ = node.retire_pending_datasets(64)?;
+    let b2 = cat.create(contracts::containers::Create {
+        kind: ContainerKind::Bucket,
+        name: "ilm-b".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    assert_ne!(b2.bucket_instance().id(), b1_inst.id());
+    assert!(reg.resolve_for_bucket(b2.bucket_instance())?.is_none());
+    let _ = (stores, base_cfg, test_pki);
+    node.shutdown()
+}

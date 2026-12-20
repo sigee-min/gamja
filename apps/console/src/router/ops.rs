@@ -55,7 +55,29 @@ impl AdminRouterState {
             }
             OpsIlmList => {
                 let list = run_ops(&self.ops, |ops| ops.list_ilm()).await?;
-                Ok(serde_json::json!({ "policies": list }))
+                let profiles = run_ops(&self.ops, |ops| ops.list_storage_profiles())
+                    .await
+                    .unwrap_or_default();
+                let bindings = run_ops(&self.ops, |ops| ops.list_bucket_profile_bindings())
+                    .await
+                    .unwrap_or_default();
+                let rf1_profiles: Vec<serde_json::Value> = profiles
+                    .iter()
+                    .filter(|p| p.is_explicit_cold_rf1())
+                    .map(|p| {
+                        serde_json::json!({
+                            "profile_id": p.profile_id,
+                            "revision": p.revision,
+                            "warning": contracts::ops::COLD_RF1_RISK_STATEMENT,
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "policies": list,
+                    "storage_profiles": profiles,
+                    "bucket_bindings": bindings,
+                    "rf1_warnings": rf1_profiles,
+                }))
             }
             OpsIlmUpsert => {
                 let p: IlmPolicy = parse_json(body)?;

@@ -553,6 +553,9 @@ fn promotion_reloads_durable_counters_before_serving_writes() -> Result<()> {
             primary_affinity: placement::default_primary_affinity(),
             draining: false,
             unhealthy: false,
+            disk_id: None,
+            disk_class: None,
+            inventory_generation: 0,
         };
         let fabric = Arc::new(replication::SlabFabric::new(
             replication::SlabConfig::new(vec![target]),

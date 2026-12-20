@@ -53,6 +53,7 @@ fn bench_subscribed_vs_unsubscribed_put_latency() -> Result<()> {
                     metadata: Default::default(),
                     modified: 1_700_000_000,
                     sse_kms: None,
+                    storage_profile: None,
                     checksums: Default::default(),
                 })?,
             };

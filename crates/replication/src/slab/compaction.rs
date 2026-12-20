@@ -78,6 +78,12 @@ impl SlabFabric {
     }
 
     fn compact_single_slab(&self, old_slab_id: SlabId, report: &mut CompactReport) -> Result<()> {
+        // Profile-bound slabs must never be repacked into the default shared compaction packer
+        // (that would bypass disk_class, tier_role, or durability policy).
+        if let Some(bound_profile) = self.slab_storage_profile(old_slab_id) {
+            let _ = self.plan_for_storage_profile(old_slab_id, &bound_profile)?;
+            return Ok(());
+        }
         // Never drain an active packer slab: its stripes are write-pinned only as they are
         // packed. Once rotated/sealed away a slab is never reactivated, and every stripe packed
         // for it was pinned under its packer before this check, so `begin_drain_slab` waits for

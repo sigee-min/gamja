@@ -14,7 +14,7 @@ pub use crate::policy::{
 pub use agent::{
     AgentTargetOptions, TargetAvailability, UNKNOWN_AGENT_CAPACITY_BYTES,
     assign_unique_target_pools, canonical_agent_pool_id, classify_node_state,
-    replica_target_from_agent,
+    replica_target_from_agent, replica_targets_from_agent,
 };
 pub use assign::{
     plan_erasure_stripe, plan_quorum_bytes, plan_quorum_group, plan_quorum_json, plan_stripe_bytes,
@@ -75,6 +75,15 @@ pub struct ReplicaTarget {
     pub draining: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unhealthy: bool,
+    /// Stable per-disk identifier from validated `DiskInventoryRecord`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_id: Option<String>,
+    /// Verified disk storage class label value from validated inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_class: Option<String>,
+    /// Monotonic inventory generation advertised by the owning node for this disk.
+    #[serde(default)]
+    pub inventory_generation: u64,
 }
 
 impl ReplicaTarget {
@@ -96,6 +105,9 @@ impl ReplicaTarget {
             primary_affinity: default_primary_affinity(),
             draining: false,
             unhealthy: false,
+            disk_id: None,
+            disk_class: None,
+            inventory_generation: 0,
         }
     }
 
@@ -109,6 +121,11 @@ impl ReplicaTarget {
         if !valid_id(&self.node)
             || self.zone.as_deref().is_some_and(|zone| !valid_id(zone))
             || self.rack.as_deref().is_some_and(|rack| !valid_id(rack))
+            || self.disk_id.as_deref().is_some_and(|id| !valid_id(id))
+            || self
+                .disk_class
+                .as_deref()
+                .is_some_and(|class| !valid_id(class))
             || self.backing_devices.len() > MAX_BACKING_DEVICES_PER_TARGET
             || self.backing_devices.iter().enumerate().any(|(idx, dev)| {
                 !valid_id(dev) || self.backing_devices[..idx].iter().any(|prev| prev == dev)

@@ -76,6 +76,7 @@ fn pub_req(
             metadata: BTreeMap::new(),
             modified: 1_700_000_000,
             sse_kms: None,
+            storage_profile: None,
             checksums: BTreeMap::new(),
         })
         .unwrap(),
@@ -184,6 +185,7 @@ fn subscribed_publication_replay_rejection_and_delete_emit_exact_events() -> Res
             metadata: BTreeMap::new(),
             modified: 1_700_000_000,
             sse_kms: None,
+            storage_profile: None,
             checksums: BTreeMap::new(),
         })?;
     let empty_etag_up = meta.reserve_publication(&empty_etag_pub)?;

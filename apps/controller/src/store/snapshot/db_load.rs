@@ -6,15 +6,16 @@ use super::{
 use crate::{
     ca::JoinTokenRecord,
     store::{
-        AGENTS_TABLE, CA_ROOT_KEY, CA_STATE_TABLE, EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC,
-        HOOK_BATCH, HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, HOOK_OUTCOMES, ILM_POLICIES_TABLE,
-        ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY,
-        OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE,
-        PLACEMENT_POLICIES_TABLE, PLATFORM_TABLE_IDS_TABLE, QUARANTINE_CODEC,
-        REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE, SCRUB_IOPS_CODEC,
-        SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC, SNAPSHOT_SCHEDULES_TABLE,
-        TABLE_CATALOG_TABLE, TABLE_GENERATIONS_TABLE, TABLE_SCHEMA_PUBLICATIONS_TABLE,
-        TABLE_SPLIT_OPS_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
+        AGENTS_TABLE, BUCKET_PROFILE_BINDINGS_TABLE, CA_ROOT_KEY, CA_STATE_TABLE,
+        EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC, HOOK_BATCH, HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE,
+        HOOK_OUTCOMES, ILM_POLICIES_TABLE, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE,
+        MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE,
+        OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE, PLACEMENT_POLICIES_TABLE,
+        PLATFORM_TABLE_IDS_TABLE, QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE,
+        SCRUB_IOPS_CODEC, SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC, SNAPSHOT_SCHEDULES_TABLE,
+        STORAGE_PROFILES_TABLE, TABLE_CATALOG_TABLE, TABLE_GENERATIONS_TABLE,
+        TABLE_SCHEMA_PUBLICATIONS_TABLE, TABLE_SPLIT_OPS_TABLE, TENANT_QUOTAS_TABLE,
+        WORM_LOCK_CODEC,
         apply::{
             ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
             shield::{
@@ -29,7 +30,10 @@ use crate::{
 use contracts::{
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
     events::HookDlqEntry,
-    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{
+        BucketProfileBinding, ClusterFeatureGate, IlmPolicy, SnapshotSchedule, StorageProfile,
+        TenantQuota,
+    },
     table::{TableId, TableIdCatalog},
 };
 use model::Result;
@@ -255,6 +259,10 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
 
     let quotas = TENANT_QUOTAS_TABLE.load_arc_map(tx, |q: &TenantQuota| q.tenant_id.as_str())?;
     let ilm_policies = ILM_POLICIES_TABLE.load_arc_map(tx, |p: &IlmPolicy| p.policy_id.as_str())?;
+    let storage_profiles =
+        STORAGE_PROFILES_TABLE.load_arc_map(tx, |p: &StorageProfile| p.profile_id.as_str())?;
+    let bucket_profile_bindings = BUCKET_PROFILE_BINDINGS_TABLE
+        .load_arc_map(tx, |b: &BucketProfileBinding| b.bucket_incarnation.as_str())?;
     let snapshot_schedules =
         SNAPSHOT_SCHEDULES_TABLE.load_arc_map(tx, |s: &SnapshotSchedule| s.schedule_id.as_str())?;
 
@@ -272,6 +280,8 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
         dlq_bytes,
         quotas,
         ilm_policies,
+        storage_profiles,
+        bucket_profile_bindings,
         snapshot_schedules,
         scrub_iops_limits: entries.scrub_iops_limits,
         rebalance_throttles: entries.rebalance_throttles,

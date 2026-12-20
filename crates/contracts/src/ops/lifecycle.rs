@@ -40,11 +40,23 @@ impl SnapshotSchedule {
 }
 
 /// Information Lifecycle Management transition or expiration action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum IlmAction {
-    TransitionCold { after_days: u32 },
-    Expire { after_days: u32 },
+    TransitionCold {
+        after_days: u32,
+        /// Optional explicit destination storage profile ID overriding the bucket default for
+        /// this transition only. An age-only rule without an explicit target must resolve a valid
+        /// Cold destination at execution or fail visibly; RF1 is never inferred.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_profile_id: Option<String>,
+        /// Optional pinned revision of `target_profile_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_profile_revision: Option<u64>,
+    },
+    Expire {
+        after_days: u32,
+    },
 }
 
 /// Single prefix-scoped lifecycle rule within an [`IlmPolicy`].
@@ -68,10 +80,32 @@ impl IlmRule {
                 "ILM rule prefix exceeds 1024 bytes".into(),
             ));
         }
-        let days = match self.action {
-            IlmAction::TransitionCold { after_days } | IlmAction::Expire { after_days } => {
-                after_days
+        let days = match &self.action {
+            IlmAction::TransitionCold {
+                after_days,
+                target_profile_id,
+                target_profile_revision,
+            } => {
+                if let Some(pid) = target_profile_id
+                    && !crate::replication::valid_domain_id(pid)
+                {
+                    return Err(Error::InvalidArgument(
+                        "ILM target_profile_id is invalid".into(),
+                    ));
+                }
+                if target_profile_revision.is_some() && target_profile_id.is_none() {
+                    return Err(Error::InvalidArgument(
+                        "ILM target_profile_revision requires target_profile_id".into(),
+                    ));
+                }
+                if *target_profile_revision == Some(0) {
+                    return Err(Error::InvalidArgument(
+                        "ILM target_profile_revision must be >= 1".into(),
+                    ));
+                }
+                *after_days
             }
+            IlmAction::Expire { after_days } => *after_days,
         };
         if days == 0 {
             return Err(Error::InvalidArgument("ILM after_days must be >= 1".into()));

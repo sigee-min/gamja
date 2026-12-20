@@ -77,6 +77,7 @@ pub fn enrolled_pair(
             tier_role: None,
             labels: Default::default(),
             primary_affinity: None,
+            disks: Vec::new(),
         };
         controller
             .consensus()

@@ -41,6 +41,7 @@ pub struct AgentAdminService {
     pub(in crate::runtime) tier_role: Option<String>,
     pub(in crate::runtime) labels: BTreeMap<String, String>,
     pub(in crate::runtime) primary_affinity: Option<u8>,
+    pub(in crate::runtime) disk_metadata: BTreeMap<String, crate::config::DiskTopologyMetadata>,
     pub(in crate::runtime) microstore_router: Arc<pool::MicroStoreRouter>,
     pub(in crate::runtime) housekeeping: Arc<NodeHousekeeping>,
     pub(in crate::runtime) replication: Option<Arc<ReplicationCluster>>,
@@ -125,6 +126,7 @@ impl AgentAdminService {
         &self,
         status: AgentStatus,
     ) -> contracts::controller::HeartbeatRequest {
+        let disks = self.build_disk_inventory();
         contracts::controller::HeartbeatRequest {
             in_flight_maintenance: status.in_flight_maintenance.clone(),
             status,
@@ -133,7 +135,69 @@ impl AgentAdminService {
             tier_role: self.tier_role.clone(),
             labels: self.labels.clone(),
             primary_affinity: self.primary_affinity,
+            disks,
         }
+    }
+
+    fn build_disk_inventory(&self) -> Vec<contracts::controller::DiskInventoryRecord> {
+        let mut by_disk: BTreeMap<String, contracts::controller::DiskInventoryRecord> =
+            BTreeMap::new();
+        for shard in self.microstore_router.shards().iter() {
+            if by_disk.contains_key(&shard.disk_id) {
+                continue;
+            }
+            let stats = shard.block_container().superblock();
+            let meta = self.disk_metadata.get(&shard.disk_id);
+            let mut labels = meta.map(|m| m.labels.clone()).unwrap_or_default();
+            let disk_class = meta.and_then(|m| m.disk_class.clone());
+            if let Some(class) = &disk_class {
+                labels.insert(
+                    contracts::controller::DISK_CLASS_LABEL_KEY.to_owned(),
+                    class.clone(),
+                );
+            }
+            let tier_role = meta
+                .and_then(|m| m.tier_role)
+                .map(|r| r.as_str().to_owned());
+            let healthy = !shard.is_fenced()
+                && !self
+                    .slab_fabric
+                    .unhealthy_replicas_snapshot()
+                    .contains(&shard.replica_id);
+            let capacity_bytes = stats.capacity.max(1);
+            let unavailable_bytes = shard
+                .stats()
+                .ok()
+                .map(|st| {
+                    st.devices
+                        .iter()
+                        .map(|d| d.committed_tail)
+                        .fold(0u64, u64::saturating_add)
+                })
+                .unwrap_or(0)
+                .min(capacity_bytes);
+            by_disk.insert(
+                shard.disk_id.clone(),
+                contracts::controller::DiskInventoryRecord {
+                    disk_id: shard.disk_id.clone(),
+                    replica_id: shard.replica_id,
+                    pool_id: model::hex::encode(&shard.store_id()),
+                    media_class: meta.map_or(shard.media_class, |m| m.media_class),
+                    disk_class,
+                    tier_role,
+                    labels,
+                    backing_devices: Vec::new(),
+                    capacity_bytes,
+                    unavailable_bytes,
+                    healthy,
+                    generation: u64::from_be_bytes(
+                        self.io_counter_epoch.0[..8].try_into().unwrap_or([0; 8]),
+                    )
+                    .max(1),
+                },
+            );
+        }
+        by_disk.into_values().collect()
     }
 }
 

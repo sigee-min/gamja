@@ -114,7 +114,7 @@ fn classify_object(active_rules: &[&IlmRule], obj: &IlmObject, now_ms: u64, plan
                     expire_match = Some(rule);
                 }
             }
-            IlmAction::TransitionCold { after_days } => {
+            IlmAction::TransitionCold { after_days, .. } => {
                 if obj.storage_class != IlmStorageClass::Cold
                     && age_ms >= u64::from(after_days).saturating_mul(MS_PER_DAY)
                     && cold_match.is_none_or(|prev| rule.id < prev.id)

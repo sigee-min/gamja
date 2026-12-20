@@ -193,6 +193,186 @@ pub fn plan_placement_with_policy(
     })
 }
 
+/// Plan a slab segment's physical placement directly from a revisioned
+/// [`contracts::ops::StorageProfile`] through the single `crates/placement` selection path.
+///
+/// - `Erasure { scheme, write_quorum }` preserves the exact requested scheme and write quorum.
+/// - `Replicated { factor, write_quorum }` uses `Single` ONLY for explicitly acknowledged Cold
+///   RF1 (`profile.is_explicit_cold_rf1()`); `factor >= 2` selects `factor` distinct disjoint
+///   targets (with `RS(1, factor - 1)` mirror geometry storing `factor` full-sized copies when
+///   `factor > 1`, e.g. `RF3` => `RS(1, 2)` with exact 3 full copies on 3 distinct nodes).
+/// - `Adaptive` delegates to `plan_placement_with_policy` and never silently degrades to `Single`
+///   on multi-node deployments.
+pub fn plan_placement_for_storage_profile(
+    slab_id: SlabId,
+    targets: &[ReplicaTarget],
+    cluster_map: Option<&ClusterMap>,
+    primary_hint: Option<ReplicaId>,
+    fault_tolerance: usize,
+    storage_profile: &contracts::ops::StorageProfile,
+) -> Result<PlacementPlan> {
+    if targets.is_empty() {
+        return Err(Error::InvalidArgument(
+            "SlabFabric requires at least one placement target".into(),
+        ));
+    }
+    let policy = PlacementPolicy::from_storage_profile(storage_profile)?;
+    if matches!(
+        storage_profile.protection,
+        contracts::ops::StorageProtectionPolicy::Adaptive
+    ) {
+        let plan = plan_placement_with_policy(
+            slab_id,
+            targets,
+            cluster_map,
+            primary_hint,
+            fault_tolerance,
+            &policy,
+        )?;
+        let required = storage_profile.required_distinct_nodes();
+        if plan.targets.len() < required {
+            return Err(Error::ResourceExhausted(
+                format!(
+                    "storage profile '{}' requires at least {required} distinct eligible nodes, got {}",
+                    storage_profile.profile_id,
+                    plan.targets.len()
+                )
+                .into(),
+            ));
+        }
+        if plan.profile == ErasureProfile::Single
+            && targets
+                .iter()
+                .map(|t| t.node.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 2
+        {
+            return Err(Error::ResourceExhausted(
+                "multi-node adaptive storage profile refuses to degrade to Single".into(),
+            ));
+        }
+        return Ok(plan);
+    }
+
+    let owned_map;
+    let map = match cluster_map {
+        Some(existing) if existing.matches_targets(targets) => existing,
+        _ => {
+            owned_map = ClusterMap::build(1, targets.to_vec(), Default::default())?;
+            &owned_map
+        }
+    };
+    let required_bytes = SLAB_STRIPE_ALIGN_BYTES as u64;
+    let counts = map.eligible_node_counts(required_bytes, &policy)?;
+    let (erasure_profile, write_quorum) = match storage_profile.protection {
+        contracts::ops::StorageProtectionPolicy::Adaptive => unreachable!(),
+        contracts::ops::StorageProtectionPolicy::Replicated {
+            factor: 1,
+            write_quorum: 1,
+        } => {
+            if !storage_profile.is_explicit_cold_rf1() {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "RF1 requires tier_role=cold and explicit acknowledgement: {}",
+                        contracts::ops::COLD_RF1_RISK_STATEMENT
+                    )
+                    .into(),
+                ));
+            }
+            (ErasureProfile::Single, 1)
+        }
+        contracts::ops::StorageProtectionPolicy::Replicated {
+            factor,
+            write_quorum,
+        } => (
+            ErasureProfile::Rs {
+                data_shards: 1,
+                parity_shards: factor.saturating_sub(1),
+            },
+            usize::from(write_quorum),
+        ),
+        contracts::ops::StorageProtectionPolicy::Erasure {
+            scheme,
+            write_quorum,
+        } => {
+            let ep = match scheme {
+                ErasureScheme::Rs {
+                    data_shards,
+                    parity_shards,
+                } => ErasureProfile::Rs {
+                    data_shards,
+                    parity_shards,
+                },
+                ErasureScheme::Lrc {
+                    data_shards,
+                    local_parities,
+                    global_parities,
+                } => ErasureProfile::Lrc {
+                    data_shards,
+                    local_parities,
+                    global_parities,
+                },
+            };
+            (ep, usize::from(write_quorum))
+        }
+    };
+    let required_nodes = erasure_profile
+        .total_shards()
+        .max(storage_profile.required_distinct_nodes());
+    if counts.eligible_nodes < required_nodes {
+        return Err(Error::ResourceExhausted(
+            format!(
+                "storage profile '{}' (class={}, coding={}) requires {required_nodes} distinct eligible nodes with >= {required_bytes} free bytes, got {} (policy-eligible: {})",
+                storage_profile.profile_id,
+                storage_profile.disk_class,
+                storage_profile.protection.coding_label(),
+                counts.eligible_nodes,
+                counts.policy_eligible_nodes
+            )
+            .into(),
+        ));
+    }
+    let indices = map.select_primary_seeded_indices(PrimarySeededRequest {
+        key: slab_placement_key(slab_id),
+        count: erasure_profile.total_shards(),
+        required_bytes,
+        policy: &policy,
+        primary_hint,
+        primary_stripe_seed: slab_id.0,
+    })?;
+    let chosen: Vec<ReplicaTarget> = indices
+        .into_iter()
+        .map(|idx| map.targets()[idx].clone())
+        .collect();
+    if chosen.len() != erasure_profile.total_shards() {
+        return Err(Error::ResourceExhausted(
+            "placement selected fewer distinct shards than required by storage profile".into(),
+        ));
+    }
+    let shards = chosen
+        .iter()
+        .enumerate()
+        .map(|(idx, target)| ShardLoc {
+            index: idx as u8,
+            replica: target.replica.0,
+            node: target.node.clone(),
+        })
+        .collect();
+    let location = Arc::new(SlabLoc {
+        slab_id,
+        primary_node: chosen[0].node.clone(),
+        primary_replica: chosen[0].replica.0,
+        shards,
+    });
+    Ok(PlacementPlan {
+        profile: erasure_profile,
+        write_quorum,
+        location,
+        targets: chosen,
+    })
+}
+
 fn slab_placement_key(slab_id: SlabId) -> ChunkId {
     let mut buf = [0u8; 24];
     buf[..16].copy_from_slice(b"gamja/slab/v1/pl");

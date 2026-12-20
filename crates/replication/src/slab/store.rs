@@ -145,6 +145,7 @@ pub struct SlabFabric {
     pub(super) packer: Mutex<StripePacker>,
     pub(super) compaction_packer: Mutex<Option<StripePacker>>,
     pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<PlacementPlan>>>,
+    pub(super) slab_profiles: Mutex<HashMap<SlabId, contracts::ops::StorageProfile>>,
     pub(super) retired_slabs: RwLock<HashSet<SlabId>>,
     pub(super) abandoned_slabs: Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
     pub(super) pending_deletes: Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
@@ -236,6 +237,7 @@ impl SlabFabric {
             packer: Mutex::new(packer),
             compaction_packer: Mutex::new(None),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
+            slab_profiles: Mutex::new(HashMap::new()),
             retired_slabs: RwLock::new(reconciled.retired_slabs),
             abandoned_slabs: Mutex::new(reconciled.abandoned_slabs),
             pending_deletes,
@@ -564,17 +566,29 @@ impl SlabFabric {
         if let Some(existing) = self.slab_plans.lock().get(&slab_id) {
             return Ok(Arc::clone(existing));
         }
+        let bound_profile = self.slab_profiles.lock().get(&slab_id).cloned();
         let plan = {
             let cfg = self.config.read();
-            let policy = cfg.placement_policy.load();
-            Arc::new(plan_placement_with_policy(
-                slab_id,
-                &cfg.targets,
-                cfg.cluster_map.as_ref(),
-                cfg.primary_hint,
-                cfg.fault_tolerance,
-                &policy,
-            )?)
+            if let Some(storage_profile) = bound_profile.as_ref() {
+                Arc::new(super::topology::plan_placement_for_storage_profile(
+                    slab_id,
+                    &cfg.targets,
+                    cfg.cluster_map.as_ref(),
+                    cfg.primary_hint,
+                    cfg.fault_tolerance,
+                    storage_profile,
+                )?)
+            } else {
+                let policy = cfg.placement_policy.load();
+                Arc::new(plan_placement_with_policy(
+                    slab_id,
+                    &cfg.targets,
+                    cfg.cluster_map.as_ref(),
+                    cfg.primary_hint,
+                    cfg.fault_tolerance,
+                    &policy,
+                )?)
+            }
         };
         let mut plans = self.slab_plans.lock();
         if let Some(existing) = plans.get(&slab_id) {

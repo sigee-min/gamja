@@ -32,7 +32,15 @@ const QUOTA_USAGE: &str = "Usage:
 
 const ILM_USAGE: &str = "Usage:
   gamja ilm list
-  gamja ilm set <policy-id> --dataset <ds> (--rule <id>:<prefix>:cold=<days>|expire=<days> ... | --file <policy.json>)";
+  gamja ilm set <policy-id> --dataset <ds> (--rule <id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days> ... | --file <policy.json>)";
+
+const STORAGE_PROFILE_USAGE: &str = "Usage:
+  gamja storage-profile list
+  gamja storage-profile get <profile-id>
+  gamja storage-profile set <profile-id> (--file <profile.json> | --class <disk-class> --tier <hot|hybrid|cold> --protection <adaptive|rf3|rs2+1|rf1> [--ack-rf1-risk --accepted-by <who>]) [--expected-revision <n>]
+  gamja storage-profile delete <profile-id> --expected-revision <n>
+  gamja storage-profile bind --bucket <name> --incarnation <dataset:rev> --dataset-id <n> --profile <id> --profile-revision <n> [--owner-generation <n>] [--expected-binding-revision <n>]
+  gamja storage-profile bindings";
 
 const UPGRADE_USAGE: &str = "Usage:
   gamja upgrade plan --target-version <ver>
@@ -343,19 +351,270 @@ pub fn run_upgrade(conn: &ConnectionFlags, args: &[OsString], format: OutputForm
     }
 }
 
+pub fn run_storage_profile(
+    conn: &ConnectionFlags,
+    args: &[OsString],
+    format: OutputFormat,
+) -> Result<()> {
+    use contracts::ops::{
+        BucketProfileBinding, COLD_RF1_RISK_STATEMENT, ColdRf1RiskAcknowledgement, StorageProfile,
+        StorageProfileBindRequest, StorageProfileDeleteRequest, StorageProfileGetRequest,
+        StorageProfileUpsertRequest, StorageProtectionPolicy, StorageTier,
+    };
+    let ctrl = conn.connect_controller()?;
+    match args {
+        [sub] if sub == "list" => {
+            let profiles = ctrl.list_storage_profiles()?;
+            let annotated: Vec<_> = profiles
+                .into_iter()
+                .map(|p| {
+                    let is_rf1 = p.is_explicit_cold_rf1();
+                    let durability_at_ack = p.durability_at_ack();
+                    json!({
+                        "profile": p,
+                        "durability_at_ack_node_losses": durability_at_ack,
+                        "rf1_warning": is_rf1.then_some(COLD_RF1_RISK_STATEMENT),
+                    })
+                })
+                .collect();
+            format.present(&annotated)
+        }
+        [sub] if sub == "bindings" => format.present(&ctrl.list_bucket_profile_bindings()?),
+        [sub, id_os] if sub == "get" => {
+            let req = StorageProfileGetRequest {
+                profile_id: text(id_os)?.to_owned(),
+            };
+            let p = ctrl.get_storage_profile(&req)?;
+            let is_rf1 = p.is_explicit_cold_rf1();
+            let durability_at_ack = p.durability_at_ack();
+            format.present(&json!({
+                "profile": p,
+                "durability_at_ack_node_losses": durability_at_ack,
+                "rf1_warning": is_rf1.then_some(COLD_RF1_RISK_STATEMENT),
+            }))
+        }
+        [sub, id_os, rest @ ..] if sub == "delete" => {
+            let mut expected_revision: Option<u64> = None;
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
+                    "--expected-revision" => {
+                        expected_revision =
+                            Some(cursor.next_num("--expected-revision requires a u64")?)
+                    }
+                    _ => return Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
+                }
+            }
+            let req = StorageProfileDeleteRequest {
+                profile_id: text(id_os)?.to_owned(),
+                expected_revision: expected_revision.ok_or(Error::InvalidArgument(
+                    "storage-profile delete requires --expected-revision".into(),
+                ))?,
+            };
+            req.validate()?;
+            ctrl.delete_storage_profile(&req)?;
+            format.present(&json!({ "deleted": true, "profile_id": req.profile_id }))
+        }
+        [sub, id_os, rest @ ..] if sub == "set" => {
+            let profile_id = text(id_os)?.to_owned();
+            let mut expected_revision: u64 = 0;
+            let mut json_file: Option<PathBuf> = None;
+            let mut disk_class: Option<String> = None;
+            let mut tier: Option<StorageTier> = None;
+            let mut protection: Option<StorageProtectionPolicy> = None;
+            let mut ack_rf1 = false;
+            let mut accepted_by: Option<String> = None;
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
+                    "--file" => json_file = Some(cursor.next_path("--file requires JSON path")?),
+                    "--expected-revision" => {
+                        expected_revision =
+                            cursor.next_num("--expected-revision requires a u64")?;
+                    }
+                    "--class" => {
+                        disk_class = Some(cursor.next_string("--class requires a disk class")?)
+                    }
+                    "--tier" => {
+                        tier = Some(StorageTier::parse_str(
+                            &cursor.next_string("--tier requires hot|hybrid|cold")?,
+                        )?)
+                    }
+                    "--protection" => {
+                        let raw = cursor.next_string("--protection requires scheme")?;
+                        protection = Some(match raw.to_ascii_lowercase().as_str() {
+                            "adaptive" => StorageProtectionPolicy::Adaptive,
+                            "rf3" => StorageProtectionPolicy::Replicated {
+                                factor: 3,
+                                write_quorum: 2,
+                            },
+                            "rs2+1" | "rs(2,1)" => StorageProtectionPolicy::Erasure {
+                                scheme: contracts::replication::ErasureScheme::RS_2_1,
+                                write_quorum: 3,
+                            },
+                            "rf1" => StorageProtectionPolicy::Replicated {
+                                factor: 1,
+                                write_quorum: 1,
+                            },
+                            _ => {
+                                return Err(Error::InvalidArgument(
+                                    format!("unsupported --protection '{raw}' (expected adaptive, rf3, rs2+1, or rf1)").into(),
+                                ));
+                            }
+                        });
+                    }
+                    "--ack-rf1-risk" => ack_rf1 = true,
+                    "--accepted-by" => {
+                        accepted_by = Some(cursor.next_string("--accepted-by requires principal")?)
+                    }
+                    _ => return Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
+                }
+            }
+            let profile = if let Some(path) = json_file {
+                let raw = model::fs::read_bounded(&path, MAX_CONFIG_BYTES)?;
+                let mut loaded: StorageProfile = serde_json::from_slice(&raw)
+                    .map_err(|e| Error::invalid_input("invalid storage profile JSON", e))?;
+                loaded.profile_id = profile_id;
+                loaded
+            } else {
+                let rf1_risk_ack = if ack_rf1 {
+                    Some(ColdRf1RiskAcknowledgement {
+                        acknowledged: true,
+                        accepted_by: accepted_by.ok_or(Error::InvalidArgument(
+                            format!(
+                                "--ack-rf1-risk requires --accepted-by: {COLD_RF1_RISK_STATEMENT}"
+                            )
+                            .into(),
+                        ))?,
+                        accepted_at_ms: Some(now_ms()),
+                    })
+                } else {
+                    None
+                };
+                StorageProfile {
+                    profile_id,
+                    revision: expected_revision.saturating_add(1),
+                    disk_class: disk_class.ok_or(Error::InvalidArgument(
+                        "storage-profile set requires --class".into(),
+                    ))?,
+                    required_tags: Default::default(),
+                    strict_tier: true,
+                    tier_role: tier.ok_or(Error::InvalidArgument(
+                        "storage-profile set requires --tier".into(),
+                    ))?,
+                    protection: protection.unwrap_or_default(),
+                    rf1_risk_ack,
+                    min_distinct_nodes: None,
+                    updated_at_ms: now_ms(),
+                }
+            };
+            let req = StorageProfileUpsertRequest {
+                expected_revision,
+                profile,
+            };
+            req.validate()?;
+            let saved = ctrl.upsert_storage_profile(&req)?;
+            let is_rf1 = saved.is_explicit_cold_rf1();
+            let durability_at_ack = saved.durability_at_ack();
+            format.present(&json!({
+                "profile": saved,
+                "durability_at_ack_node_losses": durability_at_ack,
+                "rf1_warning": is_rf1.then_some(COLD_RF1_RISK_STATEMENT),
+            }))
+        }
+        [sub, rest @ ..] if sub == "bind" => {
+            let mut bucket: Option<String> = None;
+            let mut incarnation: Option<String> = None;
+            let mut dataset_id: Option<u64> = None;
+            let mut owner_generation: u64 = 0;
+            let mut profile_id: Option<String> = None;
+            let mut profile_revision: Option<u64> = None;
+            let mut expected_binding_revision: u64 = 0;
+            let mut cursor = ArgCursor::new(rest);
+            while let Some(flag) = cursor.next_flag()? {
+                match flag {
+                    "--bucket" => bucket = Some(cursor.next_string("--bucket requires name")?),
+                    "--incarnation" => {
+                        incarnation =
+                            Some(cursor.next_string("--incarnation requires dataset:rev")?)
+                    }
+                    "--dataset-id" => {
+                        dataset_id = Some(cursor.next_num("--dataset-id requires a u64")?)
+                    }
+                    "--owner-generation" => {
+                        owner_generation = cursor.next_num("--owner-generation requires a u64")?
+                    }
+                    "--profile" => {
+                        profile_id = Some(cursor.next_string("--profile requires profile id")?)
+                    }
+                    "--profile-revision" => {
+                        profile_revision =
+                            Some(cursor.next_num("--profile-revision requires a u64")?)
+                    }
+                    "--expected-binding-revision" => {
+                        expected_binding_revision =
+                            cursor.next_num("--expected-binding-revision requires a u64")?
+                    }
+                    _ => return Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
+                }
+            }
+            let req = StorageProfileBindRequest {
+                expected_binding_revision,
+                binding: BucketProfileBinding {
+                    bucket_name: bucket.ok_or(Error::InvalidArgument(
+                        "storage-profile bind requires --bucket".into(),
+                    ))?,
+                    bucket_incarnation: incarnation.ok_or(Error::InvalidArgument(
+                        "storage-profile bind requires --incarnation".into(),
+                    ))?,
+                    dataset_id: dataset_id.ok_or(Error::InvalidArgument(
+                        "storage-profile bind requires --dataset-id".into(),
+                    ))?,
+                    owner_generation,
+                    profile_id: profile_id.ok_or(Error::InvalidArgument(
+                        "storage-profile bind requires --profile".into(),
+                    ))?,
+                    profile_revision: profile_revision.ok_or(Error::InvalidArgument(
+                        "storage-profile bind requires --profile-revision".into(),
+                    ))?,
+                    binding_revision: expected_binding_revision.saturating_add(1),
+                    updated_at_ms: now_ms(),
+                },
+            };
+            req.validate()?;
+            format.present(&ctrl.bind_bucket_storage_profile(&req)?)
+        }
+        _ => Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
+    }
+}
+
 fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
     let parts: Vec<&str> = spec.splitn(3, ':').collect();
     if parts.len() != 3 {
         return Err(Error::InvalidArgument(
-            "ILM --rule must be <id>:<prefix>:cold=<days>|expire=<days>".into(),
+            "ILM --rule must be <id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days>"
+                .into(),
         ));
     }
     let parse_days = |raw: &str, err: &'static str| -> Result<u32> {
         raw.parse().map_err(|e| Error::invalid_input(err, e))
     };
-    let action = if let Some(days) = parts[2].strip_prefix("cold=") {
+    let action = if let Some(rest) = parts[2].strip_prefix("cold=") {
+        let mut segments = rest.splitn(3, '@');
+        let days = segments.next().unwrap_or_default();
+        let target_profile_id = segments.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        let target_profile_revision = segments
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|r| {
+                r.parse::<u64>()
+                    .map_err(|e| Error::invalid_input("invalid profile revision", e))
+            })
+            .transpose()?;
         IlmAction::TransitionCold {
             after_days: parse_days(days, "invalid cold days")?,
+            target_profile_id,
+            target_profile_revision,
         }
     } else if let Some(days) = parts[2].strip_prefix("expire=") {
         IlmAction::Expire {
@@ -363,7 +622,7 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
         }
     } else {
         return Err(Error::InvalidArgument(
-            "ILM rule action must be cold=<days> or expire=<days>".into(),
+            "ILM rule action must be cold=<days>[@<profile-id>[@<rev>]] or expire=<days>".into(),
         ));
     };
     let rule = IlmRule {

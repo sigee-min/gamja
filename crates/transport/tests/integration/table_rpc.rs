@@ -1160,6 +1160,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         tier_role: None,
         labels: Default::default(),
         primary_affinity: None,
+        disks: Vec::new(),
     };
     let mk_grp = |g, r| ReplicaGroupRecord {
         group_id: g,

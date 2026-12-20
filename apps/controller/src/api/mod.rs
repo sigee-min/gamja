@@ -624,6 +624,28 @@ impl Dispatch {
             OpsQuotasList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_tenant_quotas())),
             OpsIlmUpsert => write(OPS_ADMIN_ROLES, "ilm upsert worker failed", mutations::handle_upsert_ilm),
             OpsIlmList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_ilm_policies())),
+            OpsStorageProfileUpsert => write(OPS_ADMIN_ROLES, "storage profile upsert worker failed", mutations::handle_upsert_storage_profile),
+            OpsStorageProfileList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_storage_profiles())),
+            OpsStorageProfileGet => custom {
+                if let Err(resp) = require_roles(self.req.peer_principal(), OPS_READ_ROLES) {
+                    return resp;
+                }
+                let body: contracts::ops::StorageProfileGetRequest = match transport::http_json::parse_json_body(&self.req.body) {
+                    Ok(v) => v,
+                    Err(err) => return error_response(err),
+                };
+                if let Err(err) = body.validate() {
+                    return error_response(err);
+                }
+                self.ops_read(OPS_READ_ROLES, move |c| match c.store().get_storage_profile(&body.profile_id) {
+                    Ok(Some(p)) => ok_json(&*p),
+                    Ok(None) => error_response(model::Error::NotFound),
+                    Err(err) => error_response(err),
+                }).await
+            },
+            OpsStorageProfileDelete => write(OPS_ADMIN_ROLES, "storage profile delete worker failed", mutations::handle_delete_storage_profile),
+            OpsStorageProfileBind => write(OPS_ADMIN_ROLES, "storage profile bind worker failed", mutations::handle_bind_bucket_profile),
+            OpsStorageProfileBindingsList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_bucket_profile_bindings())),
             OpsBackupsScheduleUpsert => write(OPS_ADMIN_ROLES, "backup schedule upsert worker failed", mutations::handle_upsert_schedule),
             OpsBackupsScheduleList => ops_read(OPS_READ_ROLES, |c| json_arcs_result(c.store().list_snapshot_schedules())),
             OpsAuthGet => ops_read(OPS_ADMIN_ROLES, |c| ok_json(&c.store().external_auth_config())),

@@ -4,9 +4,12 @@
 
 use contracts::{
     ObjectCloning, ObjectPublication, ObjectService,
+    containers::{BucketInstance, Directory, Kind as ContainerKind},
     frames::{CopyWriter, FrameSink, VerifiedFrameSource},
+    object_meta,
     puts::{PutPreparation, VerifiedBufferedPut},
     shard::ReadReply,
+    slab::SlabId,
 };
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
@@ -16,6 +19,78 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
+
+struct ObjectProfileEnforcer {
+    catalog: Arc<dyn Directory>,
+    profiles: Arc<crate::lifecycle::StorageProfileRegistry>,
+    fabric: Arc<replication::SlabFabric>,
+}
+
+impl ObjectProfileEnforcer {
+    fn resolve_bucket_profile(
+        &self,
+        dataset: DatasetId,
+    ) -> Result<Option<contracts::ops::StorageProfile>> {
+        let instance = self
+            .catalog
+            .containers(ContainerKind::Bucket)?
+            .into_iter()
+            .find(|c| c.dataset == dataset.0)
+            .map(|c| c.bucket_instance());
+        let Some(instance): Option<BucketInstance> = instance else {
+            return Ok(None);
+        };
+        self.profiles.resolve_for_bucket(instance)
+    }
+
+    /// Enforce the bucket incarnation's bound storage profile on a foreground write.
+    /// When `app_meta` already carries a verified `storage_profile` (e.g. an explicit ILM
+    /// transition override), leave that explicit transition placement intact.
+    fn apply_for_write(
+        &self,
+        dataset: DatasetId,
+        bytes: &[u8],
+        app_meta: &[u8],
+    ) -> Result<(Vec<u8>, Option<SlabId>)> {
+        let existing_meta = object_meta::decode(app_meta)?;
+        if existing_meta
+            .as_ref()
+            .and_then(|m| m.storage_profile.as_ref())
+            .is_some()
+        {
+            return Ok((app_meta.to_vec(), None));
+        }
+        let Some(profile) = self.resolve_bucket_profile(dataset)? else {
+            return Ok((app_meta.to_vec(), None));
+        };
+        let receipt = self.fabric.write_bytes_for_profile(bytes, &profile)?;
+        let mut meta = match existing_meta {
+            Some(m) => m,
+            None => object_meta::ObjectMeta {
+                checksums: Default::default(),
+                content_encoding: None,
+                content_type: "application/octet-stream".to_owned(),
+                etag: format!("v1-{}", &receipt.verified_checksum[..16]),
+                metadata: Default::default(),
+                modified: model::time::now_secs(),
+                sse_kms: None,
+                storage_profile: None,
+                version: object_meta::S3_METADATA_VERSION,
+            },
+        };
+        meta.storage_profile = Some(crate::lifecycle::effective_storage_from_receipt(
+            &receipt, &profile, None,
+        ));
+        let encoded = object_meta::encode(&meta)?;
+        Ok((encoded, Some(receipt.slab_id)))
+    }
+
+    fn rollback_slab(&self, slab_id: Option<SlabId>) {
+        if let Some(id) = slab_id {
+            let _ = self.fabric.delete_profile_slab_shards(id);
+        }
+    }
+}
 
 /// Object namespace scope served by a [`MicroStoreObjectRouter`] instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +115,7 @@ pub struct MicroStoreObjectRouter {
     router: Arc<MicroStoreRouter>,
     scope: MicroStoreObjectScope,
     domain_id: [u8; 16],
+    profile_enforcer: Option<ObjectProfileEnforcer>,
 }
 
 impl MicroStoreObjectRouter {
@@ -50,7 +126,25 @@ impl MicroStoreObjectRouter {
             router,
             scope: MicroStoreObjectScope::User,
             domain_id,
+            profile_enforcer: None,
         }
+    }
+
+    /// Attach controller-synced storage profile enforcement for `"user"` bucket writes.
+    pub fn with_storage_profiles(
+        mut self,
+        catalog: Arc<dyn Directory>,
+        profiles: Arc<crate::lifecycle::StorageProfileRegistry>,
+        fabric: Arc<replication::SlabFabric>,
+    ) -> Self {
+        if self.scope == MicroStoreObjectScope::User {
+            self.profile_enforcer = Some(ObjectProfileEnforcer {
+                catalog,
+                profiles,
+                fabric,
+            });
+        }
+        self
     }
 
     /// Create a router for tenant-scoped protocol objects (e.g. `"s3-parts"`, `"web-multipart-parts"`).
@@ -67,6 +161,7 @@ impl MicroStoreObjectRouter {
             router,
             scope: MicroStoreObjectScope::TenantProtocol(scope_name),
             domain_id,
+            profile_enforcer: None,
         })
     }
 
@@ -81,6 +176,7 @@ impl MicroStoreObjectRouter {
             router,
             scope: MicroStoreObjectScope::Protocol(scope_name),
             domain_id,
+            profile_enforcer: None,
         })
     }
 
@@ -188,6 +284,24 @@ impl ObjectService for MicroStoreObjectRouter {
         condition: ObjectCondition,
         app_meta: &[u8],
     ) -> Result<model::PutOutcome> {
+        if let Some(enforcer) = &self.profile_enforcer
+            && enforcer.resolve_bucket_profile(dataset)?.is_some()
+        {
+            let mut buf = Vec::new();
+            input.read_to_end(&mut buf)?;
+            let (meta_bytes, staged_slab) = enforcer.apply_for_write(dataset, &buf, app_meta)?;
+            let res = self.resolve_for_write(dataset)?.put_object_bytes(
+                dataset,
+                key,
+                &buf,
+                condition,
+                &meta_bytes,
+            );
+            if res.is_err() {
+                enforcer.rollback_slab(staged_slab);
+            }
+            return res;
+        }
         self.resolve_for_write(dataset)?
             .put_object(dataset, key, input, condition, app_meta)
     }
@@ -200,6 +314,20 @@ impl ObjectService for MicroStoreObjectRouter {
         condition: ObjectCondition,
         app_meta: &[u8],
     ) -> Result<model::PutOutcome> {
+        if let Some(enforcer) = &self.profile_enforcer {
+            let (meta_bytes, staged_slab) = enforcer.apply_for_write(dataset, input, app_meta)?;
+            let res = self.resolve_for_write(dataset)?.put_object_bytes(
+                dataset,
+                key,
+                input,
+                condition,
+                &meta_bytes,
+            );
+            if res.is_err() {
+                enforcer.rollback_slab(staged_slab);
+            }
+            return res;
+        }
         self.resolve_for_write(dataset)?
             .put_object_bytes(dataset, key, input, condition, app_meta)
     }
@@ -212,6 +340,21 @@ impl ObjectService for MicroStoreObjectRouter {
         condition: ObjectCondition,
         app_meta: &[u8],
     ) -> Result<model::PutOutcome> {
+        if let Some(enforcer) = &self.profile_enforcer {
+            let (meta_bytes, staged_slab) =
+                enforcer.apply_for_write(dataset, input.as_slice(), app_meta)?;
+            let res = self.resolve_for_write(dataset)?.put_verified_buffered(
+                dataset,
+                key,
+                input,
+                condition,
+                &meta_bytes,
+            );
+            if res.is_err() {
+                enforcer.rollback_slab(staged_slab);
+            }
+            return res;
+        }
         self.resolve_for_write(dataset)?
             .put_verified_buffered(dataset, key, input, condition, app_meta)
     }
@@ -296,6 +439,28 @@ impl ObjectCloning for MicroStoreObjectRouter {
         application_metadata: &[u8],
     ) -> Result<ObjectInfo> {
         let svc = self.resolve_for_write(source.dataset_id)?;
+        if let Some(enforcer) = &self.profile_enforcer
+            && enforcer
+                .resolve_bucket_profile(source.dataset_id)?
+                .is_some()
+        {
+            let mut buf = Vec::with_capacity(source.size as usize);
+            svc.get_range(source, 0, source.size, &mut buf)?;
+            let (meta_bytes, staged_slab) =
+                enforcer.apply_for_write(source.dataset_id, &buf, application_metadata)?;
+            let res = svc.put_object_bytes(source.dataset_id, target, &buf, condition, &meta_bytes);
+            return match res {
+                Ok(
+                    model::PutOutcome::Committed { info, .. }
+                    | model::PutOutcome::Replayed { info }
+                    | model::PutOutcome::Forwarded { info },
+                ) => Ok(info),
+                Err(err) => {
+                    enforcer.rollback_slab(staged_slab);
+                    Err(err)
+                }
+            };
+        }
         let cloner = svc
             .cloning()
             .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
@@ -328,6 +493,28 @@ impl ObjectCloning for MicroStoreObjectRouter {
             ));
         }
         let svc = self.resolve_for_write(dataset)?;
+        if let Some(enforcer) = &self.profile_enforcer
+            && enforcer.resolve_bucket_profile(dataset)?.is_some()
+        {
+            let mut buf = Vec::new();
+            for src in sources {
+                svc.get_range(src, 0, src.size, &mut buf)?;
+            }
+            let (meta_bytes, staged_slab) =
+                enforcer.apply_for_write(dataset, &buf, application_metadata)?;
+            let res = svc.put_object_bytes(dataset, target, &buf, condition, &meta_bytes);
+            return match res {
+                Ok(
+                    model::PutOutcome::Committed { info, .. }
+                    | model::PutOutcome::Replayed { info }
+                    | model::PutOutcome::Forwarded { info },
+                ) => Ok(info),
+                Err(err) => {
+                    enforcer.rollback_slab(staged_slab);
+                    Err(err)
+                }
+            };
+        }
         let cloner = svc
             .cloning()
             .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
@@ -356,6 +543,30 @@ impl ObjectPublication for MicroStoreObjectRouter {
         request: &PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<model::PutOutcome> {
+        if let Some(enforcer) = &self.profile_enforcer
+            && enforcer
+                .resolve_bucket_profile(request.dataset_id)?
+                .is_some()
+        {
+            let mut buf = Vec::new();
+            input.read_to_end(&mut buf)?;
+            let (meta_bytes, staged_slab) = enforcer.apply_for_write(
+                request.dataset_id,
+                &buf,
+                &request.application_metadata,
+            )?;
+            let mut updated = request.clone();
+            updated.application_metadata = meta_bytes;
+            let res = self
+                .resolve_for_write(request.dataset_id)?
+                .publication()
+                .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?
+                .put_object_once(&updated, &mut std::io::Cursor::new(&buf));
+            if res.is_err() {
+                enforcer.rollback_slab(staged_slab);
+            }
+            return res;
+        }
         self.resolve_for_write(request.dataset_id)?
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?
@@ -375,6 +586,38 @@ impl ObjectPublication for MicroStoreObjectRouter {
         }
         let shard = self.resolve_shard_for_write(request.dataset_id)?;
         let svc = self.resolve_service(&shard)?;
+        if let Some(enforcer) = &self.profile_enforcer
+            && enforcer
+                .resolve_bucket_profile(request.dataset_id)?
+                .is_some()
+        {
+            let mut buf = Vec::new();
+            for src in sources {
+                svc.get_range(src, 0, src.size, &mut buf)?;
+            }
+            let (meta_bytes, staged_slab) = enforcer.apply_for_write(
+                request.dataset_id,
+                &buf,
+                &request.application_metadata,
+            )?;
+            let mut updated = request.clone();
+            updated.application_metadata = meta_bytes;
+            let pub_svc = svc
+                .publication()
+                .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?;
+            let res = pub_svc.put_object_once(&updated, &mut std::io::Cursor::new(&buf));
+            return match res {
+                Ok(
+                    model::PutOutcome::Committed { info, .. }
+                    | model::PutOutcome::Replayed { info }
+                    | model::PutOutcome::Forwarded { info },
+                ) => Ok(info),
+                Err(err) => {
+                    enforcer.rollback_slab(staged_slab);
+                    Err(err)
+                }
+            };
+        }
         let pub_svc = svc
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?;

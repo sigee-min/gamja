@@ -14,7 +14,10 @@ pub use approval::ApprovalWorkers;
 pub use cluster::{ReplicationCluster, ReplicationOpenParams};
 pub(crate) use dataset::resolve_target_datasets;
 pub use dataset::scheduled_snapshot_id;
-pub use ilm_worker::{AgentIlmRuntime, IlmStats, IlmTickReport};
+pub(crate) use ilm_worker::transition::effective_storage_from_receipt;
+pub use ilm_worker::{
+    AgentIlmRuntime, IlmStats, IlmTickReport, StorageProfileRegistry, TransitionFaultPoint,
+};
 pub use promote::{
     AsyncPromotionReporter, BatchPromotionReport, GroupPromotionOutcome, promote_groups_parallel,
 };
