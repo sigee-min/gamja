@@ -92,48 +92,37 @@ fn build_pg_class(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualT
         col("reltuples", RdbColumnType::Float4),
     ];
     let schemas = catalog.list_schemas(db.db_id)?;
-    let schema_oid_of = |name: &str| -> i32 {
-        schemas
+    let pg_class_row = |oid: u32, name: String, schema: &str, kind: &str| {
+        let ns = schemas
             .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
-            .map_or(2200, |s| s.schema_oid as i32)
+            .find(|s| s.name.eq_ignore_ascii_case(schema))
+            .map_or(2200, |s| s.schema_oid as i32);
+        RdbRow {
+            values: vec![
+                RdbValue::Int4(oid as i32),
+                RdbValue::Text(name),
+                RdbValue::Int4(ns),
+                RdbValue::Text(kind.into()),
+                RdbValue::Float4(0.0),
+            ],
+        }
     };
-    let tables = catalog.list_tables(db.db_id)?;
-    let indexes = catalog.list_indexes(db.db_id)?;
-    let mut rows = Vec::new();
-    for t in &tables {
-        rows.push(RdbRow {
-            values: vec![
-                RdbValue::Int4(t.table_oid as i32),
-                RdbValue::Text(t.name.clone()),
-                RdbValue::Int4(schema_oid_of(&t.schema_name)),
-                RdbValue::Text("r".into()),
-                RdbValue::Float4(0.0),
-            ],
-        });
-    }
-    for (pk, index_oid) in primary_indexes(&tables, &indexes) {
-        rows.push(RdbRow {
-            values: vec![
-                RdbValue::Int4(index_oid as i32),
-                RdbValue::Text(pk.name),
-                RdbValue::Int4(schema_oid_of(&pk.table.schema_name)),
-                RdbValue::Text("i".into()),
-                RdbValue::Float4(0.0),
-            ],
-        });
-    }
-    for ix in indexes {
-        rows.push(RdbRow {
-            values: vec![
-                RdbValue::Int4(ix.index_oid as i32),
-                RdbValue::Text(ix.name),
-                RdbValue::Int4(schema_oid_of(&ix.schema_name)),
-                RdbValue::Text("i".into()),
-                RdbValue::Float4(0.0),
-            ],
-        });
-    }
+    let rels = RelationCatalog::load(catalog, db)?;
+    let mut rows: Vec<_> = rels
+        .tables
+        .iter()
+        .map(|t| pg_class_row(t.table_oid, t.name.clone(), &t.schema_name, "r"))
+        .collect();
+    rows.extend(
+        rels.primary_indexes()
+            .into_iter()
+            .map(|(pk, oid)| pg_class_row(oid, pk.name, &pk.table.schema_name, "i")),
+    );
+    rows.extend(
+        rels.indexes
+            .into_iter()
+            .map(|ix| pg_class_row(ix.index_oid, ix.name, &ix.schema_name, "i")),
+    );
     Ok(VirtualTableData {
         columns: cols,
         rows,
@@ -217,10 +206,6 @@ impl<'a> PrimaryKey<'a> {
         Some(Self { table, name })
     }
 
-    fn table_oid(&self) -> RdbValue {
-        RdbValue::Int4(self.table.table_oid as i32)
-    }
-
     fn key_numbers(&self) -> RdbValue {
         RdbValue::Array(
             self.table
@@ -243,31 +228,43 @@ impl<'a> PrimaryKey<'a> {
     }
 }
 
-/// Virtual primary-index relation OIDs derive from the table OID, not a
-/// separately allocated/persisted index. Prefer the opposite end of the u32
-/// space from the ascending catalog allocator; resolve any collision against
-/// the actual relation OIDs in deterministic table-OID order. All three
-/// virtual catalog projections use this same mapping.
-fn primary_indexes<'a>(
-    tables: &'a [TableMeta],
-    indexes: &[IndexMeta],
-) -> Vec<(PrimaryKey<'a>, u32)> {
-    let mut occupied: BTreeSet<u32> = tables
-        .iter()
-        .map(|t| t.table_oid)
-        .chain(indexes.iter().map(|ix| ix.index_oid))
-        .collect();
-    let mut keys: Vec<_> = tables.iter().filter_map(PrimaryKey::of).collect();
-    keys.sort_by_key(|pk| pk.table.table_oid);
-    keys.into_iter()
-        .map(|pk| {
-            let mut oid = !pk.table.table_oid;
-            while oid == 0 || !occupied.insert(oid) {
-                oid = oid.wrapping_sub(1);
-            }
-            (pk, oid)
+struct RelationCatalog {
+    tables: Vec<TableMeta>,
+    indexes: Vec<IndexMeta>,
+}
+
+impl RelationCatalog {
+    fn load(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<Self> {
+        Ok(Self {
+            tables: catalog.list_tables(db.db_id)?,
+            indexes: catalog.list_indexes(db.db_id)?,
         })
-        .collect()
+    }
+
+    /// Virtual primary-index relation OIDs derive from the table OID, not a
+    /// separately allocated/persisted index. Prefer the opposite end of the u32
+    /// space from the ascending catalog allocator; resolve any collision against
+    /// the actual relation OIDs in deterministic table-OID order. All three
+    /// virtual catalog projections use this same mapping.
+    fn primary_indexes(&self) -> Vec<(PrimaryKey<'_>, u32)> {
+        let mut occupied: BTreeSet<u32> = self
+            .tables
+            .iter()
+            .map(|t| t.table_oid)
+            .chain(self.indexes.iter().map(|ix| ix.index_oid))
+            .collect();
+        let mut keys: Vec<_> = self.tables.iter().filter_map(PrimaryKey::of).collect();
+        keys.sort_by_key(|pk| pk.table.table_oid);
+        keys.into_iter()
+            .map(|pk| {
+                let mut oid = !pk.table.table_oid;
+                while oid == 0 || !occupied.insert(oid) {
+                    oid = oid.wrapping_sub(1);
+                }
+                (pk, oid)
+            })
+            .collect()
+    }
 }
 
 fn key_type() -> RdbColumnType {
@@ -283,46 +280,42 @@ fn build_pg_index(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualT
         col("indisvalid", RdbColumnType::Bool),
         col("indkey", key_type()),
     ];
-    let tables = catalog.list_tables(db.db_id)?;
-    let by_oid: BTreeMap<_, _> = tables.iter().map(|t| (t.table_oid, t)).collect();
-    let indexes = catalog.list_indexes(db.db_id)?;
-    let mut rows = indexes
-        .iter()
-        .map(|ix| RdbRow {
+    let pg_index_row =
+        |index_oid: u32, table_oid: u32, unique: bool, primary: bool, indkey| RdbRow {
             values: vec![
-                RdbValue::Int4(ix.index_oid as i32),
-                RdbValue::Int4(ix.table_oid as i32),
-                RdbValue::Bool(ix.unique),
-                RdbValue::Bool(false),
+                RdbValue::Int4(index_oid as i32),
+                RdbValue::Int4(table_oid as i32),
+                RdbValue::Bool(unique),
+                RdbValue::Bool(primary),
                 RdbValue::Bool(true),
-                RdbValue::Array(
-                    ix.columns
-                        .iter()
-                        .map(|name| {
-                            let n = by_oid
-                                .get(&ix.table_oid)
-                                .and_then(|t| t.column_index(name))
-                                .map_or(0, |i| i + 1);
-                            RdbValue::Int2(n as i16)
-                        })
-                        .collect(),
-                ),
+                indkey,
             ],
+        };
+    let rels = RelationCatalog::load(catalog, db)?;
+    let by_oid: BTreeMap<_, _> = rels.tables.iter().map(|t| (t.table_oid, t)).collect();
+    let mut rows: Vec<_> = rels
+        .indexes
+        .iter()
+        .map(|ix| {
+            let indkey = RdbValue::Array(
+                ix.columns
+                    .iter()
+                    .map(|name| {
+                        let n = by_oid
+                            .get(&ix.table_oid)
+                            .and_then(|t| t.column_index(name))
+                            .map_or(0, |i| i + 1);
+                        RdbValue::Int2(n as i16)
+                    })
+                    .collect(),
+            );
+            pg_index_row(ix.index_oid, ix.table_oid, ix.unique, false, indkey)
         })
-        .collect::<Vec<_>>();
+        .collect();
     rows.extend(
-        primary_indexes(&tables, &indexes)
+        rels.primary_indexes()
             .into_iter()
-            .map(|(pk, index_oid)| RdbRow {
-                values: vec![
-                    RdbValue::Int4(index_oid as i32),
-                    pk.table_oid(),
-                    RdbValue::Bool(true),
-                    RdbValue::Bool(true),
-                    RdbValue::Bool(true),
-                    pk.key_numbers(),
-                ],
-            }),
+            .map(|(pk, oid)| pg_index_row(oid, pk.table.table_oid, true, true, pk.key_numbers())),
     );
     Ok(VirtualTableData {
         columns: cols,
@@ -339,19 +332,22 @@ fn build_pg_constraint(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<Vir
         col("conindid", RdbColumnType::Int4),
         col("conkey", key_type()),
     ];
-    let tables = catalog.list_tables(db.db_id)?;
-    let indexes = catalog.list_indexes(db.db_id)?;
-    let rows = primary_indexes(&tables, &indexes)
+    let rels = RelationCatalog::load(catalog, db)?;
+    let rows = rels
+        .primary_indexes()
         .into_iter()
-        .map(|(pk, index_oid)| RdbRow {
-            values: vec![
-                pk.table_oid(),
-                RdbValue::Text(pk.name.clone()),
-                RdbValue::Text("p".into()),
-                pk.table_oid(),
-                RdbValue::Int4(index_oid as i32),
-                pk.key_numbers(),
-            ],
+        .map(|(pk, index_oid)| {
+            let (rel, conkey) = (pk.table.table_oid as i32, pk.key_numbers());
+            RdbRow {
+                values: vec![
+                    RdbValue::Int4(rel),
+                    RdbValue::Text(pk.name),
+                    RdbValue::Text("p".into()),
+                    RdbValue::Int4(rel),
+                    RdbValue::Int4(index_oid as i32),
+                    conkey,
+                ],
+            }
         })
         .collect();
     Ok(VirtualTableData {
