@@ -1,0 +1,2211 @@
+use crate::support::{RdbHarness, col_names, row_values, t};
+use RdbValue::{Int4 as I4, Int8 as I8, Null};
+use contracts::rdb::{RdbErrorCode, RdbPort, RdbSessionContext, RdbValue};
+
+#[tokio::test]
+async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    h.exec(&s, "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, email TEXT UNIQUE NOT NULL, dept TEXT NOT NULL, salary INT4 CHECK (salary >= 0), meta JSONB)").await;
+    h.exec(&s, "CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT REFERENCES users(id), amount INT4 NOT NULL)").await;
+
+    let r = h.exec_p(&s, "INSERT INTO users (email, dept, salary, meta) VALUES ($1, 'eng', 120, '{\"tier\":\"gold\",\"tags\":[\"rust\",\"db\"]}'::jsonb), ('bob@x.io', 'eng', 100, '{\"tier\":\"silver\"}'::jsonb), ('carol@x.io', 'sales', 90, NULL) RETURNING id, email", &[t("alice@x.io")]).await;
+    assert_eq!(
+        (r.rows.len(), &r.rows[0].values),
+        (3, &vec![I8(1), t("alice@x.io")])
+    );
+
+    // Constraint violations: UNIQUE (23505), CHECK (23514), FK (23503).
+    for (sql, code, state) in [
+        (
+            "INSERT INTO users (email, dept, salary) VALUES ('alice@x.io', 'eng', 130)",
+            RdbErrorCode::UniqueViolation,
+            "23505",
+        ),
+        (
+            "INSERT INTO users (email, dept, salary) VALUES ('neg@x.io', 'eng', -5)",
+            RdbErrorCode::CheckViolation,
+            "23514",
+        ),
+        (
+            "INSERT INTO orders (user_id, amount) VALUES (999, 50)",
+            RdbErrorCode::ForeignKeyViolation,
+            "23503",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!((e.code, e.sqlstate()), (code, state));
+    }
+
+    // ON CONFLICT DO UPDATE + RETURNING, JSONB/CTE/CASE/COALESCE, JOIN/GROUP BY/HAVING.
+    let ups = h.exec(&s, "INSERT INTO users (email, dept, salary) VALUES ('alice@x.io', 'eng', 150) ON CONFLICT (email) DO UPDATE SET salary = EXCLUDED.salary RETURNING id, salary").await;
+    assert_eq!(ups.rows[0].values[1], I4(150));
+
+    let j = h.exec(&s, "WITH top_eng AS (SELECT email, meta->>'tier' AS tier, COALESCE(salary, 0) AS sal FROM users WHERE dept = 'eng') SELECT email, tier, CASE WHEN sal >= 140 THEN 'senior' ELSE 'mid' END AS lvl FROM top_eng ORDER BY sal DESC").await;
+    assert_eq!(
+        (j.rows.len(), &j.rows[0].values[1], &j.rows[0].values[2]),
+        (2, &t("gold"), &t("senior"))
+    );
+
+    // Nested WITH: shadowing, earlier siblings, outer restore, no leakage, 42712.
+    let s1 = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT 2 AS n) SELECT n FROM q) SELECT n FROM r";
+    let s2 = "WITH r AS (WITH a AS (SELECT 3 AS n), b AS (SELECT n + 1 AS n FROM a) SELECT n FROM b) SELECT n FROM r";
+    let s3 = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT 2 AS n) SELECT n FROM q) SELECT q.n, r.n FROM q CROSS JOIN r";
+    let s4 = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT n + 10 AS n FROM q) SELECT n FROM q) SELECT q.n, r.n FROM q CROSS JOIN r";
+    for (sql, want) in [
+        (s1, vec![I8(2)]),
+        (s2, vec![I8(4)]),
+        (s3, vec![I8(1), I8(2)]),
+        (s4, vec![I8(1), I8(11)]),
+    ] {
+        assert_eq!(h.exec(&s, sql).await.rows[0].values, want, "{sql}");
+    }
+    let e1 = "WITH q AS (SELECT 1 / 0 AS n), q AS (SELECT 2 AS n) SELECT n FROM q";
+    let e2 = "WITH r AS (WITH q AS (SELECT 1 / 0 AS n), Q AS (SELECT 2 AS n) SELECT n FROM q) SELECT n FROM r";
+    let e3 = "WITH r AS (WITH inner_only AS (SELECT 1 AS n) SELECT n FROM inner_only) SELECT n FROM inner_only";
+    let e4 = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT 1 / 0 AS n) SELECT n FROM q) SELECT n FROM r";
+    for (sql, st) in [(e1, "42712"), (e2, "42712"), (e3, "42P01"), (e4, "22012")] {
+        assert_eq!(h.err(&s, sql).await.sqlstate(), st, "{sql}");
+    }
+
+    h.exec(
+        &s,
+        "INSERT INTO orders (user_id, amount) VALUES (1, 40), (1, 60), (2, 25)",
+    )
+    .await;
+    let agg = h.exec(&s, "SELECT u.dept, COUNT(*) AS cnt, SUM(o.amount) AS total FROM users u INNER JOIN orders o ON u.id = o.user_id GROUP BY u.dept HAVING SUM(o.amount) > 50").await;
+    assert_eq!(
+        (agg.rows.len(), &agg.rows[0].values),
+        (1, &vec![t("eng"), I8(3), I8(125)])
+    );
+
+    // COPY IN & COPY OUT + UPDATE/DELETE RETURNING.
+    assert_eq!(
+        h.engine
+            .copy_in(
+                &s,
+                "COPY orders (user_id, amount) FROM STDIN WITH (FORMAT csv)",
+                b"3,77\n2,33\n"
+            )
+            .await
+            .unwrap()
+            .rows_affected,
+        2
+    );
+    assert_eq!(
+        h.engine
+            .copy_out(
+                &s,
+                "COPY orders (user_id, amount) TO STDOUT WITH (FORMAT csv)"
+            )
+            .await
+            .unwrap()
+            .rows_exported,
+        5
+    );
+
+    let upd = h
+        .exec(
+            &s,
+            "UPDATE orders SET amount = amount + 10 WHERE user_id = 1 RETURNING amount",
+        )
+        .await;
+    assert_eq!(
+        (upd.rows_affected, &upd.rows[0].values, &upd.rows[1].values),
+        (2, &vec![I4(50)], &vec![I4(70)])
+    );
+    let del = h
+        .exec(&s, "DELETE FROM orders WHERE user_id = 1 RETURNING amount")
+        .await;
+    assert_eq!(
+        (del.rows_affected, &del.rows[0].values, &del.rows[1].values),
+        (2, &vec![I4(50)], &vec![I4(70)])
+    );
+    // RETURNING binds schema/aliases/wildcards before writes; keeps types on 0 rows/NULL.
+    let am = &[("amount", 23)][..];
+    let all = &[("id", 20), ("user_id", 20), ("amount", 23)][..];
+    let d9 = "DELETE FROM orders WHERE user_id=999 RETURNING";
+    let d0 = "DELETE FROM orders AS o WHERE user_id=999 RETURNING o.*";
+    let u9 = "UPDATE orders AS o SET amount=amount WHERE user_id=999 RETURNING";
+    let i0 = "INSERT INTO users(email,dept,salary) VALUES('alice@x.io','eng',1) ON CONFLICT(email) DO NOTHING RETURNING id,email";
+    let u1 = "UPDATE users SET meta=NULL WHERE email='carol@x.io' RETURNING id,meta";
+    let v8 = &[("v", 20)][..];
+    let us = "UPDATE users SET salary";
+    for (sql, want) in [
+        (format!("{u9} amount"), Ok((am, 0))),
+        (format!("{d9} amount"), Ok((am, 0))),
+        (i0.into(), Ok((&[("id", 20), ("email", 25)][..], 0))),
+        (format!("{u9} o.amount AS amt"), Ok((&[("amt", 23)][..], 0))),
+        (d0.into(), Ok((all, 0))),
+        (format!("{d9} missing"), Err("42703")),
+        (format!("{d9} bad.*"), Err("42P01")),
+        (u1.into(), Ok((&[("id", 20), ("meta", 3802)][..], 1))),
+        (
+            format!("{us}=salary WHERE false RETURNING salary::bigint AS v"),
+            Ok((v8, 0)),
+        ),
+        (
+            format!("{us}=NULL WHERE email='carol@x.io' RETURNING salary::bigint AS v"),
+            Ok((v8, 1)),
+        ),
+        (
+            format!("{us}=salary WHERE email='bob@x.io' RETURNING salary::bigint AS v"),
+            Ok((v8, 1)),
+        ),
+        ("SELECT NULL::bigint AS v".into(), Ok((v8, 1))),
+        ("SELECT (NULL::int4)::bigint AS v".into(), Ok((v8, 1))),
+        ("SELECT (1::int4)::bigint AS v".into(), Ok((v8, 1))),
+        (
+            format!("{us}=1 WHERE email='bob@x.io' RETURNING missing::bigint AS v"),
+            Err("42703"),
+        ),
+        (
+            "SELECT missing.*, COUNT(*) FROM orders WHERE false".into(),
+            Err("42P01"),
+        ),
+        (
+            "SELECT missing.*, COUNT(*) FROM orders".into(),
+            Err("42P01"),
+        ),
+        (
+            "SELECT missing, COUNT(*) FROM orders WHERE false GROUP BY amount".into(),
+            Err("42703"),
+        ),
+        (
+            "SELECT amount, NULL::bigint AS v FROM orders WHERE false GROUP BY amount".into(),
+            Ok((&[("amount", 23), ("v", 20)][..], 0)),
+        ),
+        (
+            "SELECT amount, NULL::bigint AS v FROM orders GROUP BY amount".into(),
+            Ok((&[("amount", 23), ("v", 20)][..], 3)),
+        ),
+        (
+            "SELECT o.*, COUNT(*) FROM orders AS o GROUP BY o.id, o.user_id, o.amount".into(),
+            Ok((
+                &[("id", 20), ("user_id", 20), ("amount", 23), ("count", 20)][..],
+                3,
+            )),
+        ),
+    ] {
+        match (h.engine.execute_statement(&s, &sql, &[]).await, want) {
+            (Ok(r), Ok((c, n))) => {
+                let g: Vec<_> = r.columns.iter().map(|x| (&*x.name, x.type_oid)).collect();
+                assert_eq!(g, c, "{sql}");
+                assert!(
+                    r.columns
+                        .iter()
+                        .all(|x| x.col_type.pg_type_oid() == x.type_oid),
+                    "{sql}"
+                );
+                assert_eq!((r.rows.len(), r.rows_affected), (n, n as u64), "{sql}");
+            }
+            (Err(e), Err(st)) => assert_eq!(e.sqlstate(), st, "{sql}"),
+            (r, w) => panic!("{sql}: {r:?} != {w:?}"),
+        }
+    }
+    assert_eq!(
+        h.exec(&s, "SELECT salary FROM users WHERE email='bob@x.io'")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(100)]
+    );
+
+    // Explicit NULL (literal, bound parameter, expression) must not allocate a sequence value.
+    for (tbl, col_def) in [
+        ("serial_null_t", "id SERIAL PRIMARY KEY"),
+        (
+            "ident_null_t",
+            "id INT4 GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+        ),
+    ] {
+        h.exec(&s, &format!("CREATE TABLE {tbl} ({col_def}, label TEXT)"))
+            .await;
+        for (sql, params) in [
+            (
+                format!("INSERT INTO {tbl} (id, label) VALUES (NULL, 'x') RETURNING id"),
+                vec![],
+            ),
+            (
+                format!("INSERT INTO {tbl} (id, label) VALUES ($1, 'p') RETURNING id"),
+                vec![Null],
+            ),
+            (
+                format!("INSERT INTO {tbl} (id, label) VALUES (NULLIF(1, 1), 'e') RETURNING id"),
+                vec![],
+            ),
+        ] {
+            let e = h.err_p(&s, &sql, &params).await;
+            assert_eq!(
+                (e.code, e.sqlstate()),
+                (RdbErrorCode::NotNullViolation, "23502"),
+                "{sql}"
+            );
+        }
+        let cnt = h.exec(&s, &format!("SELECT COUNT(*) FROM {tbl}")).await;
+        assert_eq!(cnt.rows[0].values[0], I8(0), "{tbl}");
+        let ins = h
+            .exec(
+                &s,
+                &format!("INSERT INTO {tbl} (label) VALUES ('ok') RETURNING id"),
+            )
+            .await;
+        assert_eq!(ins.rows[0].values[0], I4(1), "{tbl}");
+    }
+
+    // Repeated write targets (case-insensitive) must be rejected before evaluation or row scanning.
+    h.exec(&s, "CREATE TABLE dup_target_t (id INT PRIMARY KEY, v INT)")
+        .await;
+    for sql in [
+        "INSERT INTO dup_target_t (id, v, v) VALUES (1, 10, 20)",
+        "INSERT INTO dup_target_t (id, v, V) VALUES (1 / 0, 10, 20)",
+        "INSERT INTO dup_target_t (id, v) VALUES (1 / 0, 10) ON CONFLICT (id) DO UPDATE SET v = 20, V = 30",
+        "UPDATE dup_target_t SET v = 10, v = 20 WHERE 1 / 0 = 1",
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::SyntaxError, "42601")
+            .await;
+    }
+    let rows = h
+        .exec(&s, "SELECT id, v FROM dup_target_t ORDER BY id")
+        .await;
+    assert!(rows.rows.is_empty(), "rejected writes on empty table");
+
+    h.exec(&s, "INSERT INTO dup_target_t (id, v) VALUES (1, 10)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO dup_target_t (id, v) VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v, id = 1",
+    )
+    .await;
+    for sql in [
+        "UPDATE dup_target_t SET v = 10, V = 20 WHERE id = 1",
+        "UPDATE dup_target_t SET v = 10, v = 20 WHERE id = 999",
+        "INSERT INTO dup_target_t (id, v) VALUES (1, 50) ON CONFLICT (id) DO UPDATE SET v = 20, v = 30",
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::SyntaxError, "42601")
+            .await;
+    }
+    let rows = h
+        .exec(&s, "SELECT id, v FROM dup_target_t ORDER BY id")
+        .await;
+    assert_eq!(
+        rows.rows.iter().map(|r| &r.values).collect::<Vec<_>>(),
+        vec![&vec![I4(1), I4(99)]]
+    );
+
+    // Non-boolean predicates fail with 42804; TRUE/FALSE/NULL controls keep SQL semantics.
+    h.exec_all(&s, &["INSERT INTO dup_target_t (id, v) VALUES (2, 10)", "CREATE TABLE pc (id INT PRIMARY KEY, CHECK (CASE WHEN id = 1 THEN TRUE WHEN id = 2 THEN FALSE WHEN id = 3 THEN NULL ELSE id END))"]).await;
+    for sql in [
+        "SELECT 1 WHERE 1",
+        "SELECT id FROM dup_target_t WHERE 1",
+        "SELECT a.id FROM dup_target_t a JOIN dup_target_t b ON 1",
+        "SELECT COUNT(*) FROM dup_target_t HAVING 1",
+        "UPDATE dup_target_t SET v = 0 WHERE CASE WHEN id = 1 THEN TRUE ELSE 1 END",
+        "DELETE FROM dup_target_t WHERE CASE WHEN id = 1 THEN TRUE ELSE 1 END",
+        "INSERT INTO pc VALUES (4)",
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::DatatypeMismatch, "42804")
+            .await;
+    }
+    assert_eq!(
+        h.err(&s, "INSERT INTO pc VALUES (2)").await.sqlstate(),
+        "23514"
+    );
+    for (sql, n) in [
+        ("SELECT 1 WHERE TRUE", 1),
+        ("SELECT 1 WHERE FALSE", 0),
+        ("SELECT 1 WHERE NULL", 0),
+        (
+            "SELECT 1 FROM dup_target_t a JOIN dup_target_t b ON TRUE",
+            4,
+        ),
+        (
+            "SELECT 1 FROM dup_target_t a JOIN dup_target_t b ON FALSE",
+            0,
+        ),
+        (
+            "SELECT 1 FROM dup_target_t a JOIN dup_target_t b ON NULL",
+            0,
+        ),
+        ("SELECT COUNT(*) FROM dup_target_t HAVING TRUE", 1),
+        ("SELECT COUNT(*) FROM dup_target_t HAVING FALSE", 0),
+        ("SELECT COUNT(*) FROM dup_target_t HAVING NULL", 0),
+        ("UPDATE dup_target_t SET v = 0 WHERE FALSE", 0),
+        ("DELETE FROM dup_target_t WHERE NULL", 0),
+        ("INSERT INTO pc VALUES (1), (3)", 0),
+    ] {
+        assert_eq!(h.rows(&s, sql).await.len(), n, "{sql}");
+    }
+    assert_eq!(
+        h.rows(&s, "SELECT id, v FROM dup_target_t ORDER BY id")
+            .await,
+        vec![vec![I4(1), I4(99)], vec![I4(2), I4(10)]]
+    );
+    assert_eq!(
+        h.rows(&s, "SELECT id FROM pc ORDER BY id").await,
+        vec![vec![I4(1)], vec![I4(3)]]
+    );
+
+    // UUID casts validate paired braces and single hyphens between 4-hex-digit groups.
+    let want_u = RdbValue::Uuid([
+        0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38, 0x0a,
+        0x11,
+    ]);
+    for (v, ok) in [
+        ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", true),
+        ("a0eebc999c0b4ef8bb6d6bb9bd380a11", true),
+        ("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", true),
+        ("  {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}  ", true),
+        ("{a0ee-bc99-9c0b4ef8-bb6d6bb9-bd380a11}", true),
+        ("-a0eebc999c0b4ef8bb6d6bb9bd380a11", false),
+        ("a0eebc999c0b4ef8bb6d6bb9bd380a11-", false),
+        ("a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11", false),
+        ("a0eebc-999c0b4ef8bb6d6bb9bd380a11", false),
+        ("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", false),
+        ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", false),
+        ("{{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}}", false),
+        ("{ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 }", false),
+        ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1g", false),
+        ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1", false),
+    ] {
+        for q in [
+            format!("SELECT '{v}'::uuid"),
+            format!("SELECT CAST('{v}' AS UUID)"),
+        ] {
+            if ok {
+                assert_eq!(h.exec(&s, &q).await.rows[0].values[0], want_u, "{q}");
+            } else {
+                assert_eq!(h.err(&s, &q).await.sqlstate(), "22P02", "{q}");
+            }
+        }
+    }
+    assert_eq!(
+        h.exec(&s, "SELECT ('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid)::uuid::text, NULL::uuid, CAST(NULL AS UUID)").await.rows[0].values,
+        vec![t("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Null, Null]
+    );
+    // Integer, text, and numeric casts return 22003 on overflow; malformed/fractional stay 22P02.
+    for (src, val, target, want) in [
+        ("bigint", "32768", "smallint", Err("22003")),
+        ("bigint", "-32769", "smallint", Err("22003")),
+        ("integer", "32768", "smallint", Err("22003")),
+        ("bigint", "2147483648", "integer", Err("22003")),
+        ("bigint", "-2147483649", "integer", Err("22003")),
+        ("bigint", "32767", "smallint", Ok(RdbValue::Int2(32767))),
+        ("bigint", "-32768", "smallint", Ok(RdbValue::Int2(-32768))),
+        ("bigint", "2147483647", "integer", Ok(I4(2147483647))),
+        ("bigint", "-2147483648", "integer", Ok(I4(-2147483648))),
+        ("bigint", "NULL", "smallint", Ok(Null)),
+        ("bigint", "NULL", "integer", Ok(Null)),
+        ("text", "'abc'", "smallint", Err("22P02")),
+        ("text", "'abc'", "integer", Err("22P02")),
+        ("text", "'32768'", "smallint", Err("22003")),
+        ("text", "' +32768 '", "smallint", Err("22003")),
+        ("text", "'-32769'", "smallint", Err("22003")),
+        ("text", "'2147483648'", "integer", Err("22003")),
+        ("text", "'-2147483649'", "integer", Err("22003")),
+        ("text", "'9223372036854775808'", "bigint", Err("22003")),
+        ("text", "'-9223372036854775809'", "bigint", Err("22003")),
+        ("text", "' +32767 '", "smallint", Ok(RdbValue::Int2(32767))),
+        ("text", "'-32768'", "smallint", Ok(RdbValue::Int2(-32768))),
+        ("text", "'2147483647'", "integer", Ok(I4(2147483647))),
+        ("text", "'-2147483648'", "integer", Ok(I4(-2147483648))),
+        ("text", "'9223372036854775807'", "bigint", Ok(I8(i64::MAX))),
+        ("text", "'-9223372036854775808'", "bigint", Ok(I8(i64::MIN))),
+        ("text", "'99999999999999999999a'", "bigint", Err("22P02")),
+        ("text", "'-99999999999999999999a'", "smallint", Err("22P02")),
+        ("text", "'+'", "integer", Err("22P02")),
+        ("text", "'1.0'", "integer", Err("22P02")),
+        ("text", "''", "smallint", Err("22P02")),
+        ("text", "NULL", "bigint", Ok(Null)),
+        ("numeric", "'32768'", "smallint", Err("22003")),
+        ("numeric", "' +32768 '", "smallint", Err("22003")),
+        ("numeric", "'-32769'", "smallint", Err("22003")),
+        ("numeric", "'2147483648'", "integer", Err("22003")),
+        ("numeric", "'-2147483649'", "integer", Err("22003")),
+        ("numeric", "'9223372036854775808'", "bigint", Err("22003")),
+        ("numeric", "'-9223372036854775809'", "bigint", Err("22003")),
+        (
+            "numeric",
+            "' +32767 '",
+            "smallint",
+            Ok(RdbValue::Int2(32767)),
+        ),
+        (
+            "numeric",
+            "'-32768'",
+            "smallint",
+            Ok(RdbValue::Int2(-32768)),
+        ),
+        ("numeric", "'2147483647'", "integer", Ok(I4(2147483647))),
+        ("numeric", "'-2147483648'", "integer", Ok(I4(-2147483648))),
+        (
+            "numeric",
+            "'9223372036854775807'",
+            "bigint",
+            Ok(I8(i64::MAX)),
+        ),
+        (
+            "numeric",
+            "'-9223372036854775808'",
+            "bigint",
+            Ok(I8(i64::MIN)),
+        ),
+        ("numeric", "'2'", "integer", Ok(I4(2))),
+        ("numeric", "'1'", "integer", Ok(I4(1))),
+        ("numeric", "NULL", "bigint", Ok(Null)),
+    ] {
+        for q in [
+            format!("SELECT CAST(CAST({val} AS {src}) AS {target})"),
+            format!("SELECT ({val}::{src})::{target}"),
+        ] {
+            match want {
+                Ok(ref v) => assert_eq!(h.exec(&s, &q).await.rows[0].values[0], *v, "{q}"),
+                Err(code) => assert_eq!(h.err(&s, &q).await.sqlstate(), code, "{q}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn aggregates_inside_scalar_expressions_in_select_and_having() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(&s, "CREATE TABLE orders (amount INT)").await;
+
+    // Empty global group.
+    for (sql, expected) in [
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT CAST(COUNT(*) AS TEXT) FROM orders",
+            vec![vec![t("0")]],
+        ),
+        ("SELECT -SUM(amount) FROM orders", vec![vec![Null]]),
+        (
+            "SELECT CASE WHEN COUNT(*) = 0 THEN 0 ELSE SUM(amount) / 0 END FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders HAVING SUM(amount) IS NOT NULL",
+            vec![],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "empty: {sql}");
+    }
+
+    // All-NULL global group.
+    h.exec(&s, "INSERT INTO orders (amount) VALUES (NULL), (NULL)")
+        .await;
+    for (sql, expected) in [
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT CAST(COUNT(*) AS TEXT) FROM orders",
+            vec![vec![t("2")]],
+        ),
+        ("SELECT -SUM(amount) FROM orders", vec![vec![Null]]),
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders HAVING SUM(amount) IS NOT NULL",
+            vec![],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "all-null: {sql}");
+    }
+
+    // Populated orders(amount INT) with 10 and 20.
+    h.exec(&s, "DELETE FROM orders").await;
+    h.exec(&s, "INSERT INTO orders (amount) VALUES (10), (20)")
+        .await;
+    for (sql, expected) in [
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders",
+            vec![vec![I8(30)]],
+        ),
+        (
+            "SELECT COALESCE(SUM(amount), 1 / 0) FROM orders",
+            vec![vec![I8(30)]],
+        ),
+        (
+            "SELECT CAST(COUNT(*) AS TEXT) FROM orders",
+            vec![vec![t("2")]],
+        ),
+        ("SELECT -SUM(amount) FROM orders", vec![vec![I8(-30)]]),
+        (
+            "SELECT CASE WHEN SUM(amount) > 20 THEN 'big' ELSE 'small' END FROM orders",
+            vec![vec![t("big")]],
+        ),
+        (
+            "SELECT COALESCE(SUM(amount), 0) FROM orders HAVING SUM(amount) IS NOT NULL",
+            vec![vec![I8(30)]],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "populated: {sql}");
+    }
+
+    // Grouped projection, DISTINCT inside wrapper, and HAVING filtering NULL groups.
+    h.exec(&s, "CREATE TABLE grouped_orders (grp TEXT, amount INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO grouped_orders (grp, amount) VALUES ('a', 10), ('a', 10), ('a', 20), ('b', NULL)",
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT grp, COALESCE(SUM(amount), 0), COALESCE(SUM(DISTINCT amount), 0), CAST(COUNT(DISTINCT amount) AS TEXT) FROM grouped_orders GROUP BY grp ORDER BY grp",
+            vec![
+                vec![t("a"), I8(40), I8(30), t("2")],
+                vec![t("b"), I8(0), I8(0), t("0")],
+            ],
+        ),
+        (
+            "SELECT grp, COALESCE(SUM(amount), 0) FROM grouped_orders GROUP BY grp HAVING SUM(amount) IS NOT NULL ORDER BY grp",
+            vec![vec![t("a"), I8(40)]],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "grouped: {sql}");
+    }
+
+    // Exact NUMERIC equality across SELECT DISTINCT, GROUP BY, aggregate DISTINCT, and composite keys.
+    let n = |v: &str| RdbValue::Numeric(v.into());
+    h.exec(&s, "CREATE TABLE num_keys (grp TEXT, raw TEXT)")
+        .await;
+    h.exec(&s, "INSERT INTO num_keys (grp, raw) VALUES ('a', '1.0'), ('a', '1.00'), ('a', '1.20e+3'), ('a', '1200'), ('a', '-0'), ('a', '0.00'), ('a', '9007199254740992'), ('a', '9007199254740993'), ('a', NULL), ('a', NULL), ('b', '1.00')").await;
+    let grp_a: Vec<_> = [
+        (n("-0"), 2),
+        (n("1.0"), 2),
+        (n("1.20e+3"), 2),
+        (n("9007199254740992"), 1),
+        (n("9007199254740993"), 1),
+        (Null, 2),
+    ]
+    .into_iter()
+    .map(|(k, c)| vec![k, I8(c)])
+    .collect();
+    let mut comp: Vec<_> = grp_a
+        .iter()
+        .map(|r| vec![t("a"), r[0].clone(), r[1].clone()])
+        .collect();
+    comp.push(vec![t("b"), n("1.00"), I8(1)]);
+    for (sql, expected) in [
+        (
+            "SELECT DISTINCT CAST(raw AS NUMERIC) AS k FROM num_keys WHERE grp = 'a' ORDER BY k",
+            grp_a.iter().map(|r| vec![r[0].clone()]).collect(),
+        ),
+        (
+            "SELECT CAST(raw AS NUMERIC) AS k, COUNT(*) FROM num_keys WHERE grp = 'a' GROUP BY CAST(raw AS NUMERIC) ORDER BY k",
+            grp_a,
+        ),
+        (
+            "SELECT COUNT(DISTINCT CAST(raw AS NUMERIC)) FROM num_keys WHERE grp = 'a'",
+            vec![vec![I8(5)]],
+        ),
+        (
+            "SELECT grp, CAST(raw AS NUMERIC) AS k, COUNT(*) FROM num_keys GROUP BY grp, CAST(raw AS NUMERIC) ORDER BY grp, k",
+            comp.clone(),
+        ),
+        (
+            "SELECT DISTINCT grp, CAST(raw AS NUMERIC) AS k FROM num_keys ORDER BY grp, k",
+            comp.into_iter().map(|r| r[..2].to_vec()).collect(),
+        ),
+        (
+            "SELECT COUNT(DISTINCT CAST(raw AS NUMERIC)) FROM num_keys",
+            vec![vec![I8(5)]],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "numeric: {sql}");
+    }
+
+    // Nested aggregates stay rejected with the existing UndefinedFunction diagnostic.
+    let e = h.err(&s, "SELECT SUM(COUNT(*)) FROM orders").await;
+    assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
+    assert_eq!(e.message, "function count() does not exist");
+}
+
+#[tokio::test]
+async fn aggregate_order_by_evaluates_while_groups_are_available() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(
+        &s,
+        "CREATE TABLE orders (id INT PRIMARY KEY, grp TEXT, amount INT)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, grp, amount) VALUES (1, 'a', 10), (2, 'b', 30), (3, 'b', 20)",
+    )
+    .await;
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC",
+            vec!["grp", "count"],
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")]],
+        ),
+        (
+            "SELECT grp, COUNT(*) AS cnt FROM orders GROUP BY grp ORDER BY cnt DESC",
+            vec!["grp", "cnt"],
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT 'total' AS label FROM orders ORDER BY SUM(amount) DESC",
+            vec!["label"],
+            vec![vec![t("total")]],
+        ),
+    ] {
+        h.assert_cols_rows(&s, sql, &expected_cols, expected_rows)
+            .await;
+    }
+
+    // Add an all-NULL group to exercise COALESCE, ties, NULLS FIRST/LAST, HAVING, and LIMIT/OFFSET.
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, grp, amount) VALUES (4, 'c', NULL)",
+    )
+    .await;
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY COALESCE(SUM(amount), 0) DESC",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")], vec![t("c")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY COALESCE(SUM(amount), 0) ASC",
+            vec!["grp"],
+            vec![vec![t("c")], vec![t("a")], vec![t("b")]],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC",
+            vec!["grp", "count"],
+            vec![
+                vec![t("b"), I8(2)],
+                vec![t("a"), I8(1)],
+                vec![t("c"), I8(1)],
+            ],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC, grp DESC",
+            vec!["grp", "count"],
+            vec![
+                vec![t("b"), I8(2)],
+                vec![t("c"), I8(1)],
+                vec![t("a"), I8(1)],
+            ],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) ASC NULLS FIRST",
+            vec!["grp"],
+            vec![vec![t("c")], vec![t("a")], vec![t("b")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) ASC NULLS LAST",
+            vec!["grp"],
+            vec![vec![t("a")], vec![t("b")], vec![t("c")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC NULLS FIRST",
+            vec!["grp"],
+            vec![vec![t("c")], vec![t("b")], vec![t("a")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC NULLS LAST",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")], vec![t("c")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp HAVING SUM(amount) IS NOT NULL ORDER BY CASE WHEN SUM(amount) IS NULL THEN 1 / 0 ELSE SUM(amount) END DESC",
+            vec!["grp"],
+            vec![vec![t("b")], vec![t("a")]],
+        ),
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY SUM(amount) DESC NULLS LAST LIMIT 1 OFFSET 1",
+            vec!["grp"],
+            vec![vec![t("a")]],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC LIMIT 2 OFFSET 1",
+            vec!["grp", "count"],
+            vec![vec![t("a"), I8(1)], vec![t("c"), I8(1)]],
+        ),
+    ] {
+        h.assert_cols_rows(&s, sql, &expected_cols, expected_rows)
+            .await;
+    }
+
+    // Empty table with global aggregate only in ORDER BY still produces one aggregate row.
+    h.exec(&s, "DELETE FROM orders").await;
+    h.assert_cols_rows(
+        &s,
+        "SELECT 'empty' AS label FROM orders ORDER BY SUM(amount) DESC",
+        &["label"],
+        vec![vec![t("empty")]],
+    )
+    .await;
+
+    // Invalid ungrouped ORDER BY references remain rejected with UndefinedColumn.
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, grp, amount) VALUES (1, 'a', 10), (2, 'b', 30)",
+    )
+    .await;
+    for (sql, expected_msg) in [
+        (
+            "SELECT grp FROM orders GROUP BY grp ORDER BY amount",
+            "column \"amount\" does not exist",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM orders GROUP BY grp ORDER BY amount DESC",
+            "column \"amount\" does not exist",
+        ),
+        (
+            "SELECT COUNT(*) FROM orders ORDER BY id",
+            "column \"id\" does not exist",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
+        assert_eq!(e.message, expected_msg, "msg: {sql}");
+    }
+}
+
+#[tokio::test]
+async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    let b = RdbValue::Bool;
+
+    h.exec(&s, "CREATE TABLE orders (id INT PRIMARY KEY, amount INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, amount) VALUES (1, 10), (2, 30), (3, 20)",
+    )
+    .await;
+
+    // Populated global aggregate queries: issue cases, NOT variants, bounds/list members,
+    // aggregate-only ORDER BY, alias handling, and supported qualified scalar calls.
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT COUNT(*) NOT BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT COUNT(*) NOT BETWEEN 4 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT SUM(amount) IN (10, 60) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 60) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 20) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 25 BETWEEN MIN(amount) AND MAX(amount) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 10 BETWEEN 5 AND MIN(amount) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 30 BETWEEN MIN(amount) AND 20 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 60 IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 60 NOT IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 50 IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 1 FROM orders ORDER BY SUM(amount) IN (10, 60)",
+            vec![vec![I8(1)]],
+        ),
+        (
+            "SELECT 1 AS flag FROM orders ORDER BY COUNT(*) BETWEEN 1 AND 5",
+            vec![vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 AS ok FROM orders ORDER BY ok",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT pg_catalog.coalesce(SUM(amount), 0) FROM orders",
+            vec![vec![I8(60)]],
+        ),
+        (
+            "SELECT pg_catalog.abs(-SUM(amount)) FROM orders",
+            vec![vec![I8(60)]],
+        ),
+        (
+            "SELECT aws_commons.create_sqs_queue_arn('q-' || CAST(COUNT(*) AS TEXT)) FROM orders",
+            vec![vec![t("arn:aws:sqs:us-east-1:000000000000:q-3")]],
+        ),
+        (
+            "SELECT 1 FROM orders ORDER BY pg_catalog.coalesce(SUM(amount), 0) IN (60)",
+            vec![vec![I8(1)]],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "populated: {sql}");
+    }
+
+    // Scalar controls stay on plain per-row evaluation.
+    for (sql, expected) in [
+        (
+            "SELECT id, amount BETWEEN 15 AND 30, amount IN (10, 30) FROM orders ORDER BY id",
+            vec![
+                vec![I4(1), b(false), b(true)],
+                vec![I4(2), b(true), b(true)],
+                vec![I4(3), b(true), b(false)],
+            ],
+        ),
+        (
+            "SELECT id FROM orders ORDER BY amount IN (10, 30) DESC, id ASC",
+            vec![vec![I4(1)], vec![I4(2)], vec![I4(3)]],
+        ),
+        (
+            "SELECT aws_commons.create_sqs_queue_arn('q-' || CAST(amount AS TEXT)) FROM orders ORDER BY id",
+            vec![
+                vec![t("arn:aws:sqs:us-east-1:000000000000:q-10")],
+                vec![t("arn:aws:sqs:us-east-1:000000000000:q-30")],
+                vec![t("arn:aws:sqs:us-east-1:000000000000:q-20")],
+            ],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "scalar: {sql}");
+    }
+
+    // Invalid qualified/nested aggregate calls and ungrouped ORDER BY remain rejected.
+    for (sql, code, msg) in [
+        (
+            "SELECT public.count(amount) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT public.count(*) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT public.count(COUNT(*)) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT public.unknown(SUM(amount)) FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function unknown() does not exist",
+        ),
+        (
+            "SELECT SUM(COUNT(*)) BETWEEN 1 AND 5 FROM orders",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders ORDER BY id",
+            RdbErrorCode::UndefinedColumn,
+            "column \"id\" does not exist",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!((e.code, e.message.as_str()), (code, msg), "error: {sql}");
+    }
+
+    // Grouped query controls.
+    h.exec(
+        &s,
+        "CREATE TABLE grouped_orders (id INT PRIMARY KEY, grp TEXT, amount INT)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "INSERT INTO grouped_orders (id, grp, amount) VALUES (1, 'a', 10), (2, 'b', 30), (3, 'b', 20), (4, 'c', NULL)",
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT grp, COUNT(*) BETWEEN 2 AND 5, SUM(amount) IN (10, 50) FROM grouped_orders GROUP BY grp ORDER BY grp",
+            vec![
+                vec![t("a"), b(false), b(true)],
+                vec![t("b"), b(true), b(true)],
+                vec![t("c"), b(false), Null],
+            ],
+        ),
+        (
+            "SELECT grp FROM grouped_orders GROUP BY grp ORDER BY SUM(amount) IN (10, 50) DESC NULLS LAST, grp ASC",
+            vec![vec![t("a")], vec![t("b")], vec![t("c")]],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "grouped: {sql}");
+    }
+
+    // Three-valued BETWEEN / NOT BETWEEN with NULL bounds matches expanded comparisons.
+    for (subj, lo, hi, expected) in [
+        ("5", "NULL", "3", b(false)),
+        ("5", "7", "NULL", b(false)),
+        ("5", "NULL", "7", Null),
+        ("5", "3", "NULL", Null),
+        ("NULL", "3", "7", Null),
+        ("5", "NULL", "NULL", Null),
+        ("5", "5", "10", b(true)),
+        ("10", "5", "10", b(true)),
+    ] {
+        let neg_expected = match &expected {
+            RdbValue::Bool(v) => b(!v),
+            _ => Null,
+        };
+        for (sql, want) in [
+            (
+                format!("SELECT {subj} BETWEEN {lo} AND {hi}"),
+                expected.clone(),
+            ),
+            (
+                format!("SELECT ({subj} >= {lo}) AND ({subj} <= {hi})"),
+                expected,
+            ),
+            (
+                format!("SELECT {subj} NOT BETWEEN {lo} AND {hi}"),
+                neg_expected.clone(),
+            ),
+            (
+                format!("SELECT NOT (({subj} >= {lo}) AND ({subj} <= {hi}))"),
+                neg_expected,
+            ),
+        ] {
+            assert_eq!(
+                h.rows(&s, &sql).await,
+                vec![vec![want]],
+                "between-null: {sql}"
+            );
+        }
+    }
+    for (lo, hi, retained) in [
+        ("NULL", "15", vec![vec![I4(2)], vec![I4(3)]]),
+        ("25", "NULL", vec![vec![I4(1)], vec![I4(3)]]),
+    ] {
+        for (sql, want) in [
+            (
+                format!(
+                    "SELECT id FROM grouped_orders WHERE amount NOT BETWEEN {lo} AND {hi} ORDER BY id"
+                ),
+                retained.clone(),
+            ),
+            (
+                format!(
+                    "SELECT id FROM grouped_orders WHERE NOT ((amount >= {lo}) AND (amount <= {hi})) ORDER BY id"
+                ),
+                retained,
+            ),
+            (
+                format!(
+                    "SELECT id FROM grouped_orders WHERE amount BETWEEN {lo} AND {hi} ORDER BY id"
+                ),
+                vec![],
+            ),
+        ] {
+            assert_eq!(h.rows(&s, &sql).await, want, "between-where: {sql}");
+        }
+    }
+
+    // All-NULL global input preserves SQL 3-valued BETWEEN/IN semantics.
+    h.exec(&s, "DELETE FROM orders").await;
+    h.exec(
+        &s,
+        "INSERT INTO orders (id, amount) VALUES (1, NULL), (2, NULL)",
+    )
+    .await;
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT COUNT(amount) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT SUM(amount) IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 BETWEEN MIN(amount) AND MAX(amount) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT 20 IN (10, SUM(amount)) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 NOT IN (10, SUM(amount)) FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT 20 NOT IN (10, SUM(amount)) FROM orders",
+            vec![vec![Null]],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "all-null: {sql}");
+    }
+
+    // Empty global input produces one aggregate row; plain/scalar controls return zero rows.
+    h.exec(&s, "DELETE FROM orders").await;
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(false)]],
+        ),
+        (
+            "SELECT COUNT(*) NOT BETWEEN 1 AND 5 FROM orders",
+            vec![vec![b(true)]],
+        ),
+        (
+            "SELECT SUM(amount) IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT SUM(amount) NOT IN (10, 60) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 BETWEEN MIN(amount) AND MAX(amount) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 10 IN (1, SUM(amount)) FROM orders",
+            vec![vec![Null]],
+        ),
+        (
+            "SELECT 1 FROM orders ORDER BY SUM(amount) IN (10, 60)",
+            vec![vec![I8(1)]],
+        ),
+        (
+            "SELECT pg_catalog.coalesce(SUM(amount), 0) FROM orders",
+            vec![vec![I8(0)]],
+        ),
+        (
+            "SELECT aws_commons.create_sqs_queue_arn('q-' || CAST(COUNT(*) AS TEXT)) FROM orders",
+            vec![vec![t("arn:aws:sqs:us-east-1:000000000000:q-0")]],
+        ),
+        ("SELECT amount BETWEEN 1 AND 5 FROM orders", vec![]),
+        ("SELECT amount IN (10, 60) FROM orders", vec![]),
+        ("SELECT 1 FROM orders ORDER BY amount IN (10, 60)", vec![]),
+        ("SELECT public.count(amount) FROM orders", vec![]),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, expected, "empty: {sql}");
+    }
+    let e = h
+        .err(&s, "SELECT public.unknown(SUM(amount)) FROM orders")
+        .await;
+    assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
+    assert_eq!(e.message, "function unknown() does not exist");
+}
+
+#[tokio::test]
+async fn order_by_prefers_output_alias_and_allows_unprojected_group_key() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(&s, "CREATE TABLE t (id INT PRIMARY KEY, g INT, x INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO t VALUES (1, 1, 30), (2, 2, 10), (3, 2, 20)",
+    )
+    .await;
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g ORDER BY g DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY id DESC",
+            vec!["id"],
+            vec![vec![I4(30)], vec![I4(20)], vec![I4(10)]],
+        ),
+        (
+            "SELECT x AS v FROM t ORDER BY v DESC",
+            vec!["v"],
+            vec![vec![I4(30)], vec![I4(20)], vec![I4(10)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY t.id DESC",
+            vec!["id"],
+            vec![vec![I4(20)], vec![I4(10)], vec![I4(30)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY id ASC LIMIT 2",
+            vec!["id"],
+            vec![vec![I4(10)], vec![I4(20)]],
+        ),
+        (
+            "SELECT x AS id FROM t ORDER BY t.id ASC LIMIT 2",
+            vec!["id"],
+            vec![vec![I4(30)], vec![I4(10)]],
+        ),
+        (
+            "SELECT g, COUNT(*) FROM t GROUP BY g ORDER BY g DESC",
+            vec!["g", "count"],
+            vec![vec![I4(2), I8(2)], vec![I4(1), I8(1)]],
+        ),
+        (
+            "SELECT MIN(x) AS g FROM t GROUP BY g ORDER BY g DESC",
+            vec!["g"],
+            vec![vec![I4(30)], vec![I4(10)]],
+        ),
+        (
+            "SELECT MIN(x) AS g FROM t GROUP BY g ORDER BY t.g DESC",
+            vec!["g"],
+            vec![vec![I4(10)], vec![I4(30)]],
+        ),
+    ] {
+        h.assert_cols_rows(&s, sql, &expected_cols, expected_rows)
+            .await;
+    }
+
+    for sql in [
+        "SELECT COUNT(*) FROM t GROUP BY g ORDER BY x",
+        "SELECT COUNT(*) FROM t GROUP BY g ORDER BY x DESC",
+        "SELECT COUNT(*) FROM t ORDER BY g",
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
+    }
+
+    // Computed grouping keys omitted from SELECT bind to their original group-key slots.
+    let hidden = h
+        .exec(
+            &s,
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY g + 1 DESC",
+        )
+        .await;
+    let alias = h
+        .exec(
+            &s,
+            "SELECT g + 1 AS k, COUNT(*) FROM t GROUP BY g + 1 ORDER BY k DESC",
+        )
+        .await;
+    assert_eq!(col_names(&hidden), vec!["count"]);
+    assert_eq!(
+        row_values(hidden.clone()),
+        alias
+            .rows
+            .iter()
+            .map(|r| vec![r.values[1].clone()])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(row_values(hidden.clone()), vec![vec![I8(2)], vec![I8(1)]]);
+
+    for (sql, expected_cols, expected_rows) in [
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY t.g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY t.g + 1 ORDER BY g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY a.g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT g + 1 AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g DESC",
+            vec!["g", "count"],
+            vec![vec![I8(3), I8(2)], vec![I8(2), I8(1)]],
+        ),
+        (
+            "SELECT MIN(x) AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g DESC",
+            vec!["g", "count"],
+            vec![vec![I4(30), I8(1)], vec![I4(10), I8(2)]],
+        ),
+        (
+            "SELECT 100 AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g + 1 ASC",
+            vec!["g", "count"],
+            vec![vec![I8(100), I8(1)], vec![I8(100), I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*), g + 1 AS k FROM t GROUP BY g + 1 ORDER BY 2 ASC",
+            vec!["count", "k"],
+            vec![vec![I8(1), I8(2)], vec![I8(2), I8(3)]],
+        ),
+        (
+            "SELECT g + 1 AS k, COUNT(*) FROM t GROUP BY 1 ORDER BY t.g + 1 DESC",
+            vec!["k", "count"],
+            vec![vec![I8(3), I8(2)], vec![I8(2), I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY SUM(x) ASC, g + 1 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (t.g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY t.g + 1 ORDER BY (g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY (a.g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT 100 AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) * 2 ASC",
+            vec!["g", "count"],
+            vec![vec![I8(100), I8(1)], vec![I8(100), I8(2)]],
+        ),
+        (
+            "SELECT MIN(x) AS g, COUNT(*) FROM t GROUP BY g + 1 ORDER BY g * 2 DESC",
+            vec!["g", "count"],
+            vec![vec![I4(30), I8(1)], vec![I4(10), I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY SUM(x) + (g + 1) * 2 DESC",
+            vec!["count"],
+            vec![vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) * 2 DESC LIMIT 1 OFFSET 1",
+            vec!["count"],
+            vec![vec![I8(1)]],
+        ),
+    ] {
+        h.assert_cols_rows(&s, sql, &expected_cols, expected_rows)
+            .await;
+    }
+
+    // Mixed computed + simple keys, NULL ordering, and pagination.
+    h.exec(&s, "INSERT INTO t VALUES (4, NULL, 40), (5, 2, 20)")
+        .await;
+    for (sql, alias_sql, expected) in [
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY g + 1 ASC NULLS LAST, x DESC",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k ASC NULLS LAST, x DESC",
+            vec![vec![I8(1)], vec![I8(2)], vec![I8(1)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY g + 1 DESC NULLS FIRST, x ASC",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k DESC NULLS FIRST, x ASC",
+            vec![vec![I8(1)], vec![I8(1)], vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY g + 1 ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            vec![vec![I8(1)], vec![I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY (g + 1) * 2 ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY k * 2 ASC NULLS FIRST, x DESC LIMIT 2 OFFSET 1",
+            vec![vec![I8(1)], vec![I8(2)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY g + 1, x ORDER BY COALESCE((g + 1) * 2, 100) DESC, x ASC LIMIT 2 OFFSET 1",
+            "SELECT g + 1 AS k, x, COUNT(*) FROM t GROUP BY g + 1, x ORDER BY COALESCE(k * 2, 100) DESC, x ASC LIMIT 2 OFFSET 1",
+            vec![vec![I8(1)], vec![I8(2)]],
+        ),
+    ] {
+        let got = h.exec(&s, sql).await;
+        let eq = h.exec(&s, alias_sql).await;
+        assert_eq!(col_names(&got), vec!["count"], "cols: {sql}");
+        assert_eq!(row_values(got.clone()), expected, "rows: {sql}");
+        assert_eq!(
+            row_values(got.clone()),
+            eq.rows
+                .iter()
+                .map(|r| vec![r.values[2].clone()])
+                .collect::<Vec<_>>(),
+            "alias equiv: {sql}"
+        );
+    }
+
+    for sql in [
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY g",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY g + 2",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY x",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY u.g + 1",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY SUM(x) + g",
+        "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY b.g + 1",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 2) * 2",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (g + 1) + g",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (1 + g) * 2",
+        "SELECT COUNT(*) FROM t GROUP BY g + 1 ORDER BY (u.g + 1) * 2",
+        "SELECT COUNT(*) FROM t a JOIN t b ON a.id = b.id GROUP BY a.g + 1 ORDER BY (b.g + 1) * 2",
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::UndefinedColumn, "code: {sql}");
+    }
+}
+
+#[tokio::test]
+async fn aggregate_argument_counts_are_validated_before_row_evaluation() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(
+        &s,
+        "CREATE TABLE t (id INT PRIMARY KEY, grp TEXT, a INT, b INT)",
+    )
+    .await;
+
+    let invalid_calls = [
+        // Missing arguments.
+        "COUNT()",
+        "SUM()",
+        "AVG()",
+        "MIN()",
+        "MAX()",
+        // Extra arguments.
+        "COUNT(a, b)",
+        "SUM(a, b)",
+        "AVG(a, b)",
+        "MIN(a, b)",
+        "MAX(a, b)",
+        // Invalid star forms.
+        "SUM(*)",
+        "AVG(*)",
+        "MIN(*)",
+        "MAX(*)",
+        "COUNT(*, a)",
+        "SUM(*, a)",
+        "COUNT(a, *)",
+        // Invalid DISTINCT combinations.
+        "COUNT(DISTINCT *)",
+        "SUM(DISTINCT *)",
+        "AVG(DISTINCT *)",
+        "MIN(DISTINCT *)",
+        "MAX(DISTINCT *)",
+        "COUNT(DISTINCT)",
+        "SUM(DISTINCT)",
+        "AVG(DISTINCT)",
+        "MIN(DISTINCT)",
+        "MAX(DISTINCT)",
+        "COUNT(DISTINCT a, b)",
+        "SUM(DISTINCT a, b)",
+        "AVG(DISTINCT a, b)",
+        "MIN(DISTINCT a, b)",
+        "MAX(DISTINCT a, b)",
+    ];
+    let invalid_queries = [
+        "SELECT grp, SUM(a, b) FROM t GROUP BY grp",
+        "SELECT grp FROM t GROUP BY grp HAVING SUM(a, b) IS NOT NULL",
+        "SELECT grp FROM t GROUP BY grp ORDER BY SUM(a, b)",
+        "SELECT COALESCE(SUM(a, b), 0) FROM t",
+        "SELECT SUM(a, b) BETWEEN 1 AND 5 FROM t",
+        "SELECT SUM(COUNT(a, b)) FROM t",
+        "SELECT SUM(a, b) FROM t WHERE false",
+        "SELECT grp, SUM(a, b) FROM t GROUP BY grp HAVING false",
+    ];
+
+    for (label, populated) in [("empty", false), ("populated", true)] {
+        if populated {
+            h.exec(
+                &s,
+                "INSERT INTO t VALUES (1, 'x', 10, 100), (2, 'x', 10, 200), (3, 'x', NULL, 300), (4, 'y', 40, 400), (5, 'y', NULL, NULL)",
+            )
+            .await;
+        }
+        for call in invalid_calls {
+            let sql = format!("SELECT {call} FROM t");
+            let e = h.err(&s, &sql).await;
+            assert_eq!(e.code, RdbErrorCode::SyntaxError, "{label}: {sql}");
+        }
+        for sql in invalid_queries {
+            let e = h.err(&s, sql).await;
+            assert_eq!(e.code, RdbErrorCode::SyntaxError, "{label}: {sql}");
+        }
+
+        // Subsequent valid statements still execute after invalid calls.
+        let (expected_global, expected_grouped) = if populated {
+            (
+                vec![vec![
+                    I8(5),
+                    I8(3),
+                    I8(2),
+                    I8(60),
+                    I8(50),
+                    RdbValue::Float8(20.0),
+                    RdbValue::Float8(25.0),
+                    I4(10),
+                    I4(40),
+                    I4(10),
+                    I4(40),
+                ]],
+                vec![
+                    vec![t("x"), I8(3), I8(2), I8(1), I8(20), I8(10)],
+                    vec![t("y"), I8(2), I8(1), I8(1), I8(40), I8(40)],
+                ],
+            )
+        } else {
+            (
+                vec![vec![
+                    I8(0),
+                    I8(0),
+                    I8(0),
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                    Null,
+                ]],
+                vec![],
+            )
+        };
+        let rows: Vec<_> = h
+            .exec(
+                &s,
+                "SELECT COUNT(*), COUNT(a), COUNT(DISTINCT a), SUM(a), SUM(DISTINCT a), AVG(a), AVG(DISTINCT a), MIN(a), MAX(a), MIN(DISTINCT a), MAX(DISTINCT a) FROM t",
+            )
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(rows, expected_global, "{label}: global controls");
+
+        let grouped: Vec<_> = h
+            .exec(
+                &s,
+                "SELECT grp, COUNT(*), COUNT(a), COUNT(DISTINCT a), SUM(a), SUM(DISTINCT a) FROM t GROUP BY grp ORDER BY grp",
+            )
+            .await
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect();
+        assert_eq!(grouped, expected_grouped, "{label}: grouped controls");
+    }
+}
+
+#[tokio::test]
+async fn join_lookup_respects_rhs_alias_and_shadowing() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(&s, "CREATE TABLE t (id INT PRIMARY KEY, val INT)")
+        .await;
+    h.exec(&s, "INSERT INTO t VALUES (1, 1), (2, 2)").await;
+
+    let pairs = |res: contracts::rdb::RdbQueryResult| -> Vec<(i32, i32)> {
+        let mut out: Vec<(i32, i32)> = res
+            .rows
+            .into_iter()
+            .map(|r| match (r.values[0].clone(), r.values[1].clone()) {
+                (I4(l), I4(r)) => (l, r),
+                other => panic!("unexpected pair: {other:?}"),
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+
+    let all_four = vec![(1, 1), (1, 2), (2, 1), (2, 2)];
+    let off_diag = vec![(1, 2), (2, 1)];
+    let diag = vec![(1, 1), (2, 2)];
+    for (label, sql, equiv_sql, expected) in [
+        (
+            "issue query 1 (both left)",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = t.id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.val = a.id"),
+            all_four.clone(),
+        ),
+        (
+            "issue query 2 (both left + residual)",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = t.id AND b.id <> t.id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.val = a.id AND b.id <> a.id"),
+            off_diag,
+        ),
+        (
+            "aliased rhs pk lookup",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = b.id",
+            None,
+            diag.clone(),
+        ),
+        (
+            "aliased rhs pk lookup + residual",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = b.id AND b.id <> t.id",
+            None,
+            vec![],
+        ),
+        (
+            "unaliased rhs pk lookup",
+            "SELECT a.id, t.id FROM t AS a JOIN t ON a.val = t.id",
+            None,
+            diag,
+        ),
+        (
+            "unqualified shadowed column",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.val = id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.val = a.id"),
+            all_four,
+        ),
+        (
+            "unaliased self-join shadowed",
+            "SELECT t.id, t.id FROM t JOIN t ON t.val = t.id",
+            Some("SELECT a.id, a.id FROM t AS a JOIN t AS b ON a.val = a.id"),
+            vec![(1, 1), (1, 1), (2, 2), (2, 2)],
+        ),
+    ] {
+        let got = pairs(h.exec(&s, sql).await);
+        assert_eq!(got, expected, "{label}: {sql}");
+        if let Some(eq_sql) = equiv_sql {
+            let eq_got = pairs(h.exec(&s, eq_sql).await);
+            assert_eq!(got, eq_got, "{label}: mismatch vs equivalent {eq_sql}");
+        }
+    }
+
+    // Secondary index lookup and residual filtering with duplicate val.
+    h.exec(&s, "CREATE INDEX idx_t_val ON t (val)").await;
+    h.exec(&s, "INSERT INTO t VALUES (3, 1)").await;
+    for (label, sql, equiv_sql, expected) in [
+        (
+            "secondary index lookup",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = b.val",
+            None,
+            vec![(1, 1), (1, 3), (2, 2)],
+        ),
+        (
+            "secondary index lookup + residual",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = b.val AND b.id <> t.id",
+            None,
+            vec![(1, 3)],
+        ),
+        (
+            "secondary index hidden alias",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = t.val",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = a.val"),
+            vec![(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)],
+        ),
+        (
+            "secondary index hidden alias + residual",
+            "SELECT t.id, b.id FROM t JOIN t AS b ON t.id = t.val AND b.id <> t.id",
+            Some("SELECT a.id, b.id FROM t AS a JOIN t AS b ON a.id = a.val AND b.id <> a.id"),
+            vec![(1, 2), (1, 3), (2, 1), (2, 3)],
+        ),
+    ] {
+        let got = pairs(h.exec(&s, sql).await);
+        assert_eq!(got, expected, "{label}: {sql}");
+        if let Some(eq_sql) = equiv_sql {
+            let eq_got = pairs(h.exec(&s, eq_sql).await);
+            assert_eq!(got, eq_got, "{label}: mismatch vs equivalent {eq_sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn indexed_join_preserves_sql_equality_across_numeric_types() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // Case 1: NUMERIC '1.0' vs INT (PK and secondary index vs unindexed scan).
+    h.exec(&s, "CREATE TABLE l_num (row_id INT, k NUMERIC)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO l_num VALUES (1, '1.0'), (2, '9.0'), (3, NULL), (4, '1.0')",
+    )
+    .await;
+    h.exec(&s, "CREATE TABLE r_num_plain (id INT)").await;
+    h.exec(&s, "CREATE TABLE r_num_pk (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "CREATE TABLE r_num_idx (id INT)").await;
+    h.exec(&s, "CREATE INDEX idx_r_num_idx_id ON r_num_idx (id)")
+        .await;
+    for tbl in ["r_num_plain", "r_num_pk", "r_num_idx"] {
+        h.exec(&s, &format!("INSERT INTO {tbl} VALUES (1), (2)"))
+            .await;
+    }
+
+    // Case 2: FLOAT8 9007199254740992 vs BIGINT keys 9007199254740992 and 9007199254740993.
+    h.exec(&s, "CREATE TABLE l_flt (row_id INT, k FLOAT8)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO l_flt VALUES (1, 9007199254740992.0), (2, 9007199254740996.0), (3, NULL)",
+    )
+    .await;
+    h.exec(&s, "CREATE TABLE r_big_plain (id BIGINT)").await;
+    h.exec(&s, "CREATE TABLE r_big_pk (id BIGINT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "CREATE TABLE r_big_idx (id BIGINT)").await;
+    h.exec(&s, "CREATE INDEX idx_r_big_idx_id ON r_big_idx (id)")
+        .await;
+    for tbl in ["r_big_plain", "r_big_pk", "r_big_idx"] {
+        h.exec(
+            &s,
+            &format!("INSERT INTO {tbl} VALUES (9007199254740992), (9007199254740993)"),
+        )
+        .await;
+    }
+
+    // Case 3: Mixed composite predicate (unsafe NUMERIC=INT + safe INT=INT on secondary index).
+    h.exec(&s, "CREATE TABLE l_mix (row_id INT, k NUMERIC, tag INT)")
+        .await;
+    h.exec(
+        &s,
+        "INSERT INTO l_mix VALUES (1, '1.0', 10), (2, '2.0', 10), (3, '1.0', 20)",
+    )
+    .await;
+    h.exec(&s, "CREATE TABLE r_mix_plain (id INT, tag INT, val INT)")
+        .await;
+    h.exec(
+        &s,
+        "CREATE TABLE r_mix_pk (id INT PRIMARY KEY, tag INT, val INT)",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_r_mix_pk_tag ON r_mix_pk (tag)")
+        .await;
+    for tbl in ["r_mix_plain", "r_mix_pk"] {
+        h.exec(
+            &s,
+            &format!("INSERT INTO {tbl} VALUES (1, 10, 100), (2, 10, 200)"),
+        )
+        .await;
+    }
+
+    let sorted_rows = |res: contracts::rdb::RdbQueryResult| -> Vec<Vec<RdbValue>> {
+        let mut rows = row_values(res);
+        rows.sort_by_key(|row| format!("{row:?}"));
+        rows
+    };
+
+    let num_inner = vec![
+        vec![I4(1), RdbValue::Numeric("1.0".into()), I4(1)],
+        vec![I4(4), RdbValue::Numeric("1.0".into()), I4(1)],
+    ];
+    let num_left = vec![
+        vec![I4(1), RdbValue::Numeric("1.0".into()), I4(1)],
+        vec![I4(2), RdbValue::Numeric("9.0".into()), Null],
+        vec![I4(3), Null, Null],
+        vec![I4(4), RdbValue::Numeric("1.0".into()), I4(1)],
+    ];
+    let flt_val = RdbValue::Float8(9_007_199_254_740_992.0);
+    let flt_inner = vec![
+        vec![I4(1), flt_val.clone(), I8(9_007_199_254_740_992)],
+        vec![I4(1), flt_val.clone(), I8(9_007_199_254_740_993)],
+    ];
+    let flt_left = vec![
+        vec![I4(1), flt_val.clone(), I8(9_007_199_254_740_992)],
+        vec![I4(1), flt_val, I8(9_007_199_254_740_993)],
+        vec![I4(2), RdbValue::Float8(9_007_199_254_740_996.0), Null],
+        vec![I4(3), Null, Null],
+    ];
+    let mix_inner = vec![vec![I4(1), I4(1), I4(100)], vec![I4(2), I4(2), I4(200)]];
+    let mix_left = vec![
+        vec![I4(1), I4(1), I4(100)],
+        vec![I4(2), I4(2), I4(200)],
+        vec![I4(3), Null, Null],
+    ];
+
+    for (label, lhs, plain_rhs, indexed_tables, on_clauses, cols, inner_exp, left_exp) in [
+        (
+            "numeric_vs_int",
+            "l_num",
+            "r_num_plain",
+            &["r_num_pk", "r_num_idx"][..],
+            &["l.k = r.id", "r.id = l.k"][..],
+            "l.row_id, l.k, r.id",
+            &num_inner,
+            &num_left,
+        ),
+        (
+            "float8_vs_bigint",
+            "l_flt",
+            "r_big_plain",
+            &["r_big_pk", "r_big_idx"][..],
+            &["l.k = r.id", "r.id = l.k"][..],
+            "l.row_id, l.k, r.id",
+            &flt_inner,
+            &flt_left,
+        ),
+        (
+            "mixed_composite_residual",
+            "l_mix",
+            "r_mix_plain",
+            &["r_mix_pk"][..],
+            &["l.k = r.id AND l.tag = r.tag"][..],
+            "l.row_id, r.id, r.val",
+            &mix_inner,
+            &mix_left,
+        ),
+    ] {
+        for (join_kind, expected) in [("INNER", inner_exp), ("LEFT", left_exp)] {
+            for on_clause in on_clauses {
+                let plain_sql = format!(
+                    "SELECT {cols} FROM {lhs} AS l {join_kind} JOIN {plain_rhs} AS r ON {on_clause}"
+                );
+                let plain_got = sorted_rows(h.exec(&s, &plain_sql).await);
+                assert_eq!(
+                    plain_got, *expected,
+                    "{label} {join_kind} {on_clause} (plain)"
+                );
+                for idx_rhs in indexed_tables {
+                    let idx_sql = format!(
+                        "SELECT {cols} FROM {lhs} AS l {join_kind} JOIN {idx_rhs} AS r ON {on_clause}"
+                    );
+                    let idx_got = sorted_rows(h.exec(&s, &idx_sql).await);
+                    assert_eq!(
+                        idx_got, plain_got,
+                        "{label} {join_kind} {on_clause} ({idx_rhs} vs {plain_rhs})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinal_order_by_and_group_by_bind_expanded_projection() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(
+        &s,
+        "CREATE TABLE t (id INT PRIMARY KEY, grp TEXT, score INT)",
+    )
+    .await;
+
+    // 1. Invalid references fail even on empty input.
+    for (sql, expected_msg) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 0",
+            "ORDER BY position 0 is not in select list",
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 3",
+            "ORDER BY position 3 is not in select list",
+        ),
+        (
+            "SELECT * FROM t ORDER BY 4",
+            "ORDER BY position 4 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 0",
+            "GROUP BY position 0 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 3",
+            "GROUP BY position 3 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 2",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY 1",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT grp, COALESCE(SUM(score), 0) FROM t GROUP BY 2",
+            "aggregate functions are not allowed in GROUP BY",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 0",
+            "ORDER BY position 0 is not in select list",
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 3",
+            "ORDER BY position 3 is not in select list",
+        ),
+        (
+            "SELECT *, COUNT(*) FROM t GROUP BY 5",
+            "GROUP BY position 5 is not in select list",
+        ),
+    ] {
+        let e = h.err(&s, sql).await;
+        assert_eq!(e.code, RdbErrorCode::SyntaxError, "code: {sql}");
+        assert_eq!(e.message, expected_msg, "msg: {sql}");
+    }
+
+    // Valid ordinal queries return empty rows and preserve column names on empty input.
+    for (sql, equiv_sql, expected_cols) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC, 1 ASC",
+            "SELECT grp, score FROM t ORDER BY score DESC, grp ASC",
+            vec!["grp", "score"],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1 ASC",
+            "SELECT grp, COUNT(*) FROM t GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC",
+            vec!["grp", "count"],
+        ),
+    ] {
+        let got = h.exec(&s, sql).await;
+        let eq = h.exec(&s, equiv_sql).await;
+        let cols = col_names(&got);
+        assert_eq!(cols, expected_cols, "cols: {sql}");
+        assert!(got.rows.is_empty(), "empty rows: {sql}");
+        assert_eq!(
+            got.columns
+                .iter()
+                .map(|c| c.col_type.clone())
+                .collect::<Vec<_>>(),
+            eq.columns
+                .iter()
+                .map(|c| c.col_type.clone())
+                .collect::<Vec<_>>(),
+            "meta: {sql}"
+        );
+    }
+
+    // 2. Populated table matching issue #3032 evidence plus NULL ordering cases.
+    h.exec(
+        &s,
+        "INSERT INTO t (id, grp, score) VALUES (1, 'a', 30), (2, 'b', 10), (3, 'b', 20)",
+    )
+    .await;
+
+    for (sql, equiv_sql, expected) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC, 1 ASC LIMIT 2 OFFSET 1",
+            "SELECT grp, score FROM t ORDER BY score DESC, grp ASC LIMIT 2 OFFSET 1",
+            vec![vec![t("b"), I4(20)], vec![t("b"), I4(10)]],
+        ),
+        (
+            "SELECT grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 2 DESC, 1 ASC",
+            "SELECT grp, COUNT(*) FROM t GROUP BY grp ORDER BY COUNT(*) DESC, grp ASC",
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT * FROM t ORDER BY 3 DESC, 2 ASC, 1 ASC",
+            "SELECT * FROM t ORDER BY score DESC, grp ASC, id ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30)],
+                vec![I4(3), t("b"), I4(20)],
+                vec![I4(2), t("b"), I4(10)],
+            ],
+        ),
+        (
+            "SELECT t.*, score + 1 AS next_score FROM t ORDER BY 4 DESC, 1 ASC",
+            "SELECT t.*, score + 1 AS next_score FROM t ORDER BY score + 1 DESC, id ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30), I8(31)],
+                vec![I4(3), t("b"), I4(20), I8(21)],
+                vec![I4(2), t("b"), I4(10), I8(11)],
+            ],
+        ),
+        (
+            "SELECT *, COUNT(*) FROM t GROUP BY 1, 2, 3 ORDER BY 4 DESC, 1 ASC",
+            "SELECT id, grp, score, COUNT(*) FROM t GROUP BY id, grp, score ORDER BY COUNT(*) DESC, id ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30), I8(1)],
+                vec![I4(2), t("b"), I4(10), I8(1)],
+                vec![I4(3), t("b"), I4(20), I8(1)],
+            ],
+        ),
+        (
+            "SELECT score AS grp, grp AS score FROM t ORDER BY 1 DESC, 2 ASC",
+            "SELECT score AS grp, grp AS score FROM t ORDER BY t.score DESC, t.grp ASC",
+            vec![
+                vec![I4(30), t("a")],
+                vec![I4(20), t("b")],
+                vec![I4(10), t("b")],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC, id ASC",
+            "SELECT grp, score FROM t ORDER BY score DESC, id ASC",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(20)],
+                vec![t("b"), I4(10)],
+            ],
+        ),
+        (
+            "SELECT grp AS g, COUNT(*) FROM t GROUP BY 1 ORDER BY t.grp DESC",
+            "SELECT grp AS g, COUNT(*) FROM t GROUP BY grp ORDER BY t.grp DESC",
+            vec![vec![t("b"), I8(2)], vec![t("a"), I8(1)]],
+        ),
+        (
+            "SELECT score AS grp, COUNT(*) FROM t GROUP BY 1 ORDER BY 1 ASC",
+            "SELECT score AS grp, COUNT(*) FROM t GROUP BY score ORDER BY score ASC",
+            vec![
+                vec![I4(10), I8(1)],
+                vec![I4(20), I8(1)],
+                vec![I4(30), I8(1)],
+            ],
+        ),
+        (
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id ORDER BY 2 DESC",
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.id = b.id ORDER BY b.id DESC",
+            vec![vec![I4(3), I4(3)], vec![I4(2), I4(2)], vec![I4(1), I4(1)]],
+        ),
+        // Non-bare constants stay scalar expressions, not positional ordinals.
+        (
+            "SELECT grp, score FROM t ORDER BY 1 + 0",
+            "SELECT grp, score FROM t ORDER BY 99 + 0",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY -1",
+            "SELECT grp, score FROM t ORDER BY -99",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 1::int",
+            "SELECT grp, score FROM t ORDER BY 99::int",
+            vec![
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY 1 + 0",
+            "SELECT COUNT(*) FROM t GROUP BY 99 + 0",
+            vec![vec![I8(3)]],
+        ),
+        (
+            "SELECT 2, COUNT(*) FROM t GROUP BY 1 ORDER BY 1",
+            "SELECT 2, COUNT(*) FROM t GROUP BY 2 + 0 ORDER BY 2 + 0",
+            vec![vec![I8(2), I8(3)]],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC LIMIT 1",
+            "SELECT grp, score FROM t ORDER BY score DESC LIMIT 1",
+            vec![vec![t("a"), I4(30)]],
+        ),
+    ] {
+        let got = h.exec(&s, sql).await;
+        let eq = h.exec(&s, equiv_sql).await;
+        let got_rows = row_values(got.clone());
+        let eq_rows = row_values(eq.clone());
+        assert_eq!(got_rows, expected, "rows: {sql}");
+        assert_eq!(got_rows, eq_rows, "equiv mismatch: {sql} vs {equiv_sql}");
+        assert_eq!(
+            col_names(&got),
+            col_names(&eq),
+            "cols mismatch: {sql} vs {equiv_sql}"
+        );
+    }
+
+    // 3. NULL ordering and paging with ordinals.
+    h.exec(&s, "INSERT INTO t (id, grp, score) VALUES (4, 'c', NULL)")
+        .await;
+    for (sql, equiv_sql, expected) in [
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC NULLS FIRST",
+            "SELECT grp, score FROM t ORDER BY score DESC NULLS FIRST",
+            vec![
+                vec![t("c"), Null],
+                vec![t("a"), I4(30)],
+                vec![t("b"), I4(20)],
+                vec![t("b"), I4(10)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 DESC NULLS LAST LIMIT 2 OFFSET 1",
+            "SELECT grp, score FROM t ORDER BY score DESC NULLS LAST LIMIT 2 OFFSET 1",
+            vec![vec![t("b"), I4(20)], vec![t("b"), I4(10)]],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 ASC NULLS FIRST",
+            "SELECT grp, score FROM t ORDER BY score ASC NULLS FIRST",
+            vec![
+                vec![t("c"), Null],
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+                vec![t("a"), I4(30)],
+            ],
+        ),
+        (
+            "SELECT grp, score FROM t ORDER BY 2 ASC NULLS LAST",
+            "SELECT grp, score FROM t ORDER BY score ASC NULLS LAST",
+            vec![
+                vec![t("b"), I4(10)],
+                vec![t("b"), I4(20)],
+                vec![t("a"), I4(30)],
+                vec![t("c"), Null],
+            ],
+        ),
+    ] {
+        let got = h.rows(&s, sql).await;
+        let eq = h.rows(&s, equiv_sql).await;
+        assert_eq!(got, expected, "nulls: {sql}");
+        assert_eq!(got, eq, "nulls equiv: {sql} vs {equiv_sql}");
+    }
+
+    // 4. Direct slot binding for aliases, duplicate output names, unprojected group keys, and lazy fallback.
+    for (sql, equiv_sql, expected) in [
+        (
+            "SELECT score AS grp, grp AS score FROM t ORDER BY grp DESC NULLS LAST, t.grp ASC",
+            "SELECT score AS grp, grp AS score FROM t ORDER BY t.score DESC NULLS LAST, t.grp ASC",
+            vec![
+                vec![I4(30), t("a")],
+                vec![I4(20), t("b")],
+                vec![I4(10), t("b")],
+                vec![Null, t("c")],
+            ],
+        ),
+        (
+            "SELECT score AS x, id AS x FROM t ORDER BY x DESC NULLS LAST, id ASC",
+            "SELECT score AS x, id AS x FROM t ORDER BY 1 DESC NULLS LAST, 2 ASC",
+            vec![
+                vec![I4(30), I4(1)],
+                vec![I4(20), I4(3)],
+                vec![I4(10), I4(2)],
+                vec![Null, I4(4)],
+            ],
+        ),
+        (
+            "SELECT id FROM t GROUP BY id, score + 0, grp ORDER BY t.grp DESC, t.id ASC",
+            "SELECT id FROM t GROUP BY id, score + 0, grp ORDER BY grp DESC, id ASC",
+            vec![vec![I4(4)], vec![I4(2)], vec![I4(3)], vec![I4(1)]],
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY grp ORDER BY grp ASC",
+            "SELECT COUNT(*) FROM t GROUP BY grp ORDER BY t.grp ASC",
+            vec![vec![I8(1)], vec![I8(2)], vec![I8(1)]],
+        ),
+        (
+            "SELECT id, grp, score FROM t ORDER BY grp ASC, score + 0 DESC NULLS LAST, id ASC",
+            "SELECT id, grp, score FROM t ORDER BY 2 ASC, 3 DESC NULLS LAST, 1 ASC",
+            vec![
+                vec![I4(1), t("a"), I4(30)],
+                vec![I4(3), t("b"), I4(20)],
+                vec![I4(2), t("b"), I4(10)],
+                vec![I4(4), t("c"), Null],
+            ],
+        ),
+    ] {
+        let got = h.rows(&s, sql).await;
+        let eq = h.rows(&s, equiv_sql).await;
+        assert_eq!(got, expected, "bound: {sql}");
+        assert_eq!(got, eq, "bound equiv: {sql} vs {equiv_sql}");
+    }
+    for sql in [
+        "SELECT grp FROM t WHERE 1 = 0 ORDER BY missing_col",
+        "SELECT grp FROM t GROUP BY grp HAVING 1 = 0 ORDER BY missing_col",
+    ] {
+        assert!(h.exec(&s, sql).await.rows.is_empty(), "empty: {sql}");
+    }
+    assert_eq!(
+        h.err(
+            &s,
+            "SELECT grp FROM t GROUP BY grp ORDER BY 1/0, missing_col"
+        )
+        .await
+        .code,
+        RdbErrorCode::DivisionByZero
+    );
+}
+
+#[tokio::test]
+async fn like_and_ilike_treat_pattern_percent_as_wildcard_with_literal_percent_input() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    let mut failures = Vec::new();
+    for (sql, expected) in [
+        // Core bug: leading literal '%' in input with wildcard '%' in pattern.
+        ("SELECT '%abc' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT 'abc' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT '%' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT '%abc' LIKE '%abc'", RdbValue::Bool(true)),
+        // Case-insensitive suffix requiring backtracking past literal '%' and partial matches.
+        ("SELECT '%xAbC' ILIKE '%abc'", RdbValue::Bool(true)),
+        ("SELECT '%a%xy%XyZ' ILIKE '%XYZ'", RdbValue::Bool(true)),
+        // Repeated '%'.
+        ("SELECT '%%%' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT 'a%b' LIKE 'a%%b'", RdbValue::Bool(true)),
+        ("SELECT '%%xabc' LIKE '%%abc'", RdbValue::Bool(true)),
+        ("SELECT '%a%' LIKE '%%%a%'", RdbValue::Bool(true)),
+        ("SELECT 'a' LIKE 'a%%'", RdbValue::Bool(true)),
+        // Empty text.
+        ("SELECT '' LIKE ''", RdbValue::Bool(true)),
+        ("SELECT '' LIKE '%'", RdbValue::Bool(true)),
+        ("SELECT '' ILIKE '%%%'", RdbValue::Bool(true)),
+        ("SELECT '' LIKE '_'", RdbValue::Bool(false)),
+        ("SELECT '' LIKE '%%%_%'", RdbValue::Bool(false)),
+        // '_' single-character wildcard.
+        ("SELECT '%' LIKE '_'", RdbValue::Bool(true)),
+        ("SELECT '%a' LIKE '_a'", RdbValue::Bool(true)),
+        ("SELECT '%a' LIKE '_'", RdbValue::Bool(false)),
+        ("SELECT '%' LIKE '__'", RdbValue::Bool(false)),
+        ("SELECT '%%' LIKE '%_%'", RdbValue::Bool(true)),
+        ("SELECT '%%xy' LIKE '%_y'", RdbValue::Bool(true)),
+        // Unicode matching and case folding.
+        ("SELECT '%한글%αβ' LIKE '%글%α%'", RdbValue::Bool(true)),
+        ("SELECT '%cafÉ%' ILIKE '%é%'", RdbValue::Bool(true)),
+        ("SELECT '%😀%' LIKE '%😀_'", RdbValue::Bool(true)),
+        ("SELECT '%한글' LIKE '%%글'", RdbValue::Bool(true)),
+        ("SELECT '%한글' LIKE '_글'", RdbValue::Bool(false)),
+        // Negative matches.
+        ("SELECT '%abc' LIKE '%abd'", RdbValue::Bool(false)),
+        ("SELECT '%abc' LIKE 'a%'", RdbValue::Bool(false)),
+        ("SELECT '%abc' LIKE 'abc'", RdbValue::Bool(false)),
+        ("SELECT '%abc' ILIKE '%XYZ'", RdbValue::Bool(false)),
+        // NULL propagation.
+        ("SELECT NULL LIKE '%'", Null),
+        ("SELECT '%abc' LIKE NULL", Null),
+        ("SELECT NULL ILIKE '%'", Null),
+        ("SELECT '%abc' ILIKE NULL", Null),
+    ] {
+        let got = h.exec(&s, sql).await.rows[0].values[0].clone();
+        if got != expected {
+            failures.push(format!("{sql}: got {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "LIKE/ILIKE mismatches:\n{}",
+        failures.join("\n")
+    );
+}

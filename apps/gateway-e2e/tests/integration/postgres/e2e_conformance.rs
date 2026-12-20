@@ -14,7 +14,7 @@ use common::{
     mint_asia_sts_creds, parse_error_fields, send_rds_data_request,
 };
 use contracts::sqs::{CreateQueueReq, ReceiveMessageReq};
-use gamja_gateway::rdb::pgwire::sql_util::{CopyDirection, classify_copy};
+use gamja_gateway::rdb::pgwire::sql_util::{CopyDirection, classify_copy, split_sql_statements};
 use pki::now_secs;
 use serde_json::json;
 use std::time::Duration;
@@ -719,8 +719,10 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         ("COPY \"a\"\"b\" TO STDOUT", Some(Out)),
         ("COPY public.\"t\" (a, \"b\") FROM STDIN", Some(In)),
         ("/* /* FROM STDIN */ */ COPY t -- x\nTO STDOUT", Some(Out)),
-        ("COPY t FROM STDIN WITH (DELIMITER E'\\';');;", Some(In)),
-        ("COPY t FROM STDIN (DELIMITER $t$;$t$)", Some(In)),
+        ("COPY t FROM STDIN WITH (DELIMITER E'\\';');;", None),
+        ("COPY t FROM STDIN (DELIMITER $t$;$t$)", None),
+        ("COPY t FROM STDIN WITH (DELIMITER E';')", Some(In)),
+        ("COPY t FROM STDIN (DELIMITER $$;$$)", Some(In)),
         ("COPY t FROM STDIN DELIMITER ','", Some(In)),
         ("COPY t FROM 'x' WITH (DELIMITER ' FROM STDIN')", None),
         ("COPY t FROM \"STDIN\"", None),
@@ -736,6 +738,16 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         ("SELECT 'COPY t FROM STDIN'", None),
     ] {
         assert_eq!(classify_copy(sql), want, "{sql:?}");
+    }
+    for sql in [
+        "COPY t FROM STDIN WITH (DELIMITER E'\\';');;",
+        "COPY t FROM STDIN (DELIMITER $t$;$t$)",
+    ] {
+        assert_eq!(
+            split_sql_statements(sql),
+            vec![sql.trim_end_matches(';')],
+            "{sql:?}"
+        );
     }
 
     let mut wire = connect_tls("iam_user", Some(&akia_tok)).await.unwrap();
@@ -756,12 +768,32 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         } else {
             "COPY \"x FROM STDIN\" FROM STDIN garbage"
         };
+        let (delim_e, delim_d) = (
+            if ext {
+                "COPY \"x FROM STDIN\" FROM STDIN WITH (DELIMITER E'\\';')"
+            } else {
+                "COPY \"x FROM STDIN\" FROM STDIN WITH (DELIMITER E'\\';');;"
+            },
+            "COPY \"x FROM STDIN\" FROM STDIN (DELIMITER $t$;$t$)",
+        );
         for (sql, code) in [
             (
                 "COPY \"x FROM STDIN\" TO STDOUT WITH (FORMAT bogus)",
                 "0A000",
             ),
             (bad, "42601"),
+            (delim_e, "42601"),
+            (delim_d, "42601"),
+            ("COPY \"x FROM STDIN\" FROM STDIN WITH ()", "42601"),
+            (
+                "COPY \"x FROM STDIN\" FROM STDIN WITH (HEADER TRUE, HEADER FALSE)",
+                "42601",
+            ),
+            (
+                "COPY \"x FROM STDIN\" FROM STDIN WITH (FORMAT csv,)",
+                "42601",
+            ),
+            ("COPY \"x FROM STDIN\" FROM STDIN DELIMITER '||'", "42601"),
         ] {
             let r = copy_wire(&mut wire, ext, sql, None, false).await;
             assert_eq!(r.0.as_deref(), Some(code), "ext={ext}");

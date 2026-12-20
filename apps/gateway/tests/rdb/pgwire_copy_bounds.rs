@@ -252,7 +252,23 @@ async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_s
     assert_eq!(budget.in_use(), 0);
 }
 
-struct CopySyntaxStub(StubRdbPort);
+const COPY_CASES: &[(&str, &str, bool)] = &[
+    (" ()", "", false),
+    (" (/* /* n */ */ -- x\n)", "", false),
+    ("", "", true),
+    (" (\"a\", \"b\")", "", true),
+    ("", " WITH ()", false),
+    ("", " WITH (HEADER TRUE, HEADER FALSE)", false),
+    ("", " WITH (FORMAT csv,)", false),
+    ("", " DELIMITER '||'", false),
+    ("", " WITH (DELIMITER E'\\';')", false),
+    ("", " (DELIMITER $t$;$t$)", false),
+    ("", " WITH (FORMAT csv, HEADER TRUE)", true),
+    ("", " WITH (DELIMITER E';')", true),
+    ("", " (DELIMITER $$;$$)", true),
+];
+
+struct CopySyntaxStub(StubRdbPort, std::sync::atomic::AtomicUsize);
 macro_rules! unimpl_rdb {
     ($($f:ident($($a:ty),*) -> $r:ty;)*) => {
         $(fn $f<'a>(&'a self, _: &'a Rs, $(_: $a),*) -> Rf<'a, $r> { unreachable!() })*
@@ -267,16 +283,29 @@ impl RdbPort for CopySyntaxStub {
         c: Option<Rc>,
     ) -> Rf<'a, Qr> {
         if q.starts_with("COPY") {
-            return Box::pin(async { Err(RdbError::syntax("COPY column list cannot be empty")) });
+            let is_bad = COPY_CASES.iter().any(|&(cols, tail, ok)| {
+                !ok && ["FROM STDIN", "TO STDOUT"]
+                    .iter()
+                    .any(|d| q == format!("COPY items{cols} {d}{tail}"))
+            });
+            return Box::pin(async move {
+                if is_bad {
+                    Err(RdbError::syntax("malformed COPY"))
+                } else {
+                    Err(RdbError::internal("valid COPY bypassed classifier"))
+                }
+            });
         }
         self.0.execute_statement_capped(s, q, p, c)
     }
     unimpl_rdb!(batch_execute(&'a str, &'a [Vec<Rv>]) -> Rb; begin_tx(Il, bool) -> Bt;);
     unimpl_rdb!(commit_tx(RdbTxId) -> (); rollback_tx(RdbTxId) -> (););
     fn copy_in<'a>(&'a self, s: &'a Rs, q: &'a str, d: &'a [u8]) -> Rf<'a, Qr> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         self.0.copy_in(s, q, d)
     }
     fn copy_out<'a>(&'a self, _: &'a Rs, _: &'a str) -> Rf<'a, Co> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
             Ok(Co {
                 payload: vec![],
@@ -291,19 +320,20 @@ impl RdbPort for CopySyntaxStub {
 
 #[tokio::test]
 async fn empty_copy_column_list_rejects_42601_and_valid_lists_proceed() {
+    let backend = Arc::new(CopySyntaxStub(StubRdbPort::new("pw"), Default::default()));
     let ctx = make_ctx(
-        Arc::new(CopySyntaxStub(StubRdbPort::new("pw"))),
+        backend.clone(),
         DEFAULT_MAX_PG_FRAME_BYTES,
         DEFAULT_PG_FRAME_READ_TIMEOUT,
         Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES)),
     );
     let (mut c, h) = start_authenticated_session(ctx).await;
-    let list = [" ()", " (/* /* n */ */ -- x\n)", "", " (\"a\", \"b\")"];
     for ext in [false, true] {
-        for (i, cols) in list.into_iter().enumerate() {
+        for &(cols, tail, ok) in COPY_CASES {
             for (dir, tag) in [("FROM STDIN", b'G'), ("TO STDOUT", b'H')] {
-                let exp_tag = (i >= 2).then_some(tag);
-                let sql = format!("COPY items{cols} {dir}");
+                let exp_tag = ok.then_some(tag);
+                let sql = format!("COPY items{cols} {dir}{tail}");
+                let before = backend.1.load(Ordering::SeqCst);
                 if ext {
                     let p = [b"\0", sql.as_bytes(), b"\0\0\0"].concat();
                     for (t, b) in [(b'P', &p[..]), (b'B', &[0; 8]), (b'E', &[0; 5])] {
@@ -335,6 +365,11 @@ async fn empty_copy_column_list_rejects_42601_and_valid_lists_proceed() {
                 }
                 let exp = exp_tag.map_or((None, false, Some("42601")), |t| (Some(t), true, None));
                 assert_eq!((copy, cmd, err.as_deref()), exp, "ext={ext} {sql:?}");
+                assert_eq!(
+                    backend.1.load(Ordering::SeqCst) - before,
+                    usize::from(ok),
+                    "ext={ext} {sql:?}"
+                );
             }
         }
         write_frontend_frame(&mut c, b'Q', b"SELECT 1\0").await;

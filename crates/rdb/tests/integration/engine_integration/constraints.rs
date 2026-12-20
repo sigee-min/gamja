@@ -1,0 +1,1575 @@
+use crate::support::{RdbHarness, t};
+use RdbValue::{Int4 as I4, Null};
+use contracts::rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue};
+
+#[tokio::test]
+async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    // Base schema: parent with secondary index + unique column, child referencing PK and unique.
+    h.exec_all(&s, &[
+        "CREATE TABLE p (id INT PRIMARY KEY, label TEXT NOT NULL, ucode TEXT UNIQUE)",
+        "CREATE INDEX idx_p_label ON p (label)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id), uref TEXT REFERENCES p(ucode))",
+        "CREATE INDEX idx_c_pid ON c (pid)",
+        "INSERT INTO p (id, label, ucode) VALUES (1, 'one', 'u1'), (2, 'two', 'u2'), (3, 'three', 'u3')",
+        "INSERT INTO c (id, pid, uref) VALUES (10, 1, 'u1'), (11, NULL, NULL), (12, 3, NULL)",
+        // Composite key target (renamed below).
+        "CREATE TABLE cp_orig (a INT, b INT, val TEXT, PRIMARY KEY (a, b))",
+        "INSERT INTO cp_orig (a, b, val) VALUES (1, 10, 'x'), (1, 20, 'y')",
+        "CREATE TABLE cc (id INT PRIMARY KEY, pa INT, pb INT, FOREIGN KEY (pa, pb) REFERENCES cp_orig (a, b))",
+        "INSERT INTO cc (id, pa, pb) VALUES (1, 1, 10)",
+        // Self-referencing tree.
+        "CREATE TABLE tree (id INT PRIMARY KEY, parent_id INT REFERENCES tree(id))",
+        "INSERT INTO tree (id, parent_id) VALUES (1, NULL), (2, 1), (3, NULL)",
+        "UPDATE tree SET parent_id = 3 WHERE id = 3",
+        // PK-only table for concurrent non-key UPDATE compatibility check.
+        "CREATE TABLE pk_p (id INT PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE pk_c (id INT PRIMARY KEY, pid INT REFERENCES pk_p(id))",
+        "INSERT INTO pk_p (id, name) VALUES (1, 'init')",
+    ]).await;
+
+    // Control: inserting a child referencing a missing key fails 23503.
+    h.assert_err_state(
+        &s,
+        "INSERT INTO c (id, pid, uref) VALUES (99, 999, NULL)",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+
+    // Rename composite parent table and key column; inbound FK enforcement must follow the rename.
+    h.exec(&s, "ALTER TABLE cp_orig RENAME TO cp_ren").await;
+    h.exec(&s, "ALTER TABLE cp_ren RENAME COLUMN a TO a_new")
+        .await;
+
+    // 1. Conflicting DELETE on referenced PK, unique key, renamed composite target, and self-ref.
+    for bad_sql in [
+        "DELETE FROM p WHERE id = 1",
+        "DELETE FROM p WHERE id = 3",
+        "DELETE FROM p WHERE id IN (1, 2)",
+        "UPDATE p SET id = 100 WHERE id = 1",
+        "UPDATE p SET ucode = 'u1_new' WHERE id = 1",
+        "INSERT INTO p (id, label, ucode) VALUES (1, 'one', 'u1') ON CONFLICT (id) DO UPDATE SET ucode = 'u1_alt'",
+        "DELETE FROM cp_ren WHERE a_new = 1 AND b = 10",
+        "UPDATE cp_ren SET b = 99 WHERE a_new = 1 AND b = 10",
+        "DELETE FROM tree WHERE id = 1",
+        "UPDATE tree SET id = 10 WHERE id = 1",
+    ] {
+        h.assert_err_state(&s, bad_sql, RdbErrorCode::ForeignKeyViolation, "23503")
+            .await;
+    }
+
+    // Verify parent, child, and index lookups are completely unchanged (no partial writes).
+    async fn assert_intact_after_reject(h: &RdbHarness, s: &RdbSessionContext) {
+        assert_eq!(
+            h.rows(s, "SELECT id, label, ucode FROM p ORDER BY id")
+                .await,
+            vec![
+                vec![I4(1), t("one"), t("u1")],
+                vec![I4(2), t("two"), t("u2")],
+                vec![I4(3), t("three"), t("u3")],
+            ]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id FROM p WHERE label = 'one'").await.rows[0].values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id FROM p WHERE label = 'two'").await.rows[0].values,
+            vec![I4(2)]
+        );
+        assert_eq!(
+            h.exec(s, "SELECT id FROM p WHERE ucode = 'u1'").await.rows[0].values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.rows(s, "SELECT id, pid, uref FROM c WHERE pid = 1 ORDER BY id")
+                .await,
+            vec![vec![I4(10), I4(1), t("u1")]]
+        );
+        assert_eq!(
+            h.rows(s, "SELECT id, pid, uref FROM c ORDER BY id").await,
+            vec![
+                vec![I4(10), I4(1), t("u1")],
+                vec![I4(11), Null, Null],
+                vec![I4(12), I4(3), Null],
+            ]
+        );
+        assert_eq!(
+            h.rows(s, "SELECT a_new, b FROM cp_ren ORDER BY a_new, b")
+                .await,
+            vec![vec![I4(1), I4(10)], vec![I4(1), I4(20)]]
+        );
+        assert_eq!(
+            h.rows(s, "SELECT id, parent_id FROM tree ORDER BY id")
+                .await,
+            vec![vec![I4(1), Null], vec![I4(2), I4(1)], vec![I4(3), I4(3)],]
+        );
+    }
+    assert_intact_after_reject(&h, &s).await;
+
+    // Reopen and verify persisted state matches before reopen.
+    let h = h.reopen();
+    assert_intact_after_reject(&h, &s).await;
+
+    // 2. Statement rollback inside explicit BEGIN ... COMMIT preserves prior staged writes.
+    let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(
+        &txs,
+        "INSERT INTO p (id, label, ucode) VALUES (4, 'four', 'u4')",
+    )
+    .await;
+    h.assert_err_state(
+        &txs,
+        "DELETE FROM p WHERE id IN (1, 4)",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+    h.engine.commit_tx(&txs, tx_id).await.unwrap();
+    assert_eq!(
+        h.rows(&s, "SELECT id FROM p WHERE id IN (1, 4) ORDER BY id")
+            .await,
+        vec![vec![I4(1)], vec![I4(4)]]
+    );
+
+    // 3. Valid operations: non-key update, unrelated key delete, NULL ref ignored,
+    //    self-referencing row delete, composite unrelated key delete.
+    h.exec(&s, "UPDATE p SET label = 'one_v2' WHERE id = 1")
+        .await;
+    h.exec(&s, "DELETE FROM p WHERE id = 4").await;
+    h.exec(&s, "DELETE FROM cp_ren WHERE a_new = 1 AND b = 20")
+        .await;
+    h.exec(&s, "DELETE FROM tree WHERE id = 3").await;
+    // Multi-row delete of whole self-referencing hierarchy in one statement succeeds.
+    h.exec(&s, "DELETE FROM tree").await;
+    assert_eq!(h.exec(&s, "SELECT id FROM tree").await.rows.len(), 0);
+
+    // 4. Same-transaction child-first deletion succeeds.
+    let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&txs, "DELETE FROM c WHERE id = 12").await;
+    h.exec(&txs, "DELETE FROM p WHERE id = 3").await;
+    h.engine.commit_tx(&txs, tx_id).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE id = 3").await.rows.len(),
+        0
+    );
+
+    // 5. Delete after removing child succeeds.
+    h.exec(&s, "DELETE FROM c WHERE id = 10").await;
+    h.exec(&s, "DELETE FROM p WHERE id = 1").await;
+    // NULL-only child row (id=11) survives and does not block anything.
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM c").await.rows[0].values,
+        vec![I4(11), Null]
+    );
+
+    // 6. Concurrent delete vs child insert in BOTH orders (ReadCommitted).
+    // Order A: parent DELETE runs first (uncommitted) -> child INSERT fails 40001.
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_del, "DELETE FROM p WHERE id = 2").await;
+    h.assert_err_state(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (20, 2, NULL)",
+        RdbErrorCode::SerializationFailure,
+        "40001",
+    )
+    .await;
+    h.engine.commit_tx(&tx_del, id_del).await.unwrap();
+    // Retry after parent DELETE commits must fail with 23503 (no committed orphan).
+    h.assert_err_state(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (20, 2, NULL)",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+    h.engine.rollback_tx(&tx_ins, id_ins).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM c WHERE id = 20")
+            .await
+            .rows
+            .len(),
+        0
+    );
+
+    // Order B: child INSERT runs first (uncommitted) -> parent DELETE fails 40001.
+    h.exec(
+        &s,
+        "INSERT INTO p (id, label, ucode) VALUES (5, 'five', 'u5')",
+    )
+    .await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (21, 5, 'u5')",
+    )
+    .await;
+    h.assert_err_state(
+        &tx_del,
+        "DELETE FROM p WHERE id = 5",
+        RdbErrorCode::SerializationFailure,
+        "40001",
+    )
+    .await;
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    // Retry after child INSERT commits must fail with 23503.
+    h.assert_err_state(
+        &tx_del,
+        "DELETE FROM p WHERE id = 5",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE id = 5").await.rows.len(),
+        1
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM c WHERE id = 21")
+            .await
+            .rows
+            .len(),
+        1
+    );
+
+    // Order C: unique non-PK referenced target — child INSERT vs parent DELETE.
+    h.exec(
+        &s,
+        "INSERT INTO p (id, label, ucode) VALUES (6, 'six', 'u6')",
+    )
+    .await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (22, NULL, 'u6')",
+    )
+    .await;
+    h.assert_err_state(
+        &tx_del,
+        "UPDATE p SET ucode = 'u6_x' WHERE id = 6",
+        RdbErrorCode::SerializationFailure,
+        "40001",
+    )
+    .await;
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    h.assert_err_state(
+        &tx_del,
+        "UPDATE p SET ucode = 'u6_x' WHERE id = 6",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+
+    // Non-key parent UPDATE on PK-only table remains compatible with concurrent child INSERT.
+    let (tx_upd, id_upd) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_upd, "UPDATE pk_p SET name = 'changed' WHERE id = 1")
+        .await;
+    h.exec(&tx_ins, "INSERT INTO pk_c (id, pid) VALUES (1, 1)")
+        .await;
+    h.engine.commit_tx(&tx_upd, id_upd).await.unwrap();
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT name FROM pk_p WHERE id = 1").await.rows[0].values,
+        vec![t("changed")]
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT pid FROM pk_c WHERE id = 1").await.rows[0].values,
+        vec![I4(1)]
+    );
+
+    // Rolled-back parent DELETE releases reservation so waiting/retrying child INSERT succeeds.
+    h.exec(
+        &s,
+        "INSERT INTO p (id, label, ucode) VALUES (7, 'seven', 'u7')",
+    )
+    .await;
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_del, "DELETE FROM p WHERE id = 7").await;
+    assert_eq!(
+        h.err(
+            &tx_ins,
+            "INSERT INTO c (id, pid, uref) VALUES (23, 7, 'u7')"
+        )
+        .await
+        .code,
+        RdbErrorCode::SerializationFailure
+    );
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+    h.exec(
+        &tx_ins,
+        "INSERT INTO c (id, pid, uref) VALUES (23, 7, 'u7')",
+    )
+    .await;
+    h.engine.commit_tx(&tx_ins, id_ins).await.unwrap();
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM c WHERE id = 23")
+            .await
+            .rows
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn drop_and_truncate_enforce_inbound_foreign_keys_across_reopen() {
+    use rdb::catalog::{TableConstraint, codec::CatalogRecord};
+
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+
+    let fk_names = |h: &RdbHarness, db_id: u32, schema: &str, table: &str| -> Vec<String> {
+        h.table(db_id, schema, table)
+            .constraints
+            .into_iter()
+            .filter_map(|c| match c {
+                TableConstraint::ForeignKey { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    };
+    let table_exists = |h: &RdbHarness, db_id: u32, schema: &str, table: &str| -> bool {
+        h.engine
+            .catalog()
+            .get_table(db_id, schema, table)
+            .unwrap()
+            .is_some()
+    };
+
+    // 1. Default and explicit RESTRICT reject DROP/TRUNCATE on populated AND empty children,
+    //    even with IF EXISTS and RESTART IDENTITY, preserving rows, index reads, FK metadata,
+    //    and sequence state before and after reopen.
+    h.exec_all(
+        &s,
+        &[
+            "CREATE TABLE p (id SERIAL PRIMARY KEY, label TEXT NOT NULL)",
+            "CREATE INDEX idx_p_label ON p (label)",
+            "INSERT INTO p (label) VALUES ('one'), ('two')",
+            "CREATE TABLE c_pop (id INT PRIMARY KEY, pid INT REFERENCES p(id))",
+            "INSERT INTO c_pop (id, pid) VALUES (10, 1)",
+            "CREATE TABLE p_empty (id SERIAL PRIMARY KEY, label TEXT NOT NULL)",
+            "CREATE INDEX idx_pe_label ON p_empty (label)",
+            "INSERT INTO p_empty (label) VALUES ('e1')",
+            "CREATE TABLE c_empty (id INT PRIMARY KEY, pid INT REFERENCES p_empty(id))",
+            // Renamed parent + cross-schema child referencing public.p_ren.
+            "CREATE TABLE p_orig (id INT PRIMARY KEY, label TEXT NOT NULL)",
+            "CREATE INDEX idx_pr_label ON p_orig (label)",
+            "INSERT INTO p_orig (id, label) VALUES (1, 'r1')",
+            "CREATE SCHEMA alt",
+            "CREATE TABLE alt.c_cross (id INT PRIMARY KEY, pid INT REFERENCES p_orig(id))",
+            "INSERT INTO alt.c_cross (id, pid) VALUES (1, 1)",
+            // Cross-schema parent referenced from public.
+            "CREATE TABLE alt.p_x (id INT PRIMARY KEY, label TEXT NOT NULL)",
+            "INSERT INTO alt.p_x (id, label) VALUES (5, 'x1')",
+            "CREATE TABLE c_from_pub (id INT PRIMARY KEY, pid INT REFERENCES alt.p_x(id))",
+            // Self-only, unrelated, and unreferenced serial tables.
+            "CREATE TABLE self_t (id SERIAL PRIMARY KEY, parent_id INT REFERENCES self_t(id))",
+            "INSERT INTO self_t (parent_id) VALUES (NULL), (1)",
+            "CREATE TABLE unrelated (id INT PRIMARY KEY, label TEXT NOT NULL)",
+            "INSERT INTO unrelated (id, label) VALUES (1, 'u1')",
+            "CREATE TABLE seq_ctrl (id SERIAL PRIMARY KEY, label TEXT NOT NULL)",
+            "INSERT INTO seq_ctrl (label) VALUES ('a'), ('b')",
+        ],
+    )
+    .await;
+    h.exec(&s, "ALTER TABLE p_orig RENAME TO p_ren").await;
+    let db_id = h.db_id(&s);
+
+    let p_fks_before = fk_names(&h, db_id, "public", "c_pop");
+    let pe_fks_before = fk_names(&h, db_id, "public", "c_empty");
+    let pr_fks_before = fk_names(&h, db_id, "alt", "c_cross");
+    let px_fks_before = fk_names(&h, db_id, "public", "c_from_pub");
+    assert!(!p_fks_before.is_empty());
+    assert!(!pe_fks_before.is_empty());
+    assert!(!pr_fks_before.is_empty());
+    assert!(!px_fks_before.is_empty());
+
+    // Reject DROP TABLE (default, RESTRICT, IF EXISTS).
+    for drop_sql in [
+        "DROP TABLE p",
+        "DROP TABLE p RESTRICT",
+        "DROP TABLE IF EXISTS p",
+        "DROP TABLE IF EXISTS p RESTRICT",
+        "DROP TABLE p_empty",
+        "DROP TABLE p_empty RESTRICT",
+        "DROP TABLE p_ren",
+        "DROP TABLE p_ren RESTRICT",
+        "DROP TABLE alt.p_x",
+        "DROP TABLE alt.p_x RESTRICT",
+    ] {
+        h.assert_err_state(
+            &s,
+            drop_sql,
+            RdbErrorCode::DependentObjectsStillExist,
+            "2BP01",
+        )
+        .await;
+    }
+
+    // Reject TRUNCATE TABLE (default, RESTRICT, CASCADE, RESTART IDENTITY).
+    for trunc_sql in [
+        "TRUNCATE TABLE p",
+        "TRUNCATE TABLE p RESTRICT",
+        "TRUNCATE TABLE p CASCADE",
+        "TRUNCATE TABLE p RESTART IDENTITY",
+        "TRUNCATE TABLE p RESTART IDENTITY RESTRICT",
+        "TRUNCATE TABLE p RESTART IDENTITY CASCADE",
+        "TRUNCATE TABLE p_empty",
+        "TRUNCATE TABLE p_empty RESTRICT",
+        "TRUNCATE TABLE p_empty CASCADE",
+        "TRUNCATE TABLE p_ren",
+        "TRUNCATE TABLE p_ren RESTRICT",
+        "TRUNCATE TABLE p_ren CASCADE",
+        "TRUNCATE TABLE alt.p_x",
+        "TRUNCATE TABLE alt.p_x RESTRICT",
+        "TRUNCATE TABLE alt.p_x CASCADE",
+    ] {
+        h.assert_err_state(&s, trunc_sql, RdbErrorCode::FeatureNotSupported, "0A000")
+            .await;
+    }
+
+    // Contradictory options must fail syntax validation.
+    for bad_syntax in [
+        "DROP TABLE p RESTRICT CASCADE",
+        "DROP TABLE p CASCADE RESTRICT",
+        "TRUNCATE TABLE p CASCADE RESTRICT",
+        "TRUNCATE TABLE p RESTRICT CASCADE",
+        "TRUNCATE TABLE p RESTART IDENTITY CONTINUE IDENTITY",
+    ] {
+        h.assert_err_code(&s, bad_syntax, RdbErrorCode::SyntaxError)
+            .await;
+    }
+
+    // Verify zero mutation before AND after reopen.
+    let assert_rejected_intact = async |h: &RdbHarness| {
+        assert_eq!(
+            h.rows(&s, "SELECT id, label FROM p ORDER BY id").await,
+            vec![vec![I4(1), t("one")], vec![I4(2), t("two")]]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id FROM p WHERE label = 'two'")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(2)]
+        );
+        assert_eq!(
+            h.rows(&s, "SELECT id, pid FROM c_pop ORDER BY id").await,
+            vec![vec![I4(10), I4(1)]]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id FROM p_empty WHERE label = 'e1'")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id FROM p_ren WHERE label = 'r1'")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(1)]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id, pid FROM alt.c_cross").await.rows[0].values,
+            vec![I4(1), I4(1)]
+        );
+        assert_eq!(
+            h.exec(&s, "SELECT id, label FROM alt.p_x").await.rows[0].values,
+            vec![I4(5), t("x1")]
+        );
+        assert_eq!(fk_names(h, db_id, "public", "c_pop"), p_fks_before);
+        assert_eq!(fk_names(h, db_id, "public", "c_empty"), pe_fks_before);
+        assert_eq!(fk_names(h, db_id, "alt", "c_cross"), pr_fks_before);
+        assert_eq!(fk_names(h, db_id, "public", "c_from_pub"), px_fks_before);
+    };
+    assert_rejected_intact(&h).await;
+    let h = h.reopen();
+    assert_rejected_intact(&h).await;
+
+    // Verify RESTART IDENTITY sequence was NOT reset after rejected TRUNCATE.
+    let next_p = h
+        .exec(&s, "INSERT INTO p (label) VALUES ('three') RETURNING id")
+        .await;
+    assert_eq!(next_p.rows[0].values, vec![I4(3)]);
+    let next_pe = h
+        .exec(&s, "INSERT INTO p_empty (label) VALUES ('e2') RETURNING id")
+        .await;
+    assert_eq!(next_pe.rows[0].values, vec![I4(2)]);
+
+    // 2. Controls: IF EXISTS missing, self-only ref, unrelated table, identity options.
+    for ok_sql in [
+        "DROP TABLE IF EXISTS missing_tbl",
+        "DROP TABLE IF EXISTS missing_tbl RESTRICT",
+        "DROP TABLE IF EXISTS missing_tbl CASCADE",
+        "TRUNCATE TABLE unrelated",
+        "DROP TABLE unrelated",
+        "TRUNCATE TABLE seq_ctrl CONTINUE IDENTITY",
+        "TRUNCATE TABLE seq_ctrl RESTART IDENTITY",
+        "TRUNCATE TABLE self_t RESTRICT",
+    ] {
+        h.exec(&s, ok_sql).await;
+    }
+    let after_restart = h
+        .exec(
+            &s,
+            "INSERT INTO seq_ctrl (label) VALUES ('fresh') RETURNING id",
+        )
+        .await;
+    assert_eq!(after_restart.rows[0].values, vec![I4(1)]);
+    assert_eq!(h.exec(&s, "SELECT id FROM self_t").await.rows.len(), 0);
+    h.exec(&s, "DROP TABLE self_t RESTRICT").await;
+    assert!(!table_exists(&h, db_id, "public", "self_t"));
+
+    // 3. Simulated concurrent catalog update (stale cached payload) causes DROP TABLE CASCADE
+    //    to fail 40001 with ZERO reclamation or dependent FK removal.
+    let expected_ver = h.bump_table_version_raw(db_id, "public", "p", 10);
+    h.assert_err_state(
+        &s,
+        "DROP TABLE p CASCADE",
+        RdbErrorCode::SerializationFailure,
+        "40001",
+    )
+    .await;
+    let h = h.reopen();
+    assert_eq!(h.table(db_id, "public", "p").schema_version, expected_ver);
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE label = 'three'")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(3)]
+    );
+    assert_eq!(fk_names(&h, db_id, "public", "c_pop"), p_fks_before);
+
+    // 4. Explicit DROP TABLE CASCADE drops parent & its indexes, removes only dependent FK
+    //    constraints referencing that parent, retains child tables & rows, and survives reopen.
+    h.exec(&s, "DROP TABLE p_ren CASCADE").await;
+    assert!(!table_exists(&h, db_id, "public", "p_ren"));
+    assert!(
+        h.exec(
+            &s,
+            "SELECT relname FROM pg_catalog.pg_class WHERE relname = 'idx_pr_label'"
+        )
+        .await
+        .rows
+        .is_empty(),
+        "dropped parent index must be removed from pg_class"
+    );
+    assert!(table_exists(&h, db_id, "alt", "c_cross"));
+    assert!(fk_names(&h, db_id, "alt", "c_cross").is_empty());
+    assert_eq!(
+        h.exec(&s, "SELECT id, pid FROM alt.c_cross").await.rows[0].values,
+        vec![I4(1), I4(1)]
+    );
+    // Recreating old name does not hijack former child.
+    h.exec(&s, "CREATE TABLE p_ren (id INT PRIMARY KEY)").await;
+    h.exec(&s, "INSERT INTO alt.c_cross (id, pid) VALUES (2, 999)")
+        .await;
+
+    // Multi-FK child referencing both p and alt.p_x: dropping alt.p_x CASCADE preserves FK to p.
+    h.exec(
+        &s,
+        "CREATE TABLE multi_c (id INT PRIMARY KEY, pid INT REFERENCES p(id), xid INT REFERENCES alt.p_x(id))",
+    )
+    .await;
+    h.exec(&s, "DROP TABLE alt.p_x CASCADE").await;
+    let multi_meta = h.table(db_id, "public", "multi_c");
+    assert_eq!(multi_meta.constraints.len(), 1);
+    assert!(matches!(
+        &multi_meta.constraints[0],
+        TableConstraint::ForeignKey {
+            ref_schema,
+            ref_table,
+            ..
+        } if ref_schema.eq_ignore_ascii_case("public") && ref_table.eq_ignore_ascii_case("p")
+    ));
+
+    // Concurrent TRUNCATE TABLE p vs DROP TABLE c_pop: multi_c still references p so TRUNCATE
+    // must reject with 0A000 and never partially mutate p or c_pop's drop.
+    let e1 = h.engine.clone();
+    let e2 = h.engine.clone();
+    let s1 = s.clone();
+    let s2 = s.clone();
+    let t1 = tokio::spawn(async move { e1.execute_statement(&s1, "TRUNCATE TABLE p", &[]).await });
+    let t2 = tokio::spawn(async move { e2.execute_statement(&s2, "DROP TABLE c_pop", &[]).await });
+    let (r1, r2) = tokio::join!(t1, t2);
+    assert_eq!(
+        r1.unwrap().unwrap_err().code,
+        RdbErrorCode::FeatureNotSupported
+    );
+    assert!(r2.unwrap().is_ok());
+
+    // Live dependency bypass check: a child inserted directly into _gamja.rdb.tables without
+    // bumping schema_epoch must still block DROP/TRUNCATE on an otherwise unreferenced parent.
+    h.exec(&s, "CREATE TABLE live_p (id INT PRIMARY KEY)").await;
+    h.exec(&s, "INSERT INTO live_p (id) VALUES (1)").await;
+    {
+        let mut fake_child = h.table(db_id, "public", "live_p");
+        fake_child.table_oid = fake_child.table_oid.saturating_add(500);
+        fake_child.name = "live_c_direct".into();
+        fake_child.constraints.push(TableConstraint::ForeignKey {
+            name: "fk_live_direct".into(),
+            columns: vec!["id".into()],
+            ref_schema: "public".into(),
+            ref_table: "live_p".into(),
+            ref_columns: vec!["id".into()],
+        });
+        h.put_catalog_item(
+            3,
+            db_id,
+            "table_key",
+            "public.live_c_direct",
+            &CatalogRecord::Table(fake_child),
+        );
+    }
+    h.assert_err_code(
+        &s,
+        "DROP TABLE live_p",
+        RdbErrorCode::DependentObjectsStillExist,
+    )
+    .await;
+    h.assert_err_code(
+        &s,
+        "TRUNCATE TABLE live_p",
+        RdbErrorCode::FeatureNotSupported,
+    )
+    .await;
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM live_p").await.rows[0].values,
+        vec![I4(1)]
+    );
+
+    let h = h.reopen();
+    assert!(!table_exists(&h, db_id, "public", "c_pop"));
+    assert!(!table_exists(&h, db_id, "alt", "p_x"));
+    assert_eq!(
+        h.rows(&s, "SELECT id, pid FROM alt.c_cross ORDER BY id")
+            .await,
+        vec![vec![I4(1), I4(1)], vec![I4(2), I4(999)]]
+    );
+    // p still has multi_c referencing it, so TRUNCATE p stays rejected after reopen.
+    h.assert_err_code(&s, "TRUNCATE TABLE p", RdbErrorCode::FeatureNotSupported)
+        .await;
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM p WHERE label = 'one'")
+            .await
+            .rows[0]
+            .values,
+        vec![I4(1)]
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM live_p").await.rows[0].values,
+        vec![I4(1)]
+    );
+}
+
+#[tokio::test]
+async fn add_constraint_validates_existing_rows_and_rejects_bad_defs() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    // 1. Exact issue #3056 fixture: both ALTERs must fail independently with 23514 / 23503.
+    h.exec(&s, "CREATE TABLE p (id INT PRIMARY KEY)").await;
+    h.exec(&s, "CREATE TABLE c (id INT PRIMARY KEY, v INT)")
+        .await;
+    h.exec(&s, "CREATE INDEX c_v_idx ON c (v)").await;
+    h.exec(&s, "INSERT INTO c VALUES (1, -1)").await;
+    let db_id = h.db_id(&s);
+
+    let c_before = h.table(db_id, "public", "c");
+    let c_raw_before = h.raw_rows(db_id, c_before.table_oid);
+    let c_idx_before = h
+        .engine
+        .catalog()
+        .list_indexes_for_table(db_id, c_before.table_oid)
+        .unwrap();
+
+    h.assert_err_state(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT nonnegative CHECK (v >= 0)",
+        RdbErrorCode::CheckViolation,
+        "23514",
+    )
+    .await;
+    h.assert_err_state(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT parent_ref FOREIGN KEY (v) REFERENCES p(id)",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+
+    // Unchanged rows, catalog, schema_version, and indexes before and after reopen.
+    let c_after_reject = h.table(db_id, "public", "c");
+    assert_eq!(c_after_reject.constraints, c_before.constraints);
+    assert_eq!(c_after_reject.schema_version, c_before.schema_version);
+    assert_eq!(h.raw_rows(db_id, c_before.table_oid), c_raw_before);
+    assert_eq!(
+        h.engine
+            .catalog()
+            .list_indexes_for_table(db_id, c_before.table_oid)
+            .unwrap(),
+        c_idx_before
+    );
+    let h = h.reopen();
+    let c_reopened = h.table(db_id, "public", "c");
+    assert_eq!(c_reopened.constraints, c_before.constraints);
+    assert_eq!(c_reopened.schema_version, c_before.schema_version);
+    assert_eq!(h.raw_rows(db_id, c_before.table_oid), c_raw_before);
+    assert_eq!(
+        h.engine
+            .catalog()
+            .list_indexes_for_table(db_id, c_before.table_oid)
+            .unwrap(),
+        c_idx_before
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id, v FROM c ORDER BY id").await.rows[0].values,
+        vec![I4(1), I4(-1)]
+    );
+
+    // 2. Repair data, include NULL, install both constraints (incl. table-qualified CHECK),
+    //    reopen, and verify enforcement on later writes.
+    h.exec(&s, "INSERT INTO p VALUES (1)").await;
+    h.exec(&s, "UPDATE c SET v = 1 WHERE id = 1").await;
+    h.exec(&s, "INSERT INTO c VALUES (2, NULL)").await;
+    h.exec(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT nonnegative CHECK (v >= 0)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT qual_check CHECK (c.v IS NULL OR c.v < 100)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "ALTER TABLE c ADD CONSTRAINT parent_ref FOREIGN KEY (v) REFERENCES p(id)",
+    )
+    .await;
+    let h = h.reopen();
+    let c_installed = h.table(db_id, "public", "c");
+    assert!(c_installed.schema_version > c_before.schema_version);
+    assert_eq!(c_installed.constraints.len(), 3);
+    // Later NULL write passes both CHECK and FK.
+    h.exec(&s, "INSERT INTO c VALUES (3, NULL)").await;
+    // Later CHECK violations fail 23514.
+    for bad in [
+        "INSERT INTO c VALUES (4, -5)",
+        "UPDATE c SET v = -2 WHERE id = 1",
+        "INSERT INTO c VALUES (4, 150)",
+    ] {
+        h.assert_err_state(&s, bad, RdbErrorCode::CheckViolation, "23514")
+            .await;
+    }
+    // Later FK violations fail 23503.
+    for bad in [
+        "INSERT INTO c VALUES (4, 99)",
+        "UPDATE c SET v = 99 WHERE id = 1",
+    ] {
+        h.assert_err_state(&s, bad, RdbErrorCode::ForeignKeyViolation, "23503")
+            .await;
+    }
+    // Newly installed FK also blocks parent DELETE with 23503.
+    h.assert_err_state(
+        &s,
+        "DELETE FROM p WHERE id = 1",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+
+    // 3. Empty table with invalid CHECK / FK definitions must fail at bind time.
+    h.exec(&s, "CREATE TABLE empty_c (id INT PRIMARY KEY, v INT)")
+        .await;
+    h.exec(&s, "CREATE TABLE no_pk (x INT)").await;
+    let empty_before = h.table(db_id, "public", "empty_c");
+    for (bad, expected_code) in [
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_col CHECK (missing_col >= 0)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_qual CHECK (other.v >= 0)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_param CHECK (v > $1)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_agg CHECK (count(*) > 0)",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_tbl FOREIGN KEY (v) REFERENCES missing_p(id)",
+            RdbErrorCode::UndefinedTable,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_child FOREIGN KEY (missing_c) REFERENCES p(id)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_ref FOREIGN KEY (v) REFERENCES p(missing_p)",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_nopk FOREIGN KEY (v) REFERENCES no_pk",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "ALTER TABLE empty_c ADD CONSTRAINT bad_fk_arity FOREIGN KEY (id, v) REFERENCES p(id)",
+            RdbErrorCode::SyntaxError,
+        ),
+    ] {
+        let e = h.err(&s, bad).await;
+        assert_eq!(e.code, expected_code, "unexpected error for {bad}: {e:?}");
+    }
+    let empty_after = h.table(db_id, "public", "empty_c");
+    assert!(empty_after.constraints.is_empty());
+    assert_eq!(empty_after.schema_version, empty_before.schema_version);
+
+    // 4. Composite FK with MATCH SIMPLE NULL semantics.
+    h.exec(&s, "CREATE TABLE cp (a INT, b INT, PRIMARY KEY (a, b))")
+        .await;
+    h.exec(&s, "CREATE TABLE cc (id INT PRIMARY KEY, pa INT, pb INT)")
+        .await;
+    h.exec(&s, "INSERT INTO cp VALUES (1, 10)").await;
+    h.exec(&s, "INSERT INTO cc VALUES (1, 1, NULL)").await;
+    h.exec(&s, "INSERT INTO cc VALUES (2, 1, 99)").await;
+    h.assert_err_state(
+        &s,
+        "ALTER TABLE cc ADD CONSTRAINT cc_fk FOREIGN KEY (pa, pb) REFERENCES cp(a, b)",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+    h.exec(&s, "UPDATE cc SET pb = 10 WHERE id = 2").await;
+    h.exec(
+        &s,
+        "ALTER TABLE cc ADD CONSTRAINT cc_fk FOREIGN KEY (pa, pb) REFERENCES cp(a, b)",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO cc VALUES (3, 1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO cc VALUES (4, NULL, 99)").await;
+
+    // 5. Self-referencing FK.
+    h.exec(
+        &s,
+        "CREATE TABLE self_t (id INT PRIMARY KEY, parent_id INT)",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO self_t VALUES (1, 99)").await;
+    assert_eq!(
+        h.err(
+            &s,
+            "ALTER TABLE self_t ADD CONSTRAINT self_fk FOREIGN KEY (parent_id) REFERENCES self_t(id)"
+        )
+        .await
+        .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "UPDATE self_t SET parent_id = NULL WHERE id = 1")
+        .await;
+    h.exec(&s, "INSERT INTO self_t VALUES (2, 1)").await;
+    h.exec(
+        &s,
+        "ALTER TABLE self_t ADD CONSTRAINT self_fk FOREIGN KEY (parent_id) REFERENCES self_t(id)",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO self_t VALUES (3, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+}
+
+#[tokio::test]
+async fn add_constraint_fences_concurrent_writes_and_cas() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    let db_id = h.db_id(&s);
+    h.exec_all(
+        &s,
+        &[
+            "CREATE TABLE self_t (id INT PRIMARY KEY, parent_id INT)",
+            "INSERT INTO self_t VALUES (1, NULL), (2, 1)",
+            "CREATE TABLE empty_c (id INT PRIMARY KEY, v INT)",
+        ],
+    )
+    .await;
+    // 6. Concurrent writes, parent DELETE fence, and stale CAS at publication.
+    h.exec(&s, "CREATE TABLE fp (id INT PRIMARY KEY)").await;
+    h.exec(&s, "CREATE TABLE fc (id INT PRIMARY KEY, v INT)")
+        .await;
+    h.exec(&s, "INSERT INTO fp VALUES (1), (2)").await;
+    h.exec(&s, "INSERT INTO fc VALUES (1, 1)").await;
+
+    // 6a. Active child INSERT blocks ADD CONSTRAINT CHECK with 40001.
+    let (tx_ins, id_ins) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_ins, "INSERT INTO fc VALUES (2, -5)").await;
+    assert_eq!(
+        h.err(&s, "ALTER TABLE fc ADD CONSTRAINT fc_pos CHECK (v >= 0)")
+            .await
+            .sqlstate(),
+        "40001"
+    );
+    h.engine.rollback_tx(&tx_ins, id_ins).await.unwrap();
+
+    // 6b. Active parent DELETE blocks ADD CONSTRAINT FK and inline ADD COLUMN FK with 40001.
+    let (tx_del, id_del) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_del, "DELETE FROM fp WHERE id = 1").await;
+    assert_eq!(
+        h.err(
+            &s,
+            "ALTER TABLE fc ADD CONSTRAINT fc_fk FOREIGN KEY (v) REFERENCES fp(id)"
+        )
+        .await
+        .sqlstate(),
+        "40001"
+    );
+    let tbl = |n| h.table(db_id, "public", n);
+    let add_pid = "ALTER TABLE fc ADD COLUMN pid INT DEFAULT 1 REFERENCES fp(id)";
+    let (fc_pre, fp_pre) = (tbl("fc"), tbl("fp"));
+    assert_eq!(h.err(&s, add_pid).await.sqlstate(), "40001");
+    let (fc_post, fp_post) = (tbl("fc"), tbl("fp"));
+    assert_eq!(
+        (
+            fc_post.columns.len(),
+            fc_post.schema_version,
+            fp_post.schema_version
+        ),
+        (
+            fc_pre.columns.len(),
+            fc_pre.schema_version,
+            fp_pre.schema_version
+        )
+    );
+    h.engine.rollback_tx(&tx_del, id_del).await.unwrap();
+
+    // 6c. Stale catalog CAS at publication aborts 40001 with no partial constraint.
+    let bumped_ver = h.bump_table_version_raw(db_id, "public", "fc", 10);
+    assert_eq!(
+        h.err(&s, "ALTER TABLE fc ADD CONSTRAINT fc_pos CHECK (v >= 0)")
+            .await
+            .sqlstate(),
+        "40001"
+    );
+    let h = h.reopen();
+    let fc_after_cas = h.table(db_id, "public", "fc");
+    assert_eq!(fc_after_cas.schema_version, bumped_ver);
+    assert!(fc_after_cas.constraints.is_empty());
+
+    // 6d. Stale-schema-version child write staged after publication fails 40001 at commit.
+    let fp_meta = h.table(db_id, "public", "fp");
+    let old_fc_ver = fc_after_cas.schema_version;
+    let old_fp_ver = fp_meta.schema_version;
+    let (tx_stale_c, _id_stale_c) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_stale_p, _id_stale_p) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&s, "ALTER TABLE fc ADD CONSTRAINT fc_pos CHECK (v >= 0)")
+        .await;
+    h.exec(
+        &s,
+        "ALTER TABLE fc ADD CONSTRAINT fc_fk FOREIGN KEY (v) REFERENCES fp(id)",
+    )
+    .await;
+    let int4 = contracts::rdb::RdbColumnType::Int4;
+    let stale_c_key = RdbHarness::pk_key(db_id, fc_after_cas.table_oid, &[I4(99)]);
+    let stale_p_key = RdbHarness::pk_key(db_id, fp_meta.table_oid, &[I4(1)]);
+    h.assert_stale_stage_rejected(
+        &tx_stale_c,
+        tx_stale_c.tx_id.unwrap(),
+        stale_c_key.clone(),
+        old_fc_ver,
+        &[int4.clone(), int4.clone()],
+        &[I4(99), I4(-1)],
+    )
+    .await;
+    h.assert_stale_stage_rejected(
+        &tx_stale_p,
+        tx_stale_p.tx_id.unwrap(),
+        stale_p_key.clone(),
+        old_fp_ver,
+        std::slice::from_ref(&int4),
+        &[I4(1)],
+    )
+    .await;
+    assert_eq!(
+        h.rows(&s, "SELECT id, v FROM fc ORDER BY id").await,
+        vec![vec![I4(1), I4(1)]]
+    );
+    assert_eq!(
+        h.exec(&s, "SELECT id FROM fp ORDER BY id").await.rows.len(),
+        2
+    );
+
+    // 6e. Inline ADD COLUMN FK fences child/parent, rejects stale versions, and deduplicates self-ref.
+    let tbl = |n| h.table(db_id, "public", n);
+    let add_pid = "ALTER TABLE fc ADD COLUMN pid INT DEFAULT 1 REFERENCES fp(id)";
+    let add_self = "ALTER TABLE self_t ADD COLUMN self_ref INT DEFAULT 1 REFERENCES self_t(id)";
+    let fc_raw_before = h.raw_rows(db_id, fc_after_cas.table_oid);
+    let (fc_v, fp_v) = (tbl("fc").schema_version, tbl("fp").schema_version);
+    let (tx_c, id_c) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_c, "INSERT INTO fc VALUES (2, 1)").await;
+    assert_eq!(h.err(&s, add_pid).await.sqlstate(), "40001");
+    h.engine.rollback_tx(&tx_c, id_c).await.unwrap();
+    let (tx_sp, id_sp) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    let (tx_sc, id_sc) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&s, add_pid).await;
+    assert_eq!(
+        (tbl("fc").schema_version, tbl("fp").schema_version),
+        (fc_v + 1, fp_v + 1)
+    );
+    assert_eq!(h.raw_rows(db_id, fc_after_cas.table_oid), fc_raw_before);
+    assert_eq!(
+        h.rows(&s, "SELECT id, v, pid FROM fc").await,
+        vec![vec![I4(1), I4(1), I4(1)]]
+    );
+    for (tx, id, key, ver, types, vals) in [
+        (
+            &tx_sp,
+            id_sp,
+            stale_p_key,
+            fp_v,
+            vec![int4.clone()],
+            vec![I4(1)],
+        ),
+        (
+            &tx_sc,
+            id_sc,
+            stale_c_key,
+            fc_v,
+            vec![int4.clone(), int4],
+            vec![I4(99), I4(1)],
+        ),
+    ] {
+        h.assert_stale_stage_rejected(tx, id, key, ver, &types, &vals)
+            .await;
+    }
+    let (tx_self, id_self) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_self, "DELETE FROM self_t WHERE id = 2").await;
+    assert_eq!(h.err(&s, add_self).await.sqlstate(), "40001");
+    h.engine.rollback_tx(&tx_self, id_self).await.unwrap();
+    h.exec(&s, add_self).await;
+    assert_eq!(
+        h.exec(&s, "SELECT self_ref FROM self_t").await.rows.len(),
+        2
+    );
+    let add_empty_uniq =
+        "ALTER TABLE empty_c ADD COLUMN pid INT UNIQUE DEFAULT 1 REFERENCES fp(id)";
+    let (ec_pre, fp_pre) = (tbl("empty_c"), tbl("fp"));
+    let (tx_ud, id_ud) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_ud, "DELETE FROM fp WHERE id = 2").await;
+    assert_eq!(h.err(&s, add_empty_uniq).await.sqlstate(), "40001");
+    let (ec_post, fp_post) = (tbl("empty_c"), tbl("fp"));
+    assert_eq!(
+        (
+            ec_post.columns.len(),
+            ec_post.schema_version,
+            fp_post.schema_version
+        ),
+        (
+            ec_pre.columns.len(),
+            ec_pre.schema_version,
+            fp_pre.schema_version
+        )
+    );
+    h.engine.rollback_tx(&tx_ud, id_ud).await.unwrap();
+    h.exec(&s, add_empty_uniq).await;
+    assert_eq!(
+        (tbl("empty_c").schema_version, tbl("fp").schema_version),
+        (ec_pre.schema_version + 1, fp_pre.schema_version + 1)
+    );
+}
+
+#[tokio::test]
+async fn create_table_binds_constraints_and_resolves_schemas() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    let db_id = h.db_id(&s);
+    h.exec_all(
+        &s,
+        &[
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "INSERT INTO p VALUES (1)",
+            "CREATE TABLE no_pk (x INT)",
+            "CREATE TABLE cp (a INT, b INT, PRIMARY KEY (a, b))",
+            "INSERT INTO cp VALUES (1, 10)",
+        ],
+    )
+    .await;
+    // 7. CREATE TABLE binds CHECK and FOREIGN KEY definitions (including inline forms)
+    //    before publishing the table or any backing unique indexes, while allowing self-refs.
+    let idx_names_before: Vec<String> = h
+        .engine
+        .catalog()
+        .list_indexes(db_id)
+        .unwrap()
+        .into_iter()
+        .map(|ix| ix.name)
+        .collect();
+    for (bad, expected_code) in [
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, CHECK (missing_col >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, code TEXT UNIQUE, CHECK (missing_col >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (missing_col >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (other.v >= 0))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (v > $1))",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "CREATE TABLE bad_c (id INT PRIMARY KEY, v INT CHECK (count(*) > 0))",
+            RdbErrorCode::FeatureNotSupported,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT REFERENCES public.missing_p(id))",
+            RdbErrorCode::UndefinedTable,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, code TEXT UNIQUE, v INT REFERENCES public.missing_p(id))",
+            RdbErrorCode::UndefinedTable,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT, FOREIGN KEY (missing_c) REFERENCES p(id))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT REFERENCES p(missing_p))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT REFERENCES no_pk)",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "CREATE TABLE bad_f (id INT PRIMARY KEY, v INT, FOREIGN KEY (id, v) REFERENCES p(id))",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "CREATE TABLE bad_self_nopk (id INT, parent_id INT REFERENCES bad_self_nopk)",
+            RdbErrorCode::SyntaxError,
+        ),
+        (
+            "CREATE TABLE bad_self_col (id INT PRIMARY KEY, parent_id INT REFERENCES bad_self_col(missing_col))",
+            RdbErrorCode::UndefinedColumn,
+        ),
+        (
+            "CREATE TABLE bad_self_schema (id INT PRIMARY KEY, parent_id INT REFERENCES other_s.bad_self_schema(id))",
+            RdbErrorCode::UndefinedTable,
+        ),
+    ] {
+        let e = h.err(&s, bad).await;
+        assert_eq!(e.code, expected_code, "unexpected error for {bad}: {e:?}");
+    }
+    for tail in [
+        "NOT NULL NULL",
+        "NULL NOT NULL",
+        "DEFAULT 1 NOT NULL DEFAULT 2",
+        "DEFAULT 1 DEFAULT 2",
+        "DEFAULT NULL NOT NULL NULL",
+    ] {
+        let sql = format!("CREATE TABLE bad_col (id INT PRIMARY KEY, v INT {tail})");
+        assert_eq!(h.err(&s, &sql).await.sqlstate(), "42601", "{tail}");
+    }
+    for absent in [
+        "bad_c",
+        "bad_f",
+        "bad_self_nopk",
+        "bad_self_col",
+        "bad_self_schema",
+        "bad_col",
+    ] {
+        assert!(
+            h.engine
+                .catalog()
+                .get_table(db_id, "public", absent)
+                .unwrap()
+                .is_none(),
+            "rejected table {absent} must not be published"
+        );
+    }
+    let idx_names_after: Vec<String> = h
+        .engine
+        .catalog()
+        .list_indexes(db_id)
+        .unwrap()
+        .into_iter()
+        .map(|ix| ix.name)
+        .collect();
+    assert_eq!(idx_names_after, idx_names_before);
+
+    // Corrected CREATE with the same names succeeds, IF NOT EXISTS still short-circuits,
+    // and valid CHECK / FK definitions enforce on subsequent DML.
+    h.exec(
+        &s,
+        "CREATE TABLE bad_c (id INT PRIMARY KEY, code TEXT UNIQUE, v INT CHECK (bad_c.v >= 0))",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE TABLE IF NOT EXISTS bad_c (id INT PRIMARY KEY, CHECK (missing_col >= 0))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO bad_c VALUES (1, 'a', -1)")
+            .await
+            .sqlstate(),
+        "23514"
+    );
+    h.exec(&s, "INSERT INTO bad_c VALUES (1, 'a', 0)").await;
+    h.exec_all(&s, &["CREATE TABLE ok_col (id INT PRIMARY KEY, dn INT DEFAULT NULL, d1 INT DEFAULT 1 NOT NULL, d2 INT NOT NULL DEFAULT (1 + 1))", "INSERT INTO ok_col (id) VALUES (1)"]).await;
+    assert_eq!(
+        h.exec(&s, "SELECT dn, d1, d2 FROM ok_col").await.rows[0].values,
+        vec![Null, I4(1), I4(2)]
+    );
+    for bad in [
+        "INSERT INTO ok_col (id, d1) VALUES (2, NULL)",
+        "INSERT INTO ok_col (id) VALUES (NULL)",
+    ] {
+        h.assert_err_code(&s, bad, RdbErrorCode::NotNullViolation)
+            .await;
+    }
+
+    h.exec(
+        &s,
+        "CREATE TABLE bad_f (id INT PRIMARY KEY, code TEXT UNIQUE, v INT REFERENCES p(id))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO bad_f VALUES (1, 'a', 999)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO bad_f VALUES (1, 'a', 1)").await;
+
+    // Valid self-referencing and composite foreign keys on CREATE TABLE.
+    h.exec(
+        &s,
+        "CREATE TABLE create_self (id INT PRIMARY KEY, parent_id INT REFERENCES create_self(id))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO create_self VALUES (1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO create_self VALUES (1, NULL)").await;
+    h.exec(&s, "INSERT INTO create_self VALUES (2, 1)").await;
+    h.exec(
+        &s,
+        "CREATE TABLE create_self_pk (id INT PRIMARY KEY, parent_id INT REFERENCES create_self_pk)",
+    )
+    .await;
+    h.exec(
+        &s,
+        "CREATE TABLE create_cc (id INT PRIMARY KEY, pa INT, pb INT, FOREIGN KEY (pa, pb) REFERENCES cp(a, b))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO create_cc VALUES (1, 1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO create_cc VALUES (1, 1, 10)").await;
+    h.exec(
+        &s,
+        "CREATE TABLE create_self_cc (a INT, b INT, pa INT, pb INT, PRIMARY KEY (a, b), FOREIGN KEY (pa, pb) REFERENCES create_self_cc(a, b))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&s, "INSERT INTO create_self_cc VALUES (1, 1, 1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&s, "INSERT INTO create_self_cc VALUES (1, 1, NULL, NULL)")
+        .await;
+    h.exec(&s, "INSERT INTO create_self_cc VALUES (2, 1, 1, 1)")
+        .await;
+
+    // 8. Unqualified REFERENCES resolve against the active session schema across inline,
+    //    table-level, and ALTER TABLE declarations; explicit schemas stay pinned, later
+    //    session schema changes cannot retarget existing FKs, and inbound restrictions
+    //    hit the resolved parent.
+    let mut tenant_s = s.clone();
+    tenant_s.schema = "tenant".into();
+    tenant_s.search_path = vec!["tenant".into()];
+    let mut other_s = s.clone();
+    other_s.schema = "other".into();
+    other_s.search_path = vec!["other".into()];
+    h.exec(&s, "CREATE SCHEMA tenant").await;
+    h.exec(&s, "CREATE SCHEMA other").await;
+    h.exec(&s, "CREATE TABLE public.p_s (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO public.p_s VALUES (1)").await;
+    h.exec(&s, "CREATE TABLE tenant.p_s (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO tenant.p_s VALUES (2)").await;
+
+    let cases = [
+        (
+            &s,
+            "public",
+            "pub_inline",
+            "CREATE TABLE pub_inline (id INT PRIMARY KEY, pid INT REFERENCES p_s(id))",
+            None,
+            "public",
+            1,
+            2,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_inline_omit",
+            "CREATE TABLE t_inline_omit (id INT PRIMARY KEY, pid INT REFERENCES p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_tbl_omit",
+            "CREATE TABLE t_tbl_omit (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_alt_omit",
+            "CREATE TABLE t_alt_omit (id INT PRIMARY KEY, pid INT)",
+            Some("ALTER TABLE t_alt_omit ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES p_s(id)"),
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_addcol_omit",
+            "CREATE TABLE t_addcol_omit (id INT PRIMARY KEY)",
+            Some("ALTER TABLE t_addcol_omit ADD COLUMN pid INT REFERENCES p_s(id)"),
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_inline_ten",
+            "CREATE TABLE t_inline_ten (id INT PRIMARY KEY, pid INT REFERENCES tenant.p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_tbl_ten",
+            "CREATE TABLE t_tbl_ten (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES tenant.p_s(id))",
+            None,
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_alt_ten",
+            "CREATE TABLE t_alt_ten (id INT PRIMARY KEY, pid INT)",
+            Some(
+                "ALTER TABLE t_alt_ten ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES tenant.p_s(id)",
+            ),
+            "tenant",
+            2,
+            1,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_inline_pub",
+            "CREATE TABLE t_inline_pub (id INT PRIMARY KEY, pid INT REFERENCES public.p_s(id))",
+            None,
+            "public",
+            1,
+            2,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_tbl_pub",
+            "CREATE TABLE t_tbl_pub (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES public.p_s(id))",
+            None,
+            "public",
+            1,
+            2,
+        ),
+        (
+            &tenant_s,
+            "tenant",
+            "t_alt_pub",
+            "CREATE TABLE t_alt_pub (id INT PRIMARY KEY, pid INT)",
+            Some(
+                "ALTER TABLE t_alt_pub ADD CONSTRAINT fk FOREIGN KEY (pid) REFERENCES public.p_s(id)",
+            ),
+            "public",
+            1,
+            2,
+        ),
+    ];
+    for (sess, child_schema, child_name, create_sql, alter_sql, want_ref_schema, ok_key, bad_key) in
+        cases
+    {
+        h.exec(sess, create_sql).await;
+        if let Some(sql) = alter_sql {
+            h.exec(sess, sql).await;
+        }
+        let meta = h.table(db_id, child_schema, child_name);
+        assert!(
+            meta.constraints.iter().any(|c| matches!(
+                c,
+                rdb::catalog::TableConstraint::ForeignKey {
+                    ref_schema,
+                    ref_table,
+                    ..
+                } if ref_schema == want_ref_schema && ref_table == "p_s"
+            )),
+            "expected {child_schema}.{child_name} FK -> {want_ref_schema}.p_s, got {:?}",
+            meta.constraints
+        );
+        h.exec(
+            sess,
+            &format!("INSERT INTO {child_schema}.{child_name} VALUES (10, {ok_key})"),
+        )
+        .await;
+        assert_eq!(
+            h.err(
+                sess,
+                &format!("INSERT INTO {child_schema}.{child_name} VALUES (11, {bad_key})")
+            )
+            .await
+            .sqlstate(),
+            "23503",
+            "wrong FK target for {child_schema}.{child_name}"
+        );
+    }
+
+    // Reopen and verify later session schema changes cannot retarget existing FKs.
+    let h = h.reopen();
+    for (sess, child_schema, child_name, ok_key, bad_key) in [
+        (&tenant_s, "public", "pub_inline", 1, 2),
+        (&s, "tenant", "t_inline_omit", 2, 1),
+        (&other_s, "tenant", "t_tbl_omit", 2, 1),
+        (&s, "tenant", "t_alt_omit", 2, 1),
+        (&other_s, "tenant", "t_addcol_omit", 2, 1),
+        (&s, "tenant", "t_inline_pub", 1, 2),
+        (&other_s, "tenant", "t_alt_pub", 1, 2),
+    ] {
+        h.exec(
+            sess,
+            &format!("INSERT INTO {child_schema}.{child_name} VALUES (20, {ok_key})"),
+        )
+        .await;
+        assert_eq!(
+            h.err(
+                sess,
+                &format!("INSERT INTO {child_schema}.{child_name} VALUES (21, {bad_key})")
+            )
+            .await
+            .sqlstate(),
+            "23503",
+            "retargeted FK for {child_schema}.{child_name}"
+        );
+    }
+
+    // Inbound restrictions hit the resolved parent (and leave the unrelated same-named table free).
+    h.exec(&s, "CREATE TABLE public.p_inb (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO public.p_inb VALUES (1)").await;
+    h.exec(&s, "CREATE TABLE tenant.p_inb (id INT PRIMARY KEY)")
+        .await;
+    h.exec(&s, "INSERT INTO tenant.p_inb VALUES (2)").await;
+    h.exec(
+        &tenant_s,
+        "CREATE TABLE c_inb (id INT PRIMARY KEY, pid INT REFERENCES p_inb(id))",
+    )
+    .await;
+    h.exec(&tenant_s, "INSERT INTO c_inb VALUES (1, 2)").await;
+    assert_eq!(
+        h.err(&tenant_s, "DELETE FROM tenant.p_inb WHERE id = 2")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.assert_err_code(
+        &tenant_s,
+        "DROP TABLE tenant.p_inb",
+        RdbErrorCode::DependentObjectsStillExist,
+    )
+    .await;
+    h.exec(&s, "DELETE FROM public.p_inb WHERE id = 1").await;
+    h.exec(&s, "DROP TABLE public.p_inb").await;
+
+    // Valid self-reference in non-public schema.
+    h.exec(
+        &tenant_s,
+        "CREATE TABLE t_self (id INT PRIMARY KEY, pid INT REFERENCES t_self(id))",
+    )
+    .await;
+    assert_eq!(
+        h.err(&tenant_s, "INSERT INTO t_self VALUES (1, 99)")
+            .await
+            .sqlstate(),
+        "23503"
+    );
+    h.exec(&tenant_s, "INSERT INTO t_self VALUES (1, NULL)")
+        .await;
+    h.exec(&tenant_s, "INSERT INTO t_self VALUES (2, 1)").await;
+
+    // No fallback to public when the parent only exists in public.
+    h.exec(&s, "CREATE TABLE public.p_pub_only (id INT PRIMARY KEY)")
+        .await;
+    h.assert_err_code(
+        &tenant_s,
+        "CREATE TABLE t_no_fallback (id INT PRIMARY KEY, pid INT REFERENCES p_pub_only(id))",
+        RdbErrorCode::UndefinedTable,
+    )
+    .await;
+}
