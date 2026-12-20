@@ -337,6 +337,60 @@ pub enum Expr {
     Row(Vec<Expr>),
 }
 
+impl Expr {
+    /// Visits each direct child expression left to right, stopping on the first error.
+    pub(crate) fn try_for_each_child<'a, E>(
+        &'a self,
+        mut visit: impl FnMut(&'a Self) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Literal(_)
+            | Self::Param(_)
+            | Self::Column { .. }
+            | Self::Aggregate(AggCall::CountStar) => Ok(()),
+            Self::Unary { expr, .. }
+            | Self::IsNull { expr, .. }
+            | Self::Cast { expr, .. }
+            | Self::Aggregate(AggCall::Expr { expr, .. }) => visit(expr),
+            Self::Binary { left, right, .. } => {
+                visit(left)?;
+                visit(right)
+            }
+            Self::InList { expr, list, .. } => {
+                visit(expr)?;
+                list.iter().try_for_each(visit)
+            }
+            Self::Between {
+                expr, low, high, ..
+            } => {
+                visit(expr)?;
+                visit(low)?;
+                visit(high)
+            }
+            Self::Case {
+                operand,
+                when_then,
+                else_expr,
+            } => {
+                if let Some(expr) = operand {
+                    visit(expr)?;
+                }
+                for (when_expr, then_expr) in when_then {
+                    visit(when_expr)?;
+                    visit(then_expr)?;
+                }
+                if let Some(expr) = else_expr {
+                    visit(expr)?;
+                }
+                Ok(())
+            }
+            Self::Function { args, .. } | Self::Array(args) | Self::Row(args) => {
+                args.iter().try_for_each(visit)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggFunc {
     Count,

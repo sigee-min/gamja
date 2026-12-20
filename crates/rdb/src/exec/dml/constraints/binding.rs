@@ -106,9 +106,7 @@ fn validate_check_expr_binding(
     eval_cols: &[(Option<String>, String)],
     name: &str,
 ) -> RdbResult<()> {
-    let check = |e: &Expr| validate_check_expr_binding(e, eval_cols, name);
     match expr {
-        Expr::Literal(_) => Ok(()),
         Expr::Param(_) => Err(RdbError::feature_not_supported(format!(
             "check constraint \"{name}\" cannot contain parameters"
         ))),
@@ -126,53 +124,19 @@ fn validate_check_expr_binding(
             }
             Ok(())
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            check(expr)
-        }
-        Expr::Binary { left, right, .. } => {
-            check(left)?;
-            check(right)
-        }
-        Expr::InList { expr, list, .. } => {
-            check(expr)?;
-            list.iter().try_for_each(check)
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            check(expr)?;
-            check(low)?;
-            check(high)
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            operand.as_deref().map_or(Ok(()), check)?;
-            for (w, t) in when_then {
-                check(w)?;
-                check(t)?;
-            }
-            else_expr.as_deref().map_or(Ok(()), check)
-        }
         Expr::Function {
             schema,
             name: fname,
-            args,
             ..
-        } => {
-            if schema
-                .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case("aws_sqs"))
-            {
-                return Err(RdbError::feature_not_supported(format!(
-                    "check constraint \"{name}\" cannot call side-effecting function \"{fname}\""
-                )));
-            }
-            args.iter().try_for_each(check)
+        } if schema
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("aws_sqs")) =>
+        {
+            Err(RdbError::feature_not_supported(format!(
+                "check constraint \"{name}\" cannot call side-effecting function \"{fname}\""
+            )))
         }
-        Expr::Array(args) | Expr::Row(args) => args.iter().try_for_each(check),
+        _ => expr.try_for_each_child(|child| validate_check_expr_binding(child, eval_cols, name)),
     }
 }
 

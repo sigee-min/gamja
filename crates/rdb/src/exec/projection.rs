@@ -4,7 +4,7 @@ use crate::{
     catalog::TableMeta,
     exec::query,
     expr::{ColumnIndex, EvalContext, EvalRow, eval_expr, undefined_column},
-    sql::ast::{AggCall, Expr, SelectItem},
+    sql::ast::{Expr, SelectItem},
 };
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbQueryResult, RdbResult, RdbTxId,
@@ -39,54 +39,13 @@ pub(super) struct PlainProjection<'a> {
 }
 
 fn bind_expr_columns(expr: &Expr, lookup: &mut ColumnIndex<'_>) -> RdbResult<()> {
-    match expr {
-        Expr::Literal(_) | Expr::Param(_) => Ok(()),
-        Expr::Column { table, name } => lookup
+    if let Expr::Column { table, name } = expr {
+        return lookup
             .resolve(table.as_deref(), name)
             .map(|_| ())
-            .ok_or_else(|| undefined_column(table.as_deref(), name)),
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            bind_expr_columns(expr, lookup)
-        }
-        Expr::Binary { left, right, .. } => {
-            bind_expr_columns(left, lookup)?;
-            bind_expr_columns(right, lookup)
-        }
-        Expr::InList { expr, list, .. } => {
-            bind_expr_columns(expr, lookup)?;
-            list.iter().try_for_each(|e| bind_expr_columns(e, lookup))
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            bind_expr_columns(expr, lookup)?;
-            bind_expr_columns(low, lookup)?;
-            bind_expr_columns(high, lookup)
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            operand
-                .as_deref()
-                .map_or(Ok(()), |e| bind_expr_columns(e, lookup))?;
-            for (cond, res) in when_then {
-                bind_expr_columns(cond, lookup)?;
-                bind_expr_columns(res, lookup)?;
-            }
-            else_expr
-                .as_deref()
-                .map_or(Ok(()), |e| bind_expr_columns(e, lookup))
-        }
-        Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => {
-            args.iter().try_for_each(|e| bind_expr_columns(e, lookup))
-        }
-        Expr::Aggregate(call) => match call {
-            AggCall::CountStar => Ok(()),
-            AggCall::Expr { expr, .. } => bind_expr_columns(expr, lookup),
-        },
+            .ok_or_else(|| undefined_column(table.as_deref(), name));
     }
+    expr.try_for_each_child(|child| bind_expr_columns(child, lookup))
 }
 
 impl<'a> PlainProjection<'a> {
