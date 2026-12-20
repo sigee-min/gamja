@@ -78,6 +78,20 @@ pub struct BeginTxParams {
     pub durability: Arc<dyn KvDurabilityPort>,
 }
 
+/// Inverse action restoring a transaction's row-lock ownership after a savepoint rollback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowLockUndo {
+    Release,
+    DowngradeToShare,
+}
+
+/// Global lock-table undo actions produced by a partial rollback under `TxManager::inner`.
+pub(super) struct RollbackUndo {
+    pub(super) released_reservations: Vec<UniqueReservationKey>,
+    pub(super) downgraded_reservations: Vec<UniqueReservationKey>,
+    pub(super) row_lock_undos: Vec<(Vec<u8>, RowLockUndo)>,
+}
+
 /// Snapshot of a transaction's staged state for `SAVEPOINT <name>` / `ROLLBACK TO SAVEPOINT`.
 #[derive(Clone, Debug)]
 struct SavepointFrame {
@@ -91,6 +105,7 @@ struct SavepointFrame {
     outbox: Vec<RdbOutboxMessage>,
     staged_vector_ops_len: usize,
     unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
+    row_lock_changes_len: usize,
     staged_schema_versions: BTreeMap<(u32, u32), u64>,
 }
 
@@ -144,6 +159,8 @@ pub struct TxState {
     pub staged_vector_ops: Vec<StagedVectorOp>,
     /// Unique-key and row-identity reservations owned by this transaction until commit/rollback.
     pub(super) unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
+    /// Chronological row-lock acquisitions and `Share -> Update` upgrades for savepoint rollback.
+    pub(super) row_lock_changes: Vec<(Vec<u8>, RowLockUndo)>,
     /// Minimum table `schema_version` used when staging row writes in this transaction.
     pub(super) staged_schema_versions: BTreeMap<(u32, u32), u64>,
     /// Named savepoint stack.
@@ -151,10 +168,7 @@ pub struct TxState {
 }
 
 // Drop detached preparations only after the manager releases its map lock.
-type RollbackCleanup = (
-    (Vec<UniqueReservationKey>, Vec<UniqueReservationKey>),
-    Vec<tuple::toast::Pending>,
-);
+type RollbackCleanup = (RollbackUndo, Vec<tuple::toast::Pending>);
 
 impl TxState {
     pub(super) fn new(tx_id: RdbTxId, start_seq: u64, now_ms: u64, params: BeginTxParams) -> Self {
@@ -181,6 +195,7 @@ impl TxState {
             outbox: Vec::new(),
             staged_vector_ops: Vec::new(),
             unique_reservations: BTreeMap::new(),
+            row_lock_changes: Vec::new(),
             staged_schema_versions: BTreeMap::new(),
             savepoints: Vec::new(),
         }
@@ -246,10 +261,18 @@ impl TxState {
         self.writes = cp.writes;
         self.outbox.truncate(cp.outbox_len);
         self.staged_vector_ops.truncate(cp.staged_vector_ops_len);
-        let diff = diff_reservations(&self.unique_reservations, &cp.unique_reservations);
+        let (released_reservations, downgraded_reservations) =
+            diff_reservations(&self.unique_reservations, &cp.unique_reservations);
         self.unique_reservations = cp.unique_reservations;
         self.staged_schema_versions = cp.staged_schema_versions;
-        (diff, detached)
+        (
+            RollbackUndo {
+                released_reservations,
+                downgraded_reservations,
+                row_lock_undos: Vec::new(),
+            },
+            detached,
+        )
     }
 
     pub fn create_savepoint(&mut self, name: &str) {
@@ -264,6 +287,7 @@ impl TxState {
             outbox: self.outbox.clone(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
             unique_reservations: self.unique_reservations.clone(),
+            row_lock_changes_len: self.row_lock_changes.len(),
             staged_schema_versions: self.staged_schema_versions.clone(),
         });
     }
@@ -303,11 +327,20 @@ impl TxState {
         self.writes = frame.writes;
         self.outbox = frame.outbox;
         self.staged_vector_ops.truncate(frame.staged_vector_ops_len);
-        let diff = diff_reservations(&self.unique_reservations, &frame.unique_reservations);
+        let (released_reservations, downgraded_reservations) =
+            diff_reservations(&self.unique_reservations, &frame.unique_reservations);
         self.unique_reservations = frame.unique_reservations;
+        let row_lock_undos = self.row_lock_changes.split_off(frame.row_lock_changes_len);
         self.staged_schema_versions = frame.staged_schema_versions;
         self.savepoints.truncate(pos + 1);
-        Ok((diff, detached))
+        Ok((
+            RollbackUndo {
+                released_reservations,
+                downgraded_reservations,
+                row_lock_undos,
+            },
+            detached,
+        ))
     }
 }
 

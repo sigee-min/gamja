@@ -1,12 +1,12 @@
 //! Durable MVCC commit publication, rollback, savepoint restore, and statement checkpoints.
 
 use super::{
-    Committed, MAX_COMMIT_HISTORY, OutboxDelivery, StagedVectorOp, StatementCheckpoint, TxManager,
-    TxState, UniqueReservationKey,
+    Committed, MAX_COMMIT_HISTORY, OutboxDelivery, RollbackUndo, StagedVectorOp,
+    StatementCheckpoint, TxManager, TxState,
     conflicts::{CommittedTxRecord, publish_tx_locked, validate_mvcc_conflicts},
     locking::{
         UniqueReservationGuard, downgrade_unique_reservations_to_shared, release_locks_inner,
-        release_unique_reservations_keys, remove_tx_and_release,
+        release_unique_reservations_keys, remove_tx_and_release, restore_row_locks,
     },
     tx_not_active,
 };
@@ -20,19 +20,26 @@ use contracts::{
 };
 use std::sync::Arc;
 
-type ReservationDiff = (Vec<UniqueReservationKey>, Vec<UniqueReservationKey>);
-
 impl TxManager {
     fn finish_rollback<D>(
         &self,
         tx_id: RdbTxId,
-        op: impl FnOnce(&mut TxState) -> RdbResult<(ReservationDiff, D)>,
+        op: impl FnOnce(&mut TxState) -> RdbResult<(RollbackUndo, D)>,
     ) -> RdbResult<()> {
         let now = self.clock.now_ms();
         let mut guard = self.inner.lock();
-        let ((released, downgraded), detached) = op(guard.active_tx_mut(tx_id, now)?)?;
-        release_unique_reservations_keys(&mut guard.unique_reservations, tx_id, &released);
-        downgrade_unique_reservations_to_shared(&mut guard.unique_reservations, tx_id, &downgraded);
+        let (undo, detached) = op(guard.active_tx_mut(tx_id, now)?)?;
+        release_unique_reservations_keys(
+            &mut guard.unique_reservations,
+            tx_id,
+            &undo.released_reservations,
+        );
+        downgrade_unique_reservations_to_shared(
+            &mut guard.unique_reservations,
+            tx_id,
+            &undo.downgraded_reservations,
+        );
+        restore_row_locks(&mut guard.locks, tx_id, undo.row_lock_undos);
         drop(guard);
         drop(detached);
         Ok(())
