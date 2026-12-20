@@ -12,9 +12,19 @@ use contracts::{
     agent::NodeState,
     controller::{AgentRecord, AuditEntry, ReplicaGroupRecord},
     events::{CloudEvent, EventSeverity},
-    replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, ReplicaRole},
+    replication::{
+        AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId, ReplicaRole, quorum_size,
+    },
 };
 use std::collections::HashSet;
+
+pub(super) fn is_effectively_fenced(agent: &AgentRecord) -> bool {
+    agent.node_state == NodeState::Fenced || crate::store::pending_fence(agent)
+}
+
+pub(super) fn is_effectively_available(agent: &AgentRecord) -> bool {
+    !is_effectively_fenced(agent) && agent.node_state != NodeState::Maintenance
+}
 
 fn agent_record_limit() -> u64 {
     MAX_RECORDS
@@ -38,9 +48,7 @@ pub(in crate::store) fn apply_upsert_agent(
     // Preserve committed operator state and effective fences against stale
     // heartbeats. Fence release requires ClearAgentFence with Active status
     // evidence valid under ReplicaTermPolicy against the committed group.
-    let was_fenced = previous.as_ref().is_some_and(|prev| {
-        prev.node_state == NodeState::Fenced || crate::store::pending_fence(prev)
-    });
+    let was_fenced = previous.as_ref().is_some_and(is_effectively_fenced);
     let incoming_role = record.role;
     let allow_clear = if clear_fence
         && was_fenced
@@ -184,6 +192,42 @@ pub(in crate::store) fn apply_restore_group_quorum(
         return Err(ApplyRejection::conflict(format!(
             "quorum restore rejected for group {}: group is not sub-quorum fail-closed",
             cmd.group_id
+        ))
+        .into());
+    }
+
+    let quorum = quorum_size(group.members.len());
+    let mut seen = HashSet::with_capacity(group.members.len());
+    let mut eligible = 0usize;
+    let mut leader_eligible = false;
+    {
+        let agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
+        for &member in &group.members {
+            if !seen.insert(member) {
+                continue;
+            }
+            if let Some(agent) = AGENTS_TABLE.get_from(&agents_tbl, member.as_bytes().as_slice())?
+                && is_effectively_available(&agent)
+            {
+                eligible += 1;
+                if member == group.leader_replica {
+                    leader_eligible = agent.role == ReplicaRole::Primary;
+                }
+            }
+        }
+    }
+    if !leader_eligible {
+        return Err(ApplyRejection::conflict(format!(
+            "quorum restore rejected for group {}: leader {} is not an eligible Primary",
+            cmd.group_id, group.leader_replica
+        ))
+        .into());
+    }
+    if eligible < quorum {
+        return Err(ApplyRejection::conflict(format!(
+            "quorum restore rejected for group {}: {eligible}/{} eligible member(s), quorum requires {quorum}",
+            cmd.group_id,
+            group.members.len(),
         ))
         .into());
     }
