@@ -552,6 +552,59 @@ async fn engine_result_cap_bounds_streaming_reads_frame_limit_and_never_truncate
     assert!(!under_cap.truncated);
     assert_eq!(fix.engine.rows_scanned() - before, 50);
 
+    // #3757: only exact normalized pg_catalog qualifies for streaming caps.
+    let cap_one = Some(RdbResultCap {
+        max_rows: Some(1),
+        max_bytes: None,
+    });
+    for (proj, want) in [
+        (true, RdbValue::Text("ok".into())),
+        (false, RdbValue::Int8(1)),
+    ] {
+        for (schema, ok) in [
+            (r#""PG_CATALOG""#, false),
+            ("missing_schema", false),
+            ("PG_CATALOG", true),
+            (r#""pg_catalog""#, true),
+        ] {
+            let sql = if proj {
+                format!(
+                    "SELECT CASE WHEN pk = 1 THEN 'ok' ELSE {schema}.lower('Ab') END FROM big WHERE pk <= 3 ORDER BY pk"
+                )
+            } else {
+                format!(
+                    "SELECT pk FROM big WHERE pk <= 3 AND CASE WHEN pk <= 2 THEN true ELSE {schema}.lower('Ab') = 'ab' END ORDER BY pk"
+                )
+            };
+            let t0 = fix.engine.rows_scanned();
+            let got = fix
+                .engine
+                .execute_statement_capped(&s, &sql, &[], cap_one)
+                .await;
+            let sc = fix.engine.rows_scanned() - t0;
+            if ok {
+                let r = got.unwrap();
+                assert!(r.truncated && r.rows.len() == 1 && sc == 2, "{sql}: {sc}");
+                assert_eq!(r.rows[0].values, std::slice::from_ref(&want), "{sql}");
+            } else {
+                let u0 = fix.engine.rows_scanned();
+                let u = fix
+                    .engine
+                    .execute_statement(&s, &sql, &[])
+                    .await
+                    .unwrap_err();
+                let usc = fix.engine.rows_scanned() - u0;
+                assert_eq!(u.sqlstate(), "42883", "uncapped {sql}");
+                assert_eq!(
+                    got.as_ref().map_err(|e| e.sqlstate()),
+                    Err("42883"),
+                    "{sql}: sc={sc} got={got:?}"
+                );
+                assert_eq!((sc, usc), (3, 3), "{sql}");
+            }
+        }
+    }
+
     // Capped by max_bytes: whole-row prefix <= 64 KiB, truncated=true, stops before OOM.
     let by_bytes = fix
         .engine
