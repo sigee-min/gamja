@@ -1,7 +1,7 @@
 //! Pure SQL boolean-logic, comparison, arithmetic, unary, and vector distance operations.
 
 use super::cast::{
-    compare_values, invalid_numeric, parse_decimal, to_f64_checked, to_i64, to_vector,
+    compare_values, invalid_numeric, parse_decimal, to_f64_checked, to_i64, to_vector_cow,
 };
 use super::decimal::{division_by_zero, eval_decimal_binary};
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
@@ -189,8 +189,7 @@ pub(super) fn eval_scalar_binary(
             eval_arithmetic(op, lv, rv)
         }
         BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecInner => {
-            let a = to_vector(lv)?;
-            let b = to_vector(rv)?;
+            let (a, b) = (to_vector_cow(lv)?, to_vector_cow(rv)?);
             if a.len() != b.len() {
                 return Err(RdbError::invalid_text_rep(format!(
                     "different vector dimensions {} and {}",
