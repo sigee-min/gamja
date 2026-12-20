@@ -19,9 +19,7 @@ pub fn scan_virtual_table(
     schema: Option<&str>,
     table_name: &str,
 ) -> RdbResult<Option<VirtualTableData>> {
-    let lname = table_name.to_ascii_lowercase();
-    let lschema = schema.map(str::to_ascii_lowercase);
-    let data = match (lschema.as_deref(), lname.as_str()) {
+    let data = match (schema, table_name) {
         (None | Some("pg_catalog"), "pg_class") => build_pg_class(catalog, db)?,
         (None | Some("pg_catalog"), "pg_namespace") => build_pg_namespace(catalog, db)?,
         (None | Some("pg_catalog"), "pg_attribute") => build_pg_attribute(catalog, db)?,
