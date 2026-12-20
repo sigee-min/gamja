@@ -53,12 +53,11 @@ fn primary_key_covers_unique_columns(tbl: &TableMeta, columns: &[String]) -> boo
             })
 }
 
-fn resolve_index_columns(tbl: &TableMeta, columns: &[String]) -> RdbResult<Vec<usize>> {
-    columns
-        .iter()
+fn resolve_index_columns(tbl: &TableMeta, cols: &[String], label: &str) -> RdbResult<Vec<usize>> {
+    cols.iter()
         .map(|cname| {
             tbl.column_index(cname).ok_or_else(|| {
-                RdbError::undefined_column(format!("column \"{cname}\" does not exist"))
+                RdbError::undefined_column(format!("{label} \"{cname}\" does not exist"))
             })
         })
         .collect()
@@ -111,6 +110,7 @@ impl RdbEngine {
             )));
         }
         validate_index_shape(p.method, p.unique, &p.columns)?;
+        let col_indices = resolve_index_columns(&tbl, &p.columns, "column")?;
         let index_oid = self.catalog.alloc_oid(cluster)?;
         let meta = IndexMeta {
             index_oid,
@@ -126,7 +126,7 @@ impl RdbEngine {
             created_at_ms: now_ms(),
         };
 
-        self.build_and_publish_index(session, &db, &tbl, &meta)?;
+        self.build_and_publish_index(session, &db, &tbl, &meta, &col_indices)?;
         Ok(empty_result(RdbCommandTag::CreateIndex, session.tx_id))
     }
 
@@ -139,9 +139,9 @@ impl RdbEngine {
         db: &DatabaseMeta,
         tbl: &TableMeta,
         meta: &IndexMeta,
+        col_indices: &[usize],
     ) -> RdbResult<()> {
         session.check_timeout()?;
-        let col_indices = resolve_index_columns(tbl, &meta.columns)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.pin_store_for_database(root_db_id)?;
         let prefix = table_row_prefix(root_db_id, tbl.table_oid);
@@ -184,7 +184,7 @@ impl RdbEngine {
             self.visit_table_rows_stream(session, None, db, tbl, None, |k, vals| {
                 let pk_bytes = &k[prefix.len()..];
                 let Some(ik) =
-                    btree_index_key_for_slots(root_db_id, meta, &col_indices, pk_bytes, vals)
+                    btree_index_key_for_slots(root_db_id, meta, col_indices, pk_bytes, vals)
                 else {
                     return Ok(ControlFlow::Continue(()));
                 };
@@ -220,34 +220,24 @@ impl RdbEngine {
         db: &DatabaseMeta,
         tbl: &TableMeta,
     ) -> RdbResult<Vec<IndexMeta>> {
-        let mut seen_col_sets: Vec<Vec<usize>> = Vec::new();
-        if !tbl.primary_key_cols.is_empty() {
-            seen_col_sets.push(tbl.primary_key_cols.clone());
-        }
-        let mut pending: Vec<(Option<String>, Vec<String>)> = Vec::new();
+        let mut pending: Vec<(Option<&str>, &[String], Vec<usize>)> = Vec::new();
+        let can_queue = |pending: &[(Option<&str>, &[String], Vec<usize>)], slots: &[usize]| {
+            !slots.is_empty()
+                && tbl.primary_key_cols != slots
+                && !pending.iter().any(|(_, _, seen)| seen == slots)
+        };
         for (idx, col) in tbl.columns.iter().enumerate() {
             session.check_timeout()?;
-            if col.is_unique && !seen_col_sets.contains(&vec![idx]) {
-                seen_col_sets.push(vec![idx]);
-                pending.push((None, vec![col.name.clone()]));
+            if col.is_unique && can_queue(&pending, &[idx]) {
+                pending.push((None, std::slice::from_ref(&col.name), vec![idx]));
             }
         }
         for con in &tbl.constraints {
             session.check_timeout()?;
             if let TableConstraint::Unique { name, columns } = con {
-                let mut idxs = Vec::with_capacity(columns.len());
-                for c in columns {
-                    let pos = tbl.column_index(c).ok_or_else(|| {
-                        RdbError::undefined_column(format!(
-                            "UNIQUE constraint column \"{c}\" does not exist"
-                        ))
-                    })?;
-                    idxs.push(pos);
-                }
-                if !idxs.is_empty() && !seen_col_sets.contains(&idxs) {
-                    seen_col_sets.push(idxs);
-                    let hint = (!name.is_empty()).then(|| name.clone());
-                    pending.push((hint, columns.clone()));
+                let slots = resolve_index_columns(tbl, columns, "UNIQUE constraint column")?;
+                if can_queue(&pending, &slots) {
+                    pending.push(((!name.is_empty()).then_some(name.as_str()), columns, slots));
                 }
             }
         }
@@ -256,15 +246,10 @@ impl RdbEngine {
         }
         let mut existing = self.catalog.list_indexes(db.db_id)?;
         let existing_count = existing.len();
-        for (hint, cols) in pending {
-            if let Some(meta) = self.prepare_backing_unique_index(
-                session,
-                db,
-                tbl,
-                hint.as_deref(),
-                cols,
-                &existing,
-            )? {
+        for (hint, cols, _) in pending {
+            if let Some(meta) =
+                self.alloc_backing_unique_index(session, tbl, hint, cols.to_vec(), &existing)?
+            {
                 existing.push(meta);
             }
         }
@@ -280,13 +265,16 @@ impl RdbEngine {
         hint_name: Option<&str>,
         columns: Vec<String>,
     ) -> RdbResult<()> {
+        session.check_timeout()?;
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let col_indices = resolve_index_columns(tbl, &columns, "column")?;
         let existing = self.catalog.list_indexes(db.db_id)?;
         if let Some(meta) =
-            self.prepare_backing_unique_index(session, db, tbl, hint_name, columns, &existing)?
+            self.alloc_backing_unique_index(session, tbl, hint_name, columns, &existing)?
         {
-            self.build_and_publish_index(session, db, tbl, &meta)?;
-        } else {
-            session.check_timeout()?;
+            self.build_and_publish_index(session, db, tbl, &meta, &col_indices)?;
         }
         Ok(())
     }
@@ -354,25 +342,19 @@ impl RdbEngine {
         Ok(())
     }
 
-    pub(super) fn prepare_backing_unique_index(
+    fn alloc_backing_unique_index(
         &self,
         session: &StatementSession<'_>,
-        db: &DatabaseMeta,
         tbl: &TableMeta,
         hint_name: Option<&str>,
         columns: Vec<String>,
         existing: &[IndexMeta],
     ) -> RdbResult<Option<IndexMeta>> {
         session.check_timeout()?;
-        if columns.is_empty() {
-            return Ok(None);
-        }
-        resolve_index_columns(tbl, &columns)?;
-        // Skip if an identical unique B-tree index already exists on these exact columns.
-        let already_covered = existing
+        if existing
             .iter()
-            .any(|ix| index_covers_unique_columns(ix, tbl.table_oid, &columns));
-        if already_covered {
+            .any(|ix| index_covers_unique_columns(ix, tbl.table_oid, &columns))
+        {
             return Ok(None);
         }
 
@@ -394,7 +376,7 @@ impl RdbEngine {
         let index_oid = self.catalog.alloc_oid(&session.cluster)?;
         Ok(Some(IndexMeta {
             index_oid,
-            db_id: db.db_id,
+            db_id: tbl.db_id,
             schema_name: tbl.schema_name.clone(),
             table_oid: tbl.table_oid,
             table_name: tbl.name.clone(),
@@ -405,6 +387,23 @@ impl RdbEngine {
             vector_op_class: None,
             created_at_ms: now_ms(),
         }))
+    }
+
+    pub(super) fn prepare_backing_unique_index(
+        &self,
+        session: &StatementSession<'_>,
+        _db: &DatabaseMeta,
+        tbl: &TableMeta,
+        hint_name: Option<&str>,
+        columns: Vec<String>,
+        existing: &[IndexMeta],
+    ) -> RdbResult<Option<IndexMeta>> {
+        session.check_timeout()?;
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        resolve_index_columns(tbl, &columns, "column")?;
+        self.alloc_backing_unique_index(session, tbl, hint_name, columns, existing)
     }
 
     pub(super) fn exec_create_extension(
