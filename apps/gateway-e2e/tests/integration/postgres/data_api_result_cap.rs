@@ -57,6 +57,87 @@ mod scale {
     }
 }
 
+#[tokio::test]
+async fn data_api_json_rejects_duplicate_labels() {
+    const SECRET: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:db-cred";
+    let stack = LiveRdbStack::data_api(1, SECRET).await;
+    let authority = stack.authority();
+    let (ak, sk) = mint_akia_key(&authority, "rdb-dup-tester", DATA_API_ALLOW_POLICY).await;
+    authority.authorizer().record_security_sync();
+    stack.sync_gw_authz();
+    let addr = stack.gw.data_api_addr();
+    let call = |sql: &str, json_mode: bool, hdrs: &'static [(&'static str, &'static str)]| {
+        let mut req = execute_body(sql);
+        if json_mode {
+            req["formatRecordsAs"] = json!("JSON");
+        }
+        let (stack, ak, sk) = (&stack, ak.as_str(), sk.as_str());
+        async move {
+            super::common::live_data_request(stack, addr, "/Execute", &req, (ak, sk, None), hdrs)
+                .await
+        }
+    };
+    for (sql, hdrs) in [
+        ("SELECT 1 AS x, 2 AS x", &[][..]),
+        (
+            "SELECT 1 AS x, 2 AS x",
+            &[(headers::RDB_RESULT_MAX_BYTES, "1024")][..],
+        ),
+        ("SELECT 1 AS x, 2 AS x WHERE false", &[][..]),
+    ] {
+        let (status, rh, body) = call(sql, true, hdrs).await;
+        let err = rh
+            .iter()
+            .find(|(k, _)| k == "x-amzn-errortype")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            (status, err),
+            (400, Some("BadRequestException")),
+            "{sql}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(String::from_utf8_lossy(&body).contains("duplicate"));
+    }
+    let (_, _, raw) = call("SELECT 1 AS x, 2 AS x", false, &[]).await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()["records"],
+        json!([[{"longValue": 1}, {"longValue": 2}]])
+    );
+    let (st, _, cs) = call("SELECT 1 AS x, 1 AS \"X\"", true, &[]).await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&cs));
+    let cs_json: Value = serde_json::from_slice(&cs).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(cs_json["formattedRecords"].as_str().unwrap()).unwrap(),
+        json!([{"x": 1, "X": 1}])
+    );
+    assert_eq!(
+        call("CREATE TABLE t (id INT PRIMARY KEY, body TEXT)", false, &[])
+            .await
+            .0,
+        200
+    );
+    let pad = "a".repeat(300);
+    let ins = format!("INSERT INTO t VALUES (1, '{pad}'), (2, '{pad}'), (3, '{pad}')");
+    assert_eq!(call(&ins, false, &[]).await.0, 200);
+    let (st, rh, tb) = call(
+        "SELECT id AS a, body AS b FROM t ORDER BY id",
+        true,
+        &[(headers::RDB_RESULT_MAX_BYTES, "700")],
+    )
+    .await;
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&tb));
+    assert!(
+        rh.iter()
+            .any(|(k, v)| k == headers::RDB_RESULT_TRUNCATED && v == "true")
+    );
+    assert!(tb.len() <= 700);
+    let t_json: Value = serde_json::from_slice(&tb).unwrap();
+    let rows: Value = serde_json::from_str(t_json["formattedRecords"].as_str().unwrap()).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert!((1..3).contains(&arr.len()) && arr[0].get("a").is_some() && arr[0].get("b").is_some());
+    stack.shutdown().await;
+}
+
 async fn result_cap<const TOTAL_ROWS: usize>() {
     const SQL: &str = "SELECT * FROM five_million_table ORDER BY id";
     const RDB_ROW_PREFIX: &[u8] = b"\x83rdb/r";

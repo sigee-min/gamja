@@ -4,7 +4,7 @@ use super::{
     error::DataApiError,
     types::{
         ExecuteStatementRequest, ExecuteStatementResponse, column_metadata_from_rdb,
-        field_from_rdb, format_records_as_json,
+        field_from_rdb, serialize_json_records, validate_json_labels,
     },
 };
 use bytes::Bytes;
@@ -130,6 +130,9 @@ pub(super) fn encode_execute_response(
     result_cap: Option<RdbResultCap>,
 ) -> Result<ExecuteHttpPayload, DataApiError> {
     let format_json = format == RecordFormat::Json;
+    if format_json {
+        validate_json_labels(&res.columns)?;
+    }
 
     let cappable = res.command_tag.is_cappable_read();
     let active_cap = if cappable { result_cap } else { None };
@@ -193,7 +196,7 @@ fn build_execute_json(
         res.rows_affected as i64
     };
     let (column_metadata, records, formatted_records) = if format_json {
-        let formatted = format_records_as_json(&res.columns, rows)?;
+        let formatted = serialize_json_records(&res.columns, rows)?;
         (None, None, Some(formatted))
     } else {
         let meta = if req.include_result_metadata && !res.columns.is_empty() {
