@@ -182,12 +182,33 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             assert_eq!(&got, exp, "{sql}");
         }
     }
-    for ty in ["DOUBLE", "double", "DOUBLE[]", "DoUbLe"] {
+    let mut bad_types = vec![
+        ("DOUBLE".into(), true),
+        ("double".into(), true),
+        ("DOUBLE[]".into(), true),
+        ("DoUbLe".into(), true),
+        (r#""SERIAL""#.into(), true),
+        (r#""SERIAL"[]"#.into(), true),
+    ];
+    for w in ["smallserial", "serial", "bigserial"] {
+        bad_types.extend([
+            (format!("\"{w}\""), true),
+            (format!("\"{w}\"[]"), true),
+            (w.into(), false),
+            (format!("{w}[]"), false),
+            (w.to_ascii_uppercase(), false),
+        ]);
+    }
+    for (ty, ddl) in bad_types {
         for sql in [
-            format!("CREATE TABLE t (v {ty})"),
-            format!("SELECT CAST(1 AS {ty})"),
-            format!("SELECT 1::{ty}"),
-        ] {
+            ddl.then(|| format!("CREATE TABLE t (v {ty})")),
+            ddl.then(|| format!("ALTER TABLE t ADD COLUMN v {ty}")),
+            Some(format!("SELECT CAST(1 AS {ty})")),
+            Some(format!("SELECT 1::{ty}")),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let err = parse_sql(&sql).expect_err(&sql);
             assert_eq!(
                 (err.code, err.sqlstate()),

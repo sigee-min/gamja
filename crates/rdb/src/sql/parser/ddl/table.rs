@@ -69,11 +69,8 @@ impl Parser<'_> {
 
     pub(super) fn parse_column_def(&mut self) -> RdbResult<(ColumnDef, Vec<TableConstraint>)> {
         let name = self.expect_ident()?;
-        let mut generator = ["SERIAL", "BIGSERIAL", "SMALLSERIAL"]
-            .into_iter()
-            .any(|kw| self.peek().is_kw(kw))
-            .then_some(ColumnGenerator::Serial);
-        let col_type = self.parse_column_type()?;
+        let (col_type, is_serial) = self.parse_column_decl_type()?;
+        let mut generator = is_serial.then_some(ColumnGenerator::Serial);
         let mut nullability = None;
         let mut is_primary_key = false;
         let mut is_unique = false;

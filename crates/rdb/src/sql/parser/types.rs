@@ -6,12 +6,29 @@ use contracts::rdb::{RdbColumnType, RdbError, RdbResult};
 
 impl Parser<'_> {
     pub(super) fn parse_column_type(&mut self) -> RdbResult<RdbColumnType> {
-        let name = self.expect_ident()?;
+        self.parse_type(false).map(|(ty, _)| ty)
+    }
+
+    pub(super) fn parse_column_decl_type(&mut self) -> RdbResult<(RdbColumnType, bool)> {
+        self.parse_type(true)
+    }
+
+    fn parse_type(&mut self, allow_serial: bool) -> RdbResult<(RdbColumnType, bool)> {
+        let (name, is_quoted) = match self.advance() {
+            Token::Ident(s) => (s.to_ascii_lowercase(), false),
+            Token::QuotedIdent(s) => (s, true),
+            other => {
+                return Err(RdbError::syntax(format!(
+                    "expected identifier, found {other:?}"
+                )));
+            }
+        };
+        let mut is_serial = false;
         let mut base = match name.as_str() {
             "bool" | "boolean" => RdbColumnType::Bool,
-            "int2" | "smallint" | "smallserial" => RdbColumnType::Int2,
-            "int" | "int4" | "integer" | "serial" => RdbColumnType::Int4,
-            "int8" | "bigint" | "bigserial" => RdbColumnType::Int8,
+            "int2" | "smallint" => RdbColumnType::Int2,
+            "int" | "int4" | "integer" => RdbColumnType::Int4,
+            "int8" | "bigint" => RdbColumnType::Int8,
             "float4" | "real" => RdbColumnType::Float4,
             "float8" | "float" => RdbColumnType::Float8,
             "double" if self.consume_kw("PRECISION") => RdbColumnType::Float8,
@@ -48,14 +65,32 @@ impl Parser<'_> {
                 self.parse_optional_type_modifiers("vector dimension", 1, 16_384, false)?
                     .map(|d| d as u32),
             ),
-            other => return Err(RdbError::syntax(format!("unsupported SQL type '{other}'"))),
+            other => match [
+                ("smallserial", RdbColumnType::Int2),
+                ("serial", RdbColumnType::Int4),
+                ("bigserial", RdbColumnType::Int8),
+            ]
+            .into_iter()
+            .find(|(kw, _)| other.eq_ignore_ascii_case(kw))
+            {
+                Some((_, ty)) if allow_serial && !is_quoted => {
+                    is_serial = true;
+                    ty
+                }
+                Some(_) => {
+                    return Err(RdbError::undefined_object(format!(
+                        "type \"{other}\" does not exist"
+                    )));
+                }
+                None => return Err(RdbError::syntax(format!("unsupported SQL type '{other}'"))),
+            },
         };
 
         if self.consume_if(&Token::LBracket) {
             self.expect(&Token::RBracket)?;
             base = RdbColumnType::Array(Box::new(base));
         }
-        Ok(base)
+        Ok((base, is_serial))
     }
 
     fn parse_optional_type_modifiers(
