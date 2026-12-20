@@ -35,26 +35,47 @@ pub(in crate::store) fn apply_upsert_agent(
         }
         prev
     };
+    // Preserve committed operator state and effective fences against stale
+    // heartbeats. Fence release requires ClearAgentFence with Active status
+    // evidence valid under ReplicaTermPolicy against the committed group.
+    let was_fenced = previous.as_ref().is_some_and(|prev| {
+        prev.node_state == NodeState::Fenced || crate::store::pending_fence(prev)
+    });
+    let incoming_role = record.role;
+    let allow_clear = if clear_fence
+        && was_fenced
+        && record.node_state == NodeState::Active
+        && let Some(status) = record.last_status.as_ref()
+        && status.node_state == NodeState::Active
+        && status.role == incoming_role
+    {
+        let existing_group = find_group_for_agent(tx, &record, previous.as_ref())?;
+        ReplicaTermPolicy::can_clear_fenced(
+            existing_group.as_ref(),
+            record.replica_id,
+            incoming_role,
+            status.last_term,
+        )
+    } else {
+        false
+    };
     reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
 
-    // Preserve the committed operator state against stale heartbeat snapshots
-    // in both directions (and across restricted-state changes). Explicit
-    // fences and ClearAgentFence keep their existing pending-fence lifecycle.
-    let was_fenced = previous.as_ref().is_some_and(crate::store::pending_fence);
     let fenced = record.node_state == NodeState::Fenced;
-    let keep_fence = was_fenced && !clear_fence;
+    let keep_fence = was_fenced && !allow_clear;
     if fenced && let Some(status) = record.last_status.as_mut() {
         status.node_state = NodeState::Fenced;
     }
     if let Some(prev) = &previous {
         let prev_restricted = crate::store::operator_restricted(prev.node_state);
-        if (prev_restricted && record.node_state != prev.node_state)
+        if keep_fence
+            || (prev_restricted && record.node_state != prev.node_state)
             || (!prev_restricted && crate::store::operator_restricted(record.node_state))
         {
             record.node_state = prev.node_state;
         }
         if !fenced
-            && !clear_fence
+            && !allow_clear
             && let Some(status) = record.last_status.as_mut()
         {
             if keep_fence {
@@ -214,6 +235,35 @@ fn reconcile_agent_replica_group(
             Ok(())
         }
     }
+}
+
+fn find_group_for_agent(
+    tx: &volume::kv::WriteTransaction<'_>,
+    record: &AgentRecord,
+    previous: Option<&AgentRecord>,
+) -> model::Result<Option<ReplicaGroupRecord>> {
+    for gid in [
+        record.last_status.as_ref().and_then(|s| s.group_id),
+        previous
+            .and_then(|p| p.last_status.as_ref())
+            .and_then(|s| s.group_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(grp) = load_replica_group(tx, gid)? {
+            return Ok(Some(grp));
+        }
+    }
+    let grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+    for row in grp_tbl.iter()? {
+        let (_, val) = row?;
+        let grp = REPLICA_GROUPS_TABLE.codec().decode(val.value())?;
+        if grp.leader_replica == record.replica_id || grp.members.contains(&record.replica_id) {
+            return Ok(Some(grp));
+        }
+    }
+    Ok(None)
 }
 
 fn load_replica_group(

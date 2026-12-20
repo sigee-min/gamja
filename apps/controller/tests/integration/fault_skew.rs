@@ -404,7 +404,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     }
 
     // Part B: Expired-lease failover, stale-writer split-brain fencing, and ReplicaGroup upsert audit.
-    let c = SingleNode::start_with("clock-skew-fence-cluster", |cfg| {
+    let mut c = SingleNode::start_with("clock-skew-fence-cluster", |cfg| {
         (
             cfg.heartbeat_interval_ms,
             cfg.election_timeout_min_ms,
@@ -571,6 +571,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
 
     // Clean recovery as Follower at term 2 + ReplicaGroup upsert tracks leader & preserves audit chain.
     send_stale_hb(ReplicaRole::Follower, 2);
+    drop(api);
     let recovered = topology(&c.admin)?
         .agents
         .into_iter()
@@ -595,19 +596,34 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         replica_id(2)
     );
     // Stale heartbeats must not overwrite committed operator state in either direction.
-    for (op, hb, clear, exp) in {
+    let mut g_term = (*c.node().store().find_replica_group(grp)?.unwrap()).clone();
+    for (op, hb, term, clear, bump, exp) in {
         use NodeState::{Active as A, Cordoned as C, Degraded as G, Fenced as F, Maintenance as M};
         [
-            (Some(A), C, false, (A, A, 0)),
-            (Some(C), A, false, (C, C, 0)),
-            (Some(M), C, false, (M, M, 0)),
-            (Some(C), F, false, (F, F, 1)),
-            (None, A, false, (F, F, 0)),
-            (None, A, true, (C, A, 1)),
-            (Some(A), G, false, (G, G, 1)),
-            (None, A, false, (A, A, 1)),
+            (Some(A), C, 2, false, false, (A, A, 0)),
+            (Some(C), A, 2, false, false, (C, C, 0)),
+            (Some(M), C, 2, false, false, (M, M, 0)),
+            (Some(C), F, 2, false, false, (F, F, 1)),
+            (None, A, 2, false, false, (F, F, 0)),
+            (None, A, 2, true, true, (F, F, 0)),
+            (None, A, 3, true, false, (C, A, 1)),
+            (Some(F), A, 3, false, false, (F, F, 0)),
+            (None, A, 2, false, false, (F, F, 0)),
+            (None, A, 2, true, false, (F, F, 0)),
+            (None, A, 3, true, false, (A, A, 1)),
+            (None, A, 3, true, false, (A, A, 0)),
+            (Some(A), G, 3, false, false, (G, G, 1)),
+            (None, A, 3, false, false, (A, A, 1)),
         ]
     } {
+        let mut r = mk_group_agent(
+            r_stale,
+            "writer-stale",
+            ReplicaRole::Follower,
+            term,
+            now_ms(),
+        );
+        (r.node_state, r.last_status.as_mut().unwrap().node_state) = (hb, hb);
         if let Some(st) = op {
             let audit = AuditInput {
                 timestamp_ms: now_ms(),
@@ -625,9 +641,13 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
                 group_update: None,
             })?;
         }
+        if bump {
+            g_term.term = AuthorityTerm(g_term.term.0 + 1);
+            c.propose_ok(Cmd::UpsertReplicaGroup {
+                record: Box::new(g_term.clone()),
+            })?;
+        }
         let before = c.admin.list_outbox_events(0, 128)?.len();
-        let mut r = mk_group_agent(r_stale, "writer-stale", ReplicaRole::Follower, 2, now_ms());
-        (r.node_state, r.last_status.as_mut().unwrap().node_state) = (hb, hb);
         let record = Box::new(r);
         c.propose_ok(if clear {
             Cmd::ClearAgentFence { record }
@@ -646,8 +666,19 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         assert_eq!(
             (got.node_state, st, tn, ev),
             (exp.0, exp.1, exp.0, exp.2),
-            "{op:?}->{hb:?}"
+            "{op:?}->{hb:?}@t{term}"
         );
+        if matches!((op, term, clear), (None, 2, true)) {
+            c.restart()?;
+            assert_eq!(
+                c.node()
+                    .store()
+                    .find_agent_by_replica_id(r_stale)?
+                    .unwrap()
+                    .node_state,
+                exp.0
+            );
+        }
     }
     audit_verified(&c.admin)?;
     c.shutdown()
