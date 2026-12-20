@@ -1069,6 +1069,45 @@ async fn rename_column_preserves_indexes_constraints_and_rejects_check_refs() {
     let users_cols = h.exec(&s, "SELECT * FROM users_ren").await;
     assert_eq!(col_names(&users_cols), vec!["id", "contact_email", "note"]);
     assert_eq!(users_cols.rows.len(), 2);
+
+    // 5. Finite float literals survive stored DEFAULT, CHECK, column rename, and table rename.
+    let direct = row_values(h.exec(&s, "SELECT 1.0 / 2").await);
+    assert_eq!(direct, vec![vec![RdbValue::Float8(0.5)]]);
+    h.exec(
+        &s,
+        "CREATE TABLE fp_def (id INT PRIMARY KEY, v DOUBLE PRECISION DEFAULT 1.0 / 2)",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO fp_def (id) VALUES (1)").await;
+    assert_eq!(
+        row_values(h.exec(&s, "SELECT v FROM fp_def WHERE id = 1").await),
+        direct
+    );
+    h.exec(
+        &s,
+        "CREATE TABLE fp_chk (id INT PRIMARY KEY, note INT, CHECK (id / 2.0 > 0), \
+         CHECK (fp_chk.id / 2.0 > 0))",
+    )
+    .await;
+    h.exec(&s, "INSERT INTO fp_chk (id) VALUES (1)").await;
+    h.assert_err_state(
+        &s,
+        "INSERT INTO fp_chk (id) VALUES (0)",
+        RdbErrorCode::CheckViolation,
+        "23514",
+    )
+    .await;
+    h.exec(&s, "ALTER TABLE fp_chk RENAME COLUMN note TO memo")
+        .await;
+    h.exec(&s, "ALTER TABLE fp_chk RENAME TO fp_chk_r").await;
+    h.exec(&s, "INSERT INTO fp_chk_r (id) VALUES (3)").await;
+    h.assert_err_state(
+        &s,
+        "INSERT INTO fp_chk_r (id) VALUES (0)",
+        RdbErrorCode::CheckViolation,
+        "23514",
+    )
+    .await;
 }
 
 #[tokio::test]

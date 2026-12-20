@@ -446,6 +446,19 @@ fn validates_create_index_direction_and_with_options() {
             "{sql}: {stmt:?}"
         );
     }
+    use crate::sql::token::{Token, tokenize};
+    for (raw, want) in [
+        ("1.0", Token::FloatLit(1.0)),
+        ("1e0", Token::FloatLit(1.0)),
+        ("1e20", Token::FloatLit(1e20)),
+        ("1.25", Token::FloatLit(1.25)),
+        ("1", Token::IntLit(1)),
+    ] {
+        let toks = tokenize(raw).unwrap();
+        assert_eq!(toks[0], want, "{raw}");
+        let round = tokenize(&toks[0].to_sql()).unwrap();
+        assert_eq!(round.as_slice(), &[want, Token::Eof], "{raw}");
+    }
     let d = tempfile::tempdir().unwrap();
     let g = volume::device::Group::create_image(d.path().join("q.img"), 32 << 20).unwrap();
     let st = std::sync::Arc::new(volume::Store::new(g, Default::default()).unwrap());

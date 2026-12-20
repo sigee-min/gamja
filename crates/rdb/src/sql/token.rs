@@ -60,12 +60,23 @@ impl Token {
         format!("\"{}\"", ident.replace('"', "\"\""))
     }
 
+    /// Format a finite float as a SQL literal that preserves its floating-point token type.
+    pub(crate) fn format_finite_float(f: f64) -> String {
+        let s = f.to_string();
+        if s.contains(['.', 'e', 'E']) {
+            s
+        } else {
+            format!("{s}.0")
+        }
+    }
+
     pub fn to_sql(&self) -> String {
         match self {
             Self::Ident(s) => s.clone(),
             Self::QuotedIdent(s) => Self::quote_ident(s),
             Self::StringLit(s) => format!("'{}'", s.replace('\'', "''")),
             Self::IntLit(n) => n.to_string(),
+            Self::FloatLit(f) if f.is_finite() => Self::format_finite_float(*f),
             Self::FloatLit(f) => f.to_string(),
             Self::Param(i) => format!("${i}"),
             Self::LParen => "(".into(),
