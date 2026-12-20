@@ -6,8 +6,8 @@ use super::{
     RdbEngine,
     projection::PlainProjection,
     query::{
-        RelationSchema, ResolvedRelation, columns_schema, relation_schema, restore_cte_entries,
-        validate_cte_names, validate_locking_stmt,
+        RelationSchema, ResolvedRelation, bind_select, columns_schema, relation_schema,
+        restore_cte_entries, validate_cte_names, validate_locking_stmt,
     },
     table_eval_columns,
     transaction::StatementSession,
@@ -141,8 +141,15 @@ impl RdbEngine {
             if let Some(pred) = &stmt.selection {
                 bind_expr_columns(pred, &mut ColumnIndex::new(&cols))?;
             }
-            PlainProjection::new(&stmt.projection, &cols, &types, session.param_oids())
-                .map(|p| p.columns)
+            bind_select(
+                stmt,
+                &cols,
+                &types,
+                session.param_oids(),
+                None,
+                !stmt.order_by.is_empty(),
+            )
+            .map(|b| b.projection.columns)
         })();
         restore_cte_entries(ctes, saved);
         res

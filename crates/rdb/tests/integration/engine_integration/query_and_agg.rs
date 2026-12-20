@@ -2732,20 +2732,29 @@ async fn ordinal_order_by_and_group_by_bind_expanded_projection() {
         assert_eq!(got, expected, "bound: {sql}");
         assert_eq!(got, eq, "bound equiv: {sql} vs {equiv_sql}");
     }
+    // Eager ORDER BY column binding rejects missing names before filtering or sort evaluation;
+    // valid expressions still defer evaluation until surviving groups are sorted.
     for sql in [
         "SELECT grp FROM t WHERE 1 = 0 ORDER BY missing_col",
         "SELECT grp FROM t GROUP BY grp HAVING 1 = 0 ORDER BY missing_col",
+        "SELECT grp FROM t GROUP BY grp ORDER BY 1/0, missing_col",
     ] {
-        assert!(h.exec(&s, sql).await.rows.is_empty(), "empty: {sql}");
+        assert_eq!(h.err(&s, sql).await.sqlstate(), "42703", "{sql}");
     }
-    assert_eq!(
-        h.err(
+    let valid_div = "SELECT grp FROM t GROUP BY grp ORDER BY 1/0, grp";
+    h.engine
+        .describe_statement(&s, valid_div, &[])
+        .await
+        .unwrap();
+    assert_eq!(h.err(&s, valid_div).await.sqlstate(), "22012");
+    assert!(
+        h.exec(
             &s,
-            "SELECT grp FROM t GROUP BY grp ORDER BY 1/0, missing_col"
+            "SELECT grp FROM t GROUP BY grp HAVING 1 = 0 ORDER BY 1/0, grp"
         )
         .await
-        .code,
-        RdbErrorCode::DivisionByZero
+        .rows
+        .is_empty()
     );
 }
 
