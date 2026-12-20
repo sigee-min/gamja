@@ -170,6 +170,63 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
     }
     h.engine.rollback_tx(&sx, tx).await.unwrap();
 
+    // 2c. Savepoint row-lock ownership: release, downgrade, RELEASE merge, repeated rollback.
+    let (sa, ta) = h.begin(&base, rc).await;
+    let (sb, tb) = h.begin(&base, rc).await;
+    h.exec(&sb, "SELECT id FROM b WHERE id = 10 FOR SHARE")
+        .await;
+    for q in "SELECT id FROM a WHERE id = 1 FOR UPDATE;SELECT id FROM accounts WHERE id = 2 FOR SHARE;SAVEPOINT s1;SELECT id FROM a WHERE id = 1 FOR SHARE;SELECT id FROM accounts WHERE id = 1 FOR UPDATE;SELECT id FROM b WHERE id = 10 FOR SHARE;SAVEPOINT s2;SELECT id FROM accounts WHERE id = 2 FOR UPDATE;SELECT id FROM a WHERE id = 2 FOR UPDATE".split(';') {
+        h.exec(&sa, q).await;
+    }
+    for (cmds, probes) in [
+        ("", "accounts:2:S!"),
+        (
+            "ROLLBACK TO SAVEPOINT s2",
+            "a:2:U accounts:2:S accounts:2:U! accounts:1:S!",
+        ),
+        (
+            "SELECT id FROM a WHERE id = 2 FOR UPDATE;RELEASE SAVEPOINT s2",
+            "a:2:U!",
+        ),
+        (
+            "ROLLBACK TO SAVEPOINT s1",
+            "accounts:1:U a:2:U a:1:S! accounts:2:S accounts:2:U! b:10:U!",
+        ),
+        (
+            "SELECT id FROM accounts WHERE id = 1 FOR UPDATE;ROLLBACK TO SAVEPOINT s1",
+            "accounts:1:U",
+        ),
+    ] {
+        for q in cmds.split(';').filter(|q| !q.is_empty()) {
+            h.exec(&sa, q).await;
+        }
+        for spec in probes.split(' ') {
+            let clash = spec.ends_with('!');
+            let mut parts = spec.trim_end_matches('!').split(':');
+            let (t, id, m) = (
+                parts.next().unwrap(),
+                parts.next().unwrap(),
+                if parts.next() == Some("U") {
+                    "UPDATE"
+                } else {
+                    "SHARE"
+                },
+            );
+            let q = format!("SELECT id FROM {t} WHERE id = {id} FOR {m}");
+            let (sc, tc) = h.begin(&base, rc).await;
+            if clash {
+                h.assert_err_state(&sc, &q, ser, "40001").await;
+            } else {
+                h.exec(&sc, &q).await;
+            }
+            h.engine.rollback_tx(&sc, tc).await.unwrap();
+        }
+    }
+    assert_eq!(h.engine.tx_manager().active_lock_count(), 3);
+    h.engine.rollback_tx(&sa, ta).await.unwrap();
+    h.engine.rollback_tx(&sb, tb).await.unwrap();
+    assert_eq!(h.engine.tx_manager().active_lock_count(), 0);
+
     // 3. SSI write-skew conflict -> 40001.
     let (sx1, ts1) = h.begin(&base, RdbIsolationLevel::Serializable).await;
     let (sx2, ts2) = h.begin(&base, RdbIsolationLevel::Serializable).await;

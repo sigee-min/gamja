@@ -2,9 +2,10 @@
 
 pub(super) use super::conflicts::{
     downgrade_unique_reservations_to_shared, release_locks_inner, release_unique_reservations_keys,
+    restore_row_locks,
 };
 use super::{
-    ReservationMode, RowLockMode, TxManagerInner, TxState, UniqueConflictPolicy,
+    ReservationMode, RowLockMode, RowLockUndo, TxManagerInner, TxState, UniqueConflictPolicy,
     UniqueReservationKey,
     conflicts::{apply_reservation_entry, has_reservation_conflict},
 };
@@ -88,27 +89,51 @@ pub(super) fn acquire_row_lock(
 ) -> RdbResult<()> {
     let mut guard = inner.lock();
     guard.active_tx_mut(tx_id, now)?;
-    let entry = guard.locks.entry(key.to_vec()).or_default();
-    if let Some(holder) = entry.exclusive
-        && holder != tx_id
-    {
-        return Err(RdbError::serialization_failure(match mode {
-            RowLockMode::Share => "could not serialize access due to concurrent FOR UPDATE lock",
-            RowLockMode::Update => "could not serialize access due to concurrent update lock",
-        }));
-    }
-    match mode {
-        RowLockMode::Share => {
-            entry.shared.insert(tx_id);
+    let inner = &mut *guard;
+    let undo = {
+        let entry = inner.locks.entry(key.to_vec()).or_default();
+        if let Some(holder) = entry.exclusive
+            && holder != tx_id
+        {
+            return Err(RdbError::serialization_failure(match mode {
+                RowLockMode::Share => {
+                    "could not serialize access due to concurrent FOR UPDATE lock"
+                }
+                RowLockMode::Update => "could not serialize access due to concurrent update lock",
+            }));
         }
-        RowLockMode::Update => {
-            if entry.shared.iter().any(|&h| h != tx_id) {
-                return Err(RdbError::serialization_failure(
-                    "could not serialize access due to concurrent FOR SHARE lock",
-                ));
+        match mode {
+            RowLockMode::Share => {
+                if entry.exclusive == Some(tx_id) || !entry.shared.insert(tx_id) {
+                    None
+                } else {
+                    Some(RowLockUndo::Release)
+                }
             }
-            entry.exclusive = Some(tx_id);
+            RowLockMode::Update => {
+                if entry.shared.iter().any(|&h| h != tx_id) {
+                    return Err(RdbError::serialization_failure(
+                        "could not serialize access due to concurrent FOR SHARE lock",
+                    ));
+                }
+                if entry.exclusive == Some(tx_id) {
+                    None
+                } else {
+                    let had_shared = entry.shared.remove(&tx_id);
+                    entry.exclusive = Some(tx_id);
+                    Some(if had_shared {
+                        RowLockUndo::DowngradeToShare
+                    } else {
+                        RowLockUndo::Release
+                    })
+                }
+            }
         }
+    };
+    if let Some(undo) = undo
+        && let Some(tx) = inner.active.get_mut(&tx_id)
+    {
+        tx.row_lock_changes.push((key.to_vec(), undo));
     }
     Ok(())
 }

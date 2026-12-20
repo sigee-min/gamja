@@ -22,6 +22,7 @@ pub use tx_state::{
     BeginTxParams, ReservationMode, RowLockMode, StagedVectorOp, StatementCheckpoint, TxState,
     UniqueConflictPolicy, UniqueReservationKey,
 };
+use tx_state::{RollbackUndo, RowLockUndo};
 
 use crate::vector_idx::VectorIndexRegistry;
 use contracts::{

@@ -1,7 +1,7 @@
 //! SI write-write and SSI rw-antidependency conflict validation for committed MVCC history.
 
 use super::{
-    ReservationMode, TxState, UniqueReservationKey,
+    ReservationMode, RowLockUndo, TxState, UniqueReservationKey,
     outbox::{encode_outbox_key, encode_outbox_record},
 };
 use crate::storage::branch_io::{
@@ -148,6 +148,37 @@ pub(super) fn downgrade_unique_reservations_to_shared<'a>(
         {
             entry.exclusive = None;
             entry.shared.insert(tx_id);
+        }
+    }
+}
+
+pub(super) fn restore_row_locks(
+    locks: &mut BTreeMap<Vec<u8>, LockEntry>,
+    tx_id: RdbTxId,
+    undos: Vec<(Vec<u8>, RowLockUndo)>,
+) {
+    for (key, undo) in undos.into_iter().rev() {
+        let should_remove = if let Some(entry) = locks.get_mut(&key) {
+            match undo {
+                RowLockUndo::Release => {
+                    if entry.exclusive == Some(tx_id) {
+                        entry.exclusive = None;
+                    }
+                    entry.shared.remove(&tx_id);
+                }
+                RowLockUndo::DowngradeToShare => {
+                    if entry.exclusive == Some(tx_id) {
+                        entry.exclusive = None;
+                        entry.shared.insert(tx_id);
+                    }
+                }
+            }
+            entry.exclusive.is_none() && entry.shared.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            locks.remove(&key);
         }
     }
 }
