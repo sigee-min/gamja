@@ -148,9 +148,7 @@ impl<'a> CappedProjection<'a> {
 
 pub(crate) fn expr_is_side_effect_free(expr: &Expr) -> bool {
     if let Expr::Function { schema, name, .. } = expr
-        && (schema
-            .as_deref()
-            .is_some_and(|s| !s.eq_ignore_ascii_case("pg_catalog"))
+        && (schema.as_deref().is_some_and(|s| s != "pg_catalog")
             || name.eq_ignore_ascii_case("nextval")
             || name.eq_ignore_ascii_case("setval"))
     {
