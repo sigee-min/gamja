@@ -4,6 +4,7 @@
 use super::codec::{
     DEFAULT_PG_FRAME_READ_TIMEOUT, FrontendMessage, PG_FRAME_IDLE_RETAIN_BYTES,
     clamp_max_pg_frame_bytes, parse_frontend_message, parse_frontend_message_with_budget,
+    parse_owned_cstr,
 };
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 use gateway_kit::http::{BodyBudgetGuard, BodyByteBudget};
@@ -252,23 +253,17 @@ fn sync_frame_lease(lease: &mut BodyBudgetGuard, actual_bytes: usize) -> RdbResu
     Ok(())
 }
 
-fn parse_owned_single_payload(tag: u8, mut buf: Vec<u8>) -> RdbResult<FrontendMessage> {
+fn parse_owned_single_payload(tag: u8, buf: Vec<u8>) -> RdbResult<FrontendMessage> {
     match tag {
         b'p' => Ok(FrontendMessage::Password(buf)),
         b'd' => Ok(FrontendMessage::CopyData(buf)),
         b'Q' | b'f' => {
-            let nul = buf
-                .iter()
-                .position(|&b| b == 0)
-                .ok_or_else(|| RdbError::syntax("unterminated C-string in PG message"))?;
-            buf.truncate(nul);
-            let s = String::from_utf8(buf)
-                .map_err(|_| RdbError::invalid_text_rep("invalid UTF-8 in PG message"))?;
-            if tag == b'Q' {
-                Ok(FrontendMessage::Query(s))
+            let s = parse_owned_cstr(buf)?;
+            Ok(if tag == b'Q' {
+                FrontendMessage::Query(s)
             } else {
-                Ok(FrontendMessage::CopyFail(s))
-            }
+                FrontendMessage::CopyFail(s)
+            })
         }
         other => Err(RdbError::feature_not_supported(format!(
             "unsupported PostgreSQL frontend message tag 0x{other:02x}"
