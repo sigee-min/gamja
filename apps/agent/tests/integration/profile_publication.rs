@@ -416,7 +416,10 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
     drop((obj, router, workers, owner, fabric));
     reg.replace(&[hot.clone(), cold.clone()], &[bind(&cold, 2)])?;
 
-    let fab2 = Arc::new(SlabFabric::new(cfg, bt as Arc<dyn ShardTransport>)?);
+    let fab2 = Arc::new(SlabFabric::new(
+        cfg.clone(),
+        bt.clone() as Arc<dyn ShardTransport>,
+    )?);
     let (_owner2, _workers2, _router2, obj2) = open(Arc::clone(&fab2))?;
     assert_eq!(obj2.lookup_publication(&req)?.as_ref(), Some(&orig));
     assert!(matches!(
@@ -473,11 +476,69 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
         condition: ObjectCondition::Missing,
         application_metadata: Vec::new(),
     };
-    let x_info = obj2.put_composed_once(&x_req, obj2.domain_id(), &[cloned.clone(), cloned])?;
+    let x_info =
+        obj2.put_composed_once(&x_req, obj2.domain_id(), &[cloned.clone(), cloned.clone()])?;
     let mut expected_x = ordinary.clone();
     expected_x.extend_from_slice(&ordinary);
     let x_sum = model::hex::encode(&ChunkId::from_bytes(&expected_x).0);
     assert_layout(&fab2, &x_info, &cold, true, Some(&x_sum))?;
     assert_eq!(obj2.lookup_publication(&x_req)?.as_ref(), Some(&x_info));
+    assert_eq!(
+        obj2.put_composed_once(&x_req, [0; 16], &[cloned.clone(), cloned.clone()])?,
+        x_info.clone().replayed()
+    );
+    // Reject zero/unrelated domains before native reuse or streamed relocation.
+    let mut unrelated = obj2.domain_id();
+    unrelated[0] ^= 1;
+    let snap = || {
+        (
+            fab2.cas_index().total_bytes(),
+            fab2.cas_index().live_bytes(),
+            fab2.meta_wal_used_bytes(),
+        )
+    };
+    let before = snap();
+    let src = std::slice::from_ref(&cloned);
+    let mut i = 0;
+    for dom in [[0; 16], unrelated] {
+        for meta in [cloned.application_metadata.as_slice(), &[]] {
+            let (k_cl, k_co, k_pc) = (
+                format!("bd-{i}-cl"),
+                format!("bd-{i}-co"),
+                format!("bd-{i}-pc"),
+            );
+            i += 1;
+            let mut bad_req = x_req.clone();
+            bad_req.key = k_pc.clone();
+            bad_req.request_id = ChunkId::from_bytes(k_pc.as_bytes());
+            bad_req.application_metadata = meta.to_vec();
+            for res in [
+                obj2.clone_object(dom, &cloned, &k_cl, ObjectCondition::Missing, meta),
+                obj2.compose_objects(dom, src, &k_co, ObjectCondition::Missing, meta),
+                obj2.put_composed_once(&bad_req, dom, src),
+            ] {
+                assert!(matches!(res, Err(Error::InvalidArgument(_))));
+            }
+            for k in [&k_cl, &k_co, &k_pc] {
+                assert!(matches!(obj2.head_object(ds, k), Err(Error::NotFound)));
+            }
+            assert_eq!(obj2.lookup_publication(&bad_req)?, None);
+            assert_eq!(snap(), before);
+        }
+    }
+    drop((obj2, _router2, _workers2, _owner2, fab2));
+    let fab3 = Arc::new(SlabFabric::new(cfg, bt as Arc<dyn ShardTransport>)?);
+    let (_owner3, _workers3, _router3, obj3) = open(Arc::clone(&fab3))?;
+    assert_layout(
+        &fab3,
+        &obj3.head_object(ds, "xcold.bin")?,
+        &cold,
+        true,
+        Some(&x_sum),
+    )?;
+    assert_eq!(
+        obj3.put_composed_once(&x_req, obj3.domain_id(), &[cloned.clone(), cloned])?,
+        x_info.replayed()
+    );
     Ok(())
 }
