@@ -17,8 +17,12 @@ pub enum RdbErrorCode {
     CheckViolation,
     /// `42P01` — undefined_table
     UndefinedTable,
+    /// `42P03` — duplicate_cursor
+    DuplicateCursor,
     /// `42P04` — duplicate_database
     DuplicateDatabase,
+    /// `42P05` — duplicate_prepared_statement
+    DuplicatePreparedStatement,
     /// `42P06` — duplicate_schema
     DuplicateSchema,
     /// `42P07` — duplicate_table
@@ -96,7 +100,9 @@ impl RdbErrorCode {
             Self::ForeignKeyViolation => "23503",
             Self::CheckViolation => "23514",
             Self::UndefinedTable => "42P01",
+            Self::DuplicateCursor => "42P03",
             Self::DuplicateDatabase => "42P04",
+            Self::DuplicatePreparedStatement => "42P05",
             Self::DuplicateSchema => "42P06",
             Self::DuplicateTable => "42P07",
             Self::UndefinedColumn => "42703",
@@ -141,7 +147,9 @@ impl RdbErrorCode {
             "23503" => Some(Self::ForeignKeyViolation),
             "23514" => Some(Self::CheckViolation),
             "42P01" => Some(Self::UndefinedTable),
+            "42P03" => Some(Self::DuplicateCursor),
             "42P04" => Some(Self::DuplicateDatabase),
+            "42P05" => Some(Self::DuplicatePreparedStatement),
             "42P06" => Some(Self::DuplicateSchema),
             "42P07" => Some(Self::DuplicateTable),
             "42703" => Some(Self::UndefinedColumn),

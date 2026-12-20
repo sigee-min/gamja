@@ -487,7 +487,14 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             let mut tags = Vec::new();
             loop {
                 let (t, b) = prod.read_frame().await;
-                tags.push((t, (t == b'E').then(|| parse_error_fields(&b).0)));
+                tags.push((
+                    t,
+                    match t {
+                        b'E' => Some(parse_error_fields(&b).0),
+                        b'D' => b.get(6..).map(|v| String::from_utf8_lossy(v).into_owned()),
+                        _ => None,
+                    },
+                ));
                 if t == b'Z' {
                     break (tags, b);
                 }
@@ -513,8 +520,38 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         for d in [&b"Pcp\0"[..], b"Scs\0"] {
             assert_eq!(round(&[(b'D', d)]).await.0[0].1.as_deref(), Some("42704"));
         }
+        // Duplicate live names fail with 42P05/42P03 without replacing state (#3644).
+        let (p1, p2) = (&b"ds\0SELECT 1\0\0\0"[..], &b"ds\0SELECT 2\0\0\0"[..]);
+        let (t, z) = round(&[(b'P', p1), (b'P', p2), (b'B', b"dp\0ds\0\0\0\0\0\0\0")]).await;
+        assert_eq!(
+            t,
+            [(b'1', None), (b'E', Some("42P05".into())), (b'Z', None)]
+        );
+        assert_eq!(z, [b'I']);
+        let (t, _) = round(&[(b'B', b"dp\0ds\0\0\0\0\0\0\0"), (b'E', b"dp\0\0\0\0\0")]).await;
+        assert!(t.iter().any(|x| x == &(b'D', Some("1".into()))) && t.iter().all(|x| x.0 != b'E'));
+        let (pa, b1, b2) = (
+            &b"da\0SELECT $1\0\0\0"[..],
+            &b"dp2\0da\0\0\0\0\x01\0\0\0\x011\0\0"[..],
+            &b"dp2\0da\0\0\0\0\x01\0\0\0\x012\0\0"[..],
+        );
+        assert_eq!(round(&[(b'P', pa)]).await.0, [(b'1', None), (b'Z', None)]);
+        let (t, z) = round(&[(b'B', b1), (b'B', b2), (b'E', b"dp2\0\0\0\0\0")]).await;
+        assert_eq!(
+            t,
+            [(b'2', None), (b'E', Some("42P03".into())), (b'Z', None)]
+        );
+        assert_eq!(z, [b'I']);
+        let (t, _) = round(&[(b'E', b"dp2\0\0\0\0\0")]).await;
+        assert!(t.iter().any(|x| x == &(b'D', Some("1".into()))) && t.iter().all(|x| x.0 != b'E'));
+        let (t, _) = round(&[(b'C', b"Pdp2\0"), (b'C', b"Sds\0"), (b'C', b"Sda\0")]).await;
+        assert!(t.iter().filter(|x| x.0 == b'3').count() == 3 && t.iter().all(|x| x.0 != b'E'));
         // Invalid Close preserves buffered portal bytes; valid Close P releases them.
-        use contracts::rdb::{RdbCommandTag::Select, RdbQueryResult, RdbRow, RdbValue::Null};
+        use contracts::rdb::{
+            RdbCommandTag::Select,
+            RdbQueryResult, RdbRow,
+            RdbValue::{Null, Text},
+        };
         let mut st = gamja_gateway::rdb::pgwire::extended::ExtendedState::with_limits(2, 2, 32);
         let row = RdbQueryResult {
             rows: vec![RdbRow { values: vec![Null] }],
@@ -529,7 +566,54 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         let e = st.set_portal_buffered("p2", row.clone()).unwrap_err();
         assert_eq!(e.sqlstate(), "53200");
         st.close(b'P', "p1").unwrap();
-        st.set_portal_buffered("p2", row).unwrap();
+        st.set_portal_buffered("p2", row.clone()).unwrap();
+        // Duplicate live names fail at capacity; preserve state, charge, namespaces & reuse (#3644).
+        st.parse("p2".into(), "SELECT $1".into(), vec![25]).unwrap();
+        let e = st.parse("s".into(), "SELECT 2".into(), vec![]).unwrap_err();
+        assert_eq!(e.sqlstate(), "42P05");
+        assert_eq!(st.get_stmt("s").unwrap().sql, "SELECT 1");
+        let mut p = st.take_portal("p2").unwrap();
+        (p.params, p.cursor) = (vec![Text("a".into())], 7);
+        st.put_portal("p2".into(), p).unwrap();
+        let raw_x = [Some(b"x".to_vec())];
+        st.bind("s".into(), "p2", &[], &raw_x, vec![]).unwrap();
+        let raw_b = [Some(b"b".to_vec())];
+        let e = st.bind("p2".into(), "p2", &[], &raw_b, vec![]).unwrap_err();
+        assert_eq!(e.sqlstate(), "42P03");
+        let p = st.get_portal("p2").unwrap();
+        assert_eq!(
+            (p.sql.as_str(), p.cursor, p.buffered_bytes),
+            ("SELECT 1", 7, 32)
+        );
+        assert_eq!(p.params, [Text("a".into())]);
+        assert_eq!(
+            st.set_portal_buffered("s", row.clone())
+                .unwrap_err()
+                .sqlstate(),
+            "53200"
+        );
+        st.close(b'P', "p2").unwrap();
+        st.set_portal_buffered("s", row.clone()).unwrap();
+        st.close(b'P', "p2").unwrap();
+        st.bind("p2".into(), "s", &[], &[], vec![]).unwrap();
+        assert_eq!(
+            st.set_portal_buffered("p2", row).unwrap_err().sqlstate(),
+            "53200"
+        );
+        for (k, n) in [(b'S', "s"), (b'S', "p2"), (b'P', "p2")] {
+            st.close(k, n).unwrap();
+        }
+        st.parse("s".into(), "SELECT 9".into(), vec![]).unwrap();
+        assert_eq!(st.get_stmt("s").unwrap().sql, "SELECT 9");
+        for q in ["SELECT 1", "SELECT $1"] {
+            st.parse("".into(), q.into(), vec![]).unwrap();
+        }
+        assert_eq!(st.get_stmt("").unwrap().sql, "SELECT $1");
+        for v in [b"1", b"2"] {
+            let ps = [Some(v.to_vec())];
+            st.bind("".into(), "", &[], &ps, vec![]).unwrap();
+        }
+        assert_eq!(st.get_portal("").unwrap().params, [Text("2".into())]);
     }
 
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
@@ -703,7 +787,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         let ds = format!("ds\0SELECT aws_sqs.send_message('{dq}','d')\0\0\0");
         let (p, dp, s, d) = (ds.as_bytes(), b"dp\0ds\0\0\0\0\0\0\0", b"Sds\0", b"Pdp\0");
         let (t1, s1, _, _) = xf(&mut prod, &[(b'P', p), (b'D', s), (b'D', s)]).await;
-        let (t2, s2, _, _) = xf(&mut prod, &[(b'B', dp), (b'D', d), (b'D', d)]).await;
+        let (t2, s2, _, _) = xf(&mut prod, &[(b'B', dp), (b'D', d), (b'D', d), (b'C', d)]).await;
         assert!(!t1.contains(&b'E') && !t2.contains(&b'E') && s1.len() == 2 && s2.len() == 2);
         let want_sm = &[("send_message".into(), 25, 0)];
         assert!(s1.iter().chain(&s2).all(|c| c == want_sm));
@@ -771,7 +855,12 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             let (ta, sa, _, pd) = xf(&mut prod, &[(b'P', &ps), (b'D', b"Sm\0")]).await;
             let (tb, sb, ds, _) = xf(
                 &mut prod,
-                &[(b'B', bs), (b'D', b"Pm\0"), (b'E', b"m\0\0\0\0\0")],
+                &[
+                    (b'B', bs),
+                    (b'D', b"Pm\0"),
+                    (b'E', b"m\0\0\0\0\0"),
+                    (b'C', b"Sm\0"),
+                ],
             )
             .await;
             let sw: Vec<_> = w.iter().map(|&(n, o, _)| (n.into(), o, 0)).collect();
@@ -1968,15 +2057,15 @@ async fn copy_wire<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if !ext {
             c.write_frame(b'Q', &[sql.as_bytes(), b"\0"].concat()).await;
         } else {
-            c.write_frame(b'P', &[b"s\0", sql.as_bytes(), b"\0\0\0"].concat())
+            c.write_frame(b'P', &[b"\0", sql.as_bytes(), b"\0\0\0"].concat())
                 .await;
-            c.write_frame(b'B', b"p\0s\0\0\0\0\0\0\0").await;
-            c.write_frame(b'D', b"Pp\0").await;
-            c.write_frame(b'E', b"p\0\0\0\0\0").await;
+            c.write_frame(b'B', b"\0\0\0\0\0\0\0\0").await;
+            c.write_frame(b'D', b"P\0").await;
+            c.write_frame(b'E', b"\0\0\0\0\0").await;
             if copy_in.is_some() {
                 c.write_frame(b'H', &[]).await;
             } else {
-                c.write_frame(b'C', b"Ss\0").await;
+                c.write_frame(b'C', b"S\0").await;
                 c.write_frame(b'S', &[]).await;
             }
         }
@@ -1988,7 +2077,7 @@ async fn copy_wire<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     c.write_frame(b'd', data).await;
                     c.write_frame(b'c', &[]).await;
                     if ext {
-                        c.write_frame(b'C', b"Ss\0").await;
+                        c.write_frame(b'C', b"S\0").await;
                         c.write_frame(b'S', &[]).await;
                     }
                 }
