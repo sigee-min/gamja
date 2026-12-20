@@ -50,8 +50,8 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
             ))
         }
         RdbColumnType::Int8 => Ok(RdbValue::Int8(to_i64(val)?)),
-        RdbColumnType::Float4 => Ok(RdbValue::Float4(to_f64(val)? as f32)),
-        RdbColumnType::Float8 => Ok(RdbValue::Float8(to_f64(val)?)),
+        RdbColumnType::Float4 => cast_float(val, true),
+        RdbColumnType::Float8 => cast_float(val, false),
         RdbColumnType::Numeric => {
             if !is_num(val) && !matches!(val, RdbValue::Text(_)) {
                 return Err(RdbError::datatype_mismatch("cannot cast value to numeric"));
@@ -151,6 +151,72 @@ fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
             format!("{ty} out of range"),
         )
     })
+}
+
+fn cast_float(val: &RdbValue, f32_target: bool) -> RdbResult<RdbValue> {
+    let ty = if f32_target {
+        "real"
+    } else {
+        "double precision"
+    };
+    let check = |src_finite_nonzero: bool, out_finite: bool, out_zero: bool| {
+        if src_finite_nonzero && (!out_finite || out_zero) {
+            let kind = if out_finite { "underflow" } else { "overflow" };
+            Err(RdbError::new(
+                RdbErrorCode::NumericValueOutOfRange,
+                format!("{ty} out of range: {kind}"),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let int_val = match val {
+        RdbValue::Int2(v) => Some(i64::from(*v)),
+        RdbValue::Int4(v) => Some(i64::from(*v)),
+        RdbValue::Int8(v) => Some(*v),
+        _ => None,
+    };
+    if let Some(v) = int_val {
+        return Ok(if f32_target {
+            RdbValue::Float4(v as f32)
+        } else {
+            RdbValue::Float8(v as f64)
+        });
+    }
+    match val {
+        RdbValue::Float4(v) => Ok(if f32_target {
+            RdbValue::Float4(*v)
+        } else {
+            RdbValue::Float8(*v as f64)
+        }),
+        RdbValue::Float8(v) if !f32_target => Ok(RdbValue::Float8(*v)),
+        RdbValue::Float8(v) => {
+            let out = *v as f32;
+            check(v.is_finite() && *v != 0.0, out.is_finite(), out == 0.0)?;
+            Ok(RdbValue::Float4(out))
+        }
+        RdbValue::Numeric(s) | RdbValue::Text(s) => {
+            let t = s.trim();
+            // After `parse` succeeds, `inf`/`infinity`/`nan` and zero literals have no digit `1..=9` before `e`/`E`.
+            let nonzero = t
+                .split(['e', 'E'])
+                .next()
+                .is_some_and(|m| m.bytes().any(|b| matches!(b, b'1'..=b'9')));
+            let bad = || {
+                RdbError::invalid_text_rep(format!("invalid input syntax for type {ty}: \"{s}\""))
+            };
+            if f32_target {
+                let out = t.parse::<f32>().map_err(|_| bad())?;
+                check(nonzero, out.is_finite(), out == 0.0)?;
+                Ok(RdbValue::Float4(out))
+            } else {
+                let out = t.parse::<f64>().map_err(|_| bad())?;
+                check(nonzero, out.is_finite(), out == 0.0)?;
+                Ok(RdbValue::Float8(out))
+            }
+        }
+        _ => Err(RdbError::datatype_mismatch("expected numeric value")),
+    }
 }
 
 pub fn to_i64(val: &RdbValue) -> RdbResult<i64> {
