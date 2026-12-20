@@ -5,6 +5,7 @@ use super::jsonb::validate_jsonb;
 pub use contracts::rdb::parse_vector_text;
 use contracts::rdb::{RdbColumnType, RdbError, RdbResult, RdbValue};
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 /// Cast or coerce `val` to `target` column type with PostgreSQL-compatible error codes (`22P02`).
 pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue> {
@@ -223,6 +224,70 @@ fn cmp_decimal(
         .unwrap_or(Ordering::Equal)
     });
     if an { mag.reverse() } else { mag }
+}
+
+/// Hash `val` with exact SQL decimal normalization for `Numeric` (and nested `Array`s),
+/// leaving non-`Numeric` variants identical to [`RdbValue`]'s derived key hashing.
+pub(crate) fn hash_sql_key<H: Hasher>(val: &RdbValue, state: &mut H) {
+    match val {
+        RdbValue::Numeric(s) => {
+            std::mem::discriminant(val).hash(state);
+            let Some((neg, _, exp, digs)) = parse_decimal(s) else {
+                1u8.hash(state);
+                s.hash(state);
+                return;
+            };
+            0u8.hash(state);
+            let Some(e) = exp else {
+                0u8.hash(state);
+                return;
+            };
+            if neg { 1u8 } else { 2u8 }.hash(state);
+            e.hash(state);
+            let mut pending_zeros = 0usize;
+            for d in digs {
+                if d == b'0' {
+                    pending_zeros += 1;
+                } else {
+                    if pending_zeros != 0 {
+                        0u8.hash(state);
+                        pending_zeros.hash(state);
+                        pending_zeros = 0;
+                    }
+                    d.hash(state);
+                }
+            }
+            0xFFu8.hash(state);
+        }
+        RdbValue::Array(elems) => {
+            std::mem::discriminant(val).hash(state);
+            elems.len().hash(state);
+            for elem in elems {
+                hash_sql_key(elem, state);
+            }
+        }
+        other => other.hash(state),
+    }
+}
+
+/// Key equality matching [`hash_sql_key`], comparing finite `Numeric` values with exact
+/// decimal semantics and preserving existing equality for non-`Numeric` variants.
+pub(crate) fn sql_key_eq(a: &RdbValue, b: &RdbValue) -> bool {
+    match (a, b) {
+        (RdbValue::Numeric(sa), RdbValue::Numeric(sb)) => {
+            sa == sb
+                || match (parse_decimal(sa), parse_decimal(sb)) {
+                    (Some((an, _, ae, ad)), Some((bn, _, be, bd))) => {
+                        cmp_decimal((an, ae, ad), (bn, be, bd)) == Ordering::Equal
+                    }
+                    _ => false,
+                }
+        }
+        (RdbValue::Array(xa), RdbValue::Array(xb)) => {
+            xa.len() == xb.len() && xa.iter().zip(xb).all(|(x, y)| sql_key_eq(x, y))
+        }
+        _ => a == b,
+    }
 }
 
 fn compare_exact_numeric(a: &RdbValue, b: &RdbValue) -> Option<Ordering> {

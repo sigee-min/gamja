@@ -778,6 +778,56 @@ mod query_and_agg {
             assert_eq!(h.rows(&s, sql).await, expected, "grouped: {sql}");
         }
 
+        // Exact NUMERIC equality across SELECT DISTINCT, GROUP BY, aggregate DISTINCT, and composite keys.
+        let n = |v: &str| RdbValue::Numeric(v.into());
+        h.exec(&s, "CREATE TABLE num_keys (grp TEXT, raw TEXT)")
+            .await;
+        h.exec(&s, "INSERT INTO num_keys (grp, raw) VALUES ('a', '1.0'), ('a', '1.00'), ('a', '1.20e+3'), ('a', '1200'), ('a', '-0'), ('a', '0.00'), ('a', '9007199254740992'), ('a', '9007199254740993'), ('a', NULL), ('a', NULL), ('b', '1.00')").await;
+        let grp_a: Vec<_> = [
+            (n("-0"), 2),
+            (n("1.0"), 2),
+            (n("1.20e+3"), 2),
+            (n("9007199254740992"), 1),
+            (n("9007199254740993"), 1),
+            (Null, 2),
+        ]
+        .into_iter()
+        .map(|(k, c)| vec![k, I8(c)])
+        .collect();
+        let mut comp: Vec<_> = grp_a
+            .iter()
+            .map(|r| vec![t("a"), r[0].clone(), r[1].clone()])
+            .collect();
+        comp.push(vec![t("b"), n("1.00"), I8(1)]);
+        for (sql, expected) in [
+            (
+                "SELECT DISTINCT CAST(raw AS NUMERIC) AS k FROM num_keys WHERE grp = 'a' ORDER BY k",
+                grp_a.iter().map(|r| vec![r[0].clone()]).collect(),
+            ),
+            (
+                "SELECT CAST(raw AS NUMERIC) AS k, COUNT(*) FROM num_keys WHERE grp = 'a' GROUP BY CAST(raw AS NUMERIC) ORDER BY k",
+                grp_a,
+            ),
+            (
+                "SELECT COUNT(DISTINCT CAST(raw AS NUMERIC)) FROM num_keys WHERE grp = 'a'",
+                vec![vec![I8(5)]],
+            ),
+            (
+                "SELECT grp, CAST(raw AS NUMERIC) AS k, COUNT(*) FROM num_keys GROUP BY grp, CAST(raw AS NUMERIC) ORDER BY grp, k",
+                comp.clone(),
+            ),
+            (
+                "SELECT DISTINCT grp, CAST(raw AS NUMERIC) AS k FROM num_keys ORDER BY grp, k",
+                comp.into_iter().map(|r| r[..2].to_vec()).collect(),
+            ),
+            (
+                "SELECT COUNT(DISTINCT CAST(raw AS NUMERIC)) FROM num_keys",
+                vec![vec![I8(5)]],
+            ),
+        ] {
+            assert_eq!(h.rows(&s, sql).await, expected, "numeric: {sql}");
+        }
+
         // Nested aggregates stay rejected with the existing UndefinedFunction diagnostic.
         let e = h.err(&s, "SELECT SUM(COUNT(*)) FROM orders").await;
         assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
