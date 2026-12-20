@@ -185,6 +185,13 @@ struct UpdateTarget<'a, 'b, 'r> {
     lookup: &'b mut ColumnIndex<'a>,
     rhs_alias: &'a str,
     rhs_vals: &'r [RdbValue],
+    immediate_fks: Option<&'a [BoundForeignKey]>,
+}
+
+#[derive(Default)]
+struct PendingDmlFks {
+    inbound: PendingInboundFkChecks,
+    self_ref: constraints::PendingSelfFkChecks,
 }
 
 impl RdbEngine {
@@ -194,7 +201,7 @@ impl RdbEngine {
         dctx: &DmlTableCtx<'_>,
         target: UpdateTarget<'a, '_, '_>,
         old: ExistingRow<'_>,
-        pending_fks: &mut PendingInboundFkChecks,
+        pending_fks: &mut PendingDmlFks,
         params: &[RdbValue],
     ) -> RdbResult<Vec<RdbValue>> {
         let mut updated = old.vals.to_vec();
@@ -217,9 +224,19 @@ impl RdbEngine {
             )?;
             updated[cidx] = cast_value(&val, &dctx.tbl.columns[cidx].col_type)?;
         }
+        let old_key = old.key;
         self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
-        self.validate_row_constraints(session, dctx, &updated, params)?;
-        self.replace_row_in_tx(dctx, old, &updated, pending_fks)?;
+        self.validate_candidate_constraints(session, dctx, &updated, params)?;
+        match target.immediate_fks {
+            Some(fks) => self.validate_bound_fks(session, dctx, fks, &updated)?,
+            None => self.validate_foreign_keys(session, dctx, &updated)?,
+        }
+        let new_row_key = self.replace_row_in_tx(dctx, old, &updated, &mut pending_fks.inbound)?;
+        if pending_fks.self_ref.is_enabled() {
+            pending_fks
+                .self_ref
+                .replace_row(old_key, new_row_key, updated.clone());
+        }
         Ok(updated)
     }
 }
@@ -254,7 +271,7 @@ impl RdbEngine {
                 .transpose()?;
             let mut affected = 0u64;
             let mut rows: Vec<RdbRow> = Vec::new();
-            let mut pending_fks = PendingInboundFkChecks::default();
+            let mut pending_fks = PendingDmlFks::default();
             let mut record = |values: &[RdbValue]| -> RdbResult<()> {
                 affected += 1;
                 if let (Some(proj), Some(cols)) = (returning_proj.as_mut(), eval_cols.as_deref()) {
@@ -307,6 +324,9 @@ impl RdbEngine {
                         _ => Vec::new(),
                     };
 
+                    let (cross_table_fks, self_fks) =
+                        self.split_insert_foreign_keys(session, dctx)?;
+                    pending_fks.self_ref = self_fks;
                     let mut conflict_lookup = ColumnIndex::for_table(&dctx.tbl.columns);
                     for raw_row in &stmt.rows {
                         session.check_timeout()?;
@@ -369,6 +389,7 @@ impl RdbEngine {
                                         lookup: &mut conflict_lookup,
                                         rhs_alias: &dctx.tbl.name,
                                         rhs_vals: &values,
+                                        immediate_fks: Some(&cross_table_fks),
                                     },
                                     ExistingRow {
                                         key: &c.0,
@@ -381,8 +402,11 @@ impl RdbEngine {
                                 )?,
                             }
                         } else {
-                            self.validate_foreign_keys(session, dctx, &values)?;
+                            self.validate_bound_fks(session, dctx, &cross_table_fks, &values)?;
                             self.stage_insert(dctx, &row_key, &pk_bytes, &values)?;
+                            if pending_fks.self_ref.is_enabled() {
+                                pending_fks.self_ref.record_row(row_key, values.clone());
+                            }
                             values
                         };
                         record(&ret_vals)?;
@@ -452,6 +476,7 @@ impl RdbEngine {
                                 lookup: &mut update_lookup,
                                 rhs_alias: left_alias,
                                 rhs_vals: &[],
+                                immediate_fks: None,
                             },
                             ExistingRow {
                                 key: &row_key,
@@ -469,7 +494,7 @@ impl RdbEngine {
                                 old_pk,
                                 &raw_bytes,
                                 &old_vals,
-                                &mut pending_fks,
+                                &mut pending_fks.inbound,
                             )?;
                             old_vals
                         }
@@ -485,12 +510,13 @@ impl RdbEngine {
                 RdbCommandTag::Insert
             };
 
+            self.validate_pending_self_fks(session, dctx, &pending_fks.self_ref)?;
             self.validate_pending_inbound_fks(
                 session,
                 dctx.db,
                 dctx.root_db_id,
                 dctx.tx_id,
-                &pending_fks,
+                &pending_fks.inbound,
             )?;
 
             Ok(RdbQueryResult {
