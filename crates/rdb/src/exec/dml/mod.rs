@@ -22,8 +22,8 @@ use super::{
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
     expr::{
-        ColumnIndex, EvalContext, EvalRow, cast::cast_value, eval_expr, eval_expr_aliased,
-        undefined_column,
+        BindScope, ColumnIndex, EvalContext, EvalRow, bind_expr_in_scope, cast::cast_value,
+        eval_expr, eval_expr_aliased, undefined_column,
     },
     sql::{
         ast::{DeleteStmt, Expr, InsertStmt, OnConflictAction, UpdateStmt},
@@ -330,7 +330,19 @@ impl RdbEngine {
                         _ => Vec::new(),
                     };
 
-                    let mut conflict_lookup = ColumnIndex::for_table(&dctx.tbl.columns);
+                    let mut conflict_lookup = ColumnIndex::for_table_exact(&dctx.tbl.columns);
+                    if let Some(OnConflictAction::DoUpdate(assignments)) =
+                        stmt.on_conflict.as_ref().map(|oc| &oc.action)
+                    {
+                        let mut scope = BindScope::Aliased {
+                            index: &mut conflict_lookup,
+                            left_alias: &dctx.tbl.name,
+                            right_alias: Some("excluded"),
+                        };
+                        for (_, expr) in assignments {
+                            bind_expr_in_scope(expr, &mut scope)?;
+                        }
+                    }
                     for raw_row in &stmt.rows {
                         session.check_timeout()?;
                         if raw_row.len() != target_cols.len() {
@@ -427,6 +439,23 @@ impl RdbEngine {
                     )?,
                     None => Vec::new(),
                 };
+                let left_alias = alias.unwrap_or(&dctx.tbl.name);
+                let mut update_lookup = ColumnIndex::for_table_exact(&dctx.tbl.columns);
+                {
+                    let mut scope = BindScope::Aliased {
+                        index: &mut update_lookup,
+                        left_alias,
+                        right_alias: None,
+                    };
+                    if let Some(pred) = selection {
+                        bind_expr_in_scope(pred, &mut scope)?;
+                    }
+                    if let Some(assignments) = assignments {
+                        for (_, expr) in assignments {
+                            bind_expr_in_scope(expr, &mut scope)?;
+                        }
+                    }
+                }
                 let prefix = table_row_prefix(dctx.root_db_id, dctx.tbl.table_oid);
                 let plan = plan_table_access(&PlanRequest {
                     root_db_id: dctx.root_db_id,
@@ -464,8 +493,6 @@ impl RdbEngine {
                 )?;
                 self.stage_outbox_in_tx(dctx.tx_id, filter_outbox)?;
 
-                let mut update_lookup = ColumnIndex::for_table(&dctx.tbl.columns);
-                let left_alias = alias.unwrap_or(&dctx.tbl.name);
                 for (row_key, raw_bytes, old_vals) in scanned {
                     session.check_timeout()?;
                     let old_pk = &row_key[prefix.len()..];

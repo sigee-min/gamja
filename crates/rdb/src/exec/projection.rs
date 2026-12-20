@@ -3,7 +3,7 @@
 use crate::{
     catalog::TableMeta,
     exec::query,
-    expr::{ColumnIndex, EvalContext, EvalRow, eval_expr, undefined_column},
+    expr::{ColumnIndex, EvalContext, EvalRow, bind_expr_columns, eval_expr, undefined_column},
     sql::ast::{Expr, SelectItem},
 };
 use contracts::rdb::{
@@ -36,16 +36,6 @@ pub(super) enum ProjectionValue<'a> {
 pub(super) struct PlainProjection<'a> {
     pub(super) columns: Vec<RdbColumnMeta>,
     values: Vec<ProjectionValue<'a>>,
-}
-
-fn bind_expr_columns(expr: &Expr, lookup: &mut ColumnIndex<'_>) -> RdbResult<()> {
-    if let Expr::Column { table, name } = expr {
-        return lookup
-            .resolve(table.as_deref(), name)
-            .map(|_| ())
-            .ok_or_else(|| undefined_column(table.as_deref(), name));
-    }
-    expr.try_for_each_child(|child| bind_expr_columns(child, lookup))
 }
 
 impl<'a> PlainProjection<'a> {

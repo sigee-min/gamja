@@ -15,7 +15,7 @@ use crate::{
         },
         table_eval_columns,
     },
-    expr::{ColumnIndex, undefined_column},
+    expr::{ColumnIndex, bind_expr_columns},
     sql::ast::{Expr, SelectItem, TableRef},
 };
 use contracts::{
@@ -60,16 +60,18 @@ pub(super) struct TableScanOpts<'a> {
 pub(super) struct TableScanOutcome {
     pub(super) rel: MaterializedRelation,
     pub(super) filter_applied: bool,
+    pub(super) filter_bound: bool,
     pub(super) order_applied: bool,
     pub(super) offset_limit_applied: bool,
     pub(super) streamed_result: Option<RdbQueryResult>,
 }
 
 impl TableScanOutcome {
-    fn unpushed(rel: MaterializedRelation) -> Self {
+    fn unpushed(rel: MaterializedRelation, filter_bound: bool) -> Self {
         Self {
             rel,
             filter_applied: false,
+            filter_bound,
             order_applied: false,
             offset_limit_applied: false,
             streamed_result: None,
@@ -131,23 +133,33 @@ impl RdbEngine {
         let (tbl, indexes) = match resolved {
             ResolvedRelation::Cte => {
                 let cte = &sctx.ctes[&tref.name];
-                return Ok(TableScanOutcome::unpushed(MaterializedRelation {
-                    columns: cte
-                        .columns
-                        .iter()
-                        .map(|(_, c)| (Some(alias.to_owned()), c.clone()))
-                        .collect(),
-                    col_types: cte.col_types.clone(),
-                    row_locks: None,
-                    rows: cte.rows.clone(),
-                }));
+                let columns: Vec<_> = cte
+                    .columns
+                    .iter()
+                    .map(|(_, c)| (Some(alias.to_owned()), c.clone()))
+                    .collect();
+                if let Some(pred) = opts.inline_filter {
+                    bind_expr_columns(pred, &mut ColumnIndex::new(&columns))?;
+                }
+                return Ok(TableScanOutcome::unpushed(
+                    MaterializedRelation {
+                        columns,
+                        col_types: cte.col_types.clone(),
+                        row_locks: None,
+                        rows: cte.rows.clone(),
+                    },
+                    opts.inline_filter.is_some(),
+                ));
             }
             ResolvedRelation::Virtual(virt) => {
-                return Ok(TableScanOutcome::unpushed(MaterializedRelation::from_meta(
-                    alias,
-                    &virt.columns,
-                    virt.rows,
-                )));
+                let rel = MaterializedRelation::from_meta(alias, &virt.columns, virt.rows);
+                if let Some(pred) = opts.inline_filter {
+                    bind_expr_columns(pred, &mut ColumnIndex::new(&rel.columns))?;
+                }
+                return Ok(TableScanOutcome::unpushed(
+                    rel,
+                    opts.inline_filter.is_some(),
+                ));
             }
             ResolvedRelation::Table { tbl, indexes } => (tbl, indexes),
         };
@@ -248,21 +260,12 @@ impl RdbEngine {
                 rows,
             },
             filter_applied: opts.inline_filter.is_some(),
+            filter_bound: opts.inline_filter.is_some(),
             order_applied: pk_order_matched && pushdown_order_limit,
             offset_limit_applied: pushdown_order_limit,
             streamed_result,
         })
     }
-}
-
-fn bind_expr_columns(expr: &Expr, lookup: &mut ColumnIndex<'_>) -> RdbResult<()> {
-    if let Expr::Column { table, name } = expr {
-        return lookup
-            .resolve(table.as_deref(), name)
-            .map(|_| ())
-            .ok_or_else(|| undefined_column(table.as_deref(), name));
-    }
-    expr.try_for_each_child(|child| bind_expr_columns(child, lookup))
 }
 
 fn reject_relation_as_of(tref: &TableRef, kind: &str) -> RdbResult<()> {

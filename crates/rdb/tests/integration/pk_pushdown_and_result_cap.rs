@@ -864,7 +864,7 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             }
         }
     }
-    let e = &fix.engine;
+    let (e, sqs_before) = (&fix.engine, fix.sqs.messages().len());
     for q in [
         r#"CREATE TABLE q_t ("ID" INT PRIMARY KEY)"#,
         "INSERT INTO q_t VALUES (1)",
@@ -877,6 +877,14 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         (r#"SELECT "G".id FROM good_t AS "G" WHERE "G".id = 1"#, true),
         (r#"SELECT id FROM good_t WHERE "ID" = 999"#, false),
         (r#"SELECT id FROM good_t AS g WHERE "G".id = 999"#, false),
+        (
+            "SELECT a.id FROM good_t AS a LEFT JOIN good_t AS b ON a.id = B.ID",
+            true,
+        ),
+        (
+            r#"SELECT a.id FROM good_t AS a LEFT JOIN good_t AS b ON a.id = b."ID""#,
+            false,
+        ),
     ] {
         let ex = format!("EXPLAIN {sql}");
         let rows = e.execute_statement(&ro, &ex, &[]).await.unwrap().rows;
@@ -888,6 +896,71 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             "{sql}"
         );
     }
+    // #3560: bind quoted SQL expression names before CTEs, joins, residual WHERE, and conditional DML.
+    for sql in [
+        r#"WITH c AS (SELECT 1 AS id WHERE false) SELECT id FROM c WHERE "ID" = 1"#,
+        r#"WITH c AS (SELECT 1 AS id) SELECT id FROM c WHERE "ID" = 1"#,
+        r#"SELECT a.id FROM good_t AS a JOIN good_t AS b ON a.id = b.id WHERE a.id = 999 AND b."ID" = 1"#,
+        r#"WITH e AS (SELECT 1 AS id WHERE false) SELECT e.id FROM e JOIN good_t AS b ON e.id = b."ID""#,
+        r#"WITH e AS (SELECT 1 AS id WHERE false) SELECT e.id FROM e JOIN good_t AS b ON e.id = c.id JOIN good_t AS c ON b.id = c.id"#,
+        r#"WITH c AS (SELECT 2 AS id) SELECT c.id FROM c LEFT JOIN good_t AS b ON c.id = b.id AND b."ID" = 1"#,
+        r#"WITH c AS (SELECT 2 AS id) SELECT c.id FROM c LEFT JOIN good_t AS b ON c.id = b."ID""#,
+        r#"WITH c AS (SELECT 2 AS id) SELECT c.id FROM c LEFT JOIN good_t AS b ON aws_sqs.send_message('https://sqs.us-east-1.gamja.local/q', 'x') = 'staged' AND c.id = b."ID""#,
+        r#"SELECT oid FROM pg_class WHERE aws_sqs.send_message('https://sqs.us-east-1.gamja.local/q', 'x') = 'staged' AND "OID" = 1"#,
+    ] {
+        for (ctx, rc) in [(&ro, None), (&s, cap)] {
+            assert_eq!(
+                run(ctx, sql, rc).await.unwrap_err().code,
+                RdbErrorCode::UndefinedColumn,
+                "{sql}"
+            );
+        }
+    }
+    for sql in [
+        r#"DELETE FROM good_t WHERE id = 999 AND "ID" = 1"#,
+        r#"DELETE FROM good_t WHERE id = 999 AND aws_sqs.send_message('https://sqs.us-east-1.gamja.local/q', 'x') = 'staged' AND "ID" = 1"#,
+        r#"UPDATE good_t SET id = "ID" WHERE id = 999"#,
+        r#"UPDATE good_t SET id = "GOOD_T".id WHERE id = 999"#,
+        r#"UPDATE good_t SET id = excluded.id WHERE id = 999"#,
+        r#"INSERT INTO good_t VALUES (2) ON CONFLICT (id) DO UPDATE SET id = "EXCLUDED".id"#,
+        r#"INSERT INTO good_t VALUES (1) ON CONFLICT (id) DO UPDATE SET id = "EXCLUDED".id"#,
+        r#"INSERT INTO good_t VALUES (2) ON CONFLICT (id) DO UPDATE SET id = "ID""#,
+    ] {
+        assert_eq!(
+            run(&s, sql, None).await.unwrap_err().code,
+            RdbErrorCode::UndefinedColumn,
+            "{sql}"
+        );
+    }
+    for (sql, want) in [
+        (
+            "WITH c AS (SELECT 1 AS id) SELECT id FROM c WHERE ID = 1",
+            1,
+        ),
+        ("DELETE FROM good_t WHERE id = 999 AND ID = 1", 0),
+        ("UPDATE good_t SET ID = GOOD_T.ID WHERE id = 999", 0),
+        (
+            "INSERT INTO good_t VALUES (1) ON CONFLICT (id) DO UPDATE SET ID = EXCLUDED.ID",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            run(&s, sql, None).await.unwrap().rows_affected,
+            want,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        run(&ro, "SELECT id FROM good_t", None)
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r.values)
+            .collect::<Vec<_>>(),
+        vec![vec![RdbValue::Int4(1)]]
+    );
+    assert_eq!(fix.sqs.messages().len(), sqs_before);
     for (sql, want) in [
         (
             "SELECT g.*, 1 AS one FROM good_t AS g WHERE id = 999",

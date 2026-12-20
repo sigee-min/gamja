@@ -15,7 +15,8 @@ use super::{RdbEngine, transaction::StatementSession};
 use crate::{
     catalog::DatabaseMeta,
     expr::{
-        EvalContext, EvalRow, as_bool,
+        BindScope, ColumnIndex, EvalContext, EvalRow, as_bool, bind_expr_columns,
+        bind_expr_in_scope,
         cast::{cast_value, sql_key_eq},
         eval_expr,
     },
@@ -205,6 +206,7 @@ impl RdbEngine {
 
         // 1. Materialize FROM + JOINs using unified `RdbAccessPlan` pushdown & indexed joins.
         let mut filter_applied = false;
+        let mut filter_bound = false;
         let mut order_applied = false;
         let mut offset_limit_applied = false;
         let mut rel = if stmt.from.is_empty() {
@@ -236,6 +238,7 @@ impl RdbEngine {
             let outcome =
                 self.scan_table_ref(&sctx, base_ref, base_rel, &base_opts, outbox_collected)?;
             filter_applied = outcome.filter_applied;
+            filter_bound = outcome.filter_bound;
             order_applied = outcome.order_applied;
             offset_limit_applied = outcome.offset_limit_applied;
             if let Some(result) = outcome.streamed_result {
@@ -247,6 +250,41 @@ impl RdbEngine {
             for join in &stmt.joins {
                 session.check_timeout()?;
                 let rhs_rel = resolve(&join.table)?;
+                if let Some(pred) = join.on.as_ref() {
+                    let rhs_alias = join.table.alias.as_deref().unwrap_or(&join.table.name);
+                    let mut lhs_idx = ColumnIndex::new(&cur.columns);
+                    match &rhs_rel {
+                        ResolvedRelation::Table { tbl, .. } => {
+                            let mut rhs_idx = ColumnIndex::for_table_exact(&tbl.columns);
+                            let mut scope = BindScope::Pair {
+                                lhs: &mut lhs_idx,
+                                rhs: &mut rhs_idx,
+                                rhs_alias: Some(rhs_alias),
+                            };
+                            bind_expr_in_scope(pred, &mut scope)?;
+                        }
+                        ResolvedRelation::Cte => {
+                            let mut rhs_idx =
+                                ColumnIndex::new(&sctx.ctes[&join.table.name].columns);
+                            let mut scope = BindScope::Pair {
+                                lhs: &mut lhs_idx,
+                                rhs: &mut rhs_idx,
+                                rhs_alias: Some(rhs_alias),
+                            };
+                            bind_expr_in_scope(pred, &mut scope)?;
+                        }
+                        ResolvedRelation::Virtual(virt) => {
+                            let (cols, _) = columns_schema(rhs_alias, &virt.columns);
+                            let mut rhs_idx = ColumnIndex::new(&cols);
+                            let mut scope = BindScope::Pair {
+                                lhs: &mut lhs_idx,
+                                rhs: &mut rhs_idx,
+                                rhs_alias: None,
+                            };
+                            bind_expr_in_scope(pred, &mut scope)?;
+                        }
+                    }
+                }
                 if let Some(joined) =
                     self.try_indexed_join(&cur, join, &rhs_rel, &sctx, outbox_collected)?
                 {
@@ -270,6 +308,9 @@ impl RdbEngine {
 
         // 2. Apply residual WHERE filter when not already applied inline during streaming scan.
         if !filter_applied && let Some(pred) = &stmt.selection {
+            if !filter_bound {
+                bind_expr_columns(pred, &mut ColumnIndex::new(&rel.columns))?;
+            }
             let mut filtered_rows = Vec::with_capacity(rel.rows.len());
             let mut filtered_entries = rel
                 .row_locks

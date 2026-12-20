@@ -14,7 +14,7 @@ mod slots;
 use crate::sql::ast::{AggCall, BinaryOp, Expr};
 pub use binding::EvalRow;
 use binding::RowLookup;
-pub(crate) use binding::undefined_column;
+pub(crate) use binding::{BindScope, bind_expr_columns, bind_expr_in_scope, undefined_column};
 use cast::{cast_value, compare_values, like_match};
 use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue};
 pub(crate) use immutable::validate_immutable_expr;
