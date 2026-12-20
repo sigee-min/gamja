@@ -454,6 +454,8 @@ mod query_and_agg {
         let u9 = "UPDATE orders AS o SET amount=amount WHERE user_id=999 RETURNING";
         let i0 = "INSERT INTO users(email,dept,salary) VALUES('alice@x.io','eng',1) ON CONFLICT(email) DO NOTHING RETURNING id,email";
         let u1 = "UPDATE users SET meta=NULL WHERE email='carol@x.io' RETURNING id,meta";
+        let v8 = &[("v", 20)][..];
+        let us = "UPDATE users SET salary";
         for (sql, want) in [
             (format!("{u9} amount"), Ok((am, 0))),
             (format!("{d9} amount"), Ok((am, 0))),
@@ -463,17 +465,49 @@ mod query_and_agg {
             (format!("{d9} missing"), Err("42703")),
             (format!("{d9} bad.*"), Err("42P01")),
             (u1.into(), Ok((&[("id", 20), ("meta", 3802)][..], 1))),
+            (
+                format!("{us}=salary WHERE false RETURNING salary::bigint AS v"),
+                Ok((v8, 0)),
+            ),
+            (
+                format!("{us}=NULL WHERE email='carol@x.io' RETURNING salary::bigint AS v"),
+                Ok((v8, 1)),
+            ),
+            (
+                format!("{us}=salary WHERE email='bob@x.io' RETURNING salary::bigint AS v"),
+                Ok((v8, 1)),
+            ),
+            ("SELECT NULL::bigint AS v".into(), Ok((v8, 1))),
+            ("SELECT (NULL::int4)::bigint AS v".into(), Ok((v8, 1))),
+            ("SELECT (1::int4)::bigint AS v".into(), Ok((v8, 1))),
+            (
+                format!("{us}=1 WHERE email='bob@x.io' RETURNING missing::bigint AS v"),
+                Err("42703"),
+            ),
         ] {
             match (h.engine.execute_statement(&s, &sql, &[]).await, want) {
                 (Ok(r), Ok((c, n))) => {
                     let g: Vec<_> = r.columns.iter().map(|x| (&*x.name, x.type_oid)).collect();
                     assert_eq!(g, c, "{sql}");
+                    assert!(
+                        r.columns
+                            .iter()
+                            .all(|x| x.col_type.pg_type_oid() == x.type_oid),
+                        "{sql}"
+                    );
                     assert_eq!((r.rows.len(), r.rows_affected), (n, n as u64), "{sql}");
                 }
                 (Err(e), Err(st)) => assert_eq!(e.sqlstate(), st, "{sql}"),
                 (r, w) => panic!("{sql}: {r:?} != {w:?}"),
             }
         }
+        assert_eq!(
+            h.exec(&s, "SELECT salary FROM users WHERE email='bob@x.io'")
+                .await
+                .rows[0]
+                .values,
+            vec![I4(100)]
+        );
 
         // Explicit NULL (literal, bound parameter, expression) must not allocate a sequence value.
         for (tbl, col_def) in [
