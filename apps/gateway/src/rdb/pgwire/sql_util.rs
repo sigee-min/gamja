@@ -15,18 +15,32 @@ pub enum CopyDirection {
 }
 
 /// Split semicolon-separated SQL statements while respecting single/double quotes,
-/// dollar-quoted strings (`$$...$$` / `$tag$...$tag$`), `--` comments, and `/* ... */` comments.
+/// `E'...'` backslash escapes, dollar-quoted strings (`$$...$$` / `$tag$...$tag$`),
+/// `--` comments, and nested `/* ... */` comments.
 pub fn split_sql_statements(sql: &str) -> Vec<&str> {
+    let mut lexer = CopyLexer::new(sql);
     let mut start = 0;
-    markers(sql)
-        .filter_map(|(offset, marker)| matches!(marker, Marker::Semicolon).then_some(offset))
-        .chain([sql.len()])
-        .filter_map(|end| {
-            let stmt = sql[start..end].trim();
-            start = end + 1;
-            (!stmt.is_empty()).then_some(stmt)
-        })
-        .collect()
+    let mut stmts = Vec::new();
+    loop {
+        match lexer.next_token() {
+            Ok(Some(CopyToken::Semicolon)) => {
+                let stmt = sql[start..lexer.pos - 1].trim();
+                if !stmt.is_empty() {
+                    stmts.push(stmt);
+                }
+                start = lexer.pos;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(()) => {
+                let stmt = sql[start..].trim();
+                if !stmt.is_empty() {
+                    stmts.push(stmt);
+                }
+                break;
+            }
+        }
+    }
+    stmts
 }
 
 /// Maximum positional `$N` placeholder ordinal allowed by the PostgreSQL wire protocol (`i16::MAX`).
@@ -103,7 +117,8 @@ pub fn classify_copy(sql: &str) -> Option<CopyDirection> {
 
 enum CopyToken<'a> {
     Word(&'a str),
-    QuotedIdent,
+    QuotedIdent(&'a str),
+    StringLit(Option<char>),
     LParen,
     RParen,
     Comma,
@@ -118,7 +133,7 @@ impl CopyToken<'_> {
     }
 
     fn is_ident(&self) -> bool {
-        matches!(self, Self::Word(_) | Self::QuotedIdent)
+        matches!(self, Self::Word(_) | Self::QuotedIdent(_))
     }
 }
 
@@ -173,25 +188,66 @@ impl<'a> CopyLexer<'a> {
         Ok(())
     }
 
-    fn scan_quoted(&mut self, quote: u8, backslash_escape: bool) -> Result<(), ()> {
+    fn scan_string_lit(&mut self, backslash_escape: bool) -> Result<Option<char>, ()> {
         self.pos += 1;
+        let mut first = None;
+        let mut count = 0usize;
+        let mut push = |ch: char| {
+            if count == 0 {
+                first = Some(ch);
+            }
+            count += 1;
+        };
         while let Some(&b) = self.bytes.get(self.pos) {
             if backslash_escape && b == b'\\' {
-                if self.pos + 1 >= self.bytes.len() {
-                    return Err(());
+                self.pos += 1;
+                let ch = self.sql[self.pos..].chars().next().ok_or(())?;
+                self.pos += ch.len_utf8();
+                match ch {
+                    'n' => push('\n'),
+                    'r' => push('\r'),
+                    't' => push('\t'),
+                    '\\' => push('\\'),
+                    '\'' => push('\''),
+                    other => {
+                        push('\\');
+                        push(other);
+                    }
                 }
-                self.pos += 2;
                 continue;
             }
-            if b == quote {
-                if self.bytes.get(self.pos + 1) == Some(&quote) {
+            if b == b'\'' {
+                if self.bytes.get(self.pos + 1) == Some(&b'\'') {
                     self.pos += 2;
+                    push('\'');
                 } else {
                     self.pos += 1;
-                    return Ok(());
+                    return Ok((count == 1).then_some(first).flatten());
                 }
             } else {
-                self.pos += 1;
+                let ch = self.sql[self.pos..].chars().next().ok_or(())?;
+                self.pos += ch.len_utf8();
+                push(ch);
+            }
+        }
+        Err(())
+    }
+
+    fn scan_quoted_ident(&mut self) -> Result<&'a str, ()> {
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                if self.bytes.get(self.pos + 1) == Some(&b'"') {
+                    self.pos += 2;
+                } else {
+                    let ident = &self.sql[start..self.pos];
+                    self.pos += 1;
+                    return Ok(ident);
+                }
+            } else {
+                let ch = self.sql[self.pos..].chars().next().ok_or(())?;
+                self.pos += ch.len_utf8();
             }
         }
         Err(())
@@ -207,12 +263,12 @@ impl<'a> CopyLexer<'a> {
             if escaped_str {
                 self.pos += 1;
             }
-            self.scan_quoted(b'\'', escaped_str)?;
-            return Ok(Some(CopyToken::Other));
+            return Ok(Some(CopyToken::StringLit(
+                self.scan_string_lit(escaped_str)?,
+            )));
         }
         if b == b'"' {
-            self.scan_quoted(b'"', false)?;
-            return Ok(Some(CopyToken::QuotedIdent));
+            return Ok(Some(CopyToken::QuotedIdent(self.scan_quoted_ident()?)));
         }
         if b == b'$' {
             let start = self.pos;
@@ -234,7 +290,16 @@ impl<'a> CopyLexer<'a> {
                 let tag = &self.sql[start..=self.pos];
                 let rest = &self.sql[self.pos + 1..];
                 let rel = rest.find(tag).ok_or(())?;
+                let content = &rest[..rel];
                 self.pos += 1 + rel + tag.len();
+                if tag == "$$" {
+                    let mut chars = content.chars();
+                    let single = match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Some(ch),
+                        _ => None,
+                    };
+                    return Ok(Some(CopyToken::StringLit(single)));
+                }
             }
             return Ok(Some(CopyToken::Other));
         }
@@ -266,42 +331,114 @@ impl<'a> CopyLexer<'a> {
     }
 }
 
+fn valid_copy_delimiter(format: Option<bool>, delimiter: Option<char>) -> bool {
+    let is_csv = format.unwrap_or(false);
+    let delim = delimiter.unwrap_or(if is_csv { ',' } else { '\t' });
+    if is_csv {
+        !matches!(delim, '"' | '\n' | '\r' | '\\' | 'N')
+    } else {
+        !matches!(delim, '\\' | '\n' | '\r' | 't' | 'n' | 'r' | 'N' | '.')
+    }
+}
+
+/// Mirror `crates/rdb/src/sql/parser/dml.rs:301-390` so invalid COPY options
+/// fall through to the engine and surface its `42601`/`0A000` error before transfer.
 fn validate_copy_tail(lexer: &mut CopyLexer<'_>) -> bool {
-    let first = match lexer.next_token() {
+    let mut cur = match lexer.next_token() {
         Ok(None) => return true,
-        Ok(Some(tok)) => tok,
+        Ok(Some(CopyToken::Semicolon)) => return trailing_semicolons_only(lexer),
+        Ok(Some(tok)) => Some(tok),
         Err(()) => return false,
     };
-    if matches!(first, CopyToken::Semicolon) {
-        return trailing_semicolons_only(lexer);
-    }
-    let has_with = first.is_kw("WITH");
-    let mut paren_depth = usize::from(matches!(first, CopyToken::LParen));
-    if !has_with && paren_depth == 0 && !first.is_kw("DELIMITER") {
+    if cur.as_ref().is_some_and(|t| t.is_kw("WITH")) {
+        cur = match lexer.next_token() {
+            Ok(tok) => tok,
+            Err(()) => return false,
+        };
+    } else if !cur
+        .as_ref()
+        .is_some_and(|t| matches!(t, CopyToken::LParen) || t.is_kw("DELIMITER"))
+    {
         return false;
     }
-    let saw_paren_clause = paren_depth > 0;
-    while let Ok(tok_opt) = lexer.next_token() {
-        let Some(tok) = tok_opt else {
-            return paren_depth == 0;
+    let in_parens = matches!(cur, Some(CopyToken::LParen));
+    if in_parens {
+        cur = match lexer.next_token() {
+            Ok(tok) => tok,
+            Err(()) => return false,
         };
-        match tok {
-            CopyToken::LParen => paren_depth += 1,
-            CopyToken::RParen if paren_depth > 0 => {
-                paren_depth -= 1;
-                if paren_depth == 0 {
-                    return trailing_semicolons_only(lexer);
+    }
+    let (mut format, mut delimiter, mut header) = (None, None, false);
+    loop {
+        let Some(tok) = cur else {
+            return !in_parens && valid_copy_delimiter(format, delimiter);
+        };
+        let mut is_header = false;
+        if tok.is_kw("FORMAT") {
+            if format.is_some() {
+                return false;
+            }
+            format = match lexer.next_token() {
+                Ok(Some(CopyToken::Word(w))) if w.eq_ignore_ascii_case("csv") => Some(true),
+                Ok(Some(CopyToken::Word(w))) if w.eq_ignore_ascii_case("text") => Some(false),
+                Ok(Some(CopyToken::QuotedIdent("csv"))) => Some(true),
+                Ok(Some(CopyToken::QuotedIdent("text"))) => Some(false),
+                _ => return false,
+            };
+        } else if tok.is_kw("CSV") {
+            if format.is_some() {
+                return false;
+            }
+            format = Some(true);
+        } else if tok.is_kw("DELIMITER") {
+            if delimiter.is_some() {
+                return false;
+            }
+            delimiter = match lexer.next_token() {
+                Ok(Some(CopyToken::StringLit(Some(ch)))) => Some(ch),
+                _ => return false,
+            };
+        } else if tok.is_kw("HEADER") {
+            if header {
+                return false;
+            }
+            header = true;
+            is_header = true;
+        } else if in_parens {
+            return false;
+        } else if matches!(tok, CopyToken::Semicolon) {
+            break;
+        } else {
+            return false;
+        }
+        cur = match lexer.next_token() {
+            Ok(tok) => tok,
+            Err(()) => return false,
+        };
+        if is_header
+            && cur
+                .as_ref()
+                .is_some_and(|t| t.is_kw("TRUE") || t.is_kw("FALSE"))
+        {
+            cur = match lexer.next_token() {
+                Ok(tok) => tok,
+                Err(()) => return false,
+            };
+        }
+        if in_parens {
+            match cur {
+                Some(CopyToken::Comma) => {
+                    cur = match lexer.next_token() {
+                        Ok(tok) => tok,
+                        Err(()) => return false,
+                    };
                 }
+                Some(CopyToken::RParen) => break,
+                _ => return false,
             }
-            CopyToken::RParen => return false,
-            CopyToken::Semicolon if paren_depth == 0 => {
-                return trailing_semicolons_only(lexer);
-            }
-            _ if saw_paren_clause && paren_depth == 0 => return false,
-            _ => {}
         }
     }
-    false
+    trailing_semicolons_only(lexer) && valid_copy_delimiter(format, delimiter)
 }
 
 fn trailing_semicolons_only(lexer: &mut CopyLexer<'_>) -> bool {
