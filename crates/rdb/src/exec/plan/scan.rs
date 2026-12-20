@@ -163,25 +163,33 @@ impl RdbEngine {
         session.check_timeout()
     }
 
-    fn locate_table_key(
+    fn prepare_parent_key_lookup(
         &self,
         session: &StatementSession<'_>,
         lookup: &ParentKeyLookup<'_>,
-        casted_vals: &[RdbValue],
         cached_indexes: Option<&[IndexMeta]>,
-    ) -> RdbResult<TableKeyLocator> {
+    ) -> RdbResult<Option<(Vec<RdbValue>, TableKeyLocator)>> {
+        session.check_timeout()?;
         let ParentKeyLookup {
             db,
             root_db_id,
             target_tbl,
             target_indices,
+            vals,
             ..
         } = *lookup;
+        if target_indices.len() != vals.len() || vals.is_empty() {
+            return Ok(None);
+        }
+        let mut casted_vals = Vec::with_capacity(vals.len());
+        for (&ti, v) in target_indices.iter().zip(vals.iter()) {
+            casted_vals.push(cast_value(v, &target_tbl.columns[ti].col_type)?);
+        }
         let all_pushdown = target_indices
             .iter()
             .all(|&ti| is_order_pushdown_type(&target_tbl.columns[ti].col_type));
         if !all_pushdown {
-            return Ok(TableKeyLocator::Scan);
+            return Ok(Some((casted_vals, TableKeyLocator::Scan)));
         }
         let col_map = TargetColumnMap::new(target_indices);
         let mut scratch_positions = Vec::new();
@@ -194,14 +202,15 @@ impl RdbEngine {
             )
         {
             let pos = col_map.winner_slice(&scratch_positions);
-            return Ok(TableKeyLocator::RowKey(encode_key_with_values(
+            let key = encode_key_with_values(
                 b'r',
                 root_db_id,
                 target_tbl.table_oid,
                 None,
                 pos.iter().map(|&p| &casted_vals[p]),
                 None,
-            )));
+            );
+            return Ok(Some((casted_vals, TableKeyLocator::RowKey(key))));
         }
 
         let loaded_indexes;
@@ -244,29 +253,28 @@ impl RdbEngine {
             std::mem::swap(&mut best_positions, &mut scratch_positions);
         }
         let pos = col_map.winner_slice(&best_positions);
-        if let Some(oid) = best_unique {
-            return Ok(TableKeyLocator::UniqueIndexKey(encode_key_with_values(
+        let locator = if let Some(oid) = best_unique {
+            TableKeyLocator::UniqueIndexKey(encode_key_with_values(
                 b'i',
                 root_db_id,
                 target_tbl.table_oid,
                 Some(oid),
                 pos.iter().map(|&p| &casted_vals[p]),
                 None,
-            )));
-        }
-        if let Some(oid) = first_non_unique {
-            return Ok(TableKeyLocator::NonUniqueIndexPrefix(
-                encode_key_with_values(
-                    b'i',
-                    root_db_id,
-                    target_tbl.table_oid,
-                    Some(oid),
-                    pos.iter().map(|&p| &casted_vals[p]),
-                    Some(0x00),
-                ),
-            ));
-        }
-        Ok(TableKeyLocator::Scan)
+            ))
+        } else if let Some(oid) = first_non_unique {
+            TableKeyLocator::NonUniqueIndexPrefix(encode_key_with_values(
+                b'i',
+                root_db_id,
+                target_tbl.table_oid,
+                Some(oid),
+                pos.iter().map(|&p| &casted_vals[p]),
+                Some(0x00),
+            ))
+        } else {
+            TableKeyLocator::Scan
+        };
+        Ok(Some((casted_vals, locator)))
     }
 
     fn table_key_exists(
@@ -305,30 +313,13 @@ impl RdbEngine {
             TableKeyLocator::Scan => {
                 let mut found = false;
                 self.visit_table_rows_stream(session, tx_id, db, target_tbl, None, |_, row| {
-                    if target_indices
-                        .iter()
-                        .zip(casted_vals.iter())
-                        .all(|(&ti, v)| row.get(ti) == Some(v))
-                    {
-                        found = true;
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    Ok(ControlFlow::Continue(()))
+                    let flow = parent_key_match_flow(target_indices, casted_vals, row);
+                    found |= flow.is_break();
+                    Ok(flow)
                 })?;
                 Ok(found)
             }
         }
-    }
-
-    fn cast_parent_key_vals(lookup: &ParentKeyLookup<'_>) -> RdbResult<Option<Vec<RdbValue>>> {
-        if lookup.target_indices.len() != lookup.vals.len() || lookup.vals.is_empty() {
-            return Ok(None);
-        }
-        let mut casted_vals = Vec::with_capacity(lookup.vals.len());
-        for (&ti, v) in lookup.target_indices.iter().zip(lookup.vals.iter()) {
-            casted_vals.push(cast_value(v, &lookup.target_tbl.columns[ti].col_type)?);
-        }
-        Ok(Some(casted_vals))
     }
 
     /// Check whether a row exists in `lookup.target_tbl` matching `(target_indices, vals)`
@@ -338,11 +329,10 @@ impl RdbEngine {
         session: &StatementSession<'_>,
         lookup: &ParentKeyLookup<'_>,
     ) -> RdbResult<bool> {
-        session.check_timeout()?;
-        let Some(casted_vals) = Self::cast_parent_key_vals(lookup)? else {
+        let Some((casted_vals, locator)) = self.prepare_parent_key_lookup(session, lookup, None)?
+        else {
             return Ok(false);
         };
-        let locator = self.locate_table_key(session, lookup, &casted_vals, None)?;
         self.table_key_exists(session, lookup, &casted_vals, locator)
     }
 
@@ -357,11 +347,11 @@ impl RdbEngine {
         target_col_types: &[RdbColumnType],
         target_missing: &[RdbValue],
     ) -> RdbResult<bool> {
-        session.check_timeout()?;
-        let Some(casted_vals) = Self::cast_parent_key_vals(lookup)? else {
+        let Some((casted_vals, locator)) =
+            self.prepare_parent_key_lookup(session, lookup, Some(target_indexes))?
+        else {
             return Ok(false);
         };
-        let locator = self.locate_table_key(session, lookup, &casted_vals, Some(target_indexes))?;
         let branch = lookup.db.branch_id.as_deref();
         match locator {
             TableKeyLocator::RowKey(key) | TableKeyLocator::UniqueIndexKey(key) => {
@@ -369,59 +359,26 @@ impl RdbEngine {
                     .map_err(RdbError::from_model_error)?
                     .is_some())
             }
-            TableKeyLocator::NonUniqueIndexPrefix(pfx) => {
-                let mut found = false;
-                visit_prefix_stream(snap, branch, None, &pfx, 1, |_, _| {
-                    found = true;
-                    Ok(ControlFlow::Break(()))
-                })
-                .map_err(RdbError::from_model_error)?;
-                Ok(found)
-            }
+            TableKeyLocator::NonUniqueIndexPrefix(pfx) => drive_model_stream(
+                |cb| visit_prefix_stream(snap, branch, None, &pfx, 1, cb),
+                |_, _| Ok(ControlFlow::Break(())),
+            ),
             TableKeyLocator::Scan => {
                 let pfx = table_row_prefix(lookup.root_db_id, lookup.target_tbl.table_oid);
-                let mut found = false;
-                let mut user_err: Option<RdbError> = None;
-                visit_prefix_stream(
-                    snap,
-                    branch,
-                    None,
-                    &pfx,
-                    volume::tree::MAX_SCAN,
+                drive_model_stream(
+                    |cb| visit_prefix_stream(snap, branch, None, &pfx, volume::tree::MAX_SCAN, cb),
                     |_, raw| {
-                        let step = (|| -> RdbResult<bool> {
-                            session.check_timeout()?;
-                            let row = decode_tuple(
-                                raw,
-                                target_col_types,
-                                target_missing,
-                                self.slab.as_ref(),
-                            )
-                            .map_err(RdbError::from_model_error)?;
-                            Ok(lookup
-                                .target_indices
-                                .iter()
-                                .zip(casted_vals.iter())
-                                .all(|(&ti, v)| row.get(ti) == Some(v)))
-                        })();
-                        match step {
-                            Ok(true) => {
-                                found = true;
-                                Ok(ControlFlow::Break(()))
-                            }
-                            Ok(false) => Ok(ControlFlow::Continue(())),
-                            Err(e) => {
-                                user_err = Some(e);
-                                Ok(ControlFlow::Break(()))
-                            }
-                        }
+                        session.check_timeout()?;
+                        let row =
+                            decode_tuple(raw, target_col_types, target_missing, self.slab.as_ref())
+                                .map_err(RdbError::from_model_error)?;
+                        Ok(parent_key_match_flow(
+                            lookup.target_indices,
+                            &casted_vals,
+                            &row,
+                        ))
                     },
                 )
-                .map_err(RdbError::from_model_error)?;
-                if let Some(err) = user_err {
-                    return Err(err);
-                }
-                Ok(found)
             }
         }
     }
@@ -434,11 +391,10 @@ impl RdbEngine {
         lookup: &ParentKeyLookup<'_>,
         reserve: impl FnOnce(&[u8]) -> RdbResult<()>,
     ) -> RdbResult<bool> {
-        session.check_timeout()?;
-        let Some(casted_vals) = Self::cast_parent_key_vals(lookup)? else {
+        let Some((casted_vals, locator)) = self.prepare_parent_key_lookup(session, lookup, None)?
+        else {
             return Ok(false);
         };
-        let locator = self.locate_table_key(session, lookup, &casted_vals, None)?;
         let fallback;
         let rkey: &[u8] = match &locator {
             TableKeyLocator::RowKey(k) | TableKeyLocator::UniqueIndexKey(k) => k.as_slice(),
@@ -470,29 +426,10 @@ impl RdbEngine {
         let store = self.store_for_database(target.root_db_id)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         let mut tx_idx = 0usize;
-        let mut stopped = false;
-        let mut user_err: Option<RdbError> = None;
-
-        stream(
-            &snap,
-            &mut |bk, bv| match merge_step(bk, bv, &tx_entries, &mut tx_idx, &mut visit) {
-                Ok(ControlFlow::Continue(())) => Ok(ControlFlow::Continue(())),
-                Ok(ControlFlow::Break(())) => {
-                    stopped = true;
-                    Ok(ControlFlow::Break(()))
-                }
-                Err(e) => {
-                    user_err = Some(e);
-                    stopped = true;
-                    Ok(ControlFlow::Break(()))
-                }
-            },
-        )
-        .map_err(RdbError::from_model_error)?;
-
-        if let Some(err) = user_err {
-            return Err(err);
-        }
+        let stopped = drive_model_stream(
+            |on_entry| stream(&snap, on_entry),
+            |bk, bv| merge_step(bk, bv, &tx_entries, &mut tx_idx, &mut visit),
+        )?;
         if !stopped {
             for (tk, tv) in &tx_entries[tx_idx..] {
                 if let Some(v) = tv
@@ -604,6 +541,49 @@ impl RdbEngine {
             Ok(entries)
         })
     }
+}
+
+fn parent_key_match_flow(
+    indices: &[usize],
+    vals: &[RdbValue],
+    row: &[RdbValue],
+) -> ControlFlow<()> {
+    if indices
+        .iter()
+        .zip(vals)
+        .all(|(&i, v)| row.get(i) == Some(v))
+    {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
+fn drive_model_stream(
+    run: impl FnOnce(
+        &mut dyn FnMut(&[u8], &[u8]) -> model::Result<ControlFlow<()>>,
+    ) -> model::Result<()>,
+    mut on_entry: impl FnMut(&[u8], &[u8]) -> RdbResult<ControlFlow<()>>,
+) -> RdbResult<bool> {
+    let mut stopped = false;
+    let mut user_err: Option<RdbError> = None;
+    run(&mut |k, v| match on_entry(k, v) {
+        Ok(ControlFlow::Continue(())) => Ok(ControlFlow::Continue(())),
+        Ok(ControlFlow::Break(())) => {
+            stopped = true;
+            Ok(ControlFlow::Break(()))
+        }
+        Err(e) => {
+            user_err = Some(e);
+            stopped = true;
+            Ok(ControlFlow::Break(()))
+        }
+    })
+    .map_err(RdbError::from_model_error)?;
+    if let Some(err) = user_err {
+        return Err(err);
+    }
+    Ok(stopped)
 }
 
 fn merge_step(
