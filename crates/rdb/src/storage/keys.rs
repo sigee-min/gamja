@@ -26,58 +26,49 @@ pub fn parse_row_key_table(key: &[u8]) -> Option<(u32, u32)> {
     Some((db, oid))
 }
 
+fn key_prefix(tag: u8, root_db_id: u32, table_oid: Option<u32>, extra: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        RDB_NS_PREFIX.len() + 1 + 4 + if table_oid.is_some() { 4 } else { 0 } + extra,
+    );
+    out.extend_from_slice(RDB_NS_PREFIX);
+    out.push(tag);
+    out.extend_from_slice(&root_db_id.to_be_bytes());
+    if let Some(oid) = table_oid {
+        out.extend_from_slice(&oid.to_be_bytes());
+    }
+    out
+}
+
 /// Prefix covering all primary rows across every table of `root_db_id`.
 pub fn db_row_prefix(root_db_id: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 4);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'r');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out
+    key_prefix(b'r', root_db_id, None, 0)
 }
 
 /// Encode the prefix covering all primary rows of `(root_db_id, table_oid)`.
 pub fn table_row_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 8);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'r');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out.extend_from_slice(&table_oid.to_be_bytes());
-    out
+    key_prefix(b'r', root_db_id, Some(table_oid), 0)
 }
 
 /// Encode a full primary row key for `(root_db_id, table_oid, encoded_pk)`.
 pub fn table_row_key(root_db_id: u32, table_oid: u32, encoded_pk: &[u8]) -> Vec<u8> {
-    let mut out = table_row_prefix(root_db_id, table_oid);
+    let mut out = key_prefix(b'r', root_db_id, Some(table_oid), encoded_pk.len());
     out.extend_from_slice(encoded_pk);
     out
 }
 
 /// Prefix covering all secondary index entries across every table of `root_db_id`.
 pub fn db_index_prefix(root_db_id: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 4);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'i');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out
+    key_prefix(b'i', root_db_id, None, 0)
 }
 
 /// Prefix covering all secondary index entries belonging to `(root_db_id, table_oid)`.
 pub fn table_all_indexes_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 8);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'i');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out.extend_from_slice(&table_oid.to_be_bytes());
-    out
+    key_prefix(b'i', root_db_id, Some(table_oid), 0)
 }
 
 /// Encode the prefix covering all entries of secondary index `(root_db_id, table_oid, index_oid)`.
 pub fn index_prefix(root_db_id: u32, table_oid: u32, index_oid: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 12);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'i');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out.extend_from_slice(&table_oid.to_be_bytes());
+    let mut out = key_prefix(b'i', root_db_id, Some(table_oid), 4);
     out.extend_from_slice(&index_oid.to_be_bytes());
     out
 }
@@ -93,7 +84,9 @@ pub fn index_entry_key(
     encoded_idx_vals: &[u8],
     encoded_pk: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut out = index_prefix(root_db_id, table_oid, index_oid);
+    let extra = 4 + encoded_idx_vals.len() + encoded_pk.map_or(0, |pk| 1 + pk.len());
+    let mut out = key_prefix(b'i', root_db_id, Some(table_oid), extra);
+    out.extend_from_slice(&index_oid.to_be_bytes());
     out.extend_from_slice(encoded_idx_vals);
     if let Some(pk) = encoded_pk {
         out.push(0x00);
@@ -104,40 +97,81 @@ pub fn index_entry_key(
 
 /// Prefix covering all sequence keys across every table of `root_db_id`.
 pub fn db_sequence_prefix(root_db_id: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 4);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'q');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out
+    key_prefix(b'q', root_db_id, None, 0)
 }
 
 /// Prefix covering all sequence keys for `(root_db_id, table_oid)`.
 pub fn table_sequence_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 8);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'q');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out.extend_from_slice(&table_oid.to_be_bytes());
-    out
+    key_prefix(b'q', root_db_id, Some(table_oid), 0)
 }
 
 /// Encode the sequence counter key for `(root_db_id, table_oid, col_idx)` (`SERIAL`/`IDENTITY` or synthetic rowid).
 pub fn sequence_key(root_db_id: u32, table_oid: u32, col_idx: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 10);
-    out.extend_from_slice(RDB_NS_PREFIX);
-    out.push(b'q');
-    out.extend_from_slice(&root_db_id.to_be_bytes());
-    out.extend_from_slice(&table_oid.to_be_bytes());
+    let mut out = key_prefix(b'q', root_db_id, Some(table_oid), 2);
     out.extend_from_slice(&col_idx.to_be_bytes());
+    out
+}
+
+pub(crate) fn order_value_min_len(val: &RdbValue) -> usize {
+    match val {
+        RdbValue::Null => 1,
+        RdbValue::Bool(_) => 2,
+        RdbValue::Int2(_)
+        | RdbValue::Int4(_)
+        | RdbValue::Int8(_)
+        | RdbValue::Float4(_)
+        | RdbValue::Float8(_)
+        | RdbValue::Timestamp(_)
+        | RdbValue::Timestamptz(_) => 9,
+        RdbValue::Numeric(s) | RdbValue::Text(s) | RdbValue::Jsonb(s) => s.len() + 3,
+        RdbValue::Bytea(b) => b.len() + 3,
+        RdbValue::Uuid(_) => 17,
+        RdbValue::Vector(v) => 5 + v.len() * 8,
+        RdbValue::Array(elems) => 5 + elems.iter().map(order_value_min_len).sum::<usize>(),
+    }
+}
+
+/// Append borrowed SQL values into `out` using the canonical order-preserving key encoding.
+pub(crate) fn encode_order_key_into<'a>(
+    out: &mut Vec<u8>,
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+) {
+    out.reserve(values.clone().map(order_value_min_len).sum());
+    for val in values {
+        encode_order_value(out, val);
+    }
+}
+
+/// Build a row key (`b'r'`), unique index key (`b'i'`), or non-unique index prefix (`b'i'`,
+/// `trailing_byte = Some(0x00)`) directly from borrowed values in a single allocation.
+pub(crate) fn encode_key_with_values<'a>(
+    tag: u8,
+    root_db_id: u32,
+    table_oid: u32,
+    index_oid: Option<u32>,
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+    trailing_byte: Option<u8>,
+) -> Vec<u8> {
+    let extra = usize::from(index_oid.is_some()) * 4
+        + usize::from(trailing_byte.is_some())
+        + values.clone().map(order_value_min_len).sum::<usize>();
+    let mut out = key_prefix(tag, root_db_id, Some(table_oid), extra);
+    if let Some(oid) = index_oid {
+        out.extend_from_slice(&oid.to_be_bytes());
+    }
+    for val in values {
+        encode_order_value(&mut out, val);
+    }
+    if let Some(b) = trailing_byte {
+        out.push(b);
+    }
     out
 }
 
 /// Encode a composite tuple of SQL values into lexicographically order-preserving bytes.
 pub fn encode_order_key(values: &[RdbValue]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 12);
-    for val in values {
-        encode_order_value(&mut out, val);
-    }
+    let mut out = Vec::new();
+    encode_order_key_into(&mut out, values.iter());
     out
 }
 

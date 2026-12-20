@@ -9,7 +9,7 @@ use crate::{
     storage::{
         branch_io::{RangeScanSpec, read_key, visit_prefix_stream, visit_range_stream},
         keys::{
-            RDB_NS_PREFIX, encode_order_key, index_entry_key, index_prefix, table_row_key,
+            RDB_NS_PREFIX, encode_key_with_values, encode_order_key_into, order_value_min_len,
             table_row_prefix,
         },
         tuple::decode_tuple,
@@ -64,10 +64,24 @@ pub(crate) fn fk_ref_reservation_key(
     target_indices: &[usize],
     vals: &[RdbValue],
 ) -> Vec<u8> {
+    let n = target_indices.len().min(vals.len());
+    let header = RDB_NS_PREFIX.len() + 1 + 12 + n * 4;
+    if n == 1 {
+        let mut out = Vec::with_capacity(header + order_value_min_len(&vals[0]));
+        out.extend_from_slice(RDB_NS_PREFIX);
+        out.push(b'f');
+        out.extend_from_slice(&root_db_id.to_be_bytes());
+        out.extend_from_slice(&table_oid.to_be_bytes());
+        out.extend_from_slice(&1_u32.to_be_bytes());
+        out.extend_from_slice(&(target_indices[0] as u32).to_be_bytes());
+        encode_order_key_into(&mut out, vals[..1].iter());
+        return out;
+    }
     let mut pairs: Vec<(usize, &RdbValue)> =
         target_indices.iter().copied().zip(vals.iter()).collect();
     pairs.sort_by_key(|(idx, _)| *idx);
-    let mut out = Vec::with_capacity(RDB_NS_PREFIX.len() + 1 + 12 + pairs.len() * 16);
+    let val_bytes: usize = pairs.iter().map(|(_, v)| order_value_min_len(v)).sum();
+    let mut out = Vec::with_capacity(header + val_bytes);
     out.extend_from_slice(RDB_NS_PREFIX);
     out.push(b'f');
     out.extend_from_slice(&root_db_id.to_be_bytes());
@@ -76,8 +90,7 @@ pub(crate) fn fk_ref_reservation_key(
     for (idx, _) in &pairs {
         out.extend_from_slice(&(*idx as u32).to_be_bytes());
     }
-    let ordered: Vec<RdbValue> = pairs.into_iter().map(|(_, v)| v.clone()).collect();
-    out.extend_from_slice(&encode_order_key(&ordered));
+    encode_order_key_into(&mut out, pairs.iter().map(|(_, v)| *v));
     out
 }
 
@@ -95,18 +108,24 @@ pub(crate) fn is_pk_or_unique_index_key(
     {
         return false;
     }
-    if !tbl.primary_key_cols.is_empty() && key_cols_match(&tbl.primary_key_cols, target_indices) {
+    let col_map = TargetColumnMap::new(target_indices);
+    if !tbl.primary_key_cols.is_empty()
+        && tbl.primary_key_cols.len() == target_indices.len()
+        && tbl
+            .primary_key_cols
+            .iter()
+            .all(|&kc| col_map.position(kc).is_some())
+    {
         return true;
     }
     indexes.iter().any(|ix| {
         ix.unique
             && ix.method == IndexMethod::BTree
-            && ix
-                .columns
-                .iter()
-                .map(|c| tbl.column_index(c))
-                .collect::<Option<Vec<usize>>>()
-                .is_some_and(|cols| key_cols_match(&cols, target_indices))
+            && ix.columns.len() == target_indices.len()
+            && ix.columns.iter().all(|c| {
+                tbl.column_index(c)
+                    .is_some_and(|kc| col_map.position(kc).is_some())
+            })
     })
 }
 
@@ -164,15 +183,24 @@ impl RdbEngine {
         if !all_pushdown {
             return Ok(TableKeyLocator::Scan);
         }
+        let col_map = TargetColumnMap::new(target_indices);
+        let mut scratch_positions = Vec::new();
         if !target_tbl.primary_key_cols.is_empty()
-            && target_tbl.primary_key_cols.len() == target_indices.len()
-            && let Some(ordered) =
-                reorder_vals_for_key(&target_tbl.primary_key_cols, target_indices, casted_vals)
+            && col_map.matches_key_cols(
+                &target_tbl.primary_key_cols,
+                target_indices.len(),
+                &mut scratch_positions,
+                |&col| Some(col),
+            )
         {
-            return Ok(TableKeyLocator::RowKey(table_row_key(
+            let pos = col_map.winner_slice(&scratch_positions);
+            return Ok(TableKeyLocator::RowKey(encode_key_with_values(
+                b'r',
                 root_db_id,
                 target_tbl.table_oid,
-                &encode_order_key(&ordered),
+                None,
+                pos.iter().map(|&p| &casted_vals[p]),
+                None,
             )));
         }
 
@@ -186,45 +214,57 @@ impl RdbEngine {
                 &loaded_indexes
             }
         };
-        let mut best_unique: Option<(u32, Vec<u8>)> = None;
-        let mut first_non_unique: Option<Vec<u8>> = None;
+        let mut best_unique: Option<u32> = None;
+        let mut first_non_unique: Option<u32> = None;
+        let mut best_positions = Vec::new();
         for ix in target_indexes.iter().filter(|ix| {
             ix.method == IndexMethod::BTree && ix.columns.len() == target_indices.len()
         }) {
             session.check_timeout()?;
-            let Some(ix_cols) = ix
-                .columns
-                .iter()
-                .map(|c| target_tbl.column_index(c))
-                .collect::<Option<Vec<usize>>>()
-            else {
-                continue;
-            };
-            let Some(ordered) = reorder_vals_for_key(&ix_cols, target_indices, casted_vals) else {
-                continue;
-            };
-            let enc = encode_order_key(&ordered);
             if ix.unique {
-                if best_unique
-                    .as_ref()
-                    .is_none_or(|(best_oid, _)| ix.index_oid < *best_oid)
-                {
-                    let ik =
-                        index_entry_key(root_db_id, target_tbl.table_oid, ix.index_oid, &enc, None);
-                    best_unique = Some((ix.index_oid, ik));
+                if best_unique.is_some_and(|best_oid| ix.index_oid >= best_oid) {
+                    continue;
                 }
-            } else if first_non_unique.is_none() {
-                let mut pfx = index_prefix(root_db_id, target_tbl.table_oid, ix.index_oid);
-                pfx.extend_from_slice(&enc);
-                pfx.push(0x00);
-                first_non_unique = Some(pfx);
+            } else if best_unique.is_some() || first_non_unique.is_some() {
+                continue;
             }
+            if !col_map.matches_key_cols(
+                &ix.columns,
+                target_indices.len(),
+                &mut scratch_positions,
+                |c| target_tbl.column_index(c),
+            ) {
+                continue;
+            }
+            if ix.unique {
+                best_unique = Some(ix.index_oid);
+            } else {
+                first_non_unique = Some(ix.index_oid);
+            }
+            std::mem::swap(&mut best_positions, &mut scratch_positions);
         }
-        if let Some((_, ik)) = best_unique {
-            return Ok(TableKeyLocator::UniqueIndexKey(ik));
+        let pos = col_map.winner_slice(&best_positions);
+        if let Some(oid) = best_unique {
+            return Ok(TableKeyLocator::UniqueIndexKey(encode_key_with_values(
+                b'i',
+                root_db_id,
+                target_tbl.table_oid,
+                Some(oid),
+                pos.iter().map(|&p| &casted_vals[p]),
+                None,
+            )));
         }
-        if let Some(pfx) = first_non_unique {
-            return Ok(TableKeyLocator::NonUniqueIndexPrefix(pfx));
+        if let Some(oid) = first_non_unique {
+            return Ok(TableKeyLocator::NonUniqueIndexPrefix(
+                encode_key_with_values(
+                    b'i',
+                    root_db_id,
+                    target_tbl.table_oid,
+                    Some(oid),
+                    pos.iter().map(|&p| &casted_vals[p]),
+                    Some(0x00),
+                ),
+            ));
         }
         Ok(TableKeyLocator::Scan)
     }
@@ -593,22 +633,101 @@ fn merge_step(
     visit(bk, bv)
 }
 
-fn key_cols_match(key_cols: &[usize], target_indices: &[usize]) -> bool {
-    key_cols.len() == target_indices.len() && key_cols.iter().all(|kc| target_indices.contains(kc))
+enum TargetColumnMap {
+    Single(usize),
+    Table {
+        slots: Vec<(usize, usize)>,
+        mask: usize,
+        shift: u32,
+    },
 }
 
-fn reorder_vals_for_key(
-    key_cols: &[usize],
-    target_indices: &[usize],
-    vals: &[RdbValue],
-) -> Option<Vec<RdbValue>> {
-    if key_cols.len() != target_indices.len() {
-        return None;
+impl TargetColumnMap {
+    const EMPTY: usize = usize::MAX;
+    const HASH_MUL: usize = if usize::BITS == 64 {
+        0x9E37_79B9_7F4A_7C15_u64 as usize
+    } else {
+        0x9E37_79B9
+    };
+
+    fn new(target_indices: &[usize]) -> Self {
+        if let &[only] = target_indices {
+            return Self::Single(only);
+        }
+        let cap = (target_indices.len().max(1) * 2).next_power_of_two();
+        let mask = cap - 1;
+        let shift = usize::BITS - cap.trailing_zeros();
+        let mut slots = vec![(Self::EMPTY, 0); cap];
+        for (pos, &col) in target_indices.iter().enumerate() {
+            let mut idx = col.wrapping_mul(Self::HASH_MUL) >> shift;
+            loop {
+                let (slot_col, _) = slots[idx];
+                if slot_col == col {
+                    // Preserve first-position semantics matching `slice::position`.
+                    break;
+                }
+                if slot_col == Self::EMPTY {
+                    slots[idx] = (col, pos);
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        Self::Table { slots, mask, shift }
     }
-    let mut ordered = Vec::with_capacity(key_cols.len());
-    for kc in key_cols {
-        let pos = target_indices.iter().position(|ti| ti == kc)?;
-        ordered.push(vals[pos].clone());
+
+    #[inline]
+    fn position(&self, col: usize) -> Option<usize> {
+        match self {
+            Self::Single(only) => (*only == col).then_some(0),
+            Self::Table { slots, mask, shift } => {
+                let mut idx = col.wrapping_mul(Self::HASH_MUL) >> *shift;
+                loop {
+                    let (slot_col, pos) = slots[idx];
+                    if slot_col == col {
+                        return Some(pos);
+                    }
+                    if slot_col == Self::EMPTY {
+                        return None;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+            }
+        }
     }
-    Some(ordered)
+
+    fn matches_key_cols<T>(
+        &self,
+        cols: &[T],
+        expected_len: usize,
+        out: &mut Vec<usize>,
+        mut to_col_idx: impl FnMut(&T) -> Option<usize>,
+    ) -> bool {
+        if cols.len() != expected_len {
+            return false;
+        }
+        if let Self::Single(only) = self {
+            return to_col_idx(&cols[0]) == Some(*only);
+        }
+        out.clear();
+        if out.capacity() < expected_len {
+            out.reserve(expected_len);
+        }
+        for item in cols {
+            let Some(pos) = to_col_idx(item).and_then(|kc| self.position(kc)) else {
+                return false;
+            };
+            out.push(pos);
+        }
+        true
+    }
+
+    #[inline]
+    fn winner_slice<'a>(&self, positions: &'a [usize]) -> &'a [usize] {
+        if matches!(self, Self::Single(_)) {
+            &[0]
+        } else {
+            positions
+        }
+    }
 }
