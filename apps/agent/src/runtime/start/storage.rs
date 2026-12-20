@@ -8,7 +8,7 @@ use contracts::admission::Credits;
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
-use std::{sync::Arc, time::Duration};
+use std::{fs, io::Read, path::Path, sync::Arc, time::Duration};
 use transport::{
     BootstrapHandle, DirectPeerPool, PkiMaterial, ServerHandle, TlsReloadCallback, bootstrap,
 };
@@ -105,22 +105,25 @@ pub(super) fn open_storage_plane(
     let static_tls = config.read_static_tls()?;
 
     let has_explicit_microstore = !config.storage.microstore_disks.is_empty();
-    let disks = if !has_explicit_microstore && config.storage.nvme_shards_per_disk <= 1 {
-        let control_path = config.datasets.devices.first().cloned().ok_or_else(|| {
-            Error::InvalidArgument("agent requires at least one storage disk".into())
-        })?;
-        vec![pool::DiskSpec {
-            disk_id: "disk-00".into(),
-            control_path,
-            devices: config.datasets.devices.clone(),
-            media_class: config.storage.media_class,
-            shards_override: Some(1),
-        }]
-    } else {
-        config
-            .storage
-            .resolve_microstore_disks(&config.datasets.devices)
-    };
+    let disk_metadata = config.storage.disk_metadata_by_id();
+    let disks = resolve_storage_disks(config)?;
+    for (disk_id, meta) in &disk_metadata {
+        model::log::info(
+            "gamja-agent",
+            "disk topology",
+            &[
+                model::log::Field::str("node_id", &config.identity.node_id),
+                model::log::Field::str("disk_id", disk_id),
+                model::log::Field::str("media_class", meta.media_class.as_str()),
+                model::log::Field::str("disk_class", meta.disk_class.as_deref().unwrap_or("")),
+                model::log::Field::str(
+                    "tier_role",
+                    meta.tier_role.map_or("", placement::TierRole::as_str),
+                ),
+                model::log::Field::usize("labels", meta.labels.len()),
+            ],
+        );
+    }
     let probe_config = config.storage.build_microstore_config(
         limits.clone(),
         volume::StoreRuntimeProfile::from_limits(&limits),
@@ -154,12 +157,18 @@ pub(super) fn open_storage_plane(
         .first()
         .cloned()
         .ok_or_else(|| Error::InvalidArgument("agent requires at least one storage disk".into()))?;
+    let primary_is_raw_block = fs::symlink_metadata(&primary_disk.control_path)
+        .ok()
+        .is_some_and(|m| !m.is_file() && !m.is_dir());
+    let auto_create_single = has_explicit_microstore
+        && config.identity.expected_pool_id.is_none()
+        && !primary_is_raw_block;
     let primary_store = pool::microstore::open_primary_shard_store(
         &microstore_config,
         &primary_disk,
         cap,
         &node_memory_budget,
-        has_explicit_microstore,
+        auto_create_single,
     )?;
     let node_journal_admission = primary_store.create_node_journal_admission(
         limits.max_write_waiters,
@@ -272,6 +281,48 @@ pub(super) fn open_storage_plane(
         approval_workers,
         root_files,
     })
+}
+
+fn has_block_superblock_magic(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok()
+        && magic == *model::binary::Magic::VolumeBlockSuperblock.as_bytes()
+}
+
+/// Resolve disk specs without collapsing independent implicit devices into one `DiskSpec`.
+/// Preexisting multi-member pools (one control device plus non-control data members) remain a
+/// single `DiskSpec`; any independent multi-disk layout must declare explicit `microstore_disks`.
+fn resolve_storage_disks(config: &AgentConfig) -> Result<Vec<pool::DiskSpec>> {
+    if !config.storage.microstore_disks.is_empty() || config.storage.nvme_shards_per_disk > 1 {
+        return Ok(config
+            .storage
+            .resolve_microstore_disks(&config.datasets.devices));
+    }
+    if config.datasets.devices.len() <= 1 {
+        return Ok(config
+            .storage
+            .resolve_microstore_disks(&config.datasets.devices));
+    }
+    let all_members_of_one_pool = config.datasets.devices[1..].iter().all(|path| {
+        fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_dir())
+            && !has_block_superblock_magic(path)
+    });
+    if all_members_of_one_pool {
+        let control_path = config.datasets.devices[0].clone();
+        return Ok(vec![pool::DiskSpec {
+            disk_id: "disk-00".into(),
+            control_path,
+            devices: config.datasets.devices.clone(),
+            media_class: config.storage.media_class,
+            shards_override: Some(1),
+        }]);
+    }
+    Err(Error::InvalidArgument(
+        "multiple independent devices require explicit [[storage.microstore_disks]] entries; implicit device collapse is not permitted".into(),
+    ))
 }
 
 fn open_root_files(

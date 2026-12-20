@@ -6,7 +6,7 @@ This chart deploys Gamja's **2-Zone / 4-Port MSA topology** on Kubernetes. State
 
 | Component | Kubernetes Resource | Ports | Zone / NetworkPolicy |
 | --- | --- | --- | --- |
-| `gamja-agent` | StatefulSet (`OnDelete`, `replicas: 1\|3`) | `:7000` `GJRPC01` mTLS, `:9090` | **Zone 2 internal only** (`gamja-agent-internal`; never exposed to Ingress) |
+| `gamja-agent` | StatefulSet (`OnDelete`, homogeneous `replicas: 1\|>=3` or per-node targeted StatefulSets via `StorageTopology`) | `:7000` `GJRPC01` mTLS, `:9090` | **Zone 2 internal only** (`gamja-agent-internal`; never exposed to Ingress) |
 | `gamja-console-{user,admin}` | Deployment (stateless, `10001:10001`) | `:8080` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`console-user`: `edge-data` peers only; `console-admin`: `edge-control` peers only; zero LLM keys or external egress; optionally proxies to `gamja-autopilot` via `GAMJA_AUTOPILOT_URL`) |
 | `gamja-autopilot` | Deployment (optional, `autopilot.enabled=true`, default `false`) | `:8082` HTTP, `:9090` | **Zone 2 internal** (`:7443` mTLS to controller; sole pod granted external LLM egress on `443`/`11434`) |
 | `gamja-gw-s3` | Deployment (stateless, `10001:10001`) | `:9000` HTTP/2 + HTTP/1.1 cluster mTLS, `:9090` | **Zone 1** (`edge-data` peers only) |
@@ -70,11 +70,208 @@ The Function container uses `bwrap --unshare-user`. The node and container runti
 
 Chunked Function create and code update requests reserve their configured `max_body_bytes` from the gateway's shared body budget while being read. For an authorized S3-backed request, the gateway releases the raw JSON and retains a reservation based on the received body size for the parsed request. The S3 code download reserves up to 50 MiB from the same budget. Concurrent requests and downloads can receive HTTP 429 when the budget is exhausted.
 
-## 2. Storage Retention and Elastic Memory Sizing
+## 2. Storage Retention, Topology Contract, and Elastic Memory Sizing
 
 - **Raw Block default**: When `storage.volumeMode: Block`, the chart provisions a single self-contained raw-block PVC (`ReadWriteOncePod`, `helm.sh/resource-policy: keep`) with embedded approval journal, overlay WAL, and slab shard regions. For regular filesystem PVCs, use [`profiles/filesystem.yaml`](profiles/filesystem.yaml).
 - **Cgroup elastic memory sizing**: `agent.limits` defaults to `{}`, omitting `[limits]` from the rendered `agent.toml`. `gamja-agent` reads the Pod's cgroup `memory.max` and automatically sizes the Store budget (65% of effective limit, 20 MiB floor) and ~60% elastic S3-FIFO page cache.
-- **Explicit one-off initialization and inspection Jobs**: There are no auto-format hooks or initContainers. Set `daemon.enabled=false` and run `formatJob` (`gamja storage format-device` or `create-image`) or `inspectionJob` (`gamja storage inspect-devices /etc/gamja/agent.toml`) explicitly.
+- **Explicit one-off initialization and inspection Jobs**: There are no auto-format hooks or initContainers. Set `daemon.enabled=false` and run `formatJob` (`gamja storage format-device` or `create-image`) or `inspectionJob` (`gamja storage inspect-devices /etc/gamja/agent.toml`) explicitly in homogeneous mode.
+
+### 2.1 StorageTopology Contract (`storage.gamja.io/v1alpha1`)
+
+A single closed, versioned schema (`values.schema.json#/definitions/storageTopology`) backs both inline `storageTopology` values and the namespaced `GamjaStorageTopology` CRD (`crds/gamjastoragetopologies.yaml`). `tools/deploy/helm/tests/check.py` enforces generated-schema parity on every run.
+
+| Concept | Contract / Limit |
+| --- | --- |
+| Node cardinality `N` | `1` or any integer `3..=64`. `0`, `2`, fractional values, and count disagreements (`nodeCount` vs `len(nodes)` or explicit `agent.replicaCount`) fail in both schema and template validation (including `--skip-schema-validation`). `N` counts physical storage nodes only; it does **not** set controller quorum, per-group RF, or erasure-coding width. |
+| Homogeneous mode | Default `agent.replicaCount: 1` (or `>= 3` with `storage.claimMode: template`) normalizes into the same inventory and preserves existing claim identities (`<fullname>-data` / `data-<fullname>-agent-<i>`) and Pod DNS (`<fullname>-agent-<i>.<fullname>-agent-headless`). Multi-node homogeneous mode rejects global `existingClaim`, `additionalDevices`, and `candidateDevices`. |
+| Explicit topology mode | Keyed by stable lowercase DNS-label node ID (`<= 32` chars). Each node renders an individually targeted `StatefulSet` (`<fullname>-agent-<nodeId>`, `replicas: 1`, disjoint selector `gamja.io/node-id: <nodeId>`), its own `ConfigMap` (`<fullname>-agent-<nodeId>-config`), and its own retained PVCs (`helm.sh/resource-policy: keep`). All nodes share `app.kubernetes.io/component: agent` for internal NetworkPolicy, Services, and ServiceMonitor. |
+| Scheduling & failure domains | `scheduling.hostname` pins `kubernetes.io/hostname` uniquely across nodes. For `N >= 3`, the chart also injects required `podAntiAffinity` on `kubernetes.io/hostname`. `scheduling.rack` and `scheduling.zone` define the shared physical failure domain for all disks on that node. |
+| Disk contract | Keyed by stable lowercase DNS-label disk ID (`<= 32` chars, max `32` devices per node including `poolMembers` and `candidate`s). Exactly one `primary: true` disk with `kind: independent` per node. `kind` distinguishes `independent` disks (`[[storage.microstore_disks]]`), preexisting `poolMember`s (grouped into the primary disk's `devices`), and unjoined `candidate`s (`join_candidates`, `Block` only). |
+| PVC source | Exactly one of `source.existingClaim` (pre-created PVC including local PV) or `source.provision` (`capacity`, `volumeMode`, `accessMode`, optional `storageClass`). Writable claim ownership is globally unique across all nodes and disks. `devicePath` is unique within each node, and `Filesystem` mount directories (`dir(devicePath)`) cannot collide. Derived claim name `<fullname>-<nodeId>-<diskId>` must be `<= 63` characters. |
+| Metadata separation | Kubernetes `source.provision.storageClass` is strictly separate from placement metadata (`diskClass`, `mediaClass`, `tierRole`, `labels`). `tierRole` (`hot`, `hybrid`, `cold`) is independent of `mediaClass` (`nvme`, `ssd`, `hdd`). Dedicated `tierRole: cold` is **rejected** in both Helm validation and agent startup until tier policy enforcement (#3686) is enabled. |
+| Legacy isolation | Explicit topology is mutually exclusive with `storageTopologyRef`, `storage.existingClaim`, `storage.additionalDevices`, `storage.candidateDevices`, `storage.expectedPoolId`, `formatJob`, and `inspectionJob`. |
+
+### 2.2 Complete Heterogeneous Example (4 Nodes)
+
+```yaml
+# topology-cr.yaml
+apiVersion: storage.gamja.io/v1alpha1
+kind: GamjaStorageTopology
+metadata:
+  name: prod-storage-topology
+  namespace: storage
+  annotations:
+    storage.gamja.io/revision: "2026-12-20-r1"
+spec:
+  schemaVersion: v1alpha1
+  nodeCount: 4
+  expectedPoolId: "0123456789abcdef0123456789abcdef"
+  nodes:
+    node-a:
+      scheduling:
+        hostname: worker-a
+        zone: zone-a
+        rack: rack-a
+      primaryAffinity: 100
+      disks:
+        primary:
+          primary: true
+          kind: independent
+          source:
+            provision:
+              capacity: 200Gi
+              storageClass: local-block-nvme
+              volumeMode: Block
+              accessMode: ReadWriteOncePod
+          volumeMode: Block
+          devicePath: /dev/gamja0
+          mediaClass: nvme
+          diskClass: tier-fast
+          tierRole: hot
+          labels:
+            bay: "0"
+    node-b:
+      scheduling:
+        hostname: worker-b
+        zone: zone-b
+        rack: rack-b
+      primaryAffinity: 90
+      disks:
+        primary:
+          primary: true
+          kind: independent
+          source:
+            provision:
+              capacity: 100Gi
+              storageClass: local-block-ssd
+              volumeMode: Block
+              accessMode: ReadWriteOncePod
+          volumeMode: Block
+          devicePath: /dev/gamja0
+          mediaClass: ssd
+          diskClass: tier-balanced
+          tierRole: hybrid
+        extra-1:
+          primary: false
+          kind: independent
+          source:
+            existingClaim: claim-worker-b-extra-1
+          volumeMode: Block
+          devicePath: /dev/gamja1
+          mediaClass: hdd
+          diskClass: tier-bulk
+          tierRole: hybrid
+          labels:
+            bay: "1"
+    node-c:
+      scheduling:
+        hostname: worker-c
+        zone: zone-c
+        rack: rack-c
+      primaryAffinity: 80
+      disks:
+        primary:
+          primary: true
+          kind: independent
+          source:
+            provision:
+              capacity: 500Gi
+              storageClass: local-block-ssd
+              volumeMode: Block
+              accessMode: ReadWriteOncePod
+          volumeMode: Block
+          devicePath: /dev/gamja0
+          mediaClass: ssd
+    node-d:
+      scheduling:
+        hostname: worker-d
+        zone: zone-a
+        rack: rack-d
+      primaryAffinity: 70
+      disks:
+        primary:
+          primary: true
+          kind: independent
+          source:
+            provision:
+              capacity: 150Gi
+              storageClass: local-block-nvme
+              volumeMode: Block
+              accessMode: ReadWriteOncePod
+          volumeMode: Block
+          devicePath: /dev/gamja0
+          mediaClass: nvme
+        spare-1:
+          primary: false
+          kind: candidate
+          source:
+            existingClaim: claim-worker-d-spare-1
+          volumeMode: Block
+          devicePath: /dev/gamja-spare1
+          mediaClass: nvme
+```
+
+### 2.3 Physical Capacity vs Usable Capacity
+
+- **Physical capacity** is the sum of provisioned/existing claim bytes across all `independent` disks and `poolMember`s on all nodes (excluding unjoined `candidate`s).
+- **Usable capacity** is strictly smaller after accounting for:
+  1. Per-device formatting overhead (embedded BlockContainer headers, approval journal, overlay WAL, and free headroom for `Filesystem` images).
+  2. Redundancy factor chosen separately in the controller/placement policy (for example, `RF=3` replication divides raw durable bytes by ~3; erasure coding `k+m` yields `k/(k+m)` of raw bytes subject to having at least `k+m` distinct failure domains).
+  3. Asymmetric node sizes: placement respects failure domains and available capacity per node, so one oversized node cannot supply extra independent replicas on its own.
+
+### 2.4 CR Consumption, Re-apply Semantics, and Offline Rendering
+
+- **Live cluster install/upgrade** (fails closed if the CR is absent, in another namespace, or has a different revision):
+  ```sh
+  kubectl -n storage apply -f topology-cr.yaml
+  helm upgrade --install gamja ./tools/deploy/helm -n storage \
+    --set storageTopologyRef.name=prod-storage-topology \
+    --set storageTopologyRef.revision=2026-12-20-r1
+  ```
+- **Offline rendering** (produces output identical to inline `storageTopology`):
+  ```sh
+  helm template gamja ./tools/deploy/helm -n storage \
+    --set storageTopologyRef.name=prod-storage-topology \
+    --set storageTopologyRef.revision=2026-12-20-r1 \
+    --set-file storageTopologyManifest=topology-cr.yaml
+  ```
+- **Re-apply semantics**: Helm resolves the CR revision from `metadata.annotations["storage.gamja.io/revision"]` (or `metadata.resourceVersion` when the annotation is omitted). Editing the CR alone does **not** mutate running agent Pods; bump the revision and run `helm upgrade` with the matching `storageTopologyRef.revision`. Because StatefulSets use `OnDelete`, only the targeted node(s) whose rendered `agent.toml` checksum changed roll when drained and deleted.
+
+### 2.5 Non-Destructive Adoption and Rollback
+
+1. **Pre-flight**: Confirm all existing PVCs have `ReclaimPolicy: Retain` (or `helm.sh/resource-policy: keep`), record each node's `expectedPoolId`, and back up the current Helm release values (`helm get values -n storage gamja -o yaml`).
+2. **Adopt explicitly**: Map each existing PVC into `source.existingClaim` on its owning node without renaming claims or changing `volumeMode`/`devicePath`. Keep `expectedPoolId` pinned so an accidental swap fails closed at startup.
+3. **Never force destructive actions**: Do not auto-format, rebind, shrink/resize PVCs, or remove a node before draining it with `gamja node drain`.
+4. **Rollback**: Because PVCs carry `helm.sh/resource-policy: keep`, rolling back with `helm rollback gamja <rev> -n storage` restores previous StatefulSets/ConfigMaps without deleting retained PVCs. Verify `expectedPoolId` and delete/recreate Pods one at a time after draining.
+
+### 2.6 Live Multi-Node Cluster Demonstration Procedure (Owner-Approved Isolated Environment)
+
+Run this procedure only on an isolated, disposable multi-node cluster (`>= 4` schedulable worker nodes) with pre-approved tools (`kubectl`, `helm`, container runtime). Never run against user data or production clusters.
+
+1. **Deploy CRD and heterogeneous 4-node topology** (uneven primary sizes, `extra-1` PVC owned only by `node-b`, `spare-1` candidate on `node-d`):
+   ```sh
+   kubectl apply -f tools/deploy/helm/crds/gamjastoragetopologies.yaml
+   kubectl -n storage apply -f topology-cr.yaml
+   helm upgrade --install gamja ./tools/deploy/helm -n storage --create-namespace \
+     -f site-isolated.yaml \
+     --set storageTopologyRef.name=prod-storage-topology \
+     --set storageTopologyRef.revision=2026-12-20-r1
+   ```
+2. **Verify scheduling, bound claims, and extra claim ownership**:
+   ```sh
+   kubectl -n storage get pods -l app.kubernetes.io/component=agent -o wide
+   kubectl -n storage get pvc -o wide
+   kubectl -n storage get sts -l app.kubernetes.io/component=agent -o jsonpath='{range .items[*]}{.metadata.name}{": "}{.spec.template.spec.volumes[*].persistentVolumeClaim.claimName}{"\n"}{end}'
+   ```
+   Confirm all 4 agent Pods run on 4 distinct nodes, all PVCs are `Bound`, and `claim-worker-b-extra-1` appears **only** on `node-b`.
+3. **Verify node-unique identities, controller discovery, and distinct disk inventory**:
+   Collect `gamja-agent` logs/status and controller topology snapshot showing 4 distinct `node_id`s, distinct failure domains, and `node-b`/`node-d` reporting their extra disks/candidates.
+4. **Verify write/read and restart retention**:
+   Write a checksummed test object through S3/CLI, record its SHA-256, restart each agent Pod sequentially (`kubectl -n storage delete pod <pod>`), wait for `Ready`, and read the object back confirming identical SHA-256 and unchanged PVC UIDs.
+5. **Verify unschedulable topology stays blocked with no substitution**:
+   Apply a topology revision pinning a node to a nonexistent hostname or incompatible PV affinity, run `helm upgrade` with the bumped revision, and confirm the new Pod remains `Pending` with `FailedScheduling` events and never attaches another node's PVC or substitutes another disk.
+6. **Redact evidence before attaching**:
+   Replace cluster API endpoints, IP addresses, DNS domains, node names/UIDs (use `worker-a..d`), account/tenant IDs, tokens, certificates, and secret names with placeholders. Confirm zero credentials or keys appear (`grep -iE 'token|secret|key|cert|bearer|password'`).
 
 ## 3. Install from GHCR OCI Registry
 

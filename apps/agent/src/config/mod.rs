@@ -14,8 +14,8 @@ pub use domains::{
 pub use helpers::{derive_replica_id, encode_hex, parse_hex16};
 pub use replication::{ReplicationConfig, ReplicationPeer, ReplicationRole};
 pub use settings::{
-    BlockConfig, ClusterConfig, EcSettings, GcSettings, MemoryLimits, MicroStoreDiskSettings,
-    NfsRootConfig, StaticTlsPem, StorageSettings,
+    BlockConfig, ClusterConfig, DiskTopologyMetadata, EcSettings, GcSettings, MemoryLimits,
+    MicroStoreDiskSettings, NfsRootConfig, StaticTlsPem, StorageSettings,
 };
 pub use zero_knob::{
     ZeroKnobRuntimeTuning, resolve_zero_knob_limits, resolve_zero_knob_limits_from,
@@ -103,6 +103,12 @@ impl AgentConfig {
         for candidate in &mut self.datasets.join_candidates {
             *candidate = resolve(base, candidate);
         }
+        for disk in &mut self.storage.microstore_disks {
+            disk.control_path = resolve(base, &disk.control_path);
+            for dev in &mut disk.devices {
+                *dev = resolve(base, dev);
+            }
+        }
         if let Some(dir) = &mut self.security.tls_dir {
             *dir = resolve(base, dir);
         }
@@ -183,6 +189,8 @@ impl AgentConfig {
             ));
         }
         self.datasets.validate()?;
+        self.storage
+            .validate_against_datasets(&self.datasets.devices, &self.datasets.join_candidates)?;
         self.network.validate()?;
         if let Some(url) = self.network.id_vault_url.as_deref() {
             gateway_kit::http::IdVaultStsClient::validate_endpoint(url)?;

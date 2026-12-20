@@ -25,7 +25,23 @@ pub struct MicroStoreDiskSettings {
     #[serde(default)]
     pub media_class: MediaClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_role: Option<TierRole>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shards_override: Option<usize>,
+}
+
+/// Validated per-disk topology metadata exposed to the agent runtime by stable `disk_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskTopologyMetadata {
+    pub disk_id: String,
+    pub media_class: MediaClass,
+    pub disk_class: Option<String>,
+    pub tier_role: Option<TierRole>,
+    pub labels: BTreeMap<String, String>,
 }
 
 /// Storage engine tuning parameters for `gamja-agent`.
@@ -144,6 +160,39 @@ impl StorageSettings {
                 shards_override: None,
             })
             .collect()
+    }
+
+    /// Expose validated per-disk topology metadata keyed by stable `disk_id`.
+    pub fn disk_metadata_by_id(&self) -> BTreeMap<String, DiskTopologyMetadata> {
+        self.microstore_disks
+            .iter()
+            .map(|d| {
+                (
+                    d.disk_id.clone(),
+                    DiskTopologyMetadata {
+                        disk_id: d.disk_id.clone(),
+                        media_class: d.media_class,
+                        disk_class: d.disk_class.clone(),
+                        tier_role: d.tier_role,
+                        labels: d.labels.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Look up validated per-disk topology metadata by stable `disk_id`.
+    pub fn disk_metadata(&self, disk_id: &str) -> Option<DiskTopologyMetadata> {
+        self.microstore_disks
+            .iter()
+            .find(|d| d.disk_id == disk_id)
+            .map(|d| DiskTopologyMetadata {
+                disk_id: d.disk_id.clone(),
+                media_class: d.media_class,
+                disk_class: d.disk_class.clone(),
+                tier_role: d.tier_role,
+                labels: d.labels.clone(),
+            })
     }
 
     pub fn media_class_str(&self) -> &'static str {

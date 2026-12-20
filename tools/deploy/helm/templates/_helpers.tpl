@@ -327,9 +327,7 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
 {{- end -}}
 
 {{- define "gamja.validate" -}}
-{{- $agentReplicas := int .Values.agent.replicaCount -}}
-{{- if not (or (eq $agentReplicas 1) (eq $agentReplicas 3)) }}{{ fail "agent.replicaCount must be 1 or 3" }}{{ end -}}
-{{- if and (gt $agentReplicas 1) (ne .Values.storage.claimMode "template") }}{{ fail "agent.replicaCount > 1 requires storage.claimMode=template" }}{{ end -}}
+{{- $_ := include "gamja.resolveTopology" . -}}
 {{- if lt (int .Values.agent.terminationGracePeriodSeconds) (add (int .Values.agent.drainTimeoutSeconds) 35) }}{{ fail "agent.terminationGracePeriodSeconds must be >= agent.drainTimeoutSeconds + 35" }}{{ end -}}
 {{- if eq (int .Values.agent.rpcPort) (int .Values.agent.metricsPort) }}{{ fail "agent.rpcPort and agent.metricsPort must differ" }}{{ end -}}
 {{- if eq .Values.connection.mode "cluster" -}}

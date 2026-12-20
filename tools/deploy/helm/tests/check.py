@@ -1378,6 +1378,318 @@ def check_agent_gateway_sqs_rdb_parity():
     assert tomllib.loads(cm["gw-rdb.toml"])["pg_tls"] == {"mode": "edge_mtls"}, cm["gw-rdb.toml"]
 
 
+def _to_openapi_v3(node):
+    """Convert JSON Schema Draft-07 node from values.schema.json to K8s CRD v1 openAPIV3Schema."""
+    if isinstance(node, list):
+        return [_to_openapi_v3(x) for x in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for k, v in node.items():
+        if k == "type" and isinstance(v, list):
+            non_null = [t for t in v if t != "null"]
+            assert len(non_null) == 1 and "null" in v, f"unsupported union type: {v}"
+            out["type"] = non_null[0]
+            out["nullable"] = True
+        else:
+            out[k] = _to_openapi_v3(v)
+    if out.get("type") == "object" and "properties" not in out and "additionalProperties" not in out:
+        out["x-kubernetes-preserve-unknown-fields"] = True
+    return out
+
+
+def generate_storage_topology_crd() -> dict:
+    """Build GamjaStorageTopology CRD strictly from values.schema.json#/definitions/storageTopology."""
+    schema = json.loads((HELM_CHART / "values.schema.json").read_text())
+    topo_schema = _to_openapi_v3(schema["definitions"]["storageTopology"])
+    return {
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {
+            "name": "gamjastoragetopologies.storage.gamja.io",
+            "annotations": {"helm.sh/resource-policy": "keep"},
+        },
+        "spec": {
+            "group": "storage.gamja.io",
+            "names": {
+                "kind": "GamjaStorageTopology",
+                "plural": "gamjastoragetopologies",
+                "singular": "gamjastoragetopology",
+                "shortNames": ["gtopo"],
+            },
+            "scope": "Namespaced",
+            "versions": [
+                {
+                    "name": "v1alpha1",
+                    "served": True,
+                    "storage": True,
+                    "schema": {
+                        "openAPIV3Schema": {
+                            "type": "object",
+                            "properties": {
+                                "spec": topo_schema,
+                            },
+                            "required": ["spec"],
+                        }
+                    },
+                }
+            ],
+        },
+    }
+
+
+def _make_hetero_topology(node_ids=("node-a", "node-b", "node-c", "node-d")) -> dict:
+    sizes = ["50Gi", "100Gi", "200Gi", "500Gi"]
+    nodes = {}
+    for i, nid in enumerate(node_ids):
+        disks = {
+            "primary": {
+                "primary": True,
+                "kind": "independent",
+                "source": {
+                    "provision": {
+                        "capacity": sizes[i % len(sizes)],
+                        "storageClass": "k8s-sc-fast" if i % 2 == 0 else "k8s-sc-std",
+                        "volumeMode": "Block",
+                        "accessMode": "ReadWriteOncePod",
+                    }
+                },
+                "volumeMode": "Block",
+                "devicePath": "/dev/gamja0",
+                "mediaClass": "nvme" if i % 2 == 0 else "ssd",
+                "diskClass": "tier-fast" if i % 2 == 0 else "tier-balanced",
+                "tierRole": "hot" if i % 2 == 0 else "hybrid",
+                "labels": {"slot": f"bay-{i}", "owner-node": nid},
+            }
+        }
+        if i == 1:
+            disks["extra-1"] = {
+                "primary": False,
+                "kind": "independent",
+                "source": {"existingClaim": f"claim-{nid}-extra-1"},
+                "volumeMode": "Block",
+                "devicePath": "/dev/gamja1",
+                "mediaClass": "hdd",
+                "diskClass": "archive-hdd",
+                "tierRole": "hybrid",
+                "labels": {"bulk": "true"},
+            }
+        if i == 3:
+            for e in (1, 2):
+                disks[f"extra-{e}"] = {
+                    "primary": False,
+                    "kind": "independent",
+                    "source": {
+                        "provision": {
+                            "capacity": f"{e * 250}Gi",
+                            "storageClass": "k8s-sc-bulk",
+                            "volumeMode": "Block",
+                            "accessMode": "ReadWriteOnce",
+                        }
+                    },
+                    "volumeMode": "Block",
+                    "devicePath": f"/dev/gamja{e}",
+                    "mediaClass": "hdd",
+                    "diskClass": "archive-hdd",
+                    "labels": {"idx": str(e)},
+                }
+            disks["spare-1"] = {
+                "primary": False,
+                "kind": "candidate",
+                "source": {"existingClaim": f"claim-{nid}-spare-1"},
+                "volumeMode": "Block",
+                "devicePath": "/dev/gamja-spare1",
+                "mediaClass": "nvme",
+            }
+        nodes[nid] = {
+            "scheduling": {
+                "hostname": f"worker-{nid}",
+                "zone": f"zone-{chr(97 + (i % 3))}",
+                "rack": f"rack-{i % 3}",
+            },
+            "primaryAffinity": 100 - ((i % 10) * 10),
+            "disks": disks,
+        }
+    return {
+        "schemaVersion": "v1alpha1",
+        "nodeCount": len(node_ids),
+        "expectedPoolId": "ab" * 16,
+        "nodes": nodes,
+    }
+
+
+def _agent_docs(docs):
+    return {
+        (d["kind"], d["metadata"]["name"]): d
+        for d in docs
+        if d["kind"] in ("StatefulSet", "ConfigMap", "PersistentVolumeClaim")
+        and (
+            "-agent" in d["metadata"]["name"]
+            or d.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "agent"
+        )
+    }
+
+
+def check_storage_topology(bin_dir: Path, binaries: tuple[str, ...]) -> int:
+    # 1. Single-schema-source parity between values.schema.json and crds/gamjastoragetopologies.yaml.
+    crd_path = HELM_CHART / "crds" / "gamjastoragetopologies.yaml"
+    expected_crd = generate_storage_topology_crd()
+    actual_crd, = json.loads(run(["ruby", "-e", RUBY_YAML_JSON], source=crd_path.read_text()).stdout)
+    assert actual_crd == expected_crd, "crds/gamjastoragetopologies.yaml drifted from values.schema.json"
+
+    # 2. Homogeneous renders: 1, 3, 4, 5, 7 and generated larger N=15.
+    for n in (1, 3, 4, 5, 7, 15):
+        vals = {"agent": {"replicaCount": n}}
+        if n > 1:
+            vals["storage"] = {"claimMode": "template"}
+        docs = render(vals)
+        sts = one(docs, "StatefulSet", suffix="-agent")["spec"]
+        assert sts["replicas"] == n, (n, sts["replicas"])
+        if n == 1:
+            assert one(docs, "PersistentVolumeClaim")["metadata"]["name"] == "test-gamja-data"
+        else:
+            assert len(sts["volumeClaimTemplates"]) == 1
+            assert sts["volumeClaimTemplates"][0]["metadata"]["name"] == "data"
+        if "gamja-agent" in binaries:
+            validate_msa_configs(bin_dir, ("gamja-agent",), docs)
+
+    # 3. Heterogeneous 4-node render, unequal primary sizes, extra claims only on owners, metadata round trip.
+    topo4 = _make_hetero_topology()
+    docs4 = render({"storageTopology": topo4})
+    docs4_repeat = render({"storageTopology": topo4})
+    assert docs4 == docs4_repeat, "repeated renders must be byte-identical"
+    selectors = []
+    for nid in ("node-a", "node-b", "node-c", "node-d"):
+        sts = one(docs4, "StatefulSet", suffix=f"-agent-{nid}")
+        sel = sts["spec"]["selector"]["matchLabels"]
+        assert sel["gamja.io/node-id"] == nid
+        selectors.append(json.dumps(sel, sort_keys=True))
+        pod = sts["spec"]["template"]["spec"]
+        assert pod["nodeSelector"]["kubernetes.io/hostname"] == f"worker-{nid}"
+        anti = pod["affinity"]["podAntiAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+        assert any(r["topologyKey"] == "kubernetes.io/hostname" for r in anti)
+        cm = one(docs4, "ConfigMap", suffix=f"-agent-{nid}-config")["data"]["agent.toml"]
+        cfg = tomllib.loads(cm)
+        assert cfg["node_id"] == f"test-gamja-agent-{nid}-0"
+        assert cfg["expected_pool_id"] == "ab" * 16
+        assert cfg["rack"] == topo4["nodes"][nid]["scheduling"]["rack"]
+        assert cfg["storage"]["zone"] == topo4["nodes"][nid]["scheduling"]["zone"]
+        assert cfg["storage"]["primary_affinity"] == topo4["nodes"][nid]["primaryAffinity"]
+        vol_claims = [v["persistentVolumeClaim"]["claimName"] for v in pod["volumes"] if "persistentVolumeClaim" in v]
+        if nid == "node-b":
+            assert "claim-node-b-extra-1" in vol_claims
+        else:
+            assert "claim-node-b-extra-1" not in vol_claims
+        if nid == "node-d":
+            assert "claim-node-d-spare-1" in vol_claims
+            assert cfg["join_candidates"] == ["/dev/gamja-spare1"]
+            assert [d["disk_id"] for d in cfg["storage"]["microstore_disks"]] == ["primary", "extra-1", "extra-2"]
+            assert cfg["storage"]["microstore_disks"][1]["disk_class"] == "archive-hdd"
+            assert cfg["storage"]["microstore_disks"][1]["labels"] == {"idx": "1"}
+        else:
+            assert "claim-node-d-spare-1" not in vol_claims
+            assert "join_candidates" not in cfg
+        if nid == "node-a":
+            assert cfg["storage"]["microstore_disks"][0]["media_class"] == "nvme"
+            assert cfg["storage"]["microstore_disks"][0]["disk_class"] == "tier-fast"
+            assert cfg["storage"]["microstore_disks"][0]["tier_role"] == "hot"
+            assert cfg["storage"]["microstore_disks"][0]["labels"] == {"owner-node": "node-a", "slot": "bay-0"}
+        if "gamja-agent" in binaries:
+            with tempfile.TemporaryDirectory(prefix="gamja-topo-cfg-") as d:
+                p = Path(d) / "agent.toml"
+                p.write_text(cm)
+                res = run([str(bin_dir / "gamja-agent"), "check-config", str(p)], env=clean_gamja_env())
+                assert "valid" in res.stdout.lower(), res.stdout
+    assert len(set(selectors)) == 4, selectors
+    pvc_caps = {d["metadata"]["name"]: d["spec"]["resources"]["requests"]["storage"] for d in all_of(docs4, "PersistentVolumeClaim")}
+    assert pvc_caps["test-gamja-node-a-primary"] == "50Gi"
+    assert pvc_caps["test-gamja-node-b-primary"] == "100Gi"
+    assert pvc_caps["test-gamja-node-c-primary"] == "200Gi"
+    assert pvc_caps["test-gamja-node-d-primary"] == "500Gi"
+    assert pvc_caps["test-gamja-node-d-extra-1"] == "250Gi"
+    assert pvc_caps["test-gamja-node-d-extra-2"] == "500Gi"
+    assert "test-gamja-node-b-extra-1" not in pvc_caps  # existingClaim never renders a PVC
+
+    # 4. Node reorder stability & add-one stability.
+    reordered = {**topo4, "nodes": {k: topo4["nodes"][k] for k in reversed(list(topo4["nodes"]))}}
+    assert _agent_docs(render({"storageTopology": reordered})) == _agent_docs(docs4), "node reorder must not change output"
+    topo5 = _make_hetero_topology(("node-a", "node-b", "node-c", "node-d", "node-e"))
+    docs5 = render({"storageTopology": topo5})
+    map4, map5 = _agent_docs(docs4), _agent_docs(docs5)
+    for key, val in map4.items():
+        assert map5[key] == val, f"add-one changed existing resource {key}"
+    assert ("StatefulSet", "test-gamja-agent-node-e") in map5
+
+    # 5. CR consumption parity (real GamjaStorageTopology CR manifest == inline values output).
+    cr_manifest = {
+        "apiVersion": "storage.gamja.io/v1alpha1",
+        "kind": "GamjaStorageTopology",
+        "metadata": {
+            "name": "prod-topo",
+            "namespace": "storage",
+            "annotations": {"storage.gamja.io/revision": "rev-42"},
+        },
+        "spec": topo4,
+    }
+    cr_docs = render({
+        "storageTopologyRef": {"name": "prod-topo", "revision": "rev-42"},
+        "storageTopologyManifest": json.dumps(cr_manifest),
+    })
+    assert _agent_docs(cr_docs) == _agent_docs(docs4), "CR render must match inline storageTopology output"
+
+    # 6. Generated larger explicit topology (N=12).
+    topo12 = _make_hetero_topology(tuple(f"n{i:02d}" for i in range(12)))
+    docs12 = render({"storageTopology": topo12})
+    assert len([d for d in all_of(docs12, "StatefulSet") if "-agent-n" in d["metadata"]["name"]]) == 12
+
+    # 7. Cold + media independence: nvme with cold must fail before #3686.
+    def mutate(fn):
+        copy = json.loads(json.dumps(topo4))
+        fn(copy)
+        return copy
+
+    invalid_cases = [
+        {"agent": {"replicaCount": 0}},
+        {"agent": {"replicaCount": 2}},
+        {"agent": {"replicaCount": 3.5}},
+        {"agent": {"replicaCount": 65}},
+        {"agent": {"replicaCount": 3}, "storage": {"claimMode": "standalone"}},
+        {"agent": {"replicaCount": 3}, "storage": {"claimMode": "template", "existingClaim": "shared"}},
+        {"agent": {"replicaCount": 3}, "storage": {"claimMode": "template", "additionalDevices": [{"claimName": "x", "devicePath": "/dev/gamja1"}]}},
+        {"agent": {"replicaCount": 3}, "storage": {"claimMode": "template", "candidateDevices": [{"claimName": "x", "devicePath": "/dev/gamja1"}]}},
+        {"storageTopology": mutate(lambda t: t.update(nodeCount=3))},
+        {"storageTopology": mutate(lambda t: t.update(nodeCount=4.5))},
+        {"storageTopology": mutate(lambda t: t.update(unknownField=True))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"].update(extra=1))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"].update(tierRole="cold"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"].update(primary=False))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-b"]["disks"]["extra-1"].update(primary=True))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-b"]["scheduling"].update(hostname="worker-node-a"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-c"]["disks"]["primary"]["source"].__setitem__("existingClaim", "claim-node-b-extra-1"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-b"]["disks"]["extra-1"].update(devicePath="/dev/gamja0"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-d"]["disks"]["spare-1"].update(volumeMode="Filesystem", devicePath="/var/lib/gamja/s1/pool.img"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"]["source"].update(existingClaim="both"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"]["source"].clear())},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"]["source"]["provision"].update(volumeMode="Filesystem"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"].update(volumeMode="Filesystem", devicePath="/var/lib/gamja/shared/a.img", source={"existingClaim": "fs-a"}) or t["nodes"]["node-a"]["disks"].update(fsb={"primary": False, "kind": "independent", "volumeMode": "Filesystem", "devicePath": "/var/lib/gamja/shared/b.img", "mediaClass": "ssd", "source": {"existingClaim": "fs-b"}}))},
+        {"storageTopology": mutate(lambda t: t.update(expectedPoolId="00" * 16))},
+        {"storageTopology": mutate(lambda t: t.update(nodes={k: t["nodes"][k] for k in ("node-a", "node-b")}) or t.update(nodeCount=2))},
+        {"storageTopology": topo4, "agent": {"replicaCount": 3}},
+        {"storageTopology": topo4, "storage": {"existingClaim": "legacy-claim"}},
+        {"storageTopology": topo4, "storageTopologyRef": {"name": "prod-topo", "revision": "rev-42"}},
+        {"storageTopologyRef": {"name": "prod-topo", "revision": "rev-42"}},  # absent CR offline
+        {"storageTopologyRef": {"name": "prod-topo", "namespace": "other-ns", "revision": "rev-42"}, "storageTopologyManifest": json.dumps(cr_manifest)},
+        {"storageTopologyRef": {"name": "prod-topo", "revision": "stale-rev"}, "storageTopologyManifest": json.dumps(cr_manifest)},
+        {"storageTopologyManifest": json.dumps(cr_manifest)},  # unpinned
+        {"storageTopology": topo4, "daemon": {"enabled": False}, "formatJob": {"enabled": True, "acknowledgeDataDestruction": True, "operationId": "t1"}},
+        {"storageTopology": topo4, "daemon": {"enabled": False}, "inspectionJob": {"enabled": True, "operationId": "t2"}},
+    ]
+    for bad in invalid_cases:
+        render(bad, ok=False)
+        render(bad, ok=False, extra=("--skip-schema-validation",))
+    return len(invalid_cases)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=parse_binaries, default=REQUIRED_BINARIES)
@@ -1828,7 +2140,8 @@ def main():
     check_gateway_templates()
     csi_rejections = check_csi_chart(bin_dir, binaries)
     operator_rejections = check_operator_chart(bin_dir, binaries)
-    total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections + operator_rejections
+    topo_rejections = check_storage_topology(bin_dir, binaries)
+    total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections + operator_rejections + topo_rejections
     print(
         f"Helm tools/deploy/controller, tools/deploy/helm (MSA), charts/csi & charts/operator passed lint, render, selected real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."

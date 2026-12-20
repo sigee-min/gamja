@@ -1,0 +1,206 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gamjastoragetopologies.storage.gamja.io
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  group: storage.gamja.io
+  names:
+    kind: GamjaStorageTopology
+    plural: gamjastoragetopologies
+    singular: gamjastoragetopology
+    shortNames:
+    - gtopo
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            additionalProperties: false
+            required:
+            - schemaVersion
+            - nodes
+            properties:
+              schemaVersion:
+                type: string
+                enum:
+                - v1alpha1
+              nodeCount:
+                type: integer
+                minimum: 1
+                maximum: 64
+                not:
+                  enum:
+                  - 2
+              expectedPoolId:
+                type: string
+                pattern: "^$|^[0-9a-fA-F]{32}$"
+              nodes:
+                type: object
+                minProperties: 1
+                maxProperties: 64
+                additionalProperties:
+                  type: object
+                  additionalProperties: false
+                  required:
+                  - scheduling
+                  - disks
+                  properties:
+                    scheduling:
+                      type: object
+                      additionalProperties: false
+                      properties:
+                        hostname:
+                          type: string
+                          minLength: 1
+                          maxLength: 253
+                        zone:
+                          type: string
+                          maxLength: 128
+                        rack:
+                          type: string
+                          maxLength: 128
+                        nodeSelector:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        affinity:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        tolerations:
+                          type: array
+                          maxItems: 64
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                    primaryAffinity:
+                      type: integer
+                      minimum: 0
+                      maximum: 100
+                    disks:
+                      type: object
+                      minProperties: 1
+                      maxProperties: 32
+                      additionalProperties:
+                        type: object
+                        additionalProperties: false
+                        required:
+                        - primary
+                        - source
+                        - volumeMode
+                        - devicePath
+                        - mediaClass
+                        properties:
+                          primary:
+                            type: boolean
+                          kind:
+                            type: string
+                            enum:
+                            - independent
+                            - poolMember
+                            - candidate
+                          poolMembers:
+                            type: array
+                            maxItems: 31
+                            items:
+                              type: object
+                              additionalProperties: false
+                              required:
+                              - claimName
+                              - devicePath
+                              properties:
+                                claimName:
+                                  type: string
+                                  minLength: 1
+                                  maxLength: 253
+                                devicePath:
+                                  type: string
+                                  pattern: "^/dev/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                          source:
+                            type: object
+                            additionalProperties: false
+                            oneOf:
+                            - required:
+                              - existingClaim
+                            - required:
+                              - provision
+                            properties:
+                              existingClaim:
+                                type: string
+                                minLength: 1
+                                maxLength: 253
+                              provision:
+                                type: object
+                                additionalProperties: false
+                                required:
+                                - capacity
+                                - volumeMode
+                                - accessMode
+                                properties:
+                                  capacity:
+                                    type: string
+                                    minLength: 1
+                                    pattern: "^[1-9][0-9]*([.][0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|K|M|G|T|P|E)?$"
+                                  storageClass:
+                                    type: string
+                                    nullable: true
+                                  volumeMode:
+                                    type: string
+                                    enum:
+                                    - Block
+                                    - Filesystem
+                                  accessMode:
+                                    type: string
+                                    enum:
+                                    - ReadWriteOncePod
+                                    - ReadWriteOnce
+                          volumeMode:
+                            type: string
+                            enum:
+                            - Block
+                            - Filesystem
+                          devicePath:
+                            type: string
+                            minLength: 1
+                            maxLength: 160
+                            pattern: "^(/dev/[A-Za-z0-9][A-Za-z0-9._-]{0,63}|/var/lib/gamja/[A-Za-z0-9][A-Za-z0-9._/-]{0,127})$"
+                          imageCapacityBytes:
+                            type: integer
+                            minimum: 0
+                            maximum: 9007199254740991
+                          mediaClass:
+                            type: string
+                            enum:
+                            - nvme
+                            - ssd
+                            - hdd
+                          diskClass:
+                            type: string
+                            minLength: 1
+                            maxLength: 64
+                            pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+                          tierRole:
+                            type: string
+                            enum:
+                            - hot
+                            - hybrid
+                            - cold
+                          labels:
+                            type: object
+                            maxProperties: 32
+                            additionalProperties:
+                              type: string
+                          shardsOverride:
+                            type: integer
+                            minimum: 1
+                            maximum: 64
+        required:
+        - spec

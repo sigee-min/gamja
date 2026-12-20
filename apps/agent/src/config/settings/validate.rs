@@ -1,9 +1,15 @@
 //! Validation invariants for `gamja-agent` subsystem settings.
 
 use super::{BlockConfig, ClusterConfig, EcSettings, GcSettings, NfsRootConfig, StorageSettings};
-use crate::config::{domains::validate_storage_placement, helpers::parse_hex16};
+use crate::config::{
+    domains::{
+        validate_disk_class, validate_disk_id, validate_disk_labels, validate_storage_placement,
+    },
+    helpers::parse_hex16,
+};
 use model::{Error, Result};
-use std::net::IpAddr;
+use placement::TierRole;
+use std::{collections::BTreeSet, net::IpAddr, path::PathBuf};
 
 impl EcSettings {
     pub fn validate(&self) -> Result<()> {
@@ -48,7 +54,102 @@ impl StorageSettings {
             ));
         }
         validate_storage_placement(self.zone.as_deref(), self.primary_affinity)?;
+        if self.tier_role == Some(TierRole::Cold) {
+            return Err(Error::InvalidArgument(
+                "dedicated cold tier_role cannot be exposed to unqualified writes before policy enforcement (#3686)".into(),
+            ));
+        }
+        if self.microstore_disks.len() > 32 {
+            return Err(Error::InvalidArgument(
+                "storage.microstore_disks cannot exceed 32 entries".into(),
+            ));
+        }
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_paths = BTreeSet::new();
+        for disk in &self.microstore_disks {
+            validate_disk_id(&disk.disk_id)?;
+            if !seen_ids.insert(disk.disk_id.as_str()) {
+                return Err(Error::InvalidArgument(
+                    format!("duplicate microstore disk_id `{}`", disk.disk_id).into(),
+                ));
+            }
+            if disk.control_path.as_os_str().is_empty() {
+                return Err(Error::InvalidArgument(
+                    format!("empty control_path for disk `{}`", disk.disk_id).into(),
+                ));
+            }
+            if !seen_paths.insert(disk.control_path.as_path()) {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "duplicate device path `{}` across microstore_disks",
+                        disk.control_path.display()
+                    )
+                    .into(),
+                ));
+            }
+            for member in &disk.devices {
+                if member.as_os_str().is_empty() {
+                    return Err(Error::InvalidArgument(
+                        format!("empty member path for disk `{}`", disk.disk_id).into(),
+                    ));
+                }
+                if member != &disk.control_path && !seen_paths.insert(member.as_path()) {
+                    return Err(Error::InvalidArgument(
+                        format!(
+                            "duplicate device path `{}` across microstore_disks",
+                            member.display()
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            if let Some(class) = disk.disk_class.as_deref() {
+                validate_disk_class(class)?;
+            }
+            if disk.tier_role == Some(TierRole::Cold) {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "disk `{}` has dedicated cold tier_role which cannot be exposed to unqualified writes before policy enforcement (#3686)",
+                        disk.disk_id
+                    )
+                    .into(),
+                ));
+            }
+            if let Some(shards) = disk.shards_override
+                && !(1..=64).contains(&shards)
+            {
+                return Err(Error::InvalidArgument(
+                    "micro-store shards_override must be within 1..=64".into(),
+                ));
+            }
+            validate_disk_labels(&disk.labels)?;
+        }
         self.zero_knob_overrides().validate()
+    }
+
+    pub(crate) fn validate_against_datasets(
+        &self,
+        _devices: &[PathBuf],
+        join_candidates: &[PathBuf],
+    ) -> Result<()> {
+        if self.microstore_disks.is_empty() || join_candidates.is_empty() {
+            return Ok(());
+        }
+        let candidates: BTreeSet<&PathBuf> = join_candidates.iter().collect();
+        for disk in &self.microstore_disks {
+            if candidates.contains(&disk.control_path)
+                || disk.devices.iter().any(|p| candidates.contains(p))
+            {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "microstore disk `{}` overlaps join_candidates",
+                        disk.disk_id
+                    )
+                    .into(),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

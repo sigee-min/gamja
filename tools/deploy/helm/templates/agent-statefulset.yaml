@@ -1,5 +1,10 @@
 {{- if .Values.daemon.enabled }}
 {{- $fullname := include "gamja.fullname" . }}
+{{- $topo := include "gamja.resolveTopology" . | fromJson }}
+{{- if eq $topo.mode "homogeneous" }}
+{{- $cmDoc := include (print $.Template.BasePath "/configmap.yaml") . }}
+{{- $cfgChecksum := $cmDoc | sha256sum }}
+{{- $node := first $topo.nodes }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -8,161 +13,14 @@ metadata:
     {{- include "gamja.componentLabels" (list . "agent") | nindent 4 }}
 spec:
   serviceName: {{ $fullname }}-agent-headless
-  replicas: {{ int .Values.agent.replicaCount }}
+  replicas: {{ int $topo.nodeCount }}
   updateStrategy:
     type: OnDelete
   selector:
     matchLabels:
       {{- include "gamja.componentSelector" (list . "agent") | nindent 6 }}
   template:
-    metadata:
-      labels:
-        {{- include "gamja.componentLabels" (list . "agent") | nindent 8 }}
-      annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with .Values.agent.podAnnotations }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
-    spec:
-      {{- if eq .Values.connection.mode "cluster" }}
-      serviceAccountName: {{ $fullname }}-agent
-      {{- end }}
-      automountServiceAccountToken: false
-      terminationGracePeriodSeconds: {{ int .Values.agent.terminationGracePeriodSeconds }}
-      securityContext:
-        {{- include "gamja.agentPodSecurity" . | nindent 8 }}
-      {{- with .Values.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with (default .Values.nodeSelector .Values.agent.nodeSelector) }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with (default .Values.affinity .Values.agent.affinity) }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with (default .Values.topologySpreadConstraints .Values.agent.topologySpreadConstraints) }}
-      topologySpreadConstraints:
-        {{- include "gamja.topologySpreadConstraints" (list $ "agent" .) | nindent 8 }}
-      {{- end }}
-      {{- with (default .Values.tolerations .Values.agent.tolerations) }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      containers:
-        - name: agent
-          image: {{ include "gamja.imageRef" (list $ .Values.images.agent) | quote }}
-          imagePullPolicy: {{ .Values.images.agent.pullPolicy }}
-          command: [/usr/local/bin/gamja-agent]
-          args: [serve, /etc/gamja/agent.toml]
-          securityContext:
-            {{- include "gamja.containerSecurity" . | nindent 12 }}
-          ports:
-            - name: rpc
-              containerPort: {{ int .Values.agent.rpcPort }}
-              protocol: TCP
-            - name: metrics
-              containerPort: {{ int .Values.agent.metricsPort }}
-              protocol: TCP
-          env:
-            - name: GAMJA_NODE_ID
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: GAMJA_CERT_IPS
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            - name: GAMJA_AGENT_ADVERTISE
-              value: "$(GAMJA_CERT_IPS):{{ int .Values.agent.rpcPort }}"
-            - name: GAMJA_SQS_REGION
-              value: {{ .Values.sqs.region | quote }}
-            {{- if .Values.sqs.endpointBase }}
-            - name: GAMJA_SQS_ENDPOINT_BASE
-              value: {{ .Values.sqs.endpointBase | quote }}
-            {{- end }}
-            - name: GAMJA_RDB_REGION
-              value: {{ .Values.rdb.region | quote }}
-            - name: GAMJA_RDB_CLUSTER
-              value: {{ .Values.rdb.cluster | quote }}
-            {{- include "gamja.k8sEnrollEnv" . | nindent 12 }}
-            {{- range .Values.agent.extraEnv }}
-            - name: {{ .name }}
-              value: {{ .value | quote }}
-            {{- end }}
-          startupProbe:
-            httpGet:
-              path: /readyz
-              port: metrics
-            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
-            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
-            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
-          readinessProbe:
-            httpGet:
-              path: /readyz
-              port: metrics
-            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
-            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
-            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
-          livenessProbe:
-            httpGet:
-              path: /livez
-              port: metrics
-            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
-            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
-            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
-          resources:
-            {{- toYaml .Values.agent.resources | nindent 12 }}
-          {{- with (include "gamja.rawDevices" . | trim) }}
-          volumeDevices:
-            {{- . | nindent 12 }}
-          {{- end }}
-          volumeMounts:
-            - name: config
-              mountPath: /etc/gamja
-              readOnly: true
-            - name: pki
-              mountPath: /run/gamja/pki
-            - name: tmp
-              mountPath: /tmp
-            {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
-            {{- if eq .Values.storage.volumeMode "Filesystem" }}
-            - name: data
-              mountPath: /var/lib/gamja/data
-            {{- end }}
-            {{- if eq .Values.connection.mode "direct" }}
-            - name: direct-tls
-              mountPath: /etc/gamja/tls
-              readOnly: true
-            {{- end }}
-      volumes:
-        - name: config
-          configMap:
-            name: {{ $fullname }}-config
-            items:
-              - key: agent.toml
-                path: agent.toml
-        - name: pki
-          emptyDir:
-            sizeLimit: 16Mi
-        - name: tmp
-          emptyDir:
-            sizeLimit: 16Mi
-        {{- include "gamja.k8sEnrollVolume" . | nindent 8 }}
-        {{- if or .Values.storage.existingClaim (eq .Values.storage.claimMode "standalone") }}
-        - name: data
-          persistentVolumeClaim:
-            claimName: {{ include "gamja.claim" . }}
-        {{- end }}
-        {{- include "gamja.memberClaims" . | trim | nindent 8 }}
-        {{- if eq .Values.connection.mode "direct" }}
-        - name: direct-tls
-          secret:
-            secretName: {{ .Values.connection.directTlsSecret | quote }}
-            defaultMode: 288
-        {{- end }}
+    {{- include "gamja.agentPodTemplate" (list . "homogeneous" $node $topo.nodeCount (printf "%s-config" $fullname) $cfgChecksum) | nindent 4 }}
   {{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "template") }}
   volumeClaimTemplates:
     - metadata:
@@ -177,4 +35,31 @@ spec:
           requests:
             storage: {{ .Values.storage.capacity | quote }}
   {{- end }}
+{{- else }}
+{{- range $idx, $node := $topo.nodes }}
+{{- if $idx }}
+---
+{{- end }}
+{{- $agentToml := include "gamja.agentConfigToml" (list $ "explicit" $node $topo.expectedPoolId) }}
+{{- $nodeCmName := printf "%s-agent-%s-config" $fullname $node.nodeId }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ printf "%s-agent-%s" $fullname $node.nodeId }}
+  labels:
+    {{- include "gamja.componentLabels" (list $ "agent") | nindent 4 }}
+    gamja.io/node-id: {{ $node.nodeId | quote }}
+spec:
+  serviceName: {{ $fullname }}-agent-headless
+  replicas: 1
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list $ "agent") | nindent 6 }}
+      gamja.io/node-id: {{ $node.nodeId | quote }}
+  template:
+    {{- include "gamja.agentPodTemplate" (list $ "explicit" $node $topo.nodeCount $nodeCmName ($agentToml | sha256sum)) | nindent 4 }}
+{{- end }}
+{{- end }}
 {{- end }}

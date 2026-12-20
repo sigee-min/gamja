@@ -29,6 +29,8 @@ mod s3_event_outbox;
 mod shared_approval;
 #[path = "integration/slab_acquisition.rs"]
 mod slab_acquisition;
+#[path = "integration/storage_topology.rs"]
+mod storage_topology;
 #[path = "integration/table_cdc.rs"]
 mod table_cdc;
 #[path = "integration/table_decision.rs"]
