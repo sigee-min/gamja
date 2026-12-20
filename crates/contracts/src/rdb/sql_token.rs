@@ -134,6 +134,9 @@ impl<'a> SqlCursor<'a> {
                 } else {
                     let raw = &self.sql[start..self.pos];
                     self.pos += 1;
+                    if raw.is_empty() {
+                        return Err(RdbError::syntax("zero-length delimited identifier"));
+                    }
                     return Ok(SqlToken::QuotedIdent(raw));
                 }
             } else {

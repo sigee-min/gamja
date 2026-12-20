@@ -316,6 +316,12 @@ fn validates_create_index_direction_and_with_options() {
         "ALTER TABLE t ADD CONSTRAINT c UNIQUE (/* empty */)",
         "ALTER TABLE t ADD CONSTRAINT c FOREIGN KEY () REFERENCES p (id)",
         "ALTER TABLE t ADD COLUMN pid INT REFERENCES p (/* empty */)",
+        r#"CREATE TABLE "" (a INT)"#,
+        r#"CREATE TABLE ""."t" (a INT)"#,
+        r#"CREATE TABLE t ("" INT)"#,
+        r#"COPY "" FROM STDIN"#,
+        r#"COPY t ("") FROM STDIN"#,
+        r#"COPY ""."ok" TO STDOUT"#,
     ] {
         let err = parse_sql(sql).expect_err(sql);
         assert_eq!((err.code, err.sqlstate()), s, "{sql}");
@@ -343,6 +349,7 @@ fn validates_create_index_direction_and_with_options() {
             true,
         ),
         ("INT DEFAULT NULL NOT NULL", "NULL", false),
+        ("TEXT DEFAULT ''", "''", true),
     ] {
         for ddl in [
             format!("CREATE TABLE t (a {spec})"),
@@ -434,6 +441,10 @@ fn validates_create_index_direction_and_with_options() {
         (r#""a""b""#, r#"a"b"#),
         (r#""a""""b""#, r#"a""b"#),
         (r#""plain""#, "plain"),
+        ("\"\"\"\"", "\""),
+        ("\" \"", " "),
+        ("\"한글\"", "한글"),
+        ("\"AbC\"", "AbC"),
     ];
     for (q, d) in qcases {
         let sql = format!("CREATE TABLE t ({q} INT CHECK ({q} > 0))");
