@@ -159,13 +159,11 @@ pub(crate) fn bind_foreign_key(
     def: FkDef<'_>,
     errs: FkErrors,
 ) -> RdbResult<BoundForeignKey> {
-    let target_tbl = if def.ref_schema.eq_ignore_ascii_case(&child_tbl.schema_name)
-        && def.ref_table.eq_ignore_ascii_case(&child_tbl.name)
-    {
+    let target_tbl = if def.ref_schema == child_tbl.schema_name && def.ref_table == child_tbl.name {
         child_tbl.clone()
     } else {
         catalog
-            .get_table(db_id, def.ref_schema, def.ref_table)?
+            .get_table_exact(db_id, def.ref_schema, def.ref_table)?
             .ok_or_else(|| {
                 (errs.missing_parent)(format!(
                     "referenced table \"{}.{}\" does not exist",

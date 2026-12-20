@@ -486,8 +486,9 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
     )
     .await;
     let oid = schema_oid(&h, "app").await.expect("app schema exists");
-    let items_oid = h.table(db_id, "app", "items").table_oid;
+    let items_before = h.table(db_id, "app", "items");
     let items_ix = h.engine.catalog().list_indexes(db_id).unwrap();
+    let tables_before = h.engine.catalog().list_tables(db_id).unwrap();
     let shared_before = h.table(db_id, "public", "shared_child");
     let shared_fks_before = shared_before.constraints.len();
     assert_eq!(shared_fks_before, 3);
@@ -495,6 +496,23 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
     // Wrong-case quoted targets miss on both cold (post-reopen) and cached lookups.
     let h = h.reopen();
     let (ut, ns) = (Some("42P01"), Some("3F000"));
+    let misses = [
+        r#"SELECT * FROM app."ITEMS""#,
+        r#"SELECT * FROM "APP".items"#,
+        r#"DELETE FROM "APP".items"#,
+        r#"DELETE FROM app."ITEMS" RETURNING id"#,
+        r#"UPDATE app."ITEMS" SET label = 'x'"#,
+        r#"INSERT INTO app."ITEMS" VALUES (3, 'x')"#,
+        r#"ALTER TABLE app."ITEMS" ADD COLUMN extra INT"#,
+        r#"ALTER TABLE "APP".items ADD COLUMN extra INT"#,
+        r#"ALTER TABLE app.items ADD COLUMN p INT REFERENCES "APP".items(id)"#,
+        r#"ALTER TABLE app.items ADD COLUMN p INT REFERENCES app."ITEMS"(id)"#,
+        r#"CREATE INDEX wrong_ix ON "APP".items(id)"#,
+        r#"CREATE INDEX wrong_ix ON app."ITEMS"(id)"#,
+        r#"CREATE TABLE app.fk_bad (id INT PRIMARY KEY, p INT REFERENCES app."ITEMS"(id))"#,
+        r#"CREATE TABLE app.fk_bad (id INT PRIMARY KEY, p INT REFERENCES "APP".items(id))"#,
+        r#"CREATE TABLE app.self_bad (id INT PRIMARY KEY, p INT REFERENCES app."SELF_BAD"(id))"#,
+    ];
     for pass in ["cold", "cached"] {
         for (sql, want) in [
             (r#"TRUNCATE app."ITEMS""#, ut),
@@ -508,26 +526,66 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
             (r#"DROP SCHEMA IF EXISTS "APP""#, None),
             (r#"DROP SCHEMA IF EXISTS "APP" RESTRICT"#, None),
             (r#"DROP SCHEMA IF EXISTS "APP" CASCADE"#, None),
-        ] {
+            (
+                r#"CREATE TABLE app."ITEMS" (id INT PRIMARY KEY)"#,
+                Some("42P07"),
+            ),
+        ]
+        .into_iter()
+        .chain(misses.into_iter().map(|q| (q, ut)))
+        {
             let r = h.engine.execute_statement(&s, sql, &[]).await;
             assert_eq!(r.err().map(|e| e.sqlstate()), want, "{pass}: {sql}");
+            if sql.starts_with("SELECT ") || sql.contains(" RETURNING ") {
+                let d = h.engine.describe_statement(&s, sql, &[]).await;
+                assert_eq!(d.err().map(|e| e.sqlstate()), want, "{pass} desc: {sql}");
+            }
         }
         let cat = h.engine.catalog();
         assert_eq!(schema_oid(&h, "app").await, Some(oid), "{pass}");
-        assert_eq!(h.table(db_id, "app", "items").table_oid, items_oid);
+        assert_eq!(h.table(db_id, "app", "items"), items_before, "{pass}");
         assert_eq!(cat.list_indexes(db_id).unwrap(), items_ix, "{pass}");
+        assert_eq!(cat.list_tables(db_id).unwrap(), tables_before, "{pass}");
         let sc = h.table(db_id, "public", "shared_child");
         assert_eq!(sc.constraints, shared_before.constraints, "{pass}");
         let rows = h.rows(&s, "SELECT id FROM app.items ORDER BY id").await;
         assert_eq!(rows, vec![vec![I4(1)], vec![I4(2)]], "{pass}");
     }
+    let h = h.reopen();
+    let cat = h.engine.catalog();
+    assert_eq!(h.table(db_id, "app", "items"), items_before);
+    assert_eq!(cat.list_indexes(db_id).unwrap(), items_ix);
+    assert_eq!(cat.list_tables(db_id).unwrap(), tables_before);
     let stmts = [
-        r#"CREATE TABLE app."CaseTbl" (id SERIAL PRIMARY KEY, v INT)"#,
+        r#"CREATE TABLE app."CaseTbl" (id SERIAL PRIMARY KEY, v INT, p INT REFERENCES "app"."CaseTbl"(id))"#,
         r#"INSERT INTO app."CaseTbl" (v) VALUES (10)"#,
+        r#"CREATE INDEX "CaseIx" ON "app"."CaseTbl" (v)"#,
+        r#"ALTER TABLE "app"."CaseTbl" ADD COLUMN note TEXT"#,
     ];
     h.exec_all(&s, &stmts).await;
-    let e = h.err(&s, "TRUNCATE app.casetbl RESTART IDENTITY").await;
-    assert_eq!(e.sqlstate(), "42P01");
+    for q in [
+        "SELECT id FROM APP.ITEMS",
+        "DELETE FROM APP.ITEMS WHERE id = 999 RETURNING id",
+        r#"SELECT id FROM "app"."CaseTbl""#,
+    ] {
+        assert_eq!(
+            h.engine
+                .describe_statement(&s, q, &[])
+                .await
+                .unwrap()
+                .columns
+                .len(),
+            1,
+            "{q}"
+        );
+    }
+    for q in [
+        "TRUNCATE app.casetbl RESTART IDENTITY",
+        "SELECT id FROM app.casetbl",
+        "CREATE TABLE app.cfk (id INT PRIMARY KEY, p INT REFERENCES app.casetbl(id))",
+    ] {
+        assert_eq!(h.err(&s, q).await.sqlstate(), "42P01", "{q}");
+    }
     h.exec(&s, "DROP TABLE IF EXISTS app.casetbl").await;
     h.exec(&s, r#"INSERT INTO app."CaseTbl" (v) VALUES (20)"#)
         .await;

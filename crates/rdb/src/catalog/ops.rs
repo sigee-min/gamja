@@ -164,6 +164,19 @@ impl RdbCatalog {
         Ok(meta)
     }
 
+    /// Look up an existing table requiring exact `schema_name` and `table_name` identity
+    /// after SQL identifier normalization.
+    pub(crate) fn get_table_exact(
+        &self,
+        db_id: u32,
+        schema_name: &str,
+        table_name: &str,
+    ) -> RdbResult<Option<TableMeta>> {
+        Ok(self
+            .get_table(db_id, schema_name, table_name)?
+            .filter(|t| t.schema_name == schema_name && t.name == table_name))
+    }
+
     pub fn put_table(&self, cluster_id: &str, table: &TableMeta) -> RdbResult<()> {
         let t = self.ensure_tables()?;
         self.put_raw(t.tables, build_item(CatalogRecord::Table(table.clone()))?)?;

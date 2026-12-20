@@ -110,7 +110,7 @@ impl RdbEngine {
         let s = tref.schema.as_deref().unwrap_or(&session.schema);
         let tbl = self
             .catalog
-            .get_table(db.db_id, s, &tref.name)?
+            .get_table_exact(db.db_id, s, &tref.name)?
             .ok_or_else(|| {
                 RdbError::undefined_table(format!("relation \"{s}.{}\" does not exist", tref.name))
             })?;

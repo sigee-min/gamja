@@ -275,9 +275,12 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
         let s = schema.unwrap_or(&session.schema);
-        let tbl = self.catalog.get_table(db.db_id, s, table)?.ok_or_else(|| {
-            RdbError::undefined_table(format!("relation \"{s}.{table}\" does not exist"))
-        })?;
+        let tbl = self
+            .catalog
+            .get_table_exact(db.db_id, s, table)?
+            .ok_or_else(|| {
+                RdbError::undefined_table(format!("relation \"{s}.{table}\" does not exist"))
+            })?;
         let indexes = self
             .catalog
             .list_indexes_for_table(db.db_id, tbl.table_oid)?;
