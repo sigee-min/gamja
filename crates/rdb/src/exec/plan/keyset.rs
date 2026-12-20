@@ -5,13 +5,13 @@ use super::{
     PlanRequest,
     analyze::{
         ColBounds, KeyRangeBounds, eval_const_for_col, flatten_and, flip_comparison,
-        is_order_pushdown_type, resolve_table_col,
+        is_order_pushdown_type, prefix_order_key, resolve_table_col,
     },
 };
 use crate::{
     catalog::TableMeta,
     sql::ast::{BinaryOp, Expr, OrderByItem, SelectItem},
-    storage::keys::{encode_order_key, table_row_prefix},
+    storage::keys::table_row_prefix,
 };
 use branch::keys as bkeys;
 use contracts::rdb::RdbValue;
@@ -176,59 +176,27 @@ pub(super) fn extract_pk_tuple_bounds(
             continue;
         }
         let is_full_pk = vals.len() == pk.len();
-        let mut key = Vec::with_capacity(base_pfx.len() + vals.len() * 12);
-        key.extend_from_slice(&base_pfx);
-        key.extend_from_slice(&encode_order_key(&vals));
+        let key = prefix_order_key(&base_pfx, vals.iter());
 
         let cand = match eff_op {
-            BinaryOp::Gt => {
-                if is_full_pk {
-                    ByteRange {
-                        start_key: key,
-                        start_inclusive: false,
-                        end_key: prefix_range.end_key.clone(),
-                        end_inclusive: false,
-                    }
-                } else {
-                    match bkeys::prefix_end(&key) {
-                        Some(next) => ByteRange {
-                            start_key: next,
-                            start_inclusive: true,
-                            end_key: prefix_range.end_key.clone(),
-                            end_inclusive: false,
-                        },
-                        None => ByteRange::empty(&base_pfx),
-                    }
-                }
+            BinaryOp::Gt if is_full_pk => {
+                ByteRange::from_tuple((key, false, prefix_range.end_key.clone(), false))
             }
-            BinaryOp::GtEq => ByteRange {
-                start_key: key,
-                start_inclusive: true,
-                end_key: prefix_range.end_key.clone(),
-                end_inclusive: false,
-            },
-            BinaryOp::Lt => ByteRange {
-                start_key: base_pfx.clone(),
-                start_inclusive: true,
-                end_key: Some(key),
-                end_inclusive: false,
-            },
-            BinaryOp::LtEq => {
-                if is_full_pk {
-                    ByteRange {
-                        start_key: base_pfx.clone(),
-                        start_inclusive: true,
-                        end_key: Some(key),
-                        end_inclusive: true,
-                    }
-                } else {
-                    ByteRange {
-                        start_key: base_pfx.clone(),
-                        start_inclusive: true,
-                        end_key: bkeys::prefix_end(&key),
-                        end_inclusive: false,
-                    }
+            BinaryOp::Gt => match bkeys::prefix_end(&key) {
+                Some(next) => {
+                    ByteRange::from_tuple((next, true, prefix_range.end_key.clone(), false))
                 }
+                None => ByteRange::empty(&base_pfx),
+            },
+            BinaryOp::GtEq => {
+                ByteRange::from_tuple((key, true, prefix_range.end_key.clone(), false))
+            }
+            BinaryOp::Lt => ByteRange::from_tuple((base_pfx.clone(), true, Some(key), false)),
+            BinaryOp::LtEq if is_full_pk => {
+                ByteRange::from_tuple((base_pfx.clone(), true, Some(key), true))
+            }
+            BinaryOp::LtEq => {
+                ByteRange::from_tuple((base_pfx.clone(), true, bkeys::prefix_end(&key), false))
             }
             _ => continue,
         };
