@@ -87,10 +87,10 @@ impl RdbEngine {
             outbox,
         };
         let lock_width = lhs.row_locks.as_ref().map(|l| l.width + 1);
-        let mut lhs_remap = lhs
+        let mut lhs_lock = lhs
             .row_locks
             .as_ref()
-            .map(|l| vec![NO_LOCK_KEY; l.keys.len()]);
+            .map(|l| (l, vec![NO_LOCK_KEY; l.keys.len()]));
         let mut out = BoundedRows::new(
             jctx.max_query_bytes,
             join.kind,
@@ -123,13 +123,11 @@ impl RdbEngine {
                         jctx.session.check_timeout()?;
                         if eval_join_on(join.on.as_ref(), &columns, lrow, &rrow, &mut jctx)? {
                             any_match = true;
-                            out.push_indexed_locked(
+                            out.push(
                                 lrow.iter().cloned(),
                                 rrow,
-                                lhs.row_locks.as_ref(),
-                                lhs_remap.as_deref_mut(),
-                                Some(li),
-                                rk,
+                                lhs_lock.as_mut().map(|(l, r)| LockSide::borrowed(l, r, li)),
+                                Some(LockSide::Direct(rk)),
                             )?;
                         }
                     }
@@ -140,25 +138,18 @@ impl RdbEngine {
                         jctx.session.check_timeout()?;
                         if eval_join_on(join.on.as_ref(), &columns, lrow, &rrow, &mut jctx)? {
                             any_match = true;
-                            out.push(lrow.iter().cloned(), rrow)?;
+                            out.push(lrow.iter().cloned(), rrow, None, None)?;
                         }
                     }
                 }
             }
             if !any_match && out.pad_left {
-                let rhs_nulls = repeat_n(RdbValue::Null, out.rhs_cols_len);
-                if out.locks.is_some() {
-                    out.push_indexed_locked(
-                        lrow.iter().cloned(),
-                        rhs_nulls,
-                        lhs.row_locks.as_ref(),
-                        lhs_remap.as_deref_mut(),
-                        Some(li),
-                        None,
-                    )?;
-                } else {
-                    out.push(lrow.iter().cloned(), rhs_nulls)?;
-                }
+                out.push(
+                    lrow.iter().cloned(),
+                    repeat_n(RdbValue::Null, out.rhs_cols_len),
+                    lhs_lock.as_mut().map(|(l, r)| LockSide::borrowed(l, r, li)),
+                    out.locks.is_some().then_some(LockSide::Direct(None)),
+                )?;
             }
         }
         Ok(Some(out.finish(columns, col_types)))
@@ -201,13 +192,18 @@ pub(super) fn apply_join(
     columns.extend(rhs.columns);
     col_types.extend(rhs.col_types);
 
-    let mut lhs_locks = lhs.row_locks;
-    let mut rhs_locks = rhs.row_locks;
-    let lock_width = (lhs_locks.is_some() || rhs_locks.is_some()).then(|| {
-        lhs_locks.as_ref().map_or(0, |l| l.width) + rhs_locks.as_ref().map_or(0, |r| r.width)
+    let mut lhs_lock = lhs.row_locks.map(|l| {
+        let remap = vec![NO_LOCK_KEY; l.keys.len()];
+        (l, remap)
     });
-    let mut lhs_remap = lhs_locks.as_ref().map(|l| vec![NO_LOCK_KEY; l.keys.len()]);
-    let mut rhs_remap = rhs_locks.as_ref().map(|r| vec![NO_LOCK_KEY; r.keys.len()]);
+    let mut rhs_lock = rhs.row_locks.map(|r| {
+        let remap = vec![NO_LOCK_KEY; r.keys.len()];
+        (r, remap)
+    });
+    let lock_width = (lhs_lock.is_some() || rhs_lock.is_some()).then(|| {
+        lhs_lock.as_ref().map_or(0, |(l, _)| l.width)
+            + rhs_lock.as_ref().map_or(0, |(r, _)| r.width)
+    });
 
     let mut out = BoundedRows::new(jctx.max_query_bytes, kind, rhs_cols_len, lock_width);
     let mut rhs_matched = (kind == JoinKind::Right).then(|| vec![false; rhs.rows.len()]);
@@ -221,20 +217,16 @@ pub(super) fn apply_join(
             if let Some(rm) = rhs_matched.as_mut() {
                 rm[ri] = true;
             }
-            if out.locks.is_some() {
-                out.push_join_locked(
-                    lrow.iter().cloned(),
-                    rhs.rows[ri].iter().cloned(),
-                    lhs_locks.as_mut(),
-                    lhs_remap.as_deref_mut(),
-                    Some(li),
-                    rhs_locks.as_mut(),
-                    rhs_remap.as_deref_mut(),
-                    Some(ri),
-                )
-            } else {
-                out.push(lrow.iter().cloned(), rhs.rows[ri].iter().cloned())
-            }
+            out.push(
+                lrow.iter().cloned(),
+                rhs.rows[ri].iter().cloned(),
+                lhs_lock
+                    .as_mut()
+                    .map(|(l, r)| LockSide::owned(l, r, Some(li))),
+                rhs_lock
+                    .as_mut()
+                    .map(|(l, r)| LockSide::owned(l, r, Some(ri))),
+            )
         };
         let used_lookup = if let Some(lookup) = &lookup {
             match extract_row_key(
@@ -271,21 +263,14 @@ pub(super) fn apply_join(
             }
         }
         if !any_match && out.pad_left {
-            let rhs_nulls = repeat_n(RdbValue::Null, out.rhs_cols_len);
-            if out.locks.is_some() {
-                out.push_join_locked(
-                    lrow.iter().cloned(),
-                    rhs_nulls,
-                    lhs_locks.as_mut(),
-                    lhs_remap.as_deref_mut(),
-                    Some(li),
-                    rhs_locks.as_mut(),
-                    rhs_remap.as_deref_mut(),
-                    None,
-                )?;
-            } else {
-                out.push(lrow.iter().cloned(), rhs_nulls)?;
-            }
+            out.push(
+                lrow.iter().cloned(),
+                repeat_n(RdbValue::Null, out.rhs_cols_len),
+                lhs_lock
+                    .as_mut()
+                    .map(|(l, r)| LockSide::owned(l, r, Some(li))),
+                rhs_lock.as_mut().map(|(l, r)| LockSide::owned(l, r, None)),
+            )?;
         }
     }
 
@@ -294,21 +279,14 @@ pub(super) fn apply_join(
         for (ri, rrow) in rhs.rows.into_iter().enumerate() {
             jctx.session.check_timeout()?;
             if !rhs_matched[ri] {
-                let lhs_nulls = repeat_n(RdbValue::Null, lhs_cols_len);
-                if out.locks.is_some() {
-                    out.push_join_locked(
-                        lhs_nulls,
-                        rrow,
-                        lhs_locks.as_mut(),
-                        lhs_remap.as_deref_mut(),
-                        None,
-                        rhs_locks.as_mut(),
-                        rhs_remap.as_deref_mut(),
-                        Some(ri),
-                    )?;
-                } else {
-                    out.push(lhs_nulls, rrow)?;
-                }
+                out.push(
+                    repeat_n(RdbValue::Null, lhs_cols_len),
+                    rrow,
+                    lhs_lock.as_mut().map(|(l, r)| LockSide::owned(l, r, None)),
+                    rhs_lock
+                        .as_mut()
+                        .map(|(l, r)| LockSide::owned(l, r, Some(ri))),
+                )?;
             }
         }
     }
@@ -517,105 +495,35 @@ impl BoundedRows {
         }
     }
 
-    fn build_and_charge_row(
+    fn push(
         &mut self,
         left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
         right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
-        extra_bytes: usize,
-    ) -> RdbResult<Vec<RdbValue>> {
+        lhs: Option<LockSide<'_>>,
+        rhs: Option<LockSide<'_>>,
+    ) -> RdbResult<()> {
         let (left, right) = (left.into_iter(), right.into_iter());
         let mut row = Vec::with_capacity(left.len() + right.len());
         row.extend(left);
         row.extend(right);
+        let lock_bytes = self
+            .locks
+            .as_ref()
+            .map_or(0, |l| l.width.saturating_mul(size_of::<u32>()));
         self.used = self
             .used
             .saturating_add(estimate_row_bytes(None, &row))
-            .saturating_add(extra_bytes);
+            .saturating_add(lock_bytes);
         if self.used > self.max {
             return Err(RdbError::out_of_memory(format!(
                 "query working memory exceeded {} byte ceiling",
                 self.max
             )));
         }
-        Ok(row)
-    }
-
-    fn push(
-        &mut self,
-        left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
-        right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
-    ) -> RdbResult<()> {
-        let row = self.build_and_charge_row(left, right, 0)?;
-        self.rows.push(row);
-        Ok(())
-    }
-
-    fn push_indexed_locked(
-        &mut self,
-        left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
-        right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
-        lhs_locks: Option<&RelationRowLocks>,
-        lhs_remap: Option<&mut [u32]>,
-        lhs_row: Option<usize>,
-        rhs_key: Option<Vec<u8>>,
-    ) -> RdbResult<()> {
-        let lock_bytes = self
-            .locks
-            .as_ref()
-            .map_or(0, |l| l.width.saturating_mul(size_of::<u32>()));
-        let row = self.build_and_charge_row(left, right, lock_bytes)?;
         if let Some(out_locks) = self.locks.as_mut() {
-            append_side_borrowed(
-                out_locks,
-                &mut self.used,
-                self.max,
-                lhs_locks,
-                lhs_remap,
-                lhs_row,
-            )?;
-            let rhs_id = match rhs_key {
-                Some(k) => intern_lock_key(&mut out_locks.keys, &mut self.used, self.max, k)?,
-                None => NO_LOCK_KEY,
-            };
-            out_locks.entries.push(rhs_id);
-        }
-        self.rows.push(row);
-        Ok(())
-    }
-
-    fn push_join_locked(
-        &mut self,
-        left: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
-        right: impl IntoIterator<Item = RdbValue, IntoIter: ExactSizeIterator>,
-        lhs_locks: Option<&mut RelationRowLocks>,
-        lhs_remap: Option<&mut [u32]>,
-        lhs_row: Option<usize>,
-        rhs_locks: Option<&mut RelationRowLocks>,
-        rhs_remap: Option<&mut [u32]>,
-        rhs_row: Option<usize>,
-    ) -> RdbResult<()> {
-        let lock_bytes = self
-            .locks
-            .as_ref()
-            .map_or(0, |l| l.width.saturating_mul(size_of::<u32>()));
-        let row = self.build_and_charge_row(left, right, lock_bytes)?;
-        if let Some(out_locks) = self.locks.as_mut() {
-            append_side_owned(
-                out_locks,
-                &mut self.used,
-                self.max,
-                lhs_locks,
-                lhs_remap,
-                lhs_row,
-            )?;
-            append_side_owned(
-                out_locks,
-                &mut self.used,
-                self.max,
-                rhs_locks,
-                rhs_remap,
-                rhs_row,
-            )?;
+            for side in [lhs, rhs].into_iter().flatten() {
+                side.append(out_locks, &mut self.used, self.max)?;
+            }
         }
         self.rows.push(row);
         Ok(())
@@ -635,6 +543,93 @@ impl BoundedRows {
     }
 }
 
+enum LockKeys<'a> {
+    Borrowed(&'a [Vec<u8>]),
+    Owned(&'a mut [Vec<u8>]),
+}
+
+enum LockSide<'a> {
+    Direct(Option<Vec<u8>>),
+    Pad(usize),
+    Remap {
+        src_row: &'a [u32],
+        keys: LockKeys<'a>,
+        remap: &'a mut [u32],
+    },
+}
+
+impl<'a> LockSide<'a> {
+    fn borrowed(locks: &'a RelationRowLocks, remap: &'a mut [u32], row_idx: usize) -> Self {
+        Self::Remap {
+            src_row: locks.row_slice(row_idx),
+            keys: LockKeys::Borrowed(&locks.keys),
+            remap,
+        }
+    }
+
+    fn owned(
+        locks: &'a mut RelationRowLocks,
+        remap: &'a mut [u32],
+        row_idx: Option<usize>,
+    ) -> Self {
+        match row_idx {
+            Some(ri) => {
+                let start = ri * locks.width;
+                Self::Remap {
+                    src_row: &locks.entries[start..start + locks.width],
+                    keys: LockKeys::Owned(&mut locks.keys),
+                    remap,
+                }
+            }
+            None => Self::Pad(locks.width),
+        }
+    }
+
+    fn append(
+        self,
+        out_locks: &mut RelationRowLocks,
+        used: &mut usize,
+        max: usize,
+    ) -> RdbResult<()> {
+        match self {
+            Self::Direct(key) => {
+                let id = match key {
+                    Some(k) => intern_lock_key(&mut out_locks.keys, used, max, k)?,
+                    None => NO_LOCK_KEY,
+                };
+                out_locks.entries.push(id);
+            }
+            Self::Pad(width) => out_locks.entries.extend(repeat_n(NO_LOCK_KEY, width)),
+            Self::Remap {
+                src_row,
+                mut keys,
+                remap,
+            } => {
+                for &src_id in src_row {
+                    let dst_id = if src_id == NO_LOCK_KEY {
+                        NO_LOCK_KEY
+                    } else {
+                        let idx = src_id as usize;
+                        if remap[idx] != NO_LOCK_KEY {
+                            remap[idx]
+                        } else {
+                            let key = match &mut keys {
+                                LockKeys::Borrowed(src) => src[idx].clone(),
+                                LockKeys::Owned(src) => std::mem::take(&mut src[idx]),
+                            };
+                            let id = intern_lock_key(&mut out_locks.keys, used, max, key)?;
+                            remap[idx] = id;
+                            id
+                        }
+                    };
+                    out_locks.entries.push(dst_id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn intern_lock_key(
     out_keys: &mut Vec<Vec<u8>>,
     used: &mut usize,
@@ -651,73 +646,4 @@ fn intern_lock_key(
     }
     out_keys.push(key);
     Ok(id)
-}
-
-fn append_remapped_keys(
-    out_locks: &mut RelationRowLocks,
-    used: &mut usize,
-    max: usize,
-    src_row: &[u32],
-    remap: &mut [u32],
-    mut get_key: impl FnMut(usize) -> Vec<u8>,
-) -> RdbResult<()> {
-    for &src_id in src_row {
-        if src_id == NO_LOCK_KEY {
-            out_locks.entries.push(NO_LOCK_KEY);
-            continue;
-        }
-        let idx = src_id as usize;
-        let dst_id = if remap[idx] != NO_LOCK_KEY {
-            remap[idx]
-        } else {
-            let id = intern_lock_key(&mut out_locks.keys, used, max, get_key(idx))?;
-            remap[idx] = id;
-            id
-        };
-        out_locks.entries.push(dst_id);
-    }
-    Ok(())
-}
-
-fn append_side_borrowed(
-    out_locks: &mut RelationRowLocks,
-    used: &mut usize,
-    max: usize,
-    locks: Option<&RelationRowLocks>,
-    remap: Option<&mut [u32]>,
-    row_idx: Option<usize>,
-) -> RdbResult<()> {
-    let Some(locks) = locks else {
-        return Ok(());
-    };
-    let (Some(ri), Some(remap)) = (row_idx, remap) else {
-        out_locks.entries.extend(repeat_n(NO_LOCK_KEY, locks.width));
-        return Ok(());
-    };
-    append_remapped_keys(out_locks, used, max, locks.row_slice(ri), remap, |i| {
-        locks.keys[i].clone()
-    })
-}
-
-fn append_side_owned(
-    out_locks: &mut RelationRowLocks,
-    used: &mut usize,
-    max: usize,
-    locks: Option<&mut RelationRowLocks>,
-    remap: Option<&mut [u32]>,
-    row_idx: Option<usize>,
-) -> RdbResult<()> {
-    let Some(locks) = locks else {
-        return Ok(());
-    };
-    let (Some(ri), Some(remap)) = (row_idx, remap) else {
-        out_locks.entries.extend(repeat_n(NO_LOCK_KEY, locks.width));
-        return Ok(());
-    };
-    let start = ri * locks.width;
-    let src_row = &locks.entries[start..start + locks.width];
-    let src_keys = &mut locks.keys;
-    append_remapped_keys(out_locks, used, max, src_row, remap, |i| {
-        std::mem::take(&mut src_keys[i])
-    })
 }
