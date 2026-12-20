@@ -1277,6 +1277,47 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
         .await;
     assert_eq!((st, &after_rb["formattedRecords"]), (200, &json!("[]")));
 
+    // 4b. Duplicate supplied names fail with BadRequest before dispatch;
+    // repeated SQL references with one value remain valid (batch reuse is covered in step 2).
+    let p = |k, v| json!({"name": k, "value": {"longValue": v}});
+    let s = |k, v| json!({"name": k, "value": {"stringValue": v}});
+    for params in [
+        vec![p("bal", 999), p("id", 2), p("id", 3)],
+        vec![p("bal", 888), p("id", 3), p("id", 2)],
+        vec![p("bal", 777), p("id", 2), p("id", 2)],
+    ] {
+        let q = "UPDATE accounts SET balance = :bal WHERE id = :id";
+        let (st, err, _) = akia_cli.execute(q, json!({"parameters": params})).await;
+        assert_eq!((st, err.as_deref()), (400, Some("BadRequestException")));
+    }
+    let batch = json!({
+        "resourceArn": resource_arn, "secretArn": secret_arn, "database": "postgres",
+        "sql": "INSERT INTO accounts (id, owner, balance) VALUES (:id, :owner, :bal)",
+        "parameterSets": [
+            [p("id", 4), s("owner", "dave"), p("bal", 400)],
+            [p("id", 5), p("id", 6), s("owner", "eve"), p("bal", 500)]
+        ]
+    });
+    let (st, err, _) = akia_cli.call("/BatchExecute", &batch).await;
+    assert_eq!((st, err.as_deref()), (400, Some("BadRequestException")));
+    let q = "SELECT id, balance FROM accounts WHERE id = :id OR id = :id ORDER BY id ASC";
+    let (st, _, dup_ref) = akia_cli
+        .execute(
+            q,
+            json!({"formatRecordsAs": "JSON", "parameters": [p("id", 2)]}),
+        )
+        .await;
+    assert_eq!(
+        (st, &dup_ref["formattedRecords"]),
+        (200, &json!(r#"[{"balance":300,"id":2}]"#))
+    );
+    let q = "SELECT id, balance FROM accounts ORDER BY id ASC";
+    let (st, _, rows) = akia_cli
+        .execute(q, json!({"formatRecordsAs": "JSON"}))
+        .await;
+    let expect = json!(r#"[{"balance":500,"id":1},{"balance":300,"id":2},{"balance":700,"id":3}]"#);
+    assert_eq!((st, &rows["formattedRecords"]), (200, &expect));
+
     // 5. Missing rds-data:* IAM permission fails closed with HTTP 403 AccessDeniedException.
     let deny_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
     let (denied_ak, denied_sk) = mint_akia_key(&authority, "rds-data-denied", deny_policy).await;
