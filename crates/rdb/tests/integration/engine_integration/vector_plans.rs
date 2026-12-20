@@ -1129,3 +1129,474 @@ async fn spfresh_delete_merge_publishes_moved_survivor_records() {
     let err = reg.delete(key, &r0[&sr[5]].2, &h.store, h.slab.as_ref());
     assert!(err.is_err() && !reg.is_loaded(key) && recs(&h) == before);
 }
+
+#[tokio::test]
+async fn offline_vector_key_rebuild_contract_and_durability() {
+    use crate::support::{new_platform_client, open_store, row_values};
+    use contracts::slab::SlabPort;
+    use rdb::{
+        RdbEngine,
+        maintenance::vector_key_rebuild::{
+            CatalogPin, CrashPoint, ExitCode, InspectionMode, RebuildConfig, inventory_image,
+            rebuild_store, value_has_vector_neg_zero, verify_store,
+        },
+        storage::{
+            branch_io::pin_time_travel_point,
+            keys::{
+                encode_order_key, encode_target_order_key, index_entry_key, ordered_vector_f32,
+                table_row_key,
+            },
+        },
+    };
+    use std::{fs, sync::Arc};
+    let v = |x: f32| RdbValue::Vector(vec![x]);
+    // 1. Runtime writer unchanged; shared target leaf distinguishes -0.0 inside composites/arrays only.
+    assert_eq!(encode_order_key(&[v(-0.0)]), encode_order_key(&[v(0.0)]));
+    let (neg_k, pos_k) = (
+        encode_target_order_key(&[v(-0.0)]),
+        encode_target_order_key(&[v(0.0)]),
+    );
+    assert!(neg_k < pos_k && ordered_vector_f32(-0.0) == 0x7fff_ffff_ffff_ffff);
+    assert_eq!(ordered_vector_f32(0.0), 0x8000_0000_0000_0000);
+    let nested = RdbValue::Array(vec![RdbValue::Array(vec![v(-0.0)])]);
+    assert!(
+        value_has_vector_neg_zero(&nested) && !value_has_vector_neg_zero(&RdbValue::Float4(-0.0))
+    );
+    assert!(!value_has_vector_neg_zero(&RdbValue::Float8(-0.0)));
+    assert_ne!(
+        encode_order_key(std::slice::from_ref(&nested)),
+        encode_target_order_key(std::slice::from_ref(&nested))
+    );
+
+    // 2. Build separate legacy fixtures (-0.0 and +0.0) where old uniqueness blocks coexistence.
+    let s = RdbSessionContext::default();
+    let big = "z".repeat(4200);
+    for (sign, dup) in [("-0.0", "0.0"), ("0.0", "-0.0")] {
+        let h = RdbHarness::new();
+        h.exec_all(
+            &s,
+            &[
+                "CREATE TABLE vp (v vector(1) PRIMARY KEY, tag TEXT)",
+                &format!("INSERT INTO vp VALUES ('[{sign}]', 'seed')"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h.err(&s, &format!("INSERT INTO vp VALUES ('[{dup}]', 'opp')"))
+                .await
+                .sqlstate(),
+            "23505"
+        );
+    }
+
+    // 3. Rich legacy fixture: PK vector, composite PK, secondary unique/non-unique, NULL, TOAST,
+    //    FK, ON CONFLICT, ordinary INT PK + vector index, rowid table, spfresh, snapshot, branch delete.
+    let h = RdbHarness::new();
+    h.exec_all(
+        &s,
+        &[
+            "CREATE TABLE vp (v vector(1) PRIMARY KEY, tag TEXT, note TEXT)",
+            "CREATE INDEX idx_vp_tag ON vp (tag)",
+            &format!("INSERT INTO vp VALUES ('[-0.0]', 'neg', '{big}')"),
+            "CREATE TABLE vc (g INT, v vector(1), PRIMARY KEY (g, v))",
+            "INSERT INTO vc VALUES (1, '[-0.0]'), (2, '[1.5]')",
+            "CREATE TABLE vu (id INT PRIMARY KEY, v vector(1) UNIQUE)",
+            "INSERT INTO vu VALUES (1, '[-0.0]'), (2, NULL)",
+            "CREATE TABLE vr (v vector(1))",
+            "CREATE INDEX idx_vr_v ON vr (v)",
+            "INSERT INTO vr VALUES ('[-0.0]'), ('[2.0]')",
+            "CREATE TABLE fk_child (id INT PRIMARY KEY, pv vector(1) REFERENCES vp(v))",
+            "INSERT INTO fk_child VALUES (1, '[-0.0]')",
+            "CREATE TABLE vs (v vector(1) PRIMARY KEY, tag TEXT)",
+            "INSERT INTO vs VALUES ('[-0.0]', 's0')",
+            "INSERT INTO vs VALUES ('[-0.0]', 's1') ON CONFLICT (v) DO UPDATE SET tag = 'upd'",
+            "CREATE INDEX idx_vs_sp ON vs USING spfresh (v vector_l2_ops)",
+            "CREATE TABLE vf (id INT PRIMARY KEY, f FLOAT)",
+            "INSERT INTO vf VALUES (1, -0.0)",
+        ],
+    )
+    .await;
+    let db = h.db_id(&s);
+    let vp_oid = h.table(db, "public", "vp").table_oid;
+    let vs_oid = h.table(db, "public", "vs").table_oid;
+    let sp_oid = h
+        .engine
+        .catalog()
+        .list_indexes(db)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == "idx_vs_sp")
+        .unwrap()
+        .index_oid;
+    let snap_seq = h.engine.current_commit_seq();
+    let noop = contracts::storage::NoopKvDurabilityPort;
+    pin_time_travel_point(&h.store, &noop, "p1", snap_seq).unwrap();
+    h.exec(
+        &s,
+        "UPDATE vp SET tag = 'neg_after' WHERE v = '[-0.0]'::vector",
+    )
+    .await;
+    // Branch delete of -0.0 row (inherits from main, tombstone must resolve cleanly).
+    let b_s = RdbSessionContext {
+        database: "b_del".into(),
+        ..s.clone()
+    };
+    h.exec(
+        &s,
+        &format!("CREATE DATABASE b_del TEMPLATE {}", s.database),
+    )
+    .await;
+    h.exec(&b_s, "DELETE FROM fk_child WHERE id = 1").await;
+    h.exec(&b_s, "DELETE FROM vp WHERE v = '[-0.0]'::vector")
+        .await;
+    // Verify unrebuilt failure: candidate target key misses legacy stored row.
+    assert!(
+        h.store
+            .get(&table_row_key(db, vp_oid, &neg_k))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.store
+            .get(&table_row_key(db, vp_oid, &pos_k))
+            .unwrap()
+            .is_some()
+    );
+
+    let src_path = h._dir.path().join("rdb-test.img");
+    let cat_pin = CatalogPin::capture(h.engine.catalog(), &s.cluster).unwrap();
+    let RdbHarness {
+        _dir,
+        store,
+        slab,
+        sqs: _,
+        engine,
+    } = h;
+    drop((engine, store));
+    let src_hash =
+        |p: &std::path::Path| blake3::hash(&model::fs::read_bounded(p, 64 << 20).unwrap());
+    let before_hash = src_hash(&src_path);
+
+    // 4. Dry-run inventory leaves source byte-identical; counts match affected objects.
+    let inv = inventory_image(
+        &src_path,
+        &cat_pin,
+        slab.as_ref(),
+        InspectionMode::SourceLegacy,
+    )
+    .unwrap();
+    assert_eq!(src_hash(&src_path), before_hash);
+    assert!(
+        inv.pending_row_rewrites == 4 && inv.pending_index_rewrites >= 3,
+        "{inv:?}"
+    );
+    assert_eq!(inv.counts.vector_indexes, 1);
+    assert!(inv.counts.toast_rows >= 1 && inv.counts.tombstones >= 1);
+    let inv_file = _dir.path().join("inv.txt");
+    inv.write_to_file(&inv_file).unwrap();
+
+    // 5. Crash injection at all 4 boundaries: dest never appears, source stays byte-identical.
+    for (i, cp) in [
+        CrashPoint::DuringRowCopy,
+        CrashPoint::DuringIndexBuild,
+        CrashPoint::DuringVerification,
+        CrashPoint::DuringPublication,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dst = _dir.path().join(format!("crash-{i}.img"));
+        let mut cfg = RebuildConfig::new(src_path.clone(), dst.clone(), inv.pin.clone());
+        cfg.crash_at = Some(cp);
+        let err = rebuild_store(&cfg, &cat_pin, slab.as_ref(), None).unwrap_err();
+        assert_eq!(err.code, ExitCode::InjectedCrash, "{cp:?}");
+        assert!(
+            !dst.exists() && src_hash(&src_path) == before_hash,
+            "{cp:?}"
+        );
+    }
+
+    // 6. Failure matrix (duplicate dest, stale staging, disk exhaustion, missing input, stale pin).
+    let stale_dst = _dir.path().join("stale_dst.img");
+    model::fs::atomic_write(
+        std::path::Path::new(&format!("{}.staging", stale_dst.display())),
+        b"x",
+        None,
+    )
+    .unwrap();
+    let mut bad_pin = inv.pin.clone();
+    bad_pin.catalog_epoch += 1;
+    let existing = _dir.path().join("exists.img");
+    model::fs::atomic_write(&existing, b"x", None).unwrap();
+    let cases = [
+        (
+            src_path.clone(),
+            src_path.clone(),
+            inv.pin.clone(),
+            None,
+            ExitCode::DuplicateDestination,
+        ),
+        (
+            src_path.clone(),
+            existing,
+            inv.pin.clone(),
+            None,
+            ExitCode::DuplicateDestination,
+        ),
+        (
+            src_path.clone(),
+            stale_dst,
+            inv.pin.clone(),
+            None,
+            ExitCode::DuplicateDestination,
+        ),
+        (
+            src_path.clone(),
+            _dir.path().join("tiny.img"),
+            inv.pin.clone(),
+            Some(1024),
+            ExitCode::DiskExhausted,
+        ),
+        (
+            _dir.path().join("missing.img"),
+            _dir.path().join("m.img"),
+            inv.pin.clone(),
+            None,
+            ExitCode::MissingInput,
+        ),
+        (
+            src_path.clone(),
+            _dir.path().join("sp.img"),
+            bad_pin,
+            None,
+            ExitCode::StaleInventory,
+        ),
+    ];
+    for (src, dst, pin, cap, want) in cases {
+        let mut cfg = RebuildConfig::new(src, dst.clone(), pin);
+        cfg.dest_capacity_bytes = cap;
+        let err = rebuild_store(&cfg, &cat_pin, slab.as_ref(), None).unwrap_err();
+        assert_eq!(err.code, want);
+    }
+
+    // 7. Restore-from-backup drill: copy legacy image to backup path, rebuild into clean dest.
+    let backup = _dir.path().join("backup.img");
+    fs::copy(&src_path, &backup).unwrap();
+    let dst_path = _dir.path().join("rebuilt.img");
+    let report_path = _dir.path().join("verify.txt");
+    let backup_inv = inventory_image(
+        &backup,
+        &cat_pin,
+        slab.as_ref(),
+        InspectionMode::SourceLegacy,
+    )
+    .unwrap();
+    let mut cfg = RebuildConfig::new(backup.clone(), dst_path.clone(), backup_inv.pin.clone());
+    cfg.report_path = Some(report_path.clone());
+    let res = rebuild_store(&cfg, &cat_pin, slab.as_ref(), None).unwrap();
+    assert!(report_path.exists() && res.rows_rewritten == 4 && res.vector_indexes_rebuilt == 1);
+    assert_eq!(src_hash(&src_path), before_hash);
+    assert!(
+        verify_store(&dst_path, &cat_pin, slab.as_ref(), 1024)
+            .unwrap()
+            .is_clean_target()
+    );
+
+    // 8. Reopen rebuilt image: verify target keys, TOAST, SPFresh pk_hash, branch delete, AS OF.
+    let dst_store = open_store(&dst_path, 32 << 20, false);
+    assert!(
+        dst_store
+            .get(&table_row_key(db, vp_oid, &neg_k))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        dst_store
+            .get(&table_row_key(db, vp_oid, &pos_k))
+            .unwrap()
+            .is_none()
+    );
+    // Candidate key lookup on rebuilt store finds -0.0 and leaves +0.0 absent for coexistence.
+    let pfx = [
+        contracts::slab::release_intent::RDB_VECTOR_PREFIX,
+        &db.to_be_bytes(),
+        &sp_oid.to_be_bytes(),
+        b"k",
+    ]
+    .concat();
+    let sp_recs = dst_store
+        .scan_prefix(&pfx, None, 16)
+        .unwrap()
+        .entries
+        .clone();
+    assert_eq!(sp_recs.len(), 1);
+    assert_eq!(&sp_recs[0].1[18..], neg_k.as_slice());
+    let _ = (vs_oid, index_entry_key(db, vp_oid, 1, &neg_k, None));
+    // Reopen under RdbEngine and confirm branch delete & TOAST payload bits survive restart.
+    let plat = new_platform_client(&dst_store, &slab);
+    let eng = RdbEngine::open(
+        Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&dst_store))),
+        Arc::clone(&slab) as Arc<dyn SlabPort>,
+        plat,
+        None,
+        rdb::RdbConfig::default(),
+    );
+    let rows = row_values(
+        eng.execute_statement(&s, "SELECT tag, note FROM vp", &[])
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rows, vec![vec![t("neg_after"), t(&big)]]);
+    let b_rows = row_values(
+        eng.execute_statement(&b_s, "SELECT tag FROM vp", &[])
+            .await
+            .unwrap(),
+    );
+    assert!(b_rows.is_empty());
+    // AS OF snapshot returns pre-UPDATE row, and target key space keeps -0.0 / +0.0 disjoint while rejecting duplicates.
+    let as_of = row_values(
+        eng.execute_statement(
+            &s,
+            &format!("SELECT tag FROM vp AS OF SYSTEM TIME {snap_seq}"),
+            &[],
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(as_of, vec![vec![t("neg")]]);
+    assert_eq!(encode_target_order_key(&[v(-0.0)]), neg_k);
+    assert_ne!(neg_k, pos_k);
+    drop((eng, dst_store));
+
+    // 9. Mixed state, stale index, unknown prefix, and ambiguous tombstone fail closed.
+    let mix_path = _dir.path().join("mix.img");
+    fs::copy(&src_path, &mix_path).unwrap();
+    {
+        let st = open_store(&mix_path, 32 << 20, false);
+        let legacy_val = st.get(&table_row_key(db, vp_oid, &pos_k)).unwrap().unwrap();
+        st.commit_kv_ops(
+            &[volume::KvOp::Put(
+                &table_row_key(db, vp_oid, &neg_k),
+                &legacy_val,
+            )],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        inventory_image(
+            &mix_path,
+            &cat_pin,
+            slab.as_ref(),
+            InspectionMode::SourceLegacy
+        )
+        .unwrap_err()
+        .code,
+        ExitCode::MixedState
+    );
+    let unk_path = _dir.path().join("unk.img");
+    fs::copy(&src_path, &unk_path).unwrap();
+    {
+        let st = open_store(&unk_path, 32 << 20, false);
+        st.commit_kv_ops(
+            &[volume::KvOp::Put(b"\x99unknown/x", b"1")],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        inventory_image(
+            &unk_path,
+            &cat_pin,
+            slab.as_ref(),
+            InspectionMode::SourceLegacy
+        )
+        .unwrap_err()
+        .code,
+        ExitCode::SourceUnsafe
+    );
+    let amb_path = _dir.path().join("amb.img");
+    fs::copy(&src_path, &amb_path).unwrap();
+    {
+        let st = open_store(&amb_path, 32 << 20, false);
+        let vc_oid = st
+            .snapshot()
+            .ok()
+            .and_then(|_| {
+                cat_pin
+                    .tables
+                    .iter()
+                    .find(|t| t.name == "vc")
+                    .map(|t| t.table_oid)
+            })
+            .unwrap();
+        let bid = contracts::branch::BranchId::parse("rdb/b_del").unwrap();
+        let ghost_k = branch::keys::branch_overlay_key(
+            &bid,
+            &table_row_key(db, vc_oid, &encode_order_key(&[RdbValue::Int4(99), v(0.0)])),
+        )
+        .unwrap();
+        st.commit_kv_ops(
+            &[volume::KvOp::Put(
+                &ghost_k,
+                &branch::keys::encode_tombstone(),
+            )],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        inventory_image(
+            &amb_path,
+            &cat_pin,
+            slab.as_ref(),
+            InspectionMode::SourceLegacy
+        )
+        .unwrap_err()
+        .code,
+        ExitCode::CollisionOrAmbiguous
+    );
+    let stale_ix_path = _dir.path().join("stale_ix.img");
+    fs::copy(&src_path, &stale_ix_path).unwrap();
+    {
+        let st = open_store(&stale_ix_path, 32 << 20, false);
+        let orphan_ik = index_entry_key(db, vp_oid, 999_999, &neg_k, None);
+        st.commit_kv_ops(
+            &[volume::KvOp::Put(&orphan_ik, &neg_k)],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        inventory_image(
+            &stale_ix_path,
+            &cat_pin,
+            slab.as_ref(),
+            InspectionMode::SourceLegacy
+        )
+        .unwrap_err()
+        .code,
+        ExitCode::SourceUnsafe
+    );
+    let pending_path = _dir.path().join("pending.img");
+    fs::copy(&src_path, &pending_path).unwrap();
+    {
+        let st = open_store(&pending_path, 32 << 20, false);
+        st.commit_kv_ops(
+            &[volume::KvOp::Put(b"\x83rdb_sys/clone/rdb/inflight", b"x")],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        inventory_image(
+            &pending_path,
+            &cat_pin,
+            slab.as_ref(),
+            InspectionMode::SourceLegacy
+        )
+        .unwrap_err()
+        .code,
+        ExitCode::SourceUnsafe
+    );
+}

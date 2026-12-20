@@ -11,12 +11,12 @@ use std::{collections::BTreeMap, sync::Arc};
 use vector::spfresh::{CentroidDirectory, NlistTarget, PostingList, PostingListId};
 use volume::{Snapshot, Store};
 
-pub(in crate::vector_idx) struct HydratedVectorIndex {
-    pub(in crate::vector_idx) manifest: VectorIndexManifest,
-    pub(in crate::vector_idx) directory: CentroidDirectory,
-    pub(in crate::vector_idx) lists: BTreeMap<PostingListId, Arc<PostingList>>,
-    pub(in crate::vector_idx) id_to_pk: BTreeMap<u64, Vec<u8>>,
-    pub(in crate::vector_idx) pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
+pub(crate) struct HydratedVectorIndex {
+    pub(crate) manifest: VectorIndexManifest,
+    pub(crate) directory: CentroidDirectory,
+    pub(crate) lists: BTreeMap<PostingListId, Arc<PostingList>>,
+    pub(crate) id_to_pk: BTreeMap<u64, Vec<u8>>,
+    pub(crate) pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
 }
 
 pub(super) fn scan_prefix_entries(
@@ -30,7 +30,7 @@ pub(super) fn scan_prefix_entries(
 
 /// Hydrate a persisted vector index (`CentroidDirectory` from `SlabFabric`, postings & record
 /// mappings from `volume::Store`). Returns `Ok(None)` when no persisted manifest exists.
-pub(in crate::vector_idx) fn hydrate_persisted_index(
+pub(crate) fn hydrate_persisted_index(
     key: VectorIndexKey,
     store: &Store,
     slab: &dyn SlabPort,

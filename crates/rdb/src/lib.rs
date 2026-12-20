@@ -12,6 +12,7 @@
 pub mod catalog;
 pub mod exec;
 pub mod expr;
+pub mod maintenance;
 pub mod mvcc;
 pub mod sql;
 pub mod storage;

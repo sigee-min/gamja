@@ -20,7 +20,7 @@ use contracts::{
     },
     storage::{KvBatchOp as Op, KvDurabilityPort},
 };
-pub(super) use hydrate::hydrate_persisted_index;
+pub(crate) use hydrate::hydrate_persisted_index;
 use hydrate::scan_prefix_entries;
 use model::Error;
 use std::{collections::BTreeMap, sync::Arc};
