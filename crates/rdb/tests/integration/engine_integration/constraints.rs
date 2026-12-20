@@ -487,6 +487,55 @@ async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
         h.rows(&s, "SELECT id, pid, qty FROM oc_c").await,
         [[I4(7), I4(1), I4(2)]]
     );
+    // Quoted write/conflict targets preserve case and fail 42703 before row/conflict processing.
+    for sql in [
+        r#"INSERT INTO oc_c VALUES (7, 1, 2) ON CONFLICT ("ID") DO UPDATE SET qty = EXCLUDED.qty"#,
+        r#"INSERT INTO oc_c VALUES (8, 1, 9) ON CONFLICT ("ID") DO NOTHING"#,
+        r#"INSERT INTO oc_c VALUES (7, 1, 9) ON CONFLICT (id) DO UPDATE SET "QTY" = 9"#,
+        r#"INSERT INTO oc_c VALUES (8, 1, 9) ON CONFLICT (id) DO UPDATE SET "QTY" = 9"#,
+        r#"INSERT INTO oc_c (id, pid, "QTY") VALUES (8, 1, 9)"#,
+        r#"UPDATE oc_c SET "QTY" = 2 WHERE id = 7"#,
+        r#"UPDATE oc_c SET "QTY" = 9 WHERE id = 999"#,
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::UndefinedColumn, "42703")
+            .await;
+    }
+    let cp_bad = r#"COPY oc_c ("ID", pid, qty) FROM STDIN WITH (FORMAT csv)"#;
+    for p in [b"".as_slice(), b"8,1,9\n"] {
+        let e = h.engine.copy_in(&s, cp_bad, p).await.unwrap_err();
+        assert_eq!(e.sqlstate(), "42703");
+    }
+    let oc_sel = "SELECT id, pid, qty FROM oc_c ORDER BY id";
+    assert_eq!(h.rows(&s, oc_sel).await, [[I4(7), I4(1), I4(2)]]);
+    for sql in [
+        "INSERT INTO oc_c (id, ID) VALUES (8, 1)",
+        "INSERT INTO oc_c VALUES (7, 1, 2) ON CONFLICT (id, ID) DO NOTHING",
+        "UPDATE oc_c SET qty = 1, QTY = 2 WHERE id = 7",
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::SyntaxError, "42601")
+            .await;
+    }
+    h.exec_all(&s, &[
+        "INSERT INTO oc_c (ID, pid, qty) VALUES (7, 1, 3) ON CONFLICT (ID) DO UPDATE SET QTY = EXCLUDED.qty",
+        r#"INSERT INTO oc_c ("id", pid, "qty") VALUES (7, 1, 4) ON CONFLICT ("id") DO UPDATE SET "qty" = EXCLUDED.qty"#,
+        "UPDATE oc_c SET QTY = 5 WHERE ID = 7",
+        r#"UPDATE oc_c SET "qty" = 2 WHERE "id" = 7"#,
+    ]).await;
+    for (cols, p) in [
+        ("(ID, pid, qty)", b"8,1,1\n"),
+        (r#"("id", pid, qty)"#, b"9,1,1\n"),
+    ] {
+        let sql = format!("COPY oc_c {cols} FROM STDIN WITH (FORMAT csv)");
+        h.engine.copy_in(&s, &sql, p).await.unwrap();
+    }
+    assert_eq!(
+        h.rows(&s, oc_sel).await,
+        [
+            [I4(7), I4(1), I4(2)],
+            [I4(8), I4(1), I4(1)],
+            [I4(9), I4(1), I4(1)]
+        ]
+    );
 }
 
 #[tokio::test]

@@ -85,7 +85,7 @@ fn resolve_unique_target_slots<'a>(
     context: &str,
 ) -> RdbResult<Vec<usize>> {
     let mut seen = vec![false; tbl.columns.len()];
-    let mut lookup = ColumnIndex::for_table(&tbl.columns);
+    let mut lookup = ColumnIndex::for_table_exact(&tbl.columns);
     names
         .into_iter()
         .map(|name| {
