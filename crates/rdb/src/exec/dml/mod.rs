@@ -19,7 +19,10 @@ use super::{
 };
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
-    expr::{ColumnIndex, EvalContext, EvalRow, cast::cast_value, eval_expr, undefined_column},
+    expr::{
+        ColumnIndex, EvalContext, EvalRow, cast::cast_value, eval_expr, eval_expr_aliased,
+        undefined_column,
+    },
     sql::{
         ast::{DeleteStmt, Expr, InsertStmt, OnConflictAction, UpdateStmt},
         parse_expr_str,
@@ -131,14 +134,12 @@ impl RdbEngine {
             })?;
             (tx_id, true)
         };
-        let cp = if autocommit {
-            None
-        } else {
-            Some(
+        let cp = (!autocommit)
+            .then(|| {
                 self.tx_manager
-                    .with_tx_mut(tx_id, |tx| Ok(tx.checkpoint_statement()))?,
-            )
-        };
+                    .with_tx_mut(tx_id, |tx| Ok(tx.checkpoint_statement()))
+            })
+            .transpose()?;
         let inbound_fks =
             constraints::resolve_inbound_fks(&self.catalog, db.db_id, &tbl, &indexes)?;
         let dctx = DmlTableCtx {
@@ -175,27 +176,33 @@ impl RdbEngine {
         }
     }
 
-    fn apply_assignments<'a>(
+    fn apply_row_update<'a>(
         &self,
         session: &StatementSession<'_>,
         dctx: &DmlTableCtx<'_>,
-        assignments: impl IntoIterator<Item = (usize, &'a Expr)>,
-        erow: &EvalRow<'_>,
-        target: &mut [RdbValue],
+        target_plan: (&[usize], &[(String, Expr)]),
+        lookup: &mut ColumnIndex<'a>,
+        old: (&[u8], &[u8], &[u8], &[RdbValue]),
+        rhs: (&'a str, &[RdbValue]),
+        pending_fks: &mut PendingInboundFkChecks,
         params: &[RdbValue],
-    ) -> RdbResult<()> {
+    ) -> RdbResult<Vec<RdbValue>> {
+        let mut updated = old.3.to_vec();
         let mut outbox = Vec::new();
-        for (cidx, expr) in assignments {
-            let mut ctx = EvalContext {
-                session,
-                params,
-                region: &self.config.region,
-                outbox: &mut outbox,
-            };
-            let val = eval_expr(expr, erow, &mut ctx)?;
-            target[cidx] = cast_value(&val, &dctx.tbl.columns[cidx].col_type)?;
+        let mut ctx = EvalContext {
+            session,
+            params,
+            region: &self.config.region,
+            outbox: &mut outbox,
+        };
+        for (&cidx, (_, expr)) in target_plan.0.iter().zip(target_plan.1) {
+            let val = eval_expr_aliased(expr, lookup, rhs.0, "excluded", old.3, rhs.1, &mut ctx)?;
+            updated[cidx] = cast_value(&val, &dctx.tbl.columns[cidx].col_type)?;
         }
-        self.stage_outbox_in_tx(dctx.tx_id, outbox)
+        self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
+        self.validate_row_constraints(session, dctx, &updated, params)?;
+        self.replace_row_in_tx(dctx, old.0, old.1, old.2, old.3, &updated, pending_fks)?;
+        Ok(updated)
     }
 
     fn exec_dml(
@@ -220,18 +227,19 @@ impl RdbEngine {
             ),
         };
         self.with_dml_write_tx(session, schema, table, |dctx| {
-            let eval_cols = table_eval_columns(dctx.tbl, alias);
-            let mut returning_proj = (!returning.is_empty())
-                .then(|| PlainProjection::new(returning, &eval_cols, dctx.col_types))
+            let eval_cols = (!returning.is_empty()).then(|| table_eval_columns(dctx.tbl, alias));
+            let mut returning_proj = eval_cols
+                .as_deref()
+                .map(|cols| PlainProjection::new(returning, cols, dctx.col_types))
                 .transpose()?;
             let mut affected = 0u64;
             let mut rows: Vec<RdbRow> = Vec::new();
             let mut pending_fks = PendingInboundFkChecks::default();
             let mut record = |values: &[RdbValue]| -> RdbResult<()> {
                 affected += 1;
-                if let Some(proj) = returning_proj.as_mut() {
+                if let (Some(proj), Some(cols)) = (returning_proj.as_mut(), eval_cols.as_deref()) {
                     let erow = EvalRow {
-                        columns: &eval_cols,
+                        columns: cols,
                         values,
                     };
                     let mut outbox = Vec::new();
@@ -271,16 +279,15 @@ impl RdbEngine {
                         .transpose()?;
                     let conflict_update_slots = match stmt.on_conflict.as_ref().map(|oc| &oc.action)
                     {
-                        Some(OnConflictAction::DoUpdate(assignments)) => {
-                            resolve_unique_target_slots(
-                                dctx.tbl,
-                                assignments.iter().map(|(name, _)| name.as_str()),
-                                "ON CONFLICT DO UPDATE",
-                            )?
-                        }
-                        Some(OnConflictAction::DoNothing) | None => Vec::new(),
+                        Some(OnConflictAction::DoUpdate(a)) => resolve_unique_target_slots(
+                            dctx.tbl,
+                            a.iter().map(|(n, _)| n.as_str()),
+                            "ON CONFLICT DO UPDATE",
+                        )?,
+                        _ => Vec::new(),
                     };
 
+                    let mut conflict_lookup = ColumnIndex::for_table(&dctx.tbl.columns);
                     for raw_row in &stmt.rows {
                         session.check_timeout()?;
                         if raw_row.len() != target_cols.len() {
@@ -291,34 +298,29 @@ impl RdbEngine {
                         let mut values = vec![RdbValue::Null; dctx.tbl.columns.len()];
                         let mut provided = vec![false; dctx.tbl.columns.len()];
                         let mut staged_outbox = Vec::new();
+                        let mut ctx = EvalContext {
+                            session,
+                            params,
+                            region: &self.config.region,
+                            outbox: &mut staged_outbox,
+                        };
                         for (&col_idx, expr) in target_cols.iter().zip(raw_row.iter()) {
-                            let mut ctx = EvalContext {
-                                session,
-                                params,
-                                region: &self.config.region,
-                                outbox: &mut staged_outbox,
-                            };
                             let val = eval_expr(expr, &EvalRow::empty(), &mut ctx)?;
                             values[col_idx] =
                                 cast_value(&val, &dctx.tbl.columns[col_idx].col_type)?;
                             provided[col_idx] = true;
                         }
                         for (idx, col) in dctx.tbl.columns.iter().enumerate() {
-                            if !provided[idx] {
-                                if col.is_serial || col.is_identity {
-                                    let seq = self.next_sequence_value(dctx, idx as u16)?;
-                                    values[idx] = cast_value(&RdbValue::Int8(seq), &col.col_type)?;
-                                } else if let Some(def_sql) = &col.default_sql {
-                                    let def_expr = parse_expr_str(def_sql)?;
-                                    let mut ctx = EvalContext {
-                                        session,
-                                        params,
-                                        region: &self.config.region,
-                                        outbox: &mut staged_outbox,
-                                    };
-                                    let val = eval_expr(&def_expr, &EvalRow::empty(), &mut ctx)?;
-                                    values[idx] = cast_value(&val, &col.col_type)?;
-                                }
+                            if provided[idx] {
+                                continue;
+                            }
+                            if col.is_serial || col.is_identity {
+                                let seq = self.next_sequence_value(dctx, idx as u16)?;
+                                values[idx] = cast_value(&RdbValue::Int8(seq), &col.col_type)?;
+                            } else if let Some(def_sql) = &col.default_sql {
+                                let val =
+                                    eval_expr(&parse_expr_str(def_sql)?, &EvalRow::empty(), &mut ctx)?;
+                                values[idx] = cast_value(&val, &col.col_type)?;
                             }
                         }
                         self.stage_outbox_in_tx(dctx.tx_id, staged_outbox)?;
@@ -327,12 +329,7 @@ impl RdbEngine {
                         let pk_bytes = self.compute_pk_bytes(dctx, &values)?;
                         let row_key = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &pk_bytes);
 
-                        let ret_vals = if let Some((
-                            conflict_key,
-                            conflict_pk,
-                            conflict_bytes,
-                            conflict_vals,
-                        )) =
+                        let ret_vals = if let Some(c) =
                             self.find_conflict_row(dctx, &row_key, &values, conflict_target)?
                         {
                             let Some(on_conflict) = &stmt.on_conflict else {
@@ -343,41 +340,16 @@ impl RdbEngine {
                             };
                             match &on_conflict.action {
                                 OnConflictAction::DoNothing => continue,
-                                OnConflictAction::DoUpdate(assignments) => {
-                                    let mut updated = conflict_vals.clone();
-                                    let mut merged_cols = eval_cols.clone();
-                                    let mut merged_vals = conflict_vals.clone();
-                                    for (c, v) in dctx.tbl.columns.iter().zip(values.iter()) {
-                                        merged_cols.push((Some("excluded".into()), c.name.clone()));
-                                        merged_vals.push(v.clone());
-                                    }
-                                    let erow = EvalRow {
-                                        columns: &merged_cols,
-                                        values: &merged_vals,
-                                    };
-                                    self.apply_assignments(
-                                        session,
-                                        dctx,
-                                        conflict_update_slots
-                                            .iter()
-                                            .copied()
-                                            .zip(assignments.iter().map(|(_, expr)| expr)),
-                                        &erow,
-                                        &mut updated,
-                                        params,
-                                    )?;
-                                    self.validate_row_constraints(session, dctx, &updated, params)?;
-                                    self.replace_row_in_tx(
-                                        dctx,
-                                        &conflict_key,
-                                        &conflict_pk,
-                                        &conflict_bytes,
-                                        &conflict_vals,
-                                        &updated,
-                                        &mut pending_fks,
-                                    )?;
-                                    updated
-                                }
+                                OnConflictAction::DoUpdate(assignments) => self.apply_row_update(
+                                    session,
+                                    dctx,
+                                    (&conflict_update_slots, assignments),
+                                    &mut conflict_lookup,
+                                    (&c.0, &c.1, &c.2, &c.3),
+                                    (&dctx.tbl.name, &values),
+                                    &mut pending_fks,
+                                    params,
+                                )?,
                             }
                         } else {
                             self.stage_insert(dctx, &row_key, &pk_bytes, &values)?;
@@ -435,39 +407,22 @@ impl RdbEngine {
                 )?;
                 self.stage_outbox_in_tx(dctx.tx_id, filter_outbox)?;
 
+                let mut update_lookup = ColumnIndex::for_table(&dctx.tbl.columns);
+                let left_alias = alias.unwrap_or(&dctx.tbl.name);
                 for (row_key, raw_bytes, old_vals) in scanned {
                     session.check_timeout()?;
                     let old_pk = &row_key[prefix.len()..];
                     let ret_vals = match assignments {
-                        Some(assignments) => {
-                            let erow = EvalRow {
-                                columns: &eval_cols,
-                                values: &old_vals,
-                            };
-                            let mut new_vals = old_vals.clone();
-                            self.apply_assignments(
-                                session,
-                                dctx,
-                                update_slots
-                                    .iter()
-                                    .copied()
-                                    .zip(assignments.iter().map(|(_, expr)| expr)),
-                                &erow,
-                                &mut new_vals,
-                                params,
-                            )?;
-                            self.validate_row_constraints(session, dctx, &new_vals, params)?;
-                            self.replace_row_in_tx(
-                                dctx,
-                                &row_key,
-                                old_pk,
-                                &raw_bytes,
-                                &old_vals,
-                                &new_vals,
-                                &mut pending_fks,
-                            )?;
-                            new_vals
-                        }
+                        Some(assignments) => self.apply_row_update(
+                            session,
+                            dctx,
+                            (&update_slots, assignments),
+                            &mut update_lookup,
+                            (&row_key, old_pk, &raw_bytes, &old_vals),
+                            (left_alias, &[]),
+                            &mut pending_fks,
+                            params,
+                        )?,
                         None => {
                             self.delete_row_in_tx(
                                 dctx,
