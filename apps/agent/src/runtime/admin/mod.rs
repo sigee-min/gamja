@@ -159,11 +159,10 @@ impl AgentAdminService {
             let tier_role = meta
                 .and_then(|m| m.tier_role)
                 .map(|r| r.as_str().to_owned());
-            let healthy = !shard.is_fenced()
-                && !self
-                    .slab_fabric
-                    .unhealthy_replicas_snapshot()
-                    .contains(&shard.replica_id);
+            // Report local physical disk health only; SlabFabric::unhealthy_replicas
+            // also tracks derived draining/Cordoned exclusions and echoed topology.
+            let healthy =
+                !shard.is_fenced() && self.slab_fabric.transport().is_healthy(shard.replica_id);
             let capacity_bytes = stats.capacity.max(1);
             let unavailable_bytes = shard
                 .stats()
