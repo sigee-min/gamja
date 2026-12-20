@@ -123,7 +123,7 @@ impl RdbEngine {
         write: bool,
         starts_query: bool,
     ) -> RdbResult<StatementSession<'a>> {
-        let (read_only, settings) = if let Some(tx_id) = session.tx_id {
+        let (isolation, read_only, settings) = if let Some(tx_id) = session.tx_id {
             self.tx_manager.with_tx_mut(tx_id, |tx| {
                 let read_only = session.read_only || tx.read_only;
                 if write && read_only {
@@ -132,18 +132,22 @@ impl RdbEngine {
                 tx.statement_started |= starts_query;
                 let settings =
                     (!tx.effective_settings.is_empty()).then(|| tx.effective_settings.clone());
-                Ok((read_only, settings))
+                Ok((tx.isolation, read_only, settings))
             })?
         } else {
-            (session.read_only, None)
+            (session.isolation, session.read_only, None)
         };
         if write && read_only {
             return Err(RdbError::read_only_transaction());
         }
-        let context = if read_only == session.read_only && settings.is_none() {
+        let context = if isolation == session.isolation
+            && read_only == session.read_only
+            && settings.is_none()
+        {
             Cow::Borrowed(session)
         } else {
             let mut context = session.clone();
+            context.isolation = isolation;
             context.read_only = read_only;
             if let Some(settings) = settings {
                 for (name, values) in &settings {
