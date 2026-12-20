@@ -26,12 +26,11 @@ impl LireState {
         check: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<bool, E> {
         let mut any_split = false;
-        let max_size = self.dir.config.max_list_size;
         let mut guard = 0usize;
 
         loop {
-            let candidate = self.find_touched_list(|len| len > max_size, check)?;
-            let Some(parent_id) = candidate else {
+            check()?;
+            let Some(parent_id) = self.oversized.first().copied() else {
                 break;
             };
             guard += 1;
@@ -51,8 +50,7 @@ impl LireState {
         check: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let parent = self.lists.remove(&parent_id).ok_or(Error::NotFound)?;
-        self.touched.remove(&parent_id);
-        self.dirty.remove(&parent_id);
+        self.remove_list(parent_id);
         self.dir.entries.retain(|e| e.list_id != parent_id);
 
         let dim = self.dir.config.dim;
@@ -93,10 +91,8 @@ impl LireState {
         });
         self.lists.insert(id1, list1);
         self.lists.insert(id2, list2);
-        self.touched.insert(id1);
-        self.touched.insert(id2);
-        self.dirty.insert(id1);
-        self.dirty.insert(id2);
+        self.mark_dirty(id1, list1_count as usize);
+        self.mark_dirty(id2, list2_count as usize);
         self.splits += 1;
         Ok(())
     }
@@ -223,8 +219,11 @@ impl LireState {
         right: &mut PostingList,
         check: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        if neighbor_dists.is_empty() {
+            return Ok(());
+        }
         let metric = self.dir.config.metric;
-        let mut raw = vec![0.0; self.dir.config.dim];
+        self.raw_buf.resize(self.dir.config.dim, 0.0);
         let mut moved_ids = Vec::<VectorRecordId>::new();
 
         for &(_, neighbor_id) in neighbor_dists {
@@ -236,10 +235,10 @@ impl LireState {
             // compaction so scratch is bounded by one raw vector and one neighbor.
             for slot in 0..neighbor.len() {
                 check()?;
-                neighbor.extract_raw_f32(slot, &mut raw)?;
-                let current_distance = metric.distance(&raw, &neighbor.centroid);
-                let left_distance = metric.distance(&raw, &left.centroid);
-                let right_distance = metric.distance(&raw, &right.centroid);
+                neighbor.extract_raw_f32(slot, &mut self.raw_buf)?;
+                let current_distance = metric.distance(&self.raw_buf, &neighbor.centroid);
+                let left_distance = metric.distance(&self.raw_buf, &left.centroid);
+                let right_distance = metric.distance(&self.raw_buf, &right.centroid);
                 if left_distance < current_distance || right_distance < current_distance {
                     let child = if left_distance <= right_distance {
                         &mut *left
@@ -252,7 +251,7 @@ impl LireState {
                         id,
                         version,
                         neighbor.slot_meta.pk_hashes[slot],
-                        &raw,
+                        &self.raw_buf,
                         &mut self.append_scratch,
                     )?;
                     self.moved.insert(id, (child.list_id, version));
@@ -273,9 +272,11 @@ impl LireState {
             let version = previous_version.saturating_add(removed as u64);
             neighbor.version = version;
             let count = model::binary::checked_u32_len(neighbor.len(), "posting list count")?;
-            self.sync_dir_entry(neighbor_id, count, version);
-            self.touched.insert(neighbor_id);
-            self.dirty.insert(neighbor_id);
+            if let Some(entry) = self.dir.entry_mut(neighbor_id) {
+                entry.count = count;
+                entry.version = version;
+            }
+            self.mark_dirty(neighbor_id, count as usize);
             self.reassigned_vectors += removed as u64;
         }
         Ok(())
