@@ -1,3 +1,6 @@
+#[path = "support/legacy_vector_fixture.rs"]
+mod legacy_vector_fixture;
+
 use contracts::{rdb::RdbPort, rdb::RdbSessionContext, table::PlatformTableClient};
 use contracts_test_support::MemSlab;
 use rdb::{RdbConfig, RdbEngine, SingleStoreRouter, maintenance::vector_key_rebuild::CatalogPin};
@@ -75,12 +78,13 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
     let tbl = Arc::new(TableEngine::new(store.clone(), slab.clone()));
     let plat = PlatformTableClient::new(tbl.clone(), tbl);
     let rtr = Arc::new(SingleStoreRouter::new(store.clone()));
-    let eng = RdbEngine::open(rtr, slab, plat, None, RdbConfig::default());
+    let eng = RdbEngine::open(rtr, slab.clone(), plat, None, RdbConfig::default());
     let ddl = "CREATE TABLE vp (v vector(1) PRIMARY KEY)";
     eng.execute_statement(&s, ddl, &[]).await.unwrap();
     let ins = "INSERT INTO vp VALUES ('[-0.0]')";
     eng.execute_statement(&s, ins, &[]).await.unwrap();
     let pin = CatalogPin::capture(eng.catalog(), &s.cluster).unwrap();
+    legacy_vector_fixture::rekey_store_to_legacy(&store, &pin, slab.as_ref());
     pin.write_to_file(&p[1]).unwrap();
     drop((eng, store));
     run("inventory --source S --catalog P --report I", 0, "");
