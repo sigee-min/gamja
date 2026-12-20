@@ -12,9 +12,16 @@ use crate::{
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
 use std::{borrow::Cow, cmp::Ordering};
 
+#[derive(Clone, Copy)]
+pub(in crate::exec::query) enum OrderSlot {
+    Output(usize),
+    Eval(usize),
+}
+
 pub(in crate::exec::query) enum OrderKeys<'a> {
     Output(Vec<usize>),
     Eval {
+        slots: Vec<OrderSlot>,
         width: usize,
         values: Vec<Cow<'a, RdbValue>>,
     },
@@ -146,20 +153,36 @@ impl<'a> OrderByScope<'a> {
     }
 
     pub(super) fn new_order_keys<'r>(&self, cap: usize) -> OrderKeys<'r> {
-        self.keys
+        let width = self
+            .keys
             .iter()
-            .map(|k| match k {
-                OrderKey::Output(idx) => Some(*idx),
-                _ => None,
-            })
-            .collect::<Option<_>>()
-            .map_or_else(
-                || OrderKeys::Eval {
-                    width: self.keys.len(),
-                    values: Vec::with_capacity(cap.saturating_mul(self.keys.len())),
-                },
-                OrderKeys::Output,
-            )
+            .filter(|k| !matches!(k, OrderKey::Output(_)))
+            .count();
+        if width == 0 {
+            let mut cols = Vec::with_capacity(self.keys.len());
+            for key in &self.keys {
+                if let OrderKey::Output(idx) = key {
+                    cols.push(*idx);
+                }
+            }
+            return OrderKeys::Output(cols);
+        }
+        let mut next = 0;
+        let mut slots = Vec::with_capacity(self.keys.len());
+        for key in &self.keys {
+            slots.push(match key {
+                OrderKey::Output(idx) => OrderSlot::Output(*idx),
+                OrderKey::Fallback(_) | OrderKey::Expr { .. } => {
+                    next += 1;
+                    OrderSlot::Eval(next - 1)
+                }
+            });
+        }
+        OrderKeys::Eval {
+            slots,
+            width,
+            values: Vec::with_capacity(cap.saturating_mul(width)),
+        }
     }
 
     pub(super) fn eval_keys<'r>(
@@ -175,8 +198,8 @@ impl<'a> OrderByScope<'a> {
         let mut values: Option<Vec<RdbValue>> = None;
         let mut dummy_outbox = Vec::new();
         for (pos, key) in self.keys.iter().enumerate() {
-            dst.push(match key {
-                OrderKey::Output(idx) => Cow::Owned(projected[*idx].clone()),
+            let val = match key {
+                OrderKey::Output(_) => continue,
                 OrderKey::Fallback(idx) => match &mut input {
                     OrderInput::Row(row) => Cow::Borrowed(&row[*idx]),
                     OrderInput::Group { keys, .. } => {
@@ -242,7 +265,8 @@ impl<'a> OrderByScope<'a> {
                         }
                     })
                 }
-            });
+            };
+            dst.push(val);
         }
         Ok(())
     }
@@ -411,10 +435,17 @@ pub(in crate::exec::query) fn select_order_indices(
         for (i, item) in order_by.iter().enumerate() {
             let (va, vb) = match keys {
                 OrderKeys::Output(cols) => (&rows[a][cols[i]], &rows[b][cols[i]]),
-                OrderKeys::Eval { width, values } => (
-                    values[a * width + i].as_ref(),
-                    values[b * width + i].as_ref(),
-                ),
+                OrderKeys::Eval {
+                    slots,
+                    width,
+                    values,
+                } => match slots[i] {
+                    OrderSlot::Output(col) => (&rows[a][col], &rows[b][col]),
+                    OrderSlot::Eval(slot) => (
+                        values[a * width + slot].as_ref(),
+                        values[b * width + slot].as_ref(),
+                    ),
+                },
             };
             let ord = cmp_order_val(item, va, vb);
             if ord != Ordering::Equal {
