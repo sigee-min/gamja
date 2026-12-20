@@ -1,33 +1,31 @@
 //! Unit-of-work mutation pipeline for single-item CRUD and bounded batch operations.
 
+mod merge;
+mod read;
+
+pub(super) use read::decode_and_project_row;
+
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        branch_view::{ReadView, non_main_selector},
         cdc_gate::CdcEmission,
-        codec::{decode_row_from_snapshot_with_limit, row_is_expired},
         projection::{
             ItemTransition, RowPreimage, apply_item_transition, apply_item_transition_with_row_key,
-            enforce_split_range_snapshot, enforce_split_range_tx, load_row_preimage_tx,
-            validate_key_against_schema, validate_platform_key_not_reserved,
+            enforce_split_range_tx, load_row_preimage_tx, validate_key_against_schema,
+            validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::{TableWriteTx, combiner::QueuedWriteTask},
     },
-    expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
+    expr::{CompiledCondition, CompiledUpdate, compute_put_delete_return},
     keys,
 };
-use contracts::{
-    branch::BranchSelector,
-    table::{
-        ConditionCheck, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, PutItemReq,
-        PutItemResp, TableBranchContext, TableConflict, TableId, TableKey, TableSchema,
-        UpdateItemReq, UpdateItemResp,
-    },
+use contracts::table::{
+    ConditionCheck, DeleteItemReq, DeleteItemResp, Item, PutItemReq, PutItemResp, ReturnValues,
+    TableConflict, TableId, TableKey, TableSchema, UpdateItemReq, UpdateItemResp,
 };
 use model::{Error, Result};
 use std::sync::Arc;
-use volume::Snapshot;
 
 pub(crate) struct PreparedPut<'a> {
     pub schema: Arc<TableSchema>,
@@ -58,73 +56,13 @@ pub(crate) fn check_condition(
     Ok(())
 }
 
-pub(super) fn decode_and_project_row(
-    snap: &Snapshot,
-    slab: &dyn contracts::slab::SlabPort,
-    raw: &[u8],
-    proj: Option<&CompiledProjection>,
-    max_item_bytes: usize,
-) -> Result<Option<Item>> {
-    if row_is_expired(raw) {
-        return Ok(None);
-    }
-    let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
-    match proj {
-        Some(p) => Ok(Some(p.apply_owned(doc))),
-        None => Ok(Some(doc)),
-    }
-}
-
-fn load_projected_row(
-    snap: &Snapshot,
-    view: &ReadView,
-    slab: &dyn contracts::slab::SlabPort,
-    table_id: TableId,
-    key: &TableKey,
-    row_key: Option<Vec<u8>>,
-    proj: Option<&CompiledProjection>,
-    max_item_bytes: usize,
-) -> Result<Option<Item>> {
-    let r_key = match row_key {
-        Some(k) => k,
-        None => {
-            #[cfg(test)]
-            super::projection::ROW_KEY_ENCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            keys::row_key(table_id, key)?
-        }
-    };
-    view.with_live_row(snap, &r_key, |raw| {
-        let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
-        Ok(match proj {
-            Some(p) => p.apply_owned(doc),
-            None => doc,
-        })
-    })
+pub(super) fn encode_row_key(table_id: TableId, key: &TableKey) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    super::projection::ROW_KEY_ENCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    keys::row_key(table_id, key)
 }
 
 impl TableEngine {
-    pub(crate) fn prepare_get_item(
-        &self,
-        req: &GetItemReq,
-    ) -> Result<(Snapshot, TableSchema, Option<CompiledProjection>)> {
-        req.validate()?;
-        if req.consistent_read {
-            let pk_ord = req.key.pk.encode_order_key()?;
-            self.bridge.read_fence(req.table_id, Some(&pk_ord))?;
-        }
-        // A consistency barrier can admit a same-ID replacement. Pin the schema
-        // and the row to the same post-barrier generation.
-        let snap = self.store.snapshot()?;
-        let schema = self.point_read_schema(&snap, req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
-        let proj = req
-            .projection_expr
-            .as_deref()
-            .map(|p| CompiledProjection::compile(p, &req.expr_attr_names))
-            .transpose()?;
-        Ok((snap, schema, proj))
-    }
-
     pub(crate) fn prepare_put_item<'a>(&self, req: &'a PutItemReq) -> Result<PreparedPut<'a>> {
         req.table_id.validate()?;
         let schema = self.get_table_schema(req.table_id)?;
@@ -204,12 +142,7 @@ impl TableEngine {
         enforce_split_range_tx(tx, schema.id, &key.pk)?;
         let r_key = match row_key {
             Some(k) => k,
-            None => {
-                #[cfg(test)]
-                super::projection::ROW_KEY_ENCODES
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                keys::row_key(schema.id, key)?
-            }
+            None => encode_row_key(schema.id, key)?,
         };
         enforce_no_active_2pc_lock(tx, &r_key)?;
         let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
@@ -217,33 +150,52 @@ impl TableEngine {
         Ok((schema, r_key, old))
     }
 
-    pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
-        let max_item_bytes = schema.max_item_bytes();
-        let attributes = self.execute_item_write_combinable(
-            &schema,
-            WriteOpKind::PutItem,
-            |tx| self.apply_put_item_tx(tx, &schema, req, &key, cond.as_ref(), None),
+    fn exec_put_delete(
+        &self,
+        schema: &Arc<TableSchema>,
+        key: &TableKey,
+        item: Option<&Item>,
+        cond: Option<&CompiledCondition<'_>>,
+        raw_cond: Option<&contracts::table::ConditionExpr>,
+        rv: ReturnValues,
+    ) -> Result<Option<Item>> {
+        let kind = if item.is_some() {
+            WriteOpKind::PutItem
+        } else {
+            WriteOpKind::DeleteItem
+        };
+        let max = schema.max_item_bytes();
+        self.execute_item_write_combinable(
+            schema,
+            kind,
+            |tx| self.apply_put_delete_tx(tx, schema, key, item, rv, cond, None),
             || {
-                let owned_req = req.clone();
-                let prepared_schema = schema.clone();
-                let owned_key = key.clone();
+                let (s, k, it, rc) = (
+                    Arc::clone(schema),
+                    key.clone(),
+                    item.cloned(),
+                    raw_cond.cloned(),
+                );
                 Box::new(move |eng, tx| {
-                    let owned_cond = owned_req
-                        .condition
+                    let c = rc
                         .as_ref()
-                        .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+                        .map(|c| CompiledCondition::compile_with_limit(c, max))
                         .transpose()?;
-                    eng.apply_put_item_tx(
-                        tx,
-                        &prepared_schema,
-                        &owned_req,
-                        &owned_key,
-                        owned_cond.as_ref(),
-                        None,
-                    )
+                    eng.apply_put_delete_tx(tx, &s, &k, it.as_ref(), rv, c.as_ref(), None)
                 })
             },
+        )
+    }
+
+    pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
+        let attributes = self.exec_put_delete(
+            &schema,
+            &key,
+            Some(&req.item),
+            cond.as_ref(),
+            req.condition.as_ref(),
+            req.return_values,
         )?;
         Ok(PutItemResp { attributes })
     }
@@ -265,13 +217,18 @@ impl TableEngine {
         self.with_table_io_class(&schema, || {
             self.bridge.before_write(&ctx)?;
             self.execute_write_tx(req.table_id, &ctx, |tx| {
-                #[cfg(test)]
-                super::projection::ROW_KEY_ENCODES
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let r_key = keys::row_key(req.table_id, &key)?;
+                let r_key = encode_row_key(req.table_id, &key)?;
                 tx.guard_before(deadline, &r_key)?;
-                self.apply_put_item_tx(tx, &schema, req, &key, cond.as_ref(), Some(r_key))
-                    .map(drop)
+                self.apply_put_delete_tx(
+                    tx,
+                    &schema,
+                    &key,
+                    Some(&req.item),
+                    req.return_values,
+                    cond.as_ref(),
+                    Some(r_key),
+                )
+                .map(drop)
             })?;
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
             self.record_write(req.table_id);
@@ -288,22 +245,10 @@ impl TableEngine {
         new_item: Option<&Item>,
         timestamp_ms: u64,
     ) -> Result<()> {
-        apply_item_transition(
-            tx,
-            ItemTransition {
-                schema,
-                partition_id: self.default_partition_id,
-                key,
-                old,
-                new_item,
-                preencoded_raw: None,
-                timestamp_ms,
-                cdc: CdcEmission::DemandGated,
-            },
-        )
+        self.stage_demand_gated(tx, schema, key, old, new_item, timestamp_ms, None)
     }
 
-    fn stage_demand_gated_transition_with_key(
+    fn stage_demand_gated(
         &self,
         tx: &mut TableWriteTx,
         schema: &TableSchema,
@@ -311,114 +256,46 @@ impl TableEngine {
         old: &RowPreimage,
         new_item: Option<&Item>,
         timestamp_ms: u64,
-        row_key: Vec<u8>,
+        row_key: Option<Vec<u8>>,
     ) -> Result<()> {
-        apply_item_transition_with_row_key(
-            tx,
-            ItemTransition {
-                schema,
-                partition_id: self.default_partition_id,
-                key,
-                old,
-                new_item,
-                preencoded_raw: None,
-                timestamp_ms,
-                cdc: CdcEmission::DemandGated,
-            },
-            row_key,
-        )
+        let transition = ItemTransition {
+            schema,
+            partition_id: self.default_partition_id,
+            key,
+            old,
+            new_item,
+            preencoded_raw: None,
+            timestamp_ms,
+            cdc: CdcEmission::DemandGated,
+        };
+        match row_key {
+            Some(k) => apply_item_transition_with_row_key(tx, transition, k),
+            None => apply_item_transition(tx, transition),
+        }
     }
 
-    fn apply_put_item_tx(
+    pub(super) fn apply_put_delete_tx(
         &self,
         tx: &mut TableWriteTx,
         prepared: &TableSchema,
-        req: &PutItemReq,
         key: &TableKey,
+        new_item: Option<&Item>,
+        return_values: ReturnValues,
         cond: Option<&CompiledCondition<'_>>,
         row_key: Option<Vec<u8>>,
     ) -> Result<Option<Item>> {
+        let check = if new_item.is_some() {
+            ConditionCheck::Put
+        } else {
+            ConditionCheck::Delete
+        };
         let now_ms = (self.now_ms)();
         let (schema, r_key, old) =
-            self.prepare_item_write_tx(tx, prepared, key, row_key, cond, ConditionCheck::Put)?;
-        self.stage_demand_gated_transition_with_key(
-            tx,
-            &schema,
-            key,
-            &old,
-            Some(&req.item),
-            now_ms,
-            r_key,
-        )?;
-        compute_put_delete_return(req.return_values, old.logical_item(), Some(&req.item))
-    }
-
-    pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.read_point(req, false, None)
-    }
-
-    pub fn get_item_branch(
-        &self,
-        req: &GetItemReq,
-        ctx: Option<&TableBranchContext>,
-    ) -> Result<GetItemResp> {
-        self.read_point(req, false, non_main_selector(ctx).as_ref())
-    }
-
-    /// Owner-only point read for resources participating in guarded publication.
-    /// Checking the lock on another snapshot could report false absence after
-    /// the decision but before delivery, including on a promoted replica.
-    pub fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        if !req.consistent_read {
-            return Err(Error::invalid_input(
-                "consistent_read",
-                "required for settled reads",
-            ));
+            self.prepare_item_write_tx(tx, prepared, key, row_key, cond, check)?;
+        if new_item.is_some() || old.item.is_some() {
+            self.stage_demand_gated(tx, &schema, key, &old, new_item, now_ms, Some(r_key))?;
         }
-        self.read_point(req, true, None)
-    }
-
-    fn read_point(
-        &self,
-        req: &GetItemReq,
-        settled: bool,
-        selector: Option<&BranchSelector>,
-    ) -> Result<GetItemResp> {
-        let (snap, schema, proj) = self.prepare_get_item(req)?;
-        if selector.is_some() {
-            schema.require_branchable()?;
-        }
-        let settled_row_key = if settled {
-            #[cfg(test)]
-            super::projection::ROW_KEY_ENCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let row = keys::row_key(req.table_id, &req.key)?;
-            let lock = super::codec::PreparedTxRecord::global_lock_key(&row)?;
-            if snap
-                .get_with(&lock, super::codec::tx_cdc::RowLock::decode)?
-                .is_some()
-            {
-                return Err(TableConflict::ItemLocked.into());
-            }
-            Some(row)
-        } else {
-            None
-        };
-        self.with_table_io_class(&schema, || {
-            let view = ReadView::open(&snap, selector)?;
-            enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
-            let item = load_projected_row(
-                &snap,
-                &view,
-                self.slab_port().as_ref(),
-                req.table_id,
-                &req.key,
-                settled_row_key,
-                proj.as_ref(),
-                schema.max_item_bytes(),
-            )?;
-            self.record_read(req.table_id);
-            Ok(GetItemResp { item })
-        })
+        compute_put_delete_return(return_values, old.logical_item(), new_item)
     }
 
     pub(crate) fn update_item_impl(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
@@ -474,200 +351,29 @@ impl TableEngine {
             req.return_values,
             schema.max_item_bytes(),
         )?;
-        self.stage_demand_gated_transition_with_key(
+        self.stage_demand_gated(
             tx,
             &schema,
             &req.key,
             &old,
             Some(&new_item),
             now_ms,
-            r_key,
+            Some(r_key),
         )?;
         Ok(returned)
     }
 
     pub(crate) fn delete_item_impl(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
         let PreparedDelete { schema, cond } = self.prepare_delete_item(req)?;
-        let max_item_bytes = schema.max_item_bytes();
-        let attributes = self.execute_item_write_combinable(
+        let attributes = self.exec_put_delete(
             &schema,
-            WriteOpKind::DeleteItem,
-            |tx| self.apply_delete_item_tx(tx, &schema, req, cond.as_ref(), None),
-            || {
-                let (owned_req, prepared_schema) = (req.clone(), schema.clone());
-                Box::new(move |eng, tx| {
-                    let owned_cond = owned_req
-                        .condition
-                        .as_ref()
-                        .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
-                        .transpose()?;
-                    eng.apply_delete_item_tx(
-                        tx,
-                        &prepared_schema,
-                        &owned_req,
-                        owned_cond.as_ref(),
-                        None,
-                    )
-                })
-            },
+            &req.key,
+            None,
+            cond.as_ref(),
+            req.condition.as_ref(),
+            req.return_values,
         )?;
         Ok(DeleteItemResp { attributes })
-    }
-
-    fn apply_delete_item_tx(
-        &self,
-        tx: &mut TableWriteTx,
-        prepared: &TableSchema,
-        req: &DeleteItemReq,
-        cond: Option<&CompiledCondition<'_>>,
-        row_key: Option<Vec<u8>>,
-    ) -> Result<Option<Item>> {
-        let now_ms = (self.now_ms)();
-        let (schema, r_key, old) = self.prepare_item_write_tx(
-            tx,
-            prepared,
-            &req.key,
-            row_key,
-            cond,
-            ConditionCheck::Delete,
-        )?;
-        if old.item.is_some() {
-            self.stage_demand_gated_transition_with_key(
-                tx, &schema, &req.key, &old, None, now_ms, r_key,
-            )?;
-        }
-        compute_put_delete_return(req.return_values, old.logical_item(), None)
-    }
-}
-
-impl contracts::branch::TableMergePort for TableEngine {
-    fn apply_merge_item(
-        &self,
-        table_id: TableId,
-        key: &TableKey,
-        item: Option<Item>,
-        base_etag: Option<&str>,
-        merge: &contracts::branch::MergeCtx,
-    ) -> Result<contracts::branch::ApplyOutcome> {
-        use branch::{
-            codec::{decode_merge_progress, encode_merge_progress},
-            keys as br,
-        };
-        use contracts::branch::{ApplyOutcome, ApplyReport, BranchStatus, MergeStrategy};
-        #[cfg(test)]
-        super::projection::ROW_KEY_ENCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let row_key = keys::row_key(table_id, key)?;
-        if row_key != merge.cursor {
-            return Err(Error::InvalidArgument(
-                "table merge cursor does not identify row".into(),
-            ));
-        }
-        let schema = self.get_table_schema(table_id)?;
-        validate_key_against_schema(key, &schema.key_schema)?;
-        validate_platform_key_not_reserved(&schema, key)?;
-        let put = item.map(|item| PutItemReq {
-            table_id,
-            item,
-            condition: None,
-            return_values: contracts::table::ReturnValues::None,
-        });
-        let delete = DeleteItemReq {
-            table_id,
-            key: key.clone(),
-            condition: None,
-            return_values: contracts::table::ReturnValues::None,
-        };
-        let (prepared_schema, prepared_put_key) = if let Some(req) = &put {
-            let prepared = self.prepare_put_item(req)?;
-            if keys::row_key(table_id, &prepared.key)? != row_key {
-                return Err(Error::InvalidArgument(
-                    "table merge item has different primary key".into(),
-                ));
-            }
-            (prepared.schema, Some(prepared.key))
-        } else {
-            (self.prepare_delete_item(&delete)?.schema, None)
-        };
-        if prepared_schema != schema {
-            return Err(Error::Conflict(
-                "table schema changed during merge preparation".into(),
-            ));
-        }
-        let ctx = WriteContext {
-            table_id,
-            kind: if put.is_some() {
-                WriteOpKind::PutItem
-            } else {
-                WriteOpKind::DeleteItem
-            },
-        };
-        self.with_table_io_class(&schema, || {
-            self.bridge.before_write(&ctx)?;
-            let outcome = self.execute_write_tx(table_id, &ctx, |tx| {
-                let progress_key = br::branch_merge_key(&merge.merge_id)?;
-                let mut progress = tx
-                    .get(&progress_key)?
-                    .map(|raw| decode_merge_progress(&raw))
-                    .transpose()?
-                    .ok_or_else(|| Error::Conflict("missing durable merge checkpoint".into()))?;
-                let binding = tx.get(&br::branch_merge_binding_key(&merge.source_branch))?;
-                let source = tx
-                    .get(&br::branch_meta_key(&merge.source_branch))?
-                    .map(|raw| branch::decode_ref(&raw))
-                    .transpose()?;
-                if binding.as_deref() != Some(merge.merge_id.as_bytes())
-                    || source.is_none_or(|source| source.status != BranchStatus::Merging)
-                {
-                    return Err(Error::Conflict(
-                        "source branch merge fence is not held".into(),
-                    ));
-                }
-                tx.retain_merge_preimage(row_key.clone())?;
-                let current = tx.with_value(&row_key, |raw| Ok(branch::codec::row_etag(raw)))?;
-                let conflict = current.as_deref() != base_etag;
-                let report = if conflict && merge.strategy == MergeStrategy::FailOnConflict {
-                    return Ok(ApplyOutcome::Conflict {
-                        main_etag: current,
-                        main_version: None,
-                    });
-                } else if conflict && merge.strategy == MergeStrategy::PreferMain {
-                    ApplyReport::Skipped
-                } else {
-                    match (&put, &prepared_put_key) {
-                        (Some(req), Some(put_key)) => {
-                            self.apply_put_item_tx(
-                                tx,
-                                &prepared_schema,
-                                req,
-                                put_key,
-                                None,
-                                Some(row_key),
-                            )?;
-                        }
-                        _ => {
-                            self.apply_delete_item_tx(
-                                tx,
-                                &prepared_schema,
-                                &delete,
-                                None,
-                                Some(row_key),
-                            )?;
-                        }
-                    }
-                    ApplyReport::Applied
-                };
-                progress.advance(merge, report)?;
-                tx.put_branch_kv(&progress_key, &encode_merge_progress(&progress)?)?;
-                Ok(ApplyOutcome::Advanced(report))
-            })?;
-            if let ApplyOutcome::Advanced(report) = outcome {
-                self.bridge.after_commit(&ctx, self.store.generation()?)?;
-                if report == ApplyReport::Applied {
-                    self.record_write(table_id);
-                }
-            }
-            Ok(outcome)
-        })
     }
 }
 
@@ -676,8 +382,8 @@ mod w22_table_tests {
     use super::*;
     use crate::engine::projection::ROW_KEY_ENCODES;
     use contracts::table::{
-        AttributeType, AttributeValue, ConditionExpr, KeyAttribute, KeyScalar, KeySchema,
-        ProvisionedThroughput, ReturnValues, TableOwnership, TablePort, UpdateExpr,
+        AttributeType, AttributeValue, ConditionExpr, GetItemReq, KeyAttribute, KeyScalar,
+        KeySchema, ProvisionedThroughput, ReturnValues, TableOwnership, TablePort, UpdateExpr,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
