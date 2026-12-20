@@ -15,7 +15,7 @@ use crate::sql::ast::{AggCall, BinaryOp, Expr};
 pub use binding::EvalRow;
 use binding::RowLookup;
 pub(crate) use binding::{BindScope, bind_expr_columns, bind_expr_in_scope, undefined_column};
-use cast::{cast_value, compare_values, like_match};
+use cast::{cast_value, compare_values, like_match_values};
 use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue};
 pub(crate) use immutable::validate_immutable_expr;
 use jsonb::eval_jsonb_arrow;
@@ -288,11 +288,11 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
             if lv.is_null() || rv.is_null() {
                 return Ok(RdbValue::Null);
             }
-            return Ok(RdbValue::Bool(like_match(
-                &lv.to_pg_text_cow().unwrap_or_default(),
-                &rv.to_pg_text_cow().unwrap_or_default(),
+            return Ok(RdbValue::Bool(like_match_values(
+                lv,
+                rv,
                 op == BinaryOp::ILike,
-            )));
+            )?));
         }
         let lv = self.eval(left)?;
         let rv = self.eval(right)?;
