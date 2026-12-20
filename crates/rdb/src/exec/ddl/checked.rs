@@ -47,10 +47,6 @@ fn fk_violation(table_name: &str, fk: &BoundForeignKey) -> RdbError {
     ))
 }
 
-fn col_types(tbl: &TableMeta) -> Vec<RdbColumnType> {
-    tbl.columns.iter().map(|c| c.col_type.clone()).collect()
-}
-
 /// Bind a DDL `CHECK` or `FOREIGN KEY` constraint against `tbl` using the
 /// canonical ALTER diagnostics. Returns `None` for `PRIMARY KEY`/`UNIQUE`.
 pub(super) fn bind_ddl_constraint(
@@ -189,7 +185,7 @@ impl RdbEngine {
         } else {
             self.missing_defaults(target_tbl)
         };
-        Ok((indexes, col_types(target_tbl), missing))
+        Ok((indexes, target_tbl.column_types(), missing))
     }
 
     /// Build deduplicated dependent parent version bumps in canonical `table_oid` order,
@@ -291,7 +287,7 @@ impl RdbEngine {
         };
         let fences = self.acquire_schema_fences(db, root_db_id, primary, &dep_tables)?;
 
-        let child_col_types = col_types(original);
+        let child_col_types = original.column_types();
         let child_missing = self.missing_defaults(original);
         let eval_cols = table_eval_columns(original, Some(&original.name));
 

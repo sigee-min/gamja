@@ -15,7 +15,7 @@ use crate::{
 };
 use contracts::{
     branch::AsOfPoint,
-    rdb::{RdbColumnType, RdbError, RdbResult, RdbTxId, RdbValue},
+    rdb::{RdbError, RdbResult, RdbTxId, RdbValue},
 };
 use std::ops::{Bound, ControlFlow};
 
@@ -53,8 +53,7 @@ impl RdbEngine {
         session.check_timeout()?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let pfx = table_row_prefix(root_db_id, tbl.table_oid);
-        let col_types: Vec<RdbColumnType> =
-            tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let col_types = tbl.column_types();
         let missing_values = self.missing_defaults(tbl);
         let target = TxScanTarget {
             tx_id,

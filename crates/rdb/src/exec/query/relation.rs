@@ -39,10 +39,9 @@ pub(crate) fn relation_schema(rel: &ResolvedRelation, alias: &str) -> Option<Rel
     match rel {
         ResolvedRelation::Cte => None,
         ResolvedRelation::Virtual(virt) => Some(columns_schema(alias, &virt.columns)),
-        ResolvedRelation::Table { tbl, .. } => Some((
-            table_eval_columns(tbl, Some(alias)),
-            tbl.columns.iter().map(|c| c.col_type.clone()).collect(),
-        )),
+        ResolvedRelation::Table { tbl, .. } => {
+            Some((table_eval_columns(tbl, Some(alias)), tbl.column_types()))
+        }
     }
 }
 
@@ -164,7 +163,7 @@ impl RdbEngine {
             ResolvedRelation::Table { tbl, indexes } => (tbl, indexes),
         };
         let columns = table_eval_columns(&tbl, Some(alias));
-        let col_types = tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let col_types = tbl.column_types();
         let root_db_id = sctx.db.parent_db_id.unwrap_or(sctx.db.db_id);
         let as_of = resolve_as_of_clause(
             tref.as_of_system_time.as_ref(),
