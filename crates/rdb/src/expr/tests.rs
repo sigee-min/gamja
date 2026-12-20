@@ -223,6 +223,18 @@ fn length_and_octet_length_semantics() {
         ("'1e999'::numeric < '1e1000'::numeric", Some(true)),
         ("CAST(NULL AS numeric) = '1.0'::numeric", None),
         ("9007199254740992::float8 = 9007199254740993", Some(true)),
+        ("'[2]'::vector < '[10]'::vector", Some(true)),
+        ("'[-2]'::vector < '[-1]'::vector", Some(true)),
+        ("'[-0.5]'::vector < '[-0.25]'::vector", Some(true)),
+        ("'[1,2]'::vector < '[1,10]'::vector", Some(true)),
+        ("'[1,2]'::vector < '[1,2,0]'::vector", Some(true)),
+        ("'[1,2,0]'::vector > '[1,2]'::vector", Some(true)),
+        ("'[1,2]'::vector = '[1.0,2.0]'::vector", Some(true)),
+        ("'[-0.0]'::vector = '[0.0]'::vector", Some(false)),
+        ("'[-0.0]'::vector < '[0.0]'::vector", Some(true)),
+        ("ARRAY['[2]'::vector] < ARRAY['[10]'::vector]", Some(true)),
+        ("NULL::vector < '[1]'::vector", None),
+        ("'[1]'::vector = NULL::vector", None),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         let got = eval_expr(&expr, &row, &mut ctx).unwrap();
