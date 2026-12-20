@@ -1248,10 +1248,35 @@ async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
             RdbErrorCode::UndefinedColumn,
             "column \"id\" does not exist",
         ),
+        (
+            "SELECT SUM(COUNT(*)) FROM orders WHERE FALSE",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT SUM(AVG(amount) + COUNT(*)) FROM orders WHERE FALSE GROUP BY id",
+            RdbErrorCode::UndefinedFunction,
+            "function avg() does not exist",
+        ),
+        (
+            "SELECT COUNT(*) FROM orders WHERE FALSE GROUP BY id HAVING SUM(COUNT(*)) > 0",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
+        (
+            "SELECT COUNT(*) FROM orders WHERE FALSE ORDER BY SUM(COUNT(*))",
+            RdbErrorCode::UndefinedFunction,
+            "function count() does not exist",
+        ),
     ] {
         let e = h.err(&s, sql).await;
         assert_eq!((e.code, e.message.as_str()), (code, msg), "error: {sql}");
     }
+    assert_eq!(
+        h.rows(&s, "SELECT COUNT(*), SUM(amount) FROM orders WHERE FALSE")
+            .await,
+        vec![vec![I8(0), Null]]
+    );
 
     // Grouped query controls.
     h.exec(
