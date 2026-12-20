@@ -210,8 +210,7 @@ impl RdbEngine {
         let (db, tbl, indexes) =
             self.resolve_table_and_indexes(session, schema.as_deref(), table)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let col_types: Vec<RdbColumnType> =
-            tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let col_types = tbl.column_types();
         let missing_values = self.missing_defaults(&tbl);
         crate::storage::branch_io::RdbBranchAdapter::new(self, session)
             .validate_database_branch(&db)?;

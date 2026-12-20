@@ -101,6 +101,10 @@ impl TableMeta {
             .position(|c| c.name.eq_ignore_ascii_case(name))
     }
 
+    pub(crate) fn column_types(&self) -> Vec<RdbColumnType> {
+        self.columns.iter().map(|c| c.col_type.clone()).collect()
+    }
+
     /// Logical storage table key used for deterministic shard routing and KV prefixes.
     pub fn storage_key(&self) -> (u32, u32) {
         (self.db_id, self.table_oid)
