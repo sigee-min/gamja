@@ -360,13 +360,23 @@ impl Parser<'_> {
 
     pub(super) fn parse_ident_list_parens(&mut self) -> RdbResult<Vec<String>> {
         self.expect(&Token::LParen)?;
+        if self.consume_if(&Token::RParen) {
+            return Ok(Vec::new());
+        }
+        self.parse_ident_list_until_rparen()
+    }
+
+    pub(super) fn parse_nonempty_ident_list_parens(&mut self) -> RdbResult<Vec<String>> {
+        self.expect(&Token::LParen)?;
+        self.parse_ident_list_until_rparen()
+    }
+
+    fn parse_ident_list_until_rparen(&mut self) -> RdbResult<Vec<String>> {
         let mut cols = Vec::new();
-        if self.peek() != &Token::RParen {
-            loop {
-                cols.push(self.expect_ident()?);
-                if !self.consume_if(&Token::Comma) {
-                    break;
-                }
+        loop {
+            cols.push(self.expect_ident()?);
+            if !self.consume_if(&Token::Comma) {
+                break;
             }
         }
         self.expect(&Token::RParen)?;
@@ -679,6 +689,16 @@ mod tests {
             "CREATE TABLE t (a INT DEFAULT 1 NOT NULL DEFAULT 2)",
             "CREATE TABLE t (id INT,)",
             "CREATE TABLE t (id INT, PRIMARY KEY (id),)",
+            "CREATE TABLE t (id INT, PRIMARY KEY ())",
+            "CREATE TABLE t (id INT, PRIMARY KEY (/* empty */))",
+            "CREATE TABLE t (id INT, CONSTRAINT c UNIQUE ())",
+            "CREATE TABLE t (id INT, FOREIGN KEY () REFERENCES p (id))",
+            "CREATE TABLE t (id INT, FOREIGN KEY (id) REFERENCES p (/* empty */))",
+            "CREATE TABLE t (id INT REFERENCES p ())",
+            "ALTER TABLE t ADD CONSTRAINT c PRIMARY KEY ()",
+            "ALTER TABLE t ADD CONSTRAINT c UNIQUE (/* empty */)",
+            "ALTER TABLE t ADD CONSTRAINT c FOREIGN KEY () REFERENCES p (id)",
+            "ALTER TABLE t ADD COLUMN pid INT REFERENCES p (/* empty */)",
         ] {
             let err = parse_sql(sql).expect_err(sql);
             assert_eq!((err.code, err.sqlstate()), s, "{sql}");
@@ -788,6 +808,11 @@ mod tests {
             parse_sql("CREATE TABLE t ()").unwrap(),
             Statement::CreateTable { columns, constraints, .. } if columns.is_empty() && constraints.is_empty()
         ));
+        assert!(matches!(
+            parse_sql("CREATE TABLE t (a INT, b INT, CONSTRAINT c PRIMARY KEY (b, a), CONSTRAINT u UNIQUE (a, b))").unwrap(),
+            Statement::CreateTable { constraints, .. }
+                if format!("{constraints:?}") == r#"[PrimaryKey { name: "c", columns: ["b", "a"] }, Unique { name: "u", columns: ["a", "b"] }]"#
+        ));
     }
 
     #[tokio::test]
@@ -875,5 +900,49 @@ mod tests {
                 [Int4(1), Int4(5)].as_slice(),
             )
         );
+        let syn = (RdbErrorCode::SyntaxError, "42601");
+        q("CREATE TABLE p (id INT PRIMARY KEY)").await.unwrap();
+        q("INSERT INTO p VALUES (1)").await.unwrap();
+        for bad in [
+            "CREATE TABLE bad_k (id INT, PRIMARY KEY ())",
+            "CREATE TABLE bad_k (id INT, UNIQUE ())",
+            "CREATE TABLE bad_k (id INT, FOREIGN KEY () REFERENCES p (id))",
+            "CREATE TABLE bad_k (id INT REFERENCES p (/* empty */))",
+        ] {
+            let e = q(bad).await.unwrap_err();
+            assert_eq!((e.code, e.sqlstate()), syn, "{bad}");
+        }
+        let ok = "CREATE TABLE bad_k (id INT PRIMARY KEY, v INT UNIQUE, pid INT REFERENCES p)";
+        q(ok).await.unwrap();
+        q("INSERT INTO bad_k VALUES (10, 20, 1)").await.unwrap();
+        let cons = q("SELECT * FROM pg_catalog.pg_constraint")
+            .await
+            .unwrap()
+            .rows;
+        let idxs = q("SELECT * FROM pg_catalog.pg_index").await.unwrap().rows;
+        for bad in [
+            "ALTER TABLE bad_k ADD CONSTRAINT c PRIMARY KEY ()",
+            "ALTER TABLE bad_k ADD CONSTRAINT c UNIQUE (/* empty */)",
+            "ALTER TABLE bad_k ADD CONSTRAINT c FOREIGN KEY () REFERENCES p (id)",
+            "ALTER TABLE bad_k ADD COLUMN x INT REFERENCES p (/* empty */)",
+        ] {
+            let e = q(bad).await.unwrap_err();
+            assert_eq!((e.code, e.sqlstate()), syn, "{bad}");
+        }
+        for (sql, want) in [
+            ("SELECT * FROM pg_catalog.pg_constraint", cons),
+            ("SELECT * FROM pg_catalog.pg_index", idxs),
+        ] {
+            assert_eq!(q(sql).await.unwrap().rows, want, "{sql}");
+        }
+        let row = q("SELECT id, v, pid FROM bad_k").await.unwrap().rows;
+        assert_eq!(row[0].values.as_slice(), [Int4(10), Int4(20), Int4(1)]);
+        for (sql, state) in [
+            ("INSERT INTO bad_k VALUES (11, 21, 99)", "23503"),
+            ("INSERT INTO bad_k VALUES (10, 22, 1)", "23505"),
+            ("INSERT INTO bad_k VALUES (12, 20, 1)", "23505"),
+        ] {
+            assert_eq!(q(sql).await.unwrap_err().sqlstate(), state, "{sql}");
+        }
     }
 }
