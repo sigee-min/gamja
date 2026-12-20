@@ -77,7 +77,7 @@ impl RdbEngine {
         let mut db = None;
         self.validate_cte_defs(session, &sel.ctes, &mut scope, &mut db)?;
         let db = self.resolve_explain_db(session, &mut db)?;
-        let is_cte = |name: &str| scope.contains(&name.to_ascii_lowercase());
+        let is_cte = |name: &str| scope.contains(name);
         validate_locking_stmt(sel, session, is_cte)?;
         let Some(base_ref) = sel.from.first() else {
             return Ok(format!("GamjaRdbPlan: Select({sel:?})"));

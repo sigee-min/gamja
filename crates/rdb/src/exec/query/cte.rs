@@ -31,10 +31,10 @@ impl RdbEngine {
                 .exec_select_body(session, stmt, params, ctes, result_cap, outbox_collected)
                 .await;
         }
-        let names = validate_cte_names(&stmt.ctes)?;
-        let mut saved = Vec::with_capacity(names.len());
+        validate_cte_names(&stmt.ctes)?;
+        let mut saved = Vec::with_capacity(stmt.ctes.len());
         let res = async {
-            for (cte, key) in stmt.ctes.iter().zip(names) {
+            for cte in &stmt.ctes {
                 let res = Box::pin(self.exec_select_with_ctes(
                     session,
                     &cte.query,
@@ -49,6 +49,7 @@ impl RdbEngine {
                     &res.columns,
                     res.rows,
                 ));
+                let key = cte.name.clone();
                 saved.push((key.clone(), ctes.insert(key, rel)));
             }
             self.exec_select_body(session, stmt, params, ctes, result_cap, outbox_collected)
@@ -82,7 +83,7 @@ impl RdbEngine {
 
     /// Validates `ctes` duplicates and resolves each defining query's relations in
     /// lexical order without materializing rows or evaluating expressions, resolving
-    /// `db` lazily at the first demand and leaving declared lowercased names in `scope`.
+    /// `db` lazily at the first demand and leaving declared names in `scope`.
     pub(crate) fn validate_cte_defs(
         &self,
         session: &RdbSessionContext,
@@ -90,14 +91,14 @@ impl RdbEngine {
         scope: &mut BTreeSet<String>,
         db: &mut Option<DatabaseMeta>,
     ) -> RdbResult<Vec<(String, bool)>> {
-        let names = validate_cte_names(ctes)?;
-        let mut saved = Vec::with_capacity(names.len());
+        validate_cte_names(ctes)?;
+        let mut saved = Vec::with_capacity(ctes.len());
         let res = (|| {
-            for (cte, key) in ctes.iter().zip(names) {
+            for cte in ctes {
                 let inner_saved = self.validate_cte_defs(session, &cte.query.ctes, scope, db)?;
                 let body_res: RdbResult<()> = (|| {
                     let db = self.resolve_explain_db(session, db)?;
-                    let is_cte = |name: &str| scope.contains(&name.to_ascii_lowercase());
+                    let is_cte = |name: &str| scope.contains(name);
                     validate_locking_stmt(&cte.query, session, is_cte)?;
                     let locking = cte.query.lock_mode.is_some();
                     let refs = cte
@@ -112,6 +113,7 @@ impl RdbEngine {
                 })();
                 restore_cte_names(scope, inner_saved);
                 body_res?;
+                let key = cte.name.clone();
                 saved.push((key.clone(), scope.insert(key)));
             }
             Ok(())
@@ -124,20 +126,18 @@ impl RdbEngine {
     }
 }
 
-fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<Vec<String>> {
-    let mut names = Vec::with_capacity(ctes.len());
+fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<()> {
     let mut seen = BTreeSet::new();
     for cte in ctes {
-        let key = cte.name.to_ascii_lowercase();
-        if !seen.insert(key.clone()) {
+        let name = cte.name.as_str();
+        if !seen.insert(name) {
             return Err(RdbError::new(
                 RdbErrorCode::DuplicateAlias,
-                format!("WITH query name \"{key}\" specified more than once"),
+                format!("WITH query name \"{name}\" specified more than once"),
             ));
         }
-        names.push(key);
     }
-    Ok(names)
+    Ok(())
 }
 
 fn restore_cte_names(scope: &mut BTreeSet<String>, saved: Vec<(String, bool)>) {
