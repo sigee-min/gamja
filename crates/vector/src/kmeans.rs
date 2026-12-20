@@ -63,21 +63,61 @@ impl KmeansModel {
 
     /// Populates `out` with the top `nprobe` nearest `(distance, list_idx)` centroids.
     pub fn top_nprobe(&self, query: &[f32], nprobe: usize, out: &mut Vec<(f32, usize)>) {
-        out.clear();
-        let probe = nprobe.min(self.nlist);
-        if probe == 0 {
-            return;
-        }
-        for list_idx in 0..self.nlist {
-            let d = centroid_distance(self.metric, query, self.centroid(list_idx));
-            out.push((d, list_idx));
-        }
-        if probe < out.len() {
-            out.select_nth_unstable_by(probe - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            out.truncate(probe);
-        }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        select_nearest_candidates(
+            (0..self.nlist).map(|i| (centroid_distance(self.metric, query, self.centroid(i)), i)),
+            nprobe,
+            self.nlist,
+            out,
+        );
     }
+}
+
+pub(crate) fn cmp_scored<Id: Ord>(a: &(f32, Id), b: &(f32, Id)) -> std::cmp::Ordering {
+    a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+}
+
+/// Keeps up to `nprobe` smallest `(distance, id)` items without allocating the full input.
+/// Exhausts `candidates` so filtering closures that validate requested IDs visit every item.
+pub(crate) fn select_nearest_candidates<Id: Copy + Ord>(
+    candidates: impl IntoIterator<Item = (f32, Id)>,
+    nprobe: usize,
+    max_eligible: usize,
+    out: &mut Vec<(f32, Id)>,
+) {
+    out.clear();
+    let probe = nprobe.min(max_eligible);
+    if probe == 0 {
+        return;
+    }
+    let batch_cap = if probe == 1 {
+        1
+    } else {
+        probe.saturating_mul(2).min(max_eligible)
+    };
+    let mut cutoff = None;
+    for candidate in candidates {
+        if cutoff.is_some_and(|limit| !cmp_scored(&candidate, &limit).is_lt()) {
+            continue;
+        }
+        if probe == 1 {
+            out.clear();
+            cutoff = Some(candidate);
+        }
+        if out.is_empty() {
+            out.reserve_exact(batch_cap);
+        }
+        out.push(candidate);
+        if out.len() == batch_cap && batch_cap > probe {
+            out.select_nth_unstable_by(probe - 1, cmp_scored);
+            out.truncate(probe);
+            cutoff = Some(out[probe - 1]);
+        }
+    }
+    if out.len() > probe {
+        out.select_nth_unstable_by(probe - 1, cmp_scored);
+        out.truncate(probe);
+    }
+    out.sort_by(cmp_scored);
 }
 
 /// Trains `config.nlist` coarse centroids over `vectors` (flattened `num_vectors * dim`).
