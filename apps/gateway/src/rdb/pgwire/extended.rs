@@ -78,7 +78,14 @@ impl ExtendedState {
             )));
         }
         let n = count_positional_params(&sql)?;
-        if !self.statements.contains_key(&name) && self.statements.len() >= self.max_statements {
+        if self.statements.contains_key(&name) {
+            if !name.is_empty() {
+                return Err(RdbError::new(
+                    RdbErrorCode::DuplicatePreparedStatement,
+                    format!("prepared statement \"{name}\" already exists"),
+                ));
+            }
+        } else if self.statements.len() >= self.max_statements {
             return Err(RdbError::new(
                 RdbErrorCode::OutOfMemory,
                 format!(
@@ -112,7 +119,14 @@ impl ExtendedState {
         let stmt = self.statements.get(statement).ok_or_else(|| {
             RdbError::undefined_object(format!("prepared statement \"{statement}\" does not exist"))
         })?;
-        if !self.portals.contains_key(&portal) && self.portals.len() >= self.max_portals {
+        if self.portals.contains_key(&portal) {
+            if !portal.is_empty() {
+                return Err(RdbError::new(
+                    RdbErrorCode::DuplicateCursor,
+                    format!("cursor \"{portal}\" already exists"),
+                ));
+            }
+        } else if self.portals.len() >= self.max_portals {
             return Err(RdbError::new(
                 RdbErrorCode::OutOfMemory,
                 format!("active portal limit exceeded (max {})", self.max_portals),

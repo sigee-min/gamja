@@ -665,7 +665,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
     ) -> PgQueryResp {
         // Parse
         let mut p = BytesMut::new();
-        p.put_slice(b"stmt1\0");
+        p.put_slice(b"\0");
         p.put_slice(sql.as_bytes());
         p.put_u8(0);
         p.put_i16(param_oids.len() as i16);
@@ -676,7 +676,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
 
         // Bind
         let mut b = BytesMut::new();
-        b.put_slice(b"portal1\0stmt1\0");
+        b.put_slice(b"\0\0");
         b.put_i16(param_formats.len() as i16);
         for &f in param_formats {
             b.put_i16(f);
@@ -700,19 +700,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
         // Describe Portal
         let mut d = BytesMut::new();
         d.put_u8(b'P');
-        d.put_slice(b"portal1\0");
+        d.put_slice(b"\0");
         self.write_frame(b'D', &d).await;
 
         // Execute
         let mut e = BytesMut::new();
-        e.put_slice(b"portal1\0");
+        e.put_slice(b"\0");
         e.put_i32(0);
         self.write_frame(b'E', &e).await;
 
         // Close statement
         let mut c = BytesMut::new();
         c.put_u8(b'S');
-        c.put_slice(b"stmt1\0");
+        c.put_slice(b"\0");
         self.write_frame(b'C', &c).await;
 
         // Sync
