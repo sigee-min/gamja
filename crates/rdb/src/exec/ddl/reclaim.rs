@@ -51,7 +51,11 @@ impl RdbEngine {
         } else {
             Tag::DropTable
         };
-        let Some(tbl) = self.catalog.get_table(db.db_id, &s, &name)? else {
+        let Some(tbl) = self
+            .catalog
+            .get_table(db.db_id, &s, &name)?
+            .filter(|t| t.schema_name == s && t.name == name)
+        else {
             if !if_exists {
                 return Err(RdbError::undefined_table(format!(
                     "table \"{s}.{name}\" does not exist"
@@ -103,7 +107,11 @@ impl RdbEngine {
         if_exists: bool,
         cascade: bool,
     ) -> RdbResult<()> {
-        let Some(schema_meta) = self.catalog.get_schema(db.db_id, name)? else {
+        let Some(schema_meta) = self
+            .catalog
+            .get_schema(db.db_id, name)?
+            .filter(|s| s.name == name)
+        else {
             if !if_exists {
                 return Err(RdbError::new(
                     RdbErrorCode::InvalidSchemaName,
@@ -113,18 +121,20 @@ impl RdbEngine {
             return Ok(());
         };
         let all_tables = self.catalog.list_tables(db.db_id)?;
-        let dropped_tables: Vec<_> = all_tables
-            .iter()
-            .filter(|t| t.schema_name.eq_ignore_ascii_case(name))
-            .cloned()
-            .collect();
         let all_indexes = self.catalog.list_indexes(db.db_id)?;
+        let mut dropped_tables = Vec::new();
+        for tbl in &all_tables {
+            if check_exact_schema_member("table", &tbl.schema_name, &tbl.name, &schema_meta.name)? {
+                dropped_tables.push(tbl.clone());
+            }
+        }
+        let mut has_schema_index = false;
+        for ix in &all_indexes {
+            has_schema_index |=
+                check_exact_schema_member("index", &ix.schema_name, &ix.name, &schema_meta.name)?;
+        }
         if !cascade {
-            if !dropped_tables.is_empty()
-                || all_indexes
-                    .iter()
-                    .any(|ix| ix.schema_name.eq_ignore_ascii_case(name))
-            {
+            if !dropped_tables.is_empty() || has_schema_index {
                 return Err(RdbError::new(
                     RdbErrorCode::DependentObjectsStillExist,
                     format!("cannot drop schema \"{name}\" because other objects depend on it"),
@@ -133,6 +143,15 @@ impl RdbEngine {
             return self.drop_tables_and_reclaim(cluster, db, &[], &[], &[], Some(&schema_meta));
         }
         let dropped_oids: HashSet<u32> = dropped_tables.iter().map(|t| t.table_oid).collect();
+        if let Some(ix) = all_indexes
+            .iter()
+            .find(|ix| ix.schema_name == schema_meta.name && !dropped_oids.contains(&ix.table_oid))
+        {
+            return Err(RdbError::internal(format!(
+                "inconsistent catalog membership: index \"{}.{}\" references table outside schema \"{}\"",
+                ix.schema_name, ix.name, schema_meta.name
+            )));
+        }
         let indexes: Vec<_> = all_indexes
             .into_iter()
             .filter(|ix| dropped_oids.contains(&ix.table_oid))
@@ -207,4 +226,21 @@ impl RdbEngine {
         }
         Ok(())
     }
+}
+
+fn check_exact_schema_member(
+    kind: &str,
+    member_schema: &str,
+    member_name: &str,
+    target_schema: &str,
+) -> RdbResult<bool> {
+    if !member_schema.eq_ignore_ascii_case(target_schema) {
+        return Ok(false);
+    }
+    if member_schema != target_schema {
+        return Err(RdbError::internal(format!(
+            "inconsistent catalog membership: {kind} \"{member_schema}.{member_name}\" conflicts with schema \"{target_schema}\""
+        )));
+    }
+    Ok(true)
 }
