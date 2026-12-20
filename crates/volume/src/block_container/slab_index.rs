@@ -32,19 +32,24 @@ pub struct SlabSlotIndex {
 
 impl SlabSlotIndex {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        Self::encode_entries(self.generation, &self.entries)
+        Self::encode_entries(
+            self.generation,
+            self.entries.len(),
+            self.entries.iter().map(|(&k, &e)| (k, e)),
+        )
     }
 
     pub(crate) fn encode_entries(
         generation: u64,
-        entries: &BTreeMap<(u64, u8), SlabSlotEntry>,
+        count: usize,
+        entries: impl IntoIterator<Item = ((u64, u8), SlabSlotEntry)>,
     ) -> Result<Vec<u8>> {
         if generation == 0 {
             return Err(Error::InvalidArgument(
                 "slab slot index generation must be non-zero".into(),
             ));
         }
-        if entries.len() > MAX_SLAB_INDEX_ENTRIES {
+        if count > MAX_SLAB_INDEX_ENTRIES {
             return Err(Error::ResourceExhausted(
                 "slab slot index exceeds 28 KiB slot capacity".into(),
             ));
@@ -53,14 +58,29 @@ impl SlabSlotIndex {
         let mut w = BinaryWriter::with_capacity(slot_len - BLAKE3_TRAILER_LEN);
         w.write_u32_be(SLAB_INDEX_VERSION);
         w.write_u64_be(generation);
-        w.write_u32_be(checked_u32_len(entries.len(), "slab_slot_entries")?);
+        w.write_u32_be(checked_u32_len(count, "slab_slot_entries")?);
         w.write_u64_be(0); // reserved
-        for (&(slab_id, shard_index), entry) in entries {
+        let mut written = 0usize;
+        let mut prev_key: Option<(u64, u8)> = None;
+        for ((slab_id, shard_index), entry) in entries {
+            let key = (slab_id, shard_index);
+            if prev_key.is_some_and(|prev| key <= prev) {
+                return Err(Error::InvalidArgument(
+                    "slab slot index entries must be strictly ordered".into(),
+                ));
+            }
+            prev_key = Some(key);
             w.write_u64_be(slab_id);
             w.write_u8(shard_index);
             w.write_u32_be(entry.slot_index);
             w.write_u64_be(entry.written_bytes);
             w.write_u64_be(entry.modified_ms);
+            written += 1;
+        }
+        if written != count {
+            return Err(Error::InvalidArgument(
+                "slab slot index entry count mismatch".into(),
+            ));
         }
         let body_cap = slot_len - Magic::VolumeSlabIndex.len() - BLAKE3_TRAILER_LEN;
         w.as_mut_vec().resize(body_cap, 0);

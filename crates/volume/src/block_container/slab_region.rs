@@ -7,7 +7,11 @@ use crate::{Error, Result, device::IoFile};
 use model::binary::checked_u32_len;
 use model::time::now_ms;
 use parking_lot::{Mutex, RwLock};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+};
 
 /// Maximum temporary coalescing scratch window for [`BlockSlabRegion::append_batch`].
 ///
@@ -104,6 +108,128 @@ impl<'a> BoundedSlotWriter<'a> {
     }
 }
 
+struct SlotAllocator {
+    slot_count: usize,
+    bits: Vec<u64>,
+    used_count: usize,
+    used_end: usize,
+    first_free: usize,
+}
+
+impl SlotAllocator {
+    fn new(slot_count: usize) -> Self {
+        Self {
+            slot_count,
+            bits: vec![0u64; slot_count.div_ceil(64)],
+            used_count: 0,
+            used_end: 0,
+            first_free: 0,
+        }
+    }
+
+    fn set_used(&mut self, slot: usize) {
+        self.bits[slot / 64] |= 1u64 << (slot % 64);
+    }
+
+    fn mark_used(&mut self, slot: usize) -> bool {
+        let mask = 1u64 << (slot % 64);
+        let word = &mut self.bits[slot / 64];
+        if (*word & mask) != 0 {
+            return false;
+        }
+        *word |= mask;
+        self.used_count += 1;
+        self.used_end = self.used_end.max(slot + 1);
+        true
+    }
+
+    fn refresh_first_free(&mut self) {
+        self.first_free = self.find_free(0).unwrap_or(self.slot_count);
+    }
+
+    fn find_free(&self, from: usize) -> Option<usize> {
+        if from >= self.slot_count {
+            return None;
+        }
+        let mut word_idx = from / 64;
+        let mut mask = !self.bits[word_idx] & (!0u64 << (from % 64));
+        loop {
+            if mask != 0 {
+                let slot = word_idx * 64 + mask.trailing_zeros() as usize;
+                return (slot < self.slot_count).then_some(slot);
+            }
+            word_idx += 1;
+            if word_idx >= self.bits.len() {
+                return None;
+            }
+            mask = !self.bits[word_idx];
+        }
+    }
+
+    fn free(&mut self, slot: usize) {
+        if slot >= self.slot_count {
+            return;
+        }
+        let mask = 1u64 << (slot % 64);
+        let word = &mut self.bits[slot / 64];
+        if (*word & mask) == 0 {
+            return;
+        }
+        *word &= !mask;
+        self.used_count -= 1;
+        self.first_free = self.first_free.min(slot);
+        if slot + 1 == self.used_end {
+            if self.used_count == 0 {
+                self.used_end = 0;
+                self.first_free = 0;
+            } else {
+                let mut w = slot / 64;
+                loop {
+                    if self.bits[w] != 0 {
+                        self.used_end = w * 64 + (64 - self.bits[w].leading_zeros() as usize);
+                        break;
+                    }
+                    w -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn merge_entries<'a>(
+    base: &'a BTreeMap<(u64, u8), SlabSlotEntry>,
+    staged: &'a BTreeMap<(u64, u8), SlabSlotEntry>,
+) -> impl Iterator<Item = ((u64, u8), SlabSlotEntry)> + 'a {
+    let mut b = base.iter().peekable();
+    let mut s = staged.iter().peekable();
+    std::iter::from_fn(move || match (b.peek(), s.peek()) {
+        (Some(&(bk, bv)), Some(&(sk, sv))) => match bk.cmp(sk) {
+            Ordering::Less => {
+                b.next();
+                Some((*bk, *bv))
+            }
+            Ordering::Greater => {
+                s.next();
+                Some((*sk, *sv))
+            }
+            Ordering::Equal => {
+                b.next();
+                s.next();
+                Some((*sk, *sv))
+            }
+        },
+        (Some(&(bk, bv)), None) => {
+            b.next();
+            Some((*bk, *bv))
+        }
+        (None, Some(&(sk, sv))) => {
+            s.next();
+            Some((*sk, *sv))
+        }
+        (None, None) => None,
+    })
+}
+
 struct IndexState {
     generation: u64,
     entries: BTreeMap<(u64, u8), SlabSlotEntry>,
@@ -116,7 +242,7 @@ pub struct BlockSlabRegion {
     slab_index_region: RegionBounds,
     slab_slot_bytes: u64,
     slot_count: usize,
-    write_lock: Mutex<Vec<bool>>,
+    write_lock: Mutex<SlotAllocator>,
     index: RwLock<IndexState>,
 }
 
@@ -128,8 +254,7 @@ impl BlockSlabRegion {
         slab_slot_bytes: u64,
     ) -> Result<Self> {
         let slot_count = validate_geometry(slab_region, slab_index_region, slab_slot_bytes)?;
-        let entries = BTreeMap::new();
-        let encoded = SlabSlotIndex::encode_entries(1, &entries)?;
+        let encoded = SlabSlotIndex::encode_entries(1, 0, std::iter::empty())?;
         let zero_slot = vec![0u8; SLAB_INDEX_SLOT_BYTES as usize];
         file.write_all_at(&encoded, slab_index_region.offset)?;
         file.write_all_at(&zero_slot, slab_index_region.offset + SLAB_INDEX_SLOT_BYTES)?;
@@ -140,10 +265,10 @@ impl BlockSlabRegion {
             slab_index_region,
             slab_slot_bytes,
             slot_count,
-            write_lock: Mutex::new(vec![false; slot_count]),
+            write_lock: Mutex::new(SlotAllocator::new(slot_count)),
             index: RwLock::new(IndexState {
                 generation: 1,
-                entries,
+                entries: BTreeMap::new(),
             }),
         })
     }
@@ -165,23 +290,24 @@ impl BlockSlabRegion {
             .flatten()
             .max_by_key(|idx| idx.generation)
             .ok_or_else(|| Error::Corruption("no valid slab slot index found".into()))?;
-        let mut used_slots = vec![false; slot_count];
+        let mut alloc = SlotAllocator::new(slot_count);
         for entry in best.entries.values() {
             let slot = entry.slot_index as usize;
-            if slot >= slot_count || entry.written_bytes > slab_slot_bytes || used_slots[slot] {
+            if slot >= slot_count || entry.written_bytes > slab_slot_bytes || !alloc.mark_used(slot)
+            {
                 return Err(Error::Corruption(
                     "corrupt slot index entry in block container".into(),
                 ));
             }
-            used_slots[slot] = true;
         }
+        alloc.refresh_first_free();
         Ok(Self {
             file,
             slab_region,
             slab_index_region,
             slab_slot_bytes,
             slot_count,
-            write_lock: Mutex::new(used_slots),
+            write_lock: Mutex::new(alloc),
             index: RwLock::new(IndexState {
                 generation: best.generation,
                 entries: best.entries,
@@ -236,79 +362,93 @@ impl BlockSlabRegion {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let mut used_slots = self.write_lock.lock();
-        let (mut staged_entries, next_gen) = {
-            let idx = self.index.read();
-            (idx.entries.clone(), idx.generation + 1)
-        };
-
+        let mut alloc = self.write_lock.lock();
+        let mut staged = BTreeMap::<(u64, u8), SlabSlotEntry>::new();
         let mut data_offsets = vec![0u64; items.len()];
         let mut planned = Vec::with_capacity(items.len());
         let mut total_write_bytes = 0usize;
-        let mut next_free = 0usize;
+        let mut next_free = alloc.first_free;
+        let mut used_count = alloc.used_count;
+        let mut used_end = alloc.used_end;
         let modified_ms = now_ms();
 
-        // Phase 1: Validate all items and compute slot assignments/offsets before any disk write.
-        for (i, item) in items.iter().enumerate() {
-            let key = (item.slab_id, item.shard_index);
-            let seg_len = checked_u32_len(item.segment_header.len(), "segment_header")?;
-            let stripe_len = checked_u32_len(item.stripe_header.len(), "stripe_header")?;
+        // Phase 1: Validate all items and stage only changed/new keys before any disk write.
+        let (next_gen, next_entry_count) = {
+            let idx = self.index.read();
+            let mut new_keys = 0usize;
+            for (i, item) in items.iter().enumerate() {
+                let key = (item.slab_id, item.shard_index);
+                let seg_len = checked_u32_len(item.segment_header.len(), "segment_header")?;
+                let stripe_len = checked_u32_len(item.stripe_header.len(), "stripe_header")?;
 
-            let entry = if let Some(existing) = staged_entries.get_mut(&key) {
-                existing
-            } else {
-                let free_slot = used_slots[next_free..]
-                    .iter()
-                    .position(|&used| !used)
-                    .map(|off| next_free + off)
-                    .ok_or_else(|| {
-                        Error::ResourceExhausted("block slab region has no free slots".into())
-                    })?;
-                if staged_entries.len() >= MAX_SLAB_INDEX_ENTRIES {
+                let entry = match staged.entry(key) {
+                    Entry::Occupied(occ) => occ.into_mut(),
+                    Entry::Vacant(vac) => {
+                        if let Some(&existing) = idx.entries.get(&key) {
+                            vac.insert(existing)
+                        } else {
+                            let free_slot = if used_count == used_end {
+                                (used_end < self.slot_count).then_some(used_end)
+                            } else {
+                                alloc.find_free(next_free)
+                            }
+                            .ok_or_else(|| {
+                                Error::ResourceExhausted(
+                                    "block slab region has no free slots".into(),
+                                )
+                            })?;
+                            if idx.entries.len() + new_keys >= MAX_SLAB_INDEX_ENTRIES {
+                                return Err(Error::ResourceExhausted(
+                                    "block slab slot index limit reached".into(),
+                                ));
+                            }
+                            next_free = free_slot + 1;
+                            used_count += 1;
+                            used_end = used_end.max(free_slot + 1);
+                            new_keys += 1;
+                            vac.insert(SlabSlotEntry {
+                                slot_index: free_slot as u32,
+                                written_bytes: 0,
+                                modified_ms,
+                            })
+                        }
+                    }
+                };
+
+                let cur_len = entry.written_bytes;
+                let write_seg = cur_len == 0 && !item.segment_header.is_empty();
+                let mut prefix_len = 4u64 + item.stripe_header.len() as u64;
+                if write_seg {
+                    prefix_len += 4u64 + item.segment_header.len() as u64;
+                }
+                let data_offset = cur_len
+                    .checked_add(prefix_len)
+                    .ok_or_else(|| Error::InvalidArgument("slab shard offset overflow".into()))?;
+                let new_end = data_offset
+                    .checked_add(item.data.len() as u64)
+                    .ok_or_else(|| Error::InvalidArgument("slab shard length overflow".into()))?;
+                if new_end > self.slab_slot_bytes {
                     return Err(Error::ResourceExhausted(
-                        "block slab slot index limit reached".into(),
+                        "slab shard append exceeds slot capacity".into(),
                     ));
                 }
-                next_free = free_slot + 1;
-                staged_entries.entry(key).or_insert(SlabSlotEntry {
-                    slot_index: free_slot as u32,
-                    written_bytes: 0,
-                    modified_ms,
-                })
-            };
 
-            let cur_len = entry.written_bytes;
-            let write_seg = cur_len == 0 && !item.segment_header.is_empty();
-            let mut prefix_len = 4u64 + item.stripe_header.len() as u64;
-            if write_seg {
-                prefix_len += 4u64 + item.segment_header.len() as u64;
+                let item_bytes = usize::try_from(new_end - cur_len).unwrap_or(usize::MAX);
+                total_write_bytes = total_write_bytes.saturating_add(item_bytes);
+                planned.push(PlannedAppend {
+                    item_index: i,
+                    slot_index: entry.slot_index,
+                    slot_offset: cur_len,
+                    seg_len,
+                    stripe_len,
+                    write_seg,
+                });
+                entry.written_bytes = new_end;
+                entry.modified_ms = modified_ms;
+                data_offsets[i] = data_offset;
             }
-            let data_offset = cur_len
-                .checked_add(prefix_len)
-                .ok_or_else(|| Error::InvalidArgument("slab shard offset overflow".into()))?;
-            let new_end = data_offset
-                .checked_add(item.data.len() as u64)
-                .ok_or_else(|| Error::InvalidArgument("slab shard length overflow".into()))?;
-            if new_end > self.slab_slot_bytes {
-                return Err(Error::ResourceExhausted(
-                    "slab shard append exceeds slot capacity".into(),
-                ));
-            }
-
-            let item_bytes = usize::try_from(new_end - cur_len).unwrap_or(usize::MAX);
-            total_write_bytes = total_write_bytes.saturating_add(item_bytes);
-            planned.push(PlannedAppend {
-                item_index: i,
-                slot_index: entry.slot_index,
-                slot_offset: cur_len,
-                seg_len,
-                stripe_len,
-                write_seg,
-            });
-            entry.written_bytes = new_end;
-            entry.modified_ms = modified_ms;
-            data_offsets[i] = data_offset;
-        }
+            (idx.generation + 1, idx.entries.len() + new_keys)
+        };
 
         // Phase 2: Sort lightweight descriptors by `(slot_index, slot_offset)` so consecutive
         // appends to the same slot stream sequentially through a single bounded scratch window.
@@ -330,13 +470,24 @@ impl BlockSlabRegion {
 
         // Data-before-index durability ordering: sync all slot writes before publishing index.
         self.file.sync_data()?;
-        self.persist_index(next_gen, &staged_entries)?;
+        let encoded = {
+            let idx = self.index.read();
+            SlabSlotIndex::encode_entries(
+                next_gen,
+                next_entry_count,
+                merge_entries(&idx.entries, &staged),
+            )?
+        };
+        self.write_index_frame(next_gen, &encoded)?;
         for plan in &planned {
-            used_slots[plan.slot_index as usize] = true;
+            alloc.set_used(plan.slot_index as usize);
         }
+        alloc.used_count = used_count;
+        alloc.used_end = used_end;
+        alloc.first_free = next_free;
         let mut idx = self.index.write();
         idx.generation = next_gen;
-        idx.entries = staged_entries;
+        idx.entries.extend(staged);
         Ok(data_offsets)
     }
 
@@ -410,24 +561,27 @@ impl BlockSlabRegion {
     }
 
     pub fn delete_shard(&self, slab_id: u64, shard_index: u8) -> Result<()> {
-        let mut used_slots = self.write_lock.lock();
-        let (mut entries, next_gen) = {
+        let mut alloc = self.write_lock.lock();
+        let target = (slab_id, shard_index);
+        let (next_gen, removed, encoded) = {
             let idx = self.index.read();
-            if !idx.entries.contains_key(&(slab_id, shard_index)) {
+            let Some(&removed) = idx.entries.get(&target) else {
                 return Ok(());
-            }
-            (idx.entries.clone(), idx.generation + 1)
+            };
+            let next_gen = idx.generation + 1;
+            let entries = idx
+                .entries
+                .iter()
+                .filter(|&(&k, _)| k != target)
+                .map(|(&k, &e)| (k, e));
+            let encoded = SlabSlotIndex::encode_entries(next_gen, idx.entries.len() - 1, entries)?;
+            (next_gen, removed, encoded)
         };
-        let removed = entries.remove(&(slab_id, shard_index));
-        self.persist_index(next_gen, &entries)?;
-        if let Some(removed) = removed
-            && let Some(flag) = used_slots.get_mut(removed.slot_index as usize)
-        {
-            *flag = false;
-        }
+        self.write_index_frame(next_gen, &encoded)?;
+        alloc.free(removed.slot_index as usize);
         let mut idx = self.index.write();
         idx.generation = next_gen;
-        idx.entries = entries;
+        idx.entries.remove(&target);
         Ok(())
     }
 
@@ -444,15 +598,10 @@ impl BlockSlabRegion {
         self.slab_region.offset + u64::from(slot_index) * self.slab_slot_bytes
     }
 
-    fn persist_index(
-        &self,
-        generation: u64,
-        entries: &BTreeMap<(u64, u8), SlabSlotEntry>,
-    ) -> Result<()> {
-        let encoded = SlabSlotIndex::encode_entries(generation, entries)?;
+    fn write_index_frame(&self, generation: u64, encoded: &[u8]) -> Result<()> {
         let slot = (generation % 2) * SLAB_INDEX_SLOT_BYTES;
         self.file
-            .write_all_at(&encoded, self.slab_index_region.offset + slot)?;
+            .write_all_at(encoded, self.slab_index_region.offset + slot)?;
         self.file.sync_data()?;
         Ok(())
     }
