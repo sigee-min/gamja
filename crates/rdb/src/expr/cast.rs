@@ -50,8 +50,8 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
             ))
         }
         RdbColumnType::Int8 => Ok(RdbValue::Int8(to_i64(val)?)),
-        RdbColumnType::Float4 => cast_float(val, true),
-        RdbColumnType::Float8 => cast_float(val, false),
+        RdbColumnType::Float4 => cast_float(val, true, true),
+        RdbColumnType::Float8 => cast_float(val, false, true),
         RdbColumnType::Numeric => {
             if !is_num(val) && !matches!(val, RdbValue::Text(_)) {
                 return Err(RdbError::datatype_mismatch("cannot cast value to numeric"));
@@ -153,14 +153,14 @@ fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
     })
 }
 
-fn cast_float(val: &RdbValue, f32_target: bool) -> RdbResult<RdbValue> {
+fn cast_float(val: &RdbValue, f32_target: bool, check_underflow: bool) -> RdbResult<RdbValue> {
     let ty = if f32_target {
         "real"
     } else {
         "double precision"
     };
     let check = |src_finite_nonzero: bool, out_finite: bool, out_zero: bool| {
-        if src_finite_nonzero && (!out_finite || out_zero) {
+        if src_finite_nonzero && (!out_finite || (check_underflow && out_zero)) {
             let kind = if out_finite { "underflow" } else { "overflow" };
             Err(RdbError::new(
                 RdbErrorCode::NumericValueOutOfRange,
@@ -240,10 +240,35 @@ pub fn to_f64(val: &RdbValue) -> RdbResult<f64> {
 }
 
 pub fn to_vector(val: &RdbValue) -> RdbResult<Vec<f32>> {
+    let nonempty = |len: usize| {
+        (len != 0)
+            .then_some(())
+            .ok_or_else(|| RdbError::invalid_text_rep("vector must have at least 1 dimension"))
+    };
+    let finite = |f: f32| {
+        f.is_finite()
+            .then_some(f)
+            .ok_or_else(|| RdbError::invalid_text_rep("vector components must be finite"))
+    };
     match val {
-        RdbValue::Vector(v) => Ok(v.clone()),
+        RdbValue::Vector(v) => {
+            nonempty(v.len())?;
+            for &f in v {
+                finite(f)?;
+            }
+            Ok(v.clone())
+        }
         RdbValue::Text(s) => parse_vector_text(s),
-        RdbValue::Array(elems) => elems.iter().map(|e| to_f64(e).map(|f| f as f32)).collect(),
+        RdbValue::Array(elems) => {
+            nonempty(elems.len())?;
+            elems
+                .iter()
+                .map(|e| match cast_float(e, true, false)? {
+                    RdbValue::Float4(f) => finite(f),
+                    _ => unreachable!(),
+                })
+                .collect()
+        }
         _ => Err(RdbError::datatype_mismatch("expected vector value")),
     }
 }
