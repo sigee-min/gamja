@@ -430,4 +430,42 @@ fn validates_create_index_direction_and_with_options() {
         Statement::CreateTable { constraints, .. }
             if format!("{constraints:?}") == r#"[PrimaryKey { name: "c", columns: ["b", "a"] }, Unique { name: "u", columns: ["a", "b"] }]"#
     ));
+    let qcases = [
+        (r#""a""b""#, r#"a"b"#),
+        (r#""a""""b""#, r#"a""b"#),
+        (r#""plain""#, "plain"),
+    ];
+    for (q, d) in qcases {
+        let sql = format!("CREATE TABLE t ({q} INT CHECK ({q} > 0))");
+        let stmt = parse_sql(&sql).unwrap();
+        assert!(
+            matches!(&stmt, Statement::CreateTable { columns, constraints, .. }
+                if columns[0].name == d && matches!(&constraints[0], crate::catalog::TableConstraint::Check { expr_sql, .. }
+                    if *expr_sql == format!("{q} > 0") && matches!(super::super::parse_expr_str(expr_sql).unwrap(),
+                        crate::sql::ast::Expr::Binary { left, .. } if matches!(&*left, crate::sql::ast::Expr::Column { table: None, name } if name == d)))),
+            "{sql}: {stmt:?}"
+        );
+    }
+    let d = tempfile::tempdir().unwrap();
+    let g = volume::device::Group::create_image(d.path().join("q.img"), 32 << 20).unwrap();
+    let st = std::sync::Arc::new(volume::Store::new(g, Default::default()).unwrap());
+    let sl = std::sync::Arc::new(contracts_test_support::MemSlab::default());
+    let tb = std::sync::Arc::new(table::engine::TableEngine::new(st.clone(), sl.clone()));
+    let pl = contracts::table::PlatformTableClient::new(tb.clone(), tb);
+    let rt = std::sync::Arc::new(crate::SingleStoreRouter::new(st));
+    let eng = crate::RdbEngine::open(rt, sl, pl, None, Default::default());
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let s = contracts::rdb::RdbSessionContext::default();
+        let q = |x| contracts::rdb::RdbPort::execute_statement_capped(&*eng, &s, x, &[], None);
+        let create =
+            r#"CREATE TABLE "t""1" ("a""b" INT CHECK ("a""b" > 0), CHECK ("t""1"."a""b" > 0))"#;
+        for (x, err) in [
+            (create, None),
+            (r#"ALTER TABLE "t""1" RENAME TO "t""2""#, None),
+            (r#"INSERT INTO "t""2" ("a""b") VALUES (1)"#, None),
+            (r#"INSERT INTO "t""2" ("a""b") VALUES (0)"#, Some("23514")),
+        ] {
+            assert_eq!(q(x).await.err().map(|e| e.sqlstate()), err, "{x}");
+        }
+    });
 }

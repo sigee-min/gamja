@@ -55,10 +55,15 @@ impl Token {
         }
     }
 
+    /// Format an identifier inside double quotes, escaping embedded `"` as `""`.
+    pub(crate) fn quote_ident(ident: &str) -> String {
+        format!("\"{}\"", ident.replace('"', "\"\""))
+    }
+
     pub fn to_sql(&self) -> String {
         match self {
             Self::Ident(s) => s.clone(),
-            Self::QuotedIdent(s) => format!("\"{s}\""),
+            Self::QuotedIdent(s) => Self::quote_ident(s),
             Self::StringLit(s) => format!("'{}'", s.replace('\'', "''")),
             Self::IntLit(n) => n.to_string(),
             Self::FloatLit(f) => f.to_string(),
