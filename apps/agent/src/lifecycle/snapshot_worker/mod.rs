@@ -10,6 +10,8 @@
 
 mod exec;
 mod retention;
+#[cfg(test)]
+mod schedule_tests;
 
 use super::dataset::{ResolvedDataset, resolve_target_datasets};
 use crate::catalog::Catalog;
@@ -30,7 +32,6 @@ pub(super) struct ScheduleEvalContext<'a> {
     pub(super) worm: &'a WormLockStore,
     pub(super) schedule: &'a SnapshotSchedule,
     pub(super) target: &'a ResolvedDataset,
-    pub(super) is_wildcard: bool,
     pub(super) existing_locks: &'a [WormLockRecord],
     pub(super) now_ms: u64,
 }
@@ -213,7 +214,6 @@ impl AgentSnapshotRuntime {
             if signal.is_some_and(ShutdownSignal::is_stopped) {
                 break;
             }
-            let is_wildcard = schedule.dataset.trim() == "*";
             for target in targets {
                 if signal.is_some_and(ShutdownSignal::is_stopped) {
                     break;
@@ -231,7 +231,6 @@ impl AgentSnapshotRuntime {
                     worm: &worm,
                     schedule,
                     target,
-                    is_wildcard,
                     existing_locks: &existing_locks,
                     now_ms,
                 };

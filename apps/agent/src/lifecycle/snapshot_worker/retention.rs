@@ -5,8 +5,7 @@ use super::{
     AgentSnapshotRuntime, ScheduleEvalContext, SnapshotTickReport, exec::SnapshotCaptureLimits,
 };
 use crate::lifecycle::dataset::{
-    SCHEDULED_SNAPSHOT_SEALED_BY, scheduled_principal_id, scheduled_snapshot_id,
-    snap_sched_state_key, to_pool_schedule_policy,
+    SCHEDULED_SNAPSHOT_SEALED_BY, ScheduleIdentity, to_pool_schedule_policy,
 };
 use contracts::storage::KvBatchOp;
 use model::{Error, Result, binary::read_u64_be};
@@ -29,15 +28,11 @@ impl AgentSnapshotRuntime {
         limits: SnapshotCaptureLimits,
     ) -> Result<()> {
         report.schedules_evaluated += 1;
-        let sched_key = if ctx.is_wildcard {
-            format!("{}#ds{}", ctx.schedule.schedule_id, ctx.target.dataset_id.0)
-        } else {
-            ctx.schedule.schedule_id.clone()
-        };
-        let principal = scheduled_principal_id(&sched_key);
+        let identity = ScheduleIdentity::new(&ctx.schedule.schedule_id, ctx.target.dataset_id);
+        let principal = identity.principal_id();
         let interval_ms = ctx.schedule.interval_secs.saturating_mul(1000).max(1);
         let window_id = ctx.now_ms / interval_ms;
-        let durable_state = self.load_run_state(ctx.target.dataset_id, &sched_key)?;
+        let durable_state = self.load_run_state(ctx.target.dataset_id, &identity)?;
 
         let mut records: Vec<SnapshotRecord> = ctx
             .existing_locks
@@ -66,7 +61,7 @@ impl AgentSnapshotRuntime {
         .max();
 
         let (due, _) = SnapshotScheduleEvaluator::is_due(&policy, effective_last_ms, ctx.now_ms)?;
-        let snap_id = scheduled_snapshot_id(&sched_key, window_id);
+        let snap_id = identity.snapshot_id(window_id);
         let already_ran_window = durable_state.is_some_and(|s| s.last_window_id == window_id)
             || records.iter().any(|r| r.snapshot_id == snap_id);
 
@@ -75,7 +70,7 @@ impl AgentSnapshotRuntime {
                 Ok(Some(created)) => {
                     self.save_run_state(
                         ctx.target.dataset_id,
-                        &sched_key,
+                        &identity,
                         ScheduleRunState {
                             last_run_ms: ctx.now_ms,
                             last_window_id: window_id,
@@ -161,10 +156,10 @@ impl AgentSnapshotRuntime {
     fn load_run_state(
         &self,
         dataset: model::DatasetId,
-        schedule_key: &str,
+        identity: &ScheduleIdentity,
     ) -> Result<Option<ScheduleRunState>> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        let key = snap_sched_state_key(schedule_key);
+        let key = identity.state_key();
         let Some(raw) = shard.get(&key)? else {
             return Ok(None);
         };
@@ -183,11 +178,11 @@ impl AgentSnapshotRuntime {
     fn save_run_state(
         &self,
         dataset: model::DatasetId,
-        schedule_key: &str,
+        identity: &ScheduleIdentity,
         state: ScheduleRunState,
     ) -> Result<()> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        let key = snap_sched_state_key(schedule_key);
+        let key = identity.state_key();
         let mut buf = [0u8; SNAP_SCHED_STATE_LEN];
         buf[..8].copy_from_slice(&state.last_run_ms.to_be_bytes());
         buf[8..16].copy_from_slice(&state.last_window_id.to_be_bytes());

@@ -144,6 +144,45 @@ fn insert_matching_dataset(
     }
 }
 
+/// Canonical, byte-safe identity for one `(schedule_id, dataset_id)` pair.
+///
+/// Pre-release cutover: unversioned `\x82ops/snap_sched/<raw>` state keys and `schedule:<raw>`
+/// locks are intentionally neither parsed, attributed, migrated, nor pruned; they remain untouched
+/// while post-cutover schedules start fresh under the versioned namespace below.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduleIdentity(String);
+
+impl ScheduleIdentity {
+    pub(crate) fn new(schedule_id: &str, dataset_id: DatasetId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"gamja-snap-sched-v1\0");
+        hasher.update(&dataset_id.0.to_be_bytes());
+        hasher.update(&(schedule_id.len() as u64).to_be_bytes());
+        hasher.update(schedule_id.as_bytes());
+        let digest = hasher.finalize().to_hex();
+        Self(format!("v1-ds{}-{}", dataset_id.0, digest.as_str()))
+    }
+
+    pub(crate) fn state_key(&self) -> Vec<u8> {
+        // Leading 0xFF byte cannot appear in any pre-cutover UTF-8 state key.
+        let mut out = Vec::with_capacity(SNAP_SCHED_STATE_PREFIX.len() + 1 + self.0.len());
+        out.extend_from_slice(SNAP_SCHED_STATE_PREFIX);
+        out.push(0xFF);
+        out.extend_from_slice(self.0.as_bytes());
+        out
+    }
+
+    pub(crate) fn principal_id(&self) -> String {
+        // Distinct `schedule-v1:` prefix cannot alias any pre-cutover `schedule:` lock,
+        // and the ASCII digest stays <= 102 bytes (within `MAX_SHIELD_ID_BYTES = 128`).
+        format!("schedule-v1:{}", self.0)
+    }
+
+    pub(crate) fn snapshot_id(&self, window_id: u64) -> String {
+        scheduled_snapshot_id(&self.0, window_id)
+    }
+}
+
 /// Deterministically derive a path-safe, collision-resistant snapshot/lock ID (`<= 128` bytes)
 /// for `(schedule_key, window_id)`.
 pub fn scheduled_snapshot_id(schedule_key: &str, window_id: u64) -> String {
@@ -161,23 +200,6 @@ pub fn scheduled_snapshot_id(schedule_key: &str, window_id: u64) -> String {
     let digest = blake3::hash(schedule_key.as_bytes()).to_hex();
     let tag = &digest.as_str()[..16];
     format!("sched-{prefix}-{tag}-w{window_id}")
-}
-
-pub(crate) fn snap_sched_state_key(schedule_key: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(SNAP_SCHED_STATE_PREFIX.len() + schedule_key.len());
-    out.extend_from_slice(SNAP_SCHED_STATE_PREFIX);
-    out.extend_from_slice(schedule_key.as_bytes());
-    out
-}
-
-pub(crate) fn scheduled_principal_id(schedule_key: &str) -> String {
-    if schedule_key.len() <= 100 {
-        format!("schedule:{schedule_key}")
-    } else {
-        let prefix: String = schedule_key.chars().take(72).collect();
-        let digest = blake3::hash(schedule_key.as_bytes()).to_hex();
-        format!("schedule:{prefix}..{}", &digest.as_str()[..16])
-    }
 }
 
 pub(crate) fn bounded_scope(target: &ResolvedDataset) -> String {
