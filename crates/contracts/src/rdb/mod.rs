@@ -4,7 +4,9 @@
 pub mod codec;
 pub mod copy;
 pub mod data_api;
+pub mod decimal_text;
 pub mod error;
+pub mod jsonb_text;
 pub mod ports;
 pub mod scram;
 pub mod sql_token;
@@ -24,7 +26,9 @@ pub use data_api::{
     ExecuteStatementRequest, ExecuteStatementResponse, RollbackTransactionRequest,
     RollbackTransactionResponse, SqlParameter, UpdateResult, parse_sqlstate_prefix,
 };
+pub use decimal_text::{invalid_numeric, parse_decimal, parse_numeric_text};
 pub use error::{RdbError, RdbErrorCode, RdbResult};
+pub use jsonb_text::{parse_jsonb_binary, validate_jsonb};
 pub use ports::{RdbFuture, RdbPort};
 pub use scram::{
     SCRAM_ITERATIONS, ScramServerFirst, ScramVerifier, hash_scram_sha256,

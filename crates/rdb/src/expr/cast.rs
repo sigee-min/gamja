@@ -3,7 +3,10 @@
 
 use super::jsonb::validate_jsonb;
 pub use contracts::rdb::parse_vector_text;
-use contracts::rdb::{RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue};
+use contracts::rdb::{
+    RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_numeric_text,
+};
+pub(super) use contracts::rdb::{invalid_numeric, parse_decimal};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
@@ -57,10 +60,7 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
                 return Err(RdbError::datatype_mismatch("cannot cast value to numeric"));
             }
             let s = val.to_pg_text_cow().unwrap_or_default();
-            parse_decimal(&s)
-                .map(|_| ())
-                .ok_or_else(|| invalid_numeric(&s))?;
-            Ok(RdbValue::Numeric(s.trim().to_owned()))
+            Ok(RdbValue::Numeric(parse_numeric_text(&s)?))
         }
         RdbColumnType::Text => Ok(RdbValue::Text(val.to_pg_text().unwrap_or_default())),
         RdbColumnType::Bytea => match val {
@@ -301,40 +301,6 @@ pub fn to_timestamp_us(val: &RdbValue) -> RdbResult<i64> {
         RdbValue::Text(s) => contracts::rdb::parse_timestamp_text(s),
         _ => Err(RdbError::datatype_mismatch("expected timestamp value")),
     }
-}
-
-pub(super) fn invalid_numeric(raw: &str) -> RdbError {
-    RdbError::invalid_text_rep(format!("invalid input syntax for type numeric: \"{raw}\""))
-}
-
-/// Parse a finite base-10 decimal into `(neg, mag, exp, sig_digits)`; `exp` is `None` for zero.
-/// Preserves the trimmed magnitude slice without `CanonicalNumber`'s 128-byte/100k caps.
-pub(super) fn parse_decimal(
-    raw: &str,
-) -> Option<(bool, &str, Option<i128>, impl Iterator<Item = u8> + '_)> {
-    let t = raw.trim();
-    let (neg, mag) = match t.as_bytes().first()? {
-        b'-' => (true, &t[1..]),
-        b'+' => (false, &t[1..]),
-        _ => (false, t),
-    };
-    let (mant, exp0) = match mag.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i128>().ok()?),
-        None => (mag, 0),
-    };
-    let (int_p, frac_p) = mant.split_once('.').unwrap_or((mant, ""));
-    let (ib, fb) = (int_p.as_bytes(), frac_p.as_bytes());
-    if (ib.is_empty() && fb.is_empty()) || !ib.iter().chain(fb).all(u8::is_ascii_digit) {
-        return None;
-    }
-    let digs = ib.iter().chain(fb).copied();
-    let first = digs.clone().position(|b| b != b'0');
-    let exp = match first {
-        Some(f) => Some(exp0.checked_add(ib.len() as i128 - f as i128)?),
-        None => None,
-    };
-    let skip = first.unwrap_or(ib.len() + fb.len());
-    Some((neg, mag, exp, digs.skip(skip)))
 }
 
 fn cmp_decimal(
