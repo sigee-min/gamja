@@ -1,15 +1,15 @@
 //! PostgreSQL `pg_catalog.*` and `information_schema.*` virtual introspection tables
 //! supporting `psql`, `sqlx`, `Prisma`, `Drizzle`, `JDBC`, `psycopg3`, and `DBeaver`.
 
-use crate::catalog::{DatabaseMeta, IndexMeta, RdbCatalog, TableConstraint, TableMeta};
-use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbResult, RdbRow, RdbValue};
-use std::collections::{BTreeMap, BTreeSet};
+mod relations;
+mod rows;
 
-/// Virtual table scan result `(column_metas, rows)`.
-pub struct VirtualTableData {
-    pub columns: Vec<RdbColumnMeta>,
-    pub rows: Vec<RdbRow>,
-}
+pub use rows::VirtualTableData;
+
+use crate::catalog::{DatabaseMeta, RdbCatalog};
+use contracts::rdb::{RdbColumnType as T, RdbResult, RdbValue as V};
+use relations::{build_info_primary_keys, build_pg_class, build_pg_constraint, build_pg_index};
+use rows::{row, vtable};
 
 /// Resolve a `pg_catalog.*` or `information_schema.*` virtual table if `schema`/`name` matches.
 pub fn scan_virtual_table(
@@ -21,572 +21,245 @@ pub fn scan_virtual_table(
 ) -> RdbResult<Option<VirtualTableData>> {
     let lname = table_name.to_ascii_lowercase();
     let lschema = schema.map(str::to_ascii_lowercase);
-    let is_pg = matches!(lschema.as_deref(), None | Some("pg_catalog"));
-    let is_info = lschema.as_deref() == Some("information_schema");
-
-    if is_pg {
-        match lname.as_str() {
-            "pg_class" => return Ok(Some(build_pg_class(catalog, db)?)),
-            "pg_namespace" => return Ok(Some(build_pg_namespace(catalog, db)?)),
-            "pg_attribute" => return Ok(Some(build_pg_attribute(catalog, db)?)),
-            "pg_type" => return Ok(Some(build_pg_type())),
-            "pg_index" => return Ok(Some(build_pg_index(catalog, db)?)),
-            "pg_constraint" => return Ok(Some(build_pg_constraint(catalog, db)?)),
-            "pg_database" => return Ok(Some(build_pg_database(catalog, cluster_id)?)),
-            "pg_roles" => return Ok(Some(build_pg_roles(catalog, cluster_id)?)),
-            "pg_extension" => return Ok(Some(build_pg_extension(db))),
-            "pg_settings" => return Ok(Some(build_pg_settings())),
-            _ => {}
+    let data = match (lschema.as_deref(), lname.as_str()) {
+        (None | Some("pg_catalog"), "pg_class") => build_pg_class(catalog, db)?,
+        (None | Some("pg_catalog"), "pg_namespace") => build_pg_namespace(catalog, db)?,
+        (None | Some("pg_catalog"), "pg_attribute") => build_pg_attribute(catalog, db)?,
+        (None | Some("pg_catalog"), "pg_type") => build_pg_type(),
+        (None | Some("pg_catalog"), "pg_index") => build_pg_index(catalog, db)?,
+        (None | Some("pg_catalog"), "pg_constraint") => build_pg_constraint(catalog, db)?,
+        (None | Some("pg_catalog"), "pg_database") => build_pg_database(catalog, cluster_id)?,
+        (None | Some("pg_catalog"), "pg_roles") => build_pg_roles(catalog, cluster_id)?,
+        (None | Some("pg_catalog"), "pg_extension") => build_pg_extension(db),
+        (None | Some("pg_catalog"), "pg_settings") => build_pg_settings(),
+        (Some("information_schema"), "tables") => build_info_tables(catalog, db)?,
+        (Some("information_schema"), "columns") => build_info_columns(catalog, db)?,
+        (Some("information_schema"), "schemata") => build_info_schemata(catalog, db)?,
+        (Some("information_schema"), "table_constraints") => {
+            build_info_primary_keys(catalog, db, false)?
         }
-    }
-    if is_info {
-        match lname.as_str() {
-            "tables" => return Ok(Some(build_info_tables(catalog, db)?)),
-            "columns" => return Ok(Some(build_info_columns(catalog, db)?)),
-            "schemata" => return Ok(Some(build_info_schemata(catalog, db)?)),
-            "table_constraints" => return Ok(Some(build_info_primary_keys(catalog, db, false)?)),
-            "key_column_usage" => return Ok(Some(build_info_primary_keys(catalog, db, true)?)),
-            _ => {}
+        (Some("information_schema"), "key_column_usage") => {
+            build_info_primary_keys(catalog, db, true)?
         }
-    }
-    Ok(None)
-}
-
-fn col(name: &str, ty: RdbColumnType) -> RdbColumnMeta {
-    RdbColumnMeta::simple(name, ty, true)
+        _ => return Ok(None),
+    };
+    Ok(Some(data))
 }
 
 fn build_pg_namespace(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("oid", RdbColumnType::Int4),
-        col("nspname", RdbColumnType::Text),
-    ];
     let mut rows = vec![
-        RdbRow {
-            values: vec![RdbValue::Int4(11), RdbValue::Text("pg_catalog".into())],
-        },
-        RdbRow {
-            values: vec![
-                RdbValue::Int4(13191),
-                RdbValue::Text("information_schema".into()),
-            ],
-        },
+        row([V::Int4(11), V::Text("pg_catalog".into())]),
+        row([V::Int4(13191), V::Text("information_schema".into())]),
     ];
     for s in catalog.list_schemas(db.db_id)? {
-        rows.push(RdbRow {
-            values: vec![RdbValue::Int4(s.schema_oid as i32), RdbValue::Text(s.name)],
-        });
+        rows.push(row([V::Int4(s.schema_oid as i32), V::Text(s.name)]));
     }
-    Ok(VirtualTableData {
-        columns: cols,
-        rows,
-    })
-}
-
-fn build_pg_class(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("oid", RdbColumnType::Int4),
-        col("relname", RdbColumnType::Text),
-        col("relnamespace", RdbColumnType::Int4),
-        col("relkind", RdbColumnType::Text),
-        col("reltuples", RdbColumnType::Float4),
-    ];
-    let schemas = catalog.list_schemas(db.db_id)?;
-    let pg_class_row = |oid: u32, name: String, schema: &str, kind: &str| {
-        let ns = schemas
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(schema))
-            .map_or(2200, |s| s.schema_oid as i32);
-        RdbRow {
-            values: vec![
-                RdbValue::Int4(oid as i32),
-                RdbValue::Text(name),
-                RdbValue::Int4(ns),
-                RdbValue::Text(kind.into()),
-                RdbValue::Float4(0.0),
-            ],
-        }
-    };
-    let rels = RelationCatalog::load(catalog, db)?;
-    let mut rows: Vec<_> = rels
-        .tables
-        .iter()
-        .map(|t| pg_class_row(t.table_oid, t.name.clone(), &t.schema_name, "r"))
-        .collect();
-    rows.extend(
-        rels.primary_indexes()
-            .into_iter()
-            .map(|(pk, oid)| pg_class_row(oid, pk.name, &pk.table.schema_name, "i")),
-    );
-    rows.extend(
-        rels.indexes
-            .into_iter()
-            .map(|ix| pg_class_row(ix.index_oid, ix.name, &ix.schema_name, "i")),
-    );
-    Ok(VirtualTableData {
-        columns: cols,
-        rows,
-    })
+    Ok(vtable([("oid", T::Int4), ("nspname", T::Text)], rows))
 }
 
 fn build_pg_attribute(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("attrelid", RdbColumnType::Int4),
-        col("attname", RdbColumnType::Text),
-        col("atttypid", RdbColumnType::Int4),
-        col("attnum", RdbColumnType::Int2),
-        col("attnotnull", RdbColumnType::Bool),
-        col("attisdropped", RdbColumnType::Bool),
-    ];
     let mut rows = Vec::new();
     for t in catalog.list_tables(db.db_id)? {
         for (idx, c) in t.columns.iter().enumerate() {
-            rows.push(RdbRow {
-                values: vec![
-                    RdbValue::Int4(t.table_oid as i32),
-                    RdbValue::Text(c.name.clone()),
-                    RdbValue::Int4(c.col_type.pg_type_oid() as i32),
-                    RdbValue::Int2((idx + 1) as i16),
-                    RdbValue::Bool(!c.nullable),
-                    RdbValue::Bool(false),
-                ],
-            });
+            rows.push(row([
+                V::Int4(t.table_oid as i32),
+                V::Text(c.name.clone()),
+                V::Int4(c.col_type.pg_type_oid() as i32),
+                V::Int2((idx + 1) as i16),
+                V::Bool(!c.nullable),
+                V::Bool(false),
+            ]));
         }
     }
-    Ok(VirtualTableData {
-        columns: cols,
+    Ok(vtable(
+        [
+            ("attrelid", T::Int4),
+            ("attname", T::Text),
+            ("atttypid", T::Int4),
+            ("attnum", T::Int2),
+            ("attnotnull", T::Bool),
+            ("attisdropped", T::Bool),
+        ],
         rows,
-    })
+    ))
 }
 
 fn build_pg_type() -> VirtualTableData {
-    let cols = vec![
-        col("oid", RdbColumnType::Int4),
-        col("typname", RdbColumnType::Text),
-        col("typnamespace", RdbColumnType::Int4),
-        col("typlen", RdbColumnType::Int2),
-    ];
-    let rows = RdbColumnType::PG_BUILTINS
+    let rows = T::PG_BUILTINS
         .iter()
-        .map(|&(oid, name, len)| RdbRow {
-            values: vec![
-                RdbValue::Int4(oid as i32),
-                RdbValue::Text(name.into()),
-                RdbValue::Int4(11),
-                RdbValue::Int2(len),
-            ],
+        .map(|&(oid, name, len)| {
+            row([
+                V::Int4(oid as i32),
+                V::Text(name.into()),
+                V::Int4(11),
+                V::Int2(len),
+            ])
         })
         .collect();
-    VirtualTableData {
-        columns: cols,
+    vtable(
+        [
+            ("oid", T::Int4),
+            ("typname", T::Text),
+            ("typnamespace", T::Int4),
+            ("typlen", T::Int2),
+        ],
         rows,
-    }
-}
-
-/// The clustered primary index is the table keyspace itself, not a separately
-/// stored secondary index. Its identity and ordered columns come from TableMeta.
-struct PrimaryKey<'a> {
-    table: &'a TableMeta,
-    name: String,
-}
-
-impl<'a> PrimaryKey<'a> {
-    fn of(table: &'a TableMeta) -> Option<Self> {
-        if table.primary_key_cols.is_empty() {
-            return None;
-        }
-        let name = table
-            .constraints
-            .iter()
-            .find_map(|c| match c {
-                TableConstraint::PrimaryKey { name, .. } if !name.is_empty() => Some(name.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| format!("{}_pkey", table.name));
-        Some(Self { table, name })
-    }
-
-    fn key_numbers(&self) -> RdbValue {
-        RdbValue::Array(
-            self.table
-                .primary_key_cols
-                .iter()
-                .map(|&i| RdbValue::Int2((i + 1) as i16))
-                .collect(),
-        )
-    }
-
-    fn info_identity(&self, db: &DatabaseMeta) -> Vec<RdbValue> {
-        vec![
-            RdbValue::Text(db.name.clone()),
-            RdbValue::Text(self.table.schema_name.clone()),
-            RdbValue::Text(self.name.clone()),
-            RdbValue::Text(db.name.clone()),
-            RdbValue::Text(self.table.schema_name.clone()),
-            RdbValue::Text(self.table.name.clone()),
-        ]
-    }
-}
-
-struct RelationCatalog {
-    tables: Vec<TableMeta>,
-    indexes: Vec<IndexMeta>,
-}
-
-impl RelationCatalog {
-    fn load(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<Self> {
-        Ok(Self {
-            tables: catalog.list_tables(db.db_id)?,
-            indexes: catalog.list_indexes(db.db_id)?,
-        })
-    }
-
-    /// Virtual primary-index relation OIDs derive from the table OID, not a
-    /// separately allocated/persisted index. Prefer the opposite end of the u32
-    /// space from the ascending catalog allocator; resolve any collision against
-    /// the actual relation OIDs in deterministic table-OID order. All three
-    /// virtual catalog projections use this same mapping.
-    fn primary_indexes(&self) -> Vec<(PrimaryKey<'_>, u32)> {
-        let mut occupied: BTreeSet<u32> = self
-            .tables
-            .iter()
-            .map(|t| t.table_oid)
-            .chain(self.indexes.iter().map(|ix| ix.index_oid))
-            .collect();
-        let mut keys: Vec<_> = self.tables.iter().filter_map(PrimaryKey::of).collect();
-        keys.sort_by_key(|pk| pk.table.table_oid);
-        keys.into_iter()
-            .map(|pk| {
-                let mut oid = !pk.table.table_oid;
-                while oid == 0 || !occupied.insert(oid) {
-                    oid = oid.wrapping_sub(1);
-                }
-                (pk, oid)
-            })
-            .collect()
-    }
-}
-
-fn key_type() -> RdbColumnType {
-    RdbColumnType::Array(Box::new(RdbColumnType::Int2))
-}
-
-fn build_pg_index(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("indexrelid", RdbColumnType::Int4),
-        col("indrelid", RdbColumnType::Int4),
-        col("indisunique", RdbColumnType::Bool),
-        col("indisprimary", RdbColumnType::Bool),
-        col("indisvalid", RdbColumnType::Bool),
-        col("indkey", key_type()),
-    ];
-    let pg_index_row =
-        |index_oid: u32, table_oid: u32, unique: bool, primary: bool, indkey| RdbRow {
-            values: vec![
-                RdbValue::Int4(index_oid as i32),
-                RdbValue::Int4(table_oid as i32),
-                RdbValue::Bool(unique),
-                RdbValue::Bool(primary),
-                RdbValue::Bool(true),
-                indkey,
-            ],
-        };
-    let rels = RelationCatalog::load(catalog, db)?;
-    let by_oid: BTreeMap<_, _> = rels.tables.iter().map(|t| (t.table_oid, t)).collect();
-    let mut rows: Vec<_> = rels
-        .indexes
-        .iter()
-        .map(|ix| {
-            let indkey = RdbValue::Array(
-                ix.columns
-                    .iter()
-                    .map(|name| {
-                        let n = by_oid
-                            .get(&ix.table_oid)
-                            .and_then(|t| t.column_index(name))
-                            .map_or(0, |i| i + 1);
-                        RdbValue::Int2(n as i16)
-                    })
-                    .collect(),
-            );
-            pg_index_row(ix.index_oid, ix.table_oid, ix.unique, false, indkey)
-        })
-        .collect();
-    rows.extend(
-        rels.primary_indexes()
-            .into_iter()
-            .map(|(pk, oid)| pg_index_row(oid, pk.table.table_oid, true, true, pk.key_numbers())),
-    );
-    Ok(VirtualTableData {
-        columns: cols,
-        rows,
-    })
-}
-
-fn build_pg_constraint(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("oid", RdbColumnType::Int4),
-        col("conname", RdbColumnType::Text),
-        col("contype", RdbColumnType::Text),
-        col("conrelid", RdbColumnType::Int4),
-        col("conindid", RdbColumnType::Int4),
-        col("conkey", key_type()),
-    ];
-    let rels = RelationCatalog::load(catalog, db)?;
-    let rows = rels
-        .primary_indexes()
-        .into_iter()
-        .map(|(pk, index_oid)| {
-            let (rel, conkey) = (pk.table.table_oid as i32, pk.key_numbers());
-            RdbRow {
-                values: vec![
-                    RdbValue::Int4(rel),
-                    RdbValue::Text(pk.name),
-                    RdbValue::Text("p".into()),
-                    RdbValue::Int4(rel),
-                    RdbValue::Int4(index_oid as i32),
-                    conkey,
-                ],
-            }
-        })
-        .collect();
-    Ok(VirtualTableData {
-        columns: cols,
-        rows,
-    })
-}
-
-/// Both information_schema projections share the same constraint identity.
-fn build_info_primary_keys(
-    catalog: &RdbCatalog,
-    db: &DatabaseMeta,
-    key_columns: bool,
-) -> RdbResult<VirtualTableData> {
-    let mut cols = vec![
-        col("constraint_catalog", RdbColumnType::Text),
-        col("constraint_schema", RdbColumnType::Text),
-        col("constraint_name", RdbColumnType::Text),
-        col("table_catalog", RdbColumnType::Text),
-        col("table_schema", RdbColumnType::Text),
-        col("table_name", RdbColumnType::Text),
-    ];
-    if key_columns {
-        cols.push(col("column_name", RdbColumnType::Text));
-        cols.push(col("ordinal_position", RdbColumnType::Int4));
-        cols.push(col("position_in_unique_constraint", RdbColumnType::Int4));
-    } else {
-        cols.push(col("constraint_type", RdbColumnType::Text));
-    }
-    let tables = catalog.list_tables(db.db_id)?;
-    let mut rows = Vec::new();
-    for pk in tables.iter().filter_map(PrimaryKey::of) {
-        let identity = pk.info_identity(db);
-        if key_columns {
-            for (pos, &index) in pk.table.primary_key_cols.iter().enumerate() {
-                let column = pk.table.columns.get(index).ok_or_else(|| {
-                    contracts::rdb::RdbError::internal(
-                        "primary key column missing from table metadata",
-                    )
-                })?;
-                let mut values = identity.clone();
-                values.extend([
-                    RdbValue::Text(column.name.clone()),
-                    RdbValue::Int4((pos + 1) as i32),
-                    RdbValue::Null,
-                ]);
-                rows.push(RdbRow { values });
-            }
-        } else {
-            let mut values = identity;
-            values.push(RdbValue::Text("PRIMARY KEY".into()));
-            rows.push(RdbRow { values });
-        }
-    }
-    Ok(VirtualTableData {
-        columns: cols,
-        rows,
-    })
+    )
 }
 
 fn build_pg_database(catalog: &RdbCatalog, cluster_id: &str) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("oid", RdbColumnType::Int4),
-        col("datname", RdbColumnType::Text),
-        col("datallowconn", RdbColumnType::Bool),
-        col("datistemplate", RdbColumnType::Bool),
-    ];
     let rows = catalog
         .list_databases(cluster_id)?
         .into_iter()
-        .map(|d| RdbRow {
-            values: vec![
-                RdbValue::Int4(d.db_id as i32),
-                RdbValue::Text(d.name),
-                RdbValue::Bool(true),
-                RdbValue::Bool(false),
-            ],
+        .map(|d| {
+            row([
+                V::Int4(d.db_id as i32),
+                V::Text(d.name),
+                V::Bool(true),
+                V::Bool(false),
+            ])
         })
         .collect();
-    Ok(VirtualTableData {
-        columns: cols,
+    Ok(vtable(
+        [
+            ("oid", T::Int4),
+            ("datname", T::Text),
+            ("datallowconn", T::Bool),
+            ("datistemplate", T::Bool),
+        ],
         rows,
-    })
+    ))
 }
 
 fn build_pg_roles(catalog: &RdbCatalog, cluster_id: &str) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("oid", RdbColumnType::Int4),
-        col("rolname", RdbColumnType::Text),
-        col("rolsuper", RdbColumnType::Bool),
-        col("rolcanlogin", RdbColumnType::Bool),
-        col("rolrdsiam", RdbColumnType::Bool),
-    ];
     let rows = catalog
         .list_roles(cluster_id)?
         .into_iter()
         .map(|r| {
             let has_iam = r.has_rds_iam();
-            RdbRow {
-                values: vec![
-                    RdbValue::Int4(r.role_oid as i32),
-                    RdbValue::Text(r.name),
-                    RdbValue::Bool(r.is_superuser),
-                    RdbValue::Bool(r.can_login),
-                    RdbValue::Bool(has_iam),
-                ],
-            }
+            row([
+                V::Int4(r.role_oid as i32),
+                V::Text(r.name),
+                V::Bool(r.is_superuser),
+                V::Bool(r.can_login),
+                V::Bool(has_iam),
+            ])
         })
         .collect();
-    Ok(VirtualTableData {
-        columns: cols,
+    Ok(vtable(
+        [
+            ("oid", T::Int4),
+            ("rolname", T::Text),
+            ("rolsuper", T::Bool),
+            ("rolcanlogin", T::Bool),
+            ("rolrdsiam", T::Bool),
+        ],
         rows,
-    })
+    ))
 }
 
 fn build_pg_extension(db: &DatabaseMeta) -> VirtualTableData {
-    let cols = vec![
-        col("extname", RdbColumnType::Text),
-        col("extversion", RdbColumnType::Text),
-        col("extschema", RdbColumnType::Text),
-    ];
     let rows = db
         .extensions
         .iter()
-        .map(|ext| RdbRow {
-            values: vec![
-                RdbValue::Text(ext.name.clone()),
-                RdbValue::Text(ext.version.clone()),
-                RdbValue::Text(ext.schema.clone()),
-            ],
+        .map(|ext| {
+            row([
+                V::Text(ext.name.clone()),
+                V::Text(ext.version.clone()),
+                V::Text(ext.schema.clone()),
+            ])
         })
         .collect();
-    VirtualTableData {
-        columns: cols,
+    vtable(
+        [
+            ("extname", T::Text),
+            ("extversion", T::Text),
+            ("extschema", T::Text),
+        ],
         rows,
-    }
+    )
 }
 
 fn build_pg_settings() -> VirtualTableData {
-    let cols = vec![
-        col("name", RdbColumnType::Text),
-        col("setting", RdbColumnType::Text),
-    ];
-    let pairs = [
+    let rows = [
         ("server_version", "16.4"),
         ("server_encoding", "UTF8"),
         ("client_encoding", "UTF8"),
         ("standard_conforming_strings", "on"),
         ("TimeZone", "UTC"),
         ("default_transaction_isolation", "read committed"),
-    ];
-    let rows = pairs
-        .into_iter()
-        .map(|(k, v)| RdbRow {
-            values: vec![RdbValue::Text(k.into()), RdbValue::Text(v.into())],
-        })
-        .collect();
-    VirtualTableData {
-        columns: cols,
-        rows,
-    }
+    ]
+    .into_iter()
+    .map(|(k, v)| row([V::Text(k.into()), V::Text(v.into())]))
+    .collect();
+    vtable([("name", T::Text), ("setting", T::Text)], rows)
 }
 
 fn build_info_tables(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("table_catalog", RdbColumnType::Text),
-        col("table_schema", RdbColumnType::Text),
-        col("table_name", RdbColumnType::Text),
-        col("table_type", RdbColumnType::Text),
-    ];
     let rows = catalog
         .list_tables(db.db_id)?
         .into_iter()
-        .map(|t| RdbRow {
-            values: vec![
-                RdbValue::Text(db.name.clone()),
-                RdbValue::Text(t.schema_name),
-                RdbValue::Text(t.name),
-                RdbValue::Text("BASE TABLE".into()),
-            ],
+        .map(|t| {
+            row([
+                V::Text(db.name.clone()),
+                V::Text(t.schema_name),
+                V::Text(t.name),
+                V::Text("BASE TABLE".into()),
+            ])
         })
         .collect();
-    Ok(VirtualTableData {
-        columns: cols,
+    Ok(vtable(
+        [
+            ("table_catalog", T::Text),
+            ("table_schema", T::Text),
+            ("table_name", T::Text),
+            ("table_type", T::Text),
+        ],
         rows,
-    })
+    ))
 }
 
 fn build_info_columns(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("table_catalog", RdbColumnType::Text),
-        col("table_schema", RdbColumnType::Text),
-        col("table_name", RdbColumnType::Text),
-        col("column_name", RdbColumnType::Text),
-        col("ordinal_position", RdbColumnType::Int4),
-        col("is_nullable", RdbColumnType::Text),
-        col("data_type", RdbColumnType::Text),
-    ];
     let mut rows = Vec::new();
     for t in catalog.list_tables(db.db_id)? {
         for (idx, c) in t.columns.iter().enumerate() {
-            rows.push(RdbRow {
-                values: vec![
-                    RdbValue::Text(db.name.clone()),
-                    RdbValue::Text(t.schema_name.clone()),
-                    RdbValue::Text(t.name.clone()),
-                    RdbValue::Text(c.name.clone()),
-                    RdbValue::Int4((idx + 1) as i32),
-                    RdbValue::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                    RdbValue::Text(c.col_type.pg_type_name()),
-                ],
-            });
+            rows.push(row([
+                V::Text(db.name.clone()),
+                V::Text(t.schema_name.clone()),
+                V::Text(t.name.clone()),
+                V::Text(c.name.clone()),
+                V::Int4((idx + 1) as i32),
+                V::Text(if c.nullable { "YES" } else { "NO" }.into()),
+                V::Text(c.col_type.pg_type_name()),
+            ]));
         }
     }
-    Ok(VirtualTableData {
-        columns: cols,
+    Ok(vtable(
+        [
+            ("table_catalog", T::Text),
+            ("table_schema", T::Text),
+            ("table_name", T::Text),
+            ("column_name", T::Text),
+            ("ordinal_position", T::Int4),
+            ("is_nullable", T::Text),
+            ("data_type", T::Text),
+        ],
         rows,
-    })
+    ))
 }
 
 fn build_info_schemata(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
-    let cols = vec![
-        col("catalog_name", RdbColumnType::Text),
-        col("schema_name", RdbColumnType::Text),
-        col("schema_owner", RdbColumnType::Text),
-    ];
     let rows = catalog
         .list_schemas(db.db_id)?
         .into_iter()
-        .map(|s| RdbRow {
-            values: vec![
-                RdbValue::Text(db.name.clone()),
-                RdbValue::Text(s.name),
-                RdbValue::Text(s.owner),
-            ],
-        })
+        .map(|s| row([V::Text(db.name.clone()), V::Text(s.name), V::Text(s.owner)]))
         .collect();
-    Ok(VirtualTableData {
-        columns: cols,
+    Ok(vtable(
+        [
+            ("catalog_name", T::Text),
+            ("schema_name", T::Text),
+            ("schema_owner", T::Text),
+        ],
         rows,
-    })
+    ))
 }
