@@ -710,7 +710,7 @@ mod query_and_agg {
             h.exec(&s, "SELECT ('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid)::uuid::text, NULL::uuid, CAST(NULL AS UUID)").await.rows[0].values,
             vec![t("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Null, Null]
         );
-        // Integer narrowing casts return 22003 on overflow while malformed text stays 22P02.
+        // Integer and text casts return 22003 on overflow while malformed text stays 22P02.
         for (src, val, target, want) in [
             ("bigint", "32768", "smallint", Err("22003")),
             ("bigint", "-32769", "smallint", Err("22003")),
@@ -725,7 +725,25 @@ mod query_and_agg {
             ("bigint", "NULL", "integer", Ok(Null)),
             ("text", "'abc'", "smallint", Err("22P02")),
             ("text", "'abc'", "integer", Err("22P02")),
-            ("text", "'32768'", "smallint", Err("22P02")),
+            ("text", "'32768'", "smallint", Err("22003")),
+            ("text", "' +32768 '", "smallint", Err("22003")),
+            ("text", "'-32769'", "smallint", Err("22003")),
+            ("text", "'2147483648'", "integer", Err("22003")),
+            ("text", "'-2147483649'", "integer", Err("22003")),
+            ("text", "'9223372036854775808'", "bigint", Err("22003")),
+            ("text", "'-9223372036854775809'", "bigint", Err("22003")),
+            ("text", "' +32767 '", "smallint", Ok(RdbValue::Int2(32767))),
+            ("text", "'-32768'", "smallint", Ok(RdbValue::Int2(-32768))),
+            ("text", "'2147483647'", "integer", Ok(I4(2147483647))),
+            ("text", "'-2147483648'", "integer", Ok(I4(-2147483648))),
+            ("text", "'9223372036854775807'", "bigint", Ok(I8(i64::MAX))),
+            ("text", "'-9223372036854775808'", "bigint", Ok(I8(i64::MIN))),
+            ("text", "'99999999999999999999a'", "bigint", Err("22P02")),
+            ("text", "'-99999999999999999999a'", "smallint", Err("22P02")),
+            ("text", "'+'", "integer", Err("22P02")),
+            ("text", "'1.0'", "integer", Err("22P02")),
+            ("text", "''", "smallint", Err("22P02")),
+            ("text", "NULL", "bigint", Ok(Null)),
         ] {
             for q in [
                 format!("SELECT CAST(CAST({val} AS {src}) AS {target})"),
