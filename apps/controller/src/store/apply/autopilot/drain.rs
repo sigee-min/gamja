@@ -75,9 +75,13 @@ pub(in crate::store) fn apply_advance_cluster_epoch(
         let mut agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
         let all_agents = AGENTS_TABLE.scan(&agents_tbl)?;
         for mut rec in all_agents {
+            let is_pending_fence = crate::store::pending_fence(&rec);
+            let is_fenced = rec.node_state == NodeState::Fenced || is_pending_fence;
             if failed_set.contains(&rec.replica_id) {
-                if rec.node_state != NodeState::Fenced || rec.role == ReplicaRole::Primary {
-                    rec.node_state = NodeState::Fenced;
+                if !is_fenced || rec.role == ReplicaRole::Primary {
+                    if !is_pending_fence {
+                        rec.node_state = NodeState::Fenced;
+                    }
                     if rec.role != ReplicaRole::Standalone {
                         rec.role = ReplicaRole::Follower;
                     }
@@ -93,7 +97,7 @@ pub(in crate::store) fn apply_advance_cluster_epoch(
                     delta.topology.agents.push(rec.clone());
                 }
                 unavailable_set.insert(rec.replica_id);
-            } else if matches!(rec.node_state, NodeState::Fenced | NodeState::Maintenance) {
+            } else if is_fenced || rec.node_state == NodeState::Maintenance {
                 unavailable_set.insert(rec.replica_id);
             }
         }

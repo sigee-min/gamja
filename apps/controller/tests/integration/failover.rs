@@ -1,12 +1,13 @@
 use super::common::{
-    EnrolledMockAgent, MockAgentAdmin, SingleNode, audit_verified, group_id, replica_id, topology,
-    watch_req,
+    EnrolledMockAgent, MockAgentAdmin, SingleNode, audit_verified, de, group_id, mk_agent_record,
+    mk_group, replica_id, sample_agent_status, topology, watch_req,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromoteTermRequest},
     controller::{ClusterSnapshot, ForceRecoverRequest, PeerRole},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole},
 };
+use gamja_controller::store::ControllerCommand as Cmd;
 use model::{Error, Result};
 use pki::now_ms;
 use std::{
@@ -270,5 +271,77 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
             })
     );
     drop(ag);
+    c.shutdown()
+}
+
+#[test]
+fn pending_fence_excluded_from_epoch_quorum_and_leader_availability() -> Result<()> {
+    use NodeState::{Active as A, Cordoned as C, Fenced as F};
+    use ReplicaRole::{Follower as Fl, Primary as Pr};
+    let mut c = SingleNode::start_with("pending-fence-epoch", |cfg| cfg.failover_grace_ms = 0)?;
+    let (ts, r, addr) = (now_ms(), replica_id, ([127, 0, 0, 1], 7000).into());
+    let au = |a| {
+        format!(
+            r#"{{"timestamp_ms":{ts},"actor":"o","actor_role":"console","action":"{a}","target":"","outcome":"ok","detail":""}}"#
+        )
+    };
+    let up = |n: u8, g, rl, s| {
+        let mut st = sample_agent_status(r(n), &format!("n-{n}"), addr, rl, s);
+        st.group_id = Some(g);
+        let mut rec = mk_agent_record(r(n), format!("n-{n}"), "r", 7000, rl, Some(st));
+        rec.node_state = s;
+        let record = Box::new(rec);
+        c.propose_ok(Cmd::UpsertAgent { record })
+    };
+    let rows = [
+        (101, 1, Some("cordoned"), F, false, true),
+        (102, 1, Some("draining"), F, true, true),
+        (104, 0, Some("draining"), F, false, false),
+        (105, 1, None, F, false, true),
+        (107, 1, Some("cordoned"), C, false, false),
+    ];
+    for (i, &(g, tgt, op, st, pre, _)) in rows.iter().enumerate() {
+        let (gid, b, rl) = (group_id(g), 40 + i as u8 * 3, [Pr, Fl, Fl]);
+        (0..3).try_for_each(|k| up(b + k, gid, rl[k as usize], A))?;
+        if pre {
+            let mut grp = mk_group(gid, r(b), [b, b + 1, b + 2].map(r).into());
+            grp.sub_quorum_fail_closed = true;
+            let record = Box::new(grp);
+            c.propose_ok(Cmd::UpsertReplicaGroup { record })?;
+        }
+        if let Some(s) = op {
+            let (a, t) = (au("node_state_set"), r(b + tgt as u8).to_hex());
+            c.propose_ok(de(&format!(r#"{{"cmd":"admin_audit_and_state","audit":{a},"agent_state_update":["{t}","{s}"]}}"#)))?;
+        }
+        if st == F {
+            up(b + tgt as u8, gid, rl[tgt], F)?;
+        }
+    }
+    let failed: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.1 != 0)
+        .map(|(i, _)| r(40 + i as u8 * 3))
+        .collect();
+    let fj = serde_json::to_string(&failed).unwrap();
+    c.propose_ok(de(&format!(r#"{{"cmd":"advance_cluster_epoch","failed_agents":{fj},"reason":"pf","now_ms":{ts},"audit":{}}}"#, au("cluster_epoch_advance"))))?;
+    c.restart()?;
+    let d = topology(&c.admin)?;
+    let ep = c.node().store().raft_meta().cluster_epoch;
+    let eps = agents_to_endpoints_with_groups(&d.agents, &d.replica_groups);
+    let prim = |id| {
+        eps.iter()
+            .any(|e| e.is_primary && e.replica_id == Some(r(id)))
+    };
+    let (gs, ags, uv) = (&d.replica_groups, &d.agents, &d.unavailable_replicas);
+    for (i, &(g, tgt, _, st, _, closed)) in rows.iter().enumerate() {
+        let (b, tr) = (40 + i as u8 * 3, r(40 + i as u8 * 3 + tgt as u8));
+        let grp = gs.iter().find(|x| x.group_id == group_id(g)).unwrap();
+        let ag = ags.iter().find(|a| a.replica_id == tr).unwrap();
+        let got = (grp.sub_quorum_fail_closed, grp.term.0, ag.node_state);
+        assert_eq!(got, (closed, if closed { 1 } else { ep }, st), "g={g}");
+        assert_eq!((uv.contains(&tr), uv.contains(&r(b))), (st == F, true));
+        assert!(!closed || (b..b + 3).all(|k| !prim(k)), "g={g}");
+    }
     c.shutdown()
 }
