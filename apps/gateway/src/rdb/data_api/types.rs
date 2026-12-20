@@ -10,6 +10,7 @@ pub use contracts::rdb::{
 };
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbRow, RdbValue};
 use serde_json::{Map as JsonMap, Value as JsonValue};
+use std::collections::HashSet;
 
 /// Convert an [`RdbValue`] into an official AWS `RDSDataService` [`AwsField`].
 pub fn field_from_rdb(val: &RdbValue) -> AwsField {
@@ -134,8 +135,33 @@ pub fn column_metadata_from_rdb(col: &RdbColumnMeta, schema: &str) -> ColumnMeta
     }
 }
 
+/// Reject duplicate exact column labels before JSON record serialization or byte-cap probing.
+pub(super) fn validate_json_labels(columns: &[RdbColumnMeta]) -> Result<(), DataApiError> {
+    if columns.len() <= 1 {
+        return Ok(());
+    }
+    let mut seen = HashSet::with_capacity(columns.len());
+    for col in columns {
+        if !seen.insert(col.name.as_str()) {
+            return Err(DataApiError::bad_request(format!(
+                "duplicate column label '{}' in JSON records",
+                col.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Format query rows as an AWS `formatRecordsAs: "JSON"` string (`[{"col": val}, ...]`).
 pub fn format_records_as_json(
+    columns: &[RdbColumnMeta],
+    rows: &[RdbRow],
+) -> Result<String, DataApiError> {
+    validate_json_labels(columns)?;
+    serialize_json_records(columns, rows)
+}
+
+pub(super) fn serialize_json_records(
     columns: &[RdbColumnMeta],
     rows: &[RdbRow],
 ) -> Result<String, DataApiError> {
