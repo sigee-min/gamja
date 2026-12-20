@@ -416,6 +416,45 @@ async fn wave18c_k4_rdb_drop_index_table_database_restart_failover_and_zero_resi
     // 5. Exercise DROP INDEX -> DROP TABLE -> DROP DATABASE across all 4 shards + Slab compact().
     for db in &shard_dbs {
         let sess = K4RdbCluster::session(db);
+        let db_id = cluster
+            .engine
+            .catalog()
+            .require_database("default", db)
+            .unwrap()
+            .db_id;
+        let idx_before = cluster.engine.catalog().list_indexes(db_id).unwrap();
+        for (sql, expected_sqlstate) in [
+            ("DROP INDEX IF EXISTS \"IDX_DOCS_TAG\"", None),
+            ("DROP INDEX \"IDX_DOCS_TAG\"", Some("42704")),
+            ("DROP INDEX IF EXISTS \"PUBLIC\".idx_docs_tag", None),
+            ("DROP INDEX \"PUBLIC\".idx_docs_tag", Some("42704")),
+        ] {
+            let res = cluster.engine.execute_statement(&sess, sql, &[]).await;
+            match expected_sqlstate {
+                Some(code) => assert_eq!(res.unwrap_err().sqlstate(), code, "{sql} on {db}"),
+                None => assert!(res.is_ok(), "{sql} on {db}: {res:?}"),
+            }
+            assert_eq!(
+                cluster.engine.catalog().list_indexes(db_id).unwrap(),
+                idx_before,
+                "mismatched quoted DROP INDEX must preserve catalog on {db}"
+            );
+        }
+        let kept = cluster
+            .engine
+            .execute_statement(&sess, "SELECT id FROM docs WHERE tag = 'keep'", &[])
+            .await
+            .unwrap();
+        assert_eq!(kept.rows[0].values, vec![RdbValue::Int8(1)]);
+        cluster
+            .engine
+            .execute_statement(&sess, "DROP INDEX IDX_DOCS_TAG_FOLD", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            cluster.engine.catalog().list_indexes(db_id).unwrap().len(),
+            1
+        );
         cluster
             .engine
             .execute_statement(&sess, "DROP INDEX idx_docs_tag", &[])

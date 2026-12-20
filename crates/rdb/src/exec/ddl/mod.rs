@@ -160,12 +160,14 @@ impl RdbEngine {
                 let db = require_db()?;
                 let s = schema.unwrap_or_else(|| session.schema.clone());
                 let all_indexes = self.catalog.list_indexes(db.db_id)?;
-                if let Some(ix) = all_indexes.iter().find(|ix| {
-                    ix.schema_name.eq_ignore_ascii_case(&s) && ix.name.eq_ignore_ascii_case(&name)
-                }) {
+                if let Some(ix) = all_indexes
+                    .iter()
+                    .find(|ix| ix.schema_name == s && ix.name == name)
+                {
                     self.ensure_index_not_last_unique_backing(db.db_id, ix, &all_indexes)?;
                     self.reclaim_index_storage(db, ix)?;
-                    self.catalog.delete_index(cluster, db.db_id, &s, &name)?;
+                    self.catalog
+                        .delete_index(cluster, db.db_id, &ix.schema_name, &ix.name)?;
                 } else if !if_exists {
                     return Err(RdbError::undefined_object(format!(
                         "index \"{name}\" does not exist"
