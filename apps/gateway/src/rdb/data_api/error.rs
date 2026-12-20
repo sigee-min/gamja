@@ -25,6 +25,13 @@ impl DataApiError {
         }
     }
 
+    pub fn unrepresentable_result(detail: impl Into<String>) -> Self {
+        Self::bad_request(format!(
+            "result value cannot be represented in Data API JSON: {}",
+            detail.into()
+        ))
+    }
+
     pub fn access_denied(msg: impl Into<String>) -> Self {
         Self {
             kind: DataApiErrorKind::AccessDeniedException,

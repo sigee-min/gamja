@@ -398,14 +398,16 @@ impl RdsDataApiApp {
         let update_results = batch
             .results
             .iter()
-            .map(|r| UpdateResult {
-                generated_fields: r
+            .map(|r| {
+                let generated_fields = r
                     .rows
                     .first()
                     .map(|row| row.values.iter().map(field_from_rdb).collect())
-                    .unwrap_or_default(),
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok(UpdateResult { generated_fields })
             })
-            .collect();
+            .collect::<Result<Vec<_>, DataApiError>>()?;
 
         to_json_vec(&BatchExecuteStatementResponse { update_results })
     }

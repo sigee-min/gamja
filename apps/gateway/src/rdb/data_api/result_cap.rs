@@ -213,7 +213,7 @@ fn build_execute_json(
             Some(
                 rows.iter()
                     .map(|row| row.values.iter().map(field_from_rdb).collect())
-                    .collect(),
+                    .collect::<Result<Vec<_>, _>>()?,
             )
         } else {
             None
@@ -223,6 +223,7 @@ fn build_execute_json(
     let generated_fields = if matches!(res.command_tag, RdbCommandTag::Insert(_)) {
         rows.first()
             .map(|r| r.values.iter().map(field_from_rdb).collect())
+            .transpose()?
     } else {
         None
     };
