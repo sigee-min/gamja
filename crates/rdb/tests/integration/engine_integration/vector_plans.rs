@@ -1130,6 +1130,289 @@ async fn spfresh_delete_merge_publishes_moved_survivor_records() {
     assert!(err.is_err() && !reg.is_loaded(key) && recs(&h) == before);
 }
 
+/// Rewrite a target-encoded test store to pre-#3635 legacy encoding via `encode_legacy_order_key`
+/// over decoded rows, structural branch/index keys, BOUND TOAST headers, receipts, and SPFresh.
+fn rekey_store_to_legacy(
+    st: &volume::Store,
+    cat: &rdb::maintenance::vector_key_rebuild::CatalogPin,
+    slab: &dyn contracts::slab::SlabPort,
+) {
+    use branch::keys::{OVERLAY_LIVE, branch_ohist_key, branch_overlay_key};
+    use contracts::{
+        branch_cow::branch_hist_key,
+        slab::{acquisition, release_intent::RDB_VECTOR_PREFIX},
+    };
+    use model::ChunkId;
+    use rdb::{
+        catalog::IndexMethod,
+        storage::{
+            keys::{
+                encode_legacy_order_key as enc_l, encode_target_order_key as enc_t,
+                index_entry_key, parse_row_key_table, table_row_key,
+            },
+            tuple::{RDB_TUPLE_MAGIC, decode_tuple},
+        },
+    };
+    use std::collections::BTreeMap;
+
+    let scan_all = |pfx: &[u8]| {
+        let (mut out, mut cur) = (Vec::new(), None::<Vec<u8>>);
+        loop {
+            let p = st.scan_prefix(pfx, cur.as_deref(), 128).unwrap();
+            out.extend(p.entries.iter().cloned());
+            match &p.next_cursor {
+                Some(n) => cur = Some(n.clone()),
+                None => return out,
+            }
+        }
+    };
+    let h64 = |b: &[u8]| u64::from_le_bytes(blake3::hash(b).as_bytes()[..8].try_into().unwrap());
+    let mut entries = Vec::new();
+    for (kind, pfx) in [
+        (0u8, b"\x83rdb/r".as_slice()),
+        (0, b"\x83rdb/i"),
+        (1, branch::keys::OVERLAY),
+        (2, branch::keys::HIST),
+        (3, branch::keys::OHIST),
+    ] {
+        for (k, v) in scan_all(pfx) {
+            entries.push((kind, k, v));
+        }
+    }
+    fn decode<'a>(
+        kind: u8,
+        k: &[u8],
+        v: &'a [u8],
+    ) -> (
+        Vec<u8>,
+        bool,
+        &'a [u8],
+        Option<contracts::branch::BranchId>,
+        Option<u64>,
+    ) {
+        use branch::keys::{
+            OverlayEntry as Oe, OverlayHistoryEntry as Oh, decode_branch_hist_key,
+            decode_branch_ohist_key, decode_branch_overlay_key, decode_overlay_history_value,
+            decode_overlay_value,
+        };
+        match kind {
+            0 => (k.to_vec(), true, v, None, None),
+            1 => {
+                let (bid, uk) = decode_branch_overlay_key(k).unwrap();
+                let (l, r) = match decode_overlay_value(v).unwrap() {
+                    Oe::Live(b) => (true, b),
+                    Oe::Tombstone => (false, &[][..]),
+                };
+                (uk.to_vec(), l, r, Some(bid), None)
+            }
+            2 => {
+                let (uk, wg) = decode_branch_hist_key(k).unwrap();
+                let (l, r) = match decode_overlay_history_value(v).unwrap() {
+                    Oh::Live(b) => (true, b),
+                    _ => (false, &[][..]),
+                };
+                (uk, l, r, None, Some(wg))
+            }
+            _ => {
+                let (bid, uk, wg) = decode_branch_ohist_key(k).unwrap();
+                let (l, r) = match decode_overlay_history_value(v).unwrap() {
+                    Oh::Live(b) => (true, b),
+                    _ => (false, &[][..]),
+                };
+                (uk, l, r, Some(bid), Some(wg))
+            }
+        }
+    }
+    let (mut row_map, mut idx_map, mut pk_map) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (kind, k, v) in &entries {
+        let (uk, live, raw, _, _) = decode(*kind, k, v);
+        if !live {
+            continue;
+        }
+        let Some((db, oid)) = parse_row_key_table(&uk) else {
+            continue;
+        };
+        let Some(tbl) = cat
+            .tables
+            .iter()
+            .find(|t| t.db_id == db && t.table_oid == oid)
+        else {
+            continue;
+        };
+        let pk_b = &uk[14..];
+        let tys: Vec<_> = tbl.columns.iter().map(|c| c.col_type.clone()).collect();
+        let vals = decode_tuple(raw, &tys, &[], slab).unwrap();
+        let old_pk = if tbl.primary_key_cols.is_empty() {
+            pk_b.to_vec()
+        } else {
+            let pkv: Vec<_> = tbl
+                .primary_key_cols
+                .iter()
+                .map(|&i| vals[i].clone())
+                .collect();
+            assert_eq!(enc_t(&pkv), pk_b);
+            enc_l(&pkv)
+        };
+        if old_pk != pk_b {
+            pk_map.insert((db, oid, pk_b.to_vec()), old_pk.clone());
+            row_map.insert(uk.clone(), table_row_key(db, oid, &old_pk));
+        }
+        for ix in cat
+            .indexes
+            .iter()
+            .filter(|i| i.db_id == db && i.table_oid == oid && i.method == IndexMethod::BTree)
+        {
+            let cols: Vec<_> = ix
+                .columns
+                .iter()
+                .map(|c| tbl.column_index(c).unwrap())
+                .collect();
+            if ix.unique && cols.iter().any(|&i| vals[i].is_null()) {
+                continue;
+            }
+            let iv: Vec<_> = cols.iter().map(|&i| vals[i].clone()).collect();
+            let t_ik = index_entry_key(
+                db,
+                oid,
+                ix.index_oid,
+                &enc_t(&iv),
+                (!ix.unique).then_some(pk_b),
+            );
+            let l_ik = index_entry_key(
+                db,
+                oid,
+                ix.index_oid,
+                &enc_l(&iv),
+                (!ix.unique).then_some(old_pk.as_slice()),
+            );
+            if t_ik != l_ik || old_pk != pk_b {
+                idx_map.insert(t_ik, (l_ik, pk_b.to_vec(), old_pk.clone()));
+            }
+        }
+    }
+    let (mut dels, mut puts, mut owners) = (Vec::new(), Vec::new(), BTreeMap::new());
+    for (kind, k, val) in entries {
+        let (uk, live, raw, bid, wg) = decode(kind, &k, &val);
+        let is_row = uk.starts_with(b"\x83rdb/r");
+        let Some((nuk, mut nv)) =
+            row_map
+                .get(&uk)
+                .map(|n| (n.clone(), raw.to_vec()))
+                .or_else(|| {
+                    let (n, tp, lp) = idx_map.get(&uk)?;
+                    let v = if !live || is_row || raw.is_empty() {
+                        raw.to_vec()
+                    } else {
+                        assert_eq!(raw, tp.as_slice());
+                        lp.clone()
+                    };
+                    Some((n.clone(), v))
+                })
+        else {
+            continue;
+        };
+        let (nk, oo, no) = match (&bid, wg) {
+            (None, None) => (nuk.clone(), uk.clone(), nuk),
+            (Some(b), None) => {
+                let nk = branch_overlay_key(b, &nuk).unwrap();
+                (nk.clone(), k.clone(), nk)
+            }
+            (None, Some(w)) => (branch_hist_key(&nuk, w).unwrap(), uk, nuk),
+            (Some(b), Some(w)) => (
+                branch_ohist_key(b, &nuk, w).unwrap(),
+                branch_overlay_key(b, &uk).unwrap(),
+                branch_overlay_key(b, &nuk).unwrap(),
+            ),
+        };
+        let out_v = if !live {
+            val
+        } else {
+            if is_row
+                && nv.len() >= 122
+                && &nv[..6] == RDB_TUPLE_MAGIC
+                && u16::from_be_bytes([nv[6], nv[7]]) == 2
+            {
+                assert_eq!(&nv[50..82], &ChunkId::from_bytes(&oo).0);
+                nv[50..82].copy_from_slice(&ChunkId::from_bytes(&no).0);
+                let sp = nv.len() - 32;
+                let dg = *blake3::hash(&nv[..sp]).as_bytes();
+                nv[sp..].copy_from_slice(&dg);
+            }
+            if is_row && wg.is_none() {
+                owners.insert(ChunkId::from_bytes(&oo).0, ChunkId::from_bytes(&no).0);
+            }
+            if kind > 0 {
+                nv.insert(0, OVERLAY_LIVE);
+            }
+            nv
+        };
+        dels.push(k);
+        puts.push((nk, out_v));
+    }
+    let pk_h: BTreeMap<_, _> = pk_map
+        .iter()
+        .map(|((d, o, t), l)| ((*d, *o, h64(t)), h64(l)))
+        .collect();
+    if !pk_h.is_empty() {
+        let pl = RDB_VECTOR_PREFIX.len();
+        for (k, val) in scan_all(RDB_VECTOR_PREFIX) {
+            let (db, io) = (
+                u32::from_be_bytes(k[pl..pl + 4].try_into().unwrap()),
+                u32::from_be_bytes(k[pl + 4..pl + 8].try_into().unwrap()),
+            );
+            let Some(oid) = cat
+                .indexes
+                .iter()
+                .find(|i| i.db_id == db && i.index_oid == io)
+                .map(|i| i.table_oid)
+            else {
+                continue;
+            };
+            match k.get(pl + 8).copied() {
+                Some(b'k') if val.len() >= 18 => {
+                    if let Some(opk) = pk_map.get(&(db, oid, val[18..].to_vec())) {
+                        let mut nv = val;
+                        nv[18..].copy_from_slice(opk);
+                        puts.push((k, nv));
+                    }
+                }
+                Some(b'p') => {
+                    let mut list = vector::spfresh::PostingList::decode(&val).unwrap();
+                    let mut rk = k.clone();
+                    rk[pl + 8] = b'v';
+                    list.restore_raw(st.get(&rk).unwrap().unwrap().to_vec())
+                        .unwrap();
+                    let mut ch = false;
+                    for ph in &mut list.slot_meta.pk_hashes {
+                        if let Some(&nh) = pk_h.get(&(db, oid, *ph)) {
+                            *ph = nh;
+                            ch = true;
+                        }
+                    }
+                    if ch {
+                        puts.push((k, list.encode().unwrap()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (k, val) in scan_all(acquisition::PREFIX) {
+        let mut rec = acquisition::Receipt::decode(&k, &val).unwrap();
+        if let Some(&no) = owners.get(&rec.0.owner.0) {
+            rec.0.owner = ChunkId(no);
+            dels.push(k);
+            puts.push((acquisition::key(rec.0), rec.encode().unwrap()));
+        }
+    }
+    let mut ops: Vec<_> = dels.iter().map(|k| volume::KvOp::Delete(k)).collect();
+    ops.extend(puts.iter().map(|(k, v)| volume::KvOp::Put(k, v)));
+    assert!(!ops.is_empty());
+    st.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+        .unwrap();
+}
+
 #[tokio::test]
 async fn offline_vector_key_rebuild_contract_and_durability() {
     use crate::support::{new_platform_client, open_store, row_values};
@@ -1143,8 +1426,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         storage::{
             branch_io::pin_time_travel_point,
             keys::{
-                encode_order_key, encode_target_order_key, index_entry_key, ordered_vector_f32,
-                table_row_key,
+                encode_legacy_order_key, encode_order_key, encode_target_order_key,
+                index_entry_key, ordered_vector_f32, table_row_key,
             },
         },
     };
@@ -1195,12 +1478,13 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         std::process::exit(99);
     }
 
-    // 1. Runtime writer unchanged; shared target leaf distinguishes -0.0 in vectors/arrays only.
-    assert_eq!(encode_order_key(&[v(-0.0)]), encode_order_key(&[v(0.0)]));
+    // 1. Runtime writer matches shared target leaf and distinguishes -0.0 in vectors/arrays only.
     let (neg_k, pos_k) = (
         encode_target_order_key(&[v(-0.0)]),
         encode_target_order_key(&[v(0.0)]),
     );
+    assert_eq!(encode_order_key(&[v(-0.0)]), neg_k);
+    assert_eq!(encode_legacy_order_key(&[v(-0.0)]), pos_k);
     assert!(neg_k < pos_k && ordered_vector_f32(-0.0) == 0x7fff_ffff_ffff_ffff);
     assert_eq!(ordered_vector_f32(0.0), 0x8000_0000_0000_0000);
     let nested = RdbValue::Array(vec![RdbValue::Array(vec![v(-0.0)])]);
@@ -1209,33 +1493,14 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             && !value_has_vector_neg_zero(&RdbValue::Float4(-0.0))
             && !value_has_vector_neg_zero(&RdbValue::Float8(-0.0))
     );
-    assert_ne!(
+    assert_eq!(
         encode_order_key(std::slice::from_ref(&nested)),
         encode_target_order_key(std::slice::from_ref(&nested))
     );
 
-    // 2. Separate legacy fixtures (-0.0 and +0.0) where old uniqueness blocks coexistence.
+    // 2. Rich legacy fixture + acknowledged write replay before backup (both-persist vz is in constraints.rs).
     let s = RdbSessionContext::default();
     let big = "z".repeat(4200);
-    for (sign, dup) in [("-0.0", "0.0"), ("0.0", "-0.0")] {
-        let h = RdbHarness::new();
-        h.exec_all(
-            &s,
-            &[
-                "CREATE TABLE vp (v vector(1) PRIMARY KEY, tag TEXT)",
-                &format!("INSERT INTO vp VALUES ('[{sign}]', 'seed')"),
-            ],
-        )
-        .await;
-        assert_eq!(
-            h.err(&s, &format!("INSERT INTO vp VALUES ('[{dup}]', 'opp')"))
-                .await
-                .sqlstate(),
-            "23505"
-        );
-    }
-
-    // 3. Rich legacy fixture + acknowledged write replay before backup.
     let h = RdbHarness::new();
     h.exec_all(
         &s,
@@ -1295,6 +1560,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     // Replay acknowledged writes by reopening legacy store before capture/backup.
     h.exec(&s, "INSERT INTO vf VALUES (2, 1.25)").await;
     let h = h.reopen();
+    let cat_pin = CatalogPin::capture(h.engine.catalog(), &s.cluster).unwrap();
+    rekey_store_to_legacy(&h.store, &cat_pin, h.slab.as_ref());
     assert!(
         h.store
             .get(&table_row_key(db, vp_oid, &neg_k))
@@ -1307,7 +1574,6 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     );
 
     let src_path = h._dir.path().join("rdb-test.img");
-    let cat_pin = CatalogPin::capture(h.engine.catalog(), &s.cluster).unwrap();
     let RdbHarness {
         _dir,
         store,
@@ -1427,6 +1693,7 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     let c_src = ch._dir.path().join("rdb-test.img");
     let c_cat = CatalogPin::capture(ch.engine.catalog(), &s.cluster).unwrap();
     let c_slab = Arc::clone(&ch.slab);
+    rekey_store_to_legacy(&ch.store, &c_cat, c_slab.as_ref());
     drop(ch.engine);
     drop(ch.store);
     let c_src_dst = crash_fixture.path().join("src.img");
@@ -1728,54 +1995,135 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             .code,
         ExitCode::VerificationFailed
     );
-    let dst_store = open_store(&dst_path, 32 << 20, false);
-
-    // Reopen under RdbEngine: verify acknowledged replay row, TOAST bits, branch delete, AS OF.
-    let plat = new_platform_client(&dst_store, &slab);
-    let eng = RdbEngine::open(
-        Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&dst_store))),
+    // Unrebuilt legacy store: verify_store blocks with MixedState; vu holds only -0.0 and NULL,
+    // so re-inserting -0.0 on a new id misses the legacy +0.0-encoded key and duplicates -0.0.
+    let unrebuilt_path = _dir.path().join("unrebuilt.img");
+    fs::copy(&src_path, &unrebuilt_path).unwrap();
+    assert_eq!(
+        verify_store(&unrebuilt_path, &independent_cat, slab.as_ref(), 1024)
+            .unwrap_err()
+            .code,
+        ExitCode::MixedState
+    );
+    let u_neg_path = _dir.path().join("unrebuilt_neg.img");
+    fs::copy(&src_path, &u_neg_path).unwrap();
+    let u_store = open_store(&u_neg_path, 32 << 20, false);
+    let u_eng = RdbEngine::open(
+        Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&u_store))),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
-        plat,
+        new_platform_client(&u_store, &slab),
         None,
         rdb::RdbConfig::default(),
     );
-    assert_eq!(
-        row_values(
-            eng.execute_statement(&s, "SELECT tag, note FROM vp", &[])
-                .await
-                .unwrap()
-        ),
-        vec![vec![t("neg_after"), t(&big)]]
-    );
-    assert_eq!(
-        row_values(
-            eng.execute_statement(&s, "SELECT id FROM vf ORDER BY id", &[])
-                .await
-                .unwrap()
-        ),
-        vec![vec![I4(1)], vec![I4(2)]]
-    );
+    let dup_res = u_eng
+        .execute_statement(&s, "INSERT INTO vu VALUES (3, '[-0.0]')", &[])
+        .await;
     assert!(
-        row_values(
-            eng.execute_statement(&b_s, "SELECT tag FROM vp", &[])
-                .await
-                .unwrap()
-        )
-        .is_empty()
+        dup_res.is_ok(),
+        "unexpected error on unrebuilt -0.0 re-insert: {dup_res:?}"
+    );
+    let dup_rows = row_values(
+        u_eng
+            .execute_statement(&s, "SELECT id, v FROM vu ORDER BY id", &[])
+            .await
+            .unwrap(),
     );
     assert_eq!(
-        row_values(
-            eng.execute_statement(
-                &s,
-                &format!("SELECT tag FROM vp AS OF SYSTEM TIME {snap_seq}"),
-                &[],
-            )
-            .await
-            .unwrap()
-        ),
-        vec![vec![t("neg")]]
+        dup_rows,
+        vec![
+            vec![I4(1), v(-0.0)],
+            vec![I4(2), RdbValue::Null],
+            vec![I4(3), v(-0.0)]
+        ]
     );
-    drop((eng, dst_store));
+    drop((u_eng, u_store));
+
+    // Reopen rebuilt store and an independently rebuilt backup copy under RdbEngine.
+    let restored_path = _dir.path().join("restored.img");
+    let r_cfg = RebuildConfig::new(
+        backup.clone(),
+        restored_path.clone(),
+        backup_inv.pin.clone(),
+    );
+    rebuild_store(&r_cfg, &independent_cat, slab.as_ref(), None).unwrap();
+    for (label, path) in [("rebuilt", &dst_path), ("restored", &restored_path)] {
+        let open_eng = |p: &std::path::Path| {
+            let st = open_store(p, 32 << 20, false);
+            let eng = RdbEngine::open(
+                Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&st))),
+                Arc::clone(&slab) as Arc<dyn SlabPort>,
+                new_platform_client(&st, &slab),
+                None,
+                rdb::RdbConfig::default(),
+            );
+            (st, eng)
+        };
+        let (st, eng) = open_eng(path);
+        let as_of = format!("SELECT tag FROM vp AS OF SYSTEM TIME {snap_seq}");
+        for (sess, sql, want) in [
+            (
+                &s,
+                "SELECT tag, note FROM vp",
+                vec![vec![t("neg_after"), t(&big)]],
+            ),
+            (
+                &s,
+                "SELECT id FROM vf ORDER BY id",
+                vec![vec![I4(1)], vec![I4(2)]],
+            ),
+            (&b_s, "SELECT tag FROM vp", vec![]),
+            (&s, as_of.as_str(), vec![vec![t("neg")]]),
+        ] {
+            assert_eq!(
+                row_values(eng.execute_statement(sess, sql, &[]).await.unwrap()),
+                want,
+                "{label}: {sql}"
+            );
+        }
+        for (sql, want_err) in [
+            ("INSERT INTO vu VALUES (3, '[0.0]')", None),
+            ("INSERT INTO vp VALUES ('[0.0]', 'pos', 'p')", None),
+            ("INSERT INTO fk_child VALUES (2, '[0.0]')", None),
+            (
+                "INSERT INTO vs VALUES ('[-0.0]', 'x') ON CONFLICT (v) DO UPDATE SET tag = 'upd2'",
+                None,
+            ),
+            ("INSERT INTO vs VALUES ('[0.0]', 'pos')", None),
+            ("INSERT INTO vu VALUES (4, '[-0.0]')", Some("23505")),
+            ("INSERT INTO vu VALUES (5, '[0.0]')", Some("23505")),
+            ("INSERT INTO fk_child VALUES (3, '[9.0]')", Some("23503")),
+            ("UPDATE vu SET v = '[1.5]' WHERE id = 3", None),
+            ("DELETE FROM vu WHERE id = 3", None),
+            ("INSERT INTO vu VALUES (3, '[0.0]')", None),
+        ] {
+            let res = eng.execute_statement(&s, sql, &[]).await;
+            match want_err {
+                None => {
+                    res.unwrap_or_else(|e| panic!("{label}: {sql}: {e:?}"));
+                }
+                Some(code) => assert_eq!(res.unwrap_err().sqlstate(), code, "{label}: {sql}"),
+            }
+        }
+        drop((eng, st));
+        let (st2, eng2) = open_eng(path);
+        for (sql, want) in [
+            (
+                "SELECT id, v FROM vu WHERE v IS NOT NULL ORDER BY id",
+                vec![vec![I4(1), v(-0.0)], vec![I4(3), v(0.0)]],
+            ),
+            (
+                "SELECT v, tag FROM vs ORDER BY v",
+                vec![vec![v(-0.0), t("upd2")], vec![v(0.0), t("pos")]],
+            ),
+        ] {
+            assert_eq!(
+                row_values(eng2.execute_statement(&s, sql, &[]).await.unwrap()),
+                want,
+                "{label}: {sql}"
+            );
+        }
+        drop((eng2, st2));
+    }
 
     // 10. Negative inventory matrix (mixed state, unknown prefix, ambiguous tombstone, orphan index, pending clone).
     let vc_oid = independent_cat
@@ -2077,6 +2425,7 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         .unwrap()
         .table_oid;
     let cat_pin = CatalogPin::capture(eng.catalog(), &s.cluster).unwrap();
+    rekey_store_to_legacy(&s0_store, &cat_pin, slab.as_ref());
     drop((eng, tbl, s0_dur, s0_store, _src0_pump, src0));
 
     let inv = inventory_image(

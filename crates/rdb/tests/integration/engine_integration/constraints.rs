@@ -1857,4 +1857,65 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
         RdbErrorCode::UndefinedTable,
     )
     .await;
+
+    // Signed-zero identity in vector unique/PK B-tree keys.
+    h.exec_all(
+        &s,
+        &[
+            "CREATE TABLE vz (id INT PRIMARY KEY, v vector(1) UNIQUE)",
+            "INSERT INTO vz VALUES (1, '[-0.0]'), (2, '[0.0]')",
+            "CREATE TABLE vp (v vector(1) PRIMARY KEY, tag TEXT)",
+            "INSERT INTO vp VALUES ('[-0.0]', 'neg'), ('[0.0]', 'pos')",
+            "CREATE TABLE vb (id INT PRIMARY KEY, v vector(1))",
+            "INSERT INTO vb VALUES (1, '[-0.0]'), (2, '[0.0]')",
+            "CREATE UNIQUE INDEX idx_vb_v ON vb (v)",
+            "CREATE TABLE vl (id INT PRIMARY KEY, v vector)",
+            "INSERT INTO vl VALUES (1, '[1,2,3]'), (2, '[2]')",
+        ],
+    )
+    .await;
+    for bad in [
+        "INSERT INTO vz VALUES (3, '[-0.0]')",
+        "INSERT INTO vz VALUES (4, '[0.0]')",
+        "INSERT INTO vp VALUES ('[-0.0]', 'dup')",
+        "INSERT INTO vp VALUES ('[0.0]', 'dup')",
+        "INSERT INTO vb VALUES (3, '[-0.0]')",
+        "INSERT INTO vb VALUES (4, '[0.0]')",
+    ] {
+        assert_eq!(h.err(&s, bad).await.sqlstate(), "23505", "{bad}");
+    }
+    h.exec_all(
+        &s,
+        &[
+            "UPDATE vz SET v = '[1.5]' WHERE id = 2",
+            "DELETE FROM vz WHERE id = 2",
+            "INSERT INTO vz VALUES (2, '[0.0]')",
+            "UPDATE vp SET tag = 'neg2' WHERE v = '[-0.0]'::vector",
+        ],
+    )
+    .await;
+    let (h, v) = (h.reopen(), |x: f32| RdbValue::Vector(vec![x]));
+    assert_eq!(
+        h.rows(&s, "SELECT id, v FROM vz ORDER BY id").await,
+        [[I4(1), v(-0.0)], [I4(2), v(0.0)]]
+    );
+    assert_eq!(
+        h.rows(&s, "SELECT tag, v FROM vp ORDER BY tag").await,
+        [[t("neg2"), v(-0.0)], [t("pos"), v(0.0)]]
+    );
+    assert_eq!(
+        h.rows(&s, "SELECT id FROM vl ORDER BY v LIMIT 1").await,
+        [[I4(1)]]
+    );
+    for (x, want) in [
+        (-0.0, 0x7fff_ffff_ffff_ffffu64),
+        (0.0, 0x8000_0000_0000_0000u64),
+        (1.5, contracts::table::ordered_f64(1.5)),
+        (-1.5, contracts::table::ordered_f64(-1.5)),
+    ] {
+        assert_eq!(
+            rdb::storage::keys::encode_order_key(&[v(x)]),
+            [&[0x09, 0, 0, 0, 1][..], &want.to_be_bytes()].concat()
+        );
+    }
 }

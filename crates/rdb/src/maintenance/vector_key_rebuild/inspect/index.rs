@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
-    storage::keys::{RDB_NS_PREFIX, encode_key_with_values, encode_target_key_with_values},
+    storage::keys::{RDB_NS_PREFIX, encode_legacy_key_with_values, encode_target_key_with_values},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -73,7 +73,7 @@ fn derive_row_index_entries(
         if ix.unique && col_indices.iter().any(|&i| r.values[i].is_null()) {
             continue;
         }
-        let legacy_key = encode_key_with_values(
+        let legacy_key = encode_legacy_key_with_values(
             b'i',
             r.root_db_id,
             r.table_oid,

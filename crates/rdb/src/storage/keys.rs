@@ -131,8 +131,8 @@ pub(crate) fn order_value_min_len(val: &RdbValue) -> usize {
     }
 }
 
-/// Legacy vector component encoder retained solely so the runtime writer stays unchanged
-/// until the gated writer cutover (#3635 / #3641).
+/// Legacy vector component encoder retained solely for offline source-key derivation
+/// in `vector_key_rebuild/inspect/{index,provenance}.rs`.
 #[inline]
 fn legacy_vector_f32(x: f32) -> u64 {
     ordered_f64(x as f64)
@@ -157,7 +157,7 @@ pub(crate) fn encode_order_key_into<'a>(
     out: &mut Vec<u8>,
     values: impl Iterator<Item = &'a RdbValue> + Clone,
 ) {
-    encode_order_key_into_with(out, values, legacy_vector_f32);
+    encode_order_key_into_with(out, values, ordered_vector_f32);
 }
 
 /// Append borrowed SQL values into `out` using the target signed-zero vector key encoding.
@@ -183,6 +183,27 @@ fn encode_order_key_into_with<'a>(
 /// `suffix = Some(&[])`), or full non-unique index entry (`b'i'`, `suffix = Some(pk_bytes)`)
 /// directly from borrowed values in a single allocation when values are exact-width.
 pub(crate) fn encode_key_with_values<'a>(
+    tag: u8,
+    root_db_id: u32,
+    table_oid: u32,
+    index_oid: Option<u32>,
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+    suffix: Option<&[u8]>,
+) -> Vec<u8> {
+    encode_key_with_values_using(
+        tag,
+        root_db_id,
+        table_oid,
+        index_oid,
+        values,
+        suffix,
+        ordered_vector_f32,
+    )
+}
+
+/// Offline source-key derivation only (`vector_key_rebuild/inspect`): same as
+/// [`encode_key_with_values`], using [`legacy_vector_f32`] for vector components.
+pub(crate) fn encode_legacy_key_with_values<'a>(
     tag: u8,
     root_db_id: u32,
     table_oid: u32,
@@ -258,6 +279,14 @@ pub fn encode_order_key(values: &[RdbValue]) -> Vec<u8> {
 pub fn encode_target_order_key(values: &[RdbValue]) -> Vec<u8> {
     let mut out = Vec::new();
     encode_target_order_key_into(&mut out, values.iter());
+    out
+}
+
+/// Offline source-key derivation only (`vector_key_rebuild/inspect`): encode a composite tuple
+/// of SQL values using [`legacy_vector_f32`] for vector components.
+pub fn encode_legacy_order_key(values: &[RdbValue]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_order_key_into_with(&mut out, values.iter(), legacy_vector_f32);
     out
 }
 
