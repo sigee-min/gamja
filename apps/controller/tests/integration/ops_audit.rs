@@ -701,6 +701,20 @@ fn storage_profiles_authority_inventory_and_rejections() -> Result<()> {
         ));
         hb.disks = disks;
         agent.heartbeat(&hb)?;
+        if name == "n4" {
+            let rev0 = ctrl.admin.cluster_snapshot()?.revision;
+            hb.disks[0].unavailable_bytes = 4096;
+            agent.heartbeat(&hb)?;
+            assert_eq!(ctrl.admin.cluster_snapshot()?.revision, rev0);
+            hb.disks[0].unavailable_bytes = cap;
+            agent.heartbeat(&hb)?;
+            let snap_full = ctrl.admin.cluster_snapshot()?;
+            assert!(snap_full.revision > rev0);
+            let persisted = snap_full.agents.iter().find(|a| a.node_id == "n4").unwrap();
+            assert_eq!(persisted.disks[0].unavailable_bytes, cap);
+            hb.disks[0].unavailable_bytes = 0;
+            agent.heartbeat(&hb)?;
+        }
     }
     let snap = ctrl.admin.cluster_snapshot()?;
     let n4 = snap.agents.iter().find(|a| a.node_id == "n4").unwrap();
