@@ -76,7 +76,7 @@ impl PendingInboundFkChecks {
 #[derive(Default)]
 pub(super) struct PendingSelfFkChecks {
     fks: Vec<BoundForeignKey>,
-    // Keyed by current row_key so ON CONFLICT DO UPDATE replaces superseded checks
+    // Keyed by final row_key so UPDATE / ON CONFLICT DO UPDATE replaces superseded checks
     // instead of validating values overwritten within the same statement.
     rows: BTreeMap<Vec<u8>, Vec<RdbValue>>,
 }
@@ -94,7 +94,9 @@ impl PendingSelfFkChecks {
 
     pub(super) fn replace_row(&mut self, old_key: &[u8], new_key: Vec<u8>, values: Vec<RdbValue>) {
         if self.is_enabled() {
-            self.rows.remove(old_key);
+            if new_key.as_slice() != old_key {
+                self.rows.remove(old_key);
+            }
             self.rows.insert(new_key, values);
         }
     }
@@ -393,7 +395,7 @@ impl RdbEngine {
         Ok(out)
     }
 
-    pub(super) fn split_insert_foreign_keys(
+    pub(super) fn split_statement_foreign_keys(
         &self,
         session: &StatementSession<'_>,
         dctx: &DmlTableCtx<'_>,
@@ -476,16 +478,6 @@ impl RdbEngine {
         Ok(())
     }
 
-    pub(super) fn validate_foreign_keys(
-        &self,
-        session: &StatementSession<'_>,
-        dctx: &DmlTableCtx<'_>,
-        values: &[RdbValue],
-    ) -> RdbResult<()> {
-        let fks = self.bind_table_foreign_keys(session, dctx)?;
-        self.validate_bound_fks(session, dctx, &fks, values)
-    }
-
     pub(super) fn validate_row_constraints(
         &self,
         session: &StatementSession<'_>,
@@ -494,7 +486,8 @@ impl RdbEngine {
         params: &[RdbValue],
     ) -> RdbResult<()> {
         self.validate_candidate_constraints(session, dctx, values, params)?;
-        self.validate_foreign_keys(session, dctx, values)
+        let fks = self.bind_table_foreign_keys(session, dctx)?;
+        self.validate_bound_fks(session, dctx, &fks, values)
     }
 
     pub(super) fn find_conflict_row(

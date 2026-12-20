@@ -202,6 +202,52 @@ async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
         ]
     );
 
+    // Self-referencing UPDATE validates outgoing refs against final surviving statement rows.
+    let q = "SELECT id, parent_id FROM tree ORDER BY id";
+    h.exec_all(&s, &[
+        "DELETE FROM tree",
+        "INSERT INTO tree (id, parent_id, u) VALUES (1, NULL, 1), (10, NULL, 10), (11, NULL, 11)",
+    ]).await;
+    let r = h
+        .exec(
+            &s,
+            "UPDATE tree SET id = 2, parent_id = 2 WHERE id = 1 RETURNING id, parent_id",
+        )
+        .await;
+    assert_eq!(r.rows[0].values, [I4(2), I4(2)]);
+    h.exec(
+        &s,
+        "UPDATE tree SET id = CASE WHEN id = 10 THEN 20 ELSE 30 END, parent_id = CASE WHEN id = 10 THEN 30 ELSE 20 END WHERE id IN (10, 11)",
+    )
+    .await;
+    let expected = [[I4(2), I4(2)], [I4(20), I4(30)], [I4(30), I4(20)]];
+    assert_eq!(h.rows(&s, q).await, expected);
+    for bad in [
+        "UPDATE tree SET id = CASE WHEN id = 20 THEN 21 ELSE 31 END, parent_id = CASE WHEN id = 20 THEN 31 ELSE 999 END WHERE id IN (20, 30)",
+        "UPDATE tree SET id = 40 WHERE id = 20",
+        "UPDATE tree SET id = 40, parent_id = 2 WHERE id = 2",
+    ] {
+        h.assert_err_state(&s, bad, RdbErrorCode::ForeignKeyViolation, "23503")
+            .await;
+    }
+    assert_eq!(h.rows(&s, q).await, expected);
+    let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&txs, "UPDATE tree SET id = 3, parent_id = 3 WHERE id = 2")
+        .await;
+    h.assert_err_state(
+        &txs,
+        "UPDATE tree SET id = CASE WHEN id = 20 THEN 22 ELSE 32 END, parent_id = CASE WHEN id = 20 THEN 32 ELSE 999 END WHERE id IN (20, 30)",
+        RdbErrorCode::ForeignKeyViolation,
+        "23503",
+    )
+    .await;
+    assert_eq!(
+        h.rows(&txs, q).await,
+        [[I4(3), I4(3)], [I4(20), I4(30)], [I4(30), I4(20)]]
+    );
+    h.engine.rollback_tx(&txs, tx_id).await.unwrap();
+    assert_eq!(h.rows(&s, q).await, expected);
+
     // 4. Same-transaction child-first deletion succeeds.
     let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
     h.exec(&txs, "DELETE FROM c WHERE id = 12").await;
