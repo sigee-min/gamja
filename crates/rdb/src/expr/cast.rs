@@ -215,6 +215,14 @@ pub fn to_f64(val: &RdbValue) -> RdbResult<f64> {
     }
 }
 
+/// Convert a numeric value to `f64` using the same checked range rules as explicit `FLOAT8` casts.
+pub(super) fn to_f64_checked(val: &RdbValue) -> RdbResult<f64> {
+    match cast_float(val, false, true)? {
+        RdbValue::Float8(v) => Ok(v),
+        _ => unreachable!(),
+    }
+}
+
 pub fn to_vector(val: &RdbValue) -> RdbResult<Vec<f32>> {
     let nonempty = |len: usize| {
         (len != 0)

@@ -822,6 +822,22 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
             vec![RdbValue::Float8(1.5)],
         ),
         (
+            "SELECT '5e-324'::numeric * 1::float8, 1::float8 * '5e-324'::numeric, '-0.0'::numeric * 1::float8, '1'::numeric * '-0.0'::float8, 'Infinity'::float8 + '1'::numeric, '-Infinity'::float8 * '2'::numeric, 'NaN'::float8 + '1'::numeric, '1'::numeric / 'Infinity'::float8, '1e400'::numeric * NULL::float8, NULL::float8 * '1e-400'::numeric, '1e400'::numeric > 1::float8",
+            vec![
+                RdbValue::Float8(5e-324),
+                RdbValue::Float8(5e-324),
+                RdbValue::Float8(-0.0),
+                RdbValue::Float8(-0.0),
+                RdbValue::Float8(f64::INFINITY),
+                RdbValue::Float8(f64::NEG_INFINITY),
+                RdbValue::Float8(f64::NAN),
+                RdbValue::Float8(0.0),
+                Null,
+                Null,
+                RdbValue::Bool(true),
+            ],
+        ),
+        (
             "SELECT 'Infinity'::float8 + 1::float8, '-Infinity'::float8 * 2::float8, 'NaN'::float8 + 1::float8, 1::float8 / 'Infinity'::float8",
             [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0]
                 .map(RdbValue::Float8)
@@ -872,6 +888,14 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
         ("SELECT '1e308'::float8 / '0.1'::float8", "22003"),
         ("SELECT '1e308'::float8 / 0::float8", "22012"),
         ("SELECT 1::float8 % 0::float8", "22012"),
+        ("SELECT '1e400'::numeric * 1::float8", "22003"),
+        ("SELECT 1::float8 * '1e400'::numeric", "22003"),
+        ("SELECT '1e-400'::numeric * 1::float8", "22003"),
+        ("SELECT 1::float8 * '1e-400'::numeric", "22003"),
+        ("SELECT 1::float8 / '1e-400'::numeric", "22003"),
+        ("SELECT '1e-400'::numeric / 1::float8", "22003"),
+        ("SELECT 1::float8 / '0'::numeric", "22012"),
+        ("SELECT 1::float8 % '0.0'::numeric", "22012"),
     ] {
         assert_eq!(h.err(&s, sql).await.sqlstate(), code, "{sql}");
     }
