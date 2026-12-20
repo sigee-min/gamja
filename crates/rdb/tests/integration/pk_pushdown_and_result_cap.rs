@@ -964,20 +964,37 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
     for (sql, want) in [
         (
             "SELECT g.*, 1 AS one FROM good_t AS g WHERE id = 999",
-            [("id", RdbColumnType::Int4), ("one", RdbColumnType::Text)],
+            &[("id", RdbColumnType::Int4), ("one", RdbColumnType::Int8)][..],
         ),
         (
             "SELECT g.id AS renamed, nextval('s') AS n FROM good_t AS g WHERE id = 999",
-            [("renamed", RdbColumnType::Int4), ("n", RdbColumnType::Text)],
+            &[("renamed", RdbColumnType::Int4), ("n", RdbColumnType::Text)][..],
+        ),
+        (
+            "SELECT length(NULL) FROM good_t WHERE id = 999",
+            &[("length", RdbColumnType::Int4)][..],
+        ),
+        (
+            "SELECT 1 + 2 FROM good_t WHERE id = 999",
+            &[("?column?", RdbColumnType::Int8)][..],
         ),
     ] {
         let res = run(&ro, sql, None).await.unwrap();
+        let desc = fix.engine.describe_statement(&ro, sql, &[]).await.unwrap();
         let got: Vec<_> = res
             .columns
             .iter()
             .map(|c| (c.name.as_str(), c.col_type.clone()))
             .collect();
-        assert!(res.rows.is_empty() && got == want, "{sql}: {got:?}");
+        let dgot: Vec<_> = desc
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.col_type.clone()))
+            .collect();
+        assert!(
+            res.rows.is_empty() && got == want && dgot == want,
+            "{sql}: {got:?} / {dgot:?}"
+        );
     }
 
     // #3302/#3315: EXPLAIN validates lexical WITH scopes and joined relations in order.

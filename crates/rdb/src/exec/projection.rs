@@ -1,4 +1,6 @@
-//! Row projection evaluation helpers shared across SQL `SELECT` and DML `RETURNING`.
+//! Row projection evaluation and metadata resolution shared across `SELECT`, `RETURNING`, and `Describe`.
+
+mod types;
 
 use crate::{
     catalog::TableMeta,
@@ -44,6 +46,15 @@ impl<'a> PlainProjection<'a> {
         input_columns: &[(Option<String>, String)],
         input_types: &[RdbColumnType],
     ) -> RdbResult<Self> {
+        Self::new_with_params(items, input_columns, input_types, &[])
+    }
+
+    pub(super) fn new_with_params(
+        items: &'a [SelectItem],
+        input_columns: &[(Option<String>, String)],
+        input_types: &[RdbColumnType],
+        param_oids: &[u32],
+    ) -> RdbResult<Self> {
         let mut columns = Vec::new();
         let mut values = Vec::new();
         let mut lookup = ColumnIndex::new(input_columns);
@@ -84,9 +95,14 @@ impl<'a> PlainProjection<'a> {
                         values.push(ProjectionValue::Input(idx));
                     } else {
                         bind_expr_columns(expr, &mut lookup)?;
-                        let (col_type, infer_type) = match expr {
-                            Expr::Cast { target, .. } => (target.clone(), false),
-                            _ => (RdbColumnType::Text, true),
+                        let (col_type, infer_type) = match types::resolve_expr_type(
+                            expr,
+                            input_types,
+                            &mut lookup,
+                            param_oids,
+                        ) {
+                            Some(ty) => (ty, false),
+                            None => (RdbColumnType::Text, true),
                         };
                         columns.push(RdbColumnMeta::simple(col_name, col_type, true));
                         values.push(ProjectionValue::Expr { expr, infer_type });

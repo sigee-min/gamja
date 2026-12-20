@@ -652,22 +652,20 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
 
     // 4c. Describe is metadata-only: no execution or outbox delivery (#3639).
     {
-        let dq = sqs
-            .create_queue(&CreateQueueReq {
-                queue_name: "pgwire-desc-q".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .queue_url;
+        let q = CreateQueueReq {
+            queue_name: "pgwire-desc-q".into(),
+            ..Default::default()
+        };
+        let dq = sqs.create_queue(&q).await.unwrap().queue_url;
         let dr = ReceiveMessageReq {
             queue_url: dq.clone(),
             ..rr.clone()
         };
+        type Xf = (Vec<u8>, Vec<Vec<(String, u32, i16)>>, Vec<Vec<u8>>, Vec<u8>);
         async fn xf<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             c: &mut PgTestClient<S>,
             fs: &[(u8, &[u8])],
-        ) -> (Vec<u8>, Vec<Vec<(String, u32, i16)>>, Vec<Vec<u8>>, Vec<u8>) {
+        ) -> Xf {
             for &(t, b) in fs {
                 c.write_frame(t, b).await;
             }
@@ -680,8 +678,13 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                     for _ in 0..i16::from_be_bytes([b[0], b[1]]) {
                         let n = b[p..].iter().position(|&x| x == 0).unwrap();
                         let s = String::from_utf8(b[p..p + n].to_vec()).unwrap();
-                        let o = u32::from_be_bytes(b[p + n + 7..p + n + 11].try_into().unwrap());
-                        let f = i16::from_be_bytes(b[p + n + 17..p + n + 19].try_into().unwrap());
+                        let o = u32::from_be_bytes([
+                            b[p + n + 7],
+                            b[p + n + 8],
+                            b[p + n + 9],
+                            b[p + n + 10],
+                        ]);
+                        let f = i16::from_be_bytes([b[p + n + 17], b[p + n + 18]]);
                         cs.push((s, o, f));
                         p += n + 19;
                     }
@@ -702,11 +705,8 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         let (t1, s1, _, _) = xf(&mut prod, &[(b'P', p), (b'D', s), (b'D', s)]).await;
         let (t2, s2, _, _) = xf(&mut prod, &[(b'B', dp), (b'D', d), (b'D', d)]).await;
         assert!(!t1.contains(&b'E') && !t2.contains(&b'E') && s1.len() == 2 && s2.len() == 2);
-        assert!(
-            s1.iter()
-                .chain(&s2)
-                .all(|c| c == &[("send_message".into(), 25, 0)])
-        );
+        let want_sm = &[("send_message".into(), 25, 0)];
+        assert!(s1.iter().chain(&s2).all(|c| c == want_sm));
         assert!(sqs.receive_message(&dr).await.unwrap().messages.is_empty());
         for (ex, cm, want) in [(false, true, 0), (true, true, 1), (true, false, 0)] {
             prod.query_ok("BEGIN").await;
@@ -729,20 +729,37 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             ("id", 23u32, 0i16),
             ("label", 25, 0),
         );
-        let p1 = &b"m\0SELECT id,label FROM items WHERE id=$1\0\0\x01\0\0\0\x17"[..];
+        let p1 = b"m\0SELECT id,label FROM items WHERE id=$1\0\0\x01\0\0\0\x17";
         let b1 = &b"m\0m\0\0\0\0\x01\0\0\0\x011\0\x02\0\x01\0\0"[..];
-        let c1 = "m\0/*c*/SELECT id FROM items WHERE id=1\0\0\0".as_bytes();
-        let c2 = "m\0--c\nSELECT 1\0\0\0".as_bytes();
-        let c3 = "m\0WITH c AS(SELECT id,label FROM items)SELECT id,label FROM c\0\0\0".as_bytes();
-        let c4 = "m\0SELECT id,label FROM items WHERE false\0\0\0".as_bytes();
-        for (ps, bs, w, nr) in [
-            (p1, b1, &[("id", 23, 1), lr][..], 1),
-            (c1, b0, &[ir], 1),
-            (c2, b0, &[("?column?", 20, 0)], 1),
-            (c3, b0, &[ir, lr], 2),
-            (c4, b0, &[ir, lr], 0),
-        ] {
-            let (ta, sa, _, pd) = xf(&mut prod, &[(b'P', ps), (b'D', b"Sm\0")]).await;
+        let agg = &[("count", 20, 0), ("min", 23, 0), ("avg", 701, 0)][..];
+        let (ret, cte) = (&[ir, ("length", 23, 0)][..], &[ir, lr][..]);
+        let sqls = [
+            ("/*c*/SELECT id FROM items WHERE id=1", &[ir][..], 1),
+            ("--c\nSELECT 1", &[("?column?", 20, 0)], 1),
+            (
+                "WITH c AS(SELECT id,label FROM items)SELECT id,label FROM c",
+                cte,
+                2,
+            ),
+            ("SELECT id,label FROM items WHERE false", cte, 0),
+            (
+                "SELECT count(*),min(id),avg(id) FROM items WHERE false",
+                agg,
+                1,
+            ),
+            (
+                "DELETE FROM items WHERE false RETURNING id,length(label)",
+                ret,
+                0,
+            ),
+        ];
+        let mut cases = vec![(p1.to_vec(), b1, vec![("id", 23, 1), lr], 1)];
+        cases.extend(
+            sqls.into_iter()
+                .map(|(q, w, n)| (format!("m\0{q}\0\0\0").into_bytes(), b0, w.to_vec(), n)),
+        );
+        for (ps, bs, w, nr) in cases {
+            let (ta, sa, _, pd) = xf(&mut prod, &[(b'P', &ps), (b'D', b"Sm\0")]).await;
             let (tb, sb, ds, _) = xf(
                 &mut prod,
                 &[(b'B', bs), (b'D', b"Pm\0"), (b'E', b"m\0\0\0\0\0")],
@@ -750,13 +767,8 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             .await;
             let sw: Vec<_> = w.iter().map(|&(n, o, _)| (n.into(), o, 0)).collect();
             let pw: Vec<_> = w.iter().map(|&(n, o, f)| (n.into(), o, f)).collect();
-            assert!(
-                !ta.contains(&b'E')
-                    && !tb.contains(&b'E')
-                    && sa == [sw]
-                    && sb == [pw]
-                    && ds.len() == nr
-            );
+            assert!(!ta.contains(&b'E') && !tb.contains(&b'E') && ds.len() == nr);
+            assert!(sa == [sw] && sb == [pw]);
             if ps == p1 {
                 assert_eq!(
                     (&pd[..], &ds[0][6..10]),
