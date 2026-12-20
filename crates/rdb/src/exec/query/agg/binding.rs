@@ -329,14 +329,6 @@ fn bind_group_expr<'a>(
     Ok(unbound)
 }
 
-struct Ci<'a>(&'a str);
-
-impl PartialEq for Ci<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(other.0)
-    }
-}
-
 #[derive(PartialEq)]
 enum ExprHead<'a> {
     Literal(&'a RdbValue),
@@ -349,7 +341,7 @@ enum ExprHead<'a> {
     Between(bool),
     Cast(&'a RdbColumnType),
     Case(bool, bool, usize),
-    Function(Option<Ci<'a>>, Ci<'a>, bool, bool, usize),
+    Function(Option<&'a str>, &'a str, bool, bool, usize),
     Array(usize),
     Row(usize),
 }
@@ -383,8 +375,8 @@ fn unpack<'a>(
             star,
             distinct,
         } => H::Function(
-            schema.as_deref().map(Ci),
-            Ci(name),
+            schema.as_deref(),
+            name.as_str(),
             *star,
             *distinct,
             args.len(),
