@@ -751,6 +751,75 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
         assert_eq!(h.rows(&s, sql).await, expected, "numeric: {sql}");
     }
 
+    // Exact NUMERIC arithmetic, SUM/AVG (both orders), mixed int/decimal, scale cancellation, division, DISTINCT/NULL, and bounds.
+    h.exec(&s, "CREATE TABLE np (grp TEXT, v NUMERIC)").await;
+    h.exec(&s, "INSERT INTO np VALUES ('a', '9007199254740993'), ('a', '-9007199254740992'), ('a', NULL), ('a', '-9007199254740992.00'), ('b', '-9007199254740992'), ('b', '9007199254740993'), ('b', NULL), ('c', '9007199254740993'), ('c', '-9007199254740992')").await;
+    let (q1, q3, q2) = (
+        "0.33333333333333333333",
+        "0.11111111111111111111",
+        "0.66666666666666666667",
+    );
+    let half = "0.50000000000000000000";
+    for (sql, want) in [
+        (
+            "SELECT '9007199254740993'::numeric - '9007199254740992'::numeric",
+            vec![n("1")],
+        ),
+        (
+            "SELECT 9007199254740993 - '9007199254740992'::numeric",
+            vec![n("1")],
+        ),
+        (
+            "SELECT '1.5'::numeric * 2, '10.5'::numeric % 3, '1.5'::numeric - '1.50'::numeric",
+            vec![n("3.0"), n("1.5"), n("0.00")],
+        ),
+        (
+            "SELECT '1e20'::numeric + '0.001'::numeric - '1e20'::numeric",
+            vec![n("0.001")],
+        ),
+        (
+            "SELECT '1'::numeric / '3'::numeric, ('1'::numeric / '3'::numeric) / '3'::numeric, '2'::numeric / '3'::numeric",
+            vec![n(q1), n(q3), n(q2)],
+        ),
+        (
+            "SELECT '1'::numeric + 0.5::float8",
+            vec![RdbValue::Float8(1.5)],
+        ),
+        (
+            "SELECT SUM(v), AVG(v) FROM np WHERE grp = 'b'",
+            vec![n("1"), n(half)],
+        ),
+        (
+            "SELECT SUM(v), AVG(v) FROM np WHERE grp = 'c'",
+            vec![n("1"), n(half)],
+        ),
+        (
+            "SELECT SUM(DISTINCT v), AVG(DISTINCT v) FROM np WHERE grp = 'a'",
+            vec![n("1"), n(half)],
+        ),
+        (
+            "SELECT SUM(v), AVG(v) FROM np WHERE grp = 'z'",
+            vec![Null, Null],
+        ),
+    ] {
+        let res = h.exec(&s, sql).await;
+        assert_eq!(res.rows[0].values, want, "{sql}");
+        for (c, v) in res.columns.iter().zip(&want) {
+            if !v.is_null() {
+                let ty = v.inferred_type();
+                assert_eq!((&c.col_type, c.type_oid), (&ty, ty.pg_type_oid()), "{sql}");
+            }
+        }
+    }
+    for (sql, code) in [
+        ("SELECT '1'::numeric / '0'::numeric", "22012"),
+        ("SELECT '1'::numeric % '0.0'::numeric", "22012"),
+        ("SELECT '1e1000000'::numeric + '1'::numeric", "22003"),
+        ("SELECT '1e-20000'::numeric + '0'::numeric", "22003"),
+    ] {
+        assert_eq!(h.err(&s, sql).await.sqlstate(), code, "{sql}");
+    }
+
     // Nested aggregates stay rejected with the existing UndefinedFunction diagnostic.
     let e = h.err(&s, "SELECT SUM(COUNT(*)) FROM orders").await;
     assert_eq!(e.code, RdbErrorCode::UndefinedFunction);

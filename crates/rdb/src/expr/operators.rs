@@ -1,6 +1,7 @@
 //! Pure SQL boolean-logic, comparison, arithmetic, unary, and vector distance operations.
 
 use super::cast::{compare_values, invalid_numeric, parse_decimal, to_f64, to_i64, to_vector};
+use super::decimal::{division_by_zero, eval_decimal_binary};
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue};
 use std::cmp::Ordering;
@@ -186,13 +187,13 @@ pub(super) fn eval_scalar_binary(
 }
 
 fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
-    let div_by_zero = || RdbError::new(RdbErrorCode::DivisionByZero, "division by zero");
     let is_int =
         |v: &RdbValue| matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_));
+    let is_num = |v: &RdbValue| matches!(v, RdbValue::Numeric(_));
     if is_int(lv) && is_int(rv) {
         let (a, b) = (to_i64(lv)?, to_i64(rv)?);
         if b == 0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-            return Err(div_by_zero());
+            return Err(division_by_zero());
         }
         let res = match op {
             BinaryOp::Add => a.checked_add(b).ok_or_else(integer_overflow)?,
@@ -205,9 +206,12 @@ fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbV
         };
         return Ok(RdbValue::Int8(res));
     }
+    if (is_num(lv) || is_num(rv)) && (is_num(lv) || is_int(lv)) && (is_num(rv) || is_int(rv)) {
+        return eval_decimal_binary(op, lv, rv);
+    }
     let (a, b) = (to_f64(lv)?, to_f64(rv)?);
     if b == 0.0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-        return Err(div_by_zero());
+        return Err(division_by_zero());
     }
     Ok(RdbValue::Float8(match op {
         BinaryOp::Add => a + b,

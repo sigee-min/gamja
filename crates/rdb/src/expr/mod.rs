@@ -4,6 +4,7 @@
 
 mod binding;
 pub mod cast;
+pub(crate) mod decimal;
 mod immutable;
 pub mod jsonb;
 mod operators;
