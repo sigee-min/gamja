@@ -2,7 +2,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::common::*;
-use contracts::rdb::{RdbSessionContext as RdbSess, *};
+use contracts::rdb::{
+    RdbBatchExecuteResp as Rb, RdbBeginTxResp as Bt, RdbCopyOutResp as Co, RdbFuture as Rf,
+    RdbIsolationLevel as Il, RdbQueryResult as Qr, RdbResultCap as Rc, RdbRoleAuthInfo as Ra,
+    RdbSessionContext as Rs, RdbValue as Rv, *,
+};
 use gamja_gateway::rdb::{
     auth::RdsIamVerifier,
     pgwire::{
@@ -249,121 +253,93 @@ async fn stalled_post_auth_upload_times_out_releases_budget_while_idle_session_s
 }
 
 struct CopySyntaxStub(StubRdbPort);
-
+macro_rules! unimpl_rdb {
+    ($($f:ident($($a:ty),*) -> $r:ty;)*) => {
+        $(fn $f<'a>(&'a self, _: &'a Rs, $(_: $a),*) -> Rf<'a, $r> { unreachable!() })*
+    };
+}
 impl RdbPort for CopySyntaxStub {
     fn execute_statement_capped<'a>(
         &'a self,
-        s: &'a RdbSess,
-        sql: &'a str,
-        p: &'a [RdbValue],
-        cap: Option<RdbResultCap>,
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        if sql.starts_with("COPY") {
+        s: &'a Rs,
+        q: &'a str,
+        p: &'a [Rv],
+        c: Option<Rc>,
+    ) -> Rf<'a, Qr> {
+        if q.starts_with("COPY") {
             return Box::pin(async { Err(RdbError::syntax("COPY column list cannot be empty")) });
         }
-        self.0.execute_statement_capped(s, sql, p, cap)
+        self.0.execute_statement_capped(s, q, p, c)
     }
-    fn batch_execute<'a>(
-        &'a self,
-        _: &'a RdbSess,
-        _: &'a str,
-        _: &'a [Vec<RdbValue>],
-    ) -> RdbFuture<'a, RdbBatchExecuteResp> {
-        unreachable!()
+    unimpl_rdb!(batch_execute(&'a str, &'a [Vec<Rv>]) -> Rb; begin_tx(Il, bool) -> Bt;);
+    unimpl_rdb!(commit_tx(RdbTxId) -> (); rollback_tx(RdbTxId) -> (););
+    fn copy_in<'a>(&'a self, s: &'a Rs, q: &'a str, d: &'a [u8]) -> Rf<'a, Qr> {
+        self.0.copy_in(s, q, d)
     }
-    fn begin_tx<'a>(
-        &'a self,
-        _: &'a RdbSess,
-        _: RdbIsolationLevel,
-        _: bool,
-    ) -> RdbFuture<'a, RdbBeginTxResp> {
-        unreachable!()
-    }
-    fn commit_tx<'a>(&'a self, _: &'a RdbSess, _: RdbTxId) -> RdbFuture<'a, ()> {
-        unreachable!()
-    }
-    fn rollback_tx<'a>(&'a self, _: &'a RdbSess, _: RdbTxId) -> RdbFuture<'a, ()> {
-        unreachable!()
-    }
-    fn copy_in<'a>(
-        &'a self,
-        s: &'a RdbSess,
-        sql: &'a str,
-        d: &'a [u8],
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        self.0.copy_in(s, sql, d)
-    }
-    fn copy_out<'a>(&'a self, _: &'a RdbSess, _: &'a str) -> RdbFuture<'a, RdbCopyOutResp> {
+    fn copy_out<'a>(&'a self, _: &'a Rs, _: &'a str) -> Rf<'a, Co> {
         Box::pin(async {
-            Ok(RdbCopyOutResp {
+            Ok(Co {
                 payload: vec![],
                 rows_exported: 0,
             })
         })
     }
-    fn get_role_auth_info<'a>(&'a self, c: &'a str, r: &'a str) -> RdbFuture<'a, RdbRoleAuthInfo> {
+    fn get_role_auth_info<'a>(&'a self, c: &'a str, r: &'a str) -> Rf<'a, Ra> {
         self.0.get_role_auth_info(c, r)
     }
 }
 
 #[tokio::test]
-async fn empty_copy_column_list_rejects_42601_before_transfer_and_valid_lists_proceed() {
-    let b = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
+async fn empty_copy_column_list_rejects_42601_and_valid_lists_proceed() {
     let ctx = make_ctx(
         Arc::new(CopySyntaxStub(StubRdbPort::new("pw"))),
         DEFAULT_MAX_PG_FRAME_BYTES,
         DEFAULT_PG_FRAME_READ_TIMEOUT,
-        b,
+        Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES)),
     );
-    let (mut c, handle) = start_authenticated_session(ctx).await;
+    let (mut c, h) = start_authenticated_session(ctx).await;
+    let list = [" ()", " (/* /* n */ */ -- x\n)", "", " (\"a\", \"b\")"];
     for ext in [false, true] {
-        for (sql, want) in [
-            ("COPY items () FROM STDIN", None),
-            ("COPY items (/* c */) FROM STDIN", None),
-            ("COPY items () TO STDOUT", None),
-            ("COPY items (/* /* n */ */ -- x\n) TO STDOUT", None),
-            ("COPY items FROM STDIN", Some(b'G')),
-            ("COPY items (\"a\", \"b\") FROM STDIN", Some(b'G')),
-            ("COPY items TO STDOUT", Some(b'H')),
-            ("COPY items (\"a\") TO STDOUT", Some(b'H')),
-        ] {
-            if ext {
-                let p = [b"\0", sql.as_bytes(), b"\0\0\0"].concat();
-                for (t, b) in [(b'P', &p[..]), (b'B', &[0; 8]), (b'E', &[0; 5])] {
-                    write_frontend_frame(&mut c, t, b).await;
-                }
-                if want != Some(b'G') {
-                    write_frontend_frame(&mut c, b'S', &[]).await;
-                }
-            } else {
-                write_frontend_frame(&mut c, b'Q', &[sql.as_bytes(), b"\0"].concat()).await;
-            }
-            let (mut copy, mut cmd, mut err) = (None, false, None);
-            loop {
-                let (tag, body) = timeout(Duration::from_secs(2), read_backend_frame(&mut c))
-                    .await
-                    .unwrap();
-                match tag {
-                    b'G' => {
-                        copy = Some(b'G');
-                        write_frontend_frame(&mut c, b'c', &[]).await;
-                        if ext {
-                            write_frontend_frame(&mut c, b'S', &[]).await;
-                        }
+        for (i, cols) in list.into_iter().enumerate() {
+            for (dir, tag) in [("FROM STDIN", b'G'), ("TO STDOUT", b'H')] {
+                let exp_tag = (i >= 2).then_some(tag);
+                let sql = format!("COPY items{cols} {dir}");
+                if ext {
+                    let p = [b"\0", sql.as_bytes(), b"\0\0\0"].concat();
+                    for (t, b) in [(b'P', &p[..]), (b'B', &[0; 8]), (b'E', &[0; 5])] {
+                        write_frontend_frame(&mut c, t, b).await;
                     }
-                    b'H' => copy = Some(b'H'),
-                    b'C' => cmd = true,
-                    b'E' => err = extract_sqlstate(&body),
-                    b'Z' => break,
-                    _ => {}
+                    if exp_tag != Some(b'G') {
+                        write_frontend_frame(&mut c, b'S', &[]).await;
+                    }
+                } else {
+                    write_frontend_frame(&mut c, b'Q', &[sql.as_bytes(), b"\0"].concat()).await;
                 }
+                let (mut copy, mut cmd, mut err) = (None, false, None);
+                loop {
+                    let (t, d) = read_backend_frame(&mut c).await;
+                    match t {
+                        b'G' => {
+                            copy.get_or_insert(t);
+                            write_frontend_frame(&mut c, b'c', &[]).await;
+                            if ext {
+                                write_frontend_frame(&mut c, b'S', &[]).await;
+                            }
+                        }
+                        b'H' | b'd' => _ = copy.get_or_insert(t),
+                        b'C' => cmd = true,
+                        b'E' => err = extract_sqlstate(&d),
+                        b'Z' => break,
+                        _ => {}
+                    }
+                }
+                let exp = exp_tag.map_or((None, false, Some("42601")), |t| (Some(t), true, None));
+                assert_eq!((copy, cmd, err.as_deref()), exp, "ext={ext} {sql:?}");
             }
-            let exp = want.map_or((None, false, Some("42601")), |t| (Some(t), true, None));
-            assert_eq!((copy, cmd, err.as_deref()), exp, "ext={ext} {sql:?}");
         }
         write_frontend_frame(&mut c, b'Q', b"SELECT 1\0").await;
         assert!(drain_until(&mut c, b'Z').await, "ext={ext} recovery");
     }
     write_frontend_frame(&mut c, b'X', &[]).await;
-    handle.await.unwrap();
+    h.await.unwrap();
 }
