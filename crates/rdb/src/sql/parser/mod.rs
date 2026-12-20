@@ -180,21 +180,19 @@ impl Parser<'_> {
             "bytea" => RdbColumnType::Bytea,
             "json" | "jsonb" => RdbColumnType::Jsonb,
             "uuid" => RdbColumnType::Uuid,
-            "timestamp" => {
+            "timestamp" | "timestamptz" => {
                 self.parse_optional_type_modifiers("timestamp precision", 0, 6, false)?;
-                if self.consume_kw("WITH") {
+                let with_tz = name == "timestamptz" || self.consume_kw("WITH");
+                if (name == "timestamp" && with_tz) || (!with_tz && self.consume_kw("WITHOUT")) {
                     self.expect_kw("TIME")?;
                     self.expect_kw("ZONE")?;
+                }
+                if with_tz {
                     RdbColumnType::Timestamptz
-                } else if self.consume_kw("WITHOUT") {
-                    self.expect_kw("TIME")?;
-                    self.expect_kw("ZONE")?;
-                    RdbColumnType::Timestamp
                 } else {
                     RdbColumnType::Timestamp
                 }
             }
-            "timestamptz" => RdbColumnType::Timestamptz,
             "vector" => {
                 let dim = if self.consume_if(&Token::LParen) {
                     let d = match self.advance() {
@@ -451,6 +449,7 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ast::{Expr, SelectItem};
     use super::{Statement, parse_sql};
     use contracts::rdb::{RdbColumnType, RdbErrorCode};
 
@@ -557,6 +556,14 @@ mod tests {
             "SELECT 'x'::NUMERIC(10,)",
             "SELECT 'x'::TIMESTAMP WITH TIME",
             "SELECT 'x'::TIMESTAMP WITHOUT ZONE",
+            "SELECT CAST(NULL AS TIMESTAMPTZ())",
+            "SELECT 'x'::TIMESTAMPTZ(bogus)",
+            "CREATE TABLE t (a TIMESTAMPTZ(3, 0))",
+            "CREATE TABLE t (a TIMESTAMPTZ(-1))",
+            "SELECT CAST(NULL AS TIMESTAMPTZ(7))",
+            "SELECT CAST(NULL AS TIMESTAMPTZ(3) WITH TIME ZONE)",
+            "CREATE TABLE t (a TIMESTAMPTZ WITH TIME ZONE)",
+            "SELECT NULL::TIMESTAMPTZ WITHOUT TIME ZONE",
         ] {
             assert_eq!(parse_sql(sql).unwrap_err().sqlstate(), "42601", "{sql}");
         }
@@ -569,5 +576,34 @@ mod tests {
                     &RdbColumnType::Vector(Some(3)),
                 ])
         ));
+        let tz = RdbColumnType::Timestamptz;
+        let tza = RdbColumnType::Array(Box::new(tz.clone()));
+        for p in ["", "(0)", "(3)", "(6)"] {
+            for (ty, exp) in [
+                (format!("TIMESTAMPTZ{p}"), &tz),
+                (format!("TIMESTAMPTZ{p}[]"), &tza),
+                (format!("TIMESTAMP{p} WITH TIME ZONE"), &tz),
+                (format!("TIMESTAMP{p} WITH TIME ZONE[]"), &tza),
+            ] {
+                for sql in [
+                    format!("CREATE TABLE t (a {ty})"),
+                    format!("SELECT CAST(NULL AS {ty})"),
+                    format!("SELECT NULL::{ty}"),
+                ] {
+                    let got = match parse_sql(&sql).unwrap() {
+                        Statement::CreateTable { columns, .. } => columns[0].col_type.clone(),
+                        Statement::Select(s) => match &s.projection[0] {
+                            SelectItem::Expr {
+                                expr: Expr::Cast { target, .. },
+                                ..
+                            } => target.clone(),
+                            other => panic!("{sql}: {other:?}"),
+                        },
+                        other => panic!("{sql}: {other:?}"),
+                    };
+                    assert_eq!(&got, exp, "{sql}");
+                }
+            }
+        }
     }
 }
