@@ -5,8 +5,9 @@ use crate::{
     mvcc::RowLockMode,
     sql::{
         ast::{
-            CopyFormat, CteDef, DeleteStmt, InsertStmt, JoinClause, JoinKind, OnConflictAction,
-            OnConflictClause, OrderByItem, SelectItem, SelectStmt, Statement, TableRef, UpdateStmt,
+            CopyFormat, CteDef, DeleteStmt, Expr, InsertStmt, JoinClause, JoinKind,
+            OnConflictAction, OnConflictClause, OrderByItem, SelectItem, SelectStmt, Statement,
+            TableRef, UpdateStmt,
         },
         token::Token,
     },
@@ -63,18 +64,7 @@ impl Parser<'_> {
                         "ON CONFLICT DO UPDATE requires a conflict target",
                     ));
                 }
-                self.expect_kw("SET")?;
-                let mut assignments = Vec::new();
-                loop {
-                    let col = self.expect_ident()?;
-                    self.expect(&Token::Eq)?;
-                    let val = self.parse_expr()?;
-                    assignments.push((col, val));
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
-                }
-                OnConflictAction::DoUpdate(assignments)
+                OnConflictAction::DoUpdate(self.parse_set_assignments()?)
             } else {
                 return Err(RdbError::syntax("expected NOTHING or UPDATE after DO"));
             };
@@ -85,11 +75,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        let returning = if self.consume_kw("RETURNING") {
-            self.parse_select_items()?
-        } else {
-            Vec::new()
-        };
+        let returning = self.parse_optional_returning()?;
         Ok(InsertStmt {
             schema,
             table,
@@ -103,27 +89,9 @@ impl Parser<'_> {
     pub(super) fn parse_update(&mut self) -> RdbResult<UpdateStmt> {
         let (schema, table) = self.parse_qualified_name()?;
         let alias = self.parse_optional_table_alias(&["SET"])?;
-        self.expect_kw("SET")?;
-        let mut assignments = Vec::new();
-        loop {
-            let col = self.expect_ident()?;
-            self.expect(&Token::Eq)?;
-            let expr = self.parse_expr()?;
-            assignments.push((col, expr));
-            if !self.consume_if(&Token::Comma) {
-                break;
-            }
-        }
-        let selection = if self.consume_kw("WHERE") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-        let returning = if self.consume_kw("RETURNING") {
-            self.parse_select_items()?
-        } else {
-            Vec::new()
-        };
+        let assignments = self.parse_set_assignments()?;
+        let selection = self.parse_optional_where()?;
+        let returning = self.parse_optional_returning()?;
         Ok(UpdateStmt {
             schema,
             table,
@@ -138,16 +106,8 @@ impl Parser<'_> {
         self.expect_kw("FROM")?;
         let (schema, table) = self.parse_qualified_name()?;
         let alias = self.parse_optional_table_alias(&["WHERE", "RETURNING"])?;
-        let selection = if self.consume_kw("WHERE") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-        let returning = if self.consume_kw("RETURNING") {
-            self.parse_select_items()?
-        } else {
-            Vec::new()
-        };
+        let selection = self.parse_optional_where()?;
+        let returning = self.parse_optional_returning()?;
         Ok(DeleteStmt {
             schema,
             table,
@@ -220,11 +180,7 @@ impl Parser<'_> {
             }
         }
 
-        let selection = if self.consume_kw("WHERE") {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
+        let selection = self.parse_optional_where()?;
 
         let mut group_by = Vec::new();
         if self.consume_kw("GROUP") {
@@ -443,6 +399,36 @@ impl Parser<'_> {
             delimiter,
             header,
         })
+    }
+
+    fn parse_set_assignments(&mut self) -> RdbResult<Vec<(String, Expr)>> {
+        self.expect_kw("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            self.expect(&Token::Eq)?;
+            assignments.push((col, self.parse_expr()?));
+            if !self.consume_if(&Token::Comma) {
+                break;
+            }
+        }
+        Ok(assignments)
+    }
+
+    fn parse_optional_where(&mut self) -> RdbResult<Option<Expr>> {
+        if self.consume_kw("WHERE") {
+            Ok(Some(self.parse_expr()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn parse_optional_returning(&mut self) -> RdbResult<Vec<SelectItem>> {
+        if self.consume_kw("RETURNING") {
+            self.parse_select_items()
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     fn parse_select_items(&mut self) -> RdbResult<Vec<SelectItem>> {
