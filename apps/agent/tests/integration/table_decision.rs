@@ -59,6 +59,7 @@ fn publish(pool: &AgentPool, nodes: &[(u8, &AgentNode)], revision: u64, term: u6
             tier_role: None,
             labels: Default::default(),
             primary_affinity: None,
+            disks: Vec::new(),
         })
         .collect();
     let groups: Vec<_> = nodes

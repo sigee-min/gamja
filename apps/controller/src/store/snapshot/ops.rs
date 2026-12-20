@@ -2,7 +2,7 @@ use super::{PersistentMap, delta_helpers::apply_arc_map_delta};
 use crate::store::{HookRegistration, HookTarget, MAX_OUTBOX_EVENTS};
 use contracts::{
     events::{HookDlqEntry, HookEventSummary, OutboxEventRecord},
-    ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{BucketProfileBinding, IlmPolicy, SnapshotSchedule, StorageProfile, TenantQuota},
 };
 use std::sync::Arc;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
@@ -30,6 +30,9 @@ pub(in crate::store) struct OpsSnapshot {
     pub(in crate::store) dlq_bytes: usize,
     pub(in crate::store) quotas: PersistentMap<Arc<str>, Arc<TenantQuota>>,
     pub(in crate::store) ilm_policies: PersistentMap<Arc<str>, Arc<IlmPolicy>>,
+    pub(in crate::store) storage_profiles: PersistentMap<Arc<str>, Arc<StorageProfile>>,
+    pub(in crate::store) bucket_profile_bindings:
+        PersistentMap<Arc<str>, Arc<BucketProfileBinding>>,
     pub(in crate::store) snapshot_schedules: PersistentMap<Arc<str>, Arc<SnapshotSchedule>>,
     pub(in crate::store) scrub_iops_limits: PersistentMap<Arc<str>, Arc<ScrubIopsLimitRecord>>,
     pub(in crate::store) rebalance_throttles: PersistentMap<Arc<str>, Arc<RebalanceThrottleRecord>>,
@@ -47,6 +50,9 @@ pub(in crate::store) struct OpsSnapshotDelta {
     pub(in crate::store) dlq_bytes: Option<usize>,
     pub(in crate::store) upsert_quotas: Vec<TenantQuota>,
     pub(in crate::store) upsert_ilm_policies: Vec<IlmPolicy>,
+    pub(in crate::store) upsert_storage_profiles: Vec<StorageProfile>,
+    pub(in crate::store) delete_storage_profiles: Vec<String>,
+    pub(in crate::store) upsert_bucket_bindings: Vec<BucketProfileBinding>,
     pub(in crate::store) upsert_snapshot_schedules: Vec<SnapshotSchedule>,
     pub(in crate::store) upsert_scrub_iops: Vec<ScrubIopsLimitRecord>,
     pub(in crate::store) upsert_rebalance_throttles: Vec<RebalanceThrottleRecord>,
@@ -63,6 +69,12 @@ impl OpsSnapshotDelta {
         self.dlq_changes.extend(other.dlq_changes);
         self.upsert_quotas.extend(other.upsert_quotas);
         self.upsert_ilm_policies.extend(other.upsert_ilm_policies);
+        self.upsert_storage_profiles
+            .extend(other.upsert_storage_profiles);
+        self.delete_storage_profiles
+            .extend(other.delete_storage_profiles);
+        self.upsert_bucket_bindings
+            .extend(other.upsert_bucket_bindings);
         self.upsert_snapshot_schedules
             .extend(other.upsert_snapshot_schedules);
         self.upsert_scrub_iops.extend(other.upsert_scrub_iops);
@@ -132,6 +144,18 @@ impl OpsSnapshot {
             delta.upsert_ilm_policies,
             Vec::new(),
             |p| p.policy_id.as_str(),
+        );
+        apply_arc_map_delta(
+            &mut self.storage_profiles,
+            delta.upsert_storage_profiles,
+            delta.delete_storage_profiles,
+            |p| p.profile_id.as_str(),
+        );
+        apply_arc_map_delta(
+            &mut self.bucket_profile_bindings,
+            delta.upsert_bucket_bindings,
+            Vec::new(),
+            |b| b.bucket_incarnation.as_str(),
         );
         apply_arc_map_delta(
             &mut self.snapshot_schedules,

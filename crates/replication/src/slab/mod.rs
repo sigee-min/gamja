@@ -25,6 +25,7 @@ mod dir;
 pub mod format;
 mod healer_ops;
 pub mod packer;
+pub mod profile_write;
 pub mod reader;
 mod reader_repair;
 pub mod slicer;
@@ -51,12 +52,15 @@ pub use format::{
 };
 pub use healer_ops::{ProbedStripe, ReconstructedStripe, ShardProbeState};
 pub use packer::{PackedStripe, StagedChunk, StripePacker};
+pub use profile_write::{
+    ProfileWriteReceipt, ProfileWriteScope, active_profile_write_scope, with_profile_write_scope,
+};
 pub use reader::{ReadOpts, ReadStats, Reader};
 pub use slicer::{ALIGNED_FRAME_4K, ALIGNED_FRAME_16K, ALIGNED_FRAME_64K, slice_aligned_frames};
 pub use store::{SlabConfig, SlabFabric, SlabStats};
 pub use topology::{
-    PlacementPlan, parse_manual_erasure_profile, plan_placement, plan_placement_with_policy,
-    select_profile,
+    PlacementPlan, parse_manual_erasure_profile, plan_placement,
+    plan_placement_for_storage_profile, plan_placement_with_policy, select_profile,
 };
 pub use transport::{LocalSlabShard, ShardAppendItem, ShardTransport};
 pub use writer::{StripeDir, StripeRecord, write_packed_stripe};

@@ -74,6 +74,7 @@ pub(super) fn new_session(params: NewSessionParams) -> Session {
             metadata: params.metadata,
             modified: params.created,
             sse_kms: None,
+            storage_profile: None,
             checksums: Default::default(),
         },
         completed: None,

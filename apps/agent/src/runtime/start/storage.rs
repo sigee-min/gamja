@@ -121,6 +121,7 @@ pub(super) fn open_storage_plane(
                     meta.tier_role.map_or("", placement::TierRole::as_str),
                 ),
                 model::log::Field::usize("labels", meta.labels.len()),
+                model::log::Field::usize("backing_devices", meta.backing_devices.len()),
             ],
         );
     }

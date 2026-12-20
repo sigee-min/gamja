@@ -1,6 +1,7 @@
 pub(in crate::store) mod catalog;
 pub(in crate::store) mod progress;
 pub(in crate::store) mod runtime;
+pub(in crate::store) mod storage_profiles;
 pub(in crate::store) mod topology;
 
 pub(in crate::store) use runtime::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX};

@@ -293,6 +293,7 @@ pub fn sample_heartbeat(status: AgentStatus) -> HeartbeatRequest {
         tier_role: None,
         labels: Default::default(),
         primary_affinity: None,
+        disks: Vec::new(),
     }
 }
 
@@ -404,6 +405,7 @@ impl ApiCaller {
             labels: req.labels.clone(),
             primary_affinity: req.primary_affinity,
             version: req.status.version.clone(),
+            disks: req.disks.clone(),
         };
         let descriptor_hash = descriptor.descriptor_hash().unwrap();
         let reconcile_report = req

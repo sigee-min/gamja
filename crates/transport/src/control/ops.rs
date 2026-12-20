@@ -9,9 +9,12 @@ use contracts::{
         OutboxEventRecord, OutboxReplayRequest,
     },
     ops::{
-        ClusterTelemetrySummary, ControllerExternalAuthUpsertReq, DoctorReport, ExternalAuthConfig,
-        ExternalAuthRuntimeConfig, IlmPolicy, PreflightReport, RollupWindow, ScimRotateTokenResp,
-        SnapshotSchedule, TenantQuota, TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport,
+        BucketProfileBinding, ClusterTelemetrySummary, ControllerExternalAuthUpsertReq,
+        DoctorReport, ExternalAuthConfig, ExternalAuthRuntimeConfig, IlmPolicy, PreflightReport,
+        RollupWindow, ScimRotateTokenResp, SnapshotSchedule, StorageProfile,
+        StorageProfileBindRequest, StorageProfileDeleteRequest, StorageProfileGetRequest,
+        StorageProfileUpsertRequest, TenantQuota, TopologyPlanReport, UpgradePlanReport,
+        UpgradeVerifyReport,
     },
 };
 use model::{Error, Result};
@@ -253,6 +256,12 @@ ctrl_json_methods! {
     empty list_tenant_quotas => OpsQuotasList -> Vec<TenantQuota>;
     validated upsert_ilm_policy(IlmPolicy) => OpsIlmUpsert -> IlmPolicy;
     empty list_ilm_policies => OpsIlmList -> Vec<IlmPolicy>;
+    validated upsert_storage_profile(StorageProfileUpsertRequest) => OpsStorageProfileUpsert -> StorageProfile;
+    empty list_storage_profiles => OpsStorageProfileList -> Vec<StorageProfile>;
+    validated get_storage_profile(StorageProfileGetRequest) => OpsStorageProfileGet -> StorageProfile;
+    validated delete_storage_profile(StorageProfileDeleteRequest) => OpsStorageProfileDelete -> ();
+    validated bind_bucket_storage_profile(StorageProfileBindRequest) => OpsStorageProfileBind -> BucketProfileBinding;
+    empty list_bucket_profile_bindings => OpsStorageProfileBindingsList -> Vec<BucketProfileBinding>;
     validated upsert_snapshot_schedule(SnapshotSchedule) => OpsBackupsScheduleUpsert -> SnapshotSchedule;
     empty list_snapshot_schedules => OpsBackupsScheduleList -> Vec<SnapshotSchedule>;
     empty topology_plan => OpsTopologyPlan -> TopologyPlanReport;

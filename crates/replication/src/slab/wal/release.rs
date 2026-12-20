@@ -79,13 +79,15 @@ impl MetaWal {
                 }
             }
             if !applied.contains(&token) && batch_seen.insert(token) {
-                if item.is_some()
-                    && ptr.codec != Codec::Zero
-                    && cas
-                        .lookup_live_ptr(ptr.content_id)
-                        .is_none_or(|live| live.raw_len != ptr.raw_len)
-                {
-                    return Err(Error::corruption("acquired extent has no live local pin"));
+                if item.is_some() && ptr.codec != Codec::Zero {
+                    let live = if cas.is_profile_slab(ptr.slab_id) {
+                        cas.lookup_profile_live_ptr(&ptr)
+                    } else {
+                        cas.lookup_live_ptr(ptr.content_id)
+                    };
+                    if live.is_none_or(|live| live.raw_len != ptr.raw_len) {
+                        return Err(Error::corruption("acquired extent has no live local pin"));
+                    }
                 }
                 to_apply.push((token, ptr));
             }

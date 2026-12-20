@@ -243,6 +243,35 @@ pub(in crate::store) fn apply_upsert_ilm_policy(
     policy: IlmPolicy,
     audit: AuditInput,
 ) -> ApplyResult {
+    for rule in &policy.rules {
+        if let contracts::ops::IlmAction::TransitionCold {
+            target_profile_id: Some(ref target_id),
+            target_profile_revision,
+            ..
+        } = rule.action
+        {
+            let Some(profile) = ({
+                let tbl = tx.open_table(crate::store::STORAGE_PROFILES_TABLE.def())?;
+                crate::store::STORAGE_PROFILES_TABLE.get_from(&tbl, target_id.as_bytes())?
+            }) else {
+                return Err(ApplyRejection::not_found(format!(
+                    "ILM rule '{}' references unknown storage profile '{target_id}'",
+                    rule.id
+                ))
+                .into());
+            };
+            if let Some(expected_rev) = target_profile_revision
+                && profile.revision != expected_rev
+            {
+                return Err(ApplyRejection::conflict(format!(
+                    "ILM rule '{}' references stale revision {expected_rev} for storage profile '{target_id}' (current {})",
+                    rule.id, profile.revision
+                ))
+                .into());
+            }
+            super::storage_profiles::verify_profile_against_inventory(tx, &profile)?;
+        }
+    }
     ILM_POLICIES_TABLE.put(tx, policy.policy_id.as_bytes(), &policy)?;
 
     let delta = SnapshotDelta {

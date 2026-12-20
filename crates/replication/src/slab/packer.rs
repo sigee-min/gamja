@@ -77,6 +77,18 @@ impl StripePacker {
         }
     }
 
+    pub(super) fn with_initial_slab(slab_id: SlabId, next_local_seq: Arc<AtomicU32>) -> Self {
+        Self {
+            replica_prefix: (slab_id.0 >> 32) as u32,
+            next_local_seq,
+            active_slab_id: slab_id,
+            active_stripe_index: 0,
+            active_logical_offset: 0,
+            staging: Vec::with_capacity(SLAB_STRIPE_ALIGN_BYTES),
+            staged_chunks: Vec::new(),
+        }
+    }
+
     pub(super) fn with_shared_seq(replica_prefix: u32, next_local_seq: Arc<AtomicU32>) -> Self {
         let first_seq = next_local_seq.fetch_add(1, Ordering::Relaxed).max(1);
         Self {

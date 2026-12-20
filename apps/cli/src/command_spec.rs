@@ -344,6 +344,12 @@ cli_commands! {
         subcommands: ["list", "set"],
         run: remote(crate::lifecycle_cmd::run_ilm),
     },
+    "storage-profile" (OperabilityLifecycle, Table) {
+        summary: "Manage revisioned disk-class storage profiles and bucket bindings",
+        usage: &["storage-profile <list|get|set|delete|bind|bindings> ..."],
+        subcommands: ["list", "get", "set", "delete", "bind", "bindings"],
+        run: remote(crate::lifecycle_cmd::run_storage_profile),
+    },
     "branch" (OperabilityLifecycle, Table) {
         summary: "Create, list, diff, merge, or delete zero-copy branches",
         usage: crate::branch::USAGE,

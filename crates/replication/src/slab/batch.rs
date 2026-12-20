@@ -56,6 +56,9 @@ impl SlabFabric {
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
+        if let Some(scope) = super::profile_write::active_profile_write_scope() {
+            return self.put_chunks_for_profile(chunks, &scope);
+        }
 
         // Stage A/B (`C-1`): Single fused pass: bounds -> `is_all_zero` (0 BLAKE3) ->
         // `ContentId::from_bytes` -> intra-batch dedup -> `cas.pin_n`.

@@ -92,11 +92,54 @@ pub struct PlacementPolicy {
 
 impl PlacementPolicy {
     /// Whether a target's tier role is eligible, independently of media preference.
-    /// Strict policies require an exact role match; relaxed policies accept every role.
+    /// Strict policies require an exact role match. Non-strict policies exclude
+    /// dedicated `Cold` disks unless `target_tier == Cold` or `disk_class` is
+    /// explicitly required, preventing default hot/metadata/quorum traffic from
+    /// spilling into Cold tiers.
     #[must_use]
     #[inline]
     pub fn allows_tier(&self, role: TierRole) -> bool {
-        !self.strict_tier || role == self.target_tier
+        if self.strict_tier {
+            role == self.target_tier
+        } else {
+            !(role == TierRole::Cold
+                && self.target_tier != TierRole::Cold
+                && !self
+                    .required_labels
+                    .contains_key(contracts::controller::DISK_CLASS_LABEL_KEY))
+        }
+    }
+
+    /// Construct the single canonical [`PlacementPolicy`] corresponding to a validated
+    /// [`contracts::ops::StorageProfile`]. Used identically by controller admission, foreground
+    /// writes, ILM transitions, repair, rebalance, and compaction.
+    pub fn from_storage_profile(profile: &contracts::ops::StorageProfile) -> Result<Self> {
+        profile.validate()?;
+        let target_tier = match profile.tier_role {
+            contracts::ops::StorageTier::Hot => TierRole::Hot,
+            contracts::ops::StorageTier::Hybrid => TierRole::Hybrid,
+            contracts::ops::StorageTier::Cold => TierRole::Cold,
+        };
+        let erasure_policy = match profile.protection {
+            contracts::ops::StorageProtectionPolicy::Adaptive
+            | contracts::ops::StorageProtectionPolicy::Replicated { .. } => ErasurePolicy::Auto,
+            contracts::ops::StorageProtectionPolicy::Erasure { scheme, .. } => {
+                ErasurePolicy::Manual(scheme)
+            }
+        };
+        let policy = Self {
+            required_labels: profile.to_placement_labels(),
+            preferred_labels: BTreeMap::new(),
+            primary_affinity_min: 0,
+            strict_tier: profile.strict_tier,
+            target_tier,
+            required_zone: None,
+            failure_domain: None,
+            preferred_media_class: None,
+            erasure_policy,
+        };
+        policy.validate()?;
+        Ok(policy)
     }
 
     /// Validate policy bounds and label key/value identifiers.

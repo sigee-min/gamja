@@ -18,7 +18,10 @@ use contracts::{
     agent::NodeState,
     controller::{AdminOpKind, ErasurePolicyUpdate, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{CloudEvent, HookDlqEntry, HookUpsertRequest},
-    ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{
+        IlmPolicy, SnapshotSchedule, StorageProfileBindRequest, StorageProfileDeleteRequest,
+        StorageProfileUpsertRequest, TenantQuota,
+    },
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{
         PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema, TableSchemaUpdate,
@@ -379,6 +382,24 @@ define_controller_commands! {
             audit: Box<AuditInput>,
         } validate [policy] => policy.validate();
             => |tx, meta, _ctx| ops::catalog::apply_upsert_ilm_policy(tx, meta, *policy, *audit),
+        /// Persist or update a revisioned storage profile (`STORAGE_PROFILES`).
+        leaf UpsertStorageProfile("upsert_storage_profile") {
+            req: Box<StorageProfileUpsertRequest>,
+            audit: Box<AuditInput>,
+        } validate [req] => req.validate();
+            => |tx, meta, _ctx| ops::storage_profiles::apply_upsert_storage_profile(tx, meta, *req, *audit),
+        /// Delete an unreferenced storage profile (`STORAGE_PROFILES`).
+        leaf DeleteStorageProfile("delete_storage_profile") {
+            req: Box<StorageProfileDeleteRequest>,
+            audit: Box<AuditInput>,
+        } validate [req] => req.validate();
+            => |tx, meta, _ctx| ops::storage_profiles::apply_delete_storage_profile(tx, meta, *req, *audit),
+        /// Bind a verified bucket incarnation to a revisioned storage profile (`BUCKET_PROFILE_BINDINGS`).
+        leaf BindBucketProfile("bind_bucket_profile") {
+            req: Box<StorageProfileBindRequest>,
+            audit: Box<AuditInput>,
+        } validate [req] => req.validate();
+            => |tx, meta, _ctx| ops::storage_profiles::apply_bind_bucket_profile(tx, meta, *req, *audit),
         /// Persist or update a snapshot backup schedule (`SNAPSHOT_SCHEDULES`).
         leaf UpsertSnapshotSchedule("upsert_snapshot_schedule") {
             schedule: Box<SnapshotSchedule>,

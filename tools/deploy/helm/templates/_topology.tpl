@@ -149,6 +149,7 @@
       "tierRole" ""
       "labels" (dict)
       "shardsOverride" 0
+      "backingDevices" (list)
       "claimName" (ternary (include "gamja.claim" $) (printf "data-%s-agent-%d" $fullname $idx) (eq $agentReplicas 1))
       "provision" (dict)
       "poolMembers" (list)
@@ -275,7 +276,7 @@
       {{- end -}}
       {{- $dctx := printf "%s.disks[%s]" $nctx $diskId -}}
       {{- $disk := get $rawDisks $diskId -}}
-      {{- include "gamja.checkClosedKeys" (list $disk (list "primary" "kind" "poolMembers" "source" "volumeMode" "devicePath" "imageCapacityBytes" "mediaClass" "diskClass" "tierRole" "labels" "shardsOverride") $dctx) -}}
+      {{- include "gamja.checkClosedKeys" (list $disk (list "primary" "kind" "poolMembers" "source" "volumeMode" "devicePath" "imageCapacityBytes" "mediaClass" "diskClass" "tierRole" "labels" "shardsOverride" "backingDevices") $dctx) -}}
       {{- range $req := list "primary" "source" "volumeMode" "devicePath" "mediaClass" -}}
         {{- if not (hasKey $disk $req) -}}{{ fail (printf "%s.%s is required" $dctx $req) }}{{- end -}}
       {{- end -}}
@@ -349,6 +350,23 @@
           {{- fail (printf "%s.shardsOverride must be an integer 1..=64" $dctx) -}}
         {{- end -}}
         {{- $shardsOverride = int64 $so -}}
+      {{- end -}}
+      {{- $backingDevices := list -}}
+      {{- if and (hasKey $disk "backingDevices") (ne (get $disk "backingDevices") nil) -}}
+        {{- $rawBacking := get $disk "backingDevices" -}}
+        {{- if not (kindIs "slice" $rawBacking) -}}{{ fail (printf "%s.backingDevices must be an array of strings" $dctx) }}{{- end -}}
+        {{- if gt (len $rawBacking) 64 -}}{{ fail (printf "%s.backingDevices cannot exceed 64 entries" $dctx) }}{{- end -}}
+        {{- $seenBacking := dict -}}
+        {{- range $bi, $bd := $rawBacking -}}
+          {{- if or (not (kindIs "string" $bd)) (empty $bd) (gt (len $bd) 128) (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$" $bd)) -}}
+            {{- fail (printf "%s.backingDevices[%d] %q is invalid" $dctx $bi $bd) -}}
+          {{- end -}}
+          {{- if hasKey $seenBacking $bd -}}
+            {{- fail (printf "%s.backingDevices contains duplicate identifier %q" $dctx $bd) -}}
+          {{- end -}}
+          {{- $_ := set $seenBacking $bd true -}}
+          {{- $backingDevices = append $backingDevices $bd -}}
+        {{- end -}}
       {{- end -}}
       {{- $source := get $disk "source" -}}
       {{- include "gamja.checkClosedKeys" (list $source (list "existingClaim" "provision") (printf "%s.source" $dctx)) -}}
@@ -437,6 +455,7 @@
         "tierRole" $tierRole
         "labels" $labels
         "shardsOverride" $shardsOverride
+        "backingDevices" $backingDevices
         "claimName" $claimName
         "provision" $provision
         "poolMembers" $poolMembers
@@ -579,6 +598,9 @@ tier_role = {{ $d.tierRole | quote }}
     {{- end }}
     {{- if gt (int64 $d.shardsOverride) 0 }}
 shards_override = {{ int64 $d.shardsOverride }}
+    {{- end }}
+    {{- if $d.backingDevices }}
+backing_devices = {{ $d.backingDevices | toJson }}
     {{- end }}
     {{- if $d.labels }}
 

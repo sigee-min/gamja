@@ -105,6 +105,9 @@ impl Reader {
             return resolve_zero_extent(ptr);
         }
 
+        let opts = ReadOpts {
+            bypass_cache: opts.bypass_cache || self.cas.is_profile_slab(ptr.slab_id),
+        };
         if opts.bypass_cache {
             self.cache.record_bypass();
         } else if let Some(cached) = self.cache.get(ptr.content_id) {
@@ -126,6 +129,11 @@ impl Reader {
         {
             Ok(rec) => rec,
             Err(Error::NotFound) => {
+                // Profile-bound slabs are isolated from shared ContentId dedup and must NEVER
+                // silently reroute to another slab/profile holding the same plaintext hash.
+                if self.cas.is_profile_slab(active_ptr.slab_id) {
+                    return Err(Error::NotFound);
+                }
                 if let Some(relocated) = self.cas.lookup_live_ptr(active_ptr.content_id) {
                     active_ptr = relocated;
                     if let Ok(rec) = self
@@ -216,7 +224,8 @@ impl Reader {
                 out[idx] = Some(resolve_zero_extent(ptr)?);
                 continue;
             }
-            if opts.bypass_cache {
+            let eff_bypass = opts.bypass_cache || self.cas.is_profile_slab(ptr.slab_id);
+            if eff_bypass {
                 self.cache.record_bypass();
             } else if let Some(cached) = self.cache.get(ptr.content_id) {
                 if cached.len() == ptr.raw_len as usize {
@@ -232,11 +241,17 @@ impl Reader {
 
         if miss_jobs.len() == 1 {
             let (idx, ptr) = miss_jobs[0];
-            out[idx] = Some(self.get_uncached(&ptr, opts)?);
+            let eff = ReadOpts {
+                bypass_cache: opts.bypass_cache || self.cas.is_profile_slab(ptr.slab_id),
+            };
+            out[idx] = Some(self.get_uncached(&ptr, eff)?);
         } else if miss_jobs.len() > 1 {
             let reader = self.clone();
             let fetched = global_fanout_pool().map(miss_jobs, move |(idx, ptr)| {
-                (idx, reader.get_uncached(&ptr, opts))
+                let eff = ReadOpts {
+                    bypass_cache: opts.bypass_cache || reader.cas.is_profile_slab(ptr.slab_id),
+                };
+                (idx, reader.get_uncached(&ptr, eff))
             })?;
             for (idx, res) in fetched {
                 out[idx] = Some(res?);

@@ -124,6 +124,7 @@ pub async fn assert_zero_copy(
         content_encoding: None,
         metadata: Default::default(),
         sse_kms: None,
+        storage_profile: None,
         checksums: BTreeMap::from([(
             "sha256".into(),
             base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&payload)),

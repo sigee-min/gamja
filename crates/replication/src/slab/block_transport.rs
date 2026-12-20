@@ -514,6 +514,9 @@ impl SlabFabric {
             primary_affinity: 1,
             draining: false,
             unhealthy: false,
+            disk_id: Some(container.disk_id().to_owned()),
+            disk_class: None,
+            inventory_generation: 0,
         };
         let mut cfg = SlabConfig::new(vec![target]);
         cfg.primary_hint = Some(replica);

@@ -4,9 +4,12 @@
 
 pub use super::slab_backend::PeerTransport;
 use super::{slab_backend::LocalSlabBackend, slab_rpc::SlabRpcService};
-use crate::config::{AgentConfig, derive_replica_id, encode_hex};
+use crate::config::{AgentConfig, DiskTopologyMetadata, derive_replica_id, encode_hex};
 use arc_swap::ArcSwapOption;
-use contracts::{controller::AgentRecord, replication::ReplicaId};
+use contracts::{
+    controller::{AgentRecord, DISK_CLASS_LABEL_KEY},
+    replication::ReplicaId,
+};
 use model::{Error, Result};
 use parking_lot::Mutex;
 use placement::{
@@ -14,12 +17,12 @@ use placement::{
     replication::{
         AgentTargetOptions, ReplicaTarget, UNKNOWN_AGENT_CAPACITY_BYTES,
         assign_unique_target_pools, canonical_agent_pool_id, classify_node_state,
-        replica_target_from_agent,
+        replica_targets_from_agent,
     },
 };
 use replication::slab::{BlockTransport, ShardTransport, SlabConfig, SlabFabric};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::Duration,
@@ -66,6 +69,7 @@ pub(crate) struct SlabPlane {
     pub(crate) transport: Arc<PeerTransport>,
     pub(crate) rpc_handler: Arc<SlabRpcService>,
     primary_slab_region: std::sync::Weak<volume::block_container::BlockSlabRegion>,
+    disk_metadata: BTreeMap<String, DiskTopologyMetadata>,
     local_target: ReplicaTarget,
     extra_local_targets: Mutex<HashMap<ReplicaId, ReplicaTarget>>,
     router_hook: Arc<ArcSwapOption<std::sync::Weak<pool::MicroStoreRouter>>>,
@@ -120,25 +124,57 @@ impl SlabPlane {
             .map(|d| d.capacity)
             .fold(0u64, u64::saturating_add);
         let pool_hex = encode_hex(&pool_id);
+        let disk_metadata = config.storage.disk_metadata_by_id();
+        let primary_disk_id = container.disk_id().to_owned();
+        let primary_meta = disk_metadata.get(&primary_disk_id).or_else(|| {
+            config
+                .storage
+                .microstore_disks
+                .first()
+                .and_then(|d| disk_metadata.get(&d.disk_id))
+        });
+        let (local_media, local_tier, local_class, mut local_labels, local_backing) =
+            match primary_meta {
+                Some(meta) => (
+                    meta.media_class,
+                    meta.tier_role.unwrap_or_default(),
+                    meta.disk_class.clone(),
+                    meta.labels.clone(),
+                    meta.backing_devices.clone(),
+                ),
+                None => (
+                    config.storage.media_class,
+                    config.storage.tier_role.unwrap_or_default(),
+                    None,
+                    config.storage.labels.clone(),
+                    Vec::new(),
+                ),
+            };
+        if let Some(class) = &local_class {
+            local_labels.insert(DISK_CLASS_LABEL_KEY.to_owned(), class.clone());
+        }
         let local_target = ReplicaTarget {
             replica: local_replica,
             pool: pool_hex,
             node: config.identity.node_id.clone(),
             zone: config.storage.zone.clone(),
             rack: (!config.identity.rack.is_empty()).then(|| config.identity.rack.clone()),
-            backing_devices: Vec::new(),
+            backing_devices: local_backing,
             capacity_bytes,
             unavailable_bytes: 0,
             weight: 1,
-            media_class: config.storage.media_class,
-            tier_role: config.storage.tier_role.unwrap_or_default(),
-            labels: config.storage.labels.clone(),
+            media_class: local_media,
+            tier_role: local_tier,
+            labels: local_labels,
             primary_affinity: config
                 .storage
                 .primary_affinity
                 .unwrap_or_else(default_primary_affinity),
             draining: false,
             unhealthy: false,
+            disk_id: Some(primary_meta.map_or(primary_disk_id, |m| m.disk_id.clone())),
+            disk_class: local_class,
+            inventory_generation: 1,
         };
 
         let mut peer_addrs = HashMap::new();
@@ -149,22 +185,26 @@ impl SlabPlane {
             for peer in &repl.peers {
                 peer_addrs.insert(peer.replica_id, peer.address);
                 if peer.replica_id != local_replica {
+                    // Never substitute local node zone/media/class/labels for an unverified remote peer.
                     targets.push(ReplicaTarget {
                         replica: peer.replica_id,
                         pool: peer.pool_id_hex(),
                         node: peer.node.clone(),
-                        zone: local_target.zone.clone(),
+                        zone: None,
                         rack: peer.rack.clone(),
                         backing_devices: peer.backing_devices.clone(),
                         capacity_bytes: peer.capacity_bytes,
                         unavailable_bytes: peer.unavailable_bytes,
                         weight: peer.weight,
-                        media_class: local_target.media_class,
+                        media_class: MediaClass::default(),
                         tier_role: TierRole::default(),
                         labels: Default::default(),
                         primary_affinity: default_primary_affinity(),
                         draining: peer.draining,
                         unhealthy: peer.unhealthy,
+                        disk_id: None,
+                        disk_class: None,
+                        inventory_generation: 0,
                     });
                 }
             }
@@ -197,6 +237,7 @@ impl SlabPlane {
             transport,
             rpc_handler,
             primary_slab_region: Arc::downgrade(&primary_slab_region),
+            disk_metadata,
             local_target,
             extra_local_targets: Mutex::new(HashMap::new()),
             router_hook,
@@ -254,12 +295,32 @@ impl SlabPlane {
         );
         if shard.replica_id != self.local_target.replica {
             let cap = shard.block_container().superblock().capacity;
-            let mut target = self.local_target.clone();
-            target.replica = shard.replica_id;
-            target.pool = encode_hex(&shard.store_id());
-            target.media_class = shard.media_class;
-            target.capacity_bytes = cap.max(1);
-            target.unhealthy = shard.is_fenced() || self.local.is_disk_fenced(shard.replica_id);
+            let meta = self.disk_metadata.get(&shard.disk_id);
+            let mut labels = meta.map(|m| m.labels.clone()).unwrap_or_default();
+            let disk_class = meta.and_then(|m| m.disk_class.clone());
+            if let Some(class) = &disk_class {
+                labels.insert(DISK_CLASS_LABEL_KEY.to_owned(), class.clone());
+            }
+            let target = ReplicaTarget {
+                replica: shard.replica_id,
+                pool: encode_hex(&shard.store_id()),
+                node: self.local_target.node.clone(),
+                zone: self.local_target.zone.clone(),
+                rack: self.local_target.rack.clone(),
+                backing_devices: meta.map(|m| m.backing_devices.clone()).unwrap_or_default(),
+                capacity_bytes: cap.max(1),
+                unavailable_bytes: 0,
+                weight: 1,
+                media_class: meta.map_or(shard.media_class, |m| m.media_class),
+                tier_role: meta.and_then(|m| m.tier_role).unwrap_or_default(),
+                labels,
+                primary_affinity: self.local_target.primary_affinity,
+                draining: false,
+                unhealthy: shard.is_fenced() || self.local.is_disk_fenced(shard.replica_id),
+                disk_id: Some(shard.disk_id.clone()),
+                disk_class,
+                inventory_generation: 1,
+            };
             self.extra_local_targets
                 .lock()
                 .insert(shard.replica_id, target);
@@ -402,9 +463,12 @@ impl SlabPlane {
             let force_unhealthy = unavailable_set.contains(&agent.replica_id);
             if !is_local && let Ok(addr) = agent.rpc_addr.parse::<SocketAddr>() {
                 peers.insert(agent.replica_id, addr);
+                for disk in &agent.disks {
+                    peers.insert(disk.replica_id, addr);
+                }
             }
-            match replica_target_from_agent(agent, AgentTargetOptions { force_unhealthy }) {
-                Ok(target) => inventory.canonical.push(target),
+            match replica_targets_from_agent(agent, AgentTargetOptions { force_unhealthy }) {
+                Ok(agent_targets) => inventory.canonical.extend(agent_targets),
                 Err(err) => {
                     model::log::warn(
                         "gamja-agent",
@@ -491,6 +555,9 @@ fn quarantined_topology_target(agent: &AgentRecord) -> Result<ReplicaTarget> {
         primary_affinity: default_primary_affinity(),
         draining: false,
         unhealthy: true,
+        disk_id: None,
+        disk_class: None,
+        inventory_generation: 0,
     };
     if target.validate().is_err() {
         target.node = agent.replica_id.to_hex();
