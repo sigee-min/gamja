@@ -19,12 +19,13 @@ use persist::{
     DurableBuildBatch, DurableDeltaBatch, RecordMapping, VectorIndexMeta, hydrate_persisted_index,
     persist_delta, persist_full_index, purge_persisted_index,
 };
+use std::collections::btree_map::{Entry, OccupiedEntry};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use vector::{
     DistanceMetric, QuantizerKind,
     spfresh::{
-        CentroidDirectory, PostingList, PostingListId, PostingStorage, SearchParams, SearchScratch,
-        SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations,
+        CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SearchParams,
+        SearchScratch, SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations,
         lire::{LirePhase, apply_mutations_checked},
         search_spfresh,
     },
@@ -93,6 +94,14 @@ impl LiveVectorIndex {
             generation: self.generation,
         }
     }
+}
+
+struct PendingDelta<'a> {
+    dim: usize,
+    next_id: u64,
+    outcome: Option<LireOutcome>,
+    put_records: Vec<(u64, RecordMapping)>,
+    delete_record_ids: &'a [u64],
 }
 
 /// Manages durable `USING hnsw` and `USING spfresh` `pgvector` indexes in `crates/rdb`.
@@ -311,6 +320,63 @@ impl VectorIndexRegistry {
         Ok(())
     }
 
+    /// Persist and publish an incremental delta under the caller's write guard.
+    fn publish_delta(
+        &self,
+        mut entry: OccupiedEntry<'_, VectorIndexKey, LiveVectorIndex>,
+        store: &Store,
+        slab: &dyn SlabPort,
+        delta: PendingDelta<'_>,
+        apply_keys: impl FnOnce(&mut LiveVectorIndex),
+    ) -> RdbResult<()> {
+        let key = *entry.key();
+        let live = entry.get();
+        let meta = VectorIndexMeta {
+            dim: delta.dim,
+            next_id: delta.next_id,
+            generation: live.generation.saturating_add(1),
+            ..live.meta()
+        };
+        let (directory, updated_lists, deleted_list_ids) = delta
+            .outcome
+            .as_ref()
+            .map_or((&live.directory, &[][..], &[][..]), |o| {
+                (&o.directory, &o.updated_lists[..], &o.deleted_list_ids[..])
+            });
+        let durability = self.durability_for(store)?;
+        if let Err(e) = persist_delta(
+            &DurableDeltaBatch {
+                key,
+                meta,
+                directory,
+                updated_lists,
+                deleted_list_ids,
+                put_records: &delta.put_records,
+                delete_record_ids: delta.delete_record_ids,
+            },
+            store,
+            durability.as_ref(),
+            slab,
+        ) {
+            entry.remove();
+            return Err(e);
+        }
+        let live = entry.get_mut();
+        live.dim = meta.dim;
+        live.next_id = meta.next_id;
+        live.generation = meta.generation;
+        if let Some(o) = delta.outcome {
+            live.directory = o.directory;
+            live.storage.apply(&o.deleted_list_ids, o.updated_lists);
+        }
+        for (id, rec) in delta.put_records {
+            live.pk_to_meta
+                .insert(rec.pk, (id, rec.list_id, rec.version));
+        }
+        apply_keys(live);
+        Ok(())
+    }
+
     /// Incrementally upsert a vector for `pk` into an existing index and commit durably.
     pub fn upsert(
         &self,
@@ -324,9 +390,10 @@ impl VectorIndexRegistry {
             return Ok(());
         }
         let mut guard = self.indexes.write();
-        let Some(live) = guard.get_mut(&key) else {
+        let Entry::Occupied(mut entry) = guard.entry(key) else {
             return Ok(());
         };
+        let live = entry.get_mut();
         let replacement_dir = if live.id_to_pk.is_empty() && live.dim != vec.len() {
             let cfg = build_spfresh_config(vec.len(), live.metric);
             Some(CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?)
@@ -384,55 +451,18 @@ impl VectorIndexRegistry {
                 pk: pk.clone(),
             },
         ));
-
-        let next_id = if allocated_new {
-            live.next_id.saturating_add(1)
-        } else {
-            live.next_id
-        };
-        let next_gen = live.generation.saturating_add(1);
-        let meta = VectorIndexMeta {
+        let delta = PendingDelta {
             dim: vec.len(),
-            next_id,
-            generation: next_gen,
-            ..live.meta()
+            next_id: live.next_id.saturating_add(u64::from(allocated_new)),
+            outcome: Some(outcome),
+            put_records,
+            delete_record_ids: &[],
         };
-        let durability = self.durability_for(store)?;
-        if let Err(e) = persist_delta(
-            &DurableDeltaBatch {
-                key,
-                meta,
-                directory: &outcome.directory,
-                updated_lists: &outcome.updated_lists,
-                deleted_list_ids: &outcome.deleted_list_ids,
-                put_records: &put_records,
-                delete_record_ids: &[],
-            },
-            store,
-            durability.as_ref(),
-            slab,
-        ) {
-            guard.remove(&key);
-            return Err(e);
-        }
-
-        live.dim = vec.len();
-        live.next_id = next_id;
-        live.generation = next_gen;
-        live.directory = outcome.directory;
-        live.storage
-            .apply(&outcome.deleted_list_ids, outcome.updated_lists);
-        if allocated_new {
-            live.id_to_pk.insert(rec_id, pk.clone());
-        }
-        for (moved_id, list_id, moved_ver) in outcome.moved_records {
-            if let Some(mpk) = live.id_to_pk.get(&moved_id) {
-                live.pk_to_meta
-                    .insert(mpk.clone(), (moved_id, Some(list_id), moved_ver));
+        self.publish_delta(entry, store, slab, delta, |live| {
+            if allocated_new {
+                live.id_to_pk.insert(rec_id, pk);
             }
-        }
-        live.pk_to_meta.insert(pk, (rec_id, updated_list, version));
-        Ok(())
+        })
     }
 
     /// Incrementally delete a vector for `pk` from an existing index and commit durably.
@@ -447,15 +477,15 @@ impl VectorIndexRegistry {
             return Ok(());
         }
         let mut guard = self.indexes.write();
-        let Some(live) = guard.get_mut(&key) else {
+        let Entry::Occupied(mut entry) = guard.entry(key) else {
             return Ok(());
         };
+        let live = entry.get_mut();
         let Some(&(rec_id, list_id, _)) = live.pk_to_meta.get(pk) else {
             return Ok(());
         };
-
-        let outcome = if let Some(lid) = list_id {
-            Some(
+        let outcome = list_id
+            .map(|lid| {
                 apply_mutations(
                     &live.directory,
                     &mut live.storage,
@@ -465,51 +495,20 @@ impl VectorIndexRegistry {
                         list_id: lid,
                     }],
                 )
-                .map_err(RdbError::from_model_error)?,
-            )
-        } else {
-            None
+                .map_err(RdbError::from_model_error)
+            })
+            .transpose()?;
+        let delta = PendingDelta {
+            dim: live.dim,
+            next_id: live.next_id,
+            outcome,
+            put_records: Vec::new(),
+            delete_record_ids: &[rec_id],
         };
-
-        let next_gen = live.generation.saturating_add(1);
-        let dir_ref = outcome
-            .as_ref()
-            .map_or(&live.directory, |out| &out.directory);
-        let meta = VectorIndexMeta {
-            generation: next_gen,
-            ..live.meta()
-        };
-        let durability = self.durability_for(store)?;
-        if let Err(e) = persist_delta(
-            &DurableDeltaBatch {
-                key,
-                meta,
-                directory: dir_ref,
-                updated_lists: outcome
-                    .as_ref()
-                    .map_or(&[][..], |o| o.updated_lists.as_slice()),
-                deleted_list_ids: outcome
-                    .as_ref()
-                    .map_or(&[][..], |o| o.deleted_list_ids.as_slice()),
-                put_records: &[],
-                delete_record_ids: &[rec_id],
-            },
-            store,
-            durability.as_ref(),
-            slab,
-        ) {
-            guard.remove(&key);
-            return Err(e);
-        }
-
-        live.pk_to_meta.remove(pk);
-        live.id_to_pk.remove(&rec_id);
-        live.generation = next_gen;
-        if let Some(out) = outcome {
-            live.directory = out.directory;
-            live.storage.apply(&out.deleted_list_ids, out.updated_lists);
-        }
-        Ok(())
+        self.publish_delta(entry, store, slab, delta, |live| {
+            live.pk_to_meta.remove(pk);
+            live.id_to_pk.remove(&rec_id);
+        })
     }
 
     /// Drop an index from RAM, purge its durable KV state, and release its `SlabFabric` extent.
