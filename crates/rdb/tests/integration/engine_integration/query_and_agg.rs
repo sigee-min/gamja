@@ -2594,6 +2594,7 @@ async fn like_and_ilike_treat_pattern_percent_as_wildcard_with_literal_percent_i
     let s = RdbSessionContext::default();
 
     let mut failures = Vec::new();
+    let (bt, bf) = (RdbValue::Bool(true), RdbValue::Bool(false));
     for (sql, expected) in [
         // Core bug: leading literal '%' in input with wildcard '%' in pattern.
         ("SELECT '%abc' LIKE '%'", RdbValue::Bool(true)),
@@ -2638,6 +2639,29 @@ async fn like_and_ilike_treat_pattern_percent_as_wildcard_with_literal_percent_i
         ("SELECT '%abc' LIKE NULL", Null),
         ("SELECT NULL ILIKE '%'", Null),
         ("SELECT '%abc' ILIKE NULL", Null),
+        // Escaped literals (PostgreSQL default backslash escape).
+        ("SELECT 'a%b' LIKE 'a\\%b'", bt.clone()),
+        ("SELECT 'a_b' ILIKE 'A\\_B'", bt.clone()),
+        ("SELECT 'a\\b' LIKE 'a\\\\b'", bt.clone()),
+        ("SELECT 'aXb' LIKE 'a\\%b'", bf.clone()),
+        ("SELECT 'aXb' ILIKE 'A\\_B'", bf.clone()),
+        ("SELECT 'a\\\\b' LIKE 'a\\\\b'", bf.clone()),
+        ("SELECT 'a\\xyz' LIKE 'a\\\\%'", bt.clone()),
+        ("SELECT '%x_z%' LIKE '\\%_%\\_%\\%'", bt.clone()),
+        ("SELECT 'px_z%' LIKE '\\%_%\\_%\\%'", bf.clone()),
+        ("SELECT 'xxa%byy' LIKE '%a\\%b%'", bt.clone()),
+        ("SELECT '한%α\\β' LIKE '한\\%α\\\\_'", bt.clone()),
+        ("SELECT 'cafÉ%é' ILIKE '%\\%É'", bt.clone()),
+        (
+            "SELECT 'x0123456789abcdef0123y' LIKE '%0123456789abcdef0123%'",
+            bt.clone(),
+        ),
+        (
+            "SELECT 'x0123456789abcdef0120y' LIKE '%0123456789abcdef0123%'",
+            bf.clone(),
+        ),
+        ("SELECT '\\x25'::bytea LIKE '\\x5c25'::bytea", bt),
+        ("SELECT '\\x61'::bytea LIKE '\\x5c25'::bytea", bf),
     ] {
         let got = h.exec(&s, sql).await.rows[0].values[0].clone();
         if got != expected {
@@ -2649,4 +2673,8 @@ async fn like_and_ilike_treat_pattern_percent_as_wildcard_with_literal_percent_i
         "LIKE/ILIKE mismatches:\n{}",
         failures.join("\n")
     );
+    let err = h
+        .err(&s, "SELECT '\\x00'::bytea ILIKE '\\x00'::bytea")
+        .await;
+    assert_eq!(err.code, RdbErrorCode::UndefinedFunction);
 }

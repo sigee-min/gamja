@@ -9,6 +9,7 @@ use contracts::rdb::{
     parse_numeric_text,
 };
 pub(super) use contracts::rdb::{invalid_numeric, parse_decimal};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
@@ -529,54 +530,226 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
     }
 }
 
-/// SQL `LIKE` / `ILIKE` matcher supporting `%` and `_` wildcards.
+enum LikeSeg<'a> {
+    Literal(Cow<'a, str>),
+    Pattern(Vec<Option<char>>),
+}
+
+pub(super) fn like_match_values(
+    left: &RdbValue,
+    right: &RdbValue,
+    case_insensitive: bool,
+) -> RdbResult<bool> {
+    if matches!(left, RdbValue::Bytea(_)) || matches!(right, RdbValue::Bytea(_)) {
+        if case_insensitive {
+            return Err(RdbError::new(
+                RdbErrorCode::UndefinedFunction,
+                "operator does not exist: bytea ~~* bytea",
+            ));
+        }
+        fn as_bytes(v: &RdbValue) -> RdbResult<Cow<'_, [u8]>> {
+            if let RdbValue::Bytea(b) = v {
+                return Ok(Cow::Borrowed(b.as_slice()));
+            }
+            match cast_value(v, &RdbColumnType::Bytea)? {
+                RdbValue::Bytea(b) => Ok(Cow::Owned(b)),
+                _ => unreachable!(),
+            }
+        }
+        return Ok(like_match_bytes(&as_bytes(left)?, &as_bytes(right)?));
+    }
+    Ok(like_match(
+        &left.to_pg_text_cow().unwrap_or_default(),
+        &right.to_pg_text_cow().unwrap_or_default(),
+        case_insensitive,
+    ))
+}
+
+fn like_match_bytes(text: &[u8], pattern: &[u8]) -> bool {
+    let mut segs = Vec::new();
+    let mut cur = Vec::new();
+    let mut it = pattern.iter().copied();
+    while let Some(b) = it.next() {
+        match b {
+            b'%' => segs.push(std::mem::take(&mut cur)),
+            b'\\' => cur.push(Some(it.next().unwrap_or(b'\\'))),
+            b'_' => cur.push(None),
+            b => cur.push(Some(b)),
+        }
+    }
+    segs.push(cur);
+    let Some((first, rest_segs)) = segs.split_first() else {
+        return false;
+    };
+    let Some(rest) = strip_byte_seg(text, first, false) else {
+        return false;
+    };
+    let Some((last, mid_segs)) = rest_segs.split_last() else {
+        return rest.is_empty();
+    };
+    let Some(mut mid) = strip_byte_seg(rest, last, true) else {
+        return false;
+    };
+    mid_segs.iter().filter(|s| !s.is_empty()).all(|seg| {
+        (0..=mid.len().saturating_sub(seg.len())).any(|i| {
+            if let Some(next) = strip_byte_seg(&mid[i..], seg, false) {
+                mid = next;
+                true
+            } else {
+                false
+            }
+        })
+    })
+}
+
+fn strip_byte_seg<'a>(mut t: &'a [u8], seg: &[Option<u8>], rev: bool) -> Option<&'a [u8]> {
+    if t.len() < seg.len() {
+        return None;
+    }
+    let mut sc = seg.iter().copied();
+    while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+        let (&b, rest) = if rev {
+            t.split_last()?
+        } else {
+            t.split_first()?
+        };
+        if p.is_some_and(|p| p != b) {
+            return None;
+        }
+        t = rest;
+    }
+    Some(t)
+}
+
+/// SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and default `\` escaping.
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     let t_low = (case_insensitive && !text.is_ascii()).then(|| text.to_lowercase());
     let p_low = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
     let fold = case_insensitive && (t_low.is_none() || p_low.is_none());
-    let mut segs = p_low.as_deref().unwrap_or(pattern).split('%');
-    let Some(rest) = strip_like_seg(
-        t_low.as_deref().unwrap_or(text),
-        segs.next().unwrap_or_default(),
-        fold,
-        false,
-    ) else {
+    let segs = parse_like_segs(p_low.as_deref().unwrap_or(pattern));
+    let Some((first, rest_segs)) = segs.split_first() else {
         return false;
     };
-    let Some(last) = segs.next_back() else {
+    let Some(rest) = strip_like_seg(t_low.as_deref().unwrap_or(text), first, fold, false) else {
+        return false;
+    };
+    let Some((last, mid_segs)) = rest_segs.split_last() else {
         return rest.is_empty();
     };
     let Some(mut mid) = strip_like_seg(rest, last, fold, true) else {
         return false;
     };
-    segs.filter(|s| !s.is_empty()).all(|seg| {
-        if !fold && !seg.contains('_') {
-            let Some(i) = mid.find(seg) else {
-                return false;
-            };
-            mid = &mid[i + seg.len()..];
-            return true;
-        }
-        loop {
-            if let Some(next) = strip_like_seg(mid, seg, fold, false) {
-                mid = next;
+    mid_segs
+        .iter()
+        .filter(|s| !matches!(s, LikeSeg::Literal(l) if l.is_empty()))
+        .all(|seg| {
+            if let LikeSeg::Literal(lit) = seg
+                && !fold
+            {
+                let Some(i) = mid.find(lit.as_ref()) else {
+                    return false;
+                };
+                mid = &mid[i + lit.len()..];
                 return true;
             }
-            let mut chars = mid.chars();
-            if chars.next().is_none() {
-                return false;
+            loop {
+                if let Some(next) = strip_like_seg(mid, seg, fold, false) {
+                    mid = next;
+                    return true;
+                }
+                let mut chars = mid.chars();
+                if chars.next().is_none() {
+                    return false;
+                }
+                mid = chars.as_str();
             }
-            mid = chars.as_str();
-        }
-    })
+        })
 }
 
-fn strip_like_seg<'a>(t: &'a str, seg: &str, fold: bool, rev: bool) -> Option<&'a str> {
-    let (mut tc, mut sc) = (t.chars(), seg.chars());
-    while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+fn parse_like_segs(pat: &str) -> Vec<LikeSeg<'_>> {
+    let mut segs = Vec::new();
+    let mut chars = pat.char_indices();
+    let mut start = 0;
+    let mut lit: Option<String> = None;
+    let mut wild: Option<Vec<Option<char>>> = None;
+    let flush = |start: usize,
+                 end: usize,
+                 lit: &mut Option<String>,
+                 wild: &mut Option<Vec<Option<char>>>| {
+        match (wild.take(), lit.take()) {
+            (Some(p), _) => LikeSeg::Pattern(p),
+            (None, Some(s)) => LikeSeg::Literal(Cow::Owned(s)),
+            (None, None) => LikeSeg::Literal(Cow::Borrowed(&pat[start..end])),
+        }
+    };
+    while let Some((i, ch)) = chars.next() {
+        if ch == '%' {
+            segs.push(flush(start, i, &mut lit, &mut wild));
+            start = i + 1;
+            continue;
+        }
+        let tok = match ch {
+            '\\' => Some(chars.next().map_or('\\', |(_, esc)| esc)),
+            '_' => None,
+            c => Some(c),
+        };
+        match (&mut wild, tok) {
+            (Some(p), t) => p.push(t),
+            (None, None) => {
+                let mut p: Vec<Option<char>> = lit
+                    .take()
+                    .as_deref()
+                    .unwrap_or(&pat[start..i])
+                    .chars()
+                    .map(Some)
+                    .collect();
+                p.push(None);
+                wild = Some(p);
+            }
+            (None, Some(c)) => match &mut lit {
+                Some(s) => s.push(c),
+                None if ch == '\\' => {
+                    let mut s = pat[start..i].to_owned();
+                    s.push(c);
+                    lit = Some(s);
+                }
+                None => {}
+            },
+        }
+    }
+    segs.push(flush(start, pat.len(), &mut lit, &mut wild));
+    segs
+}
+
+fn strip_like_seg<'a>(t: &'a str, seg: &LikeSeg<'_>, fold: bool, rev: bool) -> Option<&'a str> {
+    let mut tc = t.chars();
+    let step = |tc: &mut std::str::Chars<'a>, p: Option<char>| {
         let c = if rev { tc.next_back()? } else { tc.next()? };
-        if p != '_' && p != c && !(fold && p.eq_ignore_ascii_case(&c)) {
-            return None;
+        match p {
+            None => Some(()),
+            Some(p) if p == c || (fold && p.eq_ignore_ascii_case(&c)) => Some(()),
+            Some(_) => None,
+        }
+    };
+    match seg {
+        LikeSeg::Literal(lit) if !fold => {
+            return if rev {
+                t.strip_suffix(lit.as_ref())
+            } else {
+                t.strip_prefix(lit.as_ref())
+            };
+        }
+        LikeSeg::Literal(lit) => {
+            let mut sc = lit.chars();
+            while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+                step(&mut tc, Some(p))?;
+            }
+        }
+        LikeSeg::Pattern(pat) => {
+            let mut sc = pat.iter().copied();
+            while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+                step(&mut tc, p)?;
+            }
         }
     }
     Some(tc.as_str())
