@@ -378,7 +378,8 @@ impl RdbEngine {
     ) -> RdbResult<Option<ConflictRow>> {
         // Reserve the primary key and all non-null unique B-tree index keys in canonical order
         // BEFORE checking storage so concurrent transactions cannot both observe a key as absent.
-        let unique_keys = keys::collect_row_unique_keys(dctx, row_key, values)?;
+        let mut unique_keys = collect_unique_btree_keys(dctx, values, &BTreeSet::new())?;
+        unique_keys.push((row_key.to_vec(), format!("{}_pkey", dctx.tbl.name)));
         self.tx_manager.reserve_unique_keys(
             dctx.tx_id,
             &unique_keys,
@@ -653,7 +654,7 @@ impl RdbEngine {
             )));
         }
 
-        self.delete_index_entries_filtered(dctx, old_pk, old_vals, &unchanged_unique_oids)?;
+        self.stage_index_entries(dctx, old_pk, old_vals, &unchanged_unique_oids, false)?;
         self.tx_manager.stage_row(
             dctx.tx_id,
             new_row_key,
@@ -662,7 +663,7 @@ impl RdbEngine {
             dctx.col_types,
             new_vals,
         )?;
-        self.write_index_entries_filtered(dctx, &new_pk, new_vals, &unchanged_unique_oids)
+        self.stage_index_entries(dctx, &new_pk, new_vals, &unchanged_unique_oids, true)
     }
 
     pub(super) fn delete_row_in_tx(
@@ -694,7 +695,7 @@ impl RdbEngine {
             );
             Ok(())
         })?;
-        self.delete_index_entries_filtered(dctx, pk_bytes, old_vals, &BTreeSet::new())
+        self.stage_index_entries(dctx, pk_bytes, old_vals, &BTreeSet::new(), false)
     }
 
     pub(super) fn write_index_entries_in_tx(
@@ -703,95 +704,74 @@ impl RdbEngine {
         pk_bytes: &[u8],
         values: &[RdbValue],
     ) -> RdbResult<()> {
-        self.write_index_entries_filtered(dctx, pk_bytes, values, &BTreeSet::new())
+        self.stage_index_entries(dctx, pk_bytes, values, &BTreeSet::new(), true)
     }
 
-    fn write_index_entries_filtered(
+    fn stage_index_entries(
         &self,
         dctx: &DmlTableCtx<'_>,
         pk_bytes: &[u8],
         values: &[RdbValue],
         skip_unique_oids: &BTreeSet<u32>,
+        insert: bool,
     ) -> RdbResult<()> {
-        let unique_keys = collect_unique_btree_keys(dctx, values, skip_unique_oids)?;
-        self.tx_manager.reserve_unique_keys(
-            dctx.tx_id,
-            &unique_keys,
-            ReservationMode::Exclusive,
-            UniqueConflictPolicy::UniqueViolation,
-        )?;
+        if insert {
+            let unique_keys = collect_unique_btree_keys(dctx, values, skip_unique_oids)?;
+            self.tx_manager.reserve_unique_keys(
+                dctx.tx_id,
+                &unique_keys,
+                ReservationMode::Exclusive,
+                UniqueConflictPolicy::UniqueViolation,
+            )?;
+        }
         for ix in dctx.indexes {
             if ix.unique && skip_unique_oids.contains(&ix.index_oid) {
                 continue;
             }
             if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-                let Some(cname) = ix.columns.first() else {
-                    return Err(RdbError::internal(format!(
-                        "vector index \"{}\" has no column",
-                        ix.name
-                    )));
-                };
-                let cidx = dctx.tbl.column_index(cname).ok_or_else(|| {
-                    RdbError::internal(format!(
-                        "index \"{}\" references missing column \"{cname}\" on table \"{}\"",
-                        ix.name, dctx.tbl.name
-                    ))
-                })?;
-                if let RdbValue::Vector(vec) = &values[cidx] {
-                    self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
-                        tx.stage_vector_upsert(
-                            (dctx.db.db_id, ix.index_oid),
-                            pk_bytes.to_vec(),
-                            vec.clone(),
-                        );
-                        Ok(())
+                let vec_val = if insert {
+                    let cname = ix.columns.first().ok_or_else(|| {
+                        RdbError::internal(format!("vector index \"{}\" has no column", ix.name))
                     })?;
-                }
+                    let cidx = dctx.tbl.column_index(cname).ok_or_else(|| {
+                        RdbError::internal(format!(
+                            "index \"{}\" references missing column \"{cname}\" on table \"{}\"",
+                            ix.name, dctx.tbl.name
+                        ))
+                    })?;
+                    let RdbValue::Vector(vec) = &values[cidx] else {
+                        continue;
+                    };
+                    Some(vec.clone())
+                } else {
+                    None
+                };
+                self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
+                    let key = (dctx.db.db_id, ix.index_oid);
+                    match vec_val {
+                        Some(vec) => tx.stage_vector_upsert(key, pk_bytes.to_vec(), vec),
+                        None => tx.stage_vector_delete(key, pk_bytes.to_vec()),
+                    }
+                    Ok(())
+                })?;
                 continue;
             }
             let Some(ik) = keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, pk_bytes, values)?
             else {
                 continue;
             };
-            if ix.unique && self.read_row_kv(dctx, &ik)?.is_some() {
+            if insert && ix.unique && self.read_row_kv(dctx, &ik)?.is_some() {
                 return Err(RdbError::unique_violation(format!(
                     "duplicate key value violates unique index \"{}\"",
                     ix.name
                 )));
             }
             self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
-                tx.stage_put(ik, pk_bytes.to_vec());
-                Ok(())
-            })?;
-        }
-        Ok(())
-    }
-
-    fn delete_index_entries_filtered(
-        &self,
-        dctx: &DmlTableCtx<'_>,
-        pk_bytes: &[u8],
-        old_vals: &[RdbValue],
-        skip_unique_oids: &BTreeSet<u32>,
-    ) -> RdbResult<()> {
-        for ix in dctx.indexes {
-            if ix.unique && skip_unique_oids.contains(&ix.index_oid) {
-                continue;
-            }
-            if matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-                self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
-                    tx.stage_vector_delete((dctx.db.db_id, ix.index_oid), pk_bytes.to_vec());
-                    Ok(())
-                })?;
-                continue;
-            }
-            let Some(ik) =
-                keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, pk_bytes, old_vals)?
-            else {
-                continue;
-            };
-            self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
-                tx.stage_delete(ik);
+                if insert {
+                    tx.stage_put(ik, pk_bytes.to_vec());
+                } else {
+                    tx.stage_delete(ik);
+                }
                 Ok(())
             })?;
         }

@@ -6,7 +6,8 @@
 use super::super::DmlTableCtx;
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
-    storage::keys::{encode_order_key, index_entry_key},
+    exec::index_key::btree_index_key_for_slots,
+    storage::keys::encode_order_key,
 };
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
 use std::collections::BTreeSet;
@@ -47,26 +48,25 @@ pub(super) fn btree_index_key(
             ix.name, tbl.name
         )));
     }
-    let mut idx_vals = Vec::with_capacity(ix.columns.len());
-    for cname in &ix.columns {
-        let cidx = tbl.column_index(cname).ok_or_else(|| {
-            RdbError::internal(format!(
-                "index \"{}\" references missing column \"{cname}\" on table \"{}\"",
-                ix.name, tbl.name
-            ))
-        })?;
-        idx_vals.push(values[cidx].clone());
-    }
-    if ix.unique && idx_vals.iter().any(RdbValue::is_null) {
-        return Ok(None);
-    }
-    Ok(Some(index_entry_key(
+    let col_indices = ix
+        .columns
+        .iter()
+        .map(|cname| {
+            tbl.column_index(cname).ok_or_else(|| {
+                RdbError::internal(format!(
+                    "index \"{}\" references missing column \"{cname}\" on table \"{}\"",
+                    ix.name, tbl.name
+                ))
+            })
+        })
+        .collect::<RdbResult<Vec<_>>>()?;
+    Ok(btree_index_key_for_slots(
         root_db_id,
-        tbl.table_oid,
-        ix.index_oid,
-        &encode_order_key(&idx_vals),
-        if ix.unique { None } else { Some(pk_bytes) },
-    )))
+        ix,
+        &col_indices,
+        pk_bytes,
+        values,
+    ))
 }
 
 pub(in crate::exec::dml) fn collect_unique_btree_keys(
@@ -83,20 +83,10 @@ pub(in crate::exec::dml) fn collect_unique_btree_keys(
     Ok(keys)
 }
 
-pub(super) fn collect_row_unique_keys(
-    dctx: &DmlTableCtx<'_>,
-    row_key: &[u8],
-    values: &[RdbValue],
-) -> RdbResult<Vec<(Vec<u8>, String)>> {
-    let mut keys = collect_unique_btree_keys(dctx, values, &BTreeSet::new())?;
-    keys.push((row_key.to_vec(), format!("{}_pkey", dctx.tbl.name)));
-    Ok(keys)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::ColumnDef;
+    use crate::{catalog::ColumnDef, storage::keys::index_entry_key};
     use contracts::rdb::RdbColumnType;
 
     #[test]

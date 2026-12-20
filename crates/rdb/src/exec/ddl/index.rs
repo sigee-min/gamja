@@ -1,12 +1,11 @@
 //! Secondary B+Tree & `pgvector` (`USING hnsw|spfresh`) index and extension DDL execution.
 
-use super::super::{RdbEngine, empty_result, transaction::StatementSession};
+use super::super::{
+    RdbEngine, empty_result, index_key::btree_index_key_for_slots, transaction::StatementSession,
+};
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, IndexMethod, TableConstraint, TableMeta, VectorOpClass},
-    storage::{
-        branch_io::LogicalMutation,
-        keys::{encode_order_key, index_entry_key, table_row_prefix},
-    },
+    storage::{branch_io::LogicalMutation, keys::table_row_prefix},
 };
 use contracts::rdb::{
     RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
@@ -52,6 +51,17 @@ fn primary_key_covers_unique_columns(tbl: &TableMeta, columns: &[String]) -> boo
                     .get(pos)
                     .is_some_and(|c| c.name.eq_ignore_ascii_case(col))
             })
+}
+
+fn resolve_index_columns(tbl: &TableMeta, columns: &[String]) -> RdbResult<Vec<usize>> {
+    columns
+        .iter()
+        .map(|cname| {
+            tbl.column_index(cname).ok_or_else(|| {
+                RdbError::undefined_column(format!("column \"{cname}\" does not exist"))
+            })
+        })
+        .collect()
 }
 
 fn validate_index_shape(method: IndexMethod, unique: bool, columns: &[String]) -> RdbResult<()> {
@@ -131,15 +141,7 @@ impl RdbEngine {
         meta: &IndexMeta,
     ) -> RdbResult<()> {
         session.check_timeout()?;
-        let col_indices = meta
-            .columns
-            .iter()
-            .map(|cname| {
-                tbl.column_index(cname).ok_or_else(|| {
-                    RdbError::undefined_column(format!("column \"{cname}\" does not exist"))
-                })
-            })
-            .collect::<RdbResult<Vec<_>>>()?;
+        let col_indices = resolve_index_columns(tbl, &meta.columns)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let store = self.pin_store_for_database(root_db_id)?;
         let prefix = table_row_prefix(root_db_id, tbl.table_oid);
@@ -180,28 +182,20 @@ impl RdbEngine {
             let mut mutations = Vec::new();
             let mut seen_unique = std::collections::BTreeSet::new();
             self.visit_table_rows_stream(session, None, db, tbl, None, |k, vals| {
-                let pk_bytes = k[prefix.len()..].to_vec();
-                let idx_vals: Vec<RdbValue> =
-                    col_indices.iter().map(|&i| vals[i].clone()).collect();
-                if meta.unique && idx_vals.iter().any(RdbValue::is_null) {
+                let pk_bytes = &k[prefix.len()..];
+                let Some(ik) =
+                    btree_index_key_for_slots(root_db_id, meta, &col_indices, pk_bytes, vals)
+                else {
                     return Ok(ControlFlow::Continue(()));
-                }
-                let enc_idx = encode_order_key(&idx_vals);
+                };
                 session.check_timeout()?;
-                if meta.unique && !seen_unique.insert(enc_idx.clone()) {
+                if meta.unique && !seen_unique.insert(ik.clone()) {
                     return Err(RdbError::unique_violation(format!(
                         "could not create unique index \"{}\": duplicate key",
                         meta.name
                     )));
                 }
-                let ik = index_entry_key(
-                    root_db_id,
-                    tbl.table_oid,
-                    meta.index_oid,
-                    &enc_idx,
-                    if meta.unique { None } else { Some(&pk_bytes) },
-                );
-                mutations.push(LogicalMutation::Put(ik, pk_bytes));
+                mutations.push(LogicalMutation::Put(ik, pk_bytes.to_vec()));
                 Ok(ControlFlow::Continue(()))
             })?;
             session.check_timeout()?;
@@ -376,11 +370,7 @@ impl RdbEngine {
         if columns.is_empty() {
             return Ok(None);
         }
-        for cname in &columns {
-            tbl.column_index(cname).ok_or_else(|| {
-                RdbError::undefined_column(format!("column \"{cname}\" does not exist"))
-            })?;
-        }
+        resolve_index_columns(tbl, &columns)?;
         // Skip if an identical unique B-tree index already exists on these exact columns.
         let already_covered = existing
             .iter()
