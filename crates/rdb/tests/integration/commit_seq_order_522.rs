@@ -642,13 +642,18 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
     drop(reopened_store);
     let cluster = cluster.restart();
     let eng = &cluster.engine;
-    for (text, offset_ms, expected) in [
-        ("'2033-05-18T03:33:21Z'", 0u64, "v4"),
-        ("'2033-05-18T03:33:21.001Z'", 1, "v5"),
-        ("'2033-05-18T03:33:21.750Z'", 750, "v6"),
-        ("'2033-05-18T03:33:21.999Z'", 999, "v6"),
+    let t = (base_ms * 1_000) as i64;
+    for (text, us, expected) in [
+        ("'1970-01-01T00:00:00Z'", 0, Ok("")),
+        ("'2033-05-18T03:33:21Z'", t, Ok("v4")),
+        ("'2033-05-18T03:33:21.000999Z'", t + 999, Ok("v4")),
+        ("'2033-05-18T03:33:21.001Z'", t + 1_000, Ok("v5")),
+        ("'2033-05-18T03:33:21.750Z'", t + 750_000, Ok("v6")),
+        ("'2033-05-18T03:33:21.999Z'", t + 999_000, Ok("v6")),
+        ("'1969-12-31T23:59:59Z'", -1_000_000, Err(())),
+        ("'1969-12-31T23:59:59.999000Z'", -1_000, Err(())),
+        ("'1969-12-31T23:59:59.999999Z'", -1, Err(())),
     ] {
-        let us = ((base_ms + offset_ms) * 1_000) as i64;
         for (expr, params) in [
             (text, vec![]),
             ("$1", vec![RdbValue::Timestamp(us)]),
@@ -660,12 +665,22 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
                     "SELECT j.val FROM items i JOIN items j AS OF SYSTEM TIME {expr} ON j.id = i.id WHERE i.id = 1"
                 ),
             ] {
-                let res = eng.execute_statement(&s, &sql, &params).await.unwrap();
-                assert_eq!(
-                    res.rows[0].values[0],
-                    RdbValue::Text(expected.into()),
-                    "{sql}"
-                );
+                match (expected, eng.execute_statement(&s, &sql, &params).await) {
+                    (Ok(""), Err(e)) => assert_eq!(e.code, RdbErrorCode::UndefinedObject, "{sql}"),
+                    (Ok(v), Ok(r)) => {
+                        assert_eq!(r.rows[0].values[0], RdbValue::Text(v.into()), "{sql}")
+                    }
+                    (Err(()), Err(e)) => assert_eq!(
+                        (e.code, e.sqlstate(), e.message),
+                        (
+                            bad.0,
+                            bad.1,
+                            format!("invalid AS OF SYSTEM TIME value {text}")
+                        ),
+                        "{sql}"
+                    ),
+                    (_, other) => panic!("unexpected result for `{sql}`: {other:?}"),
+                }
             }
         }
     }
