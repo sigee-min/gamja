@@ -1,5 +1,6 @@
 {{- if or .Values.daemon.enabled .Values.inspectionJob.enabled }}
 {{- $fullname := include "gamja.fullname" . }}
+{{- $topo := include "gamja.resolveTopology" . | fromJson }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,64 +8,10 @@ metadata:
   labels:
     {{- include "gamja.labels" . | nindent 4 }}
 data:
+  {{- if eq $topo.mode "homogeneous" }}
   agent.toml: |
-    node_id = {{ printf "%s-agent" $fullname | quote }}
-    {{- if .Values.agent.rack }}
-    rack = {{ .Values.agent.rack | quote }}
-    {{- end }}
-    devices = {{ include "gamja.devices" . }}
-    {{- if .Values.storage.expectedPoolId }}
-    expected_pool_id = {{ .Values.storage.expectedPoolId | lower | quote }}
-    {{- end }}
-    rpc_bind = {{ printf "0.0.0.0:%d" (int .Values.agent.rpcPort) | quote }}
-    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.agent.metricsPort) | quote }}
-    max_blocking_workers = {{ int .Values.agent.maxBlockingWorkers }}
-    drain_timeout_seconds = {{ int .Values.agent.drainTimeoutSeconds }}
-    {{- if .Values.storage.candidateDevices }}
-    join_candidates = {{ include "gamja.candidatePaths" . }}
-    {{- end }}
-    allow_console_admin = {{ .Values.agent.allowConsoleAdmin }}
-    {{- if and .Values.s3.enabled .Values.function.enabled }}
-    s3_function_endpoint = {{ printf "https://%s-gw-function:%d" $fullname (int .Values.function.port) | quote }}
-    {{- end }}
-    {{- if .Values.idVault.enabled }}
-    id_vault_url = {{ printf "https://%s-id-vault:%d" $fullname (int .Values.idVault.port) | quote }}
-    {{- end }}
-    {{- if eq .Values.connection.mode "direct" }}
-    tls_dir = "/etc/gamja/tls"
-    {{- end }}
-
-    {{- if .Values.agent.limits }}
-    [limits]
-    {{- range $k, $v := .Values.agent.limits }}
-    {{ $k }} = {{ int64 $v }}
-    {{- end }}
-    {{- end }}
-
-    [storage]
-    journal_wait_ms = {{ int64 .Values.agent.storageSettings.journalWaitMs }}
-
-    {{- if eq .Values.connection.mode "cluster" }}
-    [cluster]
-    controller_seeds = {{ .Values.connection.controllerSeeds | toJson }}
-    pki_dir = "/run/gamja/pki"
-    dns_names = [{{ printf "%s-agent" $fullname | quote }}, {{ printf "%s-agent-headless" $fullname | quote }}]
-    {{- end }}
-
-    {{- if or .Values.nfs.enabled .Values.webdav.enabled }}
-    [nfs_root]
-    dataset = {{ int64 .Values.nfs.dataset }}
-    create = {{ .Values.nfs.create }}
-    read_only = {{ .Values.nfs.readOnly }}
-    root_mode = {{ int .Values.nfs.rootMode }}
-    root_uid = {{ int .Values.nfs.rootUid }}
-    root_gid = {{ int .Values.nfs.rootGid }}
-    {{- end }}
-
-    {{- if .Values.agent.block.enabled }}
-    [block]
-    shard = {{ int .Values.agent.block.shard }}
-    {{- end }}
+    {{- include "gamja.agentConfigToml" (list . "homogeneous" (first $topo.nodes) $topo.expectedPoolId) | nindent 4 }}
+  {{- end }}
 
   {{- if and .Values.daemon.enabled .Values.console.enabled }}
   console.toml: |
@@ -422,4 +369,19 @@ data:
 
     {{- include "gamja.bootstrapToml" (list . (printf "%s-id-vault" $fullname)) | nindent 4 }}
   {{- end }}
+{{- if and .Values.daemon.enabled (eq $topo.mode "explicit") }}
+{{- range $node := $topo.nodes }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-agent-%s-config" $fullname $node.nodeId }}
+  labels:
+    {{- include "gamja.componentLabels" (list $ "agent") | nindent 4 }}
+    gamja.io/node-id: {{ $node.nodeId | quote }}
+data:
+  agent.toml: |
+    {{- include "gamja.agentConfigToml" (list $ "explicit" $node $topo.expectedPoolId) | nindent 4 }}
+{{- end }}
+{{- end }}
 {{- end }}

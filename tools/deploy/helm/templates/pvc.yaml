@@ -1,3 +1,5 @@
+{{- $topo := include "gamja.resolveTopology" . | fromJson }}
+{{- if eq $topo.mode "homogeneous" }}
 {{- if and (empty .Values.storage.existingClaim) (eq .Values.storage.claimMode "standalone") }}
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -16,4 +18,36 @@ spec:
   resources:
     requests:
       storage: {{ .Values.storage.capacity | quote }}
+{{- end }}
+{{- else }}
+{{- $emitted := false }}
+{{- range $node := $topo.nodes }}
+{{- range $disk := $node.disks }}
+{{- if $disk.provision }}
+{{- if $emitted }}
+---
+{{- end }}
+{{- $emitted = true }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $disk.claimName }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "gamja.componentLabels" (list $ "agent") | nindent 4 }}
+    gamja.io/node-id: {{ $node.nodeId | quote }}
+    gamja.io/disk-id: {{ $disk.diskId | quote }}
+spec:
+  volumeMode: {{ $disk.provision.volumeMode }}
+  accessModes: [{{ $disk.provision.accessMode }}]
+  {{- if $disk.provision.storageClassSet }}
+  storageClassName: {{ $disk.provision.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $disk.provision.capacity | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}

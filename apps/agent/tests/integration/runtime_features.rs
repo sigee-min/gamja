@@ -107,6 +107,9 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
             control_path: dir.path().join("hdd0.img"),
             devices: vec![],
             media_class: MediaClass::Hdd,
+            disk_class: None,
+            tier_role: None,
+            labels: Default::default(),
             shards_override: Some(4),
         },
         MicroStoreDiskSettings {
@@ -114,6 +117,9 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
             control_path: dir.path().join("nvme0"),
             devices: vec![],
             media_class: MediaClass::Nvme,
+            disk_class: None,
+            tier_role: None,
+            labels: Default::default(),
             shards_override: None,
         },
     ];
@@ -336,6 +342,9 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
             control_path: dir.path().join("disk-0.img"),
             devices: vec![],
             media_class: MediaClass::Nvme,
+            disk_class: None,
+            tier_role: None,
+            labels: Default::default(),
             shards_override: Some(1),
         },
         MicroStoreDiskSettings {
@@ -343,6 +352,9 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
             control_path: dir.path().join("disk-1.img"),
             devices: vec![],
             media_class: MediaClass::Nvme,
+            disk_class: None,
+            tier_role: None,
+            labels: Default::default(),
             shards_override: Some(1),
         },
     ];

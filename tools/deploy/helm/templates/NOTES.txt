@@ -1,9 +1,14 @@
-Gamja 2-Zone MSA Deployment ({{ .Values.connection.mode }} mode)
+{{- $topo := include "gamja.resolveTopology" . | fromJson }}
+Gamja 2-Zone MSA Deployment ({{ .Values.connection.mode }} mode, {{ $topo.mode }} storage topology, {{ int $topo.nodeCount }} node(s))
+{{- if eq $topo.mode "homogeneous" }}
 Pool claim: {{ include "gamja.claim" . }} ({{ .Values.storage.volumeMode }})
+{{- end }}
 
 {{- if .Values.daemon.enabled }}
 Zone 2 Storage Agent:
-  kubectl -n {{ .Release.Namespace }} wait --for=condition=Ready pod/{{ include "gamja.fullname" . }}-agent-0 --timeout=120s
+  {{- range $node := $topo.nodes }}
+  kubectl -n {{ $.Release.Namespace }} wait --for=condition=Ready pod/{{ $node.podName }} --timeout=120s
+  {{- end }}
 Zone 1 Stateless Workloads:
   - User Console:  {{ include "gamja.fullname" . }}-console-user ({{ ternary "enabled" "disabled" .Values.console.enabled }})
   - Admin Console: {{ include "gamja.fullname" . }}-console-admin ({{ ternary "enabled" "disabled" .Values.console.enabled }})

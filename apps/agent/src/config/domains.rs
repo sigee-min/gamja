@@ -349,6 +349,46 @@ pub(super) fn validate_agent_datasets(
             "invalid join_candidates list".into(),
         ));
     }
+    let dev_set: BTreeSet<&PathBuf> = devices.iter().collect();
+    if join_candidates.iter().any(|c| dev_set.contains(c)) {
+        return Err(Error::InvalidArgument(
+            "join_candidates must not overlap devices".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_disk_class(class: &str) -> Result<()> {
+    if class.is_empty() || class.len() > 64 || !valid_domain_id(class) {
+        return Err(Error::InvalidArgument(
+            format!("invalid disk_class `{class}`").into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_disk_id(disk_id: &str) -> Result<()> {
+    if disk_id.is_empty() || disk_id.len() > 64 || !valid_domain_id(disk_id) {
+        return Err(Error::InvalidArgument(
+            format!("invalid disk_id `{disk_id}`").into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_disk_labels(labels: &BTreeMap<String, String>) -> Result<()> {
+    if labels.len() > 32 {
+        return Err(Error::InvalidArgument(
+            "per-disk labels cannot exceed 32 entries".into(),
+        ));
+    }
+    for (k, v) in labels {
+        if k.is_empty() || k.len() > 128 || v.len() > 128 {
+            return Err(Error::InvalidArgument(
+                "invalid per-disk label key or value".into(),
+            ));
+        }
+    }
     Ok(())
 }
 

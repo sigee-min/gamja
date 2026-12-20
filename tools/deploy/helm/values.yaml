@@ -100,7 +100,7 @@ connection:
 
 # Zone 2 Storage Owner (`gamja-agent`, :7000 mTLS multiplex + :9090 probes/metrics)
 agent:
-  replicaCount: 1 # 1 for single-owner Pool; use 3 only with explicit multi-node replication.
+  replicaCount: 1 # 1 for single-owner Pool; any integer >= 3 with explicit multi-node replication.
   rack: ""
   rpcPort: 7000
   metricsPort: 9090
@@ -143,6 +143,8 @@ agent:
     unhealthyPodEvictionPolicy: ""
 
 # Retained storage claims for `gamja-agent` (self-contained raw Block PVC, or Filesystem image).
+# For heterogeneous node counts/sizes or per-node extra disks, set `storageTopology` inline or
+# reference a namespaced `GamjaStorageTopology` CR via `storageTopologyRef` (mutually exclusive).
 storage:
   existingClaim: ""
   volumeMode: Block
@@ -154,6 +156,18 @@ storage:
   capacity: 100Gi
   accessMode: ReadWriteOncePod
   storageClass: null # null: cluster default; "": no dynamic provisioner
+
+# Optional explicit closed, versioned StorageTopology spec (schemaVersion: v1alpha1).
+# Mutually exclusive with `storageTopologyRef` and legacy global claim overrides.
+storageTopology: null
+
+# Optional reference to a namespaced GamjaStorageTopology CR pinned to a revision.
+# Format: {name: <cr-name>, namespace: <optional-must-match-release>, revision: <pinned-revision>}
+storageTopologyRef: null
+
+# Optional offline CR YAML manifest (passed via `--set-file storageTopologyManifest=cr.yaml`).
+# Used with `storageTopologyRef` when rendering offline without live cluster lookup.
+storageTopologyManifest: ""
 
 # Shared authentication / OIDC settings consumed by Console & HTTP gateways. Every edge-fronted
 # upstream (console, s3/registry/webdav/table/sqs/function/rdb, id-vault) trusts X-Forwarded-*
