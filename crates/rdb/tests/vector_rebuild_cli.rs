@@ -1,4 +1,4 @@
-#[path = "support/legacy_vector_fixture.rs"]
+#[path = "common/legacy_vector_fixture.rs"]
 mod legacy_vector_fixture;
 
 use contracts::{rdb::RdbPort, rdb::RdbSessionContext, table::PlatformTableClient};
