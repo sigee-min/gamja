@@ -1,0 +1,356 @@
+use crate::support::{RdbHarness, t};
+use RdbValue::{Int4 as I4, Text};
+use contracts::rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue};
+
+#[tokio::test]
+async fn slab_toast_offloads_large_columns_and_releases_on_update_and_delete() {
+    let h = RdbHarness::new();
+    let s = RdbSessionContext::default();
+    h.exec(&s, "CREATE TABLE blobs (id INT4 PRIMARY KEY, body TEXT)")
+        .await;
+    let (big1, big2) = ("X".repeat(12_000), "Y".repeat(10_000));
+    h.exec_p(
+        &s,
+        "INSERT INTO blobs (id, body) VALUES (1, $1)",
+        &[Text(big1.clone())],
+    )
+    .await;
+    assert_eq!(h.slab.live_refcounts(), 1);
+    assert_eq!(
+        h.exec(&s, "SELECT body FROM blobs WHERE id = 1").await.rows[0].values[0],
+        Text(big1)
+    );
+    h.exec_p(
+        &s,
+        "UPDATE blobs SET body = $1 WHERE id = 1",
+        &[Text(big2.clone())],
+    )
+    .await;
+    assert_eq!(h.slab.live_refcounts(), 1);
+    assert_eq!(
+        h.exec(&s, "SELECT body FROM blobs WHERE id = 1").await.rows[0].values[0],
+        Text(big2)
+    );
+    h.exec(&s, "DELETE FROM blobs WHERE id = 1").await;
+    assert_eq!(h.slab.live_refcounts(), 0);
+}
+
+#[tokio::test]
+async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
+    let h = RdbHarness::new();
+    let base = RdbSessionContext::default();
+    h.exec(
+        &base,
+        "CREATE TABLE accounts (id INT4 PRIMARY KEY, bal INT4 NOT NULL)",
+    )
+    .await;
+    h.exec(
+        &base,
+        "INSERT INTO accounts (id, bal) VALUES (1, 100), (2, 100)",
+    )
+    .await;
+
+    // 1. SAVEPOINT + ROLLBACK TO SAVEPOINT + COMMIT.
+    let (s1, tx1) = h.begin(&base, RdbIsolationLevel::RepeatableRead).await;
+    for stmt in [
+        "UPDATE accounts SET bal = 200 WHERE id = 1",
+        "SAVEPOINT sp1",
+        "UPDATE accounts SET bal = 999 WHERE id = 2",
+        "ROLLBACK TO SAVEPOINT sp1",
+    ] {
+        h.exec(&s1, stmt).await;
+    }
+    h.engine.commit_tx(&s1, tx1).await.unwrap();
+    let after = h
+        .exec(&base, "SELECT id, bal FROM accounts ORDER BY id")
+        .await;
+    assert_eq!(
+        (&after.rows[0].values[1], &after.rows[1].values[1]),
+        (&I4(200), &I4(100))
+    );
+
+    // 2. SELECT ... FOR UPDATE row lock conflict -> 40001.
+    let (sl1, tl1) = h.begin(&base, RdbIsolationLevel::ReadCommitted).await;
+    let (sl2, tl2) = h.begin(&base, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&sl1, "SELECT * FROM accounts WHERE id = 1 FOR UPDATE")
+        .await;
+    h.assert_err_state(
+        &sl2,
+        "SELECT * FROM accounts WHERE id = 1 FOR UPDATE",
+        RdbErrorCode::SerializationFailure,
+        "40001",
+    )
+    .await;
+    h.engine.rollback_tx(&sl1, tl1).await.unwrap();
+    h.engine.rollback_tx(&sl2, tl2).await.unwrap();
+
+    // 2b. Locking joins protect contributing physical rows on both sides.
+    let (rc, ser) = (
+        RdbIsolationLevel::ReadCommitted,
+        RdbErrorCode::SerializationFailure,
+    );
+    for q in "CREATE TABLE a(id INT PRIMARY KEY,k INT);CREATE TABLE b(id INT PRIMARY KEY,aid INT,k INT);INSERT INTO a VALUES(1,10),(2,20);INSERT INTO b VALUES(10,1,10),(11,1,10),(20,2,20)".split(';') { h.exec(&base, q).await; }
+    for (i, (q, held, free)) in [
+        (
+            "b ON b.id=a.k WHERE a.id=1 FOR UPDATE",
+            "a1 b10",
+            "a2 b11 b20",
+        ),
+        (
+            "b ON b.aid=a.id WHERE b.k=10 FOR UPDATE",
+            "a1 b10 b11",
+            "a2 b20",
+        ),
+        ("b ON b.id=a.k WHERE a.id=1 FOR SHARE", "a1 b10", "a2 b20"),
+        (
+            "b ON b.aid=a.id JOIN a c ON c.id=b.aid WHERE a.id=1 ORDER BY b.id LIMIT 1 FOR UPDATE",
+            "a1 b10",
+            "a2 b11 b20",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (sa, ta) = h.begin(&base, rc).await;
+        let (sb, tb) = h.begin(&base, rc).await;
+        h.exec(&sa, &format!("SELECT a.id FROM a JOIN {q}")).await;
+        let (shared, clash) = (
+            q.ends_with("SHARE"),
+            if q.ends_with("SHARE") || i % 2 == 1 {
+                "UPDATE"
+            } else {
+                "SHARE"
+            },
+        );
+        for r in held.split(' ') {
+            let p = format!("SELECT 1 FROM {} WHERE id={}", &r[..1], &r[1..]);
+            h.assert_err_state(&sb, &format!("{p} FOR {clash}"), ser, "40001")
+                .await;
+            if shared {
+                h.exec(&sb, &format!("{p} FOR SHARE")).await;
+            }
+        }
+        for r in free.split(' ') {
+            h.exec(
+                &sb,
+                &format!("SELECT 1 FROM {} WHERE id={} FOR UPDATE", &r[..1], &r[1..]),
+            )
+            .await;
+        }
+        if i % 2 == 0 {
+            h.engine.rollback_tx(&sa, ta).await.unwrap();
+        } else {
+            h.engine.commit_tx(&sa, ta).await.unwrap();
+        }
+        h.engine.rollback_tx(&sb, tb).await.unwrap();
+        let (sc, tc) = h.begin(&base, rc).await;
+        for r in held.split(' ') {
+            h.exec(
+                &sc,
+                &format!("SELECT 1 FROM {} WHERE id={} FOR UPDATE", &r[..1], &r[1..]),
+            )
+            .await;
+        }
+        h.engine.rollback_tx(&sc, tc).await.unwrap();
+    }
+    let (sx, tx) = h.begin(&base, rc).await;
+    for bad in [
+        "a.id FROM a LEFT JOIN b ON b.aid=a.id FOR UPDATE",
+        "a.id FROM a RIGHT JOIN b ON b.aid=a.id FOR SHARE",
+        "a.id FROM a JOIN b ON b.aid=a.id GROUP BY a.id FOR UPDATE",
+        "DISTINCT a.id FROM a JOIN b ON b.aid=a.id FOR UPDATE",
+    ] {
+        h.assert_err_state(
+            &sx,
+            &format!("SELECT {bad}"),
+            RdbErrorCode::FeatureNotSupported,
+            "0A000",
+        )
+        .await;
+    }
+    h.engine.rollback_tx(&sx, tx).await.unwrap();
+
+    // 3. SSI write-skew conflict -> 40001.
+    let (sx1, ts1) = h.begin(&base, RdbIsolationLevel::Serializable).await;
+    let (sx2, ts2) = h.begin(&base, RdbIsolationLevel::Serializable).await;
+    h.exec(&sx1, "SELECT SUM(bal) FROM accounts").await;
+    h.exec(&sx2, "SELECT SUM(bal) FROM accounts").await;
+    h.exec(&sx1, "UPDATE accounts SET bal = 0 WHERE id = 1")
+        .await;
+    h.exec(&sx2, "UPDATE accounts SET bal = 0 WHERE id = 2")
+        .await;
+    h.engine.commit_tx(&sx1, ts1).await.unwrap();
+    let skew = h.engine.commit_tx(&sx2, ts2).await.unwrap_err();
+    assert_eq!(
+        (skew.code, skew.sqlstate()),
+        (RdbErrorCode::SerializationFailure, "40001")
+    );
+}
+
+#[tokio::test]
+async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() {
+    let h = RdbHarness::new();
+    let mut prod = RdbSessionContext::default();
+    h.exec(&prod, "CREATE DATABASE prod").await;
+    prod.database = "prod".into();
+    h.exec(&prod, "CREATE TABLE items (id INT4 PRIMARY KEY, name TEXT)")
+        .await;
+    h.exec(
+        &prod,
+        "INSERT INTO items (id, name) VALUES (1, 'v1-original')",
+    )
+    .await;
+    let gen_v1 = h.engine.pin_time_travel("rdb/pin_v1").unwrap();
+    assert_eq!(gen_v1, h.engine.current_commit_seq());
+
+    h.exec(&prod, "UPDATE items SET name = 'v2-updated' WHERE id = 1")
+        .await;
+    assert_eq!(
+        h.exec(
+            &prod,
+            &format!("SELECT name FROM items AS OF SYSTEM TIME {gen_v1} WHERE id = 1")
+        )
+        .await
+        .rows[0]
+            .values[0],
+        t("v1-original")
+    );
+
+    h.exec(&prod, "CREATE DATABASE pr_123 TEMPLATE prod").await;
+    let mut br = prod.clone();
+    br.database = "pr_123".into();
+    assert_eq!(
+        h.exec(&br, "SELECT name FROM items WHERE id = 1")
+            .await
+            .rows[0]
+            .values[0],
+        t("v2-updated")
+    );
+    h.exec(&br, "UPDATE items SET name = 'branch-only' WHERE id = 1")
+        .await;
+    h.exec(
+        &br,
+        "INSERT INTO items (id, name) VALUES (2, 'branch-extra')",
+    )
+    .await;
+
+    let pc = h
+        .exec(&prod, "SELECT id, name FROM items ORDER BY id")
+        .await;
+    let bc = h.exec(&br, "SELECT id, name FROM items ORDER BY id").await;
+    assert_eq!(
+        (
+            pc.rows.len(),
+            &pc.rows[0].values[1],
+            bc.rows.len(),
+            &bc.rows[0].values[1]
+        ),
+        (1, &t("v2-updated"), 2, &t("branch-only"))
+    );
+
+    assert_eq!(
+        h.exec(
+            &prod,
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+        )
+        .await
+        .rows[0]
+            .values[0],
+        t("items")
+    );
+    assert_eq!(
+        h.exec(
+            &prod,
+            "SELECT relname FROM pg_catalog.pg_class WHERE relkind = 'r'"
+        )
+        .await
+        .rows[0]
+            .values[0],
+        t("items")
+    );
+    let mut prod_snap = prod.clone();
+    prod_snap.as_of = Some(contracts::branch::AsOfPoint::Generation(gen_v1));
+    for (sess, sql) in [
+        (
+            &prod,
+            format!(
+                "WITH hist AS (SELECT name FROM items AS OF SYSTEM TIME {gen_v1} WHERE id = 1) SELECT name FROM hist"
+            ),
+        ),
+        (
+            &prod_snap,
+            "WITH q AS (SELECT name FROM items WHERE id = 1) SELECT name FROM q".into(),
+        ),
+    ] {
+        assert_eq!(h.exec(sess, &sql).await.rows[0].values[0], t("v1-original"));
+    }
+    for sql in [
+        "SELECT table_name FROM information_schema.tables AS OF SYSTEM TIME 'bogus'",
+        "WITH q AS (SELECT 1 AS n) SELECT n FROM q AS OF SYSTEM TIME 1",
+        "WITH q AS (SELECT 1 AS n) SELECT a.n FROM q a AS OF SYSTEM TIME 1",
+        "WITH q AS (SELECT 1 AS n) SELECT i.id FROM items i JOIN q AS OF SYSTEM TIME 1 ON q.n = i.id",
+        "SELECT i.id FROM items i JOIN information_schema.tables t AS OF SYSTEM TIME 'bogus' ON t.table_name = 'items'",
+    ] {
+        h.assert_err_state(&prod, sql, RdbErrorCode::FeatureNotSupported, "0A000")
+            .await;
+    }
+    let seq0 = h.engine.current_commit_seq();
+    let items_sql = "SELECT id, name FROM items ORDER BY id";
+    let rows0 = h.rows(&prod, items_sql).await;
+    for sql in [
+        "SELECT * FROM wave37_missing",
+        "SELECT * FROM public.wave37_missing",
+        "SELECT * FROM pg_catalog.wave37_missing",
+        "SELECT * FROM public.pg_class",
+        "WITH q AS (SELECT 1 AS n) SELECT * FROM public.q",
+    ] {
+        let u = RdbErrorCode::UndefinedTable;
+        let sel = h.assert_err_state(&prod, sql, u, "42P01").await;
+        let esql = format!("EXPLAIN {sql}");
+        let exp = h.assert_err_state(&prod, &esql, u, "42P01").await;
+        assert_eq!(exp.message, sel.message, "{esql}");
+    }
+    for (sql, want) in [
+        ("SELECT 1", "GamjaRdbPlan:"),
+        ("SELECT name FROM items WHERE id = 1", "PkPoint on items"),
+        ("WITH q AS (SELECT 1 AS n) SELECT n FROM q", "GamjaRdbPlan:"),
+        ("SELECT relname FROM pg_catalog.pg_class", "GamjaRdbPlan:"),
+        ("SELECT relname FROM pg_class", "GamjaRdbPlan:"),
+        (
+            "SELECT table_name FROM information_schema.tables",
+            "GamjaRdbPlan:",
+        ),
+        (
+            "INSERT INTO items (id, name) VALUES (99, 'nope')",
+            "GamjaRdbPlan:",
+        ),
+    ] {
+        let plan = h.explain(&prod, sql).await;
+        assert!(plan.contains(want), "EXPLAIN {sql}: {plan}");
+    }
+    let cte = "WITH items AS (SELECT 1 AS n) SELECT n FROM items";
+    let plan = h.explain(&prod, cte).await;
+    assert!(!plan.contains(" on items"), "EXPLAIN {cte}: {plan}");
+    assert_eq!(h.engine.current_commit_seq(), seq0);
+    assert_eq!(h.rows(&prod, items_sql).await, rows0);
+
+    h.exec(
+        &prod,
+        "CREATE ROLE app_user WITH LOGIN PASSWORD 'super-secret'",
+    )
+    .await;
+    h.exec(&prod, "GRANT rds_iam TO app_user").await;
+    let auth = h
+        .engine
+        .get_role_auth_info("default", "app_user")
+        .await
+        .unwrap();
+    assert!(
+        auth.can_login
+            && auth.has_rds_iam
+            && auth
+                .scram_verifier
+                .as_deref()
+                .is_some_and(|v| v.starts_with("SCRAM-SHA-256$4096:"))
+    );
+}
