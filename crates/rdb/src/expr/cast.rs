@@ -105,12 +105,22 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
 }
 
 fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
-    let n = match *val {
+    let n = match val {
         RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_) => Some(to_i64(val)?),
         RdbValue::Float4(_) | RdbValue::Float8(_) => {
             // `-2^63` and `+2^63` are both exact in IEEE 754 `f64`; `i64::MAX` is not.
             let (rounded, lo) = (to_f64(val)?.round_ties_even(), i64::MIN as f64);
             (lo..-lo).contains(&rounded).then_some(rounded as i64)
+        }
+        RdbValue::Text(s) => {
+            let t = s.trim();
+            let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(RdbError::invalid_text_rep(format!(
+                    "invalid input syntax for type integer: \"{s}\""
+                )));
+            }
+            t.parse::<i64>().ok()
         }
         _ => {
             let n = to_i64(val)?;
