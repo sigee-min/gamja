@@ -1298,6 +1298,18 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         ("'abc'::text", "float8", Err("22P02")),
         ("'abc'::text", "real", Err("22P02")),
         ("NULL::float8", "real", Ok(Nu)),
+        ("1e400", "float8", Err("22003")),
+        ("-1e400", "float8", Err("22003")),
+        ("+1e400", "float8", Err("22003")),
+        ("1e-400", "float8", Err("22003")),
+        ("-1e-400", "float8", Err("22003")),
+        ("5e-324", "float8", Ok(F8(5e-324))),
+        ("0e400", "float8", Ok(F8(0.0))),
+        ("-0.0", "float8", Ok(F8(-0.0))),
+        ("1", "int8", Ok(I8(1))),
+        ("1e", "float8", Err("42601")),
+        ("1e+", "float8", Err("42601")),
+        ("1e-", "float8", Err("42601")),
     ] {
         for q in [
             format!("SELECT CAST({expr} AS {ty})"),
