@@ -10,6 +10,8 @@
 
 mod eval;
 mod execute;
+#[cfg(test)]
+mod profile_sync_tests;
 pub mod profiles;
 pub mod transition;
 #[cfg(test)]
@@ -211,6 +213,11 @@ impl AgentIlmRuntime {
         for policy in policies {
             policy.validate()?;
         }
+        self.store_validated_policies(policies);
+        Ok(policies.len())
+    }
+
+    fn store_validated_policies(&self, policies: &[IlmPolicy]) {
         let active_ids: BTreeSet<&str> = policies.iter().map(|p| p.policy_id.as_str()).collect();
         self.cursors
             .retain(|(pid, _), _| active_ids.contains(pid.as_str()));
@@ -218,15 +225,41 @@ impl AgentIlmRuntime {
         self.counters
             .last_sync_ok_ms
             .store(now_ms(), Ordering::Release);
-        Ok(policies.len())
     }
 
-    /// Keep the last valid configuration when fetch or validation fails.
+    /// Fetch and validate profiles, bindings, and ILM policies before applying any update.
+    /// Any failure preserves the last complete validated configuration, increments the sync
+    /// error counter, and leaves `last_sync_ok_ms` unchanged.
     pub fn sync_from_controller(&self, controller: &ControllerClient) -> bool {
-        let errors = &self.counters.controller_sync_errors_total;
-        let _ = self.profiles.sync_from_controller(controller);
-        let list = controller.list_ilm_policies();
-        super::refresh("ILM", errors, list, |items| self.sync_policies(items))
+        let fetched = (|| {
+            let profiles = controller.list_storage_profiles()?;
+            let bindings = controller.list_bucket_profile_bindings()?;
+            let policies = controller.list_ilm_policies()?;
+            Ok((profiles, bindings, policies))
+        })();
+        let (message, err) = match fetched {
+            Err(err) => ("controller fetch failed", err),
+            Ok((profiles, bindings, policies)) => {
+                match profiles::ProfileSnapshot::build(&profiles, &bindings).and_then(|snapshot| {
+                    for policy in &policies {
+                        policy.validate()?;
+                    }
+                    // Publish profiles before policies so newly applied rules never observe an
+                    // older or uninitialized profile snapshot.
+                    self.profiles.store_snapshot(snapshot);
+                    self.store_validated_policies(&policies);
+                    Ok(())
+                }) {
+                    Ok(()) => return true,
+                    Err(err) => ("invalid controller snapshot", err),
+                }
+            }
+        };
+        self.counters
+            .controller_sync_errors_total
+            .fetch_add(1, Ordering::AcqRel);
+        super::warn("ILM", message, err);
+        false
     }
 
     /// Returns `true` when `(dataset, key)` at `version` has a durable cold-transition marker.

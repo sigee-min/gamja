@@ -267,6 +267,11 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
                     let list = quo_h.lock().clone();
                     ControllerHttpResponse::json(200, serde_json::to_vec(&list).unwrap())
                 }
+                "/v1/ctrl/ops/ilm/list"
+                | "/v1/ctrl/ops/storage-profiles/list"
+                | "/v1/ctrl/ops/storage-profiles/bindings/list" => {
+                    ControllerHttpResponse::json(200, b"[]".to_vec())
+                }
                 _ => ControllerHttpResponse::json(404, br#"{"error":"not found"}"#.to_vec()),
             }
         })
