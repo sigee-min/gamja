@@ -243,14 +243,7 @@ fn format_literal_sql(val: &RdbValue) -> RdbResult<String> {
         RdbValue::Bool(b) => Ok(if *b { "TRUE" } else { "FALSE" }.to_owned()),
         RdbValue::Int8(v) if *v < 0 => Ok(format!("({v})")),
         RdbValue::Int8(v) => Ok(v.to_string()),
-        RdbValue::Float8(v) if v.is_finite() => {
-            let s = v.to_string();
-            if s.contains(['.', 'e', 'E']) {
-                Ok(s)
-            } else {
-                Ok(format!("{s}.0"))
-            }
-        }
+        RdbValue::Float8(v) if v.is_finite() => Ok(Token::format_finite_float(*v)),
         RdbValue::Text(s) => Ok(format!("'{}'", s.replace('\'', "''"))),
         other => Err(RdbError::feature_not_supported(format!(
             "unsupported literal {other:?} in check constraint rewrite"
