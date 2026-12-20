@@ -44,14 +44,14 @@ impl RdbEngine {
             _ => return Err(RdbError::internal("non-table DDL passed to exec_table_ddl")),
         };
         let s = schema.unwrap_or_else(|| session.schema.clone());
-        if self.catalog.get_table(db.db_id, &s, &name)?.is_some() {
-            if !if_not_exists {
-                return Err(RdbError::new(
-                    RdbErrorCode::DuplicateTable,
-                    format!("relation \"{s}.{name}\" already exists"),
-                ));
+        if let Some(existing) = self.catalog.get_table(db.db_id, &s, &name)? {
+            if if_not_exists && existing.schema_name == s && existing.name == name {
+                return Ok(RdbCommandTag::CreateTable);
             }
-            return Ok(RdbCommandTag::CreateTable);
+            return Err(RdbError::new(
+                RdbErrorCode::DuplicateTable,
+                format!("relation \"{s}.{name}\" already exists"),
+            ));
         }
 
         let pk_cols = resolve_primary_key(&name, &mut columns, &constraints)?;
@@ -135,8 +135,8 @@ impl RdbEngine {
                         "ALTER TABLE ADD COLUMN PRIMARY KEY is not supported",
                     ));
                 }
-                if tbl.column_index(&column.name).is_some() {
-                    return if if_not_exists {
+                if let Some(pos) = tbl.column_index(&column.name) {
+                    return if if_not_exists && tbl.columns[pos].name == column.name {
                         Ok(())
                     } else {
                         Err(RdbError::duplicate_object(format!(

@@ -100,10 +100,10 @@ impl RdbEngine {
             })?;
         let existing = self.catalog.list_indexes(db.db_id)?;
         session.check_timeout()?;
-        if existing.iter().any(|ix| {
+        if let Some(ix) = existing.iter().find(|ix| {
             ix.schema_name.eq_ignore_ascii_case(&s) && ix.name.eq_ignore_ascii_case(&p.name)
         }) {
-            if p.if_not_exists {
+            if p.if_not_exists && ix.schema_name == s && ix.name == p.name {
                 return Ok(empty_result(RdbCommandTag::CreateIndex, session.tx_id));
             }
             return Err(RdbError::duplicate_object(format!(
