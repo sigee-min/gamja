@@ -22,10 +22,7 @@ use crate::{
     mvcc::RowLockMode,
     sql::ast::{Expr, JoinKind, SelectStmt},
 };
-use agg::{
-    KeyIndex, cmp_order_keys, eval_grouped_select, eval_plain_select, sort_projected_rows,
-    stmt_has_agg,
-};
+use agg::{KeyIndex, eval_select_rows, select_order_indices, stmt_has_agg};
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbOutboxMessage,
     RdbQueryResult, RdbResult, RdbResultCap, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
@@ -307,26 +304,16 @@ impl RdbEngine {
 
         // 3. GROUP BY / Aggregates + HAVING vs regular projection.
         let eval_order_by = !order_applied && !stmt.order_by.is_empty();
-        let (proj_cols, mut proj_rows, order_keys) = if has_aggs {
-            eval_grouped_select(
-                stmt,
-                &rel,
-                session,
-                params,
-                &self.config.region,
-                outbox_collected,
-            )?
-        } else {
-            eval_plain_select(
-                stmt,
-                &rel,
-                eval_order_by,
-                session,
-                params,
-                &self.config.region,
-                outbox_collected,
-            )?
-        };
+        let (proj_cols, mut proj_rows, order_keys) = eval_select_rows(
+            stmt,
+            &rel,
+            has_aggs,
+            eval_order_by,
+            session,
+            params,
+            &self.config.region,
+            outbox_collected,
+        )?;
 
         // 4. ORDER BY, DISTINCT, OFFSET/LIMIT, and row locking over final surviving rows.
         let (lim, off) = if offset_limit_applied {
@@ -336,63 +323,77 @@ impl RdbEngine {
         } else {
             eval_page()?
         };
-        if let Some(mode) = stmt.lock_mode
-            && let Some(tx_id) = session.tx_id
-            && let Some(locks) = rel.row_locks.as_ref()
+        let locking = stmt
+            .lock_mode
+            .zip(session.tx_id)
+            .zip(rel.row_locks.as_ref());
+        if let Some(((mode, tx_id), locks)) = locking
+            && !eval_order_by
+            && off.is_none()
+            && lim.is_none()
         {
-            if !eval_order_by && off.is_none() && lim.is_none() {
-                acquire_selected_row_locks(&self.tx_manager, session, tx_id, mode, locks, None)?;
-            } else {
-                let mut selected: Vec<usize> = (0..proj_rows.len()).collect();
-                if eval_order_by {
-                    selected.sort_by(|&a, &b| {
-                        cmp_order_keys(&stmt.order_by, &order_keys[a], &order_keys[b])
-                    });
+            acquire_selected_row_locks(&self.tx_manager, session, tx_id, mode, locks, None)?;
+        } else {
+            if locking.is_some() || eval_order_by {
+                let (sel_off, sel_lim) = if stmt.distinct && locking.is_none() {
+                    (None, None)
+                } else {
+                    (off, lim)
+                };
+                let selected = select_order_indices(
+                    &stmt.order_by,
+                    eval_order_by.then_some(&order_keys),
+                    &proj_rows,
+                    sel_off,
+                    sel_lim,
+                );
+                if let Some(((mode, tx_id), locks)) = locking {
+                    acquire_selected_row_locks(
+                        &self.tx_manager,
+                        session,
+                        tx_id,
+                        mode,
+                        locks,
+                        Some(&selected),
+                    )?;
                 }
-                apply_slice(&mut selected, off, lim);
-                acquire_selected_row_locks(
-                    &self.tx_manager,
-                    session,
-                    tx_id,
-                    mode,
-                    locks,
-                    Some(&selected),
-                )?;
-                let mut slots: Vec<Option<Vec<RdbValue>>> =
-                    proj_rows.into_iter().map(Some).collect();
                 proj_rows = selected
                     .into_iter()
-                    .map(|i| slots[i].take().unwrap_or_default())
+                    .map(|i| std::mem::take(&mut proj_rows[i]))
                     .collect();
             }
-        } else {
-            // Unlocked hot path (or autocommit locking statement with no transaction).
-            if eval_order_by {
-                proj_rows = sort_projected_rows(&stmt.order_by, proj_rows, order_keys);
-            }
-            if stmt.distinct && proj_rows.len() > 1 {
-                let mut index = KeyIndex::new();
-                let mut write = 0;
-                for read in 0..proj_rows.len() {
-                    session.check_timeout()?;
-                    let hash = index.hash(proj_rows[read].iter());
-                    if let Err(slot) = index.probe(hash, |i| {
-                        proj_rows[i].len() == proj_rows[read].len()
-                            && proj_rows[i]
-                                .iter()
-                                .zip(&proj_rows[read])
-                                .all(|(a, b)| sql_key_eq(a, b))
-                    }) {
-                        index.insert(slot, hash, write);
-                        if write != read {
-                            proj_rows.swap(write, read);
+            if locking.is_none() {
+                if stmt.distinct && proj_rows.len() > 1 {
+                    let mut index = KeyIndex::new();
+                    let mut write = 0;
+                    for read in 0..proj_rows.len() {
+                        session.check_timeout()?;
+                        let hash = index.hash(proj_rows[read].iter());
+                        if let Err(slot) = index.probe(hash, |i| {
+                            proj_rows[i].len() == proj_rows[read].len()
+                                && proj_rows[i]
+                                    .iter()
+                                    .zip(&proj_rows[read])
+                                    .all(|(a, b)| sql_key_eq(a, b))
+                        }) {
+                            index.insert(slot, hash, write);
+                            if write != read {
+                                proj_rows.swap(write, read);
+                            }
+                            write += 1;
                         }
-                        write += 1;
+                    }
+                    proj_rows.truncate(write);
+                }
+                if stmt.distinct || !eval_order_by {
+                    if let Some(o) = off {
+                        proj_rows.drain(..o.min(proj_rows.len()));
+                    }
+                    if let Some(l) = lim {
+                        proj_rows.truncate(l);
                     }
                 }
-                proj_rows.truncate(write);
             }
-            apply_slice(&mut proj_rows, off, lim);
         }
 
         session.check_timeout()?;
@@ -497,41 +498,39 @@ pub(crate) fn validate_locking_stmt(
     if stmt.lock_mode.is_none() {
         return Ok(());
     }
-    if session.as_of.is_some() {
-        return Err(RdbError::feature_not_supported(
-            "FOR UPDATE/SHARE is not supported with AS OF SYSTEM TIME",
-        ));
-    }
-    if stmt.distinct {
-        return Err(RdbError::feature_not_supported(
-            "FOR UPDATE/SHARE is not allowed with DISTINCT clause",
-        ));
-    }
-    if stmt_has_agg(stmt) {
-        return Err(RdbError::feature_not_supported(
-            "FOR UPDATE/SHARE is not allowed with GROUP BY, HAVING, or aggregate functions",
-        ));
-    }
-    if stmt
-        .joins
-        .iter()
-        .any(|j| matches!(j.kind, JoinKind::Left | JoinKind::Right))
-    {
-        return Err(RdbError::feature_not_supported(
-            "FOR UPDATE/SHARE cannot be applied to the nullable side of an outer join",
-        ));
+    let deny = |msg: &str| {
+        Err(RdbError::feature_not_supported(format!(
+            "FOR UPDATE/SHARE {msg}"
+        )))
+    };
+    let checks = [
+        (
+            session.as_of.is_some(),
+            "is not supported with AS OF SYSTEM TIME",
+        ),
+        (stmt.distinct, "is not allowed with DISTINCT clause"),
+        (
+            stmt_has_agg(stmt),
+            "is not allowed with GROUP BY, HAVING, or aggregate functions",
+        ),
+        (
+            stmt.joins
+                .iter()
+                .any(|j| matches!(j.kind, JoinKind::Left | JoinKind::Right)),
+            "cannot be applied to the nullable side of an outer join",
+        ),
+    ];
+    for (bad, msg) in checks {
+        if bad {
+            return deny(msg);
+        }
     }
     for tref in stmt.from.iter().chain(stmt.joins.iter().map(|j| &j.table)) {
         if tref.as_of_system_time.is_some() {
-            return Err(RdbError::feature_not_supported(
-                "FOR UPDATE/SHARE is not supported with AS OF SYSTEM TIME",
-            ));
+            return deny("is not supported with AS OF SYSTEM TIME");
         }
         if tref.schema.is_none() && is_cte(&tref.name) {
-            return Err(RdbError::feature_not_supported(format!(
-                "FOR UPDATE/SHARE is not allowed with CTE \"{}\"",
-                tref.name
-            )));
+            return deny(&format!("is not allowed with CTE \"{}\"", tref.name));
         }
     }
     Ok(())
@@ -573,15 +572,6 @@ fn acquire_selected_row_locks(
         tx_manager.acquire_row_lock(tx_id, rk, mode)?;
     }
     Ok(())
-}
-
-fn apply_slice<T>(items: &mut Vec<T>, off: Option<usize>, lim: Option<usize>) {
-    if let Some(off) = off {
-        items.drain(..off.min(items.len()));
-    }
-    if let Some(lim) = lim {
-        items.truncate(lim);
-    }
 }
 
 pub(super) fn default_expr_name(expr: &Expr) -> String {
