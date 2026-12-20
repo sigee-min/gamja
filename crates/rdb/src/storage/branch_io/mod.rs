@@ -73,7 +73,7 @@ fn read_u64_snap(snap: &Snapshot, key: &[u8], err: &'static str) -> Result<u64> 
     .map(|opt| opt.unwrap_or(0))
 }
 
-pub(super) fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
+pub(crate) fn read_persisted_commit_seq_snap(snap: &Snapshot) -> Result<u64> {
     read_u64_snap(
         snap,
         RDB_COMMIT_SEQ_KEY,

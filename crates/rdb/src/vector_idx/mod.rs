@@ -14,8 +14,10 @@ use contracts::{
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use parking_lot::RwLock;
-pub(crate) use persist::directory_pointer;
 use persist::{VectorIndexMeta, hydrate_persisted_index, purge_persisted_index};
+pub(crate) use persist::{
+    directory_pointer, persisted_vector_index_dim, verify_persisted_vector_index,
+};
 use std::{collections::BTreeMap, sync::Arc};
 use vector::{
     DistanceMetric, QuantizerKind,

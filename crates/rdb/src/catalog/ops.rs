@@ -319,4 +319,13 @@ impl RdbCatalog {
             build_item(CatalogRecord::Snapshot(snap.clone()))?,
         )
     }
+
+    pub fn list_snapshots(&self, db_id: u32) -> RdbResult<Vec<SnapshotMeta>> {
+        self.list_records(
+            |t| t.snapshots,
+            "db_id",
+            &db_id.to_string(),
+            variant!(Snapshot),
+        )
+    }
 }

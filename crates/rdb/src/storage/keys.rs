@@ -131,14 +131,51 @@ pub(crate) fn order_value_min_len(val: &RdbValue) -> usize {
     }
 }
 
+/// Legacy vector component encoder retained solely so the runtime writer stays unchanged
+/// until the gated writer cutover (#3635 / #3641).
+#[inline]
+fn legacy_vector_f32(x: f32) -> u64 {
+    ordered_f64(x as f64)
+}
+
+/// Map an `f32` vector component to a big-endian-orderable `u64` that preserves `-0.0`
+/// (`0x8000_0000`) distinct from `+0.0`, delegating all other values to [`ordered_f64`].
+///
+/// Single shared encoding authority for both the offline vector-key rebuild (#3642) and
+/// the gated runtime writer cutover (#3635 / #3641).
+#[inline]
+pub fn ordered_vector_f32(x: f32) -> u64 {
+    if x.to_bits() == (-0.0f32).to_bits() {
+        0x7fff_ffff_ffff_ffffu64
+    } else {
+        ordered_f64(x as f64)
+    }
+}
+
 /// Append borrowed SQL values into `out` using the canonical order-preserving key encoding.
 pub(crate) fn encode_order_key_into<'a>(
     out: &mut Vec<u8>,
     values: impl Iterator<Item = &'a RdbValue> + Clone,
 ) {
+    encode_order_key_into_with(out, values, legacy_vector_f32);
+}
+
+/// Append borrowed SQL values into `out` using the target signed-zero vector key encoding.
+pub(crate) fn encode_target_order_key_into<'a>(
+    out: &mut Vec<u8>,
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+) {
+    encode_order_key_into_with(out, values, ordered_vector_f32);
+}
+
+fn encode_order_key_into_with<'a>(
+    out: &mut Vec<u8>,
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+    vec_f32: fn(f32) -> u64,
+) {
     out.reserve(values.clone().map(order_value_min_len).sum());
     for val in values {
-        encode_order_value(out, val);
+        encode_order_value_with(out, val, vec_f32);
     }
 }
 
@@ -153,6 +190,46 @@ pub(crate) fn encode_key_with_values<'a>(
     values: impl Iterator<Item = &'a RdbValue> + Clone,
     suffix: Option<&[u8]>,
 ) -> Vec<u8> {
+    encode_key_with_values_using(
+        tag,
+        root_db_id,
+        table_oid,
+        index_oid,
+        values,
+        suffix,
+        legacy_vector_f32,
+    )
+}
+
+/// Same as [`encode_key_with_values`], using [`ordered_vector_f32`] for vector components.
+pub(crate) fn encode_target_key_with_values<'a>(
+    tag: u8,
+    root_db_id: u32,
+    table_oid: u32,
+    index_oid: Option<u32>,
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+    suffix: Option<&[u8]>,
+) -> Vec<u8> {
+    encode_key_with_values_using(
+        tag,
+        root_db_id,
+        table_oid,
+        index_oid,
+        values,
+        suffix,
+        ordered_vector_f32,
+    )
+}
+
+fn encode_key_with_values_using<'a>(
+    tag: u8,
+    root_db_id: u32,
+    table_oid: u32,
+    index_oid: Option<u32>,
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+    suffix: Option<&[u8]>,
+    vec_f32: fn(f32) -> u64,
+) -> Vec<u8> {
     let extra = usize::from(index_oid.is_some()) * 4
         + suffix.map_or(0, |pk| 1 + pk.len())
         + values.clone().map(order_value_min_len).sum::<usize>();
@@ -161,7 +238,7 @@ pub(crate) fn encode_key_with_values<'a>(
         out.extend_from_slice(&oid.to_be_bytes());
     }
     for val in values {
-        encode_order_value(&mut out, val);
+        encode_order_value_with(&mut out, val, vec_f32);
     }
     if let Some(pk) = suffix {
         out.push(0x00);
@@ -177,7 +254,14 @@ pub fn encode_order_key(values: &[RdbValue]) -> Vec<u8> {
     out
 }
 
-fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
+/// Encode a composite tuple of SQL values using the target signed-zero vector key encoding.
+pub fn encode_target_order_key(values: &[RdbValue]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_target_order_key_into(&mut out, values.iter());
+    out
+}
+
+fn encode_order_value_with(out: &mut Vec<u8>, val: &RdbValue, vec_f32: fn(f32) -> u64) {
     match val {
         RdbValue::Null => out.push(0x00),
         RdbValue::Bool(b) => {
@@ -228,14 +312,14 @@ fn encode_order_value(out: &mut Vec<u8>, val: &RdbValue) {
             out.push(0x09);
             out.extend_from_slice(&(v.len() as u32).to_be_bytes());
             for &x in v {
-                out.extend_from_slice(&ordered_f64(x as f64).to_be_bytes());
+                out.extend_from_slice(&vec_f32(x).to_be_bytes());
             }
         }
         RdbValue::Array(elems) => {
             out.push(0x0A);
             out.extend_from_slice(&(elems.len() as u32).to_be_bytes());
             for elem in elems {
-                encode_order_value(out, elem);
+                encode_order_value_with(out, elem, vec_f32);
             }
         }
     }
