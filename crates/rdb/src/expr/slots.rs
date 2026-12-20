@@ -1,4 +1,5 @@
-//! Adaptive ASCII-insensitive first-match column slot lookup and indexing.
+//! Adaptive first-match column slot lookup and indexing.
+//! Expression evaluation uses exact parser-normalized names; table write targets fold ASCII.
 
 use super::probe_slots;
 use crate::catalog::ColumnDef;
@@ -7,23 +8,42 @@ use std::hash::BuildHasher;
 
 const DUP_BIT: usize = 1 << (usize::BITS - 1);
 
-#[inline]
-fn column_matches(qualifier: Option<&str>, name: &str, table: Option<&str>, col: &str) -> bool {
-    name.eq_ignore_ascii_case(col)
-        && table.is_none_or(|t| qualifier.is_some_and(|q| q.eq_ignore_ascii_case(t)))
+#[derive(Clone, Copy)]
+enum MatchMode {
+    Exact,
+    AsciiInsensitive,
 }
 
-#[inline]
-fn hash_folded(seed: u64, table: Option<&str>, col: &str) -> u64 {
-    const PRIME: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = seed;
-    for s in table.into_iter().chain(std::iter::once(col)) {
-        for &b in s.as_bytes() {
-            h = (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(PRIME);
+impl MatchMode {
+    #[inline]
+    fn eq(self, a: &str, b: &str) -> bool {
+        match self {
+            Self::Exact => a == b,
+            Self::AsciiInsensitive => a.eq_ignore_ascii_case(b),
         }
-        h = (h ^ 0xff).wrapping_mul(PRIME);
     }
-    h ^ (h >> 32)
+
+    #[inline]
+    fn matches(self, qualifier: Option<&str>, name: &str, table: Option<&str>, col: &str) -> bool {
+        self.eq(name, col) && table.is_none_or(|t| qualifier.is_some_and(|q| self.eq(q, t)))
+    }
+
+    #[inline]
+    fn hash(self, seed: u64, table: Option<&str>, col: &str) -> u64 {
+        const PRIME: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = seed;
+        for s in table.into_iter().chain(std::iter::once(col)) {
+            for &b in s.as_bytes() {
+                let b = match self {
+                    Self::Exact => b,
+                    Self::AsciiInsensitive => b.to_ascii_lowercase(),
+                };
+                h = (h ^ u64::from(b)).wrapping_mul(PRIME);
+            }
+            h = (h ^ 0xff).wrapping_mul(PRIME);
+        }
+        h ^ (h >> 32)
+    }
 }
 
 pub(crate) fn resolve_column_index(
@@ -33,7 +53,7 @@ pub(crate) fn resolve_column_index(
 ) -> Option<usize> {
     columns
         .iter()
-        .position(|(q, n)| column_matches(q.as_deref(), n, table, col))
+        .position(|(q, n)| MatchMode::Exact.matches(q.as_deref(), n, table, col))
 }
 
 #[derive(Clone, Copy)]
@@ -60,23 +80,26 @@ impl<'a> Columns<'a> {
     }
 
     #[inline]
-    fn position(self, table: Option<&str>, col: &str) -> Option<usize> {
-        match self {
-            Self::Eval(cols) => resolve_column_index(cols, table, col),
-            Self::Table(cols) => cols
-                .iter()
-                .position(|c| column_matches(None, &c.name, table, col)),
-        }
+    fn position(self, mode: MatchMode, table: Option<&str>, col: &str) -> Option<usize> {
+        (0..self.len()).find(|&idx| {
+            let (q, n) = self.get(idx);
+            mode.matches(q, n, table, col)
+        })
     }
 
     #[inline]
-    fn match_unique(self, table: Option<&str>, col: &str) -> Result<Option<usize>, ()> {
+    fn match_unique(
+        self,
+        mode: MatchMode,
+        table: Option<&str>,
+        col: &str,
+    ) -> Result<Option<usize>, ()> {
         if table.is_some() {
-            return Ok(self.position(table, col));
+            return Ok(self.position(mode, table, col));
         }
         let mut found = None;
         for idx in 0..self.len() {
-            if self.get(idx).1.eq_ignore_ascii_case(col) {
+            if mode.eq(self.get(idx).1, col) {
                 if found.is_some() {
                     return Err(());
                 }
@@ -89,6 +112,7 @@ impl<'a> Columns<'a> {
 
 struct SlotTable {
     seed: u64,
+    mode: MatchMode,
     slots: Vec<usize>,
 }
 
@@ -99,20 +123,25 @@ impl SlotTable {
         table: Option<&str>,
         col: &str,
     ) -> (usize, Option<usize>) {
-        probe_slots(&self.slots, hash_folded(self.seed, table, col), |&entry| {
-            if entry == 0 {
-                return Some(None);
-            }
-            let idx = (entry & !DUP_BIT) - 1;
-            let (q, n) = columns.get(idx);
-            column_matches(q, n, table, col).then_some(Some(idx))
-        })
+        probe_slots(
+            &self.slots,
+            self.mode.hash(self.seed, table, col),
+            |&entry| {
+                if entry == 0 {
+                    return Some(None);
+                }
+                let idx = (entry & !DUP_BIT) - 1;
+                let (q, n) = columns.get(idx);
+                self.mode.matches(q, n, table, col).then_some(Some(idx))
+            },
+        )
     }
 
-    fn build(columns: Columns<'_>, qualified: bool) -> Self {
+    fn build(columns: Columns<'_>, qualified: bool, mode: MatchMode) -> Self {
         let cap = columns.len().saturating_mul(2).next_power_of_two();
         let mut this = Self {
             seed: RandomState::new().hash_one(0u64),
+            mode,
             slots: vec![0usize; cap],
         };
         for idx in 0..columns.len() {
@@ -131,10 +160,12 @@ impl SlotTable {
     }
 }
 
-/// Per-binding column resolver using ASCII-insensitive first-match semantics.
+/// Per-binding column resolver with first-match semantics: exact for parser-normalized
+/// expression bindings, ASCII-insensitive for table write targets matching `TableMeta::column_index`.
 /// Stays allocation-free for tiny or narrow bindings and lazily indexes wide repeated lookups.
 pub(crate) struct ColumnIndex<'a> {
     columns: Columns<'a>,
+    mode: MatchMode,
     unqual_budget: usize,
     qual_budget: usize,
     by_name: Option<SlotTable>,
@@ -146,14 +177,14 @@ impl<'a> ColumnIndex<'a> {
     const LINEAR_LOOKUPS: usize = 2;
 
     pub(crate) fn new(columns: &'a [(Option<String>, String)]) -> Self {
-        Self::with_columns(Columns::Eval(columns))
+        Self::with_columns(Columns::Eval(columns), MatchMode::Exact)
     }
 
     pub(crate) fn for_table(columns: &'a [ColumnDef]) -> Self {
-        Self::with_columns(Columns::Table(columns))
+        Self::with_columns(Columns::Table(columns), MatchMode::AsciiInsensitive)
     }
 
-    fn with_columns(columns: Columns<'a>) -> Self {
+    fn with_columns(columns: Columns<'a>, mode: MatchMode) -> Self {
         let budget = if columns.len() >= Self::MIN_INDEX_COLS {
             Self::LINEAR_LOOKUPS
         } else {
@@ -161,6 +192,7 @@ impl<'a> ColumnIndex<'a> {
         };
         Self {
             columns,
+            mode,
             unqual_budget: budget,
             qual_budget: budget,
             by_name: None,
@@ -182,12 +214,13 @@ impl<'a> ColumnIndex<'a> {
         if *budget > 0 {
             *budget -= 1;
             return if unique {
-                self.columns.match_unique(table, col)
+                self.columns.match_unique(self.mode, table, col)
             } else {
-                Ok(self.columns.position(table, col))
+                Ok(self.columns.position(self.mode, table, col))
             };
         }
-        let tbl = slot_table.get_or_insert_with(|| SlotTable::build(self.columns, qualified));
+        let tbl =
+            slot_table.get_or_insert_with(|| SlotTable::build(self.columns, qualified, self.mode));
         match tbl.probe(self.columns, table, col) {
             (_, None) => Ok(None),
             (pos, Some(_)) if unique && table.is_none() && tbl.slots[pos] & DUP_BIT != 0 => Err(()),

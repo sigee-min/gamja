@@ -414,8 +414,40 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
             r#"WITH t AS (SELECT 2 AS "ARRAY") SELECT "ARRAY" FROM t"#,
             vec![vec![I8(2)]],
         ),
+        (
+            r#"WITH t AS (SELECT 1 AS "array", 2 AS "ARRAY") SELECT "array", "ARRAY" FROM t"#,
+            vec![vec![I8(1), I8(2)]],
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS "array", 2 AS "ARRAY") SELECT "ARRAY", "array" FROM t"#,
+            vec![vec![I8(2), I8(1)]],
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS "array", 2 AS "ARRAY") SELECT t."array", t."ARRAY" FROM t"#,
+            vec![vec![I8(1), I8(2)]],
+        ),
+        (
+            "WITH t AS (SELECT 1 AS Foo) SELECT FOO, foo FROM t",
+            vec![vec![I8(1), I8(1)]],
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS "array", 2 AS "ARRAY", 3 AS c2, 4 AS c3, 5 AS c4, 6 AS c5, 7 AS c6, 8 AS c7, 9 AS c8, 10 AS c9, 11 AS c10, 12 AS c11, 13 AS c12, 14 AS c13, 15 AS c14, 16 AS c15) SELECT "array", "ARRAY", "ARRAY", "array", c15 FROM t"#,
+            vec![vec![I8(1), I8(2), I8(2), I8(1), I8(16)]],
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS "array", 2 AS "ARRAY", 3 AS c2, 4 AS c3, 5 AS c4, 6 AS c5, 7 AS c6, 8 AS c7, 9 AS c8, 10 AS c9, 11 AS c10, 12 AS c11, 13 AS c12, 14 AS c13, 15 AS c14, 16 AS c15) SELECT t."array", t."ARRAY", t."ARRAY", t."array", t.c15 FROM t"#,
+            vec![vec![I8(1), I8(2), I8(2), I8(1), I8(16)]],
+        ),
     ] {
         assert_eq!(h.rows(&s, sql).await, want, "{sql}");
+    }
+    for sql in [
+        r#"WITH t AS (SELECT 1 AS "array") SELECT "ARRAY" FROM t"#,
+        r#"WITH t AS (SELECT 1 AS "array") SELECT t."ARRAY" FROM t"#,
+        r#"WITH t AS (SELECT 1 AS "array", 2 AS c1, 3 AS c2, 4 AS c3, 5 AS c4, 6 AS c5, 7 AS c6, 8 AS c7, 9 AS c8, 10 AS c9, 11 AS c10, 12 AS c11, 13 AS c12, 14 AS c13, 15 AS c14, 16 AS c15) SELECT c1, c2, "ARRAY" FROM t"#,
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::UndefinedColumn, "42703")
+            .await;
     }
 
     // UUID casts validate paired braces and single hyphens between 4-hex-digit groups.
