@@ -173,187 +173,85 @@ pub(super) fn invalid_numeric(raw: &str) -> RdbError {
     RdbError::invalid_text_rep(format!("invalid input syntax for type numeric: \"{raw}\""))
 }
 
-/// Borrowed exact finite base-10 decimal (`sign * 0.<digits> * 10^exponent`).
-/// Preserves the trimmed unsigned `magnitude` slice for scale-preserving unary operations
-/// without imposing `CanonicalNumber`'s 128-byte / 100k-exponent limits.
-#[derive(Clone, Copy)]
-pub(super) struct ExactDecimal<'a> {
-    pub(super) negative: bool,
-    pub(super) magnitude: &'a str,
-    exponent: i128,
-    int_sig: &'a [u8],
-    frac_sig: &'a [u8],
+/// Parse a finite base-10 decimal into `(neg, mag, exp, sig_digits)`; `exp` is `None` for zero.
+/// Preserves the trimmed magnitude slice without `CanonicalNumber`'s 128-byte/100k caps.
+pub(super) fn parse_decimal(
+    raw: &str,
+) -> Option<(bool, &str, Option<i128>, impl Iterator<Item = u8> + '_)> {
+    let t = raw.trim();
+    let (neg, mag) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (mant, exp0) = match mag.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i128>().ok()?),
+        None => (mag, 0),
+    };
+    let (int_p, frac_p) = mant.split_once('.').unwrap_or((mant, ""));
+    let (ib, fb) = (int_p.as_bytes(), frac_p.as_bytes());
+    if (ib.is_empty() && fb.is_empty()) || !ib.iter().chain(fb).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let digs = ib.iter().chain(fb).copied();
+    let first = digs.clone().position(|b| b != b'0');
+    let exp = match first {
+        Some(f) => Some(exp0.checked_add(ib.len() as i128 - f as i128)?),
+        None => None,
+    };
+    let skip = first.unwrap_or(ib.len() + fb.len());
+    Some((neg, mag, exp, digs.skip(skip)))
 }
 
-impl<'a> ExactDecimal<'a> {
-    pub(super) fn parse(raw: &'a str) -> Option<Self> {
-        let trimmed = raw.trim();
-        let (negative, magnitude) = match trimmed.as_bytes().first()? {
-            b'-' => (true, &trimmed[1..]),
-            b'+' => (false, &trimmed[1..]),
-            _ => (false, trimmed),
-        };
-        let (mantissa, explicit_exp) = match magnitude.find(['e', 'E']) {
-            Some(i) => (&magnitude[..i], magnitude[i + 1..].parse::<i128>().ok()?),
-            None => (magnitude, 0),
-        };
-        let (int_part, frac_part) = match mantissa.find('.') {
-            Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
-            None => (mantissa, ""),
-        };
-        if (int_part.is_empty() && frac_part.is_empty())
-            || !int_part.bytes().all(|b| b.is_ascii_digit())
-            || !frac_part.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let int_b = int_part.as_bytes();
-        let frac_b = frac_part.as_bytes();
-        let Some(first) = int_b.iter().chain(frac_b).position(|&b| b != b'0') else {
-            return Some(Self {
-                negative: false,
-                magnitude,
-                exponent: 0,
-                int_sig: b"",
-                frac_sig: b"",
-            });
-        };
-        let last_rev = int_b
-            .iter()
-            .chain(frac_b)
-            .rev()
-            .position(|&b| b != b'0')
-            .unwrap_or(0);
-        let last = int_b.len() + frac_b.len() - 1 - last_rev;
-        let shift = i128::try_from(int_b.len()).ok()? - i128::try_from(first).ok()?;
-        let exponent = explicit_exp.checked_add(shift)?;
-        let (int_sig, frac_sig) = if first < int_b.len() {
-            let int_end = (last + 1).min(int_b.len());
-            let frac_end = (last + 1).saturating_sub(int_b.len());
-            (&int_b[first..int_end], &frac_b[..frac_end])
-        } else {
-            (
-                &b""[..],
-                &frac_b[first - int_b.len()..last + 1 - int_b.len()],
-            )
-        };
-        Some(Self {
-            negative,
-            magnitude,
-            exponent,
-            int_sig,
-            frac_sig,
+fn cmp_decimal(
+    (an, ae, mut ad): (bool, Option<i128>, impl Iterator<Item = u8>),
+    (bn, be, mut bd): (bool, Option<i128>, impl Iterator<Item = u8>),
+) -> Ordering {
+    let (Some(ae), Some(be)) = (ae, be) else {
+        let s = |n, e: Option<i128>| e.map_or(0i8, |_| if n { -1 } else { 1 });
+        return s(an, ae).cmp(&s(bn, be));
+    };
+    if an != bn {
+        return bn.cmp(&an);
+    }
+    let mag = ae.cmp(&be).then_with(|| {
+        std::iter::from_fn(|| {
+            let (x, y) = (ad.next(), bd.next());
+            (x.is_some() || y.is_some()).then(|| x.unwrap_or(b'0').cmp(&y.unwrap_or(b'0')))
         })
-    }
-
-    fn from_i64(n: i64, buf: &'a mut [u8; 20]) -> Self {
-        let mut v = n.unsigned_abs();
-        if v == 0 {
-            return Self {
-                negative: false,
-                magnitude: "0",
-                exponent: 0,
-                int_sig: b"",
-                frac_sig: b"",
-            };
-        }
-        let mut start = buf.len();
-        while v > 0 {
-            start -= 1;
-            buf[start] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-        let raw_len = buf.len() - start;
-        let mut end = buf.len();
-        while end > start && buf[end - 1] == b'0' {
-            end -= 1;
-        }
-        Self {
-            negative: n < 0,
-            magnitude: "",
-            exponent: raw_len as i128,
-            int_sig: &buf[start..end],
-            frac_sig: b"",
-        }
-    }
-
-    pub(super) fn is_zero(self) -> bool {
-        self.int_sig.is_empty() && self.frac_sig.is_empty()
-    }
+        .find(|&o| o != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
+    });
+    if an { mag.reverse() } else { mag }
 }
-
-impl Ord for ExactDecimal<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self.is_zero(), other.is_zero()) {
-            (true, true) => return Ordering::Equal,
-            (true, false) => {
-                return if other.negative {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                };
-            }
-            (false, true) => {
-                return if self.negative {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-            (false, false) => {}
-        }
-        match (self.negative, other.negative) {
-            (true, false) => return Ordering::Less,
-            (false, true) => return Ordering::Greater,
-            _ => {}
-        }
-        let mag_ord = self.exponent.cmp(&other.exponent).then_with(|| {
-            self.int_sig
-                .iter()
-                .chain(self.frac_sig)
-                .cmp(other.int_sig.iter().chain(other.frac_sig))
-        });
-        if self.negative {
-            mag_ord.reverse()
-        } else {
-            mag_ord
-        }
-    }
-}
-
-impl PartialOrd for ExactDecimal<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for ExactDecimal<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for ExactDecimal<'_> {}
 
 fn compare_exact_numeric(a: &RdbValue, b: &RdbValue) -> Option<Ordering> {
-    let exact_int = |v: &RdbValue| match v {
-        RdbValue::Int2(n) => Some(i64::from(*n)),
-        RdbValue::Int4(n) => Some(i64::from(*n)),
-        RdbValue::Int8(n) => Some(*n),
-        _ => None,
+    let cmp_num_int = |s: &str, v: &RdbValue| {
+        matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_)).then_some(())?;
+        let n = to_i64(v).ok()?;
+        let (neg, _, exp, digs) = parse_decimal(s)?;
+        let mut rem = n.unsigned_abs();
+        let log = rem.checked_ilog10();
+        let mut p = log.map_or(0, |l| 10u64.pow(l));
+        let idigs = std::iter::from_fn(move || {
+            (rem != 0).then(|| {
+                let d = b'0' + (rem / p) as u8;
+                rem %= p;
+                p /= 10;
+                d
+            })
+        });
+        let b = (n < 0, log.map(|l| i128::from(l) + 1), idigs);
+        Some(cmp_decimal((neg, exp, digs), b))
     };
     match (a, b) {
         (RdbValue::Numeric(sa), RdbValue::Numeric(sb)) => {
-            Some(ExactDecimal::parse(sa)?.cmp(&ExactDecimal::parse(sb)?))
+            let (an, _, ae, ad) = parse_decimal(sa)?;
+            let (bn, _, be, bd) = parse_decimal(sb)?;
+            Some(cmp_decimal((an, ae, ad), (bn, be, bd)))
         }
-        (RdbValue::Numeric(sa), other) => {
-            let mut buf = [0u8; 20];
-            Some(ExactDecimal::parse(sa)?.cmp(&ExactDecimal::from_i64(exact_int(other)?, &mut buf)))
-        }
-        (other, RdbValue::Numeric(sb)) => {
-            let mut buf = [0u8; 20];
-            Some(ExactDecimal::from_i64(exact_int(other)?, &mut buf).cmp(&ExactDecimal::parse(sb)?))
-        }
+        (RdbValue::Numeric(sa), other) => cmp_num_int(sa, other),
+        (other, RdbValue::Numeric(sb)) => cmp_num_int(sb, other).map(Ordering::reverse),
         _ => None,
     }
 }
