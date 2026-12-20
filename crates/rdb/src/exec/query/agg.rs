@@ -841,6 +841,32 @@ fn bound_expr_eq(left: &Expr, right: &Expr, input_cols: &[(Option<String>, Strin
     }
 }
 
+pub(super) fn cmp_order_keys(
+    order_by: &[OrderByItem],
+    ka: &[RdbValue],
+    kb: &[RdbValue],
+) -> Ordering {
+    for (i, item) in order_by.iter().enumerate() {
+        let (va, vb) = (&ka[i], &kb[i]);
+        let nulls_ord = if item.nulls_first.unwrap_or(item.desc) {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        let ord = match (va.is_null(), vb.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => nulls_ord,
+            (false, true) => nulls_ord.reverse(),
+            (false, false) if item.desc => compare_values(va, vb).reverse(),
+            (false, false) => compare_values(va, vb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
 pub(super) fn sort_projected_rows(
     order_by: &[OrderByItem],
     proj_rows: Vec<Vec<RdbValue>>,
@@ -849,26 +875,6 @@ pub(super) fn sort_projected_rows(
     debug_assert_eq!(proj_rows.len(), order_keys.len());
     let mut keyed: Vec<(Vec<RdbValue>, Vec<RdbValue>)> =
         proj_rows.into_iter().zip(order_keys).collect();
-    keyed.sort_by(|(_, ka), (_, kb)| {
-        for (i, item) in order_by.iter().enumerate() {
-            let (va, vb) = (&ka[i], &kb[i]);
-            let nulls_ord = if item.nulls_first.unwrap_or(item.desc) {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
-            let ord = match (va.is_null(), vb.is_null()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => nulls_ord,
-                (false, true) => nulls_ord.reverse(),
-                (false, false) if item.desc => compare_values(va, vb).reverse(),
-                (false, false) => compare_values(va, vb),
-            };
-            if ord != Ordering::Equal {
-                return ord;
-            }
-        }
-        Ordering::Equal
-    });
+    keyed.sort_by(|(_, ka), (_, kb)| cmp_order_keys(order_by, ka, kb));
     keyed.into_iter().map(|(row, _)| row).collect()
 }
