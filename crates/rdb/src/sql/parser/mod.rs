@@ -162,7 +162,9 @@ impl Parser<'_> {
             "float4" | "real" => RdbColumnType::Float4,
             "float8" | "float" => RdbColumnType::Float8,
             "double" => {
-                let _ = self.consume_kw("PRECISION");
+                if !self.consume_kw("PRECISION") {
+                    return Err(RdbError::undefined_object("type \"double\" does not exist"));
+                }
                 RdbColumnType::Float8
             }
             "numeric" | "decimal" => {
@@ -593,33 +595,58 @@ mod tests {
                     &RdbColumnType::Vector(Some(3)),
                 ])
         ));
-        let tz = RdbColumnType::Timestamptz;
+        let (tz, f8) = (RdbColumnType::Timestamptz, RdbColumnType::Float8);
         let tza = RdbColumnType::Array(Box::new(tz.clone()));
+        let f8a = RdbColumnType::Array(Box::new(f8.clone()));
+        let mut type_cases = vec![
+            ("DOUBLE PRECISION".into(), &f8),
+            ("DoUbLe PrEcIsIoN".into(), &f8),
+            ("FLOAT8".into(), &f8),
+            ("FLOAT".into(), &f8),
+            ("REAL".into(), &RdbColumnType::Float4),
+            ("DOUBLE PRECISION[]".into(), &f8a),
+            ("DoUbLe PrEcIsIoN[]".into(), &f8a),
+        ];
         for p in ["", "(0)", "(3)", "(6)"] {
-            for (ty, exp) in [
+            type_cases.extend([
                 (format!("TIMESTAMPTZ{p}"), &tz),
                 (format!("TIMESTAMPTZ{p}[]"), &tza),
                 (format!("TIMESTAMP{p} WITH TIME ZONE"), &tz),
                 (format!("TIMESTAMP{p} WITH TIME ZONE[]"), &tza),
+            ]);
+        }
+        for (ty, exp) in type_cases {
+            for sql in [
+                format!("CREATE TABLE t (a {ty})"),
+                format!("SELECT CAST(NULL AS {ty})"),
+                format!("SELECT NULL::{ty}"),
             ] {
-                for sql in [
-                    format!("CREATE TABLE t (a {ty})"),
-                    format!("SELECT CAST(NULL AS {ty})"),
-                    format!("SELECT NULL::{ty}"),
-                ] {
-                    let got = match parse_sql(&sql).unwrap() {
-                        Statement::CreateTable { columns, .. } => columns[0].col_type.clone(),
-                        Statement::Select(s) => match &s.projection[0] {
-                            SelectItem::Expr {
-                                expr: Expr::Cast { target, .. },
-                                ..
-                            } => target.clone(),
-                            other => panic!("{sql}: {other:?}"),
-                        },
+                let got = match parse_sql(&sql).unwrap() {
+                    Statement::CreateTable { columns, .. } => columns[0].col_type.clone(),
+                    Statement::Select(s) => match &s.projection[0] {
+                        SelectItem::Expr {
+                            expr: Expr::Cast { target, .. },
+                            ..
+                        } => target.clone(),
                         other => panic!("{sql}: {other:?}"),
-                    };
-                    assert_eq!(&got, exp, "{sql}");
-                }
+                    },
+                    other => panic!("{sql}: {other:?}"),
+                };
+                assert_eq!(&got, exp, "{sql}");
+            }
+        }
+        for ty in ["DOUBLE", "double", "DOUBLE[]", "DoUbLe"] {
+            for sql in [
+                format!("CREATE TABLE t (v {ty})"),
+                format!("SELECT CAST(1 AS {ty})"),
+                format!("SELECT 1::{ty}"),
+            ] {
+                let err = parse_sql(&sql).expect_err(&sql);
+                assert_eq!(
+                    (err.code, err.sqlstate()),
+                    (RdbErrorCode::UndefinedObject, "42704"),
+                    "{sql}"
+                );
             }
         }
     }
