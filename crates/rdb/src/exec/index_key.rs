@@ -1,9 +1,6 @@
 //! Shared B-tree secondary index entry key construction.
 
-use crate::{
-    catalog::IndexMeta,
-    storage::keys::{encode_order_key, index_entry_key},
-};
+use crate::{catalog::IndexMeta, storage::keys::encode_key_with_values};
 use contracts::rdb::RdbValue;
 
 /// Build a secondary B-tree index entry key from pre-resolved column slots.
@@ -20,12 +17,17 @@ pub(super) fn btree_index_key_for_slots(
     if meta.unique && col_indices.iter().any(|&i| values[i].is_null()) {
         return None;
     }
-    let idx_vals: Vec<RdbValue> = col_indices.iter().map(|&i| values[i].clone()).collect();
-    Some(index_entry_key(
+    let mut key = encode_key_with_values(
+        b'i',
         root_db_id,
         meta.table_oid,
-        meta.index_oid,
-        &encode_order_key(&idx_vals),
-        (!meta.unique).then_some(pk_bytes),
-    ))
+        Some(meta.index_oid),
+        col_indices.iter().map(|&i| &values[i]),
+        (!meta.unique).then_some(0x00),
+    );
+    if !meta.unique && !pk_bytes.is_empty() {
+        key.reserve_exact(pk_bytes.len());
+        key.extend_from_slice(pk_bytes);
+    }
+    Some(key)
 }

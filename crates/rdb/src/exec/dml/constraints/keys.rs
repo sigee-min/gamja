@@ -7,7 +7,7 @@ use super::super::DmlTableCtx;
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
     exec::index_key::btree_index_key_for_slots,
-    storage::keys::encode_order_key,
+    storage::keys::encode_order_key_into,
 };
 use contracts::rdb::{RdbError, RdbResult, RdbValue};
 use std::collections::BTreeSet;
@@ -24,12 +24,9 @@ pub(super) fn encode_pk_values(tbl: &TableMeta, values: &[RdbValue]) -> Option<V
     if tbl.primary_key_cols.is_empty() {
         return None;
     }
-    let pk_vals: Vec<RdbValue> = tbl
-        .primary_key_cols
-        .iter()
-        .map(|&i| values[i].clone())
-        .collect();
-    Some(encode_order_key(&pk_vals))
+    let mut out = Vec::new();
+    encode_order_key_into(&mut out, tbl.primary_key_cols.iter().map(|&i| &values[i]));
+    Some(out)
 }
 
 /// Build the encoded B-tree index entry key for `values`, preserving composite column order,
@@ -86,7 +83,10 @@ pub(in crate::exec::dml) fn collect_unique_btree_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{catalog::ColumnDef, storage::keys::index_entry_key};
+    use crate::{
+        catalog::ColumnDef,
+        storage::keys::{encode_order_key, index_entry_key},
+    };
     use contracts::rdb::RdbColumnType;
 
     #[test]
