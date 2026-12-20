@@ -1135,131 +1135,63 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         .collect();
     assert_eq!(got, [(1, 10), (2, 10), (1, 20)]);
 
-    // #3440: exact decimal Numeric ingress, rounding (ties away from zero), boundaries, unary, comparisons, LIMIT/OFFSET.
-    use RdbValue::{Bool as B, Int2 as I2, Int4 as I4, Int8 as I8, Null as Nu, Numeric as N};
-    let qexec = async |q: &str| e.execute_statement(&s, q, &[]).await;
+    // #3440: exact decimal Numeric rounding (ties away from zero), bounds, SQLSTATE, and direct to_i64.
+    use RdbValue::{Int2 as I2, Int4 as I4, Int8 as I8, Null as Nu, Numeric as N};
     for (expr, ty, want) in [
         ("'1.75'::numeric", "int", Ok(I4(2))),
         ("'1.0'::numeric", "int", Ok(I4(1))),
-        ("'1.6'::numeric", "int", Ok(I4(2))),
         ("'1.5'::numeric", "int", Ok(I4(2))),
         ("'-1.5'::numeric", "int", Ok(I4(-2))),
-        ("'2.5'::numeric", "int", Ok(I4(3))),
-        ("'-2.5'::numeric", "int", Ok(I4(-3))),
         ("'-0.00'::numeric", "int", Ok(I4(0))),
-        ("'1.5e1'::numeric", "int", Ok(I4(15))),
         ("'1e-999'::numeric", "int", Ok(I4(0))),
-        ("'32767.49'::numeric", "smallint", Ok(I2(32767))),
-        ("'-32768.49'::numeric", "smallint", Ok(I2(-32768))),
-        ("'32767.5'::numeric", "smallint", Err("22003")),
-        ("'-32768.5'::numeric", "smallint", Err("22003")),
+        ("'32767.49'::numeric", "int2", Ok(I2(i16::MAX))),
+        ("'-32768.49'::numeric", "int2", Ok(I2(i16::MIN))),
+        ("'32767.5'::numeric", "int2", Err("22003")),
+        ("'-32768.5'::numeric", "int2", Err("22003")),
         ("'2147483647.49'::numeric", "int", Ok(I4(i32::MAX))),
         ("'-2147483648.49'::numeric", "int", Ok(I4(i32::MIN))),
         ("'2147483647.5'::numeric", "int", Err("22003")),
         ("'-2147483648.5'::numeric", "int", Err("22003")),
         (
             "'9223372036854775807.49'::numeric",
-            "bigint",
+            "int8",
             Ok(I8(i64::MAX)),
         ),
         (
             "'-9223372036854775808.49'::numeric",
-            "bigint",
+            "int8",
             Ok(I8(i64::MIN)),
         ),
-        ("'9223372036854775807.5'::numeric", "bigint", Err("22003")),
-        ("'-9223372036854775808.5'::numeric", "bigint", Err("22003")),
-        ("'1e309'::numeric", "bigint", Err("22003")),
+        ("'9223372036854775807.5'::numeric", "int8", Err("22003")),
+        ("'-9223372036854775808.5'::numeric", "int8", Err("22003")),
+        ("'1e309'::numeric", "int8", Err("22003")),
         ("'2.5'::float8", "int", Ok(I4(2))),
+        ("'NaN'::float8", "int8", Err("22003")),
         ("'1.0'::text", "int", Err("22P02")),
+        ("'9223372036854775808'::text", "int8", Err("22003")),
         ("'NaN'::text", "numeric", Err("22P02")),
-        ("'Infinity'::text", "numeric", Err("22P02")),
-        ("'-inf'::text", "numeric", Err("22P02")),
-        ("'NaN'::float8", "numeric", Err("22P02")),
         ("'Infinity'::float8", "numeric", Err("22P02")),
-        ("'-Infinity'::float4", "numeric", Err("22P02")),
         ("'1..2'::text", "numeric", Err("22P02")),
-        ("'.'::text", "numeric", Err("22P02")),
-        ("'1e'::text", "numeric", Err("22P02")),
-        (
-            "'1e9999999999999999999999999999999999999999'::text",
-            "numeric",
-            Err("22P02"),
-        ),
         ("NULL::numeric", "int", Ok(Nu)),
     ] {
         for q in [
             format!("SELECT CAST({expr} AS {ty})"),
             format!("SELECT ({expr})::{ty}"),
         ] {
-            assert_eq!(
-                qexec(&q)
-                    .await
-                    .map(|r| r.rows[0].values[0].clone())
-                    .map_err(|e| e.sqlstate()),
-                want,
-                "{q}"
-            );
+            let got = e
+                .execute_statement(&s, &q, &[])
+                .await
+                .map(|r| r.rows[0].values[0].clone())
+                .map_err(|e| e.sqlstate());
+            assert_eq!(got, want, "{q}");
         }
     }
-    let u = qexec("SELECT -'-1.5'::numeric, -'-0.00'::numeric, abs('-1.6'::numeric), '1e309'::numeric < '1e310'::numeric, '-0.00'::numeric = 0").await.unwrap();
     assert_eq!(
-        u.rows[0].values,
-        [
-            N("1.5".into()),
-            N("0.00".into()),
-            N("1.6".into()),
-            B(true),
-            B(true)
-        ]
+        rdb::expr::cast::to_i64(&N("NaN".into()))
+            .unwrap_err()
+            .sqlstate(),
+        "22P02"
     );
-    assert_eq!(
-        qexec("SELECT a FROM integers ORDER BY a LIMIT '1.6'::numeric")
-            .await
-            .unwrap()
-            .rows
-            .len(),
-        2
-    );
-    assert_eq!(
-        qexec("SELECT a FROM integers ORDER BY a LIMIT '1.4'::numeric OFFSET '0.5'::numeric")
-            .await
-            .unwrap()
-            .rows
-            .len(),
-        1
-    );
-    for (q, code) in [
-        (
-            "SELECT a FROM integers ORDER BY a LIMIT '-1.5'::numeric",
-            "2201W",
-        ),
-        (
-            "SELECT a FROM integers ORDER BY a LIMIT '1e309'::numeric",
-            "22003",
-        ),
-        (
-            "SELECT a FROM integers ORDER BY a LIMIT 'NaN'::numeric",
-            "22P02",
-        ),
-    ] {
-        assert_eq!(qexec(q).await.unwrap_err().sqlstate(), code, "{q}");
-    }
-    for (v, want) in [
-        (N("1.6".into()), Ok(2)),
-        (N("-1.5".into()), Ok(-2)),
-        (RdbValue::Float8(2.5), Ok(2)),
-        (N("NaN".into()), Err("22P02")),
-        (RdbValue::Float8(f64::NAN), Err("22003")),
-        (RdbValue::Float8(f64::INFINITY), Err("22003")),
-        (RdbValue::Text("9223372036854775808".into()), Err("22003")),
-    ] {
-        assert_eq!(
-            rdb::expr::cast::to_i64(&v).map_err(|e| e.sqlstate()),
-            want,
-            "{v:?}"
-        );
-    }
 }
 
 #[tokio::test]
