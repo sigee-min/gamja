@@ -18,7 +18,7 @@ impl Parser<'_> {
         self.expect_kw("INTO")?;
         let (schema, table) = self.parse_qualified_name()?;
         let columns = if self.peek() == &Token::LParen {
-            Some(self.parse_ident_list_parens()?)
+            Some(self.parse_nonempty_ident_list_parens()?)
         } else {
             None
         };
@@ -27,12 +27,10 @@ impl Parser<'_> {
         loop {
             self.expect(&Token::LParen)?;
             let mut vals = Vec::new();
-            if self.peek() != &Token::RParen {
-                loop {
-                    vals.push(self.parse_expr()?);
-                    if !self.consume_if(&Token::Comma) {
-                        break;
-                    }
+            loop {
+                vals.push(self.parse_expr()?);
+                if !self.consume_if(&Token::Comma) {
+                    break;
                 }
             }
             self.expect(&Token::RParen)?;
