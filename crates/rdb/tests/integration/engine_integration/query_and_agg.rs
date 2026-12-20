@@ -902,6 +902,14 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
             vec![t("ab"), t("ab"), t("ab")],
         ),
         (
+            r#"SELECT LoWeR('Ab'), "lower"('Ab'), COUNT(*) FROM np GROUP BY lower('Ab') HAVING LoWeR('Ab') = 'ab' ORDER BY "lower"('Ab')"#,
+            vec![t("ab"), t("ab"), I8(9)],
+        ),
+        (
+            r#"SELECT PG_CATALOG.LoWeR('Ab'), "pg_catalog"."lower"('Ab'), COUNT(*) FROM np GROUP BY pg_catalog.lower('Ab') HAVING PG_CATALOG.LoWeR('Ab') = 'ab' ORDER BY "pg_catalog"."lower"('Ab')"#,
+            vec![t("ab"), t("ab"), I8(9)],
+        ),
+        (
             r#"SELECT SuM(v), "sum"(v), CoUnT(*), "count"(*), "sum"(DISTINCT v) FROM np WHERE grp = 'b'"#,
             vec![n("1"), n("1"), I8(3), I8(3), n("1")],
         ),
@@ -942,6 +950,30 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
         ("SELECT 1::float8 % '0.0'::numeric", "22012"),
         (r#"SELECT "LOWER"('Ab')"#, "42883"),
         (r#"SELECT "PG_CATALOG".lower('Ab')"#, "42883"),
+        (
+            r#"SELECT COUNT(*) FROM np GROUP BY lower('Ab') HAVING "LOWER"('Ab') = 'ab'"#,
+            "42883",
+        ),
+        (
+            r#"SELECT "LOWER"('Ab'), COUNT(*) FROM np GROUP BY lower('Ab')"#,
+            "42883",
+        ),
+        (
+            r#"SELECT COUNT(*) FROM np GROUP BY lower('Ab') ORDER BY "LOWER"('Ab')"#,
+            "42883",
+        ),
+        (
+            r#"SELECT COUNT(*) FROM np GROUP BY pg_catalog.lower('Ab') HAVING "PG_CATALOG".lower('Ab') = 'ab'"#,
+            "42883",
+        ),
+        (
+            r#"SELECT "PG_CATALOG".lower('Ab'), COUNT(*) FROM np GROUP BY pg_catalog.lower('Ab')"#,
+            "42883",
+        ),
+        (
+            r#"SELECT COUNT(*) FROM np GROUP BY pg_catalog.lower('Ab') ORDER BY "PG_CATALOG".lower('Ab')"#,
+            "42883",
+        ),
         (r#"SELECT "AWS_COMMONS".create_sqs_queue_arn('q')"#, "42883"),
         (r#"SELECT aws_commons."CREATE_SQS_QUEUE_ARN"('q')"#, "42883"),
         (r#"SELECT "AWS_SQS".send_message('q', 'b')"#, "42883"),
@@ -964,6 +996,14 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
     assert_eq!(
         bad_ty.columns[0].col_type,
         contracts::rdb::RdbColumnType::Text
+    );
+    assert!(
+        h.rows(
+            &s,
+            r#"SELECT COUNT(*) FROM np WHERE FALSE GROUP BY lower('Ab') HAVING "LOWER"('Ab') = 'ab'"#,
+        )
+        .await
+        .is_empty()
     );
     let mut ro = s.clone();
     ro.read_only = true;
