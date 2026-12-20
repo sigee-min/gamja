@@ -4,6 +4,7 @@
 use crate::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Automated dataset snapshot schedule and retention policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,8 +140,14 @@ impl IlmPolicy {
                 "ILM policy exceeds 256 rules".into(),
             ));
         }
+        let mut seen_ids = BTreeSet::new();
         for rule in &self.rules {
             rule.validate()?;
+            if !seen_ids.insert(rule.id.as_str()) {
+                return Err(Error::InvalidArgument(
+                    format!("duplicate ILM rule id '{}'", rule.id).into(),
+                ));
+            }
         }
         Ok(())
     }
