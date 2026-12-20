@@ -275,41 +275,46 @@ pub(in crate::store) fn apply_complete_table_split(
     commit_topology_delta(tx, meta, None, delta)
 }
 
+pub(in crate::store) struct FlipPartitionDirectory {
+    pub table_id: TableId,
+    pub expected_epoch: u64,
+    pub op_id: Option<u64>,
+    pub directory: PartitionDirectorySnapshot,
+    pub replica_groups: Vec<ReplicaGroupRecord>,
+    pub audit: Option<AuditInput>,
+}
+
 pub(in crate::store) fn apply_flip_partition_directory(
     tx: &volume::kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    table_id: TableId,
-    expected_epoch: u64,
-    op_id: Option<u64>,
-    directory: PartitionDirectorySnapshot,
-    mut replica_groups: Vec<ReplicaGroupRecord>,
-    audit: Option<AuditInput>,
+    mut cmd: FlipPartitionDirectory,
 ) -> ApplyResult {
-    ensure_no_pending_schema_publication(tx, table_id)?;
-    let current = load_partition_directory(tx, table_id)?;
-    if current.epoch != expected_epoch {
+    ensure_no_pending_schema_publication(tx, cmd.table_id)?;
+    let current = load_partition_directory(tx, cmd.table_id)?;
+    if current.epoch != cmd.expected_epoch {
         return Err(ApplyRejection::conflict(directory_epoch_mismatch_message(
-            expected_epoch,
+            cmd.expected_epoch,
             current.epoch,
         ))
         .into());
     }
-    if directory.epoch != expected_epoch.saturating_add(1) {
+    if cmd.directory.epoch != cmd.expected_epoch.saturating_add(1) {
         return Err(ApplyRejection::conflict(format!(
-            "partition directory epoch must advance from {expected_epoch} to {}, got {}",
-            expected_epoch.saturating_add(1),
-            directory.epoch
+            "partition directory epoch must advance from {} to {}, got {}",
+            cmd.expected_epoch,
+            cmd.expected_epoch.saturating_add(1),
+            cmd.directory.epoch
         ))
         .into());
     }
 
-    let dir_key = table_id.get().to_be_bytes();
+    let dir_key = cmd.table_id.get().to_be_bytes();
     let split_tbl = tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
     let active = TABLE_SPLIT_OPS_TABLE.get_from(&split_tbl, dir_key.as_slice())?;
     drop(split_tbl);
-    let platform = super::platform::bound(tx, table_id)?;
+    let platform = super::platform::bound(tx, cmd.table_id)?;
     if platform
-        && (expected_epoch == u64::MAX
+        && (cmd.expected_epoch == u64::MAX
             || !active.as_ref().is_some_and(|op| {
                 op.phase == TableSplitPhase::Sealing && op.expected_schema_version == 0
             }))
@@ -320,24 +325,24 @@ pub(in crate::store) fn apply_flip_partition_directory(
         .into());
     }
     let updated_split_op = if let Some(mut op) = active {
-        if op_id != Some(op.op_id) {
+        if cmd.op_id != Some(op.op_id) {
             return Err(ApplyRejection::conflict(format!(
-                "table {table_id} has active split op {} (caller supplied {:?})",
-                op.op_id, op_id
+                "table {} has active split op {} (caller supplied {:?})",
+                cmd.table_id, op.op_id, cmd.op_id
             ))
             .into());
         }
         match split_groups(tx, &op, &current)? {
             Some(live) => {
                 // Replicated flips carry read-only preconditions. Never upsert them.
-                if op.phase != TableSplitPhase::Sealing || replica_groups.as_slice() != live {
+                if op.phase != TableSplitPhase::Sealing || cmd.replica_groups.as_slice() != live {
                     return Err(ApplyRejection::conflict("stale replicated split flip").into());
                 }
                 [op.source_group, op.target_group] = live;
-                replica_groups.clear();
+                cmd.replica_groups.clear();
             }
             None if op.phase == TableSplitPhase::Preparing
-                && replica_groups.as_slice() == std::slice::from_ref(&op.target_group) => {}
+                && cmd.replica_groups.as_slice() == std::slice::from_ref(&op.target_group) => {}
             None => return Err(ApplyRejection::conflict("invalid standalone split flip").into()),
         }
         let index = current
@@ -345,51 +350,52 @@ pub(in crate::store) fn apply_flip_partition_directory(
             .iter()
             .position(|p| p == &op.source_partition)
             .ok_or_else(|| ApplyRejection::conflict("source partition changed"))?;
-        if op.expected_epoch != expected_epoch
+        if op.expected_epoch != cmd.expected_epoch
             || build_split_directory(&current, index, &op)
                 .map_err(ApplyRejection::invalid)?
                 .0
-                != directory
+                != cmd.directory
         {
             return Err(
                 ApplyRejection::conflict("split directory does not match operation").into(),
             );
         }
         if !platform {
-            ensure_schema_version_for_split(tx, table_id, op.expected_schema_version, "flip")?;
+            ensure_schema_version_for_split(tx, cmd.table_id, op.expected_schema_version, "flip")?;
         } else {
-            super::platform::verify_cover(tx, &directory)?;
+            super::platform::verify_cover(tx, &cmd.directory)?;
         }
         op.phase = TableSplitPhase::Purging;
 
         Some(op)
-    } else if let Some(req_op_id) = op_id {
+    } else if let Some(req_op_id) = cmd.op_id {
         return Err(ApplyRejection::conflict(format!(
-            "table split op {req_op_id} not found for table {table_id}"
+            "table split op {req_op_id} not found for table {}",
+            cmd.table_id
         ))
         .into());
     } else {
         None
     };
 
-    validate_and_put_replica_groups(tx, &directory, &replica_groups)?;
+    validate_and_put_replica_groups(tx, &cmd.directory, &cmd.replica_groups)?;
     if let Some(op) = &updated_split_op {
         TABLE_SPLIT_OPS_TABLE.put(tx, dir_key.as_slice(), op)?;
     }
-    PARTITION_DIRECTORIES_TABLE.put(tx, dir_key.as_slice(), &directory)?;
+    PARTITION_DIRECTORIES_TABLE.put(tx, dir_key.as_slice(), &cmd.directory)?;
 
-    advance_table_counters(meta, None, &directory);
+    advance_table_counters(meta, None, &cmd.directory);
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
-            replica_groups,
+            replica_groups: cmd.replica_groups,
             ..TopologySnapshotDelta::default()
         },
         catalog: CatalogSnapshotDelta {
-            upsert_directories: vec![directory],
+            upsert_directories: vec![cmd.directory],
             upsert_split_ops: updated_split_op.into_iter().collect(),
             ..CatalogSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
     };
-    commit_topology_delta(tx, meta, audit, delta)
+    commit_topology_delta(tx, meta, cmd.audit, delta)
 }

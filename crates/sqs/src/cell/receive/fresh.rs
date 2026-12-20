@@ -26,35 +26,39 @@ fn account_popped(rt: &QueueRuntime, shard: &mut CellShard, count: usize, moving
     }
 }
 
+pub(super) struct FreshReceivePlan<'a> {
+    pub(super) exact: Option<((u16, u64), &'a str)>,
+    pub(super) move_claim: MoveClaim,
+    pub(super) max: usize,
+    pub(super) vis_timeout: u32,
+    pub(super) record_attempt: bool,
+}
+
 pub(super) fn receive_fresh(
     rt: &QueueRuntime,
     queue: &QueueRecord,
     req: &ReceiveMessageReq,
-    exact: Option<((u16, u64), &str)>,
-    move_claim: MoveClaim,
-    max: usize,
-    vis_timeout: u32,
-    record_attempt: bool,
+    plan: FreshReceivePlan<'_>,
 ) -> SqsResult<(u64, Vec<SqsMessage>, Vec<AttemptItem>)> {
-    let moving = move_claim != MoveClaim::None;
+    let moving = plan.move_claim != MoveClaim::None;
     let now = rt.clock.now_ms();
     let retention_ms = u64::from(queue.message_retention_period) * 1000;
-    let vis_deadline = now.saturating_add(u64::from(vis_timeout) * 1000);
-    let start_cell = exact.map_or_else(
+    let vis_deadline = now.saturating_add(u64::from(plan.vis_timeout) * 1000);
+    let start_cell = plan.exact.map_or_else(
         || rt.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
         |((cell, _), _)| usize::from(cell),
     );
-    let selection = (queue.fifo, exact.is_some());
-    let mut out = Vec::with_capacity(max);
-    let mut delivered = if record_attempt {
-        Vec::with_capacity(max)
+    let selection = (queue.fifo, plan.exact.is_some());
+    let mut out = Vec::with_capacity(plan.max);
+    let mut delivered = if plan.record_attempt {
+        Vec::with_capacity(plan.max)
     } else {
         Vec::new()
     };
     let mut budget = ReceiveResponseBudget::default();
 
-    for offset in 0..if exact.is_some() { 1 } else { NUM_CELLS } {
-        if out.len() >= max {
+    for offset in 0..if plan.exact.is_some() { 1 } else { NUM_CELLS } {
+        if out.len() >= plan.max {
             break;
         }
         let cell_idx = (start_cell + offset) % NUM_CELLS;
@@ -70,8 +74,10 @@ pub(super) fn receive_fresh(
             }};
         }
         // Exact selection can reach spilled records behind unrelated resident entries.
-        let exact_gate = exact.map(|((cell, seq), _)| rt.msg_ops.lock(usize::from(cell), seq));
-        let selected = if let Some(((cell, seq), id)) = exact {
+        let exact_gate = plan
+            .exact
+            .map(|((cell, seq), _)| rt.msg_ops.lock(usize::from(cell), seq));
+        let selected = if let Some(((cell, seq), id)) = plan.exact {
             let Some((stored, _)) = rt.durable.get_message_raw(&rt.qhash, cell, seq)? else {
                 return Ok((now, out, delivered));
             };
@@ -85,15 +91,20 @@ pub(super) fn receive_fresh(
         let (mut popped, needs_refill) = {
             let mut shard = rt.cells[cell_idx].lock();
             let items = if let Some(stored) = selected.as_ref() {
-                ack::pop_exact_standard(&mut shard, stored, move_claim)
+                ack::pop_exact_standard(&mut shard, stored, plan.move_claim)
             } else {
-                ack::pop_from_shard(&mut shard, queue.fifo, max - out.len(), move_claim)
+                ack::pop_from_shard(
+                    &mut shard,
+                    queue.fifo,
+                    plan.max - out.len(),
+                    plan.move_claim,
+                )
             };
             account_popped(rt, &mut shard, items.len(), moving);
             let can_refill = shard.non_inflight_count() < rt.max_resident_per_cell
                 || shard.msgs.values().any(|m| m.state == MsgState::Delayed);
-            let need = exact.is_none()
-                && items.len() < (max - out.len())
+            let need = plan.exact.is_none()
+                && items.len() < (plan.max - out.len())
                 && can_refill
                 && (shard.spill_cursor_seq.is_some() || shard.has_due_delayed_retry(now));
             (items, need)
@@ -108,8 +119,8 @@ pub(super) fn receive_fresh(
             let more = ack::pop_from_shard(
                 &mut shard,
                 queue.fifo,
-                max - out.len() - popped.len(),
-                move_claim,
+                plan.max - out.len() - popped.len(),
+                plan.move_claim,
             );
             if !more.is_empty() {
                 account_popped(rt, &mut shard, more.len(), moving);
@@ -151,7 +162,7 @@ pub(super) fn receive_fresh(
                 drop_missing_inflight(rt, cell_idx, queue.fifo, seq, &mut reservation);
                 continue;
             };
-            if exact.is_some_and(|(_, id)| stored.message_id != id)
+            if plan.exact.is_some_and(|(_, id)| stored.message_id != id)
                 || (moving && stored.visible_at_ms > now)
             {
                 drop(op_guard);
@@ -190,15 +201,15 @@ pub(super) fn receive_fresh(
                 }
                 stored.last_receive_ts_ms = Some(now);
             }
-            let prospective_gen = if moving || vis_timeout == 0 {
+            let prospective_gen = if moving || plan.vis_timeout == 0 {
                 receipt_gen.saturating_add(1)
             } else {
                 receipt_gen
             };
             stored.visible_at_ms = vis_deadline;
             stored.receipt_gen = prospective_gen;
-            stored.move_claim = if moving && vis_timeout > 0 {
-                move_claim
+            stored.move_claim = if moving && plan.vis_timeout > 0 {
+                plan.move_claim
             } else {
                 MoveClaim::None
             };
@@ -246,12 +257,12 @@ pub(super) fn receive_fresh(
             let mut released_gen = None;
             {
                 let mut shard = rt.cells[cell_idx].lock();
-                if move_claim == MoveClaim::Internal {
+                if plan.move_claim == MoveClaim::Internal {
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
                         idx.receipt_gen = prospective_gen;
                         idx.visible_at_ms = vis_deadline;
                     }
-                } else if vis_timeout == 0 {
+                } else if plan.vis_timeout == 0 {
                     released_gen = release_inflight_to_ready(
                         rt,
                         &mut shard,
@@ -271,8 +282,8 @@ pub(super) fn receive_fresh(
                 }
                 reservation.release_in_shard(&mut shard, 1);
             }
-            if move_claim != MoveClaim::Internal {
-                if vis_timeout == 0 {
+            if plan.move_claim != MoveClaim::Internal {
+                if plan.vis_timeout == 0 {
                     publish_ready(rt, 1, 0);
                     if let Some(g) = released_gen
                         && g != prospective_gen
@@ -282,7 +293,9 @@ pub(super) fn receive_fresh(
                     }
                 } else {
                     rt.wheel_wake.notify_one();
-                    if record_attempt && let Some(tid) = recorded_tid {
+                    if plan.record_attempt
+                        && let Some(tid) = recorded_tid
+                    {
                         delivered.push(AttemptItem {
                             cell: cell_idx as u16,
                             seq,

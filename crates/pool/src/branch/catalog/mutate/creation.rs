@@ -6,6 +6,7 @@ use super::{
 };
 use crate::branch::{
     catalog::{
+        anchor::StagedBranch,
         history_pins::{fork_timestamp_op, stage_pins},
         query::check_table_scope_branchable,
     },
@@ -185,17 +186,23 @@ impl BranchStore {
                 ));
             }
             push_ready_marker(&mut ops, stamp_marker);
-            self.commit_staged_branch(
+            self.commit_staged_branch(StagedBranch {
                 ops,
                 req,
-                req.parent_branch.clone(),
-                (base_generation, base_timestamp_ms, now_ms),
-                (base_main_write_gen, base_target_overlay_gen),
+                parent_branch: req.parent_branch.clone(),
+                base_generation,
+                base_timestamp_ms,
+                created_at_ms: now_ms,
+                base_main_write_gen,
+                base_target_overlay_gen,
                 dataset,
                 stack,
-                (initialize_children, fresh_main_cut),
-                (previous.as_ref(), hold, None),
-            )
+                initialize_children,
+                record_fork_ts: fresh_main_cut,
+                previous: previous.as_ref(),
+                hold,
+                extra_guard: None,
+            })
         })();
         // Commit aborted after pre-marking `PRESENT`; invalidate to `UNKNOWN` so the next
         // write re-verifies once and avoids staying stuck in `PRESENT`.
@@ -204,78 +211,68 @@ impl BranchStore {
 
     pub(in crate::branch::catalog) fn commit_staged_branch(
         &self,
-        mut ops: Vec<OwnedKvOp>,
-        req: &CreateBranchReq,
-        parent_branch: Option<BranchId>,
-        (base_generation, base_timestamp_ms, created_at_ms): (u64, u64, u64),
-        (base_main_write_gen, base_target_overlay_gen): (u64, u64),
-        dataset: Option<DatasetId>,
-        stack: Option<&str>,
-        (initialize_children, record_fork_ts): (bool, bool),
-        (previous, hold, extra_guard): (
-            Option<&BranchReservation>,
-            Option<&BranchReservation>,
-            Option<KvGuard<'_>>,
-        ),
+        mut staged: StagedBranch<'_>,
     ) -> Result<BranchRef> {
         let branch_ref = BranchRef {
-            branch_id: req.branch_id.clone(),
-            parent_branch,
-            scope: req.scope.clone(),
-            base_generation,
-            base_timestamp_ms,
-            created_at_ms,
+            branch_id: staged.req.branch_id.clone(),
+            parent_branch: staged.parent_branch,
+            scope: staged.req.scope.clone(),
+            base_generation: staged.base_generation,
+            base_timestamp_ms: staged.base_timestamp_ms,
+            created_at_ms: staged.created_at_ms,
             overlay_key_count: 0,
             status: BranchStatus::Active,
-            owner: req.owner.clone(),
+            owner: staged.req.owner.clone(),
         };
         let state = State {
-            base_main_write_gen,
-            base_target_overlay_gen,
+            base_main_write_gen: staged.base_main_write_gen,
+            base_target_overlay_gen: staged.base_target_overlay_gen,
             last_overlay_gen: 0,
         };
         let meta_key = keys::branch_meta_key(&branch_ref.branch_id);
         let stamp_key = BranchReservation::stamp_key(&branch_ref.branch_id);
-        if record_fork_ts {
-            ops.push(fork_timestamp_op(&branch_ref));
+        if staged.record_fork_ts {
+            staged.ops.push(fork_timestamp_op(&branch_ref));
         }
-        if initialize_children {
-            ops.push(OwnedKvOp::Put(
+        if staged.initialize_children {
+            staged.ops.push(OwnedKvOp::Put(
                 branch::view::CHILD_READY.to_vec(),
                 Vec::new(),
             ));
         }
         if let Some(edge) = branch::view::child_edge(&branch_ref) {
-            ops.push(OwnedKvOp::Put(edge, Vec::new()));
+            staged.ops.push(OwnedKvOp::Put(edge, Vec::new()));
         }
-        ops.push(OwnedKvOp::Put(
+        staged.ops.push(OwnedKvOp::Put(
             meta_key.clone(),
             encode_branch_ref(&branch_ref)?,
         ));
         stage_pins(
-            &mut ops,
+            &mut staged.ops,
             branch_ref.base_generation,
             &branch_ref.branch_id,
             HistoryPinKind::Branch,
-            dataset.as_slice(),
-            dataset.is_none(),
-            stack.map(|s| (s, &branch_ref)),
+            staged.dataset.as_slice(),
+            staged.dataset.is_none(),
+            staged.stack.map(|s| (s, &branch_ref)),
         )?;
-        ops.push(OwnedKvOp::Put(
+        staged.ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&branch_ref.branch_id),
             state.encode().to_vec(),
         ));
-        if let Some(hold) = hold {
-            ops.push(OwnedKvOp::Put(stamp_key.clone(), hold.encode()?));
+        if let Some(hold) = staged.hold {
+            staged
+                .ops
+                .push(OwnedKvOp::Put(stamp_key.clone(), hold.encode()?));
         }
-        let prior = previous.map(BranchReservation::encode).transpose()?;
+        let prior = staged.previous.map(BranchReservation::encode).transpose()?;
         let mut guards = Vec::with_capacity(3);
-        guards.extend(extra_guard);
+        guards.extend(staged.extra_guard);
         guards.push(KvGuard::Absent(&meta_key));
         guards.push(prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
             KvGuard::Equal(&stamp_key, v)
         }));
-        self.commit_catalog_ops(dataset.as_slice(), &guards, &ops)?;
+        self.commit_catalog_ops(staged.dataset.as_slice(), &guards, &staged.ops)?;
         Ok(branch_ref)
     }
 }

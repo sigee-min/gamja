@@ -4,10 +4,12 @@
 mod constraints;
 mod copy;
 mod merge;
+use constraints::ExistingRow;
 pub(crate) use constraints::{
-    BoundForeignKey, PendingInboundFkChecks, bind_check_constraint, bind_foreign_key,
-    eval_check_expr,
+    BoundForeignKey, CheckConstraintCtx, FkDef, FkErrors, PendingInboundFkChecks,
+    bind_check_constraint, bind_foreign_key, eval_check_expr,
 };
+pub(in crate::exec) use copy::CopyRequest;
 pub(crate) use merge::MergeRow;
 
 use super::{
@@ -175,19 +177,27 @@ impl RdbEngine {
             }
         }
     }
+}
 
+struct UpdateTarget<'a, 'b, 'r> {
+    slots: &'a [usize],
+    assignments: &'a [(String, Expr)],
+    lookup: &'b mut ColumnIndex<'a>,
+    rhs_alias: &'a str,
+    rhs_vals: &'r [RdbValue],
+}
+
+impl RdbEngine {
     fn apply_row_update<'a>(
         &self,
         session: &StatementSession<'_>,
         dctx: &DmlTableCtx<'_>,
-        target_plan: (&[usize], &[(String, Expr)]),
-        lookup: &mut ColumnIndex<'a>,
-        old: (&[u8], &[u8], &[u8], &[RdbValue]),
-        rhs: (&'a str, &[RdbValue]),
+        target: UpdateTarget<'a, '_, '_>,
+        old: ExistingRow<'_>,
         pending_fks: &mut PendingInboundFkChecks,
         params: &[RdbValue],
     ) -> RdbResult<Vec<RdbValue>> {
-        let mut updated = old.3.to_vec();
+        let mut updated = old.vals.to_vec();
         let mut outbox = Vec::new();
         let mut ctx = EvalContext {
             session,
@@ -195,16 +205,26 @@ impl RdbEngine {
             region: &self.config.region,
             outbox: &mut outbox,
         };
-        for (&cidx, (_, expr)) in target_plan.0.iter().zip(target_plan.1) {
-            let val = eval_expr_aliased(expr, lookup, rhs.0, "excluded", old.3, rhs.1, &mut ctx)?;
+        for (&cidx, (_, expr)) in target.slots.iter().zip(target.assignments) {
+            let val = eval_expr_aliased(
+                expr,
+                target.lookup,
+                target.rhs_alias,
+                "excluded",
+                old.vals,
+                target.rhs_vals,
+                &mut ctx,
+            )?;
             updated[cidx] = cast_value(&val, &dctx.tbl.columns[cidx].col_type)?;
         }
         self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
         self.validate_row_constraints(session, dctx, &updated, params)?;
-        self.replace_row_in_tx(dctx, old.0, old.1, old.2, old.3, &updated, pending_fks)?;
+        self.replace_row_in_tx(dctx, old, &updated, pending_fks)?;
         Ok(updated)
     }
+}
 
+impl RdbEngine {
     fn exec_dml(
         &self,
         session: &StatementSession<'_>,
@@ -343,10 +363,19 @@ impl RdbEngine {
                                 OnConflictAction::DoUpdate(assignments) => self.apply_row_update(
                                     session,
                                     dctx,
-                                    (&conflict_update_slots, assignments),
-                                    &mut conflict_lookup,
-                                    (&c.0, &c.1, &c.2, &c.3),
-                                    (&dctx.tbl.name, &values),
+                                    UpdateTarget {
+                                        slots: &conflict_update_slots,
+                                        assignments,
+                                        lookup: &mut conflict_lookup,
+                                        rhs_alias: &dctx.tbl.name,
+                                        rhs_vals: &values,
+                                    },
+                                    ExistingRow {
+                                        key: &c.0,
+                                        pk: &c.1,
+                                        bytes: &c.2,
+                                        vals: &c.3,
+                                    },
                                     &mut pending_fks,
                                     params,
                                 )?,
@@ -416,10 +445,19 @@ impl RdbEngine {
                         Some(assignments) => self.apply_row_update(
                             session,
                             dctx,
-                            (&update_slots, assignments),
-                            &mut update_lookup,
-                            (&row_key, old_pk, &raw_bytes, &old_vals),
-                            (left_alias, &[]),
+                            UpdateTarget {
+                                slots: &update_slots,
+                                assignments,
+                                lookup: &mut update_lookup,
+                                rhs_alias: left_alias,
+                                rhs_vals: &[],
+                            },
+                            ExistingRow {
+                                key: &row_key,
+                                pk: old_pk,
+                                bytes: &raw_bytes,
+                                vals: &old_vals,
+                            },
                             &mut pending_fks,
                             params,
                         )?,

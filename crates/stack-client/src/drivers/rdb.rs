@@ -185,12 +185,14 @@ pub(super) async fn describe(
     .map_err(failed)?;
     let response = data
         .dispatch(
-            &prepared,
-            &[],
-            &operation,
-            Action::Recover,
-            None,
-            request,
+            DispatchReq {
+                node: &prepared,
+                bindings: &[],
+                operation: &operation,
+                action: Action::Recover,
+                revision: None,
+                request,
+            },
             fence,
         )
         .await?;

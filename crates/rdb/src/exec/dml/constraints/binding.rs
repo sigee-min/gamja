@@ -12,6 +12,20 @@ use crate::{
 };
 use contracts::rdb::{RdbError, RdbResult};
 
+pub(crate) struct FkDef<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) columns: &'a [String],
+    pub(crate) ref_schema: &'a str,
+    pub(crate) ref_table: &'a str,
+    pub(crate) ref_columns: &'a [String],
+}
+
+pub(crate) struct FkErrors {
+    pub(crate) missing_parent: fn(String) -> RdbError,
+    pub(crate) missing_col: fn(String) -> RdbError,
+    pub(crate) invalid_def: fn(String) -> RdbError,
+}
+
 pub(crate) struct BoundForeignKey {
     pub(crate) name: String,
     pub(crate) child_indices: Vec<usize>,
@@ -174,44 +188,38 @@ pub(crate) fn bind_check_constraint(
 
 // --- Catalog-backed FK resolution ---
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn bind_foreign_key(
     catalog: &RdbCatalog,
     db_id: u32,
     child_tbl: &TableMeta,
-    name: &str,
-    columns: &[String],
-    ref_schema: &str,
-    ref_table: &str,
-    ref_columns: &[String],
-    missing_parent_err: impl FnOnce(String) -> RdbError,
-    missing_col_err: impl Fn(String) -> RdbError,
-    invalid_def_err: impl Fn(String) -> RdbError,
+    def: FkDef<'_>,
+    errs: FkErrors,
 ) -> RdbResult<BoundForeignKey> {
-    let target_tbl = if ref_schema.eq_ignore_ascii_case(&child_tbl.schema_name)
-        && ref_table.eq_ignore_ascii_case(&child_tbl.name)
+    let target_tbl = if def.ref_schema.eq_ignore_ascii_case(&child_tbl.schema_name)
+        && def.ref_table.eq_ignore_ascii_case(&child_tbl.name)
     {
         child_tbl.clone()
     } else {
         catalog
-            .get_table(db_id, ref_schema, ref_table)?
+            .get_table(db_id, def.ref_schema, def.ref_table)?
             .ok_or_else(|| {
-                missing_parent_err(format!(
-                    "referenced table \"{ref_schema}.{ref_table}\" does not exist"
+                (errs.missing_parent)(format!(
+                    "referenced table \"{}.{}\" does not exist",
+                    def.ref_schema, def.ref_table
                 ))
             })?
     };
     let (child_indices, ref_indices) = resolve_fk_column_indices(
         child_tbl,
         &target_tbl,
-        name,
-        columns,
-        ref_columns,
-        missing_col_err,
-        invalid_def_err,
+        def.name,
+        def.columns,
+        def.ref_columns,
+        errs.missing_col,
+        errs.invalid_def,
     )?;
     Ok(BoundForeignKey {
-        name: name.to_owned(),
+        name: def.name.to_owned(),
         child_indices,
         target_tbl,
         ref_indices,

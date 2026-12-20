@@ -225,26 +225,30 @@ fn body(node: &ResourceNode, create: Option<(&str, &str)>) -> Result<Vec<u8>> {
     canonical_json_bytes(&payload).map_err(failed)
 }
 
+struct EsmRpc<'a> {
+    fn_name: String,
+    action: Action,
+    recover_uuid: Option<&'a str>,
+    operation: &'a Digest,
+    dependencies: Dependencies,
+    payload: Vec<u8>,
+}
+
 async fn rpc(
     data: &Data,
     node: &ResourceNode,
-    fn_name: String,
-    action: Action,
-    recover_uuid: Option<&str>,
-    operation: &Digest,
-    dependencies: Dependencies,
-    payload: Vec<u8>,
+    call: EsmRpc<'_>,
     fence: &dyn MutationFence,
 ) -> Result<ServiceReply> {
-    let payload_digest = model::ChunkId::from_bytes(&payload).0;
-    let (req, arn_kind, arn_name) = match &action {
+    let payload_digest = model::ChunkId::from_bytes(&call.payload).0;
+    let (req, arn_kind, arn_name) = match &call.action {
         Action::Create => (
             Request::post(ESM_PATH),
             ResourceKind::Function,
-            fn_name.as_str(),
+            call.fn_name.as_str(),
         ),
         Action::Recover => {
-            let uuid = recover_uuid.ok_or_else(invalid)?;
+            let uuid = call.recover_uuid.ok_or_else(invalid)?;
             (
                 Request::get(format!("{ESM_PATH}/{uuid}")),
                 ResourceKind::Trigger,
@@ -262,10 +266,10 @@ async fn rpc(
             id.as_str(),
         ),
     };
-    let (req, body) = if matches!(action, Action::Create | Action::Update(_)) {
+    let (req, body) = if matches!(call.action, Action::Create | Action::Update(_)) {
         (
             req.header(http::header::CONTENT_TYPE, "application/json"),
-            Bytes::from(payload),
+            Bytes::from(call.payload),
         )
     } else {
         (req, Bytes::new())
@@ -280,11 +284,11 @@ async fn rpc(
         lease: fence.lease(),
         kind: Kind::EventSourceMapping,
         logical: node.addr.logical.clone(),
-        name: fn_name,
-        action,
+        name: call.fn_name,
+        action: call.action,
         expected_revision: None,
-        operation_id: operation.0.clone(),
-        dependencies,
+        operation_id: call.operation.0.clone(),
+        dependencies: call.dependencies,
         payload: payload_digest,
     };
     let permission = context.permission().map_err(failed)?;
@@ -404,7 +408,17 @@ pub(super) async fn mutate(
     let payload = body(node, create)?;
     let action = existing_id.map_or(Action::Create, |id| Action::Update(id.0.clone()));
     match rpc(
-        data, node, fn_name, action, None, operation, deps, payload, fence,
+        data,
+        node,
+        EsmRpc {
+            fn_name,
+            action,
+            recover_uuid: None,
+            operation,
+            dependencies: deps,
+            payload,
+        },
+        fence,
     )
     .await?
     {
@@ -436,12 +450,14 @@ pub(super) async fn recover_create(
     match rpc(
         data,
         node,
-        fn_name,
-        Action::Recover,
-        Some(&uuid),
-        operation,
-        deps,
-        create_body,
+        EsmRpc {
+            fn_name,
+            action: Action::Recover,
+            recover_uuid: Some(&uuid),
+            operation,
+            dependencies: deps,
+            payload: create_body,
+        },
         fence,
     )
     .await?
@@ -488,12 +504,14 @@ pub(super) async fn delete(
     match rpc(
         data,
         node,
-        live_fn_name,
-        Action::Delete(id.0.clone()),
-        None,
-        operation,
-        Dependencies::from([("sourceArn".into(), live_source_arn)]),
-        Vec::new(),
+        EsmRpc {
+            fn_name: live_fn_name,
+            action: Action::Delete(id.0.clone()),
+            recover_uuid: None,
+            operation,
+            dependencies: Dependencies::from([("sourceArn".into(), live_source_arn)]),
+            payload: Vec::new(),
+        },
         fence,
     )
     .await?

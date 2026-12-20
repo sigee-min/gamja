@@ -151,6 +151,15 @@ fn resolve_arn(region: &str, account: &str, kind: ResourceKind, physical: &str) 
     MainTarget { account, region }.arn(kind, physical)
 }
 
+struct DispatchReq<'a> {
+    node: &'a ResourceNode,
+    bindings: &'a [DependencyBinding],
+    operation: &'a Digest,
+    action: Action,
+    revision: Option<u64>,
+    request: Wire,
+}
+
 type Dependencies = std::collections::BTreeMap<String, String>;
 impl Data {
     fn arn(&self, account: &str, kind: ResourceKind, physical: &str) -> Arn {
@@ -247,7 +256,17 @@ impl Data {
         };
         let recover = action == Action::Recover;
         let response = self
-            .dispatch(node, bindings, operation, action, revision, request, fence)
+            .dispatch(
+                DispatchReq {
+                    node,
+                    bindings,
+                    operation,
+                    action,
+                    revision,
+                    request,
+                },
+                fence,
+            )
             .await?;
         if self.is_rdb() {
             return rdb::reply(node, &response.body, recover);
@@ -257,41 +276,36 @@ impl Data {
 
     async fn dispatch(
         &self,
-        node: &ResourceNode,
-        bindings: &[DependencyBinding],
-        operation: &Digest,
-        action: Action,
-        revision: Option<u64>,
-        request: Wire,
+        req: DispatchReq<'_>,
         fence: &dyn MutationFence,
     ) -> Result<HttpResponse> {
         let target = fence.target();
         let create;
-        let payload = if action == Action::Recover && !self.is_rdb() {
-            create = self.request(node, &Action::Create, &target.account)?;
+        let payload = if req.action == Action::Recover && !self.is_rdb() {
+            create = self.request(req.node, &Action::Create, &target.account)?;
             create.body()
         } else {
-            request.body()
+            req.request.body()
         };
         let dependencies = if self.kind == Kind::AutoIndex {
-            auto_index::dependencies(self, node, bindings, &action).await?
+            auto_index::dependencies(self, req.node, req.bindings, &req.action).await?
         } else if matches!(
             self.kind,
             Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode
         ) {
-            let mut deps = iam::dependencies(self.kind, bindings, &action)?;
+            let mut deps = iam::dependencies(self.kind, req.bindings, &req.action)?;
             if matches!(self.kind, Kind::Function | Kind::FunctionCode) {
-                function::bind(self.kind, node, &action, &mut deps)?;
+                function::bind(self.kind, req.node, &req.action, &mut deps)?;
             }
             deps
         } else if self.is_rdb() {
-            [("cluster".into(), rdb::cluster(node)?.into())].into()
+            [("cluster".into(), rdb::cluster(req.node)?.into())].into()
         } else {
-            bindings
+            req.bindings
                 .iter()
                 .map(|b| {
                     let key = if self.kind == Kind::BucketPolicy
-                        && b.addr == ResourceAddr::new(ResourceKind::Bucket, &node.addr.logical)
+                        && b.addr == ResourceAddr::new(ResourceKind::Bucket, &req.node.addr.logical)
                     {
                         "bucket".to_owned()
                     } else {
@@ -306,20 +320,20 @@ impl Data {
             target: target.clone(),
             lease: fence.lease(),
             kind: self.kind,
-            logical: node.addr.logical.clone(),
-            name: node.physical.0.clone(),
-            action,
-            operation_id: operation.0.clone(),
-            expected_revision: revision,
+            logical: req.node.addr.logical.clone(),
+            name: req.node.physical.0.clone(),
+            action: req.action,
+            operation_id: req.operation.0.clone(),
+            expected_revision: req.revision,
             dependencies,
             payload: model::ChunkId::from_bytes(payload).0,
         };
         let permission = context.permission().map_err(failed)?;
         if self.is_rdb() {
-            stack_rpc::rdb::Request::parse(&context, request.body()).map_err(|_| invalid())?;
+            stack_rpc::rdb::Request::parse(&context, req.request.body()).map_err(|_| invalid())?;
         }
         self.client
-            .stack_resource(&context, request)
+            .stack_resource(&context, req.request)
             .await
             .map_err(|e| {
                 api(
@@ -327,11 +341,11 @@ impl Data {
                     permission,
                     self.arn(
                         &target.account,
-                        node.addr.kind,
+                        req.node.addr.kind,
                         context
                             .dependencies
                             .get("cluster")
-                            .map_or(node.physical.as_str(), String::as_str),
+                            .map_or(req.node.physical.as_str(), String::as_str),
                     )
                     .to_gamja_arn(),
                 )

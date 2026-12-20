@@ -3,7 +3,10 @@
 
 use super::super::{
     RdbEngine,
-    dml::{BoundForeignKey, bind_check_constraint, bind_foreign_key, eval_check_expr},
+    dml::{
+        BoundForeignKey, CheckConstraintCtx, FkDef, FkErrors, bind_check_constraint,
+        bind_foreign_key, eval_check_expr,
+    },
     plan::ParentKeyLookup,
     table_eval_columns,
     transaction::StatementSession,
@@ -77,14 +80,18 @@ pub(super) fn bind_ddl_constraint(
                 catalog,
                 db_id,
                 tbl,
-                name,
-                columns,
-                ref_schema,
-                ref_table,
-                ref_columns,
-                RdbError::undefined_table,
-                RdbError::undefined_column,
-                RdbError::syntax,
+                FkDef {
+                    name,
+                    columns,
+                    ref_schema,
+                    ref_table,
+                    ref_columns,
+                },
+                FkErrors {
+                    missing_parent: RdbError::undefined_table,
+                    missing_col: RdbError::undefined_column,
+                    invalid_def: RdbError::syntax,
+                },
             )?;
             Ok(Some(PendingConstraintCheck::ForeignKey(bound)))
         }
@@ -122,9 +129,11 @@ impl RdbEngine {
                         &erow,
                         &[],
                         &self.config.region,
-                        &tbl.name,
-                        name,
-                        "column default",
+                        CheckConstraintCtx {
+                            table: &tbl.name,
+                            name,
+                            subject: "column default",
+                        },
                     )?;
                 }
                 TableConstraint::ForeignKey { .. } | TableConstraint::Unique { .. } => {}
@@ -317,9 +326,11 @@ impl RdbEngine {
                                     &erow,
                                     &[],
                                     &self.config.region,
-                                    &original.name,
-                                    name,
-                                    "existing row",
+                                    CheckConstraintCtx {
+                                        table: &original.name,
+                                        name,
+                                        subject: "existing row",
+                                    },
                                 )
                             }
                             PendingConstraintCheck::ForeignKey(fk) => {

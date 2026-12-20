@@ -334,6 +334,21 @@ where
     }
 }
 
+struct SqsQueue<'a> {
+    url: &'a str,
+    arn: &'a str,
+    creds: &'a Arc<TemporaryCredentials>,
+}
+
+struct SqsCall<'a> {
+    target: HeaderValue,
+    op_name: &'a str,
+    queue_arn: &'a str,
+    body: Bytes,
+    creds: &'a Arc<TemporaryCredentials>,
+    timeout: Duration,
+}
+
 impl<M, C, R> SqsEventSourcePoller<M, C, R>
 where
     M: FunctionMetadataStore,
@@ -360,12 +375,14 @@ where
         .ok()?;
         let resp = self
             .call_sqs(
-                SQS_GET_ATTRIBUTES_TARGET,
-                "GetQueueAttributes",
-                queue_arn,
-                Bytes::from(body),
-                creds,
-                self.config.http_timeout_buffer,
+                SqsCall {
+                    target: SQS_GET_ATTRIBUTES_TARGET,
+                    op_name: "GetQueueAttributes",
+                    queue_arn,
+                    body: Bytes::from(body),
+                    creds,
+                    timeout: self.config.http_timeout_buffer,
+                },
                 cancel,
             )
             .await
@@ -389,11 +406,14 @@ where
         let target_size = mapping.batch_size.clamp(1, 10) as usize;
         let window = Duration::from_secs(u64::from(mapping.maximum_batching_window_in_seconds));
         let first_wait = self.config.max_wait_time_secs.min(MAX_WAIT_TIME_SECS);
+        let queue = SqsQueue {
+            url: queue_url,
+            arn: &mapping.event_source_arn,
+            creds,
+        };
         let mut batch = self
             .receive_once(
-                queue_url,
-                &mapping.event_source_arn,
-                creds,
+                &queue,
                 target_size,
                 first_wait,
                 visibility_timeout_secs,
@@ -419,9 +439,7 @@ where
                 .min(u64::from(MAX_WAIT_TIME_SECS)) as u32;
             let more = self
                 .receive_once(
-                    queue_url,
-                    &mapping.event_source_arn,
-                    creds,
+                    &queue,
                     target_size - batch.len(),
                     wait_secs,
                     visibility_timeout_secs,
@@ -444,9 +462,7 @@ where
 
     async fn receive_once(
         &self,
-        queue_url: &str,
-        queue_arn: &str,
-        creds: &Arc<TemporaryCredentials>,
+        queue: &SqsQueue<'_>,
         max_messages: usize,
         wait_secs: u32,
         visibility_timeout_secs: u32,
@@ -456,7 +472,7 @@ where
             return Ok(Vec::new());
         }
         let body = serde_json::to_vec(&json!({
-            "QueueUrl": queue_url,
+            "QueueUrl": queue.url,
             "AttributeNames": ["All"],
             "MessageSystemAttributeNames": ["All"],
             "MessageAttributeNames": ["All"],
@@ -479,12 +495,14 @@ where
         };
         let Some(resp) = self
             .call_sqs(
-                SQS_RECEIVE_TARGET,
-                "ReceiveMessage",
-                queue_arn,
-                Bytes::from(body),
-                creds,
-                timeout,
+                SqsCall {
+                    target: SQS_RECEIVE_TARGET,
+                    op_name: "ReceiveMessage",
+                    queue_arn: queue.arn,
+                    body: Bytes::from(body),
+                    creds: queue.creds,
+                    timeout,
+                },
                 call_cancel,
             )
             .await?
@@ -522,12 +540,14 @@ where
         let never_cancel = CancellationToken::new();
         let Some(resp) = self
             .call_sqs(
-                SQS_DELETE_BATCH_TARGET,
-                "DeleteMessageBatch",
-                queue_arn,
-                Bytes::from(body),
-                creds,
-                self.config.delete_timeout,
+                SqsCall {
+                    target: SQS_DELETE_BATCH_TARGET,
+                    op_name: "DeleteMessageBatch",
+                    queue_arn,
+                    body: Bytes::from(body),
+                    creds,
+                    timeout: self.config.delete_timeout,
+                },
                 &never_cancel,
             )
             .await?
@@ -549,21 +569,16 @@ where
 
     async fn call_sqs(
         &self,
-        target: HeaderValue,
-        op_name: &str,
-        queue_arn: &str,
-        body: Bytes,
-        creds: &Arc<TemporaryCredentials>,
-        timeout: Duration,
+        call: SqsCall<'_>,
         cancel: &CancellationToken,
     ) -> Result<Option<InternalCallResponse>, String> {
         let res = json_call(
             self.service.runtime().internal_bridge().as_ref(),
             InternalService::Sqs,
-            target,
-            body,
-            creds,
-            timeout,
+            call.target,
+            call.body,
+            call.creds,
+            call.timeout,
             cancel,
         )
         .await;
@@ -572,7 +587,8 @@ where
             Err(_) if cancel.is_cancelled() => return Ok(None),
             Err(e) => {
                 return Err(format!(
-                    "PROBLEM: SQS {op_name} transport error: {}",
+                    "PROBLEM: SQS {} transport error: {}",
+                    call.op_name,
                     e.detail()
                 ));
             }
@@ -585,14 +601,18 @@ where
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
         ) {
             return Err(format!(
-                "PROBLEM: Execution role lacks SQS {op_name} permission on {queue_arn} (HTTP {})",
+                "PROBLEM: Execution role lacks SQS {} permission on {} (HTTP {})",
+                call.op_name,
+                call.queue_arn,
                 resp.status.as_u16()
             ));
         }
         let body_snippet = String::from_utf8_lossy(&resp.body);
         let snippet = model::text::truncate_utf8(&body_snippet, 200);
         Err(format!(
-            "PROBLEM: SQS {op_name} failed on {queue_arn} (HTTP {}): {snippet}",
+            "PROBLEM: SQS {} failed on {} (HTTP {}): {snippet}",
+            call.op_name,
+            call.queue_arn,
             resp.status.as_u16()
         ))
     }

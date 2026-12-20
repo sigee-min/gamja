@@ -318,12 +318,14 @@ define_controller_commands! {
             => |tx, meta, _ctx| tables::split::apply_flip_partition_directory(
                 tx,
                 meta,
-                table_id,
-                expected_epoch,
-                op_id.map(std::num::NonZeroU64::get),
-                *directory,
-                replica_groups.into_vec(),
-                audit.map(|a| *a),
+                tables::split::FlipPartitionDirectory {
+                    table_id,
+                    expected_epoch,
+                    op_id: op_id.map(std::num::NonZeroU64::get),
+                    directory: *directory,
+                    replica_groups: replica_groups.into_vec(),
+                    audit: audit.map(|a| *a),
+                },
             ),
 
         // --- Events, Hooks & Ops ---

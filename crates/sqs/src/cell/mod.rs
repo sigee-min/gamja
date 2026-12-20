@@ -10,6 +10,7 @@ mod msg_gate;
 mod peek;
 pub mod receive;
 mod refill;
+pub(crate) use refill::RuntimeDeps;
 pub mod store;
 mod store_scan;
 mod tentative_pop;
@@ -152,27 +153,8 @@ impl CellShard {
                 || self.delayed_retry_seq.is_some())
     }
 
-    pub(crate) fn insert_msg(
-        &mut self,
-        seq: u64,
-        group_id: Option<String>,
-        state: MsgState,
-        receipt_gen: u64,
-        visibility_timer_id: Option<u64>,
-        visible_at_ms: u64,
-        move_claim: MoveClaim,
-    ) {
-        self.msgs.insert(
-            seq,
-            MsgIndex {
-                group_id,
-                state,
-                receipt_gen,
-                visibility_timer_id,
-                visible_at_ms,
-                move_claim,
-            },
-        );
+    pub(crate) fn insert_msg(&mut self, seq: u64, index: MsgIndex) {
+        self.msgs.insert(seq, index);
     }
 }
 
@@ -544,12 +526,14 @@ impl QueueRuntime {
                     };
                     shard.insert_msg(
                         seq,
-                        group_id,
-                        state,
-                        initial_receipt_gen(),
-                        visibility_timer_id,
-                        visible_at_ms,
-                        MoveClaim::None,
+                        MsgIndex {
+                            group_id,
+                            state,
+                            receipt_gen: initial_receipt_gen(),
+                            visibility_timer_id,
+                            visible_at_ms,
+                            move_claim: MoveClaim::None,
+                        },
                     );
                 } else {
                     shard.record_spill(seq);

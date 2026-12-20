@@ -167,10 +167,8 @@ where
         ns: &str,
         name: String,
         role_arn: String,
-        code_source: CodeSource,
         request: CreateFunctionRequest,
-        s3_fetcher: Option<&dyn S3CodeFetcher>,
-        expected_sha256: Option<&str>,
+        code: CodeFetch<'_>,
     ) -> FunctionResult<FunctionRecord> {
         let PackageType::Zip = request.package_type;
         let settings = FunctionSettings {
@@ -199,7 +197,7 @@ where
         self.validate_settings(&settings)?;
         let tags = request.tags.unwrap_or_default();
         validate_tags(&tags)?;
-        let ((), bundle) = load_code_bytes(ns, code_source, s3_fetcher, expected_sha256, async {
+        let ((), bundle) = load_code_bytes(ns, code, async {
             if self.metadata.get_function(ns, &name).await?.is_some() {
                 return Err(FunctionError::ResourceConflict(format!(
                     "Function already exist: {name}"
@@ -247,10 +245,12 @@ where
                 ns,
                 name.clone(),
                 role_arn,
-                code_source,
                 request,
-                s3_fetcher,
-                None,
+                CodeFetch {
+                    source: code_source,
+                    s3_fetcher,
+                    expected_sha256: None,
+                },
             )
             .await?;
         let blob_key = record.code.blob_key.clone();
@@ -382,9 +382,11 @@ where
     ) -> FunctionResult<(FunctionRecord, CodeUpdate)> {
         let (record, bundle) = load_code_bytes(
             ns,
-            source,
-            s3_fetcher,
-            expected_sha256,
+            CodeFetch {
+                source,
+                s3_fetcher,
+                expected_sha256,
+            },
             self.load_at_revision(ns, name, expected),
         )
         .await?;
@@ -665,23 +667,27 @@ fn format_last_modified(unix_ms: u64) -> String {
     format!("{}.{:03}+0000", utc.trim_end_matches('Z'), unix_ms % 1_000)
 }
 
+struct CodeFetch<'a> {
+    source: CodeSource,
+    s3_fetcher: Option<&'a dyn S3CodeFetcher>,
+    expected_sha256: Option<&'a str>,
+}
+
 /// Preserve inline validation order and reject a stale target before
 /// downloading an object or staging either kind of bundle.
 async fn load_code_bytes<T>(
     ns: &str,
-    source: CodeSource,
-    fetcher: Option<&dyn S3CodeFetcher>,
-    expected: Option<&str>,
+    code: CodeFetch<'_>,
     target: impl Future<Output = FunctionResult<T>>,
 ) -> FunctionResult<(T, Bytes)> {
-    match source {
+    match code.source {
         CodeSource::ZipFile(encoded) => {
             let bytes = decode_zip_file(encoded)?;
             Ok((target.await?, bytes))
         }
         CodeSource::S3Object { bucket, key } => Ok((
             target.await?,
-            fetch_s3_code(ns, &bucket, &key, fetcher, expected).await?,
+            fetch_s3_code(ns, &bucket, &key, code.s3_fetcher, code.expected_sha256).await?,
         )),
     }
 }
@@ -776,8 +782,18 @@ impl<C: CodeBundleStore, R: FunctionRuntime>
                 code_source: src,
                 request,
             } => Some(
-                self.prepare_create(ns, n, role, src, *request, fetcher, expected_sha256)
-                    .await?,
+                self.prepare_create(
+                    ns,
+                    n,
+                    role,
+                    *request,
+                    CodeFetch {
+                        source: src,
+                        s3_fetcher: fetcher,
+                        expected_sha256,
+                    },
+                )
+                .await?,
             ),
             LambdaRoute::UpdateFunctionCode { code_source, .. } => {
                 let (mut record, update) = self
