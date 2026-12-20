@@ -3,14 +3,20 @@
 //! `aws_commons.create_sqs_queue_arn`, and `aws_sqs.send_message` transactional outbox staging.
 
 pub mod cast;
+mod immutable;
 pub mod jsonb;
+mod operators;
 
-use crate::sql::ast::{AggCall, BinaryOp, Expr, UnaryOp};
-use cast::{cast_value, compare_values, like_match, to_f64, to_i64, to_vector};
-use contracts::rdb::{
-    RdbError, RdbErrorCode, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue,
-};
+use crate::sql::ast::{AggCall, BinaryOp, Expr};
+use cast::{cast_value, compare_values, like_match};
+use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue};
+pub(crate) use immutable::validate_immutable_expr;
 use jsonb::eval_jsonb_arrow;
+pub use operators::as_bool;
+use operators::{
+    eval_logic, eval_numeric_unary, eval_row_comparison, eval_scalar_binary, eval_unary,
+    undefined_function,
+};
 use std::cmp::Ordering;
 
 /// Bound column metadata + values for evaluating expressions against a row (or joined row).
@@ -149,33 +155,7 @@ impl Evaluator<'_, '_, '_, '_> {
             Expr::Column { table, name } => {
                 lookup_split(self.columns, self.left, self.right, table.as_deref(), name).cloned()
             }
-            Expr::Unary { op, expr } => {
-                let v = self.eval(expr)?;
-                match op {
-                    UnaryOp::Not => Ok(as_bool(&v)?.map_or(RdbValue::Null, |b| RdbValue::Bool(!b))),
-                    _ if v.is_null() => Ok(RdbValue::Null),
-                    UnaryOp::Pos => Ok(v),
-                    UnaryOp::Neg => match v {
-                        RdbValue::Int2(n) => n
-                            .checked_neg()
-                            .map(RdbValue::Int2)
-                            .ok_or_else(integer_overflow),
-                        RdbValue::Int4(n) => n
-                            .checked_neg()
-                            .map(RdbValue::Int4)
-                            .ok_or_else(integer_overflow),
-                        RdbValue::Int8(n) => n
-                            .checked_neg()
-                            .map(RdbValue::Int8)
-                            .ok_or_else(integer_overflow),
-                        RdbValue::Float4(f) => Ok(RdbValue::Float4(-f)),
-                        RdbValue::Float8(f) => Ok(RdbValue::Float8(-f)),
-                        _ => Err(RdbError::datatype_mismatch(
-                            "cannot negate non-numeric value",
-                        )),
-                    },
-                }
-            }
+            Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?),
             Expr::IsNull { expr, negated } => {
                 let v = self.eval(expr)?;
                 Ok(RdbValue::Bool(if *negated {
@@ -352,44 +332,7 @@ impl Evaluator<'_, '_, '_, '_> {
             return Ok(RdbValue::Null);
         }
 
-        match op {
-            BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq => Ok(RdbValue::Bool(ord_matches(op, compare_values(&lv, &rv)))),
-            BinaryOp::Concat => Ok(RdbValue::Text(format!(
-                "{}{}",
-                lv.to_pg_text().unwrap_or_default(),
-                rv.to_pg_text().unwrap_or_default()
-            ))),
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-                eval_arithmetic(op, &lv, &rv)
-            }
-            BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecInner => {
-                let a = to_vector(&lv)?;
-                let b = to_vector(&rv)?;
-                if a.len() != b.len() {
-                    return Err(RdbError::invalid_text_rep(format!(
-                        "different vector dimensions {} and {}",
-                        a.len(),
-                        b.len()
-                    )));
-                }
-                let dist = match op {
-                    // pgvector `<->` returns Euclidean (L2) distance = sqrt(sum((a-b)^2)).
-                    BinaryOp::VecL2 => vector::simd::l2_squared_f32(&a, &b).sqrt(),
-                    // pgvector `<=>` returns cosine distance = 1 - cosine_similarity.
-                    BinaryOp::VecCosine => vector::simd::cosine_distance_f32(&a, &b),
-                    // pgvector `<#>` returns negative inner product = -dot(a, b).
-                    BinaryOp::VecInner => -vector::simd::dot_f32(&a, &b),
-                    _ => unreachable!(),
-                };
-                Ok(RdbValue::Float8(dist as f64))
-            }
-            _ => unreachable!(),
-        }
+        eval_scalar_binary(op, &lv, &rv)
     }
 
     fn eval_function(
@@ -535,24 +478,7 @@ impl Evaluator<'_, '_, '_, '_> {
                 if args.len() != 1 {
                     return Err(RdbError::syntax("abs requires 1 argument"));
                 }
-                let v = self.eval(&args[0])?;
-                Ok(match v {
-                    RdbValue::Null => RdbValue::Null,
-                    RdbValue::Int2(n) => {
-                        RdbValue::Int2(n.checked_abs().ok_or_else(integer_overflow)?)
-                    }
-                    RdbValue::Int4(n) => {
-                        RdbValue::Int4(n.checked_abs().ok_or_else(integer_overflow)?)
-                    }
-                    RdbValue::Int8(n) => {
-                        RdbValue::Int8(n.checked_abs().ok_or_else(integer_overflow)?)
-                    }
-                    RdbValue::Float4(f) => RdbValue::Float4(f.abs()),
-                    RdbValue::Float8(f) => RdbValue::Float8(f.abs()),
-                    _ => {
-                        return Err(RdbError::datatype_mismatch("abs requires numeric argument"));
-                    }
-                })
+                eval_numeric_unary(self.eval(&args[0])?, true)
             }
             _ => Err(undefined_function(name)),
         }
@@ -568,228 +494,6 @@ impl Evaluator<'_, '_, '_, '_> {
         }
         let v = self.eval(&args[0])?;
         Ok(v.to_pg_text().map_or(RdbValue::Null, |s| f(&s)))
-    }
-}
-
-fn eval_logic(op: BinaryOp, lb: Option<bool>, rb: Option<bool>) -> Option<bool> {
-    match (op, lb, rb) {
-        (BinaryOp::And, Some(false), _) | (BinaryOp::And, _, Some(false)) => Some(false),
-        (BinaryOp::And, Some(true), Some(true)) => Some(true),
-        (BinaryOp::Or, Some(true), _) | (BinaryOp::Or, _, Some(true)) => Some(true),
-        (BinaryOp::Or, Some(false), Some(false)) => Some(false),
-        (BinaryOp::And | BinaryOp::Or, _, _) => None,
-        _ => unreachable!(),
-    }
-}
-
-fn eval_row_comparison(
-    op: BinaryOp,
-    l_elems: &[Expr],
-    r_elems: &[Expr],
-    mut eval_pair: impl FnMut(&Expr, &Expr) -> RdbResult<(RdbValue, RdbValue)>,
-) -> RdbResult<RdbValue> {
-    if l_elems.len() != r_elems.len() {
-        return Err(RdbError::datatype_mismatch(format!(
-            "cannot compare rows of different lengths ({} vs {})",
-            l_elems.len(),
-            r_elems.len()
-        )));
-    }
-    if !matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-    ) {
-        return Err(RdbError::datatype_mismatch(
-            "row-value expressions only support comparison operators",
-        ));
-    }
-    let mut saw_null = false;
-    for (le, re) in l_elems.iter().zip(r_elems.iter()) {
-        let (lv, rv) = eval_pair(le, re)?;
-        if lv.is_null() || rv.is_null() {
-            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
-                saw_null = true;
-                continue;
-            }
-            return Ok(RdbValue::Null);
-        }
-        let ord = compare_values(&lv, &rv);
-        if ord != Ordering::Equal {
-            return Ok(RdbValue::Bool(ord_matches(op, ord)));
-        }
-    }
-    if saw_null {
-        return Ok(RdbValue::Null);
-    }
-    Ok(RdbValue::Bool(ord_matches(op, Ordering::Equal)))
-}
-
-fn ord_matches(op: BinaryOp, ord: Ordering) -> bool {
-    match op {
-        BinaryOp::Eq => ord == Ordering::Equal,
-        BinaryOp::NotEq => ord != Ordering::Equal,
-        BinaryOp::Lt => ord == Ordering::Less,
-        BinaryOp::LtEq => ord != Ordering::Greater,
-        BinaryOp::Gt => ord == Ordering::Greater,
-        BinaryOp::GtEq => ord != Ordering::Less,
-        _ => unreachable!(),
-    }
-}
-
-fn integer_overflow() -> RdbError {
-    RdbError::invalid_text_rep("integer overflow")
-}
-
-fn undefined_function(name: &str) -> RdbError {
-    RdbError::new(
-        RdbErrorCode::UndefinedFunction,
-        format!("function {name}() does not exist"),
-    )
-}
-
-fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
-    let div_by_zero = || RdbError::new(RdbErrorCode::DivisionByZero, "division by zero");
-    if matches!(
-        (lv, rv),
-        (
-            RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_),
-            RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_)
-        )
-    ) {
-        let (a, b) = (to_i64(lv)?, to_i64(rv)?);
-        if b == 0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-            return Err(div_by_zero());
-        }
-        let res = match op {
-            BinaryOp::Add => a.checked_add(b).ok_or_else(integer_overflow)?,
-            BinaryOp::Sub => a.checked_sub(b).ok_or_else(integer_overflow)?,
-            BinaryOp::Mul => a.checked_mul(b).ok_or_else(integer_overflow)?,
-            BinaryOp::Div => a.checked_div(b).ok_or_else(integer_overflow)?,
-            // `b != 0`, so `None` only occurs for `i64::MIN % -1`, which is 0 in PostgreSQL.
-            BinaryOp::Mod => a.checked_rem(b).unwrap_or(0),
-            _ => unreachable!(),
-        };
-        return Ok(RdbValue::Int8(res));
-    }
-    let (a, b) = (to_f64(lv)?, to_f64(rv)?);
-    if b == 0.0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
-        return Err(div_by_zero());
-    }
-    Ok(RdbValue::Float8(match op {
-        BinaryOp::Add => a + b,
-        BinaryOp::Sub => a - b,
-        BinaryOp::Mul => a * b,
-        BinaryOp::Div => a / b,
-        BinaryOp::Mod => a % b,
-        _ => unreachable!(),
-    }))
-}
-
-pub fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
-    match v {
-        RdbValue::Null => Ok(None),
-        RdbValue::Bool(b) => Ok(Some(*b)),
-        _ => Err(RdbError::datatype_mismatch("expected boolean expression")),
-    }
-}
-
-/// Validate that `expr` is a pure immutable expression (no parameters, aggregates,
-/// volatile/session functions, or side effects). When `allow_col` is `Some(name)`,
-/// unqualified references to that single column are permitted (for `ADD COLUMN CHECK`).
-pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> RdbResult<()> {
-    let label = if allow_col.is_some() {
-        "CHECK"
-    } else {
-        "DEFAULT"
-    };
-    match expr {
-        Expr::Literal(_) => Ok(()),
-        Expr::Param(_) => Err(RdbError::feature_not_supported(format!(
-            "ALTER TABLE ADD COLUMN {label} cannot contain parameters"
-        ))),
-        Expr::Column { table, name } => {
-            if table.is_none() && allow_col.is_some_and(|c| c.eq_ignore_ascii_case(name)) {
-                Ok(())
-            } else {
-                Err(RdbError::feature_not_supported(format!(
-                    "ALTER TABLE ADD COLUMN {label} cannot reference column \"{name}\""
-                )))
-            }
-        }
-        Expr::Aggregate(_) => Err(RdbError::feature_not_supported(format!(
-            "ALTER TABLE ADD COLUMN {label} cannot contain aggregate functions"
-        ))),
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            validate_immutable_expr(expr, allow_col)
-        }
-        Expr::Binary { left, right, .. } => {
-            validate_immutable_expr(left, allow_col)?;
-            validate_immutable_expr(right, allow_col)
-        }
-        Expr::InList { expr, list, .. } => {
-            validate_immutable_expr(expr, allow_col)?;
-            list.iter()
-                .try_for_each(|e| validate_immutable_expr(e, allow_col))
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            validate_immutable_expr(expr, allow_col)?;
-            validate_immutable_expr(low, allow_col)?;
-            validate_immutable_expr(high, allow_col)
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                validate_immutable_expr(op, allow_col)?;
-            }
-            for (w, t) in when_then {
-                validate_immutable_expr(w, allow_col)?;
-                validate_immutable_expr(t, allow_col)?;
-            }
-            if let Some(el) = else_expr {
-                validate_immutable_expr(el, allow_col)?;
-            }
-            Ok(())
-        }
-        Expr::Array(args) | Expr::Row(args) => args
-            .iter()
-            .try_for_each(|e| validate_immutable_expr(e, allow_col)),
-        Expr::Function {
-            schema, name, args, ..
-        } => {
-            let lname = name.to_ascii_lowercase();
-            let allowed = schema.is_none()
-                && matches!(
-                    lname.as_str(),
-                    "coalesce"
-                        | "nullif"
-                        | "lower"
-                        | "upper"
-                        | "length"
-                        | "char_length"
-                        | "character_length"
-                        | "octet_length"
-                        | "trim"
-                        | "btrim"
-                        | "abs"
-                );
-            if !allowed {
-                return Err(RdbError::feature_not_supported(format!(
-                    "ALTER TABLE ADD COLUMN {label} uses non-immutable or unsupported function \"{name}\""
-                )));
-            }
-            args.iter()
-                .try_for_each(|e| validate_immutable_expr(e, allow_col))
-        }
     }
 }
 

@@ -1,0 +1,198 @@
+//! Pure SQL boolean-logic, comparison, arithmetic, unary, and vector distance operations.
+
+use super::cast::{compare_values, to_f64, to_i64, to_vector};
+use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
+use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue};
+use std::cmp::Ordering;
+
+pub fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
+    match v {
+        RdbValue::Null => Ok(None),
+        RdbValue::Bool(b) => Ok(Some(*b)),
+        _ => Err(RdbError::datatype_mismatch("expected boolean expression")),
+    }
+}
+
+pub(super) fn eval_logic(op: BinaryOp, lb: Option<bool>, rb: Option<bool>) -> Option<bool> {
+    match (op, lb, rb) {
+        (BinaryOp::And, Some(false), _) | (BinaryOp::And, _, Some(false)) => Some(false),
+        (BinaryOp::And, Some(true), Some(true)) => Some(true),
+        (BinaryOp::Or, Some(true), _) | (BinaryOp::Or, _, Some(true)) => Some(true),
+        (BinaryOp::Or, Some(false), Some(false)) => Some(false),
+        (BinaryOp::And | BinaryOp::Or, _, _) => None,
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn eval_cmp(op: BinaryOp, cmp: impl FnOnce() -> Ordering) -> Option<bool> {
+    Some(match op {
+        BinaryOp::Eq => cmp() == Ordering::Equal,
+        BinaryOp::NotEq => cmp() != Ordering::Equal,
+        BinaryOp::Lt => cmp() == Ordering::Less,
+        BinaryOp::LtEq => cmp() != Ordering::Greater,
+        BinaryOp::Gt => cmp() == Ordering::Greater,
+        BinaryOp::GtEq => cmp() != Ordering::Less,
+        _ => return None,
+    })
+}
+
+pub(super) fn eval_row_comparison(
+    op: BinaryOp,
+    l_elems: &[Expr],
+    r_elems: &[Expr],
+    mut eval_pair: impl FnMut(&Expr, &Expr) -> RdbResult<(RdbValue, RdbValue)>,
+) -> RdbResult<RdbValue> {
+    if l_elems.len() != r_elems.len() {
+        return Err(RdbError::datatype_mismatch(format!(
+            "cannot compare rows of different lengths ({} vs {})",
+            l_elems.len(),
+            r_elems.len()
+        )));
+    }
+    let Some(eq_match) = eval_cmp(op, || Ordering::Equal) else {
+        return Err(RdbError::datatype_mismatch(
+            "row-value expressions only support comparison operators",
+        ));
+    };
+    let mut saw_null = false;
+    for (le, re) in l_elems.iter().zip(r_elems.iter()) {
+        let (lv, rv) = eval_pair(le, re)?;
+        if lv.is_null() || rv.is_null() {
+            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                saw_null = true;
+                continue;
+            }
+            return Ok(RdbValue::Null);
+        }
+        let ord = compare_values(&lv, &rv);
+        if ord != Ordering::Equal {
+            return Ok(RdbValue::Bool(eval_cmp(op, || ord).unwrap_or(eq_match)));
+        }
+    }
+    Ok(if saw_null {
+        RdbValue::Null
+    } else {
+        RdbValue::Bool(eq_match)
+    })
+}
+
+pub(super) fn eval_unary(op: UnaryOp, v: RdbValue) -> RdbResult<RdbValue> {
+    match op {
+        UnaryOp::Not => Ok(as_bool(&v)?.map_or(RdbValue::Null, |b| RdbValue::Bool(!b))),
+        UnaryOp::Pos => Ok(v),
+        UnaryOp::Neg => eval_numeric_unary(v, false),
+    }
+}
+
+pub(super) fn eval_numeric_unary(v: RdbValue, abs: bool) -> RdbResult<RdbValue> {
+    macro_rules! int_unary {
+        ($n:expr, $var:ident) => {{
+            let r = if abs {
+                $n.checked_abs()
+            } else {
+                $n.checked_neg()
+            };
+            r.map(RdbValue::$var).ok_or_else(integer_overflow)
+        }};
+    }
+    match v {
+        RdbValue::Null => Ok(RdbValue::Null),
+        RdbValue::Int2(n) => int_unary!(n, Int2),
+        RdbValue::Int4(n) => int_unary!(n, Int4),
+        RdbValue::Int8(n) => int_unary!(n, Int8),
+        RdbValue::Float4(f) => Ok(RdbValue::Float4(if abs { f.abs() } else { -f })),
+        RdbValue::Float8(f) => Ok(RdbValue::Float8(if abs { f.abs() } else { -f })),
+        _ => Err(RdbError::datatype_mismatch(if abs {
+            "abs requires numeric argument"
+        } else {
+            "cannot negate non-numeric value"
+        })),
+    }
+}
+
+pub(super) fn eval_scalar_binary(
+    op: BinaryOp,
+    lv: &RdbValue,
+    rv: &RdbValue,
+) -> RdbResult<RdbValue> {
+    if let Some(matched) = eval_cmp(op, || compare_values(lv, rv)) {
+        return Ok(RdbValue::Bool(matched));
+    }
+    match op {
+        BinaryOp::Concat => Ok(RdbValue::Text(format!(
+            "{}{}",
+            lv.to_pg_text().unwrap_or_default(),
+            rv.to_pg_text().unwrap_or_default()
+        ))),
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            eval_arithmetic(op, lv, rv)
+        }
+        BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecInner => {
+            let a = to_vector(lv)?;
+            let b = to_vector(rv)?;
+            if a.len() != b.len() {
+                return Err(RdbError::invalid_text_rep(format!(
+                    "different vector dimensions {} and {}",
+                    a.len(),
+                    b.len()
+                )));
+            }
+            let dist = match op {
+                // pgvector `<->` returns Euclidean (L2) distance = sqrt(sum((a-b)^2)).
+                BinaryOp::VecL2 => vector::simd::l2_squared_f32(&a, &b).sqrt(),
+                // pgvector `<=>` returns cosine distance = 1 - cosine_similarity.
+                BinaryOp::VecCosine => vector::simd::cosine_distance_f32(&a, &b),
+                // pgvector `<#>` returns negative inner product = -dot(a, b).
+                BinaryOp::VecInner => -vector::simd::dot_f32(&a, &b),
+                _ => unreachable!(),
+            };
+            Ok(RdbValue::Float8(dist as f64))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
+    let div_by_zero = || RdbError::new(RdbErrorCode::DivisionByZero, "division by zero");
+    let is_int =
+        |v: &RdbValue| matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_));
+    if is_int(lv) && is_int(rv) {
+        let (a, b) = (to_i64(lv)?, to_i64(rv)?);
+        if b == 0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+            return Err(div_by_zero());
+        }
+        let res = match op {
+            BinaryOp::Add => a.checked_add(b).ok_or_else(integer_overflow)?,
+            BinaryOp::Sub => a.checked_sub(b).ok_or_else(integer_overflow)?,
+            BinaryOp::Mul => a.checked_mul(b).ok_or_else(integer_overflow)?,
+            BinaryOp::Div => a.checked_div(b).ok_or_else(integer_overflow)?,
+            // `b != 0`, so `None` only occurs for `i64::MIN % -1`, which is 0 in PostgreSQL.
+            BinaryOp::Mod => a.checked_rem(b).unwrap_or(0),
+            _ => unreachable!(),
+        };
+        return Ok(RdbValue::Int8(res));
+    }
+    let (a, b) = (to_f64(lv)?, to_f64(rv)?);
+    if b == 0.0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+        return Err(div_by_zero());
+    }
+    Ok(RdbValue::Float8(match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => a / b,
+        BinaryOp::Mod => a % b,
+        _ => unreachable!(),
+    }))
+}
+
+fn integer_overflow() -> RdbError {
+    RdbError::invalid_text_rep("integer overflow")
+}
+
+pub(super) fn undefined_function(name: &str) -> RdbError {
+    RdbError::new(
+        RdbErrorCode::UndefinedFunction,
+        format!("function {name}() does not exist"),
+    )
+}
