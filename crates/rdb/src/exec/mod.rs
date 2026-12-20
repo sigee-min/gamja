@@ -2,6 +2,7 @@
 
 pub mod ddl;
 pub mod dml;
+mod index_key;
 pub mod pg_catalog;
 pub(crate) mod plan;
 mod projection;
