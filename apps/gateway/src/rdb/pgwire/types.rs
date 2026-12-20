@@ -1,7 +1,8 @@
 //! PostgreSQL v3 text/binary value encoding & decoding backed by canonical `RdbColumnType` metadata.
 
 use contracts::rdb::{
-    RdbColumnType, RdbError, RdbResult, RdbValue, parse_jsonb_binary, parse_numeric_text,
+    RdbColumnType, RdbError, RdbResult, RdbValue, parse_float4_text, parse_float8_text,
+    parse_int2_text, parse_int4_text, parse_int8_text, parse_jsonb_binary, parse_numeric_text,
     parse_timestamp_text, parse_vector_text, validate_jsonb,
 };
 use model::hex;
@@ -77,26 +78,11 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
                 "invalid bool parameter: {text}"
             ))),
         },
-        21 => text
-            .parse::<i16>()
-            .map(RdbValue::Int2)
-            .map_err(|_| RdbError::invalid_text_rep(format!("invalid int2: {text}"))),
-        23 => text
-            .parse::<i32>()
-            .map(RdbValue::Int4)
-            .map_err(|_| RdbError::invalid_text_rep(format!("invalid int4: {text}"))),
-        20 => text
-            .parse::<i64>()
-            .map(RdbValue::Int8)
-            .map_err(|_| RdbError::invalid_text_rep(format!("invalid int8: {text}"))),
-        700 => text
-            .parse::<f32>()
-            .map(RdbValue::Float4)
-            .map_err(|_| RdbError::invalid_text_rep(format!("invalid float4: {text}"))),
-        701 => text
-            .parse::<f64>()
-            .map(RdbValue::Float8)
-            .map_err(|_| RdbError::invalid_text_rep(format!("invalid float8: {text}"))),
+        21 => parse_int2_text(text).map(RdbValue::Int2),
+        23 => parse_int4_text(text).map(RdbValue::Int4),
+        20 => parse_int8_text(text).map(RdbValue::Int8),
+        700 => parse_float4_text(text, true).map(RdbValue::Float4),
+        701 => parse_float8_text(text, true).map(RdbValue::Float8),
         1700 => parse_numeric_text(text).map(RdbValue::Numeric),
         17 => {
             if let Some(hex_part) = text.strip_prefix("\\x") {

@@ -66,16 +66,13 @@ async fn data_api_json_rejects_duplicate_labels() {
     authority.authorizer().record_security_sync();
     stack.sync_gw_authz();
     let addr = stack.gw.data_api_addr();
-    let call = |sql: &str, json_mode: bool, hdrs: &'static [(&'static str, &'static str)]| {
+    let call = async |sql: &str, json_mode: bool, hdrs: &[(&str, &str)]| {
         let mut req = execute_body(sql);
         if json_mode {
             req["formatRecordsAs"] = json!("JSON");
         }
-        let (stack, ak, sk) = (&stack, ak.as_str(), sk.as_str());
-        async move {
-            super::common::live_data_request(stack, addr, "/Execute", &req, (ak, sk, None), hdrs)
-                .await
-        }
+        super::common::live_data_request(&stack, addr, "/Execute", &req, (&ak, &sk, None), hdrs)
+            .await
     };
     for (sql, hdrs) in [
         ("SELECT 1 AS x, 2 AS x", &[][..]),
@@ -135,6 +132,20 @@ async fn data_api_json_rejects_duplicate_labels() {
     let rows: Value = serde_json::from_str(t_json["formattedRecords"].as_str().unwrap()).unwrap();
     let arr = rows.as_array().unwrap();
     assert!((1..3).contains(&arr.len()) && arr[0].get("a").is_some() && arr[0].get("b").is_some());
+    let nsql = "SELECT ARRAY[ARRAY[id, id + 1], ARRAY[id + 2, id + 3]] AS m FROM t ORDER BY id";
+    let (st, _, raw) = call(nsql, false, &[]).await;
+    let m0 = json!([{"arrayValue":{"arrayValues":[{"longValues":[1,2]},{"longValues":[3,4]}]}}]);
+    let rec0 = &serde_json::from_slice::<Value>(&raw).unwrap()["records"][0];
+    assert_eq!((st, rec0), (200, &m0));
+    let (st, _, fj) = call(nsql, true, &[]).await;
+    let fj: Value = serde_json::from_slice(&fj).unwrap();
+    let f0: Value = serde_json::from_str(fj["formattedRecords"].as_str().unwrap()).unwrap();
+    assert_eq!((st, &f0[0]), (200, &json!({"m": [[1, 2], [3, 4]]})));
+    let cap_s = (raw.len() - 1).to_string();
+    let (st, rh, cb) = call(nsql, false, &[(headers::RDB_RESULT_MAX_BYTES, &cap_s)]).await;
+    let c: Value = serde_json::from_slice(&cb).unwrap();
+    let tr = rh.contains(&(headers::RDB_RESULT_TRUNCATED.into(), "true".into()));
+    assert!(st == 200 && tr && cb.len() < raw.len() && c["records"].as_array().unwrap().len() == 2);
     stack.shutdown().await;
 }
 

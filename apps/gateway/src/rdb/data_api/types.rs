@@ -86,6 +86,16 @@ fn array_from_rdb(elems: &[RdbValue]) -> AwsArrayValue {
         {
             return AwsArrayValue::DoubleValues(v);
         }
+        if let Some(v) = elems
+            .iter()
+            .map(|e| match e {
+                RdbValue::Array(inner) => Some(array_from_rdb(inner)),
+                _ => None,
+            })
+            .collect()
+        {
+            return AwsArrayValue::ArrayValues(v);
+        }
     }
     AwsArrayValue::StringValues(
         elems

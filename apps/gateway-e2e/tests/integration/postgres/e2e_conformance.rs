@@ -307,6 +307,39 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         assert_eq!(got, want, "oid={oid} fmt={fmt} {raw:?}");
     }
 
+    // 3c. Checked text parsing for int2/int4/int8/float4/float8: Bind vs CAST parity.
+    let e03 = Err("22003");
+    let mut rows = vec![
+        (21, "int2", "32768", e03),
+        (21, "int2", "-32769", e03),
+        (23, "int4", "2147483648", e03),
+        (23, "int4", "-2147483649", e03),
+        (20, "int8", "9223372036854775808", e03),
+        (20, "int8", "-9223372036854775809", e03),
+        (700, "float4", "1e50", e03),
+        (700, "float4", "-1e50", e03),
+        (700, "float4", "1e-60", e03),
+        (701, "float8", "1e400", e03),
+        (701, "float8", "-1e400", e03),
+        (701, "float8", "1e-400", e03),
+    ];
+    for (s, w) in [("NaN", "NaN"), ("Infinity", "inf"), ("-Infinity", "-inf")] {
+        rows.push((700, "float4", s, Ok(Some(w))));
+        rows.push((701, "float8", s, Ok(Some(w))));
+    }
+    for (oid, ty, raw, want) in rows {
+        let b = prod
+            .extended_query("SELECT $1", &[oid], &[Some(raw.as_bytes())], &[0], &[0])
+            .await;
+        for r in [b, prod.simple_query(&format!("SELECT '{raw}'::{ty}")).await] {
+            let got = r
+                .error_sqlstate
+                .as_deref()
+                .map_or_else(|| Ok(r.rows[0][0].as_deref()), Err);
+            assert_eq!(got, want, "oid={oid} {raw}");
+        }
+    }
+
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
     let sqs = stack.sqs_client();
     let q = sqs
@@ -1165,7 +1198,8 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         Some("2000")
     );
     use contracts::rdb::{
-        RdbCommandTag as Tag, RdbQueryResult, RdbResponse, decode_rdb_response, encode_rdb_response,
+        RdbCommandTag as Tag, RdbQueryResult, RdbResponse, RdbRow, RdbValue as V,
+        decode_rdb_response, encode_rdb_response, rdb_query_result_frame_bytes,
     };
     let set = Tag::Set {
         name: "search_path".into(),
@@ -1184,6 +1218,23 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         );
         assert_eq!(tag.to_pg_tag(), want);
     }
+    let mut q = RdbQueryResult::empty(Tag::Select(1), None);
+    let row = RdbRow {
+        values: vec![V::Float4(f32::from_bits(0xffc0_0001))],
+    };
+    q.rows.push(row);
+    let f = encode_rdb_response(&RdbResponse::Query(q.clone())).unwrap();
+    assert_eq!(rdb_query_result_frame_bytes(&q), f.len());
+    let RdbResponse::Query(d) = decode_rdb_response(&f).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(d.rows[0].values[0], V::Float4(x) if x.to_bits() == 0xffc0_0001));
+    assert!(serde_json::from_str::<V>(r#"{"Float4":"NaN:0x7fc00000"}"#).is_err());
+    let di = contracts::branch::DiffImage::Rdb(vec![("f".into(), V::Float4(f32::NAN))]);
+    assert!(matches!(
+        di.bounded(),
+        contracts::branch::DiffImage::Unavailable
+    ));
 
     stack.shutdown().await;
 }
