@@ -2,12 +2,17 @@
 //! `CASE WHEN`, JSONB `->`/`->>`, `pgvector` `<->`/`<=>`/`<#>`, `COALESCE`, `NOW()`,
 //! `aws_commons.create_sqs_queue_arn`, and `aws_sqs.send_message` transactional outbox staging.
 
+mod binding;
 pub mod cast;
 mod immutable;
 pub mod jsonb;
 mod operators;
+mod slots;
 
 use crate::sql::ast::{AggCall, BinaryOp, Expr};
+pub use binding::EvalRow;
+use binding::RowLookup;
+pub(crate) use binding::undefined_column;
 use cast::{cast_value, compare_values, like_match};
 use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue};
 pub(crate) use immutable::validate_immutable_expr;
@@ -17,246 +22,8 @@ use operators::{
     NumericUnaryOp, eval_logic, eval_numeric_unary, eval_row_comparison, eval_scalar_binary,
     eval_unary, undefined_function,
 };
+pub(crate) use slots::{ColumnIndex, resolve_column_index};
 use std::cmp::Ordering;
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
-
-/// Bound column metadata + values for evaluating expressions against a row (or joined row).
-pub struct EvalRow<'a> {
-    pub columns: &'a [(Option<String>, String)],
-    pub values: &'a [RdbValue],
-}
-
-impl<'a> EvalRow<'a> {
-    pub fn empty() -> Self {
-        Self {
-            columns: &[],
-            values: &[],
-        }
-    }
-
-    pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
-        lookup_split(
-            &mut RowLookup::Cols(self.columns),
-            self.values,
-            &[],
-            table,
-            col,
-        )
-        .cloned()
-    }
-}
-
-enum RowLookup<'a, 'b> {
-    Cols(&'a [(Option<String>, String)]),
-    Aliased(&'b mut ColumnIndex<'a>, &'a str, &'a str),
-}
-
-fn lookup_split<'a>(
-    lookup: &mut RowLookup<'_, '_>,
-    left: &'a [RdbValue],
-    right: &'a [RdbValue],
-    table: Option<&str>,
-    col: &str,
-) -> RdbResult<&'a RdbValue> {
-    match lookup {
-        RowLookup::Cols(cols) => resolve_column_index(cols, table, col).and_then(|i| {
-            left.get(i)
-                .or_else(|| right.get(i.checked_sub(left.len())?))
-        }),
-        RowLookup::Aliased(index, left_alias, right_alias) => {
-            let target = match table {
-                None => left,
-                Some(t) if t.eq_ignore_ascii_case(left_alias) => left,
-                Some(t) if !right.is_empty() && t.eq_ignore_ascii_case(right_alias) => right,
-                Some(_) => return Err(undefined_column(table, col)),
-            };
-            index.resolve(None, col).and_then(|i| target.get(i))
-        }
-    }
-    .ok_or_else(|| undefined_column(table, col))
-}
-
-#[inline]
-fn column_matches(qualifier: Option<&str>, name: &str, table: Option<&str>, col: &str) -> bool {
-    name.eq_ignore_ascii_case(col)
-        && table.is_none_or(|t| qualifier.is_some_and(|q| q.eq_ignore_ascii_case(t)))
-}
-
-#[inline]
-fn hash_folded(seed: u64, table: Option<&str>, col: &str) -> u64 {
-    const PRIME: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = seed;
-    for s in table.into_iter().chain(std::iter::once(col)) {
-        for &b in s.as_bytes() {
-            h = (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(PRIME);
-        }
-        h = (h ^ 0xff).wrapping_mul(PRIME);
-    }
-    h ^ (h >> 32)
-}
-
-pub(crate) fn undefined_column(table: Option<&str>, col: &str) -> RdbError {
-    let message = match table {
-        Some(t) => format!("column \"{t}.{col}\" does not exist"),
-        None => format!("column \"{col}\" does not exist"),
-    };
-    RdbError::undefined_column(message)
-}
-
-pub(crate) fn resolve_column_index(
-    columns: &[(Option<String>, String)],
-    table: Option<&str>,
-    col: &str,
-) -> Option<usize> {
-    columns
-        .iter()
-        .position(|(qualifier, name)| column_matches(qualifier.as_deref(), name, table, col))
-}
-
-#[derive(Clone, Copy)]
-enum Columns<'a> {
-    Eval(&'a [(Option<String>, String)]),
-    Table(&'a [crate::catalog::ColumnDef]),
-}
-
-impl<'a> Columns<'a> {
-    #[inline]
-    fn len(self) -> usize {
-        match self {
-            Self::Eval(cols) => cols.len(),
-            Self::Table(cols) => cols.len(),
-        }
-    }
-
-    #[inline]
-    fn get(self, idx: usize) -> (Option<&'a str>, &'a str) {
-        match self {
-            Self::Eval(cols) => {
-                let (q, n) = &cols[idx];
-                (q.as_deref(), n.as_str())
-            }
-            Self::Table(cols) => (None, cols[idx].name.as_str()),
-        }
-    }
-
-    #[inline]
-    fn position(self, table: Option<&str>, col: &str) -> Option<usize> {
-        match self {
-            Self::Eval(cols) => resolve_column_index(cols, table, col),
-            Self::Table(cols) => cols
-                .iter()
-                .position(|c| column_matches(None, &c.name, table, col)),
-        }
-    }
-}
-
-struct SlotTable {
-    seed: u64,
-    slots: Vec<usize>,
-}
-
-impl SlotTable {
-    fn build(columns: Columns<'_>, qualified: bool) -> Self {
-        let seed = RandomState::new().hash_one(0u64);
-        let cap = columns.len().saturating_mul(2).next_power_of_two();
-        let mask = cap - 1;
-        let mut slots = vec![0usize; cap];
-        for idx in 0..columns.len() {
-            let (qualifier, name) = columns.get(idx);
-            let table = if qualified {
-                let Some(q) = qualifier else {
-                    continue;
-                };
-                Some(q)
-            } else {
-                None
-            };
-            let mut pos = (hash_folded(seed, table, name) as usize) & mask;
-            loop {
-                let entry = slots[pos];
-                if entry == 0 {
-                    slots[pos] = idx + 1;
-                    break;
-                }
-                let (pq, pn) = columns.get(entry - 1);
-                if column_matches(pq, pn, table, name) {
-                    break;
-                }
-                pos = (pos + 1) & mask;
-            }
-        }
-        Self { seed, slots }
-    }
-
-    fn get(&self, columns: Columns<'_>, table: Option<&str>, col: &str) -> Option<usize> {
-        let mask = self.slots.len() - 1;
-        let mut pos = (hash_folded(self.seed, table, col) as usize) & mask;
-        loop {
-            let entry = self.slots[pos];
-            if entry == 0 {
-                return None;
-            }
-            let idx = entry - 1;
-            let (q, n) = columns.get(idx);
-            if column_matches(q, n, table, col) {
-                return Some(idx);
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-}
-
-/// Per-binding column resolver using ASCII-insensitive first-match semantics.
-/// Stays allocation-free for tiny or narrow bindings and lazily indexes wide repeated lookups.
-pub(crate) struct ColumnIndex<'a> {
-    columns: Columns<'a>,
-    unqual_budget: usize,
-    qual_budget: usize,
-    by_name: Option<SlotTable>,
-    by_qualified: Option<SlotTable>,
-}
-
-impl<'a> ColumnIndex<'a> {
-    const MIN_INDEX_COLS: usize = 16;
-    const LINEAR_LOOKUPS: usize = 2;
-
-    pub(crate) fn new(columns: &'a [(Option<String>, String)]) -> Self {
-        Self::with_columns(Columns::Eval(columns))
-    }
-
-    pub(crate) fn for_table(columns: &'a [crate::catalog::ColumnDef]) -> Self {
-        Self::with_columns(Columns::Table(columns))
-    }
-
-    fn with_columns(columns: Columns<'a>) -> Self {
-        let budget = if columns.len() >= Self::MIN_INDEX_COLS {
-            Self::LINEAR_LOOKUPS
-        } else {
-            usize::MAX
-        };
-        Self {
-            columns,
-            unqual_budget: budget,
-            qual_budget: budget,
-            by_name: None,
-            by_qualified: None,
-        }
-    }
-
-    pub(crate) fn resolve(&mut self, table: Option<&str>, col: &str) -> Option<usize> {
-        let (budget, slot_table, qualified) = match table {
-            Some(_) => (&mut self.qual_budget, &mut self.by_qualified, true),
-            None => (&mut self.unqual_budget, &mut self.by_name, false),
-        };
-        if *budget > 0 {
-            *budget -= 1;
-            return self.columns.position(table, col);
-        }
-        let tbl = slot_table.get_or_insert_with(|| SlotTable::build(self.columns, qualified));
-        tbl.get(self.columns, table, col)
-    }
-}
 
 /// Evaluation context carrying bound `$N` parameters, session metadata, region, and outbox collector.
 pub struct EvalContext<'a> {
@@ -284,15 +51,7 @@ pub(crate) fn eval_expr_joined(
     right: &[RdbValue],
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<RdbValue> {
-    Evaluator {
-        lookup: RowLookup::Cols(columns),
-        left,
-        right,
-        ctx,
-        resolve_bound: None,
-        agg: None,
-    }
-    .eval(expr)
+    eval_with(expr, RowLookup::Cols(columns), left, right, ctx, None, None)
 }
 
 /// Evaluate `expr` against split left/right rows sharing a table schema via `index`.
@@ -305,15 +64,8 @@ pub(crate) fn eval_expr_aliased<'a>(
     right: &[RdbValue],
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<RdbValue> {
-    Evaluator {
-        lookup: RowLookup::Aliased(index, left_alias, right_alias),
-        left,
-        right,
-        ctx,
-        resolve_bound: None,
-        agg: None,
-    }
-    .eval(expr)
+    let lookup = RowLookup::Aliased(index, left_alias, right_alias);
+    eval_with(expr, lookup, left, right, ctx, None, None)
 }
 
 /// Evaluate `expr` using scalar semantics while resolving aggregate calls via `eval_agg`
@@ -325,13 +77,33 @@ pub(crate) fn eval_expr_with_agg(
     resolve_bound: Option<&BoundExprFn<'_>>,
     eval_agg: &mut AggEvalFn<'_>,
 ) -> RdbResult<RdbValue> {
-    Evaluator {
-        lookup: RowLookup::Cols(row.columns),
-        left: row.values,
-        right: &[],
+    eval_with(
+        expr,
+        RowLookup::Cols(row.columns),
+        row.values,
+        &[],
         ctx,
         resolve_bound,
-        agg: Some(eval_agg),
+        Some(eval_agg),
+    )
+}
+
+fn eval_with(
+    expr: &Expr,
+    lookup: RowLookup<'_, '_>,
+    left: &[RdbValue],
+    right: &[RdbValue],
+    ctx: &mut EvalContext<'_>,
+    resolve_bound: Option<&BoundExprFn<'_>>,
+    agg: Option<&mut AggEvalFn<'_>>,
+) -> RdbResult<RdbValue> {
+    Evaluator {
+        lookup,
+        left,
+        right,
+        ctx,
+        resolve_bound,
+        agg,
     }
     .eval(expr)
 }
@@ -360,14 +132,10 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
                 .ok_or_else(|| {
                     RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))
                 }),
-            Expr::Column { table, name } => lookup_split(
-                &mut self.lookup,
-                self.left,
-                self.right,
-                table.as_deref(),
-                name,
-            )
-            .cloned(),
+            Expr::Column { table, name } => self
+                .lookup
+                .get(self.left, self.right, table.as_deref(), name)
+                .cloned(),
             Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?),
             Expr::IsNull { expr, negated } => {
                 Ok(RdbValue::Bool(self.eval(expr)?.is_null() != *negated))
@@ -443,22 +211,15 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
                     .as_deref()
                     .map_or(Ok(RdbValue::Null), |e| self.eval(e))
             }
-            Expr::Array(elems) => Ok(RdbValue::Array(
-                elems
-                    .iter()
-                    .map(|e| self.eval(e))
-                    .collect::<RdbResult<_>>()?,
-            )),
+            Expr::Array(elems) => Ok(RdbValue::Array(self.eval_all(elems)?)),
             Expr::Row(_) => Err(RdbError::feature_not_supported(
                 "row-value constructors are only supported in comparisons",
             )),
             Expr::Binary { left, op, right } => self.eval_binary(*op, left, right),
-            Expr::Aggregate(call) => {
-                if let Some(hook) = self.agg.as_deref_mut() {
-                    return hook(call, self.ctx);
-                }
-                Err(undefined_function(call.func().as_str()))
-            }
+            Expr::Aggregate(call) => self.agg.as_deref_mut().map_or_else(
+                || Err(undefined_function(call.func().as_str())),
+                |hook| hook(call, self.ctx),
+            ),
             Expr::Function {
                 schema,
                 name,
@@ -492,7 +253,7 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
                 Ok((self.eval(l)?, self.eval(r)?))
             });
         }
-        if matches!(left, Expr::Row(_)) || matches!(right, Expr::Row(_)) {
+        if matches!((left, right), (Expr::Row(_), _) | (_, Expr::Row(_))) {
             return Err(RdbError::datatype_mismatch(
                 "row-value comparison requires row-value expressions on both sides",
             ));
@@ -505,14 +266,10 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
                 *slot = match (self.resolve_bound.is_none(), e) {
                     (true, Expr::Literal(v)) => Some(v),
                     (true, Expr::Param(i)) => self.ctx.params.get(i.saturating_sub(1)),
-                    (true, Expr::Column { table, name }) => lookup_split(
-                        &mut self.lookup,
-                        self.left,
-                        self.right,
-                        table.as_deref(),
-                        name,
-                    )
-                    .ok(),
+                    (true, Expr::Column { table, name }) => self
+                        .lookup
+                        .get(self.left, self.right, table.as_deref(), name)
+                        .ok(),
                     _ => None,
                 };
             }
@@ -566,14 +323,9 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
                 "aws_commons"
                     if lname == "create_sqs_queue_arn" && (1..=3).contains(&args.len()) =>
                 {
-                    let vals: Vec<_> = args
-                        .iter()
-                        .map(|a| self.eval(a))
-                        .collect::<RdbResult<_>>()?;
+                    let vals = self.eval_all(args)?;
                     let queue_name =
-                        vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
-                            RdbError::invalid_text_rep("create_sqs_queue_arn requires queue_name")
-                        })?;
+                        text_arg(&vals, 0, "create_sqs_queue_arn requires queue_name")?;
                     let region = vals
                         .get(1)
                         .and_then(RdbValue::to_pg_text)
@@ -593,24 +345,16 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
                     if self.ctx.session.read_only {
                         return Err(RdbError::read_only_transaction());
                     }
-                    let vals: Vec<_> = args
-                        .iter()
-                        .map(|a| self.eval(a))
-                        .collect::<RdbResult<_>>()?;
-                    let queue = vals.first().and_then(RdbValue::to_pg_text).ok_or_else(|| {
-                        RdbError::invalid_text_rep("aws_sqs.send_message requires queue_url_or_arn")
-                    })?;
+                    let vals = self.eval_all(args)?;
+                    let queue =
+                        text_arg(&vals, 0, "aws_sqs.send_message requires queue_url_or_arn")?;
                     crate::mvcc::outbox::validate_outbox_destination(&queue)?;
-                    let body = vals.get(1).and_then(RdbValue::to_pg_text).ok_or_else(|| {
-                        RdbError::invalid_text_rep("aws_sqs.send_message requires message_body")
-                    })?;
-                    let group_id = vals.get(2).and_then(RdbValue::to_pg_text);
-                    let dedup_id = vals.get(3).and_then(RdbValue::to_pg_text);
+                    let body = text_arg(&vals, 1, "aws_sqs.send_message requires message_body")?;
                     self.ctx.outbox.push(RdbOutboxMessage {
                         queue_url_or_arn: queue,
                         body,
-                        message_group_id: group_id,
-                        message_deduplication_id: dedup_id,
+                        message_group_id: vals.get(2).and_then(RdbValue::to_pg_text),
+                        message_deduplication_id: vals.get(3).and_then(RdbValue::to_pg_text),
                     });
                     return Ok(RdbValue::Text("staged".into()));
                 }
@@ -693,6 +437,10 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
         }
     }
 
+    fn eval_all(&mut self, exprs: &[Expr]) -> RdbResult<Vec<RdbValue>> {
+        exprs.iter().map(|e| self.eval(e)).collect()
+    }
+
     fn eval_unary_text(
         &mut self,
         args: &[Expr],
@@ -704,6 +452,12 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
         let v = self.eval(&args[0])?;
         Ok(v.to_pg_text().map_or(RdbValue::Null, |s| f(&s)))
     }
+}
+
+fn text_arg(vals: &[RdbValue], idx: usize, msg: &str) -> RdbResult<String> {
+    vals.get(idx)
+        .and_then(RdbValue::to_pg_text)
+        .ok_or_else(|| RdbError::invalid_text_rep(msg))
 }
 
 /// Evaluate a column's `default_sql` as a pure immutable constant typed to `col.col_type`.
