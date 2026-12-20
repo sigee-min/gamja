@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-test-support = []
+test-support = ["model/test-support"]
 
 [dependencies]
 async-trait.workspace = true
