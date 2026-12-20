@@ -538,7 +538,7 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         };
         (rec, bc, store)
     };
-    let cap = 32 << 20;
+    let cap = 128 << 20;
     let disks = vec![
         (
             "n1",
@@ -621,10 +621,26 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         targets.extend(expanded);
     }
     assign_unique_target_pools(&mut targets)?;
-    let fabric = Arc::new(SlabFabric::new(
-        SlabConfig::new(targets.clone()),
-        Arc::clone(&bt) as Arc<dyn ShardTransport>,
-    )?);
+    // Use d0's MetaWal ring so profile bindings survive SlabFabric reopen (and older logs without
+    // OP_BIND_SLAB_PROFILE / OP_PIN_PROFILE_EXTENT still replay cleanly).
+    let meta_store = Arc::clone(&stores["n1-hot"]);
+    let mk_fabric = |tgts: Vec<placement::replication::ReplicaTarget>,
+                     transport: Arc<dyn ShardTransport>|
+     -> Result<Arc<SlabFabric>> {
+        let mut cfg = SlabConfig::new(tgts);
+        cfg.meta_ring = Some(Arc::clone(
+            meta_store
+                .block_container()
+                .ring_wal(volume::block_container::RingLane::MetaWal),
+        ));
+        Ok(Arc::new(SlabFabric::new(cfg, transport)?))
+    };
+    let fabric = mk_fabric(targets.clone(), Arc::clone(&bt) as Arc<dyn ShardTransport>)?;
+    // Backward-compat: plain non-profile extent written without tags 21/22 replays on reopen.
+    let legacy_ptr = {
+        use contracts::slab::SlabPort;
+        fabric.put(&vec![0x7Eu8; 16 * 1024])?
+    };
 
     // Default hot/hybrid placement must NEVER spill into dedicated Cold disks.
     let def_plan = replication::slab::plan_placement_with_policy(
@@ -693,50 +709,263 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
         }),
     );
 
-    // Write RF3, EC 2+1, and acknowledged Cold RF1; verify distinct hosts, classes, byte deltas, and checksums.
+    // Write RF3, EC 2+1, and acknowledged Cold RF1 through real ObjectService (single physical write).
+    use contracts::slab::SlabPort;
+    use gamja_agent::runtime::microstore_routing::MicroStoreObjectRouter;
+    let obj_img = dir.path().join("obj-agent.img");
+    drop(Pool::create_self_contained_image(
+        &obj_img,
+        64 << 20,
+        Limits::default(),
+    )?);
+    let bucket_containers = [
+        ("b-rf3", 101u64, &rf3),
+        ("b-ec21", 102u64, &ec21),
+        ("b-rf1", 103u64, &rf1),
+    ];
+    let cat_obj = Arc::new(contracts_test_support::MemCatalog::new(
+        bucket_containers
+            .iter()
+            .enumerate()
+            .map(|(slot, (name, ds, _))| {
+                contracts_test_support::MemCatalog::container(
+                    ContainerKind::Bucket,
+                    name,
+                    *ds,
+                    slot as u32 + 1,
+                )
+            })
+            .collect(),
+    ));
+    let obj_reg = Arc::new(StorageProfileRegistry::new());
+    let bindings: Vec<_> = bucket_containers
+        .iter()
+        .enumerate()
+        .map(|(idx, (bname, ds, prof))| {
+            let c = cat_obj
+                .containers(ContainerKind::Bucket)
+                .unwrap()
+                .into_iter()
+                .nth(idx)
+                .unwrap();
+            let inst = c.bucket_instance();
+            BucketProfileBinding {
+                bucket_name: (*bname).into(),
+                bucket_incarnation: inst.id(),
+                dataset_id: *ds,
+                owner_generation: inst.owner_generation,
+                profile_id: prof.profile_id.clone(),
+                profile_revision: prof.revision,
+                binding_revision: 1,
+                updated_at_ms: 0,
+            }
+        })
+        .collect();
+    obj_reg.replace(&[rf3.clone(), ec21.clone(), rf1.clone()], &bindings)?;
+    let bucket_ds: Vec<_> = bucket_containers
+        .iter()
+        .map(|(_, ds, prof)| (DatasetId(*ds), *prof))
+        .collect();
+
+    let open_obj_stack = |fab: Arc<SlabFabric>,
+                          reg: Arc<StorageProfileRegistry>|
+     -> Result<(
+        Arc<pool::approval::Owner>,
+        gamja_agent::lifecycle::ApprovalWorkers,
+        Arc<pool::MicroStoreRouter>,
+        Arc<MicroStoreObjectRouter>,
+    )> {
+        let owner = Arc::new(pool::approval::Owner::open_for_serving_with_fabric(
+            std::slice::from_ref(&obj_img),
+            Limits::default(),
+            Some(Arc::clone(&fab)),
+        )?);
+        let workers = gamja_agent::lifecycle::ApprovalWorkers::start(&[(&owner, 1)])?;
+        let router = Arc::new(pool::MicroStoreRouter::open_with_primary_and_fabric(
+            pool::PrimaryMicroStoreSpec {
+                config: pool::MicroStoreConfig::default(),
+                primary_owner: Arc::clone(&owner),
+                primary_disk_id: "disk-0".into(),
+                primary_media_class: MediaClass::Nvme,
+                extra_disks: Vec::new(),
+                image_capacity: 64 << 20,
+                fabric: Some(Arc::clone(&fab)),
+            },
+        )?);
+        let obj_router = Arc::new(
+            MicroStoreObjectRouter::new(Arc::clone(&router)).with_storage_profiles(
+                Arc::clone(&cat_obj) as Arc<dyn contracts::containers::Directory>,
+                reg,
+                fab,
+            ),
+        );
+        Ok((owner, workers, router, obj_router))
+    };
+
+    let (owner, workers, router, obj_router) =
+        open_obj_stack(Arc::clone(&fabric), Arc::clone(&obj_reg))?;
+
     let payload = vec![0x5Au8; 128 * 1024];
     let want_sum = model::hex::encode(&ChunkId::from_bytes(&payload).0);
-    let mut receipts = Vec::new();
-    for (prof, want_hosts, want_class) in [
-        (&rf3, 3usize, "nvme-hot"),
-        (&ec21, 3, "hdd-cold"),
-        (&rf1, 1, "hdd-cold"),
+    let mut written_slabs = Vec::new();
+    let mut rf1_node = String::new();
+    for ((ds, prof), want_hosts, want_class) in [
+        (bucket_ds[0], 3usize, "nvme-hot"),
+        (bucket_ds[1], 3, "hdd-cold"),
+        (bucket_ds[2], 1, "hdd-cold"),
     ] {
-        let before: std::collections::BTreeMap<String, u64> = disks
-            .iter()
-            .map(|(_, (r, bc, _))| (r.disk_id.clone(), bc.slab_region().slot_count() as u64))
-            .collect();
-        let rcpt = fabric.write_bytes_for_profile(&payload, prof)?;
-        let hosts: BTreeSet<&str> = rcpt.plan.targets.iter().map(|t| t.node.as_str()).collect();
+        let info = obj_router
+            .put_object_bytes(ds, "obj.bin", &payload, ObjectCondition::Missing, &[])?
+            .info()
+            .clone();
+        let mut got = Vec::new();
+        obj_router.get_range(&info, 0, info.size, &mut got)?;
+        assert_eq!(got, payload, "{}", prof.profile_id);
+        let sp = contracts::object_meta::decode_object(&info)?
+            .storage_profile
+            .expect("storage_profile persisted on object");
+        let hosts: BTreeSet<&str> = sp.shard_nodes.iter().map(String::as_str).collect();
         assert_eq!(hosts.len(), want_hosts, "{}", prof.profile_id);
-        assert!(
-            rcpt.plan
-                .targets
-                .iter()
-                .all(|t| t.disk_class.as_deref() == Some(want_class))
-        );
-        assert_eq!(rcpt.verified_checksum, want_sum);
-        for t in &rcpt.plan.targets {
-            let did = t.disk_id.as_ref().unwrap();
-            let (_, bc, _) = &disks
-                .iter()
-                .find(|(_, (r, _, _))| &r.disk_id == did)
-                .unwrap()
-                .1;
-            assert!(
-                bc.slab_region().slot_count() as u64 >= before[did],
-                "disk {did} must hold shard"
-            );
+        assert_eq!(sp.disk_class, want_class);
+        assert_eq!(sp.verified_checksum.as_deref(), Some(want_sum.as_str()));
+        let sid = contracts::slab::SlabId(sp.slab_ids[0]);
+        assert_eq!(fabric.slab_storage_profile(sid).as_ref(), Some(prof));
+        if prof.profile_id == "cold-rf1" {
+            rf1_node = sp.shard_nodes[0].clone();
         }
-        assert_eq!(
-            fabric.read_verified_profile_bytes(&rcpt.extents, Some(&want_sum))?,
-            payload
-        );
-        receipts.push(rcpt);
+        written_slabs.push(sid);
     }
 
-    // Node removal: HA (RF3 & EC 2+1) recover; explicit Cold RF1 becomes unavailable with no silent reroute.
-    let rf1_node = receipts[2].plan.targets[0].node.clone();
+    // Overwrite + delete on hot-rf3 must release old profile slab with zero leak on compact().
+    let gc_ds = bucket_ds[0].0;
+    let gc_info = obj_router
+        .put_object_bytes(gc_ds, "gc.bin", &payload, ObjectCondition::Missing, &[])?
+        .info()
+        .clone();
+    let gc_old_slab = contracts::slab::SlabId(
+        contracts::object_meta::decode_object(&gc_info)?
+            .storage_profile
+            .unwrap()
+            .slab_ids[0],
+    );
+    let _ = obj_router.put_object_bytes(gc_ds, "gc.bin", b"new", ObjectCondition::Any, &[])?;
+    obj_router.delete_object(gc_ds, "gc.bin", ObjectCondition::Any)?;
+    let gc_engine = pool::gc::OnlineGcEngine::for_runtime(
+        Arc::clone(router.primary_shard().runtime()),
+        pool::gc::OnlineGcConfig::default(),
+    )?;
+    for _ in 0..3 {
+        let _ = gc_engine.run_once(contracts::agent::OnlineGcRequest::default())?;
+    }
+    let _ = fabric.compact()?;
+    assert_eq!(
+        fabric
+            .cas_index()
+            .slab_live_extents(gc_old_slab)
+            .unwrap_or(0),
+        0,
+        "overwritten/deleted profile slab must have zero live extents"
+    );
+
+    // Bounded streaming proof (Blocker 3): >1 MiB object reads in <= 1 MiB windows and
+    // cross-profile clone/compose/put_object_once stream cleanly onto cold-ec21.
+    struct BoundedReader {
+        rem: usize,
+        byte: u8,
+        max_buf: usize,
+    }
+    impl std::io::Read for BoundedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.max_buf = self.max_buf.max(buf.len());
+            if self.rem == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.rem).min(64 * 1024);
+            buf[..n].fill(self.byte);
+            self.rem -= n;
+            Ok(n)
+        }
+    }
+    let big_len = 2 * 1024 * 1024 + 128 * 1024;
+    let mut br = BoundedReader {
+        rem: big_len,
+        byte: 0x3C,
+        max_buf: 0,
+    };
+    let big_info = obj_router
+        .put_object(
+            bucket_ds[0].0,
+            "big.bin",
+            &mut br,
+            ObjectCondition::Missing,
+            &[],
+        )?
+        .info()
+        .clone();
+    assert!(
+        br.max_buf <= 1024 * 1024,
+        "streamed put buffer exceeded 1 MiB window: {}",
+        br.max_buf
+    );
+    assert_eq!(big_info.size, big_len as u64);
+    let mut big_tail = Vec::new();
+    obj_router.get_range(&big_info, (big_len - 4096) as u64, 4096, &mut big_tail)?;
+    assert_eq!(big_tail, vec![0x3Cu8; 4096]);
+    {
+        use contracts::{ObjectCloning, ObjectPublication};
+        let cloned = obj_router.clone_object(
+            obj_router.domain_id(),
+            &obj_router.head_object(bucket_ds[0].0, "obj.bin")?,
+            "cloned.bin",
+            ObjectCondition::Missing,
+            &[],
+        )?;
+        assert_eq!(cloned.size, payload.len() as u64);
+        let composed = obj_router.compose_objects(
+            obj_router.domain_id(),
+            &[
+                obj_router.head_object(bucket_ds[0].0, "obj.bin")?,
+                obj_router.head_object(bucket_ds[0].0, "cloned.bin")?,
+            ],
+            "composed.bin",
+            ObjectCondition::Missing,
+            &[],
+        )?;
+        assert_eq!(composed.size, (payload.len() * 2) as u64);
+        let once_req = model::PublicationRequest {
+            request_id: ChunkId::from_bytes(b"once-prof-1"),
+            signature: ChunkId::from_bytes(&vec![0x6Du8; 128 * 1024]),
+            dataset_id: bucket_ds[1].0,
+            key: "once.bin".into(),
+            condition: ObjectCondition::Missing,
+            application_metadata: Vec::new(),
+        };
+        let mut br2 = BoundedReader {
+            rem: 128 * 1024,
+            byte: 0x6D,
+            max_buf: 0,
+        };
+        let once_info = obj_router
+            .put_object_once(&once_req, &mut br2)?
+            .info()
+            .clone();
+        assert!(br2.max_buf <= 1024 * 1024);
+        let sp = contracts::object_meta::decode_object(&once_info)?
+            .storage_profile
+            .unwrap();
+        assert_eq!(sp.disk_class, "hdd-cold");
+    }
+
+    // Reopen SlabFabric + ObjectService with Cold RF1 node removed:
+    // - Blocker 2: MetaWal replay preserves slab_profiles; compact() does not repack live slabs.
+    // - Blocker 1: ObjectService reads HA (RF3 & EC 2+1) succeed; Cold RF1 fails closed.
+    drop(gc_engine);
+    drop(obj_router);
+    drop(router);
+    drop(workers);
+    drop(owner);
+    drop(fabric);
+
     let degraded: Vec<_> = targets
         .iter()
         .cloned()
@@ -756,24 +985,61 @@ fn storage_profiles_4node_mixed_inventory_transitions_and_fault_recovery() -> Re
             bt_down.register_container(rec.replica_id, bc);
         }
     }
-    let fabric_reopened = SlabFabric::new(
-        SlabConfig::new(degraded),
-        Arc::clone(&bt_down) as Arc<dyn ShardTransport>,
-    )?;
+    let fabric_reopened = mk_fabric(degraded, Arc::clone(&bt_down) as Arc<dyn ShardTransport>)?;
     assert_eq!(
-        fabric_reopened.read_verified_profile_bytes(&receipts[0].extents, Some(&want_sum))?,
-        payload
-    );
-    assert_eq!(
-        fabric_reopened.read_verified_profile_bytes(&receipts[1].extents, Some(&want_sum))?,
-        payload
-    );
-    assert!(
         fabric_reopened
-            .read_verified_profile_bytes(&receipts[2].extents, Some(&want_sum))
-            .is_err(),
-        "RF1 on removed node must fail closed"
+            .slab_storage_profile(written_slabs[0])
+            .as_ref(),
+        Some(&rf3),
+        "slab profile must survive reopen via MetaWal"
     );
+    assert_eq!(
+        fabric_reopened
+            .slab_storage_profile(written_slabs[1])
+            .as_ref(),
+        Some(&ec21)
+    );
+    let _ = fabric_reopened.compact();
+    assert_eq!(
+        fabric_reopened
+            .slab_storage_profile(written_slabs[0])
+            .as_ref(),
+        Some(&rf3),
+        "compaction must not repack live profile-bound slab after reopen"
+    );
+    {
+        use contracts::slab::SlabPort;
+        assert_eq!(
+            fabric_reopened.get(&legacy_ptr)?.as_ref(),
+            vec![0x7Eu8; 16 * 1024].as_slice()
+        );
+    }
+
+    let (owner2, workers2, router2, obj_router2) =
+        open_obj_stack(Arc::clone(&fabric_reopened), Arc::clone(&obj_reg))?;
+    for (ds, should_ok) in [
+        (bucket_ds[0].0, true),
+        (bucket_ds[1].0, true),
+        (bucket_ds[2].0, false),
+    ] {
+        let info = obj_router2.head_object(ds, "obj.bin")?;
+        let mut got = Vec::new();
+        let res = obj_router2.get_range(&info, 0, info.size, &mut got);
+        if should_ok {
+            res?;
+            assert_eq!(got, payload);
+        } else {
+            assert!(
+                res.is_err(),
+                "RF1 ObjectService read on removed node must fail closed"
+            );
+        }
+    }
+    drop(obj_router2);
+    drop(router2);
+    drop(workers2);
+    drop(owner2);
+    drop(fabric_reopened);
 
     // End-to-end live agent bucket delete/recreate incarnation isolation via real RPC + profile registry.
     let agent_dir = dir.path().join("agent");

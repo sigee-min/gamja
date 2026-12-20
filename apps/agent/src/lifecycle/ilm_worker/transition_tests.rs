@@ -258,6 +258,19 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
     );
     assert_eq!(sp.verified_checksum.as_deref(), Some(want_sum.as_str()));
     assert_eq!(sp.shard_nodes.iter().collect::<BTreeSet<_>>().len(), 3);
+    // Readable payload must be served from the Cold profile slab (not a double-written default slab).
+    let mut got_after = Vec::new();
+    let v2_info = obj_svc.head_object(ds, "a.bin")?;
+    obj_svc.get_range(&v2_info, 0, v2_info.size, &mut got_after)?;
+    assert_eq!(got_after, payload);
+    assert_eq!(
+        v2_info.reference,
+        obj_svc.head_object(ds, "a.bin")?.reference
+    );
+    assert!(
+        !sp.slab_ids.is_empty(),
+        "transitioned object must record destination profile slab"
+    );
 
     // Recovery after publication clears intent without double-counting success.
     let r4 = ilm.tick_at(now_ms, None)?;

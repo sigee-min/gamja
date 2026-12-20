@@ -706,6 +706,36 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
                 .contains("X-Amz-Signature=")
     );
 
+    let s_live =
+        fx.a.get_j("/console/api/user/objects/summary?bucket=bucket-a")
+            .await;
+    assert_eq!(s_live["storage_profile_id"], "cold-rf1");
+    assert!(s_live["rf1_warning"].is_string());
+    // Deleting and recreating bucket-a yields a new incarnation; stale binding "11:1" must not match.
+    contracts::containers::Directory::delete(
+        fx.h.catalog.as_ref(),
+        contracts::containers::Kind::Bucket,
+        "bucket-a",
+        1,
+    )?;
+    let _ = contracts::containers::Directory::create(
+        fx.h.catalog.as_ref(),
+        contracts::containers::Create {
+            kind: contracts::containers::Kind::Bucket,
+            name: "bucket-a".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        },
+    )?;
+    let s_recreated =
+        fx.a.get_j("/console/api/user/objects/summary?bucket=bucket-a")
+            .await;
+    assert!(s_recreated.get("storage_profile_id").is_none());
+    assert!(s_recreated.get("rf1_warning").is_none());
+
     fx.adm
         .run_cases(&format!(
             r#"POST /auth/revoke | 204 | {{"access_key_id":"{s3_ak}"}}"#

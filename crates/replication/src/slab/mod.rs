@@ -52,7 +52,9 @@ pub use format::{
 };
 pub use healer_ops::{ProbedStripe, ReconstructedStripe, ShardProbeState};
 pub use packer::{PackedStripe, StagedChunk, StripePacker};
-pub use profile_write::ProfileWriteReceipt;
+pub use profile_write::{
+    ProfileWriteReceipt, ProfileWriteScope, active_profile_write_scope, with_profile_write_scope,
+};
 pub use reader::{ReadOpts, ReadStats, Reader};
 pub use slicer::{ALIGNED_FRAME_4K, ALIGNED_FRAME_16K, ALIGNED_FRAME_64K, slice_aligned_frames};
 pub use store::{SlabConfig, SlabFabric, SlabStats};

@@ -5,13 +5,17 @@ use super::{
     format::{StripeHeader, decode_slab_loc, encode_slab_loc_into},
     writer::StripeRecord,
 };
-use contracts::slab::{ContentId, ExtentPtr, ShardLoc, SlabId, SlabLoc};
+use contracts::{
+    ops::{ColdRf1RiskAcknowledgement, StorageProfile, StorageProtectionPolicy, StorageTier},
+    replication::ErasureScheme,
+    slab::{ContentId, ExtentPtr, ShardLoc, SlabId, SlabLoc},
+};
 use model::{
     ChunkId, Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -42,6 +46,8 @@ pub(super) const OP_COMPLETE_DELETE_SLAB: u8 = 15;
 pub(super) const OP_CHECKPOINT_BEGIN: u8 = 16;
 pub(super) const OP_RESERVE_SLAB: u8 = 17;
 pub(super) const OP_ALLOCATION_FENCE: u8 = 18;
+pub(super) const OP_BIND_SLAB_PROFILE: u8 = 21;
+pub(super) const OP_PIN_PROFILE_EXTENT: u8 = 22;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WalOp {
@@ -49,6 +55,7 @@ pub(super) enum WalOp {
     CheckpointStripe(StripeRecord),
     CommitLive(ExtentPtr, u64),
     Pin(ContentId, u64),
+    PinProfileExtent(ExtentPtr, u64),
     Release(ExtentPtr),
     RetireSlab(SlabId),
     Relocated(ExtentPtr, ExtentPtr),
@@ -63,6 +70,7 @@ pub(super) enum WalOp {
     CheckpointBegin,
     ReserveSlab(SlabLoc),
     AllocationFence(SlabId),
+    BindSlabProfile(SlabId, Box<StorageProfile>),
 }
 
 pub(super) fn checked_op_count(count: usize) -> Result<u32> {
@@ -198,6 +206,212 @@ pub(super) fn encode_pin(w: &mut BinaryWriter, cid: ContentId, count: u64) {
         w.write_bytes(&cid.0);
         w.write_u64_be(count);
     }
+}
+
+pub(super) fn encode_pin_profile_extent(
+    w: &mut BinaryWriter,
+    ptr: &ExtentPtr,
+    count: u64,
+) -> Result<()> {
+    w.write_u8(OP_PIN_PROFILE_EXTENT);
+    encode_len_ptr(w, ptr)?;
+    w.write_u64_be(count.max(1));
+    Ok(())
+}
+
+pub(super) fn encode_bind_slab_profile(
+    w: &mut BinaryWriter,
+    slab_id: SlabId,
+    profile: &StorageProfile,
+) -> Result<()> {
+    profile.validate()?;
+    w.write_u8(OP_BIND_SLAB_PROFILE);
+    w.write_u64_be(slab_id.0);
+    w.write_str_u16(&profile.profile_id, 256, "profile_id", Endian::Big)?;
+    w.write_u64_be(profile.revision);
+    w.write_str_u16(&profile.disk_class, 256, "disk_class", Endian::Big)?;
+    let tag_count = u16::try_from(profile.required_tags.len())
+        .map_err(|_| Error::InvalidArgument("profile required_tags count exceeds u16".into()))?;
+    w.write_u16_be(tag_count);
+    for (k, v) in &profile.required_tags {
+        w.write_str_u16(k, 256, "tag_key", Endian::Big)?;
+        w.write_str_u16(v, 256, "tag_val", Endian::Big)?;
+    }
+    w.write_u8(u8::from(profile.strict_tier));
+    w.write_u8(match profile.tier_role {
+        StorageTier::Hot => 0,
+        StorageTier::Hybrid => 1,
+        StorageTier::Cold => 2,
+    });
+    match profile.protection {
+        StorageProtectionPolicy::Adaptive => w.write_u8(0),
+        StorageProtectionPolicy::Replicated {
+            factor,
+            write_quorum,
+        } => {
+            w.write_u8(1);
+            w.write_u8(factor);
+            w.write_u8(write_quorum);
+        }
+        StorageProtectionPolicy::Erasure {
+            scheme:
+                ErasureScheme::Rs {
+                    data_shards,
+                    parity_shards,
+                },
+            write_quorum,
+        } => {
+            w.write_u8(2);
+            w.write_u8(data_shards);
+            w.write_u8(parity_shards);
+            w.write_u8(write_quorum);
+        }
+        StorageProtectionPolicy::Erasure {
+            scheme:
+                ErasureScheme::Lrc {
+                    data_shards,
+                    local_parities,
+                    global_parities,
+                },
+            write_quorum,
+        } => {
+            w.write_u8(3);
+            w.write_u8(data_shards);
+            w.write_u8(local_parities);
+            w.write_u8(global_parities);
+            w.write_u8(write_quorum);
+        }
+    }
+    match &profile.rf1_risk_ack {
+        None => w.write_u8(0),
+        Some(ack) => {
+            w.write_u8(1);
+            w.write_u8(u8::from(ack.acknowledged));
+            w.write_str_u16(&ack.accepted_by, 256, "accepted_by", Endian::Big)?;
+            match ack.accepted_at_ms {
+                None => w.write_u8(0),
+                Some(ts) => {
+                    w.write_u8(1);
+                    w.write_u64_be(ts);
+                }
+            }
+        }
+    }
+    match profile.min_distinct_nodes {
+        None => w.write_u8(0),
+        Some(n) => {
+            w.write_u8(1);
+            w.write_u8(n);
+        }
+    }
+    w.write_u64_be(profile.updated_at_ms);
+    Ok(())
+}
+
+fn decode_storage_profile(r: &mut BinaryReader<'_>) -> Result<StorageProfile> {
+    let profile_id = r.read_str_u16(256, "profile_id", Endian::Big)?.to_owned();
+    let revision = r.read_u64_be()?;
+    let disk_class = r.read_str_u16(256, "disk_class", Endian::Big)?.to_owned();
+    let tag_count = usize::from(r.read_u16_be()?);
+    if tag_count > contracts::ops::MAX_PROFILE_REQUIRED_TAGS {
+        return Err(Error::Corruption(
+            "MetaWal storage profile required_tags exceeds bound".into(),
+        ));
+    }
+    let mut required_tags = BTreeMap::new();
+    for _ in 0..tag_count {
+        let k = r.read_str_u16(256, "tag_key", Endian::Big)?.to_owned();
+        let v = r.read_str_u16(256, "tag_val", Endian::Big)?.to_owned();
+        required_tags.insert(k, v);
+    }
+    let strict_tier = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(Error::Corruption("invalid profile strict_tier flag".into())),
+    };
+    let tier_role = match r.read_u8()? {
+        0 => StorageTier::Hot,
+        1 => StorageTier::Hybrid,
+        2 => StorageTier::Cold,
+        _ => return Err(Error::Corruption("invalid profile tier_role tag".into())),
+    };
+    let protection = match r.read_u8()? {
+        0 => StorageProtectionPolicy::Adaptive,
+        1 => StorageProtectionPolicy::Replicated {
+            factor: r.read_u8()?,
+            write_quorum: r.read_u8()?,
+        },
+        2 => StorageProtectionPolicy::Erasure {
+            scheme: ErasureScheme::Rs {
+                data_shards: r.read_u8()?,
+                parity_shards: r.read_u8()?,
+            },
+            write_quorum: r.read_u8()?,
+        },
+        3 => StorageProtectionPolicy::Erasure {
+            scheme: ErasureScheme::Lrc {
+                data_shards: r.read_u8()?,
+                local_parities: r.read_u8()?,
+                global_parities: r.read_u8()?,
+            },
+            write_quorum: r.read_u8()?,
+        },
+        _ => return Err(Error::Corruption("invalid profile protection tag".into())),
+    };
+    let rf1_risk_ack = match r.read_u8()? {
+        0 => None,
+        1 => {
+            let acknowledged = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(Error::Corruption(
+                        "invalid profile rf1 acknowledged flag".into(),
+                    ));
+                }
+            };
+            let accepted_by = r.read_str_u16(256, "accepted_by", Endian::Big)?.to_owned();
+            let accepted_at_ms = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_u64_be()?),
+                _ => {
+                    return Err(Error::Corruption(
+                        "invalid profile rf1 timestamp flag".into(),
+                    ));
+                }
+            };
+            Some(ColdRf1RiskAcknowledgement {
+                acknowledged,
+                accepted_by,
+                accepted_at_ms,
+            })
+        }
+        _ => return Err(Error::Corruption("invalid profile rf1 flag".into())),
+    };
+    let min_distinct_nodes = match r.read_u8()? {
+        0 => None,
+        1 => Some(r.read_u8()?),
+        _ => {
+            return Err(Error::Corruption(
+                "invalid profile min_distinct_nodes flag".into(),
+            ));
+        }
+    };
+    let updated_at_ms = r.read_u64_be()?;
+    let profile = StorageProfile {
+        profile_id,
+        revision,
+        disk_class,
+        required_tags,
+        strict_tier,
+        tier_role,
+        protection,
+        rf1_risk_ack,
+        min_distinct_nodes,
+        updated_at_ms,
+    };
+    profile.validate()?;
+    Ok(profile)
 }
 
 impl StripeRecord {
@@ -411,6 +625,21 @@ pub(super) fn decode_wal_ops(
             OP_CHECKPOINT_BEGIN => WalOp::CheckpointBegin,
             OP_RESERVE_SLAB => WalOp::ReserveSlab(decode_slab_loc(&mut r, "primary_node")?),
             OP_ALLOCATION_FENCE => WalOp::AllocationFence(SlabId(r.read_u64_be()?)),
+            OP_BIND_SLAB_PROFILE => {
+                let slab_id = SlabId(r.read_u64_be()?);
+                let profile = decode_storage_profile(&mut r)?;
+                WalOp::BindSlabProfile(slab_id, Box::new(profile))
+            }
+            OP_PIN_PROFILE_EXTENT => {
+                let ptr = read_ptr(&mut r, "wal_profile_ptr")?;
+                let count = r.read_u64_be()?;
+                if count == 0 {
+                    return Err(Error::Corruption(
+                        "MetaWal profile pin count must be >= 1".into(),
+                    ));
+                }
+                WalOp::PinProfileExtent(ptr, count)
+            }
             _ => return Err(Error::Corruption("unknown MetaWal op tag".into())),
         };
         ops.push(op);

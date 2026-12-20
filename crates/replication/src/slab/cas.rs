@@ -45,7 +45,11 @@ pub(super) struct SlabUsage {
     pub(super) live_extents: AtomicU64,
     pub(super) draining: AtomicBool,
     pub(super) retired: AtomicBool,
+    pub(super) is_profile_bound: AtomicBool,
     pub(super) extents: HashMap<ContentId, ExtentPtr>,
+    /// Profile-isolated extents keyed by `(byte_offset, content_id)` so cross-profile writes
+    /// with identical content never share or collide on the global `entries` dedup table.
+    pub(super) profile_entries: HashMap<(u32, ContentId), (ExtentPtr, u64)>,
 }
 
 impl SlabUsage {
@@ -345,6 +349,145 @@ impl CasIndex {
         self.release_batch(std::slice::from_ref(ptr))
     }
 
+    /// Return `true` when `slab_id` is isolated under a bound `StorageProfile`.
+    pub fn is_profile_slab(&self, slab_id: SlabId) -> bool {
+        !slab_id.is_zero()
+            && self.slabs[slab_shard(slab_id)]
+                .read()
+                .get(&slab_id)
+                .is_some_and(|u| u.is_profile_bound.load(Ordering::Acquire))
+    }
+
+    /// Mark `slab_id` as isolated under a bound `StorageProfile`.
+    pub fn mark_slab_profile_bound(&self, slab_id: SlabId) {
+        if slab_id.is_zero() {
+            return;
+        }
+        let mut slabs = self.slabs[slab_shard(slab_id)].write();
+        let usage = slabs.entry(slab_id).or_default();
+        usage.is_profile_bound.store(true, Ordering::Release);
+    }
+
+    /// Commit a freshly written extent into a profile-isolated slab without touching the global
+    /// `ContentId` deduplication index.
+    pub fn insert_profile_live(&self, ptr: ExtentPtr, refs: u64) -> Result<ExtentPtr> {
+        let refs = refs.max(1);
+        ptr.validate()?;
+        if ptr.slab_id.is_zero() {
+            return Err(Error::InvalidArgument(
+                "profile-bound extent requires non-zero SlabId".into(),
+            ));
+        }
+        if ptr.delta_base.is_some() {
+            return Err(Error::InvalidArgument(
+                "profile-bound extent cannot depend on a delta base".into(),
+            ));
+        }
+        let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
+        let usage = slabs.entry(ptr.slab_id).or_default();
+        if usage.is_closed() {
+            return Err(Error::Conflict(
+                "target profile slab transitioned to Draining during concurrent write".into(),
+            ));
+        }
+        usage.is_profile_bound.store(true, Ordering::Release);
+        let key = (ptr.byte_offset, ptr.content_id);
+        match usage.profile_entries.get_mut(&key) {
+            Some((existing, rc)) => {
+                *rc = rc.saturating_add(refs);
+                usage.live_extents.fetch_add(refs, Ordering::AcqRel);
+                Ok(*existing)
+            }
+            None => {
+                usage.profile_entries.insert(key, (ptr, refs));
+                let bytes = u64::from(ptr.stored_len);
+                usage.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
+                usage.live_extents.fetch_add(refs, Ordering::AcqRel);
+                self.live_stored_bytes.fetch_add(bytes, Ordering::AcqRel);
+                Ok(ptr)
+            }
+        }
+    }
+
+    /// Pin an existing extent inside its exact profile-isolated slab by `count`.
+    pub fn pin_profile_extent(&self, ptr: &ExtentPtr, count: u64) -> Option<ExtentPtr> {
+        let count = count.max(1);
+        if ptr.slab_id.is_zero() {
+            return None;
+        }
+        let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
+        let usage = slabs.get_mut(&ptr.slab_id)?;
+        if usage.is_closed() || !usage.is_profile_bound.load(Ordering::Acquire) {
+            return None;
+        }
+        let (existing, rc) = usage
+            .profile_entries
+            .get_mut(&(ptr.byte_offset, ptr.content_id))?;
+        if existing.raw_len != ptr.raw_len {
+            return None;
+        }
+        *rc = rc.saturating_add(count);
+        usage.live_extents.fetch_add(count, Ordering::AcqRel);
+        Some(*existing)
+    }
+
+    /// Read-only lookup of a live extent inside its exact profile-isolated slab.
+    pub fn lookup_profile_live_ptr(&self, ptr: &ExtentPtr) -> Option<ExtentPtr> {
+        if ptr.slab_id.is_zero() {
+            return None;
+        }
+        let slabs = self.slabs[slab_shard(ptr.slab_id)].read();
+        let usage = slabs.get(&ptr.slab_id)?;
+        if usage.is_closed() || !usage.is_profile_bound.load(Ordering::Acquire) {
+            return None;
+        }
+        let (existing, rc) = usage
+            .profile_entries
+            .get(&(ptr.byte_offset, ptr.content_id))?;
+        (*rc > 0 && existing.raw_len == ptr.raw_len).then_some(*existing)
+    }
+
+    /// Release one reference to a profile-isolated extent on its exact `slab_id`.
+    /// Returns `true` if `ptr.slab_id` is profile-bound (even if already released).
+    pub(super) fn release_profile_extent(&self, ptr: &ExtentPtr) -> bool {
+        if ptr.slab_id.is_zero() {
+            return false;
+        }
+        let mut freed_bytes = 0u64;
+        let handled = {
+            let mut slabs = self.slabs[slab_shard(ptr.slab_id)].write();
+            let Some(usage) = slabs.get_mut(&ptr.slab_id) else {
+                return false;
+            };
+            if !usage.is_profile_bound.load(Ordering::Acquire) {
+                false
+            } else {
+                let key = (ptr.byte_offset, ptr.content_id);
+                let mut remove = false;
+                if let Some((existing, rc)) = usage.profile_entries.get_mut(&key)
+                    && existing.raw_len == ptr.raw_len
+                {
+                    let prev = *rc;
+                    *rc = prev.saturating_sub(1);
+                    sub_sat(&usage.live_extents, 1);
+                    if prev <= 1 {
+                        freed_bytes = u64::from(existing.stored_len);
+                        sub_sat(&usage.live_stored_bytes, freed_bytes);
+                        remove = true;
+                    }
+                }
+                if remove {
+                    usage.profile_entries.remove(&key);
+                }
+                true
+            }
+        };
+        if freed_bytes > 0 {
+            sub_sat(&self.live_stored_bytes, freed_bytes);
+        }
+        handled
+    }
+
     /// Release a batch of logical references, grouping per-slab usage updates to minimize lock acquisitions.
     pub fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
         for ptr in ptrs {
@@ -353,6 +496,9 @@ impl CasIndex {
         let mut queue: VecDeque<(ContentId, Option<u32>)> = VecDeque::with_capacity(ptrs.len());
         for ptr in ptrs {
             if ptr.codec != Codec::Zero && ptr.raw_len != 0 && ptr.content_id != ContentId::ZERO {
+                if self.release_profile_extent(ptr) {
+                    continue;
+                }
                 queue.push_back((ptr.content_id, Some(ptr.raw_len)));
             }
         }
@@ -532,6 +678,7 @@ impl CasIndex {
         if rem_live > 0 {
             sub_sat(&self.live_stored_bytes, rem_live);
         }
+        usage.profile_entries.clear();
         for (cid, _) in usage.extents.drain() {
             let mut shard = self.entries[entry_shard(cid)].write();
             if shard.get(&cid).is_some_and(|e| e.ptr.slab_id == slab_id) {
@@ -565,6 +712,11 @@ impl CasIndex {
                 scanned += 1;
                 if usage.total_stored_bytes > 0 && usage.live_ratio_pct() < 50 {
                     let live = usage.live_stored_bytes.load(Ordering::Acquire);
+                    // Non-empty profile-bound slabs are isolated from shared compaction packing;
+                    // only fully unreferenced (0 live) profile slabs enter retirement here.
+                    if usage.is_profile_bound.load(Ordering::Acquire) && live > 0 {
+                        continue;
+                    }
                     eligible.push((live, slab_id));
                 }
             }

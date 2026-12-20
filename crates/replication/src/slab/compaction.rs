@@ -79,10 +79,14 @@ impl SlabFabric {
 
     fn compact_single_slab(&self, old_slab_id: SlabId, report: &mut CompactReport) -> Result<()> {
         // Profile-bound slabs must never be repacked into the default shared compaction packer
-        // (that would bypass disk_class, tier_role, or durability policy).
+        // (that would bypass disk_class, tier_role, or durability policy). Unreferenced (0 live)
+        // profile slabs fall through to durable retirement and shard deletion below.
         if let Some(bound_profile) = self.slab_storage_profile(old_slab_id) {
-            let _ = self.plan_for_storage_profile(old_slab_id, &bound_profile)?;
-            return Ok(());
+            let live_bytes = self.cas.slab_usage(old_slab_id).map_or(0, |(_, live)| live);
+            if live_bytes > 0 {
+                let _ = self.plan_for_storage_profile(old_slab_id, &bound_profile)?;
+                return Ok(());
+            }
         }
         // Never drain an active packer slab: its stripes are write-pinned only as they are
         // packed. Once rotated/sealed away a slab is never reactivated, and every stripe packed
@@ -285,6 +289,7 @@ impl SlabFabric {
             self.prune_retired_slab(old_slab_id);
         }
         self.slab_plans.lock().remove(&old_slab_id);
+        self.slab_profiles.lock().remove(&old_slab_id);
         drop(slab_pins);
         self.reclaim_abandoned_slabs();
         report.relocated_extents += relocations.len();

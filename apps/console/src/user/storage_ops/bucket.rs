@@ -4,7 +4,6 @@ use crate::{
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserOpsService},
 };
-use auth::user::storage::Storage;
 use contracts::authz::Arn;
 use contracts::{ops::IlmAction, validation::validate_bucket_name};
 use model::Error;
@@ -60,18 +59,18 @@ impl UserOpsService {
         .await?;
         let buckets = Arc::clone(&self.bucket_storage);
         let b_name = bucket.to_owned();
-        let (spaces, _) = tokio::task::spawn_blocking(move || {
-            let exists = buckets
-                .shares()?
-                .into_iter()
-                .any(|s| s.id == b_name || s.name == b_name);
-            if !exists {
-                return Err(Error::NotFound);
-            }
-            buckets.collect_usage(Some(&[b_name]), 2048)
+        let (spaces, live_instance) = tokio::task::spawn_blocking(move || {
+            let live_instance = match buckets.catalog().bucket_lifecycle(&b_name)? {
+                contracts::containers::BucketLifecycle::Active(c) => c.bucket_instance(),
+                _ => return Err(Error::NotFound),
+            };
+            let (spaces, _) = buckets.collect_usage(Some(&[b_name]), 2048)?;
+            Ok::<_, Error>((spaces, live_instance))
         })
         .await
         .map_err(|_| Error::ResourceExhausted("bucket summary failed".into()))??;
+        let live_incarnation = live_instance.id();
+        let live_owner_generation = live_instance.owner_generation;
 
         let full_read = self
             .authorize_authz(
@@ -113,7 +112,10 @@ impl UserOpsService {
                 .as_ref()
                 .and_then(|c| c.list_bucket_profile_bindings().ok())
                 .unwrap_or_default();
-            let matched_binding = bindings.iter().find(|b| b.bucket_name == bucket_owned);
+            let matched_binding = bindings.iter().find(|b| {
+                b.bucket_incarnation == live_incarnation
+                    && b.owner_generation == live_owner_generation
+            });
             let bound_profile = matched_binding
                 .and_then(|b| profiles.iter().find(|p| p.profile_id == b.profile_id));
             let bucket_rf1_warning = bound_profile.and_then(|p| {

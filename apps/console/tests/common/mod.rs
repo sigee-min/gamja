@@ -763,6 +763,7 @@ pub struct TlsClusterHarness {
     pub ctrl_srv: ServerHandle,
     pub origin: String,
     pub objects: Arc<MemObjects>,
+    pub catalog: Arc<MemCatalog>,
     pub tables: Arc<MemTable>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
     /// Controller transactional outbox served on `/v1/ctrl/events/outbox` (Console SSE source).
@@ -839,7 +840,9 @@ impl TlsClusterHarness {
             .with_platform_ensure(tables.clone());
         let ag_svcs = MultiplexServices::default()
             .with_objects(objs)
-            .with_catalog(CatalogServices::new(catalog))
+            .with_catalog(CatalogServices::new(
+                Arc::clone(&catalog) as Arc<dyn contracts::containers::Directory>
+            ))
             .with_files(FilesServices::single(files.clone()))
             .with_agent_admin(Arc::new(StaticAgentTelemetry::new(
                 "agent-1",
@@ -954,6 +957,35 @@ impl TlsClusterHarness {
                     "/v1/ctrl/hooks/dlq/replay" => { let id = js::<Value>(&req.body)["entry_id"].as_str().unwrap_or("").to_owned(); let mut g = dlq.lock().unwrap(); g.iter().position(|e| e.entry_id == id).map_or_else(nf, |i| { let e = g.remove(i); ok(&json!({"delivery_id":format!("deliv-{}", e.entry_id),"hook_id":e.hook_id,"event_id":e.event.id,"event_type":e.event.event_type,"status":"delivered","attempt":e.attempts+1,"http_status":200,"error":null,"updated_at_ms":1700000005000u64})) }) }
                     "/v1/ctrl/ops/quotas/list" => Chr::json(200, br#"[{"tenant_id":"bucket-a","soft_bytes":1000000,"hard_bytes":2000000,"max_iops":1000,"max_bandwidth_bps":10000000,"warn_at_pct":80}]"#.to_vec()),
                     "/v1/ctrl/ops/ilm/list" => Chr::json(200, br#"[{"policy_id":"ilm-a","dataset":"bucket-a","rules":[{"id":"expire-logs","prefix":"logs/","action":{"action":"expire","after_days":30},"enabled":true}],"updated_at_ms":1700000000000}]"#.to_vec()),
+                    "/v1/ctrl/ops/storage-profiles/list" => ok(&vec![contracts::ops::StorageProfile {
+                        profile_id: "cold-rf1".into(),
+                        revision: 1,
+                        disk_class: "hdd-cold".into(),
+                        required_tags: Default::default(),
+                        strict_tier: true,
+                        tier_role: contracts::ops::StorageTier::Cold,
+                        protection: contracts::ops::StorageProtectionPolicy::Replicated {
+                            factor: 1,
+                            write_quorum: 1,
+                        },
+                        rf1_risk_ack: Some(contracts::ops::ColdRf1RiskAcknowledgement {
+                            acknowledged: true,
+                            accepted_by: "ops@gamja".into(),
+                            accepted_at_ms: Some(1),
+                        }),
+                        min_distinct_nodes: None,
+                        updated_at_ms: 0,
+                    }]),
+                    "/v1/ctrl/ops/storage-profiles/bindings/list" => ok(&vec![contracts::ops::BucketProfileBinding {
+                        bucket_name: "bucket-a".into(),
+                        bucket_incarnation: "11:1".into(),
+                        dataset_id: 11,
+                        owner_generation: 0,
+                        profile_id: "cold-rf1".into(),
+                        profile_revision: 1,
+                        binding_revision: 1,
+                        updated_at_ms: 0,
+                    }]),
                     "/v1/ctrl/ops/auth/get" => ok(&auth_cfg.lock().unwrap().masked()),
                     "/v1/ctrl/ops/auth/runtime" => {
                         if req.peer_principal().map(|p| p.role) != Some(PeerRole::Console) {
@@ -1031,6 +1063,7 @@ impl TlsClusterHarness {
             ctrl_srv,
             origin,
             objects,
+            catalog,
             tables,
             dlq,
             outbox,

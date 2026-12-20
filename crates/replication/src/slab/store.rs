@@ -221,6 +221,10 @@ impl SlabFabric {
             Arc::clone(&shared_config),
         );
         let packer = StripePacker::with_shared_seq(replica_prefix, Arc::clone(&next_local_seq));
+        let replayed_slab_profiles = wal
+            .as_ref()
+            .map(MetaWal::slab_profiles_snapshot)
+            .unwrap_or_default();
         let fabric = Self {
             config: shared_config,
             admission: RwLock::new(PlacementAdmission {
@@ -237,7 +241,7 @@ impl SlabFabric {
             packer: Mutex::new(packer),
             compaction_packer: Mutex::new(None),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
-            slab_profiles: Mutex::new(HashMap::new()),
+            slab_profiles: Mutex::new(replayed_slab_profiles),
             retired_slabs: RwLock::new(reconciled.retired_slabs),
             abandoned_slabs: Mutex::new(reconciled.abandoned_slabs),
             pending_deletes,
