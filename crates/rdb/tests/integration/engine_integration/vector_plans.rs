@@ -1419,6 +1419,7 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             "CREATE INDEX idx_vp_tag ON vp (tag)",
             "INSERT INTO vp VALUES ('[-0.0]', 'neg')",
             "CREATE TABLE vf (id INT PRIMARY KEY, f FLOAT)",
+            "CREATE INDEX idx_vf_f ON vf (f)",
             "INSERT INTO vf VALUES (1, -0.0)",
         ],
     )
@@ -1479,8 +1480,35 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             "{mode}"
         );
         assert!(!cdir.path().join("verify.txt").exists(), "{mode}");
+        if mode == "idx" {
+            let stg = open_store(&cdir.path().join("dst.img.staging"), 0, false);
+            let n = stg
+                .snapshot()
+                .unwrap()
+                .scan_prefix(b"\x83rdb/i", None, 16)
+                .unwrap()
+                .entries
+                .len();
+            assert_eq!(n, 1, "expected partial flushed index writes (1 of 2)");
+        }
+        if mode == "ver" {
+            assert!(
+                verify_store(
+                    &cdir.path().join("dst.img.staging"),
+                    &c_cat,
+                    c_slab.as_ref(),
+                    1024
+                )
+                .unwrap()
+                .is_clean_target()
+            );
+        }
         if mode == "enospc" {
             assert!(!cdir.path().join("verify.txt.staging").exists());
+        }
+        if mode != "link" {
+            let _ = fs::remove_file(cdir.path().join("dst.img.staging"));
+            let _ = fs::remove_file(cdir.path().join("verify.txt.staging"));
             let r_inv = inventory_image(
                 &cdir.path().join("src.img"),
                 &c_cat,
@@ -1959,7 +1987,9 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     );
     let s = RdbSessionContext::default();
     let big = "b".repeat(5000);
+    let big_u = "u".repeat(5000);
     let cid = ContentId::from_bytes(big.as_bytes());
+    let cid_u = ContentId::from_bytes(big_u.as_bytes());
     eng.execute_statement(
         &s,
         "CREATE TABLE bt (v vector(1) PRIMARY KEY, payload TEXT)",
@@ -1975,7 +2005,7 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         .unwrap();
     eng.execute_statement(
         &s,
-        &format!("INSERT INTO bt VALUES ('[-0.0]', '{big}')"),
+        &format!("INSERT INTO bt VALUES ('[-0.0]', '{big}'), ('[1.0]', '{big_u}')"),
         &[],
     )
     .await
@@ -2008,7 +2038,28 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     .unwrap();
 
     let ref_before = fabric.cas_index().refcount_of(cid).unwrap_or(0);
-    assert!(ref_before >= 1);
+    let ref_u_before = fabric.cas_index().refcount_of(cid_u).unwrap_or(0);
+    assert!(ref_before >= 1 && ref_u_before >= 1);
+    let acq_pfx = contracts::slab::acquisition::PREFIX;
+    let owner_pfx = b"\x80repl/slab/owner/v1/";
+    let src_owner_k = [owner_pfx.as_slice(), &[0x11u8; 32]].concat();
+    let dst_owner_k = [owner_pfx.as_slice(), &[0x22u8; 32]].concat();
+    s0_store
+        .commit_kv_ops(
+            &[volume::KvOp::Put(&src_owner_k, b"src")],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
+    let src_acq_keys: Vec<Vec<u8>> = s0_store
+        .snapshot()
+        .unwrap()
+        .scan_prefix(acq_pfx, None, 128)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert!(!src_acq_keys.is_empty());
     let db = eng
         .catalog()
         .list_databases(&s.cluster)
@@ -2103,6 +2154,12 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     let dst_dur = dst_owner.runtime().clone() as Arc<dyn KvDurabilityPort>;
     cfg.dest_path = dst_retry_path.clone();
     let dst_store = dst_owner.raw_store_with_cap(cap);
+    dst_store
+        .commit_kv_ops(
+            &[volume::KvOp::Put(&dst_owner_k, b"dst")],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+        .unwrap();
     let res = {
         let cat_pin = cat_pin.clone();
         let src_slab = Arc::clone(&slab);
@@ -2125,9 +2182,17 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     };
     assert!(res.rows_rewritten >= 1);
     let ref_after = fabric.cas_index().refcount_of(cid).unwrap_or(0);
+    let ref_u_after = fabric.cas_index().refcount_of(cid_u).unwrap_or(0);
+    assert!(ref_after > ref_before && ref_u_after > ref_u_before);
     assert!(
-        ref_after > ref_before,
-        "expected new pins: {ref_before} -> {ref_after}"
+        src_acq_keys
+            .iter()
+            .all(|k| dst_store.get(k).unwrap().is_none())
+    );
+    assert!(dst_store.get(&src_owner_k).unwrap().is_none());
+    assert_eq!(
+        dst_store.get(&dst_owner_k).unwrap().as_deref(),
+        Some(b"dst".as_slice())
     );
     let neg_k = encode_target_order_key(&[RdbValue::Vector(vec![-0.0])]);
     assert!(
@@ -2135,6 +2200,54 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
             .get(&table_row_key(db, bt_oid, &neg_k))
             .unwrap()
             .is_some()
+    );
+    // Delete both moved and unmoved source rows and drain release intents; destination pins survive.
+    let s0_backup = dir.path().join("s0_backup.img");
+    std::fs::copy(&s0_path, &s0_backup).unwrap();
+    {
+        let s0_re = Owner::open_for_serving_with_fabric(
+            std::slice::from_ref(&s0_path),
+            Limits::default(),
+            Some(Arc::clone(&fabric)),
+        )
+        .unwrap();
+        let _s0_re_pump = Pump::start(Arc::clone(s0_re.runtime()));
+        let s0_re_store = s0_re.raw_store_with_cap(cap);
+        let s0_re_dur = s0_re.runtime().clone() as Arc<dyn KvDurabilityPort>;
+        let s0_tbl = Arc::new(TableEngine::new(
+            Arc::clone(&s0_re_store),
+            Arc::clone(&slab),
+        ));
+        let s0_plat = PlatformTableClient::new(
+            Arc::clone(&s0_tbl) as Arc<dyn TablePort>,
+            Arc::clone(&s0_tbl) as Arc<dyn PlatformTableEnsurePort>,
+        );
+        let s0_eng = RdbEngine::open(
+            Arc::new(DurRouter(Arc::clone(&s0_re_store), s0_re_dur)),
+            Arc::clone(&slab),
+            s0_plat,
+            None,
+            RdbConfig::default(),
+        );
+        s0_eng
+            .execute_statement(&s, "DROP DATABASE b_toast", &[])
+            .await
+            .unwrap();
+        s0_eng
+            .execute_statement(&s, "DROP TABLE bt", &[])
+            .await
+            .unwrap();
+        let _ = volume::drain_slab_release_intents(&s0_re_store, slab.as_ref()).unwrap();
+    }
+    let ref_post = fabric.cas_index().refcount_of(cid).unwrap_or(0);
+    let ref_u_post = fabric.cas_index().refcount_of(cid_u).unwrap_or(0);
+    assert!(
+        ref_post >= 1 && ref_post < ref_after,
+        "{ref_after} -> {ref_post}"
+    );
+    assert!(
+        ref_u_post >= 1 && ref_u_post < ref_u_after,
+        "{ref_u_after} -> {ref_u_post}"
     );
 
     // Record an acknowledged write and persist catalog before destroying all original services.
@@ -2176,7 +2289,7 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         dst_dur, dst_store, _dst_pump, dst_owner, src1, slab, fabric, slab_host,
     ));
     std::fs::copy(&s_slab_path, &r_slab).unwrap();
-    std::fs::copy(&s0_path, &r_s0).unwrap();
+    std::fs::copy(&s0_backup, &r_s0).unwrap();
     std::fs::copy(&dst_retry_path, &r_dst).unwrap();
     std::fs::copy(&src_cat_file, &r_src_cat_file).unwrap();
     for orig in [&s_slab_path, &s0_path, &s1_path, &dst_path, &dst_retry_path] {
@@ -2221,14 +2334,18 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     );
     let got = row_values(
         d_eng
-            .execute_statement(&s, "SELECT payload FROM bt", &[])
+            .execute_statement(&s, "SELECT payload FROM bt ORDER BY v", &[])
             .await
             .unwrap(),
     );
-    assert_eq!(got, vec![vec![t(&big)]]);
+    assert_eq!(got, vec![vec![t(&big)], vec![t(&big_u)]]);
     let got_b = row_values(
         d_eng
-            .execute_statement(&b_s, "SELECT payload FROM bt", &[])
+            .execute_statement(
+                &b_s,
+                "SELECT payload FROM bt WHERE v = '[-0.0]'::vector",
+                &[],
+            )
             .await
             .unwrap(),
     );

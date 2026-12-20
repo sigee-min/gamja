@@ -291,6 +291,8 @@ fn is_pool_host_key(key: &[u8]) -> bool {
         || key.starts_with(b"\x80pool/blob/v1/")
         || key.starts_with(b"\x80pool/retire/release/v1/")
         || key.starts_with(b"\x80volume/")
+        || key.starts_with(ACQUISITION_PREFIX)
+        || key.starts_with(SLAB_OWNER_PREFIX)
 }
 
 fn is_known_passthrough(key: &[u8]) -> bool {
@@ -298,8 +300,6 @@ fn is_known_passthrough(key: &[u8]) -> bool {
         || key.starts_with(RDB_TS_PREFIX)
         || key.starts_with(RDB_OUTBOX_PREFIX)
         || key == RDB_COMMIT_SEQ_KEY
-        || key.starts_with(ACQUISITION_PREFIX)
-        || key.starts_with(SLAB_OWNER_PREFIX)
         || key.starts_with(TABLE_RELEASE_PREFIX)
         || (bkeys::is_internal_branch_key(key)
             && !key.starts_with(bkeys::OVERLAY)
@@ -463,7 +463,8 @@ fn classify_entry(
         return Ok(());
     }
     if is_pool_host_key(&k) {
-        // Host Pool metadata belongs to each individual Pool image (never overwrite destination's).
+        // Host Pool metadata and per-store slab ledger state belong to each individual image
+        // (never copy foreign acquisition receipts or overwrite destination slab-owner metadata).
         return Ok(());
     }
     Err(MaintenanceError::new(

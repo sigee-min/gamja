@@ -87,7 +87,7 @@ impl RebuildConfig {
         }
     }
 
-    fn trigger_crash(&self, point: CrashPoint) -> Result<(), MaintenanceError> {
+    pub(super) fn trigger_crash(&self, point: CrashPoint) -> Result<(), MaintenanceError> {
         if self.crash_at == Some(point) {
             if let Some(hook) = &self.on_crash {
                 hook(point);
@@ -242,7 +242,7 @@ impl<'a> PendingBatch<'a> {
             let port = durability.acquisitions().ok_or_else(|| {
                 MaintenanceError::new(
                     ExitCode::ToastError,
-                    "moved row has BOUND TOAST requiring shard acquisition ledger",
+                    "row has BOUND TOAST requiring shard acquisition ledger",
                 )
             })?;
             let (_, live_epoch) = port.authority().map_err(|e| {
@@ -456,26 +456,18 @@ pub fn rebuild_store(
     };
     drop(staging_store);
 
-    config.trigger_crash(CrashPoint::DuringVerification)?;
-
     let reopened = open_store_readonly(&staging_path)?;
-    let dest_id = config.dest_path.display().to_string();
-    let mut verify_report = match verify_candidate_store(
-        &plan,
-        &src_snap,
-        &dest_id,
-        &reopened,
-        catalog_pin,
-        slab,
-        config.max_mappings_per_scope,
-    ) {
-        Ok(r) => r,
-        Err(err) => {
-            drop(reopened);
-            let _ = fs::remove_file(&staging_path);
-            return Err(err);
-        }
-    };
+    let mut verify_report =
+        match verify_candidate_store(&plan, &src_snap, config, &reopened, catalog_pin, slab) {
+            Ok(r) => r,
+            Err(err) => {
+                drop(reopened);
+                if err.code != ExitCode::InjectedCrash {
+                    let _ = fs::remove_file(&staging_path);
+                }
+                return Err(err);
+            }
+        };
     drop(reopened);
 
     // Persist verified staging evidence separately BEFORE publication (`status=staging_verified`,
@@ -592,17 +584,13 @@ pub fn rebuild_to_port(
         },
         &mut scratch,
     )?;
-    config.trigger_crash(CrashPoint::DuringVerification)?;
-
-    let dest_id = config.dest_path.display().to_string();
     let mut verify_report = verify_candidate_store(
         &plan,
         &src_snap,
-        &dest_id,
+        config,
         &dest_store,
         catalog_pin,
         dest_slab,
-        config.max_mappings_per_scope,
     )?;
     config.trigger_crash(CrashPoint::DuringPublication)?;
     verify_report.publication_status = PublicationStatus::Published;
@@ -664,18 +652,19 @@ fn build_staged_store(
     }
     batch.flush(&staging_store, durability.as_ref())?;
 
-    // Identify scoped owners that contain moved BOUND TOAST rows so each owner's live/tombstone
-    // Op::Put is committed atomically in the exact same `commit_references` batch as its pins.
+    // Identify scoped owners that contain BOUND TOAST rows (moved and unmoved) so each
+    // owner's live/tombstone Op::Put is committed atomically in the exact same
+    // `commit_references` batch as its destination pins (source ledgers are never copied).
     let mut available_owners: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let mut bound_rebind_owners: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut bound_owners: BTreeSet<Vec<u8>> = BTreeSet::new();
     for r in &plan.rows {
         let new_uk = table_row_key(r.root_db_id, r.table_oid, &r.target_pk);
         let owner_key = scoped_toast_owner_key(&r.scope, &new_uk)?;
         if matches!(r.scope, ScopeKind::Main | ScopeKind::Branch(_)) {
             available_owners.insert(owner_key.clone());
         }
-        if r.is_bound_toast && r.target_pk != r.old_pk {
-            bound_rebind_owners.insert(owner_key);
+        if r.is_bound_toast {
+            bound_owners.insert(owner_key);
         }
     }
     for m in &plan.row_markers {
@@ -684,17 +673,17 @@ fn build_staged_store(
             available_owners.insert(scoped_toast_owner_key(&m.scope, &new_uk)?);
         }
     }
-    if !bound_rebind_owners.is_empty() && durability.acquisitions().is_none() {
+    if !bound_owners.is_empty() && durability.acquisitions().is_none() {
         return Err(MaintenanceError::new(
             ExitCode::ToastError,
-            "moved row has BOUND TOAST requiring shard acquisition ledger",
+            "row has BOUND TOAST requiring shard acquisition ledger",
         ));
     }
-    for owner in &bound_rebind_owners {
+    for owner in &bound_owners {
         if !available_owners.contains(owner) {
             return Err(MaintenanceError::new(
                 ExitCode::ToastError,
-                "moved history row with BOUND TOAST has no live scoped owner key in rebuild batch",
+                "history row with BOUND TOAST has no live scoped owner key in rebuild batch",
             ));
         }
     }
@@ -706,7 +695,7 @@ fn build_staged_store(
     for r in &plan.rows {
         let new_uk = table_row_key(r.root_db_id, r.table_oid, &r.target_pk);
         let owner_key = scoped_toast_owner_key(&r.scope, &new_uk)?;
-        if bound_rebind_owners.contains(&owner_key) {
+        if bound_owners.contains(&owner_key) {
             owner_row_groups.entry(owner_key).or_default().push(r);
         } else {
             plain_rows.push(r);
@@ -715,7 +704,7 @@ fn build_staged_store(
     for m in &plan.row_markers {
         let new_uk = table_row_key(m.root_db_id, m.table_oid, &m.target_pk);
         let owner_key = scoped_toast_owner_key(&m.scope, &new_uk)?;
-        if bound_rebind_owners.contains(&owner_key) {
+        if bound_owners.contains(&owner_key) {
             owner_marker_groups.entry(owner_key).or_default().push(m);
         } else {
             plain_markers.push(m);
@@ -748,9 +737,9 @@ fn build_staged_store(
     }
     batch.flush(&staging_store, durability.as_ref())?;
 
-    // 3. Write each moved BOUND TOAST owner group in one atomic `commit_references` batch,
-    //    holding every `Pending` guard alive until `commit_references` succeeds.
-    for owner_key in &bound_rebind_owners {
+    // 3. Write each BOUND TOAST owner group (moved and unmoved) in one atomic
+    //    `commit_references` batch, holding every `Pending` guard alive until it succeeds.
+    for owner_key in &bound_owners {
         let group_rows = owner_row_groups
             .get(owner_key)
             .map(Vec::as_slice)
@@ -772,7 +761,7 @@ fn build_staged_store(
             let old_uk = table_row_key(r.root_db_id, r.table_oid, &r.old_pk);
             let new_uk = table_row_key(r.root_db_id, r.table_oid, &r.target_pk);
             row_key_map.insert(old_uk, new_uk.clone());
-            let payload = if r.is_bound_toast && r.target_pk != r.old_pk {
+            let payload = if r.is_bound_toast {
                 if batch.publish.len() >= MAX_BOUND_PUBLISH_PER_BATCH {
                     return Err(MaintenanceError::new(
                         ExitCode::ToastError,
@@ -806,10 +795,9 @@ fn build_staged_store(
         batch.flush(&staging_store, durability.as_ref())?;
     }
 
-    config.trigger_crash(CrashPoint::DuringIndexBuild)?;
-
     // 4. Write rebuilt B-tree secondary indexes across all 4 scopes.
-    for entry in &plan.index_entries {
+    let crash_after_indexes = (plan.index_entries.len() / 2).max(1);
+    for (idx, entry) in plan.index_entries.iter().enumerate() {
         idx_key_map.insert(entry.old_key.clone(), entry.target_key.clone());
         let (full_k, full_v) = match entry.kind {
             IndexEntryKind::Live => {
@@ -822,6 +810,14 @@ fn build_staged_store(
         };
         batch.push_kv(full_k, full_v);
         batch.flush_if_full(&staging_store, durability.as_ref())?;
+        if idx + 1 == crash_after_indexes && config.crash_at == Some(CrashPoint::DuringIndexBuild) {
+            batch.flush(&staging_store, durability.as_ref())?;
+            config.trigger_crash(CrashPoint::DuringIndexBuild)?;
+        }
+    }
+    if config.crash_at == Some(CrashPoint::DuringIndexBuild) {
+        batch.flush(&staging_store, durability.as_ref())?;
+        config.trigger_crash(CrashPoint::DuringIndexBuild)?;
     }
 
     // 5. Rebuild HIST_GEN change-index keys with remapped user keys.

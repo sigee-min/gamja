@@ -17,7 +17,9 @@ use super::{
         InspectionPlan, PlannedRow, ScopeKind, hash_values_bit_exact, inspect_snapshot_with_mode,
         parse_branch_id, scoped_toast_owner_key,
     },
-    open_store_readonly, seal_report, write_exclusive_durable,
+    open_store_readonly,
+    rebuild::{CrashPoint, RebuildConfig},
+    seal_report, write_exclusive_durable,
 };
 use crate::{
     catalog::IndexMethod,
@@ -266,24 +268,24 @@ fn verify_vector_indexes(
 pub(super) fn verify_candidate_store(
     src_plan: &InspectionPlan,
     src_snap: &Snapshot,
-    dest_id: &str,
+    config: &RebuildConfig,
     dest_store: &Store,
     catalog_pin: &CatalogPin,
     slab: &dyn SlabPort,
-    max_mappings_per_scope: usize,
 ) -> Result<VerifyReport, MaintenanceError> {
     let started = std::time::Instant::now();
+    let dest_id = config.dest_path.display().to_string();
     let dst_snap = dest_store.snapshot().map_err(|e| {
         MaintenanceError::new(ExitCode::VerificationFailed, format!("dest snapshot: {e}"))
     })?;
     let dst_plan = inspect_snapshot_with_mode(
-        dest_id,
+        &dest_id,
         dest_store.id(),
         &dst_snap,
         catalog_pin,
         slab,
         InspectionMode::CertifiedTarget,
-        max_mappings_per_scope,
+        config.max_mappings_per_scope,
     )?;
     if dst_plan.pending_row_rewrites != 0
         || dst_plan.pending_index_rewrites != 0
@@ -333,6 +335,8 @@ pub(super) fn verify_candidate_store(
         ));
     }
 
+    config.trigger_crash(CrashPoint::DuringVerification)?;
+
     verify_bound_toast_receipts(&dst_snap, &dst_plan, slab)?;
     let vector_indexes_verified = verify_vector_indexes(
         &dst_snap,
@@ -360,7 +364,7 @@ pub(super) fn verify_candidate_store(
 
     Ok(VerifyReport {
         source_pin: src_plan.pin.clone(),
-        dest_id: dest_id.to_owned(),
+        dest_id,
         dest_store_id_hex: hex_bytes(&dest_store.id()),
         dest_generation: dst_snap.generation(),
         dest_fingerprint,
