@@ -3,7 +3,10 @@
 use super::{
     accum::{eval_agg_expr, expr_has_agg},
     keys::KeyIndex,
-    order::{GroupExpr, OrderByScope, OrderKeys, bind_group_expr, grouping_error, resolve_ordinal},
+    order::{
+        GroupExpr, OrderByScope, OrderInput, OrderKeys, bind_group_expr, grouping_error,
+        resolve_ordinal,
+    },
 };
 use crate::{
     exec::{
@@ -20,14 +23,14 @@ use crate::{
 use contracts::rdb::{RdbColumnMeta, RdbError, RdbResult, RdbValue};
 use std::borrow::Cow;
 
-pub(in crate::exec::query) fn eval_select_rows(
+pub(in crate::exec::query) fn eval_select_rows<'a>(
     stmt: &SelectStmt,
-    rel: &MaterializedRelation,
+    rel: &'a MaterializedRelation,
     has_aggs: bool,
     eval_order_by: bool,
     session: &StatementSession<'_>,
     ctx: &mut EvalContext<'_>,
-) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
+) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys<'a>)> {
     let (params, region) = (ctx.params, ctx.region);
     let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
     let group_keys: Vec<GroupExpr<'_>> = if has_aggs {
@@ -88,7 +91,7 @@ pub(in crate::exec::query) fn eval_select_rows(
                 projection.columns = cols;
             }
             if let Some(scope) = &order_scope {
-                scope.eval_keys(&projected, row, None, session, &mut order_keys)?;
+                scope.eval_keys(&projected, OrderInput::Row(row), session, &mut order_keys)?;
             }
             out_rows.push(projected);
         }
@@ -132,7 +135,8 @@ pub(in crate::exec::query) fn eval_select_rows(
         })
         .transpose()?;
 
-    let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
+    type GroupEntry<'r> = (Vec<Cow<'r, RdbValue>>, Vec<&'r Vec<RdbValue>>);
+    let mut groups: Vec<GroupEntry<'_>> = Vec::new();
     if group_keys.is_empty() {
         for _ in &rel.rows {
             session.check_timeout()?;
@@ -160,12 +164,15 @@ pub(in crate::exec::query) fn eval_select_rows(
                     .0
                     .iter()
                     .zip(key.iter())
-                    .all(|(a, b)| sql_key_eq(a, b.as_ref()))
+                    .all(|(a, b)| sql_key_eq(a.as_ref(), b.as_ref()))
             }) {
                 Ok(idx) => groups[idx].1.push(row),
                 Err(slot) => {
                     index.insert(slot, hash, groups.len());
-                    groups.push((key.drain(..).map(Cow::into_owned).collect(), vec![row]));
+                    groups.push((
+                        std::mem::replace(&mut key, Vec::with_capacity(group_keys.len())),
+                        vec![row],
+                    ));
                 }
             }
         }
@@ -173,21 +180,21 @@ pub(in crate::exec::query) fn eval_select_rows(
     if let OrderKeys::Eval { values, .. } = &mut order_keys {
         values.reserve(groups.len().saturating_mul(stmt.order_by.len()));
     }
-    for (group_key, group_rows) in &groups {
+    for (mut group_key, group_rows) in groups {
         session.check_timeout()?;
         let eval_agg = |e, bound: &[(&Expr, usize)], ctx: &mut EvalContext<'_>| {
             let lookup_bound = |sub: &Expr| {
                 bound
                     .iter()
                     .find(|(b, _)| std::ptr::eq(*b, sub))
-                    .map(|(_, idx)| group_key[*idx].clone())
+                    .map(|(_, idx)| group_key[*idx].as_ref().clone())
             };
             let resolve: Option<&BoundExprFn<'_>> = (!bound.is_empty()).then_some(&lookup_bound);
             eval_agg_expr(
                 e,
                 &EvalRow::empty(),
                 &rel.columns,
-                group_rows,
+                &group_rows,
                 resolve,
                 session,
                 ctx,
@@ -201,7 +208,7 @@ pub(in crate::exec::query) fn eval_select_rows(
         let mut projected = Vec::with_capacity(bound_proj.len());
         for item in &bound_proj {
             projected.push(match item {
-                BoundProj::GroupKey(key_idx) => group_key[*key_idx].clone(),
+                BoundProj::GroupKey(key_idx) => group_key[*key_idx].as_ref().clone(),
                 BoundProj::Expr { expr, group_keys } => eval_agg(expr, group_keys, ctx)?,
             });
         }
@@ -209,13 +216,12 @@ pub(in crate::exec::query) fn eval_select_rows(
             projection.columns = cols;
         }
         if let Some(scope) = &order_scope {
-            scope.eval_keys(
-                &projected,
-                group_key,
-                Some((&rel.columns, group_rows)),
-                session,
-                &mut order_keys,
-            )?;
+            let input = OrderInput::Group {
+                keys: &mut group_key,
+                cols: &rel.columns,
+                rows: &group_rows,
+            };
+            scope.eval_keys(&projected, input, session, &mut order_keys)?;
         }
         out_rows.push(projected);
     }
