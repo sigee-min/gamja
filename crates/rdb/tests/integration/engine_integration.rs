@@ -710,7 +710,7 @@ mod query_and_agg {
             h.exec(&s, "SELECT ('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid)::uuid::text, NULL::uuid, CAST(NULL AS UUID)").await.rows[0].values,
             vec![t("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Null, Null]
         );
-        // Integer and text casts return 22003 on overflow while malformed text stays 22P02.
+        // Integer, text, and numeric casts return 22003 on overflow; malformed/fractional stay 22P02.
         for (src, val, target, want) in [
             ("bigint", "32768", "smallint", Err("22003")),
             ("bigint", "-32769", "smallint", Err("22003")),
@@ -744,6 +744,42 @@ mod query_and_agg {
             ("text", "'1.0'", "integer", Err("22P02")),
             ("text", "''", "smallint", Err("22P02")),
             ("text", "NULL", "bigint", Ok(Null)),
+            ("numeric", "'32768'", "smallint", Err("22003")),
+            ("numeric", "' +32768 '", "smallint", Err("22003")),
+            ("numeric", "'-32769'", "smallint", Err("22003")),
+            ("numeric", "'2147483648'", "integer", Err("22003")),
+            ("numeric", "'-2147483649'", "integer", Err("22003")),
+            ("numeric", "'9223372036854775808'", "bigint", Err("22003")),
+            ("numeric", "'-9223372036854775809'", "bigint", Err("22003")),
+            (
+                "numeric",
+                "' +32767 '",
+                "smallint",
+                Ok(RdbValue::Int2(32767)),
+            ),
+            (
+                "numeric",
+                "'-32768'",
+                "smallint",
+                Ok(RdbValue::Int2(-32768)),
+            ),
+            ("numeric", "'2147483647'", "integer", Ok(I4(2147483647))),
+            ("numeric", "'-2147483648'", "integer", Ok(I4(-2147483648))),
+            (
+                "numeric",
+                "'9223372036854775807'",
+                "bigint",
+                Ok(I8(i64::MAX)),
+            ),
+            (
+                "numeric",
+                "'-9223372036854775808'",
+                "bigint",
+                Ok(I8(i64::MIN)),
+            ),
+            ("numeric", "'1.75'", "integer", Err("22P02")),
+            ("numeric", "'1.0'", "integer", Err("22P02")),
+            ("numeric", "NULL", "bigint", Ok(Null)),
         ] {
             for q in [
                 format!("SELECT CAST(CAST({val} AS {src}) AS {target})"),
