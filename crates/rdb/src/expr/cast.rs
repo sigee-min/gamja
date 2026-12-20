@@ -7,6 +7,18 @@ use contracts::rdb::{RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue}
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
+fn is_num(v: &RdbValue) -> bool {
+    matches!(
+        v,
+        RdbValue::Int2(_)
+            | RdbValue::Int4(_)
+            | RdbValue::Int8(_)
+            | RdbValue::Float4(_)
+            | RdbValue::Float8(_)
+            | RdbValue::Numeric(_)
+    )
+}
+
 /// Cast or coerce `val` to `target` column type with PostgreSQL-compatible error codes (`22P02`, `22003`).
 pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue> {
     if val.is_null() {
@@ -37,23 +49,19 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
                 cast_int(val, "integer", i32::MIN.into(), i32::MAX.into())? as i32,
             ))
         }
-        RdbColumnType::Int8 => Ok(RdbValue::Int8(cast_int(val, "bigint", i64::MIN, i64::MAX)?)),
+        RdbColumnType::Int8 => Ok(RdbValue::Int8(to_i64(val)?)),
         RdbColumnType::Float4 => Ok(RdbValue::Float4(to_f64(val)? as f32)),
         RdbColumnType::Float8 => Ok(RdbValue::Float8(to_f64(val)?)),
-        RdbColumnType::Numeric => match val {
-            RdbValue::Numeric(s) => Ok(RdbValue::Numeric(s.clone())),
-            RdbValue::Int2(v) => Ok(RdbValue::Numeric(v.to_string())),
-            RdbValue::Int4(v) => Ok(RdbValue::Numeric(v.to_string())),
-            RdbValue::Int8(v) => Ok(RdbValue::Numeric(v.to_string())),
-            RdbValue::Float4(v) => Ok(RdbValue::Numeric(v.to_string())),
-            RdbValue::Float8(v) => Ok(RdbValue::Numeric(v.to_string())),
-            RdbValue::Text(s) => {
-                let t = s.trim();
-                t.parse::<f64>().map_err(|_| invalid_numeric(s))?;
-                Ok(RdbValue::Numeric(t.to_owned()))
+        RdbColumnType::Numeric => {
+            if !is_num(val) && !matches!(val, RdbValue::Text(_)) {
+                return Err(RdbError::datatype_mismatch("cannot cast value to numeric"));
             }
-            _ => Err(RdbError::datatype_mismatch("cannot cast value to numeric")),
-        },
+            let s = val.to_pg_text_cow().unwrap_or_default();
+            parse_decimal(&s)
+                .map(|_| ())
+                .ok_or_else(|| invalid_numeric(&s))?;
+            Ok(RdbValue::Numeric(s.trim().to_owned()))
+        }
         RdbColumnType::Text => Ok(RdbValue::Text(val.to_pg_text().unwrap_or_default())),
         RdbColumnType::Bytea => match val {
             RdbValue::Bytea(b) => Ok(RdbValue::Bytea(b.clone())),
@@ -106,12 +114,26 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
 
 fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
     let n = match val {
+        RdbValue::Int2(v) => Some(i64::from(*v)),
+        RdbValue::Int4(v) => Some(i64::from(*v)),
+        RdbValue::Int8(v) => Some(*v),
+        RdbValue::Bool(b) => Some(i64::from(*b)),
         RdbValue::Float4(_) | RdbValue::Float8(_) => {
             // `-2^63` and `+2^63` are both exact in IEEE 754 `f64`; `i64::MAX` is not.
             let (rounded, lo) = (to_f64(val)?.round_ties_even(), i64::MIN as f64);
             (lo..-lo).contains(&rounded).then_some(rounded as i64)
         }
-        RdbValue::Numeric(s) | RdbValue::Text(s) => {
+        RdbValue::Numeric(s) => {
+            let (neg, _, exp, mut digs) = parse_decimal(s).ok_or_else(|| invalid_numeric(s))?;
+            let e = exp.unwrap_or(-1);
+            (e < 20).then_some(()).and_then(|()| {
+                let mut d = || digs.next().map_or(0, |b| u64::from(b - b'0'));
+                let mag = (0..e).fold(0u64, |m, _| m * 10 + d()) + u64::from(e >= 0 && d() >= 5);
+                let v = if neg { mag.wrapping_neg() } else { mag } as i64;
+                (mag <= i64::MAX as u64 + u64::from(neg)).then_some(v)
+            })
+        }
+        RdbValue::Text(s) => {
             let t = s.trim();
             let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -121,7 +143,7 @@ fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
             }
             t.parse::<i64>().ok()
         }
-        _ => Some(to_i64(val)?),
+        _ => return Err(RdbError::datatype_mismatch("expected integer value")),
     };
     n.filter(|v| (min..=max).contains(v)).ok_or_else(|| {
         RdbError::new(
@@ -132,18 +154,7 @@ fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
 }
 
 pub fn to_i64(val: &RdbValue) -> RdbResult<i64> {
-    match val {
-        RdbValue::Int2(v) => Ok(*v as i64),
-        RdbValue::Int4(v) => Ok(*v as i64),
-        RdbValue::Int8(v) => Ok(*v),
-        RdbValue::Float4(v) => Ok(*v as i64),
-        RdbValue::Float8(v) => Ok(*v as i64),
-        RdbValue::Numeric(s) | RdbValue::Text(s) => s.trim().parse::<i64>().map_err(|_| {
-            RdbError::invalid_text_rep(format!("invalid input syntax for type integer: \"{s}\""))
-        }),
-        RdbValue::Bool(b) => Ok(i64::from(*b)),
-        _ => Err(RdbError::datatype_mismatch("expected integer value")),
-    }
+    cast_int(val, "bigint", i64::MIN, i64::MAX)
 }
 
 pub fn to_f64(val: &RdbValue) -> RdbResult<f64> {
@@ -363,20 +374,7 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
             RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_),
             RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_),
         ) => to_i64(a).unwrap_or(0).cmp(&to_i64(b).unwrap_or(0)),
-        (
-            RdbValue::Int2(_)
-            | RdbValue::Int4(_)
-            | RdbValue::Int8(_)
-            | RdbValue::Float4(_)
-            | RdbValue::Float8(_)
-            | RdbValue::Numeric(_),
-            RdbValue::Int2(_)
-            | RdbValue::Int4(_)
-            | RdbValue::Int8(_)
-            | RdbValue::Float4(_)
-            | RdbValue::Float8(_)
-            | RdbValue::Numeric(_),
-        ) => {
+        (a, b) if is_num(a) && is_num(b) => {
             if let Some(ord) = compare_exact_numeric(a, b) {
                 return ord;
             }
