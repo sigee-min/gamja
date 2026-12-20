@@ -461,3 +461,235 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
         )?;
     node.shutdown()
 }
+
+#[test]
+fn enrolled_zero_ilm_interval_retries_and_refreshes_bindings() -> Result<()> {
+    use contracts::{
+        controller::{HeartbeatBatchReply, PlacementPolicyRecord, binary_codec},
+        ops::ColdRf1RiskAcknowledgement,
+        shield::{ShieldPolicy, ShieldStatusReply},
+    };
+    use std::time::{Duration, Instant};
+
+    let (dir, rep) = (tempfile::tempdir()?, ReplicaId([7; 16]));
+    let img = dir.path().join("enrolled.img");
+    let pool_id = model::hex::encode(
+        &Pool::create_self_contained_image(&img, 64 << 20, Limits::default())?
+            .raw_store()
+            .id(),
+    );
+    let agent: AgentRecord = serde_json::from_value(serde_json::json!({
+        "replica_id": rep, "pool_id": pool_id, "node_id": "test-agent-1", "rack": "r1",
+        "rpc_addr": "127.0.0.1:7000", "role": "primary", "node_state": "active",
+        "last_heartbeat_ms": 1, "labels": {},
+        "disks": [{
+            "disk_id": "disk-0", "replica_id": rep, "pool_id": pool_id, "media_class": "hdd",
+            "disk_class": "hdd-cold", "tier_role": "cold", "labels": {"disk_class": "hdd-cold"},
+            "backing_devices": ["dev-0"], "capacity_bytes": 64 << 20, "unavailable_bytes": 0,
+            "healthy": true, "generation": 1
+        }],
+    }))
+    .unwrap();
+    let empty = ok_json(&Vec::<StorageProfile>::new());
+    let init = (
+        0u64,
+        Stub {
+            profiles: empty.clone(),
+            bindings: err_500(),
+            policies: empty,
+        },
+    );
+    let (state, fetches) = (
+        Arc::new(Mutex::new(init)),
+        Arc::new((Mutex::new((0u64, 0u64)), parking_lot::Condvar::new())),
+    );
+    let (st, fc, ag) = (Arc::clone(&state), Arc::clone(&fetches), vec![agent]);
+    let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        let (st, fc, ag) = (Arc::clone(&st), Arc::clone(&fc), ag.clone());
+        Box::pin(async move {
+            let reply = |r: Reply| ControllerHttpResponse::json(r.0, r.1);
+            match req.path.as_str() {
+                "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
+                    200,
+                    contracts_test_support::watch_delta_snapshot_body(&req.body, 1, &ag, &[])
+                        .unwrap(),
+                ),
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
+                    200,
+                    binary_codec::encode_heartbeat_batch_reply(&HeartbeatBatchReply {
+                        revision: 1,
+                        epoch: 1,
+                        server_time_ms: 1_700_000_000_000,
+                        domain_revisions: Default::default(),
+                        desired_states: vec![],
+                        missing_descriptors: vec![],
+                    })
+                    .unwrap(),
+                ),
+                "/v1/ctrl/ops/runtime-limits" => {
+                    reply((200, br#"{"scrub_iops_limits":[]}"#.into()))
+                }
+                "/v1/ctrl/placement-policy/get" => reply(ok_json(&PlacementPolicyRecord {
+                    policy_id: "default".into(),
+                    ..Default::default()
+                })),
+                "/v1/ctrl/ops/quotas/list" => reply((200, b"[]".into())),
+                "/v1/ctrl/ops/shield/status" => reply(ok_json(&ShieldStatusReply {
+                    policy_revision: 1,
+                    policy: ShieldPolicy::default(),
+                    active_worm_locks: vec![],
+                    quarantined_principals: vec![],
+                    suspected_alerts_total: 0,
+                })),
+                "/v1/ctrl/ops/storage-profiles/list" => reply(st.lock().1.profiles.clone()),
+                "/v1/ctrl/ops/storage-profiles/bindings/list" => {
+                    let (epoch, r) = {
+                        let s = st.lock();
+                        (s.0, s.1.bindings.clone())
+                    };
+                    let mut g = fc.0.lock();
+                    if g.0 != epoch {
+                        *g = (epoch, 0);
+                    }
+                    g.1 += 1;
+                    fc.1.notify_all();
+                    reply(r)
+                }
+                "/v1/ctrl/ops/ilm/list" => reply(st.lock().1.policies.clone()),
+                _ => reply((404, br#"{"error":"not_found"}"#.into())),
+            }
+        })
+    });
+    let (ca, cert, key) = test_pki().ctrl_tls();
+    let srv = start_controller_tls(
+        ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+        MultiplexServices::default().with_controller_api(handler),
+        cert,
+        key,
+        ca,
+    )?;
+    let mut cfg: AgentConfig = toml::from_str(&format!(
+        "node_id=\"test-agent-1\"\ndevices=[\"{}\"]\nbuckets_enabled=true\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=100\n[cluster]\ncontroller_seeds=[\"https://{}\"]\npki_dir=\"{}\"\n[lifecycle]\nilm_interval_secs=0\nsnapshot_interval_secs=0\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        img.display(),
+        srv.address(),
+        test_pki().tls_dir_str(),
+    ))
+    .unwrap();
+    cfg.identity.replica_id = Some(rep);
+    cfg.network.metrics_bind = None;
+    cfg.storage.microstore_disks = vec![MicroStoreDiskSettings {
+        disk_id: "disk-0".into(),
+        control_path: img,
+        devices: vec![],
+        media_class: MediaClass::Hdd,
+        disk_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        shards_override: Some(1),
+        backing_devices: vec!["dev-0".into()],
+    }];
+    let node = AgentNode::start(cfg)?;
+    let b = test_pki().catalog(node.rpc_addr())?.create(Create {
+        kind: ContainerKind::Bucket,
+        name: "bound".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let (ds, inst, obj) = (
+        DatasetId(b.dataset),
+        b.bucket_instance(),
+        test_pki().s3_objects(node.rpc_addr(), "user")?,
+    );
+    let mk_p = |rev| StorageProfile {
+        profile_id: "cold-rf1".into(),
+        revision: rev,
+        disk_class: "hdd-cold".into(),
+        required_tags: Default::default(),
+        strict_tier: true,
+        tier_role: StorageTier::Cold,
+        protection: StorageProtectionPolicy::Replicated {
+            factor: 1,
+            write_quorum: 1,
+        },
+        rf1_risk_ack: Some(ColdRf1RiskAcknowledgement {
+            acknowledged: true,
+            accepted_by: "ops@gamja".into(),
+            accepted_at_ms: Some(1),
+        }),
+        min_distinct_nodes: None,
+        updated_at_ms: rev,
+    };
+    let (p1, p2) = (mk_p(1), mk_p(2));
+    let pol = IlmPolicy {
+        policy_id: "exp".into(),
+        dataset: "bound".into(),
+        updated_at_ms: 1,
+        rules: vec![IlmRule {
+            id: "r1".into(),
+            prefix: "".into(),
+            enabled: true,
+            action: IlmAction::Expire { after_days: 1 },
+        }],
+    };
+    let bind = |p: &StorageProfile| BucketProfileBinding {
+        bucket_name: "bound".into(),
+        bucket_incarnation: inst.id(),
+        dataset_id: inst.dataset.0,
+        owner_generation: inst.owner_generation,
+        profile_id: p.profile_id.clone(),
+        profile_revision: p.revision,
+        binding_revision: p.revision,
+        updated_at_ms: p.revision,
+    };
+
+    assert!(
+        obj.put_object_bytes(ds, "pre.bin", b"data", ObjectCondition::Missing, &[])
+            .is_err()
+            && matches!(obj.head_object(ds, "pre.bin"), Err(Error::NotFound))
+    );
+    for (epoch, key, case, next, want, secs) in [
+        (1, "v1.bin", "ok", &p1, &p1, 3),
+        (2, "v2.bin", "ok", &p2, &p2, 10),
+        (3, "ret.bin", "bad_bind", &p1, &p2, 10),
+    ] {
+        *state.lock() = (epoch, mk_stub(next, &bind(next), &pol, case));
+        let need = if case == "ok" { 1 } else { 2 };
+        let dl = Instant::now() + Duration::from_secs(secs);
+        let mut g = fetches.0.lock();
+        while g.0 < epoch || g.1 < need {
+            let left = dl.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for scheduled refresh");
+            assert!(!fetches.1.wait_for(&mut g, left).timed_out());
+        }
+        if case == "ok" {
+            let _ = fetches.1.wait_for(&mut g, Duration::from_millis(100));
+        } else {
+            drop(g);
+        }
+        let info = obj.put_object_bytes(ds, key, b"ok", ObjectCondition::Missing, &[])?;
+        let sp = object_meta::decode_object(info.info())?
+            .storage_profile
+            .unwrap();
+        assert_eq!(
+            (
+                sp.profile_id.as_str(),
+                sp.profile_revision,
+                sp.disk_class.as_str()
+            ),
+            ("cold-rf1", want.revision, "hdd-cold"),
+            "{key}"
+        );
+        assert_eq!(
+            node.slab_fabric()
+                .slab_storage_profile(SlabId(sp.slab_ids[0]))
+                .as_ref(),
+            Some(want),
+            "{key}"
+        );
+    }
+    assert!(obj.head_object(ds, "v1.bin").is_ok());
+    node.shutdown()
+}
