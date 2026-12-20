@@ -1863,11 +1863,9 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
         &s,
         &[
             "CREATE TABLE vz (id INT PRIMARY KEY, v vector(1) UNIQUE)",
-            "INSERT INTO vz VALUES (1, '[-0.0]')",
-            "INSERT INTO vz VALUES (2, '[0.0]')",
+            "INSERT INTO vz VALUES (1, '[-0.0]'), (2, '[0.0]')",
             "CREATE TABLE vp (v vector(1) PRIMARY KEY, tag TEXT)",
-            "INSERT INTO vp VALUES ('[-0.0]', 'neg')",
-            "INSERT INTO vp VALUES ('[0.0]', 'pos')",
+            "INSERT INTO vp VALUES ('[-0.0]', 'neg'), ('[0.0]', 'pos')",
             "CREATE TABLE vb (id INT PRIMARY KEY, v vector(1))",
             "INSERT INTO vb VALUES (1, '[-0.0]'), (2, '[0.0]')",
             "CREATE UNIQUE INDEX idx_vb_v ON vb (v)",
@@ -1896,8 +1894,7 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
         ],
     )
     .await;
-    let h = h.reopen();
-    let v = |x: f32| RdbValue::Vector(vec![x]);
+    let (h, v) = (h.reopen(), |x: f32| RdbValue::Vector(vec![x]));
     assert_eq!(
         h.rows(&s, "SELECT id, v FROM vz ORDER BY id").await,
         [[I4(1), v(-0.0)], [I4(2), v(0.0)]]
@@ -1910,8 +1907,7 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
         h.rows(&s, "SELECT id FROM vl ORDER BY v LIMIT 1").await,
         [[I4(1)]]
     );
-    let pfx = [0x09, 0, 0, 0, 1];
-    for (x, expected) in [
+    for (x, want) in [
         (-0.0, 0x7fff_ffff_ffff_ffffu64),
         (0.0, 0x8000_0000_0000_0000u64),
         (1.5, contracts::table::ordered_f64(1.5)),
@@ -1919,8 +1915,7 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
     ] {
         assert_eq!(
             rdb::storage::keys::encode_order_key(&[v(x)]),
-            [&pfx[..], &expected.to_be_bytes()].concat(),
-            "{x:?}"
+            [&[0x09, 0, 0, 0, 1][..], &want.to_be_bytes()].concat()
         );
     }
 }
