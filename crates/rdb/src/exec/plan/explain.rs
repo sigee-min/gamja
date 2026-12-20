@@ -6,6 +6,7 @@ use crate::{
         RdbEngine,
         query::{
             ResolvedRelation, base_plan_selection, relation_schema, select_allows_vector_topk,
+            validate_locking_stmt,
         },
     },
     sql::{
@@ -78,11 +79,12 @@ impl RdbEngine {
         let db = self
             .catalog
             .require_database(&session.cluster, &session.database)?;
+        let is_cte = |name: &str| scope.contains(&name.to_ascii_lowercase());
+        validate_locking_stmt(sel, session, is_cte)?;
         let Some(base_ref) = sel.from.first() else {
             return Ok(format!("GamjaRdbPlan: Select({sel:?})"));
         };
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let is_cte = |name: &str| scope.contains(&name.to_ascii_lowercase());
         let target = |name: &str, alias: Option<&str>| match alias {
             Some(a) if a != name => format!("{name} AS {a}"),
             _ => name.to_owned(),
@@ -101,7 +103,9 @@ impl RdbEngine {
             ),
         };
 
-        let base_rel = self.resolve_table_ref(session, &db, base_ref, is_cte(&base_ref.name))?;
+        let locking = sel.lock_mode.is_some();
+        let base_rel =
+            self.resolve_table_ref(session, &db, base_ref, is_cte(&base_ref.name), locking)?;
         let base_alias = base_ref.alias.as_deref().unwrap_or(&base_ref.name);
         let base_access = match &base_rel {
             ResolvedRelation::Table { tbl, indexes } => {
@@ -142,7 +146,8 @@ impl RdbEngine {
         let mut lhs_schema = relation_schema(&base_rel, base_alias);
         for join in &sel.joins {
             let rhs_ref = &join.table;
-            let rhs_rel = self.resolve_table_ref(session, &db, rhs_ref, is_cte(&rhs_ref.name))?;
+            let rhs_rel =
+                self.resolve_table_ref(session, &db, rhs_ref, is_cte(&rhs_ref.name), locking)?;
             let rhs_alias = rhs_ref.alias.as_deref().unwrap_or(&rhs_ref.name);
             let rhs_access = match &rhs_rel {
                 ResolvedRelation::Table { tbl, indexes } => {

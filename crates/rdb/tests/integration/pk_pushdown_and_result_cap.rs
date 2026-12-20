@@ -921,6 +921,14 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             [
                 "WITH q AS (SELECT 1 AS n) SELECT * FROM q AS OF SYSTEM TIME 1",
                 "WITH q AS (SELECT * FROM pg_class AS OF SYSTEM TIME 1) SELECT * FROM q",
+                "SELECT relname FROM pg_catalog.pg_class FOR UPDATE",
+                "SELECT DISTINCT id FROM good_t FOR SHARE",
+                "WITH r AS (WITH q AS (SELECT relname FROM pg_catalog.pg_class FOR UPDATE) SELECT * FROM q) SELECT * FROM r",
+                "WITH r AS (WITH q AS (SELECT DISTINCT id FROM good_t FOR SHARE) SELECT * FROM q) SELECT * FROM r",
+                "WITH q AS (SELECT id FROM good_t) SELECT * FROM q FOR UPDATE",
+                "SELECT * FROM good_t JOIN pg_catalog.pg_class ON id = oid FOR UPDATE",
+                "SELECT * FROM good_t LEFT JOIN ju ON good_t.id = ju.id FOR UPDATE",
+                "SELECT DISTINCT 1 FOR UPDATE",
             ]
             .as_slice(),
         ),
@@ -998,10 +1006,36 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         };
         assert!(plan.contains(want), "EXPLAIN {sql}: {plan}");
     }
+    let tx1 = e
+        .begin_tx(&s, contracts::rdb::RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap();
+    let mut s1 = s.clone();
+    s1.tx_id = Some(tx1.tx_id);
+    let lock_plan = e
+        .execute_statement(
+            &s1,
+            "EXPLAIN SELECT id FROM ju WHERE id = 1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        lock_plan.rows[0].values,
+        [RdbValue::Text("GamjaRdbPlan: PkPoint on ju".into())]
+    );
     assert_eq!(
         (e.current_commit_seq(), fix.sqs.messages().len()),
         (seq0, sqs0)
     );
+    assert_eq!(
+        e.execute_statement(&s, "UPDATE ju SET v = 9 WHERE id = 1", &[])
+            .await
+            .unwrap()
+            .rows_affected,
+        1
+    );
+    e.rollback_tx(&s1, tx1.tx_id).await.unwrap();
     assert_eq!(
         e.execute_statement(&s, "SELECT id FROM good_t", &[])
             .await

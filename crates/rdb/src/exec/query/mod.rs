@@ -265,10 +265,10 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
 
+        validate_locking_stmt(stmt, session, |name| {
+            ctes.contains_key(&name.to_ascii_lowercase())
+        })?;
         let has_aggs = stmt_has_agg(stmt);
-        if stmt.lock_mode.is_some() {
-            validate_locking_stmt(stmt, session, has_aggs, ctes)?;
-        }
         let track_locks = stmt.lock_mode.is_some() && session.tx_id.is_some();
         let can_pushdown_single_table =
             stmt.from.len() == 1 && stmt.joins.is_empty() && !has_aggs && !stmt.distinct;
@@ -335,6 +335,7 @@ impl RdbEngine {
                 &db,
                 base_ref,
                 ctes.contains_key(&base_ref.name.to_ascii_lowercase()),
+                stmt.lock_mode.is_some(),
             )?;
             let outcome =
                 self.scan_table_ref(&sctx, base_ref, base_rel, &base_opts, outbox_collected)?;
@@ -353,6 +354,7 @@ impl RdbEngine {
                     &db,
                     &join.table,
                     ctes.contains_key(&join.table.name.to_ascii_lowercase()),
+                    stmt.lock_mode.is_some(),
                 )?;
                 if let Some(joined) =
                     self.try_indexed_join(&cur, join, &rhs_rel, &sctx, outbox_collected)?
@@ -560,6 +562,9 @@ impl RdbEngine {
                     let db = self
                         .catalog
                         .require_database(&session.cluster, &session.database)?;
+                    validate_locking_stmt(&cte.query, session, |name| {
+                        scope.contains(&name.to_ascii_lowercase())
+                    })?;
                     for tref in cte
                         .query
                         .from
@@ -571,6 +576,7 @@ impl RdbEngine {
                             &db,
                             tref,
                             scope.contains(&tref.name.to_ascii_lowercase()),
+                            cte.query.lock_mode.is_some(),
                         )?;
                     }
                     Ok(())
@@ -596,6 +602,7 @@ impl RdbEngine {
         db: &DatabaseMeta,
         tref: &TableRef,
         is_cte: bool,
+        locking: bool,
     ) -> RdbResult<ResolvedRelation> {
         if tref.schema.is_none() && is_cte {
             reject_relation_as_of(tref, "CTE")?;
@@ -609,6 +616,12 @@ impl RdbEngine {
             &tref.name,
         )? {
             reject_relation_as_of(tref, "virtual relation")?;
+            if locking {
+                return Err(RdbError::feature_not_supported(format!(
+                    "FOR UPDATE/SHARE is not allowed with virtual relation \"{}\"",
+                    tref.name
+                )));
+            }
             return Ok(ResolvedRelation::Virtual(virt));
         }
         let s = tref.schema.as_deref().unwrap_or(&session.schema);
@@ -655,12 +668,6 @@ impl RdbEngine {
                 });
             }
             ResolvedRelation::Virtual(virt) => {
-                if sctx.stmt.lock_mode.is_some() {
-                    return Err(RdbError::feature_not_supported(format!(
-                        "FOR UPDATE/SHARE is not allowed with virtual relation \"{}\"",
-                        tref.name
-                    )));
-                }
                 let (columns, col_types) = schema.unwrap_or_default();
                 return Ok(TableScanOutcome {
                     rel: MaterializedRelation {
@@ -840,12 +847,14 @@ pub(crate) fn eval_page_clause(
         .map_err(|_| RdbError::invalid_text_rep(format!("value out of range for type bigint: {v}")))
 }
 
-fn validate_locking_stmt(
+pub(crate) fn validate_locking_stmt(
     stmt: &SelectStmt,
     session: &RdbSessionContext,
-    has_aggs: bool,
-    ctes: &BTreeMap<String, Arc<MaterializedRelation>>,
+    is_cte: impl Fn(&str) -> bool,
 ) -> RdbResult<()> {
+    if stmt.lock_mode.is_none() {
+        return Ok(());
+    }
     if session.as_of.is_some() {
         return Err(RdbError::feature_not_supported(
             "FOR UPDATE/SHARE is not supported with AS OF SYSTEM TIME",
@@ -856,7 +865,7 @@ fn validate_locking_stmt(
             "FOR UPDATE/SHARE is not allowed with DISTINCT clause",
         ));
     }
-    if has_aggs {
+    if stmt_has_agg(stmt) {
         return Err(RdbError::feature_not_supported(
             "FOR UPDATE/SHARE is not allowed with GROUP BY, HAVING, or aggregate functions",
         ));
@@ -876,7 +885,7 @@ fn validate_locking_stmt(
                 "FOR UPDATE/SHARE is not supported with AS OF SYSTEM TIME",
             ));
         }
-        if tref.schema.is_none() && ctes.contains_key(&tref.name.to_ascii_lowercase()) {
+        if tref.schema.is_none() && is_cte(&tref.name) {
             return Err(RdbError::feature_not_supported(format!(
                 "FOR UPDATE/SHARE is not allowed with CTE \"{}\"",
                 tref.name
