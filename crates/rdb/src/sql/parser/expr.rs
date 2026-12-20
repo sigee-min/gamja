@@ -356,7 +356,8 @@ impl Parser<'_> {
                 target,
             });
         }
-        if self.consume_kw("ARRAY") && self.consume_if(&Token::LBracket) {
+        if self.consume_kw("ARRAY") {
+            self.expect(&Token::LBracket)?;
             let mut elems = Vec::new();
             if self.peek() != &Token::RBracket {
                 loop {

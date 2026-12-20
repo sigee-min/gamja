@@ -347,7 +347,7 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
         vec![vec![I4(1)], vec![I4(3)]]
     );
 
-    // Malformed JOIN ON and empty IN/NOT IN fail with 42601 before table lookup.
+    // Malformed JOIN ON, empty IN/NOT IN, and malformed ARRAY fail with 42601 before table lookup.
     for sql in [
         "SELECT 1 FROM dup_target_t a JOIN pc b",
         "SELECT 1 FROM dup_target_t a INNER JOIN pc b",
@@ -367,6 +367,13 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
         "SELECT 1 FROM no_such_a LEFT JOIN no_such_b",
         "SELECT 1 FROM no_such_a CROSS JOIN no_such_b ON FALSE",
         "SELECT id FROM no_such_a WHERE id NOT IN ()",
+        "SELECT ARRAY 1",
+        "SELECT ARRAY (1 + 2)",
+        "SELECT array 1",
+        "SELECT ARRAY",
+        "SELECT ARRAY;",
+        "SELECT ARRAY(SELECT 1)",
+        "SELECT ARRAY 1 FROM no_such_a",
     ] {
         h.assert_err_state(&s, sql, RdbErrorCode::SyntaxError, "42601")
             .await;
@@ -394,6 +401,19 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
         ("SELECT 2 NOT IN (1, NULL)", vec![vec![Null]]),
         ("SELECT NULL IN (1, 2)", vec![vec![Null]]),
         ("SELECT NULL NOT IN (1, 2)", vec![vec![Null]]),
+        ("SELECT ARRAY[]", vec![vec![RdbValue::Array(vec![])]]),
+        (
+            "SELECT ARRAY[1, 2 + 3]",
+            vec![vec![RdbValue::Array(vec![I8(1), I8(5)])]],
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS "array") SELECT "array" FROM t"#,
+            vec![vec![I8(1)]],
+        ),
+        (
+            r#"WITH t AS (SELECT 2 AS "ARRAY") SELECT "ARRAY" FROM t"#,
+            vec![vec![I8(2)]],
+        ),
     ] {
         assert_eq!(h.rows(&s, sql).await, want, "{sql}");
     }
