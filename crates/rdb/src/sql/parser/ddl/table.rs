@@ -7,6 +7,25 @@ use crate::{
 };
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 
+enum ColumnGenerator {
+    Serial,
+    Identity,
+    Default(String),
+}
+
+fn generator_conflict(prev: &ColumnGenerator, next_is_identity: bool, name: &str) -> RdbError {
+    let msg = match (prev, next_is_identity) {
+        (ColumnGenerator::Identity, true) => {
+            format!("multiple identity specifications for column \"{name}\"")
+        }
+        (ColumnGenerator::Identity, false) | (_, true) => {
+            format!("both default and identity specified for column \"{name}\"")
+        }
+        _ => format!("multiple default values specified for column \"{name}\""),
+    };
+    RdbError::syntax(msg)
+}
+
 impl Parser<'_> {
     pub(super) fn parse_create_table(&mut self) -> RdbResult<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
@@ -44,13 +63,12 @@ impl Parser<'_> {
 
     pub(super) fn parse_column_def(&mut self) -> RdbResult<(ColumnDef, Vec<TableConstraint>)> {
         let name = self.expect_ident()?;
-        let is_serial = ["SERIAL", "BIGSERIAL", "SMALLSERIAL"]
+        let mut generator = ["SERIAL", "BIGSERIAL", "SMALLSERIAL"]
             .into_iter()
-            .any(|kw| self.peek().is_kw(kw));
+            .any(|kw| self.peek().is_kw(kw))
+            .then_some(ColumnGenerator::Serial);
         let col_type = self.parse_column_type()?;
         let mut nullability = None;
-        let mut default_sql = None;
-        let mut is_identity = false;
         let mut is_primary_key = false;
         let mut is_unique = false;
         let mut extra = Vec::new();
@@ -81,12 +99,10 @@ impl Parser<'_> {
             } else if self.consume_kw("UNIQUE") {
                 is_unique = true;
             } else if self.consume_kw("DEFAULT") {
-                if default_sql.is_some() {
-                    return Err(RdbError::syntax(format!(
-                        "multiple default values specified for column \"{name}\""
-                    )));
+                if let Some(prev) = &generator {
+                    return Err(generator_conflict(prev, false, &name));
                 }
-                default_sql = Some(self.capture_default_sql()?);
+                generator = Some(ColumnGenerator::Default(self.capture_default_sql()?));
             } else if self.consume_kw("GENERATED") {
                 let always = if self.consume_kw("ALWAYS") {
                     true
@@ -105,7 +121,10 @@ impl Parser<'_> {
                         "GENERATED ALWAYS AS IDENTITY is not supported",
                     ));
                 }
-                is_identity = true;
+                if let Some(prev) = &generator {
+                    return Err(generator_conflict(prev, true, &name));
+                }
+                generator = Some(ColumnGenerator::Identity);
             } else if self.consume_kw("CHECK") {
                 extra.push(self.parse_check_constraint(format!("{name}_check"))?);
             } else if self.consume_kw("REFERENCES") {
@@ -116,6 +135,13 @@ impl Parser<'_> {
                 break;
             }
         }
+
+        let (is_serial, is_identity, default_sql) = match generator {
+            Some(ColumnGenerator::Serial) => (true, false, None),
+            Some(ColumnGenerator::Identity) => (false, true, None),
+            Some(ColumnGenerator::Default(sql)) => (false, false, Some(sql)),
+            None => (false, false, None),
+        };
 
         Ok((
             ColumnDef {
