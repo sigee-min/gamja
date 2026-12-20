@@ -79,6 +79,8 @@ pub enum RdbErrorCode {
     InvalidTableDefinition,
     /// `42701` — duplicate_column
     DuplicateColumn,
+    /// `42803` — grouping_error
+    GroupingError,
 }
 
 impl RdbErrorCode {
@@ -121,6 +123,7 @@ impl RdbErrorCode {
             Self::NumericValueOutOfRange => "22003",
             Self::InvalidTableDefinition => "42P16",
             Self::DuplicateColumn => "42701",
+            Self::GroupingError => "42803",
         }
     }
 
@@ -163,6 +166,7 @@ impl RdbErrorCode {
             "22003" => Some(Self::NumericValueOutOfRange),
             "42P16" => Some(Self::InvalidTableDefinition),
             "42701" => Some(Self::DuplicateColumn),
+            "42803" => Some(Self::GroupingError),
             _ => None,
         }
     }
@@ -234,6 +238,10 @@ impl RdbError {
 
     pub fn undefined_column(msg: impl Into<String>) -> Self {
         Self::new(RdbErrorCode::UndefinedColumn, msg)
+    }
+
+    pub fn grouping_error(msg: impl Into<String>) -> Self {
+        Self::new(RdbErrorCode::GroupingError, msg)
     }
 
     pub fn undefined_object(msg: impl Into<String>) -> Self {

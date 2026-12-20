@@ -1,9 +1,12 @@
 //! `ORDER BY` binding scope, computed group-key matching, and top-k/sort selection.
 
-use super::accum::{eval_agg_expr, push_children, walk_expr};
+use super::accum::{eval_agg_expr, push_children};
 use crate::{
     exec::transaction::StatementSession,
-    expr::{EvalContext, EvalRow, cast::compare_values, eval_expr_joined, resolve_column_index},
+    expr::{
+        EvalContext, EvalRow, cast::compare_values, eval_expr_joined, resolve_column_index,
+        undefined_column,
+    },
     sql::ast::{BinaryOp, Expr, OrderByItem, UnaryOp},
 };
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
@@ -108,7 +111,7 @@ impl<'a> OrderByScope<'a> {
                 }
                 let mut group_keys = Vec::new();
                 if let Some(exprs) = group_by.filter(|_| has_computed_group_keys) {
-                    bind_computed_group_subtrees(&item.expr, exprs, input_cols, &mut group_keys);
+                    let _ = bind_group_expr(&item.expr, exprs, input_cols, false, &mut group_keys);
                 }
                 Ok(
                     if group_keys.len() == 1 && std::ptr::eq(group_keys[0].0, &item.expr) {
@@ -217,27 +220,48 @@ impl<'a> OrderByScope<'a> {
     }
 }
 
-fn bind_computed_group_subtrees<'a>(
+pub(super) fn grouping_error(columns: &[(Option<String>, String)], col_idx: usize) -> RdbError {
+    let (table, name) = &columns[col_idx];
+    let col = match table.as_deref() {
+        Some(t) => format!("{t}.{name}"),
+        None => name.clone(),
+    };
+    RdbError::grouping_error(format!(
+        "column \"{col}\" must appear in the GROUP BY clause or be used in an aggregate function"
+    ))
+}
+
+pub(super) fn bind_group_expr<'a>(
     expr: &'a Expr,
     group_by: &[GroupExpr<'_>],
     input_cols: &[(Option<String>, String)],
+    strict: bool,
     out: &mut Vec<(&'a Expr, usize)>,
-) {
-    // Aggregate arguments remain scoped to group member rows, not ORDER BY slots.
-    walk_expr(expr, &mut |e| {
-        if matches!(e, Expr::Aggregate(_)) {
-            return false;
+) -> RdbResult<()> {
+    // Aggregate arguments remain scoped to group member rows, not outer group slots.
+    if matches!(expr, Expr::Aggregate(_)) {
+        return Ok(());
+    }
+    if let Expr::Column { table, name } = expr {
+        if !strict {
+            return Ok(());
         }
-        if !matches!(e, Expr::Column { .. })
-            && let Some(key_idx) = group_by.iter().position(|ge| {
-                matches!(ge, GroupExpr::Expr(g) if !matches!(g, Expr::Column { .. }) && bound_expr_eq(e, g, input_cols))
-            })
-        {
-            out.push((e, key_idx));
-            return false;
-        }
-        true
-    });
+        let col_idx = resolve_column_index(input_cols, table.as_deref(), name)
+            .ok_or_else(|| undefined_column(table.as_deref(), name))?;
+        let key_idx = group_by
+            .iter()
+            .position(|ge| matches!(ge, GroupExpr::Column(c) if *c == col_idx))
+            .ok_or_else(|| grouping_error(input_cols, col_idx))?;
+        out.push((expr, key_idx));
+        return Ok(());
+    }
+    if let Some(key_idx) = group_by.iter().position(|ge| {
+        matches!(ge, GroupExpr::Expr(g) if !matches!(g, Expr::Column { .. }) && bound_expr_eq(expr, g, input_cols))
+    }) {
+        out.push((expr, key_idx));
+        return Ok(());
+    }
+    expr.try_for_each_child(|child| bind_group_expr(child, group_by, input_cols, strict, out))
 }
 
 struct Ci<'a>(&'a str);
