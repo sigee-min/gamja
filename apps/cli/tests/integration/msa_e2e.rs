@@ -1779,7 +1779,13 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
             json!({"action":"repl_reconcile","target_node_id":"agent-1"}),
             json!({"action":"node_cordon","target_node_id":"agent-2","reason":"e2e"}),
             json!({"action":"node_uncordon","target_node_id":"agent-2","reason":"e2e"}),
-        ] { exec_2step(&http, &con_o, &ck, &csrf, op).await; }
+        ] {
+            exec_2step(&http, &con_o, &ck, &csrf, op.clone()).await;
+            if matches!(op["action"].as_str(), Some("node_cordon" | "node_uncordon")) {
+                let a2 = cc.cluster_snapshot().unwrap().agents.into_iter().find(|x| x.node_id == "agent-2").unwrap();
+                assert!(a2.node_state == if op["action"] == "node_cordon" { NodeState::Cordoned } else { NodeState::Active } && a2.disks.iter().all(|d| d.healthy), "{}", op["action"]);
+            }
+        }
         let issued = exec_2step(&http, &con_o, &ck, &csrf, json!({"action":"join_token_issue","role":"gateway_s3","node_hint":"tmp","ttl_secs":300,"max_uses":1})).await;
         let tid = serde_json::from_str::<Value>(issued["payload_json"].as_str().unwrap()).unwrap()["summary"]["token_id"].as_str().unwrap().to_owned();
         exec_2step(&http, &con_o, &ck, &csrf, json!({"action":"join_token_revoke","token_id":tid})).await;
@@ -1812,7 +1818,14 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
             thread::sleep(Duration::from_millis(100));
         }
         for (p, exp) in fix { assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "GET", p, b"").await, (200, exp.to_vec())); }
-        assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", "/photos/post.txt", b"new-p").await.0, 200);
+        let post = s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", "/photos/post.txt", b"new-p").await;
+        if post.0 != 200 {
+            let s = cc.cluster_snapshot().unwrap();
+            let g = &s.replica_groups[0];
+            let body = String::from_utf8_lossy(&post.1);
+            let code = body.split("<Code>").nth(1).and_then(|t| t.split("</Code>").next()).unwrap_or("");
+            panic!("PUT /photos/post.txt status={} code={code} group=(term={:?},leader={},subq={}) agents={:?}", post.0, g.term, g.leader_replica, g.sub_quorum_fail_closed, s.agents.iter().map(|x| (&x.node_id, x.role, x.node_state, x.disks.iter().map(|d| d.healthy).collect::<Vec<_>>())).collect::<Vec<_>>());
+        }
         assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "GET", "/photos/post.txt", b"").await, (200, b"new-p".to_vec()));
 
         // Include the acknowledged post-failover write. Background outbox

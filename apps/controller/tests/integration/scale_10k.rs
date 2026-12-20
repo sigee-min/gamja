@@ -318,15 +318,9 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     );
 
     // Gray-failure cascading isolation brake.
-    c.propose_ok(Cmd::UpsertAgent {
-        record: Box::new(mk_agent_record(
-            r1,
-            "node-0001",
-            "rack-1",
-            26_001,
-            ReplicaRole::Primary,
-            None,
-        )),
+    c.propose_ok(Cmd::SetAgentsState {
+        updates: vec![(r1, NodeState::Active)],
+        audit: None,
     })?;
     seed_agents(&c, 9..=10, "rack-1", 26_000, false)?;
     let blk =

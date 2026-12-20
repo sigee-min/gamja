@@ -37,18 +37,34 @@ pub(in crate::store) fn apply_upsert_agent(
     };
     reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
 
-    // Another heartbeat may already have cleared the fence in this transaction
-    // or a prior commit. Each clear still respects the current operator state.
+    // Preserve the committed operator state against stale heartbeat snapshots
+    // in both directions (and across restricted-state changes). Explicit
+    // fences and ClearAgentFence keep their existing pending-fence lifecycle.
     let was_fenced = previous.as_ref().is_some_and(crate::store::pending_fence);
     let fenced = record.node_state == NodeState::Fenced;
+    let keep_fence = was_fenced && !clear_fence;
     if fenced && let Some(status) = record.last_status.as_mut() {
         status.node_state = NodeState::Fenced;
     }
-    if (fenced || was_fenced || clear_fence)
-        && let Some(prev) = &previous
-        && crate::store::operator_restricted(prev.node_state)
-    {
-        record.node_state = prev.node_state;
+    if let Some(prev) = &previous {
+        let prev_restricted = crate::store::operator_restricted(prev.node_state);
+        if (prev_restricted && record.node_state != prev.node_state)
+            || (!prev_restricted && crate::store::operator_restricted(record.node_state))
+        {
+            record.node_state = prev.node_state;
+        }
+        if !fenced
+            && !clear_fence
+            && let Some(status) = record.last_status.as_mut()
+        {
+            if keep_fence {
+                status.node_state = NodeState::Fenced;
+            } else if (prev_restricted && status.node_state != prev.node_state)
+                || (!prev_restricted && crate::store::operator_restricted(status.node_state))
+            {
+                status.node_state = record.node_state;
+            }
+        }
     }
 
     let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
@@ -61,7 +77,7 @@ pub(in crate::store) fn apply_upsert_agent(
         } else {
             prev.node_state
         };
-        if fenced {
+        if fenced || keep_fence {
             record.node_state = NodeState::Fenced;
         }
         emit_agent_state_change_event(tx, meta, &mut delta, prev_state, &record)?;
