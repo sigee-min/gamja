@@ -45,14 +45,9 @@ pub(super) struct DurableDeltaBatch<'a> {
     pub(super) delete_record_ids: &'a [u64],
 }
 
-fn stage_posting(
-    ops: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    key: VectorIndexKey,
-    list: &PostingList,
-) -> RdbResult<()> {
-    ops.push((posting_key(key, list.list_id), Some(list.encode()?)));
-    ops.push((raw_key(key, list.list_id), Some(list.raw_vecs.clone())));
-    Ok(())
+enum PersistBatch<'a, 'b> {
+    Full(&'a DurableBuildBatch<'b>),
+    Delta(&'a DurableDeltaBatch<'b>),
 }
 
 /// Atomically persist a freshly built vector index (KV manifest + postings + records + `SlabFabric`
@@ -63,24 +58,7 @@ pub(super) fn persist_full_index(
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
-    drain_directory_release(batch.key, store, durability, slab)?;
-    let snap = store.snapshot()?;
-    let old_entries = scan_prefix_entries(&snap, &index_prefix(batch.key))?;
-    let dir_bytes = batch.directory.encode()?;
-    let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-        Vec::with_capacity(old_entries.len() + 2 * batch.lists.len() + batch.records.len() + 1);
-    for (old_k, _) in old_entries {
-        owned_ops.push((old_k, None));
-    }
-    for list in batch.lists.values() {
-        stage_posting(&mut owned_ops, batch.key, list)?;
-    }
-    for (rec_id, rec) in batch.records {
-        owned_ops.push((record_key(batch.key, *rec_id), Some(encode_record(rec)?)));
-    }
-    publish_directory(
-        store, durability, slab, batch.key, batch.meta, &dir_bytes, owned_ops,
-    )
+    persist_batch(PersistBatch::Full(batch), store, durability, slab)
 }
 
 /// Atomically persist incremental vector mutations (`upsert` / `delete`) and swap the
@@ -91,29 +69,89 @@ pub(super) fn persist_delta(
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
-    let dir_bytes = batch.directory.encode()?;
-    let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(
-        2 * (batch.updated_lists.len() + batch.deleted_list_ids.len())
-            + batch.put_records.len()
-            + batch.delete_record_ids.len()
-            + 1,
+    persist_batch(PersistBatch::Delta(batch), store, durability, slab)
+}
+
+/// Shared staging and publication path for full rebuilds and incremental deltas.
+/// Transfers exactly one logical directory reference, even on a content-addressed dedup hit.
+fn persist_batch(
+    batch: PersistBatch<'_, '_>,
+    store: &Store,
+    durability: &dyn KvDurabilityPort,
+    slab: &dyn SlabPort,
+) -> RdbResult<()> {
+    let (key, meta, dir, recs) = match batch {
+        PersistBatch::Full(b) => (b.key, b.meta, b.directory, b.records),
+        PersistBatch::Delta(b) => (b.key, b.meta, b.directory, b.put_records),
+    };
+    let (old, del_lists, del_recs, list_len) = match batch {
+        PersistBatch::Full(b) => {
+            drain_directory_release(key, store, durability, slab)?;
+            let old = scan_prefix_entries(&store.snapshot()?, &index_prefix(key))?;
+            (old, &[][..], &[][..], b.lists.len())
+        }
+        PersistBatch::Delta(b) => (
+            Vec::new(),
+            b.deleted_list_ids,
+            b.delete_record_ids,
+            b.updated_lists.len(),
+        ),
+    };
+    let dir_bytes = dir.encode()?;
+    let mut ops_buf = Vec::with_capacity(
+        old.len() + 2 * (list_len + del_lists.len()) + recs.len() + del_recs.len() + 1,
     );
-    for list in batch.updated_lists {
-        stage_posting(&mut owned_ops, batch.key, list)?;
+    ops_buf.extend(old.into_iter().map(|(k, _)| (k, None)));
+    let mut push_list = |list: &PostingList| -> RdbResult<()> {
+        ops_buf.push((posting_key(key, list.list_id), Some(list.encode()?)));
+        ops_buf.push((raw_key(key, list.list_id), Some(list.raw_vecs.clone())));
+        Ok(())
+    };
+    match batch {
+        PersistBatch::Full(b) => b.lists.values().try_for_each(|l| push_list(l))?,
+        PersistBatch::Delta(b) => b.updated_lists.iter().try_for_each(push_list)?,
     }
-    for &list_id in batch.deleted_list_ids {
-        owned_ops.push((posting_key(batch.key, list_id), None));
-        owned_ops.push((raw_key(batch.key, list_id), None));
+    for &lid in del_lists {
+        ops_buf.push((posting_key(key, lid), None));
+        ops_buf.push((raw_key(key, lid), None));
     }
-    for (rec_id, rec) in batch.put_records {
-        owned_ops.push((record_key(batch.key, *rec_id), Some(encode_record(rec)?)));
+    for (rid, rec) in recs {
+        ops_buf.push((record_key(key, *rid), Some(encode_record(rec)?)));
     }
-    for &rec_id in batch.delete_record_ids {
-        owned_ops.push((record_key(batch.key, rec_id), None));
+    for &rid in del_recs {
+        ops_buf.push((record_key(key, rid), None));
     }
-    publish_directory(
-        store, durability, slab, batch.key, batch.meta, &dir_bytes, owned_ops,
-    )
+    durability.before_write(0)?;
+    drain_directory_release(key, store, durability, slab)?;
+    let owner = manifest_key(key);
+    let journal = Journal {
+        store,
+        durability,
+        slab,
+        scope: 0,
+    };
+    let mut write = journal.begin(&owner)?;
+    let previous = store.get(&owner)?;
+    let old = previous.as_deref().map(decode_manifest).transpose()?;
+    let manifest = VectorIndexManifest {
+        meta,
+        dir_extent_ptr: write.put_for_owner(&journal, &dir_bytes)?,
+        acquisition: write.first_token()?,
+    };
+    ops_buf.retain(|(k, _)| k != &owner);
+    ops_buf.push((owner.clone(), Some(encode_manifest(&manifest)?)));
+    stage_directory_release(key, old, &mut ops_buf)?;
+    let mut ops = vec![match &previous {
+        Some(v) => Op::AssertEq(&owner, v),
+        None => Op::AssertAbsent(&owner),
+    }];
+    ops.extend(ops_buf.iter().map(|(k, v)| match v {
+        Some(v) => Op::Put(k, v),
+        None => Op::Delete(k),
+    }));
+    let generation = write.publish(&journal, &ops)?;
+    durability.after_commit(0, generation)?;
+    drain_directory_release(key, store, durability, slab)
 }
 
 /// Remove all persisted KV entries for `key` and release any `SlabFabric` centroid directory extent.
@@ -181,50 +219,6 @@ pub(super) fn drain_directory_release(
         )?;
     }
     Ok(())
-}
-
-/// Rebuilds and incremental changes transfer exactly one
-/// logical directory reference, even on a content-addressed dedup hit.
-fn publish_directory(
-    store: &Store,
-    durability: &dyn KvDurabilityPort,
-    slab: &dyn SlabPort,
-    key: VectorIndexKey,
-    meta: VectorIndexMeta,
-    bytes: &[u8],
-    mut edits: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-) -> RdbResult<()> {
-    durability.before_write(0)?;
-    drain_directory_release(key, store, durability, slab)?;
-    let owner = manifest_key(key);
-    let journal = Journal {
-        store,
-        durability,
-        slab,
-        scope: 0,
-    };
-    let mut write = journal.begin(&owner)?;
-    let previous = store.get(&owner)?;
-    let old = previous.as_deref().map(decode_manifest).transpose()?;
-    let manifest = VectorIndexManifest {
-        meta,
-        dir_extent_ptr: write.put_for_owner(&journal, bytes)?,
-        acquisition: write.first_token()?,
-    };
-    edits.retain(|(k, _)| k != &owner);
-    edits.push((owner.clone(), Some(encode_manifest(&manifest)?)));
-    stage_directory_release(key, old, &mut edits)?;
-    let mut ops = vec![match &previous {
-        Some(v) => Op::AssertEq(&owner, v),
-        None => Op::AssertAbsent(&owner),
-    }];
-    ops.extend(edits.iter().map(|(k, v)| match v {
-        Some(v) => Op::Put(k, v),
-        None => Op::Delete(k),
-    }));
-    let generation = write.publish(&journal, &ops)?;
-    durability.after_commit(0, generation)?;
-    drain_directory_release(key, store, durability, slab)
 }
 
 fn stage_directory_release(
