@@ -2,16 +2,17 @@
 
 use super::{
     super::{
-        codec::{encode_catalog_record, CatalogRecord},
-        normalize_ident, publication, IndexMeta, RdbCatalog, SchemaMeta, TableMeta,
+        IndexMeta, RdbCatalog, SchemaMeta, TableMeta,
+        codec::{CatalogRecord, encode_catalog_record},
+        normalize_ident, publication,
     },
     items::{build_item, record_key},
 };
 use contracts::{
     rdb::{RdbError, RdbResult},
     table::{
-        AttributeValue, ConditionExpr, TableId, TransactWriteAction, TransactWriteReq,
-        MAX_TRANSACT_WRITE_ITEMS,
+        AttributeValue, ConditionExpr, MAX_TRANSACT_WRITE_ITEMS, TableId, TransactWriteAction,
+        TransactWriteReq,
     },
 };
 use std::collections::BTreeMap;

@@ -6,8 +6,8 @@ mod items;
 pub(super) use items::{build_database_item, build_role_item, build_schema_item};
 
 use super::{
-    codec::CatalogRecord, decode_item_record, normalize_ident, DatabaseMeta, EnsuredRdbTables,
-    IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, SnapshotMeta, TableMeta,
+    DatabaseMeta, EnsuredRdbTables, IndexMeta, RdbCatalog, RoleMeta, SchemaMeta, SnapshotMeta,
+    TableMeta, codec::CatalogRecord, decode_item_record, normalize_ident,
 };
 use contracts::{
     rdb::{RdbError, RdbResult},

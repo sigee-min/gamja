@@ -1,8 +1,8 @@
 //! Record item and sort-key builders for `_gamja.rdb.*` catalog rows.
 
 use super::super::{
-    codec::{encode_catalog_record, CatalogRecord},
     DatabaseMeta, RoleMeta, SchemaMeta,
+    codec::{CatalogRecord, encode_catalog_record},
 };
 use contracts::{
     rdb::{RdbError, RdbResult},
