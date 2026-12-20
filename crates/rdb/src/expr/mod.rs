@@ -75,8 +75,11 @@ fn hash_folded(seed: u64, table: Option<&str>, col: &str) -> u64 {
 }
 
 pub(crate) fn undefined_column(table: Option<&str>, col: &str) -> RdbError {
-    let name = table.map_or_else(|| col.to_owned(), |t| format!("{t}.{col}"));
-    RdbError::undefined_column(format!("column \"{name}\" does not exist"))
+    let message = match table {
+        Some(t) => format!("column \"{t}.{col}\" does not exist"),
+        None => format!("column \"{col}\" does not exist"),
+    };
+    RdbError::undefined_column(message)
 }
 
 pub(crate) fn resolve_column_index(
@@ -89,20 +92,58 @@ pub(crate) fn resolve_column_index(
         .position(|(qualifier, name)| column_matches(qualifier.as_deref(), name, table, col))
 }
 
+#[derive(Clone, Copy)]
+enum Columns<'a> {
+    Eval(&'a [(Option<String>, String)]),
+    Table(&'a [crate::catalog::ColumnDef]),
+}
+
+impl<'a> Columns<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::Eval(cols) => cols.len(),
+            Self::Table(cols) => cols.len(),
+        }
+    }
+
+    #[inline]
+    fn get(self, idx: usize) -> (Option<&'a str>, &'a str) {
+        match self {
+            Self::Eval(cols) => {
+                let (q, n) = &cols[idx];
+                (q.as_deref(), n.as_str())
+            }
+            Self::Table(cols) => (None, cols[idx].name.as_str()),
+        }
+    }
+
+    #[inline]
+    fn position(self, table: Option<&str>, col: &str) -> Option<usize> {
+        match self {
+            Self::Eval(cols) => resolve_column_index(cols, table, col),
+            Self::Table(cols) => cols
+                .iter()
+                .position(|c| column_matches(None, &c.name, table, col)),
+        }
+    }
+}
+
 struct SlotTable {
     seed: u64,
     slots: Vec<usize>,
 }
 
 impl SlotTable {
-    fn build(columns: &[(Option<String>, String)], qualified: bool) -> Self {
+    fn build(columns: Columns<'_>, qualified: bool) -> Self {
         let seed = RandomState::new().hash_one(0u64);
         let cap = columns.len().saturating_mul(2).next_power_of_two();
         let mask = cap - 1;
         let mut slots = vec![0usize; cap];
-        for (idx, (qualifier, name)) in columns.iter().enumerate() {
+        for idx in 0..columns.len() {
+            let (qualifier, name) = columns.get(idx);
             let table = if qualified {
-                let Some(q) = qualifier.as_deref() else {
+                let Some(q) = qualifier else {
                     continue;
                 };
                 Some(q)
@@ -116,8 +157,8 @@ impl SlotTable {
                     slots[pos] = idx + 1;
                     break;
                 }
-                let (pq, pn) = &columns[entry - 1];
-                if column_matches(pq.as_deref(), pn, table, name) {
+                let (pq, pn) = columns.get(entry - 1);
+                if column_matches(pq, pn, table, name) {
                     break;
                 }
                 pos = (pos + 1) & mask;
@@ -126,12 +167,7 @@ impl SlotTable {
         Self { seed, slots }
     }
 
-    fn get(
-        &self,
-        columns: &[(Option<String>, String)],
-        table: Option<&str>,
-        col: &str,
-    ) -> Option<usize> {
+    fn get(&self, columns: Columns<'_>, table: Option<&str>, col: &str) -> Option<usize> {
         let mask = self.slots.len() - 1;
         let mut pos = (hash_folded(self.seed, table, col) as usize) & mask;
         loop {
@@ -140,8 +176,8 @@ impl SlotTable {
                 return None;
             }
             let idx = entry - 1;
-            let (q, n) = &columns[idx];
-            if column_matches(q.as_deref(), n, table, col) {
+            let (q, n) = columns.get(idx);
+            if column_matches(q, n, table, col) {
                 return Some(idx);
             }
             pos = (pos + 1) & mask;
@@ -152,7 +188,7 @@ impl SlotTable {
 /// Per-binding column resolver using ASCII-insensitive first-match semantics.
 /// Stays allocation-free for tiny or narrow bindings and lazily indexes wide repeated lookups.
 pub(crate) struct ColumnIndex<'a> {
-    columns: &'a [(Option<String>, String)],
+    columns: Columns<'a>,
     unqual_budget: usize,
     qual_budget: usize,
     by_name: Option<SlotTable>,
@@ -164,6 +200,14 @@ impl<'a> ColumnIndex<'a> {
     const LINEAR_LOOKUPS: usize = 2;
 
     pub(crate) fn new(columns: &'a [(Option<String>, String)]) -> Self {
+        Self::with_columns(Columns::Eval(columns))
+    }
+
+    pub(crate) fn for_table(columns: &'a [crate::catalog::ColumnDef]) -> Self {
+        Self::with_columns(Columns::Table(columns))
+    }
+
+    fn with_columns(columns: Columns<'a>) -> Self {
         let budget = if columns.len() >= Self::MIN_INDEX_COLS {
             Self::LINEAR_LOOKUPS
         } else {
@@ -185,7 +229,7 @@ impl<'a> ColumnIndex<'a> {
         };
         if *budget > 0 {
             *budget -= 1;
-            return resolve_column_index(self.columns, table, col);
+            return self.columns.position(table, col);
         }
         let tbl = slot_table.get_or_insert_with(|| SlotTable::build(self.columns, qualified));
         tbl.get(self.columns, table, col)
@@ -1022,6 +1066,27 @@ mod tests {
             let mut idx = ColumnIndex::new(&cols[..w]);
             for (t, c) in qs.into_iter().flat_map(|q| [q, q, q]) {
                 assert_eq!(idx.resolve(t, c), resolve_column_index(&cols[..w], t, c));
+            }
+            let defs: Vec<_> = cols[..w]
+                .iter()
+                .map(|(_, name)| crate::catalog::ColumnDef {
+                    name: name.clone(),
+                    col_type: contracts::rdb::RdbColumnType::Int4,
+                    nullable: true,
+                    default_sql: None,
+                    is_serial: false,
+                    is_identity: false,
+                    is_primary_key: false,
+                    is_unique: false,
+                })
+                .collect();
+            let mut tidx = ColumnIndex::for_table(&defs);
+            for (t, c) in qs.into_iter().flat_map(|q| [q, q, q]) {
+                let want = t
+                    .is_none()
+                    .then(|| defs.iter().position(|d| d.name.eq_ignore_ascii_case(c)))
+                    .flatten();
+                assert_eq!(tidx.resolve(t, c), want);
             }
         }
     }

@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
-    expr::{EvalContext, EvalRow, cast::cast_value, eval_expr},
+    expr::{ColumnIndex, EvalContext, EvalRow, cast::cast_value, eval_expr, undefined_column},
     sql::{
         ast::{DeleteStmt, Expr, InsertStmt, OnConflictAction, UpdateStmt},
         parse_expr_str,
@@ -55,12 +55,17 @@ fn resolve_unique_target_slots<'a>(
     names: impl IntoIterator<Item = &'a str>,
     context: &str,
 ) -> RdbResult<Vec<usize>> {
+    let names = names.into_iter();
     let mut slots = Vec::new();
     let mut seen = vec![false; tbl.columns.len()];
+    let mut lookup =
+        (!matches!(names.size_hint().1, Some(0..=8))).then(|| ColumnIndex::for_table(&tbl.columns));
     for name in names {
-        let idx = tbl.column_index(name).ok_or_else(|| {
-            RdbError::undefined_column(format!("column \"{name}\" does not exist"))
-        })?;
+        let idx = match lookup.as_mut() {
+            Some(l) => l.resolve(None, name),
+            None => tbl.column_index(name),
+        }
+        .ok_or_else(|| undefined_column(None, name))?;
         if seen[idx] {
             return Err(RdbError::syntax(format!(
                 "column \"{name}\" specified more than once in {context}"
