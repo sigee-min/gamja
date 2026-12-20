@@ -79,6 +79,9 @@ fn length_and_octet_length_semantics() {
         ("CAST('Infinity' AS float4)::int4", "22003"),
         ("CAST('-Infinity' AS float8)::smallint", "22003"),
         ("CAST('9223372036854775808' AS float8)::bigint", "22003"),
+        ("ARRAY[] <-> ARRAY[]", "22P02"),
+        ("ARRAY[1e100] <-> '[1]'", "22003"),
+        ("ARRAY[1] <-> ARRAY[CAST('NaN' AS float4)]", "22P02"),
     ] {
         let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
         assert_eq!(
@@ -286,6 +289,7 @@ fn length_and_octet_length_semantics() {
         ("22003", Some(E::NumericValueOutOfRange))
     );
     let (p63, m63, f32_63) = (2.0f64.powi(63), -(2.0f64.powi(63)), 2.0f32.powi(63));
+    let (vn, v1, v2) = (&T::Vector(None), &T::Vector(Some(1)), &T::Vector(Some(2)));
     for (v, t, want) in [
         (V::Float8(-1.75), &T::Int4, Ok(V::Int4(-2))),
         (V::Float4(1.75), &T::Int2, Ok(V::Int2(2))),
@@ -317,6 +321,34 @@ fn length_and_octet_length_semantics() {
         (V::Int4(32768), &T::Int2, Err("22003")),
         (V::Numeric("2".into()), &T::Int4, Ok(V::Int4(2))),
         (V::Text("1.75".into()), &T::Int4, Err("22P02")),
+        (V::Array(vec![]), vn, Err("22P02")),
+        (V::Vector(vec![]), vn, Err("22P02")),
+        (V::Array(vec![V::Float8(f64::NAN)]), v1, Err("22P02")),
+        (V::Vector(vec![f32::NAN]), v1, Err("22P02")),
+        (V::Array(vec![V::Float4(f32::INFINITY)]), v1, Err("22P02")),
+        (V::Vector(vec![f32::NEG_INFINITY]), v1, Err("22P02")),
+        (V::Array(vec![V::Text("inf".into())]), vn, Err("22P02")),
+        (V::Array(vec![V::Float8(1e100)]), v1, Err("22003")),
+        (V::Array(vec![V::Text("1e400".into())]), vn, Err("22003")),
+        (V::Array(vec![V::Numeric("1e400".into())]), vn, Err("22003")),
+        (V::Array(vec![V::Bool(true)]), vn, Err("42804")),
+        (
+            V::Array(vec![V::Int4(1), V::Float8(1e-100)]),
+            v2,
+            Ok(V::Vector(vec![1.0, 0.0])),
+        ),
+        (
+            V::Array(vec![V::Float8(f32::MAX as f64)]),
+            v1,
+            Ok(V::Vector(vec![f32::MAX])),
+        ),
+        (
+            V::Vector(vec![1.0, -2.5]),
+            v2,
+            Ok(V::Vector(vec![1.0, -2.5])),
+        ),
+        (V::Text("[1, 2]".into()), v2, Ok(V::Vector(vec![1.0, 2.0]))),
+        (V::Vector(vec![1.0, 2.0]), &T::Vector(Some(3)), Err("22P02")),
     ] {
         assert_eq!(
             cast::cast_value(&v, t).map_err(|e| e.sqlstate()),
