@@ -224,6 +224,12 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
             RdbValue::Timestamp(x) | RdbValue::Timestamptz(x),
             RdbValue::Timestamp(y) | RdbValue::Timestamptz(y),
         ) => x.cmp(y),
+        (RdbValue::Vector(x), RdbValue::Vector(y)) => x
+            .iter()
+            .zip(y)
+            .map(|(a, b)| a.total_cmp(b))
+            .find(|&o| o != Ordering::Equal)
+            .unwrap_or_else(|| x.len().cmp(&y.len())),
         (RdbValue::Array(x), RdbValue::Array(y)) => compare_arrays(x, y),
         _ => a
             .to_pg_text()
