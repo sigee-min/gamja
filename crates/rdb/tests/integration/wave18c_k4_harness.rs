@@ -469,6 +469,78 @@ async fn d5a_timeout_aborts_transaction_at_row_boundary() {
     let kv_before = counts();
     let refs_before = cluster.slab.live_refcounts();
     let extents_before = cluster.slab.live_extents();
+    let shows = [
+        "SHOW TRANSACTION ISOLATION LEVEL",
+        "SHOW transaction_isolation",
+    ];
+    for (begin, local, end, want) in [
+        ("BEGIN", false, "ROLLBACK", "read committed"),
+        (
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            false,
+            "COMMIT",
+            "serializable",
+        ),
+        (
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            true,
+            "ROLLBACK",
+            "serializable",
+        ),
+        (
+            "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            false,
+            "ROLLBACK",
+            "repeatable read",
+        ),
+        ("BEGIN READ ONLY", false, "ROLLBACK", "read committed"),
+    ] {
+        let mut t = session.clone();
+        t.tx_id = engine
+            .execute_statement(&session, begin, &[])
+            .await
+            .unwrap()
+            .tx_id;
+        if local {
+            engine
+                .execute_statement(&t, "SET LOCAL statement_timeout = 100", &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                engine
+                    .execute_statement(&t, "SHOW statement_timeout", &[])
+                    .await
+                    .unwrap()
+                    .rows[0]
+                    .values,
+                vec![RdbValue::Text("100".into())]
+            );
+        }
+        for q in shows {
+            let r = engine.execute_statement(&t, q, &[]).await.unwrap();
+            assert_eq!(r.columns[0].name, "transaction_isolation");
+            assert_eq!(r.columns[0].col_type, contracts::rdb::RdbColumnType::Text);
+            assert_eq!(
+                r.rows[0].values,
+                vec![RdbValue::Text(want.into())],
+                "{begin} {local}: {q}"
+            );
+        }
+        if begin == "BEGIN READ ONLY" {
+            engine
+                .execute_statement(&t, "SET TRANSACTION READ WRITE", &[])
+                .await
+                .unwrap();
+        }
+        engine.execute_statement(&t, end, &[]).await.unwrap();
+        for q in shows {
+            let r = engine.execute_statement(&session, q, &[]).await.unwrap();
+            assert_eq!(
+                r.rows[0].values,
+                vec![RdbValue::Text("read committed".into())]
+            );
+        }
+    }
     let mut tx = session.clone();
     tx.tx_id = engine
         .execute_statement(&session, "BEGIN", &[])
