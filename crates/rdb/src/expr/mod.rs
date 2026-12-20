@@ -55,7 +55,7 @@ pub(crate) fn eval_expr_joined(
     right: &[RdbValue],
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<RdbValue> {
-    eval_with(expr, RowLookup::Cols(columns), left, right, ctx, None, None)
+    eval_with::<false>(expr, RowLookup::Cols(columns), left, right, ctx, None, None)
 }
 
 /// Evaluate `expr` against split left/right rows sharing a table schema via `index`.
@@ -69,7 +69,7 @@ pub(crate) fn eval_expr_aliased<'a>(
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<RdbValue> {
     let lookup = RowLookup::Aliased(index, left_alias, right_alias);
-    eval_with(expr, lookup, left, right, ctx, None, None)
+    eval_with::<false>(expr, lookup, left, right, ctx, None, None)
 }
 
 /// Evaluate `expr` using scalar semantics while resolving aggregate calls via `eval_agg`
@@ -81,18 +81,15 @@ pub(crate) fn eval_expr_with_agg(
     resolve_bound: Option<&BoundExprFn<'_>>,
     eval_agg: &mut AggEvalFn<'_>,
 ) -> RdbResult<RdbValue> {
-    eval_with(
-        expr,
-        RowLookup::Cols(row.columns),
-        row.values,
-        &[],
-        ctx,
-        resolve_bound,
-        Some(eval_agg),
-    )
+    let (cols, vals) = (RowLookup::Cols(row.columns), row.values);
+    if resolve_bound.is_some() {
+        eval_with::<true>(expr, cols, vals, &[], ctx, resolve_bound, Some(eval_agg))
+    } else {
+        eval_with::<false>(expr, cols, vals, &[], ctx, None, Some(eval_agg))
+    }
 }
 
-fn eval_with(
+fn eval_with<const HAS_BOUND: bool>(
     expr: &Expr,
     lookup: RowLookup<'_, '_>,
     left: &[RdbValue],
@@ -101,7 +98,7 @@ fn eval_with(
     resolve_bound: Option<&BoundExprFn<'_>>,
     agg: Option<&mut AggEvalFn<'_>>,
 ) -> RdbResult<RdbValue> {
-    Evaluator {
+    Evaluator::<HAS_BOUND> {
         lookup,
         left,
         right,
@@ -112,7 +109,7 @@ fn eval_with(
     .eval(expr)
 }
 
-struct Evaluator<'a, 'b, 'v, 'ctx, 'agg, 'bound> {
+struct Evaluator<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool> {
     lookup: RowLookup<'a, 'b>,
     left: &'v [RdbValue],
     right: &'v [RdbValue],
@@ -121,25 +118,56 @@ struct Evaluator<'a, 'b, 'v, 'ctx, 'agg, 'bound> {
     agg: Option<&'v mut AggEvalFn<'agg>>,
 }
 
-impl Evaluator<'_, '_, '_, '_, '_, '_> {
+impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
+    Evaluator<'a, 'b, 'v, 'ctx, 'agg, 'bound, HAS_BOUND>
+{
     fn eval(&mut self, expr: &Expr) -> RdbResult<RdbValue> {
-        if let Some(val) = self.resolve_bound.and_then(|f| f(expr)) {
-            return Ok(val);
+        let mut slot = None;
+        match self.eval_operand(expr, &mut slot)? {
+            Some(v) => Ok(v.clone()),
+            None => Ok(slot.unwrap_or(RdbValue::Null)),
+        }
+    }
+
+    #[inline(always)]
+    fn eval_operand<'o>(
+        &mut self,
+        expr: &'o Expr,
+        slot: &mut Option<RdbValue>,
+    ) -> RdbResult<Option<&'o RdbValue>>
+    where
+        'v: 'o,
+        'ctx: 'o,
+    {
+        if HAS_BOUND && let Some(val) = self.resolve_bound.and_then(|f| f(expr)) {
+            *slot = Some(val);
+            return Ok(None);
         }
         match expr {
-            Expr::Literal(v) => Ok(v.clone()),
+            Expr::Literal(v) => Ok(Some(v)),
             Expr::Param(idx) => self
                 .ctx
                 .params
                 .get(idx.saturating_sub(1))
-                .cloned()
+                .map(Some)
                 .ok_or_else(|| {
                     RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))
                 }),
             Expr::Column { table, name } => self
                 .lookup
                 .get(self.left, self.right, table.as_deref(), name)
-                .cloned(),
+                .map(Some),
+            other => {
+                *slot = Some(self.eval_computed(other)?);
+                Ok(None)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn eval_computed(&mut self, expr: &Expr) -> RdbResult<RdbValue> {
+        match expr {
+            Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => unreachable!(),
             Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?),
             Expr::IsNull { expr, negated } => {
                 Ok(RdbValue::Bool(self.eval(expr)?.is_null() != *negated))
@@ -246,12 +274,6 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
     }
 
     fn eval_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> RdbResult<RdbValue> {
-        if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            let (lv, rv) = (self.eval(left)?, self.eval(right)?);
-            let (lb, rb) = (as_bool(&lv)?, as_bool(&rv)?);
-            return Ok(eval_logic(op, lb, rb).map_or(RdbValue::Null, RdbValue::Bool));
-        }
-
         if let (Expr::Row(l_elems), Expr::Row(r_elems)) = (left, right) {
             return eval_row_comparison(op, l_elems, r_elems, |l, r| {
                 Ok((self.eval(l)?, self.eval(r)?))
@@ -262,48 +284,26 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
                 "row-value comparison requires row-value expressions on both sides",
             ));
         }
-
-        if matches!(op, BinaryOp::Like | BinaryOp::ILike) {
-            let (lo, ro);
-            let mut refs = [None, None];
-            for (slot, e) in refs.iter_mut().zip([left, right]) {
-                *slot = match (self.resolve_bound.is_none(), e) {
-                    (true, Expr::Literal(v)) => Some(v),
-                    (true, Expr::Param(i)) => self.ctx.params.get(i.saturating_sub(1)),
-                    (true, Expr::Column { table, name }) => self
-                        .lookup
-                        .get(self.left, self.right, table.as_deref(), name)
-                        .ok(),
-                    _ => None,
-                };
-            }
-            let (lv, rv) = match refs {
-                [Some(l), Some(r)] => (l, r),
-                _ => {
-                    lo = self.eval(left)?;
-                    ro = self.eval(right)?;
-                    (&lo, &ro)
-                }
-            };
-            if lv.is_null() || rv.is_null() {
-                return Ok(RdbValue::Null);
-            }
-            return Ok(RdbValue::Bool(like_match_values(
-                lv,
-                rv,
-                op == BinaryOp::ILike,
-            )?));
-        }
-        let lv = self.eval(left)?;
-        let rv = self.eval(right)?;
-        if matches!(op, BinaryOp::JsonArrow | BinaryOp::JsonArrowText) {
-            return eval_jsonb_arrow(&lv, &rv, op == BinaryOp::JsonArrowText);
-        }
-        if lv.is_null() || rv.is_null() {
+        let (mut lo, mut ro) = (None, None);
+        let l = self.eval_operand(left, &mut lo)?;
+        let r = self.eval_operand(right, &mut ro)?;
+        let (Some(lv), Some(rv)) = (l.or(lo.as_ref()), r.or(ro.as_ref())) else {
             return Ok(RdbValue::Null);
+        };
+        match op {
+            BinaryOp::And | BinaryOp::Or => {
+                Ok(eval_logic(op, as_bool(lv)?, as_bool(rv)?)
+                    .map_or(RdbValue::Null, RdbValue::Bool))
+            }
+            _ if lv.is_null() || rv.is_null() => Ok(RdbValue::Null),
+            BinaryOp::Like | BinaryOp::ILike => {
+                like_match_values(lv, rv, op == BinaryOp::ILike).map(RdbValue::Bool)
+            }
+            BinaryOp::JsonArrow | BinaryOp::JsonArrowText => {
+                eval_jsonb_arrow(lv, rv, op == BinaryOp::JsonArrowText)
+            }
+            _ => eval_scalar_binary(op, lv, rv),
         }
-
-        eval_scalar_binary(op, &lv, &rv)
     }
 
     fn eval_function(
