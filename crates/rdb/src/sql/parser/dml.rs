@@ -74,7 +74,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_update(&mut self) -> RdbResult<UpdateStmt> {
         let (schema, table) = self.parse_qualified_name()?;
-        let alias = self.parse_optional_alias(true)?;
+        let alias = self.parse_optional_alias(false)?;
         let assignments = self.parse_set_assignments()?;
         let selection = self.parse_optional_where()?;
         let returning = self.parse_optional_returning()?;
@@ -91,7 +91,7 @@ impl Parser<'_> {
     pub(super) fn parse_delete(&mut self) -> RdbResult<DeleteStmt> {
         self.expect_kw("FROM")?;
         let (schema, table) = self.parse_qualified_name()?;
-        let alias = self.parse_optional_alias(true)?;
+        let alias = self.parse_optional_alias(false)?;
         let selection = self.parse_optional_where()?;
         let returning = self.parse_optional_returning()?;
         Ok(DeleteStmt {
@@ -149,6 +149,12 @@ impl Parser<'_> {
                     let _ = self.consume_kw("OUTER");
                     self.expect_kw("JOIN")?;
                     Some(JoinKind::Right)
+                } else if self.consume_kw("FULL") {
+                    let _ = self.consume_kw("OUTER");
+                    self.expect_kw("JOIN")?;
+                    return Err(RdbError::feature_not_supported(
+                        "FULL JOIN is not supported",
+                    ));
                 } else if self.consume_kw("CROSS") {
                     self.expect_kw("JOIN")?;
                     Some(JoinKind::Cross)
@@ -326,7 +332,7 @@ impl Parser<'_> {
             self.expect_kw("TIME")?;
             as_of_system_time = Some(self.parse_expr()?);
         }
-        let alias = self.parse_optional_alias(true)?;
+        let alias = self.parse_optional_alias(as_of_system_time.is_none())?;
         if as_of_system_time.is_none() && self.peek().is_kw("AS") && self.peek_at(1).is_kw("OF") {
             self.advance();
             self.advance();
@@ -370,6 +376,7 @@ fn is_clause_stopper(ident: &str) -> bool {
             | "INNER"
             | "LEFT"
             | "RIGHT"
+            | "FULL"
             | "CROSS"
             | "ON"
             | "SET"
