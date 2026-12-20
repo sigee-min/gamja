@@ -190,7 +190,9 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
     fn eval_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> RdbResult<RdbValue> {
         if let (Expr::Row(l_elems), Expr::Row(r_elems)) = (left, right) {
             return eval_row_comparison(op, l_elems, r_elems, |l, r| {
-                Ok((self.eval(l)?, self.eval(r)?))
+                let lv = self.eval_operand(l)?;
+                let rv = self.eval_operand(r)?;
+                Ok((!lv.is_null() && !rv.is_null()).then(|| compare_values(&lv, &rv)))
             });
         }
         if matches!((left, right), (Expr::Row(_), _) | (_, Expr::Row(_))) {

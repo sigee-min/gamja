@@ -44,7 +44,7 @@ pub(super) fn eval_row_comparison(
     op: BinaryOp,
     l_elems: &[Expr],
     r_elems: &[Expr],
-    mut eval_pair: impl FnMut(&Expr, &Expr) -> RdbResult<(RdbValue, RdbValue)>,
+    mut compare_pair: impl FnMut(&Expr, &Expr) -> RdbResult<Option<Ordering>>,
 ) -> RdbResult<RdbValue> {
     if l_elems.len() != r_elems.len() {
         return Err(RdbError::datatype_mismatch(format!(
@@ -60,17 +60,11 @@ pub(super) fn eval_row_comparison(
     };
     let mut saw_null = false;
     for (le, re) in l_elems.iter().zip(r_elems.iter()) {
-        let (lv, rv) = eval_pair(le, re)?;
-        if lv.is_null() || rv.is_null() {
-            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
-                saw_null = true;
-                continue;
-            }
-            return Ok(RdbValue::Null);
-        }
-        let ord = compare_values(&lv, &rv);
-        if ord != Ordering::Equal {
-            return Ok(RdbValue::Bool(eval_cmp(op, || ord).unwrap_or(eq_match)));
+        match compare_pair(le, re)? {
+            None if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) => saw_null = true,
+            None => return Ok(RdbValue::Null),
+            Some(Ordering::Equal) => {}
+            Some(ord) => return Ok(RdbValue::Bool(eval_cmp(op, || ord).unwrap_or(eq_match))),
         }
     }
     Ok(if saw_null {
