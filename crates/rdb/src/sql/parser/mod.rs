@@ -323,7 +323,7 @@ impl Parser<'_> {
         if self.consume_kw("SHOW") {
             let name = if self.consume_kw("TRANSACTION") {
                 if self.consume_kw("ISOLATION") {
-                    let _ = self.consume_kw("LEVEL");
+                    self.expect_kw("LEVEL")?;
                     "transaction_isolation".into()
                 } else {
                     "transaction".into()
@@ -514,6 +514,11 @@ mod tests {
             "SET foo = , 1",
             "SET foo = -",
             "SET foo = 1 2",
+            "SHOW TRANSACTION ISOLATION",
+            "SHOW TRANSACTION ISOLATION;",
+            "show transaction isolation",
+            "SHOW TRANSACTION ISOLATION foo",
+            "SHOW TRANSACTION ISOLATION LEVEL extra",
         ] {
             assert_eq!(parse_sql(sql).unwrap_err().sqlstate(), "42601", "{sql}");
         }
@@ -534,6 +539,18 @@ mod tests {
         ] {
             assert!(
                 matches!(parse_sql(sql), Ok(Statement::Set { value, local, .. }) if value == val && local == loc),
+                "{sql}"
+            );
+        }
+        for (sql, expected) in [
+            ("SHOW transaction_isolation", "transaction_isolation"),
+            ("SHOW TRANSACTION ISOLATION LEVEL", "transaction_isolation"),
+            ("ShOw TrAnSaCtIoN iSoLaTiOn LeVeL;", "transaction_isolation"),
+            ("SHOW server_version", "server_version"),
+            ("SHOW TRANSACTION", "transaction"),
+        ] {
+            assert!(
+                matches!(parse_sql(sql), Ok(Statement::Show(ref name)) if name == expected),
                 "{sql}"
             );
         }
