@@ -115,8 +115,7 @@ fn classify_object(active_rules: &[&IlmRule], obj: &IlmObject, now_ms: u64, plan
                 }
             }
             IlmAction::TransitionCold { after_days, .. } => {
-                if obj.storage_class != IlmStorageClass::Cold
-                    && age_ms >= u64::from(after_days).saturating_mul(MS_PER_DAY)
+                if age_ms >= u64::from(after_days).saturating_mul(MS_PER_DAY)
                     && cold_match.is_none_or(|prev| rule.id < prev.id)
                 {
                     cold_match = Some(rule);
@@ -127,7 +126,16 @@ fn classify_object(active_rules: &[&IlmRule], obj: &IlmObject, now_ms: u64, plan
 
     if let Some(rule) = expire_match {
         plan.to_expire.push(planned_action(obj, rule, age_days));
-    } else if let Some(rule) = cold_match {
+    } else if let Some(rule) = cold_match
+        && (obj.storage_class != IlmStorageClass::Cold
+            || matches!(
+                rule.action,
+                IlmAction::TransitionCold {
+                    target_profile_id: Some(_),
+                    ..
+                }
+            ))
+    {
         plan.to_cold.push(planned_action(obj, rule, age_days));
     }
 }
