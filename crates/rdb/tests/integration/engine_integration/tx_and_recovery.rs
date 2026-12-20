@@ -196,6 +196,20 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
             "SELECT id FROM accounts WHERE id = 1 FOR UPDATE;ROLLBACK TO SAVEPOINT s1",
             "accounts:1:U",
         ),
+        // Case-distinct quoted savepoints must not collide with folded unquoted names.
+        (
+            "SAVEPOINT \"S\";SELECT id FROM a WHERE id = 2 FOR UPDATE;SAVEPOINT s;ROLLBACK TO SAVEPOINT \"S\"",
+            "a:2:U",
+        ),
+        (
+            "SAVEPOINT \"S\";SELECT id FROM a WHERE id = 2 FOR UPDATE;SAVEPOINT \"S\";SELECT id FROM accounts WHERE id = 1 FOR UPDATE;SAVEPOINT s;RELEASE SAVEPOINT \"S\"",
+            "a:2:U! accounts:1:U!",
+        ),
+        ("ROLLBACK TO SAVEPOINT \"S\"", "a:2:U accounts:1:U"),
+        (
+            "SAVEPOINT Foo;SELECT id FROM a WHERE id = 2 FOR UPDATE;ROLLBACK TO SAVEPOINT fOO;RELEASE SAVEPOINT \"foo\"",
+            "a:2:U",
+        ),
     ] {
         for q in cmds.split(';').filter(|q| !q.is_empty()) {
             h.exec(&sa, q).await;
