@@ -250,6 +250,30 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         (ext_sel.error_sqlstate, ext_sel.rows),
         (None, vec![vec![Some("1".into()), Some("alpha".into())]])
     );
+    // 3b. Binary vector parameter validation (OID 16385, format 1) before portal binding.
+    let want_sub = format!("[1.5,-0,{}]", f32::from_bits(1));
+    for (raw, want) in [
+        (Some(&[0, 0, 0][..]), Err("22P02")),
+        (Some(&[0, 0, 0, 0][..]), Err("22P02")),
+        (Some(&[0, 0, 0, 0, 0][..]), Err("22P02")),
+        (Some(&[0, 1, 0, 0, 0x7f, 0xc0, 0, 0][..]), Err("22P02")),
+        (Some(&[0, 1, 0, 0, 0x7f, 0x80, 0, 0][..]), Err("22P02")),
+        (Some(&[0, 1, 0, 0, 0xff, 0x80, 0, 0][..]), Err("22P02")),
+        (
+            Some(&[0, 3, 0, 0, 0x3f, 0xc0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 1][..]),
+            Ok(Some(want_sub.as_str())),
+        ),
+        (None, Ok(None)),
+    ] {
+        let r = prod
+            .extended_query("SELECT $1", &[16385], &[raw], &[1], &[0])
+            .await;
+        let got = r
+            .error_sqlstate
+            .as_deref()
+            .map_or_else(|| Ok(r.rows[0][0].as_deref()), Err);
+        assert_eq!(got, want, "bin vec {raw:?}");
+    }
 
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
     let sqs = stack.sqs_client();

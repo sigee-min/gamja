@@ -169,10 +169,21 @@ fn decode_binary_param(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
             if bytes.len() != 4 + dim * 4 {
                 return Err(RdbError::invalid_text_rep("invalid binary vector length"));
             }
+            if dim == 0 {
+                return Err(RdbError::invalid_text_rep(
+                    "vector must have at least 1 dimension",
+                ));
+            }
             let mut out = Vec::with_capacity(dim);
             for chunk in bytes[4..].as_chunks::<4>().0 {
                 let bits = u32::from_be_bytes(*chunk);
-                out.push(f32::from_bits(bits));
+                let f = f32::from_bits(bits);
+                if !f.is_finite() {
+                    return Err(RdbError::invalid_text_rep(
+                        "vector components must be finite",
+                    ));
+                }
+                out.push(f);
             }
             Ok(RdbValue::Vector(out))
         }
