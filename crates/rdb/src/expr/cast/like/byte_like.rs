@@ -1,6 +1,12 @@
-use super::invalid_like_escape;
-use contracts::rdb::RdbResult;
+use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 use std::borrow::Cow;
+
+pub(super) fn invalid_like_escape() -> RdbError {
+    RdbError::new(
+        RdbErrorCode::InvalidEscapeSequence,
+        "LIKE pattern must not end with escape character",
+    )
+}
 
 /// One `%`-delimited bytea `LIKE` segment parsed once with escapes resolved.
 enum ByteSeg<'a> {
@@ -59,13 +65,9 @@ impl ByteSeg<'_> {
                 let tail = len - off - anchor.len();
                 let mut cursor = 0;
                 while cursor + *len <= text.len() {
-                    let hay = &text[cursor + off..text.len() - tail];
-                    let rel = find_bytes(hay, anchor)?;
+                    let rel = find_bytes(&text[cursor + off..text.len() - tail], anchor)?;
                     let start = cursor + rel;
-                    if runs
-                        .iter()
-                        .all(|(r_off, b)| text[start + r_off..start + r_off + b.len()] == **b)
-                    {
+                    if self.matches_at(&text[start..start + len]) {
                         return Some(&text[start + len..]);
                     }
                     cursor = start + 1;
@@ -109,7 +111,7 @@ impl<'a> SegList<'a> {
     }
 }
 
-pub(super) fn like_match_bytes(text: &[u8], pattern: &[u8]) -> RdbResult<bool> {
+pub(in crate::expr::cast) fn like_match_bytes(text: &[u8], pattern: &[u8]) -> RdbResult<bool> {
     let mut segs = SegList {
         inline: [EMPTY_LIT, EMPTY_LIT, EMPTY_LIT],
         len: 0,
@@ -145,42 +147,38 @@ fn parse_byte_segs<'a>(pattern: &'a [u8], segs: &mut SegList<'a>) -> RdbResult<(
     let mut esc_buf: Option<Vec<u8>> = None;
     let mut i = 0usize;
 
-    let take_run = |esc: &mut Option<Vec<u8>>, start: usize, end: usize| {
-        esc.take()
-            .map_or_else(|| Cow::Borrowed(&pattern[start..end]), Cow::Owned)
-    };
     while i <= pattern.len() {
-        match pattern.get(i).copied() {
-            Some(b'%') | None => {
-                let lit = take_run(&mut esc_buf, run_start, i);
-                segs.push(match runs.take() {
-                    Some(mut list) => {
+        let tok = pattern.get(i).copied();
+        match tok {
+            Some(b'%' | b'_') | None => {
+                let lit = esc_buf
+                    .take()
+                    .map_or_else(|| Cow::Borrowed(&pattern[run_start..i]), Cow::Owned);
+                match (tok, &mut runs) {
+                    (_, Some(list)) if !lit.is_empty() => list.push((run_off, lit)),
+                    (_, Some(_)) => {}
+                    (Some(b'_'), None) => {
+                        let mut list = Vec::with_capacity(2);
                         if !lit.is_empty() {
                             list.push((run_off, lit));
                         }
-                        ByteSeg::Runs {
-                            len: seg_len,
-                            runs: list,
-                        }
+                        runs = Some(list);
                     }
-                    None => ByteSeg::Lit(lit),
-                });
-                if i == pattern.len() {
-                    break;
+                    (_, None) => segs.push(ByteSeg::Lit(lit)),
                 }
-                seg_len = 0;
-                run_off = 0;
-                i += 1;
-                run_start = i;
-            }
-            Some(b'_') => {
-                let lit = take_run(&mut esc_buf, run_start, i);
-                let list = runs.get_or_insert_with(|| Vec::with_capacity(2));
-                if !lit.is_empty() {
-                    list.push((run_off, lit));
+                if tok == Some(b'_') {
+                    seg_len += 1;
+                    run_off = seg_len;
+                } else {
+                    if let Some(runs) = runs.take() {
+                        segs.push(ByteSeg::Runs { len: seg_len, runs });
+                    }
+                    if tok.is_none() {
+                        break;
+                    }
+                    seg_len = 0;
+                    run_off = 0;
                 }
-                seg_len += 1;
-                run_off = seg_len;
                 i += 1;
                 run_start = i;
             }
