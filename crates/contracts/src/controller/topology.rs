@@ -1,5 +1,5 @@
 use super::{
-    MAX_DISCOVER_WAIT_MS,
+    MAX_DISCOVER_WAIT_MS, MediaClass,
     delta_wire::{
         MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_MEDIA_CLASS_BYTES, MAX_NODE_LABELS,
         MAX_TIER_ROLE_BYTES, MAX_ZONE_BYTES,
@@ -61,6 +61,97 @@ pub(super) fn validate_hierarchy_metadata(
     Ok(())
 }
 
+/// Canonical label key used to match a disk's declared storage class as a required constraint.
+pub const DISK_CLASS_LABEL_KEY: &str = "disk_class";
+
+/// Maximum per-disk inventory records carried per agent node in topology/heartbeat contracts.
+pub const MAX_NODE_DISKS: usize = 256;
+
+/// Validated per-disk inventory entry reported by an agent and persisted in controller topology.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskInventoryRecord {
+    pub disk_id: String,
+    pub replica_id: ReplicaId,
+    pub pool_id: String,
+    pub media_class: MediaClass,
+    #[serde(default, skip_serializing_if = "skip_none")]
+    pub disk_class: Option<String>,
+    #[serde(default, skip_serializing_if = "skip_none")]
+    pub tier_role: Option<String>,
+    #[serde(default, with = "crate::binary_serde::canonical_map_u16")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub backing_devices: Vec<String>,
+    pub capacity_bytes: u64,
+    pub unavailable_bytes: u64,
+    pub healthy: bool,
+    pub generation: u64,
+}
+
+impl DiskInventoryRecord {
+    pub fn validate(&self) -> Result<()> {
+        self.replica_id.validate()?;
+        if !crate::replication::valid_domain_id(&self.disk_id)
+            || self.pool_id.is_empty()
+            || self.pool_id.len() > 128
+            || self.capacity_bytes == 0
+            || self.unavailable_bytes > self.capacity_bytes
+        {
+            return Err(Error::InvalidArgument(
+                "invalid disk inventory record identity or capacity".into(),
+            ));
+        }
+        if let Some(class) = &self.disk_class
+            && (class.len() > MAX_MEDIA_CLASS_BYTES || !crate::replication::valid_domain_id(class))
+        {
+            return Err(Error::InvalidArgument(
+                "invalid disk inventory disk_class".into(),
+            ));
+        }
+        if self.backing_devices.len() > 64 {
+            return Err(Error::InvalidArgument(
+                "disk inventory backing_devices exceed 64 entries".into(),
+            ));
+        }
+        for (idx, dev) in self.backing_devices.iter().enumerate() {
+            if !crate::replication::valid_domain_id(dev)
+                || self.backing_devices[..idx].iter().any(|prev| prev == dev)
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid or duplicate disk inventory backing_device".into(),
+                ));
+            }
+        }
+        validate_hierarchy_metadata(None, None, self.tier_role.as_deref(), &self.labels)?;
+        Ok(())
+    }
+}
+
+pub(super) fn validate_disk_inventory(disks: &[DiskInventoryRecord]) -> Result<()> {
+    if disks.len() > MAX_NODE_DISKS {
+        return Err(Error::InvalidArgument(
+            "node disk inventory exceeds 256 entries".into(),
+        ));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut seen_replicas = std::collections::BTreeSet::new();
+    for disk in disks {
+        disk.validate()?;
+        if !seen_ids.insert(disk.disk_id.as_str()) {
+            return Err(Error::InvalidArgument(
+                "duplicate disk_id in node disk inventory".into(),
+            ));
+        }
+        if !seen_replicas.insert(disk.replica_id) {
+            return Err(Error::InvalidArgument(
+                "duplicate replica_id in node disk inventory".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Registered `gamja-agent` node entry tracked in controller quorum state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,6 +178,8 @@ pub struct AgentRecord {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "skip_none")]
     pub primary_affinity: Option<u8>,
+    #[serde(default)]
+    pub disks: Vec<DiskInventoryRecord>,
 }
 
 impl AgentRecord {
@@ -109,6 +202,7 @@ impl AgentRecord {
             self.tier_role.as_deref(),
             &self.labels,
         )?;
+        validate_disk_inventory(&self.disks)?;
         Ok(())
     }
 }
@@ -234,6 +328,8 @@ pub struct HeartbeatRequest {
     pub labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_affinity: Option<u8>,
+    #[serde(default)]
+    pub disks: Vec<DiskInventoryRecord>,
 }
 
 impl HeartbeatRequest {
@@ -251,6 +347,7 @@ impl HeartbeatRequest {
             self.tier_role.as_deref(),
             &self.labels,
         )?;
+        validate_disk_inventory(&self.disks)?;
         Ok(())
     }
 }

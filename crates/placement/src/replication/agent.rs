@@ -3,7 +3,10 @@
 use super::{
     MAX_REPLICATION_TARGETS, MediaClass, ReplicaTarget, TierRole, default_primary_affinity,
 };
-use contracts::{agent::NodeState, controller::AgentRecord};
+use contracts::{
+    agent::NodeState,
+    controller::{AgentRecord, DISK_CLASS_LABEL_KEY},
+};
 use model::{Error, Result};
 use std::collections::BTreeSet;
 
@@ -117,9 +120,70 @@ pub fn replica_target_from_agent(
             .unwrap_or_else(default_primary_affinity),
         draining: availability.draining,
         unhealthy: availability.unhealthy || options.force_unhealthy,
+        disk_id: None,
+        disk_class: None,
+        inventory_generation: 0,
     };
     target.validate()?;
     Ok(target)
+}
+
+/// Expand one `AgentRecord` into validated per-disk [`ReplicaTarget`]s when `agent.disks`
+/// is populated, or fall back to the single node-level target via [`replica_target_from_agent`]
+/// when no per-disk inventory was reported.
+///
+/// Verified `disk_class` values are mirrored into `labels["disk_class"]` so required-label
+/// matching treats class as a strict constraint through the single placement filter path.
+pub fn replica_targets_from_agent(
+    agent: &AgentRecord,
+    options: AgentTargetOptions,
+) -> Result<Vec<ReplicaTarget>> {
+    if agent.disks.is_empty() {
+        return Ok(vec![replica_target_from_agent(agent, options)?]);
+    }
+    agent.validate()?;
+    let availability = classify_node_state(agent.node_state);
+    let mut out = Vec::with_capacity(agent.disks.len());
+    for disk in &agent.disks {
+        let tier_role = match disk.tier_role.as_deref() {
+            Some(raw) => TierRole::parse_str(raw)?,
+            None => TierRole::default(),
+        };
+        let mut labels = disk.labels.clone();
+        if let Some(class) = &disk.disk_class {
+            labels.insert(DISK_CLASS_LABEL_KEY.to_owned(), class.clone());
+        }
+        let pool = if model::hex::parse_nonzero_u128_lower(&disk.pool_id).is_some() {
+            disk.pool_id.clone()
+        } else {
+            disk.replica_id.to_hex()
+        };
+        let target = ReplicaTarget {
+            replica: disk.replica_id,
+            pool,
+            node: agent.node_id.clone(),
+            zone: agent.zone.clone(),
+            rack: (!agent.rack.is_empty()).then(|| agent.rack.clone()),
+            backing_devices: disk.backing_devices.clone(),
+            capacity_bytes: disk.capacity_bytes,
+            unavailable_bytes: disk.unavailable_bytes.min(disk.capacity_bytes),
+            weight: 1,
+            media_class: disk.media_class,
+            tier_role,
+            labels,
+            primary_affinity: agent
+                .primary_affinity
+                .unwrap_or_else(default_primary_affinity),
+            draining: availability.draining,
+            unhealthy: availability.unhealthy || options.force_unhealthy || !disk.healthy,
+            disk_id: Some(disk.disk_id.clone()),
+            disk_class: disk.disk_class.clone(),
+            inventory_generation: disk.generation,
+        };
+        target.validate()?;
+        out.push(target);
+    }
+    Ok(out)
 }
 
 /// Assign unique pool IDs in inventory order, falling back to the replica ID

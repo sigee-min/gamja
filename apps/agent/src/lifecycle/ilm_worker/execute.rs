@@ -92,6 +92,14 @@ impl AgentIlmRuntime {
         now_ms: u64,
         report: &mut IlmTickReport,
     ) {
+        use contracts::{containers::Directory, ops::IlmAction};
+        let bucket_instance = self.catalog.bucket_instance(&target.name).unwrap_or(
+            contracts::containers::BucketInstance {
+                dataset: target.dataset_id,
+                revision: 0,
+                owner_generation: 0,
+            },
+        );
         for action in actions {
             if is_internal_system_key(action.key.as_bytes()) {
                 report.skipped_internal += 1;
@@ -100,41 +108,68 @@ impl AgentIlmRuntime {
             let Some(&version) = versions.get(&action.key) else {
                 continue;
             };
-            match self.write_cold_marker(target.dataset_id, &action.key, version, now_ms) {
-                Ok(()) => {
-                    report.transitioned_objects += 1;
-                    report.transitioned_bytes =
-                        report.transitioned_bytes.saturating_add(action.size_bytes);
-                    model::log::info(
+            let explicit_dest = policy
+                .rules
+                .iter()
+                .find(|r| r.id == action.rule_id)
+                .and_then(|r| match &r.action {
+                    IlmAction::TransitionCold {
+                        target_profile_id: Some(id),
+                        target_profile_revision,
+                        ..
+                    } => Some((id.as_str(), *target_profile_revision)),
+                    _ => None,
+                });
+            let dest_profile = match self
+                .profiles
+                .resolve_ilm_cold_destination(bucket_instance, explicit_dest)
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    report.failed_transitions += 1;
+                    model::log::warn(
                         "gamja-agent",
-                        "ilm object transitioned to cold storage class",
+                        "ilm cold-tier transition rejected: no valid destination profile",
                         &[
                             model::log::Field::str("policy_id", &policy.policy_id),
                             model::log::Field::str("rule_id", &action.rule_id),
-                            model::log::Field::str("dataset", &target.name),
-                            model::log::Field::u64("dataset_id", target.dataset_id.0),
-                            model::log::Field::str("key", &action.key),
-                            model::log::Field::u64("age_days", action.age_days),
-                            model::log::Field::u64("size_bytes", action.size_bytes),
-                        ],
-                    );
-                }
-                Err(err) => {
-                    model::log::warn(
-                        "gamja-agent",
-                        "ilm cold-tier transition marker write skipped",
-                        &[
-                            model::log::Field::str("policy_id", &policy.policy_id),
                             model::log::Field::str("key", &action.key),
                             model::log::Field::display("error", &err),
                         ],
                     );
+                    continue;
                 }
+            };
+            if let Err(err) = self.execute_single_transition(
+                super::transition::TransitionContext {
+                    policy_id: &policy.policy_id,
+                    rule_id: &action.rule_id,
+                    target,
+                    key: &action.key,
+                    expected_version: version,
+                    dest_profile: &dest_profile,
+                    age_days: action.age_days,
+                    now_ms,
+                },
+                report,
+            ) {
+                report.failed_transitions += 1;
+                model::log::warn(
+                    "gamja-agent",
+                    "ilm physical cold-tier transition failed without reporting success",
+                    &[
+                        model::log::Field::str("policy_id", &policy.policy_id),
+                        model::log::Field::str("rule_id", &action.rule_id),
+                        model::log::Field::str("key", &action.key),
+                        model::log::Field::str("profile_id", &dest_profile.profile_id),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
             }
         }
     }
 
-    fn write_cold_marker(
+    pub(super) fn write_cold_marker(
         &self,
         dataset: DatasetId,
         key: &str,

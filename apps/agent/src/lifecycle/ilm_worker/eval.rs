@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Bounded batch scanning and ILM policy evaluation for [`AgentIlmRuntime`].
 
-use super::{AgentIlmRuntime, IlmTickReport, STORAGE_CLASS_META_KEY};
+use super::{AgentIlmRuntime, IlmTickReport};
 use crate::lifecycle::{
     dataset::{ResolvedDataset, resolve_target_datasets},
     worm_guard::{RetentionView, is_worm_protected, resolve_object_created_at_ms},
@@ -11,7 +11,7 @@ use contracts::{
     ops::IlmPolicy,
 };
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, Error, ObjectVersion, Result};
+use model::{Error, ObjectVersion, Result};
 use pool::{IlmObject, IlmPlan, IlmStorageClass, quota_ilm::is_internal_system_key};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -87,14 +87,11 @@ impl AgentIlmRuntime {
         now_ms: u64,
         report: &mut IlmTickReport,
     ) -> Result<bool> {
-        let Some(PreparedBatch { plan, versions }) = self.prepare_target_batch(
-            policy,
-            target,
-            retention,
-            now_ms,
-            report,
-            |dataset, key, version| self.is_marked_cold(dataset, key, version),
-        )?
+        report.recovered_transitions = report
+            .recovered_transitions
+            .saturating_add(self.recover_pending_transitions(target.dataset_id)?);
+        let Some(PreparedBatch { plan, versions }) =
+            self.prepare_target_batch(policy, target, retention, now_ms, report)?
         else {
             return Ok(false);
         };
@@ -111,8 +108,10 @@ impl AgentIlmRuntime {
         Ok(true)
     }
 
-    /// Prepare a complete page before publishing its next cursor. Durable transition markers
-    /// are consulted only after the evaluator has selected the winning action for each object.
+    /// Prepare a complete page before publishing its next cursor.
+    ///
+    /// Historical marker-only state is unverified and MUST NEVER suppress real relocation;
+    /// actual physical profile verification happens inside `execute_transitions`.
     fn prepare_target_batch(
         &self,
         policy: &IlmPolicy,
@@ -120,7 +119,6 @@ impl AgentIlmRuntime {
         retention: &RetentionView,
         now_ms: u64,
         report: &mut IlmTickReport,
-        mut read_marker: impl FnMut(DatasetId, &str, ObjectVersion) -> Result<bool>,
     ) -> Result<Option<PreparedBatch>> {
         let cursor_key = (policy.policy_id.clone(), target.dataset_id.0);
         let mut after = self.cursors.get(&cursor_key).flatten();
@@ -203,7 +201,7 @@ impl AgentIlmRuntime {
         {
             return Ok(None);
         }
-        let mut plan = target_shard.evaluate_ilm(&policy.rules, &candidates, now_ms)?;
+        let plan = target_shard.evaluate_ilm(&policy.rules, &candidates, now_ms)?;
         report.skipped_internal += plan.skipped_internal;
 
         // The version travels alongside its candidate without a second key allocation.
@@ -215,25 +213,20 @@ impl AgentIlmRuntime {
             .map(|(candidate, version)| (candidate.key, version))
             .collect();
 
-        let mut pending = Vec::with_capacity(plan.to_cold.len());
-        for action in plan.to_cold {
-            let version = versions.get(&action.key).ok_or_else(|| {
-                Error::Corruption("ILM transition has no candidate version".into())
-            })?;
-            if !read_marker(DatasetId(action.dataset_id), &action.key, *version)? {
-                pending.push(action);
-            }
-        }
-        plan.to_cold = pending;
         self.cursors.insert(cursor_key, after);
         Ok(Some(PreparedBatch { plan, versions }))
     }
 }
 
 fn metadata_storage_class(meta: Option<&ObjectMeta>) -> IlmStorageClass {
+    // Only a verified physical Cold storage_profile counts as Cold. A legacy marker or
+    // `x-gamja-storage-class: cold` header without physical placement metadata is unverified and
+    // must never suppress real relocation.
     if meta.is_some_and(|meta| {
-        meta.metadata.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case(STORAGE_CLASS_META_KEY) && v.eq_ignore_ascii_case("cold")
+        meta.storage_profile.as_ref().is_some_and(|sp| {
+            sp.tier_role.eq_ignore_ascii_case("cold")
+                && !sp.slab_ids.is_empty()
+                && sp.verified_checksum.is_some()
         })
     }) {
         IlmStorageClass::Cold

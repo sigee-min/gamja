@@ -87,6 +87,7 @@ fn register(c: &ConsensusEngine, pair: &Pair) -> Result<ReplicaGroupRecord> {
                     tier_role: None,
                     labels: Default::default(),
                     primary_affinity: None,
+                    disks: Vec::new(),
                 }),
             },
         )?;

@@ -7,16 +7,20 @@ use super::{
     cas::CasIndex,
     wal_codec::{
         OP_CHECKPOINT_STRIPE, OP_RELEASE, OP_RELOCATED, OP_RETIRE_SLAB, OP_STRIPE,
-        WAL_HEADER_BYTES, checked_op_count, encode_acquisition, encode_commit_live,
-        encode_frame_with, encode_idempotent_releases_frame, encode_len_ptr,
-        encode_pending_delete_slab, encode_pin, encode_ptr_op, encode_stripe_record,
+        WAL_HEADER_BYTES, checked_op_count, encode_acquisition, encode_bind_slab_profile,
+        encode_commit_live, encode_frame_with, encode_idempotent_releases_frame, encode_len_ptr,
+        encode_pending_delete_slab, encode_pin, encode_pin_profile_extent, encode_ptr_op,
+        encode_stripe_record,
     },
     wal_replay::{
         AllocationFence, build_ring_snapshot, persist_store_checkpoint, replay_ring_and_checkpoint,
     },
     writer::{StripeDir, StripeRecord},
 };
-use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc};
+use contracts::{
+    ops::StorageProfile,
+    slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc},
+};
 use model::{
     Error, ErrorKind, Result,
     binary::{BLAKE3_TRAILER_LEN, BinaryWriter},
@@ -40,6 +44,8 @@ struct MetaWalState {
     ckpt_chunks: u32,
     /// Durable `OP_RESERVE_SLAB` layouts not yet resolved by publication or a deletion record.
     reserved: HashMap<SlabId, Arc<SlabLoc>>,
+    /// Durable `OP_BIND_SLAB_PROFILE` bindings surviving reopen/restart.
+    slab_profiles: HashMap<SlabId, StorageProfile>,
     /// High-water IDs survive resolution/retirement independently of physical layout state.
     allocation_fence: AllocationFence,
 }
@@ -66,10 +72,15 @@ impl MetaWal {
                 logged_slabs: outcome.logged_slabs,
                 ckpt_chunks: outcome.ckpt_chunks,
                 reserved: outcome.reserved_slabs,
+                slab_profiles: outcome.slab_profiles,
                 allocation_fence: outcome.allocation_fence,
             }),
             fenced: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn slab_profiles_snapshot(&self) -> HashMap<SlabId, StorageProfile> {
+        self.state.lock().slab_profiles.clone()
     }
 
     pub(super) fn max_local_seq(&self, replica_prefix: u32) -> u32 {
@@ -142,6 +153,24 @@ impl MetaWal {
         )>,
         P: FnOnce(T) -> Result<()>,
     {
+        self.apply_committed_stripes_for_profile(None, stage, publish)
+    }
+
+    pub(super) fn apply_committed_stripes_for_profile<T, S, P>(
+        &self,
+        profile_binding: Option<(SlabId, &StorageProfile)>,
+        stage: S,
+        publish: P,
+    ) -> Result<()>
+    where
+        S: FnOnce() -> Result<(
+            T,
+            Vec<Arc<StripeRecord>>,
+            Vec<(ExtentPtr, u64)>,
+            Vec<(ContentId, u64)>,
+        )>,
+        P: FnOnce(T) -> Result<()>,
+    {
         let mut st = self.state.lock();
         self.ensure_not_fenced()?;
         let (staged, records, committed, pins) = stage()?;
@@ -149,7 +178,11 @@ impl MetaWal {
         if count == 0 {
             return Ok(());
         }
-        self.encode_and_sync_stripes(&mut st, &records, &committed, &pins)?;
+        let emit_binding = profile_binding.filter(|(id, _)| !st.slab_profiles.contains_key(id));
+        self.encode_and_sync_stripes(&mut st, emit_binding, &records, &committed, &pins)?;
+        if let Some((slab_id, profile)) = emit_binding {
+            st.slab_profiles.insert(slab_id, profile.clone());
+        }
         drop(records);
         if let Err(err) = publish(staged) {
             self.fenced.store(true, Ordering::Release);
@@ -205,6 +238,7 @@ impl MetaWal {
         let mut out = Vec::with_capacity(ptrs.len());
         let mut wal_commits: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut wal_pins: Vec<(ContentId, u64)> = Vec::new();
+        let mut wal_profile_pins: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut rollback: Vec<ExtentPtr> = Vec::new();
 
         let res: Result<()> = (|| {
@@ -212,6 +246,13 @@ impl MetaWal {
                 ptr.validate()?;
                 if ptr.codec == Codec::Zero {
                     out.push(*ptr);
+                    continue;
+                }
+                if cas.is_profile_slab(ptr.slab_id) {
+                    let pinned = cas.pin_profile_extent(ptr, 1).ok_or(Error::NotFound)?;
+                    rollback.push(pinned);
+                    wal_profile_pins.push((pinned, 1));
+                    out.push(pinned);
                     continue;
                 }
                 let (pinned, was_inserted) = match cas.pin(ptr.content_id) {
@@ -247,11 +288,16 @@ impl MetaWal {
             }
             let total = wal_commits.len()
                 + wal_pins.len()
+                + wal_profile_pins.len()
                 + usize::from(marker.is_some())
                 + usize::from(imported_base.is_some());
             if total > 0 {
                 let mut w = BinaryWriter::with_capacity(
-                    WAL_HEADER_BYTES + 4 + wal_commits.len() * 88 + wal_pins.len() * 41 + 32,
+                    WAL_HEADER_BYTES
+                        + 4
+                        + (wal_commits.len() + wal_profile_pins.len()) * 88
+                        + wal_pins.len() * 41
+                        + 32,
                 );
                 let mut dummy_seen = HashSet::new();
                 encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
@@ -261,6 +307,9 @@ impl MetaWal {
                     }
                     for &(cid, count) in &wal_pins {
                         encode_pin(w, cid, count);
+                    }
+                    for &(ptr, count) in &wal_profile_pins {
+                        encode_pin_profile_extent(w, &ptr, count)?;
                     }
                     if let Some(base) = imported_base {
                         encode_ptr_op(w, OP_RELEASE, &base)?;
@@ -416,6 +465,7 @@ impl MetaWal {
         }
         st.logged_slabs.extend(newly_seen);
         st.logged_slabs.remove(&retired_slab);
+        st.slab_profiles.remove(&retired_slab);
 
         for rec in new_stripes {
             directory.insert_arc(Arc::clone(rec));
@@ -511,6 +561,7 @@ impl MetaWal {
             pending_deletes,
             &st.reserved,
             &st.allocation_fence,
+            &st.slab_profiles,
         )?;
         if let Some(store) = volume_store {
             match persist_store_checkpoint(store, st.last_seq, snap.as_deref(), st.ckpt_chunks) {
@@ -536,15 +587,26 @@ impl MetaWal {
     fn encode_and_sync_stripes(
         &self,
         st: &mut MetaWalState,
+        profile_binding: Option<(SlabId, &StorageProfile)>,
         records: &[Arc<StripeRecord>],
         committed: &[(ExtentPtr, u64)],
         pins: &[(ContentId, u64)],
     ) -> Result<()> {
-        let count = records.len() + committed.len() + pins.len();
-        let mut w = BinaryWriter::with_capacity(256 + records.len() * 320 + committed.len() * 88);
+        let count =
+            usize::from(profile_binding.is_some()) + records.len() + committed.len() + pins.len();
+        let mut w = BinaryWriter::with_capacity(
+            256 + usize::from(profile_binding.is_some()) * 512
+                + records.len() * 320
+                + committed.len() * 88,
+        );
         let mut newly_seen = HashSet::new();
         encode_frame_with(&mut w, &mut newly_seen, |w, newly_seen| {
             w.write_u32_be(checked_op_count(count)?);
+            // Emit profile binding BEFORE stripes and CommitLive so replay classifies
+            // every extent on this slab in the profile-isolated table.
+            if let Some((slab_id, profile)) = profile_binding {
+                encode_bind_slab_profile(w, slab_id, profile)?;
+            }
             for rec in records {
                 let slab_id = rec.header.slab_id;
                 let include_loc = !st.logged_slabs.contains(&slab_id) && newly_seen.insert(slab_id);

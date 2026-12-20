@@ -1,14 +1,22 @@
 #![forbid(unsafe_code)]
 //! Background Information Lifecycle Management (ILM) execution worker for `gamja-agent`.
 //!
-//! Periodically fetches `IlmPolicy` definitions from `gamja-controller` (fail-safe on transient
-//! controller outages by preserving last-known policies), evaluates objects per policy dataset in
-//! bounded batches via [`pool::IlmEvaluator`], strictly skips internal system keys and active
-//! WORM-locked objects, executes [`IlmAction::Expire`] via CAS versioned deletion, and durably
-//! records [`IlmAction::TransitionCold`] storage-class markers + audit/telemetry counters.
+//! Periodically fetches `IlmPolicy`, `StorageProfile`, and `BucketProfileBinding` definitions from
+//! `gamja-controller` (fail-safe on transient outages by preserving last-known validated state),
+//! evaluates objects per policy dataset in bounded batches via [`pool::IlmEvaluator`], strictly
+//! skips internal system keys and active WORM-locked objects, executes [`IlmAction::Expire`] via
+//! CAS versioned deletion, and executes [`IlmAction::TransitionCold`] through real byte relocation,
+//! checksum + placement verification, and atomic CAS publication.
 
 mod eval;
 mod execute;
+pub mod profiles;
+pub mod transition;
+#[cfg(test)]
+mod transition_tests;
+
+pub use profiles::StorageProfileRegistry;
+pub use transition::TransitionFaultPoint;
 
 use crate::catalog::Catalog;
 use arc_swap::ArcSwap;
@@ -46,6 +54,8 @@ pub struct IlmTickReport {
     pub skipped_worm: usize,
     pub skipped_untracked: usize,
     pub skipped_conflict: usize,
+    pub failed_transitions: usize,
+    pub recovered_transitions: usize,
 }
 
 /// Cumulative lock-free telemetry snapshot for [`AgentIlmRuntime`].
@@ -130,6 +140,9 @@ pub struct AgentIlmRuntime {
     pub(super) objects: Arc<dyn ObjectService>,
     pub(super) batch_size: usize,
     pub(super) policies: ArcSwap<Vec<IlmPolicy>>,
+    pub(super) profiles: Arc<StorageProfileRegistry>,
+    pub(super) slab_fabric: Option<Arc<replication::SlabFabric>>,
+    pub(super) fault_injector: parking_lot::Mutex<Option<TransitionFaultPoint>>,
     pub(super) cursors: ShardedCache<(String, u64), Option<String>>,
     pub(super) counters: IlmCounters,
 }
@@ -149,8 +162,43 @@ impl AgentIlmRuntime {
             objects,
             batch_size: batch_size.clamp(1, 4096),
             policies: ArcSwap::from_pointee(Vec::new()),
+            profiles: Arc::new(StorageProfileRegistry::new()),
+            slab_fabric: None,
+            fault_injector: parking_lot::Mutex::new(None),
             cursors: ShardedCache::new(MAX_ILM_CURSORS),
             counters: IlmCounters::default(),
+        }
+    }
+
+    /// Attach the shared controller-synced [`StorageProfileRegistry`] and [`replication::SlabFabric`]
+    /// required for real physical ILM Cold transitions.
+    pub fn with_storage_profiles(
+        mut self,
+        profiles: Arc<StorageProfileRegistry>,
+        slab_fabric: Arc<replication::SlabFabric>,
+    ) -> Self {
+        self.profiles = profiles;
+        self.slab_fabric = Some(slab_fabric);
+        self
+    }
+
+    /// Access the shared read-through [`StorageProfileRegistry`].
+    pub fn profile_registry(&self) -> &Arc<StorageProfileRegistry> {
+        &self.profiles
+    }
+
+    /// Arm a one-shot transition interruption hook (for crash/recovery verification tests).
+    pub fn inject_next_transition_fault(&self, fault: TransitionFaultPoint) {
+        *self.fault_injector.lock() = Some(fault);
+    }
+
+    pub(super) fn take_fault(&self, expected: TransitionFaultPoint) -> bool {
+        let mut slot = self.fault_injector.lock();
+        if *slot == Some(expected) {
+            *slot = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -176,6 +224,7 @@ impl AgentIlmRuntime {
     /// Keep the last valid configuration when fetch or validation fails.
     pub fn sync_from_controller(&self, controller: &ControllerClient) -> bool {
         let errors = &self.counters.controller_sync_errors_total;
+        let _ = self.profiles.sync_from_controller(controller);
         let list = controller.list_ilm_policies();
         super::refresh("ILM", errors, list, |items| self.sync_policies(items))
     }

@@ -161,6 +161,12 @@ impl SlabPort for SlabFabric {
                     out.push(*ptr);
                     continue;
                 }
+                if self.cas.is_profile_slab(ptr.slab_id) {
+                    let pinned = self.cas.pin_profile_extent(ptr, 1).ok_or(Error::NotFound)?;
+                    rollback.push(pinned);
+                    out.push(pinned);
+                    continue;
+                }
                 let pinned = match self.cas.pin(ptr.content_id) {
                     Some(existing) => existing,
                     None => {

@@ -63,6 +63,7 @@ pub(super) fn heartbeat_request_to_batch(req: &HeartbeatRequest) -> Result<Heart
         labels: req.labels.clone(),
         primary_affinity: req.primary_affinity,
         version: req.status.version.clone(),
+        disks: req.disks.clone(),
     };
     let descriptor_hash = descriptor.descriptor_hash()?;
     let in_flight_maintenance = if !req.in_flight_maintenance.is_empty() {

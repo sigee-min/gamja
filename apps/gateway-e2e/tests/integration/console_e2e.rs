@@ -307,6 +307,7 @@ impl ConsoleCluster {
             tier_role,
             labels,
             primary_affinity,
+            disks: Vec::new(),
         };
         controller
             .consensus()

@@ -128,6 +128,7 @@ pub(crate) async fn put(
                 metadata,
                 modified: now(),
                 sse_kms: sse_kms_meta,
+                storage_profile: None,
                 checksums,
             },
             expected,

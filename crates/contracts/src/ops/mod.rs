@@ -9,6 +9,7 @@ mod auth_alg;
 mod doctor;
 mod lifecycle;
 mod limits;
+mod storage_profile;
 #[cfg(any(feature = "control", feature = "table"))]
 pub mod table_telemetry;
 pub mod telemetry;
@@ -35,6 +36,12 @@ pub use doctor::{
 };
 pub use lifecycle::{IlmAction, IlmPolicy, IlmRule, SnapshotSchedule};
 pub use limits::{QuotaRule, TenantQuota, ZeroKnobLimits, compute_zero_knob_limits};
+pub use storage_profile::{
+    BucketProfileBinding, COLD_RF1_RISK_STATEMENT, ColdRf1RiskAcknowledgement,
+    MAX_PROFILE_REQUIRED_TAGS, MAX_STORAGE_PROFILE_ID_BYTES, MIN_PROFILE_PROBE_BYTES,
+    StorageProfile, StorageProfileBindRequest, StorageProfileDeleteRequest,
+    StorageProfileGetRequest, StorageProfileUpsertRequest, StorageProtectionPolicy, StorageTier,
+};
 pub use telemetry::{
     CapacityWaterfall, ClusterTelemetrySummary, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS,
     MAX_MICRO_STORE_CELLS, MetricSample, MicroStoreCell, NodeTelemetrySnapshot,

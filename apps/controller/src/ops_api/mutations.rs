@@ -9,6 +9,7 @@ use contracts::{
     events::{CloudEvent, HookUpsertRequest, OutboxEventRecord, mask_secret},
     ops::{
         ControllerExternalAuthUpsertReq, IlmPolicy, ScimRotateTokenResp, SnapshotSchedule,
+        StorageProfileBindRequest, StorageProfileDeleteRequest, StorageProfileUpsertRequest,
         TenantQuota,
     },
     security_shield::{QuarantineTarget, RANSOMWARE_EVENT, RansomwareAlertPayload},
@@ -287,6 +288,113 @@ pub(crate) fn handle_upsert_ilm(
                     audit: Box::new(audit),
                 },
                 p,
+            ))
+        },
+        |_, _| {},
+    )
+}
+
+pub(crate) fn handle_upsert_storage_profile(
+    consensus: &ConsensusEngine,
+    peer: PeerPrincipal,
+    req: StorageProfileUpsertRequest,
+) -> ControllerHttpResponse {
+    run_guarded_op(
+        consensus,
+        &peer,
+        req,
+        |r| r.validate(),
+        |ctx, mut r| {
+            if r.profile.updated_at_ms == 0 {
+                r.profile.updated_at_ms = ctx.now_ms;
+            }
+            if let Some(ack) = r.profile.rf1_risk_ack.as_mut()
+                && ack.accepted_at_ms.is_none()
+            {
+                ack.accepted_at_ms = Some(ctx.now_ms);
+            }
+            let profile = r.profile.clone();
+            let audit = ctx.audit(
+                "storage_profile_upsert",
+                profile.profile_id.clone(),
+                format!(
+                    "rev={} class={} tier={} coding={} rf1_ack={}",
+                    profile.revision,
+                    profile.disk_class,
+                    profile.tier_role.as_str(),
+                    profile.protection.coding_label(),
+                    profile.is_explicit_cold_rf1()
+                ),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::UpsertStorageProfile {
+                    req: Box::new(r),
+                    audit: Box::new(audit),
+                },
+                profile,
+            ))
+        },
+        |_, _| {},
+    )
+}
+
+pub(crate) fn handle_delete_storage_profile(
+    consensus: &ConsensusEngine,
+    peer: PeerPrincipal,
+    req: StorageProfileDeleteRequest,
+) -> ControllerHttpResponse {
+    run_guarded_op(
+        consensus,
+        &peer,
+        req,
+        |r| r.validate(),
+        |ctx, r| {
+            let audit = ctx.audit(
+                "storage_profile_delete",
+                r.profile_id.clone(),
+                format!("expected_revision={}", r.expected_revision),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::DeleteStorageProfile {
+                    req: Box::new(r),
+                    audit: Box::new(audit),
+                },
+                (),
+            ))
+        },
+        |_, _| {},
+    )
+}
+
+pub(crate) fn handle_bind_bucket_profile(
+    consensus: &ConsensusEngine,
+    peer: PeerPrincipal,
+    req: StorageProfileBindRequest,
+) -> ControllerHttpResponse {
+    run_guarded_op(
+        consensus,
+        &peer,
+        req,
+        |r| r.validate(),
+        |ctx, mut r| {
+            if r.binding.updated_at_ms == 0 {
+                r.binding.updated_at_ms = ctx.now_ms;
+            }
+            let binding = r.binding.clone();
+            let audit = ctx.audit(
+                "storage_profile_bind",
+                binding.bucket_incarnation.clone(),
+                format!(
+                    "bucket={} profile={}@{}",
+                    binding.bucket_name, binding.profile_id, binding.profile_revision
+                ),
+            );
+            Ok(GuardedMutation::new(
+                ControllerCommand::BindBucketProfile {
+                    req: Box::new(r),
+                    audit: Box::new(audit),
+                },
+                binding,
             ))
         },
         |_, _| {},

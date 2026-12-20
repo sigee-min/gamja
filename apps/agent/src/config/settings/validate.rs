@@ -5,7 +5,7 @@ use crate::config::{
     domains::{
         validate_disk_class, validate_disk_id, validate_disk_labels, validate_storage_placement,
     },
-    helpers::parse_hex16,
+    helpers::{parse_hex16, validate_backing_devices},
 };
 use model::{Error, Result};
 use placement::TierRole;
@@ -123,6 +123,7 @@ impl StorageSettings {
                 ));
             }
             validate_disk_labels(&disk.labels)?;
+            validate_backing_devices(&disk.backing_devices)?;
         }
         self.zero_knob_overrides().validate()
     }

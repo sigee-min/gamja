@@ -1,7 +1,9 @@
 use crate::store::{PrimaryClaimOutcome, ReplicaTermPolicy};
 use contracts::{
     agent::{AgentStatus, MaintenanceKind, NodeState},
-    controller::{AgentRecord, HeartbeatItem, NodeDescriptor, ReplicaGroupRecord},
+    controller::{
+        AgentRecord, DiskInventoryRecord, HeartbeatItem, NodeDescriptor, ReplicaGroupRecord,
+    },
     replication::{
         AuthorityTerm, AutoSealStats, OrphanShardGcStats, ReplicaGroupId, ReplicaId, ReplicaRole,
         ReplicationStatus,
@@ -195,6 +197,32 @@ pub(super) fn agent_durable_fields_changed(
     })
 }
 
+fn disk_meets_probe_floor(disk: &DiskInventoryRecord) -> bool {
+    disk.capacity_bytes.saturating_sub(disk.unavailable_bytes)
+        >= contracts::ops::MIN_PROFILE_PROBE_BYTES
+}
+
+pub(super) fn disk_inventory_durable_changed(
+    existing: &[DiskInventoryRecord],
+    current: &[DiskInventoryRecord],
+) -> bool {
+    existing.len() != current.len()
+        || existing.iter().zip(current).any(|(a, b)| {
+            a.disk_id != b.disk_id
+                || a.replica_id != b.replica_id
+                || a.pool_id != b.pool_id
+                || a.media_class != b.media_class
+                || a.disk_class != b.disk_class
+                || a.tier_role != b.tier_role
+                || a.labels != b.labels
+                || a.backing_devices != b.backing_devices
+                || a.capacity_bytes != b.capacity_bytes
+                || a.healthy != b.healthy
+                || a.generation != b.generation
+                || disk_meets_probe_floor(a) != disk_meets_probe_floor(b)
+        })
+}
+
 pub(super) fn build_agent_record(
     descriptor: NodeDescriptor,
     status: AgentStatus,
@@ -218,5 +246,6 @@ pub(super) fn build_agent_record(
         tier_role: descriptor.tier_role,
         labels: descriptor.labels,
         primary_affinity: descriptor.primary_affinity,
+        disks: descriptor.disks,
     }
 }

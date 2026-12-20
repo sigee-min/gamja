@@ -89,6 +89,51 @@ impl SseKmsMetadata {
     }
 }
 
+/// Resolved effective storage profile and physical layout persisted per admitted object version.
+///
+/// Fields are declared in lexicographical order so canonical JSON serialization stays stable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveObjectStorage {
+    pub coding: String,
+    pub disk_class: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_ids: Vec<String>,
+    pub profile_id: String,
+    pub profile_revision: u64,
+    #[serde(default)]
+    pub rf1_risk_ack: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shard_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shard_replicas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slab_ids: Vec<u64>,
+    pub tier_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transitioned_from_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_checksum: Option<String>,
+    pub write_quorum: u8,
+}
+
+impl EffectiveObjectStorage {
+    pub fn validate(&self) -> Result<()> {
+        if self.profile_id.is_empty()
+            || self.profile_id.len() > 128
+            || self.profile_revision == 0
+            || self.disk_class.is_empty()
+            || self.disk_class.len() > 64
+            || self.tier_role.is_empty()
+            || self.coding.is_empty()
+        {
+            return Err(Error::InvalidArgument(
+                "invalid effective storage profile metadata".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Canonical object metadata payload stored in `application_metadata` after [`S3_METADATA_MAGIC`].
 ///
 /// Fields are declared in lexicographical order and maps use [`BTreeMap`] so canonical JSON
@@ -104,6 +149,8 @@ pub struct ObjectMeta {
     pub modified: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sse_kms: Option<SseKmsMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_profile: Option<EffectiveObjectStorage>,
     pub version: u8,
 }
 
@@ -143,6 +190,9 @@ pub fn encode(metadata: &ObjectMeta) -> Result<Vec<u8>> {
     if let Some(sse) = &metadata.sse_kms {
         sse.validate()?;
     }
+    if let Some(sp) = &metadata.storage_profile {
+        sp.validate()?;
+    }
     let mut bytes = S3_METADATA_MAGIC.to_vec();
     // Serialize through Value so key order stays canonical across process restarts.
     let value = serde_json::to_value(metadata).map_err(Error::backend)?;
@@ -168,6 +218,10 @@ pub fn decode(bytes: &[u8]) -> Result<Option<ObjectMeta>> {
         sse.validate()
             .map_err(|_| Error::corruption("corrupt SSE-KMS metadata"))?;
     }
+    if let Some(sp) = &meta.storage_profile {
+        sp.validate()
+            .map_err(|_| Error::corruption("corrupt storage_profile metadata"))?;
+    }
     Ok(Some(meta))
 }
 
@@ -187,6 +241,7 @@ pub fn decode_object(object: &ObjectInfo) -> Result<ObjectMeta> {
         metadata: BTreeMap::new(),
         modified: object.modified_unix_seconds.unwrap_or(0),
         sse_kms: None,
+        storage_profile: None,
         version: S3_METADATA_VERSION,
     })
 }
@@ -213,6 +268,7 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
         metadata: BTreeMap::new(),
         modified,
         sse_kms: None,
+        storage_profile: None,
         version: S3_METADATA_VERSION,
     };
     encode(&meta)

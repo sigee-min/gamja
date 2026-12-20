@@ -610,3 +610,388 @@ fn autopilot_latest_outbox_seq_linearizable_across_controller_failover() -> Resu
     );
     c.shutdown()
 }
+
+#[test]
+fn storage_profiles_authority_inventory_and_rejections() -> Result<()> {
+    use contracts::{
+        controller::DiskInventoryRecord,
+        ops::{
+            BucketProfileBinding, ColdRf1RiskAcknowledgement, IlmAction, IlmPolicy, IlmRule,
+            StorageProfile, StorageProfileBindRequest, StorageProfileDeleteRequest,
+            StorageProfileGetRequest, StorageProfileUpsertRequest, StorageProtectionPolicy,
+            StorageTier,
+        },
+        replication::ErasureScheme,
+    };
+    use placement::MediaClass;
+
+    let (ctrl, cap) = (SingleNode::start("sp-test")?, 16 << 20);
+    let mk_d = |id: &str, rep: u8, m: MediaClass, cls: &str, role: &str, devs: &[&str], unavail| {
+        DiskInventoryRecord {
+            disk_id: id.into(),
+            replica_id: replica_id(rep),
+            pool_id: replica_id(rep).to_hex(),
+            media_class: m,
+            disk_class: Some(cls.into()),
+            tier_role: Some(role.into()),
+            labels: [("disk_class".into(), cls.into())].into_iter().collect(),
+            backing_devices: devs.iter().map(|s| (*s).into()).collect(),
+            capacity_bytes: cap,
+            unavailable_bytes: unavail,
+            healthy: true,
+            generation: 1,
+        }
+    };
+    for id in 1u8..=4 {
+        let name = format!("n{id}");
+        let mut disks = vec![
+            mk_d(
+                &format!("n{id}-h"),
+                id,
+                MediaClass::Nvme,
+                "nvme-hot",
+                "hot",
+                &[&format!("d{id}")],
+                0,
+            ),
+            mk_d(
+                &format!("n{id}-c"),
+                id + 10,
+                MediaClass::Hdd,
+                "hdd-cold",
+                "cold",
+                &[&format!("d{}", id + 10)],
+                0,
+            ),
+        ];
+        if id <= 3 {
+            let sh = if id < 3 {
+                "shared-lun".into()
+            } else {
+                format!("d{}", id + 30)
+            };
+            disks.push(mk_d(
+                &format!("n{id}-s"),
+                id + 30,
+                MediaClass::Ssd,
+                "ssd-shared",
+                "hot",
+                &[&sh],
+                0,
+            ));
+            disks.push(mk_d(
+                &format!("n{id}-e"),
+                id + 40,
+                MediaClass::Ssd,
+                "ssd-empty",
+                "hot",
+                &[],
+                0,
+            ));
+        } else {
+            disks.extend((1u8..=3).map(|p| {
+                mk_d(
+                    &format!("n4-p{p}"),
+                    20 + p,
+                    MediaClass::Ssd,
+                    "ssd-1host",
+                    "hot",
+                    &[&format!("d{}", 20 + p)],
+                    0,
+                )
+            }));
+            disks.push(mk_d(
+                "n4-f",
+                24,
+                MediaClass::Hdd,
+                "hdd-full",
+                "cold",
+                &["d24"],
+                cap,
+            ));
+        }
+        let (_, _, agent) = ctrl.enroll(PeerRole::Agent, &name)?;
+        let mut hb = sample_heartbeat(sample_agent_status(
+            replica_id(id),
+            &name,
+            ([127, 0, 0, 1], 7000 + u16::from(id)).into(),
+            ReplicaRole::Primary,
+            NodeState::Active,
+        ));
+        hb.disks = disks;
+        agent.heartbeat(&hb)?;
+        if id == 4 {
+            // Unchanged backing_devices & volatile tail drift skip Raft write; floor crossing & backing change persist.
+            let rev0 = ctrl.admin.cluster_snapshot()?.revision;
+            agent.heartbeat(&hb)?;
+            hb.disks[0].unavailable_bytes = 4096;
+            agent.heartbeat(&hb)?;
+            assert_eq!(ctrl.admin.cluster_snapshot()?.revision, rev0);
+            hb.disks[0].unavailable_bytes = cap;
+            agent.heartbeat(&hb)?;
+            let snap_full = ctrl.admin.cluster_snapshot()?;
+            assert!(
+                snap_full.revision > rev0
+                    && snap_full
+                        .agents
+                        .iter()
+                        .find(|a| a.node_id == "n4")
+                        .unwrap()
+                        .disks[0]
+                        .unavailable_bytes
+                        == cap
+            );
+            hb.disks[0].unavailable_bytes = 0;
+            hb.disks[0].backing_devices = vec!["d4-new".into()];
+            agent.heartbeat(&hb)?;
+            let snap_dev = ctrl.admin.cluster_snapshot()?;
+            assert!(
+                snap_dev.revision > snap_full.revision
+                    && snap_dev
+                        .agents
+                        .iter()
+                        .find(|a| a.node_id == "n4")
+                        .unwrap()
+                        .disks[0]
+                        .backing_devices
+                        == ["d4-new"]
+            );
+        }
+    }
+    let n4 = ctrl
+        .admin
+        .cluster_snapshot()?
+        .agents
+        .into_iter()
+        .find(|a| a.node_id == "n4")
+        .unwrap();
+    assert!(
+        n4.disks.len() == 6
+            && n4
+                .disks
+                .iter()
+                .any(|d| d.disk_id == "n4-c" && d.media_class == MediaClass::Hdd)
+    );
+
+    let mk = |id: &str, cls: &str, tier, prot, ack| StorageProfile {
+        profile_id: id.into(),
+        revision: 1,
+        disk_class: cls.into(),
+        required_tags: Default::default(),
+        strict_tier: true,
+        tier_role: tier,
+        protection: prot,
+        rf1_risk_ack: ack,
+        min_distinct_nodes: None,
+        updated_at_ms: 0,
+    };
+    let rf3_p = StorageProtectionPolicy::Replicated {
+        factor: 3,
+        write_quorum: 2,
+    };
+    let rf1_p = StorageProtectionPolicy::Replicated {
+        factor: 1,
+        write_quorum: 1,
+    };
+    let ok_ack = Some(ColdRf1RiskAcknowledgement {
+        acknowledged: true,
+        accepted_by: "ops@gamja".into(),
+        accepted_at_ms: None,
+    });
+    let rf3 = mk("hot-rf3", "nvme-hot", StorageTier::Hot, rf3_p, None);
+    let ec21 = mk(
+        "cold-ec21",
+        "hdd-cold",
+        StorageTier::Cold,
+        StorageProtectionPolicy::Erasure {
+            scheme: ErasureScheme::RS_2_1,
+            write_quorum: 3,
+        },
+        None,
+    );
+    let rf1 = mk(
+        "cold-rf1",
+        "hdd-cold",
+        StorageTier::Cold,
+        rf1_p,
+        ok_ack.clone(),
+    );
+    for p in [&rf3, &ec21, &rf1] {
+        assert_eq!(
+            ctrl.admin
+                .upsert_storage_profile(&StorageProfileUpsertRequest {
+                    expected_revision: 0,
+                    profile: p.clone()
+                })?
+                .profile_id,
+            p.profile_id
+        );
+        assert_eq!(
+            ctrl.admin
+                .get_storage_profile(&StorageProfileGetRequest {
+                    profile_id: p.profile_id.clone()
+                })?
+                .revision,
+            1
+        );
+    }
+    assert_eq!(ctrl.admin.list_storage_profiles()?.len(), 3);
+    for (case, prof) in [
+        (
+            "unknown-class",
+            mk("bad-cls", "missing-class", StorageTier::Hot, rf3_p, None),
+        ),
+        (
+            "invalid-rf-q",
+            mk(
+                "bad-rf",
+                "nvme-hot",
+                StorageTier::Hot,
+                StorageProtectionPolicy::Replicated {
+                    factor: 3,
+                    write_quorum: 1,
+                },
+                None,
+            ),
+        ),
+        (
+            "invalid-ec-q",
+            mk(
+                "bad-ec",
+                "hdd-cold",
+                StorageTier::Cold,
+                StorageProtectionPolicy::Erasure {
+                    scheme: ErasureScheme::RS_2_1,
+                    write_quorum: 2,
+                },
+                None,
+            ),
+        ),
+        (
+            "rf1-hot",
+            mk(
+                "bad-rf1-h",
+                "nvme-hot",
+                StorageTier::Hot,
+                rf1_p,
+                ok_ack.clone(),
+            ),
+        ),
+        (
+            "rf1-no-ack",
+            mk("bad-rf1-n", "hdd-cold", StorageTier::Cold, rf1_p, None),
+        ),
+        (
+            "rf1-false-ack",
+            mk(
+                "bad-rf1-f",
+                "hdd-cold",
+                StorageTier::Cold,
+                rf1_p,
+                Some(ColdRf1RiskAcknowledgement {
+                    acknowledged: false,
+                    accepted_by: "ops".into(),
+                    accepted_at_ms: None,
+                }),
+            ),
+        ),
+        ("stale-rev", rf3.clone()),
+        (
+            "same-host-pseudo",
+            mk("bad-1host", "ssd-1host", StorageTier::Hot, rf3_p, None),
+        ),
+        (
+            "exhausted-cap",
+            mk("bad-full", "hdd-full", StorageTier::Cold, rf1_p, ok_ack),
+        ),
+        (
+            "shared-backing-id",
+            mk("bad-shared", "ssd-shared", StorageTier::Hot, rf3_p, None),
+        ),
+        (
+            "empty-backing-id",
+            mk("bad-empty", "ssd-empty", StorageTier::Hot, rf3_p, None),
+        ),
+    ] {
+        assert!(
+            ctrl.admin
+                .upsert_storage_profile(&StorageProfileUpsertRequest {
+                    expected_revision: 0,
+                    profile: prof
+                })
+                .is_err(),
+            "{case}"
+        );
+    }
+    let bind = StorageProfileBindRequest {
+        expected_binding_revision: 0,
+        binding: BucketProfileBinding {
+            bucket_name: "logs".into(),
+            bucket_incarnation: "7:11".into(),
+            dataset_id: 7,
+            owner_generation: 1,
+            profile_id: "hot-rf3".into(),
+            profile_revision: 1,
+            binding_revision: 1,
+            updated_at_ms: 0,
+        },
+    };
+    assert_eq!(
+        ctrl.admin
+            .bind_bucket_storage_profile(&bind)?
+            .bucket_incarnation,
+        "7:11"
+    );
+    assert!(
+        ctrl.admin
+            .bind_bucket_storage_profile(&StorageProfileBindRequest {
+                expected_binding_revision: 1,
+                binding: BucketProfileBinding {
+                    profile_revision: 2,
+                    binding_revision: 2,
+                    ..bind.binding.clone()
+                }
+            })
+            .is_err()
+    );
+    assert!(
+        ctrl.admin
+            .delete_storage_profile(&StorageProfileDeleteRequest {
+                profile_id: "hot-rf3".into(),
+                expected_revision: 1
+            })
+            .is_err()
+    );
+    let mk_ilm = |pid: &str, rev| IlmPolicy {
+        policy_id: pid.into(),
+        dataset: "logs".into(),
+        updated_at_ms: 0,
+        rules: vec![IlmRule {
+            id: "r1".into(),
+            prefix: "".into(),
+            enabled: true,
+            action: IlmAction::TransitionCold {
+                after_days: 1,
+                target_profile_id: Some("cold-ec21".into()),
+                target_profile_revision: Some(rev),
+            },
+        }],
+    };
+    assert!(ctrl.admin.upsert_ilm_policy(&mk_ilm("bad-ilm", 9)).is_err());
+    ctrl.admin.upsert_ilm_policy(&mk_ilm("ok-ilm", 1))?;
+    assert!(
+        ctrl.admin
+            .delete_storage_profile(&StorageProfileDeleteRequest {
+                profile_id: "cold-ec21".into(),
+                expected_revision: 1
+            })
+            .is_err()
+    );
+    ctrl.admin
+        .delete_storage_profile(&StorageProfileDeleteRequest {
+            profile_id: "cold-rf1".into(),
+            expected_revision: 1,
+        })?;
+    assert_eq!(ctrl.admin.list_storage_profiles()?.len(), 2);
+    ctrl.shutdown()
+}

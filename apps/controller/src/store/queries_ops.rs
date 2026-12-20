@@ -182,6 +182,43 @@ impl ControllerStore {
             .collect())
     }
 
+    pub fn list_storage_profiles(&self) -> Result<Vec<Arc<contracts::ops::StorageProfile>>> {
+        Ok(self
+            .snapshot
+            .load()
+            .ops
+            .storage_profiles
+            .values()
+            .cloned()
+            .collect())
+    }
+
+    pub fn get_storage_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<Arc<contracts::ops::StorageProfile>>> {
+        Ok(self
+            .snapshot
+            .load()
+            .ops
+            .storage_profiles
+            .get(profile_id)
+            .cloned())
+    }
+
+    pub fn list_bucket_profile_bindings(
+        &self,
+    ) -> Result<Vec<Arc<contracts::ops::BucketProfileBinding>>> {
+        Ok(self
+            .snapshot
+            .load()
+            .ops
+            .bucket_profile_bindings
+            .values()
+            .cloned()
+            .collect())
+    }
+
     pub fn list_snapshot_schedules(&self) -> Result<Vec<Arc<SnapshotSchedule>>> {
         Ok(self
             .snapshot

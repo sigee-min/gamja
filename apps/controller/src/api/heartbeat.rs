@@ -2,7 +2,7 @@ use super::{
     ApiState,
     heartbeat_state::{
         agent_durable_fields_changed, build_agent_record, build_agent_status,
-        group_requires_upsert, resolve_effective_state,
+        disk_inventory_durable_changed, group_requires_upsert, resolve_effective_state,
     },
     response::{error_json, error_response, ok_binary, propose_error_response},
 };
@@ -308,7 +308,10 @@ pub(super) fn handle_agent_heartbeat_batch(
             &entry.descriptor,
             expected_role,
             entry.effective_state,
-        );
+        ) || entry
+            .existing
+            .as_deref()
+            .is_some_and(|ex| disk_inventory_durable_changed(&ex.disks, &entry.descriptor.disks));
         if durable_changed
             || group_needs_upsert
             || super::heartbeat_state::quorum_changed(
@@ -316,13 +319,15 @@ pub(super) fn handle_agent_heartbeat_batch(
                 &entry.status,
             )
         {
-            let record = build_agent_record(
+            let disks = entry.descriptor.disks.clone();
+            let mut record = build_agent_record(
                 entry.descriptor.clone(),
                 entry.status.clone(),
                 expected_role,
                 entry.effective_state,
                 now_ms,
             );
+            record.disks = disks;
             if let Err(err) = record.validate() {
                 return error_response(err);
             }

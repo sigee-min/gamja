@@ -1459,6 +1459,7 @@ def _make_hetero_topology(node_ids=("node-a", "node-b", "node-c", "node-d")) -> 
                 "mediaClass": "nvme" if i % 2 == 0 else "ssd",
                 "diskClass": "tier-fast" if i % 2 == 0 else "tier-balanced",
                 "tierRole": "hot" if i % 2 == 0 else "hybrid",
+                "backingDevices": [f"phys-{nid}-0"],
                 "labels": {"slot": f"bay-{i}", "owner-node": nid},
             }
         }
@@ -1472,6 +1473,7 @@ def _make_hetero_topology(node_ids=("node-a", "node-b", "node-c", "node-d")) -> 
                 "mediaClass": "hdd",
                 "diskClass": "archive-hdd",
                 "tierRole": "hybrid",
+                "backingDevices": [f"phys-{nid}-1"],
                 "labels": {"bulk": "true"},
             }
         if i == 3:
@@ -1491,6 +1493,7 @@ def _make_hetero_topology(node_ids=("node-a", "node-b", "node-c", "node-d")) -> 
                     "devicePath": f"/dev/gamja{e}",
                     "mediaClass": "hdd",
                     "diskClass": "archive-hdd",
+                    "backingDevices": [f"phys-{nid}-{e}"],
                     "labels": {"idx": str(e)},
                 }
             disks["spare-1"] = {
@@ -1585,6 +1588,8 @@ def check_storage_topology(bin_dir: Path, binaries: tuple[str, ...]) -> int:
             assert cfg["join_candidates"] == ["/dev/gamja-spare1"]
             assert [d["disk_id"] for d in cfg["storage"]["microstore_disks"]] == ["primary", "extra-1", "extra-2"]
             assert cfg["storage"]["microstore_disks"][1]["disk_class"] == "archive-hdd"
+            assert cfg["storage"]["microstore_disks"][1]["backing_devices"] == ["phys-node-d-1"]
+            assert cfg["storage"]["microstore_disks"][2]["backing_devices"] == ["phys-node-d-2"]
             assert cfg["storage"]["microstore_disks"][1]["labels"] == {"idx": "1"}
         else:
             assert "claim-node-d-spare-1" not in vol_claims
@@ -1593,6 +1598,7 @@ def check_storage_topology(bin_dir: Path, binaries: tuple[str, ...]) -> int:
             assert cfg["storage"]["microstore_disks"][0]["media_class"] == "nvme"
             assert cfg["storage"]["microstore_disks"][0]["disk_class"] == "tier-fast"
             assert cfg["storage"]["microstore_disks"][0]["tier_role"] == "hot"
+            assert cfg["storage"]["microstore_disks"][0]["backing_devices"] == ["phys-node-a-0"]
             assert cfg["storage"]["microstore_disks"][0]["labels"] == {"owner-node": "node-a", "slot": "bay-0"}
         if "gamja-agent" in binaries:
             with tempfile.TemporaryDirectory(prefix="gamja-topo-cfg-") as d:
@@ -1700,6 +1706,8 @@ def check_storage_topology(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         {"storageTopology": mutate(lambda t: t["nodes"]["node-c"]["disks"]["primary"]["source"].__setitem__("existingClaim", "claim-node-b-extra-1"))},
         {"storageTopology": mutate(lambda t: t["nodes"]["node-b"]["disks"]["extra-1"].update(devicePath="/dev/gamja0"))},
         {"storageTopology": mutate(lambda t: t["nodes"]["node-d"]["disks"]["spare-1"].update(volumeMode="Filesystem", devicePath="/var/lib/gamja/s1/pool.img"))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"].update(backingDevices=["dup", "dup"]))},
+        {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"].update(backingDevices=["/dev/nvme0n1"]))},
         {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"]["source"].update(existingClaim="both"))},
         {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"]["source"].clear())},
         {"storageTopology": mutate(lambda t: t["nodes"]["node-a"]["disks"]["primary"]["source"]["provision"].update(volumeMode="Filesystem"))},

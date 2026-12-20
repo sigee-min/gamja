@@ -136,6 +136,9 @@ pub(crate) fn make_target(i: u8, rmod: u8) -> ReplicaTarget {
         primary_affinity: default_primary_affinity(),
         draining: false,
         unhealthy: false,
+        disk_id: None,
+        disk_class: None,
+        inventory_generation: 0,
     }
 }
 
@@ -736,6 +739,7 @@ mod dense_partition_order {
                 tier_role: None,
                 labels: BTreeMap::new(),
                 primary_affinity: None,
+                disks: Vec::new(),
             })
             .collect();
         let replica_groups = nodes

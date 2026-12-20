@@ -41,6 +41,14 @@ impl CasIndex {
                 if !u.retired.load(Ordering::Acquire) && u.total_stored_bytes > 0 {
                     slab_totals.push((id, u.total_stored_bytes));
                 }
+                if !u.retired.load(Ordering::Acquire) && u.is_profile_bound.load(Ordering::Acquire)
+                {
+                    for &(ptr, rc) in u.profile_entries.values() {
+                        if rc > 0 {
+                            base_entries.push((ptr, rc));
+                        }
+                    }
+                }
             }
         }
         (slab_totals, base_entries)
@@ -56,11 +64,16 @@ impl CasIndex {
     ///
     /// Fails closed with [`Error::Corruption`] on any malformed, duplicate, zero-refcount,
     /// or orphan-delta checkpoint entry.
-    pub(super) fn restore_checkpoint_entries(&self, entries: &[(ExtentPtr, u64)]) -> Result<()> {
+    pub(super) fn restore_checkpoint_entries(
+        &self,
+        entries: &[(ExtentPtr, u64)],
+        profile_slabs: &HashSet<SlabId>,
+    ) -> Result<()> {
         let epoch = self.epoch.load(Ordering::Acquire);
         let mut bases: Vec<(ExtentPtr, u64)> = Vec::with_capacity(entries.len());
         let mut deltas: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut seen_cids: HashSet<ContentId> = HashSet::with_capacity(entries.len());
+        let mut seen_profile: HashSet<(SlabId, u32, ContentId)> = HashSet::new();
 
         for &(ptr, rc) in entries {
             ptr.validate()?;
@@ -73,6 +86,15 @@ impl CasIndex {
                 return Err(Error::Corruption(
                     "checkpoint RestoreLive entry has zero refcount".into(),
                 ));
+            }
+            if profile_slabs.contains(&ptr.slab_id) {
+                if !seen_profile.insert((ptr.slab_id, ptr.byte_offset, ptr.content_id)) {
+                    return Err(Error::Corruption(
+                        "duplicate profile extent in MetaWal checkpoint RestoreLive entries".into(),
+                    ));
+                }
+                self.insert_profile_live(ptr, rc)?;
+                continue;
             }
             if !seen_cids.insert(ptr.content_id) {
                 return Err(Error::Corruption(

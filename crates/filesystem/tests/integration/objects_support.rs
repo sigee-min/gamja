@@ -173,6 +173,7 @@ fn put_object_rejects_reserved_double_underscore_user_metadata_keys() {
             metadata: std::collections::BTreeMap::from([(bad_key.into(), "smuggled".into())]),
             modified: 1_700_000_000,
             sse_kms: None,
+            storage_profile: None,
             version: contracts::object_meta::S3_METADATA_VERSION,
         };
         assert!(
