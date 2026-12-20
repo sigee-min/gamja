@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use contracts::{
-    rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
+    rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
     slab::SlabPort,
     storage::KvDurabilityPort,
     table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
@@ -573,6 +573,44 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
         query_single_text(&cluster.engine, &s, "SELECT val FROM items WHERE id = 1").await,
         "v4"
     );
+
+    // Negative AS OF generations fail with 22P02 consistently with text '-1', including joins.
+    let bad = (
+        RdbErrorCode::InvalidTextRepresentation,
+        "22P02",
+        "invalid AS OF SYSTEM TIME value '-1'",
+    );
+    for (expr, param) in [
+        ("-1", None),
+        ("(-1)::smallint", None),
+        ("(-1)::int", None),
+        ("(-1)::bigint", None),
+        ("'-1'", None),
+        ("$1", Some(RdbValue::Int2(-1))),
+        ("$1", Some(RdbValue::Int4(-1))),
+        ("$1", Some(RdbValue::Int8(-1))),
+    ] {
+        let params: Vec<RdbValue> = param.into_iter().collect();
+        for sql in [
+            format!("SELECT val FROM items AS OF SYSTEM TIME {expr} WHERE id = 1"),
+            format!(
+                "SELECT j.val FROM items i JOIN items j AS OF SYSTEM TIME {expr} ON j.id = i.id WHERE i.id = 1"
+            ),
+        ] {
+            let e = cluster
+                .engine
+                .execute_statement(&s, &sql, &params)
+                .await
+                .unwrap_err();
+            assert_eq!((e.code, e.sqlstate(), e.message.as_str()), bad, "{sql}");
+        }
+    }
+    let zero = "SELECT val FROM items AS OF SYSTEM TIME 0 WHERE id = 1";
+    let join_ok = format!(
+        "SELECT j.val FROM items i JOIN items j AS OF SYSTEM TIME {gen1} ON j.id = i.id WHERE i.id = 1"
+    );
+    assert_eq!(query_single_text(&cluster.engine, &s, zero).await, "v1");
+    assert_eq!(query_single_text(&cluster.engine, &s, &join_ok).await, "v1");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
