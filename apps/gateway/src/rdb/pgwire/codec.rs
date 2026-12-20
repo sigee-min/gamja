@@ -245,16 +245,11 @@ where
         };
         return Ok((msg, guard));
     }
-    let reserve_exact = |end: usize, heap_bytes: usize| {
-        if end != body.len() {
-            return Err(RdbError::syntax("trailing bytes in PostgreSQL message"));
-        }
-        reserve(heap_bytes)
-    };
+    let exact = |end: usize, heap_bytes: usize| reserve_exact(end, body.len(), heap_bytes, reserve);
     match tag {
         b'Q' | b'f' => {
             let (text, pos) = read_cstr_slice(body, 0)?;
-            let guard = reserve_exact(pos, text.len())?;
+            let guard = exact(pos, text.len())?;
             let text = text.to_owned();
             let msg = if tag == b'Q' {
                 FrontendMessage::Query(text)
@@ -263,15 +258,15 @@ where
             };
             Ok((msg, guard))
         }
-        b'P' => parse_parse_message_with_budget(body, reserve_exact),
-        b'B' => parse_bind_message_with_budget(body, reserve_exact),
+        b'P' => parse_parse_message_with_budget(body, exact),
+        b'B' => parse_bind_message_with_budget(body, exact),
         b'D' | b'C' => {
             let label = if tag == b'D' { "Describe" } else { "Close" };
             let kind = *body
                 .first()
                 .ok_or_else(|| RdbError::syntax(format!("empty {label} message")))?;
             let (name, pos) = read_cstr_slice(body, 1)?;
-            let guard = reserve_exact(pos, name.len())?;
+            let guard = exact(pos, name.len())?;
             let name = name.to_owned();
             let msg = if tag == b'D' {
                 FrontendMessage::Describe { kind, name }
@@ -283,7 +278,7 @@ where
         b'E' => {
             let (portal, mut pos) = read_cstr_slice(body, 0)?;
             let max_rows = read_i32(body, &mut pos)?;
-            let guard = reserve_exact(pos, portal.len())?;
+            let guard = exact(pos, portal.len())?;
             Ok((
                 FrontendMessage::Execute {
                     portal: portal.to_owned(),
@@ -292,10 +287,10 @@ where
                 guard,
             ))
         }
-        b'H' => Ok((FrontendMessage::Flush, reserve_exact(0, 0)?)),
-        b'S' => Ok((FrontendMessage::Sync, reserve_exact(0, 0)?)),
-        b'c' => Ok((FrontendMessage::CopyDone, reserve_exact(0, 0)?)),
-        b'X' => Ok((FrontendMessage::Terminate, reserve_exact(0, 0)?)),
+        b'H' => Ok((FrontendMessage::Flush, exact(0, 0)?)),
+        b'S' => Ok((FrontendMessage::Sync, exact(0, 0)?)),
+        b'c' => Ok((FrontendMessage::CopyDone, exact(0, 0)?)),
+        b'X' => Ok((FrontendMessage::Terminate, exact(0, 0)?)),
         other => Err(RdbError::feature_not_supported(format!(
             "unsupported PostgreSQL frontend message tag 0x{other:02x}"
         ))),
@@ -438,6 +433,29 @@ pub fn parse_sasl_initial_response(body: &[u8]) -> RdbResult<(&str, &[u8])> {
 pub fn parse_cleartext_password(body: &[u8]) -> RdbResult<&str> {
     let (pw, _) = read_cstr_slice(body, 0)?;
     Ok(pw)
+}
+
+pub(super) fn reserve_exact<G>(
+    end: usize,
+    body_len: usize,
+    heap_bytes: usize,
+    reserve: impl FnOnce(usize) -> RdbResult<G>,
+) -> RdbResult<G> {
+    if end != body_len {
+        return Err(RdbError::syntax("trailing bytes in PostgreSQL message"));
+    }
+    reserve(heap_bytes)
+}
+
+/// Validate a NUL-terminated UTF-8 payload consuming all bytes of `buf`, then convert
+/// in place without copying (`unsafe_code` is forbidden).
+pub(super) fn parse_owned_cstr(mut buf: Vec<u8>) -> RdbResult<String> {
+    let (text, pos) = read_cstr_slice(&buf, 0)?;
+    let len = text.len();
+    reserve_exact(pos, buf.len(), len, |_| Ok(()))?;
+    buf.truncate(len);
+    String::from_utf8(buf)
+        .map_err(|_| RdbError::invalid_text_rep("invalid UTF-8 in PostgreSQL message"))
 }
 
 fn read_cstr_slice(buf: &[u8], start: usize) -> RdbResult<(&str, usize)> {
