@@ -133,6 +133,7 @@ fn validates_create_index_direction_and_with_options() {
         ("SERIAL".into(), (true, false), None),
         ("BIGSERIAL".into(), (true, false), None),
         ("SMALLSERIAL".into(), (true, false), None),
+        ("INT[]".into(), (false, false), None),
         ("INT DEFAULT 42".into(), (false, false), Some("42")),
     ] {
         for ddl in [
@@ -168,6 +169,11 @@ fn validates_create_index_direction_and_with_options() {
         (format!("BIGSERIAL {GEN_ID}"), s),
         (format!("SMALLSERIAL {GEN_ID}"), s),
         ("SERIAL GENERATED ALWAYS AS IDENTITY".into(), u),
+        ("SMALLSERIAL[]".into(), u),
+        ("SERIAL[]".into(), u),
+        ("BIGSERIAL[]".into(), u),
+        ("SERIAL[] DEFAULT 42".into(), s),
+        (format!("SERIAL[] {GEN_ID}"), s),
     ] {
         for ddl in [
             format!("CREATE TABLE t (id {spec}, v INT)"),
