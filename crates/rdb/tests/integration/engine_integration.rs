@@ -3762,6 +3762,43 @@ mod catalog_constraints {
             RdbErrorCode::DependentObjectsStillExist,
         )
         .await;
+
+        // 5. Inline/table-level UNIQUE on composite PK vs single-column PK control.
+        let mut h = h;
+        let uv = RdbErrorCode::UniqueViolation;
+        let dep = RdbErrorCode::DependentObjectsStillExist;
+        for (tbl, cols, has_ix) in [
+            ("c_in", "(a INT UNIQUE, b INT, PRIMARY KEY(a,b))", true),
+            ("c_tl", "(a INT, b INT, PRIMARY KEY(a,b), UNIQUE(a))", true),
+            ("s_pk", "(a INT PRIMARY KEY UNIQUE, b INT)", false),
+        ] {
+            let (ix, alt) = (format!("{tbl}_a_key"), format!("{tbl}_a_alt"));
+            let ins = |v: &str| format!("INSERT INTO {tbl} VALUES ({v})");
+            h.exec(&s, &format!("CREATE TABLE {tbl} {cols}")).await;
+            let oid = h.table(db_id, "public", tbl).table_oid;
+            h.exec(&s, &ins("1,1")).await;
+            h.assert_err_state(&s, &ins("1,2"), uv, "23505").await;
+            let rows = h.exec(&s, &format!("SELECT a, b FROM {tbl}")).await;
+            assert_eq!(row_values(rows), vec![vec![I4(1), I4(1)]]);
+            let ixs = h.engine.catalog().list_indexes_for_table(db_id, oid);
+            let got: Vec<_> = ixs.unwrap().into_iter().map(|i| i.name).collect();
+            assert_eq!(got, if has_ix { vec![ix.clone()] } else { vec![] });
+            h.exec(&s, &ins("2,1")).await;
+            let (d_ix, d_alt) = (format!("DROP INDEX {ix}"), format!("DROP INDEX {alt}"));
+            if has_ix {
+                h.assert_err_state(&s, &d_ix, dep, "2BP01").await;
+            }
+            h.exec(&s, &format!("CREATE UNIQUE INDEX {alt} ON {tbl}(a)"))
+                .await;
+            if has_ix {
+                h.exec(&s, &d_ix).await;
+                h.assert_err_state(&s, &d_alt, dep, "2BP01").await;
+            } else {
+                h.exec(&s, &d_alt).await;
+            }
+            h = h.reopen();
+            h.assert_err_state(&s, &ins("1,3"), uv, "23505").await;
+        }
     }
 
     #[tokio::test]
