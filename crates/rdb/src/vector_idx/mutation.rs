@@ -16,11 +16,13 @@ use std::collections::{
 use vector::spfresh::{LireOutcome, PostingListId, VectorDelete, VectorUpsert, apply_mutations};
 use volume::Store;
 
+type PutRecords = Vec<(u64, RecordMapping)>;
+
 struct PendingDelta<'a> {
     dim: usize,
     next_id: u64,
     outcome: Option<LireOutcome>,
-    put_records: Vec<(u64, RecordMapping)>,
+    put_records: PutRecords,
     delete_record_ids: &'a [u64],
 }
 
@@ -29,10 +31,9 @@ fn project_moved_records(
     moved_records: &[(u64, PostingListId, u64)],
     target_id: u64,
     allow_target: bool,
-    put_records: &mut Vec<(u64, RecordMapping)>,
-) -> RdbResult<Option<PostingListId>> {
+) -> RdbResult<(Option<PostingListId>, PutRecords)> {
     let mut target_list = None;
-    put_records.reserve(moved_records.len() + usize::from(allow_target));
+    let mut put_records = Vec::with_capacity(moved_records.len() + usize::from(allow_target));
     for &(moved_id, list_id, moved_ver) in moved_records {
         if moved_id == target_id {
             if !allow_target {
@@ -57,10 +58,27 @@ fn project_moved_records(
             ));
         }
     }
-    Ok(target_list)
+    Ok((target_list, put_records))
 }
 
 impl VectorIndexRegistry {
+    /// Hydrate `key` before locking, then run `op` while holding its exclusive occupied entry.
+    fn with_hydrated_entry(
+        &self,
+        key: VectorIndexKey,
+        store: &Store,
+        slab: &dyn SlabPort,
+        op: impl FnOnce(OccupiedEntry<'_, VectorIndexKey, LiveVectorIndex>) -> RdbResult<()>,
+    ) -> RdbResult<()> {
+        if !self.hydrate_index(key, store, slab)? {
+            return Ok(());
+        }
+        match self.indexes.write().entry(key) {
+            Entry::Occupied(entry) => op(entry),
+            Entry::Vacant(_) => Ok(()),
+        }
+    }
+
     /// Persist and publish an incremental delta under the caller's write guard.
     fn publish_delta(
         &self,
@@ -127,68 +145,57 @@ impl VectorIndexRegistry {
         store: &Store,
         slab: &dyn SlabPort,
     ) -> RdbResult<()> {
-        if !self.hydrate_index(key, store, slab)? {
-            return Ok(());
-        }
-        let mut guard = self.indexes.write();
-        let Entry::Occupied(mut entry) = guard.entry(key) else {
-            return Ok(());
-        };
-        let live = entry.get_mut();
-        let replacement_dir = if live.id_to_pk.is_empty() && live.dim != vec.len() {
-            Some(new_directory(vec.len(), live.metric)?)
-        } else {
-            check_dim("vector", vec.len(), live.dim)?;
-            None
-        };
-
-        let (rec_id, old_list_id, version, allocated_new) =
-            if let Some(&(id, list_id, ver)) = live.pk_to_meta.get(&pk) {
-                (id, list_id, ver.saturating_add(1), false)
+        self.with_hydrated_entry(key, store, slab, |mut entry| {
+            let live = entry.get_mut();
+            let replacement_dir = if live.id_to_pk.is_empty() && live.dim != vec.len() {
+                Some(new_directory(vec.len(), live.metric)?)
             } else {
-                (live.next_id, None, 1, true)
+                check_dim("vector", vec.len(), live.dim)?;
+                None
             };
-        let outcome = apply_mutations(
-            replacement_dir.as_ref().unwrap_or(&live.directory),
-            &mut live.storage,
-            &[VectorUpsert {
-                id: rec_id,
-                version,
-                pk_hash: pk_hash64(&pk),
-                old_list_id,
-                vector: vec.as_slice(),
-            }],
-            &[],
-        )
-        .map_err(RdbError::from_model_error)?;
 
-        let mut put_records = Vec::new();
-        let moved_list = project_moved_records(
-            &live.id_to_pk,
-            &outcome.moved_records,
-            rec_id,
-            true,
-            &mut put_records,
-        )?;
-        put_records.push((
-            rec_id,
-            RecordMapping {
-                list_id: moved_list.or(old_list_id),
-                version,
-                pk: pk.clone(),
-            },
-        ));
-        let delta = PendingDelta {
-            dim: vec.len(),
-            next_id: live.next_id.saturating_add(u64::from(allocated_new)),
-            outcome: Some(outcome),
-            put_records,
-            delete_record_ids: &[],
-        };
-        self.publish_delta(entry, store, slab, delta, |live| {
-            if allocated_new {
-                live.id_to_pk.insert(rec_id, pk);
-            }
+            let (rec_id, old_list_id, version, allocated_new) =
+                if let Some(&(id, list_id, ver)) = live.pk_to_meta.get(&pk) {
+                    (id, list_id, ver.saturating_add(1), false)
+                } else {
+                    (live.next_id, None, 1, true)
+                };
+            let outcome = apply_mutations(
+                replacement_dir.as_ref().unwrap_or(&live.directory),
+                &mut live.storage,
+                &[VectorUpsert {
+                    id: rec_id,
+                    version,
+                    pk_hash: pk_hash64(&pk),
+                    old_list_id,
+                    vector: vec.as_slice(),
+                }],
+                &[],
+            )
+            .map_err(RdbError::from_model_error)?;
+
+            let (moved_list, mut put_records) =
+                project_moved_records(&live.id_to_pk, &outcome.moved_records, rec_id, true)?;
+            put_records.push((
+                rec_id,
+                RecordMapping {
+                    list_id: moved_list.or(old_list_id),
+                    version,
+                    pk: pk.clone(),
+                },
+            ));
+            let delta = PendingDelta {
+                dim: vec.len(),
+                next_id: live.next_id.saturating_add(u64::from(allocated_new)),
+                outcome: Some(outcome),
+                put_records,
+                delete_record_ids: &[],
+            };
+            self.publish_delta(entry, store, slab, delta, |live| {
+                if allocated_new {
+                    live.id_to_pk.insert(rec_id, pk);
+                }
+            })
         })
     }
 
@@ -200,50 +207,35 @@ impl VectorIndexRegistry {
         store: &Store,
         slab: &dyn SlabPort,
     ) -> RdbResult<()> {
-        if !self.hydrate_index(key, store, slab)? {
-            return Ok(());
-        }
-        let mut guard = self.indexes.write();
-        let Entry::Occupied(mut entry) = guard.entry(key) else {
-            return Ok(());
-        };
-        let live = entry.get_mut();
-        let Some(&(rec_id, list_id, _)) = live.pk_to_meta.get(pk) else {
-            return Ok(());
-        };
-        let mut put_records = Vec::new();
-        let outcome = list_id
-            .map(|lid| {
-                let outcome = apply_mutations(
-                    &live.directory,
-                    &mut live.storage,
-                    &[],
-                    &[VectorDelete {
-                        id: rec_id,
-                        list_id: lid,
-                    }],
-                )
-                .map_err(RdbError::from_model_error)?;
-                project_moved_records(
-                    &live.id_to_pk,
-                    &outcome.moved_records,
-                    rec_id,
-                    false,
-                    &mut put_records,
-                )?;
-                Ok::<_, RdbError>(outcome)
+        self.with_hydrated_entry(key, store, slab, |mut entry| {
+            let live = entry.get_mut();
+            let Some(&(rec_id, list_id, _)) = live.pk_to_meta.get(pk) else {
+                return Ok(());
+            };
+            let (outcome, put_records) = if let Some(list_id) = list_id {
+                let delete = VectorDelete {
+                    id: rec_id,
+                    list_id,
+                };
+                let o = apply_mutations(&live.directory, &mut live.storage, &[], &[delete])
+                    .map_err(RdbError::from_model_error)?;
+                let (_, puts) =
+                    project_moved_records(&live.id_to_pk, &o.moved_records, rec_id, false)?;
+                (Some(o), puts)
+            } else {
+                (None, Vec::new())
+            };
+            let delta = PendingDelta {
+                dim: live.dim,
+                next_id: live.next_id,
+                outcome,
+                put_records,
+                delete_record_ids: &[rec_id],
+            };
+            self.publish_delta(entry, store, slab, delta, |live| {
+                live.pk_to_meta.remove(pk);
+                live.id_to_pk.remove(&rec_id);
             })
-            .transpose()?;
-        let delta = PendingDelta {
-            dim: live.dim,
-            next_id: live.next_id,
-            outcome,
-            put_records,
-            delete_record_ids: &[rec_id],
-        };
-        self.publish_delta(entry, store, slab, delta, |live| {
-            live.pk_to_meta.remove(pk);
-            live.id_to_pk.remove(&rec_id);
         })
     }
 }
