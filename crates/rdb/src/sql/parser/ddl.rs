@@ -50,7 +50,7 @@ impl Parser<'_> {
             if self.consume_kw("WITH") {
                 self.expect_kw("SCHEMA")?;
                 let schema = self.expect_ident()?;
-                let supported = ExtensionMeta::supported(&name.to_ascii_lowercase())?;
+                let supported = ExtensionMeta::supported(&name)?;
                 if schema != supported.schema {
                     return Err(RdbError::feature_not_supported(format!(
                         "extension \"{name}\" cannot be installed in schema \"{schema}\"; only \"{}\" is supported",

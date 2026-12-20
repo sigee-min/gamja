@@ -180,8 +180,7 @@ impl RdbEngine {
             Statement::DropExtension { name, if_exists } => {
                 let mut db = require_db()?.clone();
                 let before = db.extensions.len();
-                db.extensions
-                    .retain(|e| !e.name.eq_ignore_ascii_case(&name));
+                db.extensions.retain(|e| e.name != name);
                 if db.extensions.len() == before && !if_exists {
                     return Err(RdbError::undefined_object(format!(
                         "extension \"{name}\" does not exist"
