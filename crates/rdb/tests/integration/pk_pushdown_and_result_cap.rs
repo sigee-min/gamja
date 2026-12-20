@@ -878,7 +878,7 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         assert!(res.rows.is_empty() && got == want, "{sql}: {got:?}");
     }
 
-    // #3302: EXPLAIN validates joined relations in order and matches join/RIGHT JOIN planning.
+    // #3302/#3315: EXPLAIN validates lexical WITH scopes and joined relations in order.
     let e = &fix.engine;
     for sql in [
         "CREATE TABLE ju (id INT PRIMARY KEY, v INT, r INT)",
@@ -888,20 +888,54 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         e.execute_statement(&s, sql, &[]).await.unwrap();
     }
     let (seq0, sqs0) = (e.current_commit_seq(), fix.sqs.messages().len());
-    for sql in [
-        "SELECT * FROM good_t JOIN absent ON good_t.id = absent.id",
-        "SELECT * FROM good_t, absent",
-        "SELECT * FROM good_t JOIN a1 ON id = a1.id JOIN a2 ON id = a2.id",
-        "WITH q AS (SELECT 1) SELECT * FROM q JOIN absent ON 1 = 1",
-        "SELECT * FROM pg_class JOIN absent ON oid = id",
-        "SELECT * FROM good_t JOIN public.pg_class ON id = oid",
+    for (state, sqls) in [
+        (
+            "42P01",
+            [
+                "SELECT * FROM good_t JOIN absent ON good_t.id = absent.id",
+                "SELECT * FROM good_t, absent",
+                "SELECT * FROM good_t JOIN a1 ON id = a1.id JOIN a2 ON id = a2.id",
+                "WITH q AS (SELECT 1) SELECT * FROM q JOIN absent ON 1 = 1",
+                "SELECT * FROM pg_class JOIN absent ON oid = id",
+                "SELECT * FROM good_t JOIN public.pg_class ON id = oid",
+                "WITH q AS (SELECT * FROM absent_source) SELECT * FROM q",
+                "WITH q AS (SELECT * FROM absent_source) SELECT 1",
+                "WITH first_q AS (SELECT * FROM later_q), later_q AS (SELECT 1 AS n) SELECT * FROM first_q",
+                "WITH q AS (SELECT * FROM q) SELECT * FROM q",
+                "WITH q AS (SELECT 1 AS n) SELECT * FROM public.q",
+                "WITH r AS (WITH inner_only AS (SELECT 1 AS n) SELECT n FROM inner_only) SELECT n FROM inner_only",
+            ]
+            .as_slice(),
+        ),
+        (
+            "42712",
+            [
+                "WITH q AS (SELECT 1 AS n), q AS (SELECT 2 AS n) SELECT n FROM q",
+                "WITH q AS (SELECT 1), q AS (SELECT 2) SELECT 1",
+                "WITH r AS (WITH q AS (SELECT 1 / 0 AS n), Q AS (SELECT 2 AS n) SELECT n FROM q) SELECT n FROM r",
+            ]
+            .as_slice(),
+        ),
+        (
+            "0A000",
+            [
+                "WITH q AS (SELECT 1 AS n) SELECT * FROM q AS OF SYSTEM TIME 1",
+                "WITH q AS (SELECT * FROM pg_class AS OF SYSTEM TIME 1) SELECT * FROM q",
+            ]
+            .as_slice(),
+        ),
     ] {
-        let sel = e.execute_statement(&s, sql, &[]).await.unwrap_err();
-        let esql = format!("EXPLAIN {sql}");
-        let err = e.execute_statement(&s, &esql, &[]).await.unwrap_err();
-        assert_eq!(err.sqlstate(), "42P01", "{sql}");
-        assert_eq!(err.message, sel.message, "{sql}");
+        for &sql in sqls {
+            let sel = e.execute_statement(&s, sql, &[]).await.unwrap_err();
+            let esql = format!("EXPLAIN {sql}");
+            let err = e.execute_statement(&s, &esql, &[]).await.unwrap_err();
+            assert_eq!(err.sqlstate(), state, "{sql}");
+            assert_eq!(err.message, sel.message, "{sql}");
+        }
     }
+    let div_zero = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT 1 / 0 AS n) SELECT n FROM q) SELECT n FROM r";
+    let sel_err = e.execute_statement(&s, div_zero, &[]).await.unwrap_err();
+    assert_eq!(sel_err.sqlstate(), "22012");
     for (sql, want) in [
         (
             "SELECT aws_sqs.send_message('https://sqs.us-east-1.gamja.local/q', 'b') FROM good_t JOIN ju ON good_t.id = ju.id",
@@ -939,6 +973,19 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             "WITH ju AS (SELECT 1 AS id) SELECT * FROM good_t JOIN ju ON good_t.id = ju.id",
             "INNER JOIN CTE on ju",
         ),
+        (
+            "WITH ju AS (SELECT 1 AS id) SELECT * FROM good_t JOIN public.ju ON good_t.id = ju.id",
+            "INNER JOIN PkPoint on ju",
+        ),
+        (
+            "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT n + 10 AS n FROM q) SELECT n FROM q) SELECT q.n, r.n FROM q CROSS JOIN r",
+            "CTE on q CROSS JOIN CTE on r",
+        ),
+        (
+            "WITH r AS (WITH a AS (SELECT 3 AS n), b AS (SELECT n + 1 AS n FROM a) SELECT n FROM b) SELECT n FROM r",
+            "GamjaRdbPlan: Select(",
+        ),
+        (div_zero, "GamjaRdbPlan: Select("),
         (
             "SELECT * FROM good_t JOIN pg_class ON good_t.id = pg_class.oid",
             "INNER JOIN Virtual on pg_class",
