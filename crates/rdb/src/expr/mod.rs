@@ -7,6 +7,7 @@ pub mod cast;
 mod immutable;
 pub mod jsonb;
 mod operators;
+mod probe;
 mod slots;
 
 use crate::sql::ast::{AggCall, BinaryOp, Expr};
@@ -22,6 +23,7 @@ use operators::{
     NumericUnaryOp, eval_logic, eval_numeric_unary, eval_row_comparison, eval_scalar_binary,
     eval_unary, undefined_function,
 };
+pub(crate) use probe::probe_slots;
 pub(crate) use slots::{ColumnIndex, resolve_column_index};
 use std::cmp::Ordering;
 

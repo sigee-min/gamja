@@ -1,5 +1,6 @@
 //! Adaptive ASCII-insensitive first-match column slot lookup and indexing.
 
+use super::probe_slots;
 use crate::catalog::ColumnDef;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -98,20 +99,14 @@ impl SlotTable {
         table: Option<&str>,
         col: &str,
     ) -> (usize, Option<usize>) {
-        let mask = self.slots.len() - 1;
-        let mut pos = (hash_folded(self.seed, table, col) as usize) & mask;
-        loop {
-            let entry = self.slots[pos];
+        probe_slots(&self.slots, hash_folded(self.seed, table, col), |&entry| {
             if entry == 0 {
-                return (pos, None);
+                return Some(None);
             }
             let idx = (entry & !DUP_BIT) - 1;
             let (q, n) = columns.get(idx);
-            if column_matches(q, n, table, col) {
-                return (pos, Some(idx));
-            }
-            pos = (pos + 1) & mask;
-        }
+            column_matches(q, n, table, col).then_some(Some(idx))
+        })
     }
 
     fn build(columns: Columns<'_>, qualified: bool) -> Self {
