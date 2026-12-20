@@ -798,6 +798,40 @@ async fn aggregate_order_by_evaluates_while_groups_are_available() {
             .await;
     }
 
+    // Ungrouped SELECT/HAVING references fail with 42803 regardless of row cardinality.
+    let (ge, gs) = (RdbErrorCode::GroupingError, "42803");
+    assert_eq!(
+        (ge.sqlstate(), RdbErrorCode::from_sqlstate(gs)),
+        (gs, Some(ge))
+    );
+    for sql in [
+        "SELECT grp, amount, COUNT(*) FROM orders GROUP BY grp",
+        "SELECT *, COUNT(*) FROM orders GROUP BY grp",
+        "SELECT grp, COALESCE(SUM(amount), amount) FROM orders GROUP BY grp",
+        "SELECT grp, COUNT(*) FROM orders GROUP BY grp HAVING amount > 10",
+        "SELECT a.grp, b.grp, COUNT(*) FROM orders a JOIN orders b ON a.id = b.id GROUP BY a.grp",
+        "SELECT amount, COUNT(*) FROM orders WHERE FALSE",
+        "SELECT COUNT(*) FROM orders WHERE FALSE HAVING amount > 10",
+    ] {
+        h.assert_err_state(&s, sql, ge, gs).await;
+    }
+    let c3 = |a, b, c| vec![vec![I8(a), I8(1)], vec![I8(b), I8(1)], vec![I8(c), I8(1)]];
+    let q_qual = "SELECT orders.grp, SUM(amount) FROM orders GROUP BY grp HAVING orders.grp = 'b'";
+    let q_expr = "SELECT amount + 1, COUNT(*) FROM orders GROUP BY amount + 1 ORDER BY 1";
+    let q_sub = "SELECT (amount + 1) * 2, COUNT(*) FROM orders GROUP BY amount + 1 ORDER BY 1";
+    for (sql, want) in [
+        (q_qual, vec![vec![t("b"), I8(50)]]),
+        (q_expr, c3(11, 21, 31)),
+        (q_sub, c3(22, 42, 62)),
+        ("SELECT COUNT(*) FROM orders WHERE FALSE", vec![vec![I8(0)]]),
+        (
+            "SELECT 'x', COUNT(*) FROM orders WHERE FALSE",
+            vec![vec![t("x"), I8(0)]],
+        ),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, want, "{sql}");
+    }
+
     // Add an all-NULL group to exercise COALESCE, ties, NULLS FIRST/LAST, HAVING, and LIMIT/OFFSET.
     h.exec(
         &s,

@@ -3,7 +3,7 @@
 use super::{
     accum::{eval_agg_expr, expr_has_agg},
     keys::KeyIndex,
-    order::{GroupExpr, OrderByScope, OrderKeys, resolve_ordinal},
+    order::{GroupExpr, OrderByScope, OrderKeys, bind_group_expr, grouping_error, resolve_ordinal},
 };
 use crate::{
     exec::{
@@ -11,7 +11,10 @@ use crate::{
         query::MaterializedRelation,
         transaction::StatementSession,
     },
-    expr::{EvalContext, EvalRow, as_bool, cast::sql_key_eq, eval_expr, resolve_column_index},
+    expr::{
+        BoundExprFn, EvalContext, EvalRow, as_bool, cast::sql_key_eq, eval_expr,
+        resolve_column_index,
+    },
     sql::ast::{Expr, SelectStmt},
 };
 use contracts::rdb::{RdbColumnMeta, RdbError, RdbResult, RdbValue};
@@ -92,6 +95,43 @@ pub(in crate::exec::query) fn eval_select_rows(
         return Ok((projection.columns, out_rows, order_keys));
     }
 
+    // Bind SELECT and HAVING strictly against resolved group keys before reading any rows.
+    enum BoundProj<'a> {
+        GroupKey(usize),
+        Expr {
+            expr: &'a Expr,
+            group_keys: Vec<(&'a Expr, usize)>,
+        },
+    }
+    let bound_proj: Vec<BoundProj<'_>> = projection
+        .values()
+        .iter()
+        .map(|item| match item {
+            ProjectionValue::Input(col_idx) => group_keys
+                .iter()
+                .position(|ge| matches!(ge, GroupExpr::Column(c) if c == col_idx))
+                .map(BoundProj::GroupKey)
+                .ok_or_else(|| grouping_error(&rel.columns, *col_idx)),
+            ProjectionValue::Expr { expr, .. } => {
+                let mut bound = Vec::new();
+                bind_group_expr(expr, &group_keys, &rel.columns, true, &mut bound)?;
+                Ok(BoundProj::Expr {
+                    expr,
+                    group_keys: bound,
+                })
+            }
+        })
+        .collect::<RdbResult<_>>()?;
+    let bound_having = stmt
+        .having
+        .as_ref()
+        .map(|having| {
+            let mut bound = Vec::new();
+            bind_group_expr(having, &group_keys, &rel.columns, true, &mut bound)?;
+            Ok::<_, RdbError>((having, bound))
+        })
+        .transpose()?;
+
     let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
     if group_keys.is_empty() {
         for _ in &rel.rows {
@@ -135,30 +175,34 @@ pub(in crate::exec::query) fn eval_select_rows(
     }
     for (group_key, group_rows) in &groups {
         session.check_timeout()?;
-        let group_erow = EvalRow {
-            columns: &rel.columns,
-            values: group_rows.first().map_or(&[][..], |v| v.as_slice()),
+        let eval_agg = |e, bound: &[(&Expr, usize)], ctx: &mut EvalContext<'_>| {
+            let lookup_bound = |sub: &Expr| {
+                bound
+                    .iter()
+                    .find(|(b, _)| std::ptr::eq(*b, sub))
+                    .map(|(_, idx)| group_key[*idx].clone())
+            };
+            let resolve: Option<&BoundExprFn<'_>> = (!bound.is_empty()).then_some(&lookup_bound);
+            eval_agg_expr(
+                e,
+                &EvalRow::empty(),
+                &rel.columns,
+                group_rows,
+                resolve,
+                session,
+                ctx,
+            )
         };
-        let eval_agg = |e, ctx: &mut EvalContext<'_>| {
-            eval_agg_expr(e, &group_erow, &rel.columns, group_rows, None, session, ctx)
-        };
-        if let Some(having) = &stmt.having
-            && as_bool(&eval_agg(having, ctx)?)? != Some(true)
+        if let Some((having, bound)) = &bound_having
+            && as_bool(&eval_agg(having, bound, ctx)?)? != Some(true)
         {
             continue;
         }
-        let mut projected = Vec::with_capacity(projection.values().len());
-        for item in projection.values() {
+        let mut projected = Vec::with_capacity(bound_proj.len());
+        for item in &bound_proj {
             projected.push(match item {
-                ProjectionValue::Input(col_idx) => {
-                    group_erow.values.get(*col_idx).cloned().ok_or_else(|| {
-                        RdbError::undefined_column(format!(
-                            "column \"{}\" does not exist",
-                            rel.columns[*col_idx].1
-                        ))
-                    })?
-                }
-                ProjectionValue::Expr { expr, .. } => eval_agg(expr, ctx)?,
+                BoundProj::GroupKey(key_idx) => group_key[*key_idx].clone(),
+                BoundProj::Expr { expr, group_keys } => eval_agg(expr, group_keys, ctx)?,
             });
         }
         if let Some(cols) = projection.inferred_columns(&projected) {
