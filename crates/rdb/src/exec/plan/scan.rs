@@ -39,13 +39,13 @@ pub(crate) struct ParentKeyLookup<'a> {
     pub(crate) vals: &'a [RdbValue],
 }
 
-struct TxWriteRange<'a> {
-    ssi_prefix: &'a [u8],
-    start_key: &'a [u8],
-    start_inclusive: bool,
-    end_key: Option<&'a [u8]>,
-    end_inclusive: bool,
-    prefix_mode: bool,
+enum TxWriteRange<'a> {
+    Prefix(&'a [u8]),
+    Interval {
+        ssi_prefix: &'a [u8],
+        start: Bound<&'a [u8]>,
+        end: Bound<&'a [u8]>,
+    },
 }
 
 type TxWriteEntry = (Vec<u8>, Option<Vec<u8>>);
@@ -451,14 +451,7 @@ impl RdbEngine {
     ) -> RdbResult<()> {
         self.visit_merged_in_tx(
             target,
-            TxWriteRange {
-                ssi_prefix: prefix,
-                start_key: prefix,
-                start_inclusive: true,
-                end_key: None,
-                end_inclusive: false,
-                prefix_mode: true,
-            },
+            TxWriteRange::Prefix(prefix),
             visit,
             |snap, on_entry| {
                 visit_prefix_stream(
@@ -480,15 +473,22 @@ impl RdbEngine {
         spec: RangeScanSpec<'_>,
         visit: impl FnMut(&[u8], &[u8]) -> RdbResult<ControlFlow<()>>,
     ) -> RdbResult<()> {
+        let start = if spec.start_inclusive {
+            Bound::Included(spec.start_key)
+        } else {
+            Bound::Excluded(spec.start_key)
+        };
+        let end = match (spec.end_key, spec.end_inclusive) {
+            (None, _) => Bound::Unbounded,
+            (Some(e), true) => Bound::Included(e),
+            (Some(e), false) => Bound::Excluded(e),
+        };
         self.visit_merged_in_tx(
             target,
-            TxWriteRange {
+            TxWriteRange::Interval {
                 ssi_prefix,
-                start_key: spec.start_key,
-                start_inclusive: spec.start_inclusive,
-                end_key: spec.end_key,
-                end_inclusive: spec.end_inclusive,
-                prefix_mode: false,
+                start,
+                end,
             },
             visit,
             |snap, on_entry| visit_range_stream(snap, spec, on_entry),
@@ -504,41 +504,37 @@ impl RdbEngine {
             return Ok(Vec::new());
         };
         self.tx_manager.with_tx_mut(tid, |tx| {
-            tx.record_read_prefix(range.ssi_prefix);
-            let mut entries = Vec::new();
-            if range.prefix_mode {
-                let start = Bound::Included(range.start_key.to_vec());
-                for (k, v) in tx.writes.range((start, Bound::Unbounded)) {
-                    if !k.starts_with(range.start_key) {
-                        break;
-                    }
-                    entries.push((k.clone(), v.clone()));
+            let owned_end;
+            let (ssi_prefix, start, end) = match range {
+                TxWriteRange::Prefix(prefix) => {
+                    owned_end = model::binary::prefix_end(prefix);
+                    let end = owned_end
+                        .as_deref()
+                        .map_or(Bound::Unbounded, Bound::Excluded);
+                    (prefix, Bound::Included(prefix), end)
                 }
-            } else {
-                let start = if range.start_inclusive {
-                    Bound::Included(range.start_key.to_vec())
-                } else {
-                    Bound::Excluded(range.start_key.to_vec())
-                };
-                let end = match (range.end_key, range.end_inclusive) {
-                    (None, _) => Bound::Unbounded,
-                    (Some(e), true) => Bound::Included(e.to_vec()),
-                    (Some(e), false) => Bound::Excluded(e.to_vec()),
-                };
-                let bounds_valid = match (&start, &end) {
-                    (Bound::Included(s), Bound::Included(e)) => s <= e,
-                    (Bound::Included(s), Bound::Excluded(e))
-                    | (Bound::Excluded(s), Bound::Included(e))
-                    | (Bound::Excluded(s), Bound::Excluded(e)) => s < e,
-                    _ => true,
-                };
-                if bounds_valid {
-                    for (k, v) in tx.writes.range((start, end)) {
-                        entries.push((k.clone(), v.clone()));
-                    }
-                }
+                TxWriteRange::Interval {
+                    ssi_prefix,
+                    start,
+                    end,
+                } => (ssi_prefix, start, end),
+            };
+            tx.record_read_prefix(ssi_prefix);
+            let bounds_valid = match (start, end) {
+                (Bound::Included(s), Bound::Included(e)) => s <= e,
+                (Bound::Included(s), Bound::Excluded(e))
+                | (Bound::Excluded(s), Bound::Included(e))
+                | (Bound::Excluded(s), Bound::Excluded(e)) => s < e,
+                _ => true,
+            };
+            if !bounds_valid {
+                return Ok(Vec::new());
             }
-            Ok(entries)
+            Ok(tx
+                .writes
+                .range::<[u8], _>((start, end))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect())
         })
     }
 }
