@@ -7,12 +7,12 @@ use crate::{
         BoundExprFn, EvalContext, EvalRow,
         cast::{compare_values, sql_key_eq, to_f64, to_i64},
         decimal::Decimal,
-        eval_expr, eval_expr_with_agg, integer_overflow,
+        eval_expr, eval_expr_with_agg, integer_overflow, resolve_column_index, undefined_column,
     },
     sql::ast::{AggCall, AggFunc, Expr, SelectItem, SelectStmt},
 };
 use contracts::rdb::{RdbResult, RdbValue, check_float_range};
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 enum SumAcc {
     Int(i128),
@@ -39,9 +39,10 @@ pub(super) fn eval_agg_expr(
             } => (*func, expr.as_ref(), *distinct),
         };
         let (mut cnt, mut sum) = (0u64, SumAcc::Int(0));
-        let mut best: Option<RdbValue> = None;
-        let mut seen = (distinct && !matches!(func, AggFunc::Min | AggFunc::Max))
-            .then(|| (KeyIndex::new(), Vec::new()));
+        let mut best: Option<Cow<'_, RdbValue>> = None;
+        let mut seen: Option<(KeyIndex, Vec<Cow<'_, RdbValue>>)> = (distinct
+            && !matches!(func, AggFunc::Min | AggFunc::Max))
+        .then(|| (KeyIndex::new(), Vec::new()));
         let mut acc = |v: &RdbValue| -> RdbResult<()> {
             cnt += 1;
             if matches!(func, AggFunc::Sum | AggFunc::Avg) {
@@ -79,13 +80,35 @@ pub(super) fn eval_agg_expr(
             }
             Ok(())
         };
-        for row in group_rows {
-            session.check_timeout()?;
-            let row_erow = EvalRow {
-                columns,
-                values: row,
+        let direct_col = match arg_expr {
+            Expr::Column { table, name } if !group_rows.is_empty() => {
+                session.check_timeout()?;
+                Some((
+                    resolve_column_index(columns, table.as_deref(), name)
+                        .ok_or_else(|| undefined_column(table.as_deref(), name))?,
+                    table.as_deref(),
+                    name.as_str(),
+                ))
+            }
+            _ => None,
+        };
+        for (i, row) in group_rows.iter().enumerate() {
+            if direct_col.is_none() || i != 0 {
+                session.check_timeout()?;
+            }
+            let v = match direct_col {
+                Some((idx, table, name)) => {
+                    Cow::Borrowed(row.get(idx).ok_or_else(|| undefined_column(table, name))?)
+                }
+                None => Cow::Owned(eval_expr(
+                    arg_expr,
+                    &EvalRow {
+                        columns,
+                        values: row,
+                    },
+                    ctx,
+                )?),
             };
-            let v = eval_expr(arg_expr, &row_erow, ctx)?;
             if v.is_null() {
                 continue;
             }
@@ -97,25 +120,26 @@ pub(super) fn eval_agg_expr(
                 };
                 if best
                     .as_ref()
-                    .is_none_or(|cur| compare_values(&v, cur) == want)
+                    .is_none_or(|cur| compare_values(v.as_ref(), cur.as_ref()) == want)
                 {
                     best = Some(v);
                 }
             } else if let Some((index, values)) = seen.as_mut() {
-                let hash = index.hash(std::iter::once(&v));
-                let Err(slot) = index.probe(hash, |i| sql_key_eq(&values[i], &v)) else {
+                let hash = index.hash(std::iter::once(v.as_ref()));
+                let Err(slot) = index.probe(hash, |i| sql_key_eq(values[i].as_ref(), v.as_ref()))
+                else {
                     continue;
                 };
-                acc(&v)?;
+                acc(v.as_ref())?;
                 index.insert(slot, hash, values.len());
                 values.push(v);
             } else {
-                acc(&v)?;
+                acc(v.as_ref())?;
             }
         }
         match (func, sum) {
             (AggFunc::Count, _) => Ok(RdbValue::Int8(cnt as i64)),
-            (AggFunc::Min | AggFunc::Max, _) => Ok(best.unwrap_or(RdbValue::Null)),
+            (AggFunc::Min | AggFunc::Max, _) => Ok(best.map_or(RdbValue::Null, Cow::into_owned)),
             (_, _) if cnt == 0 => Ok(RdbValue::Null),
             (AggFunc::Avg, SumAcc::Int(si)) => Ok(RdbValue::Float8(si as f64 / cnt as f64)),
             (AggFunc::Avg, SumAcc::Dec(d)) => d.div(&Decimal::from_u64(cnt))?.to_rdb_value(),
