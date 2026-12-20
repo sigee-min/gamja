@@ -5,6 +5,7 @@ use super::super::{
 };
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, IndexMethod, TableConstraint, TableMeta, VectorOpClass},
+    expr::ColumnIndex,
     storage::{branch_io::LogicalMutation, keys::table_row_prefix},
 };
 use contracts::rdb::{
@@ -53,10 +54,20 @@ fn primary_key_covers_unique_columns(tbl: &TableMeta, columns: &[String]) -> boo
             })
 }
 
-fn resolve_index_columns(tbl: &TableMeta, cols: &[String], label: &str) -> RdbResult<Vec<usize>> {
+fn resolve_index_columns(
+    tbl: &TableMeta,
+    cols: &[String],
+    label: &str,
+    exact: bool,
+) -> RdbResult<Vec<usize>> {
+    let mut lookup = if exact {
+        ColumnIndex::for_table_exact(&tbl.columns)
+    } else {
+        ColumnIndex::for_table(&tbl.columns)
+    };
     cols.iter()
         .map(|cname| {
-            tbl.column_index(cname).ok_or_else(|| {
+            lookup.resolve(None, cname).ok_or_else(|| {
                 RdbError::undefined_column(format!("{label} \"{cname}\" does not exist"))
             })
         })
@@ -110,7 +121,7 @@ impl RdbEngine {
             )));
         }
         validate_index_shape(p.method, p.unique, &p.columns)?;
-        let col_indices = resolve_index_columns(&tbl, &p.columns, "column")?;
+        let col_indices = resolve_index_columns(&tbl, &p.columns, "column", true)?;
         let index_oid = self.catalog.alloc_oid(cluster)?;
         let meta = IndexMeta {
             index_oid,
@@ -235,7 +246,7 @@ impl RdbEngine {
         for con in &tbl.constraints {
             session.check_timeout()?;
             if let TableConstraint::Unique { name, columns } = con {
-                let slots = resolve_index_columns(tbl, columns, "UNIQUE constraint column")?;
+                let slots = resolve_index_columns(tbl, columns, "UNIQUE constraint column", false)?;
                 if can_queue(&pending, &slots) {
                     pending.push(((!name.is_empty()).then_some(name.as_str()), columns, slots));
                 }
@@ -269,7 +280,7 @@ impl RdbEngine {
         if columns.is_empty() {
             return Ok(());
         }
-        let col_indices = resolve_index_columns(tbl, &columns, "column")?;
+        let col_indices = resolve_index_columns(tbl, &columns, "column", false)?;
         let existing = self.catalog.list_indexes(db.db_id)?;
         if let Some(meta) =
             self.alloc_backing_unique_index(session, tbl, hint_name, columns, &existing)?
@@ -402,7 +413,7 @@ impl RdbEngine {
         if columns.is_empty() {
             return Ok(None);
         }
-        resolve_index_columns(tbl, &columns, "column")?;
+        resolve_index_columns(tbl, &columns, "column", false)?;
         self.alloc_backing_unique_index(session, tbl, hint_name, columns, existing)
     }
 

@@ -340,11 +340,28 @@ async fn wave18c_k4_rdb_drop_index_table_database_restart_failover_and_zero_resi
             )
             .await
             .unwrap();
-        cluster
-            .engine
-            .execute_statement(&sess, "CREATE INDEX idx_docs_tag ON docs (tag)", &[])
-            .await
-            .unwrap();
+        for (sql, expected_sqlstate) in [
+            ("CREATE INDEX idx_docs_tag ON docs (\"TAG\")", Some("42703")),
+            ("CREATE INDEX idx_docs_tag ON docs (\"tag\")", None),
+            ("CREATE INDEX idx_docs_tag_fold ON docs (TAG)", None),
+            (
+                "CREATE INDEX IF NOT EXISTS idx_docs_tag ON docs (\"TAG\")",
+                None,
+            ),
+        ] {
+            let res = cluster.engine.execute_statement(&sess, sql, &[]).await;
+            match expected_sqlstate {
+                Some(code) => assert_eq!(
+                    res.unwrap_err().sqlstate(),
+                    code,
+                    "expected SQLSTATE {code} for `{sql}` on `{db}`"
+                ),
+                None => assert!(
+                    res.is_ok(),
+                    "expected `{sql}` to succeed on `{db}`: {res:?}"
+                ),
+            }
+        }
         cluster
             .engine
             .execute_statement(
