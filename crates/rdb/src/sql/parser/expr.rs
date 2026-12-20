@@ -104,12 +104,10 @@ impl Parser<'_> {
             if self.consume_kw("IN") {
                 self.expect(&Token::LParen)?;
                 let mut list = Vec::new();
-                if self.peek() != &Token::RParen {
-                    loop {
-                        list.push(self.parse_expr()?);
-                        if !self.consume_if(&Token::Comma) {
-                            break;
-                        }
+                loop {
+                    list.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
                     }
                 }
                 self.expect(&Token::RParen)?;

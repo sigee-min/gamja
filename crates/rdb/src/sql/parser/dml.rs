@@ -168,10 +168,12 @@ impl Parser<'_> {
                 };
                 let Some(kind) = kind else { break };
                 let table = self.parse_table_ref()?;
-                let on = if self.consume_kw("ON") {
-                    Some(self.parse_expr()?)
-                } else {
-                    None
+                let on = match kind {
+                    JoinKind::Cross => None,
+                    JoinKind::Inner | JoinKind::Left | JoinKind::Right => {
+                        self.expect_kw("ON")?;
+                        Some(self.parse_expr()?)
+                    }
                 };
                 joins.push(JoinClause { kind, table, on });
             }

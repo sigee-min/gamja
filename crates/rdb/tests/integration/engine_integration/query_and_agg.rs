@@ -347,6 +347,57 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
         vec![vec![I4(1)], vec![I4(3)]]
     );
 
+    // Malformed JOIN ON and empty IN/NOT IN fail with 42601 before table lookup.
+    for sql in [
+        "SELECT 1 FROM dup_target_t a JOIN pc b",
+        "SELECT 1 FROM dup_target_t a INNER JOIN pc b",
+        "SELECT 1 FROM dup_target_t a LEFT JOIN pc b",
+        "SELECT 1 FROM dup_target_t a LEFT OUTER JOIN pc b",
+        "SELECT 1 FROM dup_target_t a RIGHT JOIN pc b",
+        "SELECT 1 FROM dup_target_t a RIGHT OUTER JOIN pc b",
+        "SELECT 1 FROM dup_target_t a CROSS JOIN pc b ON FALSE",
+        "SELECT 1 FROM dup_target_t a, pc b ON FALSE",
+        "SELECT 1 IN ()",
+        "SELECT 1 NOT IN ()",
+        "SELECT id FROM dup_target_t WHERE id NOT IN ()",
+        "SELECT 1 IN (/* empty */)",
+        "SELECT 1 NOT IN (/* empty */)",
+        "SELECT 1 IN (-- c\n)",
+        "SELECT 1 NOT IN (-- c\n)",
+        "SELECT 1 FROM no_such_a LEFT JOIN no_such_b",
+        "SELECT 1 FROM no_such_a CROSS JOIN no_such_b ON FALSE",
+        "SELECT id FROM no_such_a WHERE id NOT IN ()",
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::SyntaxError, "42601")
+            .await;
+    }
+    for (sql, want) in [
+        ("SELECT 1 FROM dup_target_t a, pc b", vec![vec![I8(1)]; 4]),
+        (
+            "SELECT 1 FROM dup_target_t a CROSS JOIN pc b",
+            vec![vec![I8(1)]; 4],
+        ),
+        (
+            "SELECT a.id, b.id FROM dup_target_t a LEFT JOIN pc b ON a.id = b.id ORDER BY a.id",
+            vec![vec![I4(1), I4(1)], vec![I4(2), Null]],
+        ),
+        (
+            "SELECT a.id, b.id FROM dup_target_t a RIGHT JOIN pc b ON a.id = b.id ORDER BY b.id",
+            vec![vec![I4(1), I4(1)], vec![Null, I4(3)]],
+        ),
+        ("SELECT 1 IN (1, NULL)", vec![vec![RdbValue::Bool(true)]]),
+        ("SELECT 2 IN (1, NULL)", vec![vec![Null]]),
+        (
+            "SELECT 1 NOT IN (1, NULL)",
+            vec![vec![RdbValue::Bool(false)]],
+        ),
+        ("SELECT 2 NOT IN (1, NULL)", vec![vec![Null]]),
+        ("SELECT NULL IN (1, 2)", vec![vec![Null]]),
+        ("SELECT NULL NOT IN (1, 2)", vec![vec![Null]]),
+    ] {
+        assert_eq!(h.rows(&s, sql).await, want, "{sql}");
+    }
+
     // UUID casts validate paired braces and single hyphens between 4-hex-digit groups.
     let want_u = RdbValue::Uuid([
         0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38, 0x0a,
