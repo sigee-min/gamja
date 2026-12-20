@@ -259,7 +259,7 @@ impl AgentIlmRuntime {
                     "ILM transition intent key does not match canonical record key".into(),
                 ));
             }
-            shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(&expected_key)])?;
+            clear_intent(&shard, dataset, &expected_key)?;
             recovered += 1;
         }
         Ok(RecoveryBatch {
