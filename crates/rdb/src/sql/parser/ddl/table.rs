@@ -26,6 +26,12 @@ fn generator_conflict(prev: &ColumnGenerator, next_is_identity: bool, name: &str
     RdbError::syntax(msg)
 }
 
+fn conflicting_nullability(name: &str) -> RdbError {
+    RdbError::syntax(format!(
+        "conflicting NULL/NOT NULL declarations for column \"{name}\""
+    ))
+}
+
 impl Parser<'_> {
     pub(super) fn parse_create_table(&mut self) -> RdbResult<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
@@ -82,9 +88,7 @@ impl Parser<'_> {
                     self.expect_kw("NULL")?;
                 }
                 if nullability.is_some_and(|prev| prev != next) {
-                    return Err(RdbError::syntax(format!(
-                        "conflicting NULL/NOT NULL declarations for column \"{name}\""
-                    )));
+                    return Err(conflicting_nullability(&name));
                 }
                 nullability = Some(next);
             } else if self.consume_kw("PRIMARY") {
@@ -150,6 +154,9 @@ impl Parser<'_> {
                             "identity column type must be smallint, integer, or bigint",
                         )
                     });
+                }
+                if nullability == Some(true) {
+                    return Err(conflicting_nullability(&name));
                 }
                 (is_serial, !is_serial, None)
             }

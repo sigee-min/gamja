@@ -135,6 +135,11 @@ fn validates_create_index_direction_and_with_options() {
         ("SMALLSERIAL".into(), (true, false), None),
         ("INT[]".into(), (false, false), None),
         ("INT DEFAULT 42".into(), (false, false), Some("42")),
+        (format!("INT {GEN_ID} NOT NULL"), (false, true), None),
+        (format!("INT NOT NULL {GEN_ID}"), (false, true), None),
+        ("SERIAL NOT NULL".into(), (true, false), None),
+        ("INT NULL".into(), (false, false), None),
+        ("INT DEFAULT 42 NULL".into(), (false, false), Some("42")),
     ] {
         for ddl in [
             format!("CREATE TABLE t (id {spec})"),
@@ -174,13 +179,35 @@ fn validates_create_index_direction_and_with_options() {
         ("BIGSERIAL[]".into(), u),
         ("SERIAL[] DEFAULT 42".into(), s),
         (format!("SERIAL[] {GEN_ID}"), s),
+        ("SERIAL NULL".into(), s),
+        ("BIGSERIAL NULL".into(), s),
+        ("SMALLSERIAL NULL".into(), s),
+        (format!("INT {GEN_ID} NULL"), s),
+        (format!("INT NULL {GEN_ID}"), s),
+        (format!("INT {GEN_ID} NOT NULL NULL"), s),
+        (format!("INT NULL {GEN_ID} NOT NULL"), s),
+        ("SERIAL[] NULL".into(), u),
+        (format!("TEXT {GEN_ID} NULL"), m),
+        ("INT GENERATED ALWAYS AS IDENTITY NULL".into(), u),
+        ("INT NULL GENERATED ALWAYS AS IDENTITY".into(), u),
     ] {
+        let expect_conflict_msg = spec == "SERIAL NULL"
+            || spec == "BIGSERIAL NULL"
+            || spec == "SMALLSERIAL NULL"
+            || spec == format!("INT {GEN_ID} NULL")
+            || spec == format!("INT NULL {GEN_ID}");
         for ddl in [
             format!("CREATE TABLE t (id {spec}, v INT)"),
             format!("ALTER TABLE t ADD COLUMN id {spec}"),
         ] {
             let e = parse_sql(&ddl).expect_err(&ddl);
             assert_eq!((e.code, e.sqlstate()), want, "{ddl}");
+            if expect_conflict_msg {
+                assert_eq!(
+                    e.message, "conflicting NULL/NOT NULL declarations for column \"id\"",
+                    "{ddl}"
+                );
+            }
         }
     }
     for (sql, want_ifne) in [
