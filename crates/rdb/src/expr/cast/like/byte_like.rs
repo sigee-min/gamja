@@ -1,3 +1,4 @@
+use super::{LikeSegment, match_like_segs};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 use std::borrow::Cow;
 
@@ -17,42 +18,36 @@ enum ByteSeg<'a> {
     },
 }
 
-impl ByteSeg<'_> {
+fn runs_match(runs: &[(usize, Cow<'_, [u8]>)], slice: &[u8]) -> bool {
+    runs.iter()
+        .all(|(off, b)| slice[*off..*off + b.len()] == **b)
+}
+
+impl LikeSegment for ByteSeg<'_> {
+    type Text = [u8];
+    type Ctx = ();
+
     fn is_empty(&self) -> bool {
         matches!(self, Self::Lit(b) if b.is_empty())
     }
 
-    fn matches_at(&self, slice: &[u8]) -> bool {
+    fn strip<'t>(&self, text: &'t [u8], (): (), rev: bool) -> Option<&'t [u8]> {
         match self {
-            Self::Lit(b) => slice == b.as_ref(),
-            Self::Runs { runs, .. } => runs
-                .iter()
-                .all(|(off, b)| slice[*off..*off + b.len()] == **b),
-        }
-    }
-
-    fn strip_front<'t>(&self, text: &'t [u8]) -> Option<&'t [u8]> {
-        match self {
+            Self::Lit(b) if rev => text.strip_suffix(b.as_ref()),
             Self::Lit(b) => text.strip_prefix(b.as_ref()),
-            Self::Runs { len, .. } => text
-                .get(..*len)
-                .filter(|s| self.matches_at(s))
-                .map(|_| &text[*len..]),
+            Self::Runs { len, runs } => {
+                let (head, tail) = text.split_at_checked(if rev {
+                    text.len().checked_sub(*len)?
+                } else {
+                    *len
+                })?;
+                let (pat, rest) = if rev { (tail, head) } else { (head, tail) };
+                runs_match(runs, pat).then_some(rest)
+            }
         }
     }
 
-    fn strip_back<'t>(&self, text: &'t [u8]) -> Option<&'t [u8]> {
-        match self {
-            Self::Lit(b) => text.strip_suffix(b.as_ref()),
-            Self::Runs { len, .. } => text
-                .len()
-                .checked_sub(*len)
-                .filter(|&s| self.matches_at(&text[s..]))
-                .map(|s| &text[..s]),
-        }
-    }
-
-    fn find_and_strip<'t>(&self, text: &'t [u8]) -> Option<&'t [u8]> {
+    fn find_and_strip<'t>(&self, text: &'t [u8], (): ()) -> Option<&'t [u8]> {
         match self {
             Self::Lit(b) => find_bytes(text, b).map(|i| &text[i + b.len()..]),
             Self::Runs { len, runs } => {
@@ -67,7 +62,7 @@ impl ByteSeg<'_> {
                 while cursor + *len <= text.len() {
                     let rel = find_bytes(&text[cursor + off..text.len() - tail], anchor)?;
                     let start = cursor + rel;
-                    if self.matches_at(&text[start..start + len]) {
+                    if runs_match(runs, &text[start..start + len]) {
                         return Some(&text[start + len..]);
                     }
                     cursor = start + 1;
@@ -118,25 +113,7 @@ pub(in crate::expr::cast) fn like_match_bytes(text: &[u8], pattern: &[u8]) -> Rd
         overflow: Vec::new(),
     };
     parse_byte_segs(pattern, &mut segs)?;
-    let Some((first, rest_segs)) = segs.as_slice().split_first() else {
-        return Ok(false);
-    };
-    let Some(rest) = first.strip_front(text) else {
-        return Ok(false);
-    };
-    let Some((last, mid_segs)) = rest_segs.split_last() else {
-        return Ok(rest.is_empty());
-    };
-    let Some(mut mid) = last.strip_back(rest) else {
-        return Ok(false);
-    };
-    Ok(mid_segs.iter().filter(|s| !s.is_empty()).all(|seg| {
-        let Some(next) = seg.find_and_strip(mid) else {
-            return false;
-        };
-        mid = next;
-        true
-    }))
+    Ok(match_like_segs(text, segs.as_slice(), ()))
 }
 
 fn parse_byte_segs<'a>(pattern: &'a [u8], segs: &mut SegList<'a>) -> RdbResult<()> {
