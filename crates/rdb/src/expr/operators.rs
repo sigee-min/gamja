@@ -6,6 +6,7 @@ use super::cast::{
 use super::decimal::{division_by_zero, eval_decimal_binary};
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue, check_float_range};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 pub fn as_bool(v: &RdbValue) -> RdbResult<Option<bool>> {
@@ -155,11 +156,35 @@ pub(super) fn eval_scalar_binary(
         return Ok(RdbValue::Bool(matched));
     }
     match op {
-        BinaryOp::Concat => Ok(RdbValue::Text(format!(
-            "{}{}",
-            lv.to_pg_text().unwrap_or_default(),
-            rv.to_pg_text().unwrap_or_default()
-        ))),
+        BinaryOp::Concat => {
+            let (Some(l), Some(r)) = (lv.to_pg_text_cow(), rv.to_pg_text_cow()) else {
+                return Ok(RdbValue::Null);
+            };
+            if r.is_empty() {
+                return Ok(RdbValue::Text(l.into_owned()));
+            }
+            if l.is_empty() {
+                return Ok(RdbValue::Text(r.into_owned()));
+            }
+            let out = match (l, r) {
+                (Cow::Owned(mut s), r) => {
+                    s.reserve_exact(r.len());
+                    s.push_str(&r);
+                    s
+                }
+                (Cow::Borrowed(l), Cow::Owned(mut r)) if r.capacity() - r.len() >= l.len() => {
+                    r.insert_str(0, l);
+                    r
+                }
+                (l, r) => {
+                    let mut buf = String::with_capacity(l.len() + r.len());
+                    buf.push_str(&l);
+                    buf.push_str(&r);
+                    buf
+                }
+            };
+            Ok(RdbValue::Text(out))
+        }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
             eval_arithmetic(op, lv, rv)
         }
