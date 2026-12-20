@@ -1946,6 +1946,64 @@ async fn indexed_join_preserves_sql_equality_across_numeric_types() {
 }
 
 #[tokio::test]
+async fn materialized_composite_equijoin_covers_dups_resize_outer_and_budget() {
+    let (h, s) = (RdbHarness::new(), RdbSessionContext::default());
+    for sql in [
+        "CREATE TABLE cm_l (id INT, a INT, b INT, c INT)",
+        "CREATE TABLE cm_r (rid INT, a INT, b INT, c INT)",
+        "INSERT INTO cm_l VALUES (1,1,2,3),(2,1,2,4),(3,1,3,3),(4,NULL,2,3),(5,9,9,9)",
+        "INSERT INTO cm_r VALUES (10,1,2,3),(11,1,2,4),(12,1,2,3),(13,1,2,3),(14,1,3,3),(15,NULL,2,3),(16,7,7,7)",
+        "CREATE TABLE cm_dl (id INT, a INT, b INT)",
+        "CREATE TABLE cm_dr (rid INT, a INT, b INT)",
+        "INSERT INTO cm_dl VALUES (1,0,1),(2,4,2),(3,5,3),(4,9,9)",
+        "INSERT INTO cm_dr VALUES (100,0,0),(101,0,1),(102,0,2),(103,0,3),(104,1,0),(105,1,1),(106,1,2),(107,1,3),(108,2,0),(109,2,1),(110,2,2),(111,2,3),(112,3,0),(113,3,1),(114,3,2),(115,3,3),(116,4,0),(117,4,1),(118,4,2),(119,4,3),(120,5,0),(121,5,1),(122,5,2),(123,5,3)",
+        "CREATE TABLE cm_br (a INT)",
+        "INSERT INTO cm_br VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10),(11),(12),(13),(14),(15),(16),(17)",
+    ] {
+        h.exec(&s, sql).await;
+    }
+    let got = |r| {
+        let f = |v: &RdbValue| match v {
+            I4(x) => x.to_string(),
+            _ => "N".into(),
+        };
+        row_values(r)
+            .into_iter()
+            .map(|v| format!("{}:{}", f(&v[0]), f(&v[1])))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let (ab, abc) = ("a=r.a AND l.b=r.b", "a=r.a AND l.b=r.b AND l.c=r.c");
+    let run = async |k: &str, on: &str, exp: &str| {
+        let q = format!("SELECT l.id, r.rid FROM cm_l l {k} JOIN cm_r r ON l.{on}");
+        assert_eq!(got(h.exec(&s, &q).await), exp, "{k} {on}");
+    };
+    run("INNER", ab, "1:10,1:11,1:12,1:13,2:10,2:11,2:12,2:13,3:14").await;
+    run("INNER", abc, "1:10,1:12,1:13,2:11,3:14").await;
+    run(
+        "LEFT",
+        ab,
+        "1:10,1:11,1:12,1:13,2:10,2:11,2:12,2:13,3:14,4:N,5:N",
+    )
+    .await;
+    run("RIGHT", abc, "1:10,1:12,1:13,2:11,3:14,N:15,N:16").await;
+    let dq = "SELECT l.id, r.rid FROM cm_dl l INNER JOIN cm_dr r ON l.a=r.a AND l.b=r.b";
+    assert_eq!(got(h.exec(&s, dq).await), "1:101,2:118,3:123");
+    let low = rdb::RdbEngine::open(
+        std::sync::Arc::new(rdb::SingleStoreRouter::new(h.store.clone())),
+        h.slab.clone(),
+        crate::support::new_platform_client(&h.store, &h.slab),
+        None,
+        rdb::RdbConfig {
+            max_query_bytes: 1600,
+            ..Default::default()
+        },
+    );
+    let q = "SELECT l.id, r.a FROM cm_l l INNER JOIN cm_br r ON l.a=r.a AND l.b=r.a AND l.c=r.a";
+    assert_eq!(got(low.execute_statement(&s, q, &[]).await.unwrap()), "5:9");
+}
+
+#[tokio::test]
 async fn ordinal_order_by_and_group_by_bind_expanded_projection() {
     let h = RdbHarness::new();
     let s = RdbSessionContext::default();
