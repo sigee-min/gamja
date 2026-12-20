@@ -39,17 +39,13 @@ pub(in crate::exec::dml) fn resolve_conflict_target<'a>(
             )),
         };
     }
-    let mut target_set = BTreeSet::new();
-    for col in &on_conflict.target_columns {
-        let idx = dctx.tbl.column_index(col).ok_or_else(|| {
-            RdbError::undefined_column(format!("column \"{col}\" does not exist"))
-        })?;
-        if !target_set.insert(idx) {
-            return Err(RdbError::syntax(format!(
-                "duplicate column \"{col}\" in ON CONFLICT target"
-            )));
-        }
-    }
+    let target_set: BTreeSet<usize> = super::super::resolve_unique_target_slots(
+        dctx.tbl,
+        on_conflict.target_columns.iter().map(String::as_str),
+        "ON CONFLICT target",
+    )?
+    .into_iter()
+    .collect();
     let pk_set: BTreeSet<usize> = dctx.tbl.primary_key_cols.iter().copied().collect();
     if !pk_set.is_empty() && pk_set == target_set {
         return Ok(ConflictTarget::PrimaryKey);

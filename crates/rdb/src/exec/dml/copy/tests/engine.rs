@@ -131,12 +131,14 @@ async fn copy_rejects_malformed_delimiter_without_writing_or_emitting() {
         for (sql, payload, state) in [
             ("COPY t () FROM STDIN", Some(""), "42601"),
             ("COPY t (id, id) FROM STDIN", Some("2,2\n"), "42601"),
-            ("COPY t (id, \"ID\") FROM STDIN", Some("2,2\n"), "42601"),
+            ("COPY t (id, \"id\") FROM STDIN", Some("2,2\n"), "42601"),
+            ("COPY t (id, \"ID\") FROM STDIN", Some("2,2\n"), "42703"),
             ("COPY t (id, nope) FROM STDIN", Some("2,x\n"), "42703"),
             ("COPY t () TO STDOUT", None, "42601"),
             ("COPY t () TO STDOUT WITH (HEADER)", None, "42601"),
             ("COPY t (id, id) TO STDOUT", None, "42601"),
-            ("COPY t (id, \"ID\") TO STDOUT WITH (HEADER)", None, "42601"),
+            ("COPY t (id, \"id\") TO STDOUT WITH (HEADER)", None, "42601"),
+            ("COPY t (id, \"ID\") TO STDOUT WITH (HEADER)", None, "42703"),
             ("COPY t (nope) TO STDOUT", None, "42703"),
         ] {
             let e = match payload {
