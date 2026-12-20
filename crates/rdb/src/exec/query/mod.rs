@@ -1,52 +1,43 @@
-//! SQL `SELECT` planner & executor: CTEs (`WITH`), `pg_catalog`/`information_schema`,
-//! `AS OF SYSTEM TIME`, COW branch overlays, unified [`RdbAccessPlan`] pushdown
-//! (PK/B-tree point & range, `pgvector` HNSW/SPFresh Top-K, bounded streaming scan with
-//! `OFFSET`/`LIMIT` short-circuiting), indexed `JOIN`s, `WHERE`, `GROUP BY`/`HAVING`/aggregates,
-//! `DISTINCT`, `ORDER BY`, `FOR UPDATE`/`FOR SHARE` row locking, and `OutOfMemory` caps.
+//! SQL `SELECT` coordinator: orchestrates CTE scope via [`cte`], relation resolution and
+//! access-plan-backed scanning via [`relation`], indexed `JOIN`s, `WHERE`, `GROUP BY`/`HAVING`,
+//! aggregates, `DISTINCT`, `ORDER BY`, `OFFSET`/`LIMIT`, `FOR UPDATE`/`FOR SHARE` row locking,
+//! and `OutOfMemory` result caps.
 
 mod agg;
+mod cte;
 mod join;
+mod relation;
 
-use super::{
-    RdbEngine,
-    pg_catalog::{VirtualTableData, scan_virtual_table},
-    plan::{
-        PlanExecSpec, PlanRequest, StreamCapConfig, expr_is_side_effect_free, order_by_matches_pk,
-        plan_table_access,
-    },
-    table_eval_columns,
-    transaction::StatementSession,
-};
+use relation::resolve_as_of_clause;
+pub(crate) use relation::{ResolvedRelation, relation_schema};
+
+use super::{RdbEngine, transaction::StatementSession};
 use crate::{
-    catalog::{DatabaseMeta, IndexMeta, TableMeta},
+    catalog::DatabaseMeta,
     expr::{
         EvalContext, EvalRow, as_bool,
         cast::{cast_value, sql_key_eq},
         eval_expr,
     },
     mvcc::RowLockMode,
-    sql::ast::{CteDef, Expr, JoinKind, SelectItem, SelectStmt, TableRef},
+    sql::ast::{Expr, JoinKind, SelectStmt},
 };
 use agg::{
     KeyIndex, cmp_order_keys, eval_grouped_select, eval_plain_select, sort_projected_rows,
     stmt_has_agg,
 };
-use contracts::{
-    branch::AsOfPoint,
-    rdb::{
-        RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbOutboxMessage, RdbQueryResult,
-        RdbResult, RdbResultCap, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
-        apply_rdb_result_cap,
-    },
+use contracts::rdb::{
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbOutboxMessage,
+    RdbQueryResult, RdbResult, RdbResultCap, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+    apply_rdb_result_cap,
 };
 use join::{JoinEvalCtx, apply_join};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use relation::TableScanOpts;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) const NO_LOCK_KEY: u32 = u32::MAX;
 pub(super) type KeyedScanRows = (Vec<Option<Vec<u8>>>, Vec<Vec<RdbValue>>);
+pub(crate) type RelationSchema = (Vec<(Option<String>, String)>, Vec<RdbColumnType>);
 
 /// Compact per-row physical MVCC lock key matrix, allocated only for locking queries inside a tx.
 pub(super) struct RelationRowLocks {
@@ -59,7 +50,7 @@ pub(super) struct RelationRowLocks {
 }
 
 impl RelationRowLocks {
-    fn from_single_table(row_keys: Vec<Option<Vec<u8>>>) -> RdbResult<Self> {
+    pub(super) fn from_single_table(row_keys: Vec<Option<Vec<u8>>>) -> RdbResult<Self> {
         let mut keys = Vec::with_capacity(row_keys.len());
         let mut entries = Vec::with_capacity(row_keys.len());
         for rk in row_keys {
@@ -94,38 +85,31 @@ pub(super) struct MaterializedRelation {
     pub(super) rows: Vec<Vec<RdbValue>>,
 }
 
-pub(crate) enum ResolvedRelation {
-    Cte,
-    Virtual(VirtualTableData),
-    Table {
-        tbl: TableMeta,
-        indexes: Vec<IndexMeta>,
-    },
+impl MaterializedRelation {
+    pub(super) fn from_meta(alias: &str, cols: &[RdbColumnMeta], rows: Vec<RdbRow>) -> Self {
+        let (columns, col_types) = columns_schema(alias, cols);
+        Self {
+            columns,
+            col_types,
+            row_locks: None,
+            rows: rows.into_iter().map(|r| r.values).collect(),
+        }
+    }
+}
+
+pub(super) fn columns_schema(alias: &str, cols: &[RdbColumnMeta]) -> RelationSchema {
+    (
+        cols.iter()
+            .map(|c| (Some(alias.to_owned()), c.name.clone()))
+            .collect(),
+        cols.iter().map(|c| c.col_type.clone()).collect(),
+    )
 }
 
 pub(crate) fn base_plan_selection(stmt: &SelectStmt) -> Option<&Expr> {
     (!stmt.joins.iter().any(|j| j.kind == JoinKind::Right))
         .then_some(stmt.selection.as_ref())
         .flatten()
-}
-
-pub(crate) type RelationSchema = (Vec<(Option<String>, String)>, Vec<RdbColumnType>);
-
-pub(crate) fn relation_schema(rel: &ResolvedRelation, alias: &str) -> Option<RelationSchema> {
-    match rel {
-        ResolvedRelation::Cte => None,
-        ResolvedRelation::Virtual(virt) => Some((
-            virt.columns
-                .iter()
-                .map(|c| (Some(alias.to_owned()), c.name.clone()))
-                .collect(),
-            virt.columns.iter().map(|c| c.col_type.clone()).collect(),
-        )),
-        ResolvedRelation::Table { tbl, .. } => Some((
-            table_eval_columns(tbl, Some(alias)),
-            tbl.columns.iter().map(|c| c.col_type.clone()).collect(),
-        )),
-    }
 }
 
 pub(super) struct SelectExecCtx<'a> {
@@ -135,24 +119,6 @@ pub(super) struct SelectExecCtx<'a> {
     pub(super) params: &'a [RdbValue],
     pub(super) ctes: &'a BTreeMap<String, Arc<MaterializedRelation>>,
     pub(super) track_locks: bool,
-}
-
-struct TableScanOpts<'a> {
-    plan_selection: Option<&'a Expr>,
-    inline_filter: Option<&'a Expr>,
-    can_pushdown_order_limit: bool,
-    sql_offset: usize,
-    sql_limit: Option<usize>,
-    result_cap: Option<RdbResultCap>,
-    allow_vector_topk: bool,
-}
-
-struct TableScanOutcome {
-    rel: MaterializedRelation,
-    filter_applied: bool,
-    order_applied: bool,
-    offset_limit_applied: bool,
-    streamed_result: Option<RdbQueryResult>,
 }
 
 impl RdbEngine {
@@ -191,65 +157,7 @@ impl RdbEngine {
         Ok(result)
     }
 
-    async fn exec_select_with_ctes(
-        &self,
-        session: &StatementSession<'_>,
-        stmt: &SelectStmt,
-        params: &[RdbValue],
-        ctes: &mut BTreeMap<String, Arc<MaterializedRelation>>,
-        result_cap: Option<RdbResultCap>,
-        outbox_collected: &mut Vec<RdbOutboxMessage>,
-    ) -> RdbResult<RdbQueryResult> {
-        session.check_timeout()?;
-        if stmt.ctes.is_empty() {
-            return self
-                .exec_select_body(session, stmt, params, ctes, result_cap, outbox_collected)
-                .await;
-        }
-        let names = validate_cte_names(&stmt.ctes)?;
-        let mut saved = Vec::with_capacity(names.len());
-        let res = async {
-            for (cte, key) in stmt.ctes.iter().zip(names) {
-                let res = Box::pin(self.exec_select_with_ctes(
-                    session,
-                    &cte.query,
-                    params,
-                    ctes,
-                    None,
-                    outbox_collected,
-                ))
-                .await?;
-                let rel = Arc::new(MaterializedRelation {
-                    columns: res
-                        .columns
-                        .iter()
-                        .map(|c| (Some(cte.name.clone()), c.name.clone()))
-                        .collect(),
-                    col_types: res.columns.iter().map(|c| c.col_type.clone()).collect(),
-                    row_locks: None,
-                    rows: res.rows.into_iter().map(|r| r.values).collect(),
-                });
-                let prev = ctes.insert(key.clone(), rel);
-                saved.push((key, prev));
-            }
-            self.exec_select_body(session, stmt, params, ctes, result_cap, outbox_collected)
-                .await
-        }
-        .await;
-        for (key, prev) in saved.into_iter().rev() {
-            match prev {
-                Some(rel) => {
-                    ctes.insert(key, rel);
-                }
-                None => {
-                    ctes.remove(&key);
-                }
-            }
-        }
-        res
-    }
-
-    async fn exec_select_body(
+    pub(super) async fn exec_select_body(
         &self,
         session: &StatementSession<'_>,
         stmt: &SelectStmt,
@@ -259,7 +167,8 @@ impl RdbEngine {
         outbox_collected: &mut Vec<RdbOutboxMessage>,
     ) -> RdbResult<RdbQueryResult> {
         session.check_timeout()?;
-        if session.read_only && stmt.lock_mode.is_some() {
+        let locking = stmt.lock_mode.is_some();
+        if session.read_only && locking {
             return Err(RdbError::read_only_transaction());
         }
         self.catalog.ensure_bootstrap(&session.cluster)?;
@@ -267,32 +176,23 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
 
-        validate_locking_stmt(stmt, session, |name| {
-            ctes.contains_key(&name.to_ascii_lowercase())
-        })?;
+        let is_cte = |name: &str| ctes.contains_key(&name.to_ascii_lowercase());
+        validate_locking_stmt(stmt, session, is_cte)?;
         let has_aggs = stmt_has_agg(stmt);
-        let track_locks = stmt.lock_mode.is_some() && session.tx_id.is_some();
+        let track_locks = locking && session.tx_id.is_some();
         let can_pushdown_single_table =
             stmt.from.len() == 1 && stmt.joins.is_empty() && !has_aggs && !stmt.distinct;
 
+        let eval_page = || -> RdbResult<(Option<usize>, Option<usize>)> {
+            let p = |c, e| eval_page_clause(c, e, session, params, &self.config.region);
+            Ok((
+                p(PageClause::Limit, stmt.limit.as_ref())?,
+                p(PageClause::Offset, stmt.offset.as_ref())?,
+            ))
+        };
         let (sql_limit, sql_offset) = if can_pushdown_single_table {
-            (
-                eval_page_clause(
-                    PageClause::Limit,
-                    stmt.limit.as_ref(),
-                    session,
-                    params,
-                    &self.config.region,
-                )?,
-                eval_page_clause(
-                    PageClause::Offset,
-                    stmt.offset.as_ref(),
-                    session,
-                    params,
-                    &self.config.region,
-                )?
-                .unwrap_or(0),
-            )
+            let (l, o) = eval_page()?;
+            (l, o.unwrap_or(0))
         } else {
             (None, 0)
         };
@@ -332,13 +232,10 @@ impl RdbEngine {
                 result_cap: can_pushdown_single_table.then_some(result_cap).flatten(),
                 allow_vector_topk: select_allows_vector_topk(stmt, session),
             };
-            let base_rel = self.resolve_table_ref(
-                session,
-                &db,
-                base_ref,
-                ctes.contains_key(&base_ref.name.to_ascii_lowercase()),
-                stmt.lock_mode.is_some(),
-            )?;
+            let resolve = |tref: &crate::sql::ast::TableRef| {
+                self.resolve_table_ref(session, &db, tref, is_cte(&tref.name), locking)
+            };
+            let base_rel = resolve(base_ref)?;
             let outcome =
                 self.scan_table_ref(&sctx, base_ref, base_rel, &base_opts, outbox_collected)?;
             filter_applied = outcome.filter_applied;
@@ -348,31 +245,17 @@ impl RdbEngine {
                 return Ok(result);
             }
             let mut cur = outcome.rel;
+            let rhs_opts = TableScanOpts::default();
 
             for join in &stmt.joins {
                 session.check_timeout()?;
-                let rhs_rel = self.resolve_table_ref(
-                    session,
-                    &db,
-                    &join.table,
-                    ctes.contains_key(&join.table.name.to_ascii_lowercase()),
-                    stmt.lock_mode.is_some(),
-                )?;
+                let rhs_rel = resolve(&join.table)?;
                 if let Some(joined) =
                     self.try_indexed_join(&cur, join, &rhs_rel, &sctx, outbox_collected)?
                 {
                     cur = joined;
                     continue;
                 }
-                let rhs_opts = TableScanOpts {
-                    plan_selection: None,
-                    inline_filter: None,
-                    can_pushdown_order_limit: false,
-                    sql_offset: 0,
-                    sql_limit: None,
-                    result_cap: None,
-                    allow_vector_topk: false,
-                };
                 let rhs = self
                     .scan_table_ref(&sctx, &join.table, rhs_rel, &rhs_opts, outbox_collected)?
                     .rel;
@@ -451,22 +334,7 @@ impl RdbEngine {
         } else if can_pushdown_single_table {
             (sql_limit, (sql_offset > 0).then_some(sql_offset))
         } else {
-            (
-                eval_page_clause(
-                    PageClause::Limit,
-                    stmt.limit.as_ref(),
-                    session,
-                    params,
-                    &self.config.region,
-                )?,
-                eval_page_clause(
-                    PageClause::Offset,
-                    stmt.offset.as_ref(),
-                    session,
-                    params,
-                    &self.config.region,
-                )?,
-            )
+            eval_page()?
         };
         if let Some(mode) = stmt.lock_mode
             && let Some(tx_id) = session.tx_id
@@ -502,15 +370,11 @@ impl RdbEngine {
             if eval_order_by {
                 proj_rows = sort_projected_rows(&stmt.order_by, proj_rows, order_keys);
             }
-            if stmt.distinct {
+            if stmt.distinct && proj_rows.len() > 1 {
                 let mut index = KeyIndex::new();
                 let mut write = 0;
                 for read in 0..proj_rows.len() {
                     session.check_timeout()?;
-                    if proj_rows.len() == 1 {
-                        write = 1;
-                        break;
-                    }
                     let hash = index.hash(proj_rows[read].iter());
                     if let Err(slot) = index.probe(hash, |i| {
                         proj_rows[i].len() == proj_rows[read].len()
@@ -550,247 +414,6 @@ impl RdbEngine {
         }
         Ok(result)
     }
-
-    /// Validates `ctes` duplicates and resolves each defining query's relations in
-    /// lexical order without materializing rows or evaluating expressions, leaving
-    /// the declared lowercased names in `scope` and returning entries to restore.
-    pub(crate) fn validate_cte_defs(
-        &self,
-        session: &RdbSessionContext,
-        ctes: &[CteDef],
-        scope: &mut BTreeSet<String>,
-    ) -> RdbResult<Vec<(String, bool)>> {
-        let names = validate_cte_names(ctes)?;
-        let mut saved = Vec::with_capacity(names.len());
-        let res = (|| {
-            for (cte, key) in ctes.iter().zip(names) {
-                let inner_saved = self.validate_cte_defs(session, &cte.query.ctes, scope)?;
-                let body_res: RdbResult<()> = (|| {
-                    self.catalog.ensure_bootstrap(&session.cluster)?;
-                    let db = self
-                        .catalog
-                        .require_database(&session.cluster, &session.database)?;
-                    validate_locking_stmt(&cte.query, session, |name| {
-                        scope.contains(&name.to_ascii_lowercase())
-                    })?;
-                    for tref in cte
-                        .query
-                        .from
-                        .iter()
-                        .chain(cte.query.joins.iter().map(|j| &j.table))
-                    {
-                        self.resolve_table_ref(
-                            session,
-                            &db,
-                            tref,
-                            scope.contains(&tref.name.to_ascii_lowercase()),
-                            cte.query.lock_mode.is_some(),
-                        )?;
-                    }
-                    Ok(())
-                })();
-                restore_cte_names(scope, inner_saved);
-                body_res?;
-                saved.push((key.clone(), scope.insert(key)));
-            }
-            Ok(())
-        })();
-        match res {
-            Ok(()) => Ok(saved),
-            Err(err) => {
-                restore_cte_names(scope, saved);
-                Err(err)
-            }
-        }
-    }
-
-    pub(crate) fn resolve_table_ref(
-        &self,
-        session: &RdbSessionContext,
-        db: &DatabaseMeta,
-        tref: &TableRef,
-        is_cte: bool,
-        locking: bool,
-    ) -> RdbResult<ResolvedRelation> {
-        if tref.schema.is_none() && is_cte {
-            reject_relation_as_of(tref, "CTE")?;
-            return Ok(ResolvedRelation::Cte);
-        }
-        if let Some(virt) = scan_virtual_table(
-            &self.catalog,
-            &session.cluster,
-            db,
-            tref.schema.as_deref(),
-            &tref.name,
-        )? {
-            reject_relation_as_of(tref, "virtual relation")?;
-            if locking {
-                return Err(RdbError::feature_not_supported(format!(
-                    "FOR UPDATE/SHARE is not allowed with virtual relation \"{}\"",
-                    tref.name
-                )));
-            }
-            return Ok(ResolvedRelation::Virtual(virt));
-        }
-        let s = tref.schema.as_deref().unwrap_or(&session.schema);
-        let tbl = self
-            .catalog
-            .get_table(db.db_id, s, &tref.name)?
-            .ok_or_else(|| {
-                RdbError::undefined_table(format!("relation \"{s}.{}\" does not exist", tref.name))
-            })?;
-        let indexes = self
-            .catalog
-            .list_indexes_for_table(db.db_id, tbl.table_oid)?;
-        Ok(ResolvedRelation::Table { tbl, indexes })
-    }
-
-    fn scan_table_ref(
-        &self,
-        sctx: &SelectExecCtx<'_>,
-        tref: &TableRef,
-        resolved: ResolvedRelation,
-        opts: &TableScanOpts<'_>,
-        outbox: &mut Vec<RdbOutboxMessage>,
-    ) -> RdbResult<TableScanOutcome> {
-        let alias = tref.alias.as_deref().unwrap_or(&tref.name);
-        let schema = relation_schema(&resolved, alias);
-        let (tbl, indexes) = match resolved {
-            ResolvedRelation::Cte => {
-                let cte = &sctx.ctes[&tref.name.to_ascii_lowercase()];
-                return Ok(TableScanOutcome {
-                    rel: MaterializedRelation {
-                        columns: cte
-                            .columns
-                            .iter()
-                            .map(|(_, c)| (Some(alias.to_owned()), c.clone()))
-                            .collect(),
-                        col_types: cte.col_types.clone(),
-                        row_locks: None,
-                        rows: cte.rows.clone(),
-                    },
-                    filter_applied: false,
-                    order_applied: false,
-                    offset_limit_applied: false,
-                    streamed_result: None,
-                });
-            }
-            ResolvedRelation::Virtual(virt) => {
-                let (columns, col_types) = schema.unwrap_or_default();
-                return Ok(TableScanOutcome {
-                    rel: MaterializedRelation {
-                        columns,
-                        col_types,
-                        row_locks: None,
-                        rows: virt.rows.into_iter().map(|r| r.values).collect(),
-                    },
-                    filter_applied: false,
-                    order_applied: false,
-                    offset_limit_applied: false,
-                    streamed_result: None,
-                });
-            }
-            ResolvedRelation::Table { tbl, indexes } => (tbl, indexes),
-        };
-        let (columns, col_types) = schema.unwrap_or_default();
-        let root_db_id = sctx.db.parent_db_id.unwrap_or(sctx.db.db_id);
-        let as_of = resolve_as_of_clause(
-            tref.as_of_system_time.as_ref(),
-            sctx.session,
-            sctx.params,
-            &self.config.region,
-        )?;
-
-        let plan = plan_table_access(&PlanRequest {
-            root_db_id,
-            tbl: &tbl,
-            alias: Some(alias),
-            indexes: &indexes,
-            selection: opts.plan_selection,
-            projection: &sctx.stmt.projection,
-            order_by: &sctx.stmt.order_by,
-            limit: sctx.stmt.limit.as_ref(),
-            offset: sctx.stmt.offset.as_ref(),
-            allow_vector_topk: opts.allow_vector_topk,
-            session: sctx.session,
-            params: sctx.params,
-            region: &self.config.region,
-        })?;
-        let pk_order_matched = !sctx.stmt.order_by.is_empty()
-            && order_by_matches_pk(
-                &sctx.stmt.order_by,
-                &sctx.stmt.projection,
-                &tbl,
-                Some(alias),
-            )
-            && plan.scans_in_pk_order();
-        let pushdown_order_limit =
-            opts.can_pushdown_order_limit && (sctx.stmt.order_by.is_empty() || pk_order_matched);
-        let streamable_cap = opts.result_cap.filter(|cap| {
-            !cap.is_empty()
-                && opts.inline_filter.is_none_or(expr_is_side_effect_free)
-                && sctx.stmt.lock_mode.is_none()
-                && sctx.stmt.projection.iter().all(|item| match item {
-                    SelectItem::Expr { expr, .. } => expr_is_side_effect_free(expr),
-                    _ => true,
-                })
-        });
-        let (skip_offset, take_limit, stream_cap) = if pushdown_order_limit {
-            if let Some(cap) = streamable_cap {
-                let (take_limit, cap_rows) =
-                    StreamCapConfig::resolve_row_limits(opts.sql_limit, cap.max_rows);
-                let cfg = StreamCapConfig {
-                    cap_rows,
-                    projection: &sctx.stmt.projection,
-                    cap,
-                };
-                (opts.sql_offset, take_limit, Some(cfg))
-            } else {
-                (opts.sql_offset, opts.sql_limit, None)
-            }
-        } else {
-            (0, None, None)
-        };
-        let spec = PlanExecSpec {
-            tx_id: sctx.session.tx_id,
-            db: sctx.db,
-            root_db_id,
-            tbl: &tbl,
-            alias: Some(alias),
-            as_of,
-            filter: opts.inline_filter,
-            skip_offset,
-            take_limit,
-            stream_cap,
-            session: sctx.session,
-            params: sctx.params,
-        };
-        let (row_locks, rows, streamed_result) = if sctx.track_locks {
-            let ((row_keys, rows), streamed_result): (KeyedScanRows, _) =
-                self.execute_access_plan(&plan, &spec, outbox)?;
-            (
-                Some(RelationRowLocks::from_single_table(row_keys)?),
-                rows,
-                streamed_result,
-            )
-        } else {
-            let (rows, streamed_result): (Vec<Vec<RdbValue>>, _) =
-                self.execute_access_plan(&plan, &spec, outbox)?;
-            (None, rows, streamed_result)
-        };
-        Ok(TableScanOutcome {
-            rel: MaterializedRelation {
-                columns,
-                col_types,
-                row_locks,
-                rows,
-            },
-            filter_applied: opts.inline_filter.is_some(),
-            order_applied: pk_order_matched && pushdown_order_limit,
-            offset_limit_applied: pushdown_order_limit,
-            streamed_result,
-        })
-    }
 }
 
 /// Returns `true` when a `SELECT` may consider `VectorTopK` without changing its
@@ -814,6 +437,22 @@ pub(crate) enum PageClause {
     Offset,
 }
 
+pub(super) fn eval_scalar_expr(
+    expr: &Expr,
+    session: &RdbSessionContext,
+    params: &[RdbValue],
+    region: &str,
+) -> RdbResult<RdbValue> {
+    let mut outbox = Vec::new();
+    let mut ctx = EvalContext {
+        session,
+        params,
+        region,
+        outbox: &mut outbox,
+    };
+    eval_expr(expr, &EvalRow::empty(), &mut ctx)
+}
+
 /// Evaluates a `LIMIT` or `OFFSET` expression: `NULL` resolves to `None` (unbounded/zero),
 /// floating-point inputs use the checked `BIGINT` cast (ties-to-even, `22003` on nonfinite/overflow),
 /// and negative integers are rejected with SQLSTATE `2201W`/`2201X`.
@@ -827,14 +466,7 @@ pub(crate) fn eval_page_clause(
     let Some(e) = expr else {
         return Ok(None);
     };
-    let mut dummy = Vec::new();
-    let mut ctx = EvalContext {
-        session,
-        params,
-        region,
-        outbox: &mut dummy,
-    };
-    let val = eval_expr(e, &EvalRow::empty(), &mut ctx)?;
+    let val = eval_scalar_expr(e, session, params, region)?;
     let v = match cast_value(&val, &RdbColumnType::Int8)? {
         RdbValue::Null => return Ok(None),
         RdbValue::Int8(v) => v,
@@ -918,7 +550,7 @@ fn acquire_selected_row_locks(
     }
     let mut seen_id = vec![false; locks.keys.len()];
     let mut unique_keys: Vec<&[u8]> = Vec::new();
-    let mut visit = |row_idx: usize| {
+    let visit = |row_idx: usize| {
         for &id in locks.row_slice(row_idx) {
             if id == NO_LOCK_KEY {
                 continue;
@@ -931,16 +563,8 @@ fn acquire_selected_row_locks(
         }
     };
     match selected {
-        Some(indices) => {
-            for &ri in indices {
-                visit(ri);
-            }
-        }
-        None => {
-            for ri in 0..(locks.entries.len() / locks.width) {
-                visit(ri);
-            }
-        }
+        Some(indices) => indices.iter().copied().for_each(visit),
+        None => (0..(locks.entries.len() / locks.width)).for_each(visit),
     }
     unique_keys.sort_unstable();
     unique_keys.dedup();
@@ -953,89 +577,10 @@ fn acquire_selected_row_locks(
 
 fn apply_slice<T>(items: &mut Vec<T>, off: Option<usize>, lim: Option<usize>) {
     if let Some(off) = off {
-        if off >= items.len() {
-            items.clear();
-        } else {
-            items.drain(0..off);
-        }
+        items.drain(..off.min(items.len()));
     }
     if let Some(lim) = lim {
         items.truncate(lim);
-    }
-}
-
-fn restore_cte_names(scope: &mut BTreeSet<String>, saved: Vec<(String, bool)>) {
-    for (key, inserted) in saved.into_iter().rev() {
-        if inserted {
-            scope.remove(&key);
-        }
-    }
-}
-
-fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<Vec<String>> {
-    let mut names = Vec::with_capacity(ctes.len());
-    let mut seen = BTreeSet::new();
-    for cte in ctes {
-        let key = cte.name.to_ascii_lowercase();
-        if !seen.insert(key.clone()) {
-            return Err(RdbError::new(
-                RdbErrorCode::DuplicateAlias,
-                format!("WITH query name \"{key}\" specified more than once"),
-            ));
-        }
-        names.push(key);
-    }
-    Ok(names)
-}
-
-fn reject_relation_as_of(tref: &TableRef, kind: &str) -> RdbResult<()> {
-    if tref.as_of_system_time.is_some() {
-        return Err(RdbError::feature_not_supported(format!(
-            "AS OF SYSTEM TIME is not supported on {kind} \"{}\"",
-            tref.name
-        )));
-    }
-    Ok(())
-}
-
-pub(super) fn resolve_as_of_clause(
-    clause: Option<&Expr>,
-    session: &RdbSessionContext,
-    params: &[RdbValue],
-    region: &str,
-) -> RdbResult<Option<AsOfPoint>> {
-    let Some(expr) = clause else {
-        return Ok(session.as_of);
-    };
-    let mut dummy = Vec::new();
-    let mut ctx = EvalContext {
-        session,
-        params,
-        region,
-        outbox: &mut dummy,
-    };
-    let val = eval_expr(expr, &EvalRow::empty(), &mut ctx)?;
-    match val {
-        RdbValue::Int2(g) => Ok(Some(AsOfPoint::Generation(g.max(0) as u64))),
-        RdbValue::Int4(g) => Ok(Some(AsOfPoint::Generation(g.max(0) as u64))),
-        RdbValue::Int8(g) => Ok(Some(AsOfPoint::Generation(g.max(0) as u64))),
-        RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => {
-            Ok(Some(AsOfPoint::TimestampMs((us / 1000).max(0) as u64)))
-        }
-        RdbValue::Text(s) => {
-            if let Ok(g) = s.trim().parse::<u64>() {
-                Ok(Some(AsOfPoint::Generation(g)))
-            } else if let Ok(secs) = model::time::parse_rfc3339_utc(s.trim()) {
-                Ok(Some(AsOfPoint::TimestampMs(secs.saturating_mul(1000))))
-            } else {
-                Err(RdbError::invalid_text_rep(format!(
-                    "invalid AS OF SYSTEM TIME value '{s}'"
-                )))
-            }
-        }
-        _ => Err(RdbError::invalid_text_rep(
-            "AS OF SYSTEM TIME requires integer snapshot generation or RFC3339 timestamp",
-        )),
     }
 }
 
