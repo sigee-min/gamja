@@ -513,6 +513,42 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
         r#"CREATE TABLE app.fk_bad (id INT PRIMARY KEY, p INT REFERENCES "APP".items(id))"#,
         r#"CREATE TABLE app.self_bad (id INT PRIMARY KEY, p INT REFERENCES app."SELF_BAD"(id))"#,
     ];
+    let (tdup, odup) = (Some("42P07"), Some("42710"));
+    let ine = [
+        (r#"CREATE TABLE IF NOT EXISTS app."ITEMS" (id INT)"#, tdup),
+        (r#"CREATE TABLE IF NOT EXISTS "APP".items (id INT)"#, tdup),
+        (r#"CREATE TABLE IF NOT EXISTS app."items" (id INT)"#, None),
+        ("CREATE TABLE IF NOT EXISTS APP.ITEMS (id INT)", None),
+        (r#"ALTER TABLE app.items ADD COLUMN "ID" INT"#, odup),
+        (
+            r#"ALTER TABLE app.items ADD COLUMN IF NOT EXISTS "ID" INT"#,
+            odup,
+        ),
+        (
+            r#"ALTER TABLE app.items ADD COLUMN IF NOT EXISTS "id" INT"#,
+            None,
+        ),
+        (
+            "ALTER TABLE app.items ADD COLUMN IF NOT EXISTS ID INT",
+            None,
+        ),
+        (
+            r#"CREATE INDEX "IDX_ITEMS_LABEL" ON app.items (label)"#,
+            odup,
+        ),
+        (
+            r#"CREATE INDEX IF NOT EXISTS "IDX_ITEMS_LABEL" ON app.items (label)"#,
+            odup,
+        ),
+        (
+            r#"CREATE INDEX IF NOT EXISTS "idx_items_label" ON app.items (label)"#,
+            None,
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS IDX_ITEMS_LABEL ON app.items (label)",
+            None,
+        ),
+    ];
     for pass in ["cold", "cached"] {
         for (sql, want) in [
             (r#"TRUNCATE app."ITEMS""#, ut),
@@ -532,6 +568,7 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
             ),
         ]
         .into_iter()
+        .chain(ine)
         .chain(misses.into_iter().map(|q| (q, ut)))
         {
             let r = h.engine.execute_statement(&s, sql, &[]).await;
@@ -586,6 +623,31 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
     ] {
         assert_eq!(h.err(&s, q).await.sqlstate(), "42P01", "{q}");
     }
+    let mixed_ine = [
+        ("CREATE TABLE IF NOT EXISTS app.casetbl (id INT)", "42P07"),
+        (
+            r#"CREATE INDEX IF NOT EXISTS caseix ON app."CaseTbl" (v)"#,
+            "42710",
+        ),
+    ];
+    for (sql, want) in mixed_ine {
+        assert_eq!(h.err(&s, sql).await.sqlstate(), want, "{sql}");
+    }
+    let absent = [
+        "CREATE TABLE IF NOT EXISTS app.ine_new (id INT PRIMARY KEY)",
+        "ALTER TABLE app.ine_new ADD COLUMN IF NOT EXISTS c INT",
+        "CREATE INDEX IF NOT EXISTS ine_new_ix ON app.ine_new (c)",
+    ];
+    h.exec_all(&s, &absent).await;
+    assert!(rel_exists(&h, oid, "ine_new", "r").await);
+    assert!(rel_exists(&h, oid, "ine_new_ix", "i").await);
+    assert!(
+        h.table(db_id, "app", "ine_new")
+            .columns
+            .iter()
+            .any(|c| c.name == "c")
+    );
+    h.exec(&s, "DROP TABLE app.ine_new").await;
     h.exec(&s, "DROP TABLE IF EXISTS app.casetbl").await;
     h.exec(&s, r#"INSERT INTO app."CaseTbl" (v) VALUES (20)"#)
         .await;
@@ -1288,6 +1350,14 @@ async fn rename_column_preserves_indexes_constraints_and_rejects_check_refs() {
         ("0A000", "ALTER TABLE case_p DROP COLUMN TAG"),
         ("42710", r#"ALTER TABLE case_p RENAME COLUMN "ID" TO id"#),
         ("42710", r#"ALTER TABLE case_p RENAME COLUMN "ID" TO TAG"#),
+        (
+            "42710",
+            "ALTER TABLE case_p ADD COLUMN IF NOT EXISTS id INT",
+        ),
+        (
+            "42710",
+            r#"ALTER TABLE case_p ADD COLUMN IF NOT EXISTS "TAG" INT"#,
+        ),
         ("23503", "INSERT INTO case_c VALUES (101, 10, 1)"),
     ] {
         assert_eq!(h.err(&s, sql).await.sqlstate(), want, "{sql}");
