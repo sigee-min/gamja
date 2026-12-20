@@ -51,6 +51,8 @@ impl RdbEngine {
             None => (None, None),
         };
 
+        run.affected_keys =
+            (conflict_update.is_some() && stmt.rows.len() > 1).then(std::collections::HashSet::new);
         for raw_row in &stmt.rows {
             run.session.check_timeout()?;
             if raw_row.len() != target_cols.len() {
@@ -121,6 +123,9 @@ impl RdbEngine {
             } else {
                 self.validate_bound_fks(run.session, dctx, &run.cross_table_fks, &values)?;
                 self.stage_insert(dctx, &row_key, &pk_bytes, &values)?;
+                if let Some(keys) = run.affected_keys.as_mut() {
+                    keys.insert(row_key.clone());
+                }
                 if run.self_fks.is_enabled() {
                     run.self_fks.record_row(row_key, values.clone());
                 }
