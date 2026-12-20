@@ -8,7 +8,7 @@ use super::{
     rename,
 };
 use crate::{
-    catalog::{DatabaseMeta, IndexMeta, TableConstraint, TableMeta},
+    catalog::{ColumnDef, DatabaseMeta, IndexMeta, TableConstraint, TableMeta},
     exec::{RdbEngine, table_eval_columns, transaction::StatementSession},
     sql::ast::{AlterTableAction, Statement},
 };
@@ -52,32 +52,7 @@ impl RdbEngine {
             return Ok(RdbCommandTag::CreateTable);
         }
 
-        let mut pk_cols: Vec<usize> = columns
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, c)| c.is_primary_key.then_some(idx))
-            .collect();
-        for con in &constraints {
-            if let TableConstraint::PrimaryKey {
-                columns: pk_names, ..
-            } = con
-            {
-                pk_cols.clear();
-                for col_name in pk_names {
-                    let idx = columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                        .ok_or_else(|| {
-                            RdbError::undefined_column(format!(
-                                "PRIMARY KEY column \"{col_name}\" does not exist"
-                            ))
-                        })?;
-                    columns[idx].nullable = false;
-                    columns[idx].is_primary_key = true;
-                    pk_cols.push(idx);
-                }
-            }
-        }
+        let pk_cols = resolve_primary_key(&name, &mut columns, &constraints)?;
         let mut meta = TableMeta {
             table_oid: 0,
             db_id: db.db_id,
@@ -279,4 +254,65 @@ impl RdbEngine {
             )
         }
     }
+}
+
+/// Bind the single authoritative primary key declaration for `CREATE TABLE`
+/// before OID allocation, index synthesis, and catalog publication.
+fn resolve_primary_key(
+    table_name: &str,
+    columns: &mut [ColumnDef],
+    constraints: &[TableConstraint],
+) -> RdbResult<Vec<usize>> {
+    let mut pk_cols: Option<Vec<usize>> = None;
+    let multiple_pk_err = || {
+        RdbError::new(
+            RdbErrorCode::InvalidTableDefinition,
+            format!("multiple primary keys for table \"{table_name}\" are not allowed"),
+        )
+    };
+    for (idx, col) in columns.iter().enumerate() {
+        if col.is_primary_key {
+            if pk_cols.is_some() {
+                return Err(multiple_pk_err());
+            }
+            pk_cols = Some(vec![idx]);
+        }
+    }
+    for con in constraints {
+        if let TableConstraint::PrimaryKey {
+            columns: pk_names, ..
+        } = con
+        {
+            if pk_cols.is_some() {
+                return Err(multiple_pk_err());
+            }
+            let mut resolved = Vec::with_capacity(pk_names.len());
+            for col_name in pk_names {
+                let idx = columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .ok_or_else(|| {
+                        RdbError::undefined_column(format!(
+                            "PRIMARY KEY column \"{col_name}\" does not exist"
+                        ))
+                    })?;
+                if resolved.contains(&idx) {
+                    return Err(RdbError::new(
+                        RdbErrorCode::DuplicateColumn,
+                        format!("column \"{col_name}\" appears twice in primary key constraint"),
+                    ));
+                }
+                resolved.push(idx);
+            }
+            pk_cols = Some(resolved);
+        }
+    }
+    let pk_cols = pk_cols.unwrap_or_default();
+    for (idx, col) in columns.iter_mut().enumerate() {
+        col.is_primary_key = pk_cols.contains(&idx);
+        if col.is_primary_key {
+            col.nullable = false;
+        }
+    }
+    Ok(pk_cols)
 }

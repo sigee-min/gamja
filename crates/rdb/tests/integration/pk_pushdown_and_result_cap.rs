@@ -1044,6 +1044,92 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             .len(),
         1
     );
+
+    // #3371: reject conflicting/duplicate PK declarations before publishing metadata.
+    let db = e.catalog().require_database("default", "postgres").unwrap();
+    let idx0 = e.catalog().list_indexes(db.db_id).unwrap().len();
+    for (want, sql) in [
+        (
+            "42P16",
+            "CREATE TABLE pkt (a INT PRIMARY KEY, b INT UNIQUE, PRIMARY KEY (b))",
+        ),
+        (
+            "42P16",
+            "CREATE TABLE pkt (a INT PRIMARY KEY, b INT PRIMARY KEY)",
+        ),
+        (
+            "42P16",
+            "CREATE TABLE pkt (a INT, b INT, PRIMARY KEY (a), PRIMARY KEY (b))",
+        ),
+        (
+            "42701",
+            "CREATE TABLE pkt (a INT, b INT, PRIMARY KEY (a, A))",
+        ),
+        (
+            "42703",
+            "CREATE TABLE pkt (a INT, b INT, PRIMARY KEY (missing))",
+        ),
+    ] {
+        let got = e.execute_statement(&s, sql, &[]).await.unwrap_err();
+        assert_eq!(got.sqlstate(), want, "{sql}");
+        let cat = e.catalog();
+        assert!(cat.get_table(db.db_id, "public", "pkt").unwrap().is_none());
+        assert_eq!(cat.list_indexes(db.db_id).unwrap().len(), idx0);
+    }
+    for sql in [
+        "CREATE TABLE pkt (a INT, b INT, c INT UNIQUE, PRIMARY KEY (b, a))",
+        "CREATE TABLE IF NOT EXISTS pkt (a INT PRIMARY KEY, b INT PRIMARY KEY)",
+        "INSERT INTO pkt VALUES (1, 10, 100), (2, 10, 101), (1, 20, 102)",
+    ] {
+        e.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+    for (want, sql) in [
+        ("42P07", "CREATE TABLE pkt (a INT)"),
+        ("23505", "INSERT INTO pkt VALUES (1, 10, 103)"),
+        ("23505", "INSERT INTO pkt VALUES (3, 10, 100)"),
+        ("23502", "INSERT INTO pkt VALUES (NULL, 10, 103)"),
+        ("23502", "INSERT INTO pkt VALUES (3, NULL, 103)"),
+    ] {
+        let got = e.execute_statement(&s, sql, &[]).await.unwrap_err();
+        assert_eq!(got.sqlstate(), want, "{sql}");
+    }
+    let fix = fix.restart(RdbConfig::default());
+    let (e, cat) = (&fix.engine, fix.engine.catalog());
+    let tbl = cat.get_table(db.db_id, "public", "pkt").unwrap().unwrap();
+    assert_eq!(tbl.primary_key_cols, [1, 0]);
+    let flags: Vec<_> = tbl
+        .columns
+        .iter()
+        .map(|c| (c.is_primary_key, c.nullable, c.is_unique))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            (true, false, false),
+            (true, false, false),
+            (false, true, true)
+        ]
+    );
+    assert_eq!(
+        cat.list_indexes_for_table(db.db_id, tbl.table_oid)
+            .unwrap()
+            .len(),
+        1
+    );
+    let dup = e
+        .execute_statement(&s, "INSERT INTO pkt VALUES (1, 10, 104)", &[])
+        .await;
+    assert_eq!(dup.unwrap_err().sqlstate(), "23505");
+    let rows = e
+        .execute_statement(&s, "SELECT a, b FROM pkt ORDER BY b, a", &[])
+        .await
+        .unwrap()
+        .rows;
+    let got: Vec<_> = rows
+        .iter()
+        .map(|r| (int8(&r.values[0]), int8(&r.values[1])))
+        .collect();
+    assert_eq!(got, [(1, 10), (2, 10), (1, 20)]);
 }
 
 #[tokio::test]
