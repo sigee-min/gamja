@@ -4,6 +4,8 @@ use crate::catalog::ColumnDef;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
+const DUP_BIT: usize = 1 << (usize::BITS - 1);
+
 #[inline]
 fn column_matches(qualifier: Option<&str>, name: &str, table: Option<&str>, col: &str) -> bool {
     name.eq_ignore_ascii_case(col)
@@ -65,6 +67,23 @@ impl<'a> Columns<'a> {
                 .position(|c| column_matches(None, &c.name, table, col)),
         }
     }
+
+    #[inline]
+    fn match_unique(self, table: Option<&str>, col: &str) -> Result<Option<usize>, ()> {
+        if table.is_some() {
+            return Ok(self.position(table, col));
+        }
+        let mut found = None;
+        for idx in 0..self.len() {
+            if self.get(idx).1.eq_ignore_ascii_case(col) {
+                if found.is_some() {
+                    return Err(());
+                }
+                found = Some(idx);
+            }
+        }
+        Ok(found)
+    }
 }
 
 struct SlotTable {
@@ -86,7 +105,7 @@ impl SlotTable {
             if entry == 0 {
                 return (pos, None);
             }
-            let idx = entry - 1;
+            let idx = (entry & !DUP_BIT) - 1;
             let (q, n) = columns.get(idx);
             if column_matches(q, n, table, col) {
                 return (pos, Some(idx));
@@ -108,8 +127,9 @@ impl SlotTable {
                 (true, None) => continue,
                 (false, _) => None,
             };
-            if let (pos, None) = this.probe(columns, table, name) {
-                this.slots[pos] = idx + 1;
+            match this.probe(columns, table, name) {
+                (pos, None) => this.slots[pos] = idx + 1,
+                (pos, Some(_)) => this.slots[pos] |= DUP_BIT,
             }
         }
         this
@@ -153,16 +173,45 @@ impl<'a> ColumnIndex<'a> {
         }
     }
 
-    pub(crate) fn resolve(&mut self, table: Option<&str>, col: &str) -> Option<usize> {
+    #[inline]
+    fn lookup(
+        &mut self,
+        table: Option<&str>,
+        col: &str,
+        unique: bool,
+    ) -> Result<Option<usize>, ()> {
         let (budget, slot_table, qualified) = match table {
             Some(_) => (&mut self.qual_budget, &mut self.by_qualified, true),
             None => (&mut self.unqual_budget, &mut self.by_name, false),
         };
         if *budget > 0 {
             *budget -= 1;
-            return self.columns.position(table, col);
+            return if unique {
+                self.columns.match_unique(table, col)
+            } else {
+                Ok(self.columns.position(table, col))
+            };
         }
         let tbl = slot_table.get_or_insert_with(|| SlotTable::build(self.columns, qualified));
-        tbl.probe(self.columns, table, col).1
+        match tbl.probe(self.columns, table, col) {
+            (_, None) => Ok(None),
+            (pos, Some(_)) if unique && table.is_none() && tbl.slots[pos] & DUP_BIT != 0 => Err(()),
+            (_, Some(idx)) => Ok(Some(idx)),
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, table: Option<&str>, col: &str) -> Option<usize> {
+        self.lookup(table, col, false).ok().flatten()
+    }
+
+    /// Resolves a column reference for join binding: `Ok(Some(idx))` for a unique unqualified
+    /// match or qualified first match, `Ok(None)` when absent, and `Err(())` when an
+    /// unqualified name matches multiple columns.
+    pub(crate) fn resolve_unique(
+        &mut self,
+        table: Option<&str>,
+        col: &str,
+    ) -> Result<Option<usize>, ()> {
+        self.lookup(table, col, true)
     }
 }
