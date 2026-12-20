@@ -27,7 +27,7 @@ use operators::{
 };
 pub(crate) use probe::probe_slots;
 pub(crate) use slots::{ColumnIndex, resolve_column_index};
-use std::cmp::Ordering;
+use std::{borrow::Cow, cmp::Ordering};
 
 /// Evaluation context carrying bound `$N` parameters, session metadata, region, and outbox collector.
 pub struct EvalContext<'a> {
@@ -121,25 +121,42 @@ struct Evaluator<'a, 'b, 'v, 'ctx, 'agg, 'bound> {
     agg: Option<&'v mut AggEvalFn<'agg>>,
 }
 
-impl Evaluator<'_, '_, '_, '_, '_, '_> {
+impl<'a, 'b, 'v, 'ctx, 'agg, 'bound> Evaluator<'a, 'b, 'v, 'ctx, 'agg, 'bound> {
     fn eval(&mut self, expr: &Expr) -> RdbResult<RdbValue> {
+        self.eval_operand(expr).map(Cow::into_owned)
+    }
+
+    #[inline]
+    fn eval_operand<'o>(&mut self, expr: &'o Expr) -> RdbResult<Cow<'o, RdbValue>>
+    where
+        'v: 'o,
+        'ctx: 'o,
+    {
         if let Some(val) = self.resolve_bound.and_then(|f| f(expr)) {
-            return Ok(val);
+            return Ok(Cow::Owned(val));
         }
         match expr {
-            Expr::Literal(v) => Ok(v.clone()),
-            Expr::Param(idx) => self
-                .ctx
-                .params
-                .get(idx.saturating_sub(1))
-                .cloned()
-                .ok_or_else(|| {
-                    RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))
-                }),
+            Expr::Literal(v) => Ok(Cow::Borrowed(v)),
+            Expr::Param(idx) => {
+                let params: &'ctx [RdbValue] = self.ctx.params;
+                params
+                    .get(idx.saturating_sub(1))
+                    .map(Cow::Borrowed)
+                    .ok_or_else(|| {
+                        RdbError::invalid_text_rep(format!("missing bind parameter ${idx}"))
+                    })
+            }
             Expr::Column { table, name } => self
                 .lookup
                 .get(self.left, self.right, table.as_deref(), name)
-                .cloned(),
+                .map(Cow::Borrowed),
+            other => self.eval_computed(other).map(Cow::Owned),
+        }
+    }
+
+    fn eval_computed(&mut self, expr: &Expr) -> RdbResult<RdbValue> {
+        match expr {
+            Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => unreachable!(),
             Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?),
             Expr::IsNull { expr, negated } => {
                 Ok(RdbValue::Bool(self.eval(expr)?.is_null() != *negated))
@@ -247,7 +264,7 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
 
     fn eval_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> RdbResult<RdbValue> {
         if matches!(op, BinaryOp::And | BinaryOp::Or) {
-            let (lv, rv) = (self.eval(left)?, self.eval(right)?);
+            let (lv, rv) = (self.eval_operand(left)?, self.eval_operand(right)?);
             let (lb, rb) = (as_bool(&lv)?, as_bool(&rv)?);
             return Ok(eval_logic(op, lb, rb).map_or(RdbValue::Null, RdbValue::Bool));
         }
@@ -263,44 +280,20 @@ impl Evaluator<'_, '_, '_, '_, '_, '_> {
             ));
         }
 
-        if matches!(op, BinaryOp::Like | BinaryOp::ILike) {
-            let (lo, ro);
-            let mut refs = [None, None];
-            for (slot, e) in refs.iter_mut().zip([left, right]) {
-                *slot = match (self.resolve_bound.is_none(), e) {
-                    (true, Expr::Literal(v)) => Some(v),
-                    (true, Expr::Param(i)) => self.ctx.params.get(i.saturating_sub(1)),
-                    (true, Expr::Column { table, name }) => self
-                        .lookup
-                        .get(self.left, self.right, table.as_deref(), name)
-                        .ok(),
-                    _ => None,
-                };
-            }
-            let (lv, rv) = match refs {
-                [Some(l), Some(r)] => (l, r),
-                _ => {
-                    lo = self.eval(left)?;
-                    ro = self.eval(right)?;
-                    (&lo, &ro)
-                }
-            };
-            if lv.is_null() || rv.is_null() {
-                return Ok(RdbValue::Null);
-            }
-            return Ok(RdbValue::Bool(like_match_values(
-                lv,
-                rv,
-                op == BinaryOp::ILike,
-            )?));
-        }
-        let lv = self.eval(left)?;
-        let rv = self.eval(right)?;
+        let lv = self.eval_operand(left)?;
+        let rv = self.eval_operand(right)?;
         if matches!(op, BinaryOp::JsonArrow | BinaryOp::JsonArrowText) {
             return eval_jsonb_arrow(&lv, &rv, op == BinaryOp::JsonArrowText);
         }
         if lv.is_null() || rv.is_null() {
             return Ok(RdbValue::Null);
+        }
+        if matches!(op, BinaryOp::Like | BinaryOp::ILike) {
+            return Ok(RdbValue::Bool(like_match_values(
+                &lv,
+                &rv,
+                op == BinaryOp::ILike,
+            )?));
         }
 
         eval_scalar_binary(op, &lv, &rv)
