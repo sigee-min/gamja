@@ -901,6 +901,14 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
             r#"SELECT LOWER('Ab'), "lower"('Ab'), pg_catalog.lower('Ab')"#,
             vec![t("ab"), t("ab"), t("ab")],
         ),
+        (
+            r#"SELECT SuM(v), "sum"(v), CoUnT(*), "count"(*), "sum"(DISTINCT v) FROM np WHERE grp = 'b'"#,
+            vec![n("1"), n("1"), I8(3), I8(3), n("1")],
+        ),
+        (
+            r#"SELECT CoUnT(*), "count"(*) FROM np WHERE grp = 'z'"#,
+            vec![I8(0), I8(0)],
+        ),
     ] {
         let res = h.exec(&s, sql).await;
         assert_eq!(res.rows[0].values, want, "{sql}");
@@ -938,6 +946,11 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
         (r#"SELECT aws_commons."CREATE_SQS_QUEUE_ARN"('q')"#, "42883"),
         (r#"SELECT "AWS_SQS".send_message('q', 'b')"#, "42883"),
         (r#"SELECT aws_sqs."SEND_MESSAGE"('q', 'b')"#, "42883"),
+        (r#"SELECT "SUM"(1)"#, "42883"),
+        (r#"SELECT "SUM"(v) FROM np"#, "42883"),
+        (r#"SELECT "Count"(*) FROM np"#, "42883"),
+        (r#"SELECT "SUM"(DISTINCT v) FROM np"#, "42883"),
+        (r#"SELECT "SUM"(*) FROM np"#, "42883"),
         (
             r#"ALTER TABLE np ADD COLUMN bad_fn TEXT DEFAULT "LOWER"('Ab')"#,
             "0A000",

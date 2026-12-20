@@ -402,7 +402,7 @@ pub enum AggFunc {
 
 impl AggFunc {
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
+        match name {
             "count" => Some(Self::Count),
             "sum" => Some(Self::Sum),
             "avg" => Some(Self::Avg),
