@@ -23,7 +23,7 @@ use crate::{
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
 use analyze::{
-    ColBounds, build_key_range, collect_all_eq, extract_column_bounds, try_plan_vector_topk,
+    ColBounds, build_key_range, encode_all_eq, extract_column_bounds, try_plan_vector_topk,
 };
 use contracts::rdb::{RdbResult, RdbSessionContext, RdbValue};
 use keyset::{ByteRange, extract_pk_tuple_bounds};
@@ -145,11 +145,9 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
     }
 
     if !req.tbl.primary_key_cols.is_empty()
-        && let Some(vals) = collect_all_eq(&req.tbl.primary_key_cols, &bounds)
+        && let Some(encoded_pk) = encode_all_eq(&req.tbl.primary_key_cols, &bounds)
     {
-        return Ok(RdbAccessPlan::PkPoint {
-            encoded_pk: encode_order_key(&vals),
-        });
+        return Ok(RdbAccessPlan::PkPoint { encoded_pk });
     }
 
     let pk_range = if !req.tbl.primary_key_cols.is_empty() {
@@ -231,7 +229,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
                         .as_ref()
                         .map(|v| encode_order_key(std::slice::from_ref(v)))
                 } else {
-                    collect_all_eq(&cols_buf, &bounds).map(|v| encode_order_key(&v))
+                    encode_all_eq(&cols_buf, &bounds)
                 };
                 if let Some(encoded_prefix) = encoded {
                     return Ok(RdbAccessPlan::BTreeIndexPoint {
