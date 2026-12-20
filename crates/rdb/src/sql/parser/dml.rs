@@ -74,7 +74,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_update(&mut self) -> RdbResult<UpdateStmt> {
         let (schema, table) = self.parse_qualified_name()?;
-        let alias = self.parse_optional_alias(false)?;
+        let alias = self.parse_optional_alias()?;
         let assignments = self.parse_set_assignments()?;
         let selection = self.parse_optional_where()?;
         let returning = self.parse_optional_returning()?;
@@ -91,7 +91,7 @@ impl Parser<'_> {
     pub(super) fn parse_delete(&mut self) -> RdbResult<DeleteStmt> {
         self.expect_kw("FROM")?;
         let (schema, table) = self.parse_qualified_name()?;
-        let alias = self.parse_optional_alias(false)?;
+        let alias = self.parse_optional_alias()?;
         let selection = self.parse_optional_where()?;
         let returning = self.parse_optional_returning()?;
         Ok(DeleteStmt {
@@ -312,7 +312,7 @@ impl Parser<'_> {
                 items.push(SelectItem::QualifiedWildcard(qualifier));
             } else {
                 let expr = self.parse_expr()?;
-                let alias = self.parse_optional_alias(false)?;
+                let alias = self.parse_optional_alias()?;
                 items.push(SelectItem::Expr { expr, alias });
             }
             if !self.consume_if(&Token::Comma) {
@@ -324,21 +324,10 @@ impl Parser<'_> {
 
     fn parse_table_ref(&mut self) -> RdbResult<TableRef> {
         let (schema, name) = self.parse_qualified_name()?;
-        let mut as_of_system_time = None;
-        if self.peek().is_kw("AS") && self.peek_at(1).is_kw("OF") {
-            self.advance();
-            self.advance();
-            self.expect_kw("SYSTEM")?;
-            self.expect_kw("TIME")?;
-            as_of_system_time = Some(self.parse_expr()?);
-        }
-        let alias = self.parse_optional_alias(as_of_system_time.is_none())?;
-        if as_of_system_time.is_none() && self.peek().is_kw("AS") && self.peek_at(1).is_kw("OF") {
-            self.advance();
-            self.advance();
-            self.expect_kw("SYSTEM")?;
-            self.expect_kw("TIME")?;
-            as_of_system_time = Some(self.parse_expr()?);
+        let mut as_of_system_time = self.parse_optional_as_of_system_time()?;
+        let alias = self.parse_optional_alias()?;
+        if as_of_system_time.is_none() {
+            as_of_system_time = self.parse_optional_as_of_system_time()?;
         }
         Ok(TableRef {
             schema,
@@ -348,9 +337,20 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_optional_alias(&mut self, preserve_as_of: bool) -> RdbResult<Option<String>> {
-        if self.peek().is_kw("AS") && !(preserve_as_of && self.peek_at(1).is_kw("OF")) {
-            self.advance();
+    fn parse_optional_as_of_system_time(&mut self) -> RdbResult<Option<Expr>> {
+        if !(self.peek().is_kw("AS")
+            && self.peek_at(1).is_kw("OF")
+            && self.peek_at(2).is_kw("SYSTEM")
+            && self.peek_at(3).is_kw("TIME"))
+        {
+            return Ok(None);
+        }
+        self.pos += 4;
+        Ok(Some(self.parse_expr()?))
+    }
+
+    fn parse_optional_alias(&mut self) -> RdbResult<Option<String>> {
+        if self.consume_kw("AS") {
             return Ok(Some(self.expect_ident()?));
         }
         match self.peek() {
