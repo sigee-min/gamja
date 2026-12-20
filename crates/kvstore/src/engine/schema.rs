@@ -33,24 +33,13 @@ pub const MAX_CMD_KEYS: usize = 1_024;
 /// Maximum length of `namespace` or `cluster` identifier.
 pub const MAX_TENANT_SEGMENT_BYTES: usize = 128;
 
-/// Primary key attribute names.
-pub use contracts::table::kv_retirement::ATTR_PK;
-pub use contracts::table::kv_retirement::ATTR_SK;
-
 pub use super::generation::is_generation_watermark;
-/// Metadata root sort key.
-pub use contracts::table::kv_retirement::META_SK;
-
-/// Permanent generation fence occupies the original root slot.
-pub use contracts::table::kv_retirement::WATERMARK_SK;
-
-/// Metadata and sub-row attribute names.
-pub use contracts::table::kv_retirement::ATTR_TYPE;
-pub use contracts::table::kv_retirement::ATTR_VERSION;
+/// Primary key, metadata root/watermark, and shared metadata attribute names.
+pub use contracts::table::kv_retirement::{
+    ATTR_EXP_MS, ATTR_INCARNATION, ATTR_PK, ATTR_SK, ATTR_TTL_SECS, ATTR_TYPE, ATTR_VERSION,
+    META_SK, WATERMARK_SK,
+};
 pub const ATTR_REV: &str = "r";
-pub use contracts::table::kv_retirement::ATTR_EXP_MS;
-pub use contracts::table::kv_retirement::ATTR_INCARNATION;
-pub use contracts::table::kv_retirement::ATTR_TTL_SECS;
 pub const ATTR_VAL: &str = "val";
 pub const ATTR_HEAD: &str = "head";
 pub const ATTR_TAIL: &str = "tail";
@@ -106,121 +95,9 @@ impl Keyspace {
     }
 }
 
-/// Supported KVStore key data types (including durable deletion tombstone).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyType {
-    String,
-    Hash,
-    List,
-    Set,
-    ZSet,
-    Deleted,
-}
+mod metadata;
 
-impl KeyType {
-    /// Compact DDB attribute tag stored in `"t"`.
-    pub const fn as_tag(self) -> &'static str {
-        match self {
-            Self::String => "S",
-            Self::Hash => "H",
-            Self::List => "L",
-            Self::Set => "E",
-            Self::ZSet => "Z",
-            Self::Deleted => "D",
-        }
-    }
-
-    /// Parse from DDB `"t"` attribute tag.
-    pub fn from_tag(tag: &str) -> Option<Self> {
-        match tag {
-            "S" => Some(Self::String),
-            "H" => Some(Self::Hash),
-            "L" => Some(Self::List),
-            "E" => Some(Self::Set),
-            "Z" => Some(Self::ZSet),
-            "D" => Some(Self::Deleted),
-            _ => None,
-        }
-    }
-
-    /// Lowercase name returned by the `TYPE` command.
-    pub const fn type_name(self) -> &'static str {
-        match self {
-            Self::String => "string",
-            Self::Hash => "hash",
-            Self::List => "list",
-            Self::Set => "set",
-            Self::ZSet => "zset",
-            Self::Deleted => "none",
-        }
-    }
-}
-
-/// Decoded metadata root row (`sk = "R"`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyMeta {
-    pub kind: KeyType,
-    pub version: u64,
-    pub rev: u64,
-    pub incarnation: u128,
-    pub exp_ms: Option<u64>,
-    pub val: Option<Vec<u8>>,
-    pub head: i64,
-    pub tail: i64,
-    pub len: u64,
-}
-
-impl KeyMeta {
-    pub(super) fn fresh(kind: KeyType, version: u64, prev: Option<&Self>) -> Self {
-        KeyMeta {
-            kind,
-            version,
-            rev: KeyMeta::next_rev(prev),
-            incarnation: u128::from(version),
-            exp_ms: None,
-            val: None,
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
-
-    /// Deterministic millisecond liveness check (`kind != Deleted && exp_ms > now_ms`).
-    pub const fn is_live(&self, now_ms: u64) -> bool {
-        !matches!(self.kind, KeyType::Deleted) && is_live(self.exp_ms, now_ms)
-    }
-
-    /// A saturated revision no longer proves the absence of intervening edits.
-    pub(super) fn same_fence(&self, other: &Self) -> bool {
-        self.rev != u64::MAX
-            && self.rev == other.rev
-            && self.version == other.version
-            && self.incarnation == other.incarnation
-            && self.kind == other.kind
-            && self.exp_ms == other.exp_ms
-    }
-
-    /// Monotonic revision bump for optimistic CAS concurrency control.
-    pub const fn next_rev(prev: Option<&Self>) -> u64 {
-        match prev {
-            Some(m) => m.rev.saturating_add(1),
-            None => 1,
-        }
-    }
-}
-
-/// Deterministic millisecond liveness check (`exp_ms > now_ms`).
-pub const fn is_live(exp_ms: Option<u64>, now_ms: u64) -> bool {
-    match exp_ms {
-        Some(exp) => exp > now_ms,
-        None => true,
-    }
-}
-
-/// Compute `ttl_secs` for asynchronous `TtlReaper` cleanup (`exp_ms.div_ceil(1000)`).
-pub const fn ttl_secs_for(exp_ms: u64) -> u64 {
-    exp_ms.div_ceil(1_000)
-}
+pub use self::metadata::{KeyMeta, KeyType, is_live, ttl_secs_for};
 
 /// Deterministic 64-bit FNV-1a hash modulo `KEYSPACE_STRIPES` (16).
 pub fn key_stripe(raw_key: &[u8]) -> u8 {
@@ -298,10 +175,14 @@ pub(super) fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
     Ok(())
 }
 
+fn field_sk(prefix: &str, version: u64, raw: &[u8]) -> Result<String, RespValue> {
+    check_field_len(raw)?;
+    check_sk(format!("{prefix}{version:016x}:{}", encode_key_bytes(raw)))
+}
+
 /// Hash sub-row sort key `H:{ver_hex16}:{field_hex}`.
 pub fn hash_sk(version: u64, field: &[u8]) -> Result<String, RespValue> {
-    check_field_len(field)?;
-    check_sk(format!("{HASH}{version:016x}:{}", encode_key_bytes(field)))
+    field_sk(HASH, version, field)
 }
 
 /// Hash version prefix `H:{ver_hex16}:`.
@@ -316,8 +197,7 @@ pub fn list_sk(version: u64, seq: i64) -> String {
 
 /// Set sub-row sort key `E:{ver_hex16}:{member_hex}`.
 pub fn set_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
-    check_field_len(member)?;
-    check_sk(format!("{SET}{version:016x}:{}", encode_key_bytes(member)))
+    field_sk(SET, version, member)
 }
 
 /// Set version prefix `E:{ver_hex16}:`.
@@ -327,8 +207,7 @@ pub fn set_prefix(version: u64) -> String {
 
 /// ZSet member sub-row sort key `ZM:{ver_hex16}:{member_hex}`.
 pub fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
-    check_field_len(member)?;
-    check_sk(format!("{ZM}{version:016x}:{}", encode_key_bytes(member)))
+    field_sk(ZM, version, member)
 }
 
 /// ZSet score-order sub-row sort key `ZS:{ver_hex16}:{ordered_f64_hex16}:{member_hex}`.
@@ -507,6 +386,19 @@ pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
     })
 }
 
+fn index_coords(ks: &Keyspace, key: &[u8]) -> Result<(String, String), RespValue> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(RespValue::error(format!(
+            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
+            key.len()
+        )));
+    }
+    Ok((
+        stripe_pk(ks, key_stripe(key))?,
+        check_sk(encode_key_bytes(key))?,
+    ))
+}
+
 /// Build a keyspace stripe index item for `SCAN`.
 pub fn key_index_item(
     ks: &Keyspace,
@@ -514,42 +406,23 @@ pub fn key_index_item(
     version: u64,
     exp_ms: Option<u64>,
 ) -> Result<Item, RespValue> {
-    if key.len() > MAX_KEY_BYTES {
-        return Err(RespValue::error(format!(
-            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
-            key.len()
-        )));
-    }
-    let pk = stripe_pk(ks, key_stripe(key))?;
-    let sk = check_sk(encode_key_bytes(key))?;
-    let mut item = BTreeMap::new();
-    item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk));
-    item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
-    item.insert(ATTR_RAW_KEY.to_owned(), AttributeValue::B(key.to_vec()));
-    item.insert(
-        ATTR_VERSION.to_owned(),
-        AttributeValue::N(version.to_string()),
-    );
+    let (pk, sk) = index_coords(ks, key)?;
+    let mut item = BTreeMap::from([
+        (ATTR_PK.to_owned(), s_attr(pk)),
+        (ATTR_SK.to_owned(), s_attr(sk)),
+        (ATTR_RAW_KEY.to_owned(), AttributeValue::B(key.to_vec())),
+        (ATTR_VERSION.to_owned(), n_attr(version)),
+    ]);
     if let Some(exp) = exp_ms {
-        item.insert(ATTR_EXP_MS.to_owned(), AttributeValue::N(exp.to_string()));
-        item.insert(
-            ATTR_TTL_SECS.to_owned(),
-            AttributeValue::N(ttl_secs_for(exp).to_string()),
-        );
+        item.insert(ATTR_EXP_MS.to_owned(), n_attr(exp));
+        item.insert(ATTR_TTL_SECS.to_owned(), n_attr(ttl_secs_for(exp)));
     }
     Ok(item)
 }
 
 /// Build the `TableKey` for a keyspace stripe index entry.
 pub fn key_index_key(ks: &Keyspace, key: &[u8]) -> Result<TableKey, RespValue> {
-    if key.len() > MAX_KEY_BYTES {
-        return Err(RespValue::error(format!(
-            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
-            key.len()
-        )));
-    }
-    let pk = stripe_pk(ks, key_stripe(key))?;
-    let sk = check_sk(encode_key_bytes(key))?;
+    let (pk, sk) = index_coords(ks, key)?;
     Ok(table_key(pk, sk))
 }
 
