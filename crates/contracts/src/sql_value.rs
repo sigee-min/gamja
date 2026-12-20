@@ -107,8 +107,8 @@ pub enum RdbValue {
     Int2(i16),
     Int4(i32),
     Int8(i64),
-    Float4(f32),
-    Float8(f64),
+    Float4(#[serde(serialize_with = "ser_f32", deserialize_with = "de_f32")] f32),
+    Float8(#[serde(serialize_with = "ser_f64", deserialize_with = "de_f64")] f64),
     Numeric(String),
     Text(String),
     Bytea(Vec<u8>),
@@ -121,6 +121,104 @@ pub enum RdbValue {
     Vector(Vec<f32>),
     Array(Vec<RdbValue>),
 }
+
+macro_rules! impl_hr_float_serde {
+    ($ser:ident, $de:ident, $float:ty, $bits:ty, $hex_len:literal, $ser_fn:ident, $expect:literal) => {
+        fn $ser<S: serde::Serializer>(v: &$float, s: S) -> Result<S::Ok, S::Error> {
+            if !s.is_human_readable() || v.is_finite() {
+                return s.$ser_fn(*v);
+            }
+            if v.is_nan() {
+                let bits = v.to_bits();
+                if bits == <$float>::NAN.to_bits() {
+                    s.serialize_str("NaN")
+                } else {
+                    s.serialize_str(&format!("NaN:0x{bits:0width$x}", width = $hex_len))
+                }
+            } else if v.is_sign_negative() {
+                s.serialize_str("-Infinity")
+            } else {
+                s.serialize_str("Infinity")
+            }
+        }
+
+        fn $de<'de, D: serde::Deserializer<'de>>(d: D) -> Result<$float, D::Error> {
+            if !d.is_human_readable() {
+                return <$float>::deserialize(d);
+            }
+            struct V;
+            impl serde::de::Visitor<'_> for V {
+                type Value = $float;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str($expect)
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(v as $float)
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(v as $float)
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    let out = v as $float;
+                    if !v.is_finite() || !out.is_finite() {
+                        return Err(E::custom("finite JSON number out of range"));
+                    }
+                    Ok(out)
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    match v {
+                        "NaN" => Ok(<$float>::NAN),
+                        "Infinity" => Ok(<$float>::INFINITY),
+                        "-Infinity" => Ok(<$float>::NEG_INFINITY),
+                        _ => {
+                            let hex = v
+                                .strip_prefix("NaN:0x")
+                                .filter(|h| {
+                                    h.len() == $hex_len
+                                        && h.bytes().all(|b| {
+                                            b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+                                        })
+                                })
+                                .ok_or_else(|| {
+                                    E::custom(format!("invalid special float literal: {v:?}"))
+                                })?;
+                            let bits = <$bits>::from_str_radix(hex, 16).map_err(|_| {
+                                E::custom(format!("invalid special float bits: {v:?}"))
+                            })?;
+                            let out = <$float>::from_bits(bits);
+                            if !out.is_nan() || bits == <$float>::NAN.to_bits() {
+                                return Err(E::custom(format!(
+                                    "invalid noncanonical NaN bits: {v:?}"
+                                )));
+                            }
+                            Ok(out)
+                        }
+                    }
+                }
+            }
+            d.deserialize_any(V)
+        }
+    };
+}
+
+impl_hr_float_serde!(
+    ser_f32,
+    de_f32,
+    f32,
+    u32,
+    8,
+    serialize_f32,
+    "a finite JSON number or special float4 string"
+);
+impl_hr_float_serde!(
+    ser_f64,
+    de_f64,
+    f64,
+    u64,
+    16,
+    serialize_f64,
+    "a finite JSON number or special float8 string"
+);
 
 impl PartialEq for RdbValue {
     fn eq(&self, other: &Self) -> bool {

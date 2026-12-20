@@ -4,7 +4,9 @@
 use super::jsonb::validate_jsonb;
 pub use contracts::rdb::parse_vector_text;
 use contracts::rdb::{
-    RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_numeric_text,
+    RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, check_float_range,
+    parse_float4_text, parse_float8_text, parse_int2_text, parse_int4_text, parse_int8_text,
+    parse_numeric_text,
 };
 pub(super) use contracts::rdb::{invalid_numeric, parse_decimal};
 use std::cmp::Ordering;
@@ -134,14 +136,11 @@ fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
             })
         }
         RdbValue::Text(s) => {
-            let t = s.trim();
-            let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(RdbError::invalid_text_rep(format!(
-                    "invalid input syntax for type integer: \"{s}\""
-                )));
-            }
-            t.parse::<i64>().ok()
+            return match ty {
+                "smallint" => parse_int2_text(s).map(i64::from),
+                "integer" => parse_int4_text(s).map(i64::from),
+                _ => parse_int8_text(s),
+            };
         }
         _ => return Err(RdbError::datatype_mismatch("expected integer value")),
     };
@@ -154,22 +153,6 @@ fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
 }
 
 fn cast_float(val: &RdbValue, f32_target: bool, check_underflow: bool) -> RdbResult<RdbValue> {
-    let ty = if f32_target {
-        "real"
-    } else {
-        "double precision"
-    };
-    let check = |src_finite_nonzero: bool, out_finite: bool, out_zero: bool| {
-        if src_finite_nonzero && (!out_finite || (check_underflow && out_zero)) {
-            let kind = if out_finite { "underflow" } else { "overflow" };
-            Err(RdbError::new(
-                RdbErrorCode::NumericValueOutOfRange,
-                format!("{ty} out of range: {kind}"),
-            ))
-        } else {
-            Ok(())
-        }
-    };
     let int_val = match val {
         RdbValue::Int2(v) => Some(i64::from(*v)),
         RdbValue::Int4(v) => Some(i64::from(*v)),
@@ -192,27 +175,20 @@ fn cast_float(val: &RdbValue, f32_target: bool, check_underflow: bool) -> RdbRes
         RdbValue::Float8(v) if !f32_target => Ok(RdbValue::Float8(*v)),
         RdbValue::Float8(v) => {
             let out = *v as f32;
-            check(v.is_finite() && *v != 0.0, out.is_finite(), out == 0.0)?;
+            check_float_range(
+                "real",
+                v.is_finite() && *v != 0.0,
+                out.is_finite(),
+                out == 0.0,
+                check_underflow,
+            )?;
             Ok(RdbValue::Float4(out))
         }
         RdbValue::Numeric(s) | RdbValue::Text(s) => {
-            let t = s.trim();
-            // After `parse` succeeds, `inf`/`infinity`/`nan` and zero literals have no digit `1..=9` before `e`/`E`.
-            let nonzero = t
-                .split(['e', 'E'])
-                .next()
-                .is_some_and(|m| m.bytes().any(|b| matches!(b, b'1'..=b'9')));
-            let bad = || {
-                RdbError::invalid_text_rep(format!("invalid input syntax for type {ty}: \"{s}\""))
-            };
             if f32_target {
-                let out = t.parse::<f32>().map_err(|_| bad())?;
-                check(nonzero, out.is_finite(), out == 0.0)?;
-                Ok(RdbValue::Float4(out))
+                parse_float4_text(s, check_underflow).map(RdbValue::Float4)
             } else {
-                let out = t.parse::<f64>().map_err(|_| bad())?;
-                check(nonzero, out.is_finite(), out == 0.0)?;
-                Ok(RdbValue::Float8(out))
+                parse_float8_text(s, check_underflow).map(RdbValue::Float8)
             }
         }
         _ => Err(RdbError::datatype_mismatch("expected numeric value")),

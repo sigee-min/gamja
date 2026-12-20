@@ -7,6 +7,7 @@ pub mod data_api;
 pub mod decimal_text;
 pub mod error;
 pub mod jsonb_text;
+pub mod numeric_text;
 pub mod ports;
 pub mod scram;
 pub mod sql_token;
@@ -29,6 +30,10 @@ pub use data_api::{
 pub use decimal_text::{invalid_numeric, parse_decimal, parse_numeric_text};
 pub use error::{RdbError, RdbErrorCode, RdbResult};
 pub use jsonb_text::{parse_jsonb_binary, validate_jsonb};
+pub use numeric_text::{
+    check_float_range, parse_float4_text, parse_float8_text, parse_int2_text, parse_int4_text,
+    parse_int8_text,
+};
 pub use ports::{RdbFuture, RdbPort};
 pub use scram::{
     SCRAM_ITERATIONS, ScramServerFirst, ScramVerifier, hash_scram_sha256,
