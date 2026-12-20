@@ -208,10 +208,10 @@ pub fn apply_mutations_checked<S: PostingStorage, E: From<Error>>(
             u.vector,
             &mut state.append_scratch,
         )?;
-        entry.count = model::binary::checked_u32_len(list.len(), "posting list count")?;
+        let count = list.len();
+        entry.count = model::binary::checked_u32_len(count, "posting list count")?;
         entry.version = list.version;
-        state.touched.insert(list_id);
-        state.dirty.insert(list_id);
+        state.mark_dirty(list_id, count);
         state.moved.insert(u.id, (list_id, u.version));
     }
 

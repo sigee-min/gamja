@@ -29,10 +29,13 @@ fn seed_training_shape(upserts: usize, dim: usize, nlist: usize) -> (usize, usiz
 pub(super) struct LireState {
     pub(super) dir: CentroidDirectory,
     pub(super) lists: BTreeMap<PostingListId, PostingList>,
-    pub(super) touched: BTreeSet<PostingListId>,
+    pub(super) empty: BTreeSet<PostingListId>,
+    pub(super) underfilled: BTreeSet<PostingListId>,
+    pub(super) oversized: BTreeSet<PostingListId>,
     pub(super) dirty: BTreeSet<PostingListId>,
     pub(super) moved: BTreeMap<VectorRecordId, (PostingListId, u64)>,
     pub(super) append_scratch: PostingListAppendScratch,
+    pub(super) raw_buf: Vec<f32>,
     pub(super) splits: u64,
     pub(super) merges: u64,
     pub(super) reassigned_vectors: u64,
@@ -43,10 +46,13 @@ impl LireState {
         Self {
             dir,
             lists: BTreeMap::new(),
-            touched: BTreeSet::new(),
+            empty: BTreeSet::new(),
+            underfilled: BTreeSet::new(),
+            oversized: BTreeSet::new(),
             dirty: BTreeSet::new(),
             moved: BTreeMap::new(),
             append_scratch: PostingListAppendScratch::default(),
+            raw_buf: Vec::new(),
             splits: 0,
             merges: 0,
             reassigned_vectors: 0,
@@ -73,28 +79,22 @@ impl LireState {
         }
         // Walk the directory once. Missing list IDs are stale tombstones.
         // This stage precedes all appends, so there are no moves to undo.
-        for entry in &mut self.dir.entries {
+        for idx in 0..self.dir.entries.len() {
             check()?;
-            let id = entry.list_id;
+            let id = self.dir.entries[idx].list_id;
             let Some(records) = removals.get(&id) else {
                 continue;
             };
             let list = load_list_mut(&mut self.lists, storage, id)?;
             if list.remove_records_batch(records) > 0 {
-                entry.count = model::binary::checked_u32_len(list.len(), "posting list count")?;
+                let count = list.len();
+                let entry = &mut self.dir.entries[idx];
+                entry.count = model::binary::checked_u32_len(count, "posting list count")?;
                 entry.version = list.version;
-                self.touched.insert(id);
-                self.dirty.insert(id);
+                self.mark_dirty(id, count);
             }
         }
         Ok(())
-    }
-
-    pub(super) fn sync_dir_entry(&mut self, list_id: PostingListId, count: u32, version: u64) {
-        if let Some(entry) = self.dir.entry_mut(list_id) {
-            entry.count = count;
-            entry.version = version;
-        }
     }
 
     pub(super) fn seed_initial_lists<E: From<Error>>(
@@ -159,24 +159,32 @@ impl LireState {
                 centroid,
             });
             self.lists.insert(list_id, list);
-            self.touched.insert(list_id);
-            self.dirty.insert(list_id);
+            self.mark_dirty(list_id, 0);
         }
         Ok(())
     }
 
-    pub(super) fn find_touched_list<E>(
-        &self,
-        matches: impl Fn(usize) -> bool,
-        check: &mut impl FnMut() -> std::result::Result<(), E>,
-    ) -> std::result::Result<Option<PostingListId>, E> {
-        for &id in &self.touched {
-            check()?;
-            if self.lists.get(&id).is_some_and(|list| matches(list.len())) {
-                return Ok(Some(id));
+    pub(super) fn mark_dirty(&mut self, list_id: PostingListId, len: usize) {
+        self.dirty.insert(list_id);
+        let (min, max) = (self.dir.config.min_list_size, self.dir.config.max_list_size);
+        for (eligible, set) in [
+            (len == 0 && min > 0, &mut self.empty),
+            (len > 0 && len < min, &mut self.underfilled),
+            (len > max, &mut self.oversized),
+        ] {
+            if eligible {
+                set.insert(list_id);
+            } else {
+                set.remove(&list_id);
             }
         }
-        Ok(None)
+    }
+
+    pub(super) fn remove_list(&mut self, list_id: PostingListId) {
+        self.dirty.remove(&list_id);
+        self.empty.remove(&list_id);
+        self.underfilled.remove(&list_id);
+        self.oversized.remove(&list_id);
     }
 
     pub(super) fn finish<E: From<Error>>(

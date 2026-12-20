@@ -16,29 +16,34 @@ impl LireState {
         if self.dir.config.min_list_size == 0 || self.dir.entries.len() <= 1 {
             return Ok(());
         }
-        // Ascending touched IDs preserve the highest ID if all lists empty.
+        check()?;
+        let prune_count = self.empty.len().min(self.dir.entries.len() - 1);
+        if prune_count == 0 {
+            return Ok(());
+        }
+        // Ascending IDs preserve the highest ID if all lists empty.
+        let mut single = None;
         let mut empty = model::IntHashSet::default();
-        for &id in &self.touched {
+        if prune_count > 1 {
+            empty.reserve(prune_count);
+        }
+        for _ in 0..prune_count {
             check()?;
-            if self.lists.get(&id).is_some_and(|list| list.is_empty()) {
+            let Some(id) = self.empty.pop_first() else {
+                break;
+            };
+            self.lists.remove(&id);
+            self.dirty.remove(&id);
+            self.merges += 1;
+            if prune_count == 1 {
+                single = Some(id);
+            } else {
                 empty.insert(id);
-                if empty.len() == self.dir.entries.len() - 1 {
-                    break;
-                }
             }
         }
-        if !empty.is_empty() {
-            self.dir
-                .entries
-                .retain(|entry| !empty.contains(&entry.list_id));
-            for id in empty {
-                check()?;
-                self.lists.remove(&id);
-                self.touched.remove(&id);
-                self.dirty.remove(&id);
-                self.merges += 1;
-            }
-        }
+        self.dir.entries.retain(|entry| {
+            single != Some(entry.list_id) && (single.is_some() || !empty.contains(&entry.list_id))
+        });
         Ok(())
     }
 
@@ -51,8 +56,8 @@ impl LireState {
         if self.dir.entries.len() <= 1 || min_size <= 1 {
             return Ok(false);
         }
-        let Some(small_id) = self.find_touched_list(|len| (1..min_size).contains(&len), check)?
-        else {
+        check()?;
+        let Some(small_id) = self.underfilled.first().copied() else {
             return Ok(false);
         };
         self.merge_single_list(storage, small_id, check)?;
@@ -66,8 +71,7 @@ impl LireState {
         check: &mut impl FnMut() -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         let small = self.lists.remove(&small_id).ok_or(Error::NotFound)?;
-        self.touched.remove(&small_id);
-        self.dirty.remove(&small_id);
+        self.remove_list(small_id);
         self.dir.entries.retain(|e| e.list_id != small_id);
 
         let metric = self.dir.config.metric;
@@ -88,41 +92,31 @@ impl LireState {
             "cannot merge when no sibling posting list exists".into(),
         ))?;
 
-        let mut vec_buf = vec![0.0f32; small.spec.dim];
-        let mut merged_records = Vec::with_capacity(small.len());
-        let (new_count, new_ver) = {
-            let sibling = load_list_mut(&mut self.lists, storage, sibling_id)?;
-            for slot in 0..small.len() {
-                check()?;
-                let rec_id = small.record_ids[slot];
-                let new_ver = small.slot_meta.record_versions[slot].saturating_add(1);
-                let pk_hash = small.slot_meta.pk_hashes[slot];
-                small.extract_raw_f32(slot, &mut vec_buf)?;
-                sibling.append_vector_with_scratch(
-                    rec_id,
-                    new_ver,
-                    pk_hash,
-                    &vec_buf,
-                    &mut self.append_scratch,
-                )?;
-                merged_records.push((rec_id, new_ver));
-            }
-            (
-                model::binary::checked_u32_len(sibling.len(), "posting list count")?,
-                sibling.version,
-            )
-        };
-        for (rec_id, new_ver) in merged_records {
+        self.raw_buf.resize(small.spec.dim, 0.0);
+        let sibling = load_list_mut(&mut self.lists, storage, sibling_id)?;
+        for slot in 0..small.len() {
             check()?;
+            let rec_id = small.record_ids[slot];
+            let new_ver = small.slot_meta.record_versions[slot].saturating_add(1);
+            let pk_hash = small.slot_meta.pk_hashes[slot];
+            small.extract_raw_f32(slot, &mut self.raw_buf)?;
+            sibling.append_vector_with_scratch(
+                rec_id,
+                new_ver,
+                pk_hash,
+                &self.raw_buf,
+                &mut self.append_scratch,
+            )?;
             self.moved.insert(rec_id, (sibling_id, new_ver));
             self.reassigned_vectors += 1;
         }
+        let new_count = model::binary::checked_u32_len(sibling.len(), "posting list count")?;
+        let new_ver = sibling.version;
 
         let entry = &mut self.dir.entries[index];
         entry.count = new_count;
         entry.version = new_ver;
-        self.touched.insert(sibling_id);
-        self.dirty.insert(sibling_id);
+        self.mark_dirty(sibling_id, new_count as usize);
         self.merges += 1;
         Ok(())
     }
