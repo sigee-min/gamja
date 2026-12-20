@@ -14,6 +14,7 @@ use crate::{
 };
 use contracts::rdb::{RdbCommandTag, RdbError, RdbErrorCode, RdbResult};
 use model::time::now_ms;
+use std::collections::HashSet;
 
 impl RdbEngine {
     pub(super) fn exec_table_ddl(
@@ -52,6 +53,7 @@ impl RdbEngine {
             return Ok(RdbCommandTag::CreateTable);
         }
 
+        validate_unique_columns(&columns)?;
         let pk_cols = resolve_primary_key(&name, &mut columns, &constraints)?;
         let mut meta = TableMeta {
             table_oid: 0,
@@ -254,6 +256,22 @@ impl RdbEngine {
             )
         }
     }
+}
+
+/// Ensure column names in a `CREATE TABLE` definition are unique under
+/// catalog lookup rules before binding constraints, allocating OIDs, or
+/// publishing metadata.
+fn validate_unique_columns(columns: &[ColumnDef]) -> RdbResult<()> {
+    let mut seen = HashSet::with_capacity(columns.len());
+    for col in columns {
+        if !seen.insert(col.name.to_ascii_lowercase()) {
+            return Err(RdbError::new(
+                RdbErrorCode::DuplicateColumn,
+                format!("column \"{}\" specified more than once", col.name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Bind the single authoritative primary key declaration for `CREATE TABLE`

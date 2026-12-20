@@ -1045,7 +1045,7 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         1
     );
 
-    // #3371: reject conflicting/duplicate PK declarations before publishing metadata.
+    // #3371, #3386: reject conflicting/duplicate PK and column declarations before publishing metadata.
     let db = e.catalog().require_database("default", "postgres").unwrap();
     let idx0 = e.catalog().list_indexes(db.db_id).unwrap().len();
     for (want, sql) in [
@@ -1061,10 +1061,14 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             "42P16",
             "CREATE TABLE pkt (a INT, b INT, PRIMARY KEY (a), PRIMARY KEY (b))",
         ),
+        ("42P16", "CREATE TABLE pkt (a INT PRIMARY KEY PRIMARY KEY)"),
         (
             "42701",
             "CREATE TABLE pkt (a INT, b INT, PRIMARY KEY (a, A))",
         ),
+        ("42701", "CREATE TABLE pkt (a INT, a TEXT)"),
+        ("42701", "CREATE TABLE pkt (a INT, A TEXT)"),
+        ("42701", r#"CREATE TABLE pkt ("a" INT, "A" TEXT)"#),
         (
             "42703",
             "CREATE TABLE pkt (a INT, b INT, PRIMARY KEY (missing))",

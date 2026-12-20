@@ -5,7 +5,7 @@ use crate::{
     catalog::{ColumnDef, TableConstraint},
     sql::{ast::Statement, token::Token},
 };
-use contracts::rdb::{RdbError, RdbResult};
+use contracts::rdb::{RdbError, RdbErrorCode, RdbResult};
 
 impl Parser<'_> {
     pub(super) fn parse_create_table(&mut self) -> RdbResult<Statement> {
@@ -71,6 +71,12 @@ impl Parser<'_> {
                 nullability = Some(next);
             } else if self.consume_kw("PRIMARY") {
                 self.expect_kw("KEY")?;
+                if is_primary_key {
+                    return Err(RdbError::new(
+                        RdbErrorCode::InvalidTableDefinition,
+                        format!("multiple primary keys for column \"{name}\" are not allowed"),
+                    ));
+                }
                 is_primary_key = true;
             } else if self.consume_kw("UNIQUE") {
                 is_unique = true;
