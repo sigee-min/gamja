@@ -430,16 +430,18 @@ impl Parser<'_> {
             return Ok(Expr::Aggregate(call));
         }
         if star || distinct {
-            return Err(if schema.is_some() {
-                RdbError::new(
-                    RdbErrorCode::UndefinedFunction,
-                    format!("function {name}() does not exist"),
-                )
-            } else if star {
-                RdbError::syntax(format!("{name}(*) is not supported"))
-            } else {
-                RdbError::syntax(format!("DISTINCT is not supported for {name}()"))
-            });
+            return Err(
+                if schema.is_some() || name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    RdbError::new(
+                        RdbErrorCode::UndefinedFunction,
+                        format!("function {name}() does not exist"),
+                    )
+                } else if star {
+                    RdbError::syntax(format!("{name}(*) is not supported"))
+                } else {
+                    RdbError::syntax(format!("DISTINCT is not supported for {name}()"))
+                },
+            );
         }
         if schema.is_none() && name.eq_ignore_ascii_case("row") {
             return Ok(Expr::Row(args));
