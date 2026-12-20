@@ -565,67 +565,15 @@ pub(super) fn like_match_values(
     )
 }
 
+#[path = "byte_like.rs"]
+mod byte_like;
+use byte_like::like_match_bytes;
+
 fn invalid_like_escape() -> RdbError {
     RdbError::new(
         RdbErrorCode::InvalidEscapeSequence,
         "LIKE pattern must not end with escape character",
     )
-}
-
-fn like_match_bytes(text: &[u8], pattern: &[u8]) -> RdbResult<bool> {
-    let mut segs = Vec::new();
-    let mut cur = Vec::new();
-    let mut it = pattern.iter().copied();
-    while let Some(b) = it.next() {
-        match b {
-            b'%' => segs.push(std::mem::take(&mut cur)),
-            b'\\' => cur.push(Some(it.next().ok_or_else(invalid_like_escape)?)),
-            b'_' => cur.push(None),
-            b => cur.push(Some(b)),
-        }
-    }
-    segs.push(cur);
-    let Some((first, rest_segs)) = segs.split_first() else {
-        return Ok(false);
-    };
-    let Some(rest) = strip_byte_seg(text, first, false) else {
-        return Ok(false);
-    };
-    let Some((last, mid_segs)) = rest_segs.split_last() else {
-        return Ok(rest.is_empty());
-    };
-    let Some(mut mid) = strip_byte_seg(rest, last, true) else {
-        return Ok(false);
-    };
-    Ok(mid_segs.iter().filter(|s| !s.is_empty()).all(|seg| {
-        (0..=mid.len().saturating_sub(seg.len())).any(|i| {
-            if let Some(next) = strip_byte_seg(&mid[i..], seg, false) {
-                mid = next;
-                true
-            } else {
-                false
-            }
-        })
-    }))
-}
-
-fn strip_byte_seg<'a>(mut t: &'a [u8], seg: &[Option<u8>], rev: bool) -> Option<&'a [u8]> {
-    if t.len() < seg.len() {
-        return None;
-    }
-    let mut sc = seg.iter().copied();
-    while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
-        let (&b, rest) = if rev {
-            t.split_last()?
-        } else {
-            t.split_first()?
-        };
-        if p.is_some_and(|p| p != b) {
-            return None;
-        }
-        t = rest;
-    }
-    Some(t)
 }
 
 /// SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and default `\` escaping.
