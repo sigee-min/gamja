@@ -495,7 +495,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         };
         let (p, b) = (&b"cs\0SELECT 1\0\0\0"[..], &b"cp\0cs\0\0\0\0\0\0\0"[..]);
         let (t, z) = round(&[(b'P', p), (b'B', b), (b'D', b"Pcp\0")]).await;
-        assert!(z == [b'I'] && t.iter().all(|x| x.0 != b'E'));
+        assert!(z == *b"I" && t.iter().all(|x| x.0 != b'E'));
         let (t, z) = round(&[(b'C', b"Xcs\0"), (b'E', b"cp\0\0\0\0\0")]).await;
         assert_eq!(t, [(b'E', Some("42601".into())), (b'Z', None)]);
         assert_eq!(z, [b'I']);
