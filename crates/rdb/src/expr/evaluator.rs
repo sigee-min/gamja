@@ -288,14 +288,14 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 Ok(RdbValue::Null)
             }
             "nullif" => {
-                if args.len() != 2 {
+                let [left, right] = args else {
                     return Err(RdbError::syntax("NULLIF requires 2 arguments"));
-                }
-                let (a, b) = (self.eval(&args[0])?, self.eval(&args[1])?);
+                };
+                let (a, b) = (self.eval_operand(left)?, self.eval_operand(right)?);
                 if !a.is_null() && !b.is_null() && compare_values(&a, &b) == Ordering::Equal {
                     Ok(RdbValue::Null)
                 } else {
-                    Ok(a)
+                    Ok(a.into_owned())
                 }
             }
             "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp"
