@@ -980,7 +980,7 @@ mod tests {
             (V::Float8(f64::INFINITY), &T::Int8, Err("22003")),
             (V::Float4(f32::NEG_INFINITY), &T::Int8, Err("22003")),
             (V::Null, &T::Int8, Ok(V::Null)),
-            (V::Int4(32768), &T::Int2, Err("22P02")),
+            (V::Int4(32768), &T::Int2, Err("22003")),
             (V::Numeric("1.75".into()), &T::Int4, Err("22P02")),
             (V::Text("1.75".into()), &T::Int4, Err("22P02")),
         ] {

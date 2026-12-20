@@ -710,6 +710,33 @@ mod query_and_agg {
             h.exec(&s, "SELECT ('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid)::uuid::text, NULL::uuid, CAST(NULL AS UUID)").await.rows[0].values,
             vec![t("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Null, Null]
         );
+        // Integer narrowing casts return 22003 on overflow while malformed text stays 22P02.
+        for (src, val, target, want) in [
+            ("bigint", "32768", "smallint", Err("22003")),
+            ("bigint", "-32769", "smallint", Err("22003")),
+            ("integer", "32768", "smallint", Err("22003")),
+            ("bigint", "2147483648", "integer", Err("22003")),
+            ("bigint", "-2147483649", "integer", Err("22003")),
+            ("bigint", "32767", "smallint", Ok(RdbValue::Int2(32767))),
+            ("bigint", "-32768", "smallint", Ok(RdbValue::Int2(-32768))),
+            ("bigint", "2147483647", "integer", Ok(I4(2147483647))),
+            ("bigint", "-2147483648", "integer", Ok(I4(-2147483648))),
+            ("bigint", "NULL", "smallint", Ok(Null)),
+            ("bigint", "NULL", "integer", Ok(Null)),
+            ("text", "'abc'", "smallint", Err("22P02")),
+            ("text", "'abc'", "integer", Err("22P02")),
+            ("text", "'32768'", "smallint", Err("22P02")),
+        ] {
+            for q in [
+                format!("SELECT CAST(CAST({val} AS {src}) AS {target})"),
+                format!("SELECT ({val}::{src})::{target}"),
+            ] {
+                match want {
+                    Ok(ref v) => assert_eq!(h.exec(&s, &q).await.rows[0].values[0], *v, "{q}"),
+                    Err(code) => assert_eq!(h.err(&s, &q).await.sqlstate(), code, "{q}"),
+                }
+            }
+        }
     }
 
     #[tokio::test]
