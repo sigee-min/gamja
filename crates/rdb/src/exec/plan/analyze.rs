@@ -10,7 +10,7 @@ use crate::{
         eval_expr,
     },
     sql::ast::{BinaryOp, Expr},
-    storage::keys::encode_order_key,
+    storage::keys::{encode_order_key_into, order_value_min_len},
 };
 use branch::keys as bkeys;
 use contracts::rdb::{RdbColumnType, RdbResult, RdbValue};
@@ -276,6 +276,17 @@ pub(super) fn collect_all_eq(
 
 pub(super) type KeyRangeBounds = (Vec<u8>, bool, Option<Vec<u8>>, bool);
 
+pub(super) fn prefix_order_key<'a>(
+    prefix: &[u8],
+    values: impl Iterator<Item = &'a RdbValue> + Clone,
+) -> Vec<u8> {
+    let min_len: usize = values.clone().map(order_value_min_len).sum();
+    let mut key = Vec::with_capacity(prefix.len() + min_len);
+    key.extend_from_slice(prefix);
+    encode_order_key_into(&mut key, values);
+    key
+}
+
 pub(super) fn build_key_range(
     base_prefix: &[u8],
     cols: &[usize],
@@ -285,7 +296,7 @@ pub(super) fn build_key_range(
     let mut range_col: Option<&ColBounds> = None;
     for c in cols {
         match bounds.get(c) {
-            Some(b) if b.eq.is_some() => eq_vals.extend(b.eq.clone()),
+            Some(b) if b.eq.is_some() => eq_vals.extend(b.eq.as_ref()),
             Some(b) if b.lower.is_some() || b.upper.is_some() => {
                 range_col = Some(b);
                 break;
@@ -297,20 +308,13 @@ pub(super) fn build_key_range(
         return None;
     }
 
-    let mut eq_prefix = Vec::with_capacity(base_prefix.len() + eq_vals.len() * 12);
-    eq_prefix.extend_from_slice(base_prefix);
-    eq_prefix.extend_from_slice(&encode_order_key(&eq_vals));
-
+    let eq_prefix = prefix_order_key(base_prefix, eq_vals.iter().copied());
     let Some(rb) = range_col else {
         let end = bkeys::prefix_end(&eq_prefix);
         return Some((eq_prefix, true, end, false));
     };
 
-    let encode_at = |v: &RdbValue| {
-        let mut k = eq_prefix.clone();
-        k.extend_from_slice(&encode_order_key(std::slice::from_ref(v)));
-        k
-    };
+    let encode_at = |v: &RdbValue| prefix_order_key(&eq_prefix, std::iter::once(v));
     let start_key = match &rb.lower {
         Some((lo, true)) => encode_at(lo),
         Some((lo, false)) => {
