@@ -5,9 +5,9 @@ use bytes::{BufMut, BytesMut};
 use contracts::{
     controller::PeerRole,
     rdb::{
-        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbErrorCode,
-        RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult, RdbRoleAuthInfo, RdbSessionContext,
-        RdbTxId, RdbValue, ScramVerifier,
+        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbDescribeResp,
+        RdbError, RdbErrorCode, RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult,
+        RdbRoleAuthInfo, RdbSessionContext, RdbTxId, RdbValue, ScramVerifier,
     },
 };
 use gamja_gateway::rdb::pgwire::codec::{PG_PROTOCOL_V3, PG_SSL_REQUEST};
@@ -88,6 +88,22 @@ impl StubRdbPort {
 }
 
 impl RdbPort for StubRdbPort {
+    fn describe_statement<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        _sql: &'a str,
+        param_oids: &'a [u32],
+    ) -> RdbFuture<'a, RdbDescribeResp> {
+        self.calls.lock().push(session.clone());
+        let param_oids = param_oids.to_vec();
+        Box::pin(async move {
+            Ok(RdbDescribeResp {
+                param_oids,
+                columns: Vec::new(),
+            })
+        })
+    }
+
     fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,

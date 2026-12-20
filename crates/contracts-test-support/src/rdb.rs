@@ -3,6 +3,15 @@ use contracts::rdb::*;
 pub struct NoopRdbPort;
 
 impl RdbPort for NoopRdbPort {
+    fn describe_statement<'a>(
+        &'a self,
+        _session: &'a RdbSessionContext,
+        _sql: &'a str,
+        _param_oids: &'a [u32],
+    ) -> RdbFuture<'a, RdbDescribeResp> {
+        Box::pin(async { Err(RdbError::internal("unexpected backend call")) })
+    }
+
     fn execute_statement_capped<'a>(
         &'a self,
         _session: &'a RdbSessionContext,

@@ -10,6 +10,7 @@ mod locking;
 mod page;
 mod relation;
 
+pub(crate) use cte::validate_cte_names;
 pub(crate) use locking::validate_locking_stmt;
 use locking::{NO_LOCK_KEY, RelationRowLocks, acquire_selected_row_locks};
 use page::eval_scalar_expr;

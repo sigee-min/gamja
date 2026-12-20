@@ -9,9 +9,9 @@ use contracts::{
         FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
     },
     rdb::{
-        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbFuture,
-        RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap, RdbRoleAuthInfo, RdbRow,
-        RdbSessionContext, RdbTxId, RdbValue,
+        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbDescribeResp,
+        RdbError, RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap,
+        RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
     },
     unified_view::{ProjectionId, ProjectionRef},
 };
@@ -299,6 +299,21 @@ impl RecordingRdb {
 }
 
 impl RdbPort for RecordingRdb {
+    fn describe_statement<'a>(
+        &'a self,
+        _: &'a RdbSessionContext,
+        _: &'a str,
+        param_oids: &'a [u32],
+    ) -> RdbFuture<'a, RdbDescribeResp> {
+        let param_oids = param_oids.to_vec();
+        Box::pin(async move {
+            Ok(RdbDescribeResp {
+                param_oids,
+                columns: Vec::new(),
+            })
+        })
+    }
+
     fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,

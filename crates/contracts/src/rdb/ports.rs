@@ -4,8 +4,8 @@
 use super::{
     error::RdbResult,
     types::{
-        RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbIsolationLevel, RdbQueryResult,
-        RdbResultCap, RdbRoleAuthInfo, RdbSessionContext, RdbTxId, RdbValue,
+        RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbDescribeResp, RdbIsolationLevel,
+        RdbQueryResult, RdbResultCap, RdbRoleAuthInfo, RdbSessionContext, RdbTxId, RdbValue,
     },
 };
 use std::{future::Future, pin::Pin};
@@ -15,6 +15,14 @@ pub type RdbFuture<'a, T> = Pin<Box<dyn Future<Output = RdbResult<T>> + Send + '
 
 /// Asynchronous RDB service port implemented by `crates/rdb::RdbEngine` and `transport::RdbPeerClient`.
 pub trait RdbPort: Send + Sync {
+    /// Parse, bind, and return statement parameter/column metadata without executing the query.
+    fn describe_statement<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+        param_oids: &'a [u32],
+    ) -> RdbFuture<'a, RdbDescribeResp>;
+
     /// Execute a SQL statement with an optional per-statement result cap (`SELECT`/`SHOW`/`EXPLAIN`).
     fn execute_statement_capped<'a>(
         &'a self,

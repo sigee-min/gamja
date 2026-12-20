@@ -126,7 +126,7 @@ impl RdbEngine {
     }
 }
 
-fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<()> {
+pub(crate) fn validate_cte_names(ctes: &[CteDef]) -> RdbResult<()> {
     let mut seen = BTreeSet::new();
     for cte in ctes {
         let name = cte.name.as_str();

@@ -6,8 +6,7 @@ use super::{
     extended::ExtendedState,
     preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
-        CopyDirection, apply_parsed_set, apply_startup_params, classify_copy, is_describable_query,
-        split_sql_statements,
+        CopyDirection, apply_parsed_set, apply_startup_params, classify_copy, split_sql_statements,
     },
     types::encode_pg_value,
 };
@@ -486,38 +485,38 @@ impl PgSession {
         match kind {
             b'S' => {
                 let stmt = self.extended.get_stmt(name)?;
-                let oids = stmt.param_oids.clone();
-                let sql = stmt.sql.clone();
-                self.out.parameter_description(&oids);
-                if oids.is_empty() && is_describable_query(&sql) {
-                    self.check_failed_tx_gate(&sql)?;
-                    let res = self.execute_and_update_session(&sql, &[]).await?;
-                    if res.columns.is_empty() {
-                        self.out.no_data();
-                    } else {
-                        self.out.row_description(&res.columns, &[]);
-                    }
-                    return Ok(());
+                let (sql, oids) = (stmt.sql.clone(), stmt.param_oids.clone());
+                self.check_failed_tx_gate(&sql)?;
+                let desc = self
+                    .ctx
+                    .backend
+                    .describe_statement(&self.session, &sql, &oids)
+                    .await?;
+                self.out.parameter_description(&desc.param_oids);
+                if desc.columns.is_empty() {
+                    self.out.no_data();
+                } else {
+                    self.out.row_description(&desc.columns, &[]);
                 }
-                self.out.no_data();
                 Ok(())
             }
             b'P' => {
-                let portal = self.extended.get_portal(name)?.clone();
-                if is_describable_query(&portal.sql) {
-                    self.check_failed_tx_gate(&portal.sql)?;
-                    let res = self
-                        .execute_and_update_session(&portal.sql, &portal.params)
-                        .await?;
-                    if res.columns.is_empty() {
-                        self.out.no_data();
-                    } else {
-                        self.out
-                            .row_description(&res.columns, &portal.result_formats);
-                    }
-                    self.extended.set_portal_buffered(name, res)?;
-                } else {
+                let portal = self.extended.get_portal(name)?;
+                let (sql, oids, result_formats) = (
+                    portal.sql.clone(),
+                    portal.param_oids.clone(),
+                    portal.result_formats.clone(),
+                );
+                self.check_failed_tx_gate(&sql)?;
+                let desc = self
+                    .ctx
+                    .backend
+                    .describe_statement(&self.session, &sql, &oids)
+                    .await?;
+                if desc.columns.is_empty() {
                     self.out.no_data();
+                } else {
+                    self.out.row_description(&desc.columns, &result_formats);
                 }
                 Ok(())
             }
@@ -534,16 +533,14 @@ impl PgSession {
         let mut portal = self.extended.take_portal(portal_name)?;
         self.check_failed_tx_gate(&portal.sql)?;
         let limit = (max_rows > 0).then_some(max_rows as usize);
-        let (res, already_described) = match portal.buffered.take() {
-            Some(r) => (r, true),
+        let res = match portal.buffered.take() {
+            Some(r) => r,
             None => {
                 if let Some(dir) = classify_copy(&portal.sql) {
                     return self.dispatch_copy(stream, &portal.sql, dir).await;
                 }
-                let r = self
-                    .execute_and_update_session(&portal.sql, &portal.params)
-                    .await?;
-                (r, false)
+                self.execute_and_update_session(&portal.sql, &portal.params)
+                    .await?
             }
         };
 
@@ -554,7 +551,7 @@ impl PgSession {
                 &portal.result_formats,
                 portal.cursor,
                 limit,
-                already_described,
+                true,
             )
             .await?;
         if suspended {

@@ -278,6 +278,14 @@ macro_rules! unimpl_rdb {
     };
 }
 impl RdbPort for CopySyntaxStub {
+    fn describe_statement<'a>(
+        &'a self,
+        s: &'a Rs,
+        q: &'a str,
+        oids: &'a [u32],
+    ) -> Rf<'a, contracts::rdb::RdbDescribeResp> {
+        self.0.describe_statement(s, q, oids)
+    }
     fn execute_statement_capped<'a>(
         &'a self,
         s: &'a Rs,

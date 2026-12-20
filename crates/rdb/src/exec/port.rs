@@ -3,7 +3,7 @@
 use super::*;
 use crate::sql::{Statement, parse_sql_in_schema};
 use contracts::rdb::{
-    RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbErrorCode, RdbFuture,
+    RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbDescribeResp, RdbErrorCode, RdbFuture,
     RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap, RdbRoleAuthInfo,
 };
 
@@ -43,6 +43,15 @@ fn prepare_copy<'a>(
 }
 
 impl RdbPort for RdbEngine {
+    fn describe_statement<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+        param_oids: &'a [u32],
+    ) -> RdbFuture<'a, RdbDescribeResp> {
+        Box::pin(async move { self.describe_statement_inner(session, sql, param_oids) })
+    }
+
     fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,

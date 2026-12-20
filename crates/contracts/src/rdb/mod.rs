@@ -41,13 +41,14 @@ pub use scram::{
 };
 pub use types::{
     MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, RdbBatchExecuteResp, RdbBeginTxResp,
-    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel,
-    RdbOutboxMessage, RdbQueryResult, RdbRequest, RdbResponse, RdbResultCap, RdbRoleAuthInfo,
-    RdbRow, RdbSessionContext, RdbTxId, RdbValue, parse_timestamp_text,
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbDescribeResp,
+    RdbIsolationLevel, RdbOutboxMessage, RdbQueryResult, RdbRequest, RdbResponse, RdbResultCap,
+    RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue, parse_timestamp_text,
 };
 pub use vector_text::parse_vector_text;
 
 pub const PATH_RDB_EXECUTE: &str = "/v1/rdb/execute";
+pub const PATH_RDB_DESCRIBE: &str = "/v1/rdb/describe";
 pub const PATH_RDB_BATCH: &str = "/v1/rdb/batch";
 pub const PATH_RDB_BEGIN: &str = "/v1/rdb/begin";
 pub const PATH_RDB_COMMIT: &str = "/v1/rdb/commit";
