@@ -635,6 +635,27 @@ async fn sparse_startup_param_map_and_session_conversion_accounting() {
             Some(AsOfPoint::Generation(want.unwrap_or(42)))
         );
     }
+    for (dir, opt, want) in [
+        (Some("tenant,public"), None, Ok("tenant")),
+        (None, Some("-c search_path=\"a, b\",public"), Ok("a, b")),
+        (Some("d"), Some("-c search_path=o"), Ok("o")),
+        (Some(""), None, Err(RdbErrorCode::FeatureNotSupported)),
+        (
+            None,
+            Some("-c search_path="),
+            Err(RdbErrorCode::FeatureNotSupported),
+        ),
+    ] {
+        let m = [("search_path", dir), ("options", opt)]
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k.into(), v.into())))
+            .collect();
+        let prev = sess_ctx.schema.clone();
+        let r = apply_startup_params(m, &mut sess_ctx).map_err(|e| e.code);
+        assert_eq!(r, want.map(|_| ()));
+        assert_eq!(sess_ctx.schema, want.unwrap_or(&prev));
+        assert!(!sess_ctx.params.contains_key("search_path"));
+    }
     assert_eq!(conv_budget.used(), expected_conv_bytes);
     drop(lease);
     assert_eq!(conv_budget.used(), 0);
@@ -764,7 +785,7 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
                     b.lookups.load(Ordering::SeqCst),
                     b.queries.load(Ordering::SeqCst),
                     out,
-                    b.calls.lock().first().and_then(|c| c.as_of),
+                    b.calls.lock().first().cloned(),
                 )
             }
         };
@@ -783,27 +804,57 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
             assert!(!out.contains(&b'Z'));
         }
     }
-    for (direct, opts, want) in [
-        (None, None, Some(None)),
-        (Some("0"), None, Some(Some(0))),
-        (None, Some("-c as_of=7"), Some(Some(7))),
-        (Some("42"), Some("-c as_of=9"), Some(Some(9))),
-        (Some("bad"), None, None),
-        (Some("-1"), None, None),
-        (Some(""), None, None),
-        (Some("18446744073709551616"), None, None),
-        (None, Some("-c as_of=bad"), None),
-        (None, Some("-c as_of="), None),
-        (None, Some("-c as_of=-1"), None),
-        (None, Some("-c as_of=18446744073709551616"), None),
-        (Some("42"), Some("-c as_of=-1"), None),
-        (Some("bad"), Some("-c as_of=7"), None),
+    let (a, s, bad_a, bad_s) = ("as_of", "search_path", Err("22P02"), Err("0A000"));
+    for (key, direct, opts, want) in [
+        (a, None, None, Ok("")),
+        (a, Some("0"), None, Ok("0")),
+        (a, None, Some("-c as_of=7"), Ok("7")),
+        (a, Some("42"), Some("-c as_of=9"), Ok("9")),
+        (a, Some("bad"), None, bad_a),
+        (a, Some("-1"), None, bad_a),
+        (a, Some(""), None, bad_a),
+        (a, Some("18446744073709551616"), None, bad_a),
+        (a, None, Some("-c as_of=bad"), bad_a),
+        (a, None, Some("-c as_of="), bad_a),
+        (a, None, Some("-c as_of=-1"), bad_a),
+        (a, None, Some("-c as_of=18446744073709551616"), bad_a),
+        (a, Some("42"), Some("-c as_of=-1"), bad_a),
+        (a, Some("bad"), Some("-c as_of=7"), bad_a),
+        (s, None, None, Ok("public")),
+        (s, Some("tenant,public"), None, Ok("tenant|public")),
+        (
+            s,
+            None,
+            Some("-c search_path=tenant,public"),
+            Ok("tenant|public"),
+        ),
+        (
+            s,
+            Some("d"),
+            Some("-c search_path=o,public"),
+            Ok("o|public"),
+        ),
+        (s, Some("\"a,b\", \"c\"\"d\""), None, Ok("a,b|c\"d")),
+        (
+            s,
+            None,
+            Some("-c search_path=\"a, b\",public"),
+            Ok("a, b|public"),
+        ),
+        (s, Some(""), None, bad_s),
+        (s, Some("\"\""), None, bad_s),
+        (s, Some(","), None, bad_s),
+        (s, None, Some("-c search_path="), bad_s),
+        (s, None, Some("-c search_path=\"\""), bad_s),
+        (s, Some(""), Some("-c search_path=tenant"), bad_s),
+        (s, Some("tenant"), Some("-c search_path="), bad_s),
+        (s, Some("\"unterminated"), None, Err("42601")),
     ] {
-        let extra: Vec<_> = [("as_of", direct), ("options", opts)]
+        let extra: Vec<_> = [(key, direct), ("options", opts)]
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))
             .collect();
-        let (_, queries, out, got) = run_case(false, false, false, &extra).await;
+        let (_, queries, out, call) = run_case(false, false, false, &extra).await;
         let (mut cur, mut sqlstate, mut ready) = (&out[..], None, false);
         while let Some((tag, body)) = try_read_backend_frame(&mut cur).await {
             if tag == b'E' {
@@ -811,11 +862,24 @@ async fn handshake_deadline_rejects_ready_at_expiry_before_auth_after_auth_and_a
             }
             ready |= tag == b'Z';
         }
-        let want_wire = want.map_or((0, None, false, Some("22P02")), |g| {
-            (1, g.map(AsOfPoint::Generation), true, None)
+        let got = call.map(|c| {
+            assert!(!c.params.contains_key("search_path"), "{extra:?}");
+            if key == "as_of" {
+                match c.as_of {
+                    Some(AsOfPoint::Generation(g)) => g.to_string(),
+                    _ => String::new(),
+                }
+            } else {
+                assert_eq!(c.schema, c.search_path[0], "{extra:?}");
+                c.search_path.join("|")
+            }
         });
+        let want_wire = want.map_or_else(
+            |code| (0, None, false, Some(code)),
+            |v| (1, Some(v), true, None),
+        );
         assert_eq!(
-            (queries, got, ready, sqlstate.as_deref()),
+            (queries, got.as_deref(), ready, sqlstate.as_deref()),
             want_wire,
             "{extra:?}"
         );
