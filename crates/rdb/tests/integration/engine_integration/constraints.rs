@@ -1910,22 +1910,17 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
         h.rows(&s, "SELECT id FROM vl ORDER BY v LIMIT 1").await,
         [[I4(1)]]
     );
-    let enc = |x: f32| rdb::storage::keys::encode_order_key(&[v(x)]);
     let pfx = [0x09, 0, 0, 0, 1];
-    assert_eq!(
-        enc(-0.0),
-        [&pfx[..], &0x7fff_ffff_ffff_ffffu64.to_be_bytes()].concat()
-    );
-    assert_eq!(
-        enc(0.0),
-        [&pfx[..], &0x8000_0000_0000_0000u64.to_be_bytes()].concat()
-    );
-    assert_eq!(
-        enc(1.5),
-        [&pfx[..], &contracts::table::ordered_f64(1.5).to_be_bytes()].concat()
-    );
-    assert_eq!(
-        enc(-1.5),
-        [&pfx[..], &contracts::table::ordered_f64(-1.5).to_be_bytes()].concat()
-    );
+    for (x, expected) in [
+        (-0.0, 0x7fff_ffff_ffff_ffffu64),
+        (0.0, 0x8000_0000_0000_0000u64),
+        (1.5, contracts::table::ordered_f64(1.5)),
+        (-1.5, contracts::table::ordered_f64(-1.5)),
+    ] {
+        assert_eq!(
+            rdb::storage::keys::encode_order_key(&[v(x)]),
+            [&pfx[..], &expected.to_be_bytes()].concat(),
+            "{x:?}"
+        );
+    }
 }
