@@ -227,7 +227,7 @@ impl RdbEngine {
         let mut pending: Vec<(Option<String>, Vec<String>)> = Vec::new();
         for (idx, col) in tbl.columns.iter().enumerate() {
             session.check_timeout()?;
-            if col.is_unique && !col.is_primary_key && !seen_col_sets.contains(&vec![idx]) {
+            if col.is_unique && !seen_col_sets.contains(&vec![idx]) {
                 seen_col_sets.push(vec![idx]);
                 pending.push((None, vec![col.name.clone()]));
             }
@@ -341,10 +341,7 @@ impl RdbEngine {
             }
         }
         for col in &tbl.columns {
-            if col.is_unique
-                && !col.is_primary_key
-                && is_last_backing(std::slice::from_ref(&col.name))
-            {
+            if col.is_unique && is_last_backing(std::slice::from_ref(&col.name)) {
                 return Err(RdbError::new(
                     RdbErrorCode::DependentObjectsStillExist,
                     format!(
