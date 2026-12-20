@@ -78,17 +78,15 @@ pub fn classify_copy(sql: &str) -> Option<CopyDirection> {
         tok = lexer.next_token().ok()??;
     }
     if matches!(tok, CopyToken::LParen) {
-        tok = lexer.next_token().ok()??;
-        if !matches!(tok, CopyToken::RParen) {
-            loop {
-                if !tok.is_ident() {
-                    return None;
-                }
-                match lexer.next_token().ok()?? {
-                    CopyToken::Comma => tok = lexer.next_token().ok()??,
-                    CopyToken::RParen => break,
-                    _ => return None,
-                }
+        loop {
+            tok = lexer.next_token().ok()??;
+            if !tok.is_ident() {
+                return None;
+            }
+            match lexer.next_token().ok()?? {
+                CopyToken::Comma => {}
+                CopyToken::RParen => break,
+                _ => return None,
             }
         }
         tok = lexer.next_token().ok()??;
