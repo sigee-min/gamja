@@ -177,8 +177,8 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
             }
         }
     }
-    if let OrderKeys::Eval { values, .. } = &mut order_keys {
-        values.reserve(groups.len().saturating_mul(stmt.order_by.len()));
+    if let OrderKeys::Eval { values, width, .. } = &mut order_keys {
+        values.reserve(groups.len().saturating_mul(*width));
     }
     for (mut group_key, group_rows) in groups {
         session.check_timeout()?;
