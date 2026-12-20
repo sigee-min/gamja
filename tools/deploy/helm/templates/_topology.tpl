@@ -420,12 +420,13 @@
           {{- if hasKey $seenPaths $mp -}}{{ fail (printf "%s.devicePath %q collides with another device on node %s" $mctx $mp $nodeId) }}{{- end -}}
           {{- $_ := set $seenClaims $mc $mctx -}}
           {{- $_ := set $seenPaths $mp $mctx -}}
-          {{- $poolMembers = append $poolMembers (dict "claimName" $mc "devicePath" $mp) -}}
+          {{- $poolMembers = append $poolMembers (dict "volumeName" (printf "member-%s-%d" $diskId $mi) "claimName" $mc "devicePath" $mp) -}}
         {{- end -}}
       {{- end -}}
       {{- $nodeDeviceCount = add $nodeDeviceCount 1 (len $poolMembers) -}}
       {{- $normDisk := dict
         "diskId" $diskId
+        "volumeName" (printf "disk-%s" $diskId)
         "primary" $isPrimary
         "kind" $kind
         "devicePath" $devicePath
@@ -763,14 +764,13 @@ spec:
         {{- $rawDevs := list }}
         {{- $fsMounts := list }}
         {{- range $d := $node.disks }}
-          {{- $volName := printf "disk-%s" $d.diskId }}
           {{- if eq $d.volumeMode "Block" }}
-            {{- $rawDevs = append $rawDevs (dict "name" $volName "devicePath" $d.devicePath) }}
+            {{- $rawDevs = append $rawDevs (dict "name" $d.volumeName "devicePath" $d.devicePath) }}
           {{- else }}
-            {{- $fsMounts = append $fsMounts (dict "name" $volName "mountPath" (dir $d.devicePath)) }}
+            {{- $fsMounts = append $fsMounts (dict "name" $d.volumeName "mountPath" (dir $d.devicePath)) }}
           {{- end }}
-          {{- range $mi, $m := $d.poolMembers }}
-            {{- $rawDevs = append $rawDevs (dict "name" (printf "disk-%s-m%d" $d.diskId $mi) "devicePath" $m.devicePath) }}
+          {{- range $m := $d.poolMembers }}
+            {{- $rawDevs = append $rawDevs (dict "name" $m.volumeName "devicePath" $m.devicePath) }}
           {{- end }}
         {{- end }}
         {{- if $rawDevs }}
@@ -837,11 +837,11 @@ spec:
     {{- include "gamja.k8sEnrollVolume" $root | nindent 4 }}
     {{- if $isExplicit }}
       {{- range $d := $node.disks }}
-    - name: {{ printf "disk-%s" $d.diskId | quote }}
+    - name: {{ $d.volumeName | quote }}
       persistentVolumeClaim:
         claimName: {{ $d.claimName | quote }}
-        {{- range $mi, $m := $d.poolMembers }}
-    - name: {{ printf "disk-%s-m%d" $d.diskId $mi | quote }}
+        {{- range $m := $d.poolMembers }}
+    - name: {{ $m.volumeName | quote }}
       persistentVolumeClaim:
         claimName: {{ $m.claimName | quote }}
         {{- end }}

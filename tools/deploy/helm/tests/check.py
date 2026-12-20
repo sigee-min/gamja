@@ -1642,6 +1642,38 @@ def check_storage_topology(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     docs12 = render({"storageTopology": topo12})
     assert len([d for d in all_of(docs12, "StatefulSet") if "-agent-n" in d["metadata"]["name"]]) == 12
 
+    # 6b. Pool member volume names stay disjoint from independent disk IDs (#3703).
+    def _blk(primary, path, source, **extra):
+        return {"primary": primary, "kind": "independent", "source": source, "volumeMode": "Block", "devicePath": path, "mediaClass": "nvme", **extra}
+
+    colliding_docs = None
+    for extra_id, rev in (("primary-m0", False), ("primary-m0", True), ("extra", False)):
+        nodes = {nid: {"scheduling": {"hostname": f"h-{nid}"}, "disks": {"primary": _blk(True, "/dev/gamja0", {"provision": {"capacity": "50Gi", "volumeMode": "Block", "accessMode": "ReadWriteOncePod"}})}} for nid in ("a", "b", "c")}
+        a_disks = {"primary": _blk(True, "/dev/gamja0", {"provision": {"capacity": "50Gi", "volumeMode": "Block", "accessMode": "ReadWriteOncePod"}}, poolMembers=[{"claimName": "member-a", "devicePath": "/dev/gamja2"}]), extra_id: _blk(False, "/dev/gamja1", {"existingClaim": "claim-a1"})}
+        nodes["a"]["disks"] = dict(reversed(list(a_disks.items()))) if rev else a_disks
+        docs_m = render({"storageTopology": {"schemaVersion": "v1alpha1", "nodeCount": 3, "expectedPoolId": "cd" * 16, "nodes": dict(reversed(list(nodes.items()))) if rev else nodes}})
+        if extra_id == "primary-m0":
+            if colliding_docs is None:
+                colliding_docs = docs_m
+            else:
+                assert _agent_docs(docs_m) == _agent_docs(colliding_docs), "reordered colliding topology changed output"
+        pvc_names = {d["metadata"]["name"] for d in all_of(docs_m, "PersistentVolumeClaim")}
+        assert pvc_names == {"test-gamja-a-primary", "test-gamja-b-primary", "test-gamja-c-primary"}, pvc_names
+        for nid in ("a", "b", "c"):
+            pod = one(docs_m, "StatefulSet", suffix=f"-agent-{nid}")["spec"]["template"]["spec"]
+            devs, vols = pod["containers"][0]["volumeDevices"], pod["volumes"]
+            dev_names, vol_names = [d["name"] for d in devs], [v["name"] for v in vols]
+            assert len(dev_names) == len(set(dev_names)), (extra_id, rev, nid, dev_names)
+            assert len(vol_names) == len(set(vol_names)), (extra_id, rev, nid, vol_names)
+            claims = {v["name"]: v["persistentVolumeClaim"]["claimName"] for v in vols if "persistentVolumeClaim" in v}
+            if nid == "a":
+                assert {d["devicePath"]: claims[d["name"]] for d in devs} == {"/dev/gamja0": "test-gamja-a-primary", "/dev/gamja2": "member-a", "/dev/gamja1": "claim-a1"}, (extra_id, claims)
+                cfg = tomllib.loads(one(docs_m, "ConfigMap", suffix="-agent-a-config")["data"]["agent.toml"])
+                assert cfg["expected_pool_id"] == "cd" * 16 and cfg["storage"]["microstore_disks"][0]["devices"] == ["/dev/gamja0", "/dev/gamja2"]
+                assert [d["disk_id"] for d in cfg["storage"]["microstore_disks"]] == ["primary", extra_id]
+            else:
+                assert not ({"member-a", "claim-a1"} & set(claims.values())), (nid, claims)
+
     # 7. Cold + media independence: nvme with cold must fail before #3686.
     def mutate(fn):
         copy = json.loads(json.dumps(topo4))
