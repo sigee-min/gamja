@@ -380,6 +380,9 @@ where
         "truncated Bind result format codes",
     )?;
     validate_format_codes(res_bytes, "Bind result format")?;
+    if pos != body.len() {
+        return Err(RdbError::syntax("trailing bytes in Bind message"));
+    }
 
     let heap_bytes = portal
         .len()

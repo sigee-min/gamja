@@ -342,16 +342,21 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
 
     // 3d. Bind preflight validates format counts, codes (0|1), and NULL (-1) before reservation.
     {
-        use gamja_gateway::rdb::pgwire::codec::{FrontendMessage::Bind, PgFrameReader as R};
+        use gamja_gateway::rdb::pgwire::codec::{
+            FrontendMessage::{Bind, Sync},
+            PgFrameReader as R,
+        };
         use gateway_kit::http::BodyByteBudget as B;
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let fr = |t: u8, b: &[u8]| [&[t], &((4 + b.len()) as i32).to_be_bytes()[..], b].concat();
-        let bad: [&[u8]; 4] = [
+        let bad: [&[u8]; 6] = [
             b"\0bs\0\0\x02\0\0\0\x01\0\x01\0\0\0\x011\0\0",
             b"\0bs\0\0\x01\0\x02\0\x01\0\0\0\x011\0\0",
             b"\0bs\0\0\0\0\x01\0\0\0\x011\0\x01\0\x02",
             b"\0bs\0\0\0\0\x01\xff\xff\xff\xfe\0\0",
+            b"\0bs\0\0\0\0\x02\xff\xff\xff\xff\0\0\0\0\0\x02\0\0\0\x01\0",
+            b"\0bs\0\0\0\0\0\0\0\x7f",
         ];
         let (ec, ek, ca) = (&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem);
         let mat = pki::tls::ClusterPeerMaterial::from_pem(ec, ek, ca).unwrap();
@@ -392,7 +397,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         }
         assert_eq!(
             (gr.as_slice(), gw.as_slice()),
-            (&["42601"; 4][..], &[None; 4][..])
+            (&["42601"; 6][..], &[None; 6][..])
         );
         let (b1, b2) = (1i32.to_be_bytes(), 2i32.to_be_bytes());
         let ok = b"\0bs\0\0\0\0\x02\xff\xff\xff\xff\0\0\0\0\0\x02\0\0\0\x01";
@@ -405,12 +410,16 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         let e = r.read_message(&mut &okf[..]).await.unwrap_err();
         assert_eq!((e.sqlstate(), drop(r), tb.in_use()), ("53200", (), 0));
         let mut r = R::new(65536, Duration::from_secs(1), bdg.clone());
-        let f = r.read_message(&mut &okf[..]).await.unwrap().unwrap();
+        let ok_sync = [okf.as_slice(), &fr(b'S', &[])].concat();
+        let mut cur = &ok_sync[..];
+        let f = r.read_message(&mut cur).await.unwrap().unwrap();
         assert!(
             f.leased_bytes() > 0
                 && matches!(&f.message, Bind { params, result_formats, .. } if *params == [None, Some(vec![])] && *result_formats == [0, 1])
         );
-        drop((f, r));
+        let s = r.read_message(&mut cur).await.unwrap().unwrap();
+        assert!(matches!(s.message, Sync));
+        drop((f, s, r));
         assert_eq!(bdg.in_use(), 0);
         let (n, em, o1, s1, s2): (Option<&[u8]>, _, _, _, _) = (
             None,
