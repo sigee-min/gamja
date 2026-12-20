@@ -184,6 +184,10 @@ impl<'a> ColumnIndex<'a> {
         Self::with_columns(Columns::Table(columns), MatchMode::AsciiInsensitive)
     }
 
+    pub(crate) fn for_table_exact(columns: &'a [ColumnDef]) -> Self {
+        Self::with_columns(Columns::Table(columns), MatchMode::Exact)
+    }
+
     fn with_columns(columns: Columns<'a>, mode: MatchMode) -> Self {
         let budget = if columns.len() >= Self::MIN_INDEX_COLS {
             Self::LINEAR_LOOKUPS

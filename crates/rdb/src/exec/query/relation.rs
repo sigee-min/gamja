@@ -15,6 +15,7 @@ use crate::{
         },
         table_eval_columns,
     },
+    expr::{ColumnIndex, undefined_column},
     sql::ast::{Expr, SelectItem, TableRef},
 };
 use contracts::{
@@ -159,6 +160,10 @@ impl RdbEngine {
             sctx.params,
             &self.config.region,
         )?;
+        if let Some(pred) = opts.inline_filter {
+            let mut lookup = ColumnIndex::new(&columns);
+            bind_expr_columns(pred, &mut lookup)?;
+        }
 
         let plan = plan_table_access(&PlanRequest {
             root_db_id,
@@ -248,6 +253,16 @@ impl RdbEngine {
             streamed_result,
         })
     }
+}
+
+fn bind_expr_columns(expr: &Expr, lookup: &mut ColumnIndex<'_>) -> RdbResult<()> {
+    if let Expr::Column { table, name } = expr {
+        return lookup
+            .resolve(table.as_deref(), name)
+            .map(|_| ())
+            .ok_or_else(|| undefined_column(table.as_deref(), name));
+    }
+    expr.try_for_each_child(|child| bind_expr_columns(child, lookup))
 }
 
 fn reject_relation_as_of(tref: &TableRef, kind: &str) -> RdbResult<()> {
