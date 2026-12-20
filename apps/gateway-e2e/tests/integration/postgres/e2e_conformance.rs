@@ -477,6 +477,61 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         }
     }
 
+    // 3e. Close accepts only S/P; invalid target returns 42601, skips until Sync, preserves state.
+    {
+        let mut round = async |frames: &[(u8, &[u8])]| {
+            for &(t, b) in frames {
+                prod.write_frame(t, b).await;
+            }
+            prod.write_frame(b'S', &[]).await;
+            let mut tags = Vec::new();
+            loop {
+                let (t, b) = prod.read_frame().await;
+                tags.push((t, (t == b'E').then(|| parse_error_fields(&b).0)));
+                if t == b'Z' {
+                    break (tags, b);
+                }
+            }
+        };
+        let (p, b) = (&b"cs\0SELECT 1\0\0\0"[..], &b"cp\0cs\0\0\0\0\0\0\0"[..]);
+        let (t, z) = round(&[(b'P', p), (b'B', b), (b'D', b"Pcp\0")]).await;
+        assert!(z == [b'I'] && t.iter().all(|x| x.0 != b'E'));
+        let (t, z) = round(&[(b'C', b"Xcs\0"), (b'E', b"cp\0\0\0\0\0")]).await;
+        assert_eq!(t, [(b'E', Some("42601".into())), (b'Z', None)]);
+        assert_eq!(z, [b'I']);
+        let (t, _) = round(&[(b'D', b"Scs\0"), (b'E', b"cp\0\0\0\0\0")]).await;
+        assert!(t.iter().any(|x| x.0 == b'D') && t.iter().all(|x| x.0 != b'E'));
+        let c1 = &[(b'C', &b"Sno\0"[..]), (b'C', b"Pno\0")][..];
+        let c2 = &[
+            (b'B', b),
+            (b'D', b"Pcp\0"),
+            (b'C', b"Pcp\0"),
+            (b'C', b"Scs\0"),
+        ];
+        let (ok, _) = round(&[c1, c2].concat()).await;
+        assert!(ok.iter().filter(|x| x.0 == b'3').count() == 4 && ok.iter().all(|x| x.0 != b'E'));
+        for d in [&b"Pcp\0"[..], b"Scs\0"] {
+            assert_eq!(round(&[(b'D', d)]).await.0[0].1.as_deref(), Some("42704"));
+        }
+        // Invalid Close preserves buffered portal bytes; valid Close P releases them.
+        use contracts::rdb::{RdbCommandTag::Select, RdbQueryResult, RdbRow, RdbValue::Null};
+        let mut st = gamja_gateway::rdb::pgwire::extended::ExtendedState::with_limits(2, 2, 32);
+        let row = RdbQueryResult {
+            rows: vec![RdbRow { values: vec![Null] }],
+            ..RdbQueryResult::empty(Select(1), None)
+        };
+        st.parse("s".into(), "SELECT 1".into(), vec![]).unwrap();
+        for n in ["p1", "p2"] {
+            st.bind(n.into(), "s", &[], &[], vec![]).unwrap();
+        }
+        st.set_portal_buffered("p1", row.clone()).unwrap();
+        assert_eq!(st.close(b'X', "p1").unwrap_err().sqlstate(), "42601");
+        let e = st.set_portal_buffered("p2", row.clone()).unwrap_err();
+        assert_eq!(e.sqlstate(), "53200");
+        st.close(b'P', "p1").unwrap();
+        st.set_portal_buffered("p2", row).unwrap();
+    }
+
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
     let sqs = stack.sqs_client();
     let q = sqs

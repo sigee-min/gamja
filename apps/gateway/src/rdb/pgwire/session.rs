@@ -258,10 +258,10 @@ impl PgSession {
                     self.record_extended_error(&err);
                 }
             }
-            FrontendMessage::Close { kind, name } => {
-                self.extended.close(kind, &name);
-                self.out.close_complete();
-            }
+            FrontendMessage::Close { kind, name } => match self.extended.close(kind, &name) {
+                Ok(()) => self.out.close_complete(),
+                Err(err) => self.record_extended_error(&err),
+            },
             FrontendMessage::Flush => {
                 self.out.flush_to(stream).await?;
             }

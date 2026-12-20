@@ -219,10 +219,11 @@ impl ExtendedState {
         Ok(())
     }
 
-    pub fn close(&mut self, kind: u8, name: &str) {
+    pub fn close(&mut self, kind: u8, name: &str) -> RdbResult<()> {
         match kind {
             b'S' => {
                 self.statements.remove(name);
+                Ok(())
             }
             b'P' => {
                 if let Some(old) = self.portals.remove(name) {
@@ -230,8 +231,9 @@ impl ExtendedState {
                         .portal_buffered_bytes
                         .saturating_sub(old.buffered_bytes);
                 }
+                Ok(())
             }
-            _ => {}
+            _ => Err(RdbError::syntax("invalid Close target type")),
         }
     }
 }
