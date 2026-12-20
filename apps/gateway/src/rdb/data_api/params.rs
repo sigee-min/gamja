@@ -64,8 +64,15 @@ pub fn bind_parameters(
             .map(|p| field_to_rdb(&p.value, p.type_hint.as_deref()))
             .collect());
     }
-    let by_name: HashMap<&str, &SqlParameter> =
-        params.iter().map(|p| (p.name.as_str(), p)).collect();
+    let mut by_name = HashMap::with_capacity(params.len());
+    for param in params {
+        if by_name.insert(param.name.as_str(), param).is_some() {
+            return Err(DataApiError::bad_request(format!(
+                "duplicate SQL parameter ':{}'",
+                param.name
+            )));
+        }
+    }
     let mut out = Vec::with_capacity(ordered_names.len());
     for name in ordered_names {
         let param = by_name
