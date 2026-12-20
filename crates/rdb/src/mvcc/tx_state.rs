@@ -92,6 +92,17 @@ pub(super) struct RollbackUndo {
     pub(super) row_lock_undos: Vec<(Vec<u8>, RowLockUndo)>,
 }
 
+/// Shared staged transaction state captured by both statement checkpoints and named savepoints.
+#[derive(Clone, Debug)]
+struct StagedCheckpoint {
+    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    allocated_toast_len: usize,
+    pending_len: usize,
+    staged_vector_ops_len: usize,
+    unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
+    staged_schema_versions: BTreeMap<(u32, u32), u64>,
+}
+
 /// Snapshot of a transaction's staged state for `SAVEPOINT <name>` / `ROLLBACK TO SAVEPOINT`.
 #[derive(Clone, Debug)]
 struct SavepointFrame {
@@ -99,14 +110,9 @@ struct SavepointFrame {
     read_only: bool,
     effective_settings: BTreeMap<String, Vec<String>>,
     pending_session_settings: BTreeMap<String, Vec<String>>,
-    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    allocated_toast_len: usize,
-    pending_len: usize,
     outbox: Vec<RdbOutboxMessage>,
-    staged_vector_ops_len: usize,
-    unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
     row_lock_changes_len: usize,
-    staged_schema_versions: BTreeMap<(u32, u32), u64>,
+    staged: StagedCheckpoint,
 }
 
 /// Internal statement-level atomicity checkpoint so a mid-statement constraint violation inside
@@ -114,13 +120,8 @@ struct SavepointFrame {
 /// outbox entries, staged `pgvector` mutations, or leaked unique-key reservations behind.
 #[derive(Clone, Debug)]
 pub struct StatementCheckpoint {
-    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    allocated_toast_len: usize,
-    pending_len: usize,
     outbox_len: usize,
-    staged_vector_ops_len: usize,
-    unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
-    staged_schema_versions: BTreeMap<(u32, u32), u64>,
+    staged: StagedCheckpoint,
 }
 
 /// Active interactive MVCC transaction state.
@@ -238,31 +239,33 @@ impl TxState {
             .push(StagedVectorOp::Delete { key, pk });
     }
 
-    /// Capture a statement-level rollback checkpoint before executing a DML statement.
-    pub fn checkpoint_statement(&self) -> StatementCheckpoint {
-        StatementCheckpoint {
+    fn capture_staged(&self) -> StagedCheckpoint {
+        StagedCheckpoint {
             writes: self.writes.clone(),
             allocated_toast_len: self.allocated_toast.len(),
             pending_len: self.pending.len(),
-            outbox_len: self.outbox.len(),
             staged_vector_ops_len: self.staged_vector_ops.len(),
             unique_reservations: self.unique_reservations.clone(),
             staged_schema_versions: self.staged_schema_versions.clone(),
         }
     }
 
-    /// Restore a statement-level checkpoint on mid-statement error, immediately releasing
-    /// any TOAST extents allocated by the failed statement, discarding its staged vector ops,
-    /// and returning reservation changes and detached preparations for cleanup.
-    pub(super) fn restore_statement(&mut self, cp: StatementCheckpoint) -> RollbackCleanup {
+    fn restore_staged(&mut self, cp: StagedCheckpoint) -> RollbackCleanup {
         self.allocated_toast
             .truncate_and_release(cp.allocated_toast_len);
         let detached = self.pending.split_off(cp.pending_len);
         self.writes = cp.writes;
-        self.outbox.truncate(cp.outbox_len);
         self.staged_vector_ops.truncate(cp.staged_vector_ops_len);
-        let (released_reservations, downgraded_reservations) =
-            diff_reservations(&self.unique_reservations, &cp.unique_reservations);
+        let (mut released_reservations, mut downgraded_reservations) = (Vec::new(), Vec::new());
+        for (k, &mode) in &self.unique_reservations {
+            match cp.unique_reservations.get(k) {
+                None => released_reservations.push(k.clone()),
+                Some(&ReservationMode::Shared) if mode == ReservationMode::Exclusive => {
+                    downgraded_reservations.push(k.clone());
+                }
+                _ => {}
+            }
+        }
         self.unique_reservations = cp.unique_reservations;
         self.staged_schema_versions = cp.staged_schema_versions;
         (
@@ -275,20 +278,32 @@ impl TxState {
         )
     }
 
+    /// Capture a statement-level rollback checkpoint before executing a DML statement.
+    pub fn checkpoint_statement(&self) -> StatementCheckpoint {
+        StatementCheckpoint {
+            outbox_len: self.outbox.len(),
+            staged: self.capture_staged(),
+        }
+    }
+
+    /// Restore a statement-level checkpoint on mid-statement error, immediately releasing
+    /// any TOAST extents allocated by the failed statement, discarding its staged vector ops,
+    /// and returning reservation changes and detached preparations for cleanup.
+    pub(super) fn restore_statement(&mut self, cp: StatementCheckpoint) -> RollbackCleanup {
+        let cleanup = self.restore_staged(cp.staged);
+        self.outbox.truncate(cp.outbox_len);
+        cleanup
+    }
+
     pub fn create_savepoint(&mut self, name: &str) {
         self.savepoints.push(SavepointFrame {
             name: name.to_owned(),
             read_only: self.read_only,
             effective_settings: self.effective_settings.clone(),
             pending_session_settings: self.pending_session_settings.clone(),
-            writes: self.writes.clone(),
-            allocated_toast_len: self.allocated_toast.len(),
-            pending_len: self.pending.len(),
             outbox: self.outbox.clone(),
-            staged_vector_ops_len: self.staged_vector_ops.len(),
-            unique_reservations: self.unique_reservations.clone(),
             row_lock_changes_len: self.row_lock_changes.len(),
-            staged_schema_versions: self.staged_schema_versions.clone(),
+            staged: self.capture_staged(),
         });
     }
 
@@ -313,48 +328,15 @@ impl TxState {
     pub(super) fn rollback_to_savepoint(&mut self, name: &str) -> RdbResult<RollbackCleanup> {
         let pos = self.savepoint_index(name)?;
         let frame = self.savepoints[pos].clone();
-        self.allocated_toast
-            .truncate_and_release(frame.allocated_toast_len);
-        let detached = self.pending.split_off(frame.pending_len);
+        let mut cleanup = self.restore_staged(frame.staged);
         self.read_only = frame.read_only;
         self.effective_settings = frame.effective_settings;
         self.pending_session_settings = frame.pending_session_settings;
-        self.writes = frame.writes;
         self.outbox = frame.outbox;
-        self.staged_vector_ops.truncate(frame.staged_vector_ops_len);
-        let (released_reservations, downgraded_reservations) =
-            diff_reservations(&self.unique_reservations, &frame.unique_reservations);
-        self.unique_reservations = frame.unique_reservations;
-        let row_lock_undos = self.row_lock_changes.split_off(frame.row_lock_changes_len);
-        self.staged_schema_versions = frame.staged_schema_versions;
+        cleanup.0.row_lock_undos = self.row_lock_changes.split_off(frame.row_lock_changes_len);
         self.savepoints.truncate(pos + 1);
-        Ok((
-            RollbackUndo {
-                released_reservations,
-                downgraded_reservations,
-                row_lock_undos,
-            },
-            detached,
-        ))
+        Ok(cleanup)
     }
-}
-
-fn diff_reservations(
-    current: &BTreeMap<UniqueReservationKey, ReservationMode>,
-    target: &BTreeMap<UniqueReservationKey, ReservationMode>,
-) -> (Vec<UniqueReservationKey>, Vec<UniqueReservationKey>) {
-    let mut removed = Vec::new();
-    let mut downgraded = Vec::new();
-    for (k, &mode) in current {
-        match target.get(k) {
-            None => removed.push(k.clone()),
-            Some(&ReservationMode::Shared) if mode == ReservationMode::Exclusive => {
-                downgraded.push(k.clone());
-            }
-            _ => {}
-        }
-    }
-    (removed, downgraded)
 }
 
 impl super::TxManager {
