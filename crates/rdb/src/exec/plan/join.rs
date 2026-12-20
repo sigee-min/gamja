@@ -160,7 +160,7 @@ pub(crate) fn plan_join_lookup(
     flatten_and(on_expr?, &mut conjuncts);
 
     let mut lhs_col_idx = ColumnIndex::new(lhs_columns);
-    let mut rhs_col_idx = ColumnIndex::for_table(&rhs_tbl.columns);
+    let mut rhs_col_idx = ColumnIndex::for_table_exact(&rhs_tbl.columns);
     let mut eq_map: BTreeMap<usize, usize> = BTreeMap::new();
     for expr in conjuncts {
         if let Some((l, r)) = resolve_join_eq_pair(&mut lhs_col_idx, lhs_col_types, expr, |q, n| {
@@ -186,6 +186,7 @@ pub(crate) fn plan_join_lookup(
     };
 
     build_plan(None, &rhs_tbl.primary_key_cols).or_else(|| {
+        let mut rhs_ix_col_idx = ColumnIndex::for_table(&rhs_tbl.columns);
         [true, false].into_iter().find_map(|unique| {
             rhs_indexes.iter().find_map(|ix| {
                 if ix.method != IndexMethod::BTree || ix.unique != unique {
@@ -194,7 +195,7 @@ pub(crate) fn plan_join_lookup(
                 let rcols: Vec<_> = ix
                     .columns
                     .iter()
-                    .map(|c| rhs_col_idx.resolve(None, c))
+                    .map(|c| rhs_ix_col_idx.resolve(None, c))
                     .collect::<Option<_>>()?;
                 build_plan(Some((ix.index_oid, ix.unique)), &rcols)
             })

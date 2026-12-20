@@ -449,7 +449,7 @@ fn length_and_octet_length_semantics() {
                 ("t", &r[..], "other.dup", Err("42703")),
                 ("t", &r[..], "excluded.missing", Err("42703")),
                 ("t", &r[..], "'100' LIKE excluded.dup", Ok(V::Bool(true))),
-                ("EXCLUDED", &r[..], "excluded.dup", Ok(V::Int8(0))),
+                ("EXCLUDED", &r[..], "excluded.dup", Ok(V::Int8(100))),
                 ("t", &[][..], "excluded.dup", Err("42703")),
             ] {
                 let e = crate::sql::parse_expr_str(sql).unwrap();
