@@ -170,7 +170,12 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
             Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => unreachable!(),
             Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?),
             Expr::IsNull { expr, negated } => {
-                Ok(RdbValue::Bool(self.eval(expr)?.is_null() != *negated))
+                let mut slot = None;
+                let is_null = self
+                    .eval_operand(expr, &mut slot)?
+                    .or(slot.as_ref())
+                    .is_none_or(RdbValue::is_null);
+                Ok(RdbValue::Bool(is_null != *negated))
             }
             Expr::Cast { expr, target } => {
                 let v = self.eval(expr)?;
@@ -238,16 +243,25 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 when_then,
                 else_expr,
             } => {
-                let op_val = operand.as_deref().map(|e| self.eval(e)).transpose()?;
+                let mut op_slot = None;
+                let op_val = operand
+                    .as_deref()
+                    .map(|e| self.eval_operand(e, &mut op_slot))
+                    .transpose()?
+                    .map(|ov| ov.or(op_slot.as_ref()).unwrap_or(&RdbValue::Null));
                 for (cond, result) in when_then {
-                    let matched = match &op_val {
+                    let mut when_slot = None;
+                    let cv = self
+                        .eval_operand(cond, &mut when_slot)?
+                        .or(when_slot.as_ref())
+                        .unwrap_or(&RdbValue::Null);
+                    let matched = match op_val {
                         Some(ov) => {
-                            let cv = self.eval(cond)?;
                             !ov.is_null()
                                 && !cv.is_null()
-                                && compare_values(ov, &cv) == Ordering::Equal
+                                && compare_values(ov, cv) == Ordering::Equal
                         }
-                        None => as_bool(&self.eval(cond)?)? == Some(true),
+                        None => as_bool(cv)? == Some(true),
                     };
                     if matched {
                         return self.eval(result);
