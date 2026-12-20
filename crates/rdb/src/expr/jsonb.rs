@@ -17,36 +17,33 @@ pub fn eval_jsonb_arrow(lhs: &RdbValue, rhs: &RdbValue, as_text: bool) -> RdbRes
             ));
         }
     };
-    let root = parse_json(raw)?;
-    let selected = match (&root, rhs) {
+    let selected = match (parse_json(raw)?, rhs) {
         (JsonVal::Object(pairs), RdbValue::Text(key)) => pairs
-            .iter()
+            .into_iter()
             .rev()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone()),
-        (JsonVal::Array(items), RdbValue::Int2(i)) => index_array(items, *i as i64),
-        (JsonVal::Array(items), RdbValue::Int4(i)) => index_array(items, *i as i64),
+            .map(|(_, v)| v),
+        (JsonVal::Array(items), RdbValue::Int2(i)) => index_array(items, i64::from(*i)),
+        (JsonVal::Array(items), RdbValue::Int4(i)) => index_array(items, i64::from(*i)),
         (JsonVal::Array(items), RdbValue::Int8(i)) => index_array(items, *i),
         _ => None,
     };
     let Some(val) = selected else {
         return Ok(RdbValue::Null);
     };
-    if as_text {
-        Ok(match val.to_text() {
-            Some(s) => RdbValue::Text(s),
-            None => RdbValue::Null,
-        })
-    } else {
-        Ok(RdbValue::Jsonb(val.to_json_string()))
-    }
+    Ok(match (as_text, val) {
+        (true, JsonVal::Str(s) | JsonVal::Number(s)) => RdbValue::Text(s),
+        (true, other) => other.to_text().map_or(RdbValue::Null, RdbValue::Text),
+        (false, JsonVal::Number(n)) => RdbValue::Jsonb(n),
+        (false, other) => RdbValue::Jsonb(other.to_json_string()),
+    })
 }
 
-fn index_array(items: &[JsonVal], idx: i64) -> Option<JsonVal> {
+fn index_array(mut items: Vec<JsonVal>, idx: i64) -> Option<JsonVal> {
     let resolved = if idx < 0 {
         items.len().checked_sub(idx.unsigned_abs() as usize)?
     } else {
         idx as usize
     };
-    items.get(resolved).cloned()
+    (resolved < items.len()).then(|| items.swap_remove(resolved))
 }
