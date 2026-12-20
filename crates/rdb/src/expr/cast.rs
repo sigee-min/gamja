@@ -556,41 +556,48 @@ pub(super) fn like_match_values(
                 _ => unreachable!(),
             }
         }
-        return Ok(like_match_bytes(&as_bytes(left)?, &as_bytes(right)?));
+        return like_match_bytes(&as_bytes(left)?, &as_bytes(right)?);
     }
-    Ok(like_match(
+    like_match(
         &left.to_pg_text_cow().unwrap_or_default(),
         &right.to_pg_text_cow().unwrap_or_default(),
         case_insensitive,
-    ))
+    )
 }
 
-fn like_match_bytes(text: &[u8], pattern: &[u8]) -> bool {
+fn invalid_like_escape() -> RdbError {
+    RdbError::new(
+        RdbErrorCode::InvalidEscapeSequence,
+        "LIKE pattern must not end with escape character",
+    )
+}
+
+fn like_match_bytes(text: &[u8], pattern: &[u8]) -> RdbResult<bool> {
     let mut segs = Vec::new();
     let mut cur = Vec::new();
     let mut it = pattern.iter().copied();
     while let Some(b) = it.next() {
         match b {
             b'%' => segs.push(std::mem::take(&mut cur)),
-            b'\\' => cur.push(Some(it.next().unwrap_or(b'\\'))),
+            b'\\' => cur.push(Some(it.next().ok_or_else(invalid_like_escape)?)),
             b'_' => cur.push(None),
             b => cur.push(Some(b)),
         }
     }
     segs.push(cur);
     let Some((first, rest_segs)) = segs.split_first() else {
-        return false;
+        return Ok(false);
     };
     let Some(rest) = strip_byte_seg(text, first, false) else {
-        return false;
+        return Ok(false);
     };
     let Some((last, mid_segs)) = rest_segs.split_last() else {
-        return rest.is_empty();
+        return Ok(rest.is_empty());
     };
     let Some(mut mid) = strip_byte_seg(rest, last, true) else {
-        return false;
+        return Ok(false);
     };
-    mid_segs.iter().filter(|s| !s.is_empty()).all(|seg| {
+    Ok(mid_segs.iter().filter(|s| !s.is_empty()).all(|seg| {
         (0..=mid.len().saturating_sub(seg.len())).any(|i| {
             if let Some(next) = strip_byte_seg(&mid[i..], seg, false) {
                 mid = next;
@@ -599,7 +606,7 @@ fn like_match_bytes(text: &[u8], pattern: &[u8]) -> bool {
                 false
             }
         })
-    })
+    }))
 }
 
 fn strip_byte_seg<'a>(mut t: &'a [u8], seg: &[Option<u8>], rev: bool) -> Option<&'a [u8]> {
@@ -622,24 +629,24 @@ fn strip_byte_seg<'a>(mut t: &'a [u8], seg: &[Option<u8>], rev: bool) -> Option<
 }
 
 /// SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and default `\` escaping.
-pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> RdbResult<bool> {
     let t_low = (case_insensitive && !text.is_ascii()).then(|| text.to_lowercase());
     let p_low = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
     let fold = case_insensitive && (t_low.is_none() || p_low.is_none());
-    let segs = parse_like_segs(p_low.as_deref().unwrap_or(pattern));
+    let segs = parse_like_segs(p_low.as_deref().unwrap_or(pattern))?;
     let Some((first, rest_segs)) = segs.split_first() else {
-        return false;
+        return Ok(false);
     };
     let Some(rest) = strip_like_seg(t_low.as_deref().unwrap_or(text), first, fold, false) else {
-        return false;
+        return Ok(false);
     };
     let Some((last, mid_segs)) = rest_segs.split_last() else {
-        return rest.is_empty();
+        return Ok(rest.is_empty());
     };
     let Some(mut mid) = strip_like_seg(rest, last, fold, true) else {
-        return false;
+        return Ok(false);
     };
-    mid_segs
+    Ok(mid_segs
         .iter()
         .filter(|s| !matches!(s, LikeSeg::Literal(l) if l.is_empty()))
         .all(|seg| {
@@ -663,10 +670,10 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
                 }
                 mid = chars.as_str();
             }
-        })
+        }))
 }
 
-fn parse_like_segs(pat: &str) -> Vec<LikeSeg<'_>> {
+fn parse_like_segs(pat: &str) -> RdbResult<Vec<LikeSeg<'_>>> {
     let mut segs = Vec::new();
     let mut chars = pat.char_indices();
     let mut start = 0;
@@ -689,7 +696,7 @@ fn parse_like_segs(pat: &str) -> Vec<LikeSeg<'_>> {
             continue;
         }
         let tok = match ch {
-            '\\' => Some(chars.next().map_or('\\', |(_, esc)| esc)),
+            '\\' => Some(chars.next().ok_or_else(invalid_like_escape)?.1),
             '_' => None,
             c => Some(c),
         };
@@ -718,7 +725,7 @@ fn parse_like_segs(pat: &str) -> Vec<LikeSeg<'_>> {
         }
     }
     segs.push(flush(start, pat.len(), &mut lit, &mut wild));
-    segs
+    Ok(segs)
 }
 
 fn strip_like_seg<'a>(t: &'a str, seg: &LikeSeg<'_>, fold: bool, rev: bool) -> Option<&'a str> {

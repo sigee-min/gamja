@@ -2660,8 +2660,15 @@ async fn like_and_ilike_treat_pattern_percent_as_wildcard_with_literal_percent_i
             "SELECT 'x0123456789abcdef0120y' LIKE '%0123456789abcdef0123%'",
             bf.clone(),
         ),
-        ("SELECT '\\x25'::bytea LIKE '\\x5c25'::bytea", bt),
+        ("SELECT '\\x25'::bytea LIKE '\\x5c25'::bytea", bt.clone()),
         ("SELECT '\\x61'::bytea LIKE '\\x5c25'::bytea", bf),
+        ("SELECT 'a\\' LIKE 'a\\\\'", bt.clone()),
+        ("SELECT 'A\\' ILIKE 'a\\\\'", bt.clone()),
+        ("SELECT '\\x615c'::bytea LIKE '\\x615c5c'::bytea", bt),
+        ("SELECT NULL LIKE '\\'", Null),
+        ("SELECT '\\' LIKE NULL", Null),
+        ("SELECT NULL ILIKE '\\'", Null),
+        ("SELECT NULL::bytea LIKE '\\x5c'::bytea", Null),
     ] {
         let got = h.exec(&s, sql).await.rows[0].values[0].clone();
         if got != expected {
@@ -2672,6 +2679,23 @@ async fn like_and_ilike_treat_pattern_percent_as_wildcard_with_literal_percent_i
         failures.is_empty(),
         "LIKE/ILIKE mismatches:\n{}",
         failures.join("\n")
+    );
+    for sql in [
+        "SELECT 'a\\' LIKE 'a\\'",
+        "SELECT 'a\\' LIKE '%\\'",
+        "SELECT 'A\\' ILIKE 'a\\'",
+        "SELECT 'A\\' ILIKE '%\\'",
+        "SELECT 'a\\' NOT LIKE 'a\\'",
+        "SELECT '\\x615c'::bytea LIKE '\\x615c'::bytea",
+        "SELECT '\\x615c'::bytea LIKE '\\x255c'::bytea",
+    ] {
+        let err = h.err(&s, sql).await;
+        assert_eq!(err.code, RdbErrorCode::InvalidEscapeSequence, "{sql}");
+        assert_eq!(err.sqlstate(), "22025", "{sql}");
+    }
+    assert_eq!(
+        RdbErrorCode::from_sqlstate("22025"),
+        Some(RdbErrorCode::InvalidEscapeSequence)
     );
     let err = h
         .err(&s, "SELECT '\\x00'::bytea ILIKE '\\x00'::bytea")
