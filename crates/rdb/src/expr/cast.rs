@@ -171,17 +171,23 @@ pub fn to_vector(val: &RdbValue) -> RdbResult<Vec<f32>> {
 }
 
 pub fn parse_uuid(raw: &str) -> RdbResult<[u8; 16]> {
-    let cleaned: String = raw.trim().chars().filter(|&c| c != '-').collect();
-    if cleaned.len() != 32 {
-        return Err(RdbError::invalid_text_rep(format!(
-            "invalid input syntax for type uuid: \"{raw}\""
-        )));
+    let err =
+        || RdbError::invalid_text_rep(format!("invalid input syntax for type uuid: \"{raw}\""));
+    let trimmed = raw.trim();
+    let body = match trimmed.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}').ok_or_else(err)?,
+        None => trimmed,
+    };
+    let (mut bytes, mut out) = (body.bytes(), [0u8; 16]);
+    for pos in 0..32usize {
+        let mut b = bytes.next().ok_or_else(err)?;
+        if b == b'-' && pos != 0 && pos.is_multiple_of(4) {
+            b = bytes.next().ok_or_else(err)?;
+        }
+        let d = model::hex::nibble(b).ok_or_else(err)?;
+        out[pos / 2] |= d << if pos.is_multiple_of(2) { 4 } else { 0 };
     }
-    let bytes = model::hex::decode_vec(&cleaned)
-        .map_err(|_| RdbError::invalid_text_rep(format!("invalid uuid: \"{raw}\"")))?;
-    let mut arr = [0u8; 16];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
+    bytes.next().map_or(Ok(out), |_| Err(err()))
 }
 
 pub fn to_timestamp_us(val: &RdbValue) -> RdbResult<i64> {

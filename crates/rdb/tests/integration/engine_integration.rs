@@ -672,6 +672,44 @@ mod query_and_agg {
             h.rows(&s, "SELECT id FROM pc ORDER BY id").await,
             vec![vec![I4(1)], vec![I4(3)]]
         );
+
+        // UUID casts validate paired braces and single hyphens between 4-hex-digit groups.
+        let want_u = RdbValue::Uuid([
+            0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38,
+            0x0a, 0x11,
+        ]);
+        for (v, ok) in [
+            ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", true),
+            ("a0eebc999c0b4ef8bb6d6bb9bd380a11", true),
+            ("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11", true),
+            ("  {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}  ", true),
+            ("{a0ee-bc99-9c0b4ef8-bb6d6bb9-bd380a11}", true),
+            ("-a0eebc999c0b4ef8bb6d6bb9bd380a11", false),
+            ("a0eebc999c0b4ef8bb6d6bb9bd380a11-", false),
+            ("a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11", false),
+            ("a0eebc-999c0b4ef8bb6d6bb9bd380a11", false),
+            ("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", false),
+            ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}", false),
+            ("{{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}}", false),
+            ("{ a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 }", false),
+            ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1g", false),
+            ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a1", false),
+        ] {
+            for q in [
+                format!("SELECT '{v}'::uuid"),
+                format!("SELECT CAST('{v}' AS UUID)"),
+            ] {
+                if ok {
+                    assert_eq!(h.exec(&s, &q).await.rows[0].values[0], want_u, "{q}");
+                } else {
+                    assert_eq!(h.err(&s, &q).await.sqlstate(), "22P02", "{q}");
+                }
+            }
+        }
+        assert_eq!(
+            h.exec(&s, "SELECT ('{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid)::uuid::text, NULL::uuid, CAST(NULL AS UUID)").await.rows[0].values,
+            vec![t("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"), Null, Null]
+        );
     }
 
     #[tokio::test]
