@@ -21,7 +21,7 @@ use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
     expr::{
         EvalContext, EvalRow, as_bool,
-        cast::{compare_values, to_i64},
+        cast::{compare_values, sql_key_eq, to_i64},
         eval_expr,
     },
     mvcc::RowLockMode,
@@ -510,7 +510,13 @@ impl RdbEngine {
                         break;
                     }
                     let hash = index.hash(proj_rows[read].iter());
-                    if let Err(slot) = index.probe(hash, |i| proj_rows[i] == proj_rows[read]) {
+                    if let Err(slot) = index.probe(hash, |i| {
+                        proj_rows[i].len() == proj_rows[read].len()
+                            && proj_rows[i]
+                                .iter()
+                                .zip(&proj_rows[read])
+                                .all(|(a, b)| sql_key_eq(a, b))
+                    }) {
                         index.insert(slot, hash, write);
                         if write != read {
                             proj_rows.swap(write, read);

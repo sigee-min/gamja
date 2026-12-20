@@ -8,7 +8,7 @@ use crate::{
     },
     expr::{
         BoundExprFn, EvalContext, EvalRow, as_bool,
-        cast::{compare_values, to_f64, to_i64},
+        cast::{compare_values, hash_sql_key, sql_key_eq, to_f64, to_i64},
         eval_expr, eval_expr_joined, eval_expr_with_agg, resolve_column_index,
     },
     sql::ast::{AggCall, AggFunc, Expr, OrderByItem, SelectItem, SelectStmt},
@@ -16,7 +16,7 @@ use crate::{
 use contracts::rdb::{RdbColumnMeta, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, hash_map::Entry, hash_map::RandomState};
+use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Collision-safe open-addressed index mapping key hashes to stable row/group positions.
@@ -39,7 +39,7 @@ impl KeyIndex {
         let mut h = self.hasher.build_hasher();
         vals.len().hash(&mut h);
         for v in vals {
-            v.hash(&mut h);
+            hash_sql_key(v, &mut h);
         }
         h.finish()
     }
@@ -247,7 +247,13 @@ pub(super) fn eval_grouped_select(
                 });
             }
             let hash = index.hash(key.iter().map(Cow::as_ref));
-            match index.probe(hash, |i| groups[i].0.iter().eq(key.iter().map(Cow::as_ref))) {
+            match index.probe(hash, |i| {
+                groups[i]
+                    .0
+                    .iter()
+                    .zip(key.iter())
+                    .all(|(a, b)| sql_key_eq(a, b.as_ref()))
+            }) {
                 Ok(idx) => groups[idx].1.push(row),
                 Err(slot) => {
                     index.insert(slot, hash, groups.len());
@@ -338,8 +344,9 @@ fn eval_agg_expr(
         };
         let (mut cnt, mut sum_f, mut sum_i, mut all_int) = (0u64, 0.0f64, 0i128, true);
         let mut best: Option<RdbValue> = None;
-        let mut seen =
-            (distinct && !matches!(func, AggFunc::Min | AggFunc::Max)).then(HashMap::new);
+        let mut seen: Option<(KeyIndex, Vec<RdbValue>)> = (distinct
+            && !matches!(func, AggFunc::Min | AggFunc::Max))
+        .then(|| (KeyIndex::new(), Vec::new()));
         let mut acc = |v: &RdbValue| -> RdbResult<()> {
             cnt += 1;
             if matches!(func, AggFunc::Sum | AggFunc::Avg) {
@@ -380,12 +387,14 @@ fn eval_agg_expr(
                 {
                     best = Some(v);
                 }
-            } else if let Some(set) = seen.as_mut() {
-                let Entry::Vacant(entry) = set.entry(v) else {
+            } else if let Some((index, values)) = seen.as_mut() {
+                let hash = index.hash(std::iter::once(&v));
+                let Err(slot) = index.probe(hash, |i| sql_key_eq(&values[i], &v)) else {
                     continue;
                 };
-                acc(entry.key())?;
-                entry.insert(());
+                acc(&v)?;
+                index.insert(slot, hash, values.len());
+                values.push(v);
             } else {
                 acc(&v)?;
             }

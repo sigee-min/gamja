@@ -781,5 +781,37 @@ mod tests {
             let expr = crate::sql::parse_expr_str(sql).unwrap();
             assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
         }
+        // Hash/equality contract and collision controls for SQL grouping/DISTINCT keys.
+        use std::hash::{BuildHasher, Hasher};
+        let (rs, n) = (std::collections::hash_map::RandomState::new(), |s: &str| {
+            N(s.into())
+        });
+        let kh = |v: &RdbValue| {
+            let mut h = rs.build_hasher();
+            cast::hash_sql_key(v, &mut h);
+            h.finish()
+        };
+        for (a, b, eq) in [
+            (n("1.0"), n("1.00"), true),
+            (n("1.20e+3"), n("1200"), true),
+            (n("-0"), n("0.00"), true),
+            (n("1e999"), n("10e998"), true),
+            (n("102.0"), n("102"), true),
+            (
+                RdbValue::Array(vec![n("1.0")]),
+                RdbValue::Array(vec![n("1.00")]),
+                true,
+            ),
+            (n("9007199254740992"), n("9007199254740993"), false),
+            (n("102"), n("1002"), false),
+            (n("NaN"), n("nan"), false),
+            (n("1.0"), RdbValue::Text("1.0".into()), false),
+            (RdbValue::Float8(-0.0), RdbValue::Float8(0.0), false),
+        ] {
+            assert_eq!(cast::sql_key_eq(&a, &b), eq, "{a:?} vs {b:?}");
+            if eq {
+                assert_eq!(kh(&a), kh(&b), "hash {a:?} vs {b:?}");
+            }
+        }
     }
 }
