@@ -108,7 +108,7 @@ pub(super) fn plan_rename_column_dependents(
             )));
         }
         for cname in &updated.columns {
-            if tbl.column_index(cname).is_none() {
+            if tbl.column_index_exact(cname).is_none() {
                 return Err(RdbError::feature_not_supported(format!(
                     "cannot rename column \"{old}\" because index \"{}\" references missing column \"{cname}\"",
                     ix.name
@@ -173,7 +173,7 @@ fn rewrite_inbound_fk_targets(
 fn rewrite_col_names(cols: &mut [String], old: &str, new: &str) -> bool {
     let mut changed = false;
     for col in cols {
-        if col.eq_ignore_ascii_case(old) {
+        if col == old {
             *col = new.to_owned();
             changed = true;
         }
@@ -186,7 +186,7 @@ fn expr_references_column(expr: &Expr, table_name: &str, col_name: &str) -> bool
     match expr {
         Expr::Literal(_) | Expr::Param(_) => false,
         Expr::Column { table, name } => {
-            name.eq_ignore_ascii_case(col_name)
+            name == col_name
                 && table
                     .as_deref()
                     .is_none_or(|t| t.eq_ignore_ascii_case(table_name))

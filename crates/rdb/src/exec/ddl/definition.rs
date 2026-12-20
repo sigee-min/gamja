@@ -164,7 +164,7 @@ impl RdbEngine {
                 name: col_name,
                 if_exists,
             } => {
-                if tbl.column_index(&col_name).is_some() {
+                if tbl.column_index_exact(&col_name).is_some() {
                     return Err(RdbError::feature_not_supported(
                         "ALTER TABLE DROP COLUMN is not supported",
                     ));
@@ -178,7 +178,7 @@ impl RdbEngine {
                 };
             }
             AlterTableAction::RenameColumn { old, new } => {
-                let pos = tbl.column_index(&old).ok_or_else(|| {
+                let pos = tbl.column_index_exact(&old).ok_or_else(|| {
                     RdbError::undefined_column(format!("column \"{old}\" does not exist"))
                 })?;
                 if tbl.column_index(&new).is_some() {

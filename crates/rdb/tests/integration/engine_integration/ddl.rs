@@ -1240,6 +1240,87 @@ async fn rename_column_preserves_indexes_constraints_and_rejects_check_refs() {
         "23514",
     )
     .await;
+
+    // 6. Exact column identity for ALTER DROP/RENAME sources and both FK sides (#3726).
+    let db_id = h.db_id(&s);
+    let setup = [
+        r#"CREATE TABLE case_p ("ID" INT, tag INT, PRIMARY KEY ("ID", TAG), UNIQUE (tag, "ID"))"#,
+        r#"CREATE INDEX idx_case_p_id ON case_p ("ID")"#,
+        r#"CREATE TABLE case_c (cid INT PRIMARY KEY, p_id INT, p_tag INT, FOREIGN KEY (p_id, P_TAG) REFERENCES case_p)"#,
+        "INSERT INTO case_p VALUES (1, 10)",
+        "INSERT INTO case_c VALUES (100, 1, 10)",
+    ];
+    h.exec_all(&s, &setup).await;
+    let (cp0, cc0) = (
+        h.table(db_id, "public", "case_p"),
+        h.table(db_id, "public", "case_c"),
+    );
+    let ix = |h: &RdbHarness| {
+        h.engine
+            .catalog()
+            .list_indexes_for_table(db_id, cp0.table_oid)
+            .unwrap()
+    };
+    let cp_ix0 = ix(&h);
+    let cp_rows0 = h.rows(&s, r#"SELECT "ID", tag FROM case_p"#).await;
+    let cc_rows0 = h.rows(&s, "SELECT cid, p_id, p_tag FROM case_c").await;
+    for sql in [
+        "ALTER TABLE case_p RENAME COLUMN id TO x",
+        r#"ALTER TABLE case_p RENAME COLUMN "TAG" TO x"#,
+        "ALTER TABLE case_p DROP COLUMN id",
+        r#"ALTER TABLE case_p DROP COLUMN "TAG""#,
+        r#"CREATE TABLE bad_fk (x INT, FOREIGN KEY (x) REFERENCES case_p (id))"#,
+        r#"CREATE TABLE bad_fk (x INT, FOREIGN KEY (x) REFERENCES case_p ("TAG"))"#,
+        r#"CREATE TABLE bad_fk (a INT, b INT, FOREIGN KEY (a, b) REFERENCES case_p (id, tag))"#,
+        r#"CREATE TABLE bad_fk (a INT, b INT, FOREIGN KEY (a, b) REFERENCES case_p ("ID", "TAG"))"#,
+        r#"CREATE TABLE bad_fk ("X" INT, FOREIGN KEY (x) REFERENCES case_p ("ID"))"#,
+        r#"CREATE TABLE bad_fk (x INT, FOREIGN KEY ("X") REFERENCES case_p (tag))"#,
+        r#"CREATE TABLE bad_fk (a INT, "B" INT, FOREIGN KEY (a, b) REFERENCES case_p ("ID", tag))"#,
+        r#"CREATE TABLE bad_fk ("A" INT, b INT, FOREIGN KEY (a, b) REFERENCES case_p ("ID", tag))"#,
+        r#"ALTER TABLE case_c ADD CONSTRAINT fk_bad FOREIGN KEY (p_id, "P_TAG") REFERENCES case_p ("ID", tag)"#,
+        r#"ALTER TABLE case_c ADD CONSTRAINT fk_bad FOREIGN KEY (p_id, p_tag) REFERENCES case_p (id, tag)"#,
+        "ALTER TABLE case_c ADD COLUMN bad_ref INT REFERENCES case_p (id)",
+    ] {
+        assert_eq!(h.err(&s, sql).await.sqlstate(), "42703", "{sql}");
+    }
+    for (want, sql) in [
+        ("0A000", r#"ALTER TABLE case_p DROP COLUMN "ID""#),
+        ("0A000", "ALTER TABLE case_p DROP COLUMN TAG"),
+        ("42710", r#"ALTER TABLE case_p RENAME COLUMN "ID" TO id"#),
+        ("42710", r#"ALTER TABLE case_p RENAME COLUMN "ID" TO TAG"#),
+        ("23503", "INSERT INTO case_c VALUES (101, 10, 1)"),
+    ] {
+        assert_eq!(h.err(&s, sql).await.sqlstate(), want, "{sql}");
+    }
+    let noops = [
+        "ALTER TABLE case_p DROP COLUMN IF EXISTS id",
+        r#"ALTER TABLE case_p DROP COLUMN IF EXISTS "TAG""#,
+    ];
+    h.exec_all(&s, &noops).await;
+    assert_eq!(h.table(db_id, "public", "case_p"), cp0);
+    assert_eq!(h.table(db_id, "public", "case_c"), cc0);
+    assert_eq!(ix(&h), cp_ix0);
+    assert_eq!(
+        h.rows(&s, r#"SELECT "ID", tag FROM case_p"#).await,
+        cp_rows0
+    );
+    assert_eq!(
+        h.rows(&s, "SELECT cid, p_id, p_tag FROM case_c").await,
+        cc_rows0
+    );
+    let rens = [
+        r#"ALTER TABLE case_p RENAME COLUMN "ID" TO "NewID""#,
+        "ALTER TABLE case_p RENAME COLUMN TAG TO label",
+    ];
+    h.exec_all(&s, &rens).await;
+    let h = h.reopen();
+    let ix_cols: Vec<_> = ix(&h).into_iter().map(|i| i.columns).collect();
+    assert_eq!(ix_cols, [vec!["label", "NewID"], vec!["NewID"]]);
+    let bad_ins = h.err(&s, "INSERT INTO case_c VALUES (102, 1, 99)").await;
+    assert_eq!(bad_ins.sqlstate(), "23503");
+    h.exec(&s, "INSERT INTO case_c VALUES (102, 1, 10)").await;
+    let bad_del = h.err(&s, r#"DELETE FROM case_p WHERE "NewID" = 1"#).await;
+    assert_eq!(bad_del.sqlstate(), "23503");
 }
 
 #[tokio::test]
