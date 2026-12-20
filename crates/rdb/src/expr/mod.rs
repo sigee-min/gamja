@@ -619,6 +619,7 @@ mod tests {
             ("-$2", "42804"),
             ("-(CAST('-9223372036854775808' AS int8))", "22P02"),
             ("abs(CAST('-9223372036854775808' AS int8))", "22P02"),
+            ("+CAST('NaN' AS numeric)", "22P02"),
         ] {
             let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
             assert_eq!(
@@ -730,22 +731,52 @@ mod tests {
             ("'\\x007fff' LIKE $1", Some(true)),
             ("'AbC' NOT ILIKE 'abc'", Some(false)),
             ("NULL NOT LIKE '%'", None),
+            (
+                "'9007199254740992'::numeric = '9007199254740993'::numeric",
+                Some(false),
+            ),
+            (
+                "'9007199254740992'::numeric < '9007199254740993'::numeric",
+                Some(true),
+            ),
+            (
+                "9007199254740992 = '9007199254740993'::numeric",
+                Some(false),
+            ),
+            ("'9007199254740993'::numeric > 9007199254740992", Some(true)),
+            ("9007199254740993 = '9007199254740993'::numeric", Some(true)),
+            ("'1.0'::numeric = '1.00'::numeric", Some(true)),
+            ("'1.20e+3'::numeric = '1200'::numeric", Some(true)),
+            ("'-0.00'::numeric = 0", Some(true)),
+            ("'1e-999'::numeric > 0", Some(true)),
+            ("'1e999'::numeric < '1e1000'::numeric", Some(true)),
+            ("CAST(NULL AS numeric) = '1.0'::numeric", None),
+            ("9007199254740992::float8 = 9007199254740993", Some(true)),
         ] {
             let expr = crate::sql::parse_expr_str(sql).unwrap();
             let got = eval_expr(&expr, &row, &mut ctx).unwrap();
             assert_eq!(got, want.map_or(RdbValue::Null, RdbValue::Bool), "{sql}");
         }
+        use RdbValue::Numeric as N;
         for (sql, want) in [
             ("+CAST(7 AS int4)", RdbValue::Int4(7)),
             ("+1.5", RdbValue::Float8(1.5)),
-            (
-                "+CAST('12.50' AS numeric)",
-                RdbValue::Numeric("12.50".into()),
-            ),
+            ("+CAST('12.50' AS numeric)", N("12.50".into())),
             ("+CAST('-0.0' AS float8)", RdbValue::Float8(-0.0)),
             ("+NULL", RdbValue::Null),
             ("-CAST('-0.0' AS float8)", RdbValue::Float8(0.0)),
             ("abs(CAST('-0.0' AS float8))", RdbValue::Float8(0.0)),
+            ("+'-12.50'::numeric", N("-12.50".into())),
+            ("-'12.50'::numeric", N("-12.50".into())),
+            ("-'-12.50'::numeric", N("12.50".into())),
+            ("abs('-12.50'::numeric)", N("12.50".into())),
+            ("abs('12.50'::numeric)", N("12.50".into())),
+            ("-'-0.00'::numeric", N("0.00".into())),
+            ("abs('-0.00'::numeric)", N("0.00".into())),
+            ("-'1.20e+3'::numeric", N("-1.20e+3".into())),
+            ("abs('-1.20e-3'::numeric)", N("1.20e-3".into())),
+            ("-NULL::numeric", RdbValue::Null),
+            ("abs(NULL::numeric)", RdbValue::Null),
         ] {
             let expr = crate::sql::parse_expr_str(sql).unwrap();
             assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");

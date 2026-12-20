@@ -1,6 +1,6 @@
 //! Pure SQL boolean-logic, comparison, arithmetic, unary, and vector distance operations.
 
-use super::cast::{compare_values, to_f64, to_i64, to_vector};
+use super::cast::{ExactDecimal, compare_values, invalid_numeric, to_f64, to_i64, to_vector};
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue};
 use std::cmp::Ordering;
@@ -122,7 +122,20 @@ pub(super) fn eval_numeric_unary(v: RdbValue, op: NumericUnaryOp) -> RdbResult<R
             NumericUnaryOp::Neg => -f,
             NumericUnaryOp::Abs => f.abs(),
         })),
-        RdbValue::Numeric(_) if matches!(op, NumericUnaryOp::Pos) => Ok(v),
+        RdbValue::Numeric(s) => {
+            let dec = ExactDecimal::parse(&s).ok_or_else(|| invalid_numeric(&s))?;
+            let out_neg = !dec.is_zero()
+                && match op {
+                    NumericUnaryOp::Pos => dec.negative,
+                    NumericUnaryOp::Neg => !dec.negative,
+                    NumericUnaryOp::Abs => false,
+                };
+            Ok(RdbValue::Numeric(if out_neg {
+                format!("-{}", dec.magnitude)
+            } else {
+                dec.magnitude.to_owned()
+            }))
+        }
         _ => Err(RdbError::datatype_mismatch(match op {
             NumericUnaryOp::Abs => "abs requires numeric argument",
             NumericUnaryOp::Pos | NumericUnaryOp::Neg => "cannot negate non-numeric value",

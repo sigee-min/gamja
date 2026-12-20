@@ -50,11 +50,7 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
             RdbValue::Float8(v) => Ok(RdbValue::Numeric(v.to_string())),
             RdbValue::Text(s) => {
                 let t = s.trim();
-                t.parse::<f64>().map_err(|_| {
-                    RdbError::invalid_text_rep(format!(
-                        "invalid input syntax for type numeric: \"{s}\""
-                    ))
-                })?;
+                t.parse::<f64>().map_err(|_| invalid_numeric(s))?;
                 Ok(RdbValue::Numeric(t.to_owned()))
             }
             _ => Err(RdbError::datatype_mismatch("cannot cast value to numeric")),
@@ -173,6 +169,195 @@ pub fn to_timestamp_us(val: &RdbValue) -> RdbResult<i64> {
     }
 }
 
+pub(super) fn invalid_numeric(raw: &str) -> RdbError {
+    RdbError::invalid_text_rep(format!("invalid input syntax for type numeric: \"{raw}\""))
+}
+
+/// Borrowed exact finite base-10 decimal (`sign * 0.<digits> * 10^exponent`).
+/// Preserves the trimmed unsigned `magnitude` slice for scale-preserving unary operations
+/// without imposing `CanonicalNumber`'s 128-byte / 100k-exponent limits.
+#[derive(Clone, Copy)]
+pub(super) struct ExactDecimal<'a> {
+    pub(super) negative: bool,
+    pub(super) magnitude: &'a str,
+    exponent: i128,
+    int_sig: &'a [u8],
+    frac_sig: &'a [u8],
+}
+
+impl<'a> ExactDecimal<'a> {
+    pub(super) fn parse(raw: &'a str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let (negative, magnitude) = match trimmed.as_bytes().first()? {
+            b'-' => (true, &trimmed[1..]),
+            b'+' => (false, &trimmed[1..]),
+            _ => (false, trimmed),
+        };
+        let (mantissa, explicit_exp) = match magnitude.find(['e', 'E']) {
+            Some(i) => (&magnitude[..i], magnitude[i + 1..].parse::<i128>().ok()?),
+            None => (magnitude, 0),
+        };
+        let (int_part, frac_part) = match mantissa.find('.') {
+            Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
+            None => (mantissa, ""),
+        };
+        if (int_part.is_empty() && frac_part.is_empty())
+            || !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let int_b = int_part.as_bytes();
+        let frac_b = frac_part.as_bytes();
+        let Some(first) = int_b.iter().chain(frac_b).position(|&b| b != b'0') else {
+            return Some(Self {
+                negative: false,
+                magnitude,
+                exponent: 0,
+                int_sig: b"",
+                frac_sig: b"",
+            });
+        };
+        let last_rev = int_b
+            .iter()
+            .chain(frac_b)
+            .rev()
+            .position(|&b| b != b'0')
+            .unwrap_or(0);
+        let last = int_b.len() + frac_b.len() - 1 - last_rev;
+        let shift = i128::try_from(int_b.len()).ok()? - i128::try_from(first).ok()?;
+        let exponent = explicit_exp.checked_add(shift)?;
+        let (int_sig, frac_sig) = if first < int_b.len() {
+            let int_end = (last + 1).min(int_b.len());
+            let frac_end = (last + 1).saturating_sub(int_b.len());
+            (&int_b[first..int_end], &frac_b[..frac_end])
+        } else {
+            (
+                &b""[..],
+                &frac_b[first - int_b.len()..last + 1 - int_b.len()],
+            )
+        };
+        Some(Self {
+            negative,
+            magnitude,
+            exponent,
+            int_sig,
+            frac_sig,
+        })
+    }
+
+    fn from_i64(n: i64, buf: &'a mut [u8; 20]) -> Self {
+        let mut v = n.unsigned_abs();
+        if v == 0 {
+            return Self {
+                negative: false,
+                magnitude: "0",
+                exponent: 0,
+                int_sig: b"",
+                frac_sig: b"",
+            };
+        }
+        let mut start = buf.len();
+        while v > 0 {
+            start -= 1;
+            buf[start] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        let raw_len = buf.len() - start;
+        let mut end = buf.len();
+        while end > start && buf[end - 1] == b'0' {
+            end -= 1;
+        }
+        Self {
+            negative: n < 0,
+            magnitude: "",
+            exponent: raw_len as i128,
+            int_sig: &buf[start..end],
+            frac_sig: b"",
+        }
+    }
+
+    pub(super) fn is_zero(self) -> bool {
+        self.int_sig.is_empty() && self.frac_sig.is_empty()
+    }
+}
+
+impl Ord for ExactDecimal<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self.is_zero(), other.is_zero()) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => {
+                return if other.negative {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (false, true) => {
+                return if self.negative {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            (false, false) => {}
+        }
+        match (self.negative, other.negative) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        let mag_ord = self.exponent.cmp(&other.exponent).then_with(|| {
+            self.int_sig
+                .iter()
+                .chain(self.frac_sig)
+                .cmp(other.int_sig.iter().chain(other.frac_sig))
+        });
+        if self.negative {
+            mag_ord.reverse()
+        } else {
+            mag_ord
+        }
+    }
+}
+
+impl PartialOrd for ExactDecimal<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ExactDecimal<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ExactDecimal<'_> {}
+
+fn compare_exact_numeric(a: &RdbValue, b: &RdbValue) -> Option<Ordering> {
+    let exact_int = |v: &RdbValue| match v {
+        RdbValue::Int2(n) => Some(i64::from(*n)),
+        RdbValue::Int4(n) => Some(i64::from(*n)),
+        RdbValue::Int8(n) => Some(*n),
+        _ => None,
+    };
+    match (a, b) {
+        (RdbValue::Numeric(sa), RdbValue::Numeric(sb)) => {
+            Some(ExactDecimal::parse(sa)?.cmp(&ExactDecimal::parse(sb)?))
+        }
+        (RdbValue::Numeric(sa), other) => {
+            let mut buf = [0u8; 20];
+            Some(ExactDecimal::parse(sa)?.cmp(&ExactDecimal::from_i64(exact_int(other)?, &mut buf)))
+        }
+        (other, RdbValue::Numeric(sb)) => {
+            let mut buf = [0u8; 20];
+            Some(ExactDecimal::from_i64(exact_int(other)?, &mut buf).cmp(&ExactDecimal::parse(sb)?))
+        }
+        _ => None,
+    }
+}
+
 /// Compare two SQL values (treating numeric types uniformly; NULL sorts last by default).
 pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
     match (a, b) {
@@ -198,6 +383,9 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
             | RdbValue::Float8(_)
             | RdbValue::Numeric(_),
         ) => {
+            if let Some(ord) = compare_exact_numeric(a, b) {
+                return ord;
+            }
             let fa = to_f64(a).unwrap_or(0.0);
             let fb = to_f64(b).unwrap_or(0.0);
             fa.total_cmp(&fb)
