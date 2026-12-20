@@ -169,12 +169,13 @@ impl StorageProfileRegistry {
     ///   profile/revision is validated and returned (overriding the bucket default for this
     ///   transition only).
     /// - When the rule is age-only (`explicit == None`), only an explicit non-RF1 Cold profile
-    ///   (from the bucket incarnation binding if Cold, else `DEFAULT_COLD_PROFILE_ID`) is
-    ///   accepted; **RF1 is never inferred from age or scarcity**, and missing destinations fail
-    ///   visibly.
+    ///   (from the verified bucket incarnation binding if Cold and `instance` is `Some`, else
+    ///   `DEFAULT_COLD_PROFILE_ID`) is accepted; **RF1 is never inferred from age or scarcity**,
+    ///   and missing destinations fail visibly. Non-bucket targets pass `None` and never consult
+    ///   bucket bindings.
     pub fn resolve_ilm_cold_destination(
         &self,
-        instance: BucketInstance,
+        instance: Option<BucketInstance>,
         explicit: Option<(&str, Option<u64>)>,
     ) -> Result<StorageProfile> {
         self.with_snapshot(|snap| {
@@ -193,7 +194,8 @@ impl StorageProfileRegistry {
             }
 
             // Age-only Cold rule: require an explicit non-RF1 Cold profile; never infer RF1.
-            if let Some(bound) = Self::resolve_for_bucket_in(snap, instance)?
+            if let Some(instance) = instance
+                && let Some(bound) = Self::resolve_for_bucket_in(snap, instance)?
                 && bound.tier_role == StorageTier::Cold
                 && !bound.is_explicit_cold_rf1()
             {

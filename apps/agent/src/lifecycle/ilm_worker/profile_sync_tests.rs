@@ -312,7 +312,7 @@ fn enrolled_profile_sync_gates_startup_and_keeps_complete_snapshots() -> Result<
         );
         assert!(
             matches!(
-                reg.resolve_ilm_cold_destination(inst1, None),
+                reg.resolve_ilm_cold_destination(Some(inst1), None),
                 Err(Error::OutcomeUnknown(_))
             ),
             "{case}"

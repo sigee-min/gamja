@@ -2,7 +2,7 @@
 //! Shared dataset resolution and constants for `gamja-agent` ILM & snapshot lifecycle workers.
 
 use contracts::{
-    containers::{Container, Directory, Kind as ContainerKind},
+    containers::{BucketInstance, Container, Directory, Kind as ContainerKind},
     ops::{SNAP_SCHED_STATE_PREFIX, SnapshotSchedule},
 };
 use model::{DatasetId, Result};
@@ -13,11 +13,33 @@ use std::collections::BTreeMap;
 /// cleanly distinguish scheduled point-in-time snapshots from compliance/security WORM locks.
 pub(crate) const SCHEDULED_SNAPSHOT_SEALED_BY: &str = "gamja-snapshot-scheduler";
 
+/// Container kind and identity carried from the selected catalog entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedContainer {
+    Bucket(BucketInstance),
+    Share,
+}
+
 /// Resolved local catalog container targeted by an `IlmPolicy` or `SnapshotSchedule`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedDataset {
     pub(crate) name: String,
     pub(crate) dataset_id: DatasetId,
+    pub(crate) container: ResolvedContainer,
+}
+
+impl ResolvedDataset {
+    fn from_container(c: &Container) -> Self {
+        let container = match c.kind {
+            ContainerKind::Bucket => ResolvedContainer::Bucket(c.bucket_instance()),
+            ContainerKind::Share => ResolvedContainer::Share,
+        };
+        Self {
+            name: c.name.clone(),
+            dataset_id: DatasetId(c.dataset),
+            container,
+        }
+    }
 }
 
 /// Resolve a controller policy `dataset` selector against active local `Catalog` containers.
@@ -52,10 +74,7 @@ pub(crate) fn resolve_from_containers(
         for c in buckets {
             by_dataset
                 .entry(c.dataset)
-                .or_insert_with(|| ResolvedDataset {
-                    name: c.name.clone(),
-                    dataset_id: DatasetId(c.dataset),
-                });
+                .or_insert_with(|| ResolvedDataset::from_container(c));
         }
         return by_dataset.into_values().collect();
     }
@@ -104,10 +123,8 @@ fn insert_matching_name(
     }
     for c in containers {
         if c.name == name {
-            out.entry(c.dataset).or_insert_with(|| ResolvedDataset {
-                name: c.name.clone(),
-                dataset_id: DatasetId(c.dataset),
-            });
+            out.entry(c.dataset)
+                .or_insert_with(|| ResolvedDataset::from_container(c));
         }
     }
 }
@@ -120,10 +137,8 @@ fn insert_matching_dataset(
 ) {
     for c in buckets.iter().chain(shares.iter()) {
         if c.dataset == dataset_id {
-            out.entry(c.dataset).or_insert_with(|| ResolvedDataset {
-                name: c.name.clone(),
-                dataset_id: DatasetId(c.dataset),
-            });
+            out.entry(c.dataset)
+                .or_insert_with(|| ResolvedDataset::from_container(c));
             return;
         }
     }
