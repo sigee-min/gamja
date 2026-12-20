@@ -324,11 +324,28 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
     }
 
     // Empty and non-empty all-zero payloads transition with no invented slabs and converge idempotently.
+    let inst = cat.bucket_instance("ilm-b")?;
+    let cold_b_bind = contracts::ops::BucketProfileBinding {
+        bucket_name: "ilm-b".into(),
+        bucket_incarnation: inst.id(),
+        dataset_id: ds.0,
+        owner_generation: inst.owner_generation,
+        profile_id: "cold-b".into(),
+        profile_revision: 2,
+        binding_revision: 1,
+        updated_at_ms: 0,
+    };
+    let profs = [cold_a.clone(), cold_b2.clone(), hot_p.clone()];
     for (key, body) in [
         ("empty.bin", Vec::new()),
         ("zero.bin", vec![0u8; 128 * 1024]),
     ] {
-        let _ = obj_svc.put_object_bytes(ds, key, &body, ObjectCondition::Missing, &legacy_meta)?;
+        reg.replace(&profs, &[])?;
+        let v0 = obj_svc
+            .put_object_bytes(ds, key, &body, ObjectCondition::Missing, &legacy_meta)?
+            .info()
+            .version;
+        ilm.write_cold_marker(ds, key, v0, 1_700_000_000_000)?;
         let t = run_rules(&ilm, vec![rule("r1", key, tc(Some("cold-ec21"), Some(1)))])?;
         assert_eq!(t.transitioned_objects, 1, "{key}");
         let moved = obj_svc.head_object(ds, key)?;
@@ -343,11 +360,67 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
                 && zsp.verified_checksum.as_deref() == Some(want.as_str()),
             "{key}: {zsp:?}"
         );
-        let t2 = ilm.tick_at(now_ms, None)?;
+        // Age-only with no default and then a different eligible binding must converge in place.
+        for bindings in [&[][..], std::slice::from_ref(&cold_b_bind)] {
+            reg.replace(&profs, bindings)?;
+            let c = run_rules(&ilm, vec![rule("r1", key, tc(None, None))])?;
+            let cur = obj_svc.head_object(ds, key)?;
+            let mut got_z = Vec::new();
+            obj_svc.get_range(&cur, 0, cur.size, &mut got_z)?;
+            assert!(
+                (c.transitioned_objects, c.failed_transitions) == (0, 0)
+                    && cur.version == moved.version
+                    && got_z == body
+                    && object_meta::decode_object(&cur)?.storage_profile.as_ref() == Some(&zsp),
+                "{key}: {c:?}"
+            );
+        }
+        // Explicit retargeting still moves once.
+        let rt = run_rules(&ilm, vec![rule("r1", key, tc(Some("cold-b"), Some(2)))])?;
+        let retargeted = obj_svc.head_object(ds, key)?;
+        let rsp = object_meta::decode_object(&retargeted)?
+            .storage_profile
+            .unwrap();
         assert!(
-            t2.transitioned_objects == 0 && obj_svc.head_object(ds, key)?.version == moved.version,
-            "{key}"
+            (rt.transitioned_objects, rt.failed_transitions) == (1, 0)
+                && retargeted.version != moved.version
+                && (rsp.profile_id.as_str(), rsp.profile_revision) == ("cold-b", 2)
+                && rsp.slab_ids.is_empty()
+                && rsp.verified_checksum.as_deref() == Some(want.as_str()),
+            "{key}: {rt:?} {rsp:?}"
         );
+        if !body.is_empty() {
+            // Mismatched checksum or stray target metadata must not suppress an age-only transition.
+            let mut bad_sum = zsp.clone();
+            bad_sum.verified_checksum = Some("00".repeat(32));
+            let mut bad_disk = zsp.clone();
+            bad_disk.disk_ids = vec!["d1".into()];
+            for (bad_key, bad_sp, want_counts, moved_ok) in [
+                ("bad-sum.bin", bad_sum, (0, 1), false),
+                ("bad-disk.bin", bad_disk, (1, 0), true),
+            ] {
+                let bad_meta = object_meta::encode(&ObjectMeta {
+                    storage_profile: Some(bad_sp),
+                    ..object_meta::decode(&legacy_meta)?.unwrap()
+                })?;
+                let bv0 = obj_svc
+                    .put_object_bytes(ds, bad_key, &body, ObjectCondition::Missing, &bad_meta)?
+                    .info()
+                    .version;
+                let bt = run_rules(&ilm, vec![rule("r1", bad_key, tc(None, None))])?;
+                let bcur = obj_svc.head_object(ds, bad_key)?;
+                let bsp = object_meta::decode_object(&bcur)?.storage_profile.unwrap();
+                assert!(
+                    (bt.transitioned_objects, bt.failed_transitions) == want_counts
+                        && (bcur.version != bv0) == moved_ok
+                        && (!moved_ok
+                            || (bsp.profile_id == "cold-b"
+                                && bsp.disk_ids.is_empty()
+                                && bsp.verified_checksum.as_deref() == Some(want.as_str()))),
+                    "{bad_key}: {bt:?} {bsp:?}"
+                );
+            }
+        }
     }
 
     // Verify durable nonzero Cold B placement and bytes after reopen, then expiry precedence.

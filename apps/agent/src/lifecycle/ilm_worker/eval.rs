@@ -11,7 +11,7 @@ use contracts::{
     ops::IlmPolicy,
 };
 use gateway_kit::ShutdownSignal;
-use model::{Error, ObjectVersion, Result};
+use model::{Error, ObjectInfo, ObjectVersion, Result};
 use pool::{IlmObject, IlmPlan, IlmStorageClass, quota_ilm::is_internal_system_key};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -183,7 +183,7 @@ impl AgentIlmRuntime {
                 report.skipped_untracked += 1;
                 continue;
             };
-            let storage_class = metadata_storage_class(decoded_meta.as_ref());
+            let storage_class = metadata_storage_class(&obj, decoded_meta.as_ref());
             candidate_versions.push(obj.version);
             candidates.push(IlmObject {
                 dataset_id: obj.dataset_id.0,
@@ -218,15 +218,15 @@ impl AgentIlmRuntime {
     }
 }
 
-fn metadata_storage_class(meta: Option<&ObjectMeta>) -> IlmStorageClass {
+fn metadata_storage_class(object: &ObjectInfo, meta: Option<&ObjectMeta>) -> IlmStorageClass {
     // Only a verified physical Cold storage_profile counts as Cold. A legacy marker or
     // `x-gamja-storage-class: cold` header without physical placement metadata is unverified and
     // must never suppress real relocation.
     if meta.is_some_and(|meta| {
         meta.storage_profile.as_ref().is_some_and(|sp| {
             sp.tier_role.eq_ignore_ascii_case("cold")
-                && !sp.slab_ids.is_empty()
                 && sp.verified_checksum.is_some()
+                && object_meta::has_consistent_storage_placement(object, sp)
         })
     }) {
         IlmStorageClass::Cold
