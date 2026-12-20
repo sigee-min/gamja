@@ -329,7 +329,8 @@ pub fn is_describable_query(sql: &str) -> bool {
 }
 
 /// Apply PostgreSQL startup parameters (including `database`, `user`, `application_name`,
-/// `options` like `-c branch=pr_123 -c as_of=42`, or direct `branch` / `as_of` params).
+/// `options` like `-c branch=pr_123 -c as_of=42 -c search_path=tenant,public`, or direct
+/// `branch` / `as_of` / `search_path` params).
 ///
 /// Moves the remaining parameter map directly into `session.params` when empty so no
 /// overlapping `BTreeMap` allocation occurs during session conversion.
@@ -355,6 +356,9 @@ pub fn apply_startup_params(
     if let Some(v) = params.remove("as_of") {
         session.as_of = Some(parse_as_of_generation(&v)?);
     }
+    if let Some(v) = params.remove("search_path") {
+        apply_session_kv("search_path", &v, session)?;
+    }
     if session.params.is_empty() {
         let options = params.remove("options");
         session.params = params;
@@ -376,13 +380,42 @@ pub fn apply_startup_params(
     Ok(())
 }
 
-fn iter_pg_options(options: &str) -> impl Iterator<Item = (&str, &str)> {
-    let mut tokens = options.split_whitespace();
+fn next_option_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let trimmed = rest.trim_start();
+    if trimmed.is_empty() {
+        *rest = "";
+        return None;
+    }
+    let mut quoted = false;
+    let mut end = trimmed.len();
+    let mut chars = trimmed.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek().is_some_and(|(_, next)| *next == '"') {
+                    chars.next();
+                } else {
+                    quoted = false;
+                }
+            }
+        } else if ch == '"' {
+            quoted = true;
+        } else if ch.is_whitespace() {
+            end = idx;
+            break;
+        }
+    }
+    let tok = &trimmed[..end];
+    *rest = &trimmed[end..];
+    Some(tok)
+}
+
+fn iter_pg_options(mut options: &str) -> impl Iterator<Item = (&str, &str)> {
     std::iter::from_fn(move || {
-        while let Some(tok) = tokens.next() {
+        while let Some(tok) = next_option_token(&mut options) {
             let kv = if let Some(rest) = tok.strip_prefix("-c") {
                 if rest.is_empty() {
-                    tokens.next().unwrap_or("")
+                    next_option_token(&mut options).unwrap_or("")
                 } else {
                     rest
                 }
@@ -452,18 +485,73 @@ fn parse_as_of_generation(raw: &str) -> RdbResult<AsOfPoint> {
         .map_err(|_| RdbError::invalid_text_rep(format!("invalid as_of generation: \"{raw}\"")))
 }
 
+fn parse_search_path(raw: &str) -> RdbResult<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut chars = raw.chars().peekable();
+    while chars.peek().is_some() {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ',') {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut entry = String::new();
+        let mut quoted = false;
+        let mut trailing_ws = 0usize;
+        while let Some(&ch) = chars.peek() {
+            if quoted {
+                chars.next();
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        entry.push('"');
+                        chars.next();
+                    } else {
+                        quoted = false;
+                    }
+                } else {
+                    entry.push(ch);
+                }
+                trailing_ws = 0;
+            } else if ch == ',' {
+                chars.next();
+                break;
+            } else if ch == '"' {
+                chars.next();
+                quoted = true;
+                trailing_ws = 0;
+            } else {
+                chars.next();
+                if ch.is_whitespace() {
+                    trailing_ws += ch.len_utf8();
+                } else {
+                    trailing_ws = 0;
+                }
+                entry.push(ch);
+            }
+        }
+        if quoted {
+            return Err(RdbError::syntax(
+                "unterminated quoted schema in search_path",
+            ));
+        }
+        entry.truncate(entry.len() - trailing_ws);
+        if !entry.is_empty() {
+            paths.push(entry);
+        }
+    }
+    if paths.is_empty() {
+        return Err(RdbError::feature_not_supported(
+            "empty search_path is not supported",
+        ));
+    }
+    Ok(paths)
+}
+
 fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) -> RdbResult<()> {
     match key.to_ascii_lowercase().as_str() {
         "search_path" => {
-            let paths: Vec<String> = val
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if !paths.is_empty() {
-                session.schema = paths[0].clone();
-                session.search_path = paths;
-            }
+            let paths = parse_search_path(val)?;
+            session.apply_set_assignment("search_path", &paths);
         }
         "branch" => {
             session.branch = (!val.is_empty()).then(|| val.to_owned());
