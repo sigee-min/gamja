@@ -1,5 +1,8 @@
 //! RDB owns SQL metadata and row durability. BranchStore and this adapter share
 //! the same catalog, pin cache, overlay locks and reference codec.
+mod creation;
+mod deletion;
+
 use super::*;
 use crate::{
     RdbEngine,
@@ -16,7 +19,7 @@ use contracts::{
     branch::*,
     rdb::RdbSessionContext,
     storage::{KvBatchOp, KvCommitStatus, encode_tkv1_ops},
-    table::decision::{BranchPhase, BranchReservation},
+    table::decision::{BranchDecision, BranchPhase, BranchReservation},
 };
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvGuard};
 
@@ -37,10 +40,22 @@ pub(super) fn require_db_scope(scope: &BranchScope) -> Result<&str> {
     }
 }
 
+fn root_id(db: &DatabaseMeta) -> u32 {
+    db.parent_db_id.unwrap_or(db.db_id)
+}
+
 const CLONES: &[u8] = b"\x83rdb_sys/clone/";
 
 fn clone_intent(id: &BranchId) -> Vec<u8> {
     [CLONES, id.as_bytes()].concat()
+}
+
+fn read_stamp(snap: &Snapshot, id: &BranchId) -> Result<Option<BranchReservation>> {
+    snap.get_with(&BranchReservation::stamp_key(id), BranchReservation::decode)
+}
+
+fn branch_pin_key(base: u64, id: &BranchId) -> Vec<u8> {
+    pins::key(base, HistoryPinScope::Global, HistoryPinKind::Branch, id)
 }
 
 fn with_branch_locks<T>(store: &Store, id: &BranchId, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -139,6 +154,13 @@ impl<'a> RdbBranchAdapter<'a> {
             .map_err(Error::backend)
     }
 
+    fn get_database(&self, name: &str) -> Result<Option<DatabaseMeta>> {
+        self.engine
+            .catalog
+            .get_database(&self.session.cluster, name)
+            .map_err(Error::backend)
+    }
+
     fn check_writable_branch(&self, id: &BranchId) -> Result<()> {
         if self.stack.is_none() {
             bkeys::require_unmanaged(id)?;
@@ -147,6 +169,11 @@ impl<'a> RdbBranchAdapter<'a> {
             return Err(Error::Unauthorized);
         }
         Ok(())
+    }
+
+    fn verify_member(&self, snap: &Snapshot, meta: &BranchRef) -> Result<()> {
+        self.stack
+            .map_or(Ok(()), |s| bkeys::verify_member(snap, s, meta))
     }
 
     pub(crate) fn pending_clone(&self, id: &BranchId) -> Result<bool> {
@@ -164,10 +191,15 @@ impl<'a> RdbBranchAdapter<'a> {
 
     fn locate_verified(&self, id: &BranchId) -> Result<(Arc<Store>, BranchRef)> {
         let (store, meta) = self.locate(id)?;
-        if let Some(stack) = self.stack {
-            bkeys::verify_member(&store.snapshot()?, stack, &meta)?;
-        }
+        self.verify_member(&store.snapshot()?, &meta)?;
         Ok((store, meta))
+    }
+
+    fn publish_phase(&self, hold: Option<&BranchReservation>, phase: BranchPhase) -> Result<()> {
+        if let Some((row, port)) = hold.zip(self.engine.branch_writer.as_deref()) {
+            row.successor(phase)?.publish(port, Some(row))?;
+        }
+        Ok(())
     }
 
     /// The frame and clone intent are one physical slot. Check both in the
@@ -186,15 +218,12 @@ impl<'a> RdbBranchAdapter<'a> {
         let key = bkeys::branch_meta_key(id);
         let pending = clone_intent(id);
         let stamp_key = BranchReservation::stamp_key(id);
-        let previous = store
-            .snapshot()?
-            .get_with(&stamp_key, BranchReservation::decode)?;
+        let previous = read_stamp(&store.snapshot()?, id)?;
         let deleting = previous
             .as_ref()
             .is_some_and(|s| s.phase == BranchPhase::Deleting);
-        if frame.is_none()
-            || (previous.is_none() && hold.is_some_and(|h| h.phase == BranchPhase::Creating))
-        {
+        let creating = previous.is_none() && hold.is_some_and(|h| h.phase == BranchPhase::Creating);
+        if frame.is_none() || creating {
             if self.engine.branch_writer.is_some() && hold.is_none() {
                 return Err(Error::conflict("branch reservation required"));
             }
@@ -217,12 +246,13 @@ impl<'a> RdbBranchAdapter<'a> {
             writes.push(KvOp::Put(&stamp_key, bytes));
         }
         let ops = writes.as_slice();
+        fn kv_guard<'a>(key: &'a [u8], value: Option<&'a [u8]>) -> KvGuard<'a> {
+            value.map_or(KvGuard::Absent(key), |v| KvGuard::Equal(key, v))
+        }
         let guards = [
-            prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
-                KvGuard::Equal(&stamp_key, v)
-            }),
-            frame.map_or(KvGuard::Absent(&key), |v| KvGuard::Equal(&key, v)),
-            intent.map_or(KvGuard::Absent(&pending), |v| KvGuard::Equal(&pending, v)),
+            kv_guard(&stamp_key, prior.as_deref()),
+            kv_guard(&key, frame),
+            kv_guard(&pending, intent),
         ];
         let mut batch = Vec::with_capacity(guards.len() + ops.len());
         batch.extend(guards.iter().map(|g| match *g {
@@ -312,11 +342,11 @@ impl<'a> RdbBranchAdapter<'a> {
         Ok(found)
     }
 
-    pub(crate) fn validate_database_branch(&self, db: &crate::catalog::DatabaseMeta) -> Result<()> {
+    pub(crate) fn validate_database_branch(&self, db: &DatabaseMeta) -> Result<()> {
         if let Some(id) = db.branch_id.as_deref() {
-            let store = self.store_for_root(db.parent_db_id.unwrap_or(db.db_id), false)?;
+            let store = self.store_for_root(root_id(db), false)?;
             let id = BranchId::parse(id)?;
-            let meta = branch::view::get_branch_from_snapshot(&store.snapshot()?, &id)?;
+            let meta = view::get_branch_from_snapshot(&store.snapshot()?, &id)?;
             if meta.branch_id != id
                 || db_name(&id) != db.name
                 || !matches!(meta.scope, BranchScope::Database(_))
@@ -326,411 +356,11 @@ impl<'a> RdbBranchAdapter<'a> {
         }
         Ok(())
     }
-
-    pub(crate) fn delete_selected(
-        &self,
-        req: &DeleteBranchReq,
-        selected: Option<&DatabaseMeta>,
-    ) -> Result<()> {
-        req.validate()?;
-        self.check_writable_branch(&req.branch_id)?;
-        let id = &req.branch_id;
-        let _schema = self.engine.schema_guard.lock();
-        let (store, mut meta) = self.locate_verified(id)?;
-        let name = require_db_scope(&meta.scope)?;
-        let src = self.database(name)?;
-        let root = src.parent_db_id.unwrap_or(src.db_id);
-        if self.store_for_root(root, true)?.id() != store.id() {
-            return Err(Error::conflict("wrong database shard"));
-        }
-        let cluster = &self.session.cluster;
-        let db = self
-            .engine
-            .catalog
-            .get_database(cluster, db_name(id))
-            .map_err(Error::backend)?;
-        if selected.is_some() && db.as_ref() != selected {
-            return Err(Error::conflict("database replaced before drop"));
-        }
-        if db.as_ref().is_some_and(|db| {
-            db.branch_id.as_deref() != Some(id.as_str()) || db.parent_db_id != Some(root)
-        }) {
-            return Err(Error::conflict("database identity changed"));
-        }
-        let snapshot = store.snapshot()?;
-        if snapshot.get(&clone_intent(id))?.is_some() || view::has_live_child(&snapshot, id)? {
-            return Err(Error::conflict(
-                "SQL branch has pending creation or children",
-            ));
-        }
-        let stamp =
-            snapshot.get_with(&BranchReservation::stamp_key(id), BranchReservation::decode)?;
-        drop(snapshot);
-        let authority = self.engine.branch_writer.as_deref();
-        drop(_schema);
-        let hold = match stamp.as_ref() {
-            Some(row) if row.phase == BranchPhase::Creating && row.branch == id.as_str() => Some(
-                authority
-                    .ok_or(Error::FeatureNotActive)?
-                    .reserve_release(row, store.id())?,
-            ),
-            Some(row)
-                if row.phase == BranchPhase::Deleting && meta.status == BranchStatus::Deleted =>
-            {
-                let port = authority.ok_or(Error::FeatureNotActive)?;
-                if port
-                    .branch_decision(contracts::table::decision::BranchDecision::Read(
-                        row.branch.clone(),
-                    ))?
-                    .as_ref()
-                    != Some(row)
-                {
-                    return Err(Error::conflict("SQL release lost authority"));
-                }
-                Some(row.clone())
-            }
-            _ => None,
-        };
-        let schema = self.engine.schema_guard.lock();
-        let (current, observed) = self.locate(id)?;
-        if !Arc::ptr_eq(&current, &store)
-            || observed != meta
-            || self.database(name)? != src
-            || self
-                .engine
-                .catalog
-                .get_database(cluster, db_name(id))
-                .map_err(Error::backend)?
-                != db
-        {
-            return Err(Error::conflict("SQL branch changed during release"));
-        }
-        let key = bkeys::branch_meta_key(id);
-        let lock = store_commit_lock(&store);
-        let writer = lock.lock();
-        let pin = pins::key(
-            meta.base_generation,
-            HistoryPinScope::Global,
-            HistoryPinKind::Branch,
-            id,
-        );
-        let floor;
-        let tombstone;
-        {
-            let _catalog = bkeys::lock_catalog();
-            let _overlay = bkeys::lock_overlay(id);
-            let snap = store.snapshot()?;
-            if view::has_live_child(&snap, id)? {
-                return Err(Error::conflict("branch has children"));
-            }
-            let intent = clone_intent(id);
-            if snap.get_with(&intent, decode_catalog_record)?.is_some() {
-                return Err(Error::conflict("branch creation is pending"));
-            }
-            preflight::overlay(&snap, &bkeys::branch_overlay_prefix(id), false)?;
-            preflight::overlay(&snap, &bkeys::branch_ohist_branch_prefix(id), true)?;
-            floor = preflight::after_unpin(&snap, &pin)?;
-            let prior = snap.get(&key)?.ok_or(Error::NotFound)?;
-            if decode_ref(prior.as_slice())? != meta {
-                return Err(Error::conflict("SQL branch changed before deletion"));
-            }
-            meta.status = BranchStatus::Deleted;
-            tombstone = encode_branch_ref(&meta)?;
-            self.commit(
-                &store,
-                id,
-                Some(prior.as_slice()),
-                None,
-                hold.as_ref(),
-                &[KvOp::Put(&key, &tombstone)],
-            )?;
-        }
-        let cleanup = db
-            .as_ref()
-            .map(|db| {
-                self.engine
-                    .reclaim_database_storage(&writer, db)
-                    .map(|indexes| (db, indexes))
-            })
-            .transpose()
-            .map_err(Error::backend)?;
-        let port = self.engine.store_router.durability_for_store(&store)?;
-        let slab = self.engine.slab.as_ref();
-        for (prefix, is_ohist) in [
-            (bkeys::branch_overlay_prefix(id), false),
-            (bkeys::branch_ohist_branch_prefix(id), true),
-        ] {
-            delete_overlay_prefix_with_toast(port.as_ref(), &store, &prefix, is_ohist, slab)?;
-        }
-        self.commit(
-            &store,
-            id,
-            Some(&tombstone),
-            None,
-            hold.as_ref(),
-            &[
-                KvOp::Delete(&pin),
-                KvOp::Delete(&bkeys::branch_state_key(id)),
-            ],
-        )?;
-        pin_cache_for_store(store.id()).note_pin_deleted();
-        prune_unpinned_rdb_history_durable(&writer, &store, slab, port.as_ref(), floor)?;
-        drop(writer);
-        if let Some((db, indexes)) = cleanup {
-            self.engine
-                .delete_database_catalog(cluster, db, &indexes)
-                .map_err(Error::backend)?;
-        }
-        with_branch_locks(&store, id, || {
-            let edge = view::child_edge(&meta);
-            let member_key = bkeys::member_key(&meta);
-            let mut ops = vec![KvOp::Delete(&key), KvOp::Delete(&member_key)];
-            if let Some(edge) = &edge {
-                ops.push(KvOp::Delete(edge));
-            }
-            self.commit(&store, id, Some(&tombstone), None, hold.as_ref(), &ops)
-        })?;
-        drop(schema);
-        if let Some((row, port)) = hold.as_ref().zip(authority) {
-            row.successor(BranchPhase::Vacant)?
-                .publish(port, Some(row))?;
-        }
-        Ok(())
-    }
-
-    // Persist a hidden catalog reservation, generation pin and SQL clone intent
-    // in one batch. Retry uses the original OID and cut even after a restart.
-    fn reserve(
-        &self,
-        req: &CreateBranchReq,
-        src: &DatabaseMeta,
-        store: &Store,
-        intent: &[u8],
-        hold: Option<&BranchReservation>,
-    ) -> Result<(BranchRef, DatabaseMeta)> {
-        let id = &req.branch_id;
-        let cluster = &self.session.cluster;
-        let oid = self
-            .engine
-            .catalog
-            .alloc_oid(cluster)
-            .map_err(Error::backend)?;
-        with_branch_locks(store, id, || {
-            Self::inspect_local(self.engine.store_router.as_ref(), Some(store), id)?;
-            let snap = store.snapshot()?;
-            let key = bkeys::branch_meta_key(id);
-            if let Some(meta) = snap.get_with(&key, decode_ref)? {
-                if snap
-                    .get_with(&BranchReservation::stamp_key(id), BranchReservation::decode)?
-                    .as_ref()
-                    != hold
-                {
-                    return Err(Error::conflict(
-                        "pending clone belongs to another incarnation",
-                    ));
-                }
-                if let Some(stack) = self.stack {
-                    bkeys::verify_member(&snap, stack, &meta)?;
-                }
-                if meta.branch_id == *id
-                    && meta.scope == req.scope
-                    && meta.owner == req.owner
-                    && meta.parent_branch == req.parent_branch
-                    && meta.status == BranchStatus::Deleted
-                    && let Some(CatalogRecord::Database(db)) =
-                        snap.get_with(intent, decode_catalog_record)?
-                    && db.cluster_id == *cluster
-                    && db.branch_id.as_deref() == Some(id.as_str())
-                    && db.name == db_name(id)
-                    && db.base_snapshot_seq == meta.base_generation
-                    && db.parent_db_id == Some(src.parent_db_id.unwrap_or(src.db_id))
-                {
-                    return Ok((meta, db));
-                }
-                return Err(Error::conflict("branch id is reserved"));
-            }
-            let point = req.as_of.unwrap_or_default();
-            let (base, cutoff) =
-                if let Some(parent) = req.parent_branch.as_ref().filter(|p| !p.is_main()) {
-                    let parent_meta = view::get_branch_from_snapshot(&snap, parent)?;
-                    if !point.is_latest() || parent_meta.status != BranchStatus::Active {
-                        return Err(Error::conflict("invalid parent cut"));
-                    }
-                    (
-                        parent_meta.base_generation,
-                        read_branch_state_snap(&snap, parent)?.last_overlay_gen,
-                    )
-                } else {
-                    (resolve(&snap, point)?, 0)
-                };
-            let now = now_ms();
-            let meta = BranchRef {
-                branch_id: id.clone(),
-                parent_branch: req.parent_branch.clone(),
-                scope: req.scope.clone(),
-                base_generation: base,
-                base_timestamp_ms: match point {
-                    AsOfPoint::TimestampMs(t) => t,
-                    _ => now,
-                },
-                created_at_ms: now,
-                overlay_key_count: 0,
-                status: BranchStatus::Deleted,
-                owner: req.owner.clone(),
-            };
-            let db = DatabaseMeta {
-                db_id: oid,
-                cluster_id: cluster.clone(),
-                name: db_name(id).into(),
-                owner: self.session.user.clone(),
-                parent_db_id: Some(src.parent_db_id.unwrap_or(src.db_id)),
-                branch_id: Some(id.to_string()),
-                base_snapshot_seq: base,
-                extensions: src.extensions.clone(),
-                created_at_ms: now,
-            };
-            let record = encode_catalog_record(&CatalogRecord::Database(db.clone()))?;
-            let encoded = encode_branch_ref(&meta)?;
-            let state = State {
-                base_main_write_gen: base,
-                base_target_overlay_gen: cutoff,
-                last_overlay_gen: 0,
-            }
-            .encode();
-            let pin = pins::key(base, HistoryPinScope::Global, HistoryPinKind::Branch, id);
-            let sk = bkeys::branch_state_key(id);
-            let mut ops = vec![
-                KvOp::Put(&key, &encoded),
-                KvOp::Put(&sk, &state),
-                KvOp::Put(&pin, &[]),
-                KvOp::Put(intent, &record),
-            ];
-            let member_key = bkeys::member_key(&meta);
-            let identity;
-            if let Some(stack) = self.stack {
-                identity = bkeys::member_identity(stack, &meta, &pins::encode_scopes(true, &[]))?;
-                ops.push(KvOp::Put(&member_key, &identity));
-            }
-            let edge = view::child_edge(&meta);
-            if let Some(edge) = &edge {
-                ops.push(KvOp::Put(edge, &[]));
-            }
-            if view::initialize_child_index(&snap)? {
-                ops.push(KvOp::Put(view::CHILD_READY, &[]));
-            }
-            let stamp = timestamp_key(now, base);
-            let bytes = base.to_be_bytes();
-            if point.is_latest() && src.branch_id.is_none() {
-                ops.push(KvOp::Put(&stamp, &bytes));
-            }
-            if branch::should_stamp_ready_marker(&snap)? {
-                ops.push(KvOp::Put(
-                    bkeys::HIST_GEN_MARKER,
-                    &bkeys::HIST_GEN_MARKER_VALUE,
-                ));
-            }
-            let cache = pin_cache_for_store(store.id());
-            cache.note_pin_created();
-            if let Err(err) = self.commit(store, id, None, None, hold, &ops) {
-                cache.note_pin_deleted();
-                return Err(err);
-            }
-            Ok((meta, db))
-        })
-    }
 }
 
 impl BranchPort for RdbBranchAdapter<'_> {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
-        req.validate()?;
-        self.check_writable_branch(&req.branch_id)?;
-        let name = require_db_scope(&req.scope)?;
-        let _schema = self.engine.schema_guard.lock();
-        let cluster = &self.session.cluster;
-        let cat = &self.engine.catalog;
-        cat.ensure_bootstrap(cluster).map_err(Error::backend)?;
-        let src = self.database(name)?;
-        let id = &req.branch_id;
-        if src.branch_id.as_deref()
-            != req
-                .parent_branch
-                .as_ref()
-                .filter(|p| !p.is_main())
-                .map(BranchId::as_str)
-        {
-            return Err(Error::conflict("source database does not match parent"));
-        }
-        let root = src.parent_db_id.unwrap_or(src.db_id);
-        let target = self.store_for_root(root, false)?;
-        let writer = self.engine.branch_writer.as_deref();
-        drop(_schema);
-        let hold = if let Some(port) = writer {
-            let mut lineage = encode_catalog_record(&CatalogRecord::Database(src.clone()))?;
-            if let Some(stack) = self.stack {
-                lineage.extend_from_slice(stack.as_bytes());
-            }
-            Some(port.reserve_install(req, target.id(), &lineage)?)
-        } else {
-            None
-        };
-        let schema = self.engine.schema_guard.lock();
-        if self.database(name)? != src {
-            return Err(Error::conflict("SQL source changed"));
-        }
-        let store = self.store_for_root(root, true)?;
-        if !Arc::ptr_eq(&store, &target) {
-            return Err(Error::conflict("SQL placement changed"));
-        }
-        let intent = clone_intent(id);
-        let existing = cat
-            .get_database(cluster, db_name(id))
-            .map_err(Error::backend)?;
-        if existing
-            .as_ref()
-            .is_some_and(|db| db.branch_id.as_deref() != Some(id.as_str()))
-        {
-            return Err(Error::conflict("database exists"));
-        }
-        let (mut meta, db) = self.reserve(req, &src, &store, &intent, hold.as_ref())?;
-        if let Some(prior) = existing {
-            if prior != db {
-                return Err(Error::conflict("database changed during clone"));
-            }
-        } else {
-            cat.clone_database_metadata(cluster, &src, &db)
-                .map_err(Error::backend)?;
-            if !cat.put_database_if_absent(&db).map_err(Error::backend)? {
-                return Err(Error::conflict("database created concurrently"));
-            }
-        }
-        let key = bkeys::branch_meta_key(id);
-        let snap = store.snapshot()?;
-        let frame = snap.get(&key)?.ok_or(Error::NotFound)?;
-        let pending = snap.get(&intent)?.ok_or(Error::NotFound)?;
-        if decode_ref(frame.as_slice())? != meta
-            || !matches!(decode_catalog_record(pending.as_slice())?, CatalogRecord::Database(saved) if saved == db)
-        {
-            return Err(Error::conflict("SQL clone reservation changed"));
-        }
-        drop(snap);
-        meta.status = BranchStatus::Active;
-        let encoded = encode_branch_ref(&meta)?;
-        with_branch_locks(&store, id, || {
-            self.commit(
-                &store,
-                id,
-                Some(frame.as_slice()),
-                Some(pending.as_slice()),
-                hold.as_ref(),
-                &[KvOp::Put(&key, &encoded), KvOp::Delete(&intent)],
-            )
-        })?;
-        drop(schema);
-        if let Some((hold, port)) = hold.as_ref().zip(writer) {
-            hold.successor(BranchPhase::Live)?
-                .publish(port, Some(hold))?;
-        }
-        Ok(meta)
+        self.create(req)
     }
 
     fn get_branch(&self, id: &BranchId) -> Result<BranchRef> {
@@ -765,7 +395,7 @@ impl BranchPort for RdbBranchAdapter<'_> {
     }
     fn resolve_as_of(&self, point: AsOfPoint) -> Result<u64> {
         let db = self.database(&self.session.database)?;
-        let store = self.store_for_root(db.parent_db_id.unwrap_or(db.db_id), false)?;
+        let store = self.store_for_root(root_id(&db), false)?;
         resolve(&store.snapshot()?, point)
     }
 }
