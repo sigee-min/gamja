@@ -18,7 +18,6 @@ pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> R
         )))
     };
     match expr {
-        Expr::Literal(_) => Ok(()),
         Expr::Param(_) => reject("cannot contain parameters".into()),
         Expr::Column { table, name } => {
             if table.is_none() && allow_col.is_some_and(|c| c.eq_ignore_ascii_case(name)) {
@@ -28,38 +27,9 @@ pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> R
             }
         }
         Expr::Aggregate(_) => reject("cannot contain aggregate functions".into()),
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            validate_immutable_expr(expr, allow_col)
-        }
-        Expr::Binary { left, right, .. } => [left.as_ref(), right.as_ref()]
-            .into_iter()
-            .try_for_each(|e| validate_immutable_expr(e, allow_col)),
-        Expr::InList { expr, list, .. } => std::iter::once(expr.as_ref())
-            .chain(list)
-            .try_for_each(|e| validate_immutable_expr(e, allow_col)),
-        Expr::Between {
-            expr, low, high, ..
-        } => [expr.as_ref(), low.as_ref(), high.as_ref()]
-            .into_iter()
-            .try_for_each(|e| validate_immutable_expr(e, allow_col)),
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => operand
-            .as_deref()
-            .into_iter()
-            .chain(when_then.iter().flat_map(|(w, t)| [w, t]))
-            .chain(else_expr.as_deref())
-            .try_for_each(|e| validate_immutable_expr(e, allow_col)),
-        Expr::Array(args) | Expr::Row(args) => args
-            .iter()
-            .try_for_each(|e| validate_immutable_expr(e, allow_col)),
-        Expr::Function {
-            schema, name, args, ..
-        } => {
-            let allowed = schema.is_none()
-                && matches!(
+        Expr::Function { schema, name, .. }
+            if schema.is_some()
+                || !matches!(
                     name.as_str(),
                     "coalesce"
                         | "nullif"
@@ -72,14 +42,12 @@ pub(crate) fn validate_immutable_expr(expr: &Expr, allow_col: Option<&str>) -> R
                         | "trim"
                         | "btrim"
                         | "abs"
-                );
-            if !allowed {
-                return reject(format!(
-                    "uses non-immutable or unsupported function \"{name}\""
-                ));
-            }
-            args.iter()
-                .try_for_each(|e| validate_immutable_expr(e, allow_col))
+                ) =>
+        {
+            reject(format!(
+                "uses non-immutable or unsupported function \"{name}\""
+            ))
         }
+        _ => expr.try_for_each_child(|child| validate_immutable_expr(child, allow_col)),
     }
 }
