@@ -6,12 +6,19 @@ use crate::{
     expr::{
         BoundExprFn, EvalContext, EvalRow,
         cast::{compare_values, sql_key_eq, to_f64, to_i64},
+        decimal::Decimal,
         eval_expr, eval_expr_with_agg, integer_overflow,
     },
     sql::ast::{AggCall, AggFunc, Expr, SelectItem, SelectStmt},
 };
 use contracts::rdb::{RdbResult, RdbValue};
 use std::cmp::Ordering;
+
+enum SumAcc {
+    Int(i128),
+    Dec(Decimal),
+    Float(f64),
+}
 
 pub(super) fn eval_agg_expr(
     expr: &Expr,
@@ -31,24 +38,29 @@ pub(super) fn eval_agg_expr(
                 distinct,
             } => (*func, expr.as_ref(), *distinct),
         };
-        let (mut cnt, mut sum_f, mut sum_i, mut all_int) = (0u64, 0.0f64, 0i128, true);
+        let (mut cnt, mut sum) = (0u64, SumAcc::Int(0));
         let mut best: Option<RdbValue> = None;
         let mut seen = (distinct && !matches!(func, AggFunc::Min | AggFunc::Max))
             .then(|| (KeyIndex::new(), Vec::new()));
         let mut acc = |v: &RdbValue| -> RdbResult<()> {
             cnt += 1;
             if matches!(func, AggFunc::Sum | AggFunc::Avg) {
-                if all_int && matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_))
-                {
-                    sum_i = sum_i
-                        .checked_add(i128::from(to_i64(v)?))
-                        .ok_or_else(integer_overflow)?;
-                } else {
-                    if all_int {
-                        sum_f = sum_i as f64;
-                        all_int = false;
+                let is_int = matches!(v, RdbValue::Int2(_) | RdbValue::Int4(_) | RdbValue::Int8(_));
+                match (&mut sum, v) {
+                    (SumAcc::Int(si), _) if is_int => {
+                        *si = si
+                            .checked_add(i128::from(to_i64(v)?))
+                            .ok_or_else(integer_overflow)?;
                     }
-                    sum_f += to_f64(v)?;
+                    (SumAcc::Int(si), RdbValue::Numeric(_)) => {
+                        sum = SumAcc::Dec(Decimal::from_i128(*si).add(&Decimal::from_value(v)?)?);
+                    }
+                    (SumAcc::Dec(d), _) if is_int || matches!(v, RdbValue::Numeric(_)) => {
+                        *d = d.add(&Decimal::from_value(v)?)?;
+                    }
+                    (SumAcc::Float(sf), _) => *sf += to_f64(v)?,
+                    (SumAcc::Int(si), _) => sum = SumAcc::Float(*si as f64 + to_f64(v)?),
+                    (SumAcc::Dec(d), _) => sum = SumAcc::Float(d.to_f64()? + to_f64(v)?),
                 }
             }
             Ok(())
@@ -87,17 +99,18 @@ pub(super) fn eval_agg_expr(
                 acc(&v)?;
             }
         }
-        match func {
-            AggFunc::Count => Ok(RdbValue::Int8(cnt as i64)),
-            AggFunc::Min | AggFunc::Max => Ok(best.unwrap_or(RdbValue::Null)),
-            _ if cnt == 0 => Ok(RdbValue::Null),
-            AggFunc::Avg => Ok(RdbValue::Float8(
-                if all_int { sum_i as f64 } else { sum_f } / cnt as f64,
+        match (func, sum) {
+            (AggFunc::Count, _) => Ok(RdbValue::Int8(cnt as i64)),
+            (AggFunc::Min | AggFunc::Max, _) => Ok(best.unwrap_or(RdbValue::Null)),
+            (_, _) if cnt == 0 => Ok(RdbValue::Null),
+            (AggFunc::Avg, SumAcc::Int(si)) => Ok(RdbValue::Float8(si as f64 / cnt as f64)),
+            (AggFunc::Avg, SumAcc::Dec(d)) => d.div(&Decimal::from_u64(cnt))?.to_rdb_value(),
+            (AggFunc::Avg, SumAcc::Float(sf)) => Ok(RdbValue::Float8(sf / cnt as f64)),
+            (AggFunc::Sum, SumAcc::Int(si)) => Ok(RdbValue::Int8(
+                i64::try_from(si).map_err(|_| integer_overflow())?,
             )),
-            AggFunc::Sum if all_int => Ok(RdbValue::Int8(
-                i64::try_from(sum_i).map_err(|_| integer_overflow())?,
-            )),
-            AggFunc::Sum => Ok(RdbValue::Float8(sum_f)),
+            (AggFunc::Sum, SumAcc::Dec(d)) => d.to_rdb_value(),
+            (AggFunc::Sum, SumAcc::Float(sf)) => Ok(RdbValue::Float8(sf)),
         }
     })
 }
