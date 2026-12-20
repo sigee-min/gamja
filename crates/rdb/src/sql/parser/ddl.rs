@@ -11,6 +11,13 @@ use crate::{
 };
 use contracts::rdb::{RdbError, RdbResult};
 
+struct RoleOptions {
+    name: String,
+    can_login: Option<bool>,
+    is_superuser: Option<bool>,
+    password: Option<String>,
+}
+
 impl Parser<'_> {
     pub(super) fn parse_create(&mut self) -> RdbResult<Statement> {
         if self.consume_kw("DATABASE") {
@@ -43,12 +50,15 @@ impl Parser<'_> {
                 if_not_exists,
             });
         }
-        if self.consume_kw("ROLE") || self.consume_kw("USER") {
-            let default_login = matches!(
-                self.tokens.get(self.pos.saturating_sub(1)),
-                Some(Token::Ident(s)) if s.eq_ignore_ascii_case("USER")
-            );
-            return self.parse_create_role(default_login);
+        let is_user = self.consume_kw("USER");
+        if is_user || self.consume_kw("ROLE") {
+            let opts = self.parse_role_options()?;
+            return Ok(Statement::CreateRole {
+                name: opts.name,
+                can_login: opts.can_login.unwrap_or(is_user),
+                is_superuser: opts.is_superuser.unwrap_or(false),
+                password: opts.password,
+            });
         }
         Err(RdbError::syntax(format!(
             "unsupported CREATE target {:?}",
@@ -99,35 +109,12 @@ impl Parser<'_> {
             });
         }
         if self.consume_kw("ROLE") || self.consume_kw("USER") {
-            let name = self.expect_ident()?;
-            let _ = self.consume_kw("WITH");
-            let mut can_login = None;
-            let mut is_superuser = None;
-            let mut password = None;
-            loop {
-                if self.consume_kw("LOGIN") {
-                    can_login = Some(true);
-                } else if self.consume_kw("NOLOGIN") {
-                    can_login = Some(false);
-                } else if self.consume_kw("SUPERUSER") {
-                    is_superuser = Some(true);
-                } else if self.consume_kw("NOSUPERUSER") {
-                    is_superuser = Some(false);
-                } else if self.consume_kw("PASSWORD") {
-                    if let Token::StringLit(pw) = self.advance() {
-                        password = Some(pw);
-                    } else {
-                        return Err(RdbError::syntax("expected string literal after PASSWORD"));
-                    }
-                } else {
-                    break;
-                }
-            }
+            let opts = self.parse_role_options()?;
             return Ok(Statement::AlterRole {
-                name,
-                can_login,
-                is_superuser,
-                password,
+                name: opts.name,
+                can_login: opts.can_login,
+                is_superuser: opts.is_superuser,
+                password: opts.password,
             });
         }
         Err(RdbError::syntax("unsupported ALTER statement"))
@@ -595,32 +582,31 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_create_role(&mut self, default_login: bool) -> RdbResult<Statement> {
+    fn parse_role_options(&mut self) -> RdbResult<RoleOptions> {
         let name = self.expect_ident()?;
         let _ = self.consume_kw("WITH");
-        let mut can_login = default_login;
-        let mut is_superuser = false;
+        let mut can_login = None;
+        let mut is_superuser = None;
         let mut password = None;
         loop {
             if self.consume_kw("LOGIN") {
-                can_login = true;
+                can_login = Some(true);
             } else if self.consume_kw("NOLOGIN") {
-                can_login = false;
+                can_login = Some(false);
             } else if self.consume_kw("SUPERUSER") {
-                is_superuser = true;
+                is_superuser = Some(true);
             } else if self.consume_kw("NOSUPERUSER") {
-                is_superuser = false;
+                is_superuser = Some(false);
             } else if self.consume_kw("PASSWORD") {
-                if let Token::StringLit(pw) = self.advance() {
-                    password = Some(pw);
-                } else {
+                let Token::StringLit(pw) = self.advance() else {
                     return Err(RdbError::syntax("expected string literal after PASSWORD"));
-                }
+                };
+                password = Some(pw);
             } else {
                 break;
             }
         }
-        Ok(Statement::CreateRole {
+        Ok(RoleOptions {
             name,
             can_login,
             is_superuser,
@@ -813,6 +799,12 @@ mod tests {
             ("DROP TABLE demo CASCADE CASCADE", s),
             ("DROP TABLE demo RESTRICT RESTRICT", s),
             ("DROP TABLE IF EXISTS demo CASCADE RESTRICT", s),
+            ("CREATE ROLE r PASSWORD 123", s),
+            ("ALTER USER r WITH PASSWORD", s),
+            ("CREATE ROLE r WITH WITH LOGIN", s),
+            ("ALTER ROLE r PASSWORD 'a' extra", s),
+            ("CREATE ROLE", s),
+            ("ALTER USER", s),
         ] {
             let err = parse_sql(sql).expect_err(sql);
             assert_eq!((err.code, err.sqlstate()), want, "{sql}");
@@ -1007,6 +999,39 @@ mod tests {
         assert_eq!(
             format!("{constraints:?}"),
             r#"[ForeignKey { name: "a_fkey", columns: ["a"], ref_schema: "app", ref_table: "p", ref_columns: [] }, Check { name: "b_check", expr_sql: "b != 'x)y'" }, Check { name: "c", expr_sql: "( a > 0 ) AND ( b != 'x)y' )" }, ForeignKey { name: "", columns: ["b", "a"], ref_schema: "s", ref_table: "q", ref_columns: ["y", "x"] }]"#
+        );
+        let (t, f, n) = (Some(true), Some(false), None);
+        for (sql, l, su, pw) in [
+            ("CREATE ROLE r", f, f, None),
+            ("CREATE USER r", t, f, None),
+            ("CREATE role r WITH", f, f, None),
+            ("CREATE USER r WITH SUPERUSER NOLOGIN", f, t, None),
+            ("CREATE ROLE r PASSWORD 'a' PASSWORD 'b'", f, f, Some("b")),
+            ("CREATE ROLE r LOGIN NOLOGIN SUPERUSER", f, t, None),
+            ("ALTER ROLE r", n, n, None),
+            ("ALTER USER r", n, n, None),
+            ("ALTER ROLE r WITH", n, n, None),
+            ("ALTER ROLE r WITH NOLOGIN", f, n, None),
+            (
+                "ALTER USER r WITH PASSWORD 'a' PASSWORD 'b'",
+                n,
+                n,
+                Some("b"),
+            ),
+            ("ALTER ROLE r SUPERUSER NOSUPERUSER LOGIN", t, f, None),
+        ] {
+            let stmt = parse_sql(sql).unwrap();
+            assert!(
+                matches!(&stmt, Statement::CreateRole { name, can_login, is_superuser, password } if sql.starts_with("CREATE") && name == "r" && (Some(*can_login), Some(*is_superuser), password.as_deref()) == (l, su, pw))
+                    || matches!(&stmt, Statement::AlterRole { name, can_login, is_superuser, password } if sql.starts_with("ALTER") && name == "r" && (*can_login, *is_superuser, password.as_deref()) == (l, su, pw)),
+                "{sql}: {stmt:?}"
+            );
+        }
+        assert!(
+            matches!(parse_sql("CREATE ROLE r PASSWORD 123"), Err(e) if e.message == "expected string literal after PASSWORD")
+        );
+        assert!(
+            matches!(parse_sql("ALTER USER r WITH PASSWORD"), Err(e) if e.message == "expected string literal after PASSWORD")
         );
     }
 }
