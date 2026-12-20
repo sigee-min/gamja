@@ -272,20 +272,22 @@ pub(super) fn resolve_as_of_clause(
     let invalid = |v: &dyn std::fmt::Display| {
         RdbError::invalid_text_rep(format!("invalid AS OF SYSTEM TIME value '{v}'"))
     };
+    let timestamp_ms = |us: i64| Some(AsOfPoint::TimestampMs((us / 1000).max(0) as u64));
     let g = match eval_scalar_expr(expr, session, params, region)? {
         RdbValue::Int2(g) => i64::from(g),
         RdbValue::Int4(g) => i64::from(g),
         RdbValue::Int8(g) => g,
-        RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => {
-            return Ok(Some(AsOfPoint::TimestampMs((us / 1000).max(0) as u64)));
-        }
+        RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => return Ok(timestamp_ms(us)),
         RdbValue::Text(s) => {
-            if let Ok(g) = s.trim().parse::<u64>() {
+            let trimmed = s.trim();
+            if let Ok(g) = trimmed.parse::<u64>() {
                 return Ok(Some(AsOfPoint::Generation(g)));
             }
-            return model::time::parse_rfc3339_utc(s.trim())
-                .map(|secs| Some(AsOfPoint::TimestampMs(secs.saturating_mul(1000))))
-                .map_err(|_| invalid(&s));
+            return model::time::parse_rfc3339_utc_us(trimmed)
+                .ok()
+                .filter(|&us| us >= 0)
+                .map(timestamp_ms)
+                .ok_or_else(|| invalid(&s));
         }
         _ => {
             return Err(RdbError::invalid_text_rep(
