@@ -210,29 +210,55 @@ impl CentroidDirectory {
 
     /// Populates `out` with up to `nprobe` nearest `(distance, list_id)` pairs sorted ascending.
     pub fn top_nprobe(&self, query: &[f32], nprobe: usize, out: &mut Vec<(f32, PostingListId)>) {
-        self.select_probes(query, nprobe, out, |_| true);
+        self.select_probes(query, nprobe, self.entries.len(), out, |_| true);
     }
 
     fn select_probes(
         &self,
         query: &[f32],
         nprobe: usize,
+        max_eligible: usize,
         out: &mut Vec<(f32, PostingListId)>,
         include: impl FnMut(PostingListId) -> bool,
     ) {
         out.clear();
-        let probe = nprobe.min(self.entries.len());
+        let bound = max_eligible.min(self.entries.len());
+        let probe = nprobe.min(bound);
         if probe == 0 {
             return;
         }
-        out.extend(self.centroid_distances(query, include).map(|(_, d)| d));
-        let actual_probe = probe.min(out.len());
-        if actual_probe == 0 {
+        let batch_cap = probe.saturating_mul(2).min(bound);
+        let mut cutoff = None;
+        for (_, candidate) in self.centroid_distances(query, include) {
+            if cutoff.is_some_and(|limit| {
+                compare_centroid_candidates(&candidate, &limit) != Ordering::Less
+            }) {
+                continue;
+            }
+            if probe == 1 {
+                cutoff = Some(candidate);
+                continue;
+            }
+            if out.is_empty() {
+                out.reserve_exact(batch_cap);
+            }
+            out.push(candidate);
+            if out.len() == batch_cap && batch_cap > probe {
+                out.select_nth_unstable_by(probe - 1, compare_centroid_candidates);
+                out.truncate(probe);
+                cutoff = Some(out[probe - 1]);
+            }
+        }
+        if probe == 1 {
+            if let Some(best) = cutoff {
+                out.reserve_exact(1);
+                out.push(best);
+            }
             return;
         }
-        if actual_probe < out.len() {
-            out.select_nth_unstable_by(actual_probe - 1, compare_centroid_candidates);
-            out.truncate(actual_probe);
+        if out.len() > probe {
+            out.select_nth_unstable_by(probe - 1, compare_centroid_candidates);
+            out.truncate(probe);
         }
         out.sort_by(compare_centroid_candidates);
     }
@@ -241,4 +267,57 @@ impl CentroidDirectory {
 // Distance is the primary key; the stable list ID breaks only equal-distance ties.
 fn compare_centroid_candidates(a: &(f32, PostingListId), b: &(f32, PostingListId)) -> Ordering {
     a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn select_probes_order_bounds_and_validation() {
+        let mk = |xs: &[(u32, f32)]| CentroidDirectory {
+            config: SpfreshConfig::new(1, DistanceMetric::L2, QuantizerKind::RaBitQ4),
+            next_list_id: 0,
+            global_version: 0,
+            entries: xs
+                .iter()
+                .map(|&(list_id, x)| DirEntry {
+                    list_id,
+                    version: 1,
+                    count: 1,
+                    centroid: vec![x],
+                })
+                .collect(),
+        };
+        let d = mk(&(0..32u32).map(|i| (i, (32 - i) as f32)).collect::<Vec<_>>());
+        let (mut out, ids) = (Vec::new(), |v: &[(f32, u32)]| {
+            v.iter().map(|&(_, id)| id).collect::<Vec<_>>()
+        });
+        d.top_nprobe(&[0.0], 0, &mut out);
+        assert!(out.is_empty());
+        d.top_nprobe(&[0.0], 1, &mut out);
+        assert_eq!((out.as_slice(), out.capacity()), (&[(1.0, 31)][..], 1));
+        out = Vec::new();
+        d.top_nprobe(&[0.0], 4, &mut out);
+        let cap = out.capacity();
+        assert!(cap <= 8 && ids(&out) == [31, 30, 29, 28]);
+        d.top_nprobe(&[0.0], 2, &mut out);
+        assert_eq!((ids(&out), out.capacity()), (vec![31, 30], cap));
+        d.top_nprobe(&[], 4, &mut out);
+        assert!(out.is_empty());
+        mk(&[(9, 1.0), (3, 1.0), (3, 1.0), (5, 1.0)]).top_nprobe(&[0.0], 3, &mut out);
+        assert_eq!(ids(&out), [3, 3, 5]);
+        let p = |c, k, n| {
+            SpfreshSearchCtx {
+                dir: &d,
+                query: &[0.0],
+                params: SearchParams::new(k, n),
+                candidate_lists: c,
+            }
+            .plan()
+        };
+        assert_eq!(p(Some(&[31, 31, 30]), 5, 1).unwrap().list_ids(), [31]);
+        assert!(p(Some(&[0, 999]), 5, 1).is_err() && p(None, 5, 0).is_err());
+        assert!(p(Some(&[]), 5, 1).unwrap().list_ids().is_empty());
+        assert!(p(None, 0, 0).unwrap().list_ids().is_empty());
+    }
 }
