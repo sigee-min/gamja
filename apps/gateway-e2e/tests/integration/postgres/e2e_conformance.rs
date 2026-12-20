@@ -929,6 +929,13 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         ("COPY t /* unclosed", None),
         ("COPY \"unterminated FROM STDIN", None),
         ("SELECT 'COPY t FROM STDIN'", None),
+        ("COPY \"\" FROM STDIN", None),
+        ("COPY t (\"\") FROM STDIN", None),
+        ("COPY \"\".\"ok\" TO STDOUT", None),
+        ("COPY \"\"\"\" TO STDOUT", Some(Out)),
+        ("COPY \" \" TO STDOUT", Some(Out)),
+        ("COPY \"한글\" TO STDOUT", Some(Out)),
+        ("COPY \"AbC\" TO STDOUT", Some(Out)),
     ] {
         assert_eq!(classify_copy(sql), want, "{sql:?}");
     }
@@ -996,10 +1003,18 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                 "42601",
             ),
             ("COPY \"x FROM STDIN\" FROM STDIN DELIMITER '||'", "42601"),
+            ("COPY \"\" FROM STDIN", "42601"),
+            ("COPY \"x FROM STDIN\" (\"\") FROM STDIN", "42601"),
+            ("COPY \"\".\"ok\" TO STDOUT", "42601"),
         ] {
             let r = copy_wire(&mut wire, ext, sql, None, false).await;
             assert_eq!(r.0.as_deref(), Some(code), "ext={ext}");
         }
+        assert_eq!(
+            copy_wire(&mut wire, ext, "SELECT ''", None, false).await.0,
+            None,
+            "ext={ext}"
+        );
         let sel = "SELECT id FROM \"x FROM STDIN\" ORDER BY id";
         assert_eq!(copy_wire(&mut wire, ext, sel, None, false).await.3, n);
     }
