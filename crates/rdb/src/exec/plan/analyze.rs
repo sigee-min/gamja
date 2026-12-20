@@ -401,10 +401,11 @@ pub(super) fn try_plan_vector_topk(
         return Ok(None);
     };
     let page = |c, e| eval_page_clause(c, e, req.session, req.params, req.region);
-    let Some(limit) = page(PageClause::Limit, req.limit)?.filter(|&l| l > 0) else {
+    let limit = page(PageClause::Limit, req.limit)?;
+    let offset = page(PageClause::Offset, req.offset)?.unwrap_or(0);
+    let Some(limit) = limit.filter(|&l| l > 0) else {
         return Ok(None);
     };
-    let offset = page(PageClause::Offset, req.offset)?.unwrap_or(0);
     let Some(top_k) = limit
         .checked_add(offset)
         .filter(|&w| (1..=MAX_VECTOR_TOPK).contains(&w))

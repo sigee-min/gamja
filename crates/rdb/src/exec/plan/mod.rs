@@ -757,5 +757,46 @@ mod tests {
             };
             assert_eq!(plan_table_access(&req).expect("plan").describe(), want);
         }
+
+        // Vector top-k: validate OFFSET before filtering out absent/zero LIMIT.
+        let vtbl = make_tbl(
+            vec![typed_col("emb", RdbColumnType::Vector(Some(3)), false)],
+            vec![],
+        );
+        let mut vidx = make_idx(4, "ix_emb", &["emb"]);
+        vidx.method = IndexMethod::Hnsw;
+        vidx.vector_op_class = Some(crate::catalog::VectorOpClass::L2);
+        let vord = [OrderByItem {
+            expr: parse_expr_str("emb <-> '[0.9, 0.1, 0.0]'").expect("valid vec expr"),
+            desc: false,
+            nulls_first: None,
+        }];
+        for (lim, off, want) in [
+            (None, Some("-1"), Err("2201X")),
+            (Some("0"), Some("-1"), Err("2201X")),
+            (Some("1"), Some("0"), Ok("VectorTopK(oid=4, top_k=1)")),
+        ] {
+            let lim = lim.map(|s| parse_expr_str(s).expect("valid limit"));
+            let off = off.map(|s| parse_expr_str(s).expect("valid offset"));
+            let req = PlanRequest {
+                root_db_id: 1,
+                tbl: &vtbl,
+                alias: None,
+                indexes: std::slice::from_ref(&vidx),
+                selection: None,
+                projection: &[],
+                order_by: &vord,
+                limit: lim.as_ref(),
+                offset: off.as_ref(),
+                allow_vector_topk: true,
+                session: &session,
+                params: &[],
+                region: "us-east-1",
+            };
+            let got = plan_table_access(&req)
+                .map(|p| p.describe())
+                .map_err(|e| e.sqlstate());
+            assert_eq!(got.as_deref(), want.as_deref(), "lim={lim:?} off={off:?}");
+        }
     }
 }
