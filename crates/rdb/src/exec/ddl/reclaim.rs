@@ -51,11 +51,7 @@ impl RdbEngine {
         } else {
             Tag::DropTable
         };
-        let Some(tbl) = self
-            .catalog
-            .get_table(db.db_id, &s, &name)?
-            .filter(|t| t.schema_name == s && t.name == name)
-        else {
+        let Some(tbl) = self.catalog.get_table_exact(db.db_id, &s, &name)? else {
             if !if_exists {
                 return Err(RdbError::undefined_table(format!(
                     "table \"{s}.{name}\" does not exist"

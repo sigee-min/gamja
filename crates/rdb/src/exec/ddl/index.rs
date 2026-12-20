@@ -103,7 +103,7 @@ impl RdbEngine {
         let s = p.schema.unwrap_or_else(|| session.schema.clone());
         let tbl = self
             .catalog
-            .get_table(db.db_id, &s, &p.table)?
+            .get_table_exact(db.db_id, &s, &p.table)?
             .ok_or_else(|| {
                 RdbError::undefined_table(format!("table \"{s}.{}\" does not exist", p.table))
             })?;

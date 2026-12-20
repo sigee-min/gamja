@@ -114,7 +114,7 @@ impl RdbEngine {
         let s = schema.unwrap_or_else(|| session.schema.clone());
         let mut tbl = self
             .catalog
-            .get_table(db.db_id, &s, &name)?
+            .get_table_exact(db.db_id, &s, &name)?
             .ok_or_else(|| {
                 RdbError::undefined_table(format!("table \"{s}.{name}\" does not exist"))
             })?;
