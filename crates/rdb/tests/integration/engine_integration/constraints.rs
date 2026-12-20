@@ -318,6 +318,74 @@ async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
             .len(),
         1
     );
+
+    // ON CONFLICT validates FK on the written row, keeping candidate NOT NULL/CHECK checks.
+    h.exec_all(&s, &[
+        "CREATE TABLE oc_p (id INT PRIMARY KEY)",
+        "CREATE TABLE oc_c (id INT PRIMARY KEY, pid INT REFERENCES oc_p(id), qty INT NOT NULL CHECK (qty >= 0))",
+        "INSERT INTO oc_p VALUES (1), (2)",
+        "INSERT INTO oc_c VALUES (7, 1, 0)",
+    ]).await;
+    let ins = "INSERT INTO oc_c VALUES";
+    let r = h
+        .exec(
+            &s,
+            &format!("{ins} (7, 999, 1) ON CONFLICT (id) DO NOTHING RETURNING id, pid, qty"),
+        )
+        .await;
+    assert_eq!((r.rows_affected, r.rows.len()), (0, 0));
+    assert_eq!(
+        h.rows(&s, "SELECT id, pid, qty FROM oc_c").await,
+        [[I4(7), I4(1), I4(0)]]
+    );
+    let r = h.exec(&s, &format!("{ins} (7, 999, 1) ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty RETURNING id, pid, qty")).await;
+    assert_eq!(
+        (r.rows_affected, r.rows[0].values.as_slice()),
+        (1, [I4(7), I4(1), I4(1)].as_slice())
+    );
+    for (vals_act, code, state) in [
+        (
+            "(8, 999, 1) ON CONFLICT (id) DO NOTHING",
+            RdbErrorCode::ForeignKeyViolation,
+            "23503",
+        ),
+        (
+            "(7, 999, 1) ON CONFLICT (id) DO UPDATE SET pid = EXCLUDED.pid",
+            RdbErrorCode::ForeignKeyViolation,
+            "23503",
+        ),
+        (
+            "(7, 999, NULL) ON CONFLICT (id) DO NOTHING",
+            RdbErrorCode::NotNullViolation,
+            "23502",
+        ),
+        (
+            "(7, 999, -1) ON CONFLICT (id) DO UPDATE SET qty = 2",
+            RdbErrorCode::CheckViolation,
+            "23514",
+        ),
+    ] {
+        h.assert_err_state(&s, &format!("{ins} {vals_act}"), code, state)
+            .await;
+    }
+    let (tx_p, id_p) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&tx_p, "DELETE FROM oc_p WHERE id = 2").await;
+    assert_eq!(
+        h.exec(&s, &format!("{ins} (7, 2, 2) ON CONFLICT (id) DO NOTHING"))
+            .await
+            .rows_affected,
+        0
+    );
+    h.exec(
+        &s,
+        &format!("{ins} (7, 2, 2) ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty"),
+    )
+    .await;
+    h.engine.rollback_tx(&tx_p, id_p).await.unwrap();
+    assert_eq!(
+        h.rows(&s, "SELECT id, pid, qty FROM oc_c").await,
+        [[I4(7), I4(1), I4(2)]]
+    );
 }
 
 #[tokio::test]

@@ -284,7 +284,7 @@ impl RdbEngine {
         Ok(next)
     }
 
-    pub(super) fn validate_row_constraints(
+    pub(super) fn validate_candidate_constraints(
         &self,
         session: &StatementSession<'_>,
         dctx: &DmlTableCtx<'_>,
@@ -306,87 +306,109 @@ impl RdbEngine {
             values,
         };
         for con in &dctx.tbl.constraints {
+            if let TableConstraint::Check { name, expr_sql } = con {
+                session.check_timeout()?;
+                let expr = bind_check_constraint(&eval_cols, name, expr_sql)?;
+                eval_check_expr(
+                    session,
+                    &expr,
+                    &erow,
+                    params,
+                    &self.config.region,
+                    CheckConstraintCtx {
+                        table: &dctx.tbl.name,
+                        name,
+                        subject: "new row",
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_foreign_keys(
+        &self,
+        session: &StatementSession<'_>,
+        dctx: &DmlTableCtx<'_>,
+        values: &[RdbValue],
+    ) -> RdbResult<()> {
+        for con in &dctx.tbl.constraints {
+            let TableConstraint::ForeignKey {
+                name,
+                columns,
+                ref_schema,
+                ref_table,
+                ref_columns,
+            } = con
+            else {
+                continue;
+            };
             session.check_timeout()?;
-            match con {
-                TableConstraint::Check { name, expr_sql } => {
-                    let expr = bind_check_constraint(&eval_cols, name, expr_sql)?;
-                    eval_check_expr(
-                        session,
-                        &expr,
-                        &erow,
-                        params,
-                        &self.config.region,
-                        CheckConstraintCtx {
-                            table: &dctx.tbl.name,
-                            name,
-                            subject: "new row",
-                        },
-                    )?;
-                }
-                TableConstraint::ForeignKey {
+            let fk = bind_foreign_key(
+                &self.catalog,
+                dctx.db.db_id,
+                dctx.tbl,
+                FkDef {
                     name,
                     columns,
                     ref_schema,
                     ref_table,
                     ref_columns,
-                } => {
-                    let fk = bind_foreign_key(
-                        &self.catalog,
-                        dctx.db.db_id,
-                        dctx.tbl,
-                        FkDef {
-                            name,
-                            columns,
-                            ref_schema,
-                            ref_table,
-                            ref_columns,
-                        },
-                        FkErrors {
-                            missing_parent: RdbError::foreign_key_violation,
-                            missing_col: RdbError::foreign_key_violation,
-                            invalid_def: RdbError::foreign_key_violation,
-                        },
-                    )?;
-                    session.check_timeout()?;
-                    let vals: Vec<RdbValue> = fk
-                        .child_indices
-                        .iter()
-                        .map(|&i| values[i].clone())
-                        .collect();
-                    if vals.iter().any(RdbValue::is_null) {
-                        continue;
-                    }
-                    let found = self.reserve_and_check_parent_key(
-                        session,
-                        &ParentKeyLookup {
-                            tx_id: Some(dctx.tx_id),
-                            db: dctx.db,
-                            root_db_id: dctx.root_db_id,
-                            target_tbl: &fk.target_tbl,
-                            target_indices: &fk.ref_indices,
-                            vals: &vals,
-                        },
-                        |rkey| {
-                            self.tx_manager.reserve_unique_keys(
-                                dctx.tx_id,
-                                &[(rkey.to_vec(), name.clone())],
-                                ReservationMode::Shared,
-                                UniqueConflictPolicy::SerializationFailure,
-                            )
-                        },
-                    )?;
-                    session.check_timeout()?;
-                    if !found {
-                        return Err(RdbError::foreign_key_violation(format!(
-                            "insert or update on table \"{}\" violates foreign key constraint referencing \"{ref_table}\"",
-                            dctx.tbl.name
-                        )));
-                    }
-                }
-                _ => {}
+                },
+                FkErrors {
+                    missing_parent: RdbError::foreign_key_violation,
+                    missing_col: RdbError::foreign_key_violation,
+                    invalid_def: RdbError::foreign_key_violation,
+                },
+            )?;
+            session.check_timeout()?;
+            let vals: Vec<RdbValue> = fk
+                .child_indices
+                .iter()
+                .map(|&i| values[i].clone())
+                .collect();
+            if vals.iter().any(RdbValue::is_null) {
+                continue;
+            }
+            let found = self.reserve_and_check_parent_key(
+                session,
+                &ParentKeyLookup {
+                    tx_id: Some(dctx.tx_id),
+                    db: dctx.db,
+                    root_db_id: dctx.root_db_id,
+                    target_tbl: &fk.target_tbl,
+                    target_indices: &fk.ref_indices,
+                    vals: &vals,
+                },
+                |rkey| {
+                    self.tx_manager.reserve_unique_keys(
+                        dctx.tx_id,
+                        &[(rkey.to_vec(), name.clone())],
+                        ReservationMode::Shared,
+                        UniqueConflictPolicy::SerializationFailure,
+                    )
+                },
+            )?;
+            session.check_timeout()?;
+            if !found {
+                return Err(RdbError::foreign_key_violation(format!(
+                    "insert or update on table \"{}\" violates foreign key constraint referencing \"{ref_table}\"",
+                    dctx.tbl.name
+                )));
             }
         }
         Ok(())
+    }
+
+    pub(super) fn validate_row_constraints(
+        &self,
+        session: &StatementSession<'_>,
+        dctx: &DmlTableCtx<'_>,
+        values: &[RdbValue],
+        params: &[RdbValue],
+    ) -> RdbResult<()> {
+        self.validate_candidate_constraints(session, dctx, values, params)?;
+        self.validate_foreign_keys(session, dctx, values)
     }
 
     pub(super) fn find_conflict_row(
