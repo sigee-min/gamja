@@ -1134,6 +1134,64 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
         .map(|r| (int8(&r.values[0]), int8(&r.values[1])))
         .collect();
     assert_eq!(got, [(1, 10), (2, 10), (1, 20)]);
+
+    // #3440: exact decimal Numeric rounding (ties away from zero), bounds, SQLSTATE, and direct to_i64.
+    use RdbValue::{Int2 as I2, Int4 as I4, Int8 as I8, Null as Nu, Numeric as N};
+    for (expr, ty, want) in [
+        ("'1.75'::numeric", "int", Ok(I4(2))),
+        ("'1.0'::numeric", "int", Ok(I4(1))),
+        ("'1.5'::numeric", "int", Ok(I4(2))),
+        ("'-1.5'::numeric", "int", Ok(I4(-2))),
+        ("'-0.00'::numeric", "int", Ok(I4(0))),
+        ("'1e-999'::numeric", "int", Ok(I4(0))),
+        ("'32767.49'::numeric", "int2", Ok(I2(i16::MAX))),
+        ("'-32768.49'::numeric", "int2", Ok(I2(i16::MIN))),
+        ("'32767.5'::numeric", "int2", Err("22003")),
+        ("'-32768.5'::numeric", "int2", Err("22003")),
+        ("'2147483647.49'::numeric", "int", Ok(I4(i32::MAX))),
+        ("'-2147483648.49'::numeric", "int", Ok(I4(i32::MIN))),
+        ("'2147483647.5'::numeric", "int", Err("22003")),
+        ("'-2147483648.5'::numeric", "int", Err("22003")),
+        (
+            "'9223372036854775807.49'::numeric",
+            "int8",
+            Ok(I8(i64::MAX)),
+        ),
+        (
+            "'-9223372036854775808.49'::numeric",
+            "int8",
+            Ok(I8(i64::MIN)),
+        ),
+        ("'9223372036854775807.5'::numeric", "int8", Err("22003")),
+        ("'-9223372036854775808.5'::numeric", "int8", Err("22003")),
+        ("'1e309'::numeric", "int8", Err("22003")),
+        ("'2.5'::float8", "int", Ok(I4(2))),
+        ("'NaN'::float8", "int8", Err("22003")),
+        ("'1.0'::text", "int", Err("22P02")),
+        ("'9223372036854775808'::text", "int8", Err("22003")),
+        ("'NaN'::text", "numeric", Err("22P02")),
+        ("'Infinity'::float8", "numeric", Err("22P02")),
+        ("'1..2'::text", "numeric", Err("22P02")),
+        ("NULL::numeric", "int", Ok(Nu)),
+    ] {
+        for q in [
+            format!("SELECT CAST({expr} AS {ty})"),
+            format!("SELECT ({expr})::{ty}"),
+        ] {
+            let got = e
+                .execute_statement(&s, &q, &[])
+                .await
+                .map(|r| r.rows[0].values[0].clone())
+                .map_err(|e| e.sqlstate());
+            assert_eq!(got, want, "{q}");
+        }
+    }
+    assert_eq!(
+        rdb::expr::cast::to_i64(&N("NaN".into()))
+            .unwrap_err()
+            .sqlstate(),
+        "22P02"
+    );
 }
 
 #[tokio::test]
