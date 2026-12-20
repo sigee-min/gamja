@@ -216,25 +216,56 @@ pub(super) struct TransitionContext<'a> {
     pub(super) now_ms: u64,
 }
 
+/// Maximum number of transition staging intents recovered per target per tick.
+const RECOVERY_SCAN_LIMIT: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RecoveryBatch {
+    pub(super) recovered: usize,
+    pub(super) has_more: bool,
+}
+
 impl AgentIlmRuntime {
-    /// Recover any interrupted transition staging intents idempotently before new work.
+    /// Recover one bounded page of interrupted transition staging intents before new work.
     /// Physical extents are owned exclusively by standard CAS/GC reference counting (never
     /// force-unlinked here), so recovery cannot drop a slab pinned by an older version,
     /// snapshot, branch, or active reader.
-    pub(super) fn recover_pending_transitions(&self, dataset: DatasetId) -> Result<usize> {
+    pub(super) fn recover_pending_transitions(&self, dataset: DatasetId) -> Result<RecoveryBatch> {
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
-        let mut prefix = Vec::with_capacity(ILM_TX_PREFIX.len() + 8 + 1);
-        prefix.extend_from_slice(ILM_TX_PREFIX);
-        prefix.extend_from_slice(&dataset.0.to_be_bytes());
-        prefix.push(b'/');
-        let scan = shard.snapshot()?.scan_prefix(&prefix, None, 128)?;
+        let prefix = transition_intent_key(dataset, "");
+        let scan = shard
+            .snapshot()?
+            .scan_prefix(&prefix, None, RECOVERY_SCAN_LIMIT)?;
         let mut recovered = 0usize;
         for (raw_key, raw_val) in &scan.entries {
-            let _parsed = serde_json::from_slice::<TransitionIntent>(raw_val.as_slice());
-            shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(raw_key)])?;
+            let intent =
+                serde_json::from_slice::<TransitionIntent>(raw_val.as_slice()).map_err(|err| {
+                    Error::Corruption(
+                        format!("malformed ILM transition intent metadata: {err}").into(),
+                    )
+                })?;
+            if intent.dataset_id != dataset.0 {
+                return Err(Error::Corruption(
+                    format!(
+                        "ILM transition intent dataset mismatch: expected {}, got {}",
+                        dataset.0, intent.dataset_id
+                    )
+                    .into(),
+                ));
+            }
+            let expected_key = transition_intent_key(dataset, &intent.key);
+            if raw_key.as_slice() != expected_key.as_slice() {
+                return Err(Error::Corruption(
+                    "ILM transition intent key does not match canonical record key".into(),
+                ));
+            }
+            clear_intent(&shard, dataset, &expected_key)?;
             recovered += 1;
         }
-        Ok(recovered)
+        Ok(RecoveryBatch {
+            recovered,
+            has_more: scan.next_cursor.is_some(),
+        })
     }
 
     pub(super) fn execute_single_transition(
@@ -439,3 +470,6 @@ fn persist_intent(
 fn clear_intent(shard: &pool::MicroStoreShard, dataset: DatasetId, key: &[u8]) -> Result<()> {
     shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(key)])
 }
+
+#[cfg(test)]
+mod recovery_tests;

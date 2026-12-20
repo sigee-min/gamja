@@ -87,9 +87,13 @@ impl AgentIlmRuntime {
         now_ms: u64,
         report: &mut IlmTickReport,
     ) -> Result<bool> {
+        let recovery = self.recover_pending_transitions(target.dataset_id)?;
         report.recovered_transitions = report
             .recovered_transitions
-            .saturating_add(self.recover_pending_transitions(target.dataset_id)?);
+            .saturating_add(recovery.recovered);
+        if recovery.has_more {
+            return Ok(true);
+        }
         let Some(PreparedBatch { plan, versions }) =
             self.prepare_target_batch(policy, target, retention, now_ms, report)?
         else {
