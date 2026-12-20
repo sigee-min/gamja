@@ -7,9 +7,95 @@ pub(super) use byte_like::like_match_bytes;
 use contracts::rdb::RdbResult;
 use std::borrow::Cow;
 
+trait LikeSegment {
+    type Text: AsRef<[u8]> + ?Sized;
+    type Ctx: Copy;
+
+    fn is_empty(&self) -> bool;
+    fn strip<'t>(&self, text: &'t Self::Text, ctx: Self::Ctx, rev: bool) -> Option<&'t Self::Text>;
+    fn find_and_strip<'t>(&self, text: &'t Self::Text, ctx: Self::Ctx) -> Option<&'t Self::Text>;
+}
+
+fn match_like_segs<S: LikeSegment>(text: &S::Text, segs: &[S], ctx: S::Ctx) -> bool {
+    let Some((first, rest_segs)) = segs.split_first() else {
+        return false;
+    };
+    let Some(rest) = first.strip(text, ctx, false) else {
+        return false;
+    };
+    let Some((last, mid_segs)) = rest_segs.split_last() else {
+        return rest.as_ref().is_empty();
+    };
+    last.strip(rest, ctx, true).is_some_and(|mid| {
+        mid_segs
+            .iter()
+            .filter(|s| !s.is_empty())
+            .try_fold(mid, |m, seg| seg.find_and_strip(m, ctx))
+            .is_some()
+    })
+}
+
 enum LikeSeg<'a> {
     Literal(Cow<'a, str>),
     Pattern(Vec<Option<char>>),
+}
+
+impl LikeSegment for LikeSeg<'_> {
+    type Text = str;
+    type Ctx = bool;
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Literal(lit) if lit.is_empty())
+    }
+
+    fn strip<'t>(&self, t: &'t str, fold: bool, rev: bool) -> Option<&'t str> {
+        if let Self::Literal(lit) = self
+            && !fold
+        {
+            return if rev {
+                t.strip_suffix(lit.as_ref())
+            } else {
+                t.strip_prefix(lit.as_ref())
+            };
+        }
+        let mut tc = t.chars();
+        let mut step = |p: Option<char>| {
+            let c = if rev { tc.next_back()? } else { tc.next()? };
+            p.is_none_or(|p| p == c || (fold && p.eq_ignore_ascii_case(&c)))
+                .then_some(())
+        };
+        match self {
+            Self::Literal(lit) => {
+                let mut sc = lit.chars();
+                while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+                    step(Some(p))?;
+                }
+            }
+            Self::Pattern(pat) => {
+                let mut sc = pat.iter().copied();
+                while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
+                    step(p)?;
+                }
+            }
+        }
+        Some(tc.as_str())
+    }
+
+    fn find_and_strip<'t>(&self, mut mid: &'t str, fold: bool) -> Option<&'t str> {
+        if let Self::Literal(lit) = self
+            && !fold
+        {
+            return mid.find(lit.as_ref()).map(|i| &mid[i + lit.len()..]);
+        }
+        loop {
+            if let Some(next) = self.strip(mid, fold, false) {
+                return Some(next);
+            }
+            let mut chars = mid.chars();
+            chars.next()?;
+            mid = chars.as_str();
+        }
+    }
 }
 
 /// SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and default `\` escaping.
@@ -18,43 +104,11 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> RdbResul
     let p_low = (case_insensitive && !pattern.is_ascii()).then(|| pattern.to_lowercase());
     let fold = case_insensitive && (t_low.is_none() || p_low.is_none());
     let segs = parse_like_segs(p_low.as_deref().unwrap_or(pattern))?;
-    let Some((first, rest_segs)) = segs.split_first() else {
-        return Ok(false);
-    };
-    let Some(rest) = strip_like_seg(t_low.as_deref().unwrap_or(text), first, fold, false) else {
-        return Ok(false);
-    };
-    let Some((last, mid_segs)) = rest_segs.split_last() else {
-        return Ok(rest.is_empty());
-    };
-    let Some(mut mid) = strip_like_seg(rest, last, fold, true) else {
-        return Ok(false);
-    };
-    Ok(mid_segs
-        .iter()
-        .filter(|s| !matches!(s, LikeSeg::Literal(l) if l.is_empty()))
-        .all(|seg| {
-            if let LikeSeg::Literal(lit) = seg
-                && !fold
-            {
-                let Some(i) = mid.find(lit.as_ref()) else {
-                    return false;
-                };
-                mid = &mid[i + lit.len()..];
-                return true;
-            }
-            loop {
-                if let Some(next) = strip_like_seg(mid, seg, fold, false) {
-                    mid = next;
-                    return true;
-                }
-                let mut chars = mid.chars();
-                if chars.next().is_none() {
-                    return false;
-                }
-                mid = chars.as_str();
-            }
-        }))
+    Ok(match_like_segs(
+        t_low.as_deref().unwrap_or(text),
+        &segs,
+        fold,
+    ))
 }
 
 fn parse_like_segs(pat: &str) -> RdbResult<Vec<LikeSeg<'_>>> {
@@ -110,37 +164,4 @@ fn parse_like_segs(pat: &str) -> RdbResult<Vec<LikeSeg<'_>>> {
     }
     segs.push(flush(start, pat.len(), &mut lit, &mut wild));
     Ok(segs)
-}
-
-fn strip_like_seg<'a>(t: &'a str, seg: &LikeSeg<'_>, fold: bool, rev: bool) -> Option<&'a str> {
-    if let LikeSeg::Literal(lit) = seg
-        && !fold
-    {
-        return if rev {
-            t.strip_suffix(lit.as_ref())
-        } else {
-            t.strip_prefix(lit.as_ref())
-        };
-    }
-    let mut tc = t.chars();
-    let mut step = |p: Option<char>| {
-        let c = if rev { tc.next_back()? } else { tc.next()? };
-        p.is_none_or(|p| p == c || (fold && p.eq_ignore_ascii_case(&c)))
-            .then_some(())
-    };
-    match seg {
-        LikeSeg::Literal(lit) => {
-            let mut sc = lit.chars();
-            while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
-                step(Some(p))?;
-            }
-        }
-        LikeSeg::Pattern(pat) => {
-            let mut sc = pat.iter().copied();
-            while let Some(p) = if rev { sc.next_back() } else { sc.next() } {
-                step(p)?;
-            }
-        }
-    }
-    Some(tc.as_str())
 }
