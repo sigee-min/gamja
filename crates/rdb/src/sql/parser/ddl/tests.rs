@@ -58,6 +58,23 @@ fn validates_create_index_direction_and_with_options() {
         ("CREATE INDEX ix ON t (k vector_cosine_ops", s),
         ("CREATE INDEX ix ON t (k vector_cosine_ops) WITH", s),
         ("CREATE INDEX ix ON t (k unknown_ops)", s),
+        (
+            r#"CREATE INDEX ix ON t USING hnsw (emb "VECTOR_IP_OPS")"#,
+            s,
+        ),
+        (
+            r#"CREATE INDEX ix ON t USING spfresh (emb "Vector_Cosine_Ops")"#,
+            s,
+        ),
+        (r#"CREATE INDEX ix ON t USING hnsw (emb "unknown_ops")"#, s),
+        (
+            r#"CREATE INDEX ix ON t USING btree (k, b "VECTOR_COSINE_OPS")"#,
+            s,
+        ),
+        (
+            r#"CREATE INDEX ix ON t USING btree (k, b "vector_cosine_ops")"#,
+            u,
+        ),
         ("CREATE EXTENSION vector WITH SCHEMA missing", u),
         (
             "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA missing",
@@ -230,9 +247,18 @@ fn validates_create_index_direction_and_with_options() {
         ("(k ASC)", BTree, "k", None),
         ("USING btree (k)", BTree, "k", None),
         ("(vector_cosine_ops)", BTree, "vector_cosine_ops", None),
+        (r#"("VECTOR_IP_OPS")"#, BTree, "VECTOR_IP_OPS", None),
         ("USING hnsw (emb)", Hnsw, "emb", Some(L2)),
         ("USING hnsw (emb vector_l2_ops)", Hnsw, "emb", Some(L2)),
         ("USING hnsw (emb vector_ip_ops)", Hnsw, "emb", Some(Ip)),
+        (r#"USING hnsw (emb "vector_ip_ops")"#, Hnsw, "emb", Some(Ip)),
+        ("USING hnsw (emb Vector_L2_Ops)", Hnsw, "emb", Some(L2)),
+        (
+            r#"USING hnsw ("Emb" "vector_cosine_ops")"#,
+            Hnsw,
+            "Emb",
+            Some(Cosine),
+        ),
         ("USING spfresh (emb)", Spfresh, "emb", Some(L2)),
         (
             "USING spfresh (emb vector_cosine_ops)",
