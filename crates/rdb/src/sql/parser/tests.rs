@@ -217,4 +217,55 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             );
         }
     }
+    for (tpl, want) in [
+        (r#"SELECT 1{a} "FROM""#, "FROM"),
+        (r#"SELECT 1{a} "From""#, "From"),
+        (r#"SELECT 1{a} "AS""#, "AS"),
+        (r#"SELECT "WHERE".id FROM t{a} "WHERE""#, "WHERE.id:WHERE"),
+        (r#"SELECT "WhErE".id FROM t{a} "WhErE""#, "WhErE.id:WhErE"),
+        (r#"INSERT INTO t VALUES (1) RETURNING id{a} "FROM""#, "FROM"),
+        (
+            r#"UPDATE t{a} "SET" SET a=1 RETURNING a{a} "From""#,
+            "SET:From",
+        ),
+        (r#"SELECT 1 "FROM" FROM t WHERE id=1 ORDER BY id"#, "FROM"),
+        ("SELECT a.id FROM t a JOIN u b ON a.id=b.id", "a.id:a:b"),
+        ("SELECT id FROM t AS OF SYSTEM TIME 1 WHERE id=1", ""),
+        ("UPDATE t SET a=1 WHERE id=1", ""),
+        ("SELECT 1 AS of", "of"),
+    ] {
+        let al = &["", " AS"][..usize::from(tpl.contains("{a}")) + 1];
+        for sql in al.iter().map(|a| tpl.replace("{a}", a)) {
+            let (mut got, item) = (Vec::new(), parse_sql(&sql).unwrap());
+            let (expr, w, o) = match item {
+                Statement::Select(s) => {
+                    let f = s.from.first();
+                    let as_of = f.is_some_and(|x| x.as_of_system_time.is_some());
+                    got.extend(f.and_then(|x| x.alias.clone()));
+                    got.extend(s.joins.first().and_then(|j| j.table.alias.clone()));
+                    assert_eq!(as_of, sql.contains("AS OF"), "{sql}");
+                    (s.projection, s.selection.is_some(), s.order_by.len())
+                }
+                Statement::Insert(i) => (i.returning, false, 0),
+                Statement::Update(u) => {
+                    got.extend(u.alias);
+                    (u.returning, u.selection.is_some(), 0)
+                }
+                other => panic!("{sql}: {other:?}"),
+            };
+            let wo = (sql.contains("WHERE "), sql.contains("ORDER").into());
+            assert_eq!((w, o), wo, "{sql}");
+            if let Some(SelectItem::Expr { expr, alias }) = expr.first() {
+                if let Expr::Column {
+                    table: Some(t),
+                    name,
+                } = expr
+                {
+                    got.insert(0, format!("{t}.{name}"));
+                }
+                got.extend(alias.clone());
+            }
+            assert_eq!(got.join(":"), want, "{sql}");
+        }
+    }
 }

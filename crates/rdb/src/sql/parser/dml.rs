@@ -74,7 +74,7 @@ impl Parser<'_> {
 
     pub(super) fn parse_update(&mut self) -> RdbResult<UpdateStmt> {
         let (schema, table) = self.parse_qualified_name()?;
-        let alias = self.parse_optional_table_alias(&["SET"])?;
+        let alias = self.parse_optional_alias(true)?;
         let assignments = self.parse_set_assignments()?;
         let selection = self.parse_optional_where()?;
         let returning = self.parse_optional_returning()?;
@@ -91,7 +91,7 @@ impl Parser<'_> {
     pub(super) fn parse_delete(&mut self) -> RdbResult<DeleteStmt> {
         self.expect_kw("FROM")?;
         let (schema, table) = self.parse_qualified_name()?;
-        let alias = self.parse_optional_table_alias(&["WHERE", "RETURNING"])?;
+        let alias = self.parse_optional_alias(true)?;
         let selection = self.parse_optional_where()?;
         let returning = self.parse_optional_returning()?;
         Ok(DeleteStmt {
@@ -306,15 +306,7 @@ impl Parser<'_> {
                 items.push(SelectItem::QualifiedWildcard(qualifier));
             } else {
                 let expr = self.parse_expr()?;
-                let alias = if self.consume_kw("AS") {
-                    Some(self.expect_ident()?)
-                } else if let Some(ident) = self.peek().as_ident()
-                    && !is_clause_stopper(ident)
-                {
-                    Some(self.expect_ident()?)
-                } else {
-                    None
-                };
+                let alias = self.parse_optional_alias(false)?;
                 items.push(SelectItem::Expr { expr, alias });
             }
             if !self.consume_if(&Token::Comma) {
@@ -334,10 +326,7 @@ impl Parser<'_> {
             self.expect_kw("TIME")?;
             as_of_system_time = Some(self.parse_expr()?);
         }
-        let alias = self.parse_optional_table_alias(&[
-            "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "ON", "GROUP", "HAVING", "ORDER",
-            "LIMIT", "OFFSET", "FOR", "SET",
-        ])?;
+        let alias = self.parse_optional_alias(true)?;
         if as_of_system_time.is_none() && self.peek().is_kw("AS") && self.peek_at(1).is_kw("OF") {
             self.advance();
             self.advance();
@@ -353,18 +342,16 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_optional_table_alias(&mut self, stoppers: &[&str]) -> RdbResult<Option<String>> {
-        if self.peek().is_kw("AS") && !self.peek_at(1).is_kw("OF") {
+    fn parse_optional_alias(&mut self, preserve_as_of: bool) -> RdbResult<Option<String>> {
+        if self.peek().is_kw("AS") && !(preserve_as_of && self.peek_at(1).is_kw("OF")) {
             self.advance();
             return Ok(Some(self.expect_ident()?));
         }
-        if let Some(ident) = self.peek().as_ident()
-            && !is_clause_stopper(ident)
-            && !stoppers.iter().any(|s| ident.eq_ignore_ascii_case(s))
-        {
-            return Ok(Some(self.expect_ident()?));
+        match self.peek() {
+            Token::QuotedIdent(_) => Ok(Some(self.expect_ident()?)),
+            Token::Ident(ident) if !is_clause_stopper(ident) => Ok(Some(self.expect_ident()?)),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 }
 
