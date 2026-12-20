@@ -3,7 +3,7 @@
 use crate::{
     catalog::TableMeta,
     exec::query,
-    expr::{EvalContext, EvalRow, eval_expr, resolve_column_index},
+    expr::{ColumnIndex, EvalContext, EvalRow, eval_expr, undefined_column},
     sql::ast::{AggCall, Expr, SelectItem},
 };
 use contracts::rdb::{
@@ -38,54 +38,53 @@ pub(super) struct PlainProjection<'a> {
     values: Vec<ProjectionValue<'a>>,
 }
 
-fn undefined_column(table: Option<&str>, name: &str) -> RdbError {
-    let display = table.map_or_else(|| name.to_owned(), |t| format!("{t}.{name}"));
-    RdbError::undefined_column(format!("column \"{display}\" does not exist"))
-}
-
-fn bind_expr_columns(expr: &Expr, input_columns: &[(Option<String>, String)]) -> RdbResult<()> {
-    let bind = |e: &Expr| bind_expr_columns(e, input_columns);
+fn bind_expr_columns(expr: &Expr, lookup: &mut ColumnIndex<'_>) -> RdbResult<()> {
     match expr {
         Expr::Literal(_) | Expr::Param(_) => Ok(()),
-        Expr::Column { table, name } => resolve_column_index(input_columns, table.as_deref(), name)
+        Expr::Column { table, name } => lookup
+            .resolve(table.as_deref(), name)
             .map(|_| ())
             .ok_or_else(|| undefined_column(table.as_deref(), name)),
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            bind(expr)
+            bind_expr_columns(expr, lookup)
         }
         Expr::Binary { left, right, .. } => {
-            bind(left)?;
-            bind(right)
+            bind_expr_columns(left, lookup)?;
+            bind_expr_columns(right, lookup)
         }
         Expr::InList { expr, list, .. } => {
-            bind(expr)?;
-            list.iter().try_for_each(bind)
+            bind_expr_columns(expr, lookup)?;
+            list.iter().try_for_each(|e| bind_expr_columns(e, lookup))
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            bind(expr)?;
-            bind(low)?;
-            bind(high)
+            bind_expr_columns(expr, lookup)?;
+            bind_expr_columns(low, lookup)?;
+            bind_expr_columns(high, lookup)
         }
         Expr::Case {
             operand,
             when_then,
             else_expr,
         } => {
-            operand.as_deref().map_or(Ok(()), bind)?;
+            operand
+                .as_deref()
+                .map_or(Ok(()), |e| bind_expr_columns(e, lookup))?;
             for (cond, res) in when_then {
-                bind(cond)?;
-                bind(res)?;
+                bind_expr_columns(cond, lookup)?;
+                bind_expr_columns(res, lookup)?;
             }
-            else_expr.as_deref().map_or(Ok(()), bind)
+            else_expr
+                .as_deref()
+                .map_or(Ok(()), |e| bind_expr_columns(e, lookup))
         }
         Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => {
-            args.iter().try_for_each(bind)
+            args.iter().try_for_each(|e| bind_expr_columns(e, lookup))
         }
         Expr::Aggregate(call) => match call {
             AggCall::CountStar => Ok(()),
-            AggCall::Expr { expr, .. } => bind(expr),
+            AggCall::Expr { expr, .. } => bind_expr_columns(expr, lookup),
         },
     }
 }
@@ -98,6 +97,7 @@ impl<'a> PlainProjection<'a> {
     ) -> RdbResult<Self> {
         let mut columns = Vec::new();
         let mut values = Vec::new();
+        let mut lookup = ColumnIndex::new(input_columns);
         for item in items {
             match item {
                 SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
@@ -129,13 +129,14 @@ impl<'a> PlainProjection<'a> {
                         .clone()
                         .unwrap_or_else(|| query::default_expr_name(expr));
                     if let Expr::Column { table, name } = expr {
-                        let (idx, ty) = resolve_column_index(input_columns, table.as_deref(), name)
+                        let (idx, ty) = lookup
+                            .resolve(table.as_deref(), name)
                             .and_then(|idx| Some((idx, input_types.get(idx)?)))
                             .ok_or_else(|| undefined_column(table.as_deref(), name))?;
                         columns.push(RdbColumnMeta::simple(col_name, ty.clone(), true));
                         values.push(ProjectionValue::Input(idx));
                     } else {
-                        bind_expr_columns(expr, input_columns)?;
+                        bind_expr_columns(expr, &mut lookup)?;
                         let (col_type, infer_type) = match expr {
                             Expr::Cast { target, .. } => (target.clone(), false),
                             _ => (RdbColumnType::Text, true),
