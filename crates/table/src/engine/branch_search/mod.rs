@@ -30,9 +30,12 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
+    borrow::Borrow,
     cmp::Ordering,
     collections::{BinaryHeap, HashMap, HashSet},
     fmt,
+    hash::Hash,
+    mem,
     sync::Arc,
 };
 use vector::payload::index::matches_payload_eq;
@@ -311,10 +314,147 @@ pub(in crate::engine) fn push_top_k<const HIGHER_IS_BETTER: bool, P>(
 /// Avoids SipHash and heap-allocation overhead on tiny predicates while keeping per-row work O(D).
 const SMALL_TAG_LIMIT: usize = 4;
 
-enum PreparedTagAny<'a> {
+/// Maximum `In` operand count evaluated linearly via `matches_payload_eq` before building
+/// borrowed `HashSet`s. Measured crossover on 128×256 `TagSet` misses is ~24 operands.
+const SMALL_IN_LIMIT: usize = 24;
+
+#[derive(Default)]
+enum PreparedSet<T> {
+    #[default]
     Empty,
+    One(T),
+    Set(HashSet<T>),
+}
+
+impl<T: Eq + Hash> PreparedSet<T> {
+    #[inline]
+    fn insert(&mut self, value: T, cap: usize) {
+        match self {
+            Self::Empty => *self = Self::One(value),
+            Self::One(existing) if *existing == value => {}
+            Self::One(_) => {
+                let Self::One(first) = mem::take(self) else {
+                    return;
+                };
+                let mut set = HashSet::with_capacity(cap);
+                set.insert(first);
+                set.insert(value);
+                *self = Self::Set(set);
+            }
+            Self::Set(set) => {
+                set.insert(value);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn contains<Q>(&self, value: &Q) -> bool
+    where
+        T: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        match self {
+            Self::Empty => false,
+            Self::One(target) => target.borrow() == value,
+            Self::Set(set) => set.contains(value),
+        }
+    }
+
+    #[inline]
+    fn matches_any_tag(&self, doc_tags: &[String]) -> bool
+    where
+        T: Borrow<str>,
+    {
+        match self {
+            Self::Empty => false,
+            Self::One(target) => doc_tags.iter().any(|t| t.as_str() == target.borrow()),
+            Self::Set(set) => doc_tags.iter().any(|t| set.contains(t.as_str())),
+        }
+    }
+}
+
+#[inline]
+fn numeric_key(value: &PayloadValue) -> Option<u64> {
+    let n = value.as_f64()?;
+    if !n.is_finite() {
+        return None;
+    }
+    Some((if n == 0.0 { 0.0 } else { n }).to_bits())
+}
+
+enum PreparedTagAny<'a> {
     Small(&'a [String]),
-    Set(HashSet<&'a str>),
+    Set(PreparedSet<&'a str>),
+}
+
+enum PreparedIn<'a> {
+    Empty,
+    Wide {
+        keywords: PreparedSet<&'a str>,
+        numerics: PreparedSet<u64>,
+        bools: u8,
+    },
+}
+
+impl<'a> PreparedIn<'a> {
+    fn compile(many: &'a [PayloadValue]) -> Self {
+        let (mut kw_cap, mut num_cap) = (0usize, 0usize);
+        for value in many {
+            match value {
+                PayloadValue::Keyword(_) => kw_cap += 1,
+                PayloadValue::Int(_) | PayloadValue::Float(_) => num_cap += 1,
+                PayloadValue::Bool(_) | PayloadValue::TagSet(_) => {}
+            }
+        }
+        let mut keywords = PreparedSet::Empty;
+        let mut numerics = PreparedSet::Empty;
+        let mut bools = 0u8;
+        for value in many {
+            match value {
+                PayloadValue::Keyword(s) => keywords.insert(s.as_str(), kw_cap),
+                PayloadValue::Bool(b) => bools |= 1 << u8::from(*b),
+                PayloadValue::Int(_) | PayloadValue::Float(_) => {
+                    if let Some(key) = numeric_key(value) {
+                        numerics.insert(key, num_cap);
+                    }
+                }
+                PayloadValue::TagSet(_) => {}
+            }
+        }
+        if keywords.is_empty() && numerics.is_empty() && bools == 0 {
+            Self::Empty
+        } else {
+            Self::Wide {
+                keywords,
+                numerics,
+                bools,
+            }
+        }
+    }
+
+    fn matches(&self, stored: &PayloadValue) -> bool {
+        let Self::Wide {
+            keywords,
+            numerics,
+            bools,
+        } = self
+        else {
+            return false;
+        };
+        match stored {
+            PayloadValue::Keyword(s) => keywords.contains(s.as_str()),
+            PayloadValue::TagSet(tags) => keywords.matches_any_tag(tags),
+            PayloadValue::Bool(b) => bools & (1 << u8::from(*b)) != 0,
+            PayloadValue::Int(_) | PayloadValue::Float(_) => {
+                numeric_key(stored).is_some_and(|k| numerics.contains(&k))
+            }
+        }
+    }
 }
 
 enum PreparedTagAll<'a> {
@@ -325,6 +465,10 @@ enum PreparedTagAll<'a> {
 
 enum PreparedPredicate<'a> {
     Leaf(&'a PayloadPredicate),
+    In {
+        attribute: &'a str,
+        values: PreparedIn<'a>,
+    },
     TagAny {
         attribute: &'a str,
         tags: PreparedTagAny<'a>,
@@ -376,21 +520,28 @@ impl<'a> PreparedPredicate<'a> {
 
     fn compile_node(pred: &'a PayloadPredicate, max_all_tags: &mut usize) -> Self {
         match pred {
+            PayloadPredicate::In { attribute, values } => match values.as_slice() {
+                [] => Self::In {
+                    attribute,
+                    values: PreparedIn::Empty,
+                },
+                small if small.len() <= SMALL_IN_LIMIT => Self::Leaf(pred),
+                many => Self::In {
+                    attribute,
+                    values: PreparedIn::compile(many),
+                },
+            },
             PayloadPredicate::TagContainsAny { attribute, tags } => Self::TagAny {
                 attribute,
                 tags: match tags.as_slice() {
-                    [] => PreparedTagAny::Empty,
+                    [] => PreparedTagAny::Set(PreparedSet::Empty),
                     small if small.len() <= SMALL_TAG_LIMIT => PreparedTagAny::Small(small),
                     many => {
-                        let mut set = HashSet::with_capacity(many.len());
+                        let mut set = PreparedSet::Empty;
                         for tag in many {
-                            set.insert(tag.as_str());
+                            set.insert(tag.as_str(), many.len());
                         }
-                        if set.len() <= 1 {
-                            PreparedTagAny::Small(&many[..1])
-                        } else {
-                            PreparedTagAny::Set(set)
-                        }
+                        PreparedTagAny::Set(set)
                     }
                 },
             },
@@ -433,24 +584,23 @@ impl<'a> PreparedPredicate<'a> {
     fn matches(&self, attrs: &[(String, PayloadValue)], scratch: &mut TagAllScratch) -> bool {
         let find = |attribute: &str| attrs.iter().find(|(f, _)| f == attribute).map(|(_, v)| v);
         match self {
+            Self::In { attribute, values } => {
+                !matches!(values, PreparedIn::Empty)
+                    && find(attribute).is_some_and(|v| values.matches(v))
+            }
             Self::TagAny { attribute, tags } => {
-                if matches!(tags, PreparedTagAny::Empty) {
-                    return false;
-                }
-                find(attribute).is_some_and(|v| {
-                    let PayloadValue::TagSet(doc_tags) = v else {
-                        return false;
-                    };
-                    match tags {
-                        PreparedTagAny::Empty => false,
-                        PreparedTagAny::Small(targets) => {
-                            doc_tags.iter().any(|t| targets.contains(t))
+                !matches!(tags, PreparedTagAny::Set(PreparedSet::Empty))
+                    && find(attribute).is_some_and(|v| {
+                        let PayloadValue::TagSet(doc_tags) = v else {
+                            return false;
+                        };
+                        match tags {
+                            PreparedTagAny::Small(targets) => {
+                                doc_tags.iter().any(|t| targets.contains(t))
+                            }
+                            PreparedTagAny::Set(set) => set.matches_any_tag(doc_tags),
                         }
-                        PreparedTagAny::Set(set) => {
-                            doc_tags.iter().any(|t| set.contains(t.as_str()))
-                        }
-                    }
-                })
+                    })
             }
             Self::TagAll { attribute, tags } => find(attribute).is_some_and(|v| {
                 let PayloadValue::TagSet(doc_tags) = v else {
@@ -624,5 +774,73 @@ mod tests {
         ] {
             assert_eq!(mask(pred), want);
         }
+        use PayloadValue::{Bool, Float, Int, Keyword};
+        let kv = |v| vec![(attr.clone(), v)];
+        let (kw, w) = (|s: &str| Keyword(s.into()), SMALL_IN_LIMIT + 1);
+        let ir = [
+            kv(kw("a")),
+            kv(kw("A")),
+            kv(TagSet(sv(&["x", "a"]))),
+            kv(Int(0)),
+            kv(Float(-0.0)),
+            kv(Int(1)),
+            kv(Float(f64::NAN)),
+            kv(Bool(true)),
+            kv(Bool(false)),
+            vec![],
+        ];
+        let ip = |values| In {
+            attribute: attr.clone(),
+            values,
+        };
+        let run = |p: &PayloadPredicate| {
+            let (prep, mut s) = PreparedPredicate::compile(p);
+            ir.iter().enumerate().fold(0u16, |m, (i, r)| {
+                m | (u16::from(prep.matches(r, &mut s)) << i)
+            })
+        };
+        let pad = |mut v: Vec<PayloadValue>, fill| {
+            v.resize(v.len().max(w), fill);
+            v
+        };
+        for values in [
+            vec![],
+            vec![kw("a"), kw("b")],
+            vec![kw("a"); w],
+            pad(
+                vec![
+                    kw("z"),
+                    kw("a"),
+                    Int(0),
+                    Float(1.0),
+                    Bool(true),
+                    TagSet(sv(&["x", "a"])),
+                    Float(f64::NAN),
+                ],
+                kw("m"),
+            ),
+            pad(
+                vec![Float(f64::NAN), Float(f64::INFINITY)],
+                TagSet(sv(&["x"])),
+            ),
+            vec![Float(0.0); w],
+            vec![Bool(false); w],
+        ] {
+            let want = ir.iter().enumerate().fold(0u16, |m, (i, r)| {
+                let hit = r
+                    .iter()
+                    .find(|(f, _)| f == &attr)
+                    .is_some_and(|(_, v)| values.iter().any(|q| matches_payload_eq(v, q)));
+                m | (u16::from(hit) << i)
+            });
+            assert_eq!(run(&ip(values)), want);
+        }
+        assert_eq!(
+            run(&And(vec![
+                ip(pad(vec![kw("a")], kw("z"))),
+                Or(vec![ip(vec![]), ip(vec![kw("a"); w])])
+            ])),
+            0b101
+        );
     }
 }
