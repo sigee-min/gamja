@@ -1,0 +1,304 @@
+//! Fresh SQS delivery and move-claim state transitions (independent leaf; never calls coordinator or replay).
+
+use super::{
+    ack, drop_missing_inflight, encode_receipt_handle, install_visibility_timer, prepare_message,
+    publish_ready, release_inflight_to_ready, requeue_uncommitted,
+};
+use crate::{
+    catalog::QueueRecord,
+    cell::{
+        CellShard, MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard, attempt::AttemptItem,
+        codec::MoveClaim,
+    },
+};
+use contracts::sqs::{ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsMessage, SqsResult};
+use std::sync::atomic::Ordering;
+
+fn account_popped(rt: &QueueRuntime, shard: &mut CellShard, count: usize, moving: bool) {
+    if count == 0 {
+        return;
+    }
+    shard.tentative_pop_count = shard.tentative_pop_count.saturating_add(count);
+    rt.ready_count.fetch_sub(count, Ordering::Relaxed);
+    rt.inflight_count.fetch_add(count, Ordering::Relaxed);
+    if moving {
+        rt.move_claim_count.fetch_add(count, Ordering::SeqCst);
+    }
+}
+
+pub(super) fn receive_fresh(
+    rt: &QueueRuntime,
+    queue: &QueueRecord,
+    req: &ReceiveMessageReq,
+    exact: Option<((u16, u64), &str)>,
+    move_claim: MoveClaim,
+    max: usize,
+    vis_timeout: u32,
+    record_attempt: bool,
+) -> SqsResult<(u64, Vec<SqsMessage>, Vec<AttemptItem>)> {
+    let moving = move_claim != MoveClaim::None;
+    let now = rt.clock.now_ms();
+    let retention_ms = u64::from(queue.message_retention_period) * 1000;
+    let vis_deadline = now.saturating_add(u64::from(vis_timeout) * 1000);
+    let start_cell = exact.map_or_else(
+        || rt.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
+        |((cell, _), _)| usize::from(cell),
+    );
+    let selection = (queue.fifo, exact.is_some());
+    let mut out = Vec::with_capacity(max);
+    let mut delivered = if record_attempt {
+        Vec::with_capacity(max)
+    } else {
+        Vec::new()
+    };
+    let mut budget = ReceiveResponseBudget::default();
+
+    for offset in 0..if exact.is_some() { 1 } else { NUM_CELLS } {
+        if out.len() >= max {
+            break;
+        }
+        let cell_idx = (start_cell + offset) % NUM_CELLS;
+        macro_rules! abort_cell {
+            ($rest:expr, $res:expr, $err:expr) => {{
+                let mut res = $res;
+                requeue_uncommitted(rt, cell_idx, selection, $rest, &mut res);
+                return if out.is_empty() {
+                    Err($err)
+                } else {
+                    Ok((now, out, delivered))
+                };
+            }};
+        }
+        // Exact selection can reach spilled records behind unrelated resident entries.
+        let exact_gate = exact.map(|((cell, seq), _)| rt.msg_ops.lock(usize::from(cell), seq));
+        let selected = if let Some(((cell, seq), id)) = exact {
+            let Some((stored, _)) = rt.durable.get_message_raw(&rt.qhash, cell, seq)? else {
+                return Ok((now, out, delivered));
+            };
+            if stored.message_id != id || stored.visible_at_ms > now {
+                return Ok((now, out, delivered));
+            }
+            Some(stored)
+        } else {
+            None
+        };
+        let (mut popped, needs_refill) = {
+            let mut shard = rt.cells[cell_idx].lock();
+            let items = if let Some(stored) = selected.as_ref() {
+                ack::pop_exact_standard(&mut shard, stored, move_claim)
+            } else {
+                ack::pop_from_shard(&mut shard, queue.fifo, max - out.len(), move_claim)
+            };
+            account_popped(rt, &mut shard, items.len(), moving);
+            let can_refill = shard.non_inflight_count() < rt.max_resident_per_cell
+                || shard.msgs.values().any(|m| m.state == MsgState::Delayed);
+            let need = exact.is_none()
+                && items.len() < (max - out.len())
+                && can_refill
+                && (shard.spill_cursor_seq.is_some() || shard.has_due_delayed_retry(now));
+            (items, need)
+        };
+        drop(exact_gate);
+        let mut reservation = TentativePopGuard::new(rt, cell_idx, popped.len());
+        if needs_refill {
+            if let Err(err) = rt.refill_cell_from_store(queue, cell_idx) {
+                abort_cell!(&popped, reservation, err);
+            }
+            let mut shard = rt.cells[cell_idx].lock();
+            let more = ack::pop_from_shard(
+                &mut shard,
+                queue.fifo,
+                max - out.len() - popped.len(),
+                move_claim,
+            );
+            if !more.is_empty() {
+                account_popped(rt, &mut shard, more.len(), moving);
+                reservation.add(more.len());
+                popped.extend(more);
+            }
+        }
+        if queue.fifo
+            && !popped.is_empty()
+            && let Err(err) = rt.gate_fifo_predecessors(cell_idx, &mut popped, &mut reservation)
+        {
+            abort_cell!(&popped, reservation, err);
+        }
+        for (idx_pos, (seq, receipt_gen, _)) in popped.iter().cloned().enumerate() {
+            let op_guard = rt.msg_ops.lock(cell_idx, seq);
+            // Confirm the popped entry was not deleted before we entered the op gate
+            // (possible only for a prior VisibilityTimeout=0 receipt sharing `receipt_gen`).
+            {
+                let mut shard = rt.cells[cell_idx].lock();
+                let still_ours = shard.msgs.get(&seq).is_some_and(|idx| {
+                    idx.state == MsgState::Inflight
+                        && idx.receipt_gen == receipt_gen
+                        && idx.visibility_timer_id.is_none()
+                });
+                if !still_ours {
+                    reservation.release_in_shard(&mut shard, 1);
+                    continue;
+                }
+            }
+            // Pre-commit failures release remaining tentative pops.
+            let stored = match rt.durable.get_message_raw(&rt.qhash, cell_idx as u16, seq) {
+                Ok(stored) => stored,
+                Err(err) => {
+                    drop(op_guard);
+                    abort_cell!(&popped[idx_pos..], reservation, err);
+                }
+            };
+            let Some((mut stored, raw)) = stored else {
+                drop_missing_inflight(rt, cell_idx, queue.fifo, seq, &mut reservation);
+                continue;
+            };
+            if exact.is_some_and(|(_, id)| stored.message_id != id)
+                || (moving && stored.visible_at_ms > now)
+            {
+                drop(op_guard);
+                requeue_uncommitted(
+                    rt,
+                    cell_idx,
+                    selection,
+                    &popped[idx_pos..],
+                    &mut reservation,
+                );
+                return Ok((now, out, delivered));
+            }
+            if stored.sent_ts_ms.saturating_add(retention_ms) <= now {
+                let deleted =
+                    match rt
+                        .durable
+                        .delete_message_if_eq(&rt.qhash, cell_idx as u16, seq, &raw)
+                    {
+                        Ok(deleted) => deleted,
+                        Err(err) => {
+                            // Preserve retry state without releasing the slab payload.
+                            drop(op_guard);
+                            abort_cell!(&popped[idx_pos..], reservation, err);
+                        }
+                    };
+                if deleted {
+                    rt.durable.release_payload(&stored.payload);
+                }
+                drop_missing_inflight(rt, cell_idx, queue.fifo, seq, &mut reservation);
+                continue;
+            }
+            if !moving {
+                stored.receive_count = stored.receive_count.saturating_add(1);
+                if stored.first_receive_ts_ms.is_none() {
+                    stored.first_receive_ts_ms = Some(now);
+                }
+                stored.last_receive_ts_ms = Some(now);
+            }
+            let prospective_gen = if moving || vis_timeout == 0 {
+                receipt_gen.saturating_add(1)
+            } else {
+                receipt_gen
+            };
+            stored.visible_at_ms = vis_deadline;
+            stored.receipt_gen = prospective_gen;
+            stored.move_claim = if moving && vis_timeout > 0 {
+                move_claim
+            } else {
+                MoveClaim::None
+            };
+
+            // Admit the response before advancing the durable receive count.
+            let mut candidate = match prepare_message(
+                rt,
+                (cell_idx as u16, seq, prospective_gen),
+                &stored,
+                queue.fifo,
+                req,
+                &mut budget,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    drop(op_guard);
+                    abort_cell!(&popped[idx_pos..], reservation, err);
+                }
+            };
+            let err = match rt.durable.update_message_if_eq(&rt.qhash, &stored, &raw) {
+                Ok(true) => None,
+                Ok(false) => {
+                    // Record disappeared or changed beneath us (e.g. external writer);
+                    // never resurrect a deleted record.
+                    match rt.durable.get_message_raw(&rt.qhash, cell_idx as u16, seq) {
+                        Ok(None) => {
+                            drop_missing_inflight(rt, cell_idx, queue.fifo, seq, &mut reservation);
+                            continue;
+                        }
+                        Ok(Some(_)) => Some(SqsError::internal(
+                            "ReceiveMessage lost guarded commit to concurrent record rewrite",
+                        )),
+                        Err(err) => Some(err),
+                    }
+                }
+                Err(err) => Some(err),
+            };
+            if let Some(err) = err {
+                drop(op_guard);
+                abort_cell!(&popped[idx_pos..], reservation, err);
+            }
+
+            // Durable commit point: publish the receive to the runtime (timer or Ready lane).
+            let mut recorded_tid = None;
+            let mut released_gen = None;
+            {
+                let mut shard = rt.cells[cell_idx].lock();
+                if move_claim == MoveClaim::Internal {
+                    if let Some(idx) = shard.msgs.get_mut(&seq) {
+                        idx.receipt_gen = prospective_gen;
+                        idx.visible_at_ms = vis_deadline;
+                    }
+                } else if vis_timeout == 0 {
+                    released_gen = release_inflight_to_ready(
+                        rt,
+                        &mut shard,
+                        queue.fifo,
+                        seq,
+                        vis_deadline,
+                        None,
+                    );
+                } else if let Some(idx) = shard.msgs.get_mut(&seq) {
+                    idx.receipt_gen = prospective_gen;
+                    recorded_tid = Some(install_visibility_timer(
+                        rt,
+                        idx,
+                        (cell_idx as u16, seq),
+                        vis_deadline,
+                    ));
+                }
+                reservation.release_in_shard(&mut shard, 1);
+            }
+            if move_claim != MoveClaim::Internal {
+                if vis_timeout == 0 {
+                    publish_ready(rt, 1, 0);
+                    if let Some(g) = released_gen
+                        && g != prospective_gen
+                    {
+                        candidate.receipt_handle =
+                            encode_receipt_handle(&rt.pk, cell_idx as u16, seq, g);
+                    }
+                } else {
+                    rt.wheel_wake.notify_one();
+                    if record_attempt && let Some(tid) = recorded_tid {
+                        delivered.push(AttemptItem {
+                            cell: cell_idx as u16,
+                            seq,
+                            receipt_gen: prospective_gen,
+                            receive_count: stored.receive_count,
+                            visibility_timer_id: tid,
+                            visible_at_ms: vis_deadline,
+                            message_id: stored.message_id.clone(),
+                        });
+                    }
+                }
+            }
+
+            drop(op_guard);
+            out.push(candidate);
+        }
+    }
+    Ok((now, out, delivered))
+}
