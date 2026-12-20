@@ -1268,6 +1268,16 @@ async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
             RdbErrorCode::UndefinedFunction,
             "function count() does not exist",
         ),
+        (
+            r#"SELECT COUNT(*) FROM orders WHERE FALSE GROUP BY id ORDER BY COUNT(orders."Amount")"#,
+            RdbErrorCode::UndefinedColumn,
+            "column \"orders.Amount\" does not exist",
+        ),
+        (
+            "SELECT COUNT(*) AS missing FROM orders WHERE FALSE ORDER BY COUNT(missing)",
+            RdbErrorCode::UndefinedColumn,
+            "column \"missing\" does not exist",
+        ),
     ] {
         let e = h.err(&s, sql).await;
         assert_eq!((e.code, e.message.as_str()), (code, msg), "error: {sql}");
@@ -1276,6 +1286,57 @@ async fn global_aggregates_detected_in_between_in_and_qualified_calls() {
         h.rows(&s, "SELECT COUNT(*), SUM(amount) FROM orders WHERE FALSE")
             .await,
         vec![vec![I8(0), Null]]
+    );
+    h.exec(&s, "CREATE TABLE empty_orders (id INT, amount INT)")
+        .await;
+    for (tname, tbl) in [
+        ("empty_orders", "empty_orders"),
+        ("orders", "orders WHERE FALSE"),
+        ("orders", "orders"),
+    ] {
+        let grp_err = format!(
+            r#"column "{tname}.amount" must appear in the GROUP BY clause or be used in an aggregate function"#
+        );
+        for (q, st, msg) in [
+            ("GROUP BY missing", "42703", "missing"),
+            ("GROUP BY missing + 1", "42703", "missing"),
+            (
+                r#"GROUP BY id HAVING COUNT("Amount") > 0"#,
+                "42703",
+                "Amount",
+            ),
+            (r#"GROUP BY id ORDER BY COUNT("Amount")"#, "42703", "Amount"),
+            ("GROUP BY id HAVING amount > 0", "42803", grp_err.as_str()),
+        ] {
+            let sql = format!("SELECT COUNT(*) FROM {tbl} {q}");
+            let e = h.err(&s, &sql).await;
+            let want = if st == "42803" {
+                msg.into()
+            } else {
+                format!(r#"column "{msg}" does not exist"#)
+            };
+            assert_eq!((e.sqlstate(), e.message), (st, want), "{sql}");
+        }
+    }
+    for sql in [
+        "SELECT orders.id, COUNT(orders.amount) FROM orders WHERE FALSE GROUP BY orders.id HAVING COUNT(orders.amount) = 0 ORDER BY COUNT(orders.amount)",
+        "SELECT id, COUNT(*) FROM orders WHERE FALSE GROUP BY 1 HAVING COUNT(amount) = 0",
+        "SELECT 1 / 0, COUNT(*) FROM orders WHERE FALSE GROUP BY 1 / 0 HAVING COUNT(1 / 0) = 0",
+    ] {
+        assert!(h.rows(&s, sql).await.is_empty(), "{sql}");
+    }
+    assert_eq!(
+        h.rows(&s, "SELECT COUNT(amount) FROM empty_orders").await,
+        vec![vec![I8(0)]]
+    );
+    assert_eq!(
+        h.rows(&s, "SELECT COUNT(orders.amount) FROM orders WHERE FALSE")
+            .await,
+        vec![vec![I8(0)]]
+    );
+    assert_eq!(
+        h.rows(&s, "SELECT orders.id, COUNT(orders.amount) FROM orders GROUP BY orders.id ORDER BY COUNT(orders.amount), orders.id").await,
+        vec![vec![I4(1), I8(1)], vec![I4(2), I8(1)], vec![I4(3), I8(1)]]
     );
 
     // Grouped query controls.
