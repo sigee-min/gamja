@@ -84,7 +84,10 @@ impl KeyIndex {
     }
 }
 
-pub(super) type OrderKeys = Vec<Vec<RdbValue>>;
+pub(super) enum OrderKeys {
+    Output(Vec<usize>),
+    Eval { width: usize, values: Vec<RdbValue> },
+}
 
 type GroupInput<'a> = (&'a [(Option<String>, String)], &'a [&'a Vec<RdbValue>]);
 
@@ -107,18 +110,18 @@ fn resolve_ordinal(clause: &str, expr: &Expr, len: usize) -> RdbResult<Option<us
     let Expr::Literal(RdbValue::Int8(pos)) = expr else {
         return Ok(None);
     };
-    let idx = usize::try_from(*pos).ok().and_then(|p| p.checked_sub(1));
-    match idx.filter(|&i| i < len) {
-        Some(i) => Ok(Some(i)),
-        None => Err(RdbError::syntax(format!(
-            "{clause} position {pos} is not in select list"
-        ))),
-    }
+    usize::try_from(*pos)
+        .ok()
+        .and_then(|p| p.checked_sub(1))
+        .filter(|&i| i < len)
+        .map(Some)
+        .ok_or_else(|| RdbError::syntax(format!("{clause} position {pos} is not in select list")))
 }
 
-pub(super) fn eval_plain_select(
+pub(super) fn eval_select_rows(
     stmt: &SelectStmt,
     rel: &MaterializedRelation,
+    has_aggs: bool,
     eval_order_by: bool,
     session: &StatementSession<'_>,
     params: &[RdbValue],
@@ -126,110 +129,85 @@ pub(super) fn eval_plain_select(
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
     let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
-    let order_scope = if eval_order_by {
-        Some(OrderByScope::new(
-            &stmt.order_by,
-            &projection.columns,
-            &rel.columns,
-            None,
-            params,
-            region,
-        )?)
-    } else {
-        None
-    };
-    let mut out_rows = Vec::with_capacity(rel.rows.len());
-    let mut order_keys = Vec::with_capacity(if eval_order_by { rel.rows.len() } else { 0 });
-    let mut ctx = EvalContext {
-        session,
-        params,
-        region,
-        outbox,
-    };
-
-    for row in &rel.rows {
-        session.check_timeout()?;
-        let erow = EvalRow {
-            columns: &rel.columns,
-            values: row,
-        };
-        let projected = projection.eval_row(&erow, &mut ctx)?;
-        if let Some(columns) = projection.inferred_columns(&projected) {
-            projection.columns = columns;
-        }
-        if let Some(scope) = &order_scope {
-            order_keys.push(scope.eval_keys(&projected, row, None, session)?);
-        }
-        out_rows.push(projected);
-    }
-
-    Ok((projection.columns, out_rows, order_keys))
-}
-
-pub(super) fn eval_grouped_select(
-    stmt: &SelectStmt,
-    rel: &MaterializedRelation,
-    session: &StatementSession<'_>,
-    params: &[RdbValue],
-    region: &str,
-    outbox: &mut Vec<RdbOutboxMessage>,
-) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys)> {
-    let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
-    let group_keys: Vec<GroupExpr<'_>> = stmt
-        .group_by
-        .iter()
-        .map(|ge| {
-            let key = match resolve_ordinal("GROUP BY", ge, projection.values().len())? {
-                Some(idx) => match projection.values()[idx] {
-                    ProjectionValue::Input(col_idx) => GroupExpr::Column(col_idx),
-                    ProjectionValue::Expr { expr, .. } => GroupExpr::Expr(expr),
-                },
-                None => GroupExpr::Expr(ge),
-            };
-            let key = match key {
-                GroupExpr::Expr(Expr::Column { table, name }) => {
-                    resolve_column_index(&rel.columns, table.as_deref(), name)
-                        .map_or(key, GroupExpr::Column)
+    let group_keys: Vec<GroupExpr<'_>> = if has_aggs {
+        stmt.group_by
+            .iter()
+            .map(|ge| {
+                let key = match resolve_ordinal("GROUP BY", ge, projection.values().len())? {
+                    Some(idx) => match projection.values()[idx] {
+                        ProjectionValue::Input(col_idx) => GroupExpr::Column(col_idx),
+                        ProjectionValue::Expr { expr, .. } => GroupExpr::Expr(expr),
+                    },
+                    None => GroupExpr::Expr(ge),
+                };
+                let key = match key {
+                    GroupExpr::Expr(Expr::Column { table, name }) => {
+                        resolve_column_index(&rel.columns, table.as_deref(), name)
+                            .map_or(key, GroupExpr::Column)
+                    }
+                    other => other,
+                };
+                if let GroupExpr::Expr(expr) = key
+                    && expr_has_agg(expr)
+                {
+                    return Err(RdbError::syntax(
+                        "aggregate functions are not allowed in GROUP BY",
+                    ));
                 }
-                other => other,
-            };
-            if let GroupExpr::Expr(expr) = key
-                && expr_has_agg(expr)
-            {
-                return Err(RdbError::syntax(
-                    "aggregate functions are not allowed in GROUP BY",
-                ));
-            }
-            Ok(key)
-        })
-        .collect::<RdbResult<_>>()?;
-    let order_scope = if !stmt.order_by.is_empty() {
-        Some(OrderByScope::new(
-            &stmt.order_by,
-            &projection.columns,
-            &rel.columns,
-            Some(&group_keys),
-            params,
-            region,
-        )?)
+                Ok(key)
+            })
+            .collect::<RdbResult<_>>()?
     } else {
-        None
+        Vec::new()
     };
-
-    let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
+    let order_scope = eval_order_by
+        .then(|| {
+            OrderByScope::new(
+                &stmt.order_by,
+                &projection.columns,
+                &rel.columns,
+                has_aggs.then_some(group_keys.as_slice()),
+                params,
+                region,
+            )
+        })
+        .transpose()?;
     let mut ctx = EvalContext {
         session,
         params,
         region,
         outbox,
     };
-    if group_keys.is_empty() {
-        let mut members = Vec::with_capacity(rel.rows.len());
+    let mut out_rows = Vec::with_capacity(if has_aggs { 0 } else { rel.rows.len() });
+    let mut order_keys = order_scope.as_ref().map_or_else(
+        || OrderKeys::Output(Vec::new()),
+        |s| s.new_order_keys(if has_aggs { 0 } else { rel.rows.len() }),
+    );
+    if !has_aggs {
         for row in &rel.rows {
             session.check_timeout()?;
-            members.push(row);
+            let erow = EvalRow {
+                columns: &rel.columns,
+                values: row,
+            };
+            let projected = projection.eval_row(&erow, &mut ctx)?;
+            if let Some(cols) = projection.inferred_columns(&projected) {
+                projection.columns = cols;
+            }
+            if let Some(scope) = &order_scope {
+                scope.eval_keys(&projected, row, None, session, &mut order_keys)?;
+            }
+            out_rows.push(projected);
         }
-        groups.push((Vec::new(), members));
+        return Ok((projection.columns, out_rows, order_keys));
+    }
+
+    let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
+    if group_keys.is_empty() {
+        for _ in &rel.rows {
+            session.check_timeout()?;
+        }
+        groups.push((Vec::new(), rel.rows.iter().collect()));
     } else {
         let mut index = KeyIndex::new();
         let mut key: Vec<Cow<'_, RdbValue>> = Vec::with_capacity(group_keys.len());
@@ -262,31 +240,26 @@ pub(super) fn eval_grouped_select(
             }
         }
     }
-
-    let mut out_rows = Vec::new();
-    let mut order_keys = Vec::with_capacity(order_scope.as_ref().map_or(0, |_| groups.len()));
+    if let OrderKeys::Eval { values, .. } = &mut order_keys {
+        values.reserve(groups.len().saturating_mul(stmt.order_by.len()));
+    }
     for (group_key, group_rows) in &groups {
         session.check_timeout()?;
         let group_erow = EvalRow {
             columns: &rel.columns,
             values: group_rows.first().map_or(&[][..], |v| v.as_slice()),
         };
+        let eval_agg = |e, ctx: &mut EvalContext<'_>| {
+            eval_agg_expr(e, &group_erow, &rel.columns, group_rows, None, session, ctx)
+        };
         if let Some(having) = &stmt.having
-            && as_bool(&eval_agg_expr(
-                having,
-                &group_erow,
-                &rel.columns,
-                group_rows,
-                None,
-                session,
-                &mut ctx,
-            )?)? != Some(true)
+            && as_bool(&eval_agg(having, &mut ctx)?)? != Some(true)
         {
             continue;
         }
         let mut projected = Vec::with_capacity(projection.values().len());
         for item in projection.values() {
-            let val = match item {
+            projected.push(match item {
                 ProjectionValue::Input(col_idx) => {
                     group_erow.values.get(*col_idx).cloned().ok_or_else(|| {
                         RdbError::undefined_column(format!(
@@ -295,28 +268,20 @@ pub(super) fn eval_grouped_select(
                         ))
                     })?
                 }
-                ProjectionValue::Expr { expr, .. } => eval_agg_expr(
-                    expr,
-                    &group_erow,
-                    &rel.columns,
-                    group_rows,
-                    None,
-                    session,
-                    &mut ctx,
-                )?,
-            };
-            projected.push(val);
+                ProjectionValue::Expr { expr, .. } => eval_agg(expr, &mut ctx)?,
+            });
         }
-        if let Some(columns) = projection.inferred_columns(&projected) {
-            projection.columns = columns;
+        if let Some(cols) = projection.inferred_columns(&projected) {
+            projection.columns = cols;
         }
         if let Some(scope) = &order_scope {
-            order_keys.push(scope.eval_keys(
+            scope.eval_keys(
                 &projected,
                 group_key,
                 Some((&rel.columns, group_rows)),
                 session,
-            )?);
+                &mut order_keys,
+            )?;
         }
         out_rows.push(projected);
     }
@@ -426,32 +391,61 @@ pub(super) fn stmt_has_agg(stmt: &SelectStmt) -> bool {
         || stmt.order_by.iter().any(|item| expr_has_agg(&item.expr))
 }
 
-fn expr_has_agg(expr: &Expr) -> bool {
+fn walk_expr<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr) -> bool) {
+    if !visit(expr) {
+        return;
+    }
     match expr {
-        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => false,
-        Expr::Aggregate(_) => true,
-        Expr::Function { args, .. } => args.iter().any(expr_has_agg),
-        Expr::Binary { left, right, .. } => expr_has_agg(left) || expr_has_agg(right),
+        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Aggregate(_) => {}
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
-            expr_has_agg(expr)
+            walk_expr(expr, visit);
         }
-        Expr::InList { expr, list, .. } => expr_has_agg(expr) || list.iter().any(expr_has_agg),
+        Expr::Binary { left, right, .. } => {
+            walk_expr(left, visit);
+            walk_expr(right, visit);
+        }
+        Expr::InList { expr, list, .. } => {
+            walk_expr(expr, visit);
+            list.iter().for_each(|e| walk_expr(e, visit));
+        }
         Expr::Between {
             expr, low, high, ..
-        } => expr_has_agg(expr) || expr_has_agg(low) || expr_has_agg(high),
+        } => {
+            for e in [expr, low, high] {
+                walk_expr(e, visit);
+            }
+        }
         Expr::Case {
             operand,
             when_then,
             else_expr,
         } => {
-            operand.as_deref().is_some_and(expr_has_agg)
-                || when_then
-                    .iter()
-                    .any(|(c, r)| expr_has_agg(c) || expr_has_agg(r))
-                || else_expr.as_deref().is_some_and(expr_has_agg)
+            if let Some(op) = operand {
+                walk_expr(op, visit);
+            }
+            for (c, r) in when_then {
+                walk_expr(c, visit);
+                walk_expr(r, visit);
+            }
+            if let Some(el) = else_expr {
+                walk_expr(el, visit);
+            }
         }
-        Expr::Array(elems) | Expr::Row(elems) => elems.iter().any(expr_has_agg),
+        Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => {
+            args.iter().for_each(|e| walk_expr(e, visit));
+        }
     }
+}
+
+fn expr_has_agg(expr: &Expr) -> bool {
+    let mut found = false;
+    walk_expr(expr, &mut |e| {
+        if matches!(e, Expr::Aggregate(_)) {
+            found = true;
+        }
+        !found
+    });
+    found
 }
 
 /// Canonical ORDER BY binding scope shared by plain and grouped queries.
@@ -503,46 +497,34 @@ impl<'a> OrderByScope<'a> {
                 if let Some(idx) = resolve_ordinal("ORDER BY", &item.expr, out_cols.len())? {
                     return Ok(OrderKey::Output(idx));
                 }
-                Ok(match &item.expr {
-                    Expr::Column { table, name } => {
-                        match resolve_column_index(&columns, table.as_deref(), name) {
-                            Some(slot) if slot < out_cols.len() => OrderKey::Output(slot),
-                            Some(slot) => {
-                                let fb = slot - out_cols.len();
-                                OrderKey::Fallback(if group_by.is_some() {
-                                    group_key_indices[fb]
-                                } else {
-                                    fb
-                                })
-                            }
-                            None => OrderKey::Expr {
-                                expr: &item.expr,
-                                group_keys: Vec::new(),
-                            },
-                        }
-                    }
-                    expr => {
-                        if let Some(exprs) = group_by.filter(|_| has_computed_group_keys) {
-                            if let Some(idx) = find_computed_group_key(expr, exprs, input_cols) {
-                                OrderKey::Fallback(idx)
-                            } else {
-                                let mut group_keys = Vec::new();
-                                bind_computed_group_subtrees(
-                                    expr,
-                                    exprs,
-                                    input_cols,
-                                    &mut group_keys,
-                                );
-                                OrderKey::Expr { expr, group_keys }
-                            }
+                if let Expr::Column { table, name } = &item.expr
+                    && let Some(slot) = resolve_column_index(&columns, table.as_deref(), name)
+                {
+                    return Ok(if slot < out_cols.len() {
+                        OrderKey::Output(slot)
+                    } else {
+                        let fb = slot - out_cols.len();
+                        OrderKey::Fallback(if group_by.is_some() {
+                            group_key_indices[fb]
                         } else {
-                            OrderKey::Expr {
-                                expr,
-                                group_keys: Vec::new(),
-                            }
+                            fb
+                        })
+                    });
+                }
+                let mut group_keys = Vec::new();
+                if let Some(exprs) = group_by.filter(|_| has_computed_group_keys) {
+                    bind_computed_group_subtrees(&item.expr, exprs, input_cols, &mut group_keys);
+                }
+                Ok(
+                    if group_keys.len() == 1 && std::ptr::eq(group_keys[0].0, &item.expr) {
+                        OrderKey::Fallback(group_keys[0].1)
+                    } else {
+                        OrderKey::Expr {
+                            expr: &item.expr,
+                            group_keys,
                         }
-                    }
-                })
+                    },
+                )
             })
             .collect::<RdbResult<_>>()?;
         if !keys.iter().any(|k| matches!(k, OrderKey::Expr { .. })) {
@@ -558,18 +540,38 @@ impl<'a> OrderByScope<'a> {
         })
     }
 
+    fn new_order_keys(&self, cap: usize) -> OrderKeys {
+        self.keys
+            .iter()
+            .map(|k| match k {
+                OrderKey::Output(idx) => Some(*idx),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .map_or_else(
+                || OrderKeys::Eval {
+                    width: self.keys.len(),
+                    values: Vec::with_capacity(cap.saturating_mul(self.keys.len())),
+                },
+                OrderKeys::Output,
+            )
+    }
+
     fn eval_keys(
         &self,
         projected: &[RdbValue],
         fallback: &[RdbValue],
         group: Option<GroupInput<'_>>,
         session: &StatementSession<'_>,
-    ) -> RdbResult<Vec<RdbValue>> {
+        out: &mut OrderKeys,
+    ) -> RdbResult<()> {
+        let OrderKeys::Eval { values: dst, .. } = out else {
+            return Ok(());
+        };
         let mut values: Option<Vec<RdbValue>> = None;
-        let mut keys = Vec::with_capacity(self.keys.len());
         let mut dummy_outbox = Vec::new();
         for key in &self.keys {
-            let val = match key {
+            dst.push(match key {
                 OrderKey::Output(idx) => projected[*idx].clone(),
                 OrderKey::Fallback(idx) => fallback[*idx].clone(),
                 OrderKey::Expr { expr, group_keys } => {
@@ -599,14 +601,12 @@ impl<'a> OrderByScope<'a> {
                                     .find(|(bound, _)| std::ptr::eq(*bound, sub))
                                     .map(|(_, idx)| fallback[*idx].clone())
                             };
-                            let resolve_bound = (!group_keys.is_empty())
-                                .then_some(&lookup_bound as &BoundExprFn<'_>);
                             eval_agg_expr(
                                 expr,
                                 &sort_erow,
                                 cols,
                                 rows,
-                                resolve_bound,
+                                Some(&lookup_bound),
                                 session,
                                 &mut ctx,
                             )?
@@ -616,27 +616,10 @@ impl<'a> OrderByScope<'a> {
                         }
                     }
                 }
-            };
-            keys.push(val);
+            });
         }
-        Ok(keys)
+        Ok(())
     }
-}
-
-fn find_computed_group_key(
-    expr: &Expr,
-    group_by: &[GroupExpr<'_>],
-    input_cols: &[(Option<String>, String)],
-) -> Option<usize> {
-    if matches!(expr, Expr::Column { .. }) {
-        return None;
-    }
-    group_by.iter().position(|ge| match ge {
-        GroupExpr::Column(_) => false,
-        GroupExpr::Expr(g) => {
-            !matches!(g, Expr::Column { .. }) && bound_expr_eq(expr, g, input_cols)
-        }
-    })
 }
 
 fn bind_computed_group_subtrees<'a>(
@@ -645,67 +628,31 @@ fn bind_computed_group_subtrees<'a>(
     input_cols: &[(Option<String>, String)],
     out: &mut Vec<(&'a Expr, usize)>,
 ) {
-    if let Some(key_idx) = find_computed_group_key(expr, group_by, input_cols) {
-        out.push((expr, key_idx));
-        return;
-    }
-    match expr {
-        // Aggregate arguments remain scoped to group member rows, not ORDER BY slots.
-        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Aggregate(_) => {}
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            bind_computed_group_subtrees(expr, group_by, input_cols, out);
+    // Aggregate arguments remain scoped to group member rows, not ORDER BY slots.
+    walk_expr(expr, &mut |e| {
+        if matches!(e, Expr::Aggregate(_)) {
+            return false;
         }
-        Expr::Binary { left, right, .. } => {
-            bind_computed_group_subtrees(left, group_by, input_cols, out);
-            bind_computed_group_subtrees(right, group_by, input_cols, out);
+        if !matches!(e, Expr::Column { .. })
+            && let Some(key_idx) = group_by.iter().position(|ge| {
+                matches!(ge, GroupExpr::Expr(g) if !matches!(g, Expr::Column { .. }) && bound_expr_eq(e, g, input_cols))
+            })
+        {
+            out.push((e, key_idx));
+            return false;
         }
-        Expr::InList { expr, list, .. } => {
-            bind_computed_group_subtrees(expr, group_by, input_cols, out);
-            for item in list {
-                bind_computed_group_subtrees(item, group_by, input_cols, out);
-            }
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            bind_computed_group_subtrees(expr, group_by, input_cols, out);
-            bind_computed_group_subtrees(low, group_by, input_cols, out);
-            bind_computed_group_subtrees(high, group_by, input_cols, out);
-        }
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            if let Some(op) = operand {
-                bind_computed_group_subtrees(op, group_by, input_cols, out);
-            }
-            for (cond, res) in when_then {
-                bind_computed_group_subtrees(cond, group_by, input_cols, out);
-                bind_computed_group_subtrees(res, group_by, input_cols, out);
-            }
-            if let Some(el) = else_expr {
-                bind_computed_group_subtrees(el, group_by, input_cols, out);
-            }
-        }
-        Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => {
-            for arg in args {
-                bind_computed_group_subtrees(arg, group_by, input_cols, out);
-            }
-        }
-    }
+        true
+    });
 }
 
-fn bound_expr_eq(left: &Expr, right: &Expr, input_cols: &[(Option<String>, String)]) -> bool {
-    let slice_eq = |a: &[Expr], b: &[Expr]| {
-        a.len() == b.len()
-            && a.iter()
-                .zip(b)
-                .all(|(x, y)| bound_expr_eq(x, y, input_cols))
+fn bound_expr_eq(left: &Expr, right: &Expr, cols: &[(Option<String>, String)]) -> bool {
+    let eq = |a, b| bound_expr_eq(a, b, cols);
+    let seq = |a: &[Expr], b: &[Expr]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| bound_expr_eq(x, y, cols))
     };
-    let opt_eq = |a: Option<&Expr>, b: Option<&Expr>| match (a, b) {
+    let opt = |a: Option<&Expr>, b: Option<&Expr>| match (a, b) {
         (None, None) => true,
-        (Some(x), Some(y)) => bound_expr_eq(x, y, input_cols),
+        (Some(x), Some(y)) => bound_expr_eq(x, y, cols),
         _ => false,
     };
     match (left, right) {
@@ -713,168 +660,231 @@ fn bound_expr_eq(left: &Expr, right: &Expr, input_cols: &[(Option<String>, Strin
         (Expr::Param(a), Expr::Param(b)) => a == b,
         (
             Expr::Column {
-                table: lt,
-                name: ln,
+                table: t1,
+                name: n1,
             },
             Expr::Column {
-                table: rt,
-                name: rn,
+                table: t2,
+                name: n2,
             },
         ) => {
-            let idx = resolve_column_index(input_cols, lt.as_deref(), ln);
-            idx.is_some() && idx == resolve_column_index(input_cols, rt.as_deref(), rn)
+            let i = resolve_column_index(cols, t1.as_deref(), n1);
+            i.is_some() && i == resolve_column_index(cols, t2.as_deref(), n2)
         }
-        (Expr::Unary { op: lo, expr: le }, Expr::Unary { op: ro, expr: re }) => {
-            lo == ro && bound_expr_eq(le, re, input_cols)
+        (Expr::Unary { op: o1, expr: e1 }, Expr::Unary { op: o2, expr: e2 }) => {
+            o1 == o2 && eq(e1, e2)
         }
         (
             Expr::Binary {
-                left: ll,
-                op: lo,
-                right: lr,
+                left: l1,
+                op: o1,
+                right: r1,
             },
             Expr::Binary {
-                left: rl,
-                op: ro,
-                right: rr,
+                left: l2,
+                op: o2,
+                right: r2,
             },
-        ) => lo == ro && bound_expr_eq(ll, rl, input_cols) && bound_expr_eq(lr, rr, input_cols),
+        ) => o1 == o2 && eq(l1, l2) && eq(r1, r2),
         (
             Expr::IsNull {
-                expr: le,
-                negated: ln,
+                expr: e1,
+                negated: n1,
             },
             Expr::IsNull {
-                expr: re,
-                negated: rn,
+                expr: e2,
+                negated: n2,
             },
-        ) => ln == rn && bound_expr_eq(le, re, input_cols),
+        ) => n1 == n2 && eq(e1, e2),
         (
             Expr::InList {
-                expr: le,
-                list: ll,
-                negated: ln,
+                expr: e1,
+                list: l1,
+                negated: n1,
             },
             Expr::InList {
-                expr: re,
-                list: rl,
-                negated: rn,
+                expr: e2,
+                list: l2,
+                negated: n2,
             },
-        ) => ln == rn && bound_expr_eq(le, re, input_cols) && slice_eq(ll, rl),
+        ) => n1 == n2 && eq(e1, e2) && seq(l1, l2),
         (
             Expr::Between {
-                expr: le,
-                low: llo,
-                high: lhi,
-                negated: ln,
+                expr: e1,
+                low: a1,
+                high: b1,
+                negated: n1,
             },
             Expr::Between {
-                expr: re,
-                low: rlo,
-                high: rhi,
-                negated: rn,
+                expr: e2,
+                low: a2,
+                high: b2,
+                negated: n2,
             },
-        ) => {
-            ln == rn
-                && bound_expr_eq(le, re, input_cols)
-                && bound_expr_eq(llo, rlo, input_cols)
-                && bound_expr_eq(lhi, rhi, input_cols)
-        }
+        ) => n1 == n2 && eq(e1, e2) && eq(a1, a2) && eq(b1, b2),
         (
             Expr::Cast {
-                expr: le,
-                target: lt,
+                expr: e1,
+                target: t1,
             },
             Expr::Cast {
-                expr: re,
-                target: rt,
+                expr: e2,
+                target: t2,
             },
-        ) => lt == rt && bound_expr_eq(le, re, input_cols),
+        ) => t1 == t2 && eq(e1, e2),
         (
             Expr::Case {
-                operand: lo,
-                when_then: lw,
-                else_expr: le,
+                operand: o1,
+                when_then: w1,
+                else_expr: e1,
             },
             Expr::Case {
-                operand: ro,
-                when_then: rw,
-                else_expr: re,
+                operand: o2,
+                when_then: w2,
+                else_expr: e2,
             },
         ) => {
-            opt_eq(lo.as_deref(), ro.as_deref())
-                && opt_eq(le.as_deref(), re.as_deref())
-                && lw.len() == rw.len()
-                && lw.iter().zip(rw).all(|((lc, lr), (rc, rr))| {
-                    bound_expr_eq(lc, rc, input_cols) && bound_expr_eq(lr, rr, input_cols)
-                })
+            opt(o1.as_deref(), o2.as_deref())
+                && opt(e1.as_deref(), e2.as_deref())
+                && w1.len() == w2.len()
+                && w1
+                    .iter()
+                    .zip(w2)
+                    .all(|((c1, r1), (c2, r2))| eq(c1, c2) && eq(r1, r2))
         }
         (
             Expr::Function {
-                schema: ls,
-                name: ln,
-                args: la,
-                star: lstar,
-                distinct: ldist,
+                schema: s1,
+                name: n1,
+                args: a1,
+                star: st1,
+                distinct: d1,
             },
             Expr::Function {
-                schema: rs,
-                name: rn,
-                args: ra,
-                star: rstar,
-                distinct: rdist,
+                schema: s2,
+                name: n2,
+                args: a2,
+                star: st2,
+                distinct: d2,
             },
         ) => {
-            let schema_eq = match (ls.as_deref(), rs.as_deref()) {
+            let schema_eq = match (s1.as_deref(), s2.as_deref()) {
                 (None, None) => true,
-                (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                 _ => false,
             };
-            schema_eq
-                && ln.eq_ignore_ascii_case(rn)
-                && lstar == rstar
-                && ldist == rdist
-                && slice_eq(la, ra)
+            schema_eq && n1.eq_ignore_ascii_case(n2) && st1 == st2 && d1 == d2 && seq(a1, a2)
         }
-        (Expr::Array(la), Expr::Array(ra)) | (Expr::Row(la), Expr::Row(ra)) => slice_eq(la, ra),
+        (Expr::Array(a), Expr::Array(b)) | (Expr::Row(a), Expr::Row(b)) => seq(a, b),
         _ => false,
     }
 }
 
-pub(super) fn cmp_order_keys(
-    order_by: &[OrderByItem],
-    ka: &[RdbValue],
-    kb: &[RdbValue],
-) -> Ordering {
-    for (i, item) in order_by.iter().enumerate() {
-        let (va, vb) = (&ka[i], &kb[i]);
-        let nulls_ord = if item.nulls_first.unwrap_or(item.desc) {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        };
-        let ord = match (va.is_null(), vb.is_null()) {
-            (true, true) => Ordering::Equal,
-            (true, false) => nulls_ord,
-            (false, true) => nulls_ord.reverse(),
-            (false, false) if item.desc => compare_values(va, vb).reverse(),
-            (false, false) => compare_values(va, vb),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
+fn cmp_order_val(item: &OrderByItem, va: &RdbValue, vb: &RdbValue) -> Ordering {
+    let nf = item.nulls_first.unwrap_or(item.desc);
+    match (va.is_null(), vb.is_null()) {
+        (true, true) => Ordering::Equal,
+        (true, false) if nf => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (false, true) if nf => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) if item.desc => compare_values(vb, va),
+        (false, false) => compare_values(va, vb),
     }
-    Ordering::Equal
 }
 
-pub(super) fn sort_projected_rows(
+pub(super) fn select_order_indices(
     order_by: &[OrderByItem],
-    proj_rows: Vec<Vec<RdbValue>>,
-    order_keys: OrderKeys,
-) -> Vec<Vec<RdbValue>> {
-    debug_assert_eq!(proj_rows.len(), order_keys.len());
-    let mut keyed: Vec<(Vec<RdbValue>, Vec<RdbValue>)> =
-        proj_rows.into_iter().zip(order_keys).collect();
-    keyed.sort_by(|(_, ka), (_, kb)| cmp_order_keys(order_by, ka, kb));
-    keyed.into_iter().map(|(row, _)| row).collect()
+    keys: Option<&OrderKeys>,
+    rows: &[Vec<RdbValue>],
+    off: Option<usize>,
+    lim: Option<usize>,
+) -> Vec<usize> {
+    let n = rows.len();
+    let offset = off.unwrap_or(0);
+    let end = lim.map_or(n, |l| offset.saturating_add(l).min(n));
+    if offset >= end {
+        return Vec::new();
+    }
+    let Some(keys) = keys else {
+        return (offset..end).collect();
+    };
+    let cmp_key = |a: usize, b: usize| {
+        for (i, item) in order_by.iter().enumerate() {
+            let (va, vb) = match keys {
+                OrderKeys::Output(cols) => (&rows[a][cols[i]], &rows[b][cols[i]]),
+                OrderKeys::Eval { width, values } => {
+                    (&values[a * width + i], &values[b * width + i])
+                }
+            };
+            let ord = cmp_order_val(item, va, vb);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    };
+    if end == 1 {
+        let mut best = 0;
+        for i in 1..n {
+            if cmp_key(i, best) == Ordering::Less {
+                best = i;
+            }
+        }
+        return vec![best];
+    }
+    let cmp_stable = |a: usize, b: usize| cmp_key(a, b).then_with(|| a.cmp(&b));
+    if end < n && end <= n / 8 && end <= 4096 {
+        let mut heap: Vec<usize> = (0..end).collect();
+        let sift_down = |h: &mut [usize], mut p: usize, val: usize| {
+            while p * 2 + 1 < h.len() {
+                let mut c = p * 2 + 1;
+                if c + 1 < h.len() && cmp_stable(h[c + 1], h[c]) == Ordering::Greater {
+                    c += 1;
+                }
+                if cmp_stable(h[c], val) != Ordering::Greater {
+                    break;
+                }
+                h[p] = h[c];
+                p = c;
+            }
+            h[p] = val;
+        };
+        for p in (0..end / 2).rev() {
+            let val = heap[p];
+            sift_down(&mut heap, p, val);
+        }
+        for i in end..n {
+            if cmp_key(i, heap[0]) == Ordering::Less {
+                sift_down(&mut heap, 0, i);
+            }
+        }
+        heap.sort_unstable_by(|&a, &b| cmp_stable(a, b));
+        heap.drain(..offset);
+        return heap;
+    }
+    if let [item] = order_by {
+        let mut keyed: Vec<(&RdbValue, usize)> = match keys {
+            OrderKeys::Output(cols) => rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (&r[cols[0]], i))
+                .collect(),
+            OrderKeys::Eval { values, .. } => {
+                values.iter().enumerate().map(|(i, v)| (v, i)).collect()
+            }
+        };
+        keyed.sort_by(|(va, _), (vb, _)| cmp_order_val(item, va, vb));
+        return keyed
+            .into_iter()
+            .skip(offset)
+            .take(end - offset)
+            .map(|(_, i)| i)
+            .collect();
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by(|&a, &b| cmp_key(a, b));
+    indices.drain(..offset);
+    indices.truncate(end - offset);
+    indices
 }
