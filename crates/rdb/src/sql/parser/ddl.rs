@@ -380,7 +380,7 @@ impl Parser<'_> {
                         "multiple default values specified for column \"{name}\""
                     )));
                 }
-                default_sql = Some(self.capture_sql(false)?);
+                default_sql = Some(self.capture_default_sql()?);
             } else if self.consume_kw("GENERATED") {
                 self.parse_generated_identity()?;
                 is_identity = true;
@@ -438,7 +438,7 @@ impl Parser<'_> {
 
     fn parse_check_constraint(&mut self, name: String) -> RdbResult<TableConstraint> {
         self.expect(&Token::LParen)?;
-        let expr_sql = self.capture_sql(true)?;
+        let expr_sql = self.capture_paren_sql()?;
         Ok(TableConstraint::Check { name, expr_sql })
     }
 
@@ -520,7 +520,7 @@ impl Parser<'_> {
     fn reject_index_with_options(&mut self) -> RdbResult<()> {
         if self.consume_kw("WITH") {
             self.expect(&Token::LParen)?;
-            let opts = self.capture_sql(true)?;
+            let opts = self.capture_paren_sql()?;
             if opts.trim().is_empty() {
                 return Err(RdbError::syntax("expected option inside WITH (...)"));
             }
@@ -667,27 +667,37 @@ impl Parser<'_> {
         Ok(cols)
     }
 
-    /// Capture raw SQL tokens for a column `DEFAULT` expression (`inside_parens = false`)
-    /// or inside an already-opened `(` until its matching `)` (`inside_parens = true`).
-    fn capture_sql(&mut self, inside_parens: bool) -> RdbResult<String> {
-        let mut depth = usize::from(inside_parens);
+    /// Parse a column `DEFAULT` expression using the expression grammar and retain its SQL span.
+    fn capture_default_sql(&mut self) -> RdbResult<String> {
+        let tok = self.peek();
+        if (tok.is_kw("NOT") && self.peek_at(1).is_kw("NULL"))
+            || [
+                "PRIMARY",
+                "UNIQUE",
+                "DEFAULT",
+                "CHECK",
+                "REFERENCES",
+                "GENERATED",
+            ]
+            .into_iter()
+            .any(|kw| tok.is_kw(kw))
+        {
+            return Err(RdbError::syntax("expected expression after DEFAULT"));
+        }
+        let start = self.pos;
+        let _ = self.parse_expr()?;
+        Ok(self.tokens[start..self.pos]
+            .iter()
+            .map(Token::to_sql)
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+
+    /// Capture raw SQL tokens inside an already-opened `(` until its matching `)`.
+    fn capture_paren_sql(&mut self) -> RdbResult<String> {
+        let mut depth = 1usize;
         let mut parts = Vec::new();
         loop {
-            let tok = self.peek();
-            if !inside_parens
-                && depth == 0
-                && (matches!(tok, Token::Comma | Token::RParen | Token::Eof)
-                    || tok.is_kw("NOT")
-                    || (!parts.is_empty() && tok.is_kw("NULL"))
-                    || tok.is_kw("PRIMARY")
-                    || tok.is_kw("UNIQUE")
-                    || tok.is_kw("DEFAULT")
-                    || tok.is_kw("CHECK")
-                    || tok.is_kw("REFERENCES")
-                    || tok.is_kw("GENERATED"))
-            {
-                break;
-            }
             match self.advance() {
                 Token::LParen => {
                     depth += 1;
@@ -695,7 +705,7 @@ impl Parser<'_> {
                 }
                 Token::RParen => {
                     depth -= 1;
-                    if inside_parens && depth == 0 {
+                    if depth == 0 {
                         break;
                     }
                     parts.push(")".into());
@@ -703,9 +713,6 @@ impl Parser<'_> {
                 Token::Eof => return Err(RdbError::syntax("unterminated '(' in DDL")),
                 other => parts.push(other.to_sql()),
             }
-        }
-        if !inside_parens && parts.is_empty() {
-            return Err(RdbError::syntax("expected expression after DEFAULT"));
         }
         Ok(parts.join(" "))
     }
@@ -926,9 +933,56 @@ mod tests {
             "CREATE TABLE t (a INT DEFAULT (1 + 2",
             "CREATE TABLE t (a INT CHECK (a > 0",
             "CREATE TABLE t (a INT DEFAULT CHECK (a > 0))",
+            "CREATE TABLE t (a INT DEFAULT NOT NULL)",
+            "CREATE TABLE t (a INT DEFAULT NOT)",
+            "CREATE TABLE t (a INT DEFAULT CASE WHEN TRUE THEN NULL ELSE 7)",
+            "ALTER TABLE t ADD COLUMN a INT DEFAULT NOT",
+            "ALTER TABLE t ADD COLUMN a INT DEFAULT 1 DEFAULT 2",
+            "CREATE TABLE t (a INT DEFAULT 1 NOT NULL DEFAULT 2)",
         ] {
             let err = parse_sql(sql).expect_err(sql);
             assert_eq!((err.code, err.sqlstate()), s, "{sql}");
+        }
+        for (spec, want_sql, want_nullable) in [
+            (
+                "INT DEFAULT CASE WHEN TRUE THEN NULL ELSE 7 END",
+                "CASE WHEN TRUE THEN NULL ELSE 7 END",
+                true,
+            ),
+            (
+                "TEXT DEFAULT CASE WHEN TRUE THEN 'NOT NULL' ELSE NULL END NULL",
+                "CASE WHEN TRUE THEN 'NOT NULL' ELSE NULL END",
+                true,
+            ),
+            ("BOOL DEFAULT NOT FALSE NOT NULL", "NOT FALSE", false),
+            (
+                "BOOL DEFAULT TRUE IS NOT NULL NOT NULL",
+                "TRUE IS NOT NULL",
+                false,
+            ),
+            (
+                "BOOL DEFAULT NULL IS NOT NULL NULL",
+                "NULL IS NOT NULL",
+                true,
+            ),
+            ("INT DEFAULT NULL NOT NULL", "NULL", false),
+        ] {
+            for ddl in [
+                format!("CREATE TABLE t (a {spec})"),
+                format!("ALTER TABLE t ADD COLUMN a {spec}"),
+            ] {
+                let col = match parse_sql(&ddl).expect(&ddl) {
+                    Statement::CreateTable { columns, .. } => columns.into_iter().next().unwrap(),
+                    Statement::AlterTable {
+                        action: AddColumn { column, .. },
+                        ..
+                    } => column,
+                    other => panic!("{ddl}: {other:?}"),
+                };
+                assert_eq!(col.default_sql.as_deref(), Some(want_sql), "{ddl}");
+                assert_eq!(col.nullable, want_nullable, "{ddl}");
+                super::super::parse_expr_str(want_sql).expect(want_sql);
+            }
         }
         let stmt = super::super::parse_sql_in_schema(
             "CREATE TABLE t (a INT DEFAULT NULL NOT NULL REFERENCES p, b TEXT DEFAULT coalesce(f('a, b)', 1), (2)) CHECK (b != 'x)y'), FOREIGN KEY (b, a) REFERENCES s.q (y, x))",
