@@ -1,10 +1,12 @@
 //! `RdbEngine`: top-level distributed MVCC SQL engine implementing [`contracts::rdb::RdbPort`].
 
 pub mod ddl;
+mod dispatch;
 pub mod dml;
 mod index_key;
 pub mod pg_catalog;
 pub(crate) mod plan;
+mod port;
 mod projection;
 pub mod query;
 mod transaction;
@@ -14,20 +16,13 @@ pub(crate) use transaction::check_statement_deadline;
 
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, RdbCatalog, TableMeta},
-    mvcc::{
-        BeginTxParams, DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, OutboxDelivery, TxManager,
-    },
-    sql::{Statement, parse_sql_in_schema, parser::parse_sql_with_set_values},
+    mvcc::{DEFAULT_IDLE_IN_TX_TIMEOUT_MS, MAX_ACTIVE_TXS, OutboxDelivery, TxManager},
     storage::{RdbStoreRouter, branch_io::read_key, shard_key_for_database},
     vector_idx::VectorIndexRegistry,
 };
 use contracts::{
     branch::AsOfPoint,
-    rdb::{
-        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbFuture,
-        RdbIsolationLevel, RdbOutboxMessage, RdbPort, RdbQueryResult, RdbResult, RdbResultCap,
-        RdbRoleAuthInfo, RdbSessionContext, RdbTxId, RdbValue,
-    },
+    rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbTxId, RdbValue},
     slab::SlabPort,
     sqs::SqsPort,
     table::PlatformTableClient,
@@ -328,293 +323,5 @@ impl RdbEngine {
         let store = self.store_for_database(root_db_id)?;
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         read_key(&snap, db.branch_id.as_deref(), as_of, key).map_err(RdbError::from_model_error)
-    }
-
-    async fn exec_statement_inner(
-        &self,
-        session: &RdbSessionContext,
-        sql: &str,
-        params: &[RdbValue],
-        result_cap: Option<RdbResultCap>,
-    ) -> RdbResult<RdbQueryResult> {
-        let _ = self.reap_idle_transactions();
-        if let Some(cap) = result_cap {
-            cap.validate()?;
-        }
-        let schema = self.effective_schema_for_parse(session);
-        let (stmt, set_values) = parse_sql_with_set_values(sql, &schema)?;
-        match stmt {
-            Statement::Empty => Ok(empty_result(RdbCommandTag::Empty, session.tx_id)),
-            Statement::Begin {
-                isolation,
-                read_only,
-            } => {
-                if let Some(tx_id) = session.tx_id {
-                    self.tx_manager.with_tx_mut(tx_id, |_| Ok(()))?;
-                    return Ok(empty_result(RdbCommandTag::Begin, Some(tx_id)));
-                }
-                let iso = isolation.unwrap_or(session.isolation);
-                let resp = self.begin_tx_sync(session, iso, read_only)?;
-                Ok(empty_result(RdbCommandTag::Begin, Some(resp.tx_id)))
-            }
-            Statement::Commit => {
-                let mut tag = RdbCommandTag::Commit;
-                if let Some(tx_id) = session.tx_id {
-                    let pending = self
-                        .tx_manager
-                        .with_tx_mut(tx_id, |tx| Ok(tx.pending_session_settings.clone()))?;
-                    self.commit_write(tx_id).await?;
-                    if !pending.is_empty() {
-                        tag = RdbCommandTag::CommitWithSettings(pending);
-                    }
-                }
-                Ok(empty_result(tag, None))
-            }
-            Statement::Rollback => {
-                if let Some(tx_id) = session.tx_id {
-                    self.tx_manager.rollback(tx_id)?;
-                }
-                Ok(empty_result(RdbCommandTag::Rollback, None))
-            }
-            Statement::Savepoint(name) => {
-                let tx_id = session.tx_id.ok_or_else(|| {
-                    RdbError::syntax("SAVEPOINT can only be used in transaction blocks")
-                })?;
-                self.tx_manager.with_tx_mut(tx_id, |tx| {
-                    tx.create_savepoint(&name);
-                    Ok(())
-                })?;
-                Ok(empty_result(RdbCommandTag::Savepoint, Some(tx_id)))
-            }
-            Statement::ReleaseSavepoint(name) => {
-                let tx_id = session.tx_id.ok_or_else(|| {
-                    RdbError::syntax("RELEASE SAVEPOINT can only be used in transaction blocks")
-                })?;
-                self.tx_manager
-                    .with_tx_mut(tx_id, |tx| tx.release_savepoint(&name))?;
-                Ok(empty_result(RdbCommandTag::Release, Some(tx_id)))
-            }
-            Statement::RollbackToSavepoint(name) => {
-                let tx_id = session.tx_id.ok_or_else(|| {
-                    RdbError::syntax("ROLLBACK TO SAVEPOINT can only be used in transaction blocks")
-                })?;
-                self.tx_manager.rollback_to_savepoint(tx_id, &name)?;
-                Ok(empty_result(RdbCommandTag::Rollback, Some(tx_id)))
-            }
-            Statement::SetTransactionReadOnly(read_only) => {
-                self.set_transaction_mode(session, read_only)
-            }
-            Statement::Set { name, value, local } => {
-                let values = set_values.unwrap_or_else(|| vec![value]);
-                self.set_parameter(session, &name, values, local)
-            }
-            stmt => {
-                self.execute_data_statement(session, stmt, params, result_cap)
-                    .await
-            }
-        }
-    }
-
-    fn begin_tx_sync(
-        &self,
-        session: &RdbSessionContext,
-        isolation: RdbIsolationLevel,
-        read_only: bool,
-    ) -> RdbResult<RdbBeginTxResp> {
-        let _live = self.database_lifecycle.read();
-        self.catalog.ensure_bootstrap(&session.cluster)?;
-        let db = self
-            .catalog
-            .require_database(&session.cluster, &session.database)?;
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let read_only = read_only || session.read_only;
-        let store = if read_only {
-            self.store_for_database(root_db_id)?
-        } else {
-            self.pin_store_for_database(root_db_id)?
-        };
-        let durability = self
-            .store_router
-            .durability_for_store(&store)
-            .map_err(RdbError::from_model_error)?;
-        let tx_id = self.tx_manager.begin(BeginTxParams {
-            database: db.name,
-            branch: db.branch_id,
-            isolation,
-            read_only,
-            store,
-            slab: Arc::clone(&self.slab),
-            durability,
-        })?;
-        self.tx_manager.with_tx_mut(tx_id, |tx| {
-            tx.database_identity = Some((db.cluster_id, db.db_id));
-            Ok(())
-        })?;
-        Ok(RdbBeginTxResp { tx_id })
-    }
-}
-
-impl RdbPort for RdbEngine {
-    fn execute_statement_capped<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-        params: &'a [RdbValue],
-        result_cap: Option<RdbResultCap>,
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        Box::pin(self.exec_statement_inner(session, sql, params, result_cap))
-    }
-
-    fn batch_execute<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-        param_sets: &'a [Vec<RdbValue>],
-    ) -> RdbFuture<'a, RdbBatchExecuteResp> {
-        Box::pin(async move {
-            let mut results = Vec::with_capacity(param_sets.len());
-            for params in param_sets {
-                results.push(
-                    self.exec_statement_inner(session, sql, params, None)
-                        .await?,
-                );
-            }
-            Ok(RdbBatchExecuteResp { results })
-        })
-    }
-
-    fn begin_tx<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        isolation: RdbIsolationLevel,
-        read_only: bool,
-    ) -> RdbFuture<'a, RdbBeginTxResp> {
-        Box::pin(async move { self.begin_tx_sync(session, isolation, read_only) })
-    }
-
-    fn commit_tx<'a>(
-        &'a self,
-        _session: &'a RdbSessionContext,
-        tx_id: RdbTxId,
-    ) -> RdbFuture<'a, ()> {
-        Box::pin(async move {
-            let _ = self.reap_idle_transactions();
-            self.commit_write(tx_id).await
-        })
-    }
-
-    fn rollback_tx<'a>(
-        &'a self,
-        _session: &'a RdbSessionContext,
-        tx_id: RdbTxId,
-    ) -> RdbFuture<'a, ()> {
-        Box::pin(async move {
-            let _ = self.reap_idle_transactions();
-            self.tx_manager.rollback(tx_id)
-        })
-    }
-
-    fn copy_in<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-        payload: &'a [u8],
-    ) -> RdbFuture<'a, RdbQueryResult> {
-        Box::pin(async move {
-            let schema = self.effective_schema_for_parse(session);
-            let stmt = parse_sql_in_schema(sql, &schema)?;
-            match stmt {
-                Statement::Copy {
-                    schema,
-                    table,
-                    columns,
-                    from_stdin: true,
-                    format,
-                    delimiter,
-                    header,
-                } => {
-                    let stmt_session = self.statement_session(session, true, true)?;
-                    let result = self
-                        .exec_copy_in(
-                            &stmt_session,
-                            dml::CopyRequest {
-                                schema,
-                                table,
-                                columns,
-                                format,
-                                delimiter,
-                                header,
-                            },
-                            payload,
-                        )
-                        .await;
-                    self.abort_on_timeout(session.tx_id, result)
-                }
-                _ => Err(RdbError::syntax("expected COPY ... FROM STDIN")),
-            }
-        })
-    }
-
-    fn copy_out<'a>(
-        &'a self,
-        session: &'a RdbSessionContext,
-        sql: &'a str,
-    ) -> RdbFuture<'a, RdbCopyOutResp> {
-        Box::pin(async move {
-            let schema = self.effective_schema_for_parse(session);
-            let stmt = parse_sql_in_schema(sql, &schema)?;
-            match stmt {
-                Statement::Copy {
-                    schema,
-                    table,
-                    columns,
-                    from_stdin: false,
-                    format,
-                    delimiter,
-                    header,
-                } => {
-                    let stmt_session = self.statement_session(session, false, true)?;
-                    let result = self.exec_copy_out(
-                        &stmt_session,
-                        dml::CopyRequest {
-                            schema,
-                            table,
-                            columns,
-                            format,
-                            delimiter,
-                            header,
-                        },
-                    );
-                    self.abort_on_timeout(session.tx_id, result)
-                }
-                _ => Err(RdbError::syntax("expected COPY ... TO STDOUT")),
-            }
-        })
-    }
-
-    fn get_role_auth_info<'a>(
-        &'a self,
-        cluster: &'a str,
-        role_name: &'a str,
-    ) -> RdbFuture<'a, RdbRoleAuthInfo> {
-        let catalog = Arc::clone(&self.catalog);
-        let cluster = cluster.to_owned();
-        let role_name = role_name.to_owned();
-        Box::pin(transaction::run_write(move || {
-            catalog.ensure_bootstrap(&cluster)?;
-            let role = catalog.get_role(&cluster, &role_name)?.ok_or_else(|| {
-                RdbError::new(
-                    contracts::rdb::RdbErrorCode::InvalidPassword,
-                    format!("role \"{role_name}\" does not exist"),
-                )
-            })?;
-            Ok(RdbRoleAuthInfo {
-                role_name: role.name.clone(),
-                can_login: role.can_login,
-                is_superuser: role.is_superuser,
-                has_rds_iam: role.has_rds_iam(),
-                scram_verifier: role.scram_verifier,
-            })
-        }))
     }
 }
