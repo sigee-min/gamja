@@ -2,7 +2,7 @@
 //! JSONB `->`/`->>`, `pgvector` `<->`/`<=>`/`<#>`, string concat `||`, and comments.
 
 use contracts::rdb::{
-    RdbError, RdbResult,
+    RdbError, RdbErrorCode, RdbResult, parse_float8_text,
     sql_token::{SqlCursor, SqlToken, decode_quoted_ident, decode_string_lit},
 };
 
@@ -202,9 +202,13 @@ pub fn tokenize(sql: &str) -> RdbResult<Vec<Token>> {
             }
             let raw = &rest[..i];
             if is_float {
-                let v = raw
-                    .parse::<f64>()
-                    .map_err(|_| RdbError::syntax(format!("invalid float literal '{raw}'")))?;
+                let v = match parse_float8_text(raw, true) {
+                    Ok(v) => v,
+                    Err(err) if err.code == RdbErrorCode::InvalidTextRepresentation => {
+                        return Err(RdbError::syntax(format!("invalid float literal '{raw}'")));
+                    }
+                    Err(err) => return Err(err),
+                };
                 tokens.push(Token::FloatLit(v));
             } else {
                 let v = raw
