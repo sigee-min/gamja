@@ -101,6 +101,10 @@ impl TableMeta {
             .position(|c| c.name.eq_ignore_ascii_case(name))
     }
 
+    pub(crate) fn column_index_exact(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+
     pub(crate) fn column_types(&self) -> Vec<RdbColumnType> {
         self.columns.iter().map(|c| c.col_type.clone()).collect()
     }

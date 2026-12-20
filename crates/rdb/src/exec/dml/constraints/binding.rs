@@ -62,7 +62,7 @@ fn resolve_fk_column_indices(
     let child_indices = columns
         .iter()
         .map(|c| {
-            child_tbl.column_index(c).ok_or_else(|| {
+            child_tbl.column_index_exact(c).ok_or_else(|| {
                 missing_col_err(format!(
                     "foreign key \"{name}\" references missing column \"{c}\" on table \"{}\"",
                     child_tbl.name
@@ -82,7 +82,7 @@ fn resolve_fk_column_indices(
         ref_columns
             .iter()
             .map(|c| {
-                target_tbl.column_index(c).ok_or_else(|| {
+                target_tbl.column_index_exact(c).ok_or_else(|| {
                     missing_col_err(format!(
                         "foreign key \"{name}\" on table \"{}\" references missing column \"{c}\" on \"{}\"",
                         child_tbl.name, target_tbl.name
