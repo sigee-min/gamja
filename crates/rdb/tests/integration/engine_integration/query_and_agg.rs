@@ -434,6 +434,42 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
             vec![vec![RdbValue::Array(vec![I8(1), I8(5)])]],
         ),
         (
+            "SELECT ARRAY[2] < ARRAY[10]",
+            vec![vec![RdbValue::Bool(true)]],
+        ),
+        (
+            "SELECT ARRAY['a,b'] = ARRAY['a','b']",
+            vec![vec![RdbValue::Bool(false)]],
+        ),
+        (
+            "SELECT ARRAY[1, 2] < ARRAY[1, 2, 3], ARRAY[ARRAY[1], ARRAY[4]] > ARRAY[ARRAY[1, 2]], ARRAY[ARRAY[1, 2]] < ARRAY[ARRAY[1], ARRAY[2]], ARRAY[1, 2] < ARRAY[ARRAY[1, 2]]",
+            vec![vec![RdbValue::Bool(true); 4]],
+        ),
+        (
+            "SELECT ARRAY[NULL] = ARRAY['NULL'], ARRAY[NULL] > ARRAY['NULL'], ARRAY[NULL] = ARRAY[NULL], NULL = ARRAY[NULL], ARRAY[9007199254740992::numeric] < ARRAY[9007199254740993::numeric], ARRAY[1.0::numeric] = ARRAY[1.00::numeric]",
+            vec![vec![
+                RdbValue::Bool(false),
+                RdbValue::Bool(true),
+                RdbValue::Bool(true),
+                Null,
+                RdbValue::Bool(true),
+                RdbValue::Bool(true),
+            ]],
+        ),
+        (
+            "SELECT CASE WHEN a.id = 1 AND b.id = 1 THEN ARRAY[10] WHEN a.id = 1 THEN ARRAY[2] WHEN b.id = 1 THEN ARRAY[1, 10] ELSE ARRAY[1, 2] END AS arr FROM dup_target_t a CROSS JOIN pc b ORDER BY arr",
+            vec![
+                vec![RdbValue::Array(vec![I8(1), I8(2)])],
+                vec![RdbValue::Array(vec![I8(1), I8(10)])],
+                vec![RdbValue::Array(vec![I8(2)])],
+                vec![RdbValue::Array(vec![I8(10)])],
+            ],
+        ),
+        (
+            "SELECT CASE WHEN id = 1 THEN ARRAY[NULL] ELSE NULL END AS arr FROM dup_target_t ORDER BY arr",
+            vec![vec![RdbValue::Array(vec![Null])], vec![Null]],
+        ),
+        (
             r#"WITH t AS (SELECT 1 AS "array") SELECT "array" FROM t"#,
             vec![vec![I8(1)]],
         ),
