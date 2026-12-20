@@ -75,6 +75,8 @@ pub enum RdbErrorCode {
     InvalidRowCountInResultOffsetClause,
     /// `22003` — numeric_value_out_of_range
     NumericValueOutOfRange,
+    /// `22025` — invalid_escape_sequence
+    InvalidEscapeSequence,
     /// `42P16` — invalid_table_definition
     InvalidTableDefinition,
     /// `42701` — duplicate_column
@@ -121,6 +123,7 @@ impl RdbErrorCode {
             Self::InvalidRowCountInLimitClause => "2201W",
             Self::InvalidRowCountInResultOffsetClause => "2201X",
             Self::NumericValueOutOfRange => "22003",
+            Self::InvalidEscapeSequence => "22025",
             Self::InvalidTableDefinition => "42P16",
             Self::DuplicateColumn => "42701",
             Self::GroupingError => "42803",
@@ -164,6 +167,7 @@ impl RdbErrorCode {
             "2201W" => Some(Self::InvalidRowCountInLimitClause),
             "2201X" => Some(Self::InvalidRowCountInResultOffsetClause),
             "22003" => Some(Self::NumericValueOutOfRange),
+            "22025" => Some(Self::InvalidEscapeSequence),
             "42P16" => Some(Self::InvalidTableDefinition),
             "42701" => Some(Self::DuplicateColumn),
             "42803" => Some(Self::GroupingError),
