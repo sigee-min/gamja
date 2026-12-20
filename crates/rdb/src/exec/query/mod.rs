@@ -21,7 +21,7 @@ use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
     expr::{
         EvalContext, EvalRow, as_bool,
-        cast::{sql_key_eq, to_i64},
+        cast::{cast_value, sql_key_eq},
         eval_expr,
     },
     mvcc::RowLockMode,
@@ -815,6 +815,7 @@ pub(crate) enum PageClause {
 }
 
 /// Evaluates a `LIMIT` or `OFFSET` expression: `NULL` resolves to `None` (unbounded/zero),
+/// floating-point inputs use the checked `BIGINT` cast (ties-to-even, `22003` on nonfinite/overflow),
 /// and negative integers are rejected with SQLSTATE `2201W`/`2201X`.
 pub(crate) fn eval_page_clause(
     clause: PageClause,
@@ -834,10 +835,11 @@ pub(crate) fn eval_page_clause(
         outbox: &mut dummy,
     };
     let val = eval_expr(e, &EvalRow::empty(), &mut ctx)?;
-    if val.is_null() {
-        return Ok(None);
-    }
-    let v = to_i64(&val)?;
+    let v = match cast_value(&val, &RdbColumnType::Int8)? {
+        RdbValue::Null => return Ok(None),
+        RdbValue::Int8(v) => v,
+        _ => return Err(RdbError::datatype_mismatch("expected integer value")),
+    };
     if v < 0 {
         return Err(match clause {
             PageClause::Limit => RdbError::new(
