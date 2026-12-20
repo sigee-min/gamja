@@ -542,6 +542,13 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
         return false;
     };
     segs.filter(|s| !s.is_empty()).all(|seg| {
+        if !fold && !seg.contains('_') {
+            let Some(i) = mid.find(seg) else {
+                return false;
+            };
+            mid = &mid[i + seg.len()..];
+            return true;
+        }
         loop {
             if let Some(next) = strip_like_seg(mid, seg, fold, false) {
                 mid = next;
