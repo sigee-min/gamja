@@ -60,34 +60,29 @@ impl RdbEngine {
                     "INSERT has more or fewer expressions than target columns",
                 ));
             }
-            let mut values = vec![RdbValue::Null; dctx.tbl.columns.len()];
-            let mut provided = vec![false; dctx.tbl.columns.len()];
-            let mut outbox = Vec::new();
-            let mut ctx = EvalContext {
-                session: run.session,
-                params: run.params,
-                region: &self.config.region,
-                outbox: &mut outbox,
-            };
-            for (&col_idx, expr) in target_cols.iter().zip(raw_row.iter()) {
-                let val = eval_expr(expr, &EvalRow::empty(), &mut ctx)?;
-                values[col_idx] = cast_value(&val, &dctx.tbl.columns[col_idx].col_type)?;
-                provided[col_idx] = true;
-            }
-            for (idx, col) in dctx.tbl.columns.iter().enumerate() {
-                if provided[idx] {
-                    continue;
+            let values = self.eval_with_outbox(run, |ctx| {
+                let mut values = vec![RdbValue::Null; dctx.tbl.columns.len()];
+                let mut provided = vec![false; dctx.tbl.columns.len()];
+                for (&col_idx, expr) in target_cols.iter().zip(raw_row.iter()) {
+                    let val = eval_expr(expr, &EvalRow::empty(), ctx)?;
+                    values[col_idx] = cast_value(&val, &dctx.tbl.columns[col_idx].col_type)?;
+                    provided[col_idx] = true;
                 }
-                let val = if col.is_serial || col.is_identity {
-                    RdbValue::Int8(self.next_sequence_value(dctx, idx as u16)?)
-                } else if let Some(def_sql) = &col.default_sql {
-                    eval_expr(&parse_expr_str(def_sql)?, &EvalRow::empty(), &mut ctx)?
-                } else {
-                    continue;
-                };
-                values[idx] = cast_value(&val, &col.col_type)?;
-            }
-            self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
+                for (idx, col) in dctx.tbl.columns.iter().enumerate() {
+                    if provided[idx] {
+                        continue;
+                    }
+                    let val = if col.is_serial || col.is_identity {
+                        RdbValue::Int8(self.next_sequence_value(dctx, idx as u16)?)
+                    } else if let Some(def_sql) = &col.default_sql {
+                        eval_expr(&parse_expr_str(def_sql)?, &EvalRow::empty(), ctx)?
+                    } else {
+                        continue;
+                    };
+                    values[idx] = cast_value(&val, &col.col_type)?;
+                }
+                Ok(values)
+            })?;
             self.validate_candidate_constraints(run.session, dctx, &values, run.params)?;
 
             let pk_bytes = self.compute_pk_bytes(dctx, &values)?;

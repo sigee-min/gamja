@@ -132,28 +132,37 @@ fn bind_dml_exprs<'a>(
 }
 
 impl RdbEngine {
+    fn eval_with_outbox<T>(
+        &self,
+        run: &DmlRun<'_, '_>,
+        eval: impl FnOnce(&mut EvalContext<'_>) -> RdbResult<T>,
+    ) -> RdbResult<T> {
+        let mut outbox = Vec::new();
+        let value = eval(&mut EvalContext {
+            session: run.session,
+            params: run.params,
+            region: &self.config.region,
+            outbox: &mut outbox,
+        })?;
+        self.stage_outbox_in_tx(run.dctx.tx_id, outbox)?;
+        Ok(value)
+    }
+
     fn record_dml_row(&self, run: &mut DmlRun<'_, '_>, values: &[RdbValue]) -> RdbResult<()> {
         run.affected += 1;
-        if let Some((proj, cols)) = run.returning.as_mut() {
-            let mut outbox = Vec::new();
-            let mut ctx = EvalContext {
-                session: run.session,
-                params: run.params,
-                region: &self.config.region,
-                outbox: &mut outbox,
+        if let Some((mut proj, cols)) = run.returning.take() {
+            let row = EvalRow {
+                columns: &cols,
+                values,
             };
-            let projected = proj.eval_row(
-                &EvalRow {
-                    columns: cols,
-                    values,
-                },
-                &mut ctx,
-            )?;
-            self.stage_outbox_in_tx(run.dctx.tx_id, outbox)?;
-            if let Some(columns) = proj.inferred_columns(&projected) {
+            let res = self.eval_with_outbox(run, |ctx| proj.eval_row(&row, ctx));
+            if let Ok(projected) = &res
+                && let Some(columns) = proj.inferred_columns(projected)
+            {
                 proj.columns = columns;
             }
-            run.rows.push(RdbRow { values: projected });
+            run.returning = Some((proj, cols));
+            run.rows.push(RdbRow { values: res? });
         }
         Ok(())
     }
@@ -175,28 +184,23 @@ impl RdbEngine {
             ));
         }
         let dctx = run.dctx;
-        let mut updated = old.vals.to_vec();
-        let mut outbox = Vec::new();
-        let mut ctx = EvalContext {
-            session: run.session,
-            params: run.params,
-            region: &self.config.region,
-            outbox: &mut outbox,
-        };
-        for (&cidx, (_, expr)) in target.slots.iter().zip(target.assignments) {
-            let val = eval_expr_aliased(
-                expr,
-                target.lookup,
-                target.rhs_alias,
-                "excluded",
-                old.vals,
-                target.rhs_vals,
-                &mut ctx,
-            )?;
-            updated[cidx] = cast_value(&val, &dctx.tbl.columns[cidx].col_type)?;
-        }
+        let updated = self.eval_with_outbox(run, |ctx| {
+            let mut updated = old.vals.to_vec();
+            for (&cidx, (_, expr)) in target.slots.iter().zip(target.assignments) {
+                let val = eval_expr_aliased(
+                    expr,
+                    target.lookup,
+                    target.rhs_alias,
+                    "excluded",
+                    old.vals,
+                    target.rhs_vals,
+                    ctx,
+                )?;
+                updated[cidx] = cast_value(&val, &dctx.tbl.columns[cidx].col_type)?;
+            }
+            Ok(updated)
+        })?;
         let old_key = old.key;
-        self.stage_outbox_in_tx(dctx.tx_id, outbox)?;
         self.validate_candidate_constraints(run.session, dctx, &updated, run.params)?;
         self.validate_bound_fks(run.session, dctx, &run.cross_table_fks, &updated)?;
         let new_row_key = self.replace_row_in_tx(dctx, old, &updated, &mut run.inbound_fks)?;
