@@ -177,16 +177,16 @@ impl Parser<'_> {
         };
         if self.consume_kw("PRIMARY") {
             self.expect_kw("KEY")?;
-            let columns = self.parse_ident_list_parens()?;
+            let columns = self.parse_nonempty_ident_list_parens()?;
             Ok(TableConstraint::PrimaryKey { name, columns })
         } else if self.consume_kw("UNIQUE") {
-            let columns = self.parse_ident_list_parens()?;
+            let columns = self.parse_nonempty_ident_list_parens()?;
             Ok(TableConstraint::Unique { name, columns })
         } else if self.consume_kw("CHECK") {
             self.parse_check_constraint(name)
         } else if self.consume_kw("FOREIGN") {
             self.expect_kw("KEY")?;
-            let columns = self.parse_ident_list_parens()?;
+            let columns = self.parse_nonempty_ident_list_parens()?;
             self.expect_kw("REFERENCES")?;
             self.parse_foreign_key_constraint(name, columns)
         } else {
@@ -206,7 +206,7 @@ impl Parser<'_> {
     ) -> RdbResult<TableConstraint> {
         let (ref_schema, ref_table) = self.parse_qualified_name()?;
         let ref_columns = if self.peek() == &Token::LParen {
-            self.parse_ident_list_parens()?
+            self.parse_nonempty_ident_list_parens()?
         } else {
             Vec::new()
         };
