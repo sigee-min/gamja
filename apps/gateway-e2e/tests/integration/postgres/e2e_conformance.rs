@@ -724,6 +724,10 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         ("COPY t FROM STDIN WITH (DELIMITER E';')", Some(In)),
         ("COPY t FROM STDIN (DELIMITER $$;$$)", Some(In)),
         ("COPY t FROM STDIN DELIMITER ','", Some(In)),
+        ("COPY t FROM STDIN WITH", None),
+        ("COPY t FROM STDIN WITH ;", None),
+        ("COPY t FROM STDIN WITH (FORMAT csv, DELIMITER 'N')", None),
+        ("COPY t FROM STDIN WITH (DELIMITER 't', FORMAT text)", None),
         ("COPY t FROM 'x' WITH (DELIMITER ' FROM STDIN')", None),
         ("COPY t FROM \"STDIN\"", None),
         ("COPY t FROM STDOUT", None),
@@ -784,7 +788,16 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             (bad, "42601"),
             (delim_e, "42601"),
             (delim_d, "42601"),
+            ("COPY \"x FROM STDIN\" FROM STDIN WITH", "42601"),
             ("COPY \"x FROM STDIN\" FROM STDIN WITH ()", "42601"),
+            (
+                "COPY \"x FROM STDIN\" FROM STDIN WITH (FORMAT csv, DELIMITER 'N')",
+                "42601",
+            ),
+            (
+                "COPY \"x FROM STDIN\" FROM STDIN WITH (DELIMITER 't', FORMAT text)",
+                "42601",
+            ),
             (
                 "COPY \"x FROM STDIN\" FROM STDIN WITH (HEADER TRUE, HEADER FALSE)",
                 "42601",

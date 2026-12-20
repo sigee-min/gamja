@@ -5,9 +5,8 @@ use crate::{
     mvcc::RowLockMode,
     sql::{
         ast::{
-            CopyFormat, CteDef, DeleteStmt, Expr, InsertStmt, JoinClause, JoinKind,
-            OnConflictAction, OnConflictClause, OrderByItem, SelectItem, SelectStmt, Statement,
-            TableRef, UpdateStmt,
+            CteDef, DeleteStmt, Expr, InsertStmt, JoinClause, JoinKind, OnConflictAction,
+            OnConflictClause, OrderByItem, SelectItem, SelectStmt, TableRef, UpdateStmt,
         },
         token::Token,
     },
@@ -275,129 +274,6 @@ impl Parser<'_> {
             limit,
             offset,
             lock_mode,
-        })
-    }
-
-    pub(super) fn parse_copy(&mut self) -> RdbResult<Statement> {
-        let (schema, table) = self.parse_qualified_name()?;
-        let columns = if self.peek() == &Token::LParen {
-            let cols = self.parse_ident_list_parens()?;
-            if cols.is_empty() {
-                return Err(RdbError::syntax("COPY column list cannot be empty"));
-            }
-            Some(cols)
-        } else {
-            None
-        };
-        let from_stdin = if self.consume_kw("FROM") {
-            self.expect_kw("STDIN")?;
-            true
-        } else if self.consume_kw("TO") {
-            self.expect_kw("STDOUT")?;
-            false
-        } else {
-            return Err(RdbError::syntax("COPY requires FROM STDIN or TO STDOUT"));
-        };
-        let mut format = None;
-        let mut explicit_delimiter = None;
-        let mut header = None;
-        if self.consume_kw("WITH")
-            || self.peek() == &Token::LParen
-            || self.peek().is_kw("DELIMITER")
-        {
-            let in_parens = self.consume_if(&Token::LParen);
-            loop {
-                if self.consume_kw("FORMAT") {
-                    if format.is_some() {
-                        return Err(RdbError::syntax(
-                            "conflicting or redundant COPY FORMAT option",
-                        ));
-                    }
-                    let fmt = self.expect_ident()?;
-                    format = Some(match fmt.as_str() {
-                        "csv" => CopyFormat::Csv,
-                        "text" => CopyFormat::Text,
-                        other => {
-                            return Err(RdbError::feature_not_supported(format!(
-                                "unsupported COPY format '{other}'"
-                            )));
-                        }
-                    });
-                } else if self.consume_kw("CSV") {
-                    if format.is_some() {
-                        return Err(RdbError::syntax(
-                            "conflicting or redundant COPY FORMAT option",
-                        ));
-                    }
-                    format = Some(CopyFormat::Csv);
-                } else if self.consume_kw("DELIMITER") {
-                    if explicit_delimiter.is_some() {
-                        return Err(RdbError::syntax(
-                            "conflicting or redundant COPY DELIMITER option",
-                        ));
-                    }
-                    let s = match self.advance() {
-                        Token::StringLit(s) => s,
-                        other => {
-                            return Err(RdbError::syntax(format!(
-                                "COPY delimiter must be a single-character string literal, found {other:?}"
-                            )));
-                        }
-                    };
-                    let mut chars = s.chars();
-                    let (Some(ch), None) = (chars.next(), chars.next()) else {
-                        return Err(RdbError::syntax(format!(
-                            "COPY delimiter must be a single character, got {s:?}"
-                        )));
-                    };
-                    explicit_delimiter = Some(ch);
-                } else if self.consume_kw("HEADER") {
-                    if header.is_some() {
-                        return Err(RdbError::syntax(
-                            "conflicting or redundant COPY HEADER option",
-                        ));
-                    }
-                    header = Some(self.consume_kw("TRUE") || !self.consume_kw("FALSE"));
-                } else if in_parens {
-                    return Err(RdbError::syntax(format!(
-                        "expected COPY option, found {:?}",
-                        self.peek()
-                    )));
-                } else {
-                    break;
-                }
-                if in_parens && !self.consume_if(&Token::Comma) {
-                    break;
-                }
-            }
-            if in_parens {
-                self.expect(&Token::RParen)?;
-            }
-        }
-        let format = format.unwrap_or(CopyFormat::Text);
-        let header = header.unwrap_or(false);
-        let delimiter = explicit_delimiter.unwrap_or(match format {
-            CopyFormat::Csv => ',',
-            CopyFormat::Text => '\t',
-        });
-        let invalid_label = match (format, delimiter) {
-            (CopyFormat::Csv, '"' | '\n' | '\r' | '\\' | 'N') => Some("CSV"),
-            (CopyFormat::Text, '\\' | '\n' | '\r' | 't' | 'n' | 'r' | 'N' | '.') => Some("text"),
-            _ => None,
-        };
-        if let Some(label) = invalid_label {
-            return Err(RdbError::syntax(format!(
-                "invalid {label} COPY delimiter {delimiter:?}"
-            )));
-        }
-        Ok(Statement::Copy {
-            schema,
-            table,
-            columns,
-            from_stdin,
-            format,
-            delimiter,
-            header,
         })
     }
 

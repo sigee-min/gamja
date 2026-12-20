@@ -8,7 +8,11 @@ use super::{
     ast::Statement,
     token::{Token, tokenize},
 };
-use contracts::rdb::{RdbColumnType, RdbError, RdbIsolationLevel, RdbResult};
+use contracts::rdb::{
+    RdbColumnType, RdbError, RdbIsolationLevel, RdbResult,
+    copy::{CopyDirection, parse_copy_after_keyword},
+    sql_token::SqlCursor,
+};
 
 /// Parse one SQL string into a [`Statement`], resolving omitted DDL `REFERENCES`
 /// schemas to `public`.
@@ -22,6 +26,31 @@ pub(crate) fn parse_sql_with_set_values(
     sql: &str,
     default_schema: &str,
 ) -> RdbResult<(Statement, Option<Vec<String>>)> {
+    let mut cursor = SqlCursor::new(sql);
+    let mut explains = 0usize;
+    let first = loop {
+        match cursor.next_token() {
+            Ok(Some(t)) if t.is_kw("EXPLAIN") => explains += 1,
+            Ok(tok) => break tok,
+            Err(_) => break None,
+        }
+    };
+    if first.is_some_and(|t| t.is_kw("COPY")) {
+        let spec = parse_copy_after_keyword(&mut cursor)?;
+        let mut stmt = Statement::Copy {
+            schema: spec.schema,
+            table: spec.table,
+            columns: spec.columns,
+            from_stdin: spec.direction == CopyDirection::FromStdin,
+            format: spec.format,
+            delimiter: spec.delimiter,
+            header: spec.header,
+        };
+        for _ in 0..explains {
+            stmt = Statement::Explain(Box::new(stmt));
+        }
+        return Ok((stmt, None));
+    }
     let tokens = tokenize(sql)?;
     let mut parser = Parser {
         tokens,
@@ -307,9 +336,6 @@ impl Parser<'_> {
         }
         if self.peek().is_kw("SELECT") || self.peek().is_kw("WITH") {
             return Ok(Statement::Select(Box::new(self.parse_select()?)));
-        }
-        if self.consume_kw("COPY") {
-            return self.parse_copy();
         }
         if self.consume_kw("EXPLAIN") {
             if self.consume_kw("ANALYZE") {

@@ -131,11 +131,7 @@ pub enum Statement {
     Show(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CopyFormat {
-    Text,
-    Csv,
-}
+pub use contracts::rdb::copy::CopyFormat;
 
 #[derive(Clone, Debug)]
 pub enum AlterTableAction {
