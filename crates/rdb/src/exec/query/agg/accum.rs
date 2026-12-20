@@ -139,56 +139,28 @@ pub(in crate::exec::query) fn stmt_has_agg(stmt: &SelectStmt) -> bool {
         || stmt.order_by.iter().any(|item| expr_has_agg(&item.expr))
 }
 
-pub(super) fn push_children<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match expr {
-        Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Aggregate(_) => {}
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
-            out.push(expr);
-        }
-        Expr::Binary { left, right, .. } => out.extend([left.as_ref(), right.as_ref()]),
-        Expr::InList { expr, list, .. } => {
-            out.push(expr);
-            out.extend(list);
-        }
-        Expr::Between {
-            expr, low, high, ..
-        } => out.extend([expr.as_ref(), low.as_ref(), high.as_ref()]),
-        Expr::Case {
-            operand,
-            when_then,
-            else_expr,
-        } => {
-            out.extend(operand.as_deref());
-            out.extend(else_expr.as_deref());
-            when_then.iter().for_each(|(c, r)| out.extend([c, r]));
-        }
-        Expr::Function { args, .. } | Expr::Array(args) | Expr::Row(args) => out.extend(args),
-    }
-}
-
-pub(super) fn walk_expr<'a>(expr: &'a Expr, visit: &mut impl FnMut(&'a Expr) -> bool) {
-    if !visit(expr)
-        || matches!(
-            expr,
-            Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } | Expr::Aggregate(_)
-        )
-    {
-        return;
+pub(super) fn expr_has_agg(expr: &Expr) -> bool {
+    if matches!(expr, Expr::Aggregate(_)) {
+        return true;
     }
     let mut stack = Vec::new();
-    push_children(expr, &mut stack);
-    while let Some(cur) = stack.pop() {
-        if visit(cur) {
-            push_children(cur, &mut stack);
+    let mut cur = expr;
+    loop {
+        if cur
+            .try_for_each_child(|child| {
+                if matches!(child, Expr::Aggregate(_)) {
+                    return Err(());
+                }
+                stack.push(child);
+                Ok(())
+            })
+            .is_err()
+        {
+            return true;
         }
+        let Some(next) = stack.pop() else {
+            return false;
+        };
+        cur = next;
     }
-}
-
-pub(super) fn expr_has_agg(expr: &Expr) -> bool {
-    let mut found = false;
-    walk_expr(expr, &mut |e| {
-        found |= matches!(e, Expr::Aggregate(_));
-        !found
-    });
-    found
 }

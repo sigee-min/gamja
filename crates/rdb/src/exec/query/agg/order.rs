@@ -1,6 +1,6 @@
 //! `ORDER BY` binding scope, computed group-key matching, and top-k/sort selection.
 
-use super::accum::{eval_agg_expr, push_children};
+use super::accum::eval_agg_expr;
 use crate::{
     exec::transaction::StatementSession,
     expr::{
@@ -385,7 +385,10 @@ fn unpack<'a>(
         E::Row(a) => H::Row(a.len()),
         E::Aggregate(_) => return None,
     };
-    push_children(expr, out);
+    let _ = expr.try_for_each_child(|child| {
+        out.push(child);
+        Ok::<(), std::convert::Infallible>(())
+    });
     Some(head)
 }
 
