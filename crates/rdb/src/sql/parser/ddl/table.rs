@@ -137,17 +137,21 @@ impl Parser<'_> {
         }
 
         let (is_serial, is_identity, default_sql) = match generator {
-            Some(ColumnGenerator::Serial) => (true, false, None),
-            Some(ColumnGenerator::Identity) => {
+            Some(kind @ (ColumnGenerator::Serial | ColumnGenerator::Identity)) => {
+                let is_serial = matches!(kind, ColumnGenerator::Serial);
                 if !matches!(
                     col_type,
                     RdbColumnType::Int2 | RdbColumnType::Int4 | RdbColumnType::Int8
                 ) {
-                    return Err(RdbError::datatype_mismatch(
-                        "identity column type must be smallint, integer, or bigint",
-                    ));
+                    return Err(if is_serial {
+                        RdbError::feature_not_supported("serial array type is not supported")
+                    } else {
+                        RdbError::datatype_mismatch(
+                            "identity column type must be smallint, integer, or bigint",
+                        )
+                    });
                 }
-                (false, true, None)
+                (is_serial, !is_serial, None)
             }
             Some(ColumnGenerator::Default(sql)) => (false, false, Some(sql)),
             None => (false, false, None),
