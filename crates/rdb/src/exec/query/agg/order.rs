@@ -9,7 +9,7 @@ use crate::{
     },
     sql::ast::{BinaryOp, Expr, OrderByItem, UnaryOp},
 };
-use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
+use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue};
 use std::{borrow::Cow, cmp::Ordering};
 
 #[derive(Clone, Copy)]
@@ -283,6 +283,16 @@ pub(super) fn grouping_error(columns: &[(Option<String>, String)], col_idx: usiz
     ))
 }
 
+fn reject_nested_agg(expr: &Expr) -> RdbResult<()> {
+    expr.try_for_each_child(|child| match child {
+        Expr::Aggregate(call) => Err(RdbError::new(
+            RdbErrorCode::UndefinedFunction,
+            format!("function {}() does not exist", call.func().as_str()),
+        )),
+        _ => reject_nested_agg(child),
+    })
+}
+
 pub(super) fn bind_group_expr<'a>(
     expr: &'a Expr,
     group_by: &[GroupExpr<'_>],
@@ -292,6 +302,7 @@ pub(super) fn bind_group_expr<'a>(
 ) -> RdbResult<bool> {
     // Aggregate arguments remain scoped to group member rows, not outer group slots.
     if matches!(expr, Expr::Aggregate(_)) {
+        reject_nested_agg(expr)?;
         return Ok(false);
     }
     if let Expr::Column { table, name } = expr {
