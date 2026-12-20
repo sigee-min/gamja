@@ -631,6 +631,8 @@ mod tests {
             "ALTER TABLE t ADD COLUMN a INT DEFAULT NOT",
             "ALTER TABLE t ADD COLUMN a INT DEFAULT 1 DEFAULT 2",
             "CREATE TABLE t (a INT DEFAULT 1 NOT NULL DEFAULT 2)",
+            "CREATE TABLE t (id INT,)",
+            "CREATE TABLE t (id INT, PRIMARY KEY (id),)",
         ] {
             let err = parse_sql(sql).expect_err(sql);
             assert_eq!((err.code, err.sqlstate()), s, "{sql}");
@@ -732,5 +734,37 @@ mod tests {
         assert!(
             matches!(parse_sql("ALTER USER r WITH PASSWORD"), Err(e) if e.message == "expected string literal after PASSWORD")
         );
+        assert!(matches!(
+            parse_sql(r#"CREATE TABLE t ("a,b" INT)"#).unwrap(),
+            Statement::CreateTable { columns, .. } if columns[0].name == "a,b"
+        ));
+        assert!(matches!(
+            parse_sql("CREATE TABLE t ()").unwrap(),
+            Statement::CreateTable { columns, constraints, .. } if columns.is_empty() && constraints.is_empty()
+        ));
+    }
+
+    #[tokio::test]
+    async fn dangling_comma_create_leaves_no_relation() {
+        use contracts::rdb::{RdbPort, RdbSessionContext};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let grp = volume::device::Group::create_image(dir.path().join("t.img"), 32 << 20).unwrap();
+        let store = Arc::new(volume::Store::new(grp, volume::Limits::default()).unwrap());
+        let slab = Arc::new(contracts_test_support::MemSlab::default());
+        let tbl = Arc::new(table::engine::TableEngine::new(store.clone(), slab.clone()));
+        let pf = contracts::table::PlatformTableClient::new(tbl.clone(), tbl);
+        let rtr = Arc::new(crate::SingleStoreRouter::new(store));
+        let eng = crate::RdbEngine::open(rtr, slab, pf, None, crate::RdbConfig::default());
+        let s = RdbSessionContext::default();
+        let q = |sql| eng.execute_statement_capped(&s, sql, &[], None);
+        for bad in [
+            "CREATE TABLE t (id INT,)",
+            "CREATE TABLE t (id INT, PRIMARY KEY (id),)",
+        ] {
+            let e = q(bad).await.unwrap_err();
+            assert_eq!((e.code, e.sqlstate()), (RdbErrorCode::SyntaxError, "42601"));
+        }
+        q("CREATE TABLE t (id INT PRIMARY KEY)").await.unwrap();
     }
 }
