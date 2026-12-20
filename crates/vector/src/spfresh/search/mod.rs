@@ -59,10 +59,17 @@ impl<'a> SpfreshSearchCtx<'a> {
         if remaining.as_ref().is_some_and(|ids| ids.is_empty()) {
             return Ok(plan);
         }
+        let max_eligible = remaining
+            .as_ref()
+            .map_or(dir.entries.len(), model::IntHashSet::len);
         let mut distances = Vec::new();
-        dir.select_probes(self.query, self.params.nprobe, &mut distances, |id| {
-            remaining.as_mut().is_none_or(|ids| ids.remove(&id))
-        });
+        dir.select_probes(
+            self.query,
+            self.params.nprobe,
+            max_eligible,
+            &mut distances,
+            |id| remaining.as_mut().is_none_or(|ids| ids.remove(&id)),
+        );
         if remaining.is_some_and(|ids| !ids.is_empty()) {
             return Err(Error::InvalidArgument(
                 "candidate posting list id not found in directory".into(),
