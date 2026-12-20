@@ -16,13 +16,13 @@ pub(crate) use scan::{ParentKeyLookup, fk_ref_reservation_key, is_pk_or_unique_i
 
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
-    expr::{ColumnIndex, resolve_column_index},
+    expr::ColumnIndex,
     sql::ast::{BinaryOp, Expr, JoinKind, OrderByItem, SelectItem},
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
 use analyze::{
     ColBounds, build_key_range, collect_all_eq, extract_column_bounds, flatten_and,
-    is_order_pushdown_pair, resolve_col, resolve_lhs_col, try_plan_vector_topk,
+    is_order_pushdown_pair, resolve_col, try_plan_vector_topk,
 };
 use contracts::rdb::{RdbColumnType, RdbResult, RdbSessionContext, RdbValue};
 use keyset::{ByteRange, extract_pk_tuple_bounds};
@@ -301,7 +301,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
 }
 
 fn resolve_join_eq_pair<'a>(
-    lhs_columns: &[(Option<String>, String)],
+    lhs_col_idx: &mut ColumnIndex<'_>,
     lhs_col_types: &[RdbColumnType],
     expr: &Expr,
     mut resolve_rhs: impl FnMut(Option<&str>, &str) -> Option<(usize, &'a RdbColumnType)>,
@@ -327,15 +327,18 @@ fn resolve_join_eq_pair<'a>(
     else {
         return None;
     };
-    let mut rhs = |q: Option<&str>, n: &str| {
-        resolve_column_index(lhs_columns, q, n)
-            .is_none()
-            .then(|| resolve_rhs(q, n))
-            .flatten()
+    let (lt, rt) = (lt.as_deref(), rt.as_deref());
+    let (l, (r, rty)) = match lhs_col_idx.resolve_unique(lt, ln) {
+        Err(()) => return None,
+        Ok(Some(l)) => match lhs_col_idx.resolve_unique(rt, rn) {
+            Ok(None) => (l, resolve_rhs(rt, rn)?),
+            Ok(Some(_)) | Err(()) => return None,
+        },
+        Ok(None) => match lhs_col_idx.resolve_unique(rt, rn) {
+            Ok(Some(l)) => (l, resolve_rhs(lt, ln)?),
+            Ok(None) | Err(()) => return None,
+        },
     };
-    let (l, (r, rty)) = resolve_lhs_col(lhs_columns, lt.as_deref(), ln)
-        .zip(rhs(rt.as_deref(), rn))
-        .or_else(|| resolve_lhs_col(lhs_columns, rt.as_deref(), rn).zip(rhs(lt.as_deref(), ln)))?;
     is_order_pushdown_pair(lhs_col_types.get(l)?, rty).then_some((l, r))
 }
 
@@ -350,10 +353,12 @@ pub(crate) fn plan_materialized_equijoin(
 ) -> Option<Vec<(usize, usize)>> {
     let mut conjuncts = Vec::new();
     flatten_and(on, &mut conjuncts);
+    let mut lhs_col_idx = ColumnIndex::new(lhs_columns);
+    let mut rhs_col_idx = ColumnIndex::new(rhs_columns);
     let mut pairs = Vec::with_capacity(conjuncts.len());
     for expr in conjuncts {
-        let pair = resolve_join_eq_pair(lhs_columns, lhs_col_types, expr, |q, n| {
-            let r = resolve_lhs_col(rhs_columns, q, n)?;
+        let pair = resolve_join_eq_pair(&mut lhs_col_idx, lhs_col_types, expr, |q, n| {
+            let r = rhs_col_idx.resolve_unique(q, n).ok()??;
             Some((r, rhs_col_types.get(r)?))
         })?;
         if !pairs.contains(&pair) {
@@ -379,10 +384,11 @@ pub(crate) fn plan_join_lookup(
     let mut conjuncts = Vec::new();
     flatten_and(on_expr?, &mut conjuncts);
 
+    let mut lhs_col_idx = ColumnIndex::new(lhs_columns);
     let mut rhs_col_idx = ColumnIndex::for_table(&rhs_tbl.columns);
     let mut eq_map: BTreeMap<usize, usize> = BTreeMap::new();
     for expr in conjuncts {
-        if let Some((l, r)) = resolve_join_eq_pair(lhs_columns, lhs_col_types, expr, |q, n| {
+        if let Some((l, r)) = resolve_join_eq_pair(&mut lhs_col_idx, lhs_col_types, expr, |q, n| {
             let r = resolve_col(rhs_tbl, Some(rhs_alias), &mut rhs_col_idx, q, n)?;
             Some((r, &rhs_tbl.columns[r].col_type))
         }) {
@@ -497,6 +503,10 @@ mod tests {
             (&t_lhs, "b", "t.val = t.id AND b.id <> t.id", None),
             (&t_lhs, "b", "t.val = id", None),
             (&dup_lhs, "b", "t.val = id", None),
+            (&dup_lhs, "b", "id = t.val", None),
+            (&dup_lhs, "b", "id = b.val", None),
+            (&dup_lhs, "b", "b.val = id", None),
+            (&dup_lhs, "b", "t.id = b.val", Some("idx")),
             (&t_lhs, "t", "t.val = t.id", None),
             (&t_lhs, "b", "t.id = t.val", None),
             (&t_lhs, "b", "t.val = b.id", Some("pk")),
@@ -549,6 +559,39 @@ mod tests {
             ),
             None
         );
+        // Wide SlotTable (len >= 16): DUP_BIT shadowing and qualified first-match.
+        let mut wide = dup_lhs.clone();
+        wide.push((Some("t".into()), "id".into()));
+        wide.extend((0..14).map(|i| (Some("t".into()), format!("c{i}"))));
+        let wt = vec![RdbColumnType::Int4; wide.len()];
+        let rb = [
+            (Some("b".into()), "id".into()),
+            (Some("b".into()), "val".into()),
+        ];
+        let rt = [RdbColumnType::Int4, RdbColumnType::Int4];
+        for (sql, want_eq, want_lk) in [
+            (
+                "t.c0=b.id AND t.c1=b.id AND b.id=t.id",
+                Some(vec![(4, 0), (5, 0), (0, 0)]),
+                true,
+            ),
+            ("c0=c1 AND c2=c3 AND id=b.id AND b.id=id", None, false),
+            ("c0=c1 AND c2=c3 AND c4=id", None, false),
+            (
+                "t.c0=b.id AND t.c1=b.id AND t.c2=b.id AND b.val=id",
+                None,
+                true,
+            ),
+        ] {
+            let on = parse_expr_str(sql).expect("valid ON");
+            assert_eq!(
+                plan_materialized_equijoin(&wide, &wt, &rb, &rt, &on),
+                want_eq,
+                "{sql}"
+            );
+            let lk = plan_join_lookup(JoinKind::Inner, &wide, &wt, &tbl, "b", &[], Some(&on));
+            assert_eq!(lk.is_some(), want_lk, "{sql}");
+        }
     }
 
     #[test]
@@ -756,6 +799,47 @@ mod tests {
                 region: "us-east-1",
             };
             assert_eq!(plan_table_access(&req).expect("plan").describe(), want);
+        }
+
+        // Vector top-k: validate OFFSET before filtering out absent/zero LIMIT.
+        let vtbl = make_tbl(
+            vec![typed_col("emb", RdbColumnType::Vector(Some(3)), false)],
+            vec![],
+        );
+        let mut vidx = make_idx(4, "ix_emb", &["emb"]);
+        vidx.method = IndexMethod::Hnsw;
+        vidx.vector_op_class = Some(crate::catalog::VectorOpClass::L2);
+        let vord = [OrderByItem {
+            expr: parse_expr_str("emb <-> '[0.9, 0.1, 0.0]'").expect("valid vec expr"),
+            desc: false,
+            nulls_first: None,
+        }];
+        for (lim, off, want) in [
+            (None, Some("-1"), Err("2201X")),
+            (Some("0"), Some("-1"), Err("2201X")),
+            (Some("1"), Some("0"), Ok("VectorTopK(oid=4, top_k=1)")),
+        ] {
+            let lim = lim.map(|s| parse_expr_str(s).expect("valid limit"));
+            let off = off.map(|s| parse_expr_str(s).expect("valid offset"));
+            let req = PlanRequest {
+                root_db_id: 1,
+                tbl: &vtbl,
+                alias: None,
+                indexes: std::slice::from_ref(&vidx),
+                selection: None,
+                projection: &[],
+                order_by: &vord,
+                limit: lim.as_ref(),
+                offset: off.as_ref(),
+                allow_vector_topk: true,
+                session: &session,
+                params: &[],
+                region: "us-east-1",
+            };
+            let got = plan_table_access(&req)
+                .map(|p| p.describe())
+                .map_err(|e| e.sqlstate());
+            assert_eq!(got.as_deref(), want.as_deref(), "lim={lim:?} off={off:?}");
         }
     }
 }
