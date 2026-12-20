@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -245,10 +245,17 @@ impl RdbStoreRouter for K4BarrierRouter {
     }
 }
 
-struct LogicalClock(AtomicUsize);
+struct LogicalClock {
+    next: AtomicUsize,
+    fixed_ms: AtomicU64,
+}
 impl model::time::Clock for LogicalClock {
     fn now_ms(&self) -> u64 {
-        2_000_000_000_000 + self.0.fetch_add(1, Ordering::SeqCst) as u64
+        let fixed = self.fixed_ms.load(Ordering::SeqCst);
+        if fixed != 0 {
+            return fixed;
+        }
+        2_000_000_000_000 + self.next.fetch_add(1, Ordering::SeqCst) as u64
     }
 }
 
@@ -337,7 +344,10 @@ impl TestCluster {
         let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let router = Arc::new(K4BarrierRouter {
-            clock: Arc::new(LogicalClock(AtomicUsize::new(0))),
+            clock: Arc::new(LogicalClock {
+                next: AtomicUsize::new(0),
+                fixed_ms: AtomicU64::new(0),
+            }),
             stores: stores.clone(),
             durabilities,
         });
@@ -553,6 +563,12 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
     );
 
     // Post-reopen write must advance monotonically to seq2 + 1 without colliding with seq2.
+    let base_ms = 2_000_000_001_000u64;
+    cluster
+        .router
+        .clock
+        .fixed_ms
+        .store(base_ms, Ordering::SeqCst);
     cluster
         .engine
         .execute_statement(&s, "UPDATE items SET val = 'v4' WHERE id = 1", &[])
@@ -611,6 +627,62 @@ async fn concurrent_commits_preserve_monotonic_seq_history_and_as_of_after_reope
     );
     assert_eq!(query_single_text(&cluster.engine, &s, zero).await, "v1");
     assert_eq!(query_single_text(&cluster.engine, &s, &join_ok).await, "v1");
+
+    // Preserve RFC3339 milliseconds across text, typed timestamps, joins, and reopen.
+    let clk = &cluster.router.clock.fixed_ms;
+    for (offset_ms, val) in [(1, "v5"), (750, "v6")] {
+        clk.store(base_ms + offset_ms, Ordering::SeqCst);
+        let upd = format!("UPDATE items SET val = '{val}' WHERE id = 1");
+        cluster
+            .engine
+            .execute_statement(&s, &upd, &[])
+            .await
+            .unwrap();
+    }
+    drop(reopened_store);
+    let cluster = cluster.restart();
+    let eng = &cluster.engine;
+    for (text, offset_ms, expected) in [
+        ("'2033-05-18T03:33:21Z'", 0u64, "v4"),
+        ("'2033-05-18T03:33:21.001Z'", 1, "v5"),
+        ("'2033-05-18T03:33:21.750Z'", 750, "v6"),
+        ("'2033-05-18T03:33:21.999Z'", 999, "v6"),
+    ] {
+        let us = ((base_ms + offset_ms) * 1_000) as i64;
+        for (expr, params) in [
+            (text, vec![]),
+            ("$1", vec![RdbValue::Timestamp(us)]),
+            ("$1", vec![RdbValue::Timestamptz(us)]),
+        ] {
+            for sql in [
+                format!("SELECT val FROM items AS OF SYSTEM TIME {expr} WHERE id = 1"),
+                format!(
+                    "SELECT j.val FROM items i JOIN items j AS OF SYSTEM TIME {expr} ON j.id = i.id WHERE i.id = 1"
+                ),
+            ] {
+                let res = eng.execute_statement(&s, &sql, &params).await.unwrap();
+                assert_eq!(
+                    res.rows[0].values[0],
+                    RdbValue::Text(expected.into()),
+                    "{sql}"
+                );
+            }
+        }
+    }
+    for bad_ts in [
+        "1969-12-31T23:59:59Z",
+        "1969-12-31T23:59:59.999Z",
+        "2033-05-18T03:33:21.Z",
+    ] {
+        let sql = format!("SELECT val FROM items AS OF SYSTEM TIME '{bad_ts}' WHERE id = 1");
+        let e = eng.execute_statement(&s, &sql, &[]).await.unwrap_err();
+        let msg = format!("invalid AS OF SYSTEM TIME value '{bad_ts}'");
+        assert_eq!(
+            (e.code, e.sqlstate(), e.message.as_str()),
+            (bad.0, bad.1, msg.as_str()),
+            "{sql}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
