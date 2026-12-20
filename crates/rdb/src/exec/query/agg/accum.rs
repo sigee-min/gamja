@@ -11,7 +11,7 @@ use crate::{
     },
     sql::ast::{AggCall, AggFunc, Expr, SelectItem, SelectStmt},
 };
-use contracts::rdb::{RdbResult, RdbValue};
+use contracts::rdb::{RdbResult, RdbValue, check_float_range};
 use std::cmp::Ordering;
 
 enum SumAcc {
@@ -58,9 +58,23 @@ pub(super) fn eval_agg_expr(
                     (SumAcc::Dec(d), _) if is_int || matches!(v, RdbValue::Numeric(_)) => {
                         *d = d.add(&Decimal::from_value(v)?)?;
                     }
-                    (SumAcc::Float(sf), _) => *sf += to_f64(v)?,
-                    (SumAcc::Int(si), _) => sum = SumAcc::Float(*si as f64 + to_f64(v)?),
-                    (SumAcc::Dec(d), _) => sum = SumAcc::Float(d.to_f64()? + to_f64(v)?),
+                    (cur, _) => {
+                        let base = match cur {
+                            SumAcc::Float(sf) => *sf,
+                            SumAcc::Int(si) => *si as f64,
+                            SumAcc::Dec(d) => d.to_f64()?,
+                        };
+                        let add = to_f64(v)?;
+                        let out = base + add;
+                        check_float_range(
+                            "double precision",
+                            base.is_finite() && add.is_finite(),
+                            out.is_finite(),
+                            out == 0.0,
+                            false,
+                        )?;
+                        *cur = SumAcc::Float(out);
+                    }
                 }
             }
             Ok(())
