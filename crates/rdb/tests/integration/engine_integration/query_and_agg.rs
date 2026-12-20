@@ -902,6 +902,23 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
             vec![t("ab"), t("ab"), t("ab")],
         ),
         (
+            "SELECT trim(' \tx\t '), btrim(' \tx\t '), pg_catalog.trim(' \tx\t '), pg_catalog.btrim(' \tx\t ')",
+            vec![t("\tx\t"), t("\tx\t"), t("\tx\t"), t("\tx\t")],
+        ),
+        (
+            "SELECT trim(' \n x y \n '), btrim(' \n x y \n '), trim(' \u{00a0}x\u{00a0} '), btrim(' \u{00a0}x\u{00a0} ')",
+            vec![
+                t("\n x y \n"),
+                t("\n x y \n"),
+                t("\u{00a0}x\u{00a0}"),
+                t("\u{00a0}x\u{00a0}"),
+            ],
+        ),
+        (
+            "SELECT trim('   '), btrim('   '), trim(NULL), btrim(NULL)",
+            vec![t(""), t(""), Null, Null],
+        ),
+        (
             r#"SELECT LoWeR('Ab'), "lower"('Ab'), COUNT(*) FROM np GROUP BY lower('Ab') HAVING LoWeR('Ab') = 'ab' ORDER BY "lower"('Ab')"#,
             vec![t("ab"), t("ab"), I8(9)],
         ),

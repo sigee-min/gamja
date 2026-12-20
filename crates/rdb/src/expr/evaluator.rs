@@ -333,7 +333,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 Ok(val.to_pg_text_cow().map_or(RdbValue::Null, |s| match name {
                     "lower" => RdbValue::Text(s.to_lowercase()),
                     "upper" => RdbValue::Text(s.to_uppercase()),
-                    "trim" | "btrim" => RdbValue::Text(s.trim().to_owned()),
+                    "trim" | "btrim" => RdbValue::Text(s.trim_matches(' ').to_owned()),
                     "octet_length" => RdbValue::Int4(s.len() as i32),
                     _ => RdbValue::Int4(s.chars().count() as i32),
                 }))
