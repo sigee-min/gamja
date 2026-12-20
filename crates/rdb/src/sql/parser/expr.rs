@@ -361,19 +361,19 @@ impl Parser<'_> {
             Token::FloatLit(v) => Ok(Expr::Literal(RdbValue::Float8(v))),
             Token::StringLit(s) => Ok(Expr::Literal(RdbValue::Text(s))),
             Token::Param(idx) => Ok(Expr::Param(idx)),
-            Token::Ident(raw) => self.parse_ident_or_call(raw.to_ascii_lowercase()),
-            Token::QuotedIdent(raw) => self.parse_ident_or_call(raw),
+            Token::Ident(raw) => self.parse_ident_or_call(raw.to_ascii_lowercase(), false),
+            Token::QuotedIdent(raw) => self.parse_ident_or_call(raw, true),
             other => Err(RdbError::syntax(format!(
                 "unexpected token {other:?} in expression"
             ))),
         }
     }
 
-    fn parse_ident_or_call(&mut self, first: String) -> RdbResult<Expr> {
+    fn parse_ident_or_call(&mut self, first: String, quoted: bool) -> RdbResult<Expr> {
         if self.consume_if(&Token::Dot) {
             let second = self.expect_ident()?;
             if self.consume_if(&Token::LParen) {
-                return self.parse_fn_args(Some(first), second);
+                return self.parse_fn_args(Some(first), second, false);
             }
             return Ok(Expr::Column {
                 table: Some(first),
@@ -381,7 +381,8 @@ impl Parser<'_> {
             });
         }
         if self.consume_if(&Token::LParen) {
-            return self.parse_fn_args(None, first);
+            let is_row_ctor = !quoted && first == "row";
+            return self.parse_fn_args(None, first, is_row_ctor);
         }
         Ok(Expr::Column {
             table: None,
@@ -389,7 +390,12 @@ impl Parser<'_> {
         })
     }
 
-    fn parse_fn_args(&mut self, schema: Option<String>, name: String) -> RdbResult<Expr> {
+    fn parse_fn_args(
+        &mut self,
+        schema: Option<String>,
+        name: String,
+        is_row_ctor: bool,
+    ) -> RdbResult<Expr> {
         let (args, star, distinct) = if self.consume_if(&Token::Star) {
             self.expect(&Token::RParen)?;
             (Vec::new(), true, false)
@@ -443,7 +449,7 @@ impl Parser<'_> {
                 },
             );
         }
-        if schema.is_none() && name.eq_ignore_ascii_case("row") {
+        if is_row_ctor {
             return Ok(Expr::Row(args));
         }
         Ok(Expr::Function {
