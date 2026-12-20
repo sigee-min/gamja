@@ -3,11 +3,11 @@
 
 use super::jsonb::validate_jsonb;
 pub use contracts::rdb::parse_vector_text;
-use contracts::rdb::{RdbColumnType, RdbError, RdbResult, RdbValue};
+use contracts::rdb::{RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
-/// Cast or coerce `val` to `target` column type with PostgreSQL-compatible error codes (`22P02`).
+/// Cast or coerce `val` to `target` column type with PostgreSQL-compatible error codes (`22P02`, `22003`).
 pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue> {
     if val.is_null() {
         return Ok(RdbValue::Null);
@@ -28,18 +28,16 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
             _ => Err(RdbError::datatype_mismatch("cannot cast value to boolean")),
         },
         RdbColumnType::Int2 => {
-            let v = to_i64(val)?;
-            let n = i16::try_from(v)
-                .map_err(|_| RdbError::invalid_text_rep("smallint out of range"))?;
-            Ok(RdbValue::Int2(n))
+            Ok(RdbValue::Int2(
+                cast_int(val, "smallint", i16::MIN.into(), i16::MAX.into())? as i16,
+            ))
         }
         RdbColumnType::Int4 => {
-            let v = to_i64(val)?;
-            let n =
-                i32::try_from(v).map_err(|_| RdbError::invalid_text_rep("integer out of range"))?;
-            Ok(RdbValue::Int4(n))
+            Ok(RdbValue::Int4(
+                cast_int(val, "integer", i32::MIN.into(), i32::MAX.into())? as i32,
+            ))
         }
-        RdbColumnType::Int8 => Ok(RdbValue::Int8(to_i64(val)?)),
+        RdbColumnType::Int8 => Ok(RdbValue::Int8(cast_int(val, "bigint", i64::MIN, i64::MAX)?)),
         RdbColumnType::Float4 => Ok(RdbValue::Float4(to_f64(val)? as f32)),
         RdbColumnType::Float8 => Ok(RdbValue::Float8(to_f64(val)?)),
         RdbColumnType::Numeric => match val {
@@ -104,6 +102,32 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
             _ => Err(RdbError::datatype_mismatch("cannot cast value to array")),
         },
     }
+}
+
+fn cast_int(val: &RdbValue, ty: &str, min: i64, max: i64) -> RdbResult<i64> {
+    let f = match *val {
+        RdbValue::Float4(f) => f64::from(f),
+        RdbValue::Float8(f) => f,
+        _ => {
+            let n = to_i64(val)?;
+            return (min..=max)
+                .contains(&n)
+                .then_some(n)
+                .ok_or_else(|| RdbError::invalid_text_rep(format!("{ty} out of range")));
+        }
+    };
+    // `-2^63` and `+2^63` are both exact in IEEE 754 `f64`; `i64::MAX` is not.
+    let (rounded, lo) = (f.round_ties_even(), i64::MIN as f64);
+    (lo..-lo)
+        .contains(&rounded)
+        .then_some(rounded as i64)
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| {
+            RdbError::new(
+                RdbErrorCode::NumericValueOutOfRange,
+                format!("{ty} out of range"),
+            )
+        })
 }
 
 pub fn to_i64(val: &RdbValue) -> RdbResult<i64> {

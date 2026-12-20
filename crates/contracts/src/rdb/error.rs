@@ -73,6 +73,8 @@ pub enum RdbErrorCode {
     InvalidRowCountInLimitClause,
     /// `2201X` — invalid_row_count_in_result_offset_clause
     InvalidRowCountInResultOffsetClause,
+    /// `22003` — numeric_value_out_of_range
+    NumericValueOutOfRange,
 }
 
 impl RdbErrorCode {
@@ -112,6 +114,7 @@ impl RdbErrorCode {
             Self::DependentObjectsStillExist => "2BP01",
             Self::InvalidRowCountInLimitClause => "2201W",
             Self::InvalidRowCountInResultOffsetClause => "2201X",
+            Self::NumericValueOutOfRange => "22003",
         }
     }
 
@@ -151,6 +154,7 @@ impl RdbErrorCode {
             "2BP01" => Some(Self::DependentObjectsStillExist),
             "2201W" => Some(Self::InvalidRowCountInLimitClause),
             "2201X" => Some(Self::InvalidRowCountInResultOffsetClause),
+            "22003" => Some(Self::NumericValueOutOfRange),
             _ => None,
         }
     }

@@ -620,6 +620,10 @@ mod tests {
             ("-(CAST('-9223372036854775808' AS int8))", "22P02"),
             ("abs(CAST('-9223372036854775808' AS int8))", "22P02"),
             ("+CAST('NaN' AS numeric)", "22P02"),
+            ("CAST('NaN' AS float8)::bigint", "22003"),
+            ("CAST('Infinity' AS float4)::int4", "22003"),
+            ("CAST('-Infinity' AS float8)::smallint", "22003"),
+            ("CAST('9223372036854775808' AS float8)::bigint", "22003"),
         ] {
             let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
             assert_eq!(
@@ -777,6 +781,12 @@ mod tests {
             ("abs('-1.20e-3'::numeric)", N("1.20e-3".into())),
             ("-NULL::numeric", RdbValue::Null),
             ("abs(NULL::numeric)", RdbValue::Null),
+            ("CAST(1.75 AS integer)", RdbValue::Int4(2)),
+            ("(-1.5)::float4::smallint", RdbValue::Int2(-2)),
+            (
+                "CAST('-9223372036854775808' AS float8)::bigint",
+                RdbValue::Int8(i64::MIN),
+            ),
         ] {
             let expr = crate::sql::parse_expr_str(sql).unwrap();
             assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
@@ -812,6 +822,52 @@ mod tests {
             if eq {
                 assert_eq!(kh(&a), kh(&b), "hash {a:?} vs {b:?}");
             }
+        }
+        // Float -> integer casts: round ties-to-even, 22003 on nonfinite/out-of-range.
+        use contracts::rdb::{RdbColumnType as T, RdbErrorCode as E, RdbValue as V};
+        let s = E::NumericValueOutOfRange.sqlstate();
+        assert_eq!(
+            (s, E::from_sqlstate(s)),
+            ("22003", Some(E::NumericValueOutOfRange))
+        );
+        let (p63, m63, f32_63) = (2.0f64.powi(63), -(2.0f64.powi(63)), 2.0f32.powi(63));
+        for (v, t, want) in [
+            (V::Float8(-1.75), &T::Int4, Ok(V::Int4(-2))),
+            (V::Float4(1.75), &T::Int2, Ok(V::Int2(2))),
+            (V::Float4(-1.75), &T::Int2, Ok(V::Int2(-2))),
+            (V::Float8(0.5), &T::Int8, Ok(V::Int8(0))),
+            (V::Float8(-0.5), &T::Int8, Ok(V::Int8(0))),
+            (V::Float8(1.5), &T::Int8, Ok(V::Int8(2))),
+            (V::Float8(2.5), &T::Int8, Ok(V::Int8(2))),
+            (V::Float8(-2.5), &T::Int8, Ok(V::Int8(-2))),
+            (V::Float8(32767.5), &T::Int2, Err("22003")),
+            (V::Float4(32767.5), &T::Int2, Err("22003")),
+            (V::Float8(-32768.5), &T::Int2, Ok(V::Int2(-32768))),
+            (V::Float8(-32768.6), &T::Int2, Err("22003")),
+            (V::Float8(2147483647.5), &T::Int4, Err("22003")),
+            (V::Float8(-2147483648.5), &T::Int4, Ok(V::Int4(-2147483648))),
+            (V::Float4(2.0f32.powi(31)), &T::Int4, Err("22003")),
+            (V::Float4(-f32_63), &T::Int8, Ok(V::Int8(i64::MIN))),
+            (V::Float8(m63 - 2048.0), &T::Int8, Err("22003")),
+            (
+                V::Float8(p63 - 1024.0),
+                &T::Int8,
+                Ok(V::Int8(i64::MAX - 1023)),
+            ),
+            (V::Float4(f32_63), &T::Int8, Err("22003")),
+            (V::Float4(f32::NAN), &T::Int2, Err("22003")),
+            (V::Float8(f64::INFINITY), &T::Int8, Err("22003")),
+            (V::Float4(f32::NEG_INFINITY), &T::Int8, Err("22003")),
+            (V::Null, &T::Int8, Ok(V::Null)),
+            (V::Int4(32768), &T::Int2, Err("22P02")),
+            (V::Numeric("1.75".into()), &T::Int4, Err("22P02")),
+            (V::Text("1.75".into()), &T::Int4, Err("22P02")),
+        ] {
+            assert_eq!(
+                cast::cast_value(&v, t).map_err(|e| e.sqlstate()),
+                want,
+                "cast({v:?}, {t:?})"
+            );
         }
     }
 }
