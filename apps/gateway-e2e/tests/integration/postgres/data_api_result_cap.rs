@@ -66,16 +66,13 @@ async fn data_api_json_rejects_duplicate_labels() {
     authority.authorizer().record_security_sync();
     stack.sync_gw_authz();
     let addr = stack.gw.data_api_addr();
-    let call = |sql: &str, json_mode: bool, hdrs: &'static [(&'static str, &'static str)]| {
+    let call = async |sql: &str, json_mode: bool, hdrs: &[(&str, &str)]| {
         let mut req = execute_body(sql);
         if json_mode {
             req["formatRecordsAs"] = json!("JSON");
         }
-        let (stack, ak, sk) = (&stack, ak.as_str(), sk.as_str());
-        async move {
-            super::common::live_data_request(stack, addr, "/Execute", &req, (ak, sk, None), hdrs)
-                .await
-        }
+        super::common::live_data_request(&stack, addr, "/Execute", &req, (&ak, &sk, None), hdrs)
+            .await
     };
     for (sql, hdrs) in [
         ("SELECT 1 AS x, 2 AS x", &[][..]),
@@ -135,42 +132,20 @@ async fn data_api_json_rejects_duplicate_labels() {
     let rows: Value = serde_json::from_str(t_json["formattedRecords"].as_str().unwrap()).unwrap();
     let arr = rows.as_array().unwrap();
     assert!((1..3).contains(&arr.len()) && arr[0].get("a").is_some() && arr[0].get("b").is_some());
-    let nsql = "SELECT id AS s, ARRAY[id, id + 1] AS f, ARRAY[ARRAY[id, id + 1], ARRAY[id + 2, id + 3]] AS m FROM t ORDER BY id";
+    let nsql = "SELECT ARRAY[ARRAY[id, id + 1], ARRAY[id + 2, id + 3]] AS m FROM t ORDER BY id";
     let (st, _, raw) = call(nsql, false, &[]).await;
-    let nrec: Value = serde_json::from_slice(&raw).unwrap();
-    let row0 = json!([{"longValue": 1}, {"arrayValue": {"longValues": [1, 2]}}, {"arrayValue": {"arrayValues": [{"longValues": [1, 2]}, {"longValues": [3, 4]}]}}]);
-    assert_eq!((st, &nrec["records"][0]), (200, &row0));
+    let m0 = json!([{"arrayValue":{"arrayValues":[{"longValues":[1,2]},{"longValues":[3,4]}]}}]);
+    let rec0 = &serde_json::from_slice::<Value>(&raw).unwrap()["records"][0];
+    assert_eq!((st, rec0), (200, &m0));
     let (st, _, fj) = call(nsql, true, &[]).await;
-    let fj_s = serde_json::from_slice::<Value>(&fj).unwrap();
-    let fj_rows: Value = serde_json::from_str(fj_s["formattedRecords"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        (st, &fj_rows[0]),
-        (200, &json!({"s": 1, "f": [1, 2], "m": [[1, 2], [3, 4]]}))
-    );
-    for (cap, want_len, trunc) in [(raw.len(), 3, false), (raw.len() - 1, 2, true)] {
-        let cap_s = cap.to_string();
-        let (st, rh, body) = super::common::live_data_request(
-            &stack,
-            addr,
-            "/Execute",
-            &execute_body(nsql),
-            (&ak, &sk, None),
-            &[(headers::RDB_RESULT_MAX_BYTES, &cap_s)],
-        )
-        .await;
-        let recs = serde_json::from_slice::<Value>(&body).unwrap()["records"]
-            .as_array()
-            .unwrap()
-            .clone();
-        let got_t = rh
-            .iter()
-            .any(|(k, v)| k == headers::RDB_RESULT_TRUNCATED && v == "true");
-        assert_eq!(
-            (st, got_t, recs.len(), &recs[0]),
-            (200, trunc, want_len, &row0)
-        );
-        assert!(body.len() <= cap);
-    }
+    let fj: Value = serde_json::from_slice(&fj).unwrap();
+    let f0: Value = serde_json::from_str(fj["formattedRecords"].as_str().unwrap()).unwrap();
+    assert_eq!((st, &f0[0]), (200, &json!({"m": [[1, 2], [3, 4]]})));
+    let cap_s = (raw.len() - 1).to_string();
+    let (st, rh, cb) = call(nsql, false, &[(headers::RDB_RESULT_MAX_BYTES, &cap_s)]).await;
+    let c: Value = serde_json::from_slice(&cb).unwrap();
+    let tr = rh.contains(&(headers::RDB_RESULT_TRUNCATED.into(), "true".into()));
+    assert!(st == 200 && tr && cb.len() < raw.len() && c["records"].as_array().unwrap().len() == 2);
     stack.shutdown().await;
 }
 

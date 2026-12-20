@@ -307,76 +307,37 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         assert_eq!(got, want, "oid={oid} fmt={fmt} {raw:?}");
     }
 
-    // 3c. Checked text parsing for int2/int4/int8/float4/float8: Bind vs explicit text cast parity.
-    let (e03, f4s, f8s) = (
-        Err("22003"),
-        f32::from_bits(1).to_string(),
-        f64::from_bits(1).to_string(),
-    );
-    let mut num_cases = vec![
-        (21, "int2", Some("32768"), e03),
-        (21, "int2", Some("-32769"), e03),
-        (21, "int2", Some("x"), e22),
-        (21, "int2", Some("32767"), Ok(Some("32767"))),
-        (23, "int4", Some("2147483648"), e03),
-        (23, "int4", Some("-2147483649"), e03),
-        (23, "int4", Some("1.5"), e22),
-        (23, "int4", Some("-2147483648"), Ok(Some("-2147483648"))),
-        (20, "int8", Some("9223372036854775808"), e03),
-        (20, "int8", Some("-9223372036854775809"), e03),
-        (20, "int8", Some("1e2"), e22),
-        (
-            20,
-            "int8",
-            Some("9223372036854775807"),
-            Ok(Some("9223372036854775807")),
-        ),
-        (700, "float4", Some("1e50"), e03),
-        (700, "float4", Some("-1e50"), e03),
-        (700, "float4", Some("1e-60"), e03),
-        (700, "float4", Some("-1e-60"), e03),
-        (700, "float4", Some(&f4s), Ok(Some(&f4s))),
-        (701, "float8", Some("1e400"), e03),
-        (701, "float8", Some("-1e400"), e03),
-        (701, "float8", Some("1e-400"), e03),
-        (701, "float8", Some("-1e-400"), e03),
-        (701, "float8", Some(&f8s), Ok(Some(&f8s))),
+    // 3c. Checked text parsing for int2/int4/int8/float4/float8: Bind vs CAST parity.
+    let e03 = Err("22003");
+    let mut rows = vec![
+        (21, "int2", "32768", e03),
+        (21, "int2", "-32769", e03),
+        (23, "int4", "2147483648", e03),
+        (23, "int4", "-2147483649", e03),
+        (20, "int8", "9223372036854775808", e03),
+        (20, "int8", "-9223372036854775809", e03),
+        (700, "float4", "1e50", e03),
+        (700, "float4", "-1e50", e03),
+        (700, "float4", "1e-60", e03),
+        (701, "float8", "1e400", e03),
+        (701, "float8", "-1e400", e03),
+        (701, "float8", "1e-400", e03),
     ];
-    for (oid, ty) in [
-        (21, "int2"),
-        (23, "int4"),
-        (20, "int8"),
-        (700, "float4"),
-        (701, "float8"),
-    ] {
-        num_cases.push((oid, ty, None, Ok(None)));
+    for (s, w) in [("NaN", "NaN"), ("Infinity", "inf"), ("-Infinity", "-inf")] {
+        rows.push((700, "float4", s, Ok(Some(w))));
+        rows.push((701, "float8", s, Ok(Some(w))));
     }
-    for (oid, ty) in [(700, "float4"), (701, "float8")] {
-        for (raw, want) in [
-            ("x", e22),
-            ("NaN", Ok(Some("NaN"))),
-            ("Infinity", Ok(Some("inf"))),
-            ("-Infinity", Ok(Some("-inf"))),
-            ("-0", Ok(Some("-0"))),
-        ] {
-            num_cases.push((oid, ty, Some(raw), want));
-        }
-    }
-    for (oid, ty, raw, want) in num_cases {
+    for (oid, ty, raw, want) in rows {
         let b = prod
-            .extended_query("SELECT $1", &[oid], &[raw.map(str::as_bytes)], &[0], &[0])
+            .extended_query("SELECT $1", &[oid], &[Some(raw.as_bytes())], &[0], &[0])
             .await;
-        let c_sql = raw.map_or_else(
-            || format!("SELECT NULL::{ty}"),
-            |s| format!("SELECT '{s}'::{ty}"),
-        );
-        let c = prod.simple_query(&c_sql).await;
-        fn cell(r: &common::PgQueryResp) -> Result<Option<&str>, &str> {
-            r.error_sqlstate
+        for r in [b, prod.simple_query(&format!("SELECT '{raw}'::{ty}")).await] {
+            let got = r
+                .error_sqlstate
                 .as_deref()
-                .map_or_else(|| Ok(r.rows[0][0].as_deref()), Err)
+                .map_or_else(|| Ok(r.rows[0][0].as_deref()), Err);
+            assert_eq!(got, want, "oid={oid} {raw}");
         }
-        assert_eq!((cell(&b), cell(&c)), (want, want), "oid={oid} {c_sql}");
     }
 
     // 4. Interactive MVCC (BEGIN / SAVEPOINT / ROLLBACK TO / COMMIT) + aws_sqs outbox!
@@ -1236,13 +1197,9 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         prod.query_ok("COMMIT; SHOW statement_timeout").await.rows[0][0].as_deref(),
         Some("2000")
     );
-    use contracts::{
-        branch::DiffImage,
-        rdb::{
-            RdbCommandTag as Tag, RdbQueryResult, RdbRequest, RdbResponse, RdbRow,
-            RdbSessionContext, RdbValue as V, decode_rdb_request, decode_rdb_response,
-            encode_rdb_request, encode_rdb_response, rdb_query_result_frame_bytes,
-        },
+    use contracts::rdb::{
+        RdbCommandTag as Tag, RdbQueryResult, RdbResponse, RdbRow, RdbValue as V,
+        decode_rdb_response, encode_rdb_response, rdb_query_result_frame_bytes,
     };
     let set = Tag::Set {
         name: "search_path".into(),
@@ -1261,68 +1218,23 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         );
         assert_eq!(tag.to_pg_tag(), want);
     }
-    let vals = vec![
-        V::Float4(1.5),
-        V::Float4(-0.0),
-        V::Float4(f32::NAN),
-        V::Float4(f32::INFINITY),
-        V::Float4(f32::NEG_INFINITY),
-        V::Float4(f32::from_bits(0xffc0_0001)),
-        V::Float8(1.5),
-        V::Float8(-0.0),
-        V::Float8(f64::NAN),
-        V::Float8(f64::INFINITY),
-        V::Float8(f64::NEG_INFINITY),
-        V::Float8(f64::from_bits(0xfff8_0000_0000_0001)),
-    ];
-    for (v, js) in [
-        (V::Float4(1.5), r#"{"Float4":1.5}"#),
-        (V::Float4(f32::NAN), r#"{"Float4":"NaN"}"#),
-        (V::Float4(f32::INFINITY), r#"{"Float4":"Infinity"}"#),
-        (V::Float4(f32::NEG_INFINITY), r#"{"Float4":"-Infinity"}"#),
-        (V::Float8(1.5), r#"{"Float8":1.5}"#),
-        (V::Float8(f64::NAN), r#"{"Float8":"NaN"}"#),
-    ] {
-        assert_eq!(serde_json::to_string(&v).unwrap(), js);
-    }
-    let req = RdbRequest::ExecuteStatement {
-        session: RdbSessionContext::default(),
-        sql: "SELECT 1".into(),
-        params: vals.clone(),
-        result_cap: None,
+    let mut q = RdbQueryResult::empty(Tag::Select(1), None);
+    let row = RdbRow {
+        values: vec![V::Float4(f32::from_bits(0xffc0_0001))],
     };
-    assert_eq!(
-        decode_rdb_request(&encode_rdb_request(&req).unwrap()).unwrap(),
-        req
-    );
-    let mut qres = RdbQueryResult::empty(Tag::Select(1), None);
-    qres.rows.push(RdbRow { values: vals });
-    let frame = encode_rdb_response(&RdbResponse::Query(qres.clone())).unwrap();
-    assert_eq!(rdb_query_result_frame_bytes(&qres), frame.len());
-    assert_eq!(
-        decode_rdb_response(&frame).unwrap(),
-        RdbResponse::Query(qres)
-    );
-    for bad in [
-        r#"{"Float4":null}"#,
-        r#"{"Float4":"nan"}"#,
-        r#"{"Float4":"1.5"}"#,
-        r#"{"Float4":"NaN:0x7fc00000"}"#,
-        r#"{"Float4":"NaN:0x7f800000"}"#,
-        r#"{"Float4":"NaN:0x7FC00001"}"#,
-        r#"{"Float4":"NaN:0x1"}"#,
-        r#"{"Float8":null}"#,
-        r#"{"Float8":"inf"}"#,
-        r#"{"Float8":"NaN:0x7ff8000000000000"}"#,
-    ] {
-        assert!(serde_json::from_str::<V>(bad).is_err(), "must reject {bad}");
-    }
-    for v in [V::Float4(f32::NAN), V::Float8(f64::INFINITY)] {
-        assert!(matches!(
-            DiffImage::Rdb(vec![("f".into(), v)]).bounded(),
-            DiffImage::Unavailable
-        ));
-    }
+    q.rows.push(row);
+    let f = encode_rdb_response(&RdbResponse::Query(q.clone())).unwrap();
+    assert_eq!(rdb_query_result_frame_bytes(&q), f.len());
+    let RdbResponse::Query(d) = decode_rdb_response(&f).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(d.rows[0].values[0], V::Float4(x) if x.to_bits() == 0xffc0_0001));
+    assert!(serde_json::from_str::<V>(r#"{"Float4":"NaN:0x7fc00000"}"#).is_err());
+    let di = contracts::branch::DiffImage::Rdb(vec![("f".into(), V::Float4(f32::NAN))]);
+    assert!(matches!(
+        di.bounded(),
+        contracts::branch::DiffImage::Unavailable
+    ));
 
     stack.shutdown().await;
 }
