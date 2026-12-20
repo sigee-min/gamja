@@ -486,9 +486,83 @@ async fn drop_schema_restricts_nonempty_and_preserves_cascade_controls_across_re
     )
     .await;
     let oid = schema_oid(&h, "app").await.expect("app schema exists");
+    let items_oid = h.table(db_id, "app", "items").table_oid;
+    let items_ix = h.engine.catalog().list_indexes(db_id).unwrap();
     let shared_before = h.table(db_id, "public", "shared_child");
     let shared_fks_before = shared_before.constraints.len();
     assert_eq!(shared_fks_before, 3);
+
+    // Wrong-case quoted targets miss on both cold (post-reopen) and cached lookups.
+    let h = h.reopen();
+    let (ut, ns) = (Some("42P01"), Some("3F000"));
+    for pass in ["cold", "cached"] {
+        for (sql, want) in [
+            (r#"TRUNCATE app."ITEMS""#, ut),
+            (r#"DROP TABLE app."ITEMS""#, ut),
+            (r#"DROP TABLE "APP".items"#, ut),
+            (r#"DROP TABLE IF EXISTS "APP".items"#, None),
+            (r#"DROP TABLE IF EXISTS app."ITEMS""#, None),
+            (r#"DROP SCHEMA "APP""#, ns),
+            (r#"DROP SCHEMA "APP" RESTRICT"#, ns),
+            (r#"DROP SCHEMA "APP" CASCADE"#, ns),
+            (r#"DROP SCHEMA IF EXISTS "APP""#, None),
+            (r#"DROP SCHEMA IF EXISTS "APP" RESTRICT"#, None),
+            (r#"DROP SCHEMA IF EXISTS "APP" CASCADE"#, None),
+        ] {
+            let r = h.engine.execute_statement(&s, sql, &[]).await;
+            assert_eq!(r.err().map(|e| e.sqlstate()), want, "{pass}: {sql}");
+        }
+        let cat = h.engine.catalog();
+        assert_eq!(schema_oid(&h, "app").await, Some(oid), "{pass}");
+        assert_eq!(h.table(db_id, "app", "items").table_oid, items_oid);
+        assert_eq!(cat.list_indexes(db_id).unwrap(), items_ix, "{pass}");
+        let sc = h.table(db_id, "public", "shared_child");
+        assert_eq!(sc.constraints, shared_before.constraints, "{pass}");
+        let rows = h.rows(&s, "SELECT id FROM app.items ORDER BY id").await;
+        assert_eq!(rows, vec![vec![I4(1)], vec![I4(2)]], "{pass}");
+    }
+    let stmts = [
+        r#"CREATE TABLE app."CaseTbl" (id SERIAL PRIMARY KEY, v INT)"#,
+        r#"INSERT INTO app."CaseTbl" (v) VALUES (10)"#,
+    ];
+    h.exec_all(&s, &stmts).await;
+    let e = h.err(&s, "TRUNCATE app.casetbl RESTART IDENTITY").await;
+    assert_eq!(e.sqlstate(), "42P01");
+    h.exec(&s, "DROP TABLE IF EXISTS app.casetbl").await;
+    h.exec(&s, r#"INSERT INTO app."CaseTbl" (v) VALUES (20)"#)
+        .await;
+    let r = h
+        .rows(&s, r#"SELECT id FROM app."CaseTbl" ORDER BY id"#)
+        .await;
+    assert_eq!(r, vec![vec![I4(1)], vec![I4(2)]]);
+    h.exec(&s, r#"TRUNCATE "app"."CaseTbl" RESTART IDENTITY"#)
+        .await;
+    h.exec(&s, r#"INSERT INTO app."CaseTbl" (v) VALUES (30)"#)
+        .await;
+    assert_eq!(
+        h.rows(&s, r#"SELECT id FROM app."CaseTbl""#).await,
+        vec![vec![I4(1)]]
+    );
+    h.exec(&s, r#"DROP TABLE "app"."CaseTbl""#).await;
+    let fold = [
+        "CREATE TABLE app.fold_tbl (id INT PRIMARY KEY)",
+        "INSERT INTO app.fold_tbl VALUES (1)",
+        "TRUNCATE APP.FOLD_TBL",
+        "DROP TABLE APP.FOLD_TBL",
+        "CREATE SCHEMA fold_s",
+        r#"CREATE TABLE "FOLD_S".t (id INT PRIMARY KEY)"#,
+    ];
+    h.exec_all(&s, &fold).await;
+    for sql in [
+        "DROP SCHEMA fold_s",
+        "DROP SCHEMA fold_s CASCADE",
+        "DROP SCHEMA IF EXISTS fold_s",
+    ] {
+        assert_eq!(h.err(&s, sql).await.sqlstate(), "XX000", "{sql}");
+    }
+    let cat = h.engine.catalog();
+    assert!(schema_oid(&h, "fold_s").await.is_some());
+    assert!(cat.get_table(db_id, "FOLD_S", "t").unwrap().is_some());
 
     for sql in [
         "DROP SCHEMA app",
