@@ -413,22 +413,19 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
             }
             "length" | "octet_length" => {
                 let is_octet = lname == "octet_length";
-                if args.len() != 1 {
-                    return Err(RdbError::syntax(if is_octet {
-                        "octet_length requires 1 argument"
-                    } else {
-                        "function requires 1 argument"
-                    }));
-                }
-                let v = self.eval(&args[0])?;
-                Ok(match v {
-                    RdbValue::Null => RdbValue::Null,
-                    RdbValue::Bytea(b) => RdbValue::Int4(b.len() as i32),
-                    other => {
-                        let s = other.to_pg_text().unwrap_or_default();
-                        RdbValue::Int4(if is_octet { s.len() } else { s.chars().count() } as i32)
-                    }
-                })
+                let [arg] = args else {
+                    let who = if is_octet { "octet_length" } else { "function" };
+                    return Err(RdbError::syntax(format!("{who} requires 1 argument")));
+                };
+                let mut slot = None;
+                let v = self.eval_operand(arg, &mut slot)?.or(slot.as_ref());
+                let len = match v {
+                    Some(RdbValue::Bytea(b)) => Some(b.len()),
+                    _ => v
+                        .and_then(RdbValue::to_pg_text_cow)
+                        .map(|s| if is_octet { s.len() } else { s.chars().count() }),
+                };
+                Ok(len.map_or(RdbValue::Null, |n| RdbValue::Int4(n as i32)))
             }
             "trim" | "btrim" => self.eval_unary_text(args, |s| RdbValue::Text(s.trim().to_owned())),
             "abs" => {
@@ -450,11 +447,14 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
         args: &[Expr],
         f: impl FnOnce(&str) -> RdbValue,
     ) -> RdbResult<RdbValue> {
-        if args.len() != 1 {
+        let [arg] = args else {
             return Err(RdbError::syntax("function requires 1 argument"));
-        }
-        let v = self.eval(&args[0])?;
-        Ok(v.to_pg_text().map_or(RdbValue::Null, |s| f(&s)))
+        };
+        let mut slot = None;
+        let val = self.eval_operand(arg, &mut slot)?.or(slot.as_ref());
+        Ok(val
+            .and_then(RdbValue::to_pg_text_cow)
+            .map_or(RdbValue::Null, |s| f(&s)))
     }
 }
 
