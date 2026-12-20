@@ -217,95 +217,55 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             );
         }
     }
-}
-
-#[test]
-fn preserves_quoted_implicit_aliases() {
-    for (imp, exp, want) in [
-        (r#"SELECT 1 "FROM""#, r#"SELECT 1 AS "FROM""#, "FROM"),
-        (r#"SELECT 1 "From""#, r#"SELECT 1 AS "From""#, "From"),
-        (r#"SELECT 1 "AS""#, r#"SELECT 1 AS "AS""#, "AS"),
+    for (tpl, want) in [
+        (r#"SELECT 1{a} "FROM""#, "FROM"),
+        (r#"SELECT 1{a} "From""#, "From"),
+        (r#"SELECT 1{a} "AS""#, "AS"),
+        (r#"SELECT "WHERE".id FROM t{a} "WHERE""#, "WHERE.id:WHERE"),
+        (r#"SELECT "WhErE".id FROM t{a} "WhErE""#, "WhErE.id:WhErE"),
+        (r#"INSERT INTO t VALUES (1) RETURNING id{a} "FROM""#, "FROM"),
         (
-            r#"SELECT "WHERE".id FROM t "WHERE""#,
-            r#"SELECT "WHERE".id FROM t AS "WHERE""#,
-            "WHERE",
+            r#"UPDATE t{a} "SET" SET a=1 RETURNING a{a} "From""#,
+            "SET:From",
         ),
-        (
-            r#"SELECT "WhErE".id FROM t "WhErE""#,
-            r#"SELECT "WhErE".id FROM t AS "WhErE""#,
-            "WhErE",
-        ),
-        (
-            r#"INSERT INTO t VALUES (1) RETURNING id "FROM""#,
-            r#"INSERT INTO t VALUES (1) RETURNING id AS "FROM""#,
-            "FROM",
-        ),
-        (
-            r#"UPDATE t "SET" SET a = 1 RETURNING a "From""#,
-            r#"UPDATE t AS "SET" SET a = 1 RETURNING a AS "From""#,
-            "From",
-        ),
+        (r#"SELECT 1 "FROM" FROM t WHERE id=1 ORDER BY id"#, "FROM"),
+        ("SELECT a.id FROM t a JOIN u b ON a.id=b.id", "a.id:a:b"),
+        ("SELECT id FROM t AS OF SYSTEM TIME 1 WHERE id=1", ""),
+        ("UPDATE t SET a=1 WHERE id=1", ""),
+        ("SELECT 1 AS of", "of"),
     ] {
-        for sql in [imp, exp] {
-            let stmt = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
-            let alias = match &stmt {
-                Statement::Select(s) if !s.from.is_empty() => {
-                    assert!(
-                        matches!(
-                            &s.projection[0],
-                            SelectItem::Expr { expr: Expr::Column { table: Some(t), name }, alias: None }
-                                if t == want && name == "id"
-                        ),
-                        "{sql}"
-                    );
-                    &s.from[0].alias
+        let al = &["", " AS"][..usize::from(tpl.contains("{a}")) + 1];
+        for sql in al.iter().map(|a| tpl.replace("{a}", a)) {
+            let (mut got, item) = (Vec::new(), parse_sql(&sql).unwrap());
+            let (expr, w, o) = match item {
+                Statement::Select(s) => {
+                    let f = s.from.first();
+                    let as_of = f.is_some_and(|x| x.as_of_system_time.is_some());
+                    got.extend(f.and_then(|x| x.alias.clone()));
+                    got.extend(s.joins.first().and_then(|j| j.table.alias.clone()));
+                    assert_eq!(as_of, sql.contains("AS OF"), "{sql}");
+                    (s.projection, s.selection.is_some(), s.order_by.len())
                 }
-                Statement::Select(s) => match &s.projection[0] {
-                    SelectItem::Expr { alias, .. } => alias,
-                    other => panic!("{sql}: {other:?}"),
-                },
-                Statement::Insert(i) => match &i.returning[0] {
-                    SelectItem::Expr { alias, .. } => alias,
-                    other => panic!("{sql}: {other:?}"),
-                },
+                Statement::Insert(i) => (i.returning, false, 0),
                 Statement::Update(u) => {
-                    assert_eq!(u.alias.as_deref(), Some("SET"), "{sql}");
-                    match &u.returning[0] {
-                        SelectItem::Expr { alias, .. } => alias,
-                        other => panic!("{sql}: {other:?}"),
-                    }
+                    got.extend(u.alias);
+                    (u.returning, u.selection.is_some(), 0)
                 }
                 other => panic!("{sql}: {other:?}"),
             };
-            assert_eq!(alias.as_deref(), Some(want), "{sql}");
+            let wo = (sql.contains("WHERE "), sql.contains("ORDER").into());
+            assert_eq!((w, o), wo, "{sql}");
+            if let Some(SelectItem::Expr { expr, alias }) = expr.first() {
+                if let Expr::Column {
+                    table: Some(t),
+                    name,
+                } = expr
+                {
+                    got.insert(0, format!("{t}.{name}"));
+                }
+                got.extend(alias.clone());
+            }
+            assert_eq!(got.join(":"), want, "{sql}");
         }
     }
-    assert!(matches!(
-        parse_sql(r#"SELECT 1 "FROM" FROM t WHERE id = 1 ORDER BY id"#),
-        Ok(Statement::Select(s))
-            if matches!(&s.projection[0], SelectItem::Expr { alias: Some(a), .. } if a == "FROM")
-                && s.from[0].alias.is_none() && s.selection.is_some() && s.order_by.len() == 1
-    ));
-    assert!(matches!(
-        parse_sql("SELECT a.id FROM t a JOIN u b ON a.id = b.id"),
-        Ok(Statement::Select(s))
-            if s.from[0].alias.as_deref() == Some("a")
-                && s.joins[0].table.alias.as_deref() == Some("b")
-    ));
-    assert!(matches!(
-        parse_sql("SELECT id FROM t AS OF SYSTEM TIME 1 WHERE id = 1"),
-        Ok(Statement::Select(s))
-            if s.from[0].alias.is_none()
-                && s.from[0].as_of_system_time.is_some()
-                && s.selection.is_some()
-    ));
-    assert!(matches!(
-        parse_sql("UPDATE t SET a = 1 WHERE id = 1"),
-        Ok(Statement::Update(u)) if u.alias.is_none() && u.selection.is_some()
-    ));
-    assert!(matches!(
-        parse_sql("SELECT 1 AS of"),
-        Ok(Statement::Select(s))
-            if matches!(&s.projection[0], SelectItem::Expr { alias: Some(a), .. } if a == "of")
-    ));
 }
