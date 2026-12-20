@@ -142,18 +142,19 @@ pub(crate) fn encode_order_key_into<'a>(
     }
 }
 
-/// Build a row key (`b'r'`), unique index key (`b'i'`), or non-unique index prefix (`b'i'`,
-/// `trailing_byte = Some(0x00)`) directly from borrowed values in a single allocation.
+/// Build a row key (`b'r'`), unique index key (`b'i'`), non-unique index prefix (`b'i'`,
+/// `suffix = Some(&[])`), or full non-unique index entry (`b'i'`, `suffix = Some(pk_bytes)`)
+/// directly from borrowed values in a single allocation when values are exact-width.
 pub(crate) fn encode_key_with_values<'a>(
     tag: u8,
     root_db_id: u32,
     table_oid: u32,
     index_oid: Option<u32>,
     values: impl Iterator<Item = &'a RdbValue> + Clone,
-    trailing_byte: Option<u8>,
+    suffix: Option<&[u8]>,
 ) -> Vec<u8> {
     let extra = usize::from(index_oid.is_some()) * 4
-        + usize::from(trailing_byte.is_some())
+        + suffix.map_or(0, |pk| 1 + pk.len())
         + values.clone().map(order_value_min_len).sum::<usize>();
     let mut out = key_prefix(tag, root_db_id, Some(table_oid), extra);
     if let Some(oid) = index_oid {
@@ -162,8 +163,9 @@ pub(crate) fn encode_key_with_values<'a>(
     for val in values {
         encode_order_value(&mut out, val);
     }
-    if let Some(b) = trailing_byte {
-        out.push(b);
+    if let Some(pk) = suffix {
+        out.push(0x00);
+        out.extend_from_slice(pk);
     }
     out
 }

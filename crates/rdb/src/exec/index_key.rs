@@ -17,17 +17,12 @@ pub(super) fn btree_index_key_for_slots(
     if meta.unique && col_indices.iter().any(|&i| values[i].is_null()) {
         return None;
     }
-    let mut key = encode_key_with_values(
+    Some(encode_key_with_values(
         b'i',
         root_db_id,
         meta.table_oid,
         Some(meta.index_oid),
         col_indices.iter().map(|&i| &values[i]),
-        (!meta.unique).then_some(0x00),
-    );
-    if !meta.unique && !pk_bytes.is_empty() {
-        key.reserve_exact(pk_bytes.len());
-        key.extend_from_slice(pk_bytes);
-    }
-    Some(key)
+        (!meta.unique).then_some(pk_bytes),
+    ))
 }

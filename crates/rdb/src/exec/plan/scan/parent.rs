@@ -191,7 +191,7 @@ impl RdbEngine {
                 tbl.table_oid,
                 Some(oid),
                 pos.iter().map(|&p| &casted_vals[p]),
-                Some(0x00),
+                Some(&[]),
             )),
             None => TableKeyLocator::Scan,
         };
