@@ -93,7 +93,7 @@ pub(crate) fn encode_row(
             RDB_TUPLE_VERSION
         },
         Endian::Big,
-        32 + field_bytes.len() + toast_ptrs.len() * 64,
+        32 + values.len().div_ceil(8) + field_bytes.len() + toast_ptrs.len() * 64,
         |w| {
             w.write_u64_be(schema_version);
             w.write_u16_be(values.len() as u16);
@@ -102,14 +102,12 @@ pub(crate) fn encode_row(
             }
             write_toast_table(w, toast_ptrs)?;
             // Positional NULL bitmap (1 bit per column, LSB-first).
-            let bitmap_len = values.len().div_ceil(8);
-            let mut bitmap = vec![0u8; bitmap_len];
-            for (idx, val) in values.iter().enumerate() {
-                if val.is_null() {
-                    bitmap[idx / 8] |= 1u8 << (idx % 8);
-                }
+            for chunk in values.chunks(8) {
+                let byte = chunk.iter().enumerate().fold(0u8, |acc, (bit, val)| {
+                    acc | (u8::from(val.is_null()) << bit)
+                });
+                w.write_u8(byte);
             }
-            w.write_bytes(&bitmap);
             w.write_bytes(&field_bytes);
             Ok(())
         },
@@ -147,7 +145,7 @@ pub fn decode_tuple(
     toast::read(&mut r, version)?;
     let toast_table = read_toast_table(&mut r)?;
     let bitmap_len = stored_cols.div_ceil(8);
-    let bitmap = r.read_slice(bitmap_len)?.to_vec();
+    let bitmap = r.read_slice(bitmap_len)?;
     let mut out = Vec::with_capacity(col_types.len());
     for (idx, col_ty) in col_types.iter().enumerate().take(stored_cols) {
         let is_null = (bitmap[idx / 8] & (1u8 << (idx % 8))) != 0;
