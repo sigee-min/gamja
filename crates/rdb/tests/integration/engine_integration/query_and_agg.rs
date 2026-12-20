@@ -897,6 +897,10 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
             "SELECT SUM(v), AVG(v) FROM np WHERE grp = 'z'",
             vec![Null, Null],
         ),
+        (
+            r#"SELECT LOWER('Ab'), "lower"('Ab'), pg_catalog.lower('Ab')"#,
+            vec![t("ab"), t("ab"), t("ab")],
+        ),
     ] {
         let res = h.exec(&s, sql).await;
         assert_eq!(res.rows[0].values, want, "{sql}");
@@ -928,8 +932,34 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
         ("SELECT '1e-400'::numeric / 1::float8", "22003"),
         ("SELECT 1::float8 / '0'::numeric", "22012"),
         ("SELECT 1::float8 % '0.0'::numeric", "22012"),
+        (r#"SELECT "LOWER"('Ab')"#, "42883"),
+        (r#"SELECT "PG_CATALOG".lower('Ab')"#, "42883"),
+        (r#"SELECT "AWS_COMMONS".create_sqs_queue_arn('q')"#, "42883"),
+        (r#"SELECT aws_commons."CREATE_SQS_QUEUE_ARN"('q')"#, "42883"),
+        (r#"SELECT "AWS_SQS".send_message('q', 'b')"#, "42883"),
+        (r#"SELECT aws_sqs."SEND_MESSAGE"('q', 'b')"#, "42883"),
+        (
+            r#"ALTER TABLE np ADD COLUMN bad_fn TEXT DEFAULT "LOWER"('Ab')"#,
+            "0A000",
+        ),
     ] {
         assert_eq!(h.err(&s, sql).await.sqlstate(), code, "{sql}");
+    }
+    let bad_ty = h
+        .exec(&s, r#"SELECT "LENGTH"('Ab') FROM np WHERE FALSE"#)
+        .await;
+    assert_eq!(
+        bad_ty.columns[0].col_type,
+        contracts::rdb::RdbColumnType::Text
+    );
+    let mut ro = s.clone();
+    ro.read_only = true;
+    for (sql, code) in [
+        ("SELECT nextval('s')", "25006"),
+        (r#"SELECT "NEXTVAL"('s')"#, "42883"),
+        (r#"SELECT "PG_CATALOG".nextval('s')"#, "42883"),
+    ] {
+        assert_eq!(h.err(&ro, sql).await.sqlstate(), code, "{sql}");
     }
 
     // Nested aggregates stay rejected with the existing UndefinedFunction diagnostic.
