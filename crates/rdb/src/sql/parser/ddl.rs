@@ -437,8 +437,7 @@ impl Parser<'_> {
     }
 
     fn parse_check_constraint(&mut self, name: String) -> RdbResult<TableConstraint> {
-        self.expect(&Token::LParen)?;
-        let expr_sql = self.capture_paren_sql()?;
+        let expr_sql = self.capture_paren_sql("expression inside CHECK (...)")?;
         Ok(TableConstraint::Check { name, expr_sql })
     }
 
@@ -519,11 +518,7 @@ impl Parser<'_> {
 
     fn reject_index_with_options(&mut self) -> RdbResult<()> {
         if self.consume_kw("WITH") {
-            self.expect(&Token::LParen)?;
-            let opts = self.capture_paren_sql()?;
-            if opts.trim().is_empty() {
-                return Err(RdbError::syntax("expected option inside WITH (...)"));
-            }
+            let opts = self.capture_paren_sql("option inside WITH (...)")?;
             return Err(RdbError::feature_not_supported(format!(
                 "INDEX WITH options ({opts}) are not supported"
             )));
@@ -693,8 +688,9 @@ impl Parser<'_> {
             .join(" "))
     }
 
-    /// Capture raw SQL tokens inside an already-opened `(` until its matching `)`.
-    fn capture_paren_sql(&mut self) -> RdbResult<String> {
+    /// Capture non-empty raw SQL tokens inside `(...)`.
+    fn capture_paren_sql(&mut self, expected: &str) -> RdbResult<String> {
+        self.expect(&Token::LParen)?;
         let mut depth = 1usize;
         let mut parts = Vec::new();
         loop {
@@ -713,6 +709,9 @@ impl Parser<'_> {
                 Token::Eof => return Err(RdbError::syntax("unterminated '(' in DDL")),
                 other => parts.push(other.to_sql()),
             }
+        }
+        if parts.is_empty() {
+            return Err(RdbError::syntax(format!("expected {expected}")));
         }
         Ok(parts.join(" "))
     }
@@ -932,6 +931,8 @@ mod tests {
         for sql in [
             "CREATE TABLE t (a INT DEFAULT (1 + 2",
             "CREATE TABLE t (a INT CHECK (a > 0",
+            "CREATE TABLE t (a INT CHECK ())",
+            "CREATE TABLE t (a INT, CONSTRAINT c CHECK ( ))",
             "CREATE TABLE t (a INT DEFAULT CHECK (a > 0))",
             "CREATE TABLE t (a INT DEFAULT NOT NULL)",
             "CREATE TABLE t (a INT DEFAULT NOT)",
@@ -985,7 +986,7 @@ mod tests {
             }
         }
         let stmt = super::super::parse_sql_in_schema(
-            "CREATE TABLE t (a INT DEFAULT NULL NOT NULL REFERENCES p, b TEXT DEFAULT coalesce(f('a, b)', 1), (2)) CHECK (b != 'x)y'), FOREIGN KEY (b, a) REFERENCES s.q (y, x))",
+            "CREATE TABLE t (a INT DEFAULT NULL NOT NULL REFERENCES p, b TEXT DEFAULT coalesce(f('a, b)', 1), (2)) CHECK (b != 'x)y'), CONSTRAINT c CHECK ((a > 0) AND (b != 'x)y')), FOREIGN KEY (b, a) REFERENCES s.q (y, x))",
             "app",
         )
         .unwrap();
@@ -1005,7 +1006,7 @@ mod tests {
         );
         assert_eq!(
             format!("{constraints:?}"),
-            r#"[ForeignKey { name: "a_fkey", columns: ["a"], ref_schema: "app", ref_table: "p", ref_columns: [] }, Check { name: "b_check", expr_sql: "b != 'x)y'" }, ForeignKey { name: "", columns: ["b", "a"], ref_schema: "s", ref_table: "q", ref_columns: ["y", "x"] }]"#
+            r#"[ForeignKey { name: "a_fkey", columns: ["a"], ref_schema: "app", ref_table: "p", ref_columns: [] }, Check { name: "b_check", expr_sql: "b != 'x)y'" }, Check { name: "c", expr_sql: "( a > 0 ) AND ( b != 'x)y' )" }, ForeignKey { name: "", columns: ["b", "a"], ref_schema: "s", ref_table: "q", ref_columns: ["y", "x"] }]"#
         );
     }
 }
