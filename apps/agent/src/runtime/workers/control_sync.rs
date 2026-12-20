@@ -2,6 +2,7 @@ use super::super::{
     admin::AgentAdminService, microstore_routing::MicroStoreTableRouter, quota::AgentQuotaRuntime,
     shield::AgentShieldRuntime, slab::SlabPlane, tree::TreeSyncState,
 };
+use crate::lifecycle::AgentIlmRuntime;
 use contracts::{
     controller::ControlDomainRevisions,
     table::{TableId, TableSchema},
@@ -13,7 +14,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use transport::{ControllerClient, DescribeTableRequest, SharedClusterMap, TableSplitPort};
 
@@ -145,6 +146,7 @@ pub(in crate::runtime) trait ControlSyncBackend: Send + 'static {
     fn sync_policy(&mut self) -> bool;
     fn sync_quota(&mut self) -> bool;
     fn sync_shield(&mut self) -> bool;
+    fn sync_ilm(&mut self) -> bool;
 }
 
 pub(super) struct LiveControlSyncBackend {
@@ -155,6 +157,7 @@ pub(super) struct LiveControlSyncBackend {
     pub(super) table_router: Arc<MicroStoreTableRouter>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
+    pub(super) ilm: Arc<AgentIlmRuntime>,
     pub(super) cluster_map: SharedClusterMap,
 }
 
@@ -183,6 +186,10 @@ impl ControlSyncBackend for LiveControlSyncBackend {
 
     fn sync_shield(&mut self) -> bool {
         self.shield.sync_from_controller(&self.controller)
+    }
+
+    fn sync_ilm(&mut self) -> bool {
+        self.ilm.sync_from_controller(&self.controller)
     }
 }
 
@@ -274,8 +281,61 @@ pub(super) struct ControlSyncLoopContext<B: ControlSyncBackend> {
     pub(super) backend: B,
     pub(super) mailbox: Arc<ControlSyncMailbox>,
     pub(super) initial_applied: ControlDomainRevisions,
+    pub(super) initial_ilm_synced: bool,
     pub(super) retry_interval: Duration,
     pub(super) fallback_interval: Duration,
+    pub(super) ilm_refresh_interval: Duration,
+}
+
+struct IlmSyncState {
+    synced: bool,
+    applied_policy_rev: u64,
+    next_refresh: Option<Instant>,
+    schedule: JitterSchedule,
+}
+
+impl IlmSyncState {
+    fn new(initial_synced: bool, applied_policy_rev: u64, mut schedule: JitterSchedule) -> Self {
+        Self {
+            synced: initial_synced,
+            applied_policy_rev: if initial_synced {
+                applied_policy_rev
+            } else {
+                0
+            },
+            next_refresh: initial_synced.then(|| Instant::now() + schedule.next_interval()),
+            schedule,
+        }
+    }
+
+    fn needs_sync(&self, desired_policy_rev: u64, now: Instant) -> bool {
+        !self.synced
+            || desired_policy_rev > self.applied_policy_rev
+            || self.next_refresh.is_none_or(|due| now >= due)
+    }
+}
+
+fn sync_ilm_if_due<B: ControlSyncBackend>(
+    backend: &mut B,
+    mailbox: &ControlSyncMailbox,
+    ilm: &mut IlmSyncState,
+    signal: &ShutdownSignal,
+) -> bool {
+    if signal.is_stopped() {
+        return false;
+    }
+    let desired_policy_rev = mailbox.desired().policy;
+    if !ilm.needs_sync(desired_policy_rev, Instant::now()) {
+        return false;
+    }
+    if backend.sync_ilm() {
+        ilm.synced = true;
+        ilm.applied_policy_rev = desired_policy_rev;
+        ilm.next_refresh = Some(Instant::now() + ilm.schedule.next_interval());
+        false
+    } else {
+        true
+    }
 }
 
 pub(super) fn control_sync_loop<B: ControlSyncBackend>(
@@ -284,29 +344,41 @@ pub(super) fn control_sync_loop<B: ControlSyncBackend>(
 ) {
     let retry_schedule = JitterSchedule::new_default(ctx.retry_interval);
     let fallback_schedule = JitterSchedule::new_default(ctx.fallback_interval);
-    control_sync_loop_with_schedules(ctx, retry_schedule, fallback_schedule, signal);
+    let ilm_schedule = JitterSchedule::new_default(ctx.ilm_refresh_interval);
+    control_sync_loop_with_schedules(ctx, retry_schedule, fallback_schedule, ilm_schedule, signal);
 }
 
 fn control_sync_loop_with_schedules<B: ControlSyncBackend>(
     mut ctx: ControlSyncLoopContext<B>,
     mut retry_schedule: JitterSchedule,
     mut fallback_schedule: JitterSchedule,
+    ilm_schedule: JitterSchedule,
     signal: ShutdownSignal,
 ) {
     let mut applied = ctx.initial_applied;
+    let mut ilm = IlmSyncState::new(
+        ctx.initial_ilm_synced,
+        ctx.mailbox.desired().policy,
+        ilm_schedule,
+    );
     let mut first_fallback = true;
     loop {
         if signal.is_stopped() {
             break;
         }
-        let any_failed = sync_dirty_domains(&mut ctx.backend, &ctx.mailbox, &mut applied, &signal);
+        let mut any_failed =
+            sync_dirty_domains(&mut ctx.backend, &ctx.mailbox, &mut applied, &signal);
+        any_failed |= sync_ilm_if_due(&mut ctx.backend, &ctx.mailbox, &mut ilm, &signal);
         if signal.is_stopped() {
             break;
         }
-        if !any_failed && has_unapplied_advance(&ctx.mailbox, &applied) {
+        if !any_failed
+            && (has_unapplied_advance(&ctx.mailbox, &applied)
+                || ilm.needs_sync(ctx.mailbox.desired().policy, Instant::now()))
+        {
             continue;
         }
-        let wait_dur = if any_failed {
+        let mut wait_dur = if any_failed {
             retry_schedule.next_interval()
         } else if first_fallback {
             first_fallback = false;
@@ -314,6 +386,9 @@ fn control_sync_loop_with_schedules<B: ControlSyncBackend>(
         } else {
             fallback_schedule.next_interval()
         };
+        if !any_failed && let Some(next_ilm) = ilm.next_refresh {
+            wait_dur = wait_dur.min(next_ilm.saturating_duration_since(Instant::now()));
+        }
         match signal.wait_timeout(wait_dur) {
             WaitOutcome::Shutdown => break,
             WaitOutcome::Woken | WaitOutcome::TimedOut => {}

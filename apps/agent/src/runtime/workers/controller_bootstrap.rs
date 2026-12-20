@@ -18,6 +18,7 @@ use std::{sync::Arc, time::Duration};
 pub(super) struct InitialControllerSync {
     mailbox: ControlSyncMailbox,
     applied: ControlDomainRevisions,
+    ilm_synced: bool,
 }
 
 pub(super) fn perform_initial_controller_sync(
@@ -40,7 +41,8 @@ pub(super) fn perform_initial_controller_sync(
     let shield = ctx.shield.sync_from_controller(&ctx.controller);
     let policy = sync_placement_policy(&ctx.controller, ctx.admin);
     let limits = sync_runtime_limits(&ctx.controller, ctx.admin);
-    if !ctx.ilm.sync_from_controller(&ctx.controller) {
+    let ilm_synced = ctx.ilm.sync_from_controller(&ctx.controller);
+    if !ilm_synced {
         model::log::warn(
             "gamja-agent",
             "initial ILM and storage profile sync incomplete; bucket writes remain gated until retry succeeds",
@@ -60,7 +62,11 @@ pub(super) fn perform_initial_controller_sync(
         shield,
     };
     let (mailbox, applied) = ControlSyncMailbox::after_bootstrap(revs, init);
-    Ok(InitialControllerSync { mailbox, applied })
+    Ok(InitialControllerSync {
+        mailbox,
+        applied,
+        ilm_synced,
+    })
 }
 
 pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>) -> Result<()> {
@@ -105,13 +111,14 @@ pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>)
         );
         Ok(())
     })?;
-    let controller = ctx.controller.clone();
+    // Storage profile, binding, and policy sync runs solely in `gamja-agent-ctrl-sync`
+    // so placement stays current even when `ilm_interval_secs = 0` disables sweeps.
     spawn_periodic(
         ctx.workers,
         "gamja-ilm-worker",
         ctx.config.lifecycle.ilm_interval_secs,
         ctx.ilm.clone(),
-        move |rt, _| rt.sync_from_controller(&controller),
+        |_, _| true,
         AgentIlmRuntime::tick_at,
     )?;
     let controller = ctx.controller.clone();
@@ -134,6 +141,11 @@ pub(super) fn spawn_control_sync_and_heartbeat_workers(
     let mailbox = Arc::new(initial.mailbox);
     let sync_signal = ShutdownSignal::new();
 
+    let fallback_interval = interval.max(Duration::from_secs(5));
+    let ilm_refresh_interval = match ctx.config.lifecycle.ilm_interval_secs {
+        0 => fallback_interval,
+        secs => Duration::from_secs(secs),
+    };
     let sync_ctx = ControlSyncLoopContext {
         backend: LiveControlSyncBackend {
             controller: ctx.controller.clone(),
@@ -143,12 +155,15 @@ pub(super) fn spawn_control_sync_and_heartbeat_workers(
             table_router: ctx.table_router.clone(),
             quota: ctx.quota.clone(),
             shield: ctx.shield.clone(),
+            ilm: ctx.ilm.clone(),
             cluster_map: ctx.cluster_map.clone(),
         },
         mailbox: Arc::clone(&mailbox),
         initial_applied: initial.applied,
+        initial_ilm_synced: initial.ilm_synced,
         retry_interval: interval,
-        fallback_interval: interval.max(Duration::from_secs(5)),
+        fallback_interval,
+        ilm_refresh_interval,
     };
     ctx.workers.spawn_with_signal(
         "gamja-agent-ctrl-sync",
