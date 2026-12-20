@@ -536,6 +536,73 @@ async fn inbound_foreign_keys_enforced_on_delete_update_and_concurrency() {
             [I4(9), I4(1), I4(1)]
         ]
     );
+    // Multi-row ON CONFLICT DO UPDATE rejects a second write to the same row with 21000.
+    let (di, ds) = (
+        "INSERT INTO oc_dup VALUES",
+        "SELECT id, u, v FROM oc_dup ORDER BY id",
+    );
+    let (du, cv, cs) = (
+        "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        RdbErrorCode::CardinalityViolation,
+        "21000",
+    );
+    h.exec(
+        &s,
+        "CREATE TABLE oc_dup (id INT PRIMARY KEY, u INT UNIQUE, v INT)",
+    )
+    .await;
+    h.exec(&s, "CREATE INDEX idx_oc_dup_v ON oc_dup (v)").await;
+    h.exec(&s, "INSERT INTO oc_dup VALUES (1, 10, 0)").await;
+    let uu = "ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v";
+    for bad in [
+        format!(
+            "{di} (1,10,1),(1,10,2) ON CONFLICT(id) DO UPDATE SET v=CASE WHEN EXCLUDED.v=2 THEN 1/0 ELSE EXCLUDED.v END RETURNING id"
+        ),
+        format!("{di} (2,20,1),(2,20,2) ON CONFLICT(id) DO UPDATE SET v=1/0 RETURNING id"),
+        format!("{di} (10,10,1),(20,10,2) {uu}"),
+        format!("{di} (10,30,1),(20,30,2) {uu}"),
+        format!("{di} (1,10,1),(2,20,2) ON CONFLICT(id) DO UPDATE SET id=2,v=EXCLUDED.v"),
+    ] {
+        h.assert_err_state(&s, &bad, cv, cs).await;
+    }
+    let eq = (cv.sqlstate(), RdbErrorCode::from_sqlstate(cs));
+    assert_eq!(eq, (cs, Some(cv)));
+    let uq = format!("{di} (2,10,2) {du}");
+    h.assert_err_state(&s, &uq, RdbErrorCode::UniqueViolation, "23505")
+        .await;
+    assert_eq!(h.rows(&s, ds).await, [[I4(1), I4(10), I4(0)]]);
+    assert_eq!(
+        h.rows(&s, "SELECT id FROM oc_dup WHERE u=10").await,
+        [[I4(1)]]
+    );
+    assert_eq!(
+        h.rows(&s, "SELECT id FROM oc_dup WHERE v=0").await,
+        [[I4(1)]]
+    );
+    assert!(
+        h.rows(
+            &s,
+            "SELECT id FROM oc_dup WHERE id IN (2,10,20) OR u IN (20,30)"
+        )
+        .await
+        .is_empty()
+    );
+    h.exec(
+        &s,
+        &format!("{di} (1,10,5),(1,10,6) ON CONFLICT(id) DO NOTHING"),
+    )
+    .await;
+    h.exec(&s, &format!("{di} (1,10,1),(2,20,2) {du}")).await;
+    let (txs, tx_id) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec(&txs, &format!("{di} (1,10,3) {du}")).await;
+    h.assert_err_state(&txs, &format!("{di} (1,10,4),(1,10,5) {du}"), cv, cs)
+        .await;
+    h.exec(&txs, &format!("{di} (1,10,4) {du}")).await;
+    h.engine.commit_tx(&txs, tx_id).await.unwrap();
+    assert_eq!(
+        h.rows(&s, ds).await,
+        [[I4(1), I4(10), I4(4)], [I4(2), I4(20), I4(2)]]
+    );
 }
 
 #[tokio::test]

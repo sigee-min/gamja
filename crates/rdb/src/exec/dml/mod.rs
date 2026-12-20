@@ -74,6 +74,7 @@ struct DmlRun<'a, 's> {
     cross_table_fks: Vec<BoundForeignKey>,
     inbound_fks: PendingInboundFkChecks,
     self_fks: constraints::PendingSelfFkChecks,
+    affected_keys: Option<std::collections::HashSet<Vec<u8>>>,
     returning: Option<ReturningState<'a>>,
     affected: u64,
     rows: Vec<RdbRow>,
@@ -163,6 +164,16 @@ impl RdbEngine {
         target: UpdateTarget<'_, '_, '_>,
         old: ExistingRow<'_>,
     ) -> RdbResult<Vec<RdbValue>> {
+        if run
+            .affected_keys
+            .as_ref()
+            .is_some_and(|keys| keys.contains(old.key))
+        {
+            return Err(RdbError::new(
+                RdbErrorCode::CardinalityViolation,
+                "ON CONFLICT DO UPDATE command cannot affect row a second time",
+            ));
+        }
         let dctx = run.dctx;
         let mut updated = old.vals.to_vec();
         let mut outbox = Vec::new();
@@ -189,6 +200,10 @@ impl RdbEngine {
         self.validate_candidate_constraints(run.session, dctx, &updated, run.params)?;
         self.validate_bound_fks(run.session, dctx, &run.cross_table_fks, &updated)?;
         let new_row_key = self.replace_row_in_tx(dctx, old, &updated, &mut run.inbound_fks)?;
+        if let Some(keys) = run.affected_keys.as_mut() {
+            keys.remove(old_key);
+            keys.insert(new_row_key.clone());
+        }
         if run.self_fks.is_enabled() {
             run.self_fks
                 .replace_row(old_key, new_row_key, updated.clone());
@@ -272,6 +287,7 @@ impl RdbEngine {
                 cross_table_fks,
                 inbound_fks: Default::default(),
                 self_fks,
+                affected_keys: None,
                 returning,
                 affected: 0,
                 rows: Vec::new(),

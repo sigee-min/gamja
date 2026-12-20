@@ -83,6 +83,8 @@ pub enum RdbErrorCode {
     DuplicateColumn,
     /// `42803` — grouping_error
     GroupingError,
+    /// `21000` — cardinality_violation
+    CardinalityViolation,
 }
 
 impl RdbErrorCode {
@@ -127,6 +129,7 @@ impl RdbErrorCode {
             Self::InvalidTableDefinition => "42P16",
             Self::DuplicateColumn => "42701",
             Self::GroupingError => "42803",
+            Self::CardinalityViolation => "21000",
         }
     }
 
@@ -171,6 +174,7 @@ impl RdbErrorCode {
             "42P16" => Some(Self::InvalidTableDefinition),
             "42701" => Some(Self::DuplicateColumn),
             "42803" => Some(Self::GroupingError),
+            "21000" => Some(Self::CardinalityViolation),
             _ => None,
         }
     }
