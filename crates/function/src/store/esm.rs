@@ -8,6 +8,7 @@ pub(crate) use stream::Checkpoint;
 use async_trait::async_trait;
 use contracts::{
     authz::parse_arn,
+    stack_rpc::function::{EsmParentFence, EsmProjection},
     table::{
         AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition,
         MAX_PLATFORM_WIRE_FRAME_BYTES, QueryReq, TransactWriteAction, TransactWriteReq,
@@ -32,6 +33,7 @@ use crate::{
         schedule::PendingScheduleDispatch,
     },
     ports::{EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, Page},
+    record::FunctionRecord,
 };
 
 const POLL_STATE_ATTR: &str = "poll_state";
@@ -46,20 +48,6 @@ fn esm_pair_key(record: &EventSourceMappingRecord) -> FunctionResult<String> {
     let (source, target) = record.parsed_arns()?;
     Ok(contracts::stack_rpc::function::esm_pair_key(
         &source, &target,
-    ))
-}
-
-fn claim_owner_condition(owner_uuid: &str) -> ConditionExpr {
-    ConditionExpr {
-        expression: "#owner = :owner".into(),
-        expr_attr_names: [("#owner".into(), CLAIM_OWNER_ATTR.into())].into(),
-        expr_attr_values: [(":owner".into(), AttributeValue::S(owner_uuid.into()))].into(),
-    }
-}
-
-fn duplicate_esm_error(event_source_arn: &str, function_arn: &str) -> FunctionError {
-    FunctionError::ResourceConflict(format!(
-        "An event source mapping already exists for {event_source_arn} and {function_arn}"
     ))
 }
 
@@ -95,20 +83,6 @@ fn decode_esm_row(item: Item) -> FunctionResult<EsmRow> {
         },
         pending_schedule,
     })
-}
-
-fn preserve_source_progress(current: &EventSource, next: &mut EventSource) {
-    match (current, next) {
-        // A slot claim can advance row_etag without changing the API revision.
-        (EventSource::Schedule(cur), EventSource::Schedule(upd)) => {
-            upd.last_fired_ms = cur.last_fired_ms;
-        }
-        (EventSource::TableStream(cur), EventSource::TableStream(upd)) => {
-            upd.positions_initialized = cur.positions_initialized;
-            upd.drained_shards.clone_from(&cur.drained_shards);
-        }
-        _ => {}
-    }
 }
 
 fn verify_esm_binding(
@@ -189,74 +163,161 @@ impl PlatformFunctionMetadataStore {
         )
     }
 
-    fn read_esm_row(&self, namespace: &str, uuid: &str) -> FunctionResult<Option<EsmRow>> {
-        let key = self.event_source_mappings.key(namespace, uuid);
-        self.client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id: self.event_source_mappings.id,
-                key,
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: Default::default(),
-            })
-            .map_err(service_error)?
-            .item
-            .map(decode_esm_row)
-            .transpose()
-    }
-
-    fn claim_item(&self, namespace: &str, pair_key: &str, owner_uuid: &str) -> Item {
-        let mut item = Item::new();
-        item.insert("namespace".into(), AttributeValue::S(namespace.into()));
-        item.insert("pair_key".into(), AttributeValue::S(pair_key.into()));
-        item.insert(
-            CLAIM_OWNER_ATTR.into(),
-            AttributeValue::S(owner_uuid.into()),
-        );
-        item
-    }
-
-    fn claim_exists(&self, namespace: &str, pair_key: &str) -> FunctionResult<bool> {
-        let key = self.event_source_mapping_claims.key(namespace, pair_key);
+    fn get_consistent(
+        &self,
+        table: &super::rows::RowTable,
+        pk: &str,
+        sk: &str,
+    ) -> FunctionResult<Option<Item>> {
         Ok(self
             .client
             .tables()
             .get_item(&GetItemReq {
-                table_id: self.event_source_mapping_claims.id,
-                key,
+                table_id: table.id,
+                key: table.key(pk, sk),
                 consistent_read: true,
                 projection_expr: None,
                 expr_attr_names: Default::default(),
             })
             .map_err(service_error)?
-            .item
-            .is_some())
+            .item)
+    }
+
+    fn read_esm_row(&self, namespace: &str, uuid: &str) -> FunctionResult<Option<EsmRow>> {
+        self.get_consistent(&self.event_source_mappings, namespace, uuid)?
+            .map(decode_esm_row)
+            .transpose()
+    }
+
+    fn put_claim(&self, record: &EventSourceMappingRecord, pair_key: &str) -> TransactWriteAction {
+        let item = Item::from([
+            (
+                "namespace".into(),
+                AttributeValue::S(record.namespace.clone()),
+            ),
+            ("pair_key".into(), AttributeValue::S(pair_key.into())),
+            (
+                CLAIM_OWNER_ATTR.into(),
+                AttributeValue::S(record.uuid.clone()),
+            ),
+        ]);
+        TransactWriteAction::Put {
+            table_id: self.event_source_mapping_claims.id,
+            item,
+            condition: Some(self.event_source_mapping_claims.existence(false)),
+        }
+    }
+
+    fn delete_claim(&self, ns: &str, pair_key: &str, owner: &str) -> TransactWriteAction {
+        let claims = &self.event_source_mapping_claims;
+        claims.delete(
+            claims.key(ns, pair_key),
+            Some(ConditionExpr {
+                expression: "#owner = :owner".into(),
+                expr_attr_names: [("#owner".into(), CLAIM_OWNER_ATTR.into())].into(),
+                expr_attr_values: [(":owner".into(), AttributeValue::S(owner.into()))].into(),
+            }),
+        )
+    }
+
+    fn ensure_pair_available(
+        &self,
+        record: &EventSourceMappingRecord,
+        pair_key: &str,
+    ) -> FunctionResult<()> {
+        if self
+            .get_consistent(
+                &self.event_source_mapping_claims,
+                &record.namespace,
+                pair_key,
+            )?
+            .is_some()
+        {
+            return Err(FunctionError::ResourceConflict(format!(
+                "An event source mapping already exists for {} and {}",
+                record.event_source_arn, record.function_arn
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_bound_parent(
+        &self,
+        fn_key: &FunctionKey,
+        expected_instance_id: Option<&str>,
+    ) -> FunctionResult<Row<FunctionRecord>> {
+        let parent = self.require_function(fn_key)?;
+        if expected_instance_id.is_some_and(|id| parent.record.instance_id != id) {
+            return Err(FunctionError::PreconditionFailed(
+                "bound function instance changed".into(),
+            ));
+        }
+        Ok(parent)
+    }
+
+    fn prepare_esm_create(
+        &self,
+        record: &EventSourceMappingRecord,
+        expected_fn_instance_id: Option<&str>,
+    ) -> FunctionResult<(FunctionKey, String, Row<FunctionRecord>, Item)> {
+        let fn_key = FunctionKey::new(&record.namespace, &record.function_name);
+        let pair_key = esm_pair_key(record)?;
+        let parent = self.require_bound_parent(&fn_key, expected_fn_instance_id)?;
+        self.ensure_pair_available(record, &pair_key)?;
+        let item = self.esm_item(record, &EsmLease::default(), None)?;
+        Ok((fn_key, pair_key, parent, item))
+    }
+
+    fn read_live_esm_row(
+        &self,
+        namespace: &str,
+        uuid: &str,
+        expected_revision_id: Option<&str>,
+    ) -> FunctionResult<EsmRow> {
+        let old = self
+            .read_esm_row(namespace, uuid)?
+            .ok_or_else(|| not_found("EventSourceMapping", uuid))?;
+        if let Some(revision_id) = expected_revision_id {
+            old.row.record.check_revision(revision_id)?;
+        }
+        if old.row.record.state == EventSourceMappingState::Deleting {
+            return Err(not_found("EventSourceMapping", uuid));
+        }
+        Ok(old)
+    }
+
+    fn preserved_esm_item(
+        &self,
+        old: &EsmRow,
+        next: &mut EventSourceMappingRecord,
+    ) -> FunctionResult<Item> {
+        // Preserve lease ownership across disable so a running batch finishes draining
+        // and explicitly releases the lease before another owner can take over.
+        match (&old.row.record.source, &mut next.source) {
+            // A slot claim can advance row_etag without changing the API revision.
+            (EventSource::Schedule(cur), EventSource::Schedule(upd)) => {
+                upd.last_fired_ms = cur.last_fired_ms;
+            }
+            (EventSource::TableStream(cur), EventSource::TableStream(upd)) => {
+                upd.positions_initialized = cur.positions_initialized;
+                upd.drained_shards.clone_from(&cur.drained_shards);
+            }
+            _ => {}
+        }
+        self.esm_item(next, &old.lease, old.pending_schedule.as_ref())
     }
 
     fn create_esm_sync(
         &self,
         record: &EventSourceMappingRecord,
     ) -> FunctionResult<EventSourceMappingRecord> {
-        let fn_key = FunctionKey::new(&record.namespace, &record.function_name);
-        let pair_key = esm_pair_key(record)?;
         self.retry(|| {
-            let parent = self.require_function(&fn_key)?;
-            if self.claim_exists(&record.namespace, &pair_key)? {
-                return Err(duplicate_esm_error(
-                    &record.event_source_arn,
-                    &record.function_arn,
-                ));
-            }
+            let (fn_key, pair_key, parent, item) = self.prepare_esm_create(record, None)?;
             let actions = vec![
-                TransactWriteAction::Put {
-                    table_id: self.event_source_mapping_claims.id,
-                    item: self.claim_item(&record.namespace, &pair_key, &record.uuid),
-                    condition: Some(self.event_source_mapping_claims.existence(false)),
-                },
+                self.put_claim(record, &pair_key),
                 TransactWriteAction::Put {
                     table_id: self.event_source_mappings.id,
-                    item: self.esm_item(record, &EsmLease::default(), None)?,
+                    item,
                     condition: Some(self.event_source_mappings.existence(false)),
                 },
             ];
@@ -270,42 +331,19 @@ impl PlatformFunctionMetadataStore {
         record: &EventSourceMappingRecord,
         expected_revision_id: &str,
     ) -> FunctionResult<EventSourceMappingRecord> {
-        let old = self
-            .read_esm_row(&record.namespace, &record.uuid)?
-            .ok_or_else(|| not_found("EventSourceMapping", &record.uuid))?;
-        old.row.record.check_revision(expected_revision_id)?;
-        if old.row.record.state == EventSourceMappingState::Deleting {
-            return Err(not_found("EventSourceMapping", &record.uuid));
-        }
-        // Preserve lease ownership across disable so a running batch finishes draining
-        // and explicitly releases the lease before another owner can take over.
+        let old =
+            self.read_live_esm_row(&record.namespace, &record.uuid, Some(expected_revision_id))?;
         let mut record = record.clone();
-        preserve_source_progress(&old.row.record.source, &mut record.source);
-        let item = self.esm_item(&record, &old.lease, old.pending_schedule.as_ref())?;
+        let item = self.preserved_esm_item(&old, &mut record)?;
         let old_pair = esm_pair_key(&old.row.record)?;
         let new_pair = esm_pair_key(&record)?;
-        if old_pair != new_pair {
-            if self.claim_exists(&record.namespace, &new_pair)? {
-                return Err(duplicate_esm_error(
-                    &record.event_source_arn,
-                    &record.function_arn,
-                ));
-            }
+        let committed = if old_pair != new_pair {
+            self.ensure_pair_available(&record, &new_pair)?;
             let req = TransactWriteReq {
                 client_request_token: None,
                 items: vec![
-                    Arc::new(TransactWriteAction::Delete {
-                        table_id: self.event_source_mapping_claims.id,
-                        key: self
-                            .event_source_mapping_claims
-                            .key(&record.namespace, &old_pair),
-                        condition: Some(claim_owner_condition(&record.uuid)),
-                    }),
-                    Arc::new(TransactWriteAction::Put {
-                        table_id: self.event_source_mapping_claims.id,
-                        item: self.claim_item(&record.namespace, &new_pair, &record.uuid),
-                        condition: Some(self.event_source_mapping_claims.existence(false)),
-                    }),
+                    Arc::new(self.delete_claim(&record.namespace, &old_pair, &record.uuid)),
+                    Arc::new(self.put_claim(&record, &new_pair)),
                     Arc::new(TransactWriteAction::Put {
                         table_id: self.event_source_mappings.id,
                         item,
@@ -313,24 +351,19 @@ impl PlatformFunctionMetadataStore {
                     }),
                 ],
             };
-            if retry_item_lock(|| self.client.tables().transact_write(&req))? {
-                return Ok(record);
+            let ok = retry_item_lock(|| self.client.tables().transact_write(&req))?;
+            if !ok {
+                self.ensure_pair_available(&record, &new_pair)?;
             }
-            if self.claim_exists(&record.namespace, &new_pair)? {
-                return Err(duplicate_esm_error(
-                    &record.event_source_arn,
-                    &record.function_arn,
-                ));
-            }
-            return Err(FunctionError::PreconditionFailed(
-                "The Revision Id provided does not match the latest Revision Id".into(),
-            ));
-        }
-        if self.put(
-            &self.event_source_mappings,
-            item,
-            old.row.cas(expected_revision_id),
-        )? {
+            ok
+        } else {
+            self.put(
+                &self.event_source_mappings,
+                item,
+                old.row.cas(expected_revision_id),
+            )?
+        };
+        if committed {
             Ok(record)
         } else {
             Err(FunctionError::PreconditionFailed(
@@ -363,16 +396,11 @@ impl PlatformFunctionMetadataStore {
             let req = TransactWriteReq {
                 client_request_token: None,
                 items: vec![
-                    Arc::new(TransactWriteAction::Delete {
-                        table_id: self.event_source_mappings.id,
-                        key: key.clone(),
-                        condition: Some(old.row.cas(&old.row.record.revision_id)),
-                    }),
-                    Arc::new(TransactWriteAction::Delete {
-                        table_id: self.event_source_mapping_claims.id,
-                        key: self.event_source_mapping_claims.key(namespace, &pair_key),
-                        condition: Some(claim_owner_condition(uuid)),
-                    }),
+                    Arc::new(
+                        self.event_source_mappings
+                            .delete(key.clone(), Some(old.row.cas(&old.row.record.revision_id))),
+                    ),
+                    Arc::new(self.delete_claim(namespace, &pair_key, uuid)),
                 ],
             };
             Ok(
@@ -675,24 +703,10 @@ impl PlatformFunctionMetadataStore {
         &self,
         record: EventSourceMappingRecord,
         expected_fn_instance_id: String,
-    ) -> FunctionResult<contracts::stack_rpc::function::EsmProjection> {
-        use contracts::stack_rpc::function::{EsmParentFence, EsmProjection};
+    ) -> FunctionResult<EsmProjection> {
         self.blocking(move |store| {
-            let fn_key = FunctionKey::new(&record.namespace, &record.function_name);
-            let pair_key = esm_pair_key(&record)?;
-            let parent = store.require_function(&fn_key)?;
-            if parent.record.instance_id != expected_fn_instance_id {
-                return Err(FunctionError::PreconditionFailed(
-                    "bound function instance changed".into(),
-                ));
-            }
-            if store.claim_exists(&record.namespace, &pair_key)? {
-                return Err(duplicate_esm_error(
-                    &record.event_source_arn,
-                    &record.function_arn,
-                ));
-            }
-            let esm_item = store.esm_item(&record, &EsmLease::default(), None)?;
+            let (fn_key, _, parent, esm_item) =
+                store.prepare_esm_create(&record, Some(&expected_fn_instance_id))?;
             let parent_item = store.function_item(fn_key.parent(&store), &parent.record)?;
             Ok(EsmProjection {
                 uuid: record.uuid,
@@ -721,31 +735,19 @@ impl PlatformFunctionMetadataStore {
         build: impl FnOnce(EventSourceMappingRecord) -> FunctionResult<EventSourceMappingRecord>
         + Send
         + 'static,
-    ) -> FunctionResult<contracts::stack_rpc::function::EsmProjection> {
-        use contracts::stack_rpc::function::{EsmParentFence, EsmProjection};
+    ) -> FunctionResult<EsmProjection> {
         let ns = ns.to_owned();
         let uuid = uuid.to_owned();
         let expected_source_arn = expected_source_arn.to_owned();
         let expected_fn_name = expected_fn_name.to_owned();
         let expected_fn_instance_id = expected_fn_instance_id.to_owned();
         self.blocking(move |store| {
-            let old = store
-                .read_esm_row(&ns, &uuid)?
-                .ok_or_else(|| not_found("EventSourceMapping", &uuid))?;
-            if old.row.record.state == EventSourceMappingState::Deleting {
-                return Err(not_found("EventSourceMapping", &uuid));
-            }
+            let old = store.read_live_esm_row(&ns, &uuid, None)?;
             verify_esm_binding(&old.row.record, &expected_source_arn, &expected_fn_name)?;
             let fn_key = FunctionKey::new(&ns, &expected_fn_name);
-            let parent = store.require_function(&fn_key)?;
-            if parent.record.instance_id != expected_fn_instance_id {
-                return Err(FunctionError::PreconditionFailed(
-                    "bound function instance changed".into(),
-                ));
-            }
+            let parent = store.require_bound_parent(&fn_key, Some(&expected_fn_instance_id))?;
             let mut next = build(old.row.record.clone())?;
-            preserve_source_progress(&old.row.record.source, &mut next.source);
-            let esm_item = store.esm_item(&next, &old.lease, old.pending_schedule.as_ref())?;
+            let esm_item = store.preserved_esm_item(&old, &mut next)?;
             Ok(EsmProjection {
                 uuid,
                 previous_etag: Some(old.row.etag),
@@ -769,12 +771,9 @@ impl PlatformFunctionMetadataStore {
         uuid: &str,
         expected_source_arn: &str,
         expected_fn_name: &str,
-    ) -> FunctionResult<contracts::stack_rpc::function::EsmProjection> {
+    ) -> FunctionResult<EsmProjection> {
         use contracts::{
-            stack_rpc::{
-                function::EsmProjection,
-                mutation::{EpochGuards, PUBLICATION_REGISTRY_ITEMS},
-            },
+            stack_rpc::mutation::{EpochGuards, PUBLICATION_REGISTRY_ITEMS},
             table::MAX_TRANSACT_WRITE_ITEMS,
         };
         let ns = ns.to_owned();
