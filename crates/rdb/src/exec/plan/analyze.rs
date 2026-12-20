@@ -257,21 +257,22 @@ pub(super) fn flip_comparison(op: BinaryOp) -> Option<BinaryOp> {
     }
 }
 
-pub(super) fn collect_all_eq(
+pub(super) fn encode_all_eq(
     cols: &[usize],
     bounds: &BTreeMap<usize, ColBounds>,
-) -> Option<Vec<RdbValue>> {
+) -> Option<Vec<u8>> {
     if !cols
         .iter()
         .all(|c| bounds.get(c).is_some_and(|b| b.eq.is_some()))
     {
         return None;
     }
-    let mut vals = Vec::with_capacity(cols.len());
-    for c in cols {
-        vals.push(bounds.get(c)?.eq.clone()?);
-    }
-    Some(vals)
+    let mut key = Vec::new();
+    encode_order_key_into(
+        &mut key,
+        cols.iter().filter_map(|c| bounds.get(c)?.eq.as_ref()),
+    );
+    Some(key)
 }
 
 pub(super) type KeyRangeBounds = (Vec<u8>, bool, Option<Vec<u8>>, bool);
