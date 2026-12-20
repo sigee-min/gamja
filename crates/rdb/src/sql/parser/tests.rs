@@ -217,35 +217,73 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             );
         }
     }
-    for (tpl, want) in [
-        (r#"SELECT 1{a} "FROM""#, "FROM"),
-        (r#"SELECT 1{a} "From""#, "From"),
-        (r#"SELECT 1{a} "AS""#, "AS"),
-        (r#"SELECT "WHERE".id FROM t{a} "WHERE""#, "WHERE.id:WHERE"),
-        (r#"SELECT "WhErE".id FROM t{a} "WhErE""#, "WhErE.id:WhErE"),
-        (r#"INSERT INTO t VALUES (1) RETURNING id{a} "FROM""#, "FROM"),
+    for (tpl, want, want_as_of) in [
+        (r#"SELECT 1{a} "FROM""#, "FROM", false),
+        (r#"SELECT 1{a} "From""#, "From", false),
+        (r#"SELECT 1{a} "AS""#, "AS", false),
+        (
+            r#"SELECT "WHERE".id FROM t{a} "WHERE""#,
+            "WHERE.id:WHERE",
+            false,
+        ),
+        (
+            r#"SELECT "WhErE".id FROM t{a} "WhErE""#,
+            "WhErE.id:WhErE",
+            false,
+        ),
+        (
+            r#"INSERT INTO t VALUES (1) RETURNING id{a} "FROM""#,
+            "FROM",
+            false,
+        ),
         (
             r#"UPDATE t{a} "SET" SET a=1 RETURNING a{a} "From""#,
             "SET:From",
+            false,
         ),
-        (r#"SELECT 1 "FROM" FROM t WHERE id=1 ORDER BY id"#, "FROM"),
+        (
+            r#"SELECT 1 "FROM" FROM t WHERE id=1 ORDER BY id"#,
+            "FROM",
+            false,
+        ),
         (
             "SELECT a.id FROM t a JOIN u b ON a.id=b.id",
             "a.id:a:Inner:b",
+            false,
         ),
-        (r#"SELECT * FROM a{a} "FULL" JOIN b ON TRUE"#, "FULL:Inner"),
-        ("SELECT * FROM a LEFT JOIN b ON TRUE", "Left"),
-        ("SELECT * FROM a RIGHT JOIN b ON TRUE", "Right"),
-        ("SELECT * FROM a CROSS JOIN b", "Cross"),
-        ("SELECT id FROM t AS OF SYSTEM TIME 1 WHERE id=1", ""),
         (
-            "SELECT id FROM t AS OF SYSTEM TIME 1 AS of WHERE id=1",
-            "of",
+            r#"SELECT * FROM a{a} "FULL" JOIN b ON TRUE"#,
+            "FULL:Inner",
+            false,
         ),
-        ("UPDATE t SET a=1 WHERE id=1", ""),
-        ("UPDATE t AS of SET k=1", "of"),
-        ("DELETE FROM t AS of WHERE k=1", "of"),
-        ("SELECT 1 AS of", "of"),
+        ("SELECT * FROM a LEFT JOIN b ON TRUE", "Left", false),
+        ("SELECT * FROM a RIGHT JOIN b ON TRUE", "Right", false),
+        ("SELECT * FROM a CROSS JOIN b", "Cross", false),
+        ("SELECT * FROM t AS OF", "of", false),
+        ("SELECT id FROM t AS of WHERE id=1", "of", false),
+        ("SELECT * FROM t of", "of", false),
+        (r#"SELECT * FROM t{a} "OF""#, "OF", false),
+        ("SELECT * FROM t AS of JOIN u ON TRUE", "of:Inner", false),
+        ("SELECT id FROM t AS OF SYSTEM TIME 1 WHERE id=1", "", true),
+        (
+            "SELECT id FROM t AS OF SYSTEM TIME 1{a} of WHERE id=1",
+            "of",
+            true,
+        ),
+        (
+            "SELECT id FROM t{a} a AS OF SYSTEM TIME 1 WHERE id=1",
+            "a",
+            true,
+        ),
+        (
+            "SELECT id FROM t{a} of AS OF SYSTEM TIME 1 WHERE id=1",
+            "of",
+            true,
+        ),
+        ("UPDATE t SET a=1 WHERE id=1", "", false),
+        ("UPDATE t AS of SET k=1", "of", false),
+        ("DELETE FROM t AS of WHERE k=1", "of", false),
+        ("SELECT 1 AS of", "of", false),
     ] {
         let al = &["", " AS"][..usize::from(tpl.contains("{a}")) + 1];
         for sql in al.iter().map(|a| tpl.replace("{a}", a)) {
@@ -259,7 +297,7 @@ fn rejects_duplicate_limit_and_offset_clauses() {
                         got.push(format!("{:?}", j.kind));
                         got.extend(j.table.alias.clone());
                     }
-                    assert_eq!(as_of, sql.contains("AS OF"), "{sql}");
+                    assert_eq!(as_of, want_as_of, "{sql}");
                     (s.projection, s.selection.is_some(), s.order_by.len())
                 }
                 Statement::Insert(i) => (i.returning, false, 0),
@@ -302,5 +340,16 @@ fn rejects_duplicate_limit_and_offset_clauses() {
             (RdbErrorCode::FeatureNotSupported, "0A000"),
             "{sql}"
         );
+    }
+    for sql in [
+        "SELECT * FROM t AS OF SYSTEM",
+        "SELECT * FROM t AS OF SYSTEM TIME",
+        "SELECT * FROM t AS OF SYSTEM TIME WHERE id=1",
+        "SELECT * FROM t AS OF SYSTEM TIME 1 AS OF SYSTEM TIME 2",
+        "SELECT * FROM t AS OF SYSTEM TIME 1 a AS OF SYSTEM TIME 2",
+        "SELECT * FROM t AS a AS OF SYSTEM TIME 1 AS OF SYSTEM TIME 2",
+        r#"SELECT * FROM t AS "OF" SYSTEM TIME 1"#,
+    ] {
+        assert_eq!(parse_sql(sql).unwrap_err().sqlstate(), "42601", "{sql}");
     }
 }
