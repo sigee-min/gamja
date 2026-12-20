@@ -188,26 +188,6 @@ pub(super) fn resolve_table_col(
     )
 }
 
-pub(super) fn resolve_lhs_col(
-    lhs_columns: &[(Option<String>, String)],
-    qualifier: Option<&str>,
-    name: &str,
-) -> Option<usize> {
-    if let Some(q) = qualifier {
-        lhs_columns.iter().position(|(t, c)| {
-            t.as_deref().is_some_and(|tn| tn.eq_ignore_ascii_case(q))
-                && c.eq_ignore_ascii_case(name)
-        })
-    } else {
-        let mut iter = lhs_columns
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, c))| c.eq_ignore_ascii_case(name));
-        let first = iter.next()?;
-        iter.next().is_none().then_some(first.0)
-    }
-}
-
 pub(super) fn extract_column_bounds(
     selection: &Expr,
     req: &PlanRequest<'_>,
