@@ -272,7 +272,8 @@ impl RdbEngine {
             let returning = (!returning.is_empty())
                 .then(|| {
                     let cols = table_eval_columns(dctx.tbl, alias);
-                    PlainProjection::new(returning, &cols, dctx.col_types).map(|p| (p, cols))
+                    PlainProjection::new(returning, &cols, dctx.col_types, session.param_oids())
+                        .map(|p| (p, cols))
                 })
                 .transpose()?;
             let (cross_table_fks, self_fks) = if matches!(op, DmlOp::Delete(_)) {

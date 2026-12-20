@@ -23,6 +23,17 @@ pub trait RdbPort: Send + Sync {
         param_oids: &'a [u32],
     ) -> RdbFuture<'a, RdbDescribeResp>;
 
+    /// Execute a SQL statement with declared parameter OIDs and an optional per-statement
+    /// result cap (`SELECT`/`SHOW`/`EXPLAIN`).
+    fn execute_statement_typed<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+        params: &'a [RdbValue],
+        param_oids: &'a [u32],
+        result_cap: Option<RdbResultCap>,
+    ) -> RdbFuture<'a, RdbQueryResult>;
+
     /// Execute a SQL statement with an optional per-statement result cap (`SELECT`/`SHOW`/`EXPLAIN`).
     fn execute_statement_capped<'a>(
         &'a self,
@@ -30,7 +41,9 @@ pub trait RdbPort: Send + Sync {
         sql: &'a str,
         params: &'a [RdbValue],
         result_cap: Option<RdbResultCap>,
-    ) -> RdbFuture<'a, RdbQueryResult>;
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        self.execute_statement_typed(session, sql, params, &[], result_cap)
+    }
 
     /// Execute a SQL statement without a result cap.
     fn execute_statement<'a>(

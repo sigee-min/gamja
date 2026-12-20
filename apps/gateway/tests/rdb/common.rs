@@ -104,11 +104,12 @@ impl RdbPort for StubRdbPort {
         })
     }
 
-    fn execute_statement_capped<'a>(
+    fn execute_statement_typed<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         sql: &'a str,
         _params: &'a [RdbValue],
+        _param_oids: &'a [u32],
         _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         self.queries.fetch_add(1, Ordering::SeqCst);

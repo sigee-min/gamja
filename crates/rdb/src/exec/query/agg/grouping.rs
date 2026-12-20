@@ -32,7 +32,12 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, OrderKeys<'a>)> {
     let (params, region) = (ctx.params, ctx.region);
-    let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types)?;
+    let mut projection = PlainProjection::new(
+        &stmt.projection,
+        &rel.columns,
+        &rel.col_types,
+        session.param_oids(),
+    )?;
     let mut input_lookup = ColumnIndex::new(&rel.columns);
     let group_keys: Vec<GroupExpr<'_>> = if has_aggs {
         stmt.group_by
@@ -223,10 +228,12 @@ pub(in crate::exec::query) fn eval_select_rows<'a>(
             continue;
         }
         let mut projected = Vec::with_capacity(bound_proj.len());
-        for item in &bound_proj {
+        for (idx, item) in bound_proj.iter().enumerate() {
             projected.push(match item {
                 BoundProj::GroupKey(key_idx) => group_key[*key_idx].as_ref().clone(),
-                BoundProj::Expr { expr, group_keys } => eval_agg(expr, group_keys, ctx)?,
+                BoundProj::Expr { expr, group_keys } => {
+                    projection.coerce_value(idx, eval_agg(expr, group_keys, ctx)?)?
+                }
             });
         }
         if let Some(cols) = projection.inferred_columns(&projected) {

@@ -996,6 +996,51 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             "{sql}: {got:?} / {dgot:?}"
         );
     }
+    use {RdbColumnType as T, RdbValue as V};
+    let e = &fix.engine;
+    let q0 = "SELECT $1 FROM good_t WHERE id = 999";
+    let q1 = "SELECT $1 FROM good_t WHERE id = 1";
+    let c0 = "SELECT CASE WHEN TRUE THEN 1::int4 ELSE 2::int8 END";
+    let c1 = "SELECT CASE WHEN FALSE THEN 1::int4 ELSE 2::int8 END";
+    let cap = Some(RdbResultCap {
+        max_rows: Some(10),
+        max_bytes: None,
+    });
+    for (sql, oids, ps, rc, wt, wr) in [
+        (q0, &[23][..], &[V::Null][..], None, T::Int4, None),
+        (q0, &[23][..], &[V::Null][..], cap, T::Int4, None),
+        (q1, &[23][..], &[V::Null][..], None, T::Int4, Some(V::Null)),
+        (
+            q1,
+            &[23][..],
+            &[V::Int4(7)][..],
+            None,
+            T::Int4,
+            Some(V::Int4(7)),
+        ),
+        (c0, &[][..], &[][..], None, T::Int8, Some(V::Int8(1))),
+        (c1, &[][..], &[][..], None, T::Int8, Some(V::Int8(2))),
+    ] {
+        let d = e.describe_statement(&ro, sql, oids).await.unwrap();
+        let r = e
+            .execute_statement_typed(&ro, sql, ps, oids, rc)
+            .await
+            .unwrap();
+        assert_eq!(
+            (&d.columns[0].col_type, &r.columns[0].col_type),
+            (&wt, &wt),
+            "{sql}"
+        );
+        assert_eq!(
+            r.rows.into_iter().map(|r| r.values).collect::<Vec<_>>(),
+            wr.into_iter().map(|v| vec![v]).collect::<Vec<_>>(),
+            "{sql}"
+        );
+    }
+    let bad = "SELECT CASE WHEN TRUE THEN 1::int4 ELSE 'x'::text END";
+    let de = e.describe_statement(&ro, bad, &[]).await.unwrap_err();
+    let ee = e.execute_statement(&ro, bad, &[]).await.unwrap_err();
+    assert_eq!((de.sqlstate(), ee.sqlstate()), ("42804", "42804"));
 
     // #3302/#3315: EXPLAIN validates lexical WITH scopes and joined relations in order.
     let e = &fix.engine;

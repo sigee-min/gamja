@@ -10,6 +10,7 @@ use super::{
         validate_cte_names, validate_locking_stmt,
     },
     table_eval_columns,
+    transaction::StatementSession,
 };
 use crate::{
     catalog::DatabaseMeta,
@@ -29,7 +30,9 @@ impl RdbEngine {
         param_oids: &[u32],
     ) -> RdbResult<RdbDescribeResp> {
         let _ = self.reap_idle_transactions();
-        let ctx = self.statement_session(session, false, false)?;
+        let ctx = self
+            .statement_session(session, false, false)?
+            .with_param_oids(param_oids);
         let stmt = parse_sql_in_schema(sql, &self.effective_schema_for_parse(&ctx))?;
         let dml = match &stmt {
             Statement::Insert(s) => Some((s.schema.as_deref(), &s.table, None, &s.returning)),
@@ -48,11 +51,11 @@ impl RdbEngine {
             _ => None,
         };
         let columns = if let Statement::Select(sel) = &stmt {
-            self.describe_select(&ctx, sel, param_oids, &mut BTreeMap::new(), &mut None)?
+            self.describe_select(&ctx, sel, &mut BTreeMap::new(), &mut None)?
         } else if let Some((schema, table, alias, ret)) = dml.filter(|d| !d.3.is_empty()) {
             let (_, tbl, _) = self.resolve_table_and_indexes(&ctx, schema, table)?;
             let (cols, types) = (table_eval_columns(&tbl, alias), tbl.column_types());
-            PlainProjection::new_with_params(ret, &cols, &types, param_oids)?.columns
+            PlainProjection::new(ret, &cols, &types, ctx.param_oids())?.columns
         } else if let Statement::Show(name) = &stmt {
             vec![RdbColumnMeta::simple(name, RdbColumnType::Text, false)]
         } else if matches!(stmt, Statement::Explain(_)) {
@@ -72,9 +75,8 @@ impl RdbEngine {
 
     fn describe_select(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         stmt: &SelectStmt,
-        param_oids: &[u32],
         ctes: &mut BTreeMap<String, RelationSchema>,
         db_slot: &mut Option<DatabaseMeta>,
     ) -> RdbResult<Vec<RdbColumnMeta>> {
@@ -87,8 +89,7 @@ impl RdbEngine {
                 validate_cte_names(&stmt.ctes)?;
                 saved.reserve(stmt.ctes.len());
                 for cte in &stmt.ctes {
-                    let meta =
-                        self.describe_select(session, &cte.query, param_oids, ctes, db_slot)?;
+                    let meta = self.describe_select(session, &cte.query, ctes, db_slot)?;
                     let key = cte.name.clone();
                     let schema = columns_schema(&key, &meta);
                     saved.push((key.clone(), ctes.insert(key, schema)));
@@ -140,7 +141,7 @@ impl RdbEngine {
             if let Some(pred) = &stmt.selection {
                 bind_expr_columns(pred, &mut ColumnIndex::new(&cols))?;
             }
-            PlainProjection::new_with_params(&stmt.projection, &cols, &types, param_oids)
+            PlainProjection::new(&stmt.projection, &cols, &types, session.param_oids())
                 .map(|p| p.columns)
         })();
         restore_cte_entries(ctes, saved);

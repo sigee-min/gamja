@@ -52,14 +52,15 @@ impl RdbPort for RdbEngine {
         Box::pin(async move { self.describe_statement_inner(session, sql, param_oids) })
     }
 
-    fn execute_statement_capped<'a>(
+    fn execute_statement_typed<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         sql: &'a str,
         params: &'a [RdbValue],
+        param_oids: &'a [u32],
         result_cap: Option<RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
-        Box::pin(self.exec_statement_inner(session, sql, params, result_cap))
+        Box::pin(self.exec_statement_inner(session, sql, params, param_oids, result_cap))
     }
 
     fn batch_execute<'a>(
@@ -72,7 +73,7 @@ impl RdbPort for RdbEngine {
             let mut results = Vec::with_capacity(param_sets.len());
             for params in param_sets {
                 results.push(
-                    self.exec_statement_inner(session, sql, params, None)
+                    self.exec_statement_inner(session, sql, params, &[], None)
                         .await?,
                 );
             }

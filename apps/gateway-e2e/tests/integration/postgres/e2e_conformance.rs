@@ -753,7 +753,16 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                 0,
             ),
         ];
-        let mut cases = vec![(p1.to_vec(), b1, vec![("id", 23, 1), lr], 1)];
+        let (ct, cf) = (
+            &b"m\0SELECT CASE WHEN TRUE THEN 1::int4 ELSE 2::int8 END\0\0\0"[..],
+            &b"m\0SELECT CASE WHEN FALSE THEN 1::int4 ELSE 2::int8 END\0\0\0"[..],
+        );
+        let bb = &b"m\0m\0\0\0\0\0\0\x01\0\x01"[..];
+        let mut cases = vec![
+            (p1.to_vec(), b1, vec![("id", 23, 1), lr], 1),
+            (ct.to_vec(), bb, vec![("?column?", 20, 1)], 1),
+            (cf.to_vec(), bb, vec![("?column?", 20, 1)], 1),
+        ];
         cases.extend(
             sqls.into_iter()
                 .map(|(q, w, n)| (format!("m\0{q}\0\0\0").into_bytes(), b0, w.to_vec(), n)),
@@ -773,6 +782,12 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                 assert_eq!(
                     (&pd[..], &ds[0][6..10]),
                     (&[0, 1, 0, 0, 0, 23][..], &[0, 0, 0, 1][..])
+                );
+            } else if ps == ct || ps == cf {
+                let want = if ps == ct { 1i64 } else { 2i64 };
+                assert_eq!(
+                    &ds[0][2..],
+                    &[&[0, 0, 0, 8][..], &want.to_be_bytes()].concat()
                 );
             }
         }

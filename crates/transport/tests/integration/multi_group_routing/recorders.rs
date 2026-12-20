@@ -314,11 +314,12 @@ impl RdbPort for RecordingRdb {
         })
     }
 
-    fn execute_statement_capped<'a>(
+    fn execute_statement_typed<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         _: &'a str,
         _: &'a [RdbValue],
+        _: &'a [u32],
         _: Option<RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async move {

@@ -316,7 +316,7 @@ impl PgSession {
         if let Some(dir) = classify_copy(sql) {
             return self.dispatch_copy(stream, sql, dir).await;
         }
-        let res = self.execute_and_update_session(sql, params).await?;
+        let res = self.execute_and_update_session(sql, params, &[]).await?;
         self.emit_query_result(stream, &res, result_formats, 0, None, false)
             .await?;
         Ok(())
@@ -326,11 +326,12 @@ impl PgSession {
         &mut self,
         sql: &str,
         params: &[RdbValue],
+        param_oids: &[u32],
     ) -> RdbResult<RdbQueryResult> {
         let res = self
             .ctx
             .backend
-            .execute_statement(&self.session, sql, params)
+            .execute_statement_typed(&self.session, sql, params, param_oids, None)
             .await?;
         self.session.tx_id = res.tx_id;
         match res.command_tag {
@@ -539,7 +540,7 @@ impl PgSession {
                 if let Some(dir) = classify_copy(&portal.sql) {
                     return self.dispatch_copy(stream, &portal.sql, dir).await;
                 }
-                self.execute_and_update_session(&portal.sql, &portal.params)
+                self.execute_and_update_session(&portal.sql, &portal.params, &portal.param_oids)
                     .await?
             }
         };

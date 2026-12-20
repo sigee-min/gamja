@@ -12,11 +12,12 @@ impl RdbPort for NoopRdbPort {
         Box::pin(async { Err(RdbError::internal("unexpected backend call")) })
     }
 
-    fn execute_statement_capped<'a>(
+    fn execute_statement_typed<'a>(
         &'a self,
         _session: &'a RdbSessionContext,
         _sql: &'a str,
         _params: &'a [RdbValue],
+        _param_oids: &'a [u32],
         _result_cap: Option<RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async { Err(RdbError::internal("unexpected backend call")) })

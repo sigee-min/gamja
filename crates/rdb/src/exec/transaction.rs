@@ -22,6 +22,7 @@ const STATEMENT_TIMEOUT: &str = "statement_timeout";
 /// An unset timeout never reads the clock or allocates a timer.
 pub(crate) struct StatementSession<'a> {
     context: Cow<'a, RdbSessionContext>,
+    param_oids: Cow<'a, [u32]>,
     timeout_ms: u64,
     deadline: Option<Instant>,
 }
@@ -45,7 +46,17 @@ pub(crate) fn check_statement_deadline(deadline: Option<Instant>) -> RdbResult<(
     Ok(())
 }
 
-impl StatementSession<'_> {
+impl<'a> StatementSession<'a> {
+    #[inline]
+    pub(crate) fn param_oids(&self) -> &[u32] {
+        self.param_oids.as_ref()
+    }
+
+    pub(super) fn with_param_oids(mut self, param_oids: &'a [u32]) -> Self {
+        self.param_oids = Cow::Borrowed(param_oids);
+        self
+    }
+
     #[inline]
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
@@ -166,6 +177,7 @@ impl RdbEngine {
             (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
         Ok(StatementSession {
             context,
+            param_oids: Cow::Borrowed(&[]),
             timeout_ms,
             deadline,
         })
@@ -301,6 +313,7 @@ impl RdbEngine {
         session: &RdbSessionContext,
         stmt: Statement,
         params: &[RdbValue],
+        param_oids: &[u32],
         result_cap: Option<RdbResultCap>,
     ) -> RdbResult<RdbQueryResult> {
         let write = !matches!(
@@ -313,7 +326,9 @@ impl RdbEngine {
                     ..
                 }
         );
-        let ctx = self.statement_session(session, write, !matches!(stmt, Statement::Show(_)))?;
+        let ctx = self
+            .statement_session(session, write, !matches!(stmt, Statement::Show(_)))?
+            .with_param_oids(param_oids);
         let result = self
             .execute_with_deadline(&ctx, stmt, params, result_cap)
             .await;
@@ -451,6 +466,7 @@ impl RdbEngine {
         let engine = self.clone();
         let session = StatementSession {
             context: Cow::Owned(session.context.as_ref().clone()),
+            param_oids: Cow::Owned(session.param_oids.as_ref().to_vec()),
             timeout_ms: session.timeout_ms,
             deadline: session.deadline,
         };

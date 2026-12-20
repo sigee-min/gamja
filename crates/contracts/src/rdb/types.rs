@@ -353,10 +353,11 @@ macro_rules! for_each_rdb_op {
                 sql: String = owned(&'a str),
                 param_oids: Vec<u32> = slice(&'a [u32]),
             };
-            ExecuteStatement, execute_statement_capped, $crate::rdb::PATH_RDB_EXECUTE, P1, Other, session, opt_tx, Query($crate::rdb::RdbQueryResult) {
+            ExecuteStatement, execute_statement_typed, $crate::rdb::PATH_RDB_EXECUTE, P1, Other, session, opt_tx, Query($crate::rdb::RdbQueryResult) {
                 session: $crate::rdb::RdbSessionContext = clone(&'a $crate::rdb::RdbSessionContext),
                 sql: String = owned(&'a str),
                 params: Vec<$crate::rdb::RdbValue> = slice(&'a [$crate::rdb::RdbValue]),
+                param_oids: Vec<u32> = slice(&'a [u32]),
                 #[serde(default)]
                 result_cap: Option<$crate::rdb::RdbResultCap> = val(Option<$crate::rdb::RdbResultCap>),
             };

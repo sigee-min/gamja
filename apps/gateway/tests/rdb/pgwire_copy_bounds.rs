@@ -286,11 +286,12 @@ impl RdbPort for CopySyntaxStub {
     ) -> Rf<'a, contracts::rdb::RdbDescribeResp> {
         self.0.describe_statement(s, q, oids)
     }
-    fn execute_statement_capped<'a>(
+    fn execute_statement_typed<'a>(
         &'a self,
         s: &'a Rs,
         q: &'a str,
         p: &'a [Rv],
+        o: &'a [u32],
         c: Option<Rc>,
     ) -> Rf<'a, Qr> {
         if q.starts_with("COPY") {
@@ -307,7 +308,7 @@ impl RdbPort for CopySyntaxStub {
                 }
             });
         }
-        self.0.execute_statement_capped(s, q, p, c)
+        self.0.execute_statement_typed(s, q, p, o, c)
     }
     unimpl_rdb!(batch_execute(&'a str, &'a [Vec<Rv>]) -> Rb; begin_tx(Il, bool) -> Bt;);
     unimpl_rdb!(commit_tx(RdbTxId) -> (); rollback_tx(RdbTxId) -> (););

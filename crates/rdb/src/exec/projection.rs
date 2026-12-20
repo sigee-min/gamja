@@ -5,7 +5,10 @@ mod types;
 use crate::{
     catalog::TableMeta,
     exec::query,
-    expr::{ColumnIndex, EvalContext, EvalRow, bind_expr_columns, eval_expr, undefined_column},
+    expr::{
+        ColumnIndex, EvalContext, EvalRow, bind_expr_columns, cast::cast_value, eval_expr,
+        undefined_column,
+    },
     sql::ast::{Expr, SelectItem},
 };
 use contracts::rdb::{
@@ -42,14 +45,6 @@ pub(super) struct PlainProjection<'a> {
 
 impl<'a> PlainProjection<'a> {
     pub(super) fn new(
-        items: &'a [SelectItem],
-        input_columns: &[(Option<String>, String)],
-        input_types: &[RdbColumnType],
-    ) -> RdbResult<Self> {
-        Self::new_with_params(items, input_columns, input_types, &[])
-    }
-
-    pub(super) fn new_with_params(
         items: &'a [SelectItem],
         input_columns: &[(Option<String>, String)],
         input_types: &[RdbColumnType],
@@ -100,7 +95,7 @@ impl<'a> PlainProjection<'a> {
                             input_types,
                             &mut lookup,
                             param_oids,
-                        ) {
+                        )? {
                             Some(ty) => (ty, false),
                             None => (RdbColumnType::Text, true),
                         };
@@ -117,6 +112,24 @@ impl<'a> PlainProjection<'a> {
         &self.values
     }
 
+    /// Convert an evaluated expression value to its resolved output column type.
+    pub(super) fn coerce_value(&self, idx: usize, val: RdbValue) -> RdbResult<RdbValue> {
+        match self.values[idx] {
+            ProjectionValue::Expr {
+                infer_type: false, ..
+            } if !val.is_null()
+                && val.inferred_type() != self.columns[idx].col_type
+                && !matches!(
+                    (&val, &self.columns[idx].col_type),
+                    (RdbValue::Vector(_), RdbColumnType::Vector(None))
+                ) =>
+            {
+                cast_value(&val, &self.columns[idx].col_type)
+            }
+            _ => Ok(val),
+        }
+    }
+
     pub(super) fn eval_row(
         &self,
         row: &EvalRow<'_>,
@@ -124,9 +137,12 @@ impl<'a> PlainProjection<'a> {
     ) -> RdbResult<Vec<RdbValue>> {
         self.values
             .iter()
-            .map(|value| match value {
-                ProjectionValue::Input(idx) => Ok(row.values[*idx].clone()),
-                ProjectionValue::Expr { expr, .. } => eval_expr(expr, row, ctx),
+            .enumerate()
+            .map(|(idx, value)| match value {
+                ProjectionValue::Input(col_idx) => Ok(row.values[*col_idx].clone()),
+                ProjectionValue::Expr { expr, .. } => {
+                    self.coerce_value(idx, eval_expr(expr, row, ctx)?)
+                }
             })
             .collect()
     }
