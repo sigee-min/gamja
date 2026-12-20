@@ -14,7 +14,8 @@ use crate::{
 };
 use contracts::rdb::{RdbCommandTag, RdbError, RdbErrorCode, RdbResult};
 use model::time::now_ms;
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 impl RdbEngine {
     pub(super) fn exec_table_ddl(
@@ -53,7 +54,6 @@ impl RdbEngine {
             return Ok(RdbCommandTag::CreateTable);
         }
 
-        validate_unique_columns(&columns)?;
         let pk_cols = resolve_primary_key(&name, &mut columns, &constraints)?;
         let mut meta = TableMeta {
             table_oid: 0,
@@ -258,79 +258,78 @@ impl RdbEngine {
     }
 }
 
-/// Ensure column names in a `CREATE TABLE` definition are unique under
-/// catalog lookup rules before binding constraints, allocating OIDs, or
-/// publishing metadata.
-fn validate_unique_columns(columns: &[ColumnDef]) -> RdbResult<()> {
-    let mut seen = HashSet::with_capacity(columns.len());
-    for col in columns {
-        if !seen.insert(col.name.to_ascii_lowercase()) {
+struct AsciiKey<'a>(&'a str);
+impl PartialEq for AsciiKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+impl Eq for AsciiKey<'_> {}
+impl Hash for AsciiKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        self.0
+            .bytes()
+            .for_each(|b| state.write_u8(b.to_ascii_lowercase()));
+    }
+}
+
+/// Validate unique columns and bind the single primary key for `CREATE TABLE`.
+fn resolve_primary_key(
+    table_name: &str,
+    columns: &mut [ColumnDef],
+    constraints: &[TableConstraint],
+) -> RdbResult<Vec<usize>> {
+    // Valid slice indices are < isize::MAX, so the MSB marks PK membership.
+    const PK_SEEN: usize = 1 << (usize::BITS - 1);
+    let mut slots = HashMap::with_capacity(columns.len());
+    for (idx, col) in columns.iter().enumerate() {
+        if slots.insert(AsciiKey(&col.name), idx).is_some() {
             return Err(RdbError::new(
                 RdbErrorCode::DuplicateColumn,
                 format!("column \"{}\" specified more than once", col.name),
             ));
         }
     }
-    Ok(())
-}
-
-/// Bind the single authoritative primary key declaration for `CREATE TABLE`
-/// before OID allocation, index synthesis, and catalog publication.
-fn resolve_primary_key(
-    table_name: &str,
-    columns: &mut [ColumnDef],
-    constraints: &[TableConstraint],
-) -> RdbResult<Vec<usize>> {
-    let mut pk_cols: Option<Vec<usize>> = None;
-    let multiple_pk_err = || {
+    let multi = || {
         RdbError::new(
             RdbErrorCode::InvalidTableDefinition,
             format!("multiple primary keys for table \"{table_name}\" are not allowed"),
         )
     };
+    let mut pk_cols = None;
     for (idx, col) in columns.iter().enumerate() {
-        if col.is_primary_key {
-            if pk_cols.is_some() {
-                return Err(multiple_pk_err());
-            }
-            pk_cols = Some(vec![idx]);
+        if col.is_primary_key && pk_cols.replace(vec![idx]).is_some() {
+            return Err(multi());
         }
     }
     for con in constraints {
-        if let TableConstraint::PrimaryKey {
-            columns: pk_names, ..
-        } = con
-        {
-            if pk_cols.is_some() {
-                return Err(multiple_pk_err());
-            }
-            let mut resolved = Vec::with_capacity(pk_names.len());
-            for col_name in pk_names {
-                let idx = columns
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                    .ok_or_else(|| {
-                        RdbError::undefined_column(format!(
-                            "PRIMARY KEY column \"{col_name}\" does not exist"
-                        ))
-                    })?;
-                if resolved.contains(&idx) {
-                    return Err(RdbError::new(
-                        RdbErrorCode::DuplicateColumn,
-                        format!("column \"{col_name}\" appears twice in primary key constraint"),
-                    ));
-                }
-                resolved.push(idx);
-            }
-            pk_cols = Some(resolved);
+        let TableConstraint::PrimaryKey { columns: names, .. } = con else {
+            continue;
+        };
+        if pk_cols.is_some() {
+            return Err(multi());
         }
+        let mut resolved = Vec::with_capacity(names.len());
+        for name in names {
+            let slot = slots.get_mut(&AsciiKey(name)).ok_or_else(|| {
+                RdbError::undefined_column(format!("PRIMARY KEY column \"{name}\" does not exist"))
+            })?;
+            if *slot >= PK_SEEN {
+                return Err(RdbError::new(
+                    RdbErrorCode::DuplicateColumn,
+                    format!("column \"{name}\" appears twice in primary key constraint"),
+                ));
+            }
+            resolved.push(*slot);
+            *slot |= PK_SEEN;
+        }
+        pk_cols = Some(resolved);
     }
     let pk_cols = pk_cols.unwrap_or_default();
-    for (idx, col) in columns.iter_mut().enumerate() {
-        col.is_primary_key = pk_cols.contains(&idx);
-        if col.is_primary_key {
-            col.nullable = false;
-        }
+    for &idx in &pk_cols {
+        columns[idx].is_primary_key = true;
+        columns[idx].nullable = false;
     }
     Ok(pk_cols)
 }
