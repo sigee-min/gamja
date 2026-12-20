@@ -1034,3 +1034,98 @@ async fn vector_index_rejects_unique_and_multicolumn_definitions() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn spfresh_delete_merge_publishes_moved_survivor_records() {
+    use contracts::{slab::release_intent::RDB_VECTOR_PREFIX as V, storage::KvDurabilityPort};
+    use {contracts_test_support::LocalDurability as LD, std::collections::*, std::sync::Arc};
+    use {rdb::vector_idx::VectorIndexRegistry as Reg, volume::Store};
+    let (h, s) = (RdbHarness::new(), RdbSessionContext::default());
+    let mut rx: BTreeMap<i32, f32> = (1..=129)
+        .map(|i| (i, if i <= 16 { 0.0 } else { 100.0 } + i as f32 * 0.001))
+        .collect();
+    let vals: Vec<_> = rx.iter().map(|(i, x)| format!("({i},'[{x},0]')")).collect();
+    h.exec(&s, "CREATE TABLE md (id INT PRIMARY KEY, e VECTOR(2))")
+        .await;
+    h.exec(&s, &format!("INSERT INTO md VALUES {}", vals.join(",")))
+        .await;
+    h.exec(&s, "CREATE INDEX mx ON md USING spfresh (e vector_l2_ops)")
+        .await;
+    let db = h.db_id(&s);
+    let oid = h.engine.catalog().list_indexes(db).unwrap()[0].index_oid;
+    let pfx = [V, &db.to_be_bytes(), &oid.to_be_bytes()].concat();
+    let lists = |h: &RdbHarness| -> Vec<vector::spfresh::PostingList> {
+        let es = h.store.scan_prefix(&[&pfx[..], b"p"].concat(), None, 16);
+        let f = |(_, v): &(_, Vec<u8>)| vector::spfresh::PostingList::decode(v).unwrap();
+        es.unwrap().entries.iter().map(f).collect()
+    };
+    let recs = |h: &RdbHarness| {
+        let rp = [&pfx[..], b"k"].concat();
+        let mut out = BTreeMap::new();
+        for r in h.store.snapshot().unwrap().scan_prefix_iter(&rp, 128) {
+            let (k, v) = r.unwrap();
+            let u = |b: &[u8]| u64::from_be_bytes(b.try_into().unwrap());
+            let lid = u32::from_be_bytes(v[2..6].try_into().unwrap());
+            out.insert(u(&k[rp.len()..]), (lid, u(&v[6..14]), v[18..].to_vec()));
+        }
+        out
+    };
+    let rid = |p: &[u8]| (u64::from_be_bytes(p[1..9].try_into().unwrap()) ^ (1 << 63)) as i32;
+    let (l0, r0) = (lists(&h), recs(&h));
+    let sm = l0.iter().find(|l| l.len() == 16).unwrap();
+    let sb = l0.iter().find(|l| l.len() == 113).unwrap();
+    let (sib_id, sr) = (sb.list_id, &sm.record_ids);
+    let (sd, vid) = (rid(&r0[&sb.record_ids[0]].2), rid(&r0[&sr[0]].2));
+    h.rows(&s, &format!("DELETE FROM md WHERE id={sd}")).await;
+    rx.remove(&sd);
+    assert_eq!(lists(&h).len(), 2); // no-merge delete keeps both lists
+    h.rows(&s, &format!("DELETE FROM md WHERE id={vid}")).await;
+    rx.remove(&vid);
+    let (l1, r1) = (lists(&h), recs(&h));
+    assert_eq!((l1.len(), l1[0].list_id, l1[0].len()), (1, sib_id, 127));
+    assert!(!r1.contains_key(&sr[0]));
+    for &id in &sr[1..] {
+        assert_eq!((r1[&id].0, r1[&id].1), (sib_id, r0[&id].1 + 1));
+    }
+    let (mut h, mut n) = (h, 127usize);
+    for (i, q, re) in [(1usize, 0.5f32, false), (3, 0.4, true)] {
+        if re {
+            h = h.reopen();
+        }
+        let (u, d) = (rid(&r0[&sr[i]].2), rid(&r0[&sr[i + 1]].2));
+        h.rows(&s, &format!("UPDATE md SET e='[{q},0]' WHERE id={u}"))
+            .await;
+        rx.insert(u, q);
+        h.rows(&s, &format!("DELETE FROM md WHERE id={d}")).await;
+        rx.remove(&d);
+        n -= 1;
+        let ls = lists(&h);
+        let uniq: BTreeSet<_> = ls[0].record_ids.iter().copied().collect();
+        assert_eq!((ls[0].list_id, ls[0].len(), uniq.len()), (sib_id, n, n));
+        assert!(!uniq.contains(&sr[0]) && !uniq.contains(&sr[i + 1]));
+        let mut ex: Vec<_> = rx.iter().map(|(&k, &x)| ((x - q).abs(), k)).collect();
+        ex.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let want: Vec<_> = ex.iter().take(16).map(|e| vec![I4(e.1)]).collect();
+        let q = format!("SELECT id FROM md ORDER BY e<->'[{q},0]' LIMIT 16");
+        assert_eq!(h.rows(&s, &q).await, want);
+    }
+    struct FR(Arc<Store>, Arc<LD>);
+    impl rdb::RdbStoreRouter for FR {
+        fn store_for_shard(&self, _: &[u8]) -> model::Result<Arc<Store>> {
+            Ok(self.0.clone())
+        }
+        fn all_stores(&self) -> Vec<Arc<Store>> {
+            vec![self.0.clone()]
+        }
+        fn durability_for_store(&self, _: &Store) -> model::Result<Arc<dyn KvDurabilityPort>> {
+            Ok(self.1.clone())
+        }
+    }
+    let dur = Arc::new(LD::default());
+    let reg = Reg::with_router(Arc::new(FR(h.store.clone(), dur.clone())));
+    let (key, before) = ((db, oid), recs(&h));
+    assert!(reg.hydrate_index(key, &h.store, h.slab.as_ref()).unwrap());
+    dur.commit.fail_io_after(0, "inject");
+    let err = reg.delete(key, &r0[&sr[5]].2, &h.store, h.slab.as_ref());
+    assert!(err.is_err() && !reg.is_loaded(key) && recs(&h) == before);
+}
