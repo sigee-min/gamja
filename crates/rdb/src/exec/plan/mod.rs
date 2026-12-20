@@ -16,7 +16,7 @@ pub(crate) use scan::{ParentKeyLookup, fk_ref_reservation_key, is_pk_or_unique_i
 
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
-    expr::ColumnIndex,
+    expr::{ColumnIndex, probe_slots},
     sql::ast::{BinaryOp, Expr, JoinKind, OrderByItem, SelectItem},
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
@@ -26,7 +26,8 @@ use analyze::{
 };
 use contracts::rdb::{RdbColumnType, RdbResult, RdbSessionContext, RdbValue};
 use keyset::{ByteRange, extract_pk_tuple_bounds};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, hash_map::RandomState};
+use std::hash::BuildHasher;
 
 /// Single canonical physical access path across `SELECT`, `UPDATE`, `DELETE`, indexed joins,
 /// and `FOREIGN KEY` parent-key existence checks.
@@ -342,6 +343,48 @@ fn resolve_join_eq_pair<'a>(
     is_order_pushdown_pair(lhs_col_types.get(l)?, rty).then_some((l, r))
 }
 
+struct PairSeen {
+    seed: u64,
+    slots: Vec<usize>,
+}
+
+impl PairSeen {
+    const LINEAR_LIMIT: usize = 8;
+
+    fn hash(&self, (l, r): (usize, usize)) -> u64 {
+        const PRIME: u64 = 0x517c_c1b7_2722_0a95;
+        let h = (self.seed ^ l as u64).wrapping_mul(PRIME);
+        let h = (h ^ r as u64).wrapping_mul(PRIME);
+        h ^ (h >> 32)
+    }
+
+    fn probe(&self, pairs: &[(usize, usize)], pair: (usize, usize)) -> (usize, bool) {
+        probe_slots(&self.slots, self.hash(pair), |&entry| {
+            if entry == 0 {
+                Some(false)
+            } else {
+                (pairs[entry - 1] == pair).then_some(true)
+            }
+        })
+    }
+
+    fn build(pairs: &[(usize, usize)], expected: usize) -> Self {
+        let cap = expected
+            .max(pairs.len())
+            .saturating_mul(2)
+            .next_power_of_two();
+        let mut this = Self {
+            seed: RandomState::new().hash_one(0u64),
+            slots: vec![0usize; cap],
+        };
+        for (idx, &pair) in pairs.iter().enumerate() {
+            let (pos, _) = this.probe(pairs, pair);
+            this.slots[pos] = idx + 1;
+        }
+        this
+    }
+}
+
 /// Extract unambiguous opposite-side safe equijoin column pairs when every conjunct of `on`
 /// qualifies (no residual expressions, ambiguous names, or unsafe numeric coercions).
 pub(crate) fn plan_materialized_equijoin(
@@ -353,16 +396,27 @@ pub(crate) fn plan_materialized_equijoin(
 ) -> Option<Vec<(usize, usize)>> {
     let mut conjuncts = Vec::new();
     flatten_and(on, &mut conjuncts);
+    let expected = conjuncts.len();
     let mut lhs_col_idx = ColumnIndex::new(lhs_columns);
     let mut rhs_col_idx = ColumnIndex::new(rhs_columns);
-    let mut pairs = Vec::with_capacity(conjuncts.len());
+    let mut pairs = Vec::with_capacity(expected);
+    let mut seen: Option<PairSeen> = None;
     for expr in conjuncts {
         let pair = resolve_join_eq_pair(&mut lhs_col_idx, lhs_col_types, expr, |q, n| {
             let r = rhs_col_idx.resolve_unique(q, n).ok()??;
             Some((r, rhs_col_types.get(r)?))
         })?;
-        if !pairs.contains(&pair) {
+        if seen.is_none() && pairs.len() < PairSeen::LINEAR_LIMIT {
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+            continue;
+        }
+        let table = seen.get_or_insert_with(|| PairSeen::build(&pairs, expected));
+        let (pos, found) = table.probe(&pairs, pair);
+        if !found {
             pairs.push(pair);
+            table.slots[pos] = pairs.len();
         }
     }
     (!pairs.is_empty()).then_some(pairs)
@@ -591,6 +645,38 @@ mod tests {
             );
             let lk = plan_join_lookup(JoinKind::Inner, &wide, &wt, &tbl, "b", &[], Some(&on));
             assert_eq!(lk.is_some(), want_lk, "{sql}");
+        }
+        // Wide equijoin dedup (>= PairSeen::LINEAR_LIMIT): order, reversed dups, shared LHS/RHS, fallbacks.
+        let rwide: Vec<_> = (0..12)
+            .map(|i| (Some("b".into()), format!("r{i}")))
+            .collect();
+        let rwt = vec![RdbColumnType::Int4; 12];
+        let mut rwt_bad = rwt.clone();
+        rwt_bad[11] = RdbColumnType::Float8;
+        let base_10: Vec<_> = (0..10).map(|i| (4 + i, i)).collect();
+        let pfx = "t.c0=b.r0 AND b.r1=t.c1 AND t.c2=b.r2 AND b.r3=t.c3 AND t.c4=b.r4 AND b.r5=t.c5 AND t.c6=b.r6 AND b.r7=t.c7 AND t.c8=b.r8 AND b.r9=t.c9";
+        for (tail, rt, add) in [
+            (
+                "b.r0=t.c0 AND t.c9=b.r9 AND t.c10=b.r10",
+                &rwt,
+                Some(&[(14, 10)][..]),
+            ),
+            (
+                "t.c0=b.r11 AND t.c11=b.r0",
+                &rwt,
+                Some(&[(4, 11), (15, 0)][..]),
+            ),
+            ("t.c11=b.r11", &rwt_bad, None),
+            ("t.c0<>b.r0", &rwt, None),
+            ("id=b.r0", &rwt, None),
+        ] {
+            let on = parse_expr_str(&format!("{pfx} AND {tail}")).expect("valid ON");
+            let want = add.map(|x| [&base_10[..], x].concat());
+            assert_eq!(
+                plan_materialized_equijoin(&wide, &wt, &rwide, rt, &on),
+                want,
+                "{tail}"
+            );
         }
     }
 
