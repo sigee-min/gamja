@@ -65,9 +65,7 @@ impl<'a> PlainProjection<'a> {
                         input_columns.iter().zip(input_types).enumerate()
                     {
                         if let SelectItem::QualifiedWildcard(wanted) = item
-                            && !qualifier
-                                .as_deref()
-                                .is_some_and(|q| q.eq_ignore_ascii_case(wanted))
+                            && qualifier.as_deref() != Some(wanted.as_str())
                         {
                             continue;
                         }

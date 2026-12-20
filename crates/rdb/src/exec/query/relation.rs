@@ -129,7 +129,7 @@ impl RdbEngine {
         let alias = tref.alias.as_deref().unwrap_or(&tref.name);
         let (tbl, indexes) = match resolved {
             ResolvedRelation::Cte => {
-                let cte = &sctx.ctes[&tref.name.to_ascii_lowercase()];
+                let cte = &sctx.ctes[&tref.name];
                 return Ok(TableScanOutcome::unpushed(MaterializedRelation {
                     columns: cte
                         .columns

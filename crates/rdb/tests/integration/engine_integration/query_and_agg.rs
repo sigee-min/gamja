@@ -53,16 +53,27 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
     let s2 = "WITH r AS (WITH a AS (SELECT 3 AS n), b AS (SELECT n + 1 AS n FROM a) SELECT n FROM b) SELECT n FROM r";
     let s3 = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT 2 AS n) SELECT n FROM q) SELECT q.n, r.n FROM q CROSS JOIN r";
     let s4 = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT n + 10 AS n FROM q) SELECT n FROM q) SELECT q.n, r.n FROM q CROSS JOIN r";
+    let s5 = r#"WITH q AS (SELECT 1 AS n), "Q" AS (SELECT 2 AS n) SELECT q.n, "Q".n FROM q CROSS JOIN "Q""#;
+    let s6 = r#"WITH q AS (SELECT 1 AS n), "Q" AS (SELECT 2 AS n), r AS (WITH "Q" AS (SELECT 3 AS n) SELECT q.n, "Q".n AS qm FROM q CROSS JOIN "Q") SELECT q.n, "Q".n, r.qm FROM q CROSS JOIN "Q" CROSS JOIN r"#;
     for (sql, want) in [
         (s1, vec![I8(2)]),
         (s2, vec![I8(4)]),
         (s3, vec![I8(1), I8(2)]),
         (s4, vec![I8(1), I8(11)]),
+        (s5, vec![I8(1), I8(2)]),
+        (s6, vec![I8(1), I8(2), I8(3)]),
     ] {
-        assert_eq!(h.exec(&s, sql).await.rows[0].values, want, "{sql}");
+        assert_eq!(h.rows(&s, sql).await, vec![want], "{sql}");
     }
+    let plan = h.explain(&s, s5).await;
+    assert_eq!(plan, "GamjaRdbPlan: CTE on q CROSS JOIN CTE on Q", "{s5}");
+    assert!(
+        h.explain(&s, r#"WITH "Q" AS (SELECT 1 AS n) SELECT n FROM "Q""#)
+            .await
+            .starts_with("GamjaRdbPlan: Select(")
+    );
     let e1 = "WITH q AS (SELECT 1 / 0 AS n), q AS (SELECT 2 AS n) SELECT n FROM q";
-    let e2 = "WITH r AS (WITH q AS (SELECT 1 / 0 AS n), Q AS (SELECT 2 AS n) SELECT n FROM q) SELECT n FROM r";
+    let e2 = "WITH r AS (WITH q AS (SELECT 1 / 0 AS n), Q AS (SELECT 2 / 0 AS n) SELECT n FROM q) SELECT n FROM r";
     let e3 = "WITH r AS (WITH inner_only AS (SELECT 1 AS n) SELECT n FROM inner_only) SELECT n FROM inner_only";
     let e4 = "WITH q AS (SELECT 1 AS n), r AS (WITH q AS (SELECT 1 / 0 AS n) SELECT n FROM q) SELECT n FROM r";
     for (sql, st) in [(e1, "42712"), (e2, "42712"), (e3, "42P01"), (e4, "22012")] {
@@ -163,6 +174,22 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
         (
             "SELECT missing.*, COUNT(*) FROM orders WHERE false".into(),
             Err("42P01"),
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS n) SELECT "X".* FROM t AS x"#.into(),
+            Err("42P01"),
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS n) SELECT "X".* FROM t AS x WHERE false"#.into(),
+            Err("42P01"),
+        ),
+        (
+            r#"WITH t AS (SELECT 1 AS n) SELECT "X".* FROM t AS "X""#.into(),
+            Ok((&[("n", 20)][..], 1)),
+        ),
+        (
+            r#"WITH a AS (SELECT 1 AS n), b AS (SELECT 2 AS m) SELECT "X".* FROM a AS x CROSS JOIN b AS "X""#.into(),
+            Ok((&[("m", 20)][..], 1)),
         ),
         (
             "SELECT missing.*, COUNT(*) FROM orders".into(),

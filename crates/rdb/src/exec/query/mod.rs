@@ -173,7 +173,7 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
 
-        let is_cte = |name: &str| ctes.contains_key(&name.to_ascii_lowercase());
+        let is_cte = |name: &str| ctes.contains_key(name);
         validate_locking_stmt(stmt, session, is_cte)?;
         let has_aggs = stmt_has_agg(stmt);
         let track_locks = locking && session.tx_id.is_some();
