@@ -168,7 +168,7 @@ pub(super) fn resolve_col(
     qualifier: Option<&str>,
     col_name: &str,
 ) -> Option<usize> {
-    (!qualifier.is_some_and(|q| !q.eq_ignore_ascii_case(alias.unwrap_or(&tbl.name))))
+    (!qualifier.is_some_and(|q| q != alias.unwrap_or(&tbl.name)))
         .then(|| col_idx.resolve(None, col_name))
         .flatten()
 }
@@ -182,7 +182,7 @@ pub(super) fn resolve_table_col(
     resolve_col(
         tbl,
         alias,
-        &mut ColumnIndex::for_table(&tbl.columns),
+        &mut ColumnIndex::for_table_exact(&tbl.columns),
         qualifier,
         col_name,
     )

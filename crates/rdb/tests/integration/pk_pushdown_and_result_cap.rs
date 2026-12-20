@@ -849,6 +849,11 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
             "SELECT bad_a FROM good_t WHERE id = 999",
             "SELECT bad_a FROM good_t LIMIT 0",
             "SELECT nextval('s'), bad_a FROM good_t",
+            r#"SELECT id FROM good_t WHERE "ID" = 999"#,
+            r#"SELECT id FROM good_t WHERE "ID" = 1"#,
+            r#"SELECT id FROM good_t AS g WHERE "G".id = 999"#,
+            r#"SELECT id FROM good_t WHERE "ID" = 999 LIMIT 0"#,
+            r#"SELECT id FROM good_t WHERE id = 1 AND id = 2 AND "ID" = 999"#,
         ] {
             for (ctx, rc) in [(&ro, None), (&s, cap)] {
                 assert_eq!(
@@ -858,6 +863,30 @@ async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
                 );
             }
         }
+    }
+    let e = &fix.engine;
+    for q in [
+        r#"CREATE TABLE q_t ("ID" INT PRIMARY KEY)"#,
+        "INSERT INTO q_t VALUES (1)",
+    ] {
+        run(&s, q, None).await.unwrap();
+    }
+    for (sql, want_pk) in [
+        ("SELECT id FROM good_t WHERE ID = 1", true),
+        (r#"SELECT "ID" FROM q_t WHERE "ID" = 1"#, true),
+        (r#"SELECT "G".id FROM good_t AS "G" WHERE "G".id = 1"#, true),
+        (r#"SELECT id FROM good_t WHERE "ID" = 999"#, false),
+        (r#"SELECT id FROM good_t AS g WHERE "G".id = 999"#, false),
+    ] {
+        let ex = format!("EXPLAIN {sql}");
+        let rows = e.execute_statement(&ro, &ex, &[]).await.unwrap().rows;
+        assert_eq!(format!("{rows:?}").contains("PkPoint"), want_pk, "{sql}");
+        let got = run(&ro, sql, None).await.map(|r| r.rows);
+        assert_eq!(
+            got.ok().map(|r| r[0].values.clone()),
+            want_pk.then(|| vec![RdbValue::Int4(1)]),
+            "{sql}"
+        );
     }
     for (sql, want) in [
         (

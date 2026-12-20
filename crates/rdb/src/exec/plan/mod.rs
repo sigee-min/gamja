@@ -118,7 +118,7 @@ pub(crate) struct PlanRequest<'a> {
 
 /// Select the lowest-cost [`RdbAccessPlan`] for `req`.
 pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPlan> {
-    let mut col_idx = ColumnIndex::for_table(&req.tbl.columns);
+    let mut col_idx = ColumnIndex::for_table_exact(&req.tbl.columns);
     let mut bounds = req
         .selection
         .map(|sel| extract_column_bounds(sel, req, &mut col_idx))
@@ -174,6 +174,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
     let want_range = pk_range.is_none();
     let mut range_cand: Option<(usize, &IndexMeta, Vec<usize>)> = None;
     let mut cols_buf: Vec<usize> = Vec::new();
+    let mut ix_col_idx = ColumnIndex::for_table(&req.tbl.columns);
     for unique in [true, false] {
         // When ORDER BY matches PK ASC and a PK keyset/range bound exists, prefer PkRange over
         // non-unique secondary index lookups so LIMIT pushdown & sort elision stay active.
@@ -193,7 +194,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
             let Some((first, rest)) = ix.columns.split_first() else {
                 continue;
             };
-            let Some((c0, b0)) = col_idx
+            let Some((c0, b0)) = ix_col_idx
                 .resolve(None, first)
                 .and_then(|c| Some((c, bounds.get(&c)?)))
             else {
@@ -211,7 +212,7 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
             if !rest.is_empty() {
                 cols_buf.push(c0);
                 for name in rest {
-                    let Some(c) = col_idx.resolve(None, name) else {
+                    let Some(c) = ix_col_idx.resolve(None, name) else {
                         continue 'ix;
                     };
                     if all_eq && bounds.get(&c).is_none_or(|b| b.eq.is_none()) {
