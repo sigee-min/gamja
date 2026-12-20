@@ -39,11 +39,9 @@ impl Parser<'_> {
         let mut vector_op_class = None;
         loop {
             columns.push(self.expect_ident()?);
-            if let Some(s) = self.peek().as_ident()
-                && let Some((_, op)) = VECTOR_OP_CLASSES
-                    .into_iter()
-                    .find(|(op_name, _)| s.eq_ignore_ascii_case(op_name))
-            {
+            if let Some((_, op)) = VECTOR_OP_CLASSES.into_iter().find(|(n, _)| {
+                self.peek().is_kw(n) || matches!(self.peek(), Token::QuotedIdent(s) if s == *n)
+            }) {
                 self.advance();
                 vector_op_class = Some(op);
             }
