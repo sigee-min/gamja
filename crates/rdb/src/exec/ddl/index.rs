@@ -412,16 +412,11 @@ impl RdbEngine {
         name: &str,
         if_not_exists: bool,
     ) -> RdbResult<RdbQueryResult> {
-        let lname = name.to_ascii_lowercase();
-        let extension = crate::catalog::ExtensionMeta::supported(&lname)?;
+        let extension = crate::catalog::ExtensionMeta::supported(name)?;
         let mut db = self
             .catalog
             .require_database(&session.cluster, &session.database)?;
-        if db
-            .extensions
-            .iter()
-            .any(|e| e.name.eq_ignore_ascii_case(&lname))
-        {
+        if db.extensions.iter().any(|e| e.name == name) {
             if if_not_exists {
                 return Ok(empty_result(RdbCommandTag::CreateExtension, session.tx_id));
             }

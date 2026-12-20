@@ -631,6 +631,38 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
             }
         }
     }
+
+    // Quoted extension names preserve case across CREATE, WITH SCHEMA, duplicate checks, and DROP.
+    let ext_q = "SELECT extname FROM pg_extension ORDER BY extname";
+    for (sql, want_err, want_ext) in [
+        (r#"CREATE EXTENSION "VECTOR""#, Some("0A000"), &[][..]),
+        (
+            r#"CREATE EXTENSION "VECTOR" WITH SCHEMA public"#,
+            Some("0A000"),
+            &[],
+        ),
+        ("CREATE EXTENSION VECTOR", None, &["vector"]),
+        ("CREATE EXTENSION vector", Some("42710"), &["vector"]),
+        (r#"CREATE EXTENSION "vector""#, Some("42710"), &["vector"]),
+        ("CREATE EXTENSION IF NOT EXISTS VECTOR", None, &["vector"]),
+        (r#"DROP EXTENSION IF EXISTS "VECTOR""#, None, &["vector"]),
+        (r#"DROP EXTENSION "VECTOR""#, Some("42704"), &["vector"]),
+        (r#"DROP EXTENSION "vector""#, None, &[]),
+        (r#"CREATE EXTENSION "vector""#, None, &["vector"]),
+        ("DROP EXTENSION VECTOR", None, &[]),
+        (r#"DROP EXTENSION IF EXISTS "vector""#, None, &[]),
+    ] {
+        match want_err {
+            None => _ = h.exec(&s, sql).await,
+            Some(state) => assert_eq!(h.err(&s, sql).await.sqlstate(), state, "{sql}"),
+        }
+        let want: Vec<_> = want_ext.iter().map(|n| vec![t(n)]).collect();
+        assert_eq!(row_values(h.exec(&s, ext_q).await), want, "{sql}");
+    }
+    let e = h
+        .err(&s, r#"CREATE EXTENSION "VECTOR" WITH SCHEMA missing"#)
+        .await;
+    assert_eq!(e.message, r#"extension "VECTOR" is not available"#);
 }
 
 #[tokio::test]
