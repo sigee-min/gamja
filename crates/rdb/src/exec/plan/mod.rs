@@ -16,14 +16,13 @@ pub(crate) use scan::{ParentKeyLookup, fk_ref_reservation_key, is_pk_or_unique_i
 
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableMeta},
-    expr::resolve_column_index,
+    expr::{ColumnIndex, resolve_column_index},
     sql::ast::{BinaryOp, Expr, JoinKind, OrderByItem, SelectItem},
     storage::keys::{encode_order_key, index_prefix, table_row_prefix},
 };
 use analyze::{
     ColBounds, build_key_range, collect_all_eq, extract_column_bounds, flatten_and,
-    is_order_pushdown_pair, resolve_index_col_indices, resolve_lhs_col, resolve_table_col,
-    try_plan_vector_topk,
+    is_order_pushdown_pair, resolve_col, resolve_lhs_col, try_plan_vector_topk,
 };
 use contracts::rdb::{RdbColumnType, RdbResult, RdbSessionContext, RdbValue};
 use keyset::{ByteRange, extract_pk_tuple_bounds};
@@ -139,28 +138,26 @@ impl JoinLookupPlan {
 
 /// Select the lowest-cost [`RdbAccessPlan`] for `req`.
 pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPlan> {
+    let mut col_idx = ColumnIndex::for_table(&req.tbl.columns);
     let mut bounds = req
         .selection
-        .map(|sel| extract_column_bounds(sel, req))
+        .map(|sel| extract_column_bounds(sel, req, &mut col_idx))
         .unwrap_or_default();
     let pk_tuple_range = req
         .selection
         .and_then(|sel| extract_pk_tuple_bounds(sel, req, &mut bounds));
 
-    let empty_pk_range = || {
-        let pfx = table_row_prefix(req.root_db_id, req.tbl.table_oid);
-        RdbAccessPlan::PkRange {
-            start_key: pfx.clone(),
-            start_inclusive: false,
-            end_key: Some(pfx),
-            end_inclusive: false,
-        }
-    };
     let pk_range_plan = |r: ByteRange| RdbAccessPlan::PkRange {
         start_key: r.start_key,
         start_inclusive: r.start_inclusive,
         end_key: r.end_key,
         end_inclusive: r.end_inclusive,
+    };
+    let empty_pk_range = || {
+        pk_range_plan(ByteRange::empty(&table_row_prefix(
+            req.root_db_id,
+            req.tbl.table_oid,
+        )))
     };
 
     if bounds.values().any(ColBounds::is_empty) {
@@ -196,40 +193,86 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
         return Ok(empty_pk_range());
     }
 
-    let index_point = |unique: bool| {
-        req.indexes
-            .iter()
-            .filter(|ix| ix.method == IndexMethod::BTree && ix.unique == unique)
-            .find_map(|ix| {
-                let cols = resolve_index_col_indices(req.tbl, ix)?;
-                let vals = collect_all_eq(&cols, &bounds)?;
-                Some(RdbAccessPlan::BTreeIndexPoint {
-                    index_oid: ix.index_oid,
-                    unique,
-                    encoded_prefix: encode_order_key(&vals),
-                })
-            })
-    };
-
-    // Unique secondary index point lookup returns at most 1 row (always PK-ordered).
-    if let Some(plan) = index_point(true) {
-        return Ok(plan);
-    }
-
-    // When ORDER BY matches PK ASC and a PK keyset/range bound exists, prefer PkRange over
-    // non-unique secondary index lookups so LIMIT pushdown & sort elision stay active.
-    let pk_ordered_query = order_by_matches_pk(req.order_by, req.projection, req.tbl, req.alias);
-    if pk_ordered_query && let Some(r) = pk_range.clone() {
-        return Ok(pk_range_plan(r));
-    }
-
-    if let Some(plan) = index_point(false) {
-        return Ok(plan);
+    let want_range = pk_range.is_none();
+    let mut range_cand: Option<(usize, &IndexMeta, Vec<usize>)> = None;
+    let mut cols_buf: Vec<usize> = Vec::new();
+    for unique in [true, false] {
+        // When ORDER BY matches PK ASC and a PK keyset/range bound exists, prefer PkRange over
+        // non-unique secondary index lookups so LIMIT pushdown & sort elision stay active.
+        if !unique
+            && order_by_matches_pk(req.order_by, req.projection, req.tbl, req.alias)
+            && let Some(r) = pk_range
+        {
+            return Ok(pk_range_plan(r));
+        }
+        if bounds.is_empty() {
+            break;
+        }
+        'ix: for (i, ix) in req.indexes.iter().enumerate() {
+            if ix.method != IndexMethod::BTree || ix.unique != unique {
+                continue;
+            }
+            let Some((first, rest)) = ix.columns.split_first() else {
+                continue;
+            };
+            let Some((c0, b0)) = col_idx
+                .resolve(None, first)
+                .and_then(|c| Some((c, bounds.get(&c)?)))
+            else {
+                continue;
+            };
+            let has_eq = b0.eq.is_some();
+            let need_range = want_range
+                && range_cand.as_ref().is_none_or(|(best, _, _)| i < *best)
+                && (has_eq || b0.lower.is_some() || b0.upper.is_some());
+            if !has_eq && !need_range {
+                continue;
+            }
+            cols_buf.clear();
+            let mut all_eq = has_eq;
+            if !rest.is_empty() {
+                cols_buf.push(c0);
+                for name in rest {
+                    let Some(c) = col_idx.resolve(None, name) else {
+                        continue 'ix;
+                    };
+                    if all_eq && bounds.get(&c).is_none_or(|b| b.eq.is_none()) {
+                        if !need_range {
+                            continue 'ix;
+                        }
+                        all_eq = false;
+                    }
+                    cols_buf.push(c);
+                }
+            }
+            if all_eq {
+                let encoded = if rest.is_empty() {
+                    b0.eq
+                        .as_ref()
+                        .map(|v| encode_order_key(std::slice::from_ref(v)))
+                } else {
+                    collect_all_eq(&cols_buf, &bounds).map(|v| encode_order_key(&v))
+                };
+                if let Some(encoded_prefix) = encoded {
+                    return Ok(RdbAccessPlan::BTreeIndexPoint {
+                        index_oid: ix.index_oid,
+                        unique,
+                        encoded_prefix,
+                    });
+                }
+            }
+            if need_range {
+                if rest.is_empty() {
+                    cols_buf.push(c0);
+                }
+                range_cand = Some((i, ix, std::mem::take(&mut cols_buf)));
+            }
+        }
     }
 
     if req.allow_vector_topk
         && req.selection.is_none()
-        && let Some(plan) = try_plan_vector_topk(req)?
+        && let Some(plan) = try_plan_vector_topk(req, &mut col_idx)?
     {
         return Ok(plan);
     }
@@ -238,25 +281,19 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
         return Ok(pk_range_plan(r));
     }
 
-    for ix in req
-        .indexes
-        .iter()
-        .filter(|ix| ix.method == IndexMethod::BTree)
-    {
-        if let Some(cols) = resolve_index_col_indices(req.tbl, ix) {
-            let base_pfx = index_prefix(req.root_db_id, req.tbl.table_oid, ix.index_oid);
-            if let Some((start_key, start_inclusive, end_key, end_inclusive)) =
-                build_key_range(&base_pfx, &cols, &bounds)
-            {
-                return Ok(RdbAccessPlan::BTreeIndexRange {
-                    index_oid: ix.index_oid,
-                    unique: ix.unique,
-                    start_key,
-                    start_inclusive,
-                    end_key,
-                    end_inclusive,
-                });
-            }
+    if let Some((_, ix, cols)) = range_cand {
+        let base_pfx = index_prefix(req.root_db_id, req.tbl.table_oid, ix.index_oid);
+        if let Some((start_key, start_inclusive, end_key, end_inclusive)) =
+            build_key_range(&base_pfx, &cols, &bounds)
+        {
+            return Ok(RdbAccessPlan::BTreeIndexRange {
+                index_oid: ix.index_oid,
+                unique: ix.unique,
+                start_key,
+                start_inclusive,
+                end_key,
+                end_inclusive,
+            });
         }
     }
 
@@ -267,7 +304,7 @@ fn resolve_join_eq_pair<'a>(
     lhs_columns: &[(Option<String>, String)],
     lhs_col_types: &[RdbColumnType],
     expr: &Expr,
-    resolve_rhs: impl Fn(Option<&str>, &str) -> Option<(usize, &'a RdbColumnType)>,
+    mut resolve_rhs: impl FnMut(Option<&str>, &str) -> Option<(usize, &'a RdbColumnType)>,
 ) -> Option<(usize, usize)> {
     let Expr::Binary {
         left,
@@ -290,7 +327,7 @@ fn resolve_join_eq_pair<'a>(
     else {
         return None;
     };
-    let rhs = |q: Option<&str>, n: &str| {
+    let mut rhs = |q: Option<&str>, n: &str| {
         resolve_column_index(lhs_columns, q, n)
             .is_none()
             .then(|| resolve_rhs(q, n))
@@ -342,10 +379,11 @@ pub(crate) fn plan_join_lookup(
     let mut conjuncts = Vec::new();
     flatten_and(on_expr?, &mut conjuncts);
 
+    let mut rhs_col_idx = ColumnIndex::for_table(&rhs_tbl.columns);
     let mut eq_map: BTreeMap<usize, usize> = BTreeMap::new();
     for expr in conjuncts {
         if let Some((l, r)) = resolve_join_eq_pair(lhs_columns, lhs_col_types, expr, |q, n| {
-            let r = resolve_table_col(rhs_tbl, Some(rhs_alias), q, n)?;
+            let r = resolve_col(rhs_tbl, Some(rhs_alias), &mut rhs_col_idx, q, n)?;
             Some((r, &rhs_tbl.columns[r].col_type))
         }) {
             eq_map.entry(r).or_insert(l);
@@ -377,7 +415,12 @@ pub(crate) fn plan_join_lookup(
             .iter()
             .filter(|ix| ix.method == IndexMethod::BTree && ix.unique == want_unique)
         {
-            if let Some(rcols) = resolve_index_col_indices(rhs_tbl, ix)
+            if !ix.columns.is_empty()
+                && let Some(rcols) = ix
+                    .columns
+                    .iter()
+                    .map(|c| rhs_col_idx.resolve(None, c))
+                    .collect::<Option<Vec<_>>>()
                 && let Some(plan) = build_plan(Some((ix.index_oid, ix.unique)), &rcols)
             {
                 return Some(plan);
@@ -669,5 +712,50 @@ mod tests {
             plan_materialized_equijoin(&mix_cols, &mix_types, &rhs_mix, &rhs_mix_ty, &on_dup),
             Some(vec![(1, 0), (2, 1)])
         );
+
+        let wtbl = make_tbl(
+            (0..32).map(|i| col(&format!("c{i}"), false)).collect(),
+            vec![],
+        );
+        let mut u3 = make_idx(3, "ix3", &["c29", "c28"]);
+        u3.unique = true;
+        let widx = [
+            make_idx(1, "ix1", &["c31", "no_such"]),
+            make_idx(2, "ix2", &["c31", "c30"]),
+            u3,
+        ];
+        let session = RdbSessionContext::default();
+        for (alias, sql, want) in [
+            (
+                Some("a"),
+                "a.C31 = 1 AND 1 = A.c30 AND a.c29 = 2 AND a.c28 = 3",
+                "BTreeIndexPoint(oid=3, unique=true)",
+            ),
+            (Some("a"), "r.c31 = 1 AND r.c30 = 1", "StreamingSeqScan"),
+            (
+                None,
+                "c31 = 1 AND c30 > 1 AND c29 >= 2 AND c28 BETWEEN 1 AND 5 AND c27 <> 9",
+                "BTreeIndexRange(oid=2, unique=false)",
+            ),
+            (None, "c31 > 1", "BTreeIndexRange(oid=2, unique=false)"),
+        ] {
+            let sel = parse_expr_str(sql).expect("valid WHERE");
+            let req = PlanRequest {
+                root_db_id: 1,
+                tbl: &wtbl,
+                alias,
+                indexes: &widx,
+                selection: Some(&sel),
+                projection: &[],
+                order_by: &[],
+                limit: None,
+                offset: None,
+                allow_vector_topk: false,
+                session: &session,
+                params: &[],
+                region: "us-east-1",
+            };
+            assert_eq!(plan_table_access(&req).expect("plan").describe(), want);
+        }
     }
 }
