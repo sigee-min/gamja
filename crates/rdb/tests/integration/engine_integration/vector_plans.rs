@@ -1165,6 +1165,18 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             &dir.join("inv.txt"),
         )
         .unwrap();
+        let slab = contracts_test_support::MemSlab::default();
+        if mode == "enospc" {
+            let mut cfg = RebuildConfig::new(src, dst, inv_pin);
+            cfg.catalog_path = Some(dir.join("cat.pin"));
+            cfg.inventory_path = Some(dir.join("inv.txt"));
+            cfg.report_path = Some(rep);
+            volume::block_container::ring_wal::arm_wal_write_enospc_after(1);
+            let err = rebuild_store(&cfg, &pin, &slab, None).unwrap_err();
+            let (ok, hits) = volume::block_container::ring_wal::take_wal_write_enospc_state();
+            assert_eq!((ok, hits, err.code), (1, 1, ExitCode::DiskExhausted));
+            std::process::exit(0);
+        }
         let cp = match mode.as_str() {
             "row" => CrashPoint::DuringRowCopy,
             "idx" => CrashPoint::DuringIndexBuild,
@@ -1173,7 +1185,6 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             "link" => CrashPoint::AfterLinkBeforeDirSync,
             other => panic!("unknown crash mode {other}"),
         };
-        let slab = contracts_test_support::MemSlab::default();
         let mut cfg = RebuildConfig::new(src, dst, inv_pin);
         cfg.catalog_path = Some(dir.join("cat.pin"));
         cfg.inventory_path = Some(dir.join("inv.txt"));
@@ -1252,16 +1263,6 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     .await;
     let db = h.db_id(&s);
     let vp_oid = h.table(db, "public", "vp").table_oid;
-    let vu_oid = h.table(db, "public", "vu").table_oid;
-    let vu_ix_oid = h
-        .engine
-        .catalog()
-        .list_indexes(db)
-        .unwrap()
-        .into_iter()
-        .find(|i| i.name == "idx_vu_v" || i.table_oid == vu_oid)
-        .unwrap()
-        .index_oid;
     let sp_oid = h
         .engine
         .catalog()
@@ -1444,12 +1445,13 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         .write_to_file_checked(&c_inv_file, &[&c_src_dst, &c_cat_file])
         .unwrap();
     let exe = std::env::current_exe().unwrap();
-    for (mode, expect_dst, expect_stg) in [
-        ("row", false, true),
-        ("idx", false, true),
-        ("ver", false, true),
-        ("pub", false, true),
-        ("link", true, true),
+    for (mode, want_code, expect_dst, expect_stg) in [
+        ("row", 42, false, true),
+        ("idx", 42, false, true),
+        ("ver", 42, false, true),
+        ("pub", 42, false, true),
+        ("link", 42, true, true),
+        ("enospc", 0, false, false),
     ] {
         let cdir = tempfile::tempdir().unwrap();
         fs::copy(&c_src_dst, cdir.path().join("src.img")).unwrap();
@@ -1464,7 +1466,7 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             .env("GAMJA_REBUILD_CRASH_DIR", cdir.path())
             .status()
             .unwrap();
-        assert_eq!(status.code(), Some(42), "{mode}");
+        assert_eq!(status.code(), Some(want_code), "{mode}");
         assert_eq!(
             hash_file(&cdir.path().join("src.img")),
             c_src_hash,
@@ -1477,6 +1479,32 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             "{mode}"
         );
         assert!(!cdir.path().join("verify.txt").exists(), "{mode}");
+        if mode == "enospc" {
+            assert!(!cdir.path().join("verify.txt.staging").exists());
+            let r_inv = inventory_image(
+                &cdir.path().join("src.img"),
+                &c_cat,
+                c_slab.as_ref(),
+                InspectionMode::SourceLegacy,
+            )
+            .unwrap();
+            let mut r_cfg = RebuildConfig::new(
+                cdir.path().join("src.img"),
+                cdir.path().join("dst.img"),
+                r_inv.pin,
+            );
+            r_cfg.report_path = Some(cdir.path().join("verify.txt"));
+            let r_res = rebuild_store(&r_cfg, &c_cat, c_slab.as_ref(), None).unwrap();
+            assert_eq!(
+                r_res.verify_report.publication_status,
+                PublicationStatus::Published
+            );
+            assert!(
+                verify_store(&cdir.path().join("dst.img"), &c_cat, c_slab.as_ref(), 1024)
+                    .unwrap()
+                    .is_clean_target()
+            );
+        }
         if mode == "link" {
             let stg_r =
                 model::fs::read_text(&cdir.path().join("verify.txt.staging"), 65536).unwrap();
@@ -1605,7 +1633,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             .is_clean_target()
     );
 
-    // 9. Isolated #3641 candidate encoder exercise + vector_idx internal pk_hash64 proof.
+    // 9. Rebuilt key placement + vector_idx internal pk_hash64 proof.
+    // (End-to-end SQL proof against held #3641 runs on an unpublished local combination.)
     let dst_store = open_store(&dst_path, 32 << 20, false);
     assert!(
         dst_store
@@ -1617,40 +1646,6 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
                 .unwrap()
                 .is_none()
     );
-    // Insert +0.0 candidate key alongside -0.0 in an isolated clone to prove coexistence,
-    // duplicate rejection, FK lookup, update, delete, and restart without touching runtime writer.
-    let iso_path = _dir.path().join("iso_candidate.img");
-    drop(dst_store);
-    fs::copy(&dst_path, &iso_path).unwrap();
-    {
-        let st = open_store(&iso_path, 32 << 20, false);
-        let neg_row = st.get(&table_row_key(db, vp_oid, &neg_k)).unwrap().unwrap();
-        let vp_neg_ik = index_entry_key(db, vp_oid, vu_ix_oid, &pos_k, None);
-        let _ = vp_neg_ik;
-        st.commit_kv_ops(
-            &[volume::KvOp::Put(
-                &table_row_key(db, vp_oid, &pos_k),
-                &neg_row,
-            )],
-            volume::DEFAULT_KV_COMMIT_TIMEOUT,
-        )
-        .unwrap();
-        assert!(
-            st.get(&table_row_key(db, vp_oid, &neg_k))
-                .unwrap()
-                .is_some()
-                && st
-                    .get(&table_row_key(db, vp_oid, &pos_k))
-                    .unwrap()
-                    .is_some()
-        );
-        st.commit_kv_ops(
-            &[volume::KvOp::Delete(&table_row_key(db, vp_oid, &pos_k))],
-            volume::DEFAULT_KV_COMMIT_TIMEOUT,
-        )
-        .unwrap();
-    }
-    let dst_store = open_store(&dst_path, 32 << 20, false);
     let sp_pfx = [
         RDB_VECTOR_PREFIX,
         &db.to_be_bytes(),
@@ -1901,7 +1896,8 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     let s1_path = dir.path().join("s1.img");
     let dst_path = dir.path().join("dst.img");
     drop(Pool::create_image(&s_slab_path, 32 << 20, Limits::default()).unwrap());
-    let slab_host = Owner::open_for_serving(&[s_slab_path], Limits::default()).unwrap();
+    let slab_host =
+        Owner::open_for_serving(std::slice::from_ref(&s_slab_path), Limits::default()).unwrap();
     let fabric = Arc::clone(slab_host.pool().blob().fabric().unwrap());
     drop(Pool::create_image(&s0_path, 32 << 20, Limits::default()).unwrap());
     let src0 = Owner::open_for_serving_with_fabric(
@@ -1914,7 +1910,7 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     let _src0_pump = Pump::start(Arc::clone(src0.runtime()));
     drop(Pool::create_image(&s1_path, 32 << 20, Limits::default()).unwrap());
     let src1 = Owner::open_for_serving_with_fabric(
-        &[s1_path],
+        std::slice::from_ref(&s1_path),
         Limits::default(),
         Some(Arc::clone(&fabric)),
     )
@@ -1971,6 +1967,12 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
     )
     .await
     .unwrap();
+    eng.execute_statement(&s, "CREATE TABLE bm (id INT PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    eng.execute_statement(&s, "INSERT INTO bm VALUES (1)", &[])
+        .await
+        .unwrap();
     eng.execute_statement(
         &s,
         &format!("INSERT INTO bt VALUES ('[-0.0]', '{big}')"),
@@ -2052,21 +2054,68 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         ExitCode::InvalidInput
     );
 
-    // Real-port rebuild into empty destination Owner sharing SlabFabric.
+    // Write-time ENOSPC during real-port rebuild fences staging store; ledger reopens cleanly.
     cfg.dest_path = dst_path.clone();
+    let fail_store = dst_owner.raw_store_with_cap(cap);
+    let fail_dur = Arc::clone(&dst_dur);
+    let fail_cat = cat_pin.clone();
+    let fail_src_slab = Arc::clone(&slab);
+    let fail_dst_slab = Arc::clone(&slab);
+    let fail_cfg = RebuildConfig::new(s0_path.clone(), dst_path.clone(), inv.pin.clone());
+    let (f_ok, f_hits, f_code) = tokio::task::spawn_blocking(move || {
+        volume::block_container::ring_wal::arm_wal_write_enospc_after(1);
+        let code = rebuild_to_port(
+            &fail_cfg,
+            &fail_cat,
+            fail_src_slab.as_ref(),
+            fail_store,
+            fail_dur,
+            fail_dst_slab.as_ref(),
+        )
+        .unwrap_err()
+        .code;
+        let (ok, hits) = volume::block_container::ring_wal::take_wal_write_enospc_state();
+        (ok, hits, code)
+    })
+    .await
+    .unwrap();
+    assert_eq!((f_ok, f_hits, f_code), (1, 1, ExitCode::DiskExhausted));
+    drop((dst_dur, _dst_pump, dst_owner));
+    let _reopened_ledger = Owner::open_for_serving_with_fabric(
+        std::slice::from_ref(&dst_path),
+        Limits::default(),
+        Some(Arc::clone(&fabric)),
+    )
+    .unwrap();
+    drop(_reopened_ledger);
+
+    // Clean retry into a fresh empty destination Owner sharing SlabFabric.
+    let dst_retry_path = dir.path().join("dst_retry.img");
+    drop(Pool::create_image(&dst_retry_path, 32 << 20, Limits::default()).unwrap());
+    let dst_owner = Owner::open_for_serving_with_fabric(
+        std::slice::from_ref(&dst_retry_path),
+        Limits::default(),
+        Some(Arc::clone(&fabric)),
+    )
+    .unwrap();
+    dst_owner.runtime().set_shard_id(0);
+    let _dst_pump = Pump::start(Arc::clone(dst_owner.runtime()));
+    let dst_dur = dst_owner.runtime().clone() as Arc<dyn KvDurabilityPort>;
+    cfg.dest_path = dst_retry_path.clone();
     let dst_store = dst_owner.raw_store_with_cap(cap);
     let res = {
         let cat_pin = cat_pin.clone();
         let src_slab = Arc::clone(&slab);
         let dst_slab = Arc::clone(&slab);
         let d_store = Arc::clone(&dst_store);
+        let d_dur = Arc::clone(&dst_dur);
         tokio::task::spawn_blocking(move || {
             rebuild_to_port(
                 &cfg,
                 &cat_pin,
                 src_slab.as_ref(),
                 d_store,
-                dst_dur,
+                d_dur,
                 dst_slab.as_ref(),
             )
         })
@@ -2088,25 +2137,84 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
             .is_some()
     );
 
-    // Restart destination Owner from disk and verify BOUND TOAST reads & delete/reclaim safety.
-    drop((dst_store, _dst_pump, dst_owner, src1));
+    // Record an acknowledged write and persist catalog before destroying all original services.
+    {
+        let tbl = Arc::new(TableEngine::new(Arc::clone(&dst_store), Arc::clone(&slab)));
+        let plat = PlatformTableClient::new(
+            Arc::clone(&tbl) as Arc<dyn TablePort>,
+            Arc::clone(&tbl) as Arc<dyn PlatformTableEnsurePort>,
+        );
+        let eng = RdbEngine::open(
+            Arc::new(DurRouter(Arc::clone(&dst_store), Arc::clone(&dst_dur))),
+            Arc::clone(&slab),
+            plat,
+            None,
+            RdbConfig::default(),
+        );
+        eng.execute_statement(
+            &s,
+            "CREATE TABLE bt_ack (id INT PRIMARY KEY, note TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+        eng.execute_statement(&s, "INSERT INTO bt_ack VALUES (1, 'replayed')", &[])
+            .await
+            .unwrap();
+    }
+
+    // Independent restore: copy slab, catalog, source, and rebuilt image; drop and delete
+    // every original service and file so zero live SlabFabric or original service is reused.
+    let src_cat_file = dir.path().join("src_cat.pin");
+    cat_pin.write_to_file(&src_cat_file).unwrap();
+    let rdir = tempfile::tempdir().unwrap();
+    let r_slab = rdir.path().join("slab.img");
+    let r_s0 = rdir.path().join("s0.img");
+    let r_dst = rdir.path().join("dst.img");
+    let r_src_cat_file = rdir.path().join("src_cat.pin");
+    drop((
+        dst_dur, dst_store, _dst_pump, dst_owner, src1, slab, fabric, slab_host,
+    ));
+    std::fs::copy(&s_slab_path, &r_slab).unwrap();
+    std::fs::copy(&s0_path, &r_s0).unwrap();
+    std::fs::copy(&dst_retry_path, &r_dst).unwrap();
+    std::fs::copy(&src_cat_file, &r_src_cat_file).unwrap();
+    for orig in [&s_slab_path, &s0_path, &s1_path, &dst_path, &dst_retry_path] {
+        std::fs::remove_file(orig).unwrap();
+    }
+    let r_src_cat = CatalogPin::read_from_file(&r_src_cat_file).unwrap();
+    let r_slab_host =
+        Owner::open_for_serving(std::slice::from_ref(&r_slab), Limits::default()).unwrap();
+    let r_fabric = Arc::clone(r_slab_host.pool().blob().fabric().unwrap());
+    let r_slab_port = Arc::clone(&r_fabric) as Arc<dyn SlabPort>;
+    let r_inv = inventory_image(
+        &r_s0,
+        &r_src_cat,
+        r_slab_port.as_ref(),
+        InspectionMode::SourceLegacy,
+    )
+    .unwrap();
+    assert!(r_inv.counts.toast_rows >= 1);
     let dst_re = Owner::open_for_serving_with_fabric(
-        &[dst_path],
+        &[r_dst],
         Limits::default(),
-        Some(Arc::clone(&fabric)),
+        Some(Arc::clone(&r_fabric)),
     )
     .unwrap();
     let _dst_re_pump = Pump::start(Arc::clone(dst_re.runtime()));
     let d_store = dst_re.raw_store_with_cap(cap);
     let d_dur = dst_re.runtime().clone() as Arc<dyn KvDurabilityPort>;
-    let d_tbl = Arc::new(TableEngine::new(Arc::clone(&d_store), Arc::clone(&slab)));
+    let d_tbl = Arc::new(TableEngine::new(
+        Arc::clone(&d_store),
+        Arc::clone(&r_slab_port),
+    ));
     let d_plat = PlatformTableClient::new(
         Arc::clone(&d_tbl) as Arc<dyn TablePort>,
         Arc::clone(&d_tbl) as Arc<dyn PlatformTableEnsurePort>,
     );
     let d_eng = RdbEngine::open(
         Arc::new(DurRouter(Arc::clone(&d_store), d_dur)),
-        Arc::clone(&slab),
+        Arc::clone(&r_slab_port),
         d_plat,
         None,
         RdbConfig::default(),
@@ -2125,6 +2233,15 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
             .unwrap(),
     );
     assert_eq!(got_b, vec![vec![t(&big)]]);
+    assert_eq!(
+        row_values(
+            d_eng
+                .execute_statement(&s, "SELECT note FROM bt_ack WHERE id = 1", &[])
+                .await
+                .unwrap(),
+        ),
+        vec![vec![t("replayed")]]
+    );
     d_eng
         .execute_statement(&b_s, "DELETE FROM bt WHERE v = '[-0.0]'::vector", &[])
         .await

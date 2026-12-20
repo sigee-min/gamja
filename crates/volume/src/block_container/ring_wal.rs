@@ -15,6 +15,47 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::VecDeque, sync::Arc};
 
+#[cfg(any(test, feature = "test-fast-sync"))]
+thread_local! {
+    /// Scoped write-time ENOSPC fault for `RingWal::append_prepared`:
+    /// `(remaining_writes_before_fault, succeeded_before_fault, hits)`.
+    static WAL_WRITE_ENOSPC: std::cell::Cell<(Option<usize>, usize, usize)> =
+        const { std::cell::Cell::new((None, 0, 0)) };
+}
+
+/// Arm one write-time `StorageFull` fault inside `RingWal::append_prepared` on the
+/// current thread after `skip_writes` successful writes complete.
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub fn arm_wal_write_enospc_after(skip_writes: usize) {
+    WAL_WRITE_ENOSPC.set((Some(skip_writes), 0, 0));
+}
+
+/// Disarm and return `(succeeded_before_fault, hits)` for the thread-local ENOSPC fault.
+#[cfg(any(test, feature = "test-fast-sync"))]
+pub fn take_wal_write_enospc_state() -> (usize, usize) {
+    let (_, ok, hits) = WAL_WRITE_ENOSPC.replace((None, 0, 0));
+    (ok, hits)
+}
+
+#[cfg(any(test, feature = "test-fast-sync"))]
+fn wal_write_enospc_check() -> bool {
+    let (rem, ok, hits) = WAL_WRITE_ENOSPC.get();
+    if rem == Some(0) {
+        WAL_WRITE_ENOSPC.set((None, ok, hits + 1));
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(any(test, feature = "test-fast-sync"))]
+fn wal_write_enospc_note_ok() {
+    let (rem, ok, hits) = WAL_WRITE_ENOSPC.get();
+    if let Some(n) = rem {
+        WAL_WRITE_ENOSPC.set((Some(n.saturating_sub(1)), ok + 1, hits));
+    }
+}
+
 /// Circular preallocated WAL lane inside Region 2 of a [`super::BlockContainer`].
 pub struct RingWal {
     file: Arc<IoFile>,
@@ -205,13 +246,27 @@ impl RingWal {
         }
         // Recovery eligibility boundary: once frame bytes are submitted to the WAL file,
         // any write or sync_data I/O error may leave a complete, replayable frame on disk.
-        self.file
-            .write_all_at(frame_bytes, self.phys_offset(target_rel))
-            .map_err(|error| {
-                Error::OutcomeUnknown(
-                    format!("ring WAL frame write failed; frame may be replayable: {error}").into(),
-                )
-            })?;
+        #[cfg(any(test, feature = "test-fast-sync"))]
+        let write_res = if wal_write_enospc_check() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "No space left on device (injected ENOSPC)",
+            ))
+        } else {
+            self.file
+                .write_all_at(frame_bytes, self.phys_offset(target_rel))
+        };
+        #[cfg(not(any(test, feature = "test-fast-sync")))]
+        let write_res = self
+            .file
+            .write_all_at(frame_bytes, self.phys_offset(target_rel));
+        write_res.map_err(|error| {
+            Error::OutcomeUnknown(
+                format!("ring WAL frame write failed; frame may be replayable: {error}").into(),
+            )
+        })?;
+        #[cfg(any(test, feature = "test-fast-sync"))]
+        wal_write_enospc_note_ok();
         #[cfg(any(test, feature = "test-fast-sync"))]
         let sync_res = if self
             .fail_next_sync_after_write
