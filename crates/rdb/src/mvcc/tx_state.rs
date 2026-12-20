@@ -277,7 +277,7 @@ impl TxState {
 
     pub fn create_savepoint(&mut self, name: &str) {
         self.savepoints.push(SavepointFrame {
-            name: name.to_ascii_lowercase(),
+            name: name.to_owned(),
             read_only: self.read_only,
             effective_settings: self.effective_settings.clone(),
             pending_session_settings: self.pending_session_settings.clone(),
@@ -292,15 +292,17 @@ impl TxState {
         });
     }
 
-    pub fn release_savepoint(&mut self, name: &str) -> RdbResult<()> {
-        let target = name.to_ascii_lowercase();
-        let pos = self
-            .savepoints
+    fn savepoint_index(&self, name: &str) -> RdbResult<usize> {
+        self.savepoints
             .iter()
-            .rposition(|sp| sp.name == target)
+            .rposition(|sp| sp.name == name)
             .ok_or_else(|| {
                 RdbError::undefined_object(format!("savepoint \"{name}\" does not exist"))
-            })?;
+            })
+    }
+
+    pub fn release_savepoint(&mut self, name: &str) -> RdbResult<()> {
+        let pos = self.savepoint_index(name)?;
         self.savepoints.truncate(pos);
         Ok(())
     }
@@ -309,14 +311,7 @@ impl TxState {
     /// after that savepoint via [`StagedExtents::truncate_and_release`], discarding staged
     /// `pgvector` mutations, and returning reservation changes and detached preparations.
     pub(super) fn rollback_to_savepoint(&mut self, name: &str) -> RdbResult<RollbackCleanup> {
-        let target = name.to_ascii_lowercase();
-        let pos = self
-            .savepoints
-            .iter()
-            .rposition(|sp| sp.name == target)
-            .ok_or_else(|| {
-                RdbError::undefined_object(format!("savepoint \"{name}\" does not exist"))
-            })?;
+        let pos = self.savepoint_index(name)?;
         let frame = self.savepoints[pos].clone();
         self.allocated_toast
             .truncate_and_release(frame.allocated_toast_len);
