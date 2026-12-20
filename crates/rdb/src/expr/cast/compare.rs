@@ -219,8 +219,8 @@ pub fn compare_values(a: &RdbValue, b: &RdbValue) -> Ordering {
             .unwrap_or_else(|| x.len().cmp(&y.len())),
         (RdbValue::Array(x), RdbValue::Array(y)) => compare_arrays(x, y),
         _ => a
-            .to_pg_text()
+            .to_pg_text_cow()
             .unwrap_or_default()
-            .cmp(&b.to_pg_text().unwrap_or_default()),
+            .cmp(&b.to_pg_text_cow().unwrap_or_default()),
     }
 }
