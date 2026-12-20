@@ -128,6 +128,10 @@ pub(super) fn init_data_services(
     let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone())?);
 
     let storage_profiles = Arc::new(crate::lifecycle::StorageProfileRegistry::new());
+    if storage.bootstrap_handle.is_none() {
+        // Direct (controller-less) agents have no controller snapshot to await.
+        storage_profiles.replace(&[], &[])?;
+    }
     let branched_user = build_user_object_router(
         &storage.microstore_router,
         storage.root_files.as_ref(),

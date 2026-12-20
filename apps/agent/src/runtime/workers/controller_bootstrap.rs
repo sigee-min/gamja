@@ -40,7 +40,16 @@ pub(super) fn perform_initial_controller_sync(
     let shield = ctx.shield.sync_from_controller(&ctx.controller);
     let policy = sync_placement_policy(&ctx.controller, ctx.admin);
     let limits = sync_runtime_limits(&ctx.controller, ctx.admin);
-    let _ = ctx.ilm.sync_from_controller(&ctx.controller);
+    if !ctx.ilm.sync_from_controller(&ctx.controller) {
+        model::log::warn(
+            "gamja-agent",
+            "initial ILM and storage profile sync incomplete; bucket writes remain gated until retry succeeds",
+            &[model::log::Field::u64(
+                "controller_sync_errors_total",
+                ctx.ilm.stats().controller_sync_errors_total,
+            )],
+        );
+    }
     let _ = ctx.snapshot_scheduler.sync_from_controller(&ctx.controller);
 
     let init = ControlSyncInit {
