@@ -84,7 +84,7 @@ pem-rfc7468 = { version = "1.0.0", default-features = false, features = ["alloc"
 pkcs8 = { version = "0.11.0", default-features = false, features = ["alloc", "pem", "std"] }
 potential_utf = { version = "0.1.6", default-features = false, features = ["alloc", "writeable", "zerovec"] }
 regex-automata = { version = "0.4.18", default-features = false, features = ["alloc", "dfa", "dfa-build", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
-regex-syntax = { version = "0.8.11", features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
+regex-syntax = { version = "0.8.12", features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 ring = { version = "0.17.14", features = ["alloc", "dev_urandom_fallback"] }
 rustix = { version = "1.1.6", features = ["alloc", "fs", "net", "std", "thread", "time"] }
 rustls = { version = "0.23.46", default-features = false, features = ["log", "logging", "ring", "std", "tls12"] }
@@ -142,7 +142,7 @@ proc-macro2 = { version = "1.0.107", features = ["proc-macro", "span-locations"]
 quote = { version = "1.0.47", features = ["proc-macro"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-bool", "unicode-perl"] }
 regex-automata = { version = "0.4.18", default-features = false, features = ["alloc", "meta", "nfa-pikevm", "nfa-thompson", "std", "syntax", "unicode-bool", "unicode-perl", "unicode-word-boundary"] }
-regex-syntax = { version = "0.8.11", default-features = false, features = ["std", "unicode-bool", "unicode-perl"] }
+regex-syntax = { version = "0.8.12", default-features = false, features = ["std", "unicode-bool", "unicode-perl"] }
 serde = { version = "1.0.229", features = ["alloc", "derive", "serde_derive", "std"] }
 serde_core = { version = "1.0.229", default-features = false, features = ["alloc", "result", "std"] }
 serde_derive = { version = "1.0.229" }
