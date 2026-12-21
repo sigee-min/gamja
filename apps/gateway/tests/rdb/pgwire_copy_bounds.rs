@@ -294,6 +294,19 @@ impl RdbPort for CopySyntaxStub {
         o: &'a [u32],
         c: Option<Rc>,
     ) -> Rf<'a, Qr> {
+        if q == "FAIL" {
+            return Box::pin(async { Err(RdbError::syntax("boom")) });
+        }
+        if let Some(&(_, st)) = FAILED_TX_CASES.iter().find(|&&(sq, _)| sq == q) {
+            self.0.queries.fetch_add(1, Ordering::SeqCst);
+            let tx = (st == Some(b'T')).then_some(s.tx_id).flatten();
+            return Box::pin(async move {
+                match st {
+                    Some(b'I' | b'T') => Ok(Qr::empty(RdbCommandTag::Rollback, tx)),
+                    _ => Err(RdbError::syntax("bad")),
+                }
+            });
+        }
         if q.starts_with("COPY") {
             let is_bad = COPY_CASES.iter().any(|&(cols, tail, ok)| {
                 !ok && ["FROM STDIN", "TO STDOUT"]
@@ -386,6 +399,91 @@ async fn empty_copy_column_list_rejects_42601_and_valid_lists_proceed() {
         }
         write_frontend_frame(&mut c, b'Q', b"SELECT 1\0").await;
         assert!(drain_until(&mut c, b'Z').await, "ext={ext} recovery");
+    }
+    write_frontend_frame(&mut c, b'X', &[]).await;
+    h.await.unwrap();
+}
+
+const FAILED_TX_CASES: &[(&str, Option<u8>)] = &[
+    ("ROLLBACK", Some(b'I')),
+    ("abort", Some(b'I')),
+    ("/* retry */ ROLLBACK", Some(b'I')),
+    ("/* a /* b */ c */ rOlLbAcK TO sp", Some(b'T')),
+    ("-- app\nABORT", Some(b'I')),
+    ("/* retry */ ROLLBACK TO bad", Some(b'E')),
+    ("SELECT 2", None),
+    ("ROLLBACKfoo", None),
+    ("ABORTx", None),
+    ("'ROLLBACK'", None),
+    ("\"ROLLBACK\"", None),
+    ("/* unterminated ROLLBACK", None),
+    ("/* comment only */", None),
+];
+
+async fn tx_step(c: &mut DuplexStream, sql: &str, m: u8) -> (Option<String>, u8, bool) {
+    if m == 0 {
+        write_frontend_frame(c, b'Q', &[sql.as_bytes(), b"\0"].concat()).await;
+    } else {
+        write_frontend_frame(c, b'P', &[b"\0", sql.as_bytes(), b"\0\0\0"].concat()).await;
+        let frames: &[(u8, &[u8])] = match m {
+            1 => &[(b'B', &[0; 8]), (b'D', b"P\0"), (b'E', &[0; 5])],
+            2 => &[(b'D', b"S\0")],
+            _ => &[(b'B', &[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0])],
+        };
+        for &(tag, body) in frames {
+            write_frontend_frame(c, tag, body).await;
+        }
+        write_frontend_frame(c, b'S', &[]).await;
+    }
+    let (mut err, mut cmd) = (None, false);
+    loop {
+        match read_backend_frame(c).await {
+            (b'E', d) => err = extract_sqlstate(&d),
+            (b'C', _) => cmd = true,
+            (b'Z', d) => return (err, d[0], cmd),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_tx_gate_uses_first_sql_token() {
+    let b = Arc::new(CopySyntaxStub(StubRdbPort::new("pw"), Default::default()));
+    let m = Arc::new(BodyByteBudget::new(DEFAULT_PG_FRAME_MEMORY_BUDGET_BYTES));
+    let ctx = make_ctx(b.clone(), MIN_PG_FRAME_BYTES, Duration::from_secs(5), m);
+    let (mut c, h) = start_authenticated_session(ctx).await;
+    for mode in [0u8, 1, 2, 3] {
+        for &(sql, exp) in FAILED_TX_CASES {
+            if mode == 3 && exp.is_some() {
+                continue;
+            }
+            for q in ["BEGIN", "FAIL"] {
+                tx_step(&mut c, q, 0).await;
+            }
+            let n0 = b.0.calls.lock().len() + b.0.queries.load(Ordering::SeqCst);
+            let (e, st, _) = tx_step(&mut c, sql, mode).await;
+            let want_e = match (exp, mode) {
+                (None, _) => Some("25P02"),
+                (Some(b'E'), 0 | 1) => Some("42601"),
+                _ => None,
+            };
+            let want_st = if mode == 2 { b'E' } else { exp.unwrap_or(b'E') };
+            let hit = b.0.calls.lock().len() + b.0.queries.load(Ordering::SeqCst) - n0;
+            let want_hit = usize::from(exp.is_some()) * (1 + usize::from(mode == 1));
+            assert_eq!(
+                (e.as_deref(), st, hit),
+                (want_e, want_st, want_hit),
+                "{sql:?}"
+            );
+            if mode < 2
+                && let Some(a) = exp.filter(|&x| x != b'E')
+            {
+                assert_eq!(tx_step(&mut c, "SELECT 1", mode).await, (None, a, true));
+            }
+            if st != b'I' {
+                tx_step(&mut c, "ROLLBACK", 0).await;
+            }
+        }
     }
     write_frontend_frame(&mut c, b'X', &[]).await;
     h.await.unwrap();
