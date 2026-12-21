@@ -1,7 +1,8 @@
 //! PostgreSQL v3 text (`array_out`) and binary (`array_send` / `array_recv`) array codec.
 
 use super::{
-    decode_scalar_binary, encode_scalar_binary_into, encode_scalar_text, scalar_binary_len,
+    PgFormat, decode_scalar_binary, encode_scalar_binary_into, encode_scalar_text,
+    scalar_binary_len,
 };
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
 
@@ -125,7 +126,7 @@ fn take_i32(bytes: &[u8], pos: &mut usize, err: &'static str) -> RdbResult<i32> 
 pub(super) fn encode_array(
     elems: &[RdbValue],
     col: &RdbColumnMeta,
-    format: i16,
+    format: PgFormat,
 ) -> RdbResult<Vec<u8>> {
     let RdbColumnType::Array(elem_ty) = &col.col_type else {
         return Err(RdbError::internal(
@@ -144,11 +145,8 @@ pub(super) fn encode_array(
         validate_element(elem, elem_ty)?;
     }
     match format {
-        0 => encode_array_text(elems),
-        1 => encode_array_binary(elems, elem_ty),
-        _ => Err(RdbError::feature_not_supported(format!(
-            "unsupported pgwire result format code: {format}"
-        ))),
+        PgFormat::Text => encode_array_text(elems),
+        PgFormat::Binary => encode_array_binary(elems, elem_ty),
     }
 }
 

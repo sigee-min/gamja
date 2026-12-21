@@ -18,12 +18,29 @@ pub fn pg_type_size(oid: u32) -> i16 {
     RdbColumnType::pg_type_size(oid)
 }
 
+#[derive(Clone, Copy)]
+enum PgFormat {
+    Text,
+    Binary,
+}
+
+fn parse_format_code(format: i16, kind: &str) -> RdbResult<PgFormat> {
+    match format {
+        0 => Ok(PgFormat::Text),
+        1 => Ok(PgFormat::Binary),
+        _ => Err(RdbError::feature_not_supported(format!(
+            "unsupported pgwire {kind} format code: {format}"
+        ))),
+    }
+}
+
 /// Encode an [`RdbValue`] into a PostgreSQL `DataRow` cell in text (`format == 0`) or binary (`format == 1`).
 pub fn encode_pg_value(
     val: &RdbValue,
     col: &RdbColumnMeta,
     format: i16,
 ) -> RdbResult<Option<Vec<u8>>> {
+    let format = parse_format_code(format, "result")?;
     if matches!(val, RdbValue::Null) {
         return Ok(None);
     }
@@ -35,10 +52,10 @@ pub fn encode_pg_value(
             "non-array value does not match declared array column type",
         ));
     }
-    if format == 0 {
-        return Ok(Some(encode_scalar_text(val)?.into_owned().into_bytes()));
+    match format {
+        PgFormat::Text => Ok(Some(encode_scalar_text(val)?.into_owned().into_bytes())),
+        PgFormat::Binary => encode_scalar_binary(val).map(Some),
     }
-    encode_scalar_binary(val).map(Some)
 }
 
 fn encode_scalar_text(val: &RdbValue) -> RdbResult<std::borrow::Cow<'_, str>> {
@@ -131,15 +148,18 @@ pub(super) fn encode_scalar_binary_into(val: &RdbValue, out: &mut Vec<u8>) -> Rd
 
 /// Decode an incoming PostgreSQL Bind parameter into [`RdbValue`].
 pub fn decode_pg_param(raw: Option<&[u8]>, oid: u32, format: i16) -> RdbResult<RdbValue> {
+    let format = parse_format_code(format, "parameter")?;
     let Some(bytes) = raw else {
         return Ok(RdbValue::Null);
     };
-    if format == 1 {
-        return decode_binary_param(bytes, oid);
+    match format {
+        PgFormat::Text => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| RdbError::invalid_text_rep("non-UTF-8 text parameter"))?;
+            decode_text_param(text, oid)
+        }
+        PgFormat::Binary => decode_binary_param(bytes, oid),
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| RdbError::invalid_text_rep("non-UTF-8 text parameter"))?;
-    decode_text_param(text, oid)
 }
 
 fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
@@ -334,18 +354,15 @@ fn binary_scalar_bounds_reject_lossy_narrowing() {
 fn text_array_and_scalar_encoding_preserves_wire_contract() {
     use RdbColumnType::{Array, Bool, Int4, Jsonb, Numeric, Text};
     use RdbValue as V;
-    let enc = |v: V, ty: RdbColumnType| {
-        let oid = ty.pg_type_oid();
-        let meta = RdbColumnMeta {
-            name: "v".into(),
-            type_oid: oid,
-            col_type: ty,
-            nullable: true,
-            table_oid: 0,
-            attr_num: 0,
-        };
-        encode_pg_value(&v, &meta, 0).ok().flatten()
+    let meta = |col_type: RdbColumnType| RdbColumnMeta {
+        name: "v".into(),
+        type_oid: col_type.pg_type_oid(),
+        col_type,
+        nullable: true,
+        table_oid: 0,
+        attr_num: 0,
     };
+    let enc = |v: V, ty: RdbColumnType| encode_pg_value(&v, &meta(ty), 0).ok().flatten();
     let arr = |t| Array(Box::new(t));
     let chk = |v, t, want: &[u8]| assert_eq!(enc(v, t).as_deref(), Some(want));
     let raw = "|NULL|null|Null|nUlL|a,b|a\"b\\c|{x}| \t\n\u{00a0}|한글";
@@ -406,5 +423,54 @@ fn text_array_and_scalar_encoding_preserves_wire_contract() {
     ];
     for (b, f, want) in ctl.into_iter().chain([(Some(&[0][..]), 1, V::Bool(false))]) {
         assert_eq!(dec(b, f).ok(), Some(want));
+    }
+    assert_eq!(
+        encode_pg_value(&V::Int4(42), &meta(Int4), 1).ok().flatten(),
+        Some(42i32.to_be_bytes().to_vec())
+    );
+    assert_eq!(decode_pg_param(Some(b"42"), 23, 0).ok(), Some(V::Int4(42)));
+    fn err_of<T>(r: RdbResult<T>) -> Option<(&'static str, String)> {
+        r.err().map(|e| (e.sqlstate(), e.message))
+    }
+    for fmt in [-1i16, 2] {
+        let want_res = Some((
+            "0A000",
+            format!("unsupported pgwire result format code: {fmt}"),
+        ));
+        for (v, ty) in [
+            (V::Int4(42), Int4),
+            (V::Null, Text),
+            (V::Array(vec![V::Int4(42)]), arr(Int4)),
+            (V::Int4(42), arr(Int4)),
+        ] {
+            assert_eq!(
+                err_of(encode_pg_value(&v, &meta(ty), fmt)),
+                want_res,
+                "enc {fmt}"
+            );
+        }
+        let want_param = Some((
+            "0A000",
+            format!("unsupported pgwire parameter format code: {fmt}"),
+        ));
+        for raw in [Some(&b"42"[..]), None] {
+            assert_eq!(
+                err_of(decode_pg_param(raw, 23, fmt)),
+                want_param,
+                "dec {fmt}"
+            );
+        }
+        let [hi, lo] = fmt.to_be_bytes();
+        let bind_param = [0, 0, 0, 1, hi, lo, 0, 1, 255, 255, 255, 255, 0, 0];
+        let bind_res = [0, 0, 0, 0, 0, 0, 0, 1, hi, lo];
+        for (body, label) in [
+            (&bind_param[..], "Bind format"),
+            (&bind_res[..], "Bind result format"),
+        ] {
+            assert_eq!(
+                err_of(super::codec::parse_frontend_message(b'B', body)),
+                Some(("42601", format!("invalid {label} code")))
+            );
+        }
     }
 }
