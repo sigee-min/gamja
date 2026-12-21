@@ -7,7 +7,10 @@ mod build;
 mod mutation;
 mod persist;
 
-use crate::{catalog::IndexMethod, storage::RdbStoreRouter};
+use crate::{
+    catalog::{IndexMeta, IndexMethod, VectorOpClass},
+    storage::RdbStoreRouter,
+};
 use contracts::{
     rdb::{RdbError, RdbResult},
     slab::SlabPort,
@@ -16,7 +19,7 @@ use contracts::{
 use parking_lot::RwLock;
 use persist::{VectorIndexMeta, hydrate_persisted_index, purge_persisted_index};
 pub(crate) use persist::{
-    directory_pointer, persisted_vector_index_dim, verify_persisted_vector_index,
+    directory_pointer, validated_vector_index_dim, verify_persisted_vector_index,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use vector::{
@@ -33,6 +36,30 @@ pub type VectorIndexKey = (u32, u32);
 
 /// `(primary_key_bytes, distance)` hit returned from a vector Top-K search.
 pub type VectorSearchHit = (Vec<u8>, f32);
+
+/// Expected persisted vector index configuration derived from a pinned catalog entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExpectedVectorConfig {
+    pub(crate) method: IndexMethod,
+    pub(crate) metric: DistanceMetric,
+    pub(crate) dim: Option<usize>,
+}
+
+impl ExpectedVectorConfig {
+    pub(crate) fn from_index_meta(meta: &IndexMeta, dim: Option<u32>) -> Self {
+        Self {
+            method: meta.method,
+            metric: effective_metric(meta),
+            dim: dim.map(|d| d as usize),
+        }
+    }
+}
+
+pub(super) fn effective_metric(meta: &IndexMeta) -> DistanceMetric {
+    meta.vector_op_class
+        .unwrap_or(VectorOpClass::L2)
+        .to_distance_metric()
+}
 
 /// Parameters for Top-K vector search against a durable `pgvector` index.
 pub struct VectorQueryParams<'a> {
@@ -161,7 +188,7 @@ impl VectorIndexRegistry {
         if guard.contains_key(&key) {
             return Ok(true);
         }
-        let Some(hydrated) = hydrate_persisted_index(key, store, slab)? else {
+        let Some(hydrated) = hydrate_persisted_index(key, store, slab, None)? else {
             return Ok(false);
         };
         persist::drain_directory_release(key, store, self.durability_for(store)?.as_ref(), slab)?;

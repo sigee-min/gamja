@@ -1831,7 +1831,32 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
                 0 => ix.columns.push("id".into()),
                 1 => ix.columns = vec!["id".into()],
                 2 => ix.columns = vec!["V".into()],
-                _ => ix.unique = true,
+                3 => ix.unique = true,
+                4 => {
+                    ix.method = if ix.method == rdb::catalog::IndexMethod::Hnsw {
+                        rdb::catalog::IndexMethod::Spfresh
+                    } else {
+                        rdb::catalog::IndexMethod::Hnsw
+                    };
+                }
+                5 => ix.vector_op_class = Some(rdb::catalog::VectorOpClass::Cosine),
+                _ => {
+                    let mut t2 = bad
+                        .tables
+                        .iter()
+                        .find(|t| t.table_oid == ix.table_oid)
+                        .unwrap()
+                        .clone();
+                    t2.table_oid = 99_099;
+                    t2.name = "vt_dim".into();
+                    t2.columns
+                        .iter_mut()
+                        .find(|c| c.name == "v")
+                        .unwrap()
+                        .col_type = contracts::rdb::RdbColumnType::Vector(Some(2));
+                    ix.table_oid = t2.table_oid;
+                    bad.tables.push(t2);
+                }
             }
             let id_tok = [&p0, &p1][idx];
             let ve = verify_store(img, &bad, eslr, 1024).unwrap_err();
@@ -1868,9 +1893,32 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         ("e_nonvec", 1, "vector type"),
         ("e_case", 2, "exact match"),
         ("e_uniq", 3, "non-unique"),
+        ("e_method", 4, "method"),
+        ("e_metric", 5, "metric"),
+        ("e_dim", 6, "dimension"),
     ] {
         check_bad(tag, &esrc, eh0, kind, want);
     }
+    let mut ecat_ok = ecat.clone();
+    ecat_ok
+        .tables
+        .iter_mut()
+        .find(|t| t.name == "vt")
+        .unwrap()
+        .columns
+        .iter_mut()
+        .find(|c| c.name == "v")
+        .unwrap()
+        .col_type = contracts::rdb::RdbColumnType::Vector(None);
+    ecat_ok
+        .indexes
+        .iter_mut()
+        .for_each(|i| i.vector_op_class = None);
+    assert!(
+        verify_store(&esrc, &ecat_ok, eslr, 1024)
+            .unwrap()
+            .is_clean_target()
+    );
     // Mutating nsrc after empty checks avoids freeing esrc's directory extent from shared MemSlab.
     {
         let st = open_store(&nsrc, 32 << 20, false);
@@ -1886,11 +1934,13 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             .await
             .unwrap();
     }
-    assert!(
-        verify_store(&nsrc, &ecat, eslr, 1024)
-            .unwrap()
-            .is_clean_target()
-    );
+    for cat in [&ecat, &ecat_ok] {
+        assert!(
+            verify_store(&nsrc, cat, eslr, 1024)
+                .unwrap()
+                .is_clean_target()
+        );
+    }
     check_bad("n_multi", &nsrc, hash_file(&nsrc), 0, "exactly one");
     assert_eq!(hash_file(&dst_path), dh);
     // Unrebuilt legacy store: verify_store blocks with MixedState; vu holds only -0.0 and NULL,

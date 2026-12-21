@@ -2,13 +2,14 @@
 
 use super::{CatalogPin, ExitCode, MaintenanceError};
 use crate::{
-    catalog::{IndexMeta, IndexMethod},
+    catalog::{IndexMeta, IndexMethod, TableMeta},
     expr::prepare_missing_defaults,
     storage::{
         branch_io::scan_prefix_all,
         keys::{encode_order_key_into, table_row_prefix},
         tuple::decode_tuple,
     },
+    vector_idx::ExpectedVectorConfig,
 };
 use contracts::{
     rdb::{RdbColumnType, RdbValue},
@@ -41,29 +42,39 @@ impl VectorRowErrors {
     };
 }
 
-/// Scan non-null vector rows for `ix` on `snap`/`slab` and invoke `visit(target_pk, vector)`.
-///
-/// Validates `ix` against the exact single-column non-unique vector contract before scanning
-/// (including empty tables) and rejects missing slots or non-vector, non-NULL values.
-/// Target PK bytes use the rowid suffix when the table has no primary key and canonical
-/// borrowed-value encoding (`ordered_vector_f32`) otherwise.
-pub(super) fn for_each_vector_row(
-    snap: &Snapshot,
-    catalog_pin: &CatalogPin,
-    ix: &IndexMeta,
-    slab: &dyn SlabPort,
-    errors: VectorRowErrors,
-    mut visit: impl FnMut(Vec<u8>, &mut Vec<f32>),
-) -> Result<(), MaintenanceError> {
-    if !matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-        return Ok(());
-    }
-    let ix_label = format!(
+/// Validated single-column non-unique vector index binding and expected persisted configuration.
+pub(super) struct VectorBinding<'a> {
+    root_db_id: u32,
+    branch_id: Option<&'a str>,
+    tbl: &'a TableMeta,
+    col_name: &'a str,
+    col_idx: usize,
+    pub(super) expected: ExpectedVectorConfig,
+}
+
+fn index_label(errors: VectorRowErrors, ix: &IndexMeta) -> String {
+    format!(
         "{} \"{}\" ({}, {})",
         errors.context, ix.name, ix.db_id, ix.index_oid
-    );
+    )
+}
+
+/// Validate `ix` against the exact single-column non-unique vector contract and resolve its
+/// expected persisted configuration (method, effective metric, and explicit column dimension).
+pub(super) fn resolve_vector_binding<'a>(
+    catalog_pin: &'a CatalogPin,
+    ix: &'a IndexMeta,
+    errors: VectorRowErrors,
+) -> Result<VectorBinding<'a>, MaintenanceError> {
+    let ix_label = index_label(errors, ix);
     let invalid =
         |reason: String| MaintenanceError::new(errors.invalid, format!("{ix_label}: {reason}"));
+    if !matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
+        return Err(invalid(format!(
+            "must use hnsw or spfresh method, got {}",
+            ix.method.as_str()
+        )));
+    }
     let root_db_id = catalog_pin.root_of(ix.db_id).unwrap_or(ix.db_id);
     let branch_id = catalog_pin
         .databases
@@ -88,11 +99,44 @@ pub(super) fn for_each_vector_row(
         ))
     })?;
     let col_type = &tbl.columns[col_idx].col_type;
-    if !matches!(col_type, RdbColumnType::Vector(_)) {
+    let RdbColumnType::Vector(dim) = *col_type else {
         return Err(invalid(format!(
             "column \"{col_name}\" must be vector type, got {col_type:?}"
         )));
-    }
+    };
+    Ok(VectorBinding {
+        root_db_id,
+        branch_id,
+        tbl,
+        col_name,
+        col_idx,
+        expected: ExpectedVectorConfig::from_index_meta(ix, dim),
+    })
+}
+
+/// Scan non-null vector rows for a validated `binding` on `snap`/`slab` and invoke
+/// `visit(target_pk, vector)`. Rejects missing slots or non-vector, non-NULL values.
+/// Target PK bytes use the rowid suffix when the table has no primary key and canonical
+/// borrowed-value encoding (`ordered_vector_f32`) otherwise.
+pub(super) fn for_each_vector_row(
+    snap: &Snapshot,
+    ix: &IndexMeta,
+    binding: &VectorBinding<'_>,
+    slab: &dyn SlabPort,
+    errors: VectorRowErrors,
+    mut visit: impl FnMut(Vec<u8>, &mut Vec<f32>),
+) -> Result<(), MaintenanceError> {
+    let ix_label = index_label(errors, ix);
+    let invalid =
+        |reason: String| MaintenanceError::new(errors.invalid, format!("{ix_label}: {reason}"));
+    let VectorBinding {
+        root_db_id,
+        branch_id,
+        tbl,
+        col_name,
+        col_idx,
+        expected: _,
+    } = *binding;
     let col_types = tbl.column_types();
     let missing = prepare_missing_defaults(tbl);
     let prefix = table_row_prefix(root_db_id, ix.table_oid);

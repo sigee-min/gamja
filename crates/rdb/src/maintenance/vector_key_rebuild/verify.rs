@@ -22,7 +22,7 @@ use super::{
     open_store_readonly,
     rebuild::{CrashPoint, RebuildConfig},
     seal_report,
-    vector_rows::{VectorRowErrors, for_each_vector_row},
+    vector_rows::{VectorRowErrors, for_each_vector_row, resolve_vector_binding},
     write_exclusive_durable,
 };
 use crate::{
@@ -307,30 +307,37 @@ fn verify_vector_indexes(
                 "vector index ({db_id}, {index_oid}) missing from catalog"
             )));
         };
+        let binding = resolve_vector_binding(catalog_pin, ix, VectorRowErrors::VERIFY)?;
         let mut expected_pks = BTreeSet::new();
         for_each_vector_row(
             dst_snap,
-            catalog_pin,
             ix,
+            &binding,
             slab,
             VectorRowErrors::VERIFY,
             |pk, _| {
                 expected_pks.insert(pk);
             },
         )?;
-        verify_persisted_vector_index((db_id, index_oid), dest_store, slab, &expected_pks)
-            .map_err(|e| {
-                fail(format!(
-                    "verify rebuilt vector index \"{}\" ({db_id}, {index_oid}): {e}",
-                    ix.name
-                ))
-            })?
-            .ok_or_else(|| {
-                fail(format!(
-                    "rebuilt vector index \"{}\" ({db_id}, {index_oid}) missing manifest",
-                    ix.name
-                ))
-            })?;
+        verify_persisted_vector_index(
+            (db_id, index_oid),
+            dest_store,
+            slab,
+            binding.expected,
+            &expected_pks,
+        )
+        .map_err(|e| {
+            fail(format!(
+                "verify rebuilt vector index \"{}\" ({db_id}, {index_oid}): {e}",
+                ix.name
+            ))
+        })?
+        .ok_or_else(|| {
+            fail(format!(
+                "rebuilt vector index \"{}\" ({db_id}, {index_oid}) missing manifest",
+                ix.name
+            ))
+        })?;
         verified = verified.saturating_add(1);
     }
     Ok(verified)
