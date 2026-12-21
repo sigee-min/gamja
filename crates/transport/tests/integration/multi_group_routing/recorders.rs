@@ -286,8 +286,16 @@ impl RecordingRdb {
         })
     }
 
-    fn finish_tx<'a>(&'a self, op: &'static str, tx_id: RdbTxId) -> RdbFuture<'a, ()> {
+    fn finish_tx<'a>(
+        &'a self,
+        op: &'static str,
+        session: &'a RdbSessionContext,
+        tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
         Box::pin(async move {
+            if session.user == "fail_tx" {
+                return Err(RdbError::internal(format!("{op} forced fail")));
+            }
             if !self.active_txs.lock().remove(&tx_id) {
                 return Err(RdbError::internal(format!(
                     "{op} tx {} missed group {}",
@@ -363,11 +371,19 @@ impl RdbPort for RecordingRdb {
             Ok(RdbBeginTxResp { tx_id })
         })
     }
-    fn commit_tx<'a>(&'a self, _: &'a RdbSessionContext, tx_id: RdbTxId) -> RdbFuture<'a, ()> {
-        self.finish_tx("commit", tx_id)
+    fn commit_tx<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        self.finish_tx("commit", session, tx_id)
     }
-    fn rollback_tx<'a>(&'a self, _: &'a RdbSessionContext, tx_id: RdbTxId) -> RdbFuture<'a, ()> {
-        self.finish_tx("rollback", tx_id)
+    fn rollback_tx<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        self.finish_tx("rollback", session, tx_id)
     }
     fn copy_in<'a>(
         &'a self,

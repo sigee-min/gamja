@@ -2,13 +2,21 @@
 
 use super::{ClientConfig, Connection, Target, impl_peer_client, shard_key};
 use contracts::rdb::{
-    MAX_RDB_WIRE_FRAME_BYTES, RdbError, RdbFuture, RdbPort, RdbRequest, RdbResponse, RdbResult,
-    RdbTxId, decode_rdb_response, encode_rdb_request,
+    MAX_RDB_WIRE_FRAME_BYTES, RdbError, RdbFuture, RdbPort, RdbRequestRef, RdbResponse, RdbResult,
+    RdbTxId, decode_rdb_response, encode_rdb_request_ref,
 };
 use model::{Result, cache::ShardedCache};
 use std::{net::SocketAddr, sync::Arc};
 
 const TX_AFFINITY_CACHE_CAPACITY: usize = 4096;
+
+#[derive(Clone, Copy)]
+enum TxMode {
+    None,
+    Pin,
+    Follow(Option<RdbTxId>),
+    Clear(RdbTxId),
+}
 
 /// Keep-alive `:7000` `/v1/rdb/*` RPC client implementing [`RdbPort`].
 ///
@@ -38,52 +46,70 @@ impl RdbPeerClient {
         }
     }
 
-    fn route_request(&self, req: &RdbRequest) -> Result<(Option<SocketAddr>, Connection)> {
-        if let (Target::Pooled(pool), Some(tx_affinity)) = (&self.target, &self.tx_affinity)
-            && let Some(tx_id) = request_tx_id(req)
-            && let Some(addr) = tx_affinity.get(&tx_id)
-        {
-            return Ok((Some(addr), pool.peer_connection(addr)?));
-        }
-        self.target.for_key_with_addr(&rdb_shard_key(req))
-    }
-
     /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
     pub fn shares_connection(&self, other: &Self) -> bool {
         self.target.shares_connection(&other.target)
     }
 
-    async fn call_raw(&self, req: &RdbRequest) -> RdbResult<RdbResponse> {
-        let payload = encode_rdb_request(req).map_err(RdbError::from_model_error)?;
+    fn route(
+        &self,
+        cluster: &str,
+        database: &str,
+        tx: TxMode,
+    ) -> Result<(Option<SocketAddr>, Connection)> {
+        if let (Target::Pooled(p), Some(a), TxMode::Follow(Some(id)) | TxMode::Clear(id)) =
+            (&self.target, &self.tx_affinity, tx)
+            && let Some(addr) = a.get(&id)
+        {
+            return Ok((Some(addr), p.peer_connection(addr)?));
+        }
+        let c = if cluster.is_empty() {
+            "default"
+        } else {
+            cluster
+        };
+        let d = if database.is_empty() {
+            "postgres"
+        } else {
+            database
+        };
+        let key = shard_key(&[b"rdb", c.as_bytes(), d.as_bytes()]);
+        self.target.for_key_with_addr(&key)
+    }
+
+    async fn call_ref<T>(
+        &self,
+        path: &'static str,
+        (cluster, database): (&str, &str),
+        tx: TxMode,
+        req: RdbRequestRef<'_>,
+        unpack: fn(RdbResponse) -> RdbResult<T>,
+    ) -> RdbResult<T> {
+        let payload = encode_rdb_request_ref(req).map_err(RdbError::from_model_error)?;
         let (target_addr, connection) = self
-            .route_request(req)
+            .route(cluster, database, tx)
             .map_err(RdbError::from_model_error)?;
-        let resp = connection
-            .call_raw_binary_async(
-                req.rpc_path(),
-                payload,
-                MAX_RDB_WIRE_FRAME_BYTES,
-                decode_rdb_response,
-            )
+        let res = connection
+            .call_raw_binary_async(path, payload, MAX_RDB_WIRE_FRAME_BYTES, decode_rdb_response)
             .await
-            .map_err(RdbError::from_model_error)?;
-        if let Some(tx_affinity) = &self.tx_affinity {
-            match (req, &resp) {
-                (RdbRequest::BeginTx { .. }, RdbResponse::BeginTx(beg)) => {
+            .map_err(RdbError::from_model_error);
+        if let Some(aff) = &self.tx_affinity {
+            match (tx, &res) {
+                (TxMode::Pin, Ok(RdbResponse::BeginTx(beg))) => {
                     if let Some(addr) = target_addr {
-                        tx_affinity.insert(beg.tx_id, addr);
+                        aff.insert(beg.tx_id, addr);
                     }
                 }
-                (RdbRequest::CommitTx { tx_id, .. } | RdbRequest::RollbackTx { tx_id, .. }, _) => {
-                    tx_affinity.remove(tx_id);
+                (TxMode::Clear(id), _) => {
+                    aff.remove(&id);
                 }
                 _ => {}
             }
         }
-        if let RdbResponse::RdbErr(err) = resp {
-            return Err(err);
+        match res? {
+            RdbResponse::RdbErr(err) => Err(err),
+            resp => unpack(resp),
         }
-        Ok(resp)
     }
 }
 
@@ -93,63 +119,33 @@ macro_rules! rdb_client_glue {
         $resp_var:ident($resp_ty:ty)
         { $( $(#[$fmeta:meta])* $field:ident : $fty:ty = $mode:ident($aty:ty), )+ };
     )+) => {
-        fn request_tx_id(req: &RdbRequest) -> Option<RdbTxId> {
-            $( if let Some(tx) = rdb_client_glue!(@tx_of req, $var, $tx) { return Some(tx); } )+
-            None
-        }
-
-        fn rdb_shard_key(req: &RdbRequest) -> Vec<u8> {
-            let (cluster, database) = match req {
-                $( RdbRequest::$var { .. } => rdb_client_glue!(@shard_of req, $var, $shard), )+
-            };
-            let cluster = if cluster.is_empty() { "default" } else { cluster };
-            let database = if database.is_empty() { "postgres" } else { database };
-            shard_key(&[b"rdb", cluster.as_bytes(), database.as_bytes()])
-        }
-
         impl RdbPort for RdbPeerClient {
             $(
-                fn $method<'a>(
-                    &'a self,
-                    $( $field: $aty, )+
-                ) -> RdbFuture<'a, $resp_ty> {
-                    Box::pin(async move {
-                        let req = RdbRequest::$var {
-                            $( $field: rdb_client_glue!(@to_owned $mode, $field), )+
-                        };
-                        rdb_client_glue!(@unpack $resp_var, self.call_raw(&req).await?)
-                    })
+                fn $method<'a>(&'a self, $( $field: $aty, )+) -> RdbFuture<'a, $resp_ty> {
+                    let (shard, tx) = rdb_client_glue!(@route $var, $shard, $tx, $($field),+);
+                    Box::pin(self.call_ref($path, shard, tx, RdbRequestRef::$var { $($field,)+ }, |r| rdb_client_glue!(@unpack $resp_var, r)))
                 }
             )+
         }
     };
-    (@tx_of $req:expr, $var:ident, opt_tx) => {
-        if let RdbRequest::$var { session, .. } = $req { session.tx_id } else { None }
+    (@route BeginTx, session, no_tx, $s:ident $(, $_:ident)*) => {
+        (($s.cluster.as_str(), $s.database.as_str()), TxMode::Pin)
     };
-    (@tx_of $req:expr, $var:ident, tx_id) => {
-        if let RdbRequest::$var { tx_id, .. } = $req { Some(*tx_id) } else { None }
+    (@route $var:ident, session, opt_tx, $s:ident $(, $_:ident)*) => {
+        (($s.cluster.as_str(), $s.database.as_str()), TxMode::Follow($s.tx_id))
     };
-    (@tx_of $req:expr, $var:ident, no_tx) => {{ let _ = $req; None::<RdbTxId> }};
-    (@shard_of $req:expr, $var:ident, session) => {
-        if let RdbRequest::$var { session, .. } = $req { (session.cluster.as_str(), session.database.as_str()) } else { unreachable!() }
+    (@route $var:ident, session, tx_id, $s:ident, $tx:ident) => {
+        (($s.cluster.as_str(), $s.database.as_str()), TxMode::Clear($tx))
     };
-    (@shard_of $req:expr, $var:ident, cluster) => {
-        if let RdbRequest::$var { cluster, .. } = $req { (cluster.as_str(), "postgres") } else { unreachable!() }
+    (@route $var:ident, cluster, no_tx, $c:ident $(, $_:ident)*) => {
+        (($c, "postgres"), TxMode::None)
     };
-    (@to_owned clone, $f:ident) => { $f.clone() };
-    (@to_owned owned, $f:ident) => { $f.to_owned() };
-    (@to_owned slice, $f:ident) => { $f.to_vec() };
-    (@to_owned bytes, $f:ident) => { $f.to_vec() };
-    (@to_owned val, $f:ident) => { $f };
-    (@unpack Ack, $res:expr) => {
-        match $res {
-            RdbResponse::Ack => Ok(()),
-            _ => Err(RdbError::internal("unexpected RDB RPC response variant")),
-        }
+    (@unpack Ack, $r:expr) => {
+        matches!($r, RdbResponse::Ack).then_some(()).ok_or_else(|| RdbError::internal("unexpected RDB RPC response variant"))
     };
-    (@unpack $rv:ident, $res:expr) => {
-        match $res {
-            RdbResponse::$rv(r) => Ok(r),
+    (@unpack $rv:ident, $r:expr) => {
+        match $r {
+            RdbResponse::$rv(v) => Ok(v),
             _ => Err(RdbError::internal("unexpected RDB RPC response variant")),
         }
     };

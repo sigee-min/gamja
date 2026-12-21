@@ -12,7 +12,13 @@ use contracts::{
     files::{FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort, WriteSlice},
     projection::DeleteProjectionReq,
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
-    rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
+    rdb::{
+        MAX_RDB_WIRE_FRAME_BYTES, RdbBatchExecuteResp, RdbBeginTxResp, RdbColumnMeta,
+        RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbDescribeResp, RdbError, RdbIsolationLevel,
+        RdbPort, RdbQueryResult, RdbRequest as RQ, RdbRequestRef as RR, RdbResponse as RP,
+        RdbResultCap, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+        decode_rdb_request, decode_rdb_response, encode_rdb_request_ref, encode_rdb_response,
+    },
     replication::{ReplicaGroupId, ReplicaId},
     sqs::{
         ChangeMessageVisibilityReq, CreateQueueReq, ExecutionCondition, GetQueueAttributesReq,
@@ -361,6 +367,65 @@ pub(super) fn verify_rdb(
             2,
             "RDB databases must distribute across both leaders"
         );
+        let (empty, s) = (RdbSessionContext { cluster: "".into(), database: "".into(), ..Default::default() }, RdbSessionContext::default());
+        async fn qtag(rdb: &transport::RdbPeerClient, ctx: &RdbSessionContext) -> String {
+            match &rdb.execute_statement(ctx, "SELECT 1", &[]).await.unwrap().rows[0].values[0] { RdbValue::Text(t) => t.clone(), _ => panic!("expected text") }
+        }
+        assert_eq!(qtag(&rdb, &empty).await, qtag(&rdb, &s).await);
+        let _ = (rdb.describe_statement(&s, "SELECT $1", &[23]).await.unwrap(), rdb.batch_execute(&s, "SELECT $1", &[vec![RdbValue::Null]]).await.unwrap(), rdb.copy_in(&s, "COPY t FROM STDIN", &[0, 255]).await.unwrap(), rdb.copy_out(&s, "COPY t TO STDOUT").await.unwrap());
+        assert_eq!(rdb.get_role_auth_info("prod", "alice").await.unwrap().role_name, "alice");
+        for (rev, commit) in [(4, true), (6, false)] {
+            let mut ts = RdbSessionContext { cluster: "prod".into(), database: "aff_test".into(), ..Default::default() };
+            let tx = rdb.begin_tx(&ts, RdbIsolationLevel::Serializable, false).await.unwrap().tx_id;
+            ts.tx_id = Some(tx);
+            let owner = qtag(&rdb, &ts).await;
+            let o1 = groups.iter().find(|g| (g.group_id.0[0] == 1) != (owner == "group-a")).unwrap().clone();
+            pool.replace_topology(rev, vec![ep_a.clone(), ep_b.clone()], &[o1.clone(), ReplicaGroupRecord { group_id: ReplicaGroupId([9; 16]), ..o1 }]).unwrap();
+            assert_eq!(qtag(&rdb, &ts).await, owner);
+            let fail = RdbSessionContext { user: "fail_tx".into(), ..ts.clone() };
+            assert!((if commit { rdb.commit_tx(&fail, tx).await } else { rdb.rollback_tx(&fail, tx).await }).is_err());
+            assert!(rdb.execute_statement(&ts, "SELECT 1", &[]).await.is_err());
+            pool.replace_topology(rev + 1, vec![ep_a.clone(), ep_b.clone()], groups).unwrap();
+            rdb.commit_tx(&ts, tx).await.unwrap();
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let c = rdb.clone();
+            set.spawn(async move {
+                let mut cs = RdbSessionContext { cluster: "prod".into(), database: format!("c_{i}"), ..Default::default() };
+                let tx = c.begin_tx(&cs, RdbIsolationLevel::ReadCommitted, false).await.unwrap().tx_id;
+                cs.tx_id = Some(tx);
+                c.execute_statement(&cs, "SELECT 1", &[]).await.unwrap();
+                c.commit_tx(&cs, tx).await.unwrap();
+            });
+        }
+        while let Some(res) = set.join_next().await { res.unwrap(); }
+        let (sql, oids, copy, tx) = ("SELECT 'a\"b\\c\n\u{1F600}'", vec![25u32], (0..=255u8).collect::<Vec<_>>(), RdbTxId(7));
+        let (vals, sets, cap) = (vec![RdbValue::Null, RdbValue::Array(vec![RdbValue::Null, RdbValue::Bytea(copy.clone())])], vec![vec![RdbValue::Null]], Some(RdbResultCap { max_rows: Some(10), max_bytes: Some(4096) }));
+        let frame = |k: u8, p: &[u8]| { let mut b = [b"GJRDB1\0\x01".as_slice(), &[k], &(p.len() as u32).to_be_bytes(), p].concat(); b.extend_from_slice(blake3::hash(&b).as_bytes()); b };
+        macro_rules! parity { ($($v:ident { $($f:ident : $br:expr => $ow:expr),+ };)+) => {{ $( let g = encode_rdb_request_ref(RR::$v { $($f: $br),+ }).unwrap(); let o = RQ::$v { $($f: $ow),+ }; assert_eq!(g, frame(1, &serde_json::to_vec(&o).unwrap())); assert_eq!(decode_rdb_request(&g).unwrap(), o); )+ }}; }
+        parity! {
+            DescribeStatement { session: &s => s.clone(), sql: sql => sql.into(), param_oids: &oids => oids.clone() };
+            ExecuteStatement { session: &s => s.clone(), sql: sql => sql.into(), params: &vals => vals.clone(), param_oids: &oids => oids.clone(), result_cap: cap => cap };
+            BatchExecute { session: &s => s.clone(), sql: sql => sql.into(), param_sets: &sets => sets.clone() };
+            BeginTx { session: &s => s.clone(), isolation: RdbIsolationLevel::RepeatableRead => RdbIsolationLevel::RepeatableRead, read_only: true => true };
+            CommitTx { session: &s => s.clone(), tx_id: tx => tx };
+            RollbackTx { session: &s => s.clone(), tx_id: tx => tx };
+            CopyIn { session: &s => s.clone(), sql: sql => sql.into(), payload: &copy => copy.clone() };
+            CopyIn { session: &s => s.clone(), sql: sql => sql.into(), payload: &[] => vec![] };
+            CopyOut { session: &s => s.clone(), sql: sql => sql.into() };
+            GetRoleAuthInfo { cluster: "c" => "c".into(), role_name: "r" => "r".into() };
+        }
+        let q = RdbQueryResult { columns: vec![RdbColumnMeta::simple("c", RdbColumnType::Text, true)], rows: vec![RdbRow { values: vals }], command_tag: RdbCommandTag::Select(1), rows_affected: 1, tx_id: None, truncated: false };
+        for r in [RP::Ack, RP::Describe(RdbDescribeResp { param_oids: oids, columns: q.columns.clone() }), RP::Query(q.clone()), RP::Batch(RdbBatchExecuteResp { results: vec![q] }), RP::BeginTx(RdbBeginTxResp { tx_id: tx }), RP::CopyOut(RdbCopyOutResp { payload: copy, rows_exported: 1 }), RP::RoleAuthInfo(RdbRoleAuthInfo { role_name: "r".into(), can_login: true, is_superuser: false, has_rds_iam: false, scram_verifier: None }), RP::RdbErr(RdbError::internal("e"))] {
+            let g = encode_rdb_response(&r).unwrap(); assert_eq!(g, frame(2, &serde_json::to_vec(&r).unwrap())); assert_eq!(decode_rdb_response(&g).unwrap(), r);
+        }
+        let exact = MAX_RDB_WIRE_FRAME_BYTES - encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: "" }).unwrap().len();
+        assert_eq!(encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: &"a".repeat(exact) }).unwrap().len(), MAX_RDB_WIRE_FRAME_BYTES);
+        assert!(encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: &"a".repeat(exact + 1) }).is_err());
+        let (mut trail, mut flip) = (frame(1, br#"{"GetRoleAuthInfo":{"cluster":"","role_name":""}}"#), frame(1, br#"{"GetRoleAuthInfo":{"cluster":"","role_name":""}}"#));
+        flip[10] ^= 1; trail.push(0);
+        for bad in [frame(2, b"{}"), flip, trail, b"XXXXXX".to_vec(), vec![0; MAX_RDB_WIRE_FRAME_BYTES + 1]] { assert!(decode_rdb_request(&bad).is_err()); }
     });
     Ok(())
 }

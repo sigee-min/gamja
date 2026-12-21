@@ -17,9 +17,9 @@ pub mod vector_text;
 pub use crate::sql_value::parse_uuid;
 pub use codec::{
     MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, apply_rdb_result_cap, decode_rdb_request,
-    decode_rdb_response, encode_rdb_request, encode_rdb_response, rdb_query_result_envelope_bytes,
-    rdb_query_result_frame_bytes, rdb_query_result_prefix_frame_bytes, rdb_row_encoded_bytes,
-    rdb_row_values_iter_encoded_bytes,
+    decode_rdb_response, encode_rdb_request_ref, encode_rdb_response,
+    rdb_query_result_envelope_bytes, rdb_query_result_frame_bytes,
+    rdb_query_result_prefix_frame_bytes, rdb_row_encoded_bytes, rdb_row_values_iter_encoded_bytes,
 };
 pub use data_api::{
     AMZN_ERROR_TYPE, AwsArrayValue, AwsField, BatchExecuteStatementRequest,
@@ -43,8 +43,9 @@ pub use scram::{
 pub use types::{
     MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, RdbBatchExecuteResp, RdbBeginTxResp,
     RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbDescribeResp,
-    RdbIsolationLevel, RdbOutboxMessage, RdbQueryResult, RdbRequest, RdbResponse, RdbResultCap,
-    RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue, parse_timestamp_text,
+    RdbIsolationLevel, RdbOutboxMessage, RdbQueryResult, RdbRequest, RdbRequestRef, RdbResponse,
+    RdbResultCap, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+    parse_timestamp_text,
 };
 pub use vector_text::parse_vector_text;
 
