@@ -2,23 +2,26 @@
 
 use super::{
     ControllerClient, MAX_CTRL_REPLY_BYTES,
-    delivery::{Replay, SeedEvent, deliver},
+    delivery::{SeedEvent, deliver},
 };
 use crate::control::RouteTarget;
 use crate::{
     bootstrap::parse_https_origin,
     rpc::{http_ctrl::HttpCtrlClient, http_json::decode_domain_error},
 };
+use bytes::Bytes;
 use contracts::{
     controller::{
-        ConsensusHeartbeat, ConsensusHeartbeatReply, LeaderRedirect, ReadIndexReply,
-        ReadIndexRequest, VoteReply, VoteRequest,
+        ConsensusHeartbeat, ConsensusHeartbeatReply, ReadIndexReply, ReadIndexRequest, VoteReply,
+        VoteRequest,
     },
     replication::{ReplicateReply, ReplicatedBatch},
 };
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
+
+const JSON_CONTENT_TYPE: &str = "application/json";
 
 /// Flyweight keep-alive mTLS client for direct peer-to-peer `gamja-controller` consensus RPCs.
 ///
@@ -85,10 +88,15 @@ impl ConsensusPeerClient {
         timeout: Duration,
     ) -> Result<Resp> {
         let origin = normalize_origin(peer_origin)?;
-        let payload = serde_json::to_vec(req).map_err(Error::backend)?;
-        let resp =
-            self.http
-                .post_json(&origin, route.path, payload, MAX_CTRL_REPLY_BYTES, timeout)?;
+        let payload = Bytes::from(serde_json::to_vec(req).map_err(Error::backend)?);
+        let resp = self.http.post(
+            &origin,
+            route.path,
+            JSON_CONTENT_TYPE,
+            payload,
+            MAX_CTRL_REPLY_BYTES,
+            timeout,
+        )?;
         if resp.status != 200 {
             return Err(decode_domain_error(resp.status, &resp.body));
         }
@@ -105,7 +113,8 @@ impl ControllerClient {
         req: &Req,
         timeout_override: Option<Duration>,
     ) -> Result<Resp> {
-        self.request_json(route.path, req, timeout_override, route.replay)
+        let payload = Bytes::from(serde_json::to_vec(req).map_err(Error::backend)?);
+        self.deliver_json(route, payload, timeout_override)
     }
 
     /// Empty-body JSON controller request (`{}`) using the route's canonical path and replay semantics.
@@ -113,7 +122,7 @@ impl ControllerClient {
         &self,
         route: RouteTarget,
     ) -> Result<Resp> {
-        self.call_json(route, &serde_json::json!({}), None)
+        self.deliver_json(route, Bytes::from_static(b"{}"), None)
     }
 
     /// Mutating controller request carrying an explicit client idempotency `request_id`.
@@ -133,68 +142,66 @@ impl ControllerClient {
             contracts::controller::REQUEST_ID_JSON_FIELD.to_owned(),
             serde_json::Value::String(request_id.to_owned()),
         );
-        let payload = serde_json::to_vec(&val).map_err(Error::backend)?;
-        self.request_payload(route.path, payload, timeout_override, route.replay)
+        let payload = Bytes::from(serde_json::to_vec(&val).map_err(Error::backend)?);
+        self.deliver_json(route, payload, timeout_override)
     }
 
-    fn request_json<Req: Serialize, Resp: DeserializeOwned>(
+    fn deliver_json<Resp: DeserializeOwned>(
         &self,
-        path: &str,
-        req: &Req,
+        route: RouteTarget,
+        payload: Bytes,
         timeout_override: Option<Duration>,
-        replay: Replay,
     ) -> Result<Resp> {
-        let payload = serde_json::to_vec(req).map_err(Error::backend)?;
-        self.request_payload(path, payload, timeout_override, replay)
-    }
-
-    pub(super) fn ordered_seeds_and_http(&self) -> (HttpCtrlClient, Vec<String>, Duration) {
-        let guard = self.inner.read();
-        let mut order = Vec::with_capacity(guard.seeds.len() + 1);
-        if let Some(leader) = &guard.preferred_leader {
-            order.push(leader.clone());
-        }
-        for seed in &guard.seeds {
-            if !order.contains(seed) {
-                order.push(seed.clone());
-            }
-        }
-        (guard.http.clone(), order, guard.timeout)
-    }
-
-    fn request_payload<Resp: DeserializeOwned>(
-        &self,
-        path: &str,
-        payload: Vec<u8>,
-        timeout_override: Option<Duration>,
-        replay: Replay,
-    ) -> Result<Resp> {
-        let (http, order, base_timeout) = self.ordered_seeds_and_http();
-        let timeout = timeout_override.unwrap_or(base_timeout);
-        let body = deliver(
-            order,
-            replay,
-            |origin| http.post_json(origin, path, payload.clone(), MAX_CTRL_REPLY_BYTES, timeout),
-            |event| match event {
-                SeedEvent::Answered(origin) | SeedEvent::Redirected(origin) => {
-                    self.set_preferred(origin.to_owned())
-                }
-                SeedEvent::Failed(origin) => self.clear_preferred_if(origin),
-            },
-        )?;
+        let body = self.deliver_route(route, JSON_CONTENT_TYPE, None, payload, timeout_override)?;
         serde_json::from_slice(&body)
             .map_err(|_| Error::Corruption("invalid controller JSON reply".into()))
     }
 
-    pub(super) fn set_preferred(&self, origin: String) {
-        self.inner.write().preferred_leader = Some(origin);
-    }
-
-    pub(super) fn clear_preferred_if(&self, origin: &str) {
-        let mut guard = self.inner.write();
-        if guard.preferred_leader.as_deref() == Some(origin) {
-            guard.preferred_leader = None;
-        }
+    pub(super) fn deliver_route(
+        &self,
+        route: RouteTarget,
+        content_type: &'static str,
+        expected_content_type: Option<&'static str>,
+        payload: Bytes,
+        timeout_override: Option<Duration>,
+    ) -> Result<Vec<u8>> {
+        let (http, order, base_timeout) = {
+            let g = self.inner.read();
+            let pref = g.preferred_leader.as_ref();
+            let order = pref
+                .into_iter()
+                .chain(g.seeds.iter().filter(|s| Some(*s) != pref))
+                .cloned()
+                .collect();
+            (g.http.clone(), order, g.timeout)
+        };
+        let timeout = timeout_override.unwrap_or(base_timeout);
+        deliver(
+            order,
+            route.replay,
+            expected_content_type,
+            |origin| {
+                http.post(
+                    origin,
+                    route.path,
+                    content_type,
+                    payload.clone(),
+                    MAX_CTRL_REPLY_BYTES,
+                    timeout,
+                )
+            },
+            |event| match event {
+                SeedEvent::Answered(origin) | SeedEvent::Redirected(origin) => {
+                    self.inner.write().preferred_leader = Some(origin.to_owned());
+                }
+                SeedEvent::Failed(origin) => {
+                    let mut guard = self.inner.write();
+                    if guard.preferred_leader.as_deref() == Some(origin) {
+                        guard.preferred_leader = None;
+                    }
+                }
+            },
+        )
     }
 }
 
@@ -223,7 +230,7 @@ pub(super) fn normalize_seeds(seeds: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn normalize_origin(raw: &str) -> Result<String> {
+pub(super) fn normalize_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let with_scheme = if trimmed.starts_with("https://") {
         trimmed.to_owned()
@@ -236,17 +243,4 @@ fn normalize_origin(raw: &str) -> Result<String> {
     };
     parse_https_origin(&with_scheme)?;
     Ok(with_scheme)
-}
-
-pub(super) fn extract_redirect_target(
-    header_leader: Option<String>,
-    body: &[u8],
-) -> Option<String> {
-    if let Ok(redirect) = serde_json::from_slice::<LeaderRedirect>(body)
-        && let Some(addr) = redirect.leader_addr
-        && let Ok(norm) = normalize_origin(&addr)
-    {
-        return Some(norm);
-    }
-    header_leader.and_then(|h| normalize_origin(&h).ok())
 }

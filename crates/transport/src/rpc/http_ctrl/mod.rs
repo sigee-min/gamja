@@ -20,16 +20,6 @@ pub(crate) struct HttpCtrlResponse {
     pub body: Vec<u8>,
 }
 
-struct CtrlRequest<'a> {
-    method: Method,
-    origin: &'a str,
-    path: &'a str,
-    content_type: &'static str,
-    body: Vec<u8>,
-    max_reply_bytes: usize,
-    timeout: Duration,
-}
-
 /// Thread-safe `:7443` HTTPS mTLS client backed by [`HttpClient`].
 #[derive(Clone)]
 pub(crate) struct HttpCtrlClient {
@@ -44,80 +34,33 @@ impl HttpCtrlClient {
             pool_max_idle_per_host: CTRL_MAX_IDLE_PER_ORIGIN,
             ..HttpClientConfig::default()
         };
-        let http = match HttpClient::new(cfg) {
-            Ok(client) => client,
-            Err(_) => unreachable!("Custom TLS mode construction is infallible"),
+        let Ok(http) = HttpClient::new(cfg) else {
+            unreachable!("Custom TLS mode construction is infallible");
         };
         Self { http }
     }
 
-    pub(crate) fn post_json(
+    pub(crate) fn post(
         &self,
         origin: &str,
         path: &str,
-        body: Vec<u8>,
+        content_type: &'static str,
+        body: Bytes,
         max_reply_bytes: usize,
         timeout: Duration,
     ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
-        self.send_request(CtrlRequest {
-            method: Method::POST,
-            origin,
-            path,
-            content_type: "application/json",
-            body,
-            max_reply_bytes,
-            timeout,
-        })
-    }
-
-    pub(crate) fn post_binary(
-        &self,
-        origin: &str,
-        path: &str,
-        body: Vec<u8>,
-        max_reply_bytes: usize,
-        timeout: Duration,
-    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
-        self.send_request(CtrlRequest {
-            method: Method::POST,
-            origin,
-            path,
-            content_type: if path == "/v1/ctrl/watch-delta" {
-                contracts::controller::WATCH_BINARY_CONTENT_TYPE
-            } else {
-                contracts::controller::CTRL_BINARY_CONTENT_TYPE
-            },
-            body,
-            max_reply_bytes,
-            timeout,
-        })
-    }
-
-    fn send_request(
-        &self,
-        params: CtrlRequest<'_>,
-    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
-        let CtrlRequest {
-            method,
-            origin,
-            path,
-            content_type,
-            body,
-            max_reply_bytes,
-            timeout,
-        } = params;
         parse_https_origin(origin)
             .map_err(|_| HttpClientError::InvalidUrl("invalid controller HTTPS origin"))?;
         let url = format!("{}{}", origin.trim_end_matches('/'), path);
-        let req = HttpRequest::new(method, url)
+        let req = HttpRequest::new(Method::POST, url)
             .header_value(CONTENT_TYPE, http::HeaderValue::from_static(content_type))
-            .body(Bytes::from(body))
+            .body(body)
             .timeout(timeout)
             .max_response_bytes(max_reply_bytes);
 
         let resp = self.http.send_blocking(req)?;
 
-        let resp_content_type = resp
+        let content_type = resp
             .headers
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -133,7 +76,7 @@ impl HttpCtrlClient {
 
         Ok(HttpCtrlResponse {
             status: resp.status.as_u16(),
-            content_type: resp_content_type,
+            content_type,
             leader_hint,
             body: resp.body.to_vec(),
         })

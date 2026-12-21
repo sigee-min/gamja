@@ -109,6 +109,18 @@ fn auto_failover_promotes_highest_log_survivor_and_env_overrides_validate() -> R
         (cfg.failover_grace_ms, cfg.failover_check_interval_ms) = (500, 150);
     })?;
     let grp = group_id(5);
+    let t = pki::JoinToken::parse(
+        &c.admin
+            .issue_join_token(&de(r#"{"role":"agent","ttl_secs":60,"max_uses":1}"#))?
+            .token,
+    )?;
+    let mut bad = t.clone();
+    bad.ca_sha256_pin = [9; 32];
+    let (d, ip) = (vec!["localhost".into()], vec!["127.0.0.1".into()]);
+    assert!(
+        ControllerClient::enroll_with_token(&c.seeds, &bad, "p", d.clone(), ip.clone()).is_err()
+    );
+    ControllerClient::enroll_with_token(&c.seeds, &t, "p", d, ip)?;
     let (mut ag, initial) = start_group_agents(
         &c.admin,
         &c.seeds,
@@ -410,4 +422,87 @@ fn pending_fence_excluded_from_epoch_quorum_and_leader_availability() -> Result<
         assert!(!closed || (b..b + 3).all(|k| !prim(k)), "g={g}");
     }
     c.shutdown()
+}
+
+#[test]
+fn controller_rpc_delivery_contracts() -> Result<()> {
+    use contracts::controller::{WATCH_BINARY_CONTENT_TYPE as WCT, binary_codec as bc};
+    use model::ErrorKind::{Corruption as Co, OutcomeUnknown as Ou, ResourceExhausted as Re};
+    use std::{collections::VecDeque as Vq, net::Ipv4Addr, sync::Arc};
+    use transport::{ControllerHttpResponse as R, MultiplexServices as Ms, ServerConfig as Sc};
+
+    let tp = pki::test_support::TestPki::generate("rpc")?;
+    let (cc, ck) = tp.issue_bytes(PeerRole::CliAdmin, "a")?;
+    let st = Arc::new(parking_lot::Mutex::new((vec![], [Vq::new(), Vq::new()])));
+    let mut srvs = Vec::new();
+    let o = [0u8, 1].map(|id| {
+        let (sc, sk) = tp.issue_bytes(PeerRole::Controller, "m").unwrap();
+        let (port, st) = (super::common::free_port(), st.clone());
+        let h: Arc<transport::ControllerHandler> = Arc::new(move |req| {
+            let mut g = st.lock();
+            g.0.push((id, req.content_type, req.body));
+            let (ms, r): (u64, R) = g.1[id as usize].pop_front().expect("q");
+            Box::pin(async move { (tokio::time::sleep(Duration::from_millis(ms)).await, r).1 })
+        });
+        let m = Ms::default().with_controller_api(h);
+        let cfg = Sc::mtls((Ipv4Addr::LOCALHOST, port).into());
+        srvs.push(transport::start_controller_tls(cfg, m, &sc, &sk, tp.ca_bytes()).unwrap());
+        format!("https://127.0.0.1:{port}")
+    });
+    let ok_b = bc::encode_watch_topology_delta_reply(&de(
+        r#"{"revision":1,"epoch":1,"leader_id":"00000000000000000000000000000001","leader_addr":"https://127.0.0.1:1"}"#,
+    ))?;
+    let dead = format!("https://127.0.0.1:{}", super::common::free_port());
+    let s = [o.to_vec(), vec![dead, o[1].clone()]];
+    let clis = s.map(|v| ControllerClient::connect_mtls(v, tp.ca_bytes(), &cc, &ck).unwrap());
+    clis[0].with_timeout(Duration::from_millis(80))?;
+    // (op: 0=json 1=bin 2=mut, cli, spec "<id><reply>[t]", err_kind, want_ids)
+    let cyc = "0r,1r,0r,1r,0r";
+    let cases = [
+        (0, 0, "0r,1j", None, &[0, 1][..]),
+        (0, 0, "1j", None, &[1]),
+        (1, 0, "1r,0b", None, &[1, 0]),
+        (1, 0, "0w", Some(Co), &[0]),
+        (1, 0, "0n", Some(Co), &[0]),
+        (0, 0, "0m", Some(Co), &[0]),
+        (0, 0, cyc, Some(Re), &[0, 1, 0, 1, 0]),
+        (2, 0, "1et", Some(Ou), &[1]),
+        (0, 0, "0jt,1j", None, &[0, 1]),
+        (2, 1, "1e", None, &[1]),
+    ];
+    for (op, ci, spec, ek, want) in cases {
+        let mut g = st.lock();
+        g.0.clear();
+        g.1.iter_mut().for_each(Vq::clear);
+        for s in spec.split(',').map(str::as_bytes) {
+            let (i, ms) = ((s[0] - b'0') as usize, if s.len() > 2 { 220 } else { 0 });
+            let redir = format!(r#"{{"leader_addr":"{}","term":1,"message":"x"}}"#, o[1 - i]);
+            let r = match s[1] {
+                b'r' => R::json(421, redir.into()),
+                b'j' => R::json(200, br#"{"epoch":1,"revision":2,"cluster_size":3}"#.into()),
+                b'b' => R::binary(200, ok_b.clone()),
+                b'w' => R::json(200, ok_b.clone()),
+                b'n' => R::binary(200, b"\xff".into()),
+                b'm' => R::json(200, b"{x".into()),
+                _ => R::json(200, b"{}".into()),
+            };
+            g.1[i].push_back((ms, r));
+        }
+        drop(g);
+        let got = match op {
+            0 => clis[ci].tree_position(Some("n1")).err(),
+            1 => clis[ci].watch_topology_delta(&watch_req(0)).err(),
+            _ => clis[ci].revoke_join_token([2; 16]).err(),
+        };
+        let log = std::mem::take(&mut st.lock().0);
+        let same = log.windows(2).all(|w| w[0].2 == w[1].2);
+        let ct = op != 1 || log.iter().all(|x| x.1 == WCT);
+        assert!(
+            got.as_ref().map(|e| e.kind()) == ek && same && ct,
+            "{spec}: {got:?} {same} {ct}"
+        );
+        assert!(log.iter().map(|x| x.0).eq(want.iter().copied()), "{spec}");
+    }
+    drop(srvs);
+    Ok(())
 }

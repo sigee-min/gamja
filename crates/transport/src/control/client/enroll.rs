@@ -5,7 +5,8 @@ use super::{
     delivery::deliver,
     rpc::{build_mtls_http_client, normalize_seeds},
 };
-use crate::bootstrap::pinned_https_post_json;
+use crate::{bootstrap::pinned_https_post_json, control::RouteTarget};
+use bytes::Bytes;
 use contracts::controller::{
     EnrollK8sRequest, EnrollReply, EnrollRequest, RenewReply, RenewRequest,
 };
@@ -15,7 +16,39 @@ use pki::{
     GeneratedKeypair, JoinToken, cert_pem_sha256_pin, enroll_k8s_pop_message, enroll_pop_message,
     generate_keypair_and_pop, peer_principal, renew_pop_message,
 };
+use serde::Serialize;
 use std::{path::Path, sync::Arc, time::Duration};
+
+fn cert_spiffe_uri(cert_pem: &[u8]) -> Option<String> {
+    peer_principal(cert_pem)
+        .ok()
+        .and_then(|p| p.role.spiffe_uri(&p.node_id).ok())
+}
+
+fn post_enroll<Req: Serialize>(
+    seeds: Vec<String>,
+    route: RouteTarget,
+    ca_sha256_pin: [u8; 32],
+    req: &Req,
+) -> Result<EnrollReply> {
+    let body = Bytes::from(serde_json::to_vec(req).map_err(Error::backend)?);
+    let reply = deliver(
+        seeds,
+        route.replay,
+        None,
+        |origin| {
+            pinned_https_post_json(
+                origin,
+                route.path,
+                ca_sha256_pin,
+                &body,
+                DEFAULT_CTRL_TIMEOUT,
+            )
+        },
+        |_| {},
+    )?;
+    serde_json::from_slice(&reply).map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))
+}
 
 impl ControllerClient {
     /// First-boot enrollment over pinned-CA TLS (`POST /v1/ctrl/enroll`).
@@ -44,27 +77,9 @@ impl ControllerClient {
             pop_signature: keypair.pop_signature.clone(),
         };
         req.validate()?;
-        let body = serde_json::to_vec(&req).map_err(Error::backend)?;
-
         // Enrollment consumes a join-token use, so it is never replayed after
         // an attempt that may have reached the controller.
-        let route = ctrl_route!(Enroll);
-        let reply = deliver(
-            seeds,
-            route.replay,
-            |origin| {
-                pinned_https_post_json(
-                    origin,
-                    route.path,
-                    token.ca_sha256_pin,
-                    &body,
-                    DEFAULT_CTRL_TIMEOUT,
-                )
-            },
-            |_| {},
-        )?;
-        let reply: EnrollReply = serde_json::from_slice(&reply)
-            .map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))?;
+        let reply = post_enroll(seeds, ctrl_route!(Enroll), token.ca_sha256_pin, &req)?;
         Ok((reply, keypair))
     }
 
@@ -104,25 +119,7 @@ impl ControllerClient {
             pop_signature: keypair.pop_signature.clone(),
         };
         req.validate()?;
-        let body = serde_json::to_vec(&req).map_err(Error::backend)?;
-
-        let route = ctrl_route!(EnrollK8s);
-        let reply = deliver(
-            seeds,
-            route.replay,
-            |origin| {
-                pinned_https_post_json(
-                    origin,
-                    route.path,
-                    ca_sha256_pin,
-                    &body,
-                    DEFAULT_CTRL_TIMEOUT,
-                )
-            },
-            |_| {},
-        )?;
-        let reply: EnrollReply = serde_json::from_slice(&reply)
-            .map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))?;
+        let reply = post_enroll(seeds, ctrl_route!(EnrollK8s), ca_sha256_pin, &req)?;
         let returned_pin = cert_pem_sha256_pin(reply.ca_cert_pem.as_bytes())?;
         if !ct_eq_32(&returned_pin, &ca_sha256_pin) {
             return Err(Error::Unauthorized);
@@ -140,9 +137,7 @@ impl ControllerClient {
         let seeds = normalize_seeds(&seeds)?;
         let timeout = DEFAULT_CTRL_TIMEOUT;
         let http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
-        let spiffe_uri = peer_principal(cert_pem)
-            .ok()
-            .and_then(|p| p.role.spiffe_uri(&p.node_id).ok());
+        let spiffe_uri = cert_spiffe_uri(cert_pem);
         Ok(Self {
             inner: Arc::new(RwLock::new(ControllerClientInner {
                 seeds,
@@ -184,9 +179,7 @@ impl ControllerClient {
     /// Atomically replace mTLS client credentials after live certificate renewal.
     pub fn reload_tls(&self, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
         let next_http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
-        let spiffe_uri = peer_principal(cert_pem)
-            .ok()
-            .and_then(|p| p.role.spiffe_uri(&p.node_id).ok());
+        let spiffe_uri = cert_spiffe_uri(cert_pem);
         let mut guard = self.inner.write();
         guard.http = next_http;
         guard.spiffe_uri = spiffe_uri;
