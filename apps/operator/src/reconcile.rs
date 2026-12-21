@@ -876,8 +876,49 @@ const MAX_CONCURRENT_INIT_PAIRS: usize = 8;
 /// so startup bursts yield promptly to primary watch and already-active streams.
 const MAX_STARTS_PER_TURN: usize = 4;
 /// Bound on coalesced namespace invalidation hints before switching to a resumable
-/// ordered sweep, and maximum keys visited or applied per scheduler poll turn.
+/// ordered sweep, and maximum keys, diff entries, dependent edges, or new pending
+/// references processed per outer scheduler poll turn.
 const MAX_DIRTY_NAMESPACES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct PollBudget {
+    units: usize,
+    refs: usize,
+}
+
+impl PollBudget {
+    fn new() -> Self {
+        Self {
+            units: MAX_DIRTY_NAMESPACES,
+            refs: MAX_DIRTY_NAMESPACES,
+        }
+    }
+
+    fn exhausted(self) -> bool {
+        self.units == 0 || self.refs == 0
+    }
+}
+
+struct RefBatch<'a> {
+    gvk: &'a ApiResource,
+    budget: &'a mut PollBudget,
+    out: &'a mut VecDeque<ObjectRef<DynamicObject>>,
+}
+
+impl RefBatch<'_> {
+    fn push(&mut self, ns: &str, name: &str) {
+        self.out
+            .push_back(ObjectRef::new_with(name, self.gvk.clone()).within(ns));
+        self.budget.refs -= 1;
+    }
+}
+
+fn take_at<'a, V>(
+    it: &mut std::iter::Peekable<std::collections::btree_map::Range<'a, String, V>>,
+    key: &str,
+) -> Option<&'a V> {
+    it.next_if(|(k, _)| k.as_str() == key).map(|(_, v)| v)
+}
 
 fn update_secret_edges(
     secret_refs: &mut SecretRefs,
@@ -1348,14 +1389,20 @@ impl WatchInventory {
         epoch: u64,
         bit: u8,
         kind: &'static str,
-        out: &mut BTreeSet<String>,
-    ) -> bool {
+        batch: &mut RefBatch<'_>,
+    ) -> Option<bool> {
         let mut inner = self.inner.write();
-        if inner.live_namespaces.get(ns) != Some(&epoch) {
-            return false;
+        let InventoryInner {
+            committed,
+            live_namespaces,
+            ns_init,
+            ..
+        } = &mut *inner;
+        if live_namespaces.get(ns) != Some(&epoch) {
+            return None;
         }
-        let Some(state) = inner.ns_init.get_mut(ns).filter(|s| s.epoch == epoch) else {
-            return false;
+        let Some(state) = ns_init.get_mut(ns).filter(|s| s.epoch == epoch) else {
+            return Some(false);
         };
         state.done |= bit;
         let q = if bit == INIT_SECRET {
@@ -1363,29 +1410,65 @@ impl WatchInventory {
         } else {
             &mut state.cm_catchup
         };
-        let mut batch = Vec::with_capacity(q.len().min(MAX_DIRTY_NAMESPACES));
-        for _ in 0..MAX_DIRTY_NAMESPACES {
-            let Some(entry) = q.pop_first() else {
+        while !batch.budget.exhausted() {
+            let Some((name, uid)) = q.pop_first() else {
                 break;
             };
-            batch.push(entry);
-        }
-        let has_more = !q.is_empty();
-        if state.done == INIT_BOTH && state.secret_catchup.is_empty() && state.cm_catchup.is_empty()
-        {
-            inner.ns_init.remove(ns);
-        }
-        for (name, uid) in batch {
+            batch.budget.units -= 1;
             let key = CrKey {
                 namespace: ns.to_owned(),
                 kind,
                 name,
             };
-            if inner.committed.get(&key).is_some_and(|c| c.uid == uid) {
-                out.insert(key.name);
+            if committed.get(&key).is_some_and(|c| c.uid == uid) {
+                batch.push(ns, &key.name);
             }
         }
-        has_more
+        let has_more = !q.is_empty();
+        if state.done == INIT_BOTH && state.secret_catchup.is_empty() && state.cm_catchup.is_empty()
+        {
+            ns_init.remove(ns);
+        }
+        Some(has_more)
+    }
+
+    fn take_secret_refs_batch(
+        &self,
+        ns: &str,
+        epoch: u64,
+        secret: &str,
+        cursor: Option<&str>,
+        batch: &mut RefBatch<'_>,
+    ) -> Option<(Option<String>, bool)> {
+        let inner = self.inner.read();
+        if inner.live_namespaces.get(ns) != Some(&epoch) {
+            return None;
+        }
+        let Some(crs) = inner.secret_refs.get(ns).and_then(|m| m.get(secret)) else {
+            return Some((None, false));
+        };
+        let max_count = batch.budget.units.min(batch.budget.refs);
+        if max_count == 0 {
+            return Some((cursor.map(str::to_owned), true));
+        }
+        let bound = match cursor {
+            Some(c) => (Bound::Excluded(c), Bound::Unbounded),
+            None => (Bound::Unbounded, Bound::Unbounded),
+        };
+        let mut iter = crs.range::<str, _>(bound);
+        let mut last: Option<&str> = None;
+        let mut count = 0;
+        for name in iter.by_ref() {
+            if count >= max_count {
+                batch.budget.units -= count;
+                return Some((last.map(str::to_owned), true));
+            }
+            batch.push(ns, name);
+            last = Some(name.as_str());
+            count += 1;
+        }
+        batch.budget.units -= count;
+        Some((None, false))
     }
 
     fn is_live_namespace(&self, ns: &str, epoch: u64) -> bool {
@@ -1399,13 +1482,6 @@ impl WatchInventory {
         starting: &BTreeMap<String, NamespaceWatchPair>,
         pending: &BTreeMap<String, u64>,
     ) -> bool {
-        fn take_at<'a, V>(
-            it: &mut std::iter::Peekable<std::collections::btree_map::Range<'a, String, V>>,
-            key: &str,
-        ) -> Option<&'a V> {
-            it.next_if(|(k, _)| k.as_str() == key).map(|(_, v)| v)
-        }
-
         sync.scratch.clear();
         {
             let mut inner = self.inner.write();
@@ -1503,16 +1579,6 @@ impl WatchInventory {
         Some(delay)
     }
 
-    fn secret_refs_for(&self, ns: &str, secret: &str) -> BTreeSet<String> {
-        self.inner
-            .read()
-            .secret_refs
-            .get(ns)
-            .and_then(|by_secret| by_secret.get(secret))
-            .cloned()
-            .unwrap_or_default()
-    }
-
     fn stop_all(&self) {
         let had_live = {
             let mut inner = self.inner.write();
@@ -1582,6 +1648,39 @@ fn controller_owner_name<'a>(
 
 type RelatedMeta = (Option<String>, Option<String>);
 
+struct DiffState {
+    prev: BTreeMap<String, RelatedMeta>,
+    cursor: Option<String>,
+}
+
+struct DependentCursor {
+    name: String,
+    scan_secrets: bool,
+    secret_cursor: Option<String>,
+    owners: [Option<String>; 2],
+    owner_idx: u8,
+}
+
+impl DependentCursor {
+    fn new(
+        name: String,
+        scan_secrets: bool,
+        owner0: Option<String>,
+        owner1: Option<String>,
+    ) -> Option<Self> {
+        if !scan_secrets && owner0.is_none() && owner1.is_none() {
+            return None;
+        }
+        Some(Self {
+            name,
+            scan_secrets,
+            secret_cursor: None,
+            owners: [owner0, owner1],
+            owner_idx: 0,
+        })
+    }
+}
+
 struct RelatedWatchTracker {
     inventory: WatchInventory,
     namespace: String,
@@ -1595,6 +1694,8 @@ struct RelatedWatchTracker {
     initialized: bool,
     init_bit: u8,
     catchup_more: bool,
+    diff: Option<DiffState>,
+    target: Option<DependentCursor>,
 }
 
 impl RelatedWatchTracker {
@@ -1602,15 +1703,11 @@ impl RelatedWatchTracker {
         self.inventory
             .is_live_namespace(&self.namespace, self.epoch)
     }
-    fn affected_crs(&self, name: &str, owner: Option<&str>, names: &mut BTreeSet<String>) {
-        if self.match_secret_refs {
-            names.extend(self.inventory.secret_refs_for(&self.namespace, name));
-        }
-        if self.match_owner
-            && let Some(owner) = owner
-        {
-            names.insert(owner.to_owned());
-        }
+
+    fn clear_continuations(&mut self) {
+        self.catchup_more = false;
+        self.diff = None;
+        self.target = None;
     }
 
     fn meta<K: Resource>(&self, obj: &PartialObjectMeta<K>) -> (String, RelatedMeta) {
@@ -1619,14 +1716,110 @@ impl RelatedWatchTracker {
         (obj.name_any(), (obj.resource_version(), owner))
     }
 
+    fn step_target(&mut self, batch: &mut RefBatch<'_>) -> bool {
+        let Some(dep) = self.target.as_mut() else {
+            return true;
+        };
+        if dep.scan_secrets {
+            let Some((next_cursor, more)) = self.inventory.take_secret_refs_batch(
+                &self.namespace,
+                self.epoch,
+                &dep.name,
+                dep.secret_cursor.as_deref(),
+                batch,
+            ) else {
+                return false;
+            };
+            dep.secret_cursor = next_cursor;
+            dep.scan_secrets = more;
+            if more {
+                return true;
+            }
+        }
+        while (dep.owner_idx as usize) < dep.owners.len() {
+            let idx = dep.owner_idx as usize;
+            let Some(owner) = dep.owners[idx].as_deref() else {
+                dep.owner_idx += 1;
+                continue;
+            };
+            let duplicate = idx == 1 && dep.owners[0].as_deref() == Some(owner);
+            if batch.budget.units == 0 || (!duplicate && batch.budget.refs == 0) {
+                return true;
+            }
+            if !self
+                .inventory
+                .is_live_namespace(&self.namespace, self.epoch)
+            {
+                return false;
+            }
+            batch.budget.units -= 1;
+            if !duplicate {
+                batch.push(&self.namespace, owner);
+            }
+            dep.owner_idx += 1;
+        }
+        self.target = None;
+        true
+    }
+
+    fn step_diff(&mut self, budget: &mut PollBudget) {
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        let bound = match diff.cursor.as_deref() {
+            Some(k) => (Bound::Excluded(k), Bound::Unbounded),
+            None => (Bound::Unbounded, Bound::Unbounded),
+        };
+        let mut prev_it = diff.prev.range::<str, _>(bound).peekable();
+        let mut next_it = self.committed.range::<str, _>(bound).peekable();
+        let mut last_key = String::new();
+        let mut exhausted = false;
+        while budget.units > 0 && self.target.is_none() {
+            let Some(key) = [
+                prev_it.peek().map(|(k, _)| k.as_str()),
+                next_it.peek().map(|(k, _)| k.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .min() else {
+                exhausted = true;
+                break;
+            };
+            last_key.clear();
+            last_key.push_str(key);
+            let prev = take_at(&mut prev_it, &last_key);
+            let cur = take_at(&mut next_it, &last_key);
+            budget.units -= 1;
+            if prev != cur {
+                let (owner0, owner1) = if self.match_owner {
+                    match (cur, prev) {
+                        (Some(c), Some(p)) => (c.1.clone(), p.1.clone()),
+                        (Some(c), None) => (c.1.clone(), None),
+                        (None, Some(p)) => (p.1.clone(), None),
+                        (None, None) => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                self.target =
+                    DependentCursor::new(last_key.clone(), self.match_secret_refs, owner0, owner1);
+            }
+        }
+        if exhausted {
+            self.diff = None;
+        } else if !last_key.is_empty() {
+            diff.cursor = Some(last_key);
+        }
+    }
+
     fn handle_event<K: Resource>(
         &mut self,
         event: Result<WatchEvent<PartialObjectMeta<K>>, watcher::Error>,
-    ) -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
+        batch: &mut RefBatch<'_>,
+    ) -> bool {
         let Ok(event) = event else {
             self.staging = None;
-            return names;
+            return true;
         };
         match event {
             WatchEvent::Init => {
@@ -1640,51 +1833,48 @@ impl RelatedWatchTracker {
             }
             WatchEvent::InitDone => {
                 let Some(next) = self.staging.take() else {
-                    return names;
+                    return true;
                 };
                 if self.initialized {
-                    for (name, meta) in &next {
-                        let prev = self.committed.get(name);
-                        if prev != Some(meta) {
-                            self.affected_crs(name, meta.1.as_deref(), &mut names);
-                            if let Some(prev_owner) = prev.and_then(|p| p.1.as_deref()) {
-                                self.affected_crs(name, Some(prev_owner), &mut names);
-                            }
-                        }
-                    }
-                    for (name, prev) in &self.committed {
-                        if !next.contains_key(name) {
-                            self.affected_crs(name, prev.1.as_deref(), &mut names);
-                        }
-                    }
+                    let prev = std::mem::replace(&mut self.committed, next);
+                    self.diff = Some(DiffState { prev, cursor: None });
                 } else {
                     self.initialized = true;
-                    self.catchup_more = self.inventory.take_init_catchup(
+                    self.committed = next;
+                    let Some(more) = self.inventory.take_init_catchup(
                         &self.namespace,
                         self.epoch,
                         self.init_bit,
                         self.kind,
-                        &mut names,
-                    );
+                        batch,
+                    ) else {
+                        return false;
+                    };
+                    self.catchup_more = more;
                 }
-                self.committed = next;
             }
             WatchEvent::Apply(obj) => {
                 let (name, meta) = self.meta(&obj);
                 let prev = self.committed.insert(name.clone(), meta.clone());
-                self.affected_crs(&name, meta.1.as_deref(), &mut names);
-                if let Some(prev_owner) = prev.and_then(|p| p.1) {
-                    self.affected_crs(&name, Some(&prev_owner), &mut names);
-                }
+                let (owner0, owner1) = if self.match_owner {
+                    (meta.1, prev.and_then(|p| p.1))
+                } else {
+                    (None, None)
+                };
+                self.target = DependentCursor::new(name, self.match_secret_refs, owner0, owner1);
             }
             WatchEvent::Delete(obj) => {
                 let (name, meta) = self.meta(&obj);
                 let prev = self.committed.remove(&name);
-                let owner = meta.1.as_deref().or_else(|| prev.as_ref()?.1.as_deref());
-                self.affected_crs(&name, owner, &mut names);
+                let owner = if self.match_owner {
+                    meta.1.or_else(|| prev.and_then(|p| p.1))
+                } else {
+                    None
+                };
+                self.target = DependentCursor::new(name, self.match_secret_refs, owner, None);
             }
         }
-        names
+        true
     }
 }
 
@@ -1709,81 +1899,83 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
         &mut self,
         cx: &mut Context<'_>,
         gvk: &ApiResource,
+        budget: &mut PollBudget,
         pending_refs: &mut VecDeque<ObjectRef<DynamicObject>>,
     ) -> PollOutcome {
-        let mut wake = false;
-        if self.tracker.catchup_more {
-            if !self.tracker.is_live_namespace() {
-                self.tracker.catchup_more = false;
-                pending_refs.clear();
-                return PollOutcome::Fenced;
-            }
-            let mut names = BTreeSet::new();
-            self.tracker.catchup_more = self.tracker.inventory.take_init_catchup(
-                &self.tracker.namespace,
-                self.tracker.epoch,
-                self.tracker.init_bit,
-                self.tracker.kind,
-                &mut names,
-            );
-            if !names.is_empty() {
+        let mut batch = RefBatch {
+            gvk,
+            budget,
+            out: pending_refs,
+        };
+        loop {
+            if !batch.out.is_empty() {
                 if !self.tracker.is_live_namespace() {
-                    self.tracker.catchup_more = false;
-                    pending_refs.clear();
+                    self.tracker.clear_continuations();
+                    batch.out.clear();
                     return PollOutcome::Fenced;
                 }
-                pending_refs.extend(names.into_iter().map(|name| {
-                    ObjectRef::new_with(&name, gvk.clone()).within(&self.tracker.namespace)
-                }));
                 return PollOutcome::Ready;
             }
-        }
-        if !self.tracker.catchup_more {
-            // Bound synchronous draining so a noisy unrelated watcher cannot starve siblings.
-            wake = true;
-            for _ in 0..64 {
-                match self.stream.as_mut().poll_next(cx) {
-                    Poll::Pending => {
-                        wake = false;
-                        break;
+            if batch.budget.exhausted() {
+                cx.waker().wake_by_ref();
+                return PollOutcome::Pending;
+            }
+            if self.tracker.catchup_more {
+                let Some(more) = self.tracker.inventory.take_init_catchup(
+                    &self.tracker.namespace,
+                    self.tracker.epoch,
+                    self.tracker.init_bit,
+                    self.tracker.kind,
+                    &mut batch,
+                ) else {
+                    self.tracker.clear_continuations();
+                    batch.out.clear();
+                    return PollOutcome::Fenced;
+                };
+                self.tracker.catchup_more = more;
+                continue;
+            }
+            if self.tracker.target.is_some() {
+                if !self.tracker.step_target(&mut batch) {
+                    self.tracker.clear_continuations();
+                    batch.out.clear();
+                    return PollOutcome::Fenced;
+                }
+                continue;
+            }
+            if self.tracker.diff.is_some() {
+                if !self.tracker.is_live_namespace() {
+                    self.tracker.clear_continuations();
+                    batch.out.clear();
+                    return PollOutcome::Fenced;
+                }
+                self.tracker.step_diff(batch.budget);
+                continue;
+            }
+            match self.stream.as_mut().poll_next(cx) {
+                Poll::Pending => return PollOutcome::Pending,
+                Poll::Ready(None) => {
+                    self.starting = false;
+                    return PollOutcome::Ended;
+                }
+                Poll::Ready(Some(event)) => {
+                    if !self.tracker.is_live_namespace() {
+                        self.tracker.clear_continuations();
+                        batch.out.clear();
+                        return PollOutcome::Fenced;
                     }
-                    Poll::Ready(None) => {
+                    batch.budget.units -= 1;
+                    if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
                         self.starting = false;
-                        return PollOutcome::Ended;
                     }
-                    Poll::Ready(Some(event)) => {
-                        if !self.tracker.is_live_namespace() {
-                            self.tracker.catchup_more = false;
-                            pending_refs.clear();
-                            return PollOutcome::Fenced;
-                        }
-                        if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
-                            self.starting = false;
-                        }
-                        let names = self.tracker.handle_event(event);
-                        if !names.is_empty() {
-                            if !self.tracker.is_live_namespace() {
-                                self.tracker.catchup_more = false;
-                                pending_refs.clear();
-                                return PollOutcome::Fenced;
-                            }
-                            pending_refs.extend(names.into_iter().map(|name| {
-                                ObjectRef::new_with(&name, gvk.clone())
-                                    .within(&self.tracker.namespace)
-                            }));
-                            return PollOutcome::Ready;
-                        }
-                        if self.tracker.catchup_more {
-                            break;
-                        }
+                    if !self.tracker.handle_event(event, &mut batch) {
+                        self.tracker.clear_continuations();
+                        batch.out.clear();
+                        return PollOutcome::Fenced;
                     }
                 }
             }
         }
-        if wake || self.tracker.catchup_more {
-            cx.waker().wake_by_ref();
-        }
-        PollOutcome::Pending
     }
 }
 
@@ -1806,6 +1998,7 @@ impl NamespaceWatchPair {
         &mut self,
         cx: &mut Context<'_>,
         gvk: &ApiResource,
+        budget: &mut PollBudget,
     ) -> (Option<ObjectRef<DynamicObject>>, bool) {
         if let Some(item) = self.pending_refs.pop_front() {
             if !self.secret.tracker.is_live_namespace() {
@@ -1817,17 +2010,21 @@ impl NamespaceWatchPair {
         let secret_first = self.next_secret;
         self.next_secret = !self.next_secret;
         for poll_secret in [secret_first, !secret_first] {
+            if budget.exhausted() {
+                break;
+            }
             let outcome = if poll_secret {
                 if self.secret_ended {
                     continue;
                 }
-                self.secret.poll_next_ref(cx, gvk, &mut self.pending_refs)
+                self.secret
+                    .poll_next_ref(cx, gvk, budget, &mut self.pending_refs)
             } else {
                 if self.cm_ended {
                     continue;
                 }
                 self.config_map
-                    .poll_next_ref(cx, gvk, &mut self.pending_refs)
+                    .poll_next_ref(cx, gvk, budget, &mut self.pending_refs)
             };
             match outcome {
                 PollOutcome::Ready => return (self.pending_refs.pop_front(), false),
@@ -1888,6 +2085,8 @@ impl NamespaceWatchScheduler {
             initialized: false,
             init_bit,
             catchup_more: false,
+            diff: None,
+            target: None,
         };
         NamespaceWatchPair {
             epoch,
@@ -1974,15 +2173,18 @@ impl NamespaceWatchScheduler {
         cursor: &mut Option<String>,
         gvk: &ApiResource,
         cx: &mut Context<'_>,
+        budget: &mut PollBudget,
         promoted: Option<&mut Vec<(String, u64)>>,
     ) -> (Option<ObjectRef<DynamicObject>>, Vec<(String, u64)>) {
         let start = cursor.clone();
         let mut hit = None;
         let mut finished = Vec::new();
         let mut promoted = promoted;
-        let mut step = |ns: &String, pair: &mut NamespaceWatchPair| {
+        let mut step = |ns: &String, pair: &mut NamespaceWatchPair, budget: &mut PollBudget| {
             let was_starting = promoted.is_some() && pair.is_starting();
-            let (item, dead) = pair.poll_next_ref(cx, gvk);
+            let before = *budget;
+            let (item, dead) = pair.poll_next_ref(cx, gvk, budget);
+            let used = budget.units < before.units || budget.refs < before.refs;
             if dead {
                 finished.push((ns.clone(), pair.epoch));
             } else if was_starting
@@ -1991,7 +2193,7 @@ impl NamespaceWatchScheduler {
             {
                 out.push((ns.clone(), pair.epoch));
             }
-            if item.is_some() {
+            if item.is_some() || used {
                 *cursor = Some(ns.clone());
             }
             item
@@ -2001,17 +2203,24 @@ impl NamespaceWatchScheduler {
             None => map.range_mut::<str, _>(..),
         };
         for (ns, pair) in iter1 {
-            if let Some(item) = step(ns, pair) {
+            if let Some(item) = step(ns, pair, budget) {
                 hit = Some(item);
+                break;
+            }
+            if budget.exhausted() {
                 break;
             }
         }
         if hit.is_none()
+            && !budget.exhausted()
             && let Some(k) = start.as_deref()
         {
             for (ns, pair) in map.range_mut::<str, _>((Bound::Unbounded, Bound::Included(k))) {
-                if let Some(item) = step(ns, pair) {
+                if let Some(item) = step(ns, pair, budget) {
                     hit = Some(item);
+                    break;
+                }
+                if budget.exhausted() {
                     break;
                 }
             }
@@ -2060,11 +2269,12 @@ impl Stream for NamespaceWatchScheduler {
             started += 1;
         }
         let mut promoted = Vec::new();
+        let mut budget = PollBudget::new();
         let active_first = this.poll_active_first;
         this.poll_active_first = !this.poll_active_first;
         let mut item = None;
         for is_active in [active_first, !active_first] {
-            if item.is_some() {
+            if item.is_some() || budget.exhausted() {
                 break;
             }
             if is_active {
@@ -2073,6 +2283,7 @@ impl Stream for NamespaceWatchScheduler {
                     &mut this.active_cursor,
                     &this.gvk,
                     cx,
+                    &mut budget,
                     None,
                 );
                 Self::remove_matching(&mut this.active, finished);
@@ -2083,6 +2294,7 @@ impl Stream for NamespaceWatchScheduler {
                     &mut this.starting_cursor,
                     &this.gvk,
                     cx,
+                    &mut budget,
                     Some(&mut promoted),
                 );
                 Self::remove_matching(&mut this.starting, finished);
@@ -2100,6 +2312,7 @@ impl Stream for NamespaceWatchScheduler {
             Poll::Ready(Some(item))
         } else {
             if this.need_sync
+                || budget.exhausted()
                 || (!this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS)
             {
                 cx.waker().wake_by_ref();
