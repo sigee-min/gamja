@@ -484,13 +484,9 @@ impl SweepState {
             return None;
         };
         while *remaining_visits > 0 {
-            let Some((acct_name, ())) =
-                pick_round_robin(accounts, next_cleanup_account, |_, acct| {
-                    (acct.status == AccountStatus::Complete && !acct.cleanup_done).then_some(())
-                })
-            else {
-                return None;
-            };
+            let (acct_name, ()) = pick_round_robin(accounts, next_cleanup_account, |_, acct| {
+                (acct.status == AccountStatus::Complete && !acct.cleanup_done).then_some(())
+            })?;
             let acct = accounts.get_mut(&acct_name)?;
             let start = match acct.cleanup_cursor.as_ref() {
                 Some(t) => Bound::Excluded(t),

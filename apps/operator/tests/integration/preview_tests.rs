@@ -88,6 +88,7 @@ const REGION: &str = "us-east-1";
 const ACCOUNT: &str = "acme";
 const CLUSTER_UID: &str = "cluster-a";
 const DEPLOY_ROLE: &str = "arn:gamja:iam::acme:role/DeployRole";
+const ORPHAN_ROLE: &str = "arn:gamja:iam::acme:role/OrphanRole";
 const SENTINEL_SECRET: &str = "sentinel-preview-secret-999";
 
 fn pct_encode(raw: &str) -> String {
@@ -370,7 +371,7 @@ impl PreviewHarness {
                 audience: "gamja-sts".into(),
                 account: ACCOUNT.into(),
                 role_arn: if *ns == "preview-orphan" {
-                    "arn:gamja:iam::acme:role/OrphanRole"
+                    ORPHAN_ROLE
                 } else {
                     DEPLOY_ROLE
                 }
@@ -401,16 +402,10 @@ impl PreviewHarness {
             .iter()
             .map(|ns| format!("system:serviceaccount:{ns}:{OPERATOR_SERVICE_ACCOUNT}"))
             .collect();
-        for (role, sub) in [
-            ("DeployRole", json!(trust_subs)),
-            (
-                "OrphanRole",
-                json!(["system:serviceaccount:preview-orphan:gamja-stack"]),
-            ),
-        ] {
-            if role == "DeployRole" || namespaces.contains(&"preview-orphan") {
-                upsert_web_identity_role(&svc, ACCOUNT, role, sub, "deploy-all")?;
-            }
+        upsert_web_identity_role(&svc, ACCOUNT, "DeployRole", json!(trust_subs), "deploy-all")?;
+        if namespaces.contains(&"preview-orphan") {
+            let s = json!(["system:serviceaccount:preview-orphan:gamja-stack"]);
+            upsert_web_identity_role(&svc, ACCOUNT, "OrphanRole", s, "deploy-all")?;
         }
         svc.authority.sync_authz_epoch()?;
 
@@ -839,14 +834,12 @@ fn list_hook(hk: &Mutex<(&'static str, usize, bool)>, b: &[u8]) -> Option<Respon
     if !err && !beta && page.is_none() {
         let mgr = format!("operator:{CLUSTER_UID}/preview-orphan/pr-orphan");
         let n = h.0.strip_prefix("inelig").and_then(|s| s.parse().ok());
+        let row = |i| match n {
+            Some(_) => (format!("a{i:04}/branch/p{i:04}"), format!("{mgr}{i}")),
+            None => (format!("s{i}/main"), "cli".into()),
+        };
         for (k, m) in (0..n.unwrap_or(31))
-            .map(|i| match n {
-                Some(_) => (
-                    format!("a{i:04}/branch/p{i:04}"),
-                    mgr.replace("pr-orphan", &format!("p{i:04}")),
-                ),
-                None => (format!("s{i}/main"), "cli".into()),
-            })
+            .map(row)
             .chain([("shop/branch/pr-orphan".into(), mgr.clone())])
         {
             items.push((
@@ -1746,11 +1739,10 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
             ..Default::default()
         });
 
-    let mut orphan_stack = base_stack_spec_json(false);
-    orphan_stack["roleArn"] = json!("arn:gamja:iam::acme:role/OrphanRole");
-    let spec = json!({"stack": orphan_stack, "appServiceAccount": "preview-app"});
     let peer_spec =
         json!({"stack": base_stack_spec_json(false), "appServiceAccount": "preview-app"});
+    let mut spec = peer_spec.clone();
+    spec["stack"]["roleArn"] = json!(ORPHAN_ROLE);
     h.insert_preview(
         "preview-orphan",
         "pr-orphan",
@@ -1865,34 +1857,27 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     // ALL THREE REFUSALS VERIFIED (free foreign/cli before extra scope-fencing redeploys):
     let reg = StackRegistryClient::public(h.cli_client.clone(), vec![]);
     let fm = "operator:cluster-b/preview-foreign/pr-foreign";
-    for (t, m) in [("branch/pr-foreign", fm), ("branch/pr-cli", "cli")] {
-        let (s, r, _) = reg
-            .get(&StackTarget::new(ACCOUNT, "shop", t))
-            .await
-            .unwrap();
-        assert!(s.manager.as_deref() == Some(m) && !r.inventory().is_empty());
-    }
     for (c, b, m) in [
         (&deploy_client_a, &foreign_branch, fm),
         (&cli_deploy_client, &cli_branch, "cli"),
     ] {
+        let t = b.registry_target();
+        let (s, r, _) = reg
+            .get(&StackTarget::new(ACCOUNT, "shop", &t))
+            .await
+            .unwrap();
+        assert!(s.manager.as_deref() == Some(m) && !r.inventory().is_empty());
         destroy_branch(c, ACCOUNT, "shop", b, m).await.unwrap();
     }
 
-    // Scope fencing (same-account roles, peer progress, replacement, restart) and bounds.
-    let (po, lim, mut seq, g) = (
-        "preview-orphan",
-        SweepLimits::default(),
-        0,
-        Duration::from_secs,
-    );
+    // Scope fencing (403 refusal, ABA rev fence, restart recovery) and cleanup_cursor bounds.
+    let (po, lim, mut seq) = ("preview-orphan", SweepLimits::default(), 0);
+    let g = Duration::from_secs;
     let rm = |ns: &str, n: &str| h.cluster.lock().previews.remove(&(ns.into(), n.into()));
     let mut rd = |c: &PreviewController, ns: &'static str, n: &'static str, sp: &Value| {
         seq += 1;
-        h.cluster
-            .lock()
-            .configmaps
-            .remove(&(ns.into(), format!("{n}-gamja")));
+        let ck = (ns.into(), format!("{n}-gamja"));
+        h.cluster.lock().configmaps.remove(&ck);
         h.insert_preview(ns, n, &format!("u-{seq}"), sp.clone(), None);
         let (h, c) = (&h, c.clone());
         async move {
@@ -1906,67 +1891,47 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
             .with_sweep_config(g(600), g(s))
             .with_sweep_limits(lim)
     };
-    let (cw, ht) = (sc(0), HttpClient::new(HttpClientConfig::default())?);
+    let cw = sc(0);
     rd(&cw, po, "pr-orphan", &spec).await;
     rd(&cw, "preview-peer", "pr-peer", &peer_spec).await;
-    let c = NamespaceCredentials::with_clock(
+    let mut ctx_f = h.ctx.clone();
+    ctx_f.credentials = Arc::new(NamespaceCredentials::with_clock(
         h.ctx.client.clone(),
-        ht,
+        HttpClient::new(HttpClientConfig::default())?,
         &h.endpoint,
         "gamja-sts",
         h.agent.clock.clone(),
-    );
-    let ctx_f = ControllerContext {
-        credentials: Arc::new(c),
-        ..h.ctx.clone()
-    };
+    ));
     h.cluster.lock().k8s_fault = "tok";
     assert_eq!(cw.sweep_once(&ctx_f).await, 1);
     assert!(h.queue_exists("work--pr-orphan").await? && !h.queue_exists("work--pr-peer").await?);
     h.cluster.lock().k8s_fault = "";
-    // Recovery under OrphanRole (inelig20), then in-flight replacement, restart, and inelig2000.
+    let (cb, mr) = (cw.clone(), format!("operator:{CLUSTER_UID}/{po}/pr-orphan"));
+    let sw = |r: &str| SweepScope {
+        account: ACCOUNT.into(),
+        namespace: po.into(),
+        role_arn: r.into(),
+    };
+    h.cluster.lock().on_get = Some((
+        true,
+        Box::new(move || {
+            cb.register_sweep_scope(mr.clone(), sw(DEPLOY_ROLE));
+            cb.register_sweep_scope(mr, sw(ORPHAN_ROLE));
+        }),
+    ));
+    assert!(cw.sweep_once(&h.ctx).await == 0 && h.queue_exists("work--pr-orphan").await?);
+    let rst = sc(0);
+    assert_eq!(rst.sweep_once(&h.ctx).await, 0);
+    for (k, v) in [("pr-ka", &spec), ("pr-kb", &peer_spec)] {
+        h.insert_preview(po, k, k, v.clone(), None);
+    }
+    assert_eq!(rst.sweep_once(&h.ctx).await, 0);
+    rm(po, "pr-kb");
+    assert!(rst.sweep_once(&h.ctx).await == 1 && !h.queue_exists("work--pr-orphan").await?);
+    rm(po, "pr-ka");
     for (lb, n) in [("inelig20", 20usize), ("inelig2000", 2000usize)] {
-        let s = if lb == "inelig20" {
-            cw.reset_sweep_state();
-            cw.clone().with_sweep_config(g(600), g(3600))
-        } else {
-            sc(3600)
-        };
-        if lb == "inelig2000" {
-            rd(&cw, po, "pr-orphan", &spec).await;
-            let (cb, mr) = (cw.clone(), format!("operator:{CLUSTER_UID}/{po}/pr-orphan"));
-            let sw = SweepScope {
-                account: ACCOUNT.into(),
-                namespace: po.into(),
-                role_arn: DEPLOY_ROLE.into(),
-            };
-            h.cluster.lock().on_get = Some((
-                true,
-                Box::new(move || {
-                    cb.register_sweep_scope(mr.clone(), sw);
-                    cb.register_sweep_scope(
-                        mr,
-                        SweepScope {
-                            account: ACCOUNT.into(),
-                            namespace: po.into(),
-                            role_arn: "arn:gamja:iam::acme:role/OrphanRole".into(),
-                        },
-                    );
-                }),
-            ));
-            assert!(cw.sweep_once(&h.ctx).await == 0 && h.queue_exists("work--pr-orphan").await?);
-            let rst = sc(0);
-            assert_eq!(rst.sweep_once(&h.ctx).await, 0);
-            for (k, v) in [("pr-ka", &spec), ("pr-kb", &peer_spec)] {
-                h.insert_preview(po, k, k, v.clone(), None);
-            }
-            assert_eq!(rst.sweep_once(&h.ctx).await, 0);
-            let _ = rm(po, "pr-kb");
-            assert!(rst.sweep_once(&h.ctx).await == 1 && !h.queue_exists("work--pr-orphan").await?);
-            let _ = rm(po, "pr-ka");
-            rd(&s, po, "pr-orphan", &spec).await;
-        }
-        *h.list_fault.lock() = ("", 0, false);
+        let s = sc(3600);
+        rd(&s, po, "pr-orphan", &spec).await;
         assert_eq!(s.sweep_once(&h.ctx).await, 0);
         clock.advance_secs(10);
         *h.list_fault.lock() = (lb, 0, false);
@@ -1979,10 +1944,9 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
             t += 1;
             d = s.sweep_once(&h.ctx).await;
         }
-        let (v, ms) = (s.peak_cleanup_visits(), t0.elapsed().as_millis());
-        assert!(d == 1 && v <= lim.max_candidates, "{lb}: {t}/{v}");
-        assert!(!h.queue_exists("work--pr-orphan").await?);
-        eprintln!("{lb}: turns={t} visits={v} ms={ms}");
+        let v = s.peak_cleanup_visits();
+        assert!(d == 1 && v <= lim.max_candidates && !h.queue_exists("work--pr-orphan").await?);
+        eprintln!("{lb}: turns={t} visits={v} ms={}", t0.elapsed().as_millis());
         h.list_fault.lock().0 = "";
     }
     assert_eq!(snapshot_main(&h).await?.0, main_digest_before);
