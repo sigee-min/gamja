@@ -864,7 +864,8 @@ mod scale {
             (exp_a, exp)
         );
         use contracts::auto_rag::{
-            AUTO_RAG_PUBLICATION_PREFIX as P, BucketAutoIndexCreationIntent as I,
+            AUTO_RAG_JOB_PREFIX as J, AUTO_RAG_PUBLICATION_PREFIX as P,
+            BucketAutoIndexCreationIntent as I,
         };
         let (br, mut bp) = (Arc::new(InMemBucketReader::new()), None::<AutoRagPolicy>);
         (0..5).for_each(|k| br.put("b-z-due", &format!("d{k}.md"), "e", b"late due".into()));
@@ -960,6 +961,80 @@ mod scale {
                     && rt.drain_pending()? < 400
                     && (st0 != 0 || st.peak_reconcile_states >= 1)
             );
+        }
+        // C4h: independent lane rearm, bounded revisit, error/prune recovery, and restart.
+        {
+            use super::super::reconcile::DEFAULT_DISCOVERY_BUDGET as B;
+            let bnd = 2 * (4usize.div_ceil((B - 1) / 4) + 1);
+            let now = model::time::now_ms();
+            let pth = dir.path().join("c4h.img");
+            let [b0, b1, b2, b3] = ["b-j-busy", "b-j-due", "b-j-delay", "b-z-prune"];
+            let fx = SingleNodeFixture::create(&pth, 1 << 30)?;
+            let rt = fx.runtime(br.clone());
+            let w = rt.zero_egress_worker();
+            let set = |w: &AutoRagWorker, b, d, l| -> Result<()> {
+                let mut j = job(w, b)?;
+                (j.owned, j.backfill_done, j.last_reconciled_ms) = (false, d, Some(l));
+                w.put_bucket_job(&j)
+            };
+            for b in [b0, b1, b2, b3] {
+                let n = if b == b0 { 24 } else { 2 };
+                (0..n).for_each(|k| br.put(b, &format!("d{k}.md"), "e", b"ok".into()));
+                rt.put_bucket_auto_index(&put_req(b, true))?;
+                set(&w, b, b != b0, now)?;
+            }
+            let rt = rt.with_enrollment(true);
+            rt.set_reconcile_interval_ms(50);
+            let p = w.get_policy("bucket.b-j-due")?.unwrap();
+            let it = I {
+                provider_fingerprint: p.provider_fingerprint(),
+                target_table: p.target_table,
+                incarnation: 3,
+            };
+            let adv = |b, l| job(&w, b).is_ok_and(|j| j.last_reconciled_ms > Some(l));
+            assert!(rt.step_bucket_jobs(1)? > 0 && !job(&w, b0)?.backfill_done);
+            w.put_bucket_creation_intent(b1, &it)?;
+            assert!((0..bnd).any(|_| rt.step_bucket_jobs(1).is_err()));
+            assert!(!job(&w, b0)?.backfill_done);
+            set(&w, b0, true, now + 60_000)?;
+            set(&w, b3, true, now + 60_000)?;
+            assert!((0..bnd).any(|_| rt.step_bucket_jobs(1).is_err()));
+            set(&w, b1, true, 0)?;
+            set(&w, b2, true, now.saturating_sub(60))?;
+            assert!((0..bnd).any(|_| {
+                let _ = rt.step_bucket_jobs(4);
+                adv(b1, 0) && adv(b2, now)
+            }));
+            assert!(w.get_bucket_creation_intent(b1)?.is_some());
+            set(&w, b3, true, 0)?;
+            assert!((0..bnd).any(|_| {
+                let _ = rt.step_bucket_jobs(1);
+                rt.repair_scheduler.lock().reconciles.contains_key(b3)
+            }));
+            let (pk, st) = ([J, b3.as_bytes()].concat(), fx.tr.engine().store());
+            let saved = st.snapshot()?.get(&pk)?.unwrap();
+            let raw = |v: &[u8]| -> Result<()> {
+                let mut tx = st.begin_write()?;
+                tx.put(&pk, v)?;
+                tx.commit().map(|_| ())
+            };
+            raw(b"corrupt")?;
+            let r0 = rt.discovery_stats().raw_scanned_total;
+            assert!((0..2).all(|_| matches!(rt.step_bucket_jobs(1), Err(Error::Corruption(_)))));
+            assert!(rt.discovery_stats().raw_scanned_total > r0);
+            raw(&saved)?;
+            drop((w, rt, fx));
+            let fx = SingleNodeFixture::open(&pth)?;
+            let rt = fx.runtime(br).with_enrollment(true);
+            rt.set_reconcile_interval_ms(60_000);
+            let w = rt.zero_egress_worker();
+            assert!((0..bnd).any(|_| rt.step_bucket_jobs(4).is_err()));
+            w.delete_bucket_creation_intent(b1)?;
+            set(&w, b0, false, now)?;
+            assert!((0..80).any(|_| matches!(rt.step_bucket_jobs(32), Ok(0))));
+            let dtid = fx.table_id(&job(&w, b1)?.target_table)?;
+            assert!(rt.discovery_stats().peak_reconcile_states <= 16 && job(&w, b0)?.backfill_done);
+            assert_eq!(query_doc_chunks(fx.tr.engine(), dtid, b1, "d0.md")?, 1);
         }
         Ok(())
     }

@@ -387,11 +387,10 @@ impl AutoRagRuntime {
                     }
                 }
                 Ok(work) => {
-                    let mut sched = self.repair_scheduler.lock();
-                    sched.lane_mut(lane).mark_progress_at(phys_key);
-                    if lane == DiscoveryLaneKind::Creations {
-                        sched.lane_mut(DiscoveryLaneKind::Jobs).reset_idle();
-                    }
+                    self.repair_scheduler
+                        .lock()
+                        .lane_mut(lane)
+                        .mark_progress_at(phys_key);
                     return Ok(work);
                 }
                 Err(err) => {
