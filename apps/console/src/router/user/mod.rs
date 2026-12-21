@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 //! IAM-scoped User Space Wave 2.5 HTTP router (`/console/api/user/*`).
 
-mod catalogs;
+pub(super) mod catalogs;
 mod events_stream;
 mod functions;
 mod rdb;
 mod stack_branches;
-mod tables;
-mod volumes_webhooks;
+pub(super) mod tables;
+pub(super) mod volumes_webhooks;
 
 use super::{
     UserRouterState,
@@ -17,7 +17,7 @@ use super::{
     },
     enforce_resolved_requirement,
     requirements::resolve_policy,
-    requirements_user::{UserHandler, match_user_route},
+    requirements_user::{UserAction, match_user_route},
 };
 pub use crate::shared::auth_gate::{
     ConsoleHttpAuth as UserHttpAuth, authorize_http_caller as authorize_user_http,
@@ -83,6 +83,7 @@ impl UserRouterState {
         &self,
         req: Request<Incoming>,
     ) -> ApiResult<Response<BoxBody>> {
+        use UserAction::*;
         let auth = authorize_user_http(
             &self.authority,
             &self.cfg.security_sync,
@@ -104,7 +105,7 @@ impl UserRouterState {
         let Some((route, seg)) = match_user_route(&method, &path) else {
             return Err(Error::NotFound.into());
         };
-        if route.handler == UserHandler::Delegated {
+        if route.action == Delegated {
             return Err(Error::NotFound.into());
         }
         let resolved = resolve_policy(route.policy, route.path, &path, &query);
@@ -120,7 +121,7 @@ impl UserRouterState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != contracts::branch::MAIN_BRANCH);
-        if !matches!(route.handler, UserHandler::StackBranch(_))
+        if !matches!(route.action, StackBranch(_))
             && let Some(b) = normalized_branch
         {
             self.user_ops
@@ -128,7 +129,7 @@ impl UserRouterState {
                 .await?;
         }
 
-        if route.handler == UserHandler::EventsStream {
+        if route.action == EventsStream {
             return self
                 .handle_user_events_stream(
                     &auth,
@@ -154,92 +155,58 @@ impl UserRouterState {
             branch_hdr: normalized_branch,
             as_of_hdr,
         };
-        self.dispatch_user_handler(ctx, route.handler, seg).await
-    }
-
-    async fn dispatch_user_handler(
-        &self,
-        ctx: UserRouteCtx<'_>,
-        handler: UserHandler,
-        seg: Option<&str>,
-    ) -> ApiResult<Response<BoxBody>> {
-        use UserHandler::*;
-        if !matches!(
-            handler,
-            TablesList
-                | TablesCreate
-                | TableItemsQuery
-                | TableItemsPut
-                | TableItemsUpdate
-                | TableItemsDelete
-                | TableDelete
-                | TableHybridSearch
-                | TableMultiVecSearch
-        ) {
+        if !matches!(route.action, Table(_)) {
             ctx.reject_unsupported_branch()?;
         }
-
-        if let StackBranch(op) = handler {
+        if let StackBranch(op) = route.action {
             return self.handle_user_stack_branches(ctx, op).await;
         }
 
-        let value = match handler {
+        let (auth, body) = (ctx.auth, ctx.body_bytes);
+        let value = match route.action {
             ObjectsCopy => {
-                let req: CopyObjectRequest = parse_json(ctx.body_bytes)?;
-                self.user_ops.copy_object(ctx.auth, req).await
+                self.user_ops
+                    .copy_object(auth, parse_json::<CopyObjectRequest>(body)?)
+                    .await
             }
-            ObjectsPresign => {
-                let req: PresignObjectRequest = parse_json(ctx.body_bytes)?;
-                Ok(to_val(self.user_ops.presign_object(ctx.auth, req).await?)?)
-            }
+            ObjectsPresign => Ok(to_val(
+                self.user_ops
+                    .presign_object(auth, parse_json::<PresignObjectRequest>(body)?)
+                    .await?,
+            )?),
             ObjectsSummary => {
                 let params = parse_query(ctx.query)?;
                 let bucket = query_param(&params, "bucket").ok_or(Error::InvalidArgument(
                     "bucket query parameter required".into(),
                 ))?;
-                Ok(to_val(
-                    self.user_ops.bucket_summary(ctx.auth, bucket).await?,
-                )?)
+                Ok(to_val(self.user_ops.bucket_summary(auth, bucket).await?)?)
             }
             FilesRename => {
-                let req: RenameFileRequest = parse_json(ctx.body_bytes)?;
-                self.user_ops.rename_file(ctx.auth, req).await
-            }
-            RegistryCreateRepo => {
-                let req: CreateRepositoryRequest = parse_json(ctx.body_bytes)?;
-                self.user_ops.create_repository(ctx.auth, req).await
-            }
-            StsCredentials => {
-                let req: StsCredentialsRequest = parse_json(ctx.body_bytes)?;
-                Ok(to_val(
-                    self.user_ops.issue_sts_credentials(ctx.auth, req).await?,
-                )?)
-            }
-            Endpoints => Ok(to_val(self.user_ops.endpoints())?),
-            TablesList | TablesCreate | TableItemsQuery | TableItemsPut | TableItemsUpdate
-            | TableItemsDelete | TableDelete | TableHybridSearch | TableMultiVecSearch => {
-                self.dispatch_user_tables(ctx, handler, seg).await
-            }
-            VolumesList | VolumeSnapshotsList | VolumeSnapshotCreate | VolumeSnapshotRestore => {
-                self.dispatch_user_volumes(ctx, handler, seg).await
-            }
-            WebhooksList | WebhooksUpsert | WebhooksTest | WebhooksDlqList | WebhooksDlqReplay
-            | WebhooksDelete => self.dispatch_user_webhooks(ctx, handler, seg).await,
-            ProjectionsList | ProjectionsCreate | ProjectionsDelete => {
-                self.handle_user_projections(ctx, handler, seg).await
-            }
-            AutoRagList | AutoRagProvider(_) | AutoRagBucket(_) | AutoRagUpsert
-            | AutoRagDlqReplay | AutoRagDlqGet | AutoRagDelete | AutoRagGet => {
-                self.handle_user_autorag(ctx, handler, seg).await
-            }
-            Functions(op) => self.dispatch_user_functions(ctx, op).await,
-            Kv(op) => {
                 self.user_ops
-                    .kv_request(ctx.auth, Some(op), ctx.body_bytes)
+                    .rename_file(auth, parse_json::<RenameFileRequest>(body)?)
                     .await
             }
-            RdbConfig | RdbOp => self.dispatch_user_rdb(ctx, handler, seg).await,
-            RdbRoot | Delegated | EventsStream | StackBranch(_) => Err(Error::NotFound.into()),
+            RegistryCreateRepo => {
+                self.user_ops
+                    .create_repository(auth, parse_json::<CreateRepositoryRequest>(body)?)
+                    .await
+            }
+            StsCredentials => Ok(to_val(
+                self.user_ops
+                    .issue_sts_credentials(auth, parse_json::<StsCredentialsRequest>(body)?)
+                    .await?,
+            )?),
+            Endpoints => Ok(to_val(self.user_ops.endpoints())?),
+            Table(op) => self.dispatch_user_tables(ctx, op, seg).await,
+            Volume(op) => self.dispatch_user_volumes(ctx, op, seg).await,
+            Webhook(op) => self.dispatch_user_webhooks(ctx, op, seg).await,
+            Projection(op) => self.handle_user_projections(ctx, op, seg).await,
+            AutoRag(op) => self.handle_user_autorag(ctx, op, seg).await,
+            Functions(op) => self.dispatch_user_functions(ctx, op).await,
+            Kv(op) => self.user_ops.kv_request(auth, Some(op), body).await,
+            RdbConfig => Ok(to_val(self.user_ops.rdb_config())?),
+            RdbOp => self.dispatch_user_rdb(ctx, seg).await,
+            NotFound | Delegated | EventsStream | StackBranch(_) => Err(Error::NotFound.into()),
         }?;
         Ok(json_response(&value)?)
     }

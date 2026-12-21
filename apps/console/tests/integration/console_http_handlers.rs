@@ -954,3 +954,55 @@ GET /auth/v1/authz/roles | 200 | - | {}
     }
     h.shutdown().await
 }
+
+#[tokio::test]
+async fn user_route_binding_precedence_and_fail_closed_contract() -> Result<()> {
+    use super::common::{DirectHarness, Session, route_url};
+    let h = DirectHarness::start("pw-user-binding-123", None, None, None).await?;
+    let user = Session::login_local(&h.origin, "pw-user-binding-123").await;
+    user.run_cases(
+        "GET /console/api/user/unknown | 404
+HEAD /console/api/user/stack-branches | 404
+HEAD /console/api/user/endpoints | 404
+GET /console/api/user/objects/copy | 404
+GET /console/api/user/objects/summary | 400
+GET /console/api/user/kv/containers | 404
+POST /console/api/user/kv/containers/extra | 404
+GET /console/api/user/autorag/bucket/get | 400
+DELETE /console/api/user/autorag/bucket/get | 404
+GET /console/api/user/rdb | 404
+POST /console/api/user/rdb/unknown | 404
+POST /console/api/user/tables/orders/items/delete | 400 | not-json
+GET /console/api/user/endpoints | 200 | - | {}
+GET /console/api/user/catalog | 200 | - | {}",
+    )
+    .await;
+    let (anon, ua) = (Session::anon(), h.node.user.http_addr());
+    for l in "GET /console/api/user/rdb 401\nGET /console/api/user/rdb/config 401\nPOST /console/api/user/rdb/unknown 401\nPOST /console/api/user/kv/containers 401\nGET /console/api/user/tables 401\nGET /console/api/user/volumes 401\nGET /console/api/user/webhooks 401\nGET /console/api/user/autorag/dlq 401\nGET /console/api/user/events/stream 401\nGET /console/api/user/objects/summary?bucket=b1 401\nGET /console/api/snapshot 404\nGET /auth/v1/authz/roles 404".lines() {
+        let mut s = l.split(' ');
+        let (m, p, exp) = (s.next().unwrap(), s.next().unwrap(), s.next().unwrap().parse::<u16>().unwrap());
+        let mut r = HttpRequest::new(m.parse().unwrap(), format!("https://{ua}{p}"));
+        if m == "POST" { r = r.header("origin", &h.origin).unwrap(); }
+        assert_eq!(anon.send(r).await.unwrap().status.as_u16(), exp, "{m} {p}");
+    }
+    let bad_put = HttpRequest::post(route_url(&h.origin, "/console/api/user/tables/o/items/put"))
+        .header("origin", &h.origin)
+        .unwrap()
+        .header("cookie", &user.cookie)
+        .unwrap()
+        .header("x-csrf-token", &user.csrf)
+        .unwrap()
+        .header("x-gamja-as-of", "123")
+        .unwrap()
+        .json(&json!({}))
+        .unwrap();
+    let bad_get = HttpRequest::get(route_url(&h.origin, "/console/api/user/tables"))
+        .header("cookie", &user.cookie)
+        .unwrap()
+        .header("x-gamja-as-of", "123")
+        .unwrap();
+    for r in [bad_put, bad_get] {
+        assert_eq!(user.client.send(r).await.unwrap().status.as_u16(), 400);
+    }
+    h.shutdown().await
+}
