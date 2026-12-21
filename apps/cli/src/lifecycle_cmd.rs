@@ -1,162 +1,407 @@
-//! Lifecycle & governance CLI commands: `backup`, `quota`, `ilm`, and `upgrade`.
+//! Lifecycle & governance CLI commands: `backup`, `quota`, `ilm`, `storage-profile`, and `upgrade`.
 
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::{
-    ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota},
+    ops::{
+        BucketProfileBinding, COLD_RF1_RISK_STATEMENT, ColdRf1RiskAcknowledgement, IlmAction,
+        IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, StorageProfile, StorageProfileBindRequest,
+        StorageProfileDeleteRequest, StorageProfileGetRequest, StorageProfileUpsertRequest,
+        StorageProtectionPolicy, StorageTier, TenantQuota,
+    },
     validation::MAX_CONFIG_BYTES,
 };
 use model::{Error, Result, time::now_ms};
 use pool::{
     BackupObjectInput, IncrementalBackupEngine, PitrTarget, backup::DEFAULT_BACKUP_BLOCK_SIZE,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     ffi::OsString,
+    fmt::Write as _,
     fs::{self, File},
     io::{BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
+    str::FromStr,
 };
+use transport::ControllerClient;
 
 const MAX_BACKUP_OBJECT_BYTES: usize = 64 * 1024 * 1024;
-
-const BACKUP_USAGE: &str = "Usage:
-  gamja backup run --backup-dir <dir> --snapshot-id <id> --input <dir> [--base <base-id>] [--dataset-id <n>] [--block-size <bytes>]
-  gamja backup verify --backup-dir <dir> <snapshot-id>
-  gamja backup restore --backup-dir <dir> (--snapshot-id <id> | --timestamp-ms <ms>) --out <target-dir>
-  gamja backup schedule list
-  gamja backup schedule set --id <id> --dataset <ds> --interval-secs <n> --keep-last <n> [--max-age-secs <n>] [--disabled]";
-
-const QUOTA_USAGE: &str = "Usage:
-  gamja quota list
-  gamja quota set <tenant-id> --soft-bytes <n> --hard-bytes <n> [--max-iops <n>] [--max-bandwidth-bps <n>] [--warn-at-pct <pct>]";
-
-const ILM_USAGE: &str = "Usage:
-  gamja ilm list
-  gamja ilm set <policy-id> --dataset <ds> (--rule <id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days> ... | --file <policy.json>)";
-
-const STORAGE_PROFILE_USAGE: &str = "Usage:
-  gamja storage-profile list
-  gamja storage-profile get <profile-id>
-  gamja storage-profile set <profile-id> (--file <profile.json> | --class <disk-class> --tier <hot|hybrid|cold> --protection <adaptive|rf3|rs2+1|rf1> [--ack-rf1-risk --accepted-by <who>]) [--expected-revision <n>]
-  gamja storage-profile delete <profile-id> --expected-revision <n>
-  gamja storage-profile bind --bucket <name> --incarnation <dataset:rev> --dataset-id <n> --profile <id> --profile-revision <n> [--owner-generation <n>] [--expected-binding-revision <n>]
-  gamja storage-profile bindings";
-
+const MAX_OPTS: usize = 8;
 const UPGRADE_USAGE: &str = "Usage:
   gamja upgrade plan --target-version <ver>
   gamja upgrade verify --target-version <ver>";
 
-pub fn run_backup(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    match args {
-        [sub, rest @ ..] if sub == "run" => cmd_backup_run(rest, format),
-        [sub, rest @ ..] if sub == "verify" => cmd_backup_verify(rest, format),
-        [sub, rest @ ..] if sub == "restore" => cmd_backup_restore(rest, format),
-        [sub, rest @ ..] if sub == "schedule" => cmd_backup_schedule(conn, rest, format),
-        _ => Err(Error::InvalidArgument(BACKUP_USAGE.into())),
+#[derive(Clone, Copy)]
+enum Kind {
+    Bool,
+    Path,
+    Str,
+    Rule,
+    Check(fn(&str) -> Result<()>),
+}
+/// `(flag, usage_arg, kind, mode, hint)` — `mode`: 0=opt, 1=req, 2=alt1, 3=alt2, 4=alt_opt.
+type Opt = (&'static str, &'static str, Kind, u8, &'static str);
+struct Verb {
+    path: &'static [&'static str],
+    pos: Option<(&'static str, bool)>,
+    opts: &'static [Opt],
+    connect: bool,
+    run: fn(&Parsed<'_>) -> Result<()>,
+}
+
+/// Single-source definition for `command_spec`, completions, usage rendering, and dispatch.
+pub(crate) struct LifecycleFamily {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub subcommands: &'static [&'static str],
+    connect: bool,
+    verbs: &'static [Verb],
+}
+
+struct Parsed<'a> {
+    family: &'static str,
+    verb: &'static Verb,
+    format: OutputFormat,
+    ctrl: Option<&'a ControllerClient>,
+    pos: Option<&'a str>,
+    vals: [Option<&'a OsString>; MAX_OPTS],
+    rules: Vec<IlmRule>,
+}
+
+impl<'a> Parsed<'a> {
+    fn err(&self, item: &str) -> Error {
+        let p = self.verb.path;
+        let scope = if p.len() == 2 {
+            p.join(" ")
+        } else {
+            format!("{} {}", self.family, p[0])
+        };
+        Error::InvalidArgument(format!("{scope} requires {item}").into())
+    }
+    fn ctrl(&self) -> Result<&'a ControllerClient> {
+        self.ctrl
+            .ok_or_else(|| Error::InvalidArgument("controller connection required".into()))
+    }
+    fn out<T: serde::Serialize>(&self, v: &T) -> Result<()> {
+        self.format.present(v)
+    }
+    fn pos(&self) -> Result<&'a str> {
+        self.pos.ok_or_else(|| self.err("<arg>"))
+    }
+    fn val(&self, f: &str) -> Result<&'a OsString> {
+        self.verb
+            .opts
+            .iter()
+            .position(|o| o.0 == f)
+            .and_then(|i| self.vals[i])
+            .ok_or_else(|| self.err(f))
+    }
+    fn str(&self, f: &str) -> Result<&'a str> {
+        text(self.val(f)?)
+    }
+    fn path(&self, f: &str) -> Result<&'a Path> {
+        Ok(Path::new(self.val(f)?))
+    }
+    fn num<T: FromStr>(&self, f: &str) -> Result<T>
+    where
+        T::Err: std::fmt::Display,
+    {
+        crate::number(self.val(f)?)
     }
 }
 
-fn cmd_backup_run(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut backup_dir: Option<PathBuf> = None;
-    let mut snapshot_id: Option<String> = None;
-    let mut base_id: Option<String> = None;
-    let mut input_dir: Option<PathBuf> = None;
-    let mut dataset_id: u64 = 1;
-    let mut block_size: usize = DEFAULT_BACKUP_BLOCK_SIZE;
+fn chk_num<T: FromStr>(s: &str) -> Result<()>
+where
+    T::Err: std::fmt::Display,
+{
+    s.parse::<T>()
+        .map(|_| ())
+        .map_err(|e| Error::invalid_input("invalid numeric argument", e))
+}
 
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--backup-dir" => backup_dir = Some(cursor.next_path("--backup-dir requires a path")?),
-            "--snapshot-id" => {
-                snapshot_id = Some(cursor.next_string("--snapshot-id requires an id")?);
+fn push_opt(out: &mut String, o: &Opt) {
+    out.push_str(o.0);
+    if !o.1.is_empty() {
+        out.push(' ');
+        out.push_str(o.1);
+    }
+}
+
+impl LifecycleFamily {
+    fn usage_err(&self) -> Error {
+        let mut out = String::from("Usage:");
+        for v in self.verbs {
+            let _ = write!(out, "\n  gamja {} {}", self.name, v.path.join(" "));
+            if let Some((l, false)) = v.pos {
+                let _ = write!(out, " {l}");
             }
-            "--base" => base_id = Some(cursor.next_string("--base requires a snapshot id")?),
-            "--input" => input_dir = Some(cursor.next_path("--input requires a directory")?),
-            "--dataset-id" => dataset_id = cursor.next_num("--dataset-id requires a u64")?,
-            "--block-size" => block_size = cursor.next_num("--block-size requires bytes")?,
-            _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
+            let mut alt = false;
+            for o in v.opts {
+                if o.3 <= 1 {
+                    out.push_str(if o.3 == 1 { " " } else { " [" });
+                    push_opt(&mut out, o);
+                    if o.3 == 0 {
+                        out.push(']');
+                    }
+                } else if !alt {
+                    alt = true;
+                    for (g, sep) in [(2, " ("), (3, " | "), (4, " [")] {
+                        let mut first = true;
+                        for a in v.opts.iter().filter(|a| a.3 == g) {
+                            out.push_str(if first { sep } else { " " });
+                            first = false;
+                            push_opt(&mut out, a);
+                        }
+                        if g == 4 && !first {
+                            out.push(']');
+                        }
+                    }
+                    out.push(')');
+                }
+            }
+            if let Some((l, true)) = v.pos {
+                let _ = write!(out, " {l}");
+            }
         }
+        Error::InvalidArgument(out.into())
     }
 
-    let backup_dir = backup_dir.ok_or(Error::InvalidArgument(
-        "backup run requires --backup-dir".into(),
-    ))?;
-    let snapshot_id = snapshot_id.ok_or(Error::InvalidArgument(
-        "backup run requires --snapshot-id".into(),
-    ))?;
-    let input_dir =
-        input_dir.ok_or(Error::InvalidArgument("backup run requires --input".into()))?;
-    let entries = collect_backup_entries(&input_dir)?;
-    let engine = IncrementalBackupEngine::open(&backup_dir, block_size)?;
-    let objects = entries.into_iter().map(|entry| {
-        let reader = BoundedFileReader::open(&entry.path, MAX_BACKUP_OBJECT_BYTES)?;
+    pub(crate) fn run(
+        &'static self,
+        conn: &ConnectionFlags,
+        args: &[OsString],
+        format: OutputFormat,
+    ) -> Result<()> {
+        let need_conn = self.connect
+            || self
+                .verbs
+                .iter()
+                .any(|v| v.connect && args.first().is_some_and(|a| a == v.path[0]));
+        let ctrl = need_conn.then(|| conn.connect_controller()).transpose()?;
+        let Some(verb) = self
+            .verbs
+            .iter()
+            .find(|v| args.len() >= v.path.len() && args.iter().zip(v.path).all(|(a, p)| a == *p))
+        else {
+            return Err(self.usage_err());
+        };
+        let rest = &args[verb.path.len()..];
+        let (mut pos, flag_args) = match verb.pos {
+            Some((_, false)) => match rest {
+                [h, t @ ..] => (Some(text(h)?), t),
+                [] => return Err(self.usage_err()),
+            },
+            _ => (None, rest),
+        };
+        let (mut vals, mut rules, mut cur) =
+            ([None; MAX_OPTS], Vec::new(), ArgCursor::new(flag_args));
+        while let Some(flag) = cur.next_flag()? {
+            if let Some((i, o)) = verb.opts.iter().enumerate().find(|(_, o)| o.0 == flag) {
+                let val = if matches!(o.2, Kind::Bool) {
+                    &args[0]
+                } else {
+                    let raw = cur.next_os("").map_err(|_| {
+                        Error::InvalidArgument(format!("{} requires {}", o.0, o.4).into())
+                    })?;
+                    match o.2 {
+                        Kind::Str => {
+                            text(raw)?;
+                        }
+                        Kind::Rule => rules.push(parse_ilm_rule_spec(text(raw)?)?),
+                        Kind::Check(f) => f(text(raw)?)?,
+                        Kind::Bool | Kind::Path => {}
+                    }
+                    raw
+                };
+                vals[i] = Some(val);
+            } else if verb.pos.is_some_and(|(_, any)| any) && pos.is_none() {
+                pos = Some(flag);
+            } else {
+                return Err(self.usage_err());
+            }
+        }
+        let p = Parsed {
+            family: self.name,
+            verb,
+            format,
+            ctrl: ctrl.as_ref(),
+            pos,
+            vals,
+            rules,
+        };
+        if let Some((_, o)) = verb
+            .opts
+            .iter()
+            .enumerate()
+            .find(|(i, o)| o.3 == 1 && p.vals[*i].is_none())
+        {
+            return Err(p.err(o.0));
+        }
+        if let Some((l, true)) = verb.pos
+            && p.pos.is_none()
+        {
+            return Err(p.err(l));
+        }
+        (verb.run)(&p)
+    }
+}
+
+const C_U64: Kind = Kind::Check(chk_num::<u64>);
+const C_USZ: Kind = Kind::Check(chk_num::<usize>);
+const C_U8: Kind = Kind::Check(chk_num::<u8>);
+const C_TIER: Kind = Kind::Check(|s| StorageTier::parse_str(s).map(|_| ()));
+const C_PROT: Kind = Kind::Check(|s| parse_protection(s).map(|_| ()));
+
+macro_rules! fam {
+    ($id:ident = $name:literal, $sum:literal, subs: $subs:expr, conn: $c:expr, [$($path:expr, $pos:expr, $vc:expr, $opts:expr => $run:expr),+ $(,)?]) => {
+        pub(crate) const $id: LifecycleFamily = LifecycleFamily {
+            name: $name, summary: $sum, subcommands: $subs, connect: $c,
+            verbs: &[$(Verb { path: $path, pos: $pos, opts: $opts, connect: $vc, run: $run }),+],
+        };
+    };
+}
+
+fam!(BACKUP = "backup", "Run, verify, restore, or schedule backups", subs: &["run", "verify", "restore", "schedule"], conn: false, [
+    &["run"], None, false, &[
+        ("--backup-dir", "<dir>", Kind::Path, 1, "a path"),
+        ("--snapshot-id", "<id>", Kind::Str, 1, "an id"),
+        ("--input", "<dir>", Kind::Path, 1, "a directory"),
+        ("--base", "<base-id>", Kind::Str, 0, "a snapshot id"),
+        ("--dataset-id", "<n>", C_U64, 0, "a u64"),
+        ("--block-size", "<bytes>", C_USZ, 0, "bytes"),
+    ] => cmd_backup_run,
+    &["verify"], Some(("<snapshot-id>", true)), false, &[("--backup-dir", "<dir>", Kind::Path, 1, "a path")] => cmd_backup_verify,
+    &["restore"], None, false, &[
+        ("--backup-dir", "<dir>", Kind::Path, 1, "a path"),
+        ("--snapshot-id", "<id>", Kind::Str, 2, "an id"),
+        ("--timestamp-ms", "<ms>", C_U64, 3, "epoch ms"),
+        ("--out", "<target-dir>", Kind::Path, 1, "a directory"),
+    ] => cmd_backup_restore,
+    &["schedule", "list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_snapshot_schedules()?),
+    &["schedule", "set"], None, true, &[
+        ("--id", "<id>", Kind::Str, 1, "schedule_id"),
+        ("--dataset", "<ds>", Kind::Str, 1, "name"),
+        ("--interval-secs", "<n>", C_U64, 0, "seconds"),
+        ("--keep-last", "<n>", C_USZ, 0, "count"),
+        ("--max-age-secs", "<n>", C_U64, 0, "seconds"),
+        ("--disabled", "", Kind::Bool, 0, ""),
+    ] => cmd_backup_schedule_set,
+]);
+
+fam!(QUOTA = "quota", "List or set tenant capacity and rate quotas", subs: &["list", "set"], conn: true, [
+    &["list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_tenant_quotas()?),
+    &["set"], Some(("<tenant-id>", false)), true, &[
+        ("--soft-bytes", "<n>", C_U64, 0, "bytes"),
+        ("--hard-bytes", "<n>", C_U64, 1, "bytes"),
+        ("--max-iops", "<n>", C_U64, 0, "rate"),
+        ("--max-bandwidth-bps", "<n>", C_U64, 0, "bytes/sec"),
+        ("--warn-at-pct", "<pct>", C_U8, 0, "0..=100"),
+    ] => cmd_quota_set,
+]);
+
+fam!(ILM = "ilm", "List or set information lifecycle policies", subs: &["list", "set"], conn: true, [
+    &["list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_ilm_policies()?),
+    &["set"], Some(("<policy-id>", false)), true, &[
+        ("--dataset", "<ds>", Kind::Str, 0, "name"),
+        ("--rule", "<id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days> ...", Kind::Rule, 2, "spec"),
+        ("--file", "<policy.json>", Kind::Path, 3, "JSON path"),
+    ] => cmd_ilm_set,
+]);
+
+fam!(STORAGE_PROFILE = "storage-profile", "Manage revisioned disk-class storage profiles and bucket bindings", subs: &["list", "get", "set", "delete", "bind", "bindings"], conn: true, [
+    &["list"], None, true, &[] => |p| p.out(&p.ctrl()?.list_storage_profiles()?.iter().map(profile_view).collect::<Vec<_>>()),
+    &["get"], Some(("<profile-id>", false)), true, &[] => |p| p.out(&profile_view(&p.ctrl()?.get_storage_profile(&StorageProfileGetRequest { profile_id: p.pos()?.to_owned() })?)),
+    &["set"], Some(("<profile-id>", false)), true, &[
+        ("--file", "<profile.json>", Kind::Path, 2, "JSON path"),
+        ("--class", "<disk-class>", Kind::Str, 3, "a disk class"),
+        ("--tier", "<hot|hybrid|cold>", C_TIER, 3, "hot|hybrid|cold"),
+        ("--protection", "<adaptive|rf3|rs2+1|rf1>", C_PROT, 3, "scheme"),
+        ("--ack-rf1-risk", "", Kind::Bool, 4, ""),
+        ("--accepted-by", "<who>", Kind::Str, 4, "principal"),
+        ("--expected-revision", "<n>", C_U64, 0, "a u64"),
+    ] => cmd_profile_set,
+    &["delete"], Some(("<profile-id>", false)), true, &[("--expected-revision", "<n>", C_U64, 1, "a u64")] => |p| {
+        let req = StorageProfileDeleteRequest { profile_id: p.pos()?.to_owned(), expected_revision: p.num("--expected-revision")? };
+        req.validate()?;
+        p.ctrl()?.delete_storage_profile(&req)?;
+        p.out(&json!({ "deleted": true, "profile_id": req.profile_id }))
+    },
+    &["bind"], None, true, &[
+        ("--bucket", "<name>", Kind::Str, 1, "name"),
+        ("--incarnation", "<dataset:rev>", Kind::Str, 1, "dataset:rev"),
+        ("--dataset-id", "<n>", C_U64, 1, "a u64"),
+        ("--profile", "<id>", Kind::Str, 1, "profile id"),
+        ("--profile-revision", "<n>", C_U64, 1, "a u64"),
+        ("--owner-generation", "<n>", C_U64, 0, "a u64"),
+        ("--expected-binding-revision", "<n>", C_U64, 0, "a u64"),
+    ] => cmd_profile_bind,
+    &["bindings"], None, true, &[] => |p| p.out(&p.ctrl()?.list_bucket_profile_bindings()?),
+]);
+
+fn load_json<T: serde::de::DeserializeOwned>(path: &Path, label: &'static str) -> Result<T> {
+    serde_json::from_slice(&model::fs::read_bounded(path, MAX_CONFIG_BYTES)?)
+        .map_err(|e| Error::invalid_input(label, e))
+}
+
+fn profile_view(p: &StorageProfile) -> Value {
+    json!({ "profile": p, "durability_at_ack_node_losses": p.durability_at_ack(), "rf1_warning": p.is_explicit_cold_rf1().then_some(COLD_RF1_RISK_STATEMENT) })
+}
+
+fn parse_protection(raw: &str) -> Result<StorageProtectionPolicy> {
+    use StorageProtectionPolicy as P;
+    match raw.to_ascii_lowercase().as_str() {
+        "adaptive" => Ok(P::Adaptive),
+        "rf3" => Ok(P::Replicated {
+            factor: 3,
+            write_quorum: 2,
+        }),
+        "rs2+1" | "rs(2,1)" => Ok(P::Erasure {
+            scheme: contracts::replication::ErasureScheme::RS_2_1,
+            write_quorum: 3,
+        }),
+        "rf1" => Ok(P::Replicated {
+            factor: 1,
+            write_quorum: 1,
+        }),
+        _ => Err(Error::InvalidArgument(
+            format!("unsupported --protection '{raw}' (expected adaptive, rf3, rs2+1, or rf1)")
+                .into(),
+        )),
+    }
+}
+
+fn cmd_backup_run(p: &Parsed<'_>) -> Result<()> {
+    let (backup_dir, snapshot_id, input_dir) = (
+        p.path("--backup-dir")?,
+        p.str("--snapshot-id")?,
+        p.path("--input")?,
+    );
+    let dataset_id = p.num("--dataset-id").unwrap_or(1);
+    let engine = IncrementalBackupEngine::open(
+        backup_dir,
+        p.num("--block-size").unwrap_or(DEFAULT_BACKUP_BLOCK_SIZE),
+    )?;
+    let objects = collect_backup_entries(input_dir)?.into_iter().map(|e| {
         Ok(BackupObjectInput {
             dataset_id,
-            key: entry.key,
+            key: e.key,
             generation: 1,
-            payload: reader,
+            payload: BoundedFileReader::open(&e.path, MAX_BACKUP_OBJECT_BYTES)?,
         })
     });
-    let manifest = engine.create_backup(&snapshot_id, base_id.as_deref(), now_ms(), objects)?;
-    format.present(&manifest)
+    p.out(&engine.create_backup(snapshot_id, p.str("--base").ok(), now_ms(), objects)?)
 }
 
-fn cmd_backup_verify(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut backup_dir: Option<PathBuf> = None;
-    let mut snapshot_id: Option<String> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--backup-dir" => backup_dir = Some(cursor.next_path("--backup-dir requires a path")?),
-            other if snapshot_id.is_none() => snapshot_id = Some(other.to_owned()),
-            _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
-        }
-    }
-    let backup_dir = backup_dir.ok_or(Error::InvalidArgument(
-        "backup verify requires --backup-dir".into(),
-    ))?;
-    let snapshot_id = snapshot_id.ok_or(Error::InvalidArgument(
-        "backup verify requires <snapshot-id>".into(),
-    ))?;
-    let engine = IncrementalBackupEngine::open(&backup_dir, DEFAULT_BACKUP_BLOCK_SIZE)?;
-    let report = engine.verify_backup(&snapshot_id)?;
-    format.present(&json!({
-        "snapshot_id": report.snapshot_id,
-        "valid": true,
-        "verified_snapshots": report.verified_snapshots,
-        "verified_chunks": report.verified_chunks,
-        "verified_bytes": report.verified_bytes,
-    }))
+fn cmd_backup_verify(p: &Parsed<'_>) -> Result<()> {
+    let r = IncrementalBackupEngine::open(p.path("--backup-dir")?, DEFAULT_BACKUP_BLOCK_SIZE)?
+        .verify_backup(p.pos()?)?;
+    p.out(&json!({ "snapshot_id": r.snapshot_id, "valid": true, "verified_snapshots": r.verified_snapshots, "verified_chunks": r.verified_chunks, "verified_bytes": r.verified_bytes }))
 }
 
-fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut backup_dir: Option<PathBuf> = None;
-    let mut snapshot_id: Option<String> = None;
-    let mut timestamp_ms: Option<u64> = None;
-    let mut out_dir: Option<PathBuf> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--backup-dir" => backup_dir = Some(cursor.next_path("--backup-dir requires a path")?),
-            "--snapshot-id" => {
-                snapshot_id = Some(cursor.next_string("--snapshot-id requires an id")?);
-            }
-            "--timestamp-ms" => {
-                timestamp_ms = Some(cursor.next_num("--timestamp-ms requires epoch ms")?);
-            }
-            "--out" => out_dir = Some(cursor.next_path("--out requires a directory")?),
-            _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
-        }
-    }
-    let backup_dir = backup_dir.ok_or(Error::InvalidArgument(
-        "backup restore requires --backup-dir".into(),
-    ))?;
-    let out_dir = out_dir.ok_or(Error::InvalidArgument(
-        "backup restore requires --out".into(),
-    ))?;
-    let target = match (snapshot_id, timestamp_ms) {
-        (Some(id), None) => PitrTarget::SnapshotId(id),
+fn cmd_backup_restore(p: &Parsed<'_>) -> Result<()> {
+    let (backup_dir, out_dir) = (p.path("--backup-dir")?, p.path("--out")?);
+    let target = match (p.str("--snapshot-id").ok(), p.num("--timestamp-ms").ok()) {
+        (Some(id), None) => PitrTarget::SnapshotId(id.to_owned()),
         (None, Some(ts)) => PitrTarget::TimestampMs(ts),
         _ => {
             return Err(Error::InvalidArgument(
@@ -164,175 +409,150 @@ fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
             ));
         }
     };
-    let engine = IncrementalBackupEngine::open(&backup_dir, DEFAULT_BACKUP_BLOCK_SIZE)?;
-    let restored = engine.restore_pitr(target, |meta, stream| {
-        let rel = sanitize_relative_path(meta.key)?;
-        let dst = out_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        model::fs::atomic_write_with(&dst, None, |file| {
-            let mut writer = BufWriter::new(file);
-            stream.write_to(&mut writer)?;
-            writer.flush()?;
-            Ok(())
-        })
-    })?;
-    fs::create_dir_all(&out_dir)?;
-    format.present(&json!({
-        "snapshot_id": restored.snapshot_id,
-        "created_at_ms": restored.created_at_ms,
-        "restored_objects": restored.restored_objects,
-        "restored_bytes": restored.restored_bytes,
-        "out_dir": out_dir,
-    }))
+    let r = IncrementalBackupEngine::open(backup_dir, DEFAULT_BACKUP_BLOCK_SIZE)?.restore_pitr(
+        target,
+        |meta, stream| {
+            let dst = out_dir.join(sanitize_relative_path(meta.key)?);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            model::fs::atomic_write_with(&dst, None, |file| {
+                let mut w = BufWriter::new(file);
+                stream.write_to(&mut w)?;
+                w.flush()?;
+                Ok(())
+            })
+        },
+    )?;
+    fs::create_dir_all(out_dir)?;
+    p.out(&json!({ "snapshot_id": r.snapshot_id, "created_at_ms": r.created_at_ms, "restored_objects": r.restored_objects, "restored_bytes": r.restored_bytes, "out_dir": out_dir }))
 }
 
-fn cmd_backup_schedule(
-    conn: &ConnectionFlags,
-    args: &[OsString],
-    format: OutputFormat,
-) -> Result<()> {
-    let ctrl = conn.connect_controller()?;
-    match args {
-        [sub] if sub == "list" => format.present(&ctrl.list_snapshot_schedules()?),
-        [sub, rest @ ..] if sub == "set" => {
-            let mut schedule_id: Option<String> = None;
-            let mut dataset: Option<String> = None;
-            let mut interval_secs: u64 = 3600;
-            let mut keep_last: usize = 7;
-            let mut max_age_secs: u64 = 604_800;
-            let mut enabled = true;
-            let mut cursor = ArgCursor::new(rest);
-            while let Some(flag) = cursor.next_flag()? {
-                match flag {
-                    "--id" => schedule_id = Some(cursor.next_string("--id requires schedule_id")?),
-                    "--dataset" => dataset = Some(cursor.next_string("--dataset requires name")?),
-                    "--interval-secs" => {
-                        interval_secs = cursor.next_num("--interval-secs requires seconds")?;
-                    }
-                    "--keep-last" => keep_last = cursor.next_num("--keep-last requires count")?,
-                    "--max-age-secs" => {
-                        max_age_secs = cursor.next_num("--max-age-secs requires seconds")?;
-                    }
-                    "--disabled" => enabled = false,
-                    _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
-                }
-            }
-            let sched = SnapshotSchedule {
-                schedule_id: schedule_id
-                    .ok_or(Error::InvalidArgument("schedule set requires --id".into()))?,
-                dataset: dataset.ok_or(Error::InvalidArgument(
-                    "schedule set requires --dataset".into(),
-                ))?,
-                interval_secs,
-                keep_last,
-                max_age_secs,
-                enabled,
-                last_run_ms: None,
-            };
-            sched.validate()?;
-            format.present(&ctrl.upsert_snapshot_schedule(&sched)?)
-        }
-        _ => Err(Error::InvalidArgument(BACKUP_USAGE.into())),
-    }
+fn cmd_backup_schedule_set(p: &Parsed<'_>) -> Result<()> {
+    let sched = SnapshotSchedule {
+        schedule_id: p.str("--id")?.to_owned(),
+        dataset: p.str("--dataset")?.to_owned(),
+        interval_secs: p.num("--interval-secs").unwrap_or(3600),
+        keep_last: p.num("--keep-last").unwrap_or(7),
+        max_age_secs: p.num("--max-age-secs").unwrap_or(604_800),
+        enabled: p.val("--disabled").is_err(),
+        last_run_ms: None,
+    };
+    sched.validate()?;
+    p.out(&p.ctrl()?.upsert_snapshot_schedule(&sched)?)
 }
 
-pub fn run_quota(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let ctrl = conn.connect_controller()?;
-    match args {
-        [sub] if sub == "list" => format.present(&ctrl.list_tenant_quotas()?),
-        [sub, tenant_os, rest @ ..] if sub == "set" => {
-            let tenant_id = text(tenant_os)?.to_owned();
-            let mut soft_bytes: Option<u64> = None;
-            let mut hard_bytes: Option<u64> = None;
-            let mut max_iops: u64 = 10_000;
-            let mut max_bandwidth_bps: u64 = 512 * 1024 * 1024;
-            let mut warn_at_pct: u8 = 80;
-            let mut cursor = ArgCursor::new(rest);
-            while let Some(flag) = cursor.next_flag()? {
-                match flag {
-                    "--soft-bytes" => {
-                        soft_bytes = Some(cursor.next_num("--soft-bytes requires bytes")?)
-                    }
-                    "--hard-bytes" => {
-                        hard_bytes = Some(cursor.next_num("--hard-bytes requires bytes")?)
-                    }
-                    "--max-iops" => max_iops = cursor.next_num("--max-iops requires rate")?,
-                    "--max-bandwidth-bps" => {
-                        max_bandwidth_bps =
-                            cursor.next_num("--max-bandwidth-bps requires bytes/sec")?;
-                    }
-                    "--warn-at-pct" => {
-                        warn_at_pct = cursor.next_num("--warn-at-pct requires 0..=100")?;
-                    }
-                    _ => return Err(Error::InvalidArgument(QUOTA_USAGE.into())),
-                }
-            }
-            let hard = hard_bytes.ok_or(Error::InvalidArgument(
-                "quota set requires --hard-bytes".into(),
-            ))?;
-            let quota = TenantQuota {
-                tenant_id,
-                limits: QuotaRule {
-                    soft_bytes: soft_bytes.unwrap_or((hard / 100) * u64::from(warn_at_pct)),
-                    hard_bytes: hard,
-                    max_iops,
-                    max_bandwidth_bps,
-                    warn_at_pct,
-                },
-            };
-            quota.validate()?;
-            format.present(&ctrl.upsert_tenant_quota(&quota)?)
-        }
-        _ => Err(Error::InvalidArgument(QUOTA_USAGE.into())),
-    }
+fn cmd_quota_set(p: &Parsed<'_>) -> Result<()> {
+    let (hard_bytes, warn_at_pct) = (
+        p.num("--hard-bytes")?,
+        p.num("--warn-at-pct").unwrap_or(80u8),
+    );
+    let limits = QuotaRule {
+        soft_bytes: p
+            .num("--soft-bytes")
+            .unwrap_or((hard_bytes / 100) * u64::from(warn_at_pct)),
+        hard_bytes,
+        max_iops: p.num("--max-iops").unwrap_or(10_000),
+        max_bandwidth_bps: p.num("--max-bandwidth-bps").unwrap_or(512 * 1024 * 1024),
+        warn_at_pct,
+    };
+    let quota = TenantQuota {
+        tenant_id: p.pos()?.to_owned(),
+        limits,
+    };
+    quota.validate()?;
+    p.out(&p.ctrl()?.upsert_tenant_quota(&quota)?)
 }
 
-pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let ctrl = conn.connect_controller()?;
-    match args {
-        [sub] if sub == "list" => format.present(&ctrl.list_ilm_policies()?),
-        [sub, policy_os, rest @ ..] if sub == "set" => {
-            let policy_id = text(policy_os)?.to_owned();
-            let mut dataset: Option<String> = None;
-            let mut rules: Vec<IlmRule> = Vec::new();
-            let mut json_file: Option<PathBuf> = None;
-            let mut cursor = ArgCursor::new(rest);
-            while let Some(flag) = cursor.next_flag()? {
-                match flag {
-                    "--dataset" => dataset = Some(cursor.next_string("--dataset requires name")?),
-                    "--rule" => {
-                        rules
-                            .push(cursor.next_parsed("--rule requires spec", parse_ilm_rule_spec)?);
-                    }
-                    "--file" => json_file = Some(cursor.next_path("--file requires JSON path")?),
-                    _ => return Err(Error::InvalidArgument(ILM_USAGE.into())),
-                }
-            }
-            let policy = if let Some(path) = json_file {
-                let raw = model::fs::read_bounded(&path, MAX_CONFIG_BYTES)?;
-                let mut loaded: IlmPolicy = serde_json::from_slice(&raw)
-                    .map_err(|e| Error::invalid_input("invalid ILM policy JSON", e))?;
-                loaded.policy_id = policy_id;
-                if let Some(ds) = dataset {
-                    loaded.dataset = ds;
-                }
-                loaded
-            } else {
-                IlmPolicy {
-                    policy_id,
-                    dataset: dataset
-                        .ok_or(Error::InvalidArgument("ilm set requires --dataset".into()))?,
-                    rules,
-                    updated_at_ms: now_ms(),
-                }
-            };
-            policy.validate()?;
-            format.present(&ctrl.upsert_ilm_policy(&policy)?)
+fn cmd_ilm_set(p: &Parsed<'_>) -> Result<()> {
+    let policy_id = p.pos()?.to_owned();
+    let policy = if let Ok(path) = p.path("--file") {
+        let mut loaded: IlmPolicy = load_json(path, "invalid ILM policy JSON")?;
+        loaded.policy_id = policy_id;
+        if let Ok(ds) = p.str("--dataset") {
+            loaded.dataset = ds.to_owned();
         }
-        _ => Err(Error::InvalidArgument(ILM_USAGE.into())),
-    }
+        loaded
+    } else {
+        IlmPolicy {
+            policy_id,
+            dataset: p.str("--dataset")?.to_owned(),
+            rules: p.rules.clone(),
+            updated_at_ms: now_ms(),
+        }
+    };
+    policy.validate()?;
+    p.out(&p.ctrl()?.upsert_ilm_policy(&policy)?)
+}
+
+fn cmd_profile_set(p: &Parsed<'_>) -> Result<()> {
+    let (profile_id, expected_revision): (_, u64) = (
+        p.pos()?.to_owned(),
+        p.num("--expected-revision").unwrap_or(0),
+    );
+    let profile = if let Ok(path) = p.path("--file") {
+        let mut loaded: StorageProfile = load_json(path, "invalid storage profile JSON")?;
+        loaded.profile_id = profile_id;
+        loaded
+    } else {
+        let rf1_risk_ack = if p.val("--ack-rf1-risk").is_ok() {
+            let msg = format!("--ack-rf1-risk requires --accepted-by: {COLD_RF1_RISK_STATEMENT}");
+            let accepted_by = p
+                .str("--accepted-by")
+                .map_err(|_| Error::InvalidArgument(msg.into()))?
+                .to_owned();
+            Some(ColdRf1RiskAcknowledgement {
+                acknowledged: true,
+                accepted_by,
+                accepted_at_ms: Some(now_ms()),
+            })
+        } else {
+            None
+        };
+        StorageProfile {
+            profile_id,
+            revision: expected_revision.saturating_add(1),
+            disk_class: p.str("--class")?.to_owned(),
+            required_tags: Default::default(),
+            strict_tier: true,
+            tier_role: StorageTier::parse_str(p.str("--tier")?)?,
+            protection: p
+                .str("--protection")
+                .ok()
+                .map(parse_protection)
+                .transpose()?
+                .unwrap_or_default(),
+            rf1_risk_ack,
+            min_distinct_nodes: None,
+            updated_at_ms: now_ms(),
+        }
+    };
+    let req = StorageProfileUpsertRequest {
+        expected_revision,
+        profile,
+    };
+    req.validate()?;
+    p.out(&profile_view(&p.ctrl()?.upsert_storage_profile(&req)?))
+}
+
+fn cmd_profile_bind(p: &Parsed<'_>) -> Result<()> {
+    let expected_binding_revision: u64 = p.num("--expected-binding-revision").unwrap_or(0);
+    let binding = BucketProfileBinding {
+        bucket_name: p.str("--bucket")?.to_owned(),
+        bucket_incarnation: p.str("--incarnation")?.to_owned(),
+        dataset_id: p.num("--dataset-id")?,
+        owner_generation: p.num("--owner-generation").unwrap_or(0),
+        profile_id: p.str("--profile")?.to_owned(),
+        profile_revision: p.num("--profile-revision")?,
+        binding_revision: expected_binding_revision.saturating_add(1),
+        updated_at_ms: now_ms(),
+    };
+    let req = StorageProfileBindRequest {
+        expected_binding_revision,
+        binding,
+    };
+    req.validate()?;
+    p.out(&p.ctrl()?.bind_bucket_storage_profile(&req)?)
 }
 
 pub fn run_upgrade(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -342,283 +562,43 @@ pub fn run_upgrade(conn: &ConnectionFlags, args: &[OsString], format: OutputForm
     if flag != "--target-version" {
         return Err(Error::InvalidArgument(UPGRADE_USAGE.into()));
     }
-    let target_version = text(ver)?;
-    let ctrl = conn.connect_controller()?;
+    let (target, ctrl) = (text(ver)?, conn.connect_controller()?);
     match text(sub)? {
-        "plan" => format.present(&ctrl.upgrade_plan(target_version)?),
-        "verify" => format.present(&ctrl.upgrade_verify(target_version)?),
+        "plan" => format.present(&ctrl.upgrade_plan(target)?),
+        "verify" => format.present(&ctrl.upgrade_verify(target)?),
         _ => Err(Error::InvalidArgument(UPGRADE_USAGE.into())),
     }
 }
 
-pub fn run_storage_profile(
-    conn: &ConnectionFlags,
-    args: &[OsString],
-    format: OutputFormat,
-) -> Result<()> {
-    use contracts::ops::{
-        BucketProfileBinding, COLD_RF1_RISK_STATEMENT, ColdRf1RiskAcknowledgement, StorageProfile,
-        StorageProfileBindRequest, StorageProfileDeleteRequest, StorageProfileGetRequest,
-        StorageProfileUpsertRequest, StorageProtectionPolicy, StorageTier,
-    };
-    let ctrl = conn.connect_controller()?;
-    match args {
-        [sub] if sub == "list" => {
-            let profiles = ctrl.list_storage_profiles()?;
-            let annotated: Vec<_> = profiles
-                .into_iter()
-                .map(|p| {
-                    let is_rf1 = p.is_explicit_cold_rf1();
-                    let durability_at_ack = p.durability_at_ack();
-                    json!({
-                        "profile": p,
-                        "durability_at_ack_node_losses": durability_at_ack,
-                        "rf1_warning": is_rf1.then_some(COLD_RF1_RISK_STATEMENT),
-                    })
-                })
-                .collect();
-            format.present(&annotated)
-        }
-        [sub] if sub == "bindings" => format.present(&ctrl.list_bucket_profile_bindings()?),
-        [sub, id_os] if sub == "get" => {
-            let req = StorageProfileGetRequest {
-                profile_id: text(id_os)?.to_owned(),
-            };
-            let p = ctrl.get_storage_profile(&req)?;
-            let is_rf1 = p.is_explicit_cold_rf1();
-            let durability_at_ack = p.durability_at_ack();
-            format.present(&json!({
-                "profile": p,
-                "durability_at_ack_node_losses": durability_at_ack,
-                "rf1_warning": is_rf1.then_some(COLD_RF1_RISK_STATEMENT),
-            }))
-        }
-        [sub, id_os, rest @ ..] if sub == "delete" => {
-            let mut expected_revision: Option<u64> = None;
-            let mut cursor = ArgCursor::new(rest);
-            while let Some(flag) = cursor.next_flag()? {
-                match flag {
-                    "--expected-revision" => {
-                        expected_revision =
-                            Some(cursor.next_num("--expected-revision requires a u64")?)
-                    }
-                    _ => return Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
-                }
-            }
-            let req = StorageProfileDeleteRequest {
-                profile_id: text(id_os)?.to_owned(),
-                expected_revision: expected_revision.ok_or(Error::InvalidArgument(
-                    "storage-profile delete requires --expected-revision".into(),
-                ))?,
-            };
-            req.validate()?;
-            ctrl.delete_storage_profile(&req)?;
-            format.present(&json!({ "deleted": true, "profile_id": req.profile_id }))
-        }
-        [sub, id_os, rest @ ..] if sub == "set" => {
-            let profile_id = text(id_os)?.to_owned();
-            let mut expected_revision: u64 = 0;
-            let mut json_file: Option<PathBuf> = None;
-            let mut disk_class: Option<String> = None;
-            let mut tier: Option<StorageTier> = None;
-            let mut protection: Option<StorageProtectionPolicy> = None;
-            let mut ack_rf1 = false;
-            let mut accepted_by: Option<String> = None;
-            let mut cursor = ArgCursor::new(rest);
-            while let Some(flag) = cursor.next_flag()? {
-                match flag {
-                    "--file" => json_file = Some(cursor.next_path("--file requires JSON path")?),
-                    "--expected-revision" => {
-                        expected_revision =
-                            cursor.next_num("--expected-revision requires a u64")?;
-                    }
-                    "--class" => {
-                        disk_class = Some(cursor.next_string("--class requires a disk class")?)
-                    }
-                    "--tier" => {
-                        tier = Some(StorageTier::parse_str(
-                            &cursor.next_string("--tier requires hot|hybrid|cold")?,
-                        )?)
-                    }
-                    "--protection" => {
-                        let raw = cursor.next_string("--protection requires scheme")?;
-                        protection = Some(match raw.to_ascii_lowercase().as_str() {
-                            "adaptive" => StorageProtectionPolicy::Adaptive,
-                            "rf3" => StorageProtectionPolicy::Replicated {
-                                factor: 3,
-                                write_quorum: 2,
-                            },
-                            "rs2+1" | "rs(2,1)" => StorageProtectionPolicy::Erasure {
-                                scheme: contracts::replication::ErasureScheme::RS_2_1,
-                                write_quorum: 3,
-                            },
-                            "rf1" => StorageProtectionPolicy::Replicated {
-                                factor: 1,
-                                write_quorum: 1,
-                            },
-                            _ => {
-                                return Err(Error::InvalidArgument(
-                                    format!("unsupported --protection '{raw}' (expected adaptive, rf3, rs2+1, or rf1)").into(),
-                                ));
-                            }
-                        });
-                    }
-                    "--ack-rf1-risk" => ack_rf1 = true,
-                    "--accepted-by" => {
-                        accepted_by = Some(cursor.next_string("--accepted-by requires principal")?)
-                    }
-                    _ => return Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
-                }
-            }
-            let profile = if let Some(path) = json_file {
-                let raw = model::fs::read_bounded(&path, MAX_CONFIG_BYTES)?;
-                let mut loaded: StorageProfile = serde_json::from_slice(&raw)
-                    .map_err(|e| Error::invalid_input("invalid storage profile JSON", e))?;
-                loaded.profile_id = profile_id;
-                loaded
-            } else {
-                let rf1_risk_ack = if ack_rf1 {
-                    Some(ColdRf1RiskAcknowledgement {
-                        acknowledged: true,
-                        accepted_by: accepted_by.ok_or(Error::InvalidArgument(
-                            format!(
-                                "--ack-rf1-risk requires --accepted-by: {COLD_RF1_RISK_STATEMENT}"
-                            )
-                            .into(),
-                        ))?,
-                        accepted_at_ms: Some(now_ms()),
-                    })
-                } else {
-                    None
-                };
-                StorageProfile {
-                    profile_id,
-                    revision: expected_revision.saturating_add(1),
-                    disk_class: disk_class.ok_or(Error::InvalidArgument(
-                        "storage-profile set requires --class".into(),
-                    ))?,
-                    required_tags: Default::default(),
-                    strict_tier: true,
-                    tier_role: tier.ok_or(Error::InvalidArgument(
-                        "storage-profile set requires --tier".into(),
-                    ))?,
-                    protection: protection.unwrap_or_default(),
-                    rf1_risk_ack,
-                    min_distinct_nodes: None,
-                    updated_at_ms: now_ms(),
-                }
-            };
-            let req = StorageProfileUpsertRequest {
-                expected_revision,
-                profile,
-            };
-            req.validate()?;
-            let saved = ctrl.upsert_storage_profile(&req)?;
-            let is_rf1 = saved.is_explicit_cold_rf1();
-            let durability_at_ack = saved.durability_at_ack();
-            format.present(&json!({
-                "profile": saved,
-                "durability_at_ack_node_losses": durability_at_ack,
-                "rf1_warning": is_rf1.then_some(COLD_RF1_RISK_STATEMENT),
-            }))
-        }
-        [sub, rest @ ..] if sub == "bind" => {
-            let mut bucket: Option<String> = None;
-            let mut incarnation: Option<String> = None;
-            let mut dataset_id: Option<u64> = None;
-            let mut owner_generation: u64 = 0;
-            let mut profile_id: Option<String> = None;
-            let mut profile_revision: Option<u64> = None;
-            let mut expected_binding_revision: u64 = 0;
-            let mut cursor = ArgCursor::new(rest);
-            while let Some(flag) = cursor.next_flag()? {
-                match flag {
-                    "--bucket" => bucket = Some(cursor.next_string("--bucket requires name")?),
-                    "--incarnation" => {
-                        incarnation =
-                            Some(cursor.next_string("--incarnation requires dataset:rev")?)
-                    }
-                    "--dataset-id" => {
-                        dataset_id = Some(cursor.next_num("--dataset-id requires a u64")?)
-                    }
-                    "--owner-generation" => {
-                        owner_generation = cursor.next_num("--owner-generation requires a u64")?
-                    }
-                    "--profile" => {
-                        profile_id = Some(cursor.next_string("--profile requires profile id")?)
-                    }
-                    "--profile-revision" => {
-                        profile_revision =
-                            Some(cursor.next_num("--profile-revision requires a u64")?)
-                    }
-                    "--expected-binding-revision" => {
-                        expected_binding_revision =
-                            cursor.next_num("--expected-binding-revision requires a u64")?
-                    }
-                    _ => return Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
-                }
-            }
-            let req = StorageProfileBindRequest {
-                expected_binding_revision,
-                binding: BucketProfileBinding {
-                    bucket_name: bucket.ok_or(Error::InvalidArgument(
-                        "storage-profile bind requires --bucket".into(),
-                    ))?,
-                    bucket_incarnation: incarnation.ok_or(Error::InvalidArgument(
-                        "storage-profile bind requires --incarnation".into(),
-                    ))?,
-                    dataset_id: dataset_id.ok_or(Error::InvalidArgument(
-                        "storage-profile bind requires --dataset-id".into(),
-                    ))?,
-                    owner_generation,
-                    profile_id: profile_id.ok_or(Error::InvalidArgument(
-                        "storage-profile bind requires --profile".into(),
-                    ))?,
-                    profile_revision: profile_revision.ok_or(Error::InvalidArgument(
-                        "storage-profile bind requires --profile-revision".into(),
-                    ))?,
-                    binding_revision: expected_binding_revision.saturating_add(1),
-                    updated_at_ms: now_ms(),
-                },
-            };
-            req.validate()?;
-            format.present(&ctrl.bind_bucket_storage_profile(&req)?)
-        }
-        _ => Err(Error::InvalidArgument(STORAGE_PROFILE_USAGE.into())),
-    }
-}
-
 fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
-    let parts: Vec<&str> = spec.splitn(3, ':').collect();
-    if parts.len() != 3 {
+    let mut parts = spec.splitn(3, ':');
+    let (Some(id), Some(prefix), Some(act)) = (parts.next(), parts.next(), parts.next()) else {
         return Err(Error::InvalidArgument(
             "ILM --rule must be <id>:<prefix>:cold=<days>[@<profile-id>[@<rev>]]|expire=<days>"
                 .into(),
         ));
-    }
-    let parse_days = |raw: &str, err: &'static str| -> Result<u32> {
-        raw.parse().map_err(|e| Error::invalid_input(err, e))
     };
-    let action = if let Some(rest) = parts[2].strip_prefix("cold=") {
-        let mut segments = rest.splitn(3, '@');
-        let days = segments.next().unwrap_or_default();
-        let target_profile_id = segments.next().filter(|s| !s.is_empty()).map(str::to_owned);
-        let target_profile_revision = segments
+    let days = |raw: &str, err| raw.parse().map_err(|e| Error::invalid_input(err, e));
+    let action = if let Some(rest) = act.strip_prefix("cold=") {
+        let mut seg = rest.splitn(3, '@');
+        let after_days = days(seg.next().unwrap_or_default(), "invalid cold days")?;
+        let target_profile_id = seg.next().filter(|s| !s.is_empty()).map(str::to_owned);
+        let target_profile_revision = seg
             .next()
             .filter(|s| !s.is_empty())
             .map(|r| {
-                r.parse::<u64>()
+                r.parse()
                     .map_err(|e| Error::invalid_input("invalid profile revision", e))
             })
             .transpose()?;
         IlmAction::TransitionCold {
-            after_days: parse_days(days, "invalid cold days")?,
+            after_days,
             target_profile_id,
             target_profile_revision,
         }
-    } else if let Some(days) = parts[2].strip_prefix("expire=") {
+    } else if let Some(raw) = act.strip_prefix("expire=") {
         IlmAction::Expire {
-            after_days: parse_days(days, "invalid expire days")?,
+            after_days: days(raw, "invalid expire days")?,
         }
     } else {
         return Err(Error::InvalidArgument(
@@ -626,8 +606,8 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
         ));
     };
     let rule = IlmRule {
-        id: parts[0].to_owned(),
-        prefix: parts[1].to_owned(),
+        id: id.to_owned(),
+        prefix: prefix.to_owned(),
         action,
         enabled: true,
     };
@@ -639,7 +619,6 @@ struct BackupFileEntry {
     key: String,
     path: PathBuf,
 }
-
 struct BoundedFileReader {
     file: File,
     path: PathBuf,
@@ -666,9 +645,10 @@ impl BoundedFileReader {
 
 impl Read for BoundedFileReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let remaining = (self.max_bytes as u64).saturating_sub(self.read_bytes);
-        let cap = usize::try_from(remaining.saturating_add(1)).unwrap_or(buf.len());
-        let to_read = buf.len().min(cap);
+        let rem = (self.max_bytes as u64).saturating_sub(self.read_bytes);
+        let to_read = buf
+            .len()
+            .min(usize::try_from(rem.saturating_add(1)).unwrap_or(buf.len()));
         let n = self.file.read(&mut buf[..to_read])?;
         self.read_bytes = self.read_bytes.saturating_add(n as u64);
         if self.read_bytes > self.max_bytes as u64 {
@@ -697,16 +677,17 @@ fn collect_backup_entries(root: &Path) -> Result<Vec<BackupFileEntry>> {
 fn visit_dir(root: &Path, cur: &Path, out: &mut Vec<BackupFileEntry>) -> Result<()> {
     for entry in fs::read_dir(cur)? {
         let entry = entry?;
-        let path = entry.path();
-        let ty = entry.file_type()?;
+        let (path, ty) = (entry.path(), entry.file_type()?);
         if ty.is_dir() {
             visit_dir(root, &path, out)?;
         } else if ty.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| Error::invalid_input("invalid backup input path", e))?;
-            let key = rel.to_string_lossy().replace('\\', "/");
-            out.push(BackupFileEntry { key, path });
+            out.push(BackupFileEntry {
+                key: rel.to_string_lossy().replace('\\', "/"),
+                path,
+            });
         }
     }
     Ok(())

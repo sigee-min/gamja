@@ -477,7 +477,14 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
     assert!(cli("--output table context list", env).contains("lab"));
     for sh in ["bash", "zsh", "fish"] {
         let s = cli(&format!("completions {sh}"), env);
-        assert!(s.contains("gamja") && s.contains("preflight") && !s.contains("--console"));
+        assert!(
+            s.contains("gamja")
+                && s.contains("preflight")
+                && !s.contains("--console")
+                && s.contains("storage-profile")
+                && s.contains("bindings")
+                && s.contains("schedule")
+        );
     }
 
     let bdl = dir.path().join("diag/bundle.tar.zst");
@@ -540,6 +547,97 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
     );
     let restored = std::fs::read(rst.join("data.txt")).unwrap();
     assert_eq!(restored, b"chaos-backup-data");
+    // Lifecycle SSOT: help, base-fail usage, invalid/conflicting/repeated args, traversal, RF1 guard.
+    let help = cli("--help", env);
+    assert!(
+        help.contains("gamja backup <run|verify|restore|schedule> ...")
+            && help.contains("gamja storage-profile <list|get|set|delete|bind|bindings> ...")
+    );
+    let raw = |l: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(l.split_whitespace())
+            .env("GAMJA_CONTEXTS_FILE", &ctx)
+            .output()
+            .unwrap()
+    };
+    assert!(
+        String::from_utf8(raw("backup").stderr)
+            .unwrap()
+            .contains("[--interval-secs <n>] [--keep-last <n>]")
+    );
+    let trav = dir.path().join("trav");
+    pool::IncrementalBackupEngine::open(&trav, 4096)
+        .unwrap()
+        .create_backup(
+            "t1",
+            None,
+            1,
+            [Ok(pool::BackupObjectInput {
+                dataset_id: 1,
+                key: "../escape.txt".into(),
+                generation: 1,
+                payload: &b"x"[..],
+            })],
+        )
+        .unwrap();
+    let tr = raw(&format!(
+        "backup restore --backup-dir {} --snapshot-id t1 --out {rs}",
+        trav.display()
+    ));
+    assert!(!tr.status.success() && !dir.path().join("escape.txt").exists());
+    let (lc_cert, lc_key) = pki.issue(PeerRole::Controller, "ctrl-lc-1");
+    let muts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let m2 = Arc::clone(&muts);
+    let prof = json!({"profile_id":"cold1","revision":1,"disk_class":"hdd","required_tags":{},"strict_tier":true,"tier_role":"cold","protection":{"kind":"replicated","factor":1,"write_quorum":1},"rf1_risk_ack":{"acknowledged":true,"accepted_by":"ops","accepted_at_ms":1},"min_distinct_nodes":null,"updated_at_ms":1});
+    let (lc_addr, lc_srv) =
+        mock_mtls_http(3, lc_cert, lc_key, pki.ca_pem.clone(), move |req, _| {
+            if req.contains("/upsert") {
+                m2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            (
+                "application/json",
+                if req.contains("/list") {
+                    json!([prof]).to_string()
+                } else {
+                    prof.to_string()
+                },
+            )
+        });
+    let lf = format!(
+        "--controller https://{lc_addr} --pki-dir {}",
+        pki_dir.display()
+    );
+    for l in [
+        format!("backup run --backup-dir {ks} --snapshot-id s2 --input {ss} --nope"),
+        format!("backup restore --backup-dir {ks} --snapshot-id s1 --timestamp-ms 1 --out {rs}"),
+        format!(
+            "storage-profile set cold1 --class hdd --tier cold --protection rf1 --ack-rf1-risk {lf}"
+        ),
+    ] {
+        assert!(!raw(&l).status.success(), "{l}");
+    }
+    assert_eq!(muts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let (lp, gp, sp) = (
+        clij(&format!("--output json storage-profile list {lf}"), env),
+        clij(
+            &format!("--output json storage-profile get cold1 {lf}"),
+            env,
+        ),
+        clij(
+            &format!(
+                "--output json storage-profile set cold1 --class hdd --tier cold --protection rf1 --ack-rf1-risk --accepted-by ops {lf}"
+            ),
+            env,
+        ),
+    );
+    assert!(
+        lp[0]["rf1_warning"].is_string()
+            && lp[0] == gp
+            && gp == sp
+            && sp["durability_at_ack_node_losses"] == 0
+    );
+    assert_eq!(muts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    lc_srv.join().unwrap();
 
     // `gamja ask` strictly over :8082 HTTPS mTLS (PeerRole::CliAdmin).
     let (ap_addr, ap_srv) = mock_mtls_http(2, ap_cert, ap_key, pki.ca_pem.clone(), |req, _| {
