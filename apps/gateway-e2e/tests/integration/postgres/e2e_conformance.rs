@@ -1260,6 +1260,103 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         let (r1, r2) = (dr(&d1[0])[1].clone(), dr(&d2[0])[1].clone());
         assert!(t1.contains(&b's') && t2.contains(&b'C') && (s1[0][1].1, s1[0][1].2) == (1009, 1));
         assert!(da(&r1.unwrap()) == ab1 && da(&r2.unwrap()) == ab(25, "-"));
+        // 4d3. Binary array Bind parameters (#3872).
+        let bp = |p: &str, pf: &[i16], ps: &[Option<&[u8]>], rf: &[i16]| {
+            let mut b = [p.as_bytes(), b"\0\0"].concat();
+            b.extend((pf.len() as i16).to_be_bytes());
+            pf.iter().for_each(|x| b.extend(x.to_be_bytes()));
+            b.extend((ps.len() as i16).to_be_bytes());
+            for v in ps {
+                b.extend(v.map_or(-1, |x| x.len() as i32).to_be_bytes());
+                b.extend(v.unwrap_or(&[]));
+            }
+            b.extend((rf.len() as i16).to_be_bytes());
+            rf.iter().for_each(|x| b.extend(x.to_be_bytes()));
+            b
+        };
+        let ea = |eo: u32, s: &str| {
+            let w = ab(eo, s);
+            let mut o = [w.0, w.1, eo as i32].map(i32::to_be_bytes).concat();
+            if let Some((d, l)) = w.3 {
+                o.extend([d, l].map(i32::to_be_bytes).concat());
+            }
+            for e in &w.4 {
+                o.extend(e.as_ref().map_or(-1, |x| x.len() as i32).to_be_bytes());
+                o.extend(e.as_deref().unwrap_or(&[]));
+            }
+            (w, o)
+        };
+        let ok_a = async |c: &mut PgTestClient<_>, q: &str, o: &[u32], b: &[u8]| {
+            let p = mk_p(q, o);
+            let f = [
+                (b'P', &p[..]),
+                (b'B', b),
+                (b'D', b"Pap\0"),
+                (b'E', b"ap\0\0\0\0\0"),
+            ];
+            let (tg, ts, ds, _) = xf(c, &f).await;
+            assert!(!tg.contains(&b'E'), "{q}");
+            (ts[0].clone(), dr(&ds[0]))
+        };
+        for (oid, eo, csv, wt) in [
+            (1007u32, 23u32, "00000001", "{1}"),
+            (1007, 23, "ffffffff", "{-1}"),
+            (1007, 23, "", "{}"),
+            (1007, 23, "00000001,-,00000003", "{1,NULL,3}"),
+            (1000, 16, "01,-", "{t,NULL}"),
+            (1005, 21, "0007,-", "{7,NULL}"),
+            (1016, 20, "0000000000000009,-", "{9,NULL}"),
+            (1021, 700, "3fc00000,-", "{1.5,NULL}"),
+            (1022, 701, "4004000000000000,-", "{2.5,NULL}"),
+            (1009, 25, "612c62,,4e554c4c,-", r#"{"a,b","","NULL",NULL}"#),
+        ] {
+            let (wb, wire) = ea(eo, csv);
+            for rf in [0i16, 1] {
+                let b = bp("ap", &[1], &[Some(&wire)], &[rf]);
+                let (ts, row) = ok_a(&mut prod, "SELECT $1", &[oid], &b).await;
+                let c = row[0].as_deref().unwrap();
+                let same = if rf == 0 {
+                    c == wt.as_bytes()
+                } else {
+                    da(c) == wb
+                };
+                assert!(same && (ts[0].1, ts[0].2) == (oid, rf));
+            }
+        }
+        let i1 = ea(23, "00000001").1;
+        let b1 = bp("ap", &[1, 1, 0], &[Some(&i1), None, Some(b"2")], &[0]);
+        let b2 = bp("ap", &[0, 1], &[Some(b"2"), Some(&i1)], &[0]);
+        let (tm, rm) = ok_a(&mut prod, "SELECT $1,$2,$3", &[1007, 1007, 23], &b1).await;
+        let (tp, rp) = ok_a(&mut prod, "SELECT $1,$2", &[23, 1007], &b2).await;
+        let m_ok = tm.iter().map(|c| c.1).eq([1007, 1007, 23]);
+        assert!(m_ok && tp.iter().map(|c| c.1).eq([23, 1007]));
+        assert_eq!(rm, [Some(b"{1}".to_vec()), None, Some(b"2".to_vec())]);
+        assert_eq!(rp, [Some(b"2".to_vec()), Some(b"{1}".to_vec())]);
+        // H expands to (ndim=1, flags=0, elem_oid=23); fail before portal publication + recover.
+        let bad = "1007:22P02: 1007:22P02:0000000000000000 1007:22P02:H00000001 \
+                   1007:22P02:00000000000000000000001700 1007:22P02:H000003e700000001 \
+                   1007:22P02:00000001000000000000001900000001000000010000000400000001 \
+                   1007:22P02:H00000001000000010000000500000001 \
+                   1007:22P02:00000001000000020000001700000001000000010000000400000001 \
+                   1007:22P02:ffffffff0000000000000017 1007:22P02:Hffffffff00000001 \
+                   1007:22P02:H0000000100000001fffffffe 1007:22P02:H0000000100000001000000020001 \
+                   1007:22P02:H0000000100000001000000040000000100 \
+                   1009:22P02:000000010000000000000019000000010000000100000001ff \
+                   1007:0A000:000000020000000000000017000000010000000100000001000000010000000400000001 \
+                   1007:0A000:H00000001000000020000000400000001 \
+                   2277:0A000:H00000001000000010000000400000001";
+        for spec in bad.split_whitespace() {
+            let p: Vec<_> = spec.split(':').collect();
+            let raw = hx(&p[2].replace('H', "000000010000000000000017"));
+            let pf = mk_p("SELECT $1", &[p[0].parse().unwrap()]);
+            assert!(!xf(&mut prod, &[(b'P', &pf)]).await.0.contains(&b'E'));
+            let b = ex_f(&mut prod, b'B', &bp("bp", &[1], &[Some(&raw)], &[0])).await;
+            let d = ex_f(&mut prod, b'D', b"Pbp\0").await;
+            let got = (b.2.as_deref(), b.3, d.2.as_deref(), d.3);
+            assert_eq!(got, (Some(p[1]), b'I', Some("42704"), b'I'), "{spec}");
+        }
+        let r1 = prod.query_ok("SELECT 1").await.rows;
+        assert_eq!(r1[0][0].as_deref(), Some("1"));
         let ep = mk_p("SELECT ARRAY[ARRAY[1],ARRAY[2]]", &[]);
         prod.write_frame(b'P', &ep).await;
         prod.write_frame(b'B', &mk_b("ae", 0, &[1])).await;

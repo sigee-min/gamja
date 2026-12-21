@@ -1,11 +1,134 @@
-//! PostgreSQL v3 text (`array_out`) and binary (`array_send`) array output codec.
+//! PostgreSQL v3 text (`array_out`) and binary (`array_send` / `array_recv`) array codec.
 
-use super::{encode_scalar_binary, encode_scalar_text};
+use super::{decode_scalar_binary, encode_scalar_binary, encode_scalar_text};
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
+use std::sync::LazyLock;
 
 const ARRAY_HEADER_BYTES: usize = 12;
 const ARRAY_DIM_BYTES: usize = 8;
 const ANYARRAY_OID: u32 = 2277;
+
+/// Decode a PostgreSQL binary (`array_recv`) parameter when `oid` is an array type.
+///
+/// Returns `None` for non-array OIDs so scalar parameter decoding stays separate.
+pub(super) fn decode_binary_array_param(bytes: &[u8], oid: u32) -> Option<RdbResult<RdbValue>> {
+    if oid == ANYARRAY_OID {
+        return Some(Err(RdbError::feature_not_supported(
+            "binary anyarray parameters are not supported",
+        )));
+    }
+    let elem_oid = concrete_array_elem_oid(oid)?;
+    Some(decode_array_binary(bytes, elem_oid))
+}
+
+/// `(array_oid, element_oid)` pairs derived from canonical [`RdbColumnType::pg_type_oid`].
+fn concrete_array_elem_oid(oid: u32) -> Option<u32> {
+    static MAP: LazyLock<[(u32, u32); 7]> = LazyLock::new(|| {
+        [
+            RdbColumnType::Bool,
+            RdbColumnType::Int2,
+            RdbColumnType::Int4,
+            RdbColumnType::Text,
+            RdbColumnType::Int8,
+            RdbColumnType::Float4,
+            RdbColumnType::Float8,
+        ]
+        .map(|elem| {
+            let elem_oid = elem.pg_type_oid();
+            (RdbColumnType::Array(Box::new(elem)).pg_type_oid(), elem_oid)
+        })
+    });
+    MAP.iter()
+        .find_map(|&(arr_oid, elem_oid)| (arr_oid == oid).then_some(elem_oid))
+}
+
+fn decode_array_binary(bytes: &[u8], expected_elem_oid: u32) -> RdbResult<RdbValue> {
+    let mut pos = 0usize;
+    let ndim = take_i32(bytes, &mut pos, "truncated binary array header")?;
+    if ndim < 0 {
+        return Err(RdbError::invalid_text_rep(
+            "invalid binary array dimension count",
+        ));
+    }
+    if ndim > 1 {
+        return Err(unsupported_multidim());
+    }
+    let flags = take_i32(bytes, &mut pos, "truncated binary array header")?;
+    if flags != 0 && flags != 1 {
+        return Err(RdbError::invalid_text_rep("invalid binary array flags"));
+    }
+    let elem_oid = take_i32(bytes, &mut pos, "truncated binary array header")? as u32;
+    if elem_oid != expected_elem_oid {
+        return Err(RdbError::invalid_text_rep(
+            "binary array element OID does not match parameter type",
+        ));
+    }
+    if ndim == 0 {
+        if pos != bytes.len() {
+            return Err(RdbError::invalid_text_rep(
+                "trailing bytes in empty binary array",
+            ));
+        }
+        return Ok(RdbValue::Array(Vec::new()));
+    }
+
+    let dim = take_i32(bytes, &mut pos, "truncated binary array dimensions")?;
+    let lbound = take_i32(bytes, &mut pos, "truncated binary array dimensions")?;
+    if dim < 0 {
+        return Err(RdbError::invalid_text_rep("invalid binary array length"));
+    }
+    if lbound != 1 {
+        return Err(RdbError::feature_not_supported(
+            "non-1 lower bound is not supported for binary arrays",
+        ));
+    }
+    let count = usize::try_from(dim)
+        .map_err(|_| RdbError::invalid_text_rep("invalid binary array length"))?;
+    // Each element requires at least its 4-byte length prefix (-1 for NULL).
+    if count > (bytes.len() - pos) / 4 {
+        return Err(RdbError::invalid_text_rep(
+            "binary array element count exceeds remaining payload",
+        ));
+    }
+
+    let mut elems = Vec::with_capacity(count);
+    for _ in 0..count {
+        let elem_len = take_i32(bytes, &mut pos, "truncated binary array element length")?;
+        if elem_len == -1 {
+            elems.push(RdbValue::Null);
+            continue;
+        }
+        let elem_len = usize::try_from(elem_len)
+            .map_err(|_| RdbError::invalid_text_rep("invalid binary array element length"))?;
+        let elem_end = pos
+            .checked_add(elem_len)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| RdbError::invalid_text_rep("truncated binary array element"))?;
+        elems.push(decode_scalar_binary(&bytes[pos..elem_end], elem_oid)?);
+        pos = elem_end;
+    }
+    if pos != bytes.len() {
+        return Err(RdbError::invalid_text_rep(
+            "trailing bytes in binary array parameter",
+        ));
+    }
+    Ok(RdbValue::Array(elems))
+}
+
+fn take_i32(bytes: &[u8], pos: &mut usize, err: &'static str) -> RdbResult<i32> {
+    let end = pos
+        .checked_add(4)
+        .filter(|&e| e <= bytes.len())
+        .ok_or_else(|| RdbError::invalid_text_rep(err))?;
+    let val = i32::from_be_bytes([
+        bytes[*pos],
+        bytes[*pos + 1],
+        bytes[*pos + 2],
+        bytes[*pos + 3],
+    ]);
+    *pos = end;
+    Ok(val)
+}
 
 /// Encode a 1-D SQL array cell using declared column metadata and negotiated pgwire format.
 pub(super) fn encode_array(
@@ -163,7 +286,7 @@ fn check_next_len(cur: usize, add: usize) -> RdbResult<()> {
 }
 
 fn unsupported_multidim() -> RdbError {
-    RdbError::feature_not_supported("multidimensional arrays are not supported in pgwire output")
+    RdbError::feature_not_supported("multidimensional arrays are not supported in pgwire")
 }
 
 fn array_size_overflow() -> RdbError {
