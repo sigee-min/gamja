@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use bytes::Bytes;
 use contracts::table::{AttributeValue, Item, MAX_QUERY_LIMIT, TableKey, TransactWriteAction};
 
-use super::schema::{self, ATTR_MEMBER, ATTR_PK, ATTR_SK, KeyType, Keyspace, MAX_CMD_KEYS};
+use super::schema::{self, ATTR_MEMBER, ATTR_PK, ATTR_SK, KeyType, Keyspace};
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
@@ -20,33 +20,11 @@ fn build_set_item(pk: &str, sk: String, member: Vec<u8>) -> Item {
 
 /// `SADD key member [member ...]`
 pub fn cmd_sadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.len() < 2 {
-        return arity_err("SADD");
-    }
-    let members = &args[1..];
-    if members.len() > MAX_CMD_KEYS {
-        return RespValue::error(format!("ERR too many members (max {MAX_CMD_KEYS})"));
-    }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-
-    let mut seen = HashSet::with_capacity(members.len());
-    let mut unique: Vec<&[u8]> = Vec::with_capacity(members.len());
-    for m in members {
-        if let Err(e) = schema::set_sk(0, m) {
-            return e;
-        }
-        if seen.insert(m.as_ref()) {
-            unique.push(m.as_ref());
-        }
-    }
-
-    match sadd_atomic(engine, ks, &args[0], &pk, &unique) {
-        Ok(n) => RespValue::integer(n as i64),
-        Err(e) => e,
-    }
+    super::prepare_operands(ks, args, "SADD", "members", |m| {
+        schema::set_sk(0, m).map(|_| ())
+    })
+    .and_then(|(pk, unique)| sadd_atomic(engine, ks, &args[0], &pk, &unique))
+    .map_or_else(std::convert::identity, |n| RespValue::integer(n as i64))
 }
 
 fn sadd_atomic(
