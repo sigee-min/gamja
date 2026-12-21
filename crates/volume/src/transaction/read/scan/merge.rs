@@ -214,10 +214,11 @@ pub(in crate::transaction) fn collect_scan(
     finalize_scan(lease, entries, more, max_result_bytes)
 }
 
-/// Reusable bounded prefix-scan cursor over one immutable [`Snapshot`].
+/// Reusable bounded prefix-scan cursor bound to one immutable [`Snapshot`].
 /// Preserves the active B+Tree leaf cursor between pages so small slices do not
 /// re-walk from the root or re-decode the same leaf page.
 pub struct PrefixPageCursor {
+    snapshot: Snapshot,
     prefix: Vec<u8>,
     tree_cursor: Option<tree::Cursor>,
     pending_stored: Option<tree::RowCandidate>,
@@ -228,13 +229,15 @@ pub struct PrefixPageCursor {
 }
 
 impl PrefixPageCursor {
-    pub fn new(prefix: &[u8]) -> Result<Self> {
+    pub fn new(snapshot: Snapshot, prefix: &[u8]) -> Result<Self> {
         if prefix.len() > tree::MAX_KEY_BYTES {
             return Err(Error::InvalidArgument(
                 "prefix exceeds maximum tree key length".into(),
             ));
         }
+        snapshot.check_pin()?;
         Ok(Self {
+            snapshot,
             prefix: prefix.to_vec(),
             tree_cursor: None,
             pending_stored: None,
@@ -243,6 +246,15 @@ impl PrefixPageCursor {
             finished: false,
             lease: None,
         })
+    }
+
+    fn reset(&mut self) {
+        self.tree_cursor = None;
+        self.pending_stored = None;
+        self.lease = None;
+        self.after = None;
+        self.initialized = false;
+        self.finished = false;
     }
 
     fn finish(&mut self) {
@@ -266,46 +278,44 @@ impl PrefixPageCursor {
     /// returning `(visited_count, next_after)`.
     pub fn visit_page(
         &mut self,
-        snapshot: &Snapshot,
         after: Option<&[u8]>,
         limit: usize,
-        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+        mut visit: impl FnMut(&Snapshot, &[u8], &[u8]) -> Result<()>,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        if limit == 0 {
-            return Ok((0, after.map(<[u8]>::to_vec)));
-        }
-        if let Some(key) = after
-            && key.len() > tree::MAX_KEY_BYTES
-        {
-            return Err(Error::InvalidArgument(
-                "cursor exceeds maximum tree key length".into(),
-            ));
-        }
-        snapshot.check_pin()?;
-        if !self.initialized || after != self.after.as_deref() {
-            self.tree_cursor = None;
-            self.pending_stored = None;
-            self.lease = None;
-            self.after = after.map(<[u8]>::to_vec);
-            self.finished = false;
-            self.initialized = true;
-        }
-        if self.finished {
-            return Ok((0, None));
-        }
-        let result = self.visit_page_inner(snapshot, limit, &mut visit);
+        let result = (|| {
+            if let Some(key) = after
+                && key.len() > tree::MAX_KEY_BYTES
+            {
+                return Err(Error::InvalidArgument(
+                    "cursor exceeds maximum tree key length".into(),
+                ));
+            }
+            self.snapshot.check_pin()?;
+            if limit == 0 {
+                return Ok((0, after.map(<[u8]>::to_vec)));
+            }
+            if !self.initialized || after != self.after.as_deref() {
+                self.reset();
+                self.after = after.map(<[u8]>::to_vec);
+                self.initialized = true;
+            }
+            if self.finished {
+                return Ok((0, None));
+            }
+            self.visit_page_inner(limit, &mut visit)
+        })();
         if result.is_err() {
-            self.finish();
+            self.reset();
         }
         result
     }
 
     fn visit_page_inner(
         &mut self,
-        snapshot: &Snapshot,
         limit: usize,
-        visit: &mut impl FnMut(&[u8], &[u8]) -> Result<()>,
+        visit: &mut impl FnMut(&Snapshot, &[u8], &[u8]) -> Result<()>,
     ) -> Result<(usize, Option<Vec<u8>>)> {
+        let snapshot = &self.snapshot;
         let overlay = &snapshot.overlay;
         let inner = &snapshot.inner;
         let tree_may_have = if self.prefix.is_empty() {
@@ -365,12 +375,12 @@ impl PrefixPageCursor {
             if let Some((key, value)) = visit_overlay {
                 inner.count_key_reads(1);
                 Self::set_after(&mut last_key, key);
-                visit(key, value)?;
+                visit(snapshot, key, value)?;
                 overlay_next = overlay_iter.as_mut().and_then(Iterator::next);
             } else if let Some(cand) = self.pending_stored.take() {
                 let row = materialize_candidate(snapshot, inner, cand)?;
                 Self::set_after(&mut last_key, &row.key);
-                visit(&row.key, &row.value)?;
+                visit(snapshot, &row.key, &row.value)?;
             } else {
                 break;
             }

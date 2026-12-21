@@ -100,7 +100,6 @@ pub use super::store::VisiblePage;
 /// Pinned snapshot for streaming visible policies across bounded physical-key pages
 /// at a single visibility boundary, reusing the active B+Tree cursor between pages.
 pub struct PolicySnapshot {
-    snap: volume::Snapshot,
     cursor: volume::PrefixPageCursor,
 }
 
@@ -114,8 +113,7 @@ impl PolicySnapshot {
         limit: usize,
         mut visit: impl FnMut(AutoRagPolicy) -> Result<()>,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        let snap = &self.snap;
-        self.cursor.visit_page(snap, after_key, limit, |key, raw| {
+        self.cursor.visit_page(after_key, limit, |snap, key, raw| {
             super::store::visit_visible_entry(
                 snap,
                 key,
@@ -304,9 +302,9 @@ impl AutoRagWorker {
 
     /// Acquire a pinned storage snapshot for streaming policies at one visibility boundary.
     pub fn policy_snapshot(&self) -> Result<PolicySnapshot> {
+        let snap = self.engine.store().snapshot()?;
         Ok(PolicySnapshot {
-            snap: self.engine.store().snapshot()?,
-            cursor: volume::PrefixPageCursor::new(AUTO_RAG_POLICY_PREFIX)?,
+            cursor: volume::PrefixPageCursor::new(snap, AUTO_RAG_POLICY_PREFIX)?,
         })
     }
 

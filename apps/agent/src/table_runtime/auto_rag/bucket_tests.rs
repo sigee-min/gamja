@@ -1239,88 +1239,64 @@ mod scale {
 
     #[test]
     fn c4k_bounded_policy_selection_and_replay() -> Result<()> {
-        use contracts::auto_rag as ar;
-        let dir = tempfile::tempdir()?;
+        use contracts::{auto_rag as ar, events::CloudEvent};
+        let (dir, r) = (tempfile::tempdir()?, Arc::new(InMemBucketReader::new()));
         let fx = SingleNodeFixture::create(&dir.path().join("c4k.img"), 1 << 30)?;
-        let (r, st) = (Arc::new(InMemBucketReader::new()), fx.tr.engine().store());
-        let rt = fx.runtime(r.clone());
+        let (st, rt) = (fx.tr.engine().store(), fx.runtime(r.clone()));
         let w = rt.zero_egress_worker();
-        let up = |p: &AutoRagPolicy| rt.upsert_policy(p, super::super::UpsertPrecondition::Any);
         let q = || rt.queue_stats().processed_events_total;
-        let rc = || r.read_calls.swap(0, Ordering::Relaxed);
+        let up = |p: &AutoRagPolicy| rt.upsert_policy(p, super::super::UpsertPrecondition::Any);
         let idx = |p: &str, k: &str| w.get_index_record(p, "docs", k).unwrap().is_some();
-        let corr = |e: Error| matches!(e, Error::Corruption(_));
-        let ev = |id: &str, k: &str| {
-            serde_json::from_str::<contracts::events::CloudEvent>(&format!(r#"{{"specversion":"1.0","id":"{id}","source":"g","type":"io.gamja.storage.object.put","time_ms":1,"subject":"docs/{k}","severity":"info","data":{{"bucket":"docs","key":"{k}","etag":"e-{id}"}}}}"#)).unwrap()
+        let is_c = |e: Option<Error>| matches!(e, Some(Error::Corruption(_)));
+        let ev = |i: &str, k: &str| -> CloudEvent {
+            serde_json::from_str(&format!(r#"{{"specversion":"1.0","id":"{i}","source":"g","type":"io.gamja.storage.object.put","time_ms":1,"subject":"docs/{k}","severity":"info","data":{{"bucket":"docs","key":"{k}","etag":"e-{i}"}}}}"#)).unwrap()
         };
-        let mk = |pid: &str, tbl: &str, inc: &[&str], max_b: u64| {
-            let mut p: AutoRagPolicy = serde_json::from_value(serde_json::json!({"policy_id":pid,"source_bucket":"docs","target_table":tbl,"chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":false,"provider_id":"local-4d","provider_dims":4,"include_prefixes":inc,"max_object_bytes":max_b,"enabled":true,"created_at_ms":1,"updated_at_ms":1})).unwrap();
+        let mk = |id: &str, t: &str, inc: &[&str], cap: u64| {
+            let mut p: AutoRagPolicy = serde_json::from_value(serde_json::json!({"policy_id":id,"source_bucket":"docs","target_table":t,"chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":false,"provider_id":"local-4d","provider_dims":4,"include_prefixes":inc,"max_object_bytes":cap,"enabled":true,"created_at_ms":1,"updated_at_ms":1})).unwrap();
             p.binding = Some(ar::PolicyBinding::new(ar::PolicyOwner::Operator).unwrap());
             p
         };
-        let mut tx = st.begin_write()?;
+        let (pp, sp) = (ar::AUTO_RAG_POLICY_PREFIX, ar::AUTO_RAG_PUBLICATION_PREFIX);
         for i in 0..20 {
-            let pid = format!("bucket.s-{i:02}");
-            let b = pid.as_bytes();
-            let raw = ar::codec::encode_policy(&mk(&pid, "t_s", &["all/"], 64))?;
-            tx.put(&[ar::AUTO_RAG_POLICY_PREFIX, b].concat(), &raw)?;
-            let sk = [ar::AUTO_RAG_PUBLICATION_PREFIX, b"policy/", b, b"/stack"].concat();
-            tx.put(&sk, b"1")?;
+            let id = format!("bucket.s-{i:02}");
+            let raw = ar::codec::encode_policy(&mk(&id, "t_s", &["all/"], 64))?;
+            st.put_kv(&[pp, id.as_bytes()].concat(), &raw)?;
+            st.put_kv(&[sp, b"policy/", id.as_bytes(), b"/stack"].concat(), b"1")?;
         }
-        tx.commit()?;
         let (la, al): (&[&str], &[&str]) = (&["late/", "all/"], &["all/"]);
         for i in 0..40 {
-            let (inc, cap) = if i % 39 == 0 {
-                (la, if i == 0 { 8 } else { 64 })
-            } else {
-                (al, 64)
-            };
-            let p = mk(&format!("p-{i:03}"), &format!("t_{i:03}"), inc, cap);
+            let (id, inc) = (format!("p-{i:03}"), if i % 39 == 0 { la } else { al });
+            let p = mk(&id, &format!("t_{i:03}"), inc, if i == 0 { 8 } else { 64 });
             rt.ensure_table(TableId(500 + i), &p, "local")?;
             up(&p)?;
         }
         r.put("docs", "late/a.txt", "e-1", vec![b'a'; 32]);
         r.put("docs", "late/c.txt", "e-2", vec![b'c'; 32]);
-        r.put("docs", "all/b.txt", "e-3", b"four".to_vec());
-        r.put("docs", "all/d.txt", "e-4", b"outb".to_vec());
+        r.put("docs", "all/b.txt", "e-3", b"four".into());
+        r.put("docs", "all/d.txt", "e-4", b"outb".into());
         rt.enqueue_cloud_event(ev("1", "late/a.txt"), None)?;
-        let mut turns = 0;
-        while q() == 0 {
-            assert!(rt.step_once(1)? >= 1 && turns < 16);
-            turns += 1;
-        }
-        let max_b = r.max_read_bytes.load(Ordering::Relaxed);
-        assert!(turns >= 3 && rt.queue_stats().queue_len == 0 && (rc(), max_b) == (1, 64));
-        assert!(idx("p-039", "late/a.txt"));
-        assert_eq!(rt.list_dlq(Some("p-000"), 10, None)?.entries.len(), 1);
-        rt.enqueue_cloud_event(ev("2", "late/c.txt"), None)?;
-        assert!(rt.step_once(1)? >= 1 && q() == 1);
+        let t = (0..16)
+            .take_while(|_| q() == 0 && rt.step_once(1).unwrap() >= 1)
+            .count();
+        let rc = || r.read_calls.swap(0, Ordering::Relaxed);
+        assert!((3..16).contains(&t) && q() == 1 && rt.queue_stats().queue_len == 0 && rc() == 1);
+        assert!(r.max_read_bytes.load(Ordering::Relaxed) == 64 && idx("p-039", "late/a.txt"));
+        assert!(rt.list_dlq(Some("p-000"), 10, None)?.entries.len() == 1);
+        assert!(rt.enqueue_cloud_event(ev("2", "late/c.txt"), None)? && rt.step_once(1)? >= 1);
         up(&mk("p-040", "t_001", &["late/"], 64))?;
         rt.delete_policy("p-039")?;
         assert!(rt.drain_pending()? >= 1 && q() == 2 && rc() == 1 && !idx("p-040", "late/c.txt"));
         up(&mk("p-039", "t_039", la, 64))?;
-        let pk20 = [ar::AUTO_RAG_POLICY_PREFIX, b"p-020"].concat();
+        let pk20 = [pp, b"p-020"].concat();
         let saved20 = st.snapshot()?.get(&pk20)?.unwrap();
-        let put20 = |v: &[u8]| -> Result<()> {
-            let mut t = st.begin_write()?;
-            t.put(&pk20, v)?;
-            t.commit().map(|_| ())
-        };
-        put20(b"corrupt")?;
-        assert!(
-            rt.process_outbox_event(ev("3", "all/b.txt"))
-                .err()
-                .is_some_and(corr)
-        );
-        rt.enqueue_cloud_event(ev("4", "all/b.txt"), None)?;
-        assert!((0..8).any(|_| rt.step_once(1).err().is_some_and(corr)) && q() == 2);
-        put20(&saved20)?;
-        rt.drain_pending()?;
-        rt.process_outbox_event(ev("5", "all/d.txt"))?;
-        let all_ok = ["all/b.txt", "all/d.txt"]
-            .iter()
-            .all(|k| (0..40).all(|i| idx(&format!("p-{i:03}"), k)));
-        assert!(q() == 4 && all_ok);
+        st.put_kv(&pk20, b"corrupt")?;
+        assert!(is_c(rt.process_outbox_event(ev("3", "all/b.txt")).err()));
+        assert!(rt.enqueue_cloud_event(ev("4", "all/b.txt"), None)?);
+        assert!((0..8).any(|_| is_c(rt.step_once(1).err())) && q() == 2);
+        st.put_kv(&pk20, &saved20)?;
+        assert!(rt.drain_pending()? >= 1 && rt.process_outbox_event(ev("5", "all/d.txt")).is_ok());
+        let ok = |k: &str| (0..40).all(|i| idx(&format!("p-{i:03}"), k));
+        assert!(q() == 4 && ok("all/b.txt") && ok("all/d.txt"));
         Ok(())
     }
 }
