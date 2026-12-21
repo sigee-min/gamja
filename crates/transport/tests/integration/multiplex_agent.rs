@@ -814,3 +814,90 @@ fn loopback_bearer_auth_and_prometheus_metrics_health_endpoints() -> Result<()> 
     msrv.shutdown()?;
     fx.server.shutdown()
 }
+
+#[test]
+fn table_telemetry_field_contract_reduction_json_and_prometheus() {
+    use contracts::ops::table_telemetry::{TABLE_SCALAR_FIELDS, TableScalarId as Id};
+    use transport::{TableRpcMetrics, TableTelemetrySummary as S, render_prometheus};
+    let prom_of = |t| {
+        render_prometheus(&MetricsSnapshot {
+            table: Some(t),
+            ..Default::default()
+        })
+    };
+    let (z, zj) = (S::default(), serde_json::to_string(&S::default()).unwrap());
+    assert!(!zj.contains("op_latency_buckets") && !zj.contains("\"tables\""));
+    assert!(S::aggregate_cluster([]).is_none() && !prom_of(z).contains("partition_items"));
+    let rpc = TableRpcMetrics::default();
+    rpc.record_read(true, 1_000);
+    rpc.record_read(false, 20_000);
+    rpc.record_write(false, 50_000);
+    rpc.record_vector_query(false, 1_000_000, Some(12), Some(24));
+    rpc.record_vector_query(true, 2_000_000, None, None);
+    rpc.record_compaction(true, 10_000_000, 77, 4096);
+    rpc.record_split(true, true, 1_000_000_000);
+    let mut a = rpc.snapshot();
+    assert!([a.read_ops_total, a.read_errors_total, a.write_ops_total] == [2, 1, 2]);
+    assert!([a.write_errors_total, a.vector_queries_total] == [1, 2]);
+    assert!([a.vector_nprobe, a.vector_oversample] == [12, 24]);
+    assert!([a.vector_compacted_delta_total, a.vector_segment_bytes] == [77, 4096]);
+    assert!(a.partition_splits_total == 1 && a.op_latency_buckets.iter().sum::<u64>() == 7);
+    a.overlay_scalar(Id::ReadOpsTotal, 1);
+    a.overlay_scalar(Id::WriteOpsTotal, 9);
+    a.overlay_scalar(Id::ItemsTotal, 5);
+    a.overlay_scalar(Id::VectorCompactedDeltaTotal, 3);
+    a.overlay_scalar(Id::ReadErrorsTotal, 99);
+    assert!([a.read_ops_total, a.write_ops_total, a.items_total] == [2, 9, 5]);
+    assert!([a.vector_compacted_delta_total, a.read_errors_total] == [80, 1]);
+    let row = |id, item_count| TableMetricsSnapshot {
+        table_id: TableId(id),
+        item_count,
+        ..Default::default()
+    };
+    (a.op_latency_buckets, a.vector_recall_ratio) = ([u64::MAX - 2; 64], 1.5);
+    a.tables = vec![row(20, 2), row(10, 1)];
+    let mut b = S::default();
+    (b.read_ops_total, b.read_errors_total) = (u64::MAX, 4);
+    (b.vector_oversample, b.vector_nprobe, b.vector_queries_total) = (99, 3, 1);
+    (b.vector_recall_ratio, b.vector_cold_cache_misses_total) = (0.5, 42);
+    (b.op_latency_buckets, b.tables) = ([10; 64], vec![row(10, 9)]);
+    let mut m = a.clone();
+    m.merge_shard(b.clone());
+    assert!([m.read_ops_total, m.read_errors_total, m.vector_oversample] == [u64::MAX, 1, 24]);
+    let ids: Vec<_> = m
+        .tables
+        .iter()
+        .map(|r| (r.table_id.0, r.item_count))
+        .collect();
+    assert!(m.vector_cold_cache_misses_total == 42 && ids == [(10, 1), (10, 9), (20, 2)]);
+    let (mut nan, mut fb) = (S::default(), S::default());
+    (nan.vector_recall_ratio, nan.vector_queries_total) = (f64::NAN, 5);
+    fb.vector_recall_ratio = 0.42;
+    let agg = S::aggregate_cluster([&a, &b, &nan]).unwrap();
+    assert!([agg.read_ops_total, agg.read_errors_total] == [u64::MAX, 5]);
+    assert!([agg.vector_oversample, agg.vector_nprobe] == [99, 12]);
+    assert!(agg.op_latency_buckets[63] == u64::MAX && agg.tables.is_empty());
+    assert!((agg.vector_recall_ratio - 0.75).abs() < 1e-12);
+    assert!(
+        S::aggregate_cluster([&nan, &fb])
+            .unwrap()
+            .vector_recall_ratio
+            == 0.42
+    );
+    assert!(serde_json::from_str::<S>(&serde_json::to_string(&m).unwrap()).unwrap() == m);
+    let prom = prom_of(m);
+    let (pi, vq, vr) = (
+        prom.find("gamja_table_partition_items{table_id=\"10\"} 1")
+            .unwrap(),
+        prom.find("gamja_vector_queries_total").unwrap(),
+        prom.find("gamja_vector_recall_ratio 1.000000").unwrap(),
+    );
+    assert!(pi < vq && vq < vr && vr < prom.find("gamja_vector_oversample_factor 24").unwrap());
+    assert!(
+        TABLE_SCALAR_FIELDS
+            .iter()
+            .filter_map(|f| f.prom)
+            .all(|(_, n, _)| prom.contains(n))
+    );
+    assert!(prom.contains("gamja_table_op_errors_total{op=\"vector\"} 1"));
+}
