@@ -62,10 +62,13 @@ pub(super) fn execute_primary_query(
             if row_is_expired(v) {
                 return Ok(true);
             }
+            if !page.has_budget() {
+                return Ok(false);
+            }
             let key = keys::decode_row_key(req.table_id, k)?;
             let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
             page.accept(key, item)?;
-            Ok(!page.is_full())
+            Ok(true)
         },
     )?;
 
