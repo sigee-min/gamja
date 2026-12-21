@@ -16,7 +16,7 @@ use contracts::{
 use model::{Error, Result, io, time::now_ms};
 use std::{cmp::Ordering, collections::VecDeque, sync::Arc};
 
-const RECONCILE_PAGE_SIZE: usize = 256;
+const RECONCILE_PAGE_SIZE: usize = contracts::MAX_OBJECT_BATCH;
 
 enum ReconcileDisposition {
     NoWork,

@@ -1,9 +1,15 @@
 import { formatTableKey } from '@/lib/format';
-import type { PayloadFilter, TablePayloadIndexView } from '@/lib/types';
+import type {
+  FusionStrategy,
+  HybridSearchRequest,
+  PayloadFilter,
+  TablePayloadIndexView,
+} from '@/lib/types';
 
 export { formatTableKey };
 
 export type PayloadOpKind = 'none' | 'eq' | 'range' | 'booleq' | 'tag';
+export type FusionKind = 'rrf' | 'weighted_linear';
 
 export function clampTopK(raw: string): number {
   return Math.min(1024, Math.max(1, Number(raw) || 10));
@@ -191,4 +197,68 @@ export function buildPayloadFilter(
   const tags = val.split(',').map((tag) => tag.trim());
   if (tags.some((tag) => tag === '')) throw new Error('Payload tags must not be empty');
   return { TagContainsAny: { attribute: attr, tags } };
+}
+
+export function parseFusionStrategy(
+  kind: FusionKind,
+  rrfKRaw: string,
+  denseWeightRaw: string,
+  sparseWeightRaw: string,
+): FusionStrategy {
+  if (kind === 'rrf') {
+    const k = parseFiniteNumber(rrfKRaw, 'RRF k');
+    if (!Number.isInteger(k) || k < 1 || k > 10_000) {
+      throw new Error('RRF k must be an integer within 1..=10000');
+    }
+    return { Rrf: { k } };
+  }
+  const denseWeight = parseFiniteNumber(denseWeightRaw, 'Dense weight');
+  const sparseWeight = parseFiniteNumber(sparseWeightRaw, 'Sparse weight');
+  if (denseWeight < 0 || sparseWeight < 0 || denseWeight + sparseWeight <= 0) {
+    throw new Error('Weights must be non-negative and sum > 0');
+  }
+  return { WeightedLinear: { dense_weight: denseWeight, sparse_weight: sparseWeight } };
+}
+
+export function readStringAttr(
+  item: Record<string, unknown> | null | undefined,
+  attr: string,
+): string | null {
+  const val = item?.[attr];
+  if (val == null || typeof val !== 'object') return null;
+  const s = (val as Record<string, unknown>).S;
+  return typeof s === 'string' && s.length > 0 ? s : null;
+}
+
+export function readNumberAttr(
+  item: Record<string, unknown> | null | undefined,
+  attr: string,
+): number | null {
+  const val = item?.[attr];
+  if (val == null || typeof val !== 'object') return null;
+  const n = (val as Record<string, unknown>).N;
+  if (typeof n !== 'string' || !n.trim()) return null;
+  const parsed = Number(n);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function buildHybridSearchCli(
+  tableName: string,
+  payload: HybridSearchRequest,
+  origin: string,
+): string {
+  const url = `${origin}/console/api/user/tables/${encodeURIComponent(tableName)}/hybrid-search`;
+  return [
+    'curl -sS -X POST',
+    `-H ${shellQuote('Content-Type: application/json')}`,
+    `-H ${shellQuote(`Origin: ${origin}`)}`,
+    '-H "X-CSRF-Token: $CSRF_TOKEN"',
+    '--cookie "$CONSOLE_COOKIE"',
+    `--data-raw ${shellQuote(JSON.stringify(payload))}`,
+    shellQuote(url),
+  ].join(' ');
 }

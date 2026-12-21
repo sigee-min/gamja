@@ -52,11 +52,19 @@ export interface BucketAutoIndexProps {
   bucket: string;
   csrfToken: string;
   locale?: Locale;
+  onStatusChange?: (status: BucketAutoIndexStatus | null) => void;
+  refreshNonce?: number;
 }
 
 type PendingOp = 'loading' | 'saving' | 'reconciling';
 
-export function BucketAutoIndex({ bucket, csrfToken, locale = 'en' }: BucketAutoIndexProps) {
+export function BucketAutoIndex({
+  bucket,
+  csrfToken,
+  locale = 'en',
+  onStatusChange,
+  refreshNonce = 0,
+}: BucketAutoIndexProps) {
   const { toast } = useToast();
   const [status, setStatus] = React.useState<BucketAutoIndexStatus | null>(null);
   const [providers, setProviders] = React.useState<SafeEmbeddingProvider[]>([]);
@@ -78,12 +86,16 @@ export function BucketAutoIndex({ bucket, csrfToken, locale = 'en' }: BucketAuto
   const labelPhase = (state: BucketAutoIndexPhase) =>
     t(`bucket_auto_index.state_${state}`, undefined, locale);
 
-  const applyStatus = React.useCallback((next: BucketAutoIndexStatus) => {
-    setStatus(next);
-    setProviderChoice(next.provider_id ?? KEEP_PROVIDER);
-    setPrefixesInput((next.include_prefixes ?? []).join(', '));
-    setSuffixesInput((next.include_suffixes ?? []).join(', '));
-  }, []);
+  const applyStatus = React.useCallback(
+    (next: BucketAutoIndexStatus) => {
+      setStatus(next);
+      onStatusChange?.(next);
+      setProviderChoice(next.provider_id ?? KEEP_PROVIDER);
+      setPrefixesInput((next.include_prefixes ?? []).join(', '));
+      setSuffixesInput((next.include_suffixes ?? []).join(', '));
+    },
+    [onStatusChange],
+  );
 
   const runOp = React.useCallback(
     async (
@@ -146,6 +158,7 @@ export function BucketAutoIndex({ bucket, csrfToken, locale = 'en' }: BucketAuto
   React.useEffect(() => {
     activeBucketRef.current = bucket;
     setStatus(null);
+    onStatusChange?.(null);
     setReport(null);
     setError(null);
     setUnsupported(false);
@@ -154,7 +167,14 @@ export function BucketAutoIndex({ bucket, csrfToken, locale = 'en' }: BucketAuto
     setSuffixesInput('');
     void loadBucket();
     return () => abortRef.current?.abort();
-  }, [bucket, loadBucket]);
+  }, [bucket, loadBucket, onStatusChange]);
+
+  const refreshNonceRef = React.useRef(refreshNonce);
+  React.useEffect(() => {
+    if (refreshNonce === refreshNonceRef.current) return;
+    refreshNonceRef.current = refreshNonce;
+    void loadBucket();
+  }, [refreshNonce, loadBucket]);
 
   const submitUpdate = (enabled: boolean, includeEdits: boolean) => {
     const req: PutBucketAutoIndexReq = { bucket, enabled };

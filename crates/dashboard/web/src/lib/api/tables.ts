@@ -21,19 +21,34 @@ function withTableTimeTravel(options: RequestOptions): Record<string, unknown> {
   };
 }
 
-// Tables, Vector & Hybrid Search
-export const hybridSearchTable = (
+const hybridSearch = (
+  prefix: '/console/api/tables' | '/console/api/user/tables',
   tableName: string,
   payload: HybridSearchRequest,
   csrf: string,
   options?: RequestOptions,
 ) =>
   jsonPost<HybridSearchResponse>(
-    `/console/api/tables/${encodeURIComponent(tableName)}/hybrid-search`,
+    `${prefix}/${encodeURIComponent(tableName)}/hybrid-search`,
     payload,
     csrf,
     options,
   );
+
+// Tables, Vector & Hybrid Search
+export const hybridSearchTable = (
+  tableName: string,
+  payload: HybridSearchRequest,
+  csrf: string,
+  options?: RequestOptions,
+) => hybridSearch('/console/api/tables', tableName, payload, csrf, options);
+
+export const hybridSearchUserTable = (
+  tableName: string,
+  payload: HybridSearchRequest,
+  csrf: string,
+  options?: RequestOptions,
+) => hybridSearch('/console/api/user/tables', tableName, payload, csrf, options);
 
 export const multiVecSearchTable = (
   tableName: string,

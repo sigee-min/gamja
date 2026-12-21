@@ -4,12 +4,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
 import { NotificationProvider } from '@/components/shared/notifications';
 import {
+  buildHybridSearchCli,
   buildPayloadFilter,
   clampTopK,
   formatAttrSummary,
   formatItemPreview,
+  parseFusionStrategy,
   parseMultiVectorInput,
   parseVectorInput,
+  readNumberAttr,
+  readStringAttr,
   type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -372,6 +376,20 @@ it('admin workbench renders bounded previews of large results only on the curren
   expect([...tracked[5].read]).toEqual(['title', 'active']);
   expect(api.hybridSearchTable).toHaveBeenCalledTimes(1);
   expect(vi.mocked(api.hybridSearchTable).mock.calls[0][1]).toMatchObject({ include_item: true });
+});
+
+it('builds validated fusion strategies, chunk attr readers, and shell-safe CLI exports', () => {
+  expect(parseFusionStrategy('rrf', '60', '0.5', '0.5')).toEqual({ Rrf: { k: 60 } });
+  expect(() => parseFusionStrategy('rrf', '0', '0.5', '0.5')).toThrow(/1\.\.=10000/);
+  expect(parseFusionStrategy('weighted_linear', '60', '0.2', '0.8')).toEqual({ WeightedLinear: { dense_weight: 0.2, sparse_weight: 0.8 } });
+  expect(() => parseFusionStrategy('weighted_linear', '60', '0', '0')).toThrow(/sum > 0/);
+  expect(readStringAttr({ object_key: { S: 'docs/a.md' } }, 'object_key')).toBe('docs/a.md');
+  expect(readNumberAttr({ chunk_index: { N: '2' } }, 'chunk_index')).toBe(2);
+  const cli = buildHybridSearchCli('rag.my bucket', { text_query: "it's $(rm -rf)", top_k: 5, explain: true }, 'https://console.test');
+  expect(cli).toContain('/console/api/user/tables/rag.my%20bucket/hybrid-search');
+  expect(cli).toContain("'\\''");
+  expect(cli).toContain('"$CONSOLE_COOKIE"');
+  expect(cli).toContain('$CSRF_TOKEN');
 });
 
 describe('Admin VectorWorkbench interactive modes, validation, pagination, and errors', () => {
