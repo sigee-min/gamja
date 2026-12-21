@@ -318,8 +318,11 @@ pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Optio
     Ok(policy)
 }
 
-pub(super) struct VisibleScanPage<T> {
-    pub items: Vec<(Vec<u8>, T)>,
+/// Bounded physical-key page of visible Auto-RAG metadata entries.
+/// `raw_scanned` counts raw entries read before staged filtering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisiblePage<T> {
+    pub entries: Vec<(Vec<u8>, T)>,
     pub raw_scanned: usize,
     pub next_after: Option<Vec<u8>>,
 }
@@ -334,25 +337,25 @@ pub(super) fn scan_visible_page<T>(
     limit: usize,
     decode: fn(&[u8]) -> Result<T>,
     policy_id: fn(&T) -> &str,
-) -> Result<VisibleScanPage<T>> {
+) -> Result<VisiblePage<T>> {
     if limit == 0 {
-        return Ok(VisibleScanPage {
-            items: Vec::new(),
+        return Ok(VisiblePage {
+            entries: Vec::new(),
             raw_scanned: 0,
             next_after: after.map(<[u8]>::to_vec),
         });
     }
     let page = snap.scan_prefix(prefix, after, limit.clamp(1, volume::tree::MAX_SCAN))?;
     let raw_scanned = page.entries.len();
-    let mut items = Vec::with_capacity(raw_scanned);
+    let mut entries = Vec::with_capacity(raw_scanned);
     for (key, raw) in &page.entries {
         let entry = decode(raw)?;
         if !staged(snap, policy_id(&entry))? {
-            items.push((key.clone(), entry));
+            entries.push((key.clone(), entry));
         }
     }
-    Ok(VisibleScanPage {
-        items,
+    Ok(VisiblePage {
+        entries,
         raw_scanned,
         next_after: page.next_cursor.clone(),
     })
@@ -377,10 +380,10 @@ pub(super) fn scan_visible<T>(
             decode,
             policy_id,
         )?;
-        out.extend(page.items.into_iter().map(|(_, entry)| entry));
-        match page.next_after {
-            Some(next) => after = Some(next),
-            None => return Ok(out),
+        out.extend(page.entries.into_iter().map(|(_, entry)| entry));
+        after = page.next_after;
+        if after.is_none() {
+            return Ok(out);
         }
     }
 }

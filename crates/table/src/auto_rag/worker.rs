@@ -95,13 +95,7 @@ pub(super) enum NormalErrorAction {
     ReturnOutcome,
 }
 
-/// Bounded physical-key page of visible Auto-RAG metadata entries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VisiblePage<T> {
-    pub entries: Vec<(Vec<u8>, T)>,
-    pub raw_scanned: usize,
-    pub next_after: Option<Vec<u8>>,
-}
+pub use super::store::VisiblePage;
 
 /// Summary returned by [`AutoRagWorker::replay_dlq`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -285,26 +279,20 @@ impl AutoRagWorker {
     }
 
     /// List one bounded physical-key page of visible Auto-RAG policies.
-    /// `raw_scanned` counts raw entries read before staged filtering.
     pub fn list_policies_page(
         &self,
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<VisiblePage<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
-        let page = super::store::scan_visible_page(
+        super::store::scan_visible_page(
             &snap,
             AUTO_RAG_POLICY_PREFIX,
             after_key,
             limit,
             decode_policy,
             |row| &row.policy_id,
-        )?;
-        Ok(VisiblePage {
-            entries: page.items,
-            raw_scanned: page.raw_scanned,
-            next_after: page.next_after,
-        })
+        )
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.

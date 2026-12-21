@@ -91,6 +91,18 @@ pub struct DiscoveryStats {
     pub reconcile_states: usize,
 }
 
+impl DiscoveryStats {
+    pub(super) fn record_turn(&mut self, raw_scanned: usize, probes: usize) {
+        let (raw, probes) = (raw_scanned as u64, probes as u64);
+        self.raw_scanned_total = self.raw_scanned_total.saturating_add(raw);
+        self.probes_total = self.probes_total.saturating_add(probes);
+        self.last_turn_raw_scanned = raw;
+        self.last_turn_probes = probes;
+        self.max_turn_raw_scanned = self.max_turn_raw_scanned.max(raw);
+        self.max_turn_probes = self.max_turn_probes.max(probes);
+    }
+}
+
 /// Snapshot of the agent-local P2 Auto-RAG queue and execution counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoRagQueueStats {
@@ -230,16 +242,9 @@ impl AutoRagRuntime {
 
     pub fn discovery_stats(&self) -> DiscoveryStats {
         let sched = self.repair_scheduler.lock();
-        let c = sched.counters;
         DiscoveryStats {
-            raw_scanned_total: c.raw_scanned_total,
-            probes_total: c.probes_total,
-            last_turn_raw_scanned: c.last_turn_raw_scanned,
-            last_turn_probes: c.last_turn_probes,
-            max_turn_raw_scanned: c.max_turn_raw_scanned,
-            max_turn_probes: c.max_turn_probes,
-            peak_reconcile_states: c.peak_reconcile_states,
             reconcile_states: sched.reconciles.len(),
+            ..sched.stats
         }
     }
 

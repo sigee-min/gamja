@@ -863,6 +863,104 @@ mod scale {
             ),
             (exp_a, exp)
         );
+        use contracts::auto_rag::{
+            AUTO_RAG_PUBLICATION_PREFIX as P, BucketAutoIndexCreationIntent as I,
+        };
+        let (br, mut bp) = (Arc::new(InMemBucketReader::new()), None::<AutoRagPolicy>);
+        (0..5).for_each(|k| br.put("b-z-due", &format!("d{k}.md"), "e", b"late due".into()));
+        br.put("b-z-10x", "d0.md", "e", b"ten x".into());
+        for (n, tgt, st0, enr) in [
+            (20, "b-z-due", 0, false),
+            (180, "b-z-10x", 100, false),
+            (0, "b-c-fail", 0, true),
+        ] {
+            let pth = dir.path().join(if enr { "e.img" } else { "b.img" });
+            let fx = if st0 > 0 {
+                SingleNodeFixture::open(&pth)?
+            } else {
+                SingleNodeFixture::create(&pth, 1 << 30)?
+            };
+            let rt = fx.runtime(br.clone()).with_enrollment(enr);
+            rt.set_reconcile_interval_ms(60_000);
+            let w = rt.zero_egress_worker();
+            if enr {
+                for (b, en) in [(tgt, true), ("b-d-idle", false)] {
+                    let mut p = bp.clone().unwrap();
+                    (p.policy_id, p.source_bucket, p.enabled) =
+                        (format!("bucket.{b}"), b.into(), en);
+                    w.upsert_policy(&p)?;
+                    if en {
+                        let (provider_fingerprint, target_table) =
+                            (p.provider_fingerprint(), p.target_table);
+                        w.put_bucket_creation_intent(
+                            b,
+                            &I {
+                                target_table,
+                                incarnation: 9,
+                                provider_fingerprint,
+                            },
+                        )?;
+                    }
+                }
+                let r0 = rt.discovery_stats().raw_scanned_total;
+                assert!(rt.step_bucket_jobs(4).is_err());
+                let s = rt.discovery_stats();
+                assert!(
+                    s.raw_scanned_total > r0 && s.last_turn_raw_scanned + s.last_turn_probes <= 16
+                );
+                assert!(rt.step_bucket_jobs(4).is_ok() && rt.step_bucket_jobs(4).is_err());
+                continue;
+            }
+            if st0 > 0 {
+                w.delete_bucket_job("b-a-0019")?;
+            }
+            rt.put_bucket_auto_index(&put_req(tgt, true))?;
+            let mut dj = job(&w, tgt)?;
+            let dp = w.get_policy(&dj.policy_id)?.unwrap();
+            let dtid = fx.table_id(&dj.target_table)?;
+            (dj.backfill_done, dj.last_reconciled_ms) = (true, Some(0));
+            w.put_bucket_job(&dj)?;
+            bp.get_or_insert_with(|| dp.clone());
+            for i in st0..st0 + n {
+                let (b, pid) = (format!("b-a-{i:04}"), format!("bucket.b-a-{i:04}"));
+                let (mut p, mut j) = (dp.clone(), dj.clone());
+                (p.policy_id, p.source_bucket, p.enabled) = (pid.clone(), b.clone(), i % 3 == 0);
+                (j.bucket, j.policy_id, j.last_reconciled_ms, j.updated_at_ms) =
+                    (b, pid.clone(), Some(model::time::now_ms()), 1);
+                w.upsert_policy(&p)?;
+                w.put_bucket_job(&j)?;
+                if i < st0 + n / 2 {
+                    let mut tx = fx.tr.engine().store().begin_write()?;
+                    tx.put(&[P, b"policy/", pid.as_bytes(), b"/stack"].concat(), b"1")?;
+                    tx.commit()?;
+                }
+            }
+            let b0 = format!("b-a-{st0:04}");
+            assert!(!w.list_bucket_jobs()?.iter().any(|j| j.bucket == b0));
+            let (mut turns, mut yld) = (0, false);
+            while job(&w, tgt)?.last_reconciled_ms == Some(0) {
+                assert!(rt.step_bucket_jobs(2)? > 0 && turns < 400, "{tgt}");
+                let s = rt.discovery_stats();
+                yld |= s.last_turn_raw_scanned > 0 && s.last_turn_probes == 0;
+                assert!(
+                    s.last_turn_raw_scanned + s.last_turn_probes <= 16
+                        && s.peak_reconcile_states <= 16
+                );
+                if turns % 2 == 0 {
+                    let mut lv = ev.clone();
+                    lv.id = format!("lv-{st0}-{turns}");
+                    rt.enqueue_cloud_event(lv, None)?;
+                    rt.step_once(1)?;
+                }
+                turns += 1;
+            }
+            let st = rt.discovery_stats();
+            assert!(
+                yld && query_doc_chunks(fx.tr.engine(), dtid, tgt, "d0.md")? > 0
+                    && rt.drain_pending()? < 400
+                    && (st0 != 0 || st.peak_reconcile_states >= 1)
+            );
+        }
         Ok(())
     }
 }

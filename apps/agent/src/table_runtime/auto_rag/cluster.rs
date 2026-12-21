@@ -77,140 +77,35 @@ impl AutoRagRuntime {
 
     pub(super) fn step_creations_slice(
         &self,
-        budget: &mut super::reconcile::DiscoveryBudget,
+        budget: &mut super::reconcile::RepairBudget,
         share: usize,
-        first_error: &mut Option<Error>,
-    ) -> super::reconcile::LaneOutcome {
-        use super::reconcile::LaneOutcome;
-        let allowance = share.min(budget.remaining());
-        if allowance < 2 {
-            return LaneOutcome::Continue;
-        }
+    ) -> Result<usize> {
         let worker = self.zero_egress_worker();
-        let mut did_wrap_empty = false;
-        let page = loop {
-            let after = {
-                let mut sched = self.repair_scheduler.lock();
-                if sched.creations.is_idle_done() {
-                    return LaneOutcome::Idle;
+        self.step_discovery_lane(
+            super::reconcile::DiscoveryLaneKind::Creations,
+            budget,
+            share,
+            |after, ask| worker.list_policies_page(after, ask),
+            |p| p.enabled && contracts::auto_rag::is_bucket_auto_index_policy_id(&p.policy_id),
+            |policy| {
+                let Some(intent) = worker.get_bucket_creation_intent(&policy.source_bucket)? else {
+                    return Ok(0);
+                };
+                let expected_epoch = *self.policy_gate.read();
+                let Some(current) = self.get_policy(&policy.policy_id)? else {
+                    return Ok(0);
+                };
+                if !current.enabled
+                    || current.source_bucket != policy.source_bucket
+                    || current.target_table != policy.target_table
+                    || current.binding != policy.binding
+                {
+                    return Ok(0);
                 }
-                sched.creations.begin_sweep();
-                sched.creations.cursor().map(<[u8]>::to_vec)
-            };
-            let ask = (allowance.min(budget.remaining()) / 2).max(1);
-            let page = match worker.list_policies_page(after.as_deref(), ask) {
-                Ok(page) => page,
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    return LaneOutcome::Error;
-                }
-            };
-            // Charge raw records before staged/disabled filtering and point probes.
-            budget.charge_raw(page.raw_scanned);
-            if page.raw_scanned == 0
-                && page.next_after.is_none()
-                && after.is_some()
-                && !did_wrap_empty
-            {
-                let mut sched = self.repair_scheduler.lock();
-                if sched.creations.finish_eof() {
-                    return LaneOutcome::Idle;
-                }
-                did_wrap_empty = true;
-                continue;
-            }
-            break page;
-        };
-
-        let mut stopped_early = false;
-        for (phys_key, policy) in page.entries {
-            if !policy.enabled
-                || !contracts::auto_rag::is_bucket_auto_index_policy_id(&policy.policy_id)
-            {
-                if self.repair_scheduler.lock().creations.finish_item(phys_key) {
-                    return LaneOutcome::Idle;
-                }
-                continue;
-            }
-            if !budget.take_probe() {
-                stopped_early = true;
-                break;
-            }
-            let intent = match worker.get_bucket_creation_intent(&policy.source_bucket) {
-                Ok(Some(intent)) => intent,
-                Ok(None) => {
-                    if self.repair_scheduler.lock().creations.finish_item(phys_key) {
-                        return LaneOutcome::Idle;
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    self.repair_scheduler
-                        .lock()
-                        .creations
-                        .mark_progress_at(phys_key);
-                    return LaneOutcome::Error;
-                }
-            };
-            let expected_epoch = *self.policy_gate.read();
-            let current = match self.get_policy(&policy.policy_id) {
-                Ok(Some(current)) => current,
-                Ok(None) => {
-                    if self.repair_scheduler.lock().creations.finish_item(phys_key) {
-                        return LaneOutcome::Idle;
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    self.repair_scheduler
-                        .lock()
-                        .creations
-                        .mark_progress_at(phys_key);
-                    return LaneOutcome::Error;
-                }
-            };
-            if !current.enabled
-                || current.source_bucket != policy.source_bucket
-                || current.target_table != policy.target_table
-                || current.binding != policy.binding
-            {
-                if self.repair_scheduler.lock().creations.finish_item(phys_key) {
-                    return LaneOutcome::Idle;
-                }
-                continue;
-            }
-            match self.finish_initial_create_fenced(&current, &intent, expected_epoch) {
-                Ok(()) => {
-                    let mut sched = self.repair_scheduler.lock();
-                    sched.creations.mark_progress_at(phys_key);
-                    sched.jobs.reset_idle();
-                    return LaneOutcome::Worked(1);
-                }
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    self.repair_scheduler
-                        .lock()
-                        .creations
-                        .mark_progress_at(phys_key);
-                    return LaneOutcome::Error;
-                }
-            }
-        }
-        if stopped_early {
-            return LaneOutcome::Continue;
-        }
-        if self
-            .repair_scheduler
-            .lock()
-            .creations
-            .finish_page(page.next_after)
-        {
-            LaneOutcome::Idle
-        } else {
-            LaneOutcome::Continue
-        }
+                self.finish_initial_create_fenced(&current, &intent, expected_epoch)?;
+                Ok(1)
+            },
+        )
     }
 
     pub(super) fn prepare_pending(

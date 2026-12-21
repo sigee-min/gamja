@@ -483,26 +483,20 @@ impl AutoRagWorker {
     }
 
     /// List one bounded physical-key page of visible bucket auto-index jobs.
-    /// `raw_scanned` counts raw entries read before staged filtering.
     pub fn list_bucket_jobs_page(
         &self,
         after_key: Option<&[u8]>,
         limit: usize,
     ) -> Result<super::worker::VisiblePage<BucketAutoIndexJobRecord>> {
         let snap = self.engine.store().snapshot()?;
-        let page = store::scan_visible_page(
+        store::scan_visible_page(
             &snap,
             AUTO_RAG_JOB_PREFIX,
             after_key,
             limit,
             decode_bucket_job,
             |row| &row.policy_id,
-        )?;
-        Ok(super::worker::VisiblePage {
-            entries: page.items,
-            raw_scanned: page.raw_scanned,
-            next_after: page.next_after,
-        })
+        )
     }
 
     /// Delete durable bucket auto-index job state for `bucket`.

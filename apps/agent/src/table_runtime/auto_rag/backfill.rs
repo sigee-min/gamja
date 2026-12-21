@@ -31,36 +31,19 @@ pub(super) enum BucketBinding {
     Broken(Error),
 }
 
-pub(super) enum RepairStep {
-    Idle,
-    Continuation,
-    Worked(usize),
-}
-
-impl RepairStep {
-    pub(super) fn into_count(self) -> usize {
-        match self {
-            Self::Idle => 0,
-            Self::Continuation => 1,
-            Self::Worked(work) => work.max(1),
-        }
-    }
-}
-
-fn same_job_identity(a: &BucketAutoIndexJobRecord, b: &BucketAutoIndexJobRecord) -> bool {
-    a.policy_id == b.policy_id
-        && a.bucket == b.bucket
-        && a.target_table == b.target_table
-        && a.active_table_id == b.active_table_id
-        && a.active_generation == b.active_generation
-        && a.active_provider_fingerprint == b.active_provider_fingerprint
-        && a.owned == b.owned
-        && a.pending_generation
+fn job_identity(j: &BucketAutoIndexJobRecord) -> impl Eq + '_ {
+    (
+        &j.policy_id,
+        &j.bucket,
+        &j.target_table,
+        j.active_table_id,
+        j.active_generation,
+        &j.active_provider_fingerprint,
+        j.owned,
+        j.pending_generation
             .as_ref()
-            .map(|p| (p.table_id, p.generation))
-            == b.pending_generation
-                .as_ref()
-                .map(|p| (p.table_id, p.generation))
+            .map(|p| (p.table_id, p.generation)),
+    )
 }
 
 impl AutoRagRuntime {
@@ -69,15 +52,12 @@ impl AutoRagRuntime {
     pub fn step_bucket_jobs(&self, page_limit: usize) -> Result<usize> {
         let _guard = self.process_lock.lock();
         self.step_bucket_jobs_locked(page_limit)
-            .map(RepairStep::into_count)
     }
 
-    pub(super) fn step_bucket_jobs_locked(&self, page_limit: usize) -> Result<RepairStep> {
-        use super::reconcile::{
-            DEFAULT_DISCOVERY_BUDGET, DiscoveryBudget, DiscoveryLaneKind, LaneOutcome,
-        };
+    pub(super) fn step_bucket_jobs_locked(&self, page_limit: usize) -> Result<usize> {
+        use super::reconcile::{DiscoveryLaneKind, RepairBudget};
         io::with_class(io::Class::Background, || {
-            let mut budget = DiscoveryBudget::new(DEFAULT_DISCOVERY_BUDGET);
+            let mut budget = RepairBudget::discovery();
             let mut first_error = self.prune_one_reconcile_state(&mut budget).err();
             let first_lane = {
                 let mut sched = self.repair_scheduler.lock();
@@ -85,178 +65,97 @@ impl AutoRagRuntime {
                 sched.next_lane = lane.flip();
                 lane
             };
-            let order = if self.enrolled {
-                [first_lane, first_lane.flip()]
+            let order: &[DiscoveryLaneKind] = if self.enrolled {
+                &[first_lane, first_lane.flip()]
             } else {
-                [DiscoveryLaneKind::Jobs, DiscoveryLaneKind::Jobs]
+                &[DiscoveryLaneKind::Jobs]
             };
             let mut work_done = 0usize;
-            for (idx, lane) in order.into_iter().enumerate() {
-                if !self.enrolled && idx == 1 {
-                    break;
-                }
+            for (idx, &lane) in order.iter().enumerate() {
                 let share = if self.enrolled && idx == 0 {
-                    let other_idle = {
-                        let sched = self.repair_scheduler.lock();
-                        match lane.flip() {
-                            DiscoveryLaneKind::Creations => sched.creations.is_idle_done(),
-                            DiscoveryLaneKind::Jobs => sched.jobs.is_idle_done(),
-                        }
-                    };
+                    let other_idle = self
+                        .repair_scheduler
+                        .lock()
+                        .lane(lane.flip())
+                        .is_idle_done();
                     if other_idle {
-                        budget.remaining()
+                        budget.keys_left()
                     } else {
-                        (budget.remaining() / 2).max(1)
+                        (budget.keys_left() / 2).max(1)
                     }
                 } else {
-                    budget.remaining()
+                    budget.keys_left()
                 };
-                let outcome = match lane {
-                    DiscoveryLaneKind::Creations => {
-                        self.step_creations_slice(&mut budget, share, &mut first_error)
-                    }
-                    DiscoveryLaneKind::Jobs => {
-                        self.step_jobs_slice(page_limit, &mut budget, share, &mut first_error)
-                    }
+                let res = match lane {
+                    DiscoveryLaneKind::Creations => self.step_creations_slice(&mut budget, share),
+                    DiscoveryLaneKind::Jobs => self.step_jobs_slice(page_limit, &mut budget, share),
                 };
-                if let LaneOutcome::Worked(work) = outcome {
-                    work_done = work_done.saturating_add(work);
-                    break;
+                match res {
+                    Ok(work) if work > 0 => {
+                        work_done = work_done.saturating_add(work);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
                 }
             }
             let all_idle = {
                 let mut sched = self.repair_scheduler.lock();
-                sched
-                    .counters
-                    .record_turn(budget.raw_scanned, budget.probes);
-                let idle =
-                    sched.jobs.is_idle_done() && (!self.enrolled || sched.creations.is_idle_done());
+                sched.stats.record_turn(budget.raw_scanned, budget.probes);
+                let idle = sched.lane(DiscoveryLaneKind::Jobs).is_idle_done()
+                    && (!self.enrolled || sched.lane(DiscoveryLaneKind::Creations).is_idle_done());
                 if idle && work_done == 0 && first_error.is_none() {
-                    sched.jobs.reset_idle();
-                    sched.creations.reset_idle();
+                    for l in &mut sched.lanes {
+                        l.reset_idle();
+                    }
                 }
                 idle
             };
             if let Some(err) = first_error {
                 return Err(err);
             }
-            if work_done > 0 {
-                Ok(RepairStep::Worked(work_done))
-            } else if all_idle {
-                Ok(RepairStep::Idle)
+            Ok(if work_done > 0 {
+                work_done
             } else {
-                Ok(RepairStep::Continuation)
-            }
+                usize::from(!all_idle)
+            })
         })
     }
 
     fn step_jobs_slice(
         &self,
         page_limit: usize,
-        budget: &mut super::reconcile::DiscoveryBudget,
+        budget: &mut super::reconcile::RepairBudget,
         share: usize,
-        first_error: &mut Option<Error>,
-    ) -> super::reconcile::LaneOutcome {
-        use super::reconcile::LaneOutcome;
-        let allowance = share.min(budget.remaining());
-        if allowance < 2 {
-            return LaneOutcome::Continue;
-        }
+    ) -> Result<usize> {
         let worker = self.zero_egress_worker();
-        let mut did_wrap_empty = false;
-        let page = loop {
-            let after = {
-                let mut sched = self.repair_scheduler.lock();
-                if sched.jobs.is_idle_done() {
-                    return LaneOutcome::Idle;
-                }
-                sched.jobs.begin_sweep();
-                sched.jobs.cursor().map(<[u8]>::to_vec)
-            };
-            let ask = (allowance.min(budget.remaining()) / 2).max(1);
-            let page = match worker.list_bucket_jobs_page(after.as_deref(), ask) {
-                Ok(page) => page,
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    return LaneOutcome::Error;
-                }
-            };
-            // Charge raw records before staged filtering, point probes and no-op work.
-            budget.charge_raw(page.raw_scanned);
-            if page.raw_scanned == 0
-                && page.next_after.is_none()
-                && after.is_some()
-                && !did_wrap_empty
-            {
-                let mut sched = self.repair_scheduler.lock();
-                if sched.jobs.finish_eof() {
-                    return LaneOutcome::Idle;
-                }
-                did_wrap_empty = true;
-                continue;
-            }
-            break page;
-        };
-
-        let mut stopped_early = false;
-        for (phys_key, job) in page.entries {
-            if !budget.take_probe() {
-                stopped_early = true;
-                break;
-            }
-            let current_job = match worker.get_bucket_job(&job.bucket) {
-                Ok(Some(current)) => current,
-                Ok(None) => {
-                    self.drop_reconcile_state(&job.bucket);
-                    if self.repair_scheduler.lock().jobs.finish_item(phys_key) {
-                        return LaneOutcome::Idle;
+        self.step_discovery_lane(
+            super::reconcile::DiscoveryLaneKind::Jobs,
+            budget,
+            share,
+            |after, ask| worker.list_bucket_jobs_page(after, ask),
+            |_| true,
+            |job| {
+                let current = match worker.get_bucket_job(&job.bucket) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        self.drop_reconcile_state(&job.bucket);
+                        return Ok(0);
                     }
-                    continue;
-                }
-                Err(err) => {
-                    self.drop_reconcile_state(&job.bucket);
-                    first_error.get_or_insert(err);
-                    self.repair_scheduler.lock().jobs.mark_progress_at(phys_key);
-                    return LaneOutcome::Error;
-                }
-            };
-            if !same_job_identity(&job, &current_job) {
-                self.drop_reconcile_state(&job.bucket);
-                if self.repair_scheduler.lock().jobs.finish_item(phys_key) {
-                    return LaneOutcome::Idle;
-                }
-                continue;
-            }
-            match self.advance_single_job(current_job, page_limit) {
-                Ok(0) => {
-                    if self.repair_scheduler.lock().jobs.finish_item(phys_key) {
-                        return LaneOutcome::Idle;
+                    Err(err) => {
+                        self.drop_reconcile_state(&job.bucket);
+                        return Err(err);
                     }
+                };
+                if job_identity(&job) != job_identity(&current) {
+                    self.drop_reconcile_state(&job.bucket);
+                    return Ok(0);
                 }
-                Ok(work) => {
-                    self.repair_scheduler.lock().jobs.mark_progress_at(phys_key);
-                    return LaneOutcome::Worked(work);
-                }
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    self.repair_scheduler.lock().jobs.mark_progress_at(phys_key);
-                    return LaneOutcome::Error;
-                }
-            }
-        }
-        if stopped_early {
-            return LaneOutcome::Continue;
-        }
-        if self
-            .repair_scheduler
-            .lock()
-            .jobs
-            .finish_page(page.next_after)
-        {
-            LaneOutcome::Idle
-        } else {
-            LaneOutcome::Continue
-        }
+                self.advance_single_job(current, page_limit)
+            },
+        )
     }
 
     fn advance_single_job(
