@@ -1,6 +1,6 @@
 use super::super::{
-    BatchPayload, PublishedRecord, RecordData, SLOTS, Shard, ZERO_PAGE, approval, format::Cursor,
-    offsets, proof, proof_slot,
+    PublishedRecord, RecordData, SLOTS, Shard, ZERO_PAGE, approval, format::Cursor, offsets, proof,
+    proof_slot,
 };
 use crate::{
     Error, PAGE_BYTES, Result,
@@ -29,13 +29,13 @@ impl Shard {
     /// this chain is submitted to a cancellable io_uring worker.
     pub(super) fn try_publish_fused<S>(
         &self,
-        items: &mut [BatchPayload<'_>],
+        items: &mut [approval::BatchRecord<'_>],
         plan: &BatchPlan,
         stamp: S,
-        reply_memories: &mut Vec<MemoryLease>,
+        reply_memories: &mut [Option<MemoryLease>; approval::MAX_BATCH],
     ) -> Result<FusedPublish<S>>
     where
-        S: FnOnce(&mut [BatchPayload<'_>]) -> Result<()>,
+        S: FnOnce(&mut [approval::BatchRecord<'_>]) -> Result<()>,
     {
         let count = items.len();
         let first_idx = plan.non_empty[0];
@@ -99,14 +99,7 @@ impl Shard {
         self.io.aligned_pool.checkin(proof_buf);
         submit_result?;
 
-        let published = records
-            .into_iter()
-            .zip(reply_memories.drain(..))
-            .map(|(record, memory)| PublishedRecord {
-                record: record.into_owned(),
-                _memory: memory,
-            })
-            .collect();
+        let published = collect_published(records, reply_memories);
         Ok(FusedPublish::Applied((published, running_cut)))
     }
 
@@ -191,10 +184,10 @@ impl Shard {
 
     pub(super) fn publish_unfused(
         &self,
-        items: &mut [BatchPayload<'_>],
+        items: &mut [approval::BatchRecord<'_>],
         plan: &BatchPlan,
-        stamp: impl FnOnce(&mut [BatchPayload<'_>]) -> Result<()>,
-        reply_memories: Vec<MemoryLease>,
+        stamp: impl FnOnce(&mut [approval::BatchRecord<'_>]) -> Result<()>,
+        reply_memories: &mut [Option<MemoryLease>; approval::MAX_BATCH],
     ) -> Result<(Vec<PublishedRecord>, Cursor)> {
         let mut pos = 0usize;
         while pos < plan.non_empty_len {
@@ -223,9 +216,7 @@ impl Shard {
                 let slices = group_indices.iter().flat_map(|&idx| {
                     let pad = (plan.planned[idx].1 - plan.sizes[idx]) as usize;
                     let item = &items[idx];
-                    std::iter::once(item.descriptor)
-                        .chain(item.frames.iter().copied())
-                        .chain(std::iter::once(&ZERO_PAGE[..pad]))
+                    [item.descriptor, item.payload, &ZERO_PAGE[..pad]]
                 });
                 if group_padded <= segment.max_transfer() as u64 {
                     segment.observe_journal_phase(JournalPhase::Payload, || {
@@ -256,20 +247,13 @@ impl Shard {
                 format!("shard publication may have reached storage: {e}").into(),
             ));
         }
-        let published = records
-            .into_iter()
-            .zip(reply_memories)
-            .map(|(record, memory)| PublishedRecord {
-                record: record.into_owned(),
-                _memory: memory,
-            })
-            .collect();
+        let published = collect_published(records, reply_memories);
         Ok((published, running_cut))
     }
 
     fn build_batch_records<'a>(
         &self,
-        items: &'a [BatchPayload<'_>],
+        items: &'a [approval::BatchRecord<'_>],
         plan: &BatchPlan,
     ) -> Result<(Vec<RecordData<'a>>, Cursor)> {
         let count = items.len();
@@ -304,8 +288,22 @@ impl Shard {
     }
 }
 
+fn collect_published(
+    records: Vec<RecordData<'_>>,
+    reply_memories: &mut [Option<MemoryLease>; approval::MAX_BATCH],
+) -> Vec<PublishedRecord> {
+    records
+        .into_iter()
+        .zip(reply_memories.iter_mut().filter_map(Option::take))
+        .map(|(record, memory)| PublishedRecord {
+            record: record.into_owned(),
+            _memory: memory,
+        })
+        .collect()
+}
+
 fn fill_fused_payload_buf(
-    items: &[BatchPayload<'_>],
+    items: &[approval::BatchRecord<'_>],
     plan: &BatchPlan,
     payload_buf: &mut [u8],
     expected_len: usize,
@@ -318,9 +316,9 @@ fn fill_fused_payload_buf(
             payload_buf[dst..end].copy_from_slice(item.descriptor);
             dst = end;
         }
-        for frame in item.frames {
-            let end = dst + frame.len();
-            payload_buf[dst..end].copy_from_slice(frame);
+        if !item.payload.is_empty() {
+            let end = dst + item.payload.len();
+            payload_buf[dst..end].copy_from_slice(item.payload);
             dst = end;
         }
         let pad = (plan.planned[idx].1 - plan.sizes[idx]) as usize;

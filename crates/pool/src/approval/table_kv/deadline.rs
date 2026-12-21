@@ -5,7 +5,7 @@
 //! projection can promote an intent into a decision.
 use super::*;
 use model::{KvCommitDeadline, OperationId, binary::BinaryReader};
-use volume::journal::approval::BatchRecord;
+use volume::journal::approval::BatchItems;
 
 const STAMP: usize = TABLE_KV_MUTATION_BYTES + 16 + 8;
 pub(super) const GUARDED_BYTES: usize = STAMP + 9;
@@ -41,19 +41,24 @@ fn binding(mutation: &[u8]) -> Result<(u64, KvCommitDeadline)> {
     ))
 }
 
-pub(in crate::approval) fn has_deadline(record: &BatchRecord<'_>) -> bool {
-    let m = &record.encoded[Decision::HEADER_BYTES..];
+pub(in crate::approval) fn has_deadline(encoded: &[u8]) -> bool {
+    let m = &encoded[Decision::HEADER_BYTES..];
     m.len() == GUARDED_BYTES && m.starts_with(TKV1_MAGIC)
 }
 
 pub(in crate::approval) fn decide_batch(
     store: &Store,
     coord: &replication::QuorumCoordinator,
-    records: &mut [BatchRecord<'_>],
+    survivors: &mut BatchItems<(usize, super::super::runtime::PreparedWrite)>,
 ) -> Result<()> {
-    let Some(last) = records
+    let Some(last) = survivors
         .iter()
-        .rposition(|r| has_deadline(r) && r.encoded[Decision::HEADER_BYTES + STAMP] == UNDECIDED)
+        .enumerate()
+        .filter_map(|(i, (_, w))| {
+            let enc = w.encoded.as_slice();
+            (has_deadline(enc) && enc[Decision::HEADER_BYTES + STAMP] == UNDECIDED).then_some(i)
+        })
+        .last()
     else {
         return Ok(());
     };
@@ -61,10 +66,10 @@ pub(in crate::approval) fn decide_batch(
     let snapshot = store.snapshot()?;
 
     // Admission scopes do not partition the keyspace. Simulate successful
-    // TKV1 edits in journal order up to the last decision, borrowing frames.
+    // TKV1 edits in journal order up to the last decision, borrowing payloads.
     let mut count = 0;
-    for record in &records[..last] {
-        let mutation = &record.encoded[Decision::HEADER_BYTES..];
+    for (_, w) in survivors.iter().take(last) {
+        let mutation = &w.encoded.as_slice()[Decision::HEADER_BYTES..];
         if mutation.starts_with(TKV1_MAGIC) && !is_intent(mutation) {
             count += decode_mutation_header(mutation)?.2;
         }
@@ -72,12 +77,12 @@ pub(in crate::approval) fn decide_batch(
     // Allow for hash table load factor, bucket rounding and control bytes.
     let _memory = store.reserve_memory(4 * count * (size_of::<(&[u8], Option<&[u8]>)>() + 1))?;
     let mut prefix = Prefix::with_capacity(count);
-    for (index, record) in records[..=last].iter_mut().enumerate() {
-        let mutation = &mut record.encoded[Decision::HEADER_BYTES..];
+    for (index, (_, w)) in survivors.iter_mut().take(last + 1).enumerate() {
+        let mutation = &mut w.encoded.as_mut_slice()[Decision::HEADER_BYTES..];
         if !mutation.starts_with(TKV1_MAGIC) || is_intent(mutation) {
             continue;
         }
-        let decoder = tkv1_decoder(store, record.frames[0])?;
+        let decoder = tkv1_decoder(store, w.payload.record_parts().1)?;
         let _reservation = ApplyReservation::new(store, decoder.operation_count())?;
         // Ordinary approved entries in the prefix can include acquisition receipts.
         let allowed = if mutation.len() == GUARDED_BYTES {

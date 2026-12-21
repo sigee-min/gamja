@@ -29,6 +29,7 @@ pub(super) const REPLICATED_MAGIC: &[u8; 4] =
 pub(super) const BARRIER: &[u8; 4] = &model::binary::Magic::VolumeApprovalBarrier.as_4();
 
 /// One pre-ordered replicated entry for deterministic follower application onto lane 0.
+#[derive(Clone, Copy)]
 pub struct ReplicatedRecord<'a> {
     pub order: u64,
     pub epoch: u64,
@@ -40,6 +41,7 @@ pub struct ReplicatedRecord<'a> {
 }
 
 /// One validated survivor entry ready for batched group commit on a claimed lane.
+#[derive(Default)]
 pub struct BatchRecord<'a> {
     /// Index in the dispatched `Work::Mutations` batch (0..batch.len()).
     pub batch_index: usize,
@@ -48,10 +50,10 @@ pub struct BatchRecord<'a> {
     /// Caller-owned scratch buffer: `[0..Decision::HEADER_BYTES]` is stamped by the
     /// journal; `[Decision::HEADER_BYTES..]` carries the logical mutation descriptor.
     pub encoded: &'a mut [u8],
-    /// Optional prefix frame written contiguously before `frames` (empty if unused).
+    /// Optional prefix frame written contiguously before `payload` (empty if unused).
     pub descriptor: &'a [u8],
-    /// Borrowed payload frame slices written contiguously after `descriptor`.
-    pub frames: &'a [&'a [u8]],
+    /// Borrowed payload slice written contiguously after `descriptor` (empty if unused).
+    pub payload: &'a [u8],
 }
 
 /// Reuses the Store's two existing append slots. Lane numbers here describe
@@ -86,7 +88,7 @@ pub struct ApprovalJournal {
 
 pub(in crate::journal::approval) struct Lane<'a> {
     journal: &'a ApprovalJournal,
-    index: usize,
+    pub(in crate::journal::approval) index: usize,
 }
 
 impl Drop for Lane<'_> {

@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use super::super::{
-    ApprovalJournal, BatchItems, BatchRecord, Decision, Payload, Receipt, replay::Lane,
+    ApprovalJournal, BatchItems, BatchRecord, Decision, MAX_BATCH, Payload, Receipt, replay::Lane,
 };
 use crate::{
     Error, Result,
@@ -29,7 +29,7 @@ pub struct BatchPublication<'a> {
     pub(super) journal: &'a ApprovalJournal,
 }
 
-impl BatchPublication<'_> {
+impl<'a> BatchPublication<'a> {
     pub fn belongs_to(&self, store: &crate::Store) -> bool {
         std::ptr::eq(self.journal.store(), store)
     }
@@ -46,67 +46,74 @@ impl BatchPublication<'_> {
         self.journal.fence();
     }
 
-    /// Derive the deterministic operation identity for survivor `survivor_offset` (0..K)
-    /// while this lane is exclusively reserved.
     pub fn operation_id(&self, survivor_offset: usize, part: u8) -> Result<u128> {
         self.lane.operation_id_at(survivor_offset, part)
     }
 
-    /// Return the reserved lane's `(origin_incarnation, first_origin_sequence)` pair matching
-    /// [`Self::operation_id`] so secondary-shard Tier-1 replication preserves exact operation IDs.
     pub fn origin_identity(&self) -> Result<([u8; 16], u64)> {
         self.lane.origin_identity()
     }
 
-    /// Persist all surviving mutations in one contiguous group-commit batch (one proof barrier)
-    /// and project every durable record into the caller's read views before advancing visibility.
-    pub fn commit_batch(
+    /// Borrow records from `items` for durable publication, end all mutable borrows before
+    /// projection runs, then project from `&items[idx]` and advance visibility.
+    pub fn commit_batch<T>(
         self,
-        records: &mut [BatchRecord<'_>],
-        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+        items: &mut BatchItems<T>,
+        view: impl FnMut(&mut T) -> BatchRecord<'_>,
+        mut project: impl FnMut(usize, &T, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
-        self.publish_validated(records, |lane, recs| lane.approve_batch(recs, project))
+        let (mask, (published, order)) =
+            self.publish_items(items, view, |lane, recs| lane.publish_local(recs))?;
+        self.lane
+            .project_and_advance(&published, "project", false, order, |i, p, r| {
+                project(i, &items[i], p, r)
+            })?;
+        self.published_mask.set(mask);
+        Ok((self.lane.index, published))
     }
 
-    /// Persist surviving mutations with `GJA2` replicated headers, invoke `after_local_durable`
-    /// BEFORE projecting into read views or advancing `visible[lane]`, and fence with
-    /// `OutcomeUnknown` if replication fails.
-    ///
-    /// Once the hook reached quorum, `project_committed` projects the uncommitted log tail held
-    /// before the batch (committed with it), then `project` projects the batch itself.
-    pub fn commit_batch_replicated(
+    /// Borrow records from `items` for `GJA2` publication and quorum replication, end all mutable
+    /// borrows before tail replay and projection run, then advance visibility.
+    pub fn commit_batch_replicated<T>(
         self,
         term: u64,
-        records: &mut [BatchRecord<'_>],
+        items: &mut BatchItems<T>,
+        view: impl FnMut(&mut T) -> BatchRecord<'_>,
         after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
         project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
+        mut project: impl FnMut(usize, &T, Payload<'_>, &Record) -> Result<()>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
-        self.publish_validated(records, |lane, recs| {
-            lane.approve_batch_replicated(
-                term,
-                recs,
-                after_local_durable,
-                project_committed,
-                project,
-            )
-        })
+        let (mask, (published, tail)) = self.publish_items(items, view, |lane, recs| {
+            lane.publish_replicated_batch(term, recs, after_local_durable)
+        })?;
+        self.lane.project_tail(&tail, project_committed)?;
+        self.lane.project_and_advance(
+            &published,
+            "replica_project",
+            true,
+            tail.final_order,
+            |i, p, r| project(i, &items[i], p, r),
+        )?;
+        drop(tail);
+        self.published_mask.set(mask);
+        Ok((self.lane.index, published))
     }
 
-    fn publish_validated(
-        self,
-        records: &mut [BatchRecord<'_>],
-        approve: impl FnOnce(&Lane<'_>, &mut [BatchRecord<'_>]) -> Result<(usize, Vec<PublishedRecord>)>,
-    ) -> Result<(usize, Vec<PublishedRecord>)> {
-        let mask = self.validate_records(records)?;
-        self.attempted_mask.set(mask);
-        // The lane applies the fence policy for every phase it passes through, so a
-        // failed approval has already fenced the journal whenever that is required.
-        let result = approve(self.lane, records);
-        if result.is_ok() {
-            self.published_mask.set(mask);
+    fn publish_items<T, R>(
+        &self,
+        items: &mut BatchItems<T>,
+        mut view: impl FnMut(&mut T) -> BatchRecord<'_>,
+        publish: impl FnOnce(&'a Lane<'a>, &mut [BatchRecord<'_>]) -> Result<R>,
+    ) -> Result<(u8, R)> {
+        let count = items.len();
+        let mut records: [BatchRecord<'_>; MAX_BATCH] = std::array::from_fn(|_| Default::default());
+        for (dst, item) in records.iter_mut().zip(items.iter_mut()) {
+            *dst = view(item);
         }
-        result
+        let recs = &mut records[..count];
+        let mask = self.validate_records(recs)?;
+        self.attempted_mask.set(mask);
+        Ok((mask, publish(self.lane, recs)?))
     }
 
     fn validate_records(&self, records: &[BatchRecord<'_>]) -> Result<u8> {

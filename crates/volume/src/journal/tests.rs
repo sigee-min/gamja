@@ -10,6 +10,14 @@ pub(super) fn create_pool(root: &Path) -> Arc<Store> {
     create_approved_store(root, "pool", 64 << 20, Limits::default())
 }
 
+fn record<'a>(encoded: &'a mut [u8], payload: &'a [u8]) -> approval::BatchRecord<'a> {
+    approval::BatchRecord {
+        encoded,
+        payload,
+        ..Default::default()
+    }
+}
+
 pub(super) fn reopen_pool(root: &Path) -> Arc<Store> {
     open_approved_store(root, "pool", Limits::default())
 }
@@ -22,27 +30,10 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
         let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
         let committed_tail = shard.append(b"committed-1")?.publish(b"c1")?.cut.tail;
         let (mut m2, mut m3, mut m4) = (*b"m2", *b"m3", *b"m4");
-        let (f2, f3, f4) = (
-            [b"pay2".as_slice()],
-            [b"pay3".as_slice()],
-            [b"pay4".as_slice()],
-        );
         let mut batch = [
-            BatchPayload {
-                encoded: &mut m2,
-                descriptor: &[],
-                frames: &f2,
-            },
-            BatchPayload {
-                encoded: &mut m3,
-                descriptor: &[],
-                frames: &f3,
-            },
-            BatchPayload {
-                encoded: &mut m4,
-                descriptor: &[],
-                frames: &f4,
-            },
+            record(&mut m2, b"pay2"),
+            record(&mut m3, b"pay3"),
+            record(&mut m4, b"pay4"),
         ];
         shard.publish_batch(&mut batch, |_| Ok(()))?;
         for off in offsets(missing_seq) {
@@ -70,20 +61,8 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
     let store = create_pool(dir.path());
     let shard = Shard::create_embedded(store.block_container(), store.clone(), 0)?;
     let (mut m1, mut m2) = (*b"m1", *b"m2");
-    let (f1, f2) = ([b"p1".as_slice()], [b"p2".as_slice()]);
     shard.publish_batch(
-        &mut [
-            BatchPayload {
-                encoded: &mut m1,
-                descriptor: &[],
-                frames: &f1,
-            },
-            BatchPayload {
-                encoded: &mut m2,
-                descriptor: &[],
-                frames: &f2,
-            },
-        ],
+        &mut [record(&mut m1, b"p1"), record(&mut m2, b"p2")],
         |_| Ok(()),
     )?;
     shard.append(b"p3")?.publish(b"m3")?;

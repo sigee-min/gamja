@@ -4,14 +4,26 @@ use super::{
     ApprovalJournal, BARRIER, BatchRecord, Decision, HEADER, Lane, MAGIC, Payload,
     REPLICATED_HEADER, ReplicatedRecord, merge::stamp_gja2,
 };
-use crate::journal::{
-    BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, Record, approval::MAX_BATCH,
-};
+use crate::journal::{MAX_MUTATION_BYTES, PublishedRecord, Record, approval::MAX_BATCH};
 use crate::{
     Error, Result,
     fault::{WritePhase, must_fence},
 };
 use std::sync::atomic::Ordering;
+
+fn checked_batch_len(count: usize, msg: &'static str) -> Result<()> {
+    if count == 0 || count > MAX_BATCH {
+        return Err(Error::InvalidArgument(msg.into()));
+    }
+    Ok(())
+}
+
+fn checked_replicated_len(mutation_len: usize, msg: &'static str) -> Result<usize> {
+    REPLICATED_HEADER
+        .checked_add(mutation_len)
+        .filter(|&len| len > REPLICATED_HEADER && len <= MAX_MUTATION_BYTES)
+        .ok_or_else(|| Error::InvalidArgument(msg.into()))
+}
 
 impl ApprovalJournal {
     #[allow(clippy::disallowed_types)]
@@ -23,24 +35,15 @@ impl ApprovalJournal {
     }
 
     /// Durably append a pre-ordered replicated batch onto lane 0 for a Tier 1 follower.
-    ///
-    /// The records become durable log entries only: they are projected into read views (and so
-    /// become checkpointable) once [`Self::project_through`] learns they are committed, and until
-    /// then [`Self::truncate_after`] can still remove them.
     pub fn append_replicated(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
         self.healthy()?;
         let _gate = self.lock_replication_gate()?;
         self.healthy()?;
-        let (_lane, free) = self.claim_lane_zero()?;
-        self.append_on_lane_zero(records, free)
+        let (lane, free) = self.claim_lane_zero()?;
+        self.append_on_lane_zero(&lane, records, free)
     }
 
     /// Durably append a leadership barrier in `term` onto lane 0 and return its order.
-    ///
-    /// A new leader appends the barrier before admitting writes so that quorum on an entry of its
-    /// own term commits the earlier-term tail it holds. Like any replicated record the barrier
-    /// stays uncommitted (unprojected, removable) until commit is learned; it carries this lane's
-    /// identity as its origin.
     pub fn append_barrier(&self, term: u64) -> Result<u64> {
         if term == 0 {
             return Err(Error::InvalidArgument(
@@ -50,7 +53,7 @@ impl ApprovalJournal {
         self.healthy()?;
         let _gate = self.lock_replication_gate()?;
         self.healthy()?;
-        let (_lane, free) = self.claim_lane_zero()?;
+        let (lane, free) = self.claim_lane_zero()?;
         if term < self.term.load(Ordering::Acquire) {
             return Err(Error::Conflict(
                 "leadership barrier term precedes journal term".into(),
@@ -76,103 +79,62 @@ impl ApprovalJournal {
             mutation: BARRIER,
             payload: &[],
         };
-        self.append_on_lane_zero(&[barrier], free)?;
+        self.append_on_lane_zero(&lane, &[barrier], free)?;
         Ok(order)
     }
 
-    /// Append `records` on the claimed lane 0 (`free` slots) under the replication gate.
-    fn append_on_lane_zero(&self, records: &[ReplicatedRecord<'_>], free: usize) -> Result<usize> {
+    fn append_on_lane_zero(
+        &self,
+        lane: &Lane<'_>,
+        records: &[ReplicatedRecord<'_>],
+        free: usize,
+    ) -> Result<usize> {
         let count = records.len();
-        if count == 0 || count > MAX_BATCH {
-            return Err(Error::InvalidArgument(
-                "replicated approval batch size outside lane bound".into(),
-            ));
-        }
+        checked_batch_len(count, "replicated approval batch size outside lane bound")?;
         if count > free {
             return Err(ApprovalJournal::checkpoint_space_exhausted(
                 ApprovalJournal::LANE_NEEDS_CHECKPOINT_SPACE,
             ));
         }
-        let mut prev_term = self.term.load(Ordering::Acquire);
-        let current_order = self.order.load(Ordering::Acquire);
-        let mut total_encoded = 0usize;
-        for (idx, record) in records.iter().enumerate() {
-            let expected_order = current_order
+        let (mut prev_term, current_order, mut total) = (
+            self.term.load(Ordering::Acquire),
+            self.order.load(Ordering::Acquire),
+            0usize,
+        );
+        for (idx, r) in records.iter().enumerate() {
+            let expected = current_order
                 .checked_add(1 + idx as u64)
                 .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
-            if record.order != expected_order {
+            if r.order != expected {
                 return Err(Error::Conflict(
                     "replicated approval batch does not continue local order".into(),
                 ));
             }
-            if record.term == 0 || record.term < prev_term {
+            if r.term == 0 || r.term < prev_term {
                 return Err(Error::Conflict(
                     "replicated approval batch term regressed".into(),
                 ));
             }
-            prev_term = record.term;
-            if record.origin_incarnation == [0; 16] || record.origin_sequence == 0 {
+            prev_term = r.term;
+            if r.origin_incarnation == [0; 16] || r.origin_sequence == 0 {
                 return Err(Error::InvalidArgument(
                     "replicated approval origin identity must be nonzero".into(),
                 ));
             }
-            let encoded_len = REPLICATED_HEADER
-                .checked_add(record.mutation.len())
-                .filter(|&len| len > REPLICATED_HEADER && len <= MAX_MUTATION_BYTES)
-                .ok_or(Error::InvalidArgument(
-                    "replicated approval mutation outside proof size bound".into(),
-                ))?;
-            total_encoded =
-                total_encoded
-                    .checked_add(encoded_len)
-                    .ok_or(Error::InvalidArgument(
-                        "replicated batch size overflow".into(),
-                    ))?;
+            let len = checked_replicated_len(
+                r.mutation.len(),
+                "replicated approval mutation outside proof size bound",
+            )?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| Error::InvalidArgument("replicated batch size overflow".into()))?;
         }
-        let last = records.last().ok_or(Error::InvalidArgument(
-            "replicated approval batch size outside lane bound".into(),
-        ))?;
-        let (final_order, final_term) = (last.order, last.term);
-
-        let _scratch = self.store().reserve_memory(total_encoded)?;
-        let mut buf = vec![0u8; total_encoded];
-        let mut frame_storage: [[&[u8]; 1]; MAX_BATCH] = [[&[]]; MAX_BATCH];
-        let mut payloads = Vec::with_capacity(count);
-        let mut rest = buf.as_mut_slice();
-        for (record, frame_buf) in records.iter().zip(frame_storage[..count].iter_mut()) {
-            let (slot, tail) = rest.split_at_mut(REPLICATED_HEADER + record.mutation.len());
-            rest = tail;
-            stamp_gja2(
-                slot,
-                record.order,
-                record.epoch,
-                record.term,
-                record.origin_incarnation,
-                record.origin_sequence,
-            );
-            slot[REPLICATED_HEADER..].copy_from_slice(record.mutation);
-            let frames: &[&[u8]] = if record.payload.is_empty() {
-                &[]
-            } else {
-                frame_buf[0] = record.payload;
-                &frame_buf[..1]
-            };
-            payloads.push(BatchPayload {
-                encoded: slot,
-                descriptor: &[],
-                frames,
-            });
-        }
-        let published = self.lanes[0]
-            .publish_batch(&mut payloads, |_| self.healthy())
-            .inspect_err(|error| {
-                if must_fence(error, WritePhase::Staged) {
-                    self.fence_with("replica_append", error);
-                }
-            })?;
-        self.term.store(final_term, Ordering::Release);
-        self.order.store(final_order, Ordering::Release);
-        Ok(published.len())
+        let last = records[count - 1];
+        Ok(lane
+            .publish_gja2(count, total, "replica_append", last.order, last.term, |i| {
+                (records[i], 0, &[])
+            })?
+            .len())
     }
 
     fn claim_lane_zero(&self) -> Result<(Lane<'_>, usize)> {
@@ -182,12 +144,13 @@ impl ApprovalJournal {
                 (current & 1 == 0).then_some(current | 1)
             })
             .map_err(|_| Error::ResourceExhausted("Store approval lane 0 is busy".into()))?;
-        let lane = Lane {
-            journal: self,
-            index: 0,
-        };
-        let free = self.lanes[0].free_slots()?;
-        Ok((lane, free))
+        Ok((
+            Lane {
+                journal: self,
+                index: 0,
+            },
+            self.lanes[0].free_slots()?,
+        ))
     }
 
     pub(in crate::journal::approval) fn claim_lane(&self) -> Result<(Lane<'_>, usize)> {
@@ -238,35 +201,60 @@ impl Lane<'_> {
         Ok((shard.identity.incarnation, next_seq))
     }
 
-    pub(in crate::journal::approval) fn approve_batch(
+    fn publish_gja2<'a>(
+        &self,
+        count: usize,
+        total_encoded: usize,
+        phase: &'static str,
+        final_order: u64,
+        final_term: u64,
+        mut entry: impl FnMut(usize) -> (ReplicatedRecord<'a>, usize, &'a [u8]),
+    ) -> Result<Vec<PublishedRecord>> {
+        let _scratch = self.journal.store().reserve_memory(total_encoded)?;
+        let mut buf = vec![0u8; total_encoded];
+        let mut staged: [BatchRecord<'_>; MAX_BATCH] = std::array::from_fn(|_| Default::default());
+        let mut rest = buf.as_mut_slice();
+        for (idx, dst) in staged[..count].iter_mut().enumerate() {
+            let (r, batch_index, descriptor) = entry(idx);
+            let (slot, tail) = rest.split_at_mut(REPLICATED_HEADER + r.mutation.len());
+            rest = tail;
+            stamp_gja2(
+                slot,
+                r.order,
+                r.epoch,
+                r.term,
+                r.origin_incarnation,
+                r.origin_sequence,
+            );
+            slot[REPLICATED_HEADER..].copy_from_slice(r.mutation);
+            *dst = BatchRecord {
+                batch_index,
+                epoch: r.epoch,
+                encoded: slot,
+                descriptor,
+                payload: r.payload,
+            };
+        }
+        let published =
+            self.publish_and_fence(&mut staged[..count], phase, |_| self.journal.healthy())?;
+        self.journal.term.store(final_term, Ordering::Release);
+        self.journal.order.store(final_order, Ordering::Release);
+        Ok(published)
+    }
+
+    pub(in crate::journal::approval) fn publish_local(
         &self,
         records: &mut [BatchRecord<'_>],
-        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
-    ) -> Result<(usize, Vec<PublishedRecord>)> {
-        let count = records.len();
-        if count == 0 || count > MAX_BATCH {
-            return Err(Error::InvalidArgument(
-                "approval batch size outside lane bound".into(),
-            ));
-        }
-        let mut epochs = [0u64; MAX_BATCH];
-        for (idx, record) in records.iter().enumerate() {
+    ) -> Result<(Vec<PublishedRecord>, u64)> {
+        checked_batch_len(records.len(), "approval batch size outside lane bound")?;
+        for record in records.iter() {
             if !(HEADER + 1..=MAX_MUTATION_BYTES).contains(&record.encoded.len()) {
                 return Err(Error::InvalidArgument(
                     "approval decision outside proof size bound".into(),
                 ));
             }
-            epochs[idx] = record.epoch;
         }
-        let mut payloads = Vec::with_capacity(count);
-        for record in records.iter_mut() {
-            payloads.push(BatchPayload {
-                encoded: record.encoded,
-                descriptor: record.descriptor,
-                frames: record.frames,
-            });
-        }
-        let published = self.publish_and_fence(&mut payloads, "publish", |staged| {
+        let published = self.publish_and_fence(records, "publish", |staged| {
             let count_u64 = staged.len() as u64;
             let base_order = self
                 .journal
@@ -276,10 +264,9 @@ impl Lane<'_> {
                 })
                 .map_err(|_| Error::ResourceExhausted("Store approval order exhausted".into()))?;
             for (idx, item) in staged.iter_mut().enumerate() {
-                let order = base_order + 1 + idx as u64;
                 item.encoded[..4].copy_from_slice(MAGIC);
-                item.encoded[4..12].copy_from_slice(&order.to_be_bytes());
-                item.encoded[12..HEADER].copy_from_slice(&epochs[idx].to_be_bytes());
+                item.encoded[4..12].copy_from_slice(&(base_order + 1 + idx as u64).to_be_bytes());
+                item.encoded[12..HEADER].copy_from_slice(&item.epoch.to_be_bytes());
             }
             self.journal.healthy()
         })?;
@@ -287,15 +274,14 @@ impl Lane<'_> {
             .last()
             .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))
             .and_then(|last| Ok(Decision::decode(last)?.order))?;
-        self.project_and_advance(&published, "project", false, last_order, project)?;
-        Ok((self.index, published))
+        Ok((published, last_order))
     }
 
     fn publish_and_fence(
         &self,
-        payloads: &mut [BatchPayload<'_>],
+        payloads: &mut [BatchRecord<'_>],
         phase: &'static str,
-        stamp: impl FnOnce(&mut [BatchPayload<'_>]) -> Result<()>,
+        stamp: impl FnOnce(&mut [BatchRecord<'_>]) -> Result<()>,
     ) -> Result<Vec<PublishedRecord>> {
         self.journal.lanes[self.index]
             .publish_batch(payloads, stamp)
@@ -306,7 +292,7 @@ impl Lane<'_> {
             })
     }
 
-    fn project_and_advance(
+    pub(in crate::journal::approval) fn project_and_advance(
         &self,
         published: &[PublishedRecord],
         phase: &'static str,
@@ -351,114 +337,73 @@ impl Lane<'_> {
         Ok(())
     }
 
-    /// Publish a primary batch in `term`, replicate it through `after_local_durable`, then make
-    /// it visible.
-    ///
-    /// The lane may still hold an uncommitted replicated tail (earlier-term entries, or this
-    /// leader's barrier). Nothing is projected before the quorum hook returns: once it does, the
-    /// batch is committed and with it every earlier entry, so `project_committed` first projects
-    /// that tail in global order and `project` then projects the batch itself.
-    pub(in crate::journal::approval) fn approve_batch_replicated(
-        &self,
+    /// Publish a primary batch in `term` and replicate it through `after_local_durable`,
+    /// returning the held replication gate and bounds for [`Self::project_tail`].
+    pub(in crate::journal::approval) fn publish_replicated_batch<'a>(
+        &'a self,
         term: u64,
         records: &mut [BatchRecord<'_>],
         after_local_durable: impl FnOnce(usize, &[PublishedRecord]) -> Result<()>,
-        mut project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
-        project: impl FnMut(usize, Payload<'_>, &Record) -> Result<()>,
-    ) -> Result<(usize, Vec<PublishedRecord>)> {
+    ) -> Result<(Vec<PublishedRecord>, ReplicatedTail<'a>)> {
         let count = records.len();
         if term == 0 {
             return Err(Error::InvalidArgument(
                 "replicated approval term must be nonzero".into(),
             ));
         }
-        if count == 0 || count > MAX_BATCH {
-            return Err(Error::InvalidArgument(
-                "approval batch size outside lane bound".into(),
-            ));
+        checked_batch_len(count, "approval batch size outside lane bound")?;
+        let mut total = 0usize;
+        for record in records.iter() {
+            let logical = record
+                .encoded
+                .len()
+                .checked_sub(HEADER)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    Error::InvalidArgument("approval decision outside proof size bound".into())
+                })?;
+            let len = checked_replicated_len(
+                logical,
+                "replicated approval decision exceeds proof size bound",
+            )?;
+            total = total.checked_add(len).ok_or_else(|| {
+                Error::InvalidArgument("replicated approval batch size overflow".into())
+            })?;
         }
-        let mut epochs = [0u64; MAX_BATCH];
-        let mut total_encoded = 0usize;
-        for (idx, record) in records.iter().enumerate() {
-            if record.encoded.len() <= HEADER {
-                return Err(Error::InvalidArgument(
-                    "approval decision outside proof size bound".into(),
-                ));
-            }
-            let logical_len = record.encoded.len() - HEADER;
-            let replicated_len = REPLICATED_HEADER
-                .checked_add(logical_len)
-                .filter(|&len| len <= MAX_MUTATION_BYTES)
-                .ok_or(Error::InvalidArgument(
-                    "replicated approval decision exceeds proof size bound".into(),
-                ))?;
-            total_encoded =
-                total_encoded
-                    .checked_add(replicated_len)
-                    .ok_or(Error::InvalidArgument(
-                        "replicated approval batch size overflow".into(),
-                    ))?;
-            epochs[idx] = record.epoch;
-        }
-
-        let _gate = self.journal.lock_replication_gate()?;
+        let gate = self.journal.lock_replication_gate()?;
         self.journal.healthy()?;
         if term < self.journal.term.load(Ordering::Acquire) {
             return Err(Error::Conflict(
                 "replicated approval term precedes journal term".into(),
             ));
         }
-
         let shard = &self.journal.lanes[self.index];
         let base_sequence = shard.state()?.committed.sequence;
         let incarnation = shard.identity.incarnation;
         base_sequence
             .checked_add(count as u64)
             .ok_or_else(|| Error::ResourceExhausted("shard sequence exhausted".into()))?;
-
-        let _scratch = self.journal.store().reserve_memory(total_encoded)?;
-        let mut buf = vec![0u8; total_encoded];
-        let mut payloads = Vec::with_capacity(count);
-        let mut rest = buf.as_mut_slice();
-        for record in records.iter() {
-            let logical = &record.encoded[HEADER..];
-            let (slot, tail) = rest.split_at_mut(REPLICATED_HEADER + logical.len());
-            rest = tail;
-            slot[REPLICATED_HEADER..].copy_from_slice(logical);
-            payloads.push(BatchPayload {
-                encoded: slot,
-                descriptor: record.descriptor,
-                frames: record.frames,
-            });
-        }
-
         let base_order = self.journal.order.load(Ordering::Acquire);
         let final_order = base_order
             .checked_add(count as u64)
             .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
-
-        let published = self.publish_and_fence(&mut payloads, "replica_publish", |staged| {
-            for (idx, item) in staged.iter_mut().enumerate() {
-                let order = base_order + 1 + idx as u64;
-                let origin_seq = base_sequence + 1 + idx as u64;
-                stamp_gja2(
-                    item.encoded,
-                    order,
-                    epochs[idx],
-                    term,
-                    incarnation,
-                    origin_seq,
-                );
-            }
-            self.journal.healthy()
-        })?;
-
-        // The records are durable log entries now: the log end covers them before the quorum hook
-        // runs, so committing them (archive, projection) can read them back.
-        self.journal.term.store(term, Ordering::Release);
-        self.journal.order.store(final_order, Ordering::Release);
-
-        // Replicate to Tier 1 quorum BEFORE projecting into read views or advancing `visible[lane]`.
+        let published =
+            self.publish_gja2(count, total, "replica_publish", final_order, term, |i| {
+                let r = &records[i];
+                (
+                    ReplicatedRecord {
+                        order: base_order + 1 + i as u64,
+                        epoch: r.epoch,
+                        term,
+                        origin_incarnation: incarnation,
+                        origin_sequence: base_sequence + 1 + i as u64,
+                        mutation: &r.encoded[HEADER..],
+                        payload: r.payload,
+                    },
+                    r.batch_index,
+                    r.descriptor,
+                )
+            })?;
         if let Err(error) = after_local_durable(self.index, &published) {
             self.journal.fence_with("quorum", &error);
             return Err(match error {
@@ -469,30 +414,50 @@ impl Lane<'_> {
                 ),
             });
         }
+        Ok((
+            published,
+            ReplicatedTail {
+                _gate: gate,
+                base_order,
+                base_sequence,
+                final_order,
+            },
+        ))
+    }
 
-        // Quorum on this current-term batch committed every entry before it.
-        let committed_tail = self
-            .journal
-            .project_locked(base_order, &mut project_committed)
+    pub(in crate::journal::approval) fn project_tail(
+        &self,
+        tail: &ReplicatedTail<'_>,
+        mut project_committed: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.journal
+            .project_locked(tail.base_order, &mut project_committed)
             .and_then(|projected| {
-                if projected != base_order
-                    || self.journal.visible[self.index].load(Ordering::SeqCst) != base_sequence
+                if projected != tail.base_order
+                    || self.journal.visible[self.index].load(Ordering::SeqCst) != tail.base_sequence
                 {
                     return Err(Error::Corruption(
                         "committed approval tail did not project contiguously".into(),
                     ));
                 }
                 Ok(())
-            });
-        if let Err(error) = committed_tail {
-            self.journal.fence_with("project_tail", &error);
-            return Err(Error::OutcomeUnknown(
-                format!("approval is committed but its log tail needs projection replay: {error}")
+            })
+            .map_err(|error| {
+                self.journal.fence_with("project_tail", &error);
+                Error::OutcomeUnknown(
+                    format!(
+                        "approval is committed but its log tail needs projection replay: {error}"
+                    )
                     .into(),
-            ));
-        }
-
-        self.project_and_advance(&published, "replica_project", true, final_order, project)?;
-        Ok((self.index, published))
+                )
+            })
     }
+}
+
+pub(in crate::journal::approval) struct ReplicatedTail<'a> {
+    #[allow(clippy::disallowed_types)]
+    _gate: std::sync::MutexGuard<'a, ()>,
+    pub(in crate::journal::approval) base_order: u64,
+    pub(in crate::journal::approval) base_sequence: u64,
+    pub(in crate::journal::approval) final_order: u64,
 }
