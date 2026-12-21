@@ -335,7 +335,6 @@ impl TableRuntime {
             nprobe,
             res.is_ok(),
         );
-        self.metrics.sync_vector_perf(&self.engine);
         res
     }
 }

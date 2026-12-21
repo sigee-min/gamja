@@ -214,9 +214,6 @@ impl TableRuntimeMetrics {
         self.vector_inventory.lock().totals
     }
 
-    /// Kept for callers outside `metrics.rs`; `build_telemetry` reads `engine.vector_perf_metrics()` directly.
-    pub fn sync_vector_perf(&self, _engine: &TableEngine) {}
-
     pub fn refresh_inventory(&self, engine: &TableEngine) {
         let _ = self.collect_inventory(engine);
     }
