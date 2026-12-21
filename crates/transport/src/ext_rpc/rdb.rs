@@ -44,10 +44,7 @@ macro_rules! rdb_server_glue {
             }
         }
     };
-    (@arg owned, $f:ident) => { &$f };
-    (@arg slice, $f:ident) => { &$f };
-    (@arg bytes, $f:ident) => { &$f };
-    (@arg clone, $f:ident) => { &$f };
+    (@arg ref, $f:ident) => { &$f };
     (@arg val, $f:ident) => { $f };
     (@wrap Ack, $v:ident) => {{ let () = $v; RdbResponse::Ack }};
     (@wrap $rv:ident, $v:ident) => { RdbResponse::$rv($v) };
