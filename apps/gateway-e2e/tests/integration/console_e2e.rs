@@ -1746,9 +1746,43 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"o2","sk":"v1"}} | {{"count":0,"items":[]}}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"o1","sk":"v1","branch_name":"{branch_id}"}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"branch-v2"}}}}]}}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"o2","sk":"v1","branch_name":"{branch_id}"}} | {{"count":1,"items":[{{"pk":{{"S":"o2"}},"sk":{{"S":"v1"}},"status":{{"S":"branch-only"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"o1"}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"main-v1"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"o1","branch_name":"{branch_id}"}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"branch-v2"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"o1","as_of_ms":{as_of_ts}}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"main-v1"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"scan","limit":10}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"main-v1"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"scan","limit":10,"branch_name":"{branch_id}"}} | {{"count":2}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"scan","limit":10,"as_of_ms":{as_of_ts}}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"main-v1"}}}}]}}
 POST /console/api/user/tables/team_a_orders/items/update | 200 | {{"key":{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}}}},"branch_name":"{branch_id}","set":{{"status":{{"S":"branch-v3"}}}},"remove":[]}} | {{"ok":true,"attributes":{{"status":{{"S":"branch-v3"}}}}}}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"o1","sk":"v1"}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"main-v1"}}}}]}}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"o1","sk":"v1","as_of_ms":{as_of_ts}}} | {{"count":1,"items":[{{"pk":{{"S":"o1"}},"sk":{{"S":"v1"}},"status":{{"S":"main-v1"}}}}]}}
+"#
+        ),
+    )
+    .await;
+    let (mut cur, mut pks) = (None::<String>, Vec::new());
+    for want in [1u64, 1, 0] {
+        let mut body = json!({"mode":"scan","limit":1,"branch_name":branch_id});
+        if let Some(c) = cur.take() {
+            body["cursor"] = json!(c);
+        }
+        let pg = a
+            .post_ok("/console/api/user/tables/team_a_orders/items/query", &body)
+            .await?;
+        assert_eq!(pg["count"].as_u64(), Some(want));
+        if want == 1 {
+            pks.push(pg["items"][0]["pk"]["S"].as_str().unwrap().to_owned());
+        }
+        cur = pg["next_cursor"].as_str().map(str::to_owned);
+    }
+    pks.sort();
+    assert_eq!(
+        (pks.as_slice(), cur),
+        (["o1".into(), "o2".into()].as_slice(), None)
+    );
+    run_cases(
+        &a,
+        &format!(
+            r#"
 POST /console/api/user/tables/team_a_orders/items/delete | 200 | {{"key":{{"pk":{{"S":"o2"}},"sk":{{"S":"v1"}}}},"branch_name":"{branch_id}"}}
 POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"o2","sk":"v1","branch_name":"{branch_id}"}} | {{"count":0,"items":[]}}
 "#

@@ -2,25 +2,17 @@
 
 use super::{
     super::{TableItemsQueryRequest, TableItemsResponse},
-    resolve_table_branch_context, send_branch_table_rpc,
+    TableExec, resolve_table_branch_context,
 };
-use crate::table_view::resolve_table;
-use crate::user_table_codec::{client_for_key, decode_cursor, encode_cursor, parse_key_scalar_str};
+use crate::user_table_codec::{decode_cursor, encode_cursor, parse_key_scalar_str};
 use contracts::table::{
-    AttributeType, BranchTableRpcReq, BranchTableRpcResp, GetItemReq, Item, KeyCondition,
-    KeyScalar, MAX_QUERY_LIMIT, PartitionDirectorySnapshot, QueryReq, ScanReq, TableBranchContext,
+    AttributeType, GetItemReq, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, QueryReq, ScanReq,
     TableKey, TablePort, TableScanPort, TableSchema, json_codec::encode_item,
 };
 use model::{Error, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use transport::{AgentPool, ControllerClient};
-
-pub(super) struct QueryExecOpts<'a> {
-    pub(super) limit: usize,
-    pub(super) exclusive_start_key: Option<TableKey>,
-    pub(super) branch_ctx: Option<&'a TableBranchContext>,
-}
 
 pub fn query_table_items(
     pool: &AgentPool,
@@ -29,36 +21,24 @@ pub fn query_table_items(
     req: TableItemsQueryRequest,
 ) -> Result<(TableSchema, TableItemsResponse)> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
-    let (schema, dir) = resolve_table(pool, controller, table_name)?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
     let limit = crate::shared::http::parse_bounded_limit(
         req.limit,
         100,
         MAX_QUERY_LIMIT,
         "limit must be within 1..=1024",
     )?;
-    let exclusive_start_key = req
+    let start_key = req
         .cursor
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(decode_cursor)
         .transpose()?;
-    let opts = QueryExecOpts {
-        limit,
-        exclusive_start_key,
-        branch_ctx: branch_ctx.as_ref(),
-    };
 
     let result = match req.mode.as_str() {
-        "get" => run_get_item(
-            pool,
-            controller,
-            dir.as_ref(),
-            &schema,
-            &req,
-            opts.branch_ctx,
-        ),
-        "query" => run_query_items(pool, controller, dir.as_ref(), &schema, &req, opts),
-        "scan" => run_scan_items(pool, controller, dir.as_ref(), &schema, opts),
+        "get" => run_get_item(&exec, &schema, &req),
+        "query" => run_query_items(&exec, &schema, &req, limit, start_key),
+        "scan" => run_scan_items(&exec, &schema, limit, start_key),
         _ => Err(Error::InvalidArgument(
             "query mode must be 'get', 'query', or 'scan'".into(),
         )),
@@ -77,7 +57,7 @@ fn parse_required_pk(
     parse_key_scalar_str(pk_raw, kind)
 }
 
-pub(super) fn build_items_response(
+fn build_items_response(
     raw_items: Vec<Item>,
     last_evaluated_key: Option<TableKey>,
 ) -> Result<TableItemsResponse> {
@@ -95,12 +75,9 @@ pub(super) fn build_items_response(
 }
 
 fn run_get_item(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-    dir: Option<&PartitionDirectorySnapshot>,
+    exec: &TableExec<'_>,
     schema: &TableSchema,
     req: &TableItemsQueryRequest,
-    branch_ctx: Option<&TableBranchContext>,
 ) -> Result<TableItemsResponse> {
     let pk = parse_required_pk(
         req.pk.as_deref(),
@@ -118,48 +95,27 @@ fn run_get_item(
     key.validate()?;
     let get_req = GetItemReq {
         table_id: schema.id,
-        key: key.clone(),
+        key,
         consistent_read: false,
         projection_expr: None,
         expr_attr_names: BTreeMap::new(),
     };
-    let resp = if let Some(ctx) = branch_ctx {
-        match send_branch_table_rpc(
-            pool,
-            &BranchTableRpcReq::GetItem {
-                req: get_req,
-                ctx: ctx.clone(),
-            },
-        )? {
-            BranchTableRpcResp::GetItem(r) => r,
-            _ => {
-                return Err(Error::backend_message("unexpected branch GetItem response"));
-            }
-        }
-    } else {
-        let client = client_for_key(pool, controller, dir, schema.id, &key)?;
-        client.get_item(&get_req)?
-    };
+    let resp = exec.call(&get_req, TablePort::get_item)?;
     build_items_response(resp.item.into_iter().collect(), None)
 }
 
 fn run_query_items(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-    dir: Option<&PartitionDirectorySnapshot>,
+    exec: &TableExec<'_>,
     schema: &TableSchema,
     req: &TableItemsQueryRequest,
-    opts: QueryExecOpts<'_>,
+    limit: usize,
+    exclusive_start_key: Option<TableKey>,
 ) -> Result<TableItemsResponse> {
     let pk_scalar = parse_required_pk(
         req.pk.as_deref(),
         schema.key_schema.partition_key.kind,
         "query mode requires pk",
     )?;
-    let key_for_route = TableKey {
-        pk: pk_scalar.clone(),
-        sk: None,
-    };
     let mut expr_attr_names = BTreeMap::new();
     let mut expr_attr_values = BTreeMap::new();
     expr_attr_names.insert("#pk".into(), schema.key_schema.partition_key.name.clone());
@@ -187,33 +143,18 @@ fn run_query_items(
         expr_attr_names: BTreeMap::new(),
         consistent_read: false,
         scan_index_forward: true,
-        limit: opts.limit,
-        exclusive_start_key: opts.exclusive_start_key,
+        limit,
+        exclusive_start_key,
     };
-    let resp = if let Some(ctx) = opts.branch_ctx {
-        match send_branch_table_rpc(
-            pool,
-            &BranchTableRpcReq::Query {
-                req: query_req,
-                ctx: ctx.clone(),
-            },
-        )? {
-            BranchTableRpcResp::Query(r) => r,
-            _ => return Err(Error::backend_message("unexpected branch Query response")),
-        }
-    } else {
-        let client = client_for_key(pool, controller, dir, schema.id, &key_for_route)?;
-        client.query(&query_req)?
-    };
+    let resp = exec.call(&query_req, TablePort::query)?;
     build_items_response(resp.items, resp.last_evaluated_key)
 }
 
-pub(super) fn run_scan_items(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-    dir: Option<&PartitionDirectorySnapshot>,
+fn run_scan_items(
+    exec: &TableExec<'_>,
     schema: &TableSchema,
-    opts: QueryExecOpts<'_>,
+    limit: usize,
+    exclusive_start_key: Option<TableKey>,
 ) -> Result<TableItemsResponse> {
     let scan_req = ScanReq {
         table_id: schema.id,
@@ -224,30 +165,9 @@ pub(super) fn run_scan_items(
         consistent_read: false,
         segment: 0,
         total_segments: 1,
-        limit: opts.limit,
-        exclusive_start_key: opts.exclusive_start_key,
+        limit,
+        exclusive_start_key,
     };
-    let resp = if let Some(ctx) = opts.branch_ctx {
-        match send_branch_table_rpc(
-            pool,
-            &BranchTableRpcReq::Scan {
-                req: scan_req,
-                ctx: ctx.clone(),
-            },
-        )? {
-            BranchTableRpcResp::Scan(r) => r,
-            _ => return Err(Error::backend_message("unexpected branch Scan response")),
-        }
-    } else {
-        let mut pooled = pool.pooled_table().with_cache_capacity(1);
-        if let Some(ctrl) = controller {
-            pooled = pooled.with_controller(ctrl.clone());
-        }
-        pooled.put_cached_schema(schema.clone())?;
-        if let Some(snapshot) = dir {
-            pooled.put_cached_directory(snapshot.clone())?;
-        }
-        pooled.scan(&scan_req)?
-    };
+    let resp = exec.call(&scan_req, TableScanPort::scan)?;
     build_items_response(resp.items, resp.last_evaluated_key)
 }

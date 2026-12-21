@@ -8,10 +8,10 @@ pub use query::query_table_items;
 
 use contracts::{
     branch::BranchId,
-    table::{BranchTableRpcReq, BranchTableRpcResp, TableBranchContext},
+    table::{TableBranchContext, TableSchema, branch_rpc::BranchTableOp},
 };
 use model::{Error, Result};
-use transport::AgentPool;
+use transport::{AgentPool, ControllerClient, PooledTableClient};
 
 /// Validate `(branch_name, as_of_ms)` and build an optional [`TableBranchContext`].
 ///
@@ -46,13 +46,39 @@ pub fn resolve_table_branch_context(
     }))
 }
 
-pub(super) fn send_branch_table_rpc(
-    pool: &AgentPool,
-    rpc_req: &BranchTableRpcReq,
-) -> Result<BranchTableRpcResp> {
-    let resp = pool.branch_table_client()?.call(rpc_req)?;
-    if let BranchTableRpcResp::Err(err) = resp {
-        return Err(err.into_model());
+pub(super) struct TableExec<'a> {
+    pooled: PooledTableClient,
+    branch_ctx: Option<&'a TableBranchContext>,
+}
+
+impl<'a> TableExec<'a> {
+    pub(super) fn open(
+        pool: &AgentPool,
+        controller: Option<&ControllerClient>,
+        table_name: &str,
+        branch_ctx: Option<&'a TableBranchContext>,
+    ) -> Result<(TableSchema, Self)> {
+        let (schema, dir) = crate::table_view::resolve_table(pool, controller, table_name)?;
+        let pooled = PooledTableClient::with_capacity(pool.clone(), controller.cloned(), 1);
+        if branch_ctx.is_none() || controller.is_some() {
+            pooled.put_cached_schema(schema.clone())?;
+            if let Some(snapshot) = dir.filter(|d| !d.partitions.is_empty())
+                && (branch_ctx.is_none() || !schema.gsis.is_empty())
+            {
+                pooled.put_cached_directory(snapshot)?;
+            }
+        }
+        Ok((schema, Self { pooled, branch_ctx }))
     }
-    Ok(resp)
+
+    pub(super) fn call<R: BranchTableOp>(
+        &self,
+        req: &R,
+        main: impl FnOnce(&PooledTableClient, &R) -> Result<R::Response>,
+    ) -> Result<R::Response> {
+        match self.branch_ctx {
+            Some(ctx) => self.pooled.call_branch_op(req, ctx),
+            None => main(&self.pooled, req),
+        }
+    }
 }

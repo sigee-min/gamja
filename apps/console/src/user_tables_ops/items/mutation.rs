@@ -2,14 +2,12 @@
 
 use super::{
     super::{DeleteUserTableItemRequest, PutUserTableItemRequest, UpdateUserTableItemRequest},
-    resolve_table_branch_context, send_branch_table_rpc,
+    TableExec, resolve_table_branch_context,
 };
-use crate::table_view::resolve_table;
-use crate::user_table_codec::client_for_key;
 use contracts::table::json_codec::{decode_item, decode_key, encode_item};
 use contracts::table::{
-    BranchTableRpcReq, BranchTableRpcResp, DeleteItemReq, KeySchema, PutItemReq, ReturnValues,
-    TableKey, TablePort, UpdateExpr, UpdateItemReq,
+    DeleteItemReq, KeySchema, PutItemReq, ReturnValues, TableKey, TablePort, UpdateExpr,
+    UpdateItemReq,
 };
 use model::{Error, Result};
 use serde_json::Value;
@@ -23,26 +21,16 @@ pub fn put_table_item(
     req: PutUserTableItemRequest,
 ) -> Result<Value> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-    let (schema, dir) = resolve_table(pool, controller, table_name)?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
     let item = decode_item(&req.item)?;
-    let key = TableKey::from_item(&item, &schema.key_schema)?;
+    let _ = TableKey::from_item(&item, &schema.key_schema)?;
     let put_req = PutItemReq {
         table_id: schema.id,
         item,
         condition: None,
         return_values: ReturnValues::None,
     };
-    if let Some(ctx) = branch_ctx {
-        match send_branch_table_rpc(pool, &BranchTableRpcReq::PutItem { req: put_req, ctx })? {
-            BranchTableRpcResp::PutItem(_) => {}
-            _ => {
-                return Err(Error::backend_message("unexpected branch PutItem response"));
-            }
-        }
-    } else {
-        let client = client_for_key(pool, controller, dir.as_ref(), schema.id, &key)?;
-        client.put_item(&put_req)?;
-    }
+    exec.call(&put_req, TablePort::put_item)?;
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -103,35 +91,17 @@ pub fn update_table_item(
     req: UpdateUserTableItemRequest,
 ) -> Result<Value> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-    let (schema, dir) = resolve_table(pool, controller, table_name)?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
     let key = decode_key(&req.key, &schema.key_schema)?;
     let update = build_patch(&schema.key_schema, &req.set, req.remove)?;
     let update_req = UpdateItemReq {
         table_id: schema.id,
-        key: key.clone(),
+        key,
         update,
         condition: None,
         return_values: ReturnValues::AllNew,
     };
-    let resp = if let Some(ctx) = branch_ctx {
-        match send_branch_table_rpc(
-            pool,
-            &BranchTableRpcReq::UpdateItem {
-                req: update_req,
-                ctx,
-            },
-        )? {
-            BranchTableRpcResp::UpdateItem(r) => r,
-            _ => {
-                return Err(Error::backend_message(
-                    "unexpected branch UpdateItem response",
-                ));
-            }
-        }
-    } else {
-        let client = client_for_key(pool, controller, dir.as_ref(), schema.id, &key)?;
-        client.update_item(&update_req)?
-    };
+    let resp = exec.call(&update_req, TablePort::update_item)?;
     Ok(serde_json::json!({
         "ok": true,
         "attributes": resp.attributes.as_ref().map(encode_item).transpose()?,
@@ -145,32 +115,14 @@ pub fn delete_table_item(
     req: DeleteUserTableItemRequest,
 ) -> Result<Value> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
-    let (schema, dir) = resolve_table(pool, controller, table_name)?;
+    let (schema, exec) = TableExec::open(pool, controller, table_name, branch_ctx.as_ref())?;
     let key = decode_key(&req.key, &schema.key_schema)?;
     let delete_req = DeleteItemReq {
         table_id: schema.id,
-        key: key.clone(),
+        key,
         condition: None,
         return_values: ReturnValues::None,
     };
-    if let Some(ctx) = branch_ctx {
-        match send_branch_table_rpc(
-            pool,
-            &BranchTableRpcReq::DeleteItem {
-                req: delete_req,
-                ctx,
-            },
-        )? {
-            BranchTableRpcResp::DeleteItem(_) => {}
-            _ => {
-                return Err(Error::backend_message(
-                    "unexpected branch DeleteItem response",
-                ));
-            }
-        }
-    } else {
-        let client = client_for_key(pool, controller, dir.as_ref(), schema.id, &key)?;
-        client.delete_item(&delete_req)?;
-    }
+    exec.call(&delete_req, TablePort::delete_item)?;
     Ok(serde_json::json!({ "ok": true }))
 }

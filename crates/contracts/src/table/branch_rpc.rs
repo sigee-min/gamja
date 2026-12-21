@@ -143,6 +143,42 @@ macro_rules! define_branch_table_rpc {
             Gsi(BranchGsiReply),
             Fork,
         }
+
+        /// Request-to-reply pairing for the nine contextual branch-qualified table operations.
+        pub trait BranchTableOp {
+            type Response: TryFrom<BranchTableRpcResp, Error = Error>;
+
+            fn as_branch_rpc<'a>(&'a self, ctx: &'a TableBranchContext) -> BranchTableRpcReqRef<'a>;
+        }
+
+        $(
+            impl BranchTableOp for $req_ty {
+                type Response = $resp_ty;
+
+                fn as_branch_rpc<'a>(
+                    &'a self,
+                    ctx: &'a TableBranchContext,
+                ) -> BranchTableRpcReqRef<'a> {
+                    BranchTableRpcReqRef::$var { req: self, ctx }
+                }
+            }
+
+            impl TryFrom<BranchTableRpcResp> for $resp_ty {
+                type Error = Error;
+
+                fn try_from(resp: BranchTableRpcResp) -> Result<Self> {
+                    match resp {
+                        BranchTableRpcResp::$var(r) => Ok(r),
+                        BranchTableRpcResp::Err(err) => Err(err.into_model()),
+                        _ => Err(Error::backend_message(concat!(
+                            "unexpected branch ",
+                            stringify!($var),
+                            " response"
+                        ))),
+                    }
+                }
+            }
+        )+
     };
 }
 
@@ -203,4 +239,44 @@ pub fn encode_branch_table_rpc_resp(resp: &BranchTableRpcResp) -> Result<Vec<u8>
 
 pub fn decode_branch_table_rpc_resp(bytes: &[u8]) -> Result<BranchTableRpcResp> {
     decode_rpc_wire(Magic::BranchTableRpcWire, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn branch_table_op_wire_identity_and_reply_pairing() {
+        let ctx = TableBranchContext {
+            branch_name: Some("br-1".into()),
+            as_of_ms: None,
+        };
+        const CASES: &str = r#"PutItem|{"table_id":7,"item":{},"condition":null,"return_values":"None"}|{"attributes":null}
+GetItem|{"table_id":7,"key":{"pk":{"String":"p"},"sk":null},"consistent_read":false,"projection_expr":null,"expr_attr_names":{}}|{"item":null}
+UpdateItem|{"table_id":7,"key":{"pk":{"String":"p"},"sk":null},"update":{"expression":"","expr_attr_names":{},"expr_attr_values":{}},"condition":null,"return_values":"None"}|{"attributes":null}
+DeleteItem|{"table_id":7,"key":{"pk":{"String":"p"},"sk":null},"condition":null,"return_values":"None"}|{"attributes":null}
+Query|{"table_id":7,"index_name":null,"key_condition":{"expression":"","expr_attr_names":{},"expr_attr_values":{}},"filter":null,"projection_expr":null,"expr_attr_names":{},"consistent_read":false,"scan_index_forward":true,"limit":1,"exclusive_start_key":null}|{"items":[],"last_evaluated_key":null,"scanned_count":0}
+Scan|{"table_id":7,"index_name":null,"filter":null,"projection_expr":null,"expr_attr_names":{},"consistent_read":false,"segment":0,"total_segments":1,"limit":1,"exclusive_start_key":null}|{"items":[],"last_evaluated_key":null,"scanned_count":0}
+VectorQuery|{"table_id":7,"index_name":"","partition_key":null,"vector":[],"top_k":1,"nprobe":null,"oversample":null,"filter":null,"consistent_read":false,"include_vector":false,"include_item":false}|{"hits":[],"probed_lists":0}
+HybridQuery|{"table_id":7}|{"items":[],"plan":null}
+MultiVectorQuery|{"table_id":7,"index_name":"","query_vectors":[]}|{"items":[],"plan":null}"#;
+        let rows: Vec<Vec<&str>> = CASES.lines().map(|l| l.split('|').collect()).collect();
+        macro_rules! check_all {
+            ($(($var:ident, $method:ident, $req_ty:ty, $resp_ty:ty, $mode:ident),)+) => {
+                $(
+                    let r = rows.iter().find(|r| r[0] == stringify!($var)).unwrap();
+                    let req: $req_ty = serde_json::from_str(r[1]).unwrap();
+                    let resp: $resp_ty = serde_json::from_str(r[2]).unwrap();
+                    let owned = BranchTableRpcReq::$var { req: req.clone(), ctx: ctx.clone() };
+                    assert_eq!(encode_branch_table_rpc_req(req.as_branch_rpc(&ctx)).unwrap(), encode_branch_table_rpc_req(owned.as_ref()).unwrap());
+                    assert_eq!(<$resp_ty>::try_from(BranchTableRpcResp::$var(resp.clone())).unwrap(), resp);
+                    let err = <$resp_ty>::try_from(BranchTableRpcResp::Fork).unwrap_err();
+                    assert!(matches!(err, Error::Backend(ref b) if b.to_string() == concat!("unexpected branch ", stringify!($var), " response")));
+                    let dom = <$resp_ty>::try_from(BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::NotFound))).unwrap_err();
+                    assert!(matches!(dom, Error::NotFound));
+                )+
+            };
+        }
+        for_each_branch_table_op!(check_all);
+    }
 }
