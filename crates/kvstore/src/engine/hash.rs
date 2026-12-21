@@ -27,10 +27,12 @@ pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         Err(e) => return e,
     };
     let reply = match engine.get_item(schema::table_key(&pk, sk)) {
-        Ok(Some(mut item)) => match item.remove(ATTR_VAL) {
-            Some(AttributeValue::B(b)) => RespValue::BulkString(Bytes::from(b)),
-            _ => RespValue::Null,
-        },
+        Ok(Some(mut item)) => {
+            match schema::take_bytes(&mut item, ATTR_VAL, "ERR corrupt hash value") {
+                Ok(b) => RespValue::BulkString(Bytes::from(b)),
+                Err(e) => e,
+            }
+        }
         Ok(None) => RespValue::Null,
         Err(e) => e,
     };
@@ -166,18 +168,17 @@ pub(super) fn cmd_hmget(
 
     let reply = budget.multi_get(
         |keys| {
-            Ok(engine
+            engine
                 .batch_get_chunked(keys)?
                 .into_iter()
-                .filter_map(
-                    |mut item| match (item.remove(ATTR_SK), item.remove(ATTR_VAL)) {
-                        (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) => {
-                            Some((sk, Bytes::from(val)))
-                        }
-                        _ => None,
-                    },
-                )
-                .collect())
+                .map(|mut item| {
+                    let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
+                        return Err(RespValue::error("ERR corrupt hash key"));
+                    };
+                    let val = schema::take_bytes(&mut item, ATTR_VAL, "ERR corrupt hash value")?;
+                    Ok((sk, Bytes::from(val)))
+                })
+                .collect()
         },
         fields,
         |field| {
@@ -318,22 +319,24 @@ pub(super) fn append_hash_page(
     budget: &mut super::ReplyBudget,
 ) -> Result<(), RespValue> {
     for mut item in items {
-        if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-            (item.remove(ATTR_SK), item.remove(ATTR_VAL))
-            && let Some(field_enc) = sk.strip_prefix(prefix)
-        {
-            let raw_field = schema::decode_key_bytes(field_enc)?;
-            let pair = [
-                RespValue::BulkString(Bytes::from(raw_field)),
-                RespValue::BulkString(Bytes::from(val)),
-            ];
-            budget.charge(
-                super::map_header_len(pairs.len() + 1, budget.version),
-                &pair,
-            )?;
-            let [key, value] = pair;
-            pairs.push((key, value));
-        }
+        let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
+            return Err(RespValue::error("ERR corrupt hash key"));
+        };
+        let field_enc = sk
+            .strip_prefix(prefix)
+            .ok_or_else(|| RespValue::error("ERR corrupt hash key"))?;
+        let raw_field = schema::decode_key_bytes(field_enc)?;
+        let val = schema::take_bytes(&mut item, ATTR_VAL, "ERR corrupt hash value")?;
+        let pair = [
+            RespValue::BulkString(Bytes::from(raw_field)),
+            RespValue::BulkString(Bytes::from(val)),
+        ];
+        budget.charge(
+            super::map_header_len(pairs.len() + 1, budget.version),
+            &pair,
+        )?;
+        let [key, value] = pair;
+        pairs.push((key, value));
     }
     Ok(())
 }

@@ -426,6 +426,18 @@ pub fn key_index_key(ks: &Keyspace, key: &[u8]) -> Result<TableKey, RespValue> {
     Ok(table_key(pk, sk))
 }
 
+/// Extract a required binary attribute from a DDB `Item`.
+pub(super) fn take_bytes(
+    item: &mut Item,
+    name: &str,
+    err: &'static str,
+) -> Result<Vec<u8>, RespValue> {
+    match item.remove(name) {
+        Some(AttributeValue::B(b)) => Ok(b),
+        _ => Err(RespValue::error(err)),
+    }
+}
+
 /// Extract optional `u64` attribute from a DDB `Item`.
 pub fn get_u64_attr(item: &Item, name: &str) -> Result<Option<u64>, RespValue> {
     match item.get(name) {

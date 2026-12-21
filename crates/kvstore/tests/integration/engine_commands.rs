@@ -695,6 +695,101 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     }));
     let err = RespValue::error("ERR concurrent modification conflict; retry command");
     assert_eq!(exec(&engine, &mut sess, &["ZRANGE", "mz", "0", "1"]), err);
+    use kvstore::engine::schema::{ATTR_SK, ATTR_VAL};
+    let hset = ["HSET", "mh", "", "", "b", "vb", "c", "vc"];
+    exec(&engine, &mut sess, &hset);
+    exec(&engine, &mut sess, &["RPUSH", "ml", "", "b", "c"]);
+    let (hpk, hmeta, hrows) = load(b"mh", "H:");
+    let (lpk, lmeta, lrows) = load(b"ml", "L:");
+    let hok = RespValue::Map(
+        [("", ""), ("b", "vb"), ("c", "vc")]
+            .map(|(k, v)| (RespValue::bulk(k), RespValue::bulk(v)))
+            .into(),
+    );
+    let hmok = RespValue::Array(vec![
+        RespValue::bulk(""),
+        RespValue::bulk("vc"),
+        RespValue::Null,
+        RespValue::bulk("vc"),
+    ]);
+    let lok = RespValue::Array(["", "b", "c"].map(RespValue::bulk).into());
+    let hm = &["HMGET", "mh", "", "c", "miss", "c"][..];
+    let check_ok = |s: &mut SessionState| {
+        assert_eq!(exec(&engine, s, &["HGET", "mh", ""]), RespValue::bulk(""));
+        assert_eq!(exec(&engine, s, &["HGET", "mh", "miss"]), RespValue::Null);
+        assert_eq!(exec(&engine, s, hm), hmok);
+        assert_eq!(exec(&engine, s, &["HGETALL", "mh"]), hok);
+        assert_eq!(exec(&engine, s, &["LRANGE", "ml", "0", "-1"]), lok);
+    };
+    let check_err = |s: &mut SessionState, cmd: &[&str], msg: &'static str, paged: bool| {
+        let a: Vec<_> = cmd
+            .iter()
+            .map(|c| bytes::Bytes::copy_from_slice(c.as_bytes()))
+            .collect();
+        for ver in [RespVersion::Resp2, RespVersion::Resp3] {
+            s.resp_version = ver;
+            let (q0, b0) = (
+                table.query_calls.load(SeqCst),
+                table.batch_get_calls.load(SeqCst),
+            );
+            let got = if paged {
+                engine.execute_with_budget(s, &a, &mut 1024)
+            } else {
+                exec(&engine, s, cmd)
+            };
+            assert_eq!(got, RespValue::error(msg), "{cmd:?} {ver:?}");
+            assert_eq!(
+                kvstore::resp::encode_to_bytes(&got, ver),
+                format!("-{msg}\r\n").as_bytes()
+            );
+            if paged {
+                assert!(
+                    table.query_calls.load(SeqCst) - q0 > 1
+                        || table.batch_get_calls.load(SeqCst) - b0 > 1
+                );
+            }
+        }
+    };
+    check_ok(&mut sess);
+    for bad in [None, Some(AttributeValue::S("x".into()))] {
+        patch(&hrows[2].1, ATTR_VAL, bad.clone());
+        assert_eq!(table.get_raw_row(&hpk, META_SK).as_ref(), Some(&hmeta));
+        for (cmd, p) in [
+            (&["HGET", "mh", "c"][..], false),
+            (hm, true),
+            (&["HGETALL", "mh"], true),
+        ] {
+            check_err(&mut sess, cmd, "ERR corrupt hash value", p);
+        }
+        put(hrows[2].1.clone());
+        patch(&lrows[2].1, ATTR_VAL, bad);
+        assert_eq!(table.get_raw_row(&lpk, META_SK).as_ref(), Some(&lmeta));
+        check_err(
+            &mut sess,
+            &["LRANGE", "ml", "0", "-1"],
+            "ERR corrupt list element",
+            true,
+        );
+        put(lrows[2].1.clone());
+    }
+    check_ok(&mut sess);
+    for sk in [
+        None,
+        Some(AttributeValue::N("1".into())),
+        Some(AttributeValue::S("X:00:".into())),
+    ] {
+        *table.query_page.lock() = Some(Box::new(move |_, page| {
+            let mut r = page.items[0].clone();
+            match &sk {
+                Some(v) => drop(r.insert(ATTR_SK.into(), v.clone())),
+                None => drop(r.remove(ATTR_SK)),
+            }
+            page.items.push(r);
+            Ok(())
+        }));
+        check_err(&mut sess, &["HGETALL", "mh"], "ERR corrupt hash key", false);
+    }
+    *table.query_page.lock() = None;
 }
 
 #[test]
