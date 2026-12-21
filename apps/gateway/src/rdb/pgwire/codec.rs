@@ -1,5 +1,7 @@
 //! PostgreSQL v3 wire protocol (`:5432`) frame reader and writer.
 
+mod extended_query;
+
 use super::preauth::{
     MAX_AUTH_FRAME_BYTES, MAX_STARTUP_PACKET_BYTES, PreAuthBytes, PreAuthLease,
     PreAuthMemoryBudget, STARTUP_PARAM_MAP_BASE_OVERHEAD_BYTES, read_bounded_preauth_body,
@@ -258,8 +260,8 @@ where
             };
             Ok((msg, guard))
         }
-        b'P' => parse_parse_message_with_budget(body, exact),
-        b'B' => parse_bind_message_with_budget(body, exact),
+        b'P' => extended_query::parse_parse_message_with_budget(body, exact),
+        b'B' => extended_query::parse_bind_message_with_budget(body, exact),
         b'D' | b'C' => {
             let label = if tag == b'D' { "Describe" } else { "Close" };
             let kind = *body
@@ -295,121 +297,6 @@ where
             "unsupported PostgreSQL frontend message tag 0x{other:02x}"
         ))),
     }
-}
-
-fn parse_parse_message_with_budget<G, F>(body: &[u8], reserve: F) -> RdbResult<(FrontendMessage, G)>
-where
-    F: FnOnce(usize, usize) -> RdbResult<G>,
-{
-    let (name, pos) = read_cstr_slice(body, 0)?;
-    let (sql, mut pos) = read_cstr_slice(body, pos)?;
-    let nparams = read_nonneg_count(body, &mut pos, 4, "Parse parameter")?;
-    let oids_bytes = take_slice(
-        body,
-        &mut pos,
-        nparams * 4,
-        "truncated Parse parameter OIDs",
-    )?;
-    let heap_bytes = name
-        .len()
-        .saturating_add(sql.len())
-        .saturating_add(nparams.saturating_mul(std::mem::size_of::<u32>()));
-    let guard = reserve(pos, heap_bytes)?;
-    let mut param_oids = Vec::with_capacity(nparams);
-    for &chunk in oids_bytes.as_chunks::<4>().0 {
-        param_oids.push(u32::from_be_bytes(chunk));
-    }
-    Ok((
-        FrontendMessage::Parse {
-            name: name.to_owned(),
-            sql: sql.to_owned(),
-            param_oids,
-        },
-        guard,
-    ))
-}
-
-fn parse_bind_message_with_budget<G, F>(body: &[u8], reserve: F) -> RdbResult<(FrontendMessage, G)>
-where
-    F: FnOnce(usize, usize) -> RdbResult<G>,
-{
-    let (portal, pos) = read_cstr_slice(body, 0)?;
-    let (statement, mut pos) = read_cstr_slice(body, pos)?;
-    let nfmt = read_nonneg_count(body, &mut pos, 2, "Bind format")?;
-    let fmt_bytes = take_slice(body, &mut pos, nfmt * 2, "truncated Bind format codes")?;
-    validate_format_codes(fmt_bytes, "Bind format")?;
-    let nparams = read_nonneg_count(body, &mut pos, 4, "Bind parameter")?;
-    if !format_arity_matches(nfmt, nparams) {
-        return Err(RdbError::syntax(
-            "Bind format code count must be 0, 1, or parameter count",
-        ));
-    }
-    let params_start = pos;
-    let mut param_payload_bytes = 0usize;
-    for _ in 0..nparams {
-        let len = read_i32(body, &mut pos)?;
-        if len == -1 {
-            continue;
-        }
-        let len =
-            usize::try_from(len).map_err(|_| RdbError::syntax("invalid Bind parameter length"))?;
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| RdbError::syntax("truncated Bind parameter value"))?;
-        if end > body.len() {
-            return Err(RdbError::syntax("truncated Bind parameter value"));
-        }
-        param_payload_bytes = param_payload_bytes.saturating_add(len);
-        pos = end;
-    }
-    let nres = read_nonneg_count(body, &mut pos, 2, "Bind result format")?;
-    let res_bytes = take_slice(
-        body,
-        &mut pos,
-        nres * 2,
-        "truncated Bind result format codes",
-    )?;
-    validate_format_codes(res_bytes, "Bind result format")?;
-
-    let heap_bytes = portal
-        .len()
-        .saturating_add(statement.len())
-        .saturating_add(nfmt.saturating_mul(std::mem::size_of::<i16>()))
-        .saturating_add(nparams.saturating_mul(std::mem::size_of::<Option<Vec<u8>>>()))
-        .saturating_add(param_payload_bytes)
-        .saturating_add(nres.saturating_mul(std::mem::size_of::<i16>()));
-    let guard = reserve(pos, heap_bytes)?;
-
-    let mut param_formats = Vec::with_capacity(nfmt);
-    for &chunk in fmt_bytes.as_chunks::<2>().0 {
-        param_formats.push(i16::from_be_bytes(chunk));
-    }
-    let mut params = Vec::with_capacity(nparams);
-    let mut param_pos = params_start;
-    for _ in 0..nparams {
-        let len = read_i32(body, &mut param_pos)?;
-        if len == -1 {
-            params.push(None);
-        } else {
-            let end = param_pos + len as usize;
-            params.push(Some(body[param_pos..end].to_vec()));
-            param_pos = end;
-        }
-    }
-    let mut result_formats = Vec::with_capacity(nres);
-    for &chunk in res_bytes.as_chunks::<2>().0 {
-        result_formats.push(i16::from_be_bytes(chunk));
-    }
-    Ok((
-        FrontendMessage::Bind {
-            portal: portal.to_owned(),
-            statement: statement.to_owned(),
-            param_formats,
-            params,
-            result_formats,
-        },
-        guard,
-    ))
 }
 
 /// Parse a `SASLInitialResponse` body (`'p'` payload): `(mechanism, client_first_bytes)`.
@@ -469,58 +356,6 @@ fn read_cstr_slice(buf: &[u8], start: usize) -> RdbResult<(&str, usize)> {
     let s = std::str::from_utf8(&buf[start..start + rel])
         .map_err(|_| RdbError::invalid_text_rep("invalid UTF-8 in PostgreSQL message"))?;
     Ok((s, start + rel + 1))
-}
-
-fn read_nonneg_count(
-    buf: &[u8],
-    pos: &mut usize,
-    item_wire_bytes: usize,
-    label: &str,
-) -> RdbResult<usize> {
-    let count = read_i16(buf, pos)?;
-    if count < 0 {
-        return Err(RdbError::syntax(format!("negative {label} count")));
-    }
-    let count = count as usize;
-    let remaining = buf.len().saturating_sub(*pos);
-    if count.saturating_mul(item_wire_bytes) > remaining {
-        return Err(RdbError::syntax(format!("truncated {label} list")));
-    }
-    Ok(count)
-}
-
-fn validate_format_codes(bytes: &[u8], label: &str) -> RdbResult<()> {
-    for &chunk in bytes.as_chunks::<2>().0 {
-        if !matches!(i16::from_be_bytes(chunk), 0 | 1) {
-            return Err(RdbError::syntax(format!("invalid {label} code")));
-        }
-    }
-    Ok(())
-}
-
-fn take_slice<'a>(
-    buf: &'a [u8],
-    pos: &mut usize,
-    len: usize,
-    err_msg: &'static str,
-) -> RdbResult<&'a [u8]> {
-    let end = pos
-        .checked_add(len)
-        .filter(|&e| e <= buf.len())
-        .ok_or_else(|| RdbError::syntax(err_msg))?;
-    let slice = &buf[*pos..end];
-    *pos = end;
-    Ok(slice)
-}
-
-fn read_i16(buf: &[u8], pos: &mut usize) -> RdbResult<i16> {
-    let end = pos.saturating_add(2);
-    if end > buf.len() {
-        return Err(RdbError::syntax("truncated i16 in PostgreSQL message"));
-    }
-    let val = i16::from_be_bytes([buf[*pos], buf[*pos + 1]]);
-    *pos = end;
-    Ok(val)
 }
 
 fn read_i32(buf: &[u8], pos: &mut usize) -> RdbResult<i32> {
