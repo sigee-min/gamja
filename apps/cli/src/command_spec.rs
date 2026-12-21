@@ -41,6 +41,8 @@ pub enum CommandHandler {
     Direct(fn(&CliCall<'_>) -> Result<ExitCode>),
     /// Remote handler receiving parsed [`ConnectionFlags`], remaining args, and resolved output format.
     Remote(fn(&ConnectionFlags, &[OsString], OutputFormat) -> Result<()>),
+    /// Grammar-driven lifecycle command family sharing metadata, help, completions, and dispatch.
+    Lifecycle(&'static crate::lifecycle_cmd::LifecycleFamily),
 }
 
 /// Single-source declaration for one top-level `gamja` command.
@@ -57,15 +59,17 @@ pub struct CliCommandSpec {
 
 impl CliCommandSpec {
     pub fn invoke(&self, call: &CliCall<'_>) -> Result<ExitCode> {
-        match self.handler {
-            CommandHandler::Direct(f) => f(call),
-            CommandHandler::Remote(f) => {
-                let (conn, rest) =
-                    ConnectionFlags::parse_with_context(call.args, call.global.context.as_deref())?;
-                f(&conn, &rest, call.format)?;
-                Ok(ExitCode::SUCCESS)
+        let CommandHandler::Direct(f) = self.handler else {
+            let (conn, rest) =
+                ConnectionFlags::parse_with_context(call.args, call.global.context.as_deref())?;
+            match self.handler {
+                CommandHandler::Remote(f) => f(&conn, &rest, call.format)?,
+                CommandHandler::Lifecycle(fam) => fam.run(&conn, &rest, call.format)?,
+                CommandHandler::Direct(_) => {}
             }
-        }
+            return Ok(ExitCode::SUCCESS);
+        };
+        f(call)
     }
 }
 
@@ -146,27 +150,27 @@ fn run_probe(call: &CliCall<'_>) -> Result<ExitCode> {
 }
 
 macro_rules! cli_commands {
-    ($(
-        $name:literal ($cat:ident, $out:ident) {
-            summary: $summary:literal,
-            usage: $usage:expr,
-            $(subcommands: [$($sub:literal),* $(,)?],)?
-            run: $kind:ident($handler:expr),
-        }
-    ),+ $(,)?) => {
-        pub const CLI_COMMANDS: &[CliCommandSpec] = &[
-            $(
-                CliCommandSpec {
-                    name: $name,
-                    category: CommandCategory::$cat,
-                    summary: $summary,
-                    usage_lines: $usage,
-                    subcommands: &[$($($sub),*)?],
-                    default_output: OutputFormat::$out,
-                    handler: cli_commands!(@handler $kind $handler),
-                }
-            ),+
-        ];
+    (@acc [$($out:tt)*]) => {
+        pub const CLI_COMMANDS: &[CliCommandSpec] = &[$($out)*];
+    };
+    (@acc [$($out:tt)*] lifecycle $fam:expr, $($rest:tt)*) => {
+        cli_commands!(@acc [$($out)* CliCommandSpec { name: $fam.name, category: CommandCategory::OperabilityLifecycle, summary: $fam.summary, usage_lines: &[], subcommands: $fam.subcommands, default_output: OutputFormat::Table, handler: CommandHandler::Lifecycle(&$fam) },] $($rest)*);
+    };
+    (@acc [$($out:tt)*] $name:literal ($cat:ident, $out_fmt:ident) {
+        summary: $summary:literal,
+        usage: $usage:expr,
+        $(subcommands: [$($sub:literal),* $(,)?],)?
+        run: $kind:ident($handler:expr),
+    }, $($rest:tt)*) => {
+        cli_commands!(@acc [$($out)* CliCommandSpec {
+            name: $name,
+            category: CommandCategory::$cat,
+            summary: $summary,
+            usage_lines: $usage,
+            subcommands: &[$($($sub),*)?],
+            default_output: OutputFormat::$out_fmt,
+            handler: cli_commands!(@handler $kind $handler),
+        },] $($rest)*);
     };
     (@handler direct $handler:expr) => { CommandHandler::Direct($handler) };
     (@handler local $handler:expr) => {
@@ -177,6 +181,9 @@ macro_rules! cli_commands {
         })
     };
     (@handler remote $handler:expr) => { CommandHandler::Remote($handler) };
+    ($($tokens:tt)+) => {
+        cli_commands!(@acc [] $($tokens)+);
+    };
 }
 
 cli_commands! {
@@ -326,30 +333,10 @@ cli_commands! {
         subcommands: ["list", "add", "delete", "test", "dlq", "replay"],
         run: remote(crate::ops_cmd::run_hook),
     },
-    "backup" (OperabilityLifecycle, Table) {
-        summary: "Run, verify, restore, or schedule backups",
-        usage: &["backup <run|verify|restore|schedule> ..."],
-        subcommands: ["run", "verify", "restore", "schedule"],
-        run: remote(crate::lifecycle_cmd::run_backup),
-    },
-    "quota" (OperabilityLifecycle, Table) {
-        summary: "List or set tenant capacity and rate quotas",
-        usage: &["quota <list|set> ..."],
-        subcommands: ["list", "set"],
-        run: remote(crate::lifecycle_cmd::run_quota),
-    },
-    "ilm" (OperabilityLifecycle, Table) {
-        summary: "List or set information lifecycle policies",
-        usage: &["ilm <list|set> ..."],
-        subcommands: ["list", "set"],
-        run: remote(crate::lifecycle_cmd::run_ilm),
-    },
-    "storage-profile" (OperabilityLifecycle, Table) {
-        summary: "Manage revisioned disk-class storage profiles and bucket bindings",
-        usage: &["storage-profile <list|get|set|delete|bind|bindings> ..."],
-        subcommands: ["list", "get", "set", "delete", "bind", "bindings"],
-        run: remote(crate::lifecycle_cmd::run_storage_profile),
-    },
+    lifecycle crate::lifecycle_cmd::BACKUP,
+    lifecycle crate::lifecycle_cmd::QUOTA,
+    lifecycle crate::lifecycle_cmd::ILM,
+    lifecycle crate::lifecycle_cmd::STORAGE_PROFILE,
     "branch" (OperabilityLifecycle, Table) {
         summary: "Create, list, diff, merge, or delete zero-copy branches",
         usage: crate::branch::USAGE,
@@ -484,8 +471,17 @@ pub fn render_usage() -> String {
     for &category in CommandCategory::ALL {
         let _ = write!(out, "\n\n{}", category.heading());
         for spec in CLI_COMMANDS.iter().filter(|s| s.category == category) {
-            for line in spec.usage_lines {
-                let _ = write!(out, "\n  gamja {line}");
+            if spec.usage_lines.is_empty() {
+                let _ = write!(
+                    out,
+                    "\n  gamja {} <{}> ...",
+                    spec.name,
+                    spec.subcommands.join("|")
+                );
+            } else {
+                for line in spec.usage_lines {
+                    let _ = write!(out, "\n  gamja {line}");
+                }
             }
         }
     }
