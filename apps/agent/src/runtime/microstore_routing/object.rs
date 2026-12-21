@@ -15,22 +15,30 @@ use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
 };
 use pool::{MicroStoreRouter, MicroStoreShard};
-use replication::slab::{ProfileWriteScope, active_profile_write_scope, with_profile_write_scope};
+use replication::slab::{active_profile_write_scope, with_profile_write_scope};
 use std::{
     io::{Read, Write},
     sync::Arc,
 };
 
-type ResolvedWriteProfile = (
-    contracts::ops::StorageProfile,
-    Option<object_meta::ObjectMeta>,
-    Option<String>,
-);
-
 struct ObjectProfileEnforcer {
     catalog: Arc<dyn Directory>,
     profiles: Arc<crate::lifecycle::StorageProfileRegistry>,
     fabric: Arc<replication::SlabFabric>,
+}
+
+fn push_unique<T: PartialEq>(dst: &mut Vec<T>, src: impl IntoIterator<Item = T>) {
+    for item in src {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SourceOp<'a> {
+    Write(&'a str, ObjectCondition, &'a [u8], bool),
+    Publish(&'a PublicationRequest),
 }
 
 fn apply_effective_storage(
@@ -71,48 +79,50 @@ fn checked_total_size(sources: &[ObjectInfo]) -> Result<u64> {
     })
 }
 
-fn merged_effective_storage_from_sources(
+fn prepare_native_reuse(
     sources: &[ObjectInfo],
     profile: &contracts::ops::StorageProfile,
-    transitioned_from: Option<String>,
-) -> Result<object_meta::EffectiveObjectStorage> {
+    transitioned_from: Option<&str>,
+) -> Result<Option<(u64, Option<String>, object_meta::EffectiveObjectStorage)>> {
+    let mut expected_bytes = 0u64;
     let mut slab_ids = Vec::new();
     let mut disk_ids = Vec::new();
     let mut shard_nodes = Vec::new();
     let mut shard_replicas = Vec::new();
     let mut write_quorum: Option<u8> = None;
-    for src in sources {
-        let Some(sp) =
-            object_meta::decode(&src.application_metadata)?.and_then(|m| m.storage_profile)
-        else {
-            continue;
+    let mut single_verified = None;
+    for (idx, src) in sources.iter().enumerate() {
+        let Ok(Some(meta)) = object_meta::decode(&src.application_metadata) else {
+            return Ok(None);
         };
-        for sid in sp.slab_ids {
-            if !slab_ids.contains(&sid) {
-                slab_ids.push(sid);
-            }
+        let Some(sp) = meta.storage_profile else {
+            return Ok(None);
+        };
+        if sp.profile_id != profile.profile_id
+            || sp.profile_revision != profile.revision
+            || sp.disk_class != profile.disk_class
+            || sp.tier_role != profile.tier_role.as_str()
+            || sp.coding != profile.protection.coding_label()
+            || !object_meta::has_consistent_storage_placement(src, &sp)
+        {
+            return Ok(None);
+        }
+        expected_bytes = expected_bytes
+            .checked_add(src.size)
+            .ok_or_else(|| Error::InvalidArgument("composed object size overflow".into()))?;
+        if idx == 0 && sources.len() == 1 {
+            single_verified = sp.verified_checksum;
         }
         if sp.write_quorum > 0 {
             write_quorum =
                 Some(write_quorum.map_or(sp.write_quorum, |cur| cur.min(sp.write_quorum)));
         }
-        for id in sp.disk_ids {
-            if !disk_ids.contains(&id) {
-                disk_ids.push(id);
-            }
-        }
-        for node in sp.shard_nodes {
-            if !shard_nodes.contains(&node) {
-                shard_nodes.push(node);
-            }
-        }
-        for rep in sp.shard_replicas {
-            if !shard_replicas.contains(&rep) {
-                shard_replicas.push(rep);
-            }
-        }
+        push_unique(&mut slab_ids, sp.slab_ids);
+        push_unique(&mut disk_ids, sp.disk_ids);
+        push_unique(&mut shard_nodes, sp.shard_nodes);
+        push_unique(&mut shard_replicas, sp.shard_replicas);
     }
-    Ok(object_meta::EffectiveObjectStorage {
+    let effective = object_meta::EffectiveObjectStorage {
         coding: profile.protection.coding_label(),
         disk_class: profile.disk_class.clone(),
         disk_ids,
@@ -123,10 +133,11 @@ fn merged_effective_storage_from_sources(
         shard_replicas,
         slab_ids,
         tier_role: profile.tier_role.as_str().to_owned(),
-        transitioned_from_version: transitioned_from,
+        transitioned_from_version: transitioned_from.map(str::to_owned),
         verified_checksum: None,
         write_quorum: write_quorum.unwrap_or(0),
-    })
+    };
+    Ok(Some((expected_bytes, single_verified, effective)))
 }
 
 impl ObjectProfileEnforcer {
@@ -150,104 +161,45 @@ impl ObjectProfileEnforcer {
         &self,
         dataset: DatasetId,
         app_meta: &[u8],
-    ) -> Result<Option<ResolvedWriteProfile>> {
-        let existing_meta = object_meta::decode(app_meta)?;
-        if let Some(sp) = existing_meta
-            .as_ref()
-            .and_then(|m| m.storage_profile.as_ref())
-        {
+    ) -> Result<Option<(contracts::ops::StorageProfile, Option<String>)>> {
+        if let Some(sp) = object_meta::decode(app_meta)?.and_then(|m| m.storage_profile) {
             let profile = self
                 .profiles
                 .get(&sp.profile_id, Some(sp.profile_revision))?;
-            let transitioned_from = sp.transitioned_from_version.clone();
-            return Ok(Some((profile, existing_meta, transitioned_from)));
+            return Ok(Some((profile, sp.transitioned_from_version)));
         }
-        let Some(profile) = self.resolve_bucket_profile(dataset)? else {
-            return Ok(None);
-        };
-        Ok(Some((profile, existing_meta, None)))
+        Ok(self
+            .resolve_bucket_profile(dataset)?
+            .map(|profile| (profile, None)))
     }
 
-    fn build_scope_finalizer(
-        scope: ProfileWriteScope,
-        profile: contracts::ops::StorageProfile,
-        transitioned_from: Option<String>,
+    fn build_finalizer(
         expected_bytes: Option<u64>,
         expected_checksum: Option<String>,
+        derive: impl Fn(&str, Option<&str>) -> object_meta::EffectiveObjectStorage
+        + Send
+        + Sync
+        + 'static,
     ) -> Arc<object_meta::MetadataFinalizer> {
         Arc::new(move |input| {
-            if let Some(want) = expected_bytes
-                && input.logical_bytes != want
-            {
+            if expected_bytes.is_some_and(|want| input.logical_bytes != want) {
                 return Err(Error::Corruption(
                     "profiled write payload length mismatch before publication".into(),
                 ));
             }
             let actual_hex = model::hex::encode(&input.content_hash.0);
-            if let Some(ref want) = expected_checksum
-                && want != &actual_hex
+            if expected_checksum
+                .as_deref()
+                .is_some_and(|want| want != actual_hex)
             {
                 return Err(Error::Corruption(
                     "profiled write source checksum mismatch before publication".into(),
                 ));
             }
-            let effective = crate::lifecycle::effective_storage_from_plan(
-                &scope.written_placements(),
-                &profile,
-                Some(actual_hex.clone()),
-                transitioned_from.clone(),
-            );
-            apply_effective_storage(input.caller_metadata, &actual_hex, effective)
+            let eff = derive(&actual_hex, expected_checksum.as_deref());
+            apply_effective_storage(input.caller_metadata, &actual_hex, eff)
         })
     }
-
-    fn build_native_reuse_finalizer(
-        sources: &[ObjectInfo],
-        profile: contracts::ops::StorageProfile,
-        transitioned_from: Option<String>,
-    ) -> Result<Arc<object_meta::MetadataFinalizer>> {
-        let expected_bytes = checked_total_size(sources)?;
-        let base_effective =
-            merged_effective_storage_from_sources(sources, &profile, transitioned_from)?;
-        let single_verified = if sources.len() == 1 {
-            source_verified_flat_checksum(&sources[0])
-        } else {
-            None
-        };
-        Ok(Arc::new(move |input| {
-            if input.logical_bytes != expected_bytes {
-                return Err(Error::Corruption(
-                    "native clone/compose payload length mismatch before publication".into(),
-                ));
-            }
-            let actual_hex = model::hex::encode(&input.content_hash.0);
-            let mut effective = base_effective.clone();
-            if let Some(ref src_sum) = single_verified {
-                if src_sum != &actual_hex {
-                    return Err(Error::Corruption(
-                        "native clone source checksum mismatch before publication".into(),
-                    ));
-                }
-                effective.verified_checksum = Some(src_sum.clone());
-            }
-            apply_effective_storage(input.caller_metadata, &actual_hex, effective)
-        }))
-    }
-}
-
-fn object_matches_profile(obj: &ObjectInfo, profile: &contracts::ops::StorageProfile) -> bool {
-    let Ok(Some(meta)) = object_meta::decode(&obj.application_metadata) else {
-        return false;
-    };
-    let Some(sp) = meta.storage_profile else {
-        return false;
-    };
-    sp.profile_id == profile.profile_id
-        && sp.profile_revision == profile.revision
-        && sp.disk_class == profile.disk_class
-        && sp.tier_role == profile.tier_role.as_str()
-        && sp.coding == profile.protection.coding_label()
-        && object_meta::has_consistent_storage_placement(obj, &sp)
 }
 
 /// Object namespace scope served by a [`MicroStoreObjectRouter`] instance.
@@ -385,12 +337,38 @@ impl MicroStoreObjectRouter {
         Ok(())
     }
 
-    fn run_with_profile_expecting<R>(
+    fn run_with_resolved_profile<R>(
+        enforcer: &ObjectProfileEnforcer,
+        profile: contracts::ops::StorageProfile,
+        transitioned_from: Option<String>,
+        expected_bytes: Option<u64>,
+        expected_checksum: Option<String>,
+        f: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        if active_profile_write_scope().is_some() {
+            return f();
+        }
+        let scope = enforcer.fabric.prepare_profile_write_scope(&profile)?;
+        let fin_scope = scope.clone();
+        let finalizer = ObjectProfileEnforcer::build_finalizer(
+            expected_bytes,
+            expected_checksum,
+            move |hex, _| {
+                crate::lifecycle::effective_storage_from_plan(
+                    &fin_scope.written_placements(),
+                    &profile,
+                    Some(hex.to_owned()),
+                    transitioned_from.clone(),
+                )
+            },
+        );
+        with_profile_write_scope(scope, || object_meta::with_metadata_finalizer(finalizer, f))
+    }
+
+    fn run_with_profile<R>(
         &self,
         dataset: DatasetId,
         app_meta: &[u8],
-        expected_bytes: Option<u64>,
-        expected_checksum: Option<String>,
         f: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
         if active_profile_write_scope().is_some() {
@@ -399,20 +377,123 @@ impl MicroStoreObjectRouter {
         let Some(enforcer) = &self.profile_enforcer else {
             return f();
         };
-        let Some((profile, _, transitioned_from)) =
+        let Some((profile, transitioned_from)) =
             enforcer.resolve_profile_for_write(dataset, app_meta)?
         else {
             return f();
         };
-        let scope = enforcer.fabric.prepare_profile_write_scope(&profile)?;
-        let finalizer = ObjectProfileEnforcer::build_scope_finalizer(
-            scope.clone(),
+        Self::run_with_resolved_profile(enforcer, profile, transitioned_from, None, None, f)
+    }
+
+    fn execute_source_write(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        op: SourceOp<'_>,
+    ) -> Result<ObjectInfo> {
+        let (dataset, app_meta, is_clone) = match op {
+            SourceOp::Write(_, _, meta, true) => (sources[0].dataset_id, meta, true),
+            SourceOp::Write(_, _, meta, false) => {
+                let ds = sources.first().map(|s| s.dataset_id).ok_or_else(|| {
+                    Error::InvalidArgument("native compose requires at least one source".into())
+                })?;
+                if sources.iter().any(|s| s.dataset_id != ds) {
+                    return Err(Error::InvalidArgument(
+                        "native compose sources must share one dataset".into(),
+                    ));
+                }
+                (ds, meta, false)
+            }
+            SourceOp::Publish(req) => {
+                if sources.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "native compose requires at least one source".into(),
+                    ));
+                }
+                if sources.iter().any(|s| s.dataset_id != req.dataset_id) {
+                    return Err(Error::InvalidArgument(
+                        "composed publication sources must match request dataset".into(),
+                    ));
+                }
+                (req.dataset_id, req.application_metadata.as_slice(), false)
+            }
+        };
+        let shard = self.resolve_shard_for_write(dataset)?;
+        let svc = self.resolve_service(&shard)?;
+        let (cloner, pub_svc, shard_domain) = match op {
+            SourceOp::Write(..) => {
+                let c = svc
+                    .cloning()
+                    .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
+                (Some(c), None, c.domain_id())
+            }
+            SourceOp::Publish(_) => {
+                let p = svc.publication().ok_or_else(|| {
+                    Error::InvalidArgument("publication receiver unavailable".into())
+                })?;
+                let d = svc.cloning().map_or(shard.store_id(), |c| c.domain_id());
+                (None, Some(p), d)
+            }
+        };
+        self.validate_domain(
+            domain,
+            shard_domain,
+            if is_clone {
+                "native clone domain differs"
+            } else {
+                "native compose domain differs"
+            },
+        )?;
+        let run_native = || match (op, cloner, pub_svc) {
+            (SourceOp::Write(t, c, m, true), Some(cl), _) => {
+                cl.clone_object(shard_domain, &sources[0], t, c, m)
+            }
+            (SourceOp::Write(t, c, m, false), Some(cl), _) => {
+                cl.compose_objects(shard_domain, sources, t, c, m)
+            }
+            (SourceOp::Publish(r), _, Some(p)) => p.put_composed_once(r, shard_domain, sources),
+            _ => unreachable!(),
+        };
+        let Some(enforcer) = &self.profile_enforcer else {
+            return run_native();
+        };
+        let Some((profile, transitioned_from)) =
+            enforcer.resolve_profile_for_write(dataset, app_meta)?
+        else {
+            return run_native();
+        };
+        if let Some((expected_bytes, single_verified, base)) =
+            prepare_native_reuse(sources, &profile, transitioned_from.as_deref())?
+        {
+            let fin = ObjectProfileEnforcer::build_finalizer(
+                Some(expected_bytes),
+                single_verified,
+                move |_, sum| {
+                    let mut eff = base.clone();
+                    eff.verified_checksum = sum.map(str::to_owned);
+                    eff
+                },
+            );
+            return object_meta::with_metadata_finalizer(fin, run_native);
+        }
+        let expected_bytes = checked_total_size(sources)?;
+        let expected_sum = (sources.len() == 1)
+            .then(|| source_verified_flat_checksum(&sources[0]))
+            .flatten();
+        let mut reader = BoundedSourcesReader::new(svc.as_ref(), sources);
+        Self::run_with_resolved_profile(
+            enforcer,
             profile,
             transitioned_from,
-            expected_bytes,
-            expected_checksum,
-        );
-        with_profile_write_scope(scope, || object_meta::with_metadata_finalizer(finalizer, f))
+            Some(expected_bytes),
+            expected_sum,
+            || match (op, pub_svc) {
+                (SourceOp::Write(t, c, m, _), _) => svc.put_object(dataset, t, &mut reader, c, m),
+                (SourceOp::Publish(r), Some(p)) => p.put_object_once(r, &mut reader),
+                _ => unreachable!(),
+            },
+        )
+        .map(|o| o.info().clone())
     }
 }
 
@@ -473,7 +554,7 @@ impl ObjectService for MicroStoreObjectRouter {
         app_meta: &[u8],
     ) -> Result<model::PutOutcome> {
         let svc = self.resolve_for_write(dataset)?;
-        self.run_with_profile_expecting(dataset, app_meta, None, None, || {
+        self.run_with_profile(dataset, app_meta, || {
             svc.put_object(dataset, key, input, condition, app_meta)
         })
     }
@@ -487,7 +568,7 @@ impl ObjectService for MicroStoreObjectRouter {
         app_meta: &[u8],
     ) -> Result<model::PutOutcome> {
         let svc = self.resolve_for_write(dataset)?;
-        self.run_with_profile_expecting(dataset, app_meta, None, None, || {
+        self.run_with_profile(dataset, app_meta, || {
             svc.put_object_bytes(dataset, key, input, condition, app_meta)
         })
     }
@@ -501,7 +582,7 @@ impl ObjectService for MicroStoreObjectRouter {
         app_meta: &[u8],
     ) -> Result<model::PutOutcome> {
         let svc = self.resolve_for_write(dataset)?;
-        self.run_with_profile_expecting(dataset, app_meta, None, None, || {
+        self.run_with_profile(dataset, app_meta, || {
             svc.put_verified_buffered(dataset, key, input, condition, app_meta)
         })
     }
@@ -585,63 +666,11 @@ impl ObjectCloning for MicroStoreObjectRouter {
         condition: ObjectCondition,
         application_metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let svc = self.resolve_for_write(source.dataset_id)?;
-        let cloner = svc
-            .cloning()
-            .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
-        let shard_domain = cloner.domain_id();
-        self.validate_domain(domain, shard_domain, "native clone domain differs")?;
-        let native_finalizer = if let Some(enforcer) = &self.profile_enforcer
-            && let Some((profile, _, transitioned_from)) =
-                enforcer.resolve_profile_for_write(source.dataset_id, application_metadata)?
-        {
-            if !object_matches_profile(source, &profile) {
-                let sources = std::slice::from_ref(source);
-                let mut reader = BoundedSourcesReader::new(svc.as_ref(), sources);
-                return self
-                    .run_with_profile_expecting(
-                        source.dataset_id,
-                        application_metadata,
-                        Some(source.size),
-                        source_verified_flat_checksum(source),
-                        || {
-                            svc.put_object(
-                                source.dataset_id,
-                                target,
-                                &mut reader,
-                                condition,
-                                application_metadata,
-                            )
-                        },
-                    )
-                    .map(|o| o.info().clone());
-            }
-            Some(ObjectProfileEnforcer::build_native_reuse_finalizer(
-                std::slice::from_ref(source),
-                profile,
-                transitioned_from,
-            )?)
-        } else {
-            None
-        };
-        match native_finalizer {
-            Some(finalizer) => object_meta::with_metadata_finalizer(finalizer, || {
-                cloner.clone_object(
-                    shard_domain,
-                    source,
-                    target,
-                    condition,
-                    application_metadata,
-                )
-            }),
-            None => cloner.clone_object(
-                shard_domain,
-                source,
-                target,
-                condition,
-                application_metadata,
-            ),
-        }
+        self.execute_source_write(
+            domain,
+            std::slice::from_ref(source),
+            SourceOp::Write(target, condition, application_metadata, true),
+        )
     }
 
     fn compose_objects(
@@ -652,75 +681,11 @@ impl ObjectCloning for MicroStoreObjectRouter {
         condition: ObjectCondition,
         application_metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        let first = sources.first().ok_or_else(|| {
-            Error::InvalidArgument("native compose requires at least one source".into())
-        })?;
-        let dataset = first.dataset_id;
-        if sources.iter().any(|s| s.dataset_id != dataset) {
-            return Err(Error::InvalidArgument(
-                "native compose sources must share one dataset".into(),
-            ));
-        }
-        let svc = self.resolve_for_write(dataset)?;
-        let cloner = svc
-            .cloning()
-            .ok_or_else(|| Error::InvalidArgument("clone receiver unavailable".into()))?;
-        let shard_domain = cloner.domain_id();
-        self.validate_domain(domain, shard_domain, "native compose domain differs")?;
-        let native_finalizer = if let Some(enforcer) = &self.profile_enforcer
-            && let Some((profile, _, transitioned_from)) =
-                enforcer.resolve_profile_for_write(dataset, application_metadata)?
-        {
-            if !sources.iter().all(|s| object_matches_profile(s, &profile)) {
-                let expected_bytes = checked_total_size(sources)?;
-                let expected_sum = (sources.len() == 1)
-                    .then(|| source_verified_flat_checksum(&sources[0]))
-                    .flatten();
-                let mut reader = BoundedSourcesReader::new(svc.as_ref(), sources);
-                return self
-                    .run_with_profile_expecting(
-                        dataset,
-                        application_metadata,
-                        Some(expected_bytes),
-                        expected_sum,
-                        || {
-                            svc.put_object(
-                                dataset,
-                                target,
-                                &mut reader,
-                                condition,
-                                application_metadata,
-                            )
-                        },
-                    )
-                    .map(|o| o.info().clone());
-            }
-            Some(ObjectProfileEnforcer::build_native_reuse_finalizer(
-                sources,
-                profile,
-                transitioned_from,
-            )?)
-        } else {
-            None
-        };
-        match native_finalizer {
-            Some(finalizer) => object_meta::with_metadata_finalizer(finalizer, || {
-                cloner.compose_objects(
-                    shard_domain,
-                    sources,
-                    target,
-                    condition,
-                    application_metadata,
-                )
-            }),
-            None => cloner.compose_objects(
-                shard_domain,
-                sources,
-                target,
-                condition,
-                application_metadata,
-            ),
-        }
+        self.execute_source_write(
+            domain,
+            sources,
+            SourceOp::Write(target, condition, application_metadata, false),
+        )
     }
 }
 
@@ -746,13 +711,9 @@ impl ObjectPublication for MicroStoreObjectRouter {
         let pub_svc = svc
             .publication()
             .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?;
-        self.run_with_profile_expecting(
-            request.dataset_id,
-            &request.application_metadata,
-            None,
-            None,
-            || pub_svc.put_object_once(request, input),
-        )
+        self.run_with_profile(request.dataset_id, &request.application_metadata, || {
+            pub_svc.put_object_once(request, input)
+        })
     }
 
     fn put_composed_once(
@@ -764,56 +725,6 @@ impl ObjectPublication for MicroStoreObjectRouter {
         if let Some(existing) = self.lookup_publication(request)? {
             return Ok(existing.replayed());
         }
-        if sources.is_empty() {
-            return Err(Error::InvalidArgument(
-                "native compose requires at least one source".into(),
-            ));
-        }
-        if sources.iter().any(|s| s.dataset_id != request.dataset_id) {
-            return Err(Error::InvalidArgument(
-                "composed publication sources must match request dataset".into(),
-            ));
-        }
-        let shard = self.resolve_shard_for_write(request.dataset_id)?;
-        let svc = self.resolve_service(&shard)?;
-        let pub_svc = svc
-            .publication()
-            .ok_or_else(|| Error::InvalidArgument("publication receiver unavailable".into()))?;
-        let shard_domain = svc.cloning().map_or(shard.store_id(), |c| c.domain_id());
-        self.validate_domain(domain, shard_domain, "native compose domain differs")?;
-        let native_finalizer = if let Some(enforcer) = &self.profile_enforcer
-            && let Some((profile, _, transitioned_from)) = enforcer
-                .resolve_profile_for_write(request.dataset_id, &request.application_metadata)?
-        {
-            if !sources.iter().all(|s| object_matches_profile(s, &profile)) {
-                let expected_bytes = checked_total_size(sources)?;
-                let expected_sum = (sources.len() == 1)
-                    .then(|| source_verified_flat_checksum(&sources[0]))
-                    .flatten();
-                let mut reader = BoundedSourcesReader::new(svc.as_ref(), sources);
-                return self
-                    .run_with_profile_expecting(
-                        request.dataset_id,
-                        &request.application_metadata,
-                        Some(expected_bytes),
-                        expected_sum,
-                        || pub_svc.put_object_once(request, &mut reader),
-                    )
-                    .map(|o| o.info().clone());
-            }
-            Some(ObjectProfileEnforcer::build_native_reuse_finalizer(
-                sources,
-                profile,
-                transitioned_from,
-            )?)
-        } else {
-            None
-        };
-        match native_finalizer {
-            Some(finalizer) => object_meta::with_metadata_finalizer(finalizer, || {
-                pub_svc.put_composed_once(request, shard_domain, sources)
-            }),
-            None => pub_svc.put_composed_once(request, shard_domain, sources),
-        }
+        self.execute_source_write(domain, sources, SourceOp::Publish(request))
     }
 }
