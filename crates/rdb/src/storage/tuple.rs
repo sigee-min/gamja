@@ -24,6 +24,8 @@ pub const TOAST_THRESHOLD_BYTES: usize = 4096;
 const MAX_TUPLE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum TOAST chunk pointers allowed in a single row tuple.
 const MAX_ROW_TOAST_PTRS: usize = 4096;
+/// Maximum element count allowed in a single encoded array field (inclusive).
+const MAX_ARRAY_LEN: usize = 65_536;
 
 const FIELD_INLINE: u8 = 0;
 const FIELD_TOAST_MULTI: u8 = 1;
@@ -289,15 +291,21 @@ fn check_vector_dim(
     expected: Option<u32>,
     actual: usize,
     err: impl FnOnce(String) -> Error,
-) -> Result<()> {
-    if let Some(dim) = expected
-        && actual != dim as usize
+) -> Result<u32> {
+    let Ok(dim) = u32::try_from(actual) else {
+        return Err(err(format!("vector dimension exceeds u32 bound: {actual}")));
+    };
+    if dim == 0 {
+        return Err(err("vector must have at least 1 dimension".into()));
+    }
+    if let Some(exp) = expected
+        && dim != exp
     {
         return Err(err(format!(
-            "vector dimension mismatch: expected {dim}, got {actual}"
+            "vector dimension mismatch: expected {exp}, got {dim}"
         )));
     }
-    Ok(())
+    Ok(dim)
 }
 
 fn write_typed_field(
@@ -327,16 +335,31 @@ fn write_typed_field(
             w.write_bytes(&us.to_be_bytes());
         }
         (RdbColumnType::Vector(expected), RdbValue::Vector(vec)) => {
-            check_vector_dim(*expected, vec.len(), |m| Error::InvalidArgument(m.into()))?;
-            let mut raw = Vec::with_capacity(4 + vec.len() * 4);
-            raw.extend_from_slice(&(vec.len() as u32).to_be_bytes());
+            let dim = check_vector_dim(*expected, vec.len(), |m| Error::InvalidArgument(m.into()))?;
+            let byte_len = (dim as usize)
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(4))
+                .ok_or_else(|| Error::InvalidArgument("vector byte length overflow".into()))?;
+            let mut raw = Vec::with_capacity(byte_len);
+            raw.extend_from_slice(&dim.to_be_bytes());
             for &x in vec {
+                if !x.is_finite() {
+                    return Err(Error::InvalidArgument(
+                        "vector components must be finite".into(),
+                    ));
+                }
                 raw.extend_from_slice(&x.to_bits().to_be_bytes());
             }
             write_maybe_toasted(w, &raw, guard)?;
         }
         (RdbColumnType::Array(inner), RdbValue::Array(elems)) => {
-            w.write_u32_be(elems.len() as u32);
+            let len = u32::try_from(elems.len())
+                .ok()
+                .filter(|&n| n as usize <= MAX_ARRAY_LEN)
+                .ok_or_else(|| {
+                    Error::InvalidArgument("array field exceeds element bound".into())
+                })?;
+            w.write_u32_be(len);
             for elem in elems {
                 if elem.is_null() {
                     w.write_u8(0);
@@ -400,19 +423,27 @@ fn read_typed_field(
                 return Err(Error::corruption("truncated vector field"));
             }
             let dim = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-            if raw.len() != 4 + dim.saturating_mul(4) {
+            if dim
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(4))
+                .is_none_or(|n| n != raw.len())
+            {
                 return Err(Error::corruption("vector field byte length mismatch"));
             }
             check_vector_dim(*expected, dim, Error::corruption)?;
             let mut vec = Vec::with_capacity(dim);
             for chunk in raw[4..].as_chunks::<4>().0 {
-                vec.push(f32::from_bits(u32::from_be_bytes(*chunk)));
+                let x = f32::from_bits(u32::from_be_bytes(*chunk));
+                if !x.is_finite() {
+                    return Err(Error::corruption("vector components must be finite"));
+                }
+                vec.push(x);
             }
             Ok(RdbValue::Vector(vec))
         }
         RdbColumnType::Array(inner) => {
             let len = r.read_u32_be()? as usize;
-            if len > 65_536 {
+            if len > MAX_ARRAY_LEN {
                 return Err(Error::corruption("array field exceeds element bound"));
             }
             let mut elems = Vec::with_capacity(len);

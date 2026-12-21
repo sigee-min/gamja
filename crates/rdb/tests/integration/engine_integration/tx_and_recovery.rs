@@ -308,13 +308,28 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
     let qa = "SELECT bal FROM accounts WHERE id=2";
     assert_eq!(h.rows(&base, qa).await, [[I4(101)]]);
 
-    // 5. Tuple codec enforces declared VECTOR(n) dimensions (inline, array, TOAST, no leaked extents).
-    use RdbValue::{Array as Ar, Null, Vector as V};
+    // 5. Tuple codec enforces declared VECTOR(n) dims, finite nonempty vectors, and array bounds.
+    use RdbValue::{Array as Ar, Bytea as By, Float4 as F4, Float8 as F8, Null, Vector as V};
     use contracts::{rdb::RdbColumnType as Ct, slab::SlabPort};
-    use model::ErrorKind as Ek;
-    use rdb::storage::tuple::{decode_tuple, encode_tuple};
-    let (v, a) = (Ct::Vector, |d| Ct::Array(Box::new(Ct::Vector(d))));
+    use model::{
+        ErrorKind as Ek,
+        binary::{Endian, seal_versioned_frame},
+    };
+    use rdb::storage::tuple::{RDB_TUPLE_MAGIC, decode_tuple, encode_tuple};
+    let (v, ar) = (Ct::Vector, |t| Ct::Array(Box::new(t)));
+    let (a, by) = (|d| ar(v(d)), Ct::Bytea);
+    let (ai, aa, aab) = (ar(Ct::Int4), ar(a(Some(2))), ar(ar(by.clone())));
     let (d1, d2, big) = (V(vec![1.0]), V(vec![1.0, 0.0]), V(vec![1.0; 1024]));
+    let mut bad_big = vec![1.0; 1024];
+    bad_big[1023] = f32::NAN;
+    let vraw = |xs: &[f32]| {
+        By((xs.len() as u32)
+            .to_be_bytes()
+            .into_iter()
+            .chain(xs.iter().flat_map(|x| x.to_be_bytes()))
+            .collect())
+    };
+    let (nan, inf, ninf) = (f32::NAN, f32::INFINITY, f32::NEG_INFINITY);
     let (sl, r_live) = (h.slab.as_ref(), h.slab.live_refcounts());
     let (corr, inv) = (Some(Ek::Corruption), Some(Ek::InvalidArgument));
     for (p, et, dt, val, want) in [
@@ -322,12 +337,36 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
         (false, v(None), v(None), d1.clone(), None),
         (false, v(Some(2)), v(Some(2)), Null, None),
         (false, a(Some(2)), a(Some(2)), Ar(vec![d2, Null]), None),
+        (false, ai.clone(), ai.clone(), Ar(vec![Null; 65_536]), None),
         (true, v(Some(1)), v(Some(2)), d1.clone(), corr),
         (false, a(Some(1)), a(Some(2)), Ar(vec![d1.clone()]), corr),
         (false, v(Some(1024)), v(Some(2)), big.clone(), corr),
+        (false, by.clone(), v(None), vraw(&[]), corr),
+        (false, by.clone(), v(Some(2)), vraw(&[1.0, nan]), corr),
+        (false, by.clone(), v(Some(2)), vraw(&[1.0, inf]), corr),
+        (false, by, v(Some(1024)), vraw(&bad_big), corr),
+        (
+            false,
+            aab,
+            aa.clone(),
+            Ar(vec![Ar(vec![vraw(&[1.0, ninf])])]),
+            corr,
+        ),
         (true, v(Some(2)), v(Some(2)), d1.clone(), inv),
         (false, v(Some(2)), v(Some(2)), big.clone(), inv),
         (false, a(Some(1024)), a(Some(1024)), Ar(vec![big, d1]), inv),
+        (true, ai.clone(), ai.clone(), Ar(vec![Null; 65_537]), inv),
+        (true, v(None), v(None), V(vec![]), inv),
+        (true, v(Some(2)), v(Some(2)), V(vec![1.0, nan]), inv),
+        (false, v(Some(2)), v(Some(2)), V(vec![1.0, inf]), inv),
+        (false, v(Some(1024)), v(Some(1024)), V(bad_big), inv),
+        (
+            false,
+            aa.clone(),
+            aa,
+            Ar(vec![Ar(vec![V(vec![1.0, ninf])])]),
+            inv,
+        ),
     ] {
         let (mut ec, mut dc, mut row) = (vec![et], vec![dt], vec![val]);
         if p {
@@ -348,6 +387,23 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
         }
         sl.release_batch(&enc.allocated_toast_ptrs).unwrap();
     }
+    let bad_arr = seal_versioned_frame(RDB_TUPLE_MAGIC, 1, Endian::Big, 20, |w| {
+        w.write_bytes(&[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1]);
+        Ok(())
+    });
+    assert_eq!(
+        decode_tuple(&bad_arr.unwrap(), &[ai], &[], sl)
+            .unwrap_err()
+            .kind(),
+        Ek::Corruption
+    );
+    let nz_t = [v(Some(1)), Ct::Float4, Ct::Float8];
+    let nz = encode_tuple(1, &nz_t, &[V(vec![-0.0]), F4(nan), F8(f64::INFINITY)], sl).unwrap();
+    let nz_d = decode_tuple(&nz.bytes, &nz_t, &[], sl).unwrap();
+    assert!(matches!(&nz_d[0], V(x) if x[0].to_bits() == (-0.0f32).to_bits()));
+    assert!(
+        matches!(&nz_d[1], F4(x) if x.is_nan()) && matches!(&nz_d[2], F8(x) if *x == f64::INFINITY)
+    );
     assert_eq!(sl.live_refcounts(), r_live);
 }
 
