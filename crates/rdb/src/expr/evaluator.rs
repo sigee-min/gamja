@@ -360,11 +360,24 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                             Cow::Owned(RdbValue::Text(trimmed.to_owned()))
                         });
                     }
+                    ("lower" | "upper", RdbValue::Text(s)) => {
+                        let lower = name == "lower";
+                        let Some(pos) = ascii_case_change_offset(s.as_bytes(), lower) else {
+                            return Ok(val);
+                        };
+                        if matches!(val, Cow::Owned(_)) && s.as_bytes()[pos..].is_ascii() {
+                            let mut out = val.into_owned();
+                            if let RdbValue::Text(t) = &mut out {
+                                fold_ascii_case(&mut t[pos..], lower);
+                            }
+                            return Ok(Cow::Owned(out));
+                        }
+                        return Ok(Cow::Owned(RdbValue::Text(fold_changed_case(s, pos, lower))));
+                    }
                     _ => {}
                 }
                 val.to_pg_text_cow().map_or(RdbValue::Null, |s| match name {
-                    "lower" => RdbValue::Text(s.to_lowercase()),
-                    "upper" => RdbValue::Text(s.to_uppercase()),
+                    "lower" | "upper" => RdbValue::Text(fold_case_cow(s, name == "lower")),
                     "trim" | "btrim" => RdbValue::Text(s.trim_matches(' ').to_owned()),
                     "octet_length" => RdbValue::Int4(s.len() as i32),
                     _ => RdbValue::Int4(s.chars().count() as i32),
@@ -398,4 +411,59 @@ fn text_arg(vals: &[RdbValue], idx: usize, msg: &str) -> RdbResult<String> {
     vals.get(idx)
         .and_then(RdbValue::to_pg_text)
         .ok_or_else(|| RdbError::invalid_text_rep(msg))
+}
+
+fn ascii_case_change_offset(bytes: &[u8], lower: bool) -> Option<usize> {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let base = if lower { b'A' } else { b'a' };
+    // Per-byte adds stay <= 190 for ASCII (< 128), so lane carries only occur when HIGH is already set.
+    let lo_add = u64::from_ne_bytes([128 - base; 8]);
+    let hi_add = u64::from_ne_bytes([128 - (base + 26); 8]);
+    let (chunks, rem) = bytes.as_chunks::<64>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let (words, _) = chunk.as_chunks::<8>();
+        let mut hit = 0u64;
+        for &word in words {
+            let w = u64::from_ne_bytes(word);
+            hit |= w | (w.wrapping_add(lo_add) & !w.wrapping_add(hi_add));
+        }
+        if (hit & HIGH) != 0 {
+            return Some(i * 64);
+        }
+    }
+    rem.iter()
+        .any(|&b| !b.is_ascii() || b.wrapping_sub(base) < 26)
+        .then_some(chunks.len() * 64)
+}
+
+fn fold_case_cow(s: Cow<'_, str>, lower: bool) -> String {
+    let Some(pos) = ascii_case_change_offset(s.as_bytes(), lower) else {
+        return s.into_owned();
+    };
+    if matches!(s, Cow::Owned(_)) && s.as_bytes()[pos..].is_ascii() {
+        let mut out = s.into_owned();
+        fold_ascii_case(&mut out[pos..], lower);
+        return out;
+    }
+    fold_changed_case(&s, pos, lower)
+}
+
+fn fold_changed_case(s: &str, pos: usize, lower: bool) -> String {
+    if pos > 0 && pos >= s.len().div_ceil(2) && s.as_bytes()[pos..].is_ascii() {
+        let mut out = s.to_owned();
+        fold_ascii_case(&mut out[pos..], lower);
+        out
+    } else if lower {
+        s.to_lowercase()
+    } else {
+        s.to_uppercase()
+    }
+}
+
+fn fold_ascii_case(s: &mut str, lower: bool) {
+    if lower {
+        s.make_ascii_lowercase();
+    } else {
+        s.make_ascii_uppercase();
+    }
 }

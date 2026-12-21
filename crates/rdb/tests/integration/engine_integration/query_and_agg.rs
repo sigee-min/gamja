@@ -902,6 +902,19 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
             vec![t("ab"), t("ab"), t("ab")],
         ),
         (
+            "SELECT lower('ab'), upper('AB'), lower(trim(' ab ')), upper(trim(' AB ')), lower(123), upper('\\xab'::bytea), lower(NULL), upper(NULL)",
+            vec![
+                t("ab"),
+                t("AB"),
+                t("ab"),
+                t("AB"),
+                t("123"),
+                t("\\XAB"),
+                Null,
+                Null,
+            ],
+        ),
+        (
             "SELECT trim(' \tx\t '), btrim(' \tx\t '), pg_catalog.trim(' \tx\t '), pg_catalog.btrim(' \tx\t ')",
             vec![t("\tx\t"), t("\tx\t"), t("\tx\t"), t("\tx\t")],
         ),
@@ -1036,6 +1049,27 @@ async fn aggregates_inside_scalar_expressions_in_select_and_having() {
     let e = h.err(&s, "SELECT SUM(COUNT(*)) FROM orders").await;
     assert_eq!(e.code, RdbErrorCode::UndefinedFunction);
     assert_eq!(e.message, "function count() does not exist");
+
+    // Borrowed unchanged ASCII, changed ASCII, Unicode expansion/context, and NULL over ordered rows.
+    let (p64, q64, p63) = ("a".repeat(64), "A".repeat(64), "a".repeat(63));
+    h.exec_all(&s, &[
+        "CREATE TABLE case_t (id INT PRIMARY KEY, v TEXT)",
+        &format!("INSERT INTO case_t VALUES (1,'abc'),(2,'AbC'),(3,'{p64}Z'),(4,'{q64}z'),(5,'{p64}Σ'),(6,'{p63}Z'),(7,'straße'),(8,'İ'),(9,NULL)"),
+    ]).await;
+    assert_eq!(
+        h.rows(&s, "SELECT id, lower(v), upper(v), octet_length(lower(v)), octet_length(upper(v)) FROM case_t ORDER BY id").await,
+        vec![
+            vec![I4(1), t("abc"), t("ABC"), I4(3), I4(3)],
+            vec![I4(2), t("abc"), t("ABC"), I4(3), I4(3)],
+            vec![I4(3), t(&format!("{p64}z")), t(&format!("{q64}Z")), I4(65), I4(65)],
+            vec![I4(4), t(&format!("{p64}z")), t(&format!("{q64}Z")), I4(65), I4(65)],
+            vec![I4(5), t(&format!("{p64}ς")), t(&format!("{q64}Σ")), I4(66), I4(66)],
+            vec![I4(6), t(&format!("{p63}z")), t(&format!("{}Z", "A".repeat(63))), I4(64), I4(64)],
+            vec![I4(7), t("straße"), t("STRASSE"), I4(7), I4(7)],
+            vec![I4(8), t("i\u{0307}"), t("İ"), I4(3), I4(2)],
+            vec![I4(9), Null, Null, Null, Null],
+        ]
+    );
 }
 
 #[tokio::test]
