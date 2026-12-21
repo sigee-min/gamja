@@ -1969,7 +1969,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         preview_controller::PreviewController, stack_controller::StackController,
     };
     use serde_json::Value;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct WatchGuard(Arc<Mutex<BTreeMap<String, usize>>>, String);
@@ -2047,34 +2047,20 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let hold_next = Arc::new(AtomicUsize::new(0));
         let p2_gate = Arc::new(tokio::sync::Notify::new());
         let (list_hold_tx, list_hold_rx) = watch::channel(false);
+        let (gap_cm_tx, gap_cm_rx) = watch::channel(true);
+        let gap_secs = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
         let lm = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
         let starts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
         let active = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
-        let (st, ac, cl, ol, sl, ef, hf, pg, lmt) = (
-            starts.clone(),
-            active.clone(),
-            cur_list.clone(),
-            once_list.clone(),
-            sec_list.clone(),
-            err_next.clone(),
-            hold_next.clone(),
-            p2_gate.clone(),
-            lm.clone(),
-        );
+        let (st, ac, cl) = (starts.clone(), active.clone(), cur_list.clone());
+        let (ol, sl, gs) = (once_list.clone(), sec_list.clone(), gap_secs.clone());
+        let (ef, hf) = (err_next.clone(), hold_next.clone());
+        let (pg, lmt) = (p2_gate.clone(), lm.clone());
         let cp = cr_prefix.clone();
         let service = tower::service_fn(move |req: Request<KubeBody>| {
-            let (st, ac, cl, ol, sl, ef, hf, pg, lm, mut lhr) = (
-                st.clone(),
-                ac.clone(),
-                cl.clone(),
-                ol.clone(),
-                sl.clone(),
-                ef.clone(),
-                hf.clone(),
-                pg.clone(),
-                lm.clone(),
-                list_hold_rx.clone(),
-            );
+            let (st, ac, cl, ol, sl) = (st.clone(), ac.clone(), cl.clone(), ol.clone(), sl.clone());
+            let (gs, ef, hf, pg, lm) = (gs.clone(), ef.clone(), hf.clone(), pg.clone(), lm.clone());
+            let (mut lhr, mut gcr) = (list_hold_rx.clone(), gap_cm_rx.clone());
             let (prx, srx, crx, rtx, etx) = (
                 prim_rx.clone(),
                 sec_rx.clone(),
@@ -2151,11 +2137,15 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                     }
                     if path.contains("/hold-") {
                         let _ = lhr.wait_for(|h| !*h).await;
+                    } else if path.contains("/gap-") && path.ends_with("/configmaps") {
+                        let _ = gcr.wait_for(|h| !*h).await;
                     }
                     g.1 = true;
                     let body = if path == sp {
                         let _ = etx.send("sec-list");
                         sl.lock().clone()
+                    } else if let Some(v) = gs.lock().get(&path).cloned() {
+                        v
                     } else {
                         if path == cm {
                             let _ = etx.send("cm-list");
@@ -2164,13 +2154,15 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                     };
                     return Ok(json_response(StatusCode::OK, &body));
                 }
-                if req.method() == Method::GET && path.starts_with(&cp) {
+                let gap = path.contains("/namespaces/gap-");
+                if req.method() == Method::GET && (path.starts_with(&cp) || gap) {
                     let _ = rtx.send(path);
-                    return Ok(k8s_status(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "InternalError",
-                        "transient",
-                    ));
+                    let (st, r) = if gap {
+                        (StatusCode::NOT_FOUND, "NotFound")
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                    };
+                    return Ok(k8s_status(st, r, "test"));
                 }
                 Ok(k8s_status(StatusCode::NOT_FOUND, "NotFound", &path))
             }
@@ -2456,22 +2448,65 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 wait_ev("prim").await;
             }
         }
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
-        }
+        let yield_n = async |n| {
+            for _ in 0..n {
+                tokio::task::yield_now().await;
+            }
+        };
+        yield_n(32).await;
         let peak = lmt[1].load(Ordering::SeqCst);
         assert!(peak > 0 && peak <= 16, "{kind} peak={peak}");
         sec_ev("MODIFIED", "source-3", "20", false);
         assert_eq!(next(&mut rec_rx, 500, "active").await, cr_path);
-        send_ns("DELETED", "hold-00", "h0");
-        wait_ev("prim").await;
-        for _ in 0..32 {
-            tokio::task::yield_now().await;
+        let mut emit = async |b: String| {
+            let body = KubeBody::from(b.into_bytes());
+            prim_tx.send(Response::new(body)).unwrap();
+            wait_ev("prim").await;
+        };
+        let pw = |s: &mut String, ev: &str, ns: &str, n: &str, u: &str, sec: &str| {
+            use std::fmt::Write as _;
+            let o = make_cr(ns, n, u, sec);
+            let _ = writeln!(s, "{{\"type\":\"{ev}\",\"object\":{o}}}");
+        };
+        let push = |s: &mut String, ev: &str, ns: &str, u: &str| pw(s, ev, ns, "app", u, "");
+        let gs_path = |ns: &str| format!("/api/v1/namespaces/{ns}/secrets");
+        let set_gap = |ns: &str, name: &str, rv: &str, own: bool| {
+            let mut m = json!({"name":name,"namespace":ns,"resourceVersion":rv});
+            if own {
+                m["ownerReferences"] = json!([{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"app","uid":"g0","controller":true}]);
+            }
+            let it = if name.is_empty() {
+                json!([])
+            } else {
+                json!([{"apiVersion":"v1","kind":"Secret","metadata":m}])
+            };
+            gap_secs.lock().insert(gs_path(ns), json!({"apiVersion":"v1","kind":"SecretList","metadata":{"resourceVersion":rv},"items":it}));
+        };
+        let l0 = lmt[3].load(Ordering::SeqCst);
+        let mut ab = String::new();
+        for (ns, s, n, o) in [
+            ("gap-rot", "src", "src", false),
+            ("gap-del", "src", "src", false),
+            ("gap-none", "", "app-gamja", true),
+        ] {
+            set_gap(ns, n, "1", o);
+            pw(&mut ab, "ADDED", ns, "app", "g0", s);
         }
+        emit(ab).await;
+        for _ in 0..3 {
+            next(&mut rec_rx, 1000, "gap init").await;
+        }
+        assert_eq!(lmt[3].load(Ordering::SeqCst), l0, "{kind} gap early");
+        set_gap("gap-rot", "src", "2", false);
+        set_gap("gap-del", "", "2", false);
+        assert!(rec_rx.try_recv().is_err(), "{kind} gap woke while held");
+        let hold_del = make_cr("hold-00", "app", "h0", "");
+        emit(format!("{{\"type\":\"DELETED\",\"object\":{hold_del}}}")).await;
+        yield_n(32).await;
         assert!(lmt[2].load(Ordering::SeqCst) >= 2, "{kind} cancel");
         list_hold_tx.send(false).expect("release");
         let wait_ns = async |ns: &str| {
-            let w = format!("/api/v1/namespaces/{ns}/secrets");
+            let w = gs_path(ns);
             for _ in 0..4096 {
                 if starts.lock().contains_key(&w) {
                     return;
@@ -2480,40 +2515,99 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             }
             panic!("{kind} missed {w}");
         };
-        for i in 1..12 {
-            wait_ns(&format!("hold-{i:02}")).await;
+        for ns in [
+            "hold-01", "hold-02", "hold-03", "hold-04", "hold-05", "hold-06", "hold-07", "hold-08",
+            "hold-09", "hold-10", "hold-11", "gap-rot", "gap-del", "gap-none",
+        ] {
+            wait_ns(ns).await;
         }
+        let gp = |s: &str| {
+            let (ns, n) = s.split_once('/').unwrap();
+            format!("/apis/stack.gamja.io/v1alpha1/namespaces/{ns}/{plural}/{n}")
+        };
+        let drain_eq =
+            async |rx: &mut mpsc::UnboundedReceiver<String>, want: &[&str], msg: &str| {
+                let want: BTreeSet<_> = want.iter().map(|s| gp(s)).collect();
+                let mut got = BTreeSet::new();
+                while got.len() < want.len()
+                    && let Ok(Some(p)) =
+                        tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+                {
+                    got.insert(p);
+                }
+                assert_eq!(got, want, "{kind} {msg}");
+            };
+        let w = ["gap-rot/app", "gap-del/app", "gap-none/app"];
+        drain_eq(&mut rec_rx, &w[..2 + usize::from(is_preview)], "gap").await;
+        let (mut ab, mut db) = (String::new(), String::new());
+        push(&mut ab, "DELETED", "gap-del", "g0");
+        push(&mut ab, "DELETED", "gap-none", "g0");
+        for i in 0..129 {
+            let (n, u) = (format!("a{i:03}"), format!("x{i}"));
+            pw(&mut ab, "ADDED", "gap-rot", &n, &u, "src");
+            pw(&mut db, "DELETED", "gap-rot", &n, &u, "src");
+        }
+        pw(&mut ab, "ADDED", "gap-rot", "zzz", "xz", "src");
+        emit(ab).await;
+        for _ in 0..130 {
+            next(&mut rec_rx, 2000, "stale init").await;
+        }
+        yield_n(128).await;
+        emit(db).await;
+        yield_n(64).await;
+        while rec_rx.try_recv().is_ok() {}
+        gap_cm_tx.send(false).expect("gap cm");
+        drain_eq(&mut rec_rx, &["gap-rot/app", "gap-rot/zzz"], "gap stale").await;
+        let mut gd = String::new();
+        push(&mut gd, "DELETED", "gap-rot", "g0");
+        pw(&mut gd, "DELETED", "gap-rot", "zzz", "xz", "src");
+        emit(gd).await;
+        while rec_rx.try_recv().is_ok() {}
         let bad = |p: &String| p.contains("churn-00") || p.contains("hold-00");
         assert!(!starts.lock().keys().any(bad), "{kind} stale");
-        for n in [10usize, 1000] {
+        let live_n = |pfx: &str| {
+            active
+                .lock()
+                .iter()
+                .filter(|(k, v)| k.starts_with(pfx) && **v > 0)
+                .count()
+        };
+        let wait_n = async |pfx: &str, want: usize, t: std::time::Instant| {
+            while live_n(pfx) != want {
+                assert!(t.elapsed() < Duration::from_secs(60), "{kind} {pfx}");
+                tokio::task::yield_now().await;
+            }
+        };
+        for n in [64usize, 65, 1000, 10_000] {
             lmt[1].store(0, Ordering::SeqCst);
-            let before = lmt[3].load(Ordering::SeqCst);
-            let t0 = std::time::Instant::now();
-            let mut lats = Vec::with_capacity(n);
+            let (before, t0) = (lmt[3].load(Ordering::SeqCst), std::time::Instant::now());
+            let (ns0, ns1) = (format!("s{n}-00000"), format!("s{n}-00001"));
+            let r0 = format!("r{n}-0");
+            let (mut b, mut d) = (String::new(), String::new());
             for i in 0..n {
-                let ts = std::time::Instant::now();
-                let ns = format!("s{n}-{i}");
-                send_ns("ADDED", &ns, &ns);
-                wait_ev("prim").await;
-                lats.push(ts.elapsed().as_micros());
+                let (ns, u) = (format!("s{n}-{i:05}"), format!("u{n}-{i}"));
+                push(&mut b, "ADDED", &ns, &u);
+                push(&mut d, "DELETED", &ns, if i == 0 { &r0 } else { &u });
             }
-            for i in 0..n {
-                wait_ns(&format!("s{n}-{i}")).await;
-            }
-            lats.sort_unstable();
+            push(&mut b, "ADDED", &ns0, &r0);
+            push(&mut b, "DELETED", &ns0, &format!("u{n}-0"));
+            push(&mut b, "DELETED", &ns1, &format!("u{n}-1"));
+            emit(b).await;
+            let tp = std::time::Instant::now();
+            let ev = json!({"type":"MODIFIED","object":sec_obj("source-3",&format!("p{n}"),false)});
+            let _ = sec_tx.send(watch_line(ev));
+            assert_eq!(next(&mut rec_rx, 5000, "concurrent primary").await, cr_path);
+            let pfx = format!("/api/v1/namespaces/s{n}-");
+            wait_n(&pfx, (n - 1) * 2, t0).await;
             let p = lmt[1].load(Ordering::SeqCst);
             assert!(p <= 16, "{kind} n={n} peak={p}");
-            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let cnt = |ns: &str| active.lock().get(&gs_path(ns)).copied().unwrap_or(0);
+            assert_eq!((cnt(&ns1), cnt(&ns0)), (0, 1), "{kind} n={n}");
             let ls = lmt[3].load(Ordering::SeqCst) - before;
-            let us = (lats[n / 2], lats[n * 95 / 100], lats[n - 1]);
-            println!("{kind} n={n} p={p} l={ls} ms={ms:.1} us={us:?}");
-            if n == 10 {
-                for i in 0..n {
-                    let ns = format!("s{n}-{i}");
-                    send_ns("DELETED", &ns, &ns);
-                    wait_ev("prim").await;
-                }
-            }
+            let (ms, pu) = (t0.elapsed().as_secs_f64() * 1e3, tp.elapsed().as_micros());
+            println!("{kind} n={n} p={p} l={ls} ms={ms:.1} prim_us={pu}");
+            emit(d).await;
+            wait_n(&pfx, 0, std::time::Instant::now()).await;
         }
         // 8. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
         let (s2, c2) = counts(&starts);
@@ -2541,22 +2635,27 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             rec_rx.try_recv().is_err(),
             "{kind} leaked retry after missed delete"
         );
-        // Shutdown during staging discards tenant-c without starting its watcher.
+        // Shutdown during staging + overflow discards tenant-c and shut-* without starting watchers.
         hold_next.store(1, Ordering::SeqCst);
         *once_list.lock() = Some(
             json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":"13","continue":"p2"},"items":[make_cr("tenant-c","held","uh","source")]}),
         );
         prim_tx.send(expired()).expect("staged shutdown");
         wait_ev("p2-hold").await;
+        let mut sb = String::new();
+        for i in 0..100 {
+            push(&mut sb, "ADDED", &format!("shut-{i:03}"), &format!("sh{i}"));
+        }
+        prim_tx
+            .send(Response::new(KubeBody::from(sb.into_bytes())))
+            .unwrap();
         stop_tx.send(true).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(1), run_task)
             .await
             .expect("exit")
             .expect("join")?;
-        assert!(
-            !starts.lock().keys().any(|p| p.contains("tenant-c")),
-            "{kind} staged tenant-c watcher started on shutdown"
-        );
+        let bad_s = |p: &String| p.contains("tenant-c") || p.contains("shut-");
+        assert!(!starts.lock().keys().any(bad_s), "{kind} shut leaked");
         assert!(
             active.lock().values().all(|&n| n == 0),
             "{kind} active watches after shutdown"

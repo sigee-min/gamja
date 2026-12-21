@@ -875,8 +875,8 @@ const MAX_CONCURRENT_INIT_PAIRS: usize = 8;
 /// Maximum new namespace watch pairs admitted in a single scheduler poll turn
 /// so startup bursts yield promptly to primary watch and already-active streams.
 const MAX_STARTS_PER_TURN: usize = 4;
-/// Bound on coalesced namespace invalidation hints before falling back to a full diff
-/// against `live_namespaces`, keeping retained state O(live) independent of event history.
+/// Bound on coalesced namespace invalidation hints before switching to a resumable
+/// ordered sweep, and maximum keys visited or applied per scheduler poll turn.
 const MAX_DIRTY_NAMESPACES: usize = 64;
 
 fn update_secret_edges(
@@ -975,6 +975,17 @@ fn namespace_empty(committed: &BTreeMap<CrKey, CrEntry>, ns: &str) -> bool {
         .is_none_or(|(k, _)| k.namespace != ns)
 }
 
+const INIT_SECRET: u8 = 1;
+const INIT_CM: u8 = 2;
+const INIT_BOTH: u8 = INIT_SECRET | INIT_CM;
+
+struct NamespaceInitState {
+    epoch: u64,
+    done: u8,
+    secret_catchup: BTreeMap<String, String>,
+    cm_catchup: BTreeMap<String, String>,
+}
+
 #[derive(Default)]
 struct InventoryInner {
     generation: u64,
@@ -982,6 +993,7 @@ struct InventoryInner {
     committed: BTreeMap<CrKey, CrEntry>,
     secret_refs: SecretRefs,
     live_namespaces: BTreeMap<String, u64>,
+    ns_init: BTreeMap<String, NamespaceInitState>,
     dirty_namespaces: BTreeSet<String>,
     dirty_overflow: bool,
     delays: BTreeMap<String, u64>,
@@ -1010,8 +1022,17 @@ impl InventoryInner {
             return false;
         }
         self.next_ns_epoch = self.next_ns_epoch.wrapping_add(1);
-        self.live_namespaces
-            .insert(ns.to_owned(), self.next_ns_epoch);
+        let epoch = self.next_ns_epoch;
+        self.live_namespaces.insert(ns.to_owned(), epoch);
+        self.ns_init.insert(
+            ns.to_owned(),
+            NamespaceInitState {
+                epoch,
+                done: 0,
+                secret_catchup: BTreeMap::new(),
+                cm_catchup: BTreeMap::new(),
+            },
+        );
         self.mark_dirty(ns);
         true
     }
@@ -1073,6 +1094,7 @@ impl InventoryInner {
         let removed = namespace_empty(&self.committed, &owned_key.namespace)
             && self.live_namespaces.remove(&owned_key.namespace).is_some();
         if removed {
+            self.ns_init.remove(&owned_key.namespace);
             self.mark_dirty(&owned_key.namespace);
         }
         removed
@@ -1209,6 +1231,7 @@ impl WatchInventory {
                 let mut ns_changed = false;
                 for ns in drop_ns {
                     if inner.live_namespaces.remove(&ns).is_some() {
+                        inner.ns_init.remove(&ns);
                         inner.mark_dirty(&ns);
                         ns_changed = true;
                     }
@@ -1257,73 +1280,216 @@ impl WatchInventory {
             .is_some_and(|cur| cur.uid == uid)
     }
 
-    fn is_live(&self, key: &CrKey, uid: &str) -> bool {
-        self.should_apply_delete(key, uid)
+    fn begin_reconcile(&self, key: &CrKey, uid: &str) -> Option<(u64, u8)> {
+        let inner = self.inner.read();
+        if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
+            return None;
+        }
+        let epoch = *inner.live_namespaces.get(&key.namespace)?;
+        let done = inner
+            .ns_init
+            .get(&key.namespace)
+            .filter(|s| s.epoch == epoch)
+            .map_or(INIT_BOTH, |s| s.done);
+        Some((epoch, done))
+    }
+
+    fn finish_reconcile_ok(
+        &self,
+        key: &CrKey,
+        uid: &str,
+        (epoch, start_done): (u64, u8),
+        watch_owned_secrets: bool,
+    ) -> Option<bool> {
+        let mut inner = self.inner.write();
+        inner.delays.remove(uid);
+        let has_secret_refs = !inner
+            .committed
+            .get(key)
+            .filter(|cur| cur.uid == uid)?
+            .secrets
+            .is_empty();
+        if start_done == INIT_BOTH || inner.live_namespaces.get(&key.namespace) != Some(&epoch) {
+            return Some(false);
+        }
+        let relevant = INIT_CM
+            | if watch_owned_secrets || has_secret_refs {
+                INIT_SECRET
+            } else {
+                0
+            };
+        let missed = relevant & !start_done;
+        if missed == 0 {
+            return Some(false);
+        }
+        let Some(state) = inner
+            .ns_init
+            .get_mut(&key.namespace)
+            .filter(|s| s.epoch == epoch)
+        else {
+            return Some(true);
+        };
+        let already_finished = missed & state.done;
+        let still_pending = missed & !state.done;
+        if still_pending & INIT_SECRET != 0 {
+            state
+                .secret_catchup
+                .insert(key.name.clone(), uid.to_owned());
+        }
+        if still_pending & INIT_CM != 0 {
+            state.cm_catchup.insert(key.name.clone(), uid.to_owned());
+        }
+        Some(already_finished != 0)
+    }
+
+    fn take_init_catchup(
+        &self,
+        ns: &str,
+        epoch: u64,
+        bit: u8,
+        kind: &'static str,
+        out: &mut BTreeSet<String>,
+    ) -> bool {
+        let mut inner = self.inner.write();
+        if inner.live_namespaces.get(ns) != Some(&epoch) {
+            return false;
+        }
+        let Some(state) = inner.ns_init.get_mut(ns).filter(|s| s.epoch == epoch) else {
+            return false;
+        };
+        state.done |= bit;
+        let q = if bit == INIT_SECRET {
+            &mut state.secret_catchup
+        } else {
+            &mut state.cm_catchup
+        };
+        let mut batch = Vec::with_capacity(q.len().min(MAX_DIRTY_NAMESPACES));
+        for _ in 0..MAX_DIRTY_NAMESPACES {
+            let Some(entry) = q.pop_first() else {
+                break;
+            };
+            batch.push(entry);
+        }
+        let has_more = !q.is_empty();
+        if state.done == INIT_BOTH && state.secret_catchup.is_empty() && state.cm_catchup.is_empty()
+        {
+            inner.ns_init.remove(ns);
+        }
+        for (name, uid) in batch {
+            let key = CrKey {
+                namespace: ns.to_owned(),
+                kind,
+                name,
+            };
+            if inner.committed.get(&key).is_some_and(|c| c.uid == uid) {
+                out.insert(key.name);
+            }
+        }
+        has_more
     }
 
     fn is_live_namespace(&self, ns: &str, epoch: u64) -> bool {
         self.inner.read().live_namespaces.get(ns) == Some(&epoch)
     }
 
-    fn take_namespace_delta(
+    fn take_namespace_updates(
         &self,
+        sync: &mut NamespaceSyncState,
         active: &BTreeMap<String, NamespaceWatchPair>,
         starting: &BTreeMap<String, NamespaceWatchPair>,
         pending: &BTreeMap<String, u64>,
-    ) -> NamespaceDelta {
-        let mut inner = self.inner.write();
-        if !inner.dirty_overflow {
-            let dirty = std::mem::take(&mut inner.dirty_namespaces);
-            let updates = dirty
-                .into_iter()
-                .map(|ns| {
-                    let epoch = inner.live_namespaces.get(&ns).copied();
-                    (ns, epoch)
-                })
-                .collect();
-            return NamespaceDelta::Partial(updates);
+    ) -> bool {
+        fn take_at<'a, V>(
+            it: &mut std::iter::Peekable<std::collections::btree_map::Range<'a, String, V>>,
+            key: &str,
+        ) -> Option<&'a V> {
+            it.next_if(|(k, _)| k.as_str() == key).map(|(_, v)| v)
         }
-        inner.dirty_overflow = false;
-        inner.dirty_namespaces.clear();
-        let desired = &inner.live_namespaces;
-        let stale = |ns: &String, epoch: u64| desired.get(ns) != Some(&epoch);
-        let drop_active = active
-            .iter()
-            .filter(|(ns, pair)| stale(ns, pair.epoch))
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        let drop_starting = starting
-            .iter()
-            .filter(|(ns, pair)| stale(ns, pair.epoch))
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        let drop_pending = pending
-            .iter()
-            .filter(|(ns, epoch)| stale(ns, **epoch))
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        let add_pending = desired
-            .iter()
-            .filter(|(ns, epoch)| {
-                let current = active
-                    .get(*ns)
-                    .map(|p| p.epoch)
-                    .or_else(|| starting.get(*ns).map(|p| p.epoch))
-                    .or_else(|| pending.get(*ns).copied());
-                current != Some(**epoch)
-            })
-            .map(|(ns, epoch)| (ns.clone(), *epoch))
-            .collect();
-        NamespaceDelta::Full {
-            drop_active,
-            drop_starting,
-            drop_pending,
-            add_pending,
-        }
-    }
 
-    fn clear_delay(&self, uid: &str) {
-        self.inner.write().delays.remove(uid);
+        sync.scratch.clear();
+        {
+            let mut inner = self.inner.write();
+            if inner.dirty_overflow && !sync.active {
+                inner.dirty_overflow = false;
+                inner.dirty_namespaces.clear();
+                sync.active = true;
+                sync.cursor = None;
+                sync.dirty_first = true;
+            } else if !inner.dirty_namespaces.is_empty() && (!sync.active || sync.dirty_first) {
+                sync.dirty_first = false;
+                for _ in 0..MAX_DIRTY_NAMESPACES {
+                    let Some(ns) = inner.dirty_namespaces.pop_first() else {
+                        break;
+                    };
+                    let epoch = inner.live_namespaces.get(&ns).copied();
+                    sync.scratch.push((ns, epoch));
+                }
+                return sync.active || inner.dirty_overflow || !inner.dirty_namespaces.is_empty();
+            } else if sync.active {
+                sync.dirty_first = true;
+            } else {
+                return false;
+            }
+        }
+
+        let inner = self.inner.read();
+        let start_bound = match sync.cursor.as_deref() {
+            Some(k) => (Bound::Excluded(k), Bound::Unbounded),
+            None => (Bound::Unbounded, Bound::Unbounded),
+        };
+        let mut live_it = inner
+            .live_namespaces
+            .range::<str, _>(start_bound)
+            .peekable();
+        let mut active_it = active.range::<str, _>(start_bound).peekable();
+        let mut starting_it = starting.range::<str, _>(start_bound).peekable();
+        let mut pending_it = pending.range::<str, _>(start_bound).peekable();
+
+        let mut visited = 0usize;
+        let mut exhausted = false;
+        let mut last_key = String::new();
+        while visited < MAX_DIRTY_NAMESPACES {
+            let next_key = [
+                live_it.peek().map(|(k, _)| k.as_str()),
+                active_it.peek().map(|(k, _)| k.as_str()),
+                starting_it.peek().map(|(k, _)| k.as_str()),
+                pending_it.peek().map(|(k, _)| k.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let Some(key) = next_key else {
+                exhausted = true;
+                break;
+            };
+            last_key.clear();
+            last_key.push_str(key);
+            let desired = take_at(&mut live_it, &last_key).copied();
+            let a_ep = take_at(&mut active_it, &last_key).map(|p| p.epoch);
+            let s_ep = take_at(&mut starting_it, &last_key).map(|p| p.epoch);
+            let p_ep = take_at(&mut pending_it, &last_key).copied();
+            visited += 1;
+
+            let unchanged = desired.is_some_and(|epoch| {
+                matches!(
+                    (a_ep, s_ep, p_ep),
+                    (Some(e), None, None) | (None, Some(e), None) | (None, None, Some(e)) if e == epoch
+                )
+            });
+            if !unchanged {
+                sync.scratch.push((last_key.clone(), desired));
+            }
+        }
+        if exhausted {
+            sync.cursor = None;
+            let more = inner.dirty_overflow || !inner.dirty_namespaces.is_empty();
+            drop(inner);
+            sync.active = false;
+            more
+        } else {
+            sync.cursor = Some(last_key);
+            true
+        }
     }
 
     fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
@@ -1353,6 +1519,7 @@ impl WatchInventory {
             inner.generation = inner.generation.wrapping_add(1);
             let had_live = !inner.live_namespaces.is_empty();
             inner.live_namespaces.clear();
+            inner.ns_init.clear();
             inner.mark_dirty_all();
             had_live
         };
@@ -1426,6 +1593,8 @@ struct RelatedWatchTracker {
     committed: BTreeMap<String, RelatedMeta>,
     staging: Option<BTreeMap<String, RelatedMeta>>,
     initialized: bool,
+    init_bit: u8,
+    catchup_more: bool,
 }
 
 impl RelatedWatchTracker {
@@ -1490,6 +1659,13 @@ impl RelatedWatchTracker {
                     }
                 } else {
                     self.initialized = true;
+                    self.catchup_more = self.inventory.take_init_catchup(
+                        &self.namespace,
+                        self.epoch,
+                        self.init_bit,
+                        self.kind,
+                        &mut names,
+                    );
                 }
                 self.committed = next;
             }
@@ -1535,37 +1711,78 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
         gvk: &ApiResource,
         pending_refs: &mut VecDeque<ObjectRef<DynamicObject>>,
     ) -> PollOutcome {
-        // Bound synchronous draining so a noisy unrelated watcher cannot starve siblings.
-        for _ in 0..64 {
-            match self.stream.as_mut().poll_next(cx) {
-                Poll::Pending => return PollOutcome::Pending,
-                Poll::Ready(None) => {
-                    self.starting = false;
-                    return PollOutcome::Ended;
+        let mut wake = false;
+        if self.tracker.catchup_more {
+            if !self.tracker.is_live_namespace() {
+                self.tracker.catchup_more = false;
+                pending_refs.clear();
+                return PollOutcome::Fenced;
+            }
+            let mut names = BTreeSet::new();
+            self.tracker.catchup_more = self.tracker.inventory.take_init_catchup(
+                &self.tracker.namespace,
+                self.tracker.epoch,
+                self.tracker.init_bit,
+                self.tracker.kind,
+                &mut names,
+            );
+            if !names.is_empty() {
+                if !self.tracker.is_live_namespace() {
+                    self.tracker.catchup_more = false;
+                    pending_refs.clear();
+                    return PollOutcome::Fenced;
                 }
-                Poll::Ready(Some(event)) => {
-                    if !self.tracker.is_live_namespace() {
-                        pending_refs.clear();
-                        return PollOutcome::Fenced;
+                pending_refs.extend(names.into_iter().map(|name| {
+                    ObjectRef::new_with(&name, gvk.clone()).within(&self.tracker.namespace)
+                }));
+                return PollOutcome::Ready;
+            }
+        }
+        if !self.tracker.catchup_more {
+            // Bound synchronous draining so a noisy unrelated watcher cannot starve siblings.
+            wake = true;
+            for _ in 0..64 {
+                match self.stream.as_mut().poll_next(cx) {
+                    Poll::Pending => {
+                        wake = false;
+                        break;
                     }
-                    if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
+                    Poll::Ready(None) => {
                         self.starting = false;
+                        return PollOutcome::Ended;
                     }
-                    let names = self.tracker.handle_event(event);
-                    if !names.is_empty() {
+                    Poll::Ready(Some(event)) => {
                         if !self.tracker.is_live_namespace() {
+                            self.tracker.catchup_more = false;
                             pending_refs.clear();
                             return PollOutcome::Fenced;
                         }
-                        pending_refs.extend(names.into_iter().map(|name| {
-                            ObjectRef::new_with(&name, gvk.clone()).within(&self.tracker.namespace)
-                        }));
-                        return PollOutcome::Ready;
+                        if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
+                            self.starting = false;
+                        }
+                        let names = self.tracker.handle_event(event);
+                        if !names.is_empty() {
+                            if !self.tracker.is_live_namespace() {
+                                self.tracker.catchup_more = false;
+                                pending_refs.clear();
+                                return PollOutcome::Fenced;
+                            }
+                            pending_refs.extend(names.into_iter().map(|name| {
+                                ObjectRef::new_with(&name, gvk.clone())
+                                    .within(&self.tracker.namespace)
+                            }));
+                            return PollOutcome::Ready;
+                        }
+                        if self.tracker.catchup_more {
+                            break;
+                        }
                     }
                 }
             }
         }
-        cx.waker().wake_by_ref();
+        if wake || self.tracker.catchup_more {
+            cx.waker().wake_by_ref();
+        }
         PollOutcome::Pending
     }
 }
@@ -1629,14 +1846,12 @@ impl NamespaceWatchPair {
     }
 }
 
-enum NamespaceDelta {
-    Partial(Vec<(String, Option<u64>)>),
-    Full {
-        drop_active: Vec<String>,
-        drop_starting: Vec<String>,
-        drop_pending: Vec<String>,
-        add_pending: Vec<(String, u64)>,
-    },
+#[derive(Default)]
+struct NamespaceSyncState {
+    active: bool,
+    cursor: Option<String>,
+    dirty_first: bool,
+    scratch: Vec<(String, Option<u64>)>,
 }
 
 struct NamespaceWatchScheduler {
@@ -1648,6 +1863,7 @@ struct NamespaceWatchScheduler {
     watch_owned_secrets: bool,
     wakeup: Pin<Box<dyn Stream<Item = ()> + Send>>,
     need_sync: bool,
+    sync: NamespaceSyncState,
     pending: BTreeMap<String, u64>,
     starting: BTreeMap<String, NamespaceWatchPair>,
     active: BTreeMap<String, NamespaceWatchPair>,
@@ -1659,7 +1875,7 @@ struct NamespaceWatchScheduler {
 
 impl NamespaceWatchScheduler {
     fn make_pair(&self, ns: &str, epoch: u64) -> NamespaceWatchPair {
-        let make_tracker = |match_secret_refs, match_owner| RelatedWatchTracker {
+        let make_tracker = |match_secret_refs, match_owner, init_bit| RelatedWatchTracker {
             inventory: self.inventory.clone(),
             namespace: ns.to_owned(),
             epoch,
@@ -1670,11 +1886,13 @@ impl NamespaceWatchScheduler {
             committed: BTreeMap::new(),
             staging: None,
             initialized: false,
+            init_bit,
+            catchup_more: false,
         };
         NamespaceWatchPair {
             epoch,
             secret: TrackedWatcher {
-                tracker: make_tracker(true, self.watch_owned_secrets),
+                tracker: make_tracker(true, self.watch_owned_secrets, INIT_SECRET),
                 stream: watcher::watcher(
                     Api::<PartialObjectMeta<Secret>>::namespaced(self.client.clone(), ns),
                     Default::default(),
@@ -1684,7 +1902,7 @@ impl NamespaceWatchScheduler {
                 starting: true,
             },
             config_map: TrackedWatcher {
-                tracker: make_tracker(false, true),
+                tracker: make_tracker(false, true, INIT_CM),
                 stream: watcher::watcher(
                     Api::<PartialObjectMeta<ConfigMap>>::namespaced(self.client.clone(), ns),
                     Default::default(),
@@ -1700,49 +1918,40 @@ impl NamespaceWatchScheduler {
         }
     }
 
-    fn sync_desired(&mut self) {
-        match self
-            .inventory
-            .take_namespace_delta(&self.active, &self.starting, &self.pending)
+    fn apply_namespace_update(&mut self, ns: String, desired_epoch: Option<u64>) {
+        let Some(epoch) = desired_epoch else {
+            self.active.remove(&ns);
+            self.starting.remove(&ns);
+            self.pending.remove(&ns);
+            return;
+        };
+        if self.active.get(&ns).is_some_and(|p| p.epoch == epoch)
+            || self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
         {
-            NamespaceDelta::Partial(updates) => {
-                for (ns, desired_epoch) in updates {
-                    let Some(epoch) = desired_epoch else {
-                        self.active.remove(&ns);
-                        self.starting.remove(&ns);
-                        self.pending.remove(&ns);
-                        continue;
-                    };
-                    if self.active.get(&ns).is_some_and(|p| p.epoch == epoch)
-                        || self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
-                    {
-                        continue;
-                    }
-                    self.active.remove(&ns);
-                    self.starting.remove(&ns);
-                    self.pending.insert(ns, epoch);
-                }
-            }
-            NamespaceDelta::Full {
-                drop_active,
-                drop_starting,
-                drop_pending,
-                add_pending,
-            } => {
-                for ns in drop_active {
-                    self.active.remove(&ns);
-                }
-                for ns in drop_starting {
-                    self.starting.remove(&ns);
-                }
-                for ns in drop_pending {
-                    self.pending.remove(&ns);
-                }
-                for (ns, epoch) in add_pending {
-                    self.pending.insert(ns, epoch);
-                }
-            }
+            self.pending.remove(&ns);
+            return;
         }
+        if !self.inventory.is_live_namespace(&ns, epoch) {
+            return;
+        }
+        self.active.remove(&ns);
+        self.starting.remove(&ns);
+        self.pending.insert(ns, epoch);
+    }
+
+    fn sync_desired(&mut self) -> bool {
+        let more = self.inventory.take_namespace_updates(
+            &mut self.sync,
+            &self.active,
+            &self.starting,
+            &self.pending,
+        );
+        let mut scratch = std::mem::take(&mut self.sync.scratch);
+        for (ns, desired_epoch) in scratch.drain(..) {
+            self.apply_namespace_update(ns, desired_epoch);
+        }
+        self.sync.scratch = scratch;
+        more
     }
 
     fn pop_next_pending(&mut self) -> Option<(String, u64)> {
@@ -1831,14 +2040,21 @@ impl Stream for NamespaceWatchScheduler {
             this.need_sync = true;
         }
         if this.need_sync {
-            this.need_sync = false;
-            this.sync_desired();
+            this.need_sync = this.sync_desired();
         }
         let mut started = 0;
-        while this.starting.len() < MAX_CONCURRENT_INIT_PAIRS && started < MAX_STARTS_PER_TURN {
+        let mut checked = 0;
+        while this.starting.len() < MAX_CONCURRENT_INIT_PAIRS
+            && started < MAX_STARTS_PER_TURN
+            && checked < MAX_DIRTY_NAMESPACES
+        {
             let Some((ns, epoch)) = this.pop_next_pending() else {
                 break;
             };
+            checked += 1;
+            if !this.inventory.is_live_namespace(&ns, epoch) {
+                continue;
+            }
             let pair = this.make_pair(&ns, epoch);
             this.starting.insert(ns, pair);
             started += 1;
@@ -1880,12 +2096,14 @@ impl Stream for NamespaceWatchScheduler {
                 this.active.insert(ns, pair);
             }
         }
-        if !this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS {
-            cx.waker().wake_by_ref();
-        }
         if let Some(item) = item {
             Poll::Ready(Some(item))
         } else {
+            if this.need_sync
+                || (!this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS)
+            {
+                cx.waker().wake_by_ref();
+            }
             Poll::Pending
         }
     }
@@ -1912,6 +2130,7 @@ fn related_watch_stream(
         })
         .boxed(),
         need_sync: true,
+        sync: NamespaceSyncState::default(),
         pending: BTreeMap::new(),
         starting: BTreeMap::new(),
         active: BTreeMap::new(),
@@ -2066,26 +2285,30 @@ async fn run_controller_watch<C: WatchedController>(
                     kind: C::KIND,
                     name: name.clone(),
                 };
-                if !state.inventory.is_live(&key, &uid) {
+                let Some(start_init) = state.inventory.begin_reconcile(&key, &uid) else {
                     return Ok(Action::await_change());
-                }
+                };
                 let action = match state
                     .controller
                     .reconcile_watched(state.ctx.clone(), ns, name, Some(&uid))
                     .await
                 {
-                    Ok(hint) => {
-                        state.inventory.clear_delay(&uid);
-                        if state.inventory.is_live(&key, &uid) {
+                    Ok(hint) => match state.inventory.finish_reconcile_ok(
+                        &key,
+                        &uid,
+                        start_init,
+                        C::WATCH_OWNED_SECRETS,
+                    ) {
+                        Some(true) => Action::requeue(Duration::ZERO),
+                        Some(false) => {
                             let resync = state
                                 .ctx
                                 .config
                                 .jittered_resync_interval(getrandom::u64().unwrap_or_default());
                             Action::requeue(hint.map_or(resync, |h| h.min(resync)))
-                        } else {
-                            Action::await_change()
                         }
-                    }
+                        None => Action::await_change(),
+                    },
                     Err(()) => match state.inventory.record_failure(&key, &uid) {
                         Some(delay) => Action::requeue(delay),
                         None => Action::await_change(),
