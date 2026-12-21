@@ -195,17 +195,8 @@ impl ExtendedState {
                 RdbError::syntax("Bind format code count must be 0, 1, or parameter count")
             })?;
         let mut params = Vec::with_capacity(raw_params.len());
-        match param_fmts {
-            FormatCodes::Broadcast(fmt) => {
-                for (raw, &oid) in raw_params.iter().zip(&stmt.param_oids) {
-                    params.push(decode_pg_param(raw.as_deref(), oid, fmt)?);
-                }
-            }
-            FormatCodes::PerItem(many) => {
-                for ((raw, &oid), &fmt) in raw_params.iter().zip(&stmt.param_oids).zip(many) {
-                    params.push(decode_pg_param(raw.as_deref(), oid, fmt)?);
-                }
-            }
+        for ((raw, &oid), fmt) in raw_params.iter().zip(&stmt.param_oids).zip(param_fmts) {
+            params.push(decode_pg_param(raw.as_deref(), oid, fmt)?);
         }
         if let Some(old) = self.portals.insert(
             portal,

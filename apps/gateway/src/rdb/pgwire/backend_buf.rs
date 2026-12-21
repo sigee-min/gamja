@@ -215,17 +215,8 @@ impl BackendBuf {
         });
         self.write_frame(b'T', len, |b| {
             b.put_i16(columns.len() as i16);
-            match formats {
-                FormatCodes::Broadcast(fmt) => {
-                    for col in columns {
-                        write_column_desc(b, col, fmt);
-                    }
-                }
-                FormatCodes::PerItem(many) => {
-                    for (col, &fmt) in columns.iter().zip(many) {
-                        write_column_desc(b, col, fmt);
-                    }
-                }
+            for (col, fmt) in columns.iter().zip(formats) {
+                write_column_desc(b, col, fmt);
             }
         });
         Ok(())
