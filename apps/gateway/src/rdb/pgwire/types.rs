@@ -144,9 +144,15 @@ pub fn decode_pg_param(raw: Option<&[u8]>, oid: u32, format: i16) -> RdbResult<R
 
 fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
     match oid {
-        16 => match text.to_ascii_lowercase().as_str() {
-            "t" | "true" | "1" | "yes" | "on" => Ok(RdbValue::Bool(true)),
-            "f" | "false" | "0" | "no" | "off" => Ok(RdbValue::Bool(false)),
+        16 => match text.len() {
+            1 if matches!(text.as_bytes()[0], b't' | b'T' | b'1') => Ok(RdbValue::Bool(true)),
+            1 if matches!(text.as_bytes()[0], b'f' | b'F' | b'0') => Ok(RdbValue::Bool(false)),
+            2 if text.eq_ignore_ascii_case("on") => Ok(RdbValue::Bool(true)),
+            2 if text.eq_ignore_ascii_case("no") => Ok(RdbValue::Bool(false)),
+            3 if text.eq_ignore_ascii_case("yes") => Ok(RdbValue::Bool(true)),
+            3 if text.eq_ignore_ascii_case("off") => Ok(RdbValue::Bool(false)),
+            4 if text.eq_ignore_ascii_case("true") => Ok(RdbValue::Bool(true)),
+            5 if text.eq_ignore_ascii_case("false") => Ok(RdbValue::Bool(false)),
             _ => Err(RdbError::invalid_text_rep(format!(
                 "invalid bool parameter: {text}"
             ))),
@@ -173,7 +179,6 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
         1114 => parse_timestamp_text(text).map(RdbValue::Timestamp),
         1184 => parse_timestamp_text(text).map(RdbValue::Timestamptz),
         16385 => parse_vector_text(text).map(RdbValue::Vector),
-        25 | 1043 | 0 => Ok(RdbValue::Text(text.to_owned())),
         _ => Ok(RdbValue::Text(text.to_owned())),
     }
 }
@@ -373,4 +378,33 @@ fn text_array_and_scalar_encoding_preserves_wire_contract() {
     chk(V::Text("NULL".into()), Text, b"NULL");
     chk(n, Numeric, b"12.30");
     chk(V::Int4(-42), Int4, b"-42");
+    let dec = |b: Option<&[u8]>, fmt| decode_pg_param(b, 16, fmt);
+    for (raw, want) in [
+        ("t|T|true|TrUe|TRUE|1|yes|YeS|on|oN", true),
+        ("f|F|false|fAlSe|FALSE|0|no|No|off|OFF", false),
+    ] {
+        for s in raw.split('|') {
+            assert_eq!(dec(Some(s.as_bytes()), 0).ok(), Some(V::Bool(want)), "{s}");
+        }
+    }
+    let err = |b: &[u8]| dec(Some(b), 0).err().map(|e| (e.sqlstate(), e.message));
+    for s in "| t|t |\u{00a0}true|y|Y|n|N|İ|ｔ|ﬀ|TRÜE|truee".split('|') {
+        assert_eq!(
+            err(s.as_bytes()),
+            Some(("22P02", format!("invalid bool parameter: {s}"))),
+            "{s:?}"
+        );
+    }
+    assert_eq!(
+        err(&[0xff]),
+        Some(("22P02", "non-UTF-8 text parameter".into()))
+    );
+    let ctl = [
+        (None, 0, V::Null),
+        (None, 1, V::Null),
+        (Some(&[1][..]), 1, V::Bool(true)),
+    ];
+    for (b, f, want) in ctl.into_iter().chain([(Some(&[0][..]), 1, V::Bool(false))]) {
+        assert_eq!(dec(b, f).ok(), Some(want));
+    }
 }
