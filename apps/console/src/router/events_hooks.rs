@@ -4,24 +4,34 @@ use super::{
         RouterBoxBody as BoxBody, parse_json, parse_query, parse_seq_limit_query, run_ops, to_val,
         validate_segment_id,
     },
-    requirements_admin::AdminHandler,
 };
 use crate::shared::hooks_client::HookTestRequest;
 use contracts::events::HookUpsertRequest;
 use http::Response;
 use model::{Error, Result};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EventsHooksAction {
+    Outbox,
+    HooksList,
+    HooksUpsert,
+    HooksTest,
+    HooksDelete,
+    HooksDlqList,
+    HooksDlqReplay,
+}
+
 impl AdminRouterState {
     pub(super) async fn handle_events_hooks_route(
         &self,
-        handler: AdminHandler,
+        action: EventsHooksAction,
         seg: Option<&str>,
         query: &str,
         body: &[u8],
     ) -> Result<serde_json::Value> {
-        use AdminHandler::*;
-        match handler {
-            EventsOutbox => {
+        use EventsHooksAction::*;
+        match action {
+            Outbox => {
                 let params = parse_query(query)?;
                 let (since_seq, limit) = parse_seq_limit_query(&params, 50);
                 let list = run_ops(&self.ops, move |ops| ops.list_outbox(since_seq, limit)).await?;
@@ -54,7 +64,6 @@ impl AdminRouterState {
                 contracts::events::validate_hook_dlq_entry_id(id)?;
                 to_val(self.ops.hooks().replay_hook_dlq(id).await?)
             }
-            _ => Err(Error::NotFound),
         }
     }
 

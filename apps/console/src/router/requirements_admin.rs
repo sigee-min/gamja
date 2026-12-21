@@ -6,6 +6,10 @@
 //! route literals never enter `gamja-console-user`.
 
 use super::{
+    autorag::AutoRagAction as A,
+    branch::BranchAction as Br,
+    events_hooks::EventsHooksAction as E,
+    ops::OpsAction as O,
     requirements::{
         MethodMatch as M, PathMatch as P, PolicyCheck as C, ResolvedRequirement,
         ResourceBinding as B, extract_middle, resolve_in_rules, resolve_policy,
@@ -18,66 +22,30 @@ use contracts::iam_actions::{branch, gamja as gamja_actions, s3 as s3_actions};
 use http::Method;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AdminHandler {
+pub(super) enum AdminAction {
     Delegated,
+    NotFound,
+    EventsSse,
+    Autopilot,
     UiSnapshot,
     UiClusterSnapshot,
     UiPlacementPreview,
     UiAudit,
     UiOpsPreview,
     UiOpsExecute,
-    OpsTelemetry,
-    OpsDoctor,
-    OpsPreflight,
-    OpsQuotasList,
-    OpsQuotasUpsert,
-    OpsIlmList,
-    OpsIlmUpsert,
-    OpsBackupSchedulesList,
-    OpsBackupSchedulesUpsert,
-    OpsErasure,
-    AuthConfigGet,
-    AuthConfigPut,
-    AuthOidcTest,
-    AuthScimRotate,
     ShieldStatus,
-    ShieldPolicyGet,
     ShieldPolicyPut,
     ShieldWormSeal,
     ShieldWormRestore,
     ShieldQuarantine,
     ShieldUnquarantine,
-    EventsSse,
-    EventsOutbox,
-    HooksList,
-    HooksUpsert,
-    HooksTest,
-    HooksDelete,
-    HooksDlqList,
-    HooksDlqReplay,
-    Autopilot,
-    PlatformTablesList,
-    PlatformTableInspect,
-    BranchList,
-    BranchCreate,
-    BranchDiffGet,
-    BranchDiffPost,
-    BranchMerge,
-    BranchDelete,
-    BranchResolveAsOfGet,
-    BranchResolveAsOfPost,
     ProjectionList,
     ProjectionCreate,
     ProjectionDelete,
-    AutoRagList,
-    AutoRagUpsert,
-    AutoRagDlqList,
-    AutoRagDlqReplay,
-    AutoRagDlqGet,
-    AutoRagDelete,
-    AutoRagGet,
-    TableHybridSearch,
-    TableMultiVecSearch,
+    Ops(O),
+    EventsHooks(E),
+    Branch(Br),
+    AutoRag(A),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,12 +53,12 @@ pub(super) struct AdminRoute {
     pub(super) method: M,
     pub(super) path: P,
     pub(super) policy: C,
-    pub(super) handler: AdminHandler,
+    pub(super) action: AdminAction,
 }
 
 macro_rules! admin_routes {
     ($(
-        $method:ident $path:expr => $policy:expr => $handler:ident
+        $method:ident $path:expr => $policy:expr => $action:expr
     ),+ $(,)?) => {
         pub(super) const ADMIN_ROUTES: &[AdminRoute] = &[
             $(
@@ -98,7 +66,7 @@ macro_rules! admin_routes {
                     method: M::$method,
                     path: $path,
                     policy: $policy,
-                    handler: AdminHandler::$handler,
+                    action: $action,
                 }
             ),+
         ];
@@ -116,6 +84,8 @@ const fn req_r(action: &'static str, resource: B) -> C {
     C::Require { action, resource }
 }
 
+use AdminAction::*;
+
 admin_routes! {
     // Core cluster & 2-step guarded admin ops routes.
     Get  P::Exact("/console/api/snapshot")              => req("cluster:Snapshot") => UiSnapshot,
@@ -126,35 +96,36 @@ admin_routes! {
     Post P::Exact("/console/api/admin/ops/preview")     => C::DynamicAdminOp       => UiOpsPreview,
     Post P::Exact("/console/api/admin/ops")             => C::DynamicAdminOp       => UiOpsExecute,
     // Ops, external auth, shield, events, hooks, and autopilot routes.
-    Get  P::Exact("/console/api/ops/telemetry")         => req("system:Metrics")    => OpsTelemetry,
-    Get  P::Exact("/console/api/ops/doctor")            => req("system:Doctor")     => OpsDoctor,
-    Get  P::Exact("/console/api/ops/preflight")         => req("system:Status")     => OpsPreflight,
-    Get  P::Exact("/console/api/ops/quotas")            => req("storage:QuotaGet")  => OpsQuotasList,
-    Post P::Exact("/console/api/ops/quotas")            => req("storage:QuotaPut")  => OpsQuotasUpsert,
-    Get  P::Exact("/console/api/ops/ilm")               => req("storage:IlmGet")    => OpsIlmList,
-    Post P::Exact("/console/api/ops/ilm")               => req("storage:IlmPut")    => OpsIlmUpsert,
-    Get  P::Exact("/console/api/ops/backups/schedules") => req("system:ConfigGet")  => OpsBackupSchedulesList,
-    Post P::Exact("/console/api/ops/backups/schedules") => req("system:ConfigPut")  => OpsBackupSchedulesUpsert,
-    Get  P::Exact("/console/api/ops/erasure")           => req("replication:Status") => OpsErasure,
-    Get  P::Exact("/console/api/admin/auth/config")     => req("cluster:ExternalAuthGet") => AuthConfigGet,
-    Put  P::Exact("/console/api/admin/auth/config")     => req("cluster:ExternalAuthPut") => AuthConfigPut,
-    Post P::Exact("/console/api/admin/auth/oidc/test")  => req("cluster:ExternalAuthPut") => AuthOidcTest,
-    Post P::Exact("/console/api/admin/auth/scim/rotate") => req("cluster:ExternalAuthPut") => AuthScimRotate,
+    Get  P::Exact("/console/api/ops/telemetry")         => req("system:Metrics")    => Ops(O::Telemetry),
+    Get  P::Exact("/console/api/ops/doctor")            => req("system:Doctor")     => Ops(O::Doctor),
+    Get  P::Exact("/console/api/ops/preflight")         => req("system:Status")     => Ops(O::Preflight),
+    Get  P::Exact("/console/api/ops/quotas")            => req("storage:QuotaGet")  => Ops(O::QuotasList),
+    Post P::Exact("/console/api/ops/quotas")            => req("storage:QuotaPut")  => Ops(O::QuotasUpsert),
+    Get  P::Exact("/console/api/ops/ilm")               => req("storage:IlmGet")    => Ops(O::IlmList),
+    Post P::Exact("/console/api/ops/ilm")               => req("storage:IlmPut")    => Ops(O::IlmUpsert),
+    Get  P::Exact("/console/api/ops/backups/schedules") => req("system:ConfigGet")  => Ops(O::BackupSchedulesList),
+    Post P::Exact("/console/api/ops/backups/schedules") => req("system:ConfigPut")  => Ops(O::BackupSchedulesUpsert),
+    Get  P::Exact("/console/api/ops/erasure")           => req("replication:Status") => Ops(O::Erasure),
+    Get  P::Exact("/console/api/admin/auth/config")     => req("cluster:ExternalAuthGet") => Ops(O::AuthConfigGet),
+    Put  P::Exact("/console/api/admin/auth/config")     => req("cluster:ExternalAuthPut") => Ops(O::AuthConfigPut),
+    Post P::Exact("/console/api/admin/auth/oidc/test")  => req("cluster:ExternalAuthPut") => Ops(O::AuthOidcTest),
+    Post P::Exact("/console/api/admin/auth/scim/rotate") => req("cluster:ExternalAuthPut") => Ops(O::AuthScimRotate),
     Get  P::Exact("/console/api/admin/shield/status")       => req("shield:Status")       => ShieldStatus,
-    Get  P::Exact("/console/api/admin/shield/policy")       => req("shield:PolicyGet")    => ShieldPolicyGet,
+    // Authorizes shield:PolicyGet, then returns 404 (no GET handler).
+    Get  P::Exact("/console/api/admin/shield/policy")       => req("shield:PolicyGet")    => NotFound,
     Post P::Exact("/console/api/admin/shield/policy")       => req("shield:PolicyPut")    => ShieldPolicyPut,
     Post P::Exact("/console/api/admin/shield/worm/seal")    => req("shield:WormSeal")     => ShieldWormSeal,
     Post P::Exact("/console/api/admin/shield/worm/restore") => req("shield:WormRestore")  => ShieldWormRestore,
     Post P::Exact("/console/api/admin/shield/quarantine")   => req("shield:Quarantine")   => ShieldQuarantine,
     Post P::Exact("/console/api/admin/shield/unquarantine") => req("shield:Unquarantine") => ShieldUnquarantine,
     Get  P::Exact("/console/api/events/stream")             => req("cluster:EventsRead")  => EventsSse,
-    Get  P::Exact("/console/api/events/outbox")             => req("cluster:EventsRead")  => EventsOutbox,
-    Get  P::Exact("/console/api/hooks")                     => req("cluster:HooksManage") => HooksList,
-    Post P::Exact("/console/api/hooks")                     => req("cluster:HooksManage") => HooksUpsert,
-    Post P::Exact("/console/api/hooks/test")                => req("cluster:HooksManage") => HooksTest,
-    Post P::PrefixSuffix("/console/api/hooks/", "/delete")  => req_r("cluster:HooksManage", B::HookPathSegment) => HooksDelete,
-    Get  P::Exact("/console/api/hooks/dlq")                 => req("cluster:HooksManage") => HooksDlqList,
-    Post P::PrefixSuffix("/console/api/hooks/dlq/", "/replay") => req_r("cluster:HooksManage", B::HookPathSegment) => HooksDlqReplay,
+    Get  P::Exact("/console/api/events/outbox")             => req("cluster:EventsRead")  => EventsHooks(E::Outbox),
+    Get  P::Exact("/console/api/hooks")                     => req("cluster:HooksManage") => EventsHooks(E::HooksList),
+    Post P::Exact("/console/api/hooks")                     => req("cluster:HooksManage") => EventsHooks(E::HooksUpsert),
+    Post P::Exact("/console/api/hooks/test")                => req("cluster:HooksManage") => EventsHooks(E::HooksTest),
+    Post P::PrefixSuffix("/console/api/hooks/", "/delete")  => req_r("cluster:HooksManage", B::HookPathSegment) => EventsHooks(E::HooksDelete),
+    Get  P::Exact("/console/api/hooks/dlq")                 => req("cluster:HooksManage") => EventsHooks(E::HooksDlqList),
+    Post P::PrefixSuffix("/console/api/hooks/dlq/", "/replay") => req_r("cluster:HooksManage", B::HookPathSegment) => EventsHooks(E::HooksDlqReplay),
     Get  P::Exact("/console/api/autopilot")                 => req("autopilot:Status")      => Autopilot,
     Get  P::Exact("/console/api/autopilot/status")          => req("autopilot:Status")      => Autopilot,
     Get  P::Exact("/console/api/autopilot/prescriptions")   => req("autopilot:ListActions") => Autopilot,
@@ -165,31 +136,31 @@ admin_routes! {
     Post P::PrefixSuffix("/console/api/autopilot/approvals/", "/approve") => req("autopilot:Approve") => Autopilot,
     Post P::PrefixSuffix("/console/api/autopilot/approvals/", "/reject")  => req("autopilot:Reject")  => Autopilot,
     // Admin branches, platform tables, projections, autorag, and table hybrid search routes.
-    Get  P::Exact("/console/api/admin/platform-tables")   => req_r(gamja_actions::INSPECT_PLATFORM_TABLE, B::FixedArn("arn:gamja:platform-table:::service/*")) => PlatformTablesList,
-    Get  P::Prefix("/console/api/admin/platform-tables/") => req_r(gamja_actions::INSPECT_PLATFORM_TABLE, B::PlatformTableSegment) => PlatformTableInspect,
-    Get  P::Exact("/console/api/admin/branches")               => req(branch::LIST_BRANCHES)   => BranchList,
-    Post P::Exact("/console/api/admin/branches")               => req(branch::CREATE_BRANCH)   => BranchCreate,
-    Get  P::Exact("/console/api/admin/branches/diff")          => req(branch::DIFF_BRANCH)     => BranchDiffGet,
-    Post P::Exact("/console/api/admin/branches/diff")          => req(branch::DIFF_BRANCH)     => BranchDiffPost,
-    Post P::Exact("/console/api/admin/branches/merge")         => req(branch::MERGE_BRANCH)    => BranchMerge,
-    Post P::Exact("/console/api/admin/branches/delete")        => req(branch::DELETE_BRANCH)   => BranchDelete,
-    Get  P::Exact("/console/api/admin/branches/resolve-as-of") => req(branch::GET_BRANCH)      => BranchResolveAsOfGet,
-    Post P::Exact("/console/api/admin/branches/resolve-as-of") => req(branch::GET_BRANCH)      => BranchResolveAsOfPost,
+    Get  P::Exact("/console/api/admin/platform-tables")   => req_r(gamja_actions::INSPECT_PLATFORM_TABLE, B::FixedArn("arn:gamja:platform-table:::service/*")) => Ops(O::PlatformTablesList),
+    Get  P::Prefix("/console/api/admin/platform-tables/") => req_r(gamja_actions::INSPECT_PLATFORM_TABLE, B::PlatformTableSegment) => Ops(O::PlatformTableInspect),
+    Get  P::Exact("/console/api/admin/branches")               => req(branch::LIST_BRANCHES)   => Branch(Br::List),
+    Post P::Exact("/console/api/admin/branches")               => req(branch::CREATE_BRANCH)   => Branch(Br::Create),
+    Get  P::Exact("/console/api/admin/branches/diff")          => req(branch::DIFF_BRANCH)     => Branch(Br::DiffGet),
+    Post P::Exact("/console/api/admin/branches/diff")          => req(branch::DIFF_BRANCH)     => Branch(Br::DiffPost),
+    Post P::Exact("/console/api/admin/branches/merge")         => req(branch::MERGE_BRANCH)    => Branch(Br::Merge),
+    Post P::Exact("/console/api/admin/branches/delete")        => req(branch::DELETE_BRANCH)   => Branch(Br::Delete),
+    Get  P::Exact("/console/api/admin/branches/resolve-as-of") => req(branch::GET_BRANCH)      => Branch(Br::ResolveAsOfGet),
+    Post P::Exact("/console/api/admin/branches/resolve-as-of") => req(branch::GET_BRANCH)      => Branch(Br::ResolveAsOfPost),
     Get  P::Exact("/console/api/admin/projections")            => req("storage:ProjectionList")   => ProjectionList,
     Post P::Exact("/console/api/admin/projections")            => req("storage:ProjectionManage") => ProjectionCreate,
     Post P::Exact("/console/api/admin/projections/create")     => req("storage:ProjectionManage") => ProjectionCreate,
     Post P::PrefixSuffix("/console/api/admin/projections/", "/delete") => req_r("storage:ProjectionManage", B::ProjectionPathSegment) => ProjectionDelete,
-    Get  P::Exact("/console/api/admin/autorag")                => req("storage:AutoRagList")   => AutoRagList,
-    Post P::Exact("/console/api/admin/autorag")                => req("storage:AutoRagManage") => AutoRagUpsert,
-    Post P::Exact("/console/api/admin/autorag/create")         => req("storage:AutoRagManage") => AutoRagUpsert,
-    Post P::Exact("/console/api/admin/autorag/upsert")         => req("storage:AutoRagManage") => AutoRagUpsert,
-    Get  P::Exact("/console/api/admin/autorag/dlq")            => req("storage:AutoRagList")   => AutoRagDlqList,
-    Post P::PrefixSuffix("/console/api/admin/autorag/", "/dlq/replay") => req_r("storage:AutoRagManage", B::AutoRagPathSegment) => AutoRagDlqReplay,
-    Get  P::PrefixSuffix("/console/api/admin/autorag/", "/dlq")        => req_r("storage:AutoRagList", B::AutoRagPathSegment)   => AutoRagDlqGet,
-    Post P::PrefixSuffix("/console/api/admin/autorag/", "/delete")     => req_r("storage:AutoRagManage", B::AutoRagPathSegment) => AutoRagDelete,
-    Get  P::Prefix("/console/api/admin/autorag/")                      => req("storage:AutoRagList")   => AutoRagGet,
-    Post P::PrefixSuffix("/console/api/tables/", "/hybrid-search")     => req_r("gamjavector:HybridSearch", B::TablePathSegment)      => TableHybridSearch,
-    Post P::PrefixSuffix("/console/api/tables/", "/multivec-search")   => req_r("gamjavector:MultiVectorSearch", B::TablePathSegment) => TableMultiVecSearch,
+    Get  P::Exact("/console/api/admin/autorag")                => req("storage:AutoRagList")   => AutoRag(A::List),
+    Post P::Exact("/console/api/admin/autorag")                => req("storage:AutoRagManage") => AutoRag(A::Upsert),
+    Post P::Exact("/console/api/admin/autorag/create")         => req("storage:AutoRagManage") => AutoRag(A::Upsert),
+    Post P::Exact("/console/api/admin/autorag/upsert")         => req("storage:AutoRagManage") => AutoRag(A::Upsert),
+    Get  P::Exact("/console/api/admin/autorag/dlq")            => req("storage:AutoRagList")   => AutoRag(A::DlqList),
+    Post P::PrefixSuffix("/console/api/admin/autorag/", "/dlq/replay") => req_r("storage:AutoRagManage", B::AutoRagPathSegment) => AutoRag(A::DlqReplay),
+    Get  P::PrefixSuffix("/console/api/admin/autorag/", "/dlq")        => req_r("storage:AutoRagList", B::AutoRagPathSegment)   => AutoRag(A::DlqGet),
+    Post P::PrefixSuffix("/console/api/admin/autorag/", "/delete")     => req_r("storage:AutoRagManage", B::AutoRagPathSegment) => AutoRag(A::Delete),
+    Get  P::Prefix("/console/api/admin/autorag/")                      => req("storage:AutoRagList")   => AutoRag(A::Get),
+    Post P::PrefixSuffix("/console/api/tables/", "/hybrid-search")     => req_r("gamjavector:HybridSearch", B::TablePathSegment)      => Ops(O::TableHybridSearch),
+    Post P::PrefixSuffix("/console/api/tables/", "/multivec-search")   => req_r("gamjavector:MultiVectorSearch", B::TablePathSegment) => Ops(O::TableMultiVecSearch),
     // Role-only authz administration and external identity admin routes (delegated to Authority).
     Get    P::Exact("/auth/v1/authz/actions")    => req("iam:ListPolicies")   => Delegated,
     Get    P::Exact("/auth/v1/authz/namespaces") => req("iam:ListNamespaces") => Delegated,
@@ -268,15 +239,5 @@ mod tests {
             resolve_admin_requirement(&Method::GET, "/console/api/admin/unknown", ""),
             None
         );
-        // Overlapping autorag prefixes resolve in precedence order.
-        let (dlq, _) = match_admin_route(&Method::GET, "/console/api/admin/autorag/dlq").unwrap();
-        assert_eq!(dlq.handler, AdminHandler::AutoRagDlqList);
-        let (item_dlq, seg) =
-            match_admin_route(&Method::GET, "/console/api/admin/autorag/p1/dlq").unwrap();
-        assert_eq!(item_dlq.handler, AdminHandler::AutoRagDlqGet);
-        assert_eq!(seg, Some("p1"));
-        let (item, seg) = match_admin_route(&Method::GET, "/console/api/admin/autorag/p1").unwrap();
-        assert_eq!(item.handler, AdminHandler::AutoRagGet);
-        assert_eq!(seg, Some("p1"));
     }
 }

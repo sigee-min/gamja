@@ -1,7 +1,6 @@
 use super::{
     AdminRouterState,
     codec::{parse_json, parse_query, run_blocking, run_ops, to_val, validate_segment_id},
-    requirements_admin::AdminHandler,
 };
 use crate::table_view::{
     HybridSearchReq, MultiVecSearchReq, collect_platform_tables, execute_hybrid_search,
@@ -14,16 +13,38 @@ use contracts::ops::{
 use model::{Error, Result};
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpsAction {
+    Telemetry,
+    Doctor,
+    Preflight,
+    QuotasList,
+    QuotasUpsert,
+    IlmList,
+    IlmUpsert,
+    BackupSchedulesList,
+    BackupSchedulesUpsert,
+    Erasure,
+    AuthConfigGet,
+    AuthConfigPut,
+    AuthOidcTest,
+    AuthScimRotate,
+    PlatformTablesList,
+    PlatformTableInspect,
+    TableHybridSearch,
+    TableMultiVecSearch,
+}
+
 impl AdminRouterState {
     pub(super) async fn handle_ops_route(
         &self,
-        handler: AdminHandler,
+        action: OpsAction,
         seg: Option<&str>,
         query: &str,
         body: &[u8],
     ) -> Result<serde_json::Value> {
-        use AdminHandler::*;
-        match handler {
+        use OpsAction::*;
+        match action {
             AuthConfigGet => to_val(self.auth_ops.get_config().await?),
             AuthConfigPut => {
                 let req: ExternalAuthUpsertReq = parse_json(body)?;
@@ -34,7 +55,7 @@ impl AdminRouterState {
                 to_val(self.auth_ops.test_oidc_discovery(req).await?)
             }
             AuthScimRotate => to_val(self.auth_ops.rotate_scim_token().await?),
-            OpsTelemetry => {
+            Telemetry => {
                 let params = parse_query(query)?;
                 let window = match params.get("window").map(String::as_str) {
                     Some("5m") => RollupWindow::FiveMin,
@@ -43,17 +64,17 @@ impl AdminRouterState {
                 };
                 to_val(run_ops(&self.ops, move |ops| ops.telemetry(window)).await?)
             }
-            OpsDoctor => to_val(run_ops(&self.ops, |ops| ops.doctor()).await?),
-            OpsPreflight => to_val(run_ops(&self.ops, |ops| ops.preflight()).await?),
-            OpsQuotasList => {
+            Doctor => to_val(run_ops(&self.ops, |ops| ops.doctor()).await?),
+            Preflight => to_val(run_ops(&self.ops, |ops| ops.preflight()).await?),
+            QuotasList => {
                 let list = run_ops(&self.ops, |ops| ops.list_quotas()).await?;
                 Ok(serde_json::json!({ "quotas": list }))
             }
-            OpsQuotasUpsert => {
+            QuotasUpsert => {
                 let q: TenantQuota = parse_json(body)?;
                 to_val(run_ops(&self.ops, move |ops| ops.upsert_quota(q)).await?)
             }
-            OpsIlmList => {
+            IlmList => {
                 let list = run_ops(&self.ops, |ops| ops.list_ilm()).await?;
                 let profiles = run_ops(&self.ops, |ops| ops.list_storage_profiles())
                     .await
@@ -79,19 +100,19 @@ impl AdminRouterState {
                     "rf1_warnings": rf1_profiles,
                 }))
             }
-            OpsIlmUpsert => {
+            IlmUpsert => {
                 let p: IlmPolicy = parse_json(body)?;
                 to_val(run_ops(&self.ops, move |ops| ops.upsert_ilm(p)).await?)
             }
-            OpsBackupSchedulesList => {
+            BackupSchedulesList => {
                 let list = run_ops(&self.ops, |ops| ops.list_backup_schedules()).await?;
                 Ok(serde_json::json!({ "schedules": list }))
             }
-            OpsBackupSchedulesUpsert => {
+            BackupSchedulesUpsert => {
                 let s: SnapshotSchedule = parse_json(body)?;
                 to_val(run_ops(&self.ops, move |ops| ops.upsert_backup_schedule(s)).await?)
             }
-            OpsErasure => to_val(run_ops(&self.ops, |ops| ops.erasure_summary()).await?),
+            Erasure => to_val(run_ops(&self.ops, |ops| ops.erasure_summary()).await?),
             PlatformTablesList => {
                 let provider = Arc::clone(self.ops.provider());
                 let tables = run_blocking(move || {
@@ -152,7 +173,6 @@ impl AdminRouterState {
                 .await?;
                 to_val(resp)
             }
-            _ => Err(Error::NotFound),
         }
     }
 }
