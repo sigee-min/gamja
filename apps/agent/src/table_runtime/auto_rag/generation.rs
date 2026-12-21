@@ -10,7 +10,64 @@ use contracts::{
     table::TableId,
 };
 use model::{Error, Result, log};
+use parking_lot::{Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Weak};
 use table::auto_rag::AutoRagWorker;
+
+const MAX_GENERATION_INSPECTIONS_PER_TURN: usize = 4;
+const MAX_VOLATILE_RETIRE_CURSORS: usize = 64;
+
+pub(super) struct RetirementStep {
+    pub(super) work: usize,
+    pub(super) yielded: bool,
+}
+
+struct VolatileRetireEntry {
+    owner: Weak<RwLock<u64>>,
+    bucket: String,
+    next_generation_after: Option<u64>,
+    cleanups: Vec<(u64, Vec<u8>)>,
+}
+
+static VOLATILE_RETIRE_CURSORS: LazyLock<Mutex<Vec<VolatileRetireEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn with_retire_cursor<R>(
+    owner: &Arc<RwLock<u64>>,
+    bucket: &str,
+    f: impl FnOnce(&mut VolatileRetireEntry) -> R,
+) -> R {
+    let weak = Arc::downgrade(owner);
+    let mut table = VOLATILE_RETIRE_CURSORS.lock();
+    table.retain(|e| e.owner.strong_count() > 0);
+    let pos = table
+        .iter()
+        .position(|e| Weak::ptr_eq(&e.owner, &weak) && e.bucket == bucket);
+    let idx = match pos {
+        Some(idx) => idx,
+        None => {
+            if table.len() >= MAX_VOLATILE_RETIRE_CURSORS {
+                table.remove(0);
+            }
+            table.push(VolatileRetireEntry {
+                owner: weak,
+                bucket: bucket.to_owned(),
+                next_generation_after: None,
+                cleanups: Vec::new(),
+            });
+            table.len() - 1
+        }
+    };
+    f(&mut table[idx])
+}
+
+fn clear_retire_cursor(owner: &Arc<RwLock<u64>>, bucket: &str) {
+    let weak = Arc::downgrade(owner);
+    let mut table = VOLATILE_RETIRE_CURSORS.lock();
+    table.retain(|e| {
+        e.owner.strong_count() > 0 && !(Weak::ptr_eq(&e.owner, &weak) && e.bucket == bucket)
+    });
+}
 
 /// The read-only branch operations needed by generation retirement.
 pub trait AutoRagBranchReader: Send + Sync {
@@ -30,10 +87,53 @@ impl AutoRagRuntime {
         job: &mut BucketAutoIndexJobRecord,
         now: u64,
     ) -> Result<usize> {
+        Ok(self.advance_retired_generations(job, now, false)?.work)
+    }
+
+    pub(super) fn step_retired_generations(
+        &self,
+        job: &mut BucketAutoIndexJobRecord,
+        now: u64,
+    ) -> Result<RetirementStep> {
+        self.advance_retired_generations(job, now, true)
+    }
+
+    fn advance_retired_generations(
+        &self,
+        job: &mut BucketAutoIndexJobRecord,
+        now: u64,
+        bounded: bool,
+    ) -> Result<RetirementStep> {
+        let len = job.retiring_generations.len();
+        if len == 0 {
+            clear_retire_cursor(&self.policy_gate, &job.bucket);
+            return Ok(RetirementStep {
+                work: 0,
+                yielded: false,
+            });
+        }
+        let start = if bounded {
+            with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                entry.next_generation_after.map_or(0, |after| {
+                    job.retiring_generations
+                        .iter()
+                        .position(|r| r.generation == after)
+                        .map_or(0, |idx| (idx + 1) % len)
+                })
+            })
+        } else {
+            0
+        };
         let worker = self.zero_egress_worker();
         let catalog = self.catalog_port();
-        let mut dropped = 0;
-        for i in 0..job.retiring_generations.len() {
+        let mut work = 0usize;
+        let mut inspected = 0usize;
+        let mut has_eligible = false;
+        for offset in 0..len {
+            if bounded && inspected >= MAX_GENERATION_INSPECTIONS_PER_TURN {
+                break;
+            }
+            let i = (start + offset) % len;
             let generation = job.retiring_generations[i].clone();
             if !generation.owned
                 || generation.state == GenerationRetirement::Dropped
@@ -41,54 +141,137 @@ impl AutoRagRuntime {
             {
                 continue;
             }
+            has_eligible = true;
+            inspected += 1;
             checkpoint_retirement(&worker, job, i, GenerationRetirement::Retiring)?;
 
-            // On retry, a missing table means the drop already committed. Keep the fence
-            // while finishing manifest cleanup, even if a historical fork now exists.
-            match catalog.get_table_by_id(generation.table_id) {
-                Ok(_) => {
-                    if generation.activated_at.is_some()
-                        && let Err(reason) = self.check_branch_bindings(job, generation.table_id)
-                    {
-                        checkpoint_retirement(&worker, job, i, GenerationRetirement::Pending)?;
-                        log::debug(
-                            "auto_rag",
-                            "generation retirement deferred",
-                            &[
-                                log::Field::str("bucket", &job.bucket),
-                                log::Field::u64("generation", generation.generation),
-                                match &reason {
-                                    RetirementDeferred::BranchHoldsGeneration(branch) => {
-                                        log::Field::display("holding_branch", branch)
-                                    }
-                                    RetirementDeferred::BranchBindingsUnavailable(error) => {
-                                        log::Field::display("branch_read_error", error)
-                                    }
-                                },
-                            ],
-                        );
-                        continue;
+            let drop_result: Result<bool> = (|| {
+                // On retry, a missing table means the drop already committed. Keep the fence
+                // while finishing manifest cleanup, even if a historical fork now exists.
+                match catalog.get_table_by_id(generation.table_id) {
+                    Ok(_) => {
+                        if generation.activated_at.is_some()
+                            && let Err(reason) =
+                                self.check_branch_bindings(job, generation.table_id)
+                        {
+                            checkpoint_retirement(&worker, job, i, GenerationRetirement::Pending)?;
+                            log::debug(
+                                "auto_rag",
+                                "generation retirement deferred",
+                                &[
+                                    log::Field::str("bucket", &job.bucket),
+                                    log::Field::u64("generation", generation.generation),
+                                    match &reason {
+                                        RetirementDeferred::BranchHoldsGeneration(branch) => {
+                                            log::Field::display("holding_branch", branch)
+                                        }
+                                        RetirementDeferred::BranchBindingsUnavailable(error) => {
+                                            log::Field::display("branch_read_error", error)
+                                        }
+                                    },
+                                ],
+                            );
+                            return Ok(false);
+                        }
+                        if self.enrolled {
+                            catalog.drop_generation(&job.policy_id, generation.generation)?;
+                        }
+                        match catalog.delete_hidden_generation_table(generation.table_id) {
+                            Ok(()) | Err(Error::NotFound) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
-                    if self.enrolled {
-                        catalog.drop_generation(&job.policy_id, generation.generation)?;
+                    Err(Error::NotFound) => {
+                        if self.enrolled {
+                            catalog.drop_generation(&job.policy_id, generation.generation)?;
+                        }
                     }
-                    match catalog.delete_hidden_generation_table(generation.table_id) {
-                        Ok(()) | Err(Error::NotFound) => {}
-                        Err(err) => return Err(err),
-                    }
+                    Err(err) => return Err(err),
                 }
-                Err(Error::NotFound) => {
-                    if self.enrolled {
-                        catalog.drop_generation(&job.policy_id, generation.generation)?;
+                Ok(true)
+            })();
+
+            match drop_result {
+                Ok(false) => {
+                    if bounded {
+                        with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                            entry.cleanups.retain(|(g, _)| *g != generation.generation);
+                            entry.next_generation_after = Some(generation.generation);
+                        });
                     }
+                    continue;
                 }
-                Err(err) => return Err(err),
+                Ok(true) => {}
+                Err(err) => {
+                    if bounded {
+                        with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                            entry.cleanups.retain(|(g, _)| *g != generation.generation);
+                            entry.next_generation_after = Some(generation.generation);
+                        });
+                    }
+                    return Err(err);
+                }
             }
-            worker.delete_generation_manifests(&job.policy_id, generation.generation)?;
-            checkpoint_retirement(&worker, job, i, GenerationRetirement::Dropped)?;
-            dropped += 1;
+
+            if !bounded {
+                worker.delete_generation_manifests(
+                    job,
+                    generation.generation,
+                    generation.table_id,
+                )?;
+                checkpoint_retirement(&worker, job, i, GenerationRetirement::Dropped)?;
+                clear_retire_cursor(&self.policy_gate, &job.bucket);
+                work = work.saturating_add(1);
+                continue;
+            }
+
+            let mut cursor = with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                entry
+                    .cleanups
+                    .iter()
+                    .position(|(g, _)| *g == generation.generation)
+                    .map(|idx| entry.cleanups.remove(idx).1)
+            });
+            let step_res = worker.step_generation_manifest_cleanup(
+                job,
+                generation.generation,
+                generation.table_id,
+                &mut cursor,
+            );
+            match step_res {
+                Ok((complete, deleted)) => {
+                    with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                        entry.next_generation_after = Some(generation.generation);
+                        if !complete && let Some(next_cursor) = cursor {
+                            if entry.cleanups.len() >= MAX_GENERATION_INSPECTIONS_PER_TURN {
+                                entry.cleanups.remove(0);
+                            }
+                            entry.cleanups.push((generation.generation, next_cursor));
+                        }
+                    });
+                    if complete {
+                        checkpoint_retirement(&worker, job, i, GenerationRetirement::Dropped)?;
+                    }
+                    return Ok(RetirementStep {
+                        work: work.saturating_add(deleted.max(1)),
+                        yielded: true,
+                    });
+                }
+                Err(err) => {
+                    with_retire_cursor(&self.policy_gate, &job.bucket, |entry| {
+                        entry.next_generation_after = Some(generation.generation);
+                    });
+                    return Err(err);
+                }
+            }
         }
-        Ok(dropped)
+        if !has_eligible {
+            clear_retire_cursor(&self.policy_gate, &job.bucket);
+        }
+        Ok(RetirementStep {
+            work,
+            yielded: false,
+        })
     }
 
     fn check_branch_bindings(

@@ -9,9 +9,10 @@ use crate::{
 use contracts::{
     auto_rag::{
         AUTO_RAG_CREATION_PREFIX, AUTO_RAG_DLQ_PREFIX, AUTO_RAG_DOC_PREFIX, AUTO_RAG_IDX_PREFIX,
-        AUTO_RAG_JOB_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX, AutoRagDlqEntry,
-        AutoRagDlqPage, AutoRagDocMeta, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats,
-        BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
+        AUTO_RAG_JOB_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_PUBLICATION_PREFIX,
+        AUTO_RAG_STATS_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagDocMeta, AutoRagPolicy,
+        AutoRagPolicyDlqPage, AutoRagStats, BucketAutoIndexJobRecord, DLQ_PAGE_SIZE,
+        DocChunkIndexRecord,
         bucket::AUTO_RAG_DISABLED_RESERVATION_PREFIX,
         codec::{
             AutoRagDlqRecord, decode_bucket_job, decode_chunk_index, decode_dlq_record,
@@ -398,6 +399,15 @@ pub(super) fn staged(snap: &Snapshot, id: &str) -> Result<bool> {
 fn require_visible(snap: &Snapshot, id: &str) -> Result<()> {
     if staged(snap, id)? {
         return Err(Error::conflict("Auto-Index publication pending"));
+    }
+    Ok(())
+}
+
+pub(super) fn require_idle_snap(snap: &Snapshot, id: &str) -> Result<()> {
+    require_visible(snap, id)?;
+    let pfx = [AUTO_RAG_PUBLICATION_PREFIX, b"policy/", id.as_bytes(), b"/"].concat();
+    if !snap.scan_prefix(&pfx, None, 1)?.entries.is_empty() {
+        return Err(Error::conflict("Auto-RAG publication pending"));
     }
     Ok(())
 }
