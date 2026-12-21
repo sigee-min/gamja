@@ -15,7 +15,7 @@
 //!    counting only after no live version, snapshot, or branch pins them.
 
 use super::{AgentIlmRuntime, IlmTickReport};
-use crate::lifecycle::dataset::ResolvedDataset;
+use crate::{lifecycle::dataset::ResolvedDataset, object_reader::BoundedSourcesReader};
 use contracts::{
     object_meta::{self, EffectiveObjectStorage},
     ops::{OPS_KEY_PREFIX, StorageProfile},
@@ -25,14 +25,10 @@ use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectVersion, Result
 use pool::quota_ilm::is_internal_system_key;
 use replication::slab::{PlacementPlan, with_profile_write_scope};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 
 /// Prefix for crash-recoverable ILM physical transition staging intents on the owning shard,
 /// scoped inside the already-authorized `ILM_COLD_MARKER_PREFIX` TKV1 namespace.
 pub(super) const ILM_TX_PREFIX: &[u8] = b"\x82ops/ilm/cold/tx/";
-
-/// Bounded streaming window size used when relocating objects across storage profiles.
-const TRANSITION_STREAM_WINDOW_BYTES: usize = 1024 * 1024;
 
 /// Deterministic fault-injection points for crash/interruption contract tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,69 +136,6 @@ pub(super) fn is_physically_at_profile(object: &ObjectInfo, dest_profile: &Stora
         && sp.coding == dest_profile.protection.coding_label()
         && sp.verified_checksum.is_some()
         && object_meta::has_consistent_storage_placement(object, &sp)
-}
-
-/// Bounded streaming reader over an object version that computes a streaming BLAKE3 digest
-/// while holding at most [`TRANSITION_STREAM_WINDOW_BYTES`] in heap RAM.
-struct HashingObjectReader<'a> {
-    objects: &'a dyn contracts::ObjectService,
-    object: &'a ObjectInfo,
-    offset: u64,
-    buf: Vec<u8>,
-    buf_pos: usize,
-    hasher: blake3::Hasher,
-}
-
-impl<'a> HashingObjectReader<'a> {
-    fn new(objects: &'a dyn contracts::ObjectService, object: &'a ObjectInfo) -> Self {
-        Self {
-            objects,
-            object,
-            offset: 0,
-            buf: Vec::new(),
-            buf_pos: 0,
-            hasher: blake3::Hasher::new(),
-        }
-    }
-
-    fn refill(&mut self) -> std::io::Result<usize> {
-        self.buf.clear();
-        self.buf_pos = 0;
-        let remaining = self.object.size.saturating_sub(self.offset);
-        if remaining == 0 {
-            return Ok(0);
-        }
-        let chunk_len = remaining.min(TRANSITION_STREAM_WINDOW_BYTES as u64);
-        self.buf.reserve(chunk_len as usize);
-        self.objects
-            .get_range(self.object, self.offset, chunk_len, &mut self.buf)
-            .map_err(std::io::Error::other)?;
-        self.hasher.update(&self.buf);
-        self.offset = self.offset.saturating_add(self.buf.len() as u64);
-        Ok(self.buf.len())
-    }
-
-    fn finish_hex(self) -> (u64, String) {
-        (
-            self.offset,
-            model::hex::encode(self.hasher.finalize().as_bytes()),
-        )
-    }
-}
-
-impl Read for HashingObjectReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        if self.buf_pos >= self.buf.len() && self.refill()? == 0 {
-            return Ok(0);
-        }
-        let n = (self.buf.len() - self.buf_pos).min(out.len());
-        out[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
-        self.buf_pos += n;
-        Ok(n)
-    }
 }
 
 pub(super) struct TransitionContext<'a> {
@@ -387,7 +320,8 @@ impl AgentIlmRuntime {
                 ));
                 object_meta::encode(&finalized)
             });
-        let mut reader = HashingObjectReader::new(self.objects.as_ref(), &source_obj);
+        let mut reader =
+            BoundedSourcesReader::new(self.objects.as_ref(), std::slice::from_ref(&source_obj));
         let put_res = with_profile_write_scope(scope, || {
             object_meta::with_metadata_finalizer(finalizer, || {
                 self.objects.put_object(
@@ -401,7 +335,7 @@ impl AgentIlmRuntime {
         });
         match put_res {
             Ok(outcome) => {
-                let (bytes_moved, _stream_checksum) = reader.finish_hex();
+                let bytes_moved = outcome.info().size;
                 let published_version = outcome.info().version;
                 // 5. Count success ONLY after durable publication commits.
                 report.transitioned_objects += 1;
