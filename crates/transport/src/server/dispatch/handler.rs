@@ -261,7 +261,8 @@ crate::cfg_items! {
         }
     }
     feature = "object" => {
-        use super::super::{objects, routes::ObjectRoute};
+        use super::super::objects;
+        use crate::wire::ObjectRoute;
         async fn dispatch_objects(
             route: ObjectRoute,
             request: RpcRequest,
@@ -285,10 +286,11 @@ crate::cfg_items! {
             }
             let service = or_reject!(request, objects_cfg.resolve(&scope));
             match route {
-                ObjectRoute::Call => objects::call(request, service, state, owner).await,
+                ObjectRoute::Call | ObjectRoute::Clone => {
+                    objects::call(route, request, service, state, owner).await
+                }
                 ObjectRoute::Read => objects::read(request, service, state).await,
                 ObjectRoute::Write => objects::write(request, service, state, owner).await,
-                ObjectRoute::Clone => objects::clone_op(request, service, state, owner).await,
                 ObjectRoute::Activation => unreachable!(),
             }
         }

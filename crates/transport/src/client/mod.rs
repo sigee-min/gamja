@@ -32,8 +32,6 @@ use hyper::{HeaderMap, header::HeaderValue};
 use model::{Error, Result};
 use pki::ClientTlsConfig;
 use serde::{Serialize, de::DeserializeOwned};
-#[cfg(feature = "object")]
-use std::io;
 use std::{io::Read, net::SocketAddr, time::Duration};
 
 #[cfg(feature = "table")]
@@ -445,16 +443,11 @@ impl Connection {
         input: &mut dyn Read,
         content_length: Option<usize>,
     ) -> Result<(RpcResponse, u64, [u8; 32])> {
-        let mut limited = wire::input::BoundedInput::new(input, self.max_stream_bytes);
         let mut hash = blake3::Hasher::new();
-        let response = {
-            let hashing = HashingInput {
-                input: &mut limited,
-                hash: &mut hash,
-            };
-            let mut body = io::Cursor::new(prefix).chain(hashing);
-            self.post_reader(path, &mut body, content_length)
-        };
+        let mut limited = wire::input::BoundedInput::new(input, self.max_stream_bytes);
+        limited.hash = Some(&mut hash);
+        let mut body = std::io::Cursor::new(prefix).chain(&mut limited);
+        let response = self.post_reader(path, &mut body, content_length);
         if limited.exceeded {
             return Err(Error::ResourceExhausted(
                 "upload exceeds RPC client stream limit".into(),
@@ -594,20 +587,6 @@ fn check_raw_reply(success_status: bool, bytes: Vec<u8>) -> Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
-}
-
-#[cfg(feature = "object")]
-struct HashingInput<'a> {
-    input: &'a mut dyn Read,
-    hash: &'a mut blake3::Hasher,
-}
-#[cfg(feature = "object")]
-impl Read for HashingInput<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let n = self.input.read(buffer)?;
-        self.hash.update(&buffer[..n]);
-        Ok(n)
-    }
 }
 
 macro_rules! impl_peer_client {

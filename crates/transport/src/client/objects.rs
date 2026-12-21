@@ -1,13 +1,14 @@
 use super::{AgentPool, ClientConfig, Connection, Target};
 use crate::{
     server::rbac,
-    wire::{self, Encoder},
+    wire::{self, Decoder, ObjectRoute, objects},
 };
 use arc_swap::ArcSwapOption;
 use contracts::{ObjectCloning, ObjectPublication, ObjectService};
 use hyper::header::HeaderValue;
 use model::{
-    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
+    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, PutOutcome,
+    Result,
 };
 use std::{
     io::{Read, Write},
@@ -49,16 +50,13 @@ impl ObjectClient {
         client_key_pem: &[u8],
     ) -> Result<Self> {
         let epoch = wire::object_owner_epoch(epoch)?;
-        Self::from_connection(
-            Connection::peer_tls(
-                config,
-                server_ca_pem,
-                client_certificate_pem,
-                client_key_pem,
-            )?,
-            Some(epoch),
-            None,
-        )
+        let conn = Connection::peer_tls(
+            config,
+            server_ca_pem,
+            client_certificate_pem,
+            client_key_pem,
+        )?;
+        Self::from_connection(conn, Some(epoch), None)
     }
 
     /// Attach an `x-gamja-object-scope` header (e.g. `"user"`, `"tenant:s3-parts"`,
@@ -101,12 +99,12 @@ impl ObjectClient {
             clone_caps: Arc::new(ArcSwapOption::empty()),
         };
         match scope {
-            Some(scope) => client.with_scope(scope),
+            Some(s) => client.with_scope(s),
             None => Ok(client),
         }
     }
 
-    fn connection_for(&self, dataset: Option<DatasetId>) -> Result<Connection> {
+    fn conn(&self, dataset: Option<DatasetId>) -> Result<Connection> {
         let mut conn = self.target.for_dataset(dataset)?;
         if matches!(self.target, Target::Pooled(_)) {
             conn.object_owner_epoch = self.epoch.clone();
@@ -118,22 +116,16 @@ impl ObjectClient {
     /// Probe the server's non-destructive cloning domain & max bytes via `CMD 25` (`/v1/objects/clone`).
     pub fn probe_cloning(&self) -> Result<Option<CloneCapabilities>> {
         let generation = self.target.generation();
-        let mut e = Encoder::request(wire::CLONE_OBJECT);
-        e.u8(0);
         let caps = self
-            .connection_for(None)?
-            .message(wire::OBJECT_CLONE_PATH, e, |d| match d.u8()? {
-                0 => Ok(None),
-                1 => {
-                    let domain_id: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
-                    let max_bytes = d.u64()?;
-                    Ok(Some(CloneCapabilities {
-                        domain_id,
-                        max_bytes,
-                    }))
-                }
-                _ => Err(Error::Corruption("invalid object clone info tag".into())),
-            })?;
+            .send(None, objects::probe_cloning()?, |d| {
+                objects::decode_opt(d, "invalid object clone info tag", |d| {
+                    Ok((model::binary::read_bytes(d.take(16)?)?, d.u64()?))
+                })
+            })?
+            .map(|(domain_id, max_bytes)| CloneCapabilities {
+                domain_id,
+                max_bytes,
+            });
         self.clone_caps.store(Some(Arc::new((generation, caps))));
         Ok(caps)
     }
@@ -150,87 +142,54 @@ impl ObjectClient {
 
     /// Probe the durable activation proof without dispatching a storage operation.
     pub fn activation_digest(&self) -> Result<Option<[u8; 32]>> {
-        let conn = self.connection_for(None)?;
-        let response = conn.post(wire::OBJECT_ACTIVATION_PATH, &[][..])?;
-        let limit = if response.is_success() {
+        let conn = self.conn(None)?;
+        let resp = conn.post(ObjectRoute::Activation.path(), &[][..])?;
+        let limit = if resp.is_success() {
             wire::MAX_OBJECT_ACTIVATION_REPLY
         } else {
             wire::MAX_ERROR_REPLY
         };
-        conn.decode_with_limit(response, limit, |reply| match reply.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(model::binary::read_bytes(reply.take(32)?)?)),
-            _ => Err(Error::Corruption(
-                "invalid object activation digest tag".into(),
-            )),
+        conn.decode_with_limit(resp, limit, |d| {
+            objects::decode_opt(d, "invalid object activation digest tag", |d| {
+                model::binary::read_bytes(d.take(32)?)
+            })
         })
+    }
+
+    fn send<T>(
+        &self,
+        ds: Option<DatasetId>,
+        (rt, req): objects::Cmd,
+        f: impl FnOnce(&mut Decoder<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.conn(ds)?.message(rt.path(), req, f)
     }
 
     fn upload(
         &self,
-        request: Encoder,
-        dataset: DatasetId,
+        (rt, req): objects::Cmd,
+        ds: DatasetId,
         key: &str,
         input: UploadInput<'_>,
-    ) -> Result<ObjectInfo> {
-        let header = request.finish()?;
-        if header.len() > wire::MAX_OBJECT_WRITE_HEADER {
-            return Err(Error::InvalidArgument("oversized object RPC header".into()));
-        }
-        let header_len = model::binary::checked_u32_len(header.len(), "object RPC header")?;
-        let mut prefix = Vec::with_capacity(4 + header.len());
-        prefix.extend_from_slice(&header_len.to_le_bytes());
-        prefix.extend_from_slice(&header);
-        let conn = self.connection_for(Some(dataset))?;
-        let (response, length, digest) = match input {
-            UploadInput::Stream(reader) => conn.upload("/v1/objects/write", prefix, reader),
-            UploadInput::Bytes(bytes) => conn.upload_bytes("/v1/objects/write", prefix, bytes),
+    ) -> Result<PutOutcome> {
+        let prefix = objects::write_prefix(req)?;
+        let conn = self.conn(Some(ds))?;
+        let (resp, len, digest) = match input {
+            UploadInput::Stream(r) => conn.upload(rt.path(), prefix, r),
+            UploadInput::Bytes(b) => conn.upload_bytes(rt.path(), prefix, b),
         }?;
-        let object = verify(
-            conn.decode(response, |d| d.publication_result())?,
-            dataset,
-            key,
-        )?;
-        if object.size != length || object.content_hash.is_some_and(|hash| hash.0 != digest) {
+        let info = objects::verify(conn.decode(resp, objects::decode_obj)?, ds, key)?;
+        if info.size != len || info.content_hash.is_some_and(|h| h.0 != digest) {
             return Err(Error::Corruption(
                 "remote object receipt does not match uploaded stream".into(),
             ));
         }
-        Ok(object)
+        Ok(PutOutcome::Forwarded { info })
     }
 
-    fn send_clone(&self, dataset: DatasetId, target: &str, e: Encoder) -> Result<ObjectInfo> {
-        let object =
-            self.connection_for(Some(dataset))?
-                .message(wire::OBJECT_CLONE_PATH, e, |d| d.publication_result())?;
-        verify(object, dataset, target)
+    fn send_obj(&self, ds: DatasetId, key: &str, cmd: objects::Cmd) -> Result<ObjectInfo> {
+        objects::verify(self.send(Some(ds), cmd, objects::decode_obj)?, ds, key)
     }
-}
-
-fn request(command: u8, dataset: DatasetId, key: &str) -> Result<Encoder> {
-    let mut e = Encoder::request(command);
-    e.dataset(dataset);
-    e.string(key)?;
-    Ok(e)
-}
-
-fn put_request(
-    dataset: DatasetId,
-    key: &str,
-    condition: ObjectCondition,
-    metadata: &[u8],
-) -> Result<Encoder> {
-    let mut request = request(wire::WRITE_OBJECT, dataset, key)?;
-    request.condition(condition);
-    request.metadata(metadata)?;
-    Ok(request)
-}
-
-fn verify(object: ObjectInfo, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-    if object.dataset_id != dataset || object.key != key {
-        return Err(Error::Corruption("remote object identity differs".into()));
-    }
-    Ok(object)
 }
 
 impl ObjectService for ObjectClient {
@@ -238,54 +197,43 @@ impl ObjectService for ObjectClient {
         self.cached_or_probe_cloning()
             .map(|_| self as &dyn ObjectCloning)
     }
-
     fn publication(&self) -> Option<&dyn ObjectPublication> {
         Some(self)
     }
 
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let object = self.connection_for(Some(dataset))?.message(
-            "/v1/objects",
-            request(wire::HEAD, dataset, key)?,
-            |d| d.publication_result(),
-        )?;
-        verify(object, dataset, key)
+    fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
+        self.send_obj(ds, key, objects::head(ds, key)?)
     }
-
     fn put_object(
         &self,
-        dataset: DatasetId,
+        ds: DatasetId,
         key: &str,
         input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<model::PutOutcome> {
+        cond: ObjectCondition,
+        meta: &[u8],
+    ) -> Result<PutOutcome> {
         self.upload(
-            put_request(dataset, key, condition, metadata)?,
-            dataset,
+            objects::write_object(ds, key, cond, meta)?,
+            ds,
             key,
             UploadInput::Stream(input),
         )
-        .map(|info| model::PutOutcome::Forwarded { info })
     }
-
     fn put_object_bytes(
         &self,
-        dataset: DatasetId,
+        ds: DatasetId,
         key: &str,
         input: &[u8],
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<model::PutOutcome> {
+        cond: ObjectCondition,
+        meta: &[u8],
+    ) -> Result<PutOutcome> {
         self.upload(
-            put_request(dataset, key, condition, metadata)?,
-            dataset,
+            objects::write_object(ds, key, cond, meta)?,
+            ds,
             key,
             UploadInput::Bytes(input),
         )
-        .map(|info| model::PutOutcome::Forwarded { info })
     }
-
     fn get_range(
         &self,
         object: &ObjectInfo,
@@ -293,7 +241,7 @@ impl ObjectService for ObjectClient {
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
-        let conn = self.connection_for(Some(object.dataset_id))?;
+        let conn = self.conn(Some(object.dataset_id))?;
         if length > conn.max_stream_bytes
             || offset
                 .checked_add(length)
@@ -301,195 +249,121 @@ impl ObjectService for ObjectClient {
         {
             return Err(Error::InvalidArgument("invalid RPC object range".into()));
         }
-        let mut e = request(wire::RANGE, object.dataset_id, &object.key)?;
-        e.fixed(&object.version.0);
-        e.u64(offset);
-        e.u64(length);
-        let response = conn.post("/v1/objects/read", e.finish()?)?;
-        if !response.is_success() {
-            return conn.decode(response, |_| {
+        let (rt, req) = objects::range(
+            object.dataset_id,
+            &object.key,
+            object.version.0,
+            offset,
+            length,
+        )?;
+        let resp = conn.post(rt.path(), req.finish()?)?;
+        if !resp.is_success() {
+            return conn.decode(resp, |_| {
                 Err(Error::Corruption(
                     "unexpected successful error response".into(),
                 ))
             });
         }
-        wire::stream::decode(&mut response.into_reader(), length, output)
+        wire::stream::decode(&mut resp.into_reader(), length, output)
     }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        let mut e = request(wire::DELETE, dataset, key)?;
-        e.condition(condition);
-        self.connection_for(Some(dataset))?
-            .message("/v1/objects", e, |_| Ok(()))
+    fn delete_object(&self, ds: DatasetId, key: &str, cond: ObjectCondition) -> Result<()> {
+        self.send(Some(ds), objects::delete(ds, key, cond)?, |_| Ok(()))
     }
-
     fn list_objects(
         &self,
-        dataset: DatasetId,
+        ds: DatasetId,
         prefix: &str,
         after: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage> {
-        if !(1..=contracts::MAX_OBJECT_BATCH).contains(&limit) {
-            return Err(Error::InvalidArgument("invalid object list limit".into()));
-        }
-        let mut e = request(wire::LIST, dataset, prefix)?;
-        e.optional_string(after)?;
-        e.u16(limit as u16);
-        self.connection_for(Some(dataset))?
-            .message("/v1/objects", e, |d| {
-                let n = usize::from(d.u16()?);
-                if n > limit.min(wire::MAX_WIRE_OBJECT_BATCH) {
-                    return Err(Error::Corruption(
-                        "remote object batch exceeds limit".into(),
-                    ));
-                }
-                let mut objects = Vec::with_capacity(n);
-                let mut boundary = after;
-                for _ in 0..n {
-                    let object = d.publication_result()?;
-                    if object.dataset_id != dataset
-                        || !object.key.starts_with(prefix)
-                        || boundary.is_some_and(|key| object.key.as_str() <= key)
-                    {
-                        return Err(Error::Corruption(
-                            "remote object page is outside its ordered range".into(),
-                        ));
-                    }
-                    objects.push(object);
-                    boundary = objects.last().map(|object| object.key.as_str());
-                }
-                let next_cursor = d.optional_string()?;
-                if next_cursor
-                    .as_deref()
-                    .is_some_and(|next| objects.last().is_none_or(|last| last.key != next))
-                {
-                    return Err(Error::Corruption(
-                        "remote object page cursor is invalid".into(),
-                    ));
-                }
-                Ok(ObjectPage {
-                    objects,
-                    next_cursor,
-                })
-            })
+        let max = objects::check_list_limit(limit)?;
+        self.send(
+            Some(ds),
+            objects::list(ds, prefix, after, limit as u16)?,
+            |d| objects::decode_page(d, ds, prefix, after, max),
+        )
     }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        let mut e = request(wire::RENAME, dataset, source)?;
-        e.string(destination)?;
-        self.connection_for(Some(dataset))?
-            .message("/v1/objects", e, |_| Ok(()))
+    fn rename_object(&self, ds: DatasetId, source: &str, destination: &str) -> Result<()> {
+        self.send(Some(ds), objects::rename(ds, source, destination)?, |_| {
+            Ok(())
+        })
     }
-}
-
-fn encode_sources(e: &mut Encoder, domain: [u8; 16], sources: &[ObjectInfo]) -> Result<()> {
-    e.fixed(&domain);
-    e.u16(model::binary::checked_u16_len(
-        sources.len(),
-        "compose source count",
-    )?);
-    for source in sources {
-        e.publication_result(source)?;
-    }
-    Ok(())
 }
 
 impl ObjectCloning for ObjectClient {
     fn domain_id(&self) -> [u8; 16] {
         self.cached_or_probe_cloning()
-            .map_or([0; 16], |caps| caps.domain_id)
+            .map_or([0; 16], |c| c.domain_id)
     }
-
     fn max_bytes(&self) -> u64 {
-        self.cached_or_probe_cloning()
-            .map_or(0, |caps| caps.max_bytes)
+        self.cached_or_probe_cloning().map_or(0, |c| c.max_bytes)
     }
 
     fn clone_object(
         &self,
         domain: [u8; 16],
-        source: &ObjectInfo,
+        src: &ObjectInfo,
         target: &str,
-        condition: ObjectCondition,
-        application_metadata: &[u8],
+        cond: ObjectCondition,
+        meta: &[u8],
     ) -> Result<ObjectInfo> {
-        let mut e = Encoder::request(wire::CLONE_OBJECT);
-        e.u8(1);
-        e.fixed(&domain);
-        e.publication_result(source)?;
-        e.string(target)?;
-        e.condition(condition);
-        e.metadata(application_metadata)?;
-        self.send_clone(source.dataset_id, target, e)
+        self.send_obj(
+            src.dataset_id,
+            target,
+            objects::clone_object(domain, src, target, cond, meta)?,
+        )
     }
-
     fn compose_objects(
         &self,
         domain: [u8; 16],
         sources: &[ObjectInfo],
         target: &str,
-        condition: ObjectCondition,
-        application_metadata: &[u8],
+        cond: ObjectCondition,
+        meta: &[u8],
     ) -> Result<ObjectInfo> {
         let first = sources.first().ok_or_else(|| {
             Error::InvalidArgument("native compose requires at least one source".into())
         })?;
-        let mut e = Encoder::request(wire::CLONE_OBJECT);
-        e.u8(2);
-        encode_sources(&mut e, domain, sources)?;
-        e.string(target)?;
-        e.condition(condition);
-        e.metadata(application_metadata)?;
-        self.send_clone(first.dataset_id, target, e)
+        self.send_obj(
+            first.dataset_id,
+            target,
+            objects::compose_objects((domain, sources), target, cond, meta)?,
+        )
     }
 }
 
 impl ObjectPublication for ObjectClient {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        let mut e = Encoder::request(wire::LOOKUP_PUBLICATION);
-        e.publication_request(request)?;
-        self.connection_for(Some(request.dataset_id))?
-            .message("/v1/objects", e, |d| match d.u8()? {
-                0 => Ok(None),
-                1 => verify(d.publication_result()?, request.dataset_id, &request.key).map(Some),
-                _ => Err(Error::Corruption(
-                    "invalid durable publication status".into(),
-                )),
-            })
+    fn lookup_publication(&self, req: &PublicationRequest) -> Result<Option<ObjectInfo>> {
+        self.send(
+            Some(req.dataset_id),
+            objects::lookup_publication(req)?,
+            |d| objects::decode_opt(d, "invalid durable publication status", objects::decode_obj),
+        )?
+        .map(|o| objects::verify(o, req.dataset_id, &req.key))
+        .transpose()
     }
-
     fn put_object_once(
         &self,
-        request: &PublicationRequest,
+        req: &PublicationRequest,
         input: &mut dyn Read,
-    ) -> Result<model::PutOutcome> {
-        let mut e = Encoder::request(wire::WRITE_OBJECT_ONCE);
-        e.publication_request(request)?;
+    ) -> Result<PutOutcome> {
         self.upload(
-            e,
-            request.dataset_id,
-            &request.key,
+            objects::write_object_once(req)?,
+            req.dataset_id,
+            &req.key,
             UploadInput::Stream(input),
         )
-        .map(|info| model::PutOutcome::Forwarded { info })
     }
-
     fn put_composed_once(
         &self,
-        request: &PublicationRequest,
+        req: &PublicationRequest,
         domain: [u8; 16],
         sources: &[ObjectInfo],
     ) -> Result<ObjectInfo> {
-        let mut e = Encoder::request(wire::CLONE_OBJECT);
-        e.u8(3);
-        e.publication_request(request)?;
-        encode_sources(&mut e, domain, sources)?;
-        self.send_clone(request.dataset_id, &request.key, e)
+        self.send_obj(
+            req.dataset_id,
+            &req.key,
+            objects::put_composed_once(req, (domain, sources))?,
+        )
     }
 }

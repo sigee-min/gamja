@@ -1,5 +1,5 @@
 use contracts::{
-    ObjectService,
+    ObjectCloning, ObjectPublication, ObjectService,
     block::{
         Access, Attachment, BlockOwner, MAX_BLOCK_IO_BYTES, SECTOR_BYTES, VolumeId, VolumeLayout,
         flush_after_write_error,
@@ -286,12 +286,13 @@ mod durability {
 
 #[test]
 fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()> {
-    fn send_status(
+    fn send_raw(
         addr: SocketAddr,
         route: &str,
         extra: &[(&str, &str)],
         decl: u64,
-    ) -> Result<u16> {
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>)> {
         let mut hdrs = vec![
             ("content-type", "application/x-gamja-rpc".into()),
             ("authorization", format!("Bearer {TOKEN}")),
@@ -310,9 +311,10 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         }
         let mut pl = (hb.len() as u32).to_be_bytes().to_vec();
         pl.extend_from_slice(&hb);
+        pl.extend_from_slice(body);
         let mut fh = [0u8; 16];
         fh[0..4].copy_from_slice(b"GJR1");
-        (fh[4], fh[5]) = (1, 0x23);
+        (fh[4], fh[5]) = (if body.is_empty() && decl > 0 { 1 } else { 0x11 }, 0x23);
         fh[6..10].copy_from_slice(&1u32.to_be_bytes());
         fh[10..14].copy_from_slice(&(pl.len() as u32).to_be_bytes());
         fh[14..16].copy_from_slice(&1024u16.to_be_bytes());
@@ -320,30 +322,29 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         s.set_read_timeout(Some(Duration::from_secs(2)))?;
         s.write_all(&fh)?;
         s.write_all(&pl)?;
-        let mut rh = [0u8; 16];
-        // Early rejection drops the pending ingress queue and advertises
-        // connection credit, which may precede the stream's error response.
+        let (mut rh, mut status, mut out) = ([0u8; 16], 0u16, Vec::new());
         loop {
             s.read_exact(&mut rh)?;
             assert_eq!(&rh[..4], &fh[..4], "response frame magic");
-            if rh[4] != 0x20 {
-                break;
+            if rh[4] == 0x20 {
+                assert_eq!(&rh[5..14], &[0; 9], "credit frame envelope");
+                continue;
             }
-            // Credit-only frames have P0, no opcode, stream id or payload.
-            assert_eq!(&rh[5..14], &[0; 9], "credit frame envelope");
+            assert_eq!(&rh[5..10], &fh[5..10], "response opcode and stream");
+            let mut rp = vec![0u8; u32::from_be_bytes(rh[10..14].try_into().unwrap()) as usize];
+            s.read_exact(&mut rp)?;
+            if status == 0 {
+                let hl = u16::from_be_bytes([rp[0], rp[1]]) as usize;
+                assert!((3..=rp.len() - 2).contains(&hl), "response head length");
+                status = u16::from_be_bytes([rp[2], rp[3]]);
+                out.extend_from_slice(&rp[2 + hl..]);
+            } else {
+                out.extend_from_slice(&rp);
+            }
+            if rh[4] & 0x10 != 0 {
+                return Ok((status, out));
+            }
         }
-        // Require the P1 error response for this request, with or without FIN.
-        assert_eq!(rh[4] & !0x10, 0x0d, "error response flags");
-        assert_eq!(&rh[5..10], &fh[5..10], "response opcode and stream");
-        let mut rp = vec![0u8; u32::from_be_bytes(rh[10..14].try_into().unwrap()) as usize];
-        s.read_exact(&mut rp)?;
-        assert!(rp.len() >= 5, "missing response head");
-        let head_len = u16::from_be_bytes([rp[0], rp[1]]) as usize;
-        assert!(
-            (3..=rp.len() - 2).contains(&head_len),
-            "response head length"
-        );
-        Ok(u16::from_be_bytes([rp[2], rp[3]]))
     }
 
     let work = tempfile::tempdir()?;
@@ -380,16 +381,18 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
             ),
             (&[(contracts::headers::OWNER_EPOCH, "6")][..], 409),
         ] {
-            assert_eq!(send_status(l.address(), route, hdrs, 65536)?, exp);
+            assert_eq!(send_raw(l.address(), route, hdrs, 65536, &[])?.0, exp);
         }
     }
     assert_eq!(
-        send_status(
+        send_raw(
             l.address(),
             "/v1/objects/activation",
             &[(contracts::headers::OWNER_EPOCH, "7")],
-            65536
-        )?,
+            65536,
+            &[],
+        )?
+        .0,
         400
     );
 
@@ -421,6 +424,95 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
                 Err(Error::Conflict(_))
             )
     );
+    let ep = [(contracts::headers::OWNER_EPOCH, "7")];
+    let ok = b"GJRPCRSP\x01\x00\x00".as_slice();
+    let send = |r, b: &[u8]| send_raw(l.address(), r, &ep, b.len() as u64, b);
+    let g = |c: u8, b: &[u8]| [b"GJRPCREQ\x01\x00".as_slice(), &[c], b].concat();
+    let (db, l5, l6) = (ds.0.to_le_bytes(), 5u32.to_le_bytes(), 6u32.to_le_bytes());
+    let hd = g(5, &[&db[..], &l5, b"exact"].concat());
+    let ex = model::encode_publication_result(&exact)?;
+    let exr = [ok, &(ex.len() as u32).to_le_bytes(), &ex].concat();
+    let c = cur.probe_cloning()?.unwrap();
+    let (dm, one, ms) = (
+        c.domain_id,
+        std::slice::from_ref(&exact),
+        ObjectCondition::Missing,
+    );
+    let cr = [ok, &[1], &dm, &c.max_bytes.to_le_bytes()].concat();
+    let pr = |k: &str, i| {
+        let id = model::ChunkId([i; 32]);
+        model::PublicationRequest {
+            dataset_id: ds,
+            key: k.into(),
+            request_id: id,
+            signature: id,
+            condition: ms,
+            application_metadata: vec![],
+        }
+    };
+    let cl = cur.clone_object(dm, &exact, "cloned", ms, &[])?;
+    let cp = cur.compose_objects(dm, one, "cp", ms, &[])?;
+    let once = cur
+        .put_object_once(&pr("once", 1), &mut &b"1234"[..])?
+        .into_info();
+    let co = cur.put_composed_once(&pr("co", 2), dm, one)?;
+    let mut rb = vec![];
+    cur.get_range(&exact, 0, 4, &mut rb)?;
+    assert!(cl.size + cp.size + co.size == 12 && rb == b"1234");
+    assert_eq!(cur.lookup_publication(&pr("once", 1))?, Some(once));
+    let n0 = cur.list_objects(ds, "", None, 128)?.objects.len();
+    let t0 = [hd.as_slice(), &[9]].concat();
+    let t1 = g(25, &[0, 9]);
+    let bad = (21_000u32).to_le_bytes();
+    let ls = |n: u16| g(9, &[&db[..], &[0; 5], &n.to_le_bytes()].concat());
+    let sr = |n: u16| g(25, &[&[2u8][..], &[0; 16], &n.to_le_bytes()].concat());
+    for (r, b, s, w) in [
+        ("/v1/objects", &hd[..], 200u16, Ok(exr.as_slice())),
+        (
+            "/v1/objects/clone",
+            &g(25, &[0])[..],
+            200,
+            Ok(cr.as_slice()),
+        ),
+        ("/v1/objects", &hd[..hd.len() - 1], 400, Err("truncated")),
+        ("/v1/objects", t0.as_slice(), 400, Err("trailing")),
+        ("/v1/objects/clone", &hd[..], 400, Err("clone")),
+        ("/v1/objects/read", &hd[..], 400, Err("range")),
+        ("/v1/objects/write", &bad[..], 400, Err("oversized")),
+        ("/v1/objects", &g(25, &[0])[..], 400, Err("unknown")),
+        ("/v1/objects", &g(21, &[])[..], 400, Err("unknown")),
+        ("/v1/objects", &ls(0)[..], 400, Err("list limit")),
+        ("/v1/objects", &ls(129)[..], 400, Err("list limit")),
+        ("/v1/objects/clone", t1.as_slice(), 400, Err("trailing")),
+        ("/v1/objects/clone", &sr(0)[..], 400, Err("source count")),
+        ("/v1/objects/clone", &sr(1)[..], 400, Err("truncated")),
+        ("/v1/objects/clone", &sr(10_000)[..], 400, Err("truncated")),
+        (
+            "/v1/objects/clone",
+            &sr(10_001)[..],
+            400,
+            Err("source count"),
+        ),
+    ] {
+        let (got, m) = send(r, b)?;
+        let ok_m = w.map_or_else(|e| String::from_utf8_lossy(&m).contains(e), |x| m == x);
+        assert!(got == s && ok_m, "{r}: {got}");
+    }
+    assert!(
+        cur.clone()
+            .with_scope("tenant:denied")?
+            .head_object(ds, "exact")
+            .is_err()
+    );
+    assert!(matches!(
+        stale.list_objects(ds, "", None, 1),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(cur.list_objects(ds, "", None, 128)?.objects.len(), n0);
+    let rn = g(10, &[&db[..], &l6, b"cloned", &l5, b"moved"].concat());
+    let dl = g(8, &[&db[..], &l5, b"moved", &[0]].concat());
+    assert_eq!(send("/v1/objects", &rn)?, (200, ok.to_vec()));
+    assert_eq!(send("/v1/objects", &dl)?, (200, ok.to_vec()));
     l.shutdown()?;
     drop((owner, pool));
 

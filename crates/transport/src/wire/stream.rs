@@ -62,32 +62,33 @@ pub(crate) fn terminal(result: Result<()>) -> Bytes {
     b.extend_from_slice(&payload);
     Bytes::from(b)
 }
+
 #[cfg(any(feature = "object", feature = "block"))]
 pub(crate) fn decode(reader: &mut dyn Read, expected: u64, output: &mut dyn Write) -> Result<()> {
-    let mut buffer = None;
-    decode_stream(reader, expected, |reader, length, received| {
-        let buffer =
-            buffer.get_or_insert_with(|| vec![0; expected.min(FRAME_BYTES as u64) as usize]);
-        read_stream_exact(
-            reader,
-            &mut buffer[..length],
-            "rpc_frame_payload",
-            expected,
-            received,
-        )?;
-        output.write_all(&buffer[..length])?;
-        Ok(())
-    })
+    decode_frames(reader, expected, true, |chunk| {
+        output.write_all(chunk).map_err(Into::into)
+    })?;
+    Ok(())
 }
 
 #[cfg(feature = "files")]
 pub(crate) fn decode_bounded(
     reader: &mut dyn Read,
     max_bytes: u64,
+    emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
+    decode_frames(reader, max_bytes, false, emit)
+}
+
+#[cfg(any(feature = "object", feature = "block"))]
+fn decode_frames(
+    reader: &mut dyn Read,
+    limit: u64,
+    exact: bool,
     mut emit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<u64> {
     let mut header = [0u8; 10];
-    read_stream_exact(reader, &mut header, "rpc_stream_prefix", max_bytes, 0)?;
+    read_stream_exact(reader, &mut header, "rpc_stream_prefix", limit, 0)?;
     if &header[..8] != STREAM_MAGIC || model::binary::read_u16_le(&header[8..])? != VERSION {
         return Err(Error::Corruption("unsupported RPC stream version".into()));
     }
@@ -95,13 +96,16 @@ pub(crate) fn decode_bounded(
     let mut buffer = None;
     loop {
         let mut frame = [0; 5];
-        read_stream_exact(reader, &mut frame, "rpc_frame_header", max_bytes, received)?;
+        read_stream_exact(reader, &mut frame, "rpc_frame_header", limit, received)?;
         let length = model::binary::read_u32_le(&frame[1..])? as usize;
         match frame[0] {
             0 if length == 0 => {
+                if exact && received != limit {
+                    return Err(Error::Corruption("RPC stream ended at wrong length".into()));
+                }
                 let mut extra = [0; 1];
                 let extra_bytes = reader.read(&mut extra).map_err(|error| {
-                    read_io_failure("rpc_stream_trailer", max_bytes, received, &error);
+                    read_io_failure("rpc_stream_trailer", limit, received, &error);
                     incomplete(error)
                 })?;
                 if extra_bytes != 0 {
@@ -113,21 +117,30 @@ pub(crate) fn decode_bounded(
                 let next = received
                     .checked_add(length as u64)
                     .ok_or_else(|| Error::Corruption("RPC stream length overflow".into()))?;
-                if next > max_bytes {
+                if next > limit {
                     return Err(Error::Corruption(
-                        "RPC stream exceeds allowed byte bound".into(),
+                        if exact {
+                            "RPC stream exceeds requested range"
+                        } else {
+                            "RPC stream exceeds allowed byte bound"
+                        }
+                        .into(),
                     ));
                 }
                 let scratch = buffer
-                    .get_or_insert_with(|| vec![0u8; max_bytes.min(FRAME_BYTES as u64) as usize]);
+                    .get_or_insert_with(|| vec![0; limit.min(FRAME_BYTES as u64) as usize]);
                 read_stream_exact(
                     reader,
                     &mut scratch[..length],
                     "rpc_frame_payload",
-                    max_bytes,
+                    limit,
                     received,
                 )?;
-                emit(&scratch[..length])?;
+                let res = emit(&scratch[..length]);
+                if exact && let Err(error) = &res {
+                    read_failure("rpc_frame_forward", limit, received, error);
+                }
+                res?;
                 received = next;
             }
             2 if length <= MAX_ERROR + 8 => {
@@ -136,77 +149,15 @@ pub(crate) fn decode_bounded(
                     reader,
                     &mut err_buf[..length],
                     "rpc_terminal_read",
-                    max_bytes,
+                    limit,
                     received,
                 )?;
                 let mut d = Decoder::raw(&err_buf[..length])?;
                 let error = d.remote_error()?;
                 d.finish()?;
-                return Err(error);
-            }
-            _ => return Err(Error::Corruption("invalid RPC stream frame".into())),
-        }
-    }
-}
-
-#[cfg(any(feature = "object", feature = "block"))]
-fn decode_stream(
-    reader: &mut dyn Read,
-    expected: u64,
-    mut emit: impl FnMut(&mut dyn Read, usize, u64) -> Result<()>,
-) -> Result<()> {
-    let mut header = [0u8; 10];
-    read_stream_exact(reader, &mut header, "rpc_stream_prefix", expected, 0)?;
-    if &header[..8] != STREAM_MAGIC || model::binary::read_u16_le(&header[8..])? != VERSION {
-        return Err(Error::Corruption("unsupported RPC stream version".into()));
-    }
-    let mut received = 0u64;
-    loop {
-        let mut frame = [0; 5];
-        read_stream_exact(reader, &mut frame, "rpc_frame_header", expected, received)?;
-        let length = model::binary::read_u32_le(&frame[1..])? as usize;
-        match frame[0] {
-            0 if length == 0 => {
-                if received != expected {
-                    return Err(Error::Corruption("RPC stream ended at wrong length".into()));
+                if exact {
+                    read_failure("rpc_owner_terminal", limit, received, &error);
                 }
-                let mut extra = [0; 1];
-                let extra_bytes = reader.read(&mut extra).map_err(|error| {
-                    read_io_failure("rpc_stream_trailer", expected, received, &error);
-                    incomplete(error)
-                })?;
-                if extra_bytes != 0 {
-                    return Err(Error::Corruption("trailing RPC stream bytes".into()));
-                }
-                return Ok(());
-            }
-            1 if length > 0 && length <= FRAME_BYTES => {
-                let next = received
-                    .checked_add(length as u64)
-                    .ok_or_else(|| Error::Corruption("RPC stream length overflow".into()))?;
-                if next > expected {
-                    return Err(Error::Corruption(
-                        "RPC stream exceeds requested range".into(),
-                    ));
-                }
-                emit(reader, length, received).inspect_err(|error| {
-                    read_failure("rpc_frame_forward", expected, received, error)
-                })?;
-                received = next;
-            }
-            2 if length <= MAX_ERROR + 8 => {
-                let mut buffer = [0; MAX_ERROR + 8];
-                read_stream_exact(
-                    reader,
-                    &mut buffer[..length],
-                    "rpc_terminal_read",
-                    expected,
-                    received,
-                )?;
-                let mut d = Decoder::raw(&buffer[..length])?;
-                let error = d.remote_error()?;
-                d.finish()?;
-                read_failure("rpc_owner_terminal", expected, received, &error);
                 return Err(error);
             }
             _ => return Err(Error::Corruption("invalid RPC stream frame".into())),
