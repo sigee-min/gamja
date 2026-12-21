@@ -43,112 +43,74 @@ use transport::{
 #[derive(Default)]
 pub(crate) struct ObjectCtl {
     seq: u64,
-    pub(crate) fault: Option<(Method, String, &'static str)>,
+    pub(crate) fault: &'static str,
     pub(crate) delay: bool,
     pub(crate) deletes: usize,
 }
-
 impl ObjectCtl {
-    fn bump(&mut self, obj: &mut Value) {
-        self.seq += 1;
-        let meta = obj["metadata"].as_object_mut().expect("meta");
-        meta.entry("uid")
-            .or_insert_with(|| json!(format!("obj-{}", self.seq)));
-        meta.insert("resourceVersion".into(), json!(self.seq.to_string()));
-    }
-}
-
-pub(crate) fn foreign_obj(name: &str, uid: &str, sec: bool) -> Value {
-    json!({"apiVersion":"v1","metadata":{"name":name,"uid":uid,"resourceVersion":"999","ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":"Other","name":"x","uid":"other","controller":true}]},"data":{"k":if sec {"a2VlcA=="} else {"keep"}}})
-}
-
-pub(crate) fn handle_namespaced_object(
-    store: &mut BTreeMap<(String, String), Value>,
-    ctl: &mut ObjectCtl,
-    method: &Method,
-    ns: &str,
-    tail: &str,
-    path: &str,
-    mut body: Value,
-) -> Response<KubeBody> {
-    let name = tail.strip_prefix('/');
-    let key = |n: &str| (ns.to_owned(), n.to_owned());
-    let err = |s, r| k8s_status(s, r, r);
-    if let Some(n) = name
-        && ctl
-            .fault
-            .as_ref()
-            .is_some_and(|(m, t, _)| m == method && t == n)
-    {
-        let k = key(n);
-        match ctl.fault.take().expect("fault").2 {
-            "rv" => {
-                store.get_mut(&k).expect("cur")["metadata"]["resourceVersion"] = json!("888");
+    pub(crate) fn handle(
+        &mut self,
+        store: &mut BTreeMap<(String, String), Value>,
+        m: &Method,
+        ns: &str,
+        tail: &str,
+        mut body: Value,
+    ) -> Response<KubeBody> {
+        let name = tail.strip_prefix('/');
+        let n = name
+            .or_else(|| body["metadata"]["name"].as_str())
+            .expect("name");
+        let k = (ns.to_owned(), n.to_owned());
+        let nf = || k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent");
+        if *m == Method::GET {
+            return store
+                .get(&k)
+                .map_or_else(nf, |v| json_response(StatusCode::OK, v));
+        }
+        let del = *m == Method::DELETE;
+        if name.is_some() {
+            match std::mem::take(&mut self.fault) {
+                "rv" => store.get_mut(&k).expect("c")["metadata"]["resourceVersion"] = json!("8"),
+                "replace" => drop(store.insert(k.clone(), foreign_obj(n, "rep-uid"))),
+                "404" => drop(store.remove(&k)),
+                _ => {}
             }
-            "replace" => {
-                store.insert(k, foreign_obj(n, "rep-uid", path.contains("/secrets")));
+            self.deletes += usize::from(del);
+            let Some(cur) = store.get(&k) else {
+                return nf();
+            };
+            let (pre, cm) = (&body["preconditions"], &cur["metadata"]);
+            let bad = if del {
+                assert!(!pre["uid"].is_null() && !pre["resourceVersion"].is_null());
+                pre["uid"] != cm["uid"] || pre["resourceVersion"] != cm["resourceVersion"]
+            } else {
+                body["metadata"]["resourceVersion"] != cm["resourceVersion"]
+            };
+            if bad {
+                return k8s_status(StatusCode::CONFLICT, "Conflict", "conflict");
             }
-            "404" => {
+            if del && !std::mem::take(&mut self.delay) {
                 store.remove(&k);
+                return json_response(StatusCode::OK, &json!({"kind":"Status","apiVersion":"v1"}));
             }
-            _ => {}
+            let uid = cm["uid"].clone();
+            if del {
+                body = cur.clone();
+                body["metadata"]["deletionTimestamp"] = json!("2026-12-21T00:00:00Z");
+            } else {
+                body["metadata"]["uid"] = uid;
+            }
         }
+        self.seq += 1;
+        let md = body["metadata"].as_object_mut().expect("m");
+        md.entry("uid").or_insert(json!(format!("o{}", self.seq)));
+        md.insert("resourceVersion".into(), json!(self.seq.to_string()));
+        store.insert(k, body.clone());
+        json_response(StatusCode::OK, &body)
     }
-    match (method, name) {
-        (&Method::GET, Some(n)) => store
-            .get(&key(n))
-            .map(|v| json_response(StatusCode::OK, v))
-            .unwrap_or_else(|| err(StatusCode::NOT_FOUND, "NotFound")),
-        (&Method::POST, None) => {
-            let k = key(body["metadata"]["name"].as_str().expect("name"));
-            if store.contains_key(&k) {
-                return err(StatusCode::CONFLICT, "AlreadyExists");
-            }
-            ctl.bump(&mut body);
-            store.insert(k, body.clone());
-            json_response(StatusCode::CREATED, &body)
-        }
-        (&Method::PUT, Some(n)) => {
-            let k = key(n);
-            let Some(cur) = store.get(&k) else {
-                return err(StatusCode::NOT_FOUND, "NotFound");
-            };
-            if body["metadata"]["resourceVersion"] != cur["metadata"]["resourceVersion"] {
-                return err(StatusCode::CONFLICT, "Conflict");
-            }
-            body["metadata"]["uid"] = cur["metadata"]["uid"].clone();
-            ctl.bump(&mut body);
-            store.insert(k, body.clone());
-            json_response(StatusCode::OK, &body)
-        }
-        (&Method::DELETE, Some(n)) => {
-            ctl.deletes += 1;
-            let k = key(n);
-            let Some(cur) = store.get(&k) else {
-                return err(StatusCode::NOT_FOUND, "NotFound");
-            };
-            let pre = &body["preconditions"];
-            assert!(!pre["uid"].is_null() && !pre["resourceVersion"].is_null());
-            if pre["uid"] != cur["metadata"]["uid"]
-                || pre["resourceVersion"] != cur["metadata"]["resourceVersion"]
-            {
-                return err(StatusCode::CONFLICT, "Conflict");
-            }
-            if std::mem::take(&mut ctl.delay) {
-                let mut t = cur.clone();
-                t["metadata"]["deletionTimestamp"] = json!("2026-12-21T00:00:00Z");
-                ctl.bump(&mut t);
-                store.insert(k, t.clone());
-                return json_response(StatusCode::OK, &t);
-            }
-            store.remove(&k);
-            json_response(
-                StatusCode::OK,
-                &json!({"kind":"Status","apiVersion":"v1","status":"Success"}),
-            )
-        }
-        _ => err(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed"),
-    }
+}
+pub(crate) fn foreign_obj(name: &str, uid: &str) -> Value {
+    json!({"apiVersion":"v1","metadata":{"name":name,"uid":uid,"resourceVersion":"9","ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":"Other","name":"x","uid":"o","controller":true}]},"data":{"k":"keep"}})
 }
 
 pub(crate) fn json_response<T: serde::Serialize>(

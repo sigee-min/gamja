@@ -13,9 +13,9 @@
 
 use crate::support::{
     ObjectCtl, TestAgent, ensure_auth_platform_tables, execute_sqs_gateway_op, foreign_obj,
-    handle_namespaced_object, json_response, k8s_status, mint_token_response,
-    open_readonly_authority, open_readonly_gateway, replace_cluster_oidc_issuer, sign_sa_jwt,
-    static_credentials_provider, upsert_namespace_and_policy, upsert_web_identity_role,
+    json_response, k8s_status, mint_token_response, open_readonly_authority, open_readonly_gateway,
+    replace_cluster_oidc_issuer, sign_sa_jwt, static_credentials_provider,
+    upsert_namespace_and_policy, upsert_web_identity_role,
 };
 use auth::{
     Authority, Config as AuthConfig,
@@ -179,26 +179,14 @@ impl MockCluster {
         // 3. ConfigMaps & Secrets
         if let Some(rest) = path.strip_prefix("/api/v1/namespaces/") {
             if let Some((ns, tail)) = rest.split_once("/configmaps") {
-                return handle_namespaced_object(
-                    &mut self.configmaps,
-                    &mut self.cm_ctl,
-                    method,
-                    ns,
-                    tail,
-                    path,
-                    body,
-                );
+                return self
+                    .cm_ctl
+                    .handle(&mut self.configmaps, method, ns, tail, body);
             }
             if let Some((ns, tail)) = rest.split_once("/secrets") {
-                return handle_namespaced_object(
-                    &mut self.secrets,
-                    &mut self.secret_ctl,
-                    method,
-                    ns,
-                    tail,
-                    path,
-                    body,
-                );
+                return self
+                    .secret_ctl
+                    .handle(&mut self.secrets, method, ns, tail, body);
             }
         }
 
@@ -1549,16 +1537,47 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
         .expect("initial preview deploy");
     assert!(h.queue_exists("work--pr-ttl").await?);
 
-    // Advance past 1h TTL -> resources & stack branch & outputs destroyed, status is Expired, CR remains!
+    // Advance past 1h TTL: delayed delete blocks Expired without duplicate DELETE; post-expiry resync retires reappearing output.
     clock.advance_secs(3660);
+    let cm_key = ("preview-ttl".into(), "pr-ttl-gamja".into());
+    let saved_cm = h.cluster.lock().configmaps[&cm_key].clone();
+    let before = {
+        let mut c = h.cluster.lock();
+        c.cm_ctl.delay = true;
+        c.cm_ctl.deletes
+    };
+    assert_eq!(
+        controller
+            .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
+            .await
+            .unwrap_err()
+            .reason,
+        "Applying"
+    );
+    assert_ne!(
+        h.cluster.lock().previews[&("preview-ttl".into(), "pr-ttl".into())]["status"]["expired"],
+        true
+    );
+    assert_eq!(
+        controller
+            .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
+            .await
+            .unwrap_err()
+            .reason,
+        "Applying"
+    );
+    assert_eq!(h.cluster.lock().cm_ctl.deletes, before + 1);
+    h.cluster.lock().configmaps.remove(&cm_key);
     controller
         .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
         .await
         .expect("expire preview");
+    h.cluster.lock().configmaps.insert(cm_key.clone(), saved_cm);
     controller
         .reconcile(&h.ctx, "preview-ttl", "pr-ttl")
         .await
         .expect("idempotent expired reconcile");
+    assert!(!h.cluster.lock().configmaps.contains_key(&cm_key));
 
     h.assert_preview_expired("preview-ttl", "pr-ttl").await?;
     let (main_digest_expired, _) = snapshot_main(&h).await?;
@@ -1968,215 +1987,190 @@ async fn controllers_verify_live_convergence_before_publishing_readiness() -> Re
 
 #[tokio::test]
 async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() -> Result<()> {
-    let (h, clock, ts) = PreviewHarness::start_with_main(&["shop", "preview-out"]).await?;
+    let (h, clock, ts) = PreviewHarness::start_with_main(&["shop", "pv-o"]).await?;
     let pv = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
     let st = StackController {
         cluster_uid: CLUSTER_UID.into(),
     };
-    let s_key = ("shop".to_owned(), "shop-out".to_owned());
-    let s_cm = ("shop".to_owned(), "shop-out-gamja".to_owned());
-    let p_key = ("preview-out".to_owned(), "pr-out".to_owned());
-    let p_obj = ("preview-out".to_owned(), "pr-out-gamja".to_owned());
-    let s_spec = json!({"apiVersion":"stack.gamja.io/v1alpha1","name":"shop-out","account":ACCOUNT,"roleArn":DEPLOY_ROLE,"queues":{"q":{"attributes":{"DelaySeconds":"1"}}}});
-    h.cluster.lock().stacks.insert(
-        s_key.clone(),
-        json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","metadata":{"uid":"s-uid","resourceVersion":"1","name":"shop-out","namespace":"shop","generation":1},"spec":s_spec}),
-    );
-    h.cluster.lock().secrets.insert(
-        ("preview-out".into(), "source".into()),
-        json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"source","namespace":"preview-out"},"data":{"token":STANDARD.encode(SENTINEL_SECRET)}}),
-    );
     h.insert_preview(
-        "preview-out",
-        "pr-out",
-        "p-uid",
+        "pv-o",
+        "pr-o",
+        "p1",
         json!({"stack":base_stack_spec_json(true),"appServiceAccount":"preview-app","ttl":"1h"}),
         Some(&ts),
     );
-    let rec = |p: bool| {
+    let (sk, so) = (
+        ("shop".into(), "s-o".into()),
+        ("shop".into(), "s-o-gamja".into()),
+    );
+    let (pk, po) = (
+        ("pv-o".into(), "pr-o".into()),
+        ("pv-o".into(), "pr-o-gamja".into()),
+    );
+    {
+        let mut c = h.cluster.lock();
+        c.stacks.insert(sk.clone(), json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","metadata":{"uid":"s1","resourceVersion":"1","name":"s-o","namespace":"shop","generation":1},"spec":{"apiVersion":"stack.gamja.io/v1alpha1","name":"s-o","account":ACCOUNT,"roleArn":DEPLOY_ROLE,"queues":{"q":{"attributes":{"DelaySeconds":"1"}}}}}));
+        c.secrets.insert(("pv-o".into(), "source".into()), json!({"apiVersion":"v1","kind":"Secret","metadata":{"name":"source","namespace":"pv-o"},"data":{"token":STANDARD.encode(SENTINEL_SECRET)}}));
+    }
+    let rec = |p| {
         let (pv, st, ctx) = (&pv, &st, &h.ctx);
         async move {
             if p {
-                pv.reconcile(ctx, "preview-out", "pr-out")
+                pv.reconcile(ctx, "pv-o", "pr-o")
                     .await
                     .map(|_| ())
                     .map_err(|e| e.reason)
             } else {
-                st.reconcile(ctx, "shop", "shop-out").await
+                st.reconcile(ctx, "shop", "s-o").await
             }
         }
     };
-    fn ctl_of(c: &mut MockCluster, p: bool) -> &mut ObjectCtl {
-        if p { &mut c.secret_ctl } else { &mut c.cm_ctl }
-    }
-    fn store_of(c: &mut MockCluster, p: bool) -> &mut BTreeMap<(String, String), Value> {
-        if p { &mut c.secrets } else { &mut c.configmaps }
-    }
-    fn cr_of<'a>(c: &'a mut MockCluster, p: bool, k: &(String, String)) -> &'a mut Value {
-        (if p { &mut c.previews } else { &mut c.stacks })
-            .get_mut(k)
-            .unwrap()
-    }
-    let key_of = |p: bool| if p { &p_key } else { &s_key };
-    let is_ready = |c: &mut MockCluster, p: bool| {
-        cr_of(c, p, key_of(p))["status"]["conditions"][0]["status"] == "True"
-    };
-    let p_gen = std::cell::Cell::new(1u64);
-    let set_pv = |export: bool| {
-        let g = p_gen.get() + 1;
-        p_gen.set(g);
-        let mut c = h.cluster.lock();
-        if export {
-            c.secrets.remove(&p_obj);
-        }
-        let cr = cr_of(&mut c, true, &p_key);
-        (cr["metadata"]["generation"], cr["spec"]["stack"]) =
-            (json!(g), base_stack_spec_json(export));
-    };
-
-    // Resync repair (missing + altered), PUT rv conflict, and partial-write restart.
-    rec(false).await.unwrap();
-    rec(true).await.unwrap();
-    h.cluster.lock().configmaps.remove(&s_cm);
-    rec(false).await.unwrap();
-    assert_eq!(
-        h.cluster.lock().configmaps[&s_cm]["metadata"]["ownerReferences"][0]["uid"],
-        "s-uid"
-    );
-    for (p, key, field, bad) in [
-        (false, &s_cm, "GAMJA_STACK", json!("bad")),
-        (true, &p_obj, "API_TOKEN", json!(STANDARD.encode("bad"))),
+    let mut g = 1u64;
+    for (p, o, f, bad) in [
+        (false, &so, "GAMJA_STACK", json!("x")),
+        (true, &po, "API_TOKEN", json!(STANDARD.encode("x"))),
     ] {
-        {
-            let mut c = h.cluster.lock();
-            store_of(&mut c, p).get_mut(key).unwrap()["data"][field] = bad;
-            ctl_of(&mut c, p).fault = Some((Method::PUT, key.1.clone(), "rv"));
-        }
-        assert_eq!(rec(p).await, Err("Applying"));
-        assert!(!is_ready(&mut h.cluster.lock(), p));
-        rec(p).await.unwrap();
-        assert!(is_ready(&mut h.cluster.lock(), p));
-    }
-
-    // Delete matrix: Stack destroy (ConfigMap) and Preview credential removal (Secret).
-    for (p, key) in [(false, &s_cm), (true, &p_obj)] {
-        for mode in ["rv", "replace", "404", "delay"] {
-            if p {
-                set_pv(true);
+        let mut reset = |c: &mut MockCluster, on: bool| {
+            let x = if p {
+                c.previews.get_mut(&pk)
             } else {
-                let mut c = h.cluster.lock();
-                let cr = cr_of(&mut c, false, &s_key);
-                cr["metadata"]
+                c.stacks.get_mut(&sk)
+            }
+            .unwrap();
+            if p {
+                g += 1;
+                x["metadata"]["generation"] = json!(g);
+                x["spec"]["stack"] = base_stack_spec_json(on);
+                if on {
+                    c.secrets.remove(o);
+                }
+            } else if on {
+                c.configmaps.remove(o);
+                x["metadata"]
                     .as_object_mut()
                     .unwrap()
                     .remove("deletionTimestamp");
-                (cr["metadata"]["uid"], cr["status"]) = (json!("s-uid"), json!({}));
-                c.configmaps.remove(key);
+                x["metadata"]["uid"] = json!("s1");
+                x["status"] = json!({});
+            } else {
+                x["metadata"]["deletionTimestamp"] = json!(ts);
             }
+        };
+        let rdy = |c: &MockCluster| {
+            (if p { &c.previews[&pk] } else { &c.stacks[&sk] })["status"]["conditions"][0]["status"]
+                == "True"
+        };
+        rec(p).await.unwrap();
+        if !p {
+            h.cluster.lock().configmaps.remove(o);
+            rec(p).await.unwrap();
+            assert_eq!(
+                h.cluster.lock().configmaps[o]["metadata"]["ownerReferences"][0]["uid"],
+                "s1"
+            );
+        }
+        {
+            let mut g = h.cluster.lock();
+            let c = &mut *g;
+            let (s, ct) = if p {
+                (&mut c.secrets, &mut c.secret_ctl)
+            } else {
+                (&mut c.configmaps, &mut c.cm_ctl)
+            };
+            (s.get_mut(o).unwrap()["data"][f], ct.fault) = (bad, "rv");
+        }
+        assert_eq!(rec(p).await, Err("Applying"));
+        assert!(!rdy(&h.cluster.lock()));
+        assert_eq!(rec(p).await, Ok(()));
+        assert!(rdy(&h.cluster.lock()));
+        for mode in ["rv", "replace", "404", "delay"] {
+            reset(&mut h.cluster.lock(), true);
             rec(p).await.unwrap();
             let before = {
                 let mut c = h.cluster.lock();
-                let ctl = ctl_of(&mut c, p);
-                ctl.delay = mode == "delay";
-                ctl.fault = Some((Method::DELETE, key.1.clone(), mode));
-                ctl.deletes
+                reset(&mut c, false);
+                let ct = if p { &mut c.secret_ctl } else { &mut c.cm_ctl };
+                (ct.delay, ct.fault) = (mode == "delay", mode);
+                ct.deletes
             };
-            if p {
-                set_pv(false);
+            let want = if mode == "404" {
+                Ok(())
             } else {
-                cr_of(&mut h.cluster.lock(), false, &s_key)["metadata"]["deletionTimestamp"] =
-                    json!(ts);
-            }
-            if mode == "404" {
-                assert_eq!(rec(p).await, Ok(()), "{p}:{mode}");
-            } else {
-                assert_eq!(rec(p).await, Err("Applying"), "{p}:{mode}");
-                if p {
-                    let mut c = h.cluster.lock();
-                    assert!(
-                        !is_ready(&mut c, true)
-                            && c.previews[&p_key]["status"]["outputs"]["secret"] == "pr-out-gamja"
-                    );
-                } else {
-                    assert_eq!(
-                        h.cluster.lock().stacks[&s_key]["metadata"]["finalizers"],
-                        json!(["stack.gamja.io/cleanup"])
-                    );
-                }
+                Err("Applying")
+            };
+            assert_eq!(rec(p).await, want, "{p}:{mode}");
+            if mode != "404" {
+                let mid = {
+                    let c = h.cluster.lock();
+                    if p {
+                        !rdy(&c) && c.previews[&pk]["status"]["outputs"]["secret"] == "pr-o-gamja"
+                    } else {
+                        c.stacks[&sk]["metadata"]["finalizers"] == json!(["stack.gamja.io/cleanup"])
+                    }
+                };
+                assert!(mid, "{p}:{mode}");
                 if mode == "delay" {
                     assert_eq!(rec(p).await, Err("Applying"));
-                    let mut c = h.cluster.lock();
-                    assert_eq!(ctl_of(&mut c, p).deletes, before + 1);
-                    store_of(&mut c, p).remove(key);
+                    let mut g = h.cluster.lock();
+                    let c = &mut *g;
+                    let (s, ct) = if p {
+                        (&mut c.secrets, &mut c.secret_ctl)
+                    } else {
+                        (&mut c.configmaps, &mut c.cm_ctl)
+                    };
+                    assert_eq!(ct.deletes, before + 1);
+                    s.remove(o);
                 }
                 rec(p).await.unwrap();
             }
-            let mut c = h.cluster.lock();
-            assert_eq!(
-                store_of(&mut c, p)
-                    .get(key)
-                    .and_then(|v| v["metadata"]["uid"].as_str()),
-                (mode == "replace").then_some("rep-uid")
-            );
-            if p {
-                assert!(
-                    c.previews[&p_key]["status"]["outputs"] == json!({"configMap":"pr-out-gamja"})
-                        && !c.previews[&p_key].to_string().contains(SENTINEL_SECRET)
-                );
+            let c = h.cluster.lock();
+            let uid = (if p { &c.secrets } else { &c.configmaps })
+                .get(o)
+                .and_then(|v| v["metadata"]["uid"].as_str());
+            assert_eq!(uid, (mode == "replace").then_some("rep-uid"));
+            let ok = if p {
+                c.previews[&pk]["status"]["outputs"] == json!({"configMap":"pr-o-gamja"})
+                    && !c.previews[&pk].to_string().contains(SENTINEL_SECRET)
             } else {
-                assert_eq!(c.stacks[&s_key]["metadata"]["finalizers"], json!([]));
-            }
+                c.stacks[&sk]["metadata"]["finalizers"] == json!([])
+            };
+            assert!(ok, "{p}:{mode}");
         }
-    }
-
-    // Expiry blocked by delayed delete, post-expiry resync, and CR recreation (both).
-    set_pv(true);
-    rec(true).await.unwrap();
-    let saved_cm = h.cluster.lock().configmaps[&p_obj].clone();
-    clock.advance_secs(3660);
-    let before = {
-        let mut c = h.cluster.lock();
-        c.secret_ctl.delay = true;
-        c.secret_ctl.deletes
-    };
-    assert_eq!(rec(true).await, Err("Applying"));
-    assert_ne!(h.cluster.lock().previews[&p_key]["status"]["expired"], true);
-    assert_eq!(rec(true).await, Err("Applying"));
-    assert_eq!(h.cluster.lock().secret_ctl.deletes, before + 1);
-    h.cluster.lock().secrets.remove(&p_obj);
-    rec(true).await.unwrap();
-    h.assert_preview_expired("preview-out", "pr-out").await?;
-    h.cluster.lock().configmaps.insert(p_obj.clone(), saved_cm);
-    rec(true).await.unwrap();
-    assert!(!h.cluster.lock().configmaps.contains_key(&p_obj));
-    for (p, key, uid) in [(false, &s_cm, "s-uid-2"), (true, &p_obj, "p-uid-2")] {
         {
             let mut c = h.cluster.lock();
-            c.configmaps
-                .insert(key.clone(), foreign_obj(&key.1, "old-uid", false));
-            let cr = cr_of(&mut c, p, key_of(p));
-            cr["metadata"]
-                .as_object_mut()
-                .unwrap()
-                .remove("deletionTimestamp");
-            (cr["metadata"]["uid"], cr["status"]) = (json!(uid), json!({}));
+            reset(&mut c, true);
+            c.configmaps.insert(o.clone(), foreign_obj(&o.1, "old"));
+            let x = if p {
+                c.previews.get_mut(&pk)
+            } else {
+                c.stacks.get_mut(&sk)
+            }
+            .unwrap();
+            x["metadata"]["uid"] = json!("u2");
             if p {
-                (cr["spec"]["ttl"], cr["spec"]["stack"]) =
-                    (json!("24h"), base_stack_spec_json(false));
-                cr["metadata"]["generation"] = json!(p_gen.get() + 1);
+                x["spec"]["ttl"] = json!("24h");
+                x["spec"]["stack"] = base_stack_spec_json(false);
+                x["status"] = json!({});
+                x["metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("deletionTimestamp");
             }
         }
         assert_eq!(rec(p).await, Err("ManagedElsewhere"));
-        assert_eq!(
-            h.cluster.lock().configmaps[key]["metadata"]["uid"],
-            "old-uid"
-        );
-        cr_of(&mut h.cluster.lock(), p, key_of(p))["metadata"]["deletionTimestamp"] = json!(ts);
-        rec(p).await.unwrap();
-        assert_eq!(
-            h.cluster.lock().configmaps[key]["metadata"]["uid"],
-            "old-uid"
-        );
+        assert_eq!(h.cluster.lock().configmaps[o]["metadata"]["uid"], "old");
+        {
+            let mut c = h.cluster.lock();
+            let x = if p {
+                c.previews.get_mut(&pk)
+            } else {
+                c.stacks.get_mut(&sk)
+            }
+            .unwrap();
+            x["metadata"]["deletionTimestamp"] = json!(ts);
+        }
+        assert_eq!(rec(p).await, Ok(()));
+        assert_eq!(h.cluster.lock().configmaps[o]["metadata"]["uid"], "old");
     }
     h.shutdown().await
 }

@@ -3,7 +3,7 @@ use super::super::{
     json_response, k8s_status, mock,
 };
 use super::*;
-use crate::support::{ObjectCtl, handle_namespaced_object};
+use crate::support::ObjectCtl;
 use gamja_operator::stack_controller::StackController;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -33,15 +33,9 @@ impl Cluster {
             return ok(&body);
         }
         if let Some((_, tail)) = path.split_once("/configmaps") {
-            return handle_namespaced_object(
-                &mut self.outputs,
-                &mut self.cm_ctl,
-                method,
-                "tenant-a",
-                tail,
-                path,
-                body,
-            );
+            return self
+                .cm_ctl
+                .handle(&mut self.outputs, method, "tenant-a", tail, body);
         }
         assert!(path.contains("/gamjastacks/shop"));
         if method == http::Method::PATCH {
@@ -246,9 +240,8 @@ pub(super) async fn exercise(
             generation
         );
         assert_eq!(
-            c.outputs
-                .get(&("tenant-a".into(), "shop-gamja".into()))
-                .expect("outputs")["metadata"]["ownerReferences"][0]["uid"],
+            c.outputs[&("tenant-a".into(), "shop-gamja".into())]["metadata"]["ownerReferences"][0]
+                ["uid"],
             "shop-uid"
         );
     }
