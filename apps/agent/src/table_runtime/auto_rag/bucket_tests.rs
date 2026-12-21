@@ -37,6 +37,9 @@ enum ReadFault {
 struct InMemBucketReader {
     objects: RwLock<ObjectMap>,
     read_faults: RwLock<BTreeMap<(String, String), ReadFault>>,
+    list_fault: std::sync::atomic::AtomicU8,
+    list_prefixes: RwLock<Vec<String>>,
+    max_limit: AtomicUsize,
     authority_dataset: Option<DatasetId>,
 }
 
@@ -45,6 +48,9 @@ impl InMemBucketReader {
         Self {
             objects: RwLock::new(BTreeMap::new()),
             read_faults: RwLock::new(BTreeMap::new()),
+            list_fault: Default::default(),
+            list_prefixes: RwLock::new(Vec::new()),
+            max_limit: AtomicUsize::new(0),
             authority_dataset: None,
         }
     }
@@ -176,6 +182,13 @@ impl AutoRagObjectReader for InMemBucketReader {
         start_after: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<AutoRagListedObject>, Option<String>)> {
+        self.list_prefixes.write().push(prefix.to_owned());
+        self.max_limit.fetch_max(limit, Ordering::Relaxed);
+        match self.list_fault.load(Ordering::Relaxed) {
+            1 => return Err(Error::backend_message("list fault")),
+            2 => return Ok((Vec::new(), Some(start_after.unwrap_or(prefix).into()))),
+            _ => {}
+        }
         let guard = self.objects.read();
         let start = match start_after {
             Some(after) if after >= prefix => {
@@ -622,7 +635,154 @@ mod scale {
     #[test]
     #[ignore = "heavy: full bucket backfill"]
     fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<()> {
-        backfill_restart(500, 8, NIGHTLY_OBJECTS)
+        backfill_restart(contracts::MAX_OBJECT_BATCH, 32, NIGHTLY_OBJECTS)
+    }
+
+    #[test]
+    fn ordered_policy_ranges_parity_faults_and_generation_race() -> Result<()> {
+        use contracts::{auto_rag::AutoRagPolicy, embedding::EmbeddingProviderSpec as Spec};
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("ranges.img");
+        let r = Arc::new(InMemBucketReader::new());
+        for (k, b) in [
+            ("a/1.txt", "a1"),
+            ("a/2.bin", "sk"),
+            ("a/3.bin", "sk"),
+            ("a/sub/4.txt", "a4"),
+            ("a/big.txt", "0123456789012345"),
+            ("docs/0.txt", "d0"),
+            ("docs/api/1.txt", "d1"),
+            ("docs/api/2.txt", "d2"),
+            ("logs/0.txt", "l0"),
+            ("z/1.txt", "z1"),
+            ("문서/1.txt", "u1"),
+        ] {
+            r.put("docs", k, &format!("e-{k}"), b.as_bytes().to_vec());
+        }
+        let open = |create| -> Result<_> {
+            let fx = if create {
+                SingleNodeFixture::create(&img, 1 << 30)?
+            } else {
+                SingleNodeFixture::open(&img)?
+            };
+            let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+                .offline();
+            rt.install_provider("local", Spec::deterministic("local-8d", 8, 99))?;
+            rt.attach_object_reader(r.clone());
+            rt.set_reconcile_interval_ms(0);
+            Ok((fx, rt))
+        };
+        let oracle = |p: &AutoRagPolicy| -> Vec<String> {
+            r.objects
+                .read()
+                .iter()
+                .filter(|((b, k), (_, v))| {
+                    b == "docs" && v.len() as u64 <= p.max_object_bytes && p.matches_object(b, k)
+                })
+                .map(|((_, k), _)| k.clone())
+                .collect()
+        };
+        let indexed = |w: &table::auto_rag::AutoRagWorker, g| -> Result<Vec<String>> {
+            Ok(w.list_indexed_docs_page("bucket.docs", g, None, 128)?
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect())
+        };
+        let (fx, rt) = open(true)?;
+        let mut req = put_req("docs", true);
+        (req.provider_id, req.include_suffixes, req.max_object_bytes) =
+            (Some("local-4d".into()), Some(vec![".txt".into()]), Some(8));
+        rt.put_bucket_auto_index(&req)?;
+        let w = rt.zero_egress_worker();
+        for (m, inc, want) in [
+            ("", &[][..], &[""][..]),
+            ("docs/", &["other/"], &[]),
+            (
+                "",
+                &["z/", "a/", "a/sub/", "a/", "문서/"],
+                &["a/", "z/", "문서/"],
+            ),
+            ("docs/", &["do", "docs/api/", "other/"], &["docs/"]),
+        ] {
+            let prev = rt.get_policy("bucket.docs")?.unwrap();
+            let mut pol = prev.clone();
+            (pol.prefix_filter, pol.include_prefixes) =
+                (m.into(), inc.iter().map(|s| (*s).into()).collect());
+            w.replace_policy(&pol, Some(&prev))?;
+            r.list_prefixes.write().clear();
+            let rep = rt.reconcile_bucket_auto_index("docs")?;
+            let mut seen = r.list_prefixes.read().clone();
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen, want);
+            assert_eq!(indexed(&w, 0)?, oracle(&pol));
+            if want == ["a/", "z/", "문서/"] {
+                for f in [1, 2] {
+                    r.list_fault.store(f, Ordering::Relaxed);
+                    assert!(rt.reconcile_bucket_auto_index("docs").is_err());
+                }
+                r.list_fault.store(0, Ordering::Relaxed);
+                assert_eq!(
+                    w.get_bucket_job("docs")?.unwrap().last_reconciled_ms,
+                    Some(rep.reconciled_at_ms)
+                );
+                r.put("docs", "a/1.txt", "e-stale", b"new".to_vec());
+                r.put("docs", "문서/1.txt", "e-big", b"0123456789".to_vec());
+                assert_eq!(
+                    (
+                        rt.reconcile_bucket_auto_index("docs")?.deleted_orphans,
+                        indexed(&w, 0)?
+                    ),
+                    (1, oracle(&pol))
+                );
+            }
+        }
+        let prev = rt.get_policy("bucket.docs")?.unwrap();
+        let mut pol = prev.clone();
+        (pol.prefix_filter, pol.include_prefixes) = ("".into(), vec!["a/".into(), "docs/".into()]);
+        w.replace_policy(&pol, Some(&prev))?;
+        let mut job = w.get_bucket_job("docs")?.unwrap();
+        (job.backfill_done, job.backfill_cursor_after_key) = (false, None);
+        w.put_bucket_job(&job)?;
+        assert!(rt.step_bucket_jobs(2)? > 0);
+        drop((w, rt, fx));
+        let (fx, rt) = open(false)?;
+        let w = rt.zero_egress_worker();
+        while rt.step_bucket_jobs(500)? > 0 {}
+        assert_eq!(indexed(&w, 0)?, oracle(&pol));
+        assert!(r.max_limit.load(Ordering::Relaxed) <= contracts::MAX_OBJECT_BATCH);
+        (req.include_prefixes, req.provider_id) =
+            (Some(pol.include_prefixes.clone()), Some("local-8d".into()));
+        rt.put_bucket_auto_index(&req)?;
+        r.list_prefixes.write().clear();
+        assert!(rt.step_bucket_jobs(2)? > 0);
+        r.put("docs", "a/1.txt", "e-race", b"v2".to_vec());
+        w.mark_generation_dirty("bucket.docs", 1, "a/1.txt")?;
+        for f in [1, 2] {
+            r.list_fault.store(f, Ordering::Relaxed);
+            assert!(rt.step_bucket_jobs(2).is_err());
+            assert_eq!(rt.get_bucket_auto_index("docs")?.generation, 0);
+        }
+        r.list_fault.store(0, Ordering::Relaxed);
+        while rt.step_bucket_jobs(2)? > 0 {}
+        let done = rt.get_bucket_auto_index("docs")?;
+        assert_eq!(
+            (done.generation, done.state, indexed(&w, 1)?),
+            (1, BucketAutoIndexPhase::Ready, oracle(&pol))
+        );
+        assert!(r.list_prefixes.read().iter().all(|p| !p.is_empty()));
+        assert_eq!(
+            w.get_index_record_for_generation("bucket.docs", 1, "docs", "a/1.txt")?
+                .and_then(|x| x.source_etag),
+            Some("e-race".into())
+        );
+        let tid = fx
+            .tr
+            .engine()
+            .get_table_schema_by_name(&TableName::parse(&done.target_table)?)?
+            .id;
+        assert_eq!(query_doc_chunks(fx.tr.engine(), tid, "docs", "a/1.txt")?, 1);
+        Ok(())
     }
 }
 

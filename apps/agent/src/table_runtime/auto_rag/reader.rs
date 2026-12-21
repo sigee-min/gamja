@@ -3,7 +3,8 @@ use crate::{
     runtime::microstore_routing::MicroStoreTableRouter,
 };
 use contracts::{
-    ObjectService,
+    MAX_OBJECT_BATCH, ObjectService,
+    auto_rag::AutoRagPolicy,
     containers::{BucketInstance, Directory},
     object_meta,
 };
@@ -180,5 +181,213 @@ impl AutoRagObjectReader for CatalogAutoRagObjectReader {
             });
         }
         Ok((out, page.next_cursor))
+    }
+}
+
+/// Ordered, coalesced, pairwise-disjoint UTF-8 byte-prefix ranges for `policy`.
+///
+/// An empty `Vec` means the intersection of `prefix_filter` and `include_prefixes` is empty
+/// (distinct from unrestricted `[""]`).
+pub(super) fn policy_ranges(policy: &AutoRagPolicy) -> Vec<&str> {
+    if !policy.enabled {
+        return Vec::new();
+    }
+    let mandatory = policy.prefix_filter.as_str();
+    let mut candidates: Vec<&str> = if policy.include_prefixes.is_empty() {
+        vec![mandatory]
+    } else {
+        policy
+            .include_prefixes
+            .iter()
+            .filter_map(|inc| {
+                let inc = inc.as_str();
+                if inc.starts_with(mandatory) {
+                    Some(inc)
+                } else if mandatory.starts_with(inc) {
+                    Some(mandatory)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    candidates.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut coalesced: Vec<&str> = Vec::with_capacity(candidates.len());
+    for pfx in candidates {
+        if coalesced.last().is_some_and(|prev| pfx.starts_with(prev)) {
+            continue;
+        }
+        coalesced.push(pfx);
+    }
+    coalesced
+}
+
+fn validate_listed_page(
+    prefix: &str,
+    after: Option<&str>,
+    limit: usize,
+    page: &[AutoRagListedObject],
+    next_cursor: Option<&str>,
+) -> Result<()> {
+    if page.len() > limit {
+        return Err(Error::corruption(
+            "auto-rag object listing exceeded requested page limit",
+        ));
+    }
+    if page.is_empty() && next_cursor.is_some() {
+        return Err(Error::corruption(
+            "auto-rag object listing returned an empty page with a continuation cursor",
+        ));
+    }
+    let mut prev = after;
+    for obj in page {
+        if !obj.key.starts_with(prefix) {
+            return Err(Error::corruption(
+                "auto-rag object listing returned a key outside the requested prefix",
+            ));
+        }
+        if let Some(prev_key) = prev
+            && obj.key.as_bytes() <= prev_key.as_bytes()
+        {
+            return Err(Error::corruption(
+                "auto-rag object listing was not strictly ordered or made no progress",
+            ));
+        }
+        prev = Some(obj.key.as_str());
+    }
+    if let Some(cursor) = next_cursor {
+        if !cursor.starts_with(prefix) {
+            return Err(Error::corruption(
+                "auto-rag object listing cursor escaped the requested prefix",
+            ));
+        }
+        if let Some(prev_key) = after
+            && cursor.as_bytes() <= prev_key.as_bytes()
+        {
+            return Err(Error::corruption(
+                "auto-rag object listing cursor made no progress",
+            ));
+        }
+        if let Some(last) = page.last()
+            && cursor.as_bytes() < last.key.as_bytes()
+        {
+            return Err(Error::corruption(
+                "auto-rag object listing cursor regressed before last object",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Look up `key` by exact prefix listing of limit 1, rejecting invalid or non-progress pages.
+pub(super) fn list_exact_object(
+    reader: &dyn AutoRagObjectReader,
+    bucket: &str,
+    key: &str,
+) -> Result<Option<AutoRagListedObject>> {
+    let (page, next) = reader.list_objects(bucket, key, None, 1)?;
+    validate_listed_page(key, None, 1, &page, next.as_deref())?;
+    Ok(page.into_iter().next().filter(|obj| obj.key == key))
+}
+
+/// One bounded, globally key-ordered page returned by [`PolicyObjectCursor::next_page`].
+pub(super) struct PolicyObjectPage {
+    pub(super) objects: Vec<AutoRagListedObject>,
+    pub(super) cursor_after_key: Option<String>,
+    pub(super) has_more: bool,
+}
+
+/// Single ordered, resumable listing cursor over a policy's coalesced prefix ranges.
+pub(super) struct PolicyObjectCursor<'a> {
+    policy: &'a AutoRagPolicy,
+    ranges: Vec<&'a str>,
+    next_range: usize,
+    range_after: Option<String>,
+    last_cursor: Option<String>,
+}
+
+impl<'a> PolicyObjectCursor<'a> {
+    pub(super) fn new(policy: &'a AutoRagPolicy, after: Option<&str>) -> Self {
+        let ranges = policy_ranges(policy);
+        let (next_range, range_after) = match after {
+            None => (0, None),
+            Some(cursor) => {
+                let mut idx = 0;
+                while idx < ranges.len()
+                    && cursor.as_bytes() > ranges[idx].as_bytes()
+                    && !cursor.starts_with(ranges[idx])
+                {
+                    idx += 1;
+                }
+                if idx < ranges.len() && cursor.starts_with(ranges[idx]) {
+                    (idx, Some(cursor.to_owned()))
+                } else {
+                    (idx, None)
+                }
+            }
+        };
+        Self {
+            policy,
+            ranges,
+            next_range,
+            range_after,
+            last_cursor: after.map(str::to_owned),
+        }
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.next_range >= self.ranges.len()
+    }
+
+    /// Fetch at most `page_limit.clamp(1, MAX_OBJECT_BATCH)` raw objects across ordered ranges,
+    /// filtering matches with [`AutoRagPolicy::matches_object`] while preserving cursor progress.
+    pub(super) fn next_page(
+        &mut self,
+        reader: &dyn AutoRagObjectReader,
+        page_limit: usize,
+    ) -> Result<PolicyObjectPage> {
+        let limit = page_limit.clamp(1, MAX_OBJECT_BATCH);
+        let bucket = &self.policy.source_bucket;
+        let mut objects = Vec::new();
+        let mut cursor_after_key = self.last_cursor.clone();
+        let mut remaining = limit;
+
+        while self.next_range < self.ranges.len() && remaining > 0 {
+            let prefix = self.ranges[self.next_range];
+            let after = self.range_after.as_deref();
+            let (raw, raw_next) = reader.list_objects(bucket, prefix, after, remaining)?;
+            validate_listed_page(prefix, after, remaining, &raw, raw_next.as_deref())?;
+
+            let raw_len = raw.len();
+            let last_raw = raw.last().map(|o| o.key.clone());
+            let range_next =
+                raw_next.or_else(|| (raw_len >= remaining).then_some(last_raw.clone()?));
+
+            for obj in raw {
+                if self.policy.matches_object(bucket, &obj.key) {
+                    objects.push(obj);
+                }
+            }
+            remaining = remaining.saturating_sub(raw_len);
+
+            if let Some(next_key) = range_next {
+                self.range_after = Some(next_key.clone());
+                self.last_cursor = Some(next_key.clone());
+                cursor_after_key = Some(next_key);
+                break;
+            }
+            if let Some(last) = last_raw {
+                self.last_cursor = Some(last.clone());
+                cursor_after_key = Some(last);
+            }
+            self.next_range += 1;
+            self.range_after = None;
+        }
+
+        Ok(PolicyObjectPage {
+            objects,
+            cursor_after_key,
+            has_more: !self.is_done(),
+        })
     }
 }

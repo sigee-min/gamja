@@ -3,10 +3,11 @@
 //! bounded concurrency (default 4 per bucket), drain-gated retirement, and periodic 6h reconcile.
 
 use super::{
-    reader::{AutoRagListedObject, AutoRagObjectReader},
+    reader::{AutoRagListedObject, AutoRagObjectReader, PolicyObjectCursor, list_exact_object},
     runtime::AutoRagRuntime,
 };
 use contracts::{
+    MAX_OBJECT_BATCH,
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord,
         DEFAULT_GENERATION_DRAIN_MS, DocChunkIndexRecord, GenerationRetirement,
@@ -105,13 +106,9 @@ impl AutoRagRuntime {
 
         // 2. Prioritize pending generation `n+1` reindex (writing to hidden table while `n` serves queries).
         if let Some(mut pending) = job.pending_generation.clone() {
-            let page_sz = page_limit.max(1);
-            let (objects, next_cursor) = reader.list_objects(
-                &job.bucket,
-                "",
-                pending.cursor_after_key.as_deref(),
-                page_sz,
-            )?;
+            let page_sz = page_limit.clamp(1, MAX_OBJECT_BATCH);
+            let mut cursor = PolicyObjectCursor::new(&policy, pending.cursor_after_key.as_deref());
+            let page = cursor.next_page(reader.as_ref(), page_sz)?;
             let worker = match self.worker_for_policy(&policy, expected_epoch) {
                 Ok(worker) => Arc::new(worker),
                 Err(Error::NotFound) if policy.provider_id.is_some() => {
@@ -127,7 +124,7 @@ impl AutoRagRuntime {
                 &policy,
                 &worker,
                 &reader,
-                &objects,
+                page.objects,
                 (pending.table_id, pending.generation),
             )?;
             if fail_count > 0 {
@@ -144,18 +141,12 @@ impl AutoRagRuntime {
             pending.failed = 0;
             pending.indexed = pending.indexed.saturating_add(ok_count);
             work = work.saturating_add(ok_count as usize);
-            let next = next_cursor.or_else(|| {
-                (objects.len() >= page_sz).then(|| objects.last().map(|o| o.key.clone()))?
-            });
-            pending.cursor_after_key = next
-                .clone()
-                .or_else(|| objects.last().map(|obj| obj.key.clone()))
-                .or(pending.cursor_after_key);
-            pending.pending = u64::from(next.is_some());
+            pending.cursor_after_key = page.cursor_after_key.or(pending.cursor_after_key);
+            pending.pending = u64::from(page.has_more);
             job.pending_generation = Some(pending.clone());
             job.updated_at_ms = now_ms();
             self.zero_egress_worker().put_bucket_job(&job)?;
-            if next.is_some() {
+            if page.has_more {
                 return Ok(work.max(1));
             }
 
@@ -190,41 +181,29 @@ impl AutoRagRuntime {
 
         // 3. Initial resumable backfill into active generation `0`.
         if !job.backfill_done {
-            let page_sz = page_limit.max(1);
-            let (objects, next_cursor) = reader.list_objects(
-                &job.bucket,
-                "",
-                job.backfill_cursor_after_key.as_deref(),
-                page_sz,
-            )?;
+            let page_sz = page_limit.clamp(1, MAX_OBJECT_BATCH);
+            let mut cursor =
+                PolicyObjectCursor::new(&policy, job.backfill_cursor_after_key.as_deref());
+            let page = cursor.next_page(reader.as_ref(), page_sz)?;
             let worker = Arc::new(self.worker_for_policy(&policy, expected_epoch)?);
+            let has_objects = !page.objects.is_empty();
             let (ok_count, fail_count) = self.index_backfill_page(
                 &policy,
                 &worker,
                 &reader,
-                &objects,
+                page.objects,
                 (job.active_table_id, job.active_generation),
             )?;
             job.backfill_indexed = job.backfill_indexed.saturating_add(ok_count);
             job.backfill_failed = job.backfill_failed.saturating_add(fail_count);
             work = work.saturating_add((ok_count + fail_count) as usize);
 
-            if let Some(next_key) = next_cursor.or_else(|| {
-                (objects.len() >= page_sz).then(|| objects.last().map(|o| o.key.clone()))?
-            }) {
-                job.backfill_cursor_after_key = Some(next_key);
-                job.backfill_pending = 1;
-            } else {
-                job.backfill_cursor_after_key = objects
-                    .last()
-                    .map(|o| o.key.clone())
-                    .or(job.backfill_cursor_after_key);
-                job.backfill_pending = 0;
-                job.backfill_done = true;
-            }
+            job.backfill_cursor_after_key = page.cursor_after_key.or(job.backfill_cursor_after_key);
+            job.backfill_pending = u64::from(page.has_more);
+            job.backfill_done = !page.has_more;
             job.updated_at_ms = now_ms();
             self.zero_egress_worker().put_bucket_job(&job)?;
-            return Ok(work.max(usize::from(!job.backfill_done || !objects.is_empty())));
+            return Ok(work.max(usize::from(!job.backfill_done || has_objects)));
         }
 
         // 4. Periodic 6h reconciliation once backfill is complete.
@@ -387,15 +366,10 @@ impl AutoRagRuntime {
         policy: &AutoRagPolicy,
         worker: &Arc<AutoRagWorker>,
         reader: &Arc<dyn AutoRagObjectReader>,
-        objects: &[AutoRagListedObject],
+        matched: Vec<AutoRagListedObject>,
         target: (TableId, u64),
     ) -> Result<(u64, u64)> {
         let (target_table_id, generation) = target;
-        let matched: Vec<AutoRagListedObject> = objects
-            .iter()
-            .filter(|o| policy.matches_object(&policy.source_bucket, &o.key))
-            .cloned()
-            .collect();
         if matched.is_empty() {
             return Ok((0, 0));
         }
@@ -591,8 +565,7 @@ fn catch_up_page(
     let bucket = &policy.source_bucket;
     for key in keys {
         // The exact key precedes every longer key sharing its prefix.
-        let (page, _) = reader.list_objects(bucket, &key, None, 1)?;
-        let object = page.into_iter().next().filter(|obj| obj.key == key);
+        let object = list_exact_object(reader, bucket, &key)?;
         let payload = match &object {
             _ if worker.has_source() => None,
             Some(obj) if obj.size <= policy.max_object_bytes => {
