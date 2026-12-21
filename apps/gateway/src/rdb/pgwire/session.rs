@@ -1,5 +1,7 @@
 //! Per-connection PostgreSQL v3 session loop (Simple Query, Extended Query, COPY IN/OUT).
 
+mod copy;
+
 use super::{
     auth_flow::authenticate_connection,
     codec::{BackendBuf, FormatCodes, FrontendMessage, PgFrame, PgFrameReader},
@@ -23,7 +25,6 @@ use tokio::{
     time::Instant,
 };
 
-const MAX_COPY_IN_BYTES: usize = 20 * 1024 * 1024;
 const SERVER_PARAMS: &[(&str, &str)] = &[
     ("server_version", "16.4 (Gamja RDB)"),
     ("server_encoding", "UTF8"),
@@ -309,7 +310,7 @@ impl PgSession {
     ) -> RdbResult<()> {
         self.check_failed_tx_gate(sql)?;
         if let Some(dir) = classify_copy(sql) {
-            return self.dispatch_copy(stream, sql, dir).await;
+            return self.handle_copy(stream, sql, dir).await;
         }
         let res = self.execute_and_update_session(sql, params, &[]).await?;
         if !res.columns.is_empty() {
@@ -361,69 +362,35 @@ impl PgSession {
         Ok(res)
     }
 
-    async fn dispatch_copy<S: AsyncRead + AsyncWrite + Unpin>(
+    async fn handle_copy<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         stream: &mut S,
         sql: &str,
         dir: CopyDirection,
     ) -> RdbResult<()> {
-        match dir {
-            CopyDirection::FromStdin => self.handle_copy_in(stream, sql).await,
-            CopyDirection::ToStdout => self.handle_copy_out(sql).await,
+        if dir == CopyDirection::ToStdout {
+            let resp = self.ctx.backend.copy_out(&self.session, sql).await?;
+            copy::write_copy_out(&mut self.out, &resp);
+            return Ok(());
         }
-    }
-
-    async fn handle_copy_in<S: AsyncRead + AsyncWrite + Unpin>(
-        &mut self,
-        stream: &mut S,
-        sql: &str,
-    ) -> RdbResult<()> {
         self.out.copy_in_response(0);
         self.out.flush_to(stream).await?;
-
         let mut payload = Vec::new();
-        loop {
-            let frame = match self.frame_reader.read_message(stream).await {
-                Ok(Some(frame)) => frame,
-                Ok(None) => {
-                    self.fatal_close = true;
-                    return Err(RdbError::internal("EOF during COPY IN"));
-                }
-                Err(err) => {
-                    return Err(self.fail_fatal_frame_error(stream, err).await);
-                }
+        let fatal = loop {
+            let msg = match self.frame_reader.read_message(stream).await {
+                Ok(Some(frame)) => frame.message,
+                Ok(None) => break Some("EOF during COPY IN"),
+                Err(err) => return Err(self.fail_fatal_frame_error(stream, err).await),
             };
-            match frame.message {
-                FrontendMessage::CopyData(chunk) => {
-                    if payload.len().saturating_add(chunk.len()) > MAX_COPY_IN_BYTES {
-                        return Err(RdbError::invalid_text_rep("COPY IN payload exceeds 20 MiB"));
-                    }
-                    payload.extend_from_slice(&chunk);
-                }
-                FrontendMessage::CopyDone => break,
-                FrontendMessage::CopyFail(reason) => {
-                    return Err(RdbError::invalid_text_rep(format!(
-                        "COPY failed by client: {reason}"
-                    )));
-                }
-                // PostgreSQL COPY IN ignores Flush and Sync; abort on any other message.
-                FrontendMessage::Flush | FrontendMessage::Sync => {}
-                FrontendMessage::Terminate => {
-                    self.fatal_close = true;
-                    return Err(RdbError::internal("terminated during COPY IN"));
-                }
-                FrontendMessage::Password(_)
-                | FrontendMessage::Query(_)
-                | FrontendMessage::Parse { .. }
-                | FrontendMessage::Bind { .. }
-                | FrontendMessage::Describe { .. }
-                | FrontendMessage::Execute { .. }
-                | FrontendMessage::Close { .. } => {
-                    return Err(RdbError::syntax(
-                        "unexpected frontend message during COPY IN",
-                    ));
-                }
+            match copy::push_copy_in(&mut payload, msg)? {
+                copy::CopyInStep::Continue => {}
+                copy::CopyInStep::Done => break None,
+                copy::CopyInStep::Terminate => break Some("terminated during COPY IN"),
             }
+        };
+        if let Some(reason) = fatal {
+            self.fatal_close = true;
+            return Err(RdbError::internal(reason));
         }
         let res = self
             .ctx
@@ -432,18 +399,6 @@ impl PgSession {
             .await?;
         self.session.tx_id = res.tx_id;
         self.out.command_complete(&res.command_tag.to_pg_tag());
-        Ok(())
-    }
-
-    async fn handle_copy_out(&mut self, sql: &str) -> RdbResult<()> {
-        let resp = self.ctx.backend.copy_out(&self.session, sql).await?;
-        self.out.copy_out_response(0);
-        if !resp.payload.is_empty() {
-            self.out.copy_data(&resp.payload);
-        }
-        self.out.copy_done();
-        self.out
-            .command_complete(&RdbCommandTag::Copy(resp.rows_exported).to_pg_tag());
         Ok(())
     }
 
@@ -493,46 +448,36 @@ impl PgSession {
     }
 
     async fn handle_describe(&mut self, kind: u8, name: &str) -> RdbResult<()> {
-        match kind {
+        let (sql, oids, result_formats) = match kind {
             b'S' => {
                 let stmt = self.extended.get_stmt(name)?;
-                let (sql, oids) = (stmt.sql.clone(), stmt.param_oids.clone());
-                self.check_failed_tx_gate(&sql)?;
-                let desc = self
-                    .ctx
-                    .backend
-                    .describe_statement(&self.session, &sql, &oids)
-                    .await?;
-                self.out.parameter_description(&desc.param_oids);
-                if desc.columns.is_empty() {
-                    self.out.no_data();
-                } else {
-                    self.out.row_description(&desc.columns, &[])?;
-                }
-                Ok(())
+                (stmt.sql.clone(), stmt.param_oids.clone(), Vec::new())
             }
             b'P' => {
                 let portal = self.extended.get_portal(name)?;
-                let (sql, oids, result_formats) = (
+                (
                     portal.sql.clone(),
                     portal.param_oids.clone(),
                     portal.result_formats.clone(),
-                );
-                self.check_failed_tx_gate(&sql)?;
-                let desc = self
-                    .ctx
-                    .backend
-                    .describe_statement(&self.session, &sql, &oids)
-                    .await?;
-                if desc.columns.is_empty() {
-                    self.out.no_data();
-                } else {
-                    self.out.row_description(&desc.columns, &result_formats)?;
-                }
-                Ok(())
+                )
             }
-            _ => Err(RdbError::syntax("invalid Describe target type")),
+            _ => return Err(RdbError::syntax("invalid Describe target type")),
+        };
+        self.check_failed_tx_gate(&sql)?;
+        let desc = self
+            .ctx
+            .backend
+            .describe_statement(&self.session, &sql, &oids)
+            .await?;
+        if kind == b'S' {
+            self.out.parameter_description(&desc.param_oids);
         }
+        if desc.columns.is_empty() {
+            self.out.no_data();
+        } else {
+            self.out.row_description(&desc.columns, &result_formats)?;
+        }
+        Ok(())
     }
 
     async fn handle_execute<S: AsyncRead + AsyncWrite + Unpin>(
@@ -547,7 +492,7 @@ impl PgSession {
             Some(r) => r,
             None => {
                 if let Some(dir) = classify_copy(&portal.sql) {
-                    return self.dispatch_copy(stream, &portal.sql, dir).await;
+                    return self.handle_copy(stream, &portal.sql, dir).await;
                 }
                 self.execute_and_update_session(&portal.sql, &portal.params, &portal.param_oids)
                     .await?
