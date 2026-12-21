@@ -134,6 +134,12 @@ pub(super) fn cmd_smembers(
             let Some(AttributeValue::B(member)) = item.remove(ATTR_MEMBER) else {
                 return RespValue::error("ERR corrupt set member");
             };
+            let Ok(expected_sk) = schema::set_sk(meta.version, &member) else {
+                return RespValue::error("ERR corrupt set key");
+            };
+            if !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == &expected_sk) {
+                return RespValue::error("ERR corrupt set key");
+            }
             if let Err(e) = budget.push(&mut out, RespValue::BulkString(Bytes::from(member))) {
                 return e;
             }

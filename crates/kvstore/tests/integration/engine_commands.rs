@@ -643,14 +643,55 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     };
     exec(&engine, &mut sess, &["SADD", "ms", "", "a"]);
     let (spk, smeta, srows) = load(b"ms", "E:");
-    let mems = exec(&engine, &mut sess, &["SMEMBERS", "ms"]);
-    assert!(matches!(mems, RespValue::Set(v) if v.len() == 2 && v.contains(&RespValue::bulk(""))));
-    for bad in [None, Some(AttributeValue::S("x".into()))] {
+    let swant = RespValue::Set(vec![RespValue::bulk(""), RespValue::bulk("a")]);
+    assert_eq!(exec(&engine, &mut sess, &["SMEMBERS", "ms"]), swant);
+    let (sem, sek) = ("ERR corrupt set member", "ERR corrupt set key");
+    let over = vec![b'x'; kvstore::engine::schema::MAX_FIELD_BYTES + 1];
+    let scheck = |s: &mut SessionState, err: &'static str, snap: &[_]| {
+        for ver in [RespVersion::Resp2, RespVersion::Resp3] {
+            s.resp_version = ver;
+            let (q0, b0) = (
+                table.query_calls.load(SeqCst),
+                table.batch_get_calls.load(SeqCst),
+            );
+            let got = exec(&engine, s, &["SMEMBERS", "ms"]);
+            assert_eq!(got, RespValue::error(err), "{ver:?}");
+            assert_eq!(table.query_calls.load(SeqCst) - q0, 1);
+            assert_eq!(table.batch_get_calls.load(SeqCst) - b0, 0);
+            assert_eq!(table.rows_for_pk(&spk), snap);
+        }
+    };
+    for (bad, err) in [
+        (None, sem),
+        (Some(AttributeValue::S("x".into())), sem),
+        (Some(AttributeValue::B(Vec::new())), sek),
+        (Some(AttributeValue::B(b"x".to_vec())), sek),
+        (Some(AttributeValue::B(over)), sek),
+    ] {
         patch(&srows[1].1, M, bad);
         assert_eq!(table.get_raw_row(&spk, META_SK).as_ref(), Some(&smeta));
-        let got = exec(&engine, &mut sess, &["SMEMBERS", "ms"]);
-        assert_eq!(got, RespValue::error("ERR corrupt set member"));
+        scheck(&mut sess, err, &table.rows_for_pk(&spk));
+        put(srows[1].1.clone());
     }
+    let snap = table.rows_for_pk(&spk);
+    let sk_bad = [
+        None,
+        Some(AttributeValue::N("1".into())),
+        Some(AttributeValue::S(srows[0].0.clone())),
+    ];
+    for sk in sk_bad {
+        *table.query_page.lock() = Some(Box::new(move |_, p| {
+            let _ = match &sk {
+                Some(v) => p.items[1].insert(ATTR_SK.into(), v.clone()),
+                None => p.items[1].remove(ATTR_SK),
+            };
+            Ok(())
+        }));
+        scheck(&mut sess, sek, &snap);
+    }
+    *table.query_page.lock() = None;
+    sess.resp_version = RespVersion::Resp2;
+    assert_eq!(exec(&engine, &mut sess, &["SMEMBERS", "ms"]), swant);
     let zadd = ["ZADD", "mz", "1", "", "2", "b", "3", "c", "4", "d"];
     exec(&engine, &mut sess, &zadd);
     let (zpk, zmeta, zrows) = load(b"mz", "ZS:");
