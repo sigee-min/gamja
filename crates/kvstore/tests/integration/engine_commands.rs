@@ -884,6 +884,106 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
             RespValue::integer(1)
         );
     }
+    // Incomplete collection scans under unchanged live metadata must fail closed.
+    put(srows[1].1.clone());
+    let (zpk, _, zrows) = load(b"mz", "ZS:");
+    let zcmd = "ZRANGE mz 0 -1 WITHSCORES";
+    let cols = [
+        (&spk, &srows[..], "SMEMBERS ms", 2, "set"),
+        (&hpk, &hrows[..], "HGETALL mh", 3, "hash"),
+        (&lpk, &lrows[..], "LRANGE ml 0 -1", 3, "list"),
+        (&zpk, &zrows[..], zcmd, 16, "sorted set"),
+    ];
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r2 = reads.clone();
+    *table.read_observer.lock() = Some(Box::new(move |_, _| {
+        r2.fetch_add(1, SeqCst);
+    }));
+    let io = || {
+        (
+            table.query_calls.load(SeqCst),
+            table.batch_get_calls.load(SeqCst),
+            table.put_calls.load(SeqCst) + table.transact_write_calls.load(SeqCst),
+            reads.swap(0, SeqCst),
+        )
+    };
+    let cnt = |s: &mut SessionState, pk: &str, cmd: &str, k: &str| {
+        let p: Vec<_> = cmd.split(' ').collect();
+        let want = RespValue::error(format!("ERR corrupt {k} count"));
+        for ver in [RespVersion::Resp2, RespVersion::Resp3] {
+            s.resp_version = ver;
+            let (i0, snap) = (io(), table.rows_for_pk(pk));
+            assert_eq!(exec(&engine, s, &p), want, "{cmd} {ver:?}");
+            let i1 = io();
+            assert_eq!((i1.0 - i0.0, i1.1 - i0.1, i1.2 - i0.2, i1.3), (1, 0, 0, 2));
+            assert_eq!(table.rows_for_pk(pk), snap, "{cmd}");
+        }
+    };
+    for &(_, _, cmd, n, _) in &cols {
+        let a: Vec<_> = cmd
+            .split(' ')
+            .map(|c| bytes::Bytes::copy_from_slice(c.as_bytes()))
+            .collect();
+        for ver in [RespVersion::Resp2, RespVersion::Resp3] {
+            sess.resp_version = ver;
+            let q0 = table.query_calls.load(SeqCst);
+            let len = match engine.execute_with_budget(&mut sess, &a, &mut 1024) {
+                RespValue::Set(v) | RespValue::Array(v) => v.len(),
+                RespValue::Map(v) => v.len(),
+                o => panic!("{cmd}: {o:?}"),
+            };
+            assert_eq!(len, n >> usize::from(n == 16 && ver == RespVersion::Resp3));
+            assert!(table.query_calls.load(SeqCst) - q0 > 1, "{cmd}");
+        }
+    }
+    cols.iter()
+        .for_each(|(pk, rows, _, _, _)| assert!(table.delete_raw_row(pk, &rows[1].0)));
+    for (cmd, want) in [
+        (&["LRANGE", "ml", "9", "10"][..], vec![]),
+        (&["ZRANGE", "mz", "9", "10"], vec![]),
+        (&["LRANGE", "ml", "0", "0"], vec![RespValue::bulk("")]),
+    ] {
+        assert_eq!(exec(&engine, &mut sess, cmd), RespValue::Array(want));
+    }
+    let zr01 = exec(&engine, &mut sess, &["ZRANGE", "mz", "0", "1"]);
+    assert!(matches!(zr01, RespValue::Array(v) if v.len() == 2));
+    for (sk, _) in &zrows[2..7] {
+        assert!(table.delete_raw_row(&zpk, sk));
+    }
+    cols.iter()
+        .for_each(|(pk, _, c, _, k)| cnt(&mut sess, pk, c, k));
+    for cmd in ["ZRANGE mz 0 2", "ZRANGE mz 5 7"] {
+        cnt(&mut sess, &zpk, cmd, "sorted set");
+        cnt(&mut sess, &zpk, &format!("{cmd} WITHSCORES"), "sorted set");
+    }
+    cnt(&mut sess, &zpk, "ZRANGE mz 0 -1", "sorted set");
+    assert_eq!(
+        engine.execute_with_budget(&mut sess, &[bs(b"SMEMBERS"), bs(b"ms")], &mut 4),
+        RespValue::error("ERR collection exceeds response frame limit")
+    );
+    for (pk, rows, cmd, _, k) in cols {
+        for (sk, _) in rows {
+            let _ = table.delete_raw_row(pk, sk);
+        }
+        cnt(&mut sess, pk, cmd, k);
+    }
+    *table.read_observer.lock() = None;
+    exec(&engine, &mut sess, &["PEXPIRE", "ms", "1"]);
+    let (tf, cf) = (table.clone(), clock.clone());
+    table.set_before_query_hook(Box::new(move || {
+        let e = KvEngine::new(TableId(7), tf.clone(), cf.clone(), None);
+        exec(
+            &e,
+            &mut SessionState::new(2, "ns", "cl", false),
+            &["SADD", "ms", "z"],
+        );
+    }));
+    let sm = &["SMEMBERS", "ms"][..];
+    assert_eq!(exec(&engine, &mut sess, sm), err);
+    let cf = clock.clone();
+    table.set_before_query_hook(Box::new(move || cf.advance_ms(1)));
+    assert_eq!(exec(&engine, &mut sess, sm), err);
+    assert_eq!(exec(&engine, &mut sess, sm), RespValue::Set(vec![]));
 }
 
 #[test]

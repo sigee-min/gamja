@@ -297,7 +297,7 @@ pub(super) fn cmd_zrange(
             }
         }
     }
-    engine.finish_collection(&pk, &meta, RespValue::Array(out))
+    engine.finish_collection_count(&pk, &meta, RespValue::Array(out), seen, need_total as u64)
 }
 
 /// `ZSCORE key member`

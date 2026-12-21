@@ -229,7 +229,8 @@ pub(super) fn cmd_hgetall(
             None => break,
         }
     }
-    engine.finish_collection(&pk, &meta, RespValue::Map(pairs))
+    let count = pairs.len();
+    engine.finish_collection_count(&pk, &meta, RespValue::Map(pairs), count, meta.len)
 }
 
 /// `HDEL key field [field ...]`
