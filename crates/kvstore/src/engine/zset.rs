@@ -126,11 +126,9 @@ fn zadd_atomic(
 
 /// `ZREM key member [member ...]`
 pub fn cmd_zrem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    super::prepare_operands(ks, args, "ZREM", "members", |m| {
-        schema::zset_member_sk(0, m).map(|_| ())
-    })
-    .and_then(|(pk, unique)| zrem_atomic(engine, ks, &args[0], &pk, &unique))
-    .map_or_else(std::convert::identity, |n| RespValue::integer(n as i64))
+    super::prepare_operands(ks, args, "ZREM", "members", schema::check_field_len)
+        .and_then(|(pk, unique)| zrem_atomic(engine, ks, &args[0], &pk, &unique))
+        .map_or_else(std::convert::identity, |n| RespValue::integer(n as i64))
 }
 
 fn zrem_atomic(

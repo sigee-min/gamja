@@ -20,11 +20,9 @@ fn build_set_item(pk: &str, sk: String, member: Vec<u8>) -> Item {
 
 /// `SADD key member [member ...]`
 pub fn cmd_sadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    super::prepare_operands(ks, args, "SADD", "members", |m| {
-        schema::set_sk(0, m).map(|_| ())
-    })
-    .and_then(|(pk, unique)| sadd_atomic(engine, ks, &args[0], &pk, &unique))
-    .map_or_else(std::convert::identity, |n| RespValue::integer(n as i64))
+    super::prepare_operands(ks, args, "SADD", "members", schema::check_field_len)
+        .and_then(|(pk, unique)| sadd_atomic(engine, ks, &args[0], &pk, &unique))
+        .map_or_else(std::convert::identity, |n| RespValue::integer(n as i64))
 }
 
 fn sadd_atomic(
