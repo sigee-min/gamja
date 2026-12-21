@@ -1,9 +1,6 @@
 //! Executable SQL markers shared by both gateway protocols.
 
-use contracts::rdb::{
-    RdbResult,
-    sql_token::{SqlCursor, SqlToken},
-};
+use contracts::rdb::sql_token::{SqlCursor, SqlToken};
 
 pub(crate) enum Marker<'a> {
     Named(&'a str),
@@ -11,22 +8,16 @@ pub(crate) enum Marker<'a> {
 }
 
 /// Stream byte offsets and borrowed parameters using [`SqlCursor`] lexical rules.
-pub(crate) fn markers(sql: &str) -> impl Iterator<Item = RdbResult<(usize, Marker<'_>)>> {
+/// Stops on EOF or lexer errors so preflight callers defer syntax diagnostics to the
+/// transaction gate or engine, matching `split_sql_statements`.
+pub(crate) fn markers(sql: &str) -> impl Iterator<Item = (usize, Marker<'_>)> {
     let mut cursor = SqlCursor::new(sql);
-    let mut done = false;
     std::iter::from_fn(move || {
-        if done {
-            return None;
-        }
         loop {
             match cursor.next_token() {
-                Ok(None) => return None,
-                Err(err) => {
-                    done = true;
-                    return Some(Err(err));
-                }
+                Ok(None) | Err(_) => return None,
                 Ok(Some(SqlToken::Param(raw))) => {
-                    return Some(Ok((cursor.pos() - 1 - raw.len(), Marker::Positional(raw))));
+                    return Some((cursor.pos() - 1 - raw.len(), Marker::Positional(raw)));
                 }
                 Ok(Some(SqlToken::Other(":"))) => {
                     let offset = cursor.pos() - 1;
@@ -43,7 +34,7 @@ pub(crate) fn markers(sql: &str) -> impl Iterator<Item = RdbResult<(usize, Marke
                                 .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
                                 .count();
                             cursor.advance(n);
-                            return Some(Ok((offset, Marker::Named(&rest[..n]))));
+                            return Some((offset, Marker::Named(&rest[..n])));
                         }
                         _ => {}
                     }
@@ -52,4 +43,5 @@ pub(crate) fn markers(sql: &str) -> impl Iterator<Item = RdbResult<(usize, Marke
             }
         }
     })
+    .fuse()
 }
