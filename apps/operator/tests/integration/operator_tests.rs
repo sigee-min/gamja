@@ -2029,6 +2029,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let (prim_tx, prim_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
         let (sec_tx, sec_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
         let (cm_tx, cm_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
+        let cm_sib = cm_tx.clone();
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<&'static str>();
         let (prim_rx, sec_rx, cm_rx) = (
             Arc::new(tokio::sync::Mutex::new(prim_rx)),
@@ -2068,6 +2069,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 rec_tx.clone(),
                 evt_tx.clone(),
             );
+            let cm_sib = cm_sib.clone();
             let (pp, cp) = (pp.clone(), cp.clone());
             async move {
                 let path = req.uri().path().to_owned();
@@ -2143,21 +2145,28 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                     g.1 = true;
                     let body = if path == sp {
                         let _ = etx.send("sec-list");
-                        sl.lock().clone()
-                    } else if let Some(v) = gs.lock().get(&path).cloned() {
-                        v
+                        let b = sl.lock().clone();
+                        if b["metadata"]["resourceVersion"] == "2"
+                            && b["items"].as_array().is_some_and(|a| a.len() >= 9_999)
+                        {
+                            let _ = cm_sib.send(watch_line(json!({"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sib-live","namespace":"tenant-a","resourceVersion":"9","ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"sib-cm","uid":"sc","controller":true}]}}})));
+                        }
+                        b
                     } else {
                         if path == cm {
                             let _ = etx.send("cm-list");
                         }
-                        json!({"apiVersion":"v1","kind":if path.ends_with("/secrets"){"SecretList"}else{"ConfigMapList"},"metadata":{"resourceVersion":"1"},"items":[]})
+                        gs.lock().get(&path).cloned().unwrap_or_else(|| {
+                            json!({"apiVersion":"v1","kind":if path.ends_with("/secrets"){"SecretList"}else{"ConfigMapList"},"metadata":{"resourceVersion":"1"},"items":[]})
+                        })
                     };
                     return Ok(json_response(StatusCode::OK, &body));
                 }
                 let gap = path.contains("/namespaces/gap-");
+                let nf = gap || (path.starts_with(&cp) && !path.contains("/shop"));
                 if req.method() == Method::GET && (path.starts_with(&cp) || gap) {
                     let _ = rtx.send(path);
-                    let (st, r) = if gap {
+                    let (st, r) = if nf {
                         (StatusCode::NOT_FOUND, "NotFound")
                     } else {
                         (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
@@ -2635,6 +2644,95 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             rec_rx.try_recv().is_err(),
             "{kind} leaked retry after missed delete"
         );
+        // 9. Resumable relist diffs & bounded dependent fanout at 1, 100, and 10,000 objects.
+        let rel_list = |ok: &str, n: usize, rv: &str, upd: bool| {
+            let o = |nm: &str, v: &str, ow: &str| json!({"apiVersion":"v1","kind":ok,"metadata":{"name":nm,"namespace":"tenant-a","resourceVersion":v,"ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":ow,"uid":"ou","controller":true}]}});
+            let mut it: Vec<_> = (0..n.saturating_sub(3)).map(|i| json!({"apiVersion":"v1","kind":ok,"metadata":{"name":format!("p-{i:05}"),"namespace":"tenant-a","resourceVersion":"1"}})).collect();
+            it.extend((ok == "Secret").then(|| json!({"apiVersion":"v1","kind":ok,"metadata":{"name":"hot","namespace":"tenant-a","resourceVersion":rv}})));
+            it.push(if upd {
+                o("own-r", rv, "own-b")
+            } else {
+                o("own-r", "1", "own-a")
+            });
+            it.extend((!upd).then(|| o("del-r", "1", "del-a")));
+            json!({"apiVersion":"v1","kind":format!("{ok}List"),"metadata":{"resourceVersion":rv},"items":it})
+        };
+        let wait_l = async |w| {
+            while lmt[3].load(Ordering::SeqCst) < w {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let ck = cm.to_owned();
+        for n in [1usize, 100, 10_000] {
+            let (mut ab, mut db, mut want) = (String::new(), String::new(), BTreeSet::new());
+            *sec_list.lock() = rel_list("Secret", n, "1", false);
+            gap_secs
+                .lock()
+                .insert(ck.clone(), rel_list("ConfigMap", 1, "1", false));
+            for i in 0..(n + 4) {
+                let (nm, s) = match ["own-a", "own-b", "del-a", "sib-cm"].get(i) {
+                    Some(k) => ((*k).into(), ""),
+                    None => (format!("r{i:05}"), "hot"),
+                };
+                pw(&mut ab, "ADDED", "tenant-a", &nm, &nm, s);
+                pw(&mut db, "DELETED", "tenant-a", &nm, &nm, s);
+                want.extend((nm != "sib-cm").then(|| format!("{cr_prefix}{nm}")));
+            }
+            let l0 = lmt[3].load(Ordering::SeqCst);
+            let _ = prim_tx.send(Response::new(KubeBody::from(ab.as_bytes().to_vec())));
+            for _ in 0..(n + 4) {
+                next(&mut rec_rx, 5000, "relist init").await;
+            }
+            wait_l(l0 + 2).await;
+            while counts(&active) != (1, 1) {
+                tokio::task::yield_now().await;
+            }
+            yield_n(32).await;
+            while rec_rx.try_recv().is_ok() {}
+            *sec_list.lock() = rel_list("Secret", n, "2", true);
+            gap_secs
+                .lock()
+                .insert(ck.clone(), rel_list("ConfigMap", 1, "2", true));
+            let (l1, do_cm) = (lmt[3].load(Ordering::SeqCst), !is_preview || n < 10_000);
+            sec_tx.send(expired()).expect("sec relist");
+            wait_l(l1 + 1).await;
+            if do_cm {
+                cm_tx.send(expired()).expect("cm relist");
+            }
+            let (mut got, sib, mut sib_pos) = (BTreeSet::new(), format!("{cr_prefix}sib-cm"), None);
+            want.extend((n == 10_000).then(|| sib.clone()));
+            while got.len() < want.len() {
+                let p = next(&mut rec_rx, 10_000, "relist drain").await;
+                if p == sib {
+                    sib_pos.get_or_insert(got.len());
+                }
+                got.insert(p);
+            }
+            assert_eq!(got, want, "{kind} n={n} relist coverage");
+            if n == 10_000 {
+                assert!(sib_pos.is_some_and(|p| p < n / 2), "{kind} sib={sib_pos:?}");
+                *sec_list.lock() = rel_list("Secret", n, "3", true);
+                let l3 = lmt[3].load(Ordering::SeqCst);
+                sec_tx.send(expired()).expect("restart relist");
+                wait_l(l3 + 1).await;
+                next(&mut rec_rx, 5000, "mid-drain").await;
+                pw(&mut db, "ADDED", "tenant-a", "reborn", "rb1", "");
+                let _ = prim_tx.send(Response::new(KubeBody::from(db.into_bytes())));
+                let reborn = format!("{cr_prefix}reborn");
+                while next(&mut rec_rx, 5000, "reborn").await != reborn {}
+                yield_n(64).await;
+                while let Ok(p) = rec_rx.try_recv() {
+                    assert_eq!(p, reborn, "{kind} stale");
+                }
+                send_cr("DELETED", "reborn", "rb1", "", None);
+            } else {
+                let _ = prim_tx.send(Response::new(KubeBody::from(db.into_bytes())));
+            }
+            while counts(&active) != (0, 0) {
+                tokio::task::yield_now().await;
+            }
+        }
+        gap_secs.lock().remove(cm);
         // Shutdown during staging + overflow discards tenant-c and shut-* without starting watchers.
         hold_next.store(1, Ordering::SeqCst);
         *once_list.lock() = Some(
