@@ -59,10 +59,21 @@ enum MemberMatch {
     Ambiguous,
 }
 
-struct BoundMemberGrant {
+struct BoundMemberGrant<'a> {
     arns: Vec<String>,
     actions: Vec<String>,
-    branch_id: String,
+    branch_id: &'a str,
+}
+
+enum ClassifiedStatement<'a> {
+    /// Statement does not reach any CoW member or unbranched main data resource; preserve verbatim.
+    Unrelated,
+    /// Statement targets one or more CoW members (plus any non-member resources to split out).
+    Bound {
+        action_was_array: bool,
+        member_grants: BTreeMap<ResourceAddr, BoundMemberGrant<'a>>,
+        non_member_resources: Vec<String>,
+    },
 }
 
 struct PolicyCtx<'a> {
@@ -112,33 +123,27 @@ impl PolicyCtx<'_> {
     }
 }
 
-fn process_statement(
-    ctx: &PolicyCtx<'_>,
-    stmt: Value,
-    rewritten: &mut Vec<Value>,
-    errors: &mut Vec<PlanError>,
-) {
-    let Some(obj) = stmt.as_object() else {
-        errors.push(ctx.unrepresentable("*", "*", "IAM policy statement must be a JSON object"));
-        return;
-    };
+/// Canonical statement classifier shared by forward binding and inverse verification so both
+/// directions agree on reachability, unrelated-statement preservation, and fail-closed rejections.
+fn classify_statement<'a>(
+    ctx: &PolicyCtx<'a>,
+    obj: &Map<String, Value>,
+) -> Result<ClassifiedStatement<'a>, Vec<PlanError>> {
     let effect = match obj.get("Effect").and_then(Value::as_str) {
         Some(e @ ("Allow" | "Deny")) => e,
         Some(other) => {
-            errors.push(ctx.unrepresentable(
+            return Err(vec![ctx.unrepresentable(
                 "*",
                 "*",
                 format!("unsupported IAM statement Effect '{other}'"),
-            ));
-            return;
+            )]);
         }
         None => {
-            errors.push(ctx.unrepresentable(
+            return Err(vec![ctx.unrepresentable(
                 "*",
                 "*",
                 "IAM statement requires Effect ('Allow' or 'Deny')",
-            ));
-            return;
+            )]);
         }
     };
     let ((is_not_action, action_was_array, actions), (is_not_resource, _, resources)) = match (
@@ -146,14 +151,12 @@ fn process_statement(
         parse_exclusive_string_list(obj, "Resource", "NotResource"),
     ) {
         (Ok(a), Ok(r)) => (a, r),
-        (Err(msg), _) | (_, Err(msg)) => {
-            errors.push(ctx.unrepresentable("*", "*", msg));
-            return;
-        }
+        (Err(msg), _) | (_, Err(msg)) => return Err(vec![ctx.unrepresentable("*", "*", msg)]),
     };
 
     // Compile the statement's normalized action set once and scan ACTION_CATALOG once.
     let action_reach = StatementActionReach::compile(is_not_action, &actions);
+    let mut errors = Vec::new();
 
     // NotResource matches every resource outside the excluded set, so any action matching a
     // CoW member or main data kind cannot be bound to one member.
@@ -166,26 +169,24 @@ fn process_statement(
             .find_map(|kind| action_reach.first_reaching(kind, None));
         if let Some(act) = reaching {
             ctx.push_ambiguous(
-                errors,
+                &mut errors,
                 effect,
                 is_not_action,
                 format!("NotResource({})", resources.join(", ")),
                 act,
                 DENY_MEMBER_REASON,
             );
-            return;
+            return Err(errors);
         }
-        rewritten.push(stmt);
-        return;
+        return Ok(ClassifiedStatement::Unrelated);
     }
 
-    let mut member_grants: BTreeMap<ResourceAddr, BoundMemberGrant> = BTreeMap::new();
+    let mut member_grants: BTreeMap<ResourceAddr, BoundMemberGrant<'a>> = BTreeMap::new();
     let mut non_member_resources: Vec<String> = Vec::new();
-    let initial_errors = errors.len();
 
     for res in &resources {
         let arn_parts = (res != "*").then(|| split_arn_parts(res)).flatten();
-        let mut exact_hits: Vec<(&BranchMemberEntry, String)> = Vec::new();
+        let mut exact_hits: Vec<(&'a BranchMemberEntry, String)> = Vec::new();
         let mut ambiguous_member_kinds: Vec<K> = Vec::new();
         let mut unbranched_hits: Vec<&MainDataResource> = Vec::new();
 
@@ -227,7 +228,7 @@ fn process_statement(
             res,
         ) {
             ctx.push_ambiguous(
-                errors,
+                &mut errors,
                 effect,
                 is_not_action,
                 res.clone(),
@@ -243,7 +244,7 @@ fn process_statement(
             res,
         ) {
             ctx.push_ambiguous(
-                errors,
+                &mut errors,
                 effect,
                 is_not_action,
                 res.clone(),
@@ -314,8 +315,8 @@ fn process_statement(
             continue;
         }
 
-        let branch_id = match &member.branch_id {
-            Some(id) => id.clone(),
+        let branch_id = match member.branch_id.as_deref() {
+            Some(id) => id,
             None if ctx.has_stack_ref => {
                 errors.push(ctx.unrepresentable(
                     canon_arn,
@@ -327,7 +328,7 @@ fn process_statement(
                 ));
                 continue;
             }
-            None => PENDING_BRANCH_ID_PLACEHOLDER.to_owned(),
+            None => PENDING_BRANCH_ID_PLACEHOLDER,
         };
 
         let entry = member_grants
@@ -342,13 +343,45 @@ fn process_statement(
         }
     }
 
-    if errors.len() > initial_errors {
-        return;
+    if !errors.is_empty() {
+        return Err(errors);
     }
     if member_grants.is_empty() {
+        return Ok(ClassifiedStatement::Unrelated);
+    }
+    Ok(ClassifiedStatement::Bound {
+        action_was_array,
+        member_grants,
+        non_member_resources,
+    })
+}
+
+fn process_statement(
+    ctx: &PolicyCtx<'_>,
+    stmt: Value,
+    rewritten: &mut Vec<Value>,
+    errors: &mut Vec<PlanError>,
+) {
+    let Some(obj) = stmt.as_object() else {
+        errors.push(ctx.unrepresentable("*", "*", "IAM policy statement must be a JSON object"));
+        return;
+    };
+    let classified = match classify_statement(ctx, obj) {
+        Ok(classified) => classified,
+        Err(errs) => {
+            errors.extend(errs);
+            return;
+        }
+    };
+    let ClassifiedStatement::Bound {
+        action_was_array,
+        member_grants,
+        non_member_resources,
+    } = classified
+    else {
         rewritten.push(stmt);
         return;
-    }
+    };
 
     let total_pieces = member_grants.len() + usize::from(!non_member_resources.is_empty());
     let base_sid = obj.get("Sid").and_then(Value::as_str);
@@ -366,7 +399,7 @@ fn process_statement(
             "Action".to_owned(),
             format_string_list(&grant.actions, action_was_array),
         );
-        if let Err(reason) = inject_branch_id_condition(&mut out, &grant.branch_id) {
+        if let Err(reason) = inject_branch_id_condition(&mut out, grant.branch_id) {
             errors.push(ctx.unrepresentable(
                 grant.arns[0].clone(),
                 grant.actions[0].clone(),
@@ -451,6 +484,80 @@ pub(crate) fn bind_branch_iam_policy(
         ))
     })?;
     Ok(())
+}
+
+/// Reconstructs the canonical pre-create IAM policy (with `<pending-branch-id>`) from a
+/// post-create bound policy, proving via [`bind_branch_iam_policy`] that every substituted
+/// `gamja:BranchId` matches the exact authoritative `branch_id` for its matched CoW member.
+/// Returns `None` on missing, ambiguous, swapped, or foreign IDs or any round-trip mismatch.
+pub(crate) fn unbind_created_branch_iam_policy(
+    policy_addr: &ResourceAddr,
+    post_create: &Value,
+    region: &str,
+    account: &str,
+    members: &[BranchMemberEntry],
+) -> Option<Value> {
+    if members.is_empty() {
+        return Some(post_create.clone());
+    }
+    if members.iter().any(|m| m.branch_id.is_none()) {
+        return None;
+    }
+    let ctx = PolicyCtx {
+        policy_addr,
+        region,
+        account,
+        members,
+        unbranched_main_data: &[],
+        has_stack_ref: true,
+    };
+    let mut prior = post_create.clone();
+    for stmt in prior
+        .as_object_mut()?
+        .get_mut("Statement")?
+        .as_array_mut()?
+    {
+        let obj = stmt.as_object_mut()?;
+        let branch_id = match classify_statement(&ctx, obj).ok()? {
+            ClassifiedStatement::Unrelated => continue,
+            ClassifiedStatement::Bound {
+                mut member_grants,
+                non_member_resources,
+                ..
+            } if member_grants.len() == 1 && non_member_resources.is_empty() => {
+                member_grants.pop_first()?.1.branch_id
+            }
+            ClassifiedStatement::Bound { .. } => return None,
+        };
+        let cond = obj.get_mut("Condition")?.as_object_mut()?;
+        let eq = cond.get_mut("StringEquals")?.as_object_mut()?;
+        if eq.remove(CONDITION_KEY_BRANCH_ID)?.as_str()? != branch_id {
+            return None;
+        }
+        if eq.is_empty() {
+            cond.remove("StringEquals");
+        }
+        if cond.is_empty() {
+            obj.remove("Condition");
+        }
+    }
+    let bind = |doc: &mut Value, ms: &[BranchMemberEntry], bound: bool| {
+        bind_branch_iam_policy(policy_addr, doc, region, account, ms, &[], bound).ok()
+    };
+    let mut rebound = prior.clone();
+    bind(&mut rebound, members, true)?;
+    if rebound != *post_create {
+        return None;
+    }
+    let pending: Vec<_> = members
+        .iter()
+        .map(|m| BranchMemberEntry {
+            branch_id: None,
+            ..m.clone()
+        })
+        .collect();
+    bind(&mut prior, &pending, false)?;
+    Some(prior)
 }
 
 fn clone_with_split_sid(
