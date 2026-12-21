@@ -2292,3 +2292,90 @@ async fn sqs_list_limits_json_and_query_through_gateway() {
     }
     eng.shutdown().await;
 }
+
+#[tokio::test]
+async fn paired_json_and_query_all_23_actions_and_errors() {
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let backend = Arc::new(RealSqsBackend::new());
+    let (auth, ak, sk) = make_sqs_test_authority().await;
+    let iso = PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(32)).unwrap();
+    let app = make_sqs_app(backend.clone() as Arc<dyn SqsPort>, auth, iso);
+    const OPS: &str = "\
+CreateQueue|/|{\"QueueName\":\"{n}\",\"Attributes\":{\"DelaySeconds\":\"0\"},\"tags\":{\"c\":\"1\"}}|&QueueName={n}&Attribute.1.Name=DelaySeconds&Attribute.1.Value=0&Tag.1.Key=c&Tag.1.Value=1|200|QueueUrl
+GetQueueUrl|/|{\"QueueName\":\"{n}\"}|&QueueName={n}|200|{u}
+SetQueueAttributes|/root/{n}|{\"QueueUrl\":\"{u}\",\"Attributes\":{\"VisibilityTimeout\":\"45\"}}|&Attribute.1.Name=VisibilityTimeout&Attribute.1.Value=45|200|
+GetQueueAttributes|/root/{n}|{\"QueueUrl\":\"{u}\",\"AttributeNames\":[\"All\"]}|&AttributeName.1=All|200|45
+ListQueues|/|{\"QueueNamePrefix\":\"{n}\"}|&QueueNamePrefix={n}|200|{n}
+TagQueue|/root/{n}|{\"QueueUrl\":\"{u}\",\"Tags\":{\"tk\":\"tv\"}}|&Tag.1.Key=tk&Tag.1.Value=tv|200|
+ListQueueTags|/root/{n}|{\"QueueUrl\":\"{u}\"}||200|tv
+UntagQueue|/root/{n}|{\"QueueUrl\":\"{u}\",\"TagKeys\":[\"tk\"]}|&TagKey.1=tk|200|
+AddPermission|/root/{n}|{\"QueueUrl\":\"{u}\",\"Label\":\"l\",\"AWSAccountIds\":[\"111122223333\"],\"Actions\":[\"SendMessage\"]}|&Label=l&AWSAccountId.1=111122223333&ActionName.1=SendMessage|200|
+RemovePermission|/root/{n}|{\"QueueUrl\":\"{u}\",\"Label\":\"l\"}|&Label=l|200|
+SendMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MessageBody\":\"m\",\"MessageAttributes\":{\"b\":{\"DataType\":\"Binary\",\"BinaryValue\":\"YWJj\"}}}|&MessageBody=m&MessageAttribute.1.Name=b&MessageAttribute.1.Value.DataType=Binary&MessageAttribute.1.Value.BinaryValue=YWJj|200|
+SendMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MessageBody\":\"x\",\"MessageAttributes\":{\"b\":{\"DataType\":\"Binary\",\"BinaryValue\":\"%%%\"}}}|&MessageBody=x&MessageAttribute.1.Name=b&MessageAttribute.1.Value.DataType=Binary&MessageAttribute.1.Value.BinaryValue=%25%25%25|400|InvalidParameterValue
+ReceiveMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MaxNumberOfMessages\":1,\"MessageAttributeNames\":[\"All\"],\"MessageSystemAttributeNames\":[\"All\"]}|&MaxNumberOfMessages=1&MessageAttributeName.1=All&MessageSystemAttributeName.1=All|200|YWJj
+ChangeMessageVisibility|/root/{n}|{\"QueueUrl\":\"{u}\",\"ReceiptHandle\":\"{h}\"}|&ReceiptHandle={hq}|400|MissingParameter
+ChangeMessageVisibility|/root/{n}|{\"QueueUrl\":\"{u}\",\"ReceiptHandle\":\"{h}\",\"VisibilityTimeout\":5}|&ReceiptHandle={hq}&VisibilityTimeout=5|200|
+DeleteMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"ReceiptHandle\":\"{h}\"}|&ReceiptHandle={hq}|200|
+SendMessageBatch|/root/{n}|{\"QueueUrl\":\"{u}\",\"Entries\":[{\"Id\":\"x\",\"MessageBody\":\"1\"},{\"Id\":\"x\",\"MessageBody\":\"2\"}]}|&SendMessageBatchRequestEntry.1.Id=x&SendMessageBatchRequestEntry.1.MessageBody=1&SendMessageBatchRequestEntry.2.Id=x&SendMessageBatchRequestEntry.2.MessageBody=2|400|BatchEntryIdsNotDistinct
+SendMessageBatch|/root/{n}|{\"QueueUrl\":\"{u}\",\"Entries\":[{\"Id\":\"a\",\"MessageBody\":\"1\"},{\"Id\":\"b\",\"MessageBody\":\"2\"}]}|&SendMessageBatchRequestEntry.1.Id=a&SendMessageBatchRequestEntry.1.MessageBody=1&SendMessageBatchRequestEntry.2.Id=b&SendMessageBatchRequestEntry.2.MessageBody=2|200|
+ReceiveMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MaxNumberOfMessages\":2}|&MaxNumberOfMessages=2|200|MessageId
+ChangeMessageVisibilityBatch|/root/{n}|{\"QueueUrl\":\"{u}\",\"Entries\":[{\"Id\":\"ok\",\"ReceiptHandle\":\"{h}\",\"VisibilityTimeout\":10},{\"Id\":\"bad\",\"ReceiptHandle\":\"x\",\"VisibilityTimeout\":10}]}|&ChangeMessageVisibilityBatchRequestEntry.1.Id=ok&ChangeMessageVisibilityBatchRequestEntry.1.ReceiptHandle={hq}&ChangeMessageVisibilityBatchRequestEntry.1.VisibilityTimeout=10&ChangeMessageVisibilityBatchRequestEntry.2.Id=bad&ChangeMessageVisibilityBatchRequestEntry.2.ReceiptHandle=x&ChangeMessageVisibilityBatchRequestEntry.2.VisibilityTimeout=10|200|bad
+DeleteMessageBatch|/root/{n}|{\"QueueUrl\":\"{u}\",\"Entries\":[{\"Id\":\"ok\",\"ReceiptHandle\":\"{h}\"},{\"Id\":\"bad\",\"ReceiptHandle\":\"x\"}]}|&DeleteMessageBatchRequestEntry.1.Id=ok&DeleteMessageBatchRequestEntry.1.ReceiptHandle={hq}&DeleteMessageBatchRequestEntry.2.Id=bad&DeleteMessageBatchRequestEntry.2.ReceiptHandle=x|200|bad
+PurgeQueue|/root/{n}|{\"QueueUrl\":\"{u}\"}||200|
+CreateQueue|/|{\"QueueName\":\"d-{n}\"}|&QueueName=d-{n}|200|
+SetQueueAttributes|/root/{n}|{\"QueueUrl\":\"{u}\",\"Attributes\":{\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"arn:gamja:sqs:us-east-1:root:d-{n}\\\",\\\"maxReceiveCount\\\":2}\"}}|&Attribute.1.Name=RedrivePolicy&Attribute.1.Value=%7B%22deadLetterTargetArn%22%3A%22arn%3Agamja%3Asqs%3Aus-east-1%3Aroot%3Ad-{n}%22%2C%22maxReceiveCount%22%3A2%7D|200|
+ListDeadLetterSourceQueues|/root/d-{n}|{\"QueueUrl\":\"https://sqs.local/root/d-{n}\"}||200|
+StartMessageMoveTask|/|{\"SourceArn\":\"arn:gamja:sqs:us-east-1:root:d-{n}\",\"DestinationArn\":\"arn:gamja:sqs:us-east-1:root:{n}\"}|&SourceArn=arn:gamja:sqs:us-east-1:root:d-{n}&DestinationArn=arn:gamja:sqs:us-east-1:root:{n}|200|TaskHandle
+ListMessageMoveTasks|/|{\"SourceArn\":\"arn:gamja:sqs:us-east-1:root:d-{n}\"}|&SourceArn=arn:gamja:sqs:us-east-1:root:d-{n}|200|
+CancelMessageMoveTask|/|{\"TaskHandle\":\"{th}\"}|&TaskHandle={th}|0|
+DeleteQueue|/root/{n}|{\"QueueUrl\":\"{u}\"}||200|
+NoSuchOp|/|{}||400|{unk}";
+    for (j, n) in [(true, "p-j"), (false, "p-q")] {
+        let unk = ["InvalidAction", "UnsupportedOperation"][usize::from(j)];
+        let (mut u, mut h, mut th) = (String::new(), String::new(), String::new());
+        for line in OPS.lines() {
+            let f: Vec<&str> = line.split('|').collect();
+            let hq = enc(&h);
+            let sub = |s: &str| {
+                let mut o = s.replace("{n}", n).replace("{u}", &u).replace("{h}", &h);
+                o = o.replace("{hq}", &hq).replace("{th}", &th);
+                o.replace("{unk}", unk)
+            };
+            let body = if j {
+                sub(f[2])
+            } else {
+                format!("Action={}&Version=2012-11-05{}", f[0], sub(f[3]))
+            };
+            let req = signed_sqs_req(&sub(f[1]), j.then_some(f[0]), body.as_bytes(), &ak, &sk);
+            let (st, raw) = resp_bytes(app.clone().handle_http_body(req).await).await;
+            let s = String::from_utf8_lossy(&raw);
+            let code: u16 = f[4].parse().unwrap();
+            let ok = (code == 0
+                && (st == StatusCode::OK || s.contains("ResourceNotFoundException")))
+                || (st.as_u16() == code && s.contains(&sub(f[5])));
+            assert!(ok, "{} j={j}: {st} {s}", f[0]);
+            let pick = |k: &str| {
+                let (o, c) = if j {
+                    (format!(r#""{k}":""#), r#"""#.into())
+                } else {
+                    (format!("<{k}>"), format!("</{k}>"))
+                };
+                s.split_once(&o)
+                    .unwrap()
+                    .1
+                    .split(&c)
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            };
+            match f[0] {
+                "CreateQueue" if u.is_empty() => u = pick("QueueUrl"),
+                "ReceiveMessage" => h = pick("ReceiptHandle"),
+                "StartMessageMoveTask" => th = pick("TaskHandle"),
+                _ => {}
+            }
+        }
+    }
+    backend.engine.shutdown().await;
+}

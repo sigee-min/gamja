@@ -3,146 +3,154 @@
 
 mod receive;
 
+use super::{MsgAttrs, SqsRequestReader, build_sqs_request};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use contracts::sqs::{
-    AddPermissionReq, BatchResultErrorEntry, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
-    ChangeMessageVisibilityBatchEntry, ChangeMessageVisibilityBatchReq,
-    ChangeMessageVisibilityBatchResp, ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp,
-    DeleteMessageBatchEntry, DeleteMessageBatchReq, DeleteMessageBatchResp, DeleteMessageReq,
-    DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp,
-    ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq,
-    ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
-    PurgeQueueReq, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq,
-    SendMessageBatchEntry, SendMessageBatchReq, SendMessageBatchResp, SendMessageReq,
-    SendMessageResp, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsMessageAttributeValue,
-    SqsResult, SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
-    TagQueueReq, UntagQueueReq,
+    BatchResultErrorEntry, CancelMessageMoveTaskResp, ChangeMessageVisibilityBatchResp,
+    CreateQueueResp, DeleteMessageBatchResp, GetQueueAttributesResp, GetQueueUrlResp,
+    ListDeadLetterSourceQueuesResp, ListMessageMoveTasksResp, ListQueueTagsResp, ListQueuesResp,
+    ReceiveMessageResp, SendMessageBatchResp, SendMessageResp, SqsError, SqsErrorCode,
+    SqsMessageAttributeValue, SqsOperation, SqsResult, SqsRpcRequest, SqsRpcResponse,
+    StartMessageMoveTaskResp,
 };
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeMap, io};
 
-fn req_str(obj: &Map<String, Value>, key: &str) -> SqsResult<String> {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| SqsError::missing_param(format!("Missing required parameter {key}")))
-}
+struct JsonReader<'a>(&'a Map<String, Value>);
 
-fn opt_str(obj: &Map<String, Value>, key: &str) -> SqsResult<Option<String>> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(SqsError::invalid_param(format!("{key} must be a string"))),
+impl SqsRequestReader for JsonReader<'_> {
+    fn url(&self) -> SqsResult<String> {
+        self.req("QueueUrl")
     }
-}
 
-fn opt_u32(obj: &Map<String, Value>, key: &str) -> SqsResult<Option<u32>> {
-    let Some(v) = obj.get(key) else {
-        return Ok(None);
-    };
-    let n = v
-        .as_u64()
-        .ok_or_else(|| SqsError::invalid_param(format!("{key} must be a non-negative integer")))?;
-    u32::try_from(n)
-        .map(Some)
-        .map_err(|_| SqsError::invalid_param(format!("{key} out of range")))
-}
+    fn req(&self, key: &str) -> SqsResult<String> {
+        self.0
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| SqsError::missing_param(format!("Missing required parameter {key}")))
+    }
 
-fn str_list(obj: &Map<String, Value>, key: &str) -> SqsResult<Vec<String>> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .map(|v| {
-                v.as_str().map(str::to_owned).ok_or_else(|| {
-                    SqsError::invalid_param(format!("{key} entries must be strings"))
+    fn opt(&self, key: &str) -> SqsResult<Option<String>> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(SqsError::invalid_param(format!("{key} must be a string"))),
+        }
+    }
+
+    fn opt_u32(&self, key: &str) -> SqsResult<Option<u32>> {
+        let Some(v) = self.0.get(key) else {
+            return Ok(None);
+        };
+        let n = v.as_u64().ok_or_else(|| {
+            SqsError::invalid_param(format!("{key} must be a non-negative integer"))
+        })?;
+        u32::try_from(n)
+            .map(Some)
+            .map_err(|_| SqsError::invalid_param(format!("{key} out of range")))
+    }
+
+    fn list(&self, jk: &str, _qk: &str) -> SqsResult<Vec<String>> {
+        match self.0.get(jk) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                        SqsError::invalid_param(format!("{jk} entries must be strings"))
+                    })
                 })
-            })
-            .collect(),
-        Some(_) => Err(SqsError::invalid_param(format!(
-            "{key} must be a JSON array"
-        ))),
+                .collect(),
+            Some(_) => Err(SqsError::invalid_param(format!(
+                "{jk} must be a JSON array"
+            ))),
+        }
     }
-}
 
-fn str_map(obj: &Map<String, Value>, key: &str) -> SqsResult<BTreeMap<String, String>> {
-    let Some(val) = obj.get(key) else {
-        return Ok(BTreeMap::new());
-    };
-    let map = val
-        .as_object()
-        .ok_or_else(|| SqsError::invalid_param(format!("{key} must be a JSON object")))?;
-    let mut out = BTreeMap::new();
-    for (k, v) in map {
-        let s = v
-            .as_str()
-            .ok_or_else(|| SqsError::invalid_param(format!("{key}.{k} must be a string")))?;
-        out.insert(k.clone(), s.to_owned());
-    }
-    Ok(out)
-}
-
-fn parse_msg_attrs(
-    obj: &Map<String, Value>,
-    key: &str,
-) -> SqsResult<BTreeMap<String, SqsMessageAttributeValue>> {
-    let Some(val) = obj.get(key) else {
-        return Ok(BTreeMap::new());
-    };
-    let map = val
-        .as_object()
-        .ok_or_else(|| SqsError::invalid_param(format!("{key} must be a JSON object")))?;
-    let mut out = BTreeMap::new();
-    for (name, raw) in map {
-        let attr_obj = raw
+    fn map(
+        &self,
+        jk: &str,
+        _qk: &str,
+        _kn: &str,
+        _vn: &str,
+    ) -> SqsResult<BTreeMap<String, String>> {
+        let Some(val) = self.0.get(jk) else {
+            return Ok(BTreeMap::new());
+        };
+        let map = val
             .as_object()
-            .ok_or_else(|| SqsError::invalid_param(format!("Invalid attribute {name}")))?;
-        let data_type = req_str(attr_obj, "DataType")?;
-        let binary_value = opt_str(attr_obj, "BinaryValue")?
-            .map(|b| B64.decode(b))
-            .transpose()
-            .map_err(|_| SqsError::invalid_param("Invalid base64 BinaryValue"))?;
-        let binary_list_values = str_list(attr_obj, "BinaryListValues")?
-            .into_iter()
-            .map(|b| B64.decode(b))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| SqsError::invalid_param("Invalid base64 BinaryListValues"))?;
-        out.insert(
-            name.clone(),
-            SqsMessageAttributeValue {
-                data_type,
-                string_value: opt_str(attr_obj, "StringValue")?,
-                binary_value,
-                string_list_values: str_list(attr_obj, "StringListValues")?,
-                binary_list_values,
-            },
-        );
+            .ok_or_else(|| SqsError::invalid_param(format!("{jk} must be a JSON object")))?;
+        map.iter()
+            .map(|(k, v)| {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| SqsError::invalid_param(format!("{jk}.{k} must be a string")))?;
+                Ok((k.clone(), s.to_owned()))
+            })
+            .collect()
     }
-    Ok(out)
-}
 
-fn parse_batch_entries<T>(
-    obj: &Map<String, Value>,
-    parse: impl Fn(&Map<String, Value>) -> SqsResult<T>,
-) -> SqsResult<Vec<T>> {
-    let arr = obj
-        .get("Entries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| SqsError::missing_param("Missing Entries"))?;
-    arr.iter()
-        .map(|item| {
-            let eo = item
-                .as_object()
-                .ok_or_else(|| SqsError::invalid_param("Invalid batch entry"))?;
-            parse(eo)
-        })
-        .collect()
+    fn attrs(&self, jk: &str, _qk: &str) -> SqsResult<MsgAttrs> {
+        let Some(val) = self.0.get(jk) else {
+            return Ok(BTreeMap::new());
+        };
+        let map = val
+            .as_object()
+            .ok_or_else(|| SqsError::invalid_param(format!("{jk} must be a JSON object")))?;
+        map.iter()
+            .map(|(name, raw)| {
+                let attr =
+                    JsonReader(raw.as_object().ok_or_else(|| {
+                        SqsError::invalid_param(format!("Invalid attribute {name}"))
+                    })?);
+                let data_type = attr.req("DataType")?;
+                let binary_value = attr
+                    .opt("BinaryValue")?
+                    .map(|b| B64.decode(b))
+                    .transpose()
+                    .map_err(|_| SqsError::invalid_param("Invalid base64 BinaryValue"))?;
+                let binary_list_values = attr
+                    .list("BinaryListValues", "")?
+                    .into_iter()
+                    .map(|b| B64.decode(b))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|_| SqsError::invalid_param("Invalid base64 BinaryListValues"))?;
+                Ok((
+                    name.clone(),
+                    SqsMessageAttributeValue {
+                        data_type,
+                        string_value: attr.opt("StringValue")?,
+                        binary_value,
+                        string_list_values: attr.list("StringListValues", "")?,
+                        binary_list_values,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn batch<T>(&self, _qk: &str, f: impl Fn(&Self) -> SqsResult<T>) -> SqsResult<Vec<T>> {
+        let arr = self
+            .0
+            .get("Entries")
+            .and_then(Value::as_array)
+            .ok_or_else(|| SqsError::missing_param("Missing Entries"))?;
+        arr.iter()
+            .map(|item| {
+                let eo = item
+                    .as_object()
+                    .ok_or_else(|| SqsError::invalid_param("Invalid batch entry"))?;
+                f(&JsonReader(eo))
+            })
+            .collect()
+    }
 }
 
 /// Decode an `AmazonSQS.<Op>` JSON request body into [`SqsRpcRequest`].
 pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
     let val: Value = if body.is_empty() {
-        json!({})
+        Value::Object(Map::new())
     } else {
         serde_json::from_slice(body)
             .map_err(|_| SqsError::invalid_param("Malformed JSON request body"))?
@@ -150,163 +158,13 @@ pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
     let obj = val
         .as_object()
         .ok_or_else(|| SqsError::invalid_param("Request body must be a JSON object"))?;
-
-    match op {
-        "CreateQueue" => Ok(SqsRpcRequest::CreateQueue(CreateQueueReq {
-            namespace: String::new(),
-            queue_name: req_str(obj, "QueueName")?,
-            attributes: str_map(obj, "Attributes")?,
-            tags: str_map(obj, "tags")?,
-        })),
-        "DeleteQueue" => Ok(SqsRpcRequest::DeleteQueue(DeleteQueueReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-        })),
-        "GetQueueUrl" => Ok(SqsRpcRequest::GetQueueUrl(GetQueueUrlReq {
-            namespace: String::new(),
-            queue_name: req_str(obj, "QueueName")?,
-            queue_owner_aws_account_id: opt_str(obj, "QueueOwnerAWSAccountId")?,
-        })),
-        "GetQueueAttributes" => Ok(SqsRpcRequest::GetQueueAttributes(GetQueueAttributesReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            attribute_names: str_list(obj, "AttributeNames")?,
-        })),
-        "SetQueueAttributes" => Ok(SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            attributes: str_map(obj, "Attributes")?,
-        })),
-        "ListQueues" => Ok(SqsRpcRequest::ListQueues(ListQueuesReq {
-            namespace: String::new(),
-            queue_name_prefix: opt_str(obj, "QueueNamePrefix")?,
-            next_token: opt_str(obj, "NextToken")?,
-            max_results: opt_u32(obj, "MaxResults")?,
-        })),
-        "PurgeQueue" => Ok(SqsRpcRequest::PurgeQueue(PurgeQueueReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-        })),
-        "SendMessage" => Ok(SqsRpcRequest::SendMessage(SendMessageReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            message_body: req_str(obj, "MessageBody")?,
-            delay_seconds: opt_u32(obj, "DelaySeconds")?,
-            message_attributes: parse_msg_attrs(obj, "MessageAttributes")?,
-            message_system_attributes: parse_msg_attrs(obj, "MessageSystemAttributes")?,
-            message_deduplication_id: opt_str(obj, "MessageDeduplicationId")?,
-            message_group_id: opt_str(obj, "MessageGroupId")?,
-        })),
-        "SendMessageBatch" => Ok(SqsRpcRequest::SendMessageBatch(SendMessageBatchReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            entries: parse_batch_entries(obj, |eo| {
-                Ok(SendMessageBatchEntry {
-                    id: req_str(eo, "Id")?,
-                    message_body: req_str(eo, "MessageBody")?,
-                    delay_seconds: opt_u32(eo, "DelaySeconds")?,
-                    message_attributes: parse_msg_attrs(eo, "MessageAttributes")?,
-                    message_system_attributes: parse_msg_attrs(eo, "MessageSystemAttributes")?,
-                    message_deduplication_id: opt_str(eo, "MessageDeduplicationId")?,
-                    message_group_id: opt_str(eo, "MessageGroupId")?,
-                })
-            })?,
-        })),
-        "ReceiveMessage" => {
-            let mut attribute_names = str_list(obj, "AttributeNames")?;
-            let message_system_attribute_names = str_list(obj, "MessageSystemAttributeNames")?;
-            attribute_names.extend(message_system_attribute_names.iter().cloned());
-            Ok(SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
-                queue_url: req_str(obj, "QueueUrl")?,
-                attribute_names,
-                message_system_attribute_names,
-                message_attribute_names: str_list(obj, "MessageAttributeNames")?,
-                max_number_of_messages: opt_u32(obj, "MaxNumberOfMessages")?,
-                visibility_timeout: opt_u32(obj, "VisibilityTimeout")?,
-                wait_time_seconds: opt_u32(obj, "WaitTimeSeconds")?,
-                receive_request_attempt_id: opt_str(obj, "ReceiveRequestAttemptId")?,
-            }))
-        }
-        "DeleteMessage" => Ok(SqsRpcRequest::DeleteMessage(DeleteMessageReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            receipt_handle: req_str(obj, "ReceiptHandle")?,
-        })),
-        "DeleteMessageBatch" => Ok(SqsRpcRequest::DeleteMessageBatch(DeleteMessageBatchReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            entries: parse_batch_entries(obj, |eo| {
-                Ok(DeleteMessageBatchEntry {
-                    id: req_str(eo, "Id")?,
-                    receipt_handle: req_str(eo, "ReceiptHandle")?,
-                })
-            })?,
-        })),
-        "ChangeMessageVisibility" => Ok(SqsRpcRequest::ChangeMessageVisibility(
-            ChangeMessageVisibilityReq {
-                execution: None,
-                queue_url: req_str(obj, "QueueUrl")?,
-                receipt_handle: req_str(obj, "ReceiptHandle")?,
-                visibility_timeout: opt_u32(obj, "VisibilityTimeout")?
-                    .ok_or_else(|| SqsError::missing_param("Missing VisibilityTimeout"))?,
-            },
-        )),
-        "ChangeMessageVisibilityBatch" => Ok(SqsRpcRequest::ChangeMessageVisibilityBatch(
-            ChangeMessageVisibilityBatchReq {
-                queue_url: req_str(obj, "QueueUrl")?,
-                entries: parse_batch_entries(obj, |eo| {
-                    Ok(ChangeMessageVisibilityBatchEntry {
-                        id: req_str(eo, "Id")?,
-                        receipt_handle: req_str(eo, "ReceiptHandle")?,
-                        visibility_timeout: opt_u32(eo, "VisibilityTimeout")?
-                            .ok_or_else(|| SqsError::missing_param("Missing VisibilityTimeout"))?,
-                    })
-                })?,
-            },
-        )),
-        "AddPermission" => Ok(SqsRpcRequest::AddPermission(AddPermissionReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            label: req_str(obj, "Label")?,
-            aws_account_ids: str_list(obj, "AWSAccountIds")?,
-            actions: str_list(obj, "Actions")?,
-        })),
-        "RemovePermission" => Ok(SqsRpcRequest::RemovePermission(RemovePermissionReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            label: req_str(obj, "Label")?,
-        })),
-        "TagQueue" => Ok(SqsRpcRequest::TagQueue(TagQueueReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            tags: str_map(obj, "Tags")?,
-        })),
-        "UntagQueue" => Ok(SqsRpcRequest::UntagQueue(UntagQueueReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-            tag_keys: str_list(obj, "TagKeys")?,
-        })),
-        "ListQueueTags" => Ok(SqsRpcRequest::ListQueueTags(ListQueueTagsReq {
-            queue_url: req_str(obj, "QueueUrl")?,
-        })),
-        "ListDeadLetterSourceQueues" => Ok(SqsRpcRequest::ListDeadLetterSourceQueues(
-            ListDeadLetterSourceQueuesReq {
-                queue_url: req_str(obj, "QueueUrl")?,
-                next_token: opt_str(obj, "NextToken")?,
-                max_results: opt_u32(obj, "MaxResults")?,
-            },
-        )),
-        "StartMessageMoveTask" => Ok(SqsRpcRequest::StartMessageMoveTask(
-            StartMessageMoveTaskReq {
-                source_arn: req_str(obj, "SourceArn")?,
-                destination_arn: opt_str(obj, "DestinationArn")?,
-                max_number_of_messages_per_second: opt_u32(obj, "MaxNumberOfMessagesPerSecond")?,
-            },
-        )),
-        "CancelMessageMoveTask" => Ok(SqsRpcRequest::CancelMessageMoveTask(
-            CancelMessageMoveTaskReq {
-                task_handle: req_str(obj, "TaskHandle")?,
-            },
-        )),
-        "ListMessageMoveTasks" => Ok(SqsRpcRequest::ListMessageMoveTasks(
-            ListMessageMoveTasksReq {
-                source_arn: req_str(obj, "SourceArn")?,
-                max_results: opt_u32(obj, "MaxResults")?,
-            },
-        )),
-        _ => Err(SqsError::new(
+    let sqs_op = SqsOperation::from_wire_name(op).ok_or_else(|| {
+        SqsError::new(
             SqsErrorCode::UnsupportedOperation,
             format!("Unsupported SQS JSON action: {op}"),
-        )),
-    }
+        )
+    })?;
+    build_sqs_request(sqs_op, &JsonReader(obj))
 }
 
 fn encode_batch_errors(failed: &[BatchResultErrorEntry]) -> Value {
