@@ -9,7 +9,7 @@ use super::operators::{
 };
 use super::{AggEvalFn, BoundExprFn, EvalContext};
 use crate::sql::ast::{BinaryOp, Expr};
-use contracts::rdb::{RdbError, RdbOutboxMessage, RdbResult, RdbValue};
+use contracts::rdb::{RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -88,7 +88,17 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
             Expr::IsNull { expr, negated } => {
                 RdbValue::Bool(self.eval_operand(expr)?.is_null() != *negated)
             }
-            Expr::Cast { expr, target } => cast_value(&*self.eval_operand(expr)?, target)?,
+            Expr::Cast { expr, target } => {
+                let val = self.eval_operand(expr)?;
+                if matches!(
+                    (&*val, target),
+                    (RdbValue::Text(_), RdbColumnType::Text)
+                        | (RdbValue::Bytea(_), RdbColumnType::Bytea)
+                ) {
+                    return Ok(val);
+                }
+                cast_value(&val, target)?
+            }
             Expr::InList {
                 expr,
                 list,
