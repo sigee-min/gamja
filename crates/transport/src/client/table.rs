@@ -10,10 +10,10 @@ use contracts::table::{
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_PLATFORM_WIRE_FRAME_BYTES,
     MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
     PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TableId, TableName, TablePort,
-    TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate, TableSpec,
-    TransactWriteReq, VectorSearchPort, decode_ensure_platform_tables_reply,
-    decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
-    encode_platform_rpc_request, encode_rpc_request,
+    TableRpcRequest, TableRpcRequestRef, TableRpcResponse, TableScanPort, TableSchema,
+    TableSchemaUpdate, TableSpec, TransactWriteReq, VectorSearchPort,
+    decode_ensure_platform_tables_reply, decode_platform_rpc_response, decode_rpc_response,
+    encode_ensure_platform_tables_request, encode_rpc_request_ref,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -70,44 +70,35 @@ impl TableClient {
         self.connection.shares_transport(&other.connection)
     }
 
+    pub(super) fn call_encoded<T: TryFrom<TableRpcResponse, Error = Error>>(
+        &self,
+        body: Vec<u8>,
+        response_limit: usize,
+    ) -> Result<T> {
+        let resp = if self.is_platform {
+            self.connection.call_raw_binary(
+                table_wire::PATH_PLATFORM_RPC,
+                body,
+                response_limit,
+                decode_platform_rpc_response,
+            )?
+        } else {
+            self.connection.call_raw_binary(
+                table_wire::PATH_OP,
+                body,
+                response_limit,
+                decode_rpc_response,
+            )?
+        };
+        resp.try_into()
+    }
+
     fn call_op<T: TryFrom<TableRpcResponse, Error = Error>>(
         &self,
-        req: &TableRpcRequest,
+        req: TableRpcRequestRef<'_>,
     ) -> Result<T> {
-        let fenced;
-        let wire_req = if self.schema_fences.is_empty() {
-            req
-        } else {
-            fenced = TableRpcRequest::Fenced {
-                fences: self.schema_fences.to_vec(),
-                inner: Box::new(req.clone()),
-            };
-            &fenced
-        };
-        let (path, cap, encode, decode) = if self.is_platform {
-            (
-                table_wire::PATH_PLATFORM_RPC,
-                MAX_PLATFORM_WIRE_FRAME_BYTES,
-                encode_platform_rpc_request as fn(&TableRpcRequest) -> Result<Vec<u8>>,
-                decode_platform_rpc_response as fn(&[u8]) -> Result<TableRpcResponse>,
-            )
-        } else {
-            (
-                table_wire::PATH_OP,
-                MAX_WIRE_FRAME_BYTES,
-                encode_rpc_request as fn(&TableRpcRequest) -> Result<Vec<u8>>,
-                decode_rpc_response as fn(&[u8]) -> Result<TableRpcResponse>,
-            )
-        };
-        let response_limit = match req {
-            TableRpcRequest::BatchGet(batch) => batch
-                .page_bytes
-                .map_or(cap, |grant| cap.min(grant as usize)),
-            _ => cap,
-        };
-        self.connection
-            .call_binary(path, wire_req, response_limit, encode, decode)?
-            .try_into()
+        let body = encode_rpc_request_ref(req, &self.schema_fences, self.is_platform)?;
+        self.call_encoded(body, req.response_limit(rpc_cap(self.is_platform)))
     }
 
     /// Pin split RPCs to the observed primary without modifying the pooled connection.
@@ -152,48 +143,33 @@ impl TableClient {
     }
 }
 
+pub(super) const fn rpc_cap(is_platform: bool) -> usize {
+    if is_platform {
+        MAX_PLATFORM_WIRE_FRAME_BYTES
+    } else {
+        MAX_WIRE_FRAME_BYTES
+    }
+}
+
 fn unexpected_resp() -> Error {
     Error::Corruption("unexpected table RPC response variant".into())
 }
 
 // Derive straight-through port methods directly from `contracts::for_each_table_op!`.
-macro_rules! table_client_port_method {
-    ($method:ident, ref, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
-        fn $method(&self, req: &$req_ty) -> Result<$resp_ty> {
-            self.call_op(&TableRpcRequest::$req_var(req.clone()))
-        }
+macro_rules! client_method {
+    ($t:ident, $p:ident; $m:ident, val, $rv:ident, $rt:ty, $pt:ty) => {
+        client_method!(@emit $t, $p; fn $m(&self, req: $rt) -> Result<$pt> { self.call_op(TableRpcRequestRef::$rv(&req)) });
     };
-    ($method:ident, copy, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
-        fn $method(&self, req: &$req_ty) -> Result<$resp_ty> {
-            self.call_op(&TableRpcRequest::$req_var(*req))
-        }
+    ($t:ident, $p:ident; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => {
+        client_method!(@emit $t, $p; fn $m(&self, req: &$rt) -> Result<$pt> { self.call_op(TableRpcRequestRef::$rv(req)) });
     };
-    ($method:ident, val, $req_var:ident, $req_ty:ty, $resp_ty:ty) => {
-        fn $method(&self, req: $req_ty) -> Result<$resp_ty> {
-            self.call_op(&TableRpcRequest::$req_var(req))
-        }
-    };
-    (@ret $ty:ty) => {
-        $ty
-    };
-    (@ret) => {
-        ()
-    };
-}
-
-macro_rules! filter_client_port {
-    ($target:ident; $(
-        $req_tag:literal => $req_var:ident($req_ty:ty)
-        $( => resp $resp_tag:literal => $resp_var:ident $(($resp_ty:ty))? )?
-        | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
-    )*) => {
-        $( filter_client_port!(@one $target, $port; $method, $mode, $req_var, $req_ty, table_client_port_method!(@ret $($($resp_ty)?)?)); )*
-    };
-    (@one table, table; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one scan, scan; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one vector, vector; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one stream, stream; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => { table_client_port_method!($m, $mode, $rv, $rt, $pt); };
-    (@one $a:ident, $b:ident; $m:ident, $mode:ident, $rv:ident, $rt:ty, $pt:ty) => {};
+    (@emit table, table; $item:item) => { $item };
+    (@emit scan, scan; $item:item) => { $item };
+    (@emit vector, vector; $item:item) => { $item };
+    (@emit stream, stream; $item:item) => { $item };
+    (@emit $a:ident, $b:ident; $item:item) => {};
+    (@ret $ty:ty) => { $ty };
+    (@ret) => { () };
 }
 
 macro_rules! impl_table_client_ports {
@@ -203,70 +179,37 @@ macro_rules! impl_table_client_ports {
         | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
     )*) => {
         impl TablePort for TableClient {
-            filter_client_port!(table; $(
-                $req_tag => $req_var($req_ty)
-                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
-                | $tgt, $port::$method($mode), $kind;
-            )*);
-
+            $( client_method!(table, $port; $method, $mode, $req_var, $req_ty, client_method!(@ret $($($resp_ty)?)?)); )*
             fn batch_get_snapshot(&self, entry: &BatchGetTableKeys) -> Result<BatchGetResp> {
-                self.batch_get(&BatchGetReq {
-                    tables: vec![entry.clone()],
-                    page_bytes: None,
-                })
+                self.batch_get(&BatchGetReq { tables: vec![entry.clone()], page_bytes: None })
             }
-
             fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-                self.call_op(&TableRpcRequest::TransactWriteBefore(req.clone(), before_ms))
+                self.call_op(TableRpcRequestRef::TransactWriteBefore(req, before_ms))
             }
-
             fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
                 Some(Arc::new(self.with_fences(fences)))
             }
         }
-
         impl TableScanPort for TableClient {
-            filter_client_port!(scan; $(
-                $req_tag => $req_var($req_ty)
-                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
-                | $tgt, $port::$method($mode), $kind;
-            )*);
-
+            $( client_method!(scan, $port; $method, $mode, $req_var, $req_ty, client_method!(@ret $($($resp_ty)?)?)); )*
             fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
                 Some(Arc::new(self.with_fences(fences)))
             }
         }
-
         impl VectorSearchPort for TableClient {
-            filter_client_port!(vector; $(
-                $req_tag => $req_var($req_ty)
-                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
-                | $tgt, $port::$method($mode), $kind;
-            )*);
-
+            $( client_method!(vector, $port; $method, $mode, $req_var, $req_ty, client_method!(@ret $($($resp_ty)?)?)); )*
             fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+                let body = encode_rpc_request_ref(TableRpcRequestRef::CompactVectors(req), &[], false)?;
                 self.connection
-                    .call_binary(
-                        table_wire::PATH_ADMIN,
-                        &TableRpcRequest::CompactVectors(req.clone()),
-                        MAX_WIRE_FRAME_BYTES,
-                        encode_rpc_request,
-                        decode_rpc_response,
-                    )?
+                    .call_raw_binary(table_wire::PATH_ADMIN, body, MAX_WIRE_FRAME_BYTES, decode_rpc_response)?
                     .try_into()
             }
-
             fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
                 Some(Arc::new(self.with_fences(fences)))
             }
         }
-
         impl StreamConsumerPort for TableClient {
-            filter_client_port!(stream; $(
-                $req_tag => $req_var($req_ty)
-                $( => resp $resp_tag => $resp_var $(($resp_ty))? )?
-                | $tgt, $port::$method($mode), $kind;
-            )*);
+            $( client_method!(stream, $port; $method, $mode, $req_var, $req_ty, client_method!(@ret $($($resp_ty)?)?)); )*
         }
     };
 }
@@ -277,30 +220,26 @@ impl DecisionPort for TableClient {
         if !request.is_valid() {
             return Ok(DecisionReply::Rejected);
         }
-        self.call_op(&TableRpcRequest::Decision(request.clone()))
+        self.call_op(TableRpcRequestRef::Decision(request))
             .map_err(|_| Error::OutcomeUnknown("decision RPC failed".into()))
     }
 }
 
 impl PartitionDirectoryPort for TableClient {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        Ok(*self.call_op::<Box<TableSchema>>(&TableRpcRequest::GetTableSchema(table_id))?)
+        Ok(*self.call_op::<Box<TableSchema>>(TableRpcRequestRef::GetTableSchema(table_id))?)
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        Ok(*self
-            .call_op::<Box<TableSchema>>(&TableRpcRequest::GetTableSchemaByName(name.clone()))?)
+        Ok(*self.call_op::<Box<TableSchema>>(TableRpcRequestRef::GetTableSchemaByName(name))?)
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.call_op(&TableRpcRequest::GetDirectory(table_id))
+        self.call_op(TableRpcRequestRef::GetDirectory(table_id))
     }
 
     fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.call_op(&TableRpcRequest::RouteKey {
-            table_id,
-            pk_bytes: pk_bytes.to_vec(),
-        })
+        self.call_op(TableRpcRequestRef::RouteKey { table_id, pk_bytes })
     }
 }
 
@@ -377,10 +316,10 @@ impl TableDdlPort for TableClient {
         expected_schema_version: u64,
         update: &TableSchemaUpdate,
     ) -> Result<TableSchema> {
-        let schema: Box<TableSchema> = self.call_op(&TableRpcRequest::UpdateTableSchema {
+        let schema: Box<TableSchema> = self.call_op(TableRpcRequestRef::UpdateTableSchema {
             table_id,
             expected_schema_version,
-            update: update.clone(),
+            update,
         })?;
         if schema.id != table_id {
             return Err(unexpected_resp());
@@ -390,8 +329,7 @@ impl TableDdlPort for TableClient {
 
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
         spec.validate()?;
-        let schema: Box<TableSchema> =
-            self.call_op(&TableRpcRequest::CreateTable(Box::new(spec.clone())))?;
+        let schema: Box<TableSchema> = self.call_op(TableRpcRequestRef::CreateTable(spec))?;
         if schema.name != spec.name {
             return Err(unexpected_resp());
         }
@@ -399,12 +337,12 @@ impl TableDdlPort for TableClient {
     }
 
     fn list_tables(&self) -> Result<Vec<TableSchema>> {
-        self.call_op(&TableRpcRequest::ListTables)
+        self.call_op(TableRpcRequestRef::ListTables)
     }
 
     fn delete_table(&self, table_id: TableId) -> Result<()> {
         table_id.validate()?;
-        self.call_op(&TableRpcRequest::DeleteTable(table_id))
+        self.call_op(TableRpcRequestRef::DeleteTable(table_id))
     }
 }
 

@@ -720,6 +720,56 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     let current = TablePort::with_schema_fences(&gw, &[(tid, fingerprint)]).unwrap();
     current.get_item(&get)?;
     assert_eq!(be.calls.load(Ordering::Relaxed), before + 1);
+    let (fences, hdr) = ([(tid, fingerprint)], TABLE_WIRE_MAGIC.len() + 1);
+    let rget = TableRpcRequestRef::GetItem(&get);
+    let oget = TableRpcRequest::GetItem(get.clone());
+    let ofen = TableRpcRequest::Fenced {
+        fences: fences.into(),
+        inner: Box::new(oget.clone()),
+    };
+    let (rg, rf, rp) = (
+        encode_rpc_request_ref(rget, &[], false)?,
+        encode_rpc_request_ref(rget, &fences, false)?,
+        encode_rpc_request_ref(rget, &fences, true)?,
+    );
+    assert_eq!(rg, encode_rpc_request(&oget)?);
+    assert_eq!(rf, encode_rpc_request(&ofen)?);
+    assert_eq!(rp, encode_platform_rpc_request(&ofen)?);
+    let (mut bq, mut br) = (rg.clone(), encode_rpc_response(&TableRpcResponse::Ack)?);
+    (bq[hdr], br[hdr]) = (99, 99);
+    let mut nest = rf[..rf.len() - (rg.len() - hdr)].to_vec();
+    nest.extend_from_slice(&rf[hdr..]);
+    let big = put_req(
+        tid,
+        "p",
+        "s",
+        &"x".repeat(MAX_ITEM_BYTES),
+        ReturnValues::None,
+    );
+    let bg = BatchGetReq {
+        page_bytes: Some(128),
+        tables: vec![],
+    };
+    let empty_f = TableRpcRequest::Fenced {
+        fences: vec![],
+        inner: Box::new(oget),
+    };
+    let many_f = vec![(tid, 1); codec::MAX_SCHEMA_FENCES + 1];
+    assert!(matches!(decode_rpc_request(&bq), Err(Error::Corruption(_))));
+    assert!(matches!(
+        decode_rpc_request(&nest),
+        Err(Error::Corruption(_))
+    ));
+    assert!(
+        decode_rpc_response(&br).is_err() && GetItemResp::try_from(TableRpcResponse::Ack).is_err()
+    );
+    assert!(TableRpcRequestRef::BatchGet(&bg).response_limit(MAX_WIRE_FRAME_BYTES) == 128);
+    assert!(
+        encode_rpc_request(&empty_f).is_err()
+            && encode_rpc_request_ref(rget, &many_f, false).is_err()
+    );
+    assert!(encode_rpc_request_ref(TableRpcRequestRef::PutItem(&big), &[], false).is_err());
+    assert!(encode_rpc_request_ref(TableRpcRequestRef::PutItem(&big), &[], true).is_ok());
 
     assert_eq!(
         (
@@ -1382,6 +1432,24 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
             b2.calls.load(Ordering::Relaxed)
         ),
         (1, 2)
+    );
+    let bg_t = BatchGetTableKeys {
+        table_id: tid,
+        keys: vec![tkey("pk-a", "sk-1"), tkey("pk-z", "sk-1")],
+        consistent_read: false,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    };
+    assert_eq!(
+        pooled
+            .batch_get(&BatchGetReq {
+                page_bytes: None,
+                tables: vec![bg_t]
+            })?
+            .tables[0]
+            .items
+            .len(),
+        2
     );
 
     ctrl_srv.shutdown()?;

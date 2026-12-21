@@ -1,5 +1,5 @@
 //! Exact BatchGet response accounting using the wire encoder.
-use super::{TableRpcResponse, Writer, encode_rpc_response, frame_cap_for_item_limit};
+use super::{TABLE_WIRE_MAGIC, Writer, frame_cap_for_item_limit};
 use crate::table::{
     BatchGetReq, BatchGetResp, BatchGetTableItems, Item, MAX_PLATFORM_ITEM_BYTES,
     validate_item_with_limit,
@@ -38,7 +38,8 @@ impl BatchGetBudget {
                 })
                 .collect(),
         };
-        let overhead = encode_rpc_response(&TableRpcResponse::BatchGet(empty))?.len();
+        let mut overhead = TABLE_WIRE_MAGIC.len() + 2;
+        Writer::into_sink(&mut overhead, max_item_bytes).write_serde(&empty)?;
         let mut buf = 0usize;
         let mut suffix = Vec::new();
         for key in req.tables.iter().flat_map(|t| &t.keys).rev() {
