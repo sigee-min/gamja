@@ -9,29 +9,23 @@ use super::{
             IndexEntryKind, InspectionPlan, PlannedMarker, PlannedRow, ScopeKind, ScratchTracker,
             encode_scoped_live, encode_scoped_marker, scoped_toast_owner_key,
         },
+        vector_rows::{VectorRowErrors, for_each_vector_row},
     },
     CrashPoint, RebuildConfig,
 };
 use crate::{
-    catalog::{IndexMeta, IndexMethod},
-    expr::prepare_missing_defaults,
-    storage::{
-        RdbStoreRouter,
-        branch_io::scan_prefix_all,
-        keys::{encode_target_order_key, table_row_key, table_row_prefix},
-        tuple::decode_tuple,
-    },
+    storage::{RdbStoreRouter, keys::table_row_key},
     vector_idx::{VectorIndexRegistry, persisted_vector_index_dim},
 };
 pub(super) use batch::io_err;
 use batch::{KV_BATCH_SIZE, PendingBatch, classify_str_error};
 use branch::keys as bkeys;
-use contracts::{rdb::RdbValue, slab::SlabPort, storage::KvDurabilityPort};
+use contracts::{slab::SlabPort, storage::KvDurabilityPort};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use volume::{Snapshot, Store};
+use volume::Store;
 
 struct StagingRouter {
     store: Arc<Store>,
@@ -269,20 +263,19 @@ pub(super) fn build_staged_store(
                     format!("source vector index \"{}\" missing manifest", ix.name),
                 )
             })?;
-        let root_db_id = src.catalog_pin.root_of(db_id).unwrap_or(db_id);
-        let branch_id = src
-            .catalog_pin
-            .databases
-            .iter()
-            .find(|d| d.db_id == db_id)
-            .and_then(|d| d.branch_id.as_deref());
-        let initial = collect_target_vector_entries(
+        let mut initial = Vec::new();
+        let mut seen = BTreeSet::new();
+        for_each_vector_row(
             &dst_snap,
             src.catalog_pin,
             ix,
-            root_db_id,
-            branch_id,
             dst.slab,
+            VectorRowErrors::REBUILD,
+            |pk, vec| {
+                if seen.insert(pk.clone()) {
+                    initial.push((pk, std::mem::take(vec)));
+                }
+            },
         )?;
         registry
             .build_index(ix, dim, &initial, None, &dst.store, dst.slab)
@@ -295,61 +288,4 @@ pub(super) fn build_staged_store(
         rebuilt_vecs = rebuilt_vecs.saturating_add(1);
     }
     Ok((rebuilt_vecs, scratch.peak()))
-}
-
-type TargetVectorEntries = Vec<(Vec<u8>, Vec<f32>)>;
-
-fn collect_target_vector_entries(
-    dst_snap: &Snapshot,
-    catalog_pin: &CatalogPin,
-    ix: &IndexMeta,
-    root_db_id: u32,
-    branch_id: Option<&str>,
-    slab: &dyn SlabPort,
-) -> Result<TargetVectorEntries, MaintenanceError> {
-    if !matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-        return Ok(Vec::new());
-    }
-    let tbl = catalog_pin
-        .resolve_table(root_db_id, ix.table_oid, branch_id)
-        .ok_or_else(|| {
-            MaintenanceError::new(ExitCode::SourceUnsafe, "missing table for vector rebuild")
-        })?;
-    let col_idx = ix
-        .columns
-        .first()
-        .and_then(|c| tbl.column_index(c))
-        .ok_or_else(|| {
-            MaintenanceError::new(ExitCode::SourceUnsafe, "vector index column missing")
-        })?;
-    let col_types = tbl.column_types();
-    let missing = prepare_missing_defaults(tbl);
-    let prefix = table_row_prefix(root_db_id, ix.table_oid);
-    let entries = scan_prefix_all(dst_snap, branch_id, None, &prefix).map_err(|e| {
-        MaintenanceError::new(ExitCode::IoError, format!("scan target vec rows: {e}"))
-    })?;
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for (k, v) in entries {
-        let vals = decode_tuple(&v, &col_types, &missing, slab).map_err(|e| {
-            MaintenanceError::new(ExitCode::ToastError, format!("decode target vec row: {e}"))
-        })?;
-        let Some(RdbValue::Vector(vec)) = vals.get(col_idx) else {
-            continue;
-        };
-        let pk = if tbl.primary_key_cols.is_empty() {
-            k[prefix.len()..].to_vec()
-        } else {
-            let pk_vals: Vec<RdbValue> = tbl
-                .primary_key_cols
-                .iter()
-                .map(|&i| vals[i].clone())
-                .collect();
-            encode_target_order_key(&pk_vals)
-        };
-        if seen.insert(pk.clone()) {
-            out.push((pk, vec.clone()));
-        }
-    }
-    Ok(out)
 }

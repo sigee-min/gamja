@@ -16,6 +16,7 @@ mod catalog_pin;
 mod inspect;
 mod output;
 mod rebuild;
+mod vector_rows;
 mod verify;
 
 pub use catalog_pin::CatalogPin;
