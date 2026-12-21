@@ -145,6 +145,11 @@ fn decode_binary_param(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
             if bytes.len() < 4 {
                 return Err(RdbError::invalid_text_rep("truncated binary vector"));
             }
+            if bytes[2] != 0 || bytes[3] != 0 {
+                return Err(RdbError::invalid_text_rep(
+                    "invalid binary vector reserved bytes",
+                ));
+            }
             let dim = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
             if bytes.len() != 4 + dim * 4 {
                 return Err(RdbError::invalid_text_rep("invalid binary vector length"));
