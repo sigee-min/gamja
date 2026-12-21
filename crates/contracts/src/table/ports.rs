@@ -1,15 +1,9 @@
 //! Hexagonal ports for table CRUD/transactions, vector search, partition routing, and CDC.
 
 use super::{
-    dto_gsi::ApplyGsiBatchReq,
-    dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
     expr::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableMetricsSnapshot,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-        VectorQueryResp,
+        BatchGetResp, CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, PutItemReq,
+        QueryReq, QueryResp, TransactWriteReq,
     },
     schema::{
         PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema,
@@ -27,11 +21,7 @@ pub trait TablePort: Send + Sync {
     fn kv_branches(&self) -> Option<Arc<dyn super::kv_branch::KvBranchPort>> {
         None
     }
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp>;
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp>;
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp>;
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp>;
-    fn query(&self, req: &QueryReq) -> Result<QueryResp>;
+    crate::for_each_table_port_op!(decl, table);
     /// Local publication readers must reject unresolved prepared writes on
     /// the same snapshot as the read. Unsupported adapters fail closed.
     fn get_settled_item(&self, _req: &GetItemReq) -> Result<GetItemResp> {
@@ -47,9 +37,6 @@ pub trait TablePort: Send + Sync {
     fn batch_get_snapshot(&self, _entry: &super::BatchGetTableKeys) -> Result<BatchGetResp> {
         Err(Error::FeatureNotActive)
     }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp>;
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp>;
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp>;
 
     /// Internal exclusive epoch-ms bound. Requires a stable client token.
     /// Success includes replay of an already committed request.
@@ -66,13 +53,6 @@ pub trait TablePort: Send + Sync {
         Err(Error::FeatureNotActive)
     }
 
-    /// Two-phase commit prepare hook executed against a single owning partition.
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp>;
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()>;
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()>;
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot>;
-
     /// Returns a view of this port that fences data-plane operations for the given
     /// `(TableId, incarnation_fingerprint)` pairs, failing closed if the target table's
     /// current [`TableSchema::incarnation_fingerprint`] does not match.
@@ -84,7 +64,7 @@ pub trait TablePort: Send + Sync {
 /// Dedicated full-table `Scan` capability port, injected exclusively into `apps/gw-table`
 /// (DynamoDB `Scan` API) and `apps/console` (bounded operator item browser).
 pub trait TableScanPort: Send + Sync {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp>;
+    crate::for_each_table_port_op!(decl, scan);
 
     /// Returns a view of this scan port that fences scans against the given
     /// `(TableId, incarnation_fingerprint)` pairs.
@@ -95,20 +75,8 @@ pub trait TableScanPort: Send + Sync {
 
 /// Vector index search, hybrid sparse+dense search, multi-vector search, and segment compaction port.
 pub trait VectorSearchPort: Send + Sync {
-    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp>;
+    crate::for_each_table_port_op!(decl, vector);
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp>;
-
-    fn hybrid_query(&self, _req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        Err(Error::InvalidArgument(
-            "hybrid_query is not supported".into(),
-        ))
-    }
-
-    fn multi_vector_query(&self, _req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        Err(Error::InvalidArgument(
-            "multi_vector_query is not supported".into(),
-        ))
-    }
 
     /// Returns a view of this vector port that fences search operations against the given
     /// `(TableId, incarnation_fingerprint)` pairs.
@@ -147,14 +115,7 @@ pub trait PartitionDirectoryPort: Send + Sync {
 
 /// Change-data-capture stream polling, checkpoint acknowledgement, and routed GSI application port.
 pub trait StreamConsumerPort: Send + Sync {
-    fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp>;
-
-    /// Applies a routed batch of GSI index mutations onto the owning partition.
-    fn apply_gsi_batch(&self, _req: &ApplyGsiBatchReq) -> Result<()> {
-        Err(Error::InvalidArgument(
-            "apply_gsi_batch is not supported".into(),
-        ))
-    }
+    crate::for_each_table_port_op!(decl, stream);
 }
 
 /// Idempotent `_gamja.<service>.<table>` provisioning port (direct agent & cluster controller).

@@ -312,6 +312,62 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         };
         assert_eq!(qstats_after.enqueued_total, qstats_before.enqueued_total);
 
+        // Verify routed adapters: notification hook, timing deltas, fences.
+        use contracts::table::{PlatformTableClient, TableScanPort, VectorSearchPort};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let nt = PlatformTableClient::from_unified(Arc::clone(&table_router))
+            .ensure_table(&contracts::table::platform_specs::s3_notifications_spec())?
+            .get();
+        let hooks = Arc::new(AtomicU64::new(0));
+        let h = Arc::clone(&hooks);
+        table_router.attach_s3_notifications_hook(Arc::new(move || _ = h.fetch_add(1, Relaxed)));
+        let (rt, t) = (table_router.engine_for_table(target_tid)?, target_tid.get());
+        let (o, v) = (&rt.metrics().ops, &rt.metrics().vector_query);
+        let c = [
+            &o.read_ops_total,
+            &o.write_ops_total,
+            &v.queries_total,
+            &v.oversample_sum,
+            &v.nprobe_sum,
+            &o.errors_total,
+        ];
+        let s0 = c.map(|a| a.load(Relaxed));
+        fn j<T: serde::de::DeserializeOwned>(s: String) -> T {
+            serde_json::from_str(&s).unwrap()
+        }
+        let g = |id| {
+            j(format!(
+                r#"{{"table_id":{id},"key":{{"pk":{{"String":"x"}}}},"consistent_read":true,"expr_attr_names":{{}}}}"#
+            ))
+        };
+        let p = |id| {
+            j(format!(
+                r#"{{"table_id":{id},"item":{{"pk":{{"S":"x"}}}},"return_values":"None"}}"#
+            ))
+        };
+        let _ = (
+            table_router.put_item(&p(nt))?,
+            table_router.get_item(&g(nt))?,
+        );
+        let _ = (table_router.get_item(&g(t)), table_router.put_item(&p(t)));
+        table_router.scan(&j(format!(
+            r#"{{"table_id":{t},"consistent_read":true,"segment":0,"total_segments":1,"limit":4}}"#
+        )))?;
+        assert_eq!(table_router.table_metrics(target_tid)?.table_id, target_tid);
+        let f = TablePort::with_schema_fences(&*table_router, &[(target_tid, u64::MAX)]).unwrap();
+        assert!(matches!(f.get_item(&g(t)), Err(Error::Conflict(_))));
+        assert_eq!(hooks.load(Relaxed), 1);
+        let _ = table_router.vector_query(&j(format!(r#"{{"table_id":{t},"index_name":"no_idx","vector":[1.0],"top_k":1,"nprobe":3,"oversample":2,"consistent_read":false,"include_vector":false}}"#)));
+        let _ = table_router.hybrid_query(&j(format!(
+            r#"{{"table_id":{t},"dense_index":"no_idx","dense_vector":[1.0],"nprobe":4,"top_k":1}}"#
+        )));
+        let _ = table_router.multi_vector_query(&j(format!(
+            r#"{{"table_id":{t},"index_name":"no_idx","query_vectors":[[1.0]],"top_k":1}}"#
+        )));
+        assert_eq!(
+            std::array::from_fn(|i| c[i].load(Relaxed) - s0[i]),
+            [4, 1, 3, 2, 7, 6]
+        );
         table_router.shutdown();
     }
 
@@ -348,18 +404,34 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         assert_eq!(status.stats.indexed_objects, 2);
         assert!(status.dlq_entries.is_empty());
 
-        // Delete policy -> clean 0 policies across all 4 shards.
-        rag_rpc.handle(AutoRagRpcReq::DeletePolicy {
-            policy_id: "pol-precreate".into(),
-        })?;
-        let mut remaining = 0usize;
-        for rt in table_router.all_shard_engines()? {
-            remaining += rt.auto_rag().list_policies()?.len();
-        }
-        assert_eq!(remaining, 0);
+        // Weak shutdown fails closed with exact error before cleanup.
+        let (auth, shards) = (
+            table_router.metadata_authority_engine()?,
+            table_router.all_shard_engines()?,
+        );
         assert!(table_router.get_table_schema(target_tid).is_ok());
-
-        table_router.shutdown();
+        drop((rag_rpc, table_router));
+        auth.auto_rag().process_outbox_event(make_put_event(
+            "evt-shut",
+            "kb-docs",
+            "guides/consensus.md",
+            1_700_000_011_000,
+        ))?;
+        assert!(
+            auth.auto_rag()
+                .list_dlq(Some("pol-precreate"), 4, None)?
+                .entries
+                .iter()
+                .any(|e| e.error.contains("shutting down"))
+        );
+        auth.auto_rag().delete_policy("pol-precreate")?;
+        assert_eq!(
+            shards.iter().try_fold(0usize, |n, rt| Ok::<_, Error>(
+                n + rt.auto_rag().list_policies()?.len()
+            ))?,
+            0
+        );
+        auth.auto_rag().detach_runtime_handles();
     }
     Ok(())
 }

@@ -78,10 +78,10 @@ enum FrameKind {
 /// `req_tag => ReqVar(ReqTy) [=> resp resp_tag => RespVar[(RespTy)]] | target_kind, port::method(arg_mode), op_kind;`
 #[macro_export]
 macro_rules! for_each_table_op {
-    ($cb:ident) => {
+    ($cb:path) => {
         $crate::for_each_table_op!($cb,);
     };
-    ($cb:ident, $($extra:tt)*) => {
+    ($cb:path, $($extra:tt)*) => {
         $cb! {
             $($extra)*
             0  => PutItem($crate::table::PutItemReq) => resp 0 => PutItem($crate::table::PutItemResp) | table_id, table::put_item(ref), write;
@@ -104,6 +104,57 @@ macro_rules! for_each_table_op {
             35 => ApplyGsiBatch($crate::table::ApplyGsiBatchReq) | table_id, stream::apply_gsi_batch(ref), write_gsi;
         }
     };
+}
+
+/// Derives port declarations and mechanical adapters directly from [`for_each_table_op!`].
+#[macro_export]
+macro_rules! for_each_table_port_op {
+    ($mode:ident $(, $($arg:tt)*)?) => {
+        $crate::for_each_table_op!($crate::table_port_op_emit, $mode, ($($($arg)*)?););
+    };
+}
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! table_port_op_emit {
+    ($mode:ident, $args:tt; $(
+        $tag:literal => $var:ident($req:ty) $(=> resp $rtag:literal => $rvar:ident $(($resp:ty))?)?
+        | $tgt:ident, $port:ident::$m:ident($pm:ident), $k:ident;
+    )*) => {
+        $($crate::table_port_op_emit!(
+            @$mode $args; $port, $m, $pm, $k, $tgt, $req,
+            $crate::table_port_op_emit!(@r $($($resp)?)?)
+        );)*
+    };
+    (@decl ($p:ident); $p2:ident, $m:ident, $pm:ident, $k:ident, $t:ident, $req:ty, $ret:ty) => {
+        $crate::table_port_op_emit!(@p $p, $p2; $crate::table_port_op_emit!(@d $m, $pm, $k, $req, $ret););
+    };
+    (@fwd ($p:ident, $f:path); $p2:ident, $m:ident, val, $k:ident, $t:ident, $req:ty, $ret:ty) => { $crate::table_port_op_emit!(@p $p, $p2; fn $m(&self, r: $req) -> model::Result<$ret> { $f(self)?.$m(r) }); };
+    (@fwd ($p:ident, $f:path); $p2:ident, $m:ident, $pm:ident, $k:ident, $t:ident, $req:ty, $ret:ty) => { $crate::table_port_op_emit!(@p $p, $p2; fn $m(&self, r: &$req) -> model::Result<$ret> { $f(self)?.$m(r) }); };
+    (@timed (table, $rd:ident, $wr:ident); table, $m:ident, val, read, $t:ident, $req:ty, $ret:ty) => { fn $m(&self, r: $req) -> model::Result<$ret> { self.$rd(|e| e.$m(r)) } };
+    (@timed (table, $rd:ident, $wr:ident); table, $m:ident, $pm:ident, read, $t:ident, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$rd(|e| e.$m(r)) } };
+    (@timed (table, $rd:ident, $wr:ident); table, $m:ident, $pm:ident, write, $t:ident, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$wr(|e| e.$m(r)) } };
+    (@timed (vector, $vq:ident); vector, $m:ident, $pm:ident, vector_full, $t:ident, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$vq(r.oversample, r.nprobe, |e| e.$m(r)) } };
+    (@timed (vector, $vq:ident); vector, $m:ident, $pm:ident, vector_nprobe, $t:ident, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$vq(None, r.nprobe, |e| e.$m(r)) } };
+    (@timed (vector, $vq:ident); vector, $m:ident, $pm:ident, vector_none, $t:ident, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$vq(None, None, |e| e.$m(r)) } };
+    (@routed (table, $rt:ident, $op:ident); table, $m:ident, ref, write, table_id, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$op(r.table_id, true, |t| t.$m(r)) } };
+    (@routed (table, $rt:ident, $op:ident); table, $m:ident, ref, read, table_id, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$op(r.table_id, false, |t| t.$m(r)) } };
+    (@routed (table, $rt:ident, $op:ident); table, $m:ident, val, read, self_id, $req:ty, $ret:ty) => { fn $m(&self, r: $req) -> model::Result<$ret> { self.$rt(r)?.$m(r) } };
+    (@routed (vector, $rt:ident); vector, $m:ident, ref, $k:ident, table_id, $req:ty, $ret:ty) => { fn $m(&self, r: &$req) -> model::Result<$ret> { self.$rt(r.table_id)?.$m(r) } };
+    (@$mode:ident $args:tt; $($other:tt)*) => {};
+    (@d $m:ident, val, $k:ident, $req:ty, $ret:ty) => { fn $m(&self, req: $req) -> model::Result<$ret>; };
+    (@d $m:ident, $pm:ident, vector_nprobe, $req:ty, $ret:ty) => { $crate::table_port_op_emit!(@u $m, $req, $ret); };
+    (@d $m:ident, $pm:ident, vector_none, $req:ty, $ret:ty) => { $crate::table_port_op_emit!(@u $m, $req, $ret); };
+    (@d $m:ident, $pm:ident, write_gsi, $req:ty, $ret:ty) => { $crate::table_port_op_emit!(@u $m, $req, $ret); };
+    (@d $m:ident, $pm:ident, $k:ident, $req:ty, $ret:ty) => { fn $m(&self, req: &$req) -> model::Result<$ret>; };
+    (@u $m:ident, $req:ty, $ret:ty) => { fn $m(&self, _req: &$req) -> model::Result<$ret> { Err(model::Error::InvalidArgument(concat!(stringify!($m), " is not supported").into())) } };
+    (@p table, table; $($t:tt)*) => { $($t)* };
+    (@p scan, scan; $($t:tt)*) => { $($t)* };
+    (@p vector, vector; $($t:tt)*) => { $($t)* };
+    (@p stream, stream; $($t:tt)*) => { $($t)* };
+    (@p $a:ident, $b:ident; $($t:tt)*) => {};
+    (@r $ty:ty) => { $ty };
+    (@r) => { () };
 }
 
 // Consumes `for_each_table_op!` for common unary operations alongside explicit special operations.
