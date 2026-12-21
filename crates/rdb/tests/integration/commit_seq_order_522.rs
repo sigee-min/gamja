@@ -272,13 +272,6 @@ struct TestCluster {
     engine: Arc<RdbEngine>,
 }
 
-type OpenedCluster = (
-    Vec<Arc<Store>>,
-    Arc<Store>,
-    Arc<K4BarrierRouter>,
-    Arc<RdbEngine>,
-);
-
 impl TestCluster {
     fn new() -> Self {
         Self::with_config(RdbConfig::default())
@@ -315,6 +308,7 @@ impl TestCluster {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn open_inner(
         shard_paths: &[PathBuf],
         cat_path: &Path,
@@ -322,7 +316,12 @@ impl TestCluster {
         slab: &Arc<MemSlab>,
         cat_slab: &Arc<MemSlab>,
         config: RdbConfig,
-    ) -> contracts::rdb::RdbResult<OpenedCluster> {
+    ) -> contracts::rdb::RdbResult<(
+        Vec<Arc<Store>>,
+        Arc<Store>,
+        Arc<K4BarrierRouter>,
+        Arc<RdbEngine>,
+    )> {
         let mut stores = Vec::with_capacity(shard_paths.len());
         let mut durabilities = Vec::with_capacity(shard_paths.len());
         for path in shard_paths {
@@ -845,70 +844,55 @@ async fn concurrent_cow_branch_commits_preserve_overlay_history_and_reopen_parit
 
 #[tokio::test]
 async fn corrupt_commit_seq_fails_closed_and_healthy_reopen_exposes_max() {
-    use rdb::storage::branch_io::RDB_COMMIT_SEQ_KEY as KEY;
+    use rdb::storage::branch_io::RDB_COMMIT_SEQ_KEY as K;
     use volume::{DEFAULT_KV_COMMIT_TIMEOUT as TO, KvOp};
     let c = TestCluster::new();
     assert_eq!(c.engine.current_commit_seq(), 1);
-    let (_d, paths, cat, cfg, slab, cslab) = (
-        c.dir,
-        c.shard_paths,
-        c.cat_path,
-        c.config,
-        c.slab,
-        c.cat_slab,
-    );
     drop((c.engine, c.router, c.stores, c._cat_store));
-    let raw = |p: &PathBuf, put: Option<&[u8]>| -> Option<Vec<u8>> {
-        let s = Store::new(
-            Group::open(std::slice::from_ref(p)).unwrap(),
-            Limits::default(),
-        )
-        .unwrap();
-        if let Some(v) = put {
-            s.commit_kv_ops(&[KvOp::Put(KEY, v)], TO).unwrap();
-        }
-        s.snapshot()
-            .unwrap()
-            .get_with(KEY, |b| Ok(b.to_vec()))
-            .unwrap()
-    };
-    let snap = || paths.iter().map(|p| raw(p, None)).collect::<Vec<_>>();
-    let seed = |vals: [&[u8]; 3]| {
-        paths.iter().zip(vals).for_each(|(p, v)| {
-            raw(p, Some(v));
-        });
-        snap()
-    };
-    let reopen = || TestCluster::open_inner(&paths, &cat, false, &slab, &cslab, cfg.clone());
-    let seq = [7u64, 12, 42].map(u64::to_be_bytes);
-    let (s7, s12, s42, bad) = (&seq[0][..], &seq[1][..], &seq[2][..], &b"bad"[..]);
-    for vals in [[s7, bad, s42], [bad, s12, s42]] {
-        let before = seed(vals);
-        let msg = reopen().err().unwrap().to_string();
-        assert!(
-            msg.contains("corrupt RDB persisted commit_seq length"),
-            "{msg}"
-        );
-        assert_eq!(snap(), before);
-    }
-    let mut eng = None;
-    for vals in [[s7, s12, s42], [s42, s12, s7]] {
-        drop(eng.take());
-        seed(vals);
-        let opened = reopen().unwrap();
-        assert_eq!(opened.3.current_commit_seq(), 42);
-        eng = Some(opened.3);
-    }
-    let eng = eng.unwrap();
-    for sql in [
-        "CREATE TABLE t_seq (id INT PRIMARY KEY)",
-        "INSERT INTO t_seq VALUES (1)",
-    ] {
-        eng.execute_statement(&sess("postgres"), sql, &[])
-            .await
+    let (ps, cat, sl, cs, cfg) = (&c.shard_paths, &c.cat_path, &c.slab, &c.cat_slab, &c.config);
+    let rw = |put: &[&[u8]]| -> Vec<Option<Vec<u8>>> {
+        let mut out = vec![];
+        for (i, p) in ps.iter().chain([cat]).enumerate() {
+            let s = Store::new(
+                Group::open(std::slice::from_ref(p)).unwrap(),
+                Limits::default(),
+            )
             .unwrap();
+            if let Some(v) = put.get(i) {
+                s.commit_kv_ops(&[KvOp::Put(K, v)], TO).unwrap();
+            }
+            let v = s.snapshot().unwrap().get_with(K, |b| Ok(b.to_vec()));
+            out.push(v.unwrap());
+        }
+        out
+    };
+    let [s7, s12, s42] = [7u64, 12, 42].map(u64::to_be_bytes);
+    let (s7, s12, s42, bad) = (&s7[..], &s12[..], &s42[..], &b"bad"[..]);
+    for (vals, want) in [
+        ([s7, bad, s42], None),
+        ([bad, s12, s42], None),
+        ([s7, s12, s42], Some(42)),
+        ([s42, s12, s7], Some(42)),
+    ] {
+        let before = rw(&vals);
+        let res = TestCluster::open_inner(ps, cat, false, sl, cs, cfg.clone());
+        let Some(seq) = want else {
+            let m = res.err().unwrap().to_string();
+            assert!(m.contains("corrupt RDB persisted commit_seq length"), "{m}");
+            assert_eq!(rw(&[]), before);
+            continue;
+        };
+        let eng = res.unwrap().3;
+        assert_eq!(eng.current_commit_seq(), seq);
+        if vals[0] == s42 {
+            let s = sess("postgres");
+            let ddl = "CREATE TABLE t_seq (id INT PRIMARY KEY)";
+            eng.execute_statement(&s, ddl, &[]).await.unwrap();
+            let ins = "INSERT INTO t_seq VALUES (1)";
+            eng.execute_statement(&s, ins, &[]).await.unwrap();
+            assert!(eng.current_commit_seq() > seq);
+        }
     }
-    assert!(eng.current_commit_seq() > 42);
 }
 
 mod branch_port {
