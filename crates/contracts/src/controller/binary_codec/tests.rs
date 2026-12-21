@@ -2,8 +2,9 @@ use super::*;
 use crate::{
     agent::{MaintenanceKind, NodeState},
     controller::{
-        HeartbeatBatchRequest, HeartbeatItem, MAX_CTRL_AGENTS_PER_FRAME, MAX_HEARTBEAT_BATCH,
-        MAX_LIVENESS_NODES, NodeDescriptor, maintenance_kinds_to_mask,
+        AgentRecord, HeartbeatBatchRequest, HeartbeatItem, MAX_CTRL_AGENTS_PER_FRAME,
+        MAX_CTRL_FRAME_BYTES, MAX_HEARTBEAT_BATCH, MAX_LIVENESS_NODES, NodeDescriptor,
+        SnapshotResyncCursor, TopologyDelta, maintenance_kinds_to_mask,
     },
     replication::{ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole},
 };
@@ -321,6 +322,68 @@ fn codec_fixture_bytes_and_boundaries() {
         hex_of(&sealed),
         "5453544652414d4501000500616c70686104030201511b1da5c0c9d7a8b9d4b9f37050177c0e0acc6729ddaa0bed9f80c230c91b24"
     );
+
+    // Full-resync pagination: empty, multi-page mixed, first-page delta, and fail-closed errors.
+    let mut r: WatchTopologyDeltaReply = serde_json::from_str(r#"{"revision":7,"epoch":3,"leader_id":"00000000000000000000000000000001","leader_addr":"","full_snapshot":{"epoch":3,"revision":7,"min_term":2}}"#).unwrap();
+    r.leader_id = ReplicaId([0; 16]);
+    let (ef, en) = encode_full_resync_page(&r, None).unwrap();
+    let ed = decode_watch_topology_delta_reply(&ef).unwrap();
+    assert!(en.is_none() && FullResyncAssembler::new().push_reply(ed).unwrap() == r.full_snapshot);
+    let mut bad = ef;
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(decode_watch_topology_delta_reply(&bad).is_err());
+    let mut base: AgentRecord = serde_json::from_str(r#"{"replica_id":"00000000000000000000000000000001","pool_id":"p","node_id":"n","rack":"r","rpc_addr":"10.0.0.1:7000","role":"follower","node_state":"active","last_heartbeat_ms":1,"labels":{}}"#).unwrap();
+    base.labels = (0..64)
+        .map(|i| (format!("k{i:099}"), "v".repeat(250)))
+        .collect();
+    let mut r: WatchTopologyDeltaReply = serde_json::from_str(r#"{"revision":7,"epoch":3,"leader_id":"00000000000000000000000000000001","leader_addr":"10.0.0.1:7443","active_features":["f1"],"full_snapshot":{"epoch":3,"revision":7,"min_term":2,"decision_group":"09090909090909090909090909090909","replica_groups":[{"group_id":"09090909090909090909090909090909","leader_replica":"00000000000000000000000000000001","term":2,"members":["00000000000000000000000000000001"],"last_promotion_ms":1,"sub_quorum_fail_closed":false}],"unavailable_replicas":["00000000000000000000000000000002"]}}"#).unwrap();
+    let d = TopologyDelta::default().with_computed_hash().unwrap();
+    r.delta = Some(d.clone());
+    r.full_snapshot.as_mut().unwrap().agents = (1..=400u16)
+        .map(|i| {
+            let mut a = base.clone();
+            a.replica_id.0[14..].copy_from_slice(&i.to_be_bytes());
+            a.node_id = format!("n{i}");
+            a
+        })
+        .collect();
+    let (mut cur, mut pages, mut asm) = (None, 0, FullResyncAssembler::new());
+    let out = loop {
+        let (frame, next) = encode_full_resync_page(&r, cur).unwrap();
+        let dec = decode_watch_topology_delta_reply(&frame).unwrap();
+        assert!(
+            frame.len() <= MAX_CTRL_FRAME_BYTES
+                && dec.delta.as_ref() == (pages == 0).then_some(&d)
+                && dec.active_features == r.active_features
+                && dec.leader_id == replica_id(1)
+                && dec.next_snapshot_cursor == next
+        );
+        if pages == 0 {
+            let mut stall = asm.clone();
+            stall.push_reply(dec.clone()).unwrap();
+            assert!(stall.push_reply(dec.clone()).is_err());
+        }
+        let done = asm.push_reply(dec).unwrap();
+        pages += 1;
+        cur = next;
+        if cur.is_none() {
+            break done;
+        }
+    };
+    assert!(pages >= 2 && out == r.full_snapshot);
+    for (r0, a0) in [(9, 0), (7, 401)] {
+        assert!(
+            encode_full_resync_page(
+                &r,
+                Some(SnapshotResyncCursor {
+                    snapshot_revision: r0,
+                    agent_offset: a0,
+                    ..Default::default()
+                })
+            )
+            .is_err()
+        );
+    }
 
     #[cfg(feature = "table")]
     {
