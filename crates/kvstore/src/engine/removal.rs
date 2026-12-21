@@ -1,12 +1,10 @@
 //! Each hash field or set member owns exactly one row. ZREM also owns a score index.
-use std::collections::HashSet;
-
 use bytes::Bytes;
 use contracts::table::{AttributeValue, TransactWriteAction};
 
 use super::{
-    KvEngine, arity_err,
-    schema::{self, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS},
+    KvEngine,
+    schema::{self, ATTR_SK, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace},
     storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err},
 };
 use crate::resp::RespValue;
@@ -25,24 +23,8 @@ impl Removal {
 
     fn apply(self, engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> Result<i64, RespValue> {
         let Self(cmd, noun, kind, encode) = self;
-        if args.len() < 2 {
-            return Err(arity_err(cmd));
-        }
-        let (key, operands) = (&args[0], &args[1..]);
-        if operands.len() > MAX_CMD_KEYS {
-            return Err(RespValue::error(format!(
-                "ERR too many {noun} (max {MAX_CMD_KEYS})"
-            )));
-        }
-        let pk = schema::data_pk(ks, key)?;
-        let mut seen = HashSet::with_capacity(operands.len());
-        let mut unique = Vec::with_capacity(operands.len());
-        for operand in operands {
-            schema::check_field_len(operand)?;
-            if seen.insert(operand) {
-                unique.push(operand);
-            }
-        }
+        let (pk, unique) = super::prepare_operands(ks, args, cmd, noun, schema::check_field_len)?;
+        let key = &args[0];
 
         for _ in 0..MAX_TX_CONFLICT_RETRIES {
             let meta = engine.get_fence(&pk)?;

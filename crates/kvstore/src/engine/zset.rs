@@ -1,6 +1,6 @@
 //! Sorted Set (ZSet) commands: `ZADD`, `ZREM`, `ZRANGE`, `ZSCORE`, `ZCARD`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
 use contracts::table::order_key::ordered_f64;
@@ -125,33 +125,11 @@ fn zadd_atomic(
 
 /// `ZREM key member [member ...]`
 pub fn cmd_zrem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
-    if args.len() < 2 {
-        return arity_err("ZREM");
-    }
-    let members = &args[1..];
-    if members.len() > MAX_CMD_KEYS {
-        return RespValue::error(format!("ERR too many members (max {MAX_CMD_KEYS})"));
-    }
-    let pk = match schema::data_pk(ks, &args[0]) {
-        Ok(pk) => pk,
-        Err(e) => return e,
-    };
-
-    let mut seen = HashSet::with_capacity(members.len());
-    let mut unique: Vec<&[u8]> = Vec::with_capacity(members.len());
-    for m in members {
-        if let Err(e) = schema::zset_member_sk(0, m) {
-            return e;
-        }
-        if seen.insert(m.as_ref()) {
-            unique.push(m.as_ref());
-        }
-    }
-
-    match zrem_atomic(engine, ks, &args[0], &pk, &unique) {
-        Ok(n) => RespValue::integer(n as i64),
-        Err(e) => e,
-    }
+    super::prepare_operands(ks, args, "ZREM", "members", |m| {
+        schema::zset_member_sk(0, m).map(|_| ())
+    })
+    .and_then(|(pk, unique)| zrem_atomic(engine, ks, &args[0], &pk, &unique))
+    .map_or_else(std::convert::identity, |n| RespValue::integer(n as i64))
 }
 
 fn zrem_atomic(

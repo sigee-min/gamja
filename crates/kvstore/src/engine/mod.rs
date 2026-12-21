@@ -13,6 +13,7 @@ pub(crate) mod storage;
 pub mod string;
 pub mod zset;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -564,6 +565,36 @@ pub(crate) enum QuerySkFilter<'a> {
 /// Format standard wrong-arity error.
 pub(crate) fn arity_err(cmd: &str) -> RespValue {
     RespValue::error(format!("ERR wrong number of arguments for '{cmd}' command"))
+}
+
+/// Validate arity, raw operand count, data key, and ordered unique operands.
+pub(super) fn prepare_operands<'a>(
+    ks: &Keyspace,
+    args: &'a [Bytes],
+    cmd: &str,
+    noun: &str,
+    validate: impl Fn(&[u8]) -> Result<(), RespValue>,
+) -> Result<(String, Vec<&'a [u8]>), RespValue> {
+    if args.len() < 2 {
+        return Err(arity_err(cmd));
+    }
+    let operands = &args[1..];
+    if operands.len() > MAX_CMD_KEYS {
+        return Err(RespValue::error(format!(
+            "ERR too many {noun} (max {MAX_CMD_KEYS})"
+        )));
+    }
+    let pk = schema::data_pk(ks, &args[0])?;
+    let mut seen = HashSet::with_capacity(operands.len());
+    let mut unique = Vec::with_capacity(operands.len());
+    for operand in operands {
+        let raw = operand.as_ref();
+        validate(raw)?;
+        if seen.insert(raw) {
+            unique.push(raw);
+        }
+    }
+    Ok((pk, unique))
 }
 
 const INVALID_CLIENT_NAME: &str =
