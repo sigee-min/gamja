@@ -18,6 +18,7 @@ pub const RDB_WIRE_MAGIC: &[u8; 6] = &Magic::RdbRpcV1.as_6();
 const RDB_WIRE_VERSION: u16 = 1;
 const RDB_WIRE_FRAME_OVERHEAD_BYTES: usize = 6 + 2 + 1 + 4 + 32;
 const SMALL_FRAME_BODY_HINT: usize = 512;
+const JSON_CHUNK_BYTES: usize = 8 * 1024;
 const OVERSIZE_MSG: &str = "rdb RPC frame exceeds 24 MiB limit";
 
 /// Maximum encoded RDB RPC frame size (`24 MiB`, accommodating COPY and large TOAST rows).
@@ -44,91 +45,113 @@ const U8_JSON: [([u8; 4], usize); 256] = {
     t
 };
 
-fn reserve_capped(buf: &mut Vec<u8>, len: usize) {
-    let need = buf.len() + len;
+#[inline]
+fn oversize_err() -> Error {
+    Error::InvalidArgument(OVERSIZE_MSG.into())
+}
+
+#[inline]
+fn push_capped(buf: &mut Vec<u8>, rem: &mut usize, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() > *rem {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, OVERSIZE_MSG));
+    }
+    let need = buf.len() + bytes.len();
     if need > buf.capacity() {
         let cap = need
             .max(buf.capacity().saturating_mul(2))
             .min(MAX_RDB_WIRE_FRAME_BYTES);
         buf.reserve_exact(cap - buf.len());
     }
+    buf.extend_from_slice(bytes);
+    *rem -= bytes.len();
+    Ok(())
 }
 
-struct FrameJsonWriter<'a>(Option<&'a mut Vec<u8>>, usize);
+struct FrameJsonWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    rem: usize,
+    chunk: [u8; JSON_CHUNK_BYTES],
+    pos: usize,
+}
 
 impl FrameJsonWriter<'_> {
-    #[cold]
-    fn grow_or_err(buf: &mut Vec<u8>, rem: usize, len: usize) -> io::Result<()> {
-        if len > rem {
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, OVERSIZE_MSG));
+    #[inline(always)]
+    fn flush_chunk(&mut self) -> io::Result<()> {
+        if self.pos == 0 {
+            return Ok(());
         }
-        reserve_capped(buf, len);
+        let n = self.pos;
+        push_capped(self.buf, &mut self.rem, &self.chunk[..n])?;
+        self.pos = 0;
         Ok(())
+    }
+
+    #[cold]
+    fn push_slow(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.flush_chunk()?;
+        if bytes.len() < JSON_CHUNK_BYTES {
+            self.chunk[..bytes.len()].copy_from_slice(bytes);
+            self.pos = bytes.len();
+            return Ok(());
+        }
+        push_capped(self.buf, &mut self.rem, bytes)
     }
 
     #[inline(always)]
     fn push(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let Some(buf) = self.0.as_deref_mut() else {
-            self.1 = self.1.saturating_add(bytes.len());
+        if bytes.len() <= JSON_CHUNK_BYTES - self.pos {
+            let end = self.pos + bytes.len();
+            self.chunk[self.pos..end].copy_from_slice(bytes);
+            self.pos = end;
             return Ok(());
-        };
-        if bytes.len() > self.1 || bytes.len() > buf.capacity() - buf.len() {
-            Self::grow_or_err(buf, self.1, bytes.len())?;
         }
-        buf.extend_from_slice(bytes);
-        self.1 -= bytes.len();
-        Ok(())
+        self.push_slow(bytes)
     }
 
     fn write_json<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
         serde_json::to_writer(self, value).map_err(|e| {
-            Error::InvalidArgument(if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-                OVERSIZE_MSG.into()
+            if e.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                oversize_err()
             } else {
-                format!("rdb encode error: {e}").into()
-            })
+                Error::InvalidArgument(format!("rdb encode error: {e}").into())
+            }
         })
     }
 
     fn write_raw(&mut self, bytes: &[u8]) -> Result<()> {
-        self.push(bytes)
-            .map_err(|_| Error::InvalidArgument(OVERSIZE_MSG.into()))
+        self.push(bytes).map_err(|_| oversize_err())
     }
 
     fn write_u8_slice_json(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > self.1 / 2 {
-            return Err(Error::InvalidArgument(OVERSIZE_MSG.into()));
+        self.flush_chunk().map_err(|_| oversize_err())?;
+        if bytes.len() > self.rem / 2 {
+            return Err(oversize_err());
         }
         let mut exact = 0usize;
         for &b in bytes {
             exact += U8_JSON[b as usize].1;
         }
-        exact = exact.saturating_sub(usize::from(!bytes.is_empty()));
-        let total = exact + 2;
-        if total > self.1 {
-            return Err(Error::InvalidArgument(OVERSIZE_MSG.into()));
+        let total = exact.saturating_sub(usize::from(!bytes.is_empty())) + 2;
+        if total > self.rem {
+            return Err(oversize_err());
         }
-        let Some(buf) = self.0.as_deref_mut() else {
-            self.1 = self.1.saturating_add(total);
-            return Ok(());
-        };
         // Reserve room for `payload`, closing `}}`, and the 32-byte BLAKE3 trailer in one alloc.
-        buf.reserve_exact(
+        self.buf.reserve_exact(
             total
                 .saturating_add(34)
-                .min(MAX_RDB_WIRE_FRAME_BYTES - buf.len()),
+                .min(MAX_RDB_WIRE_FRAME_BYTES - self.buf.len()),
         );
-        buf.push(b'[');
+        self.buf.push(b'[');
         if let Some((&last, head)) = bytes.split_last() {
             for &b in head {
                 let (digits, l) = U8_JSON[b as usize];
-                buf.extend_from_slice(&digits[..l]);
+                self.buf.extend_from_slice(&digits[..l]);
             }
             let (digits, l) = U8_JSON[last as usize];
-            buf.extend_from_slice(&digits[..l - 1]);
+            self.buf.extend_from_slice(&digits[..l - 1]);
         }
-        buf.push(b']');
-        self.1 -= total;
+        self.buf.push(b']');
+        self.rem -= total;
         Ok(())
     }
 }
@@ -144,7 +167,7 @@ impl Write for FrameJsonWriter<'_> {
         self.push(bytes)
     }
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.flush_chunk()
     }
 }
 
@@ -161,9 +184,15 @@ fn encode_sealed_with(
             w.write_u8(kind);
             let len_pos = w.len();
             w.write_u32_be(0);
-            let mut out = FrameJsonWriter(Some(w.as_mut_vec()), MAX_RDB_PAYLOAD_BYTES);
+            let mut out = FrameJsonWriter {
+                buf: w.as_mut_vec(),
+                rem: MAX_RDB_PAYLOAD_BYTES,
+                chunk: [0; JSON_CHUNK_BYTES],
+                pos: 0,
+            };
             f(&mut out)?;
-            let len = (MAX_RDB_PAYLOAD_BYTES - out.1) as u32;
+            out.flush_chunk().map_err(|_| oversize_err())?;
+            let len = (MAX_RDB_PAYLOAD_BYTES - out.rem) as u32;
             w.as_mut_vec()[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
             Ok(())
         },
@@ -172,83 +201,6 @@ fn encode_sealed_with(
 
 fn encode_sealed<T: Serialize>(kind: u8, value: &T) -> Result<Vec<u8>> {
     encode_sealed_with(kind, |out| out.write_json(value))
-}
-
-fn encode_sealed_bounded<T: Serialize>(kind: u8, value: &T, upper_bound: usize) -> Result<Vec<u8>> {
-    if upper_bound > MAX_RDB_PAYLOAD_BYTES / 2 {
-        return encode_sealed(kind, value);
-    }
-    seal_versioned_frame(
-        RDB_WIRE_MAGIC,
-        RDB_WIRE_VERSION,
-        Endian::Big,
-        SMALL_FRAME_BODY_HINT,
-        |w| {
-            w.write_u8(kind);
-            let len_pos = w.len();
-            w.write_u32_be(0);
-            let before = w.len();
-            serde_json::to_writer(w.as_mut_vec(), value)
-                .map_err(|e| Error::InvalidArgument(format!("rdb encode error: {e}").into()))?;
-            let len = (w.len() - before) as u32;
-            w.as_mut_vec()[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
-            Ok(())
-        },
-    )
-}
-
-fn value_json_upper_bound(v: &RdbValue) -> usize {
-    match v {
-        RdbValue::Text(s) | RdbValue::Jsonb(s) | RdbValue::Numeric(s) => {
-            s.len().saturating_mul(6).saturating_add(24)
-        }
-        RdbValue::Bytea(b) => b.len().saturating_mul(4).saturating_add(20),
-        RdbValue::Vector(f) => f.len().saturating_mul(24).saturating_add(20),
-        RdbValue::Array(items) => items.iter().fold(24usize, |a, x| {
-            a.saturating_add(value_json_upper_bound(x))
-                .saturating_add(1)
-        }),
-        RdbValue::Uuid(_) => 80,
-        _ => 48,
-    }
-}
-
-fn query_json_upper_bound(q: &RdbQueryResult) -> usize {
-    let cols = q.columns.iter().fold(0usize, |a, c| {
-        a.saturating_add(c.name.len().saturating_mul(6))
-            .saturating_add(128)
-    });
-    let rows = q.rows.iter().fold(0usize, |a, r| {
-        let rb = r.values.iter().fold(16usize, |ra, v| {
-            ra.saturating_add(value_json_upper_bound(v))
-                .saturating_add(1)
-        });
-        a.saturating_add(rb).saturating_add(1)
-    });
-    let tag = match &q.command_tag {
-        RdbCommandTag::Set { name, values, .. } => {
-            values
-                .iter()
-                .fold(name.len().saturating_mul(6).saturating_add(64), |a, v| {
-                    a.saturating_add(v.len().saturating_mul(6))
-                        .saturating_add(4)
-                })
-        }
-        RdbCommandTag::CommitWithSettings(map) => map.iter().fold(64usize, |a, (k, vs)| {
-            vs.iter().fold(
-                a.saturating_add(k.len().saturating_mul(6))
-                    .saturating_add(8),
-                |va, v| {
-                    va.saturating_add(v.len().saturating_mul(6))
-                        .saturating_add(4)
-                },
-            )
-        }),
-        _ => 64,
-    };
-    cols.saturating_add(rows)
-        .saturating_add(tag)
-        .saturating_add(128)
 }
 
 fn decode_sealed<T: for<'de> Deserialize<'de>>(bytes: &[u8], expected_kind: u8) -> Result<T> {
@@ -322,10 +274,7 @@ pub fn decode_rdb_request(bytes: &[u8]) -> Result<RdbRequest> {
 
 /// Encode an [`RdbResponse`] into a BLAKE3-sealed `GJRDB1` frame in one bounded buffer.
 pub fn encode_rdb_response(resp: &RdbResponse) -> Result<Vec<u8>> {
-    match resp {
-        RdbResponse::Query(q) => encode_sealed_bounded(2, resp, query_json_upper_bound(q)),
-        other => encode_sealed(2, other),
-    }
+    encode_sealed(2, resp)
 }
 
 /// Decode and BLAKE3-verify a `GJRDB1`-framed [`RdbResponse`].
@@ -333,12 +282,25 @@ pub fn decode_rdb_response(bytes: &[u8]) -> Result<RdbResponse> {
     decode_sealed(bytes, 2)
 }
 
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn json_encoded_len<T: Serialize>(value: &T) -> usize {
-    let mut counter = FrameJsonWriter(None, 0);
+    let mut counter = CountingWriter(0);
     if serde_json::to_writer(&mut counter, value).is_err() {
         return usize::MAX;
     }
-    counter.1
+    counter.0
 }
 
 #[derive(Serialize)]

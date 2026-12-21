@@ -412,6 +412,7 @@ pub(super) fn verify_rdb(
             CommitTx { session: &s => s.clone(), tx_id: tx => tx };
             RollbackTx { session: &s => s.clone(), tx_id: tx => tx };
             CopyIn { session: &s => s.clone(), sql: sql => sql.into(), payload: &copy => copy.clone() };
+            CopyIn { session: &s => s.clone(), sql: sql => sql.into(), payload: &[7] => vec![7] };
             CopyIn { session: &s => s.clone(), sql: sql => sql.into(), payload: &[] => vec![] };
             CopyOut { session: &s => s.clone(), sql: sql => sql.into() };
             GetRoleAuthInfo { cluster: "c" => "c".into(), role_name: "r" => "r".into() };
@@ -423,6 +424,11 @@ pub(super) fn verify_rdb(
         let exact = MAX_RDB_WIRE_FRAME_BYTES - encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: "" }).unwrap().len();
         assert_eq!(encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: &"a".repeat(exact) }).unwrap().len(), MAX_RDB_WIRE_FRAME_BYTES);
         assert!(encode_rdb_request_ref(RR::GetRoleAuthInfo { cluster: "", role_name: &"a".repeat(exact + 1) }).is_err());
+        let q_base = RdbQueryResult { columns: vec![], rows: vec![RdbRow { values: vec![RdbValue::Array(vec![RdbValue::Text("a\"b\\c\n".into())]), RdbValue::Text(String::new())] }], command_tag: RdbCommandTag::Select(1), rows_affected: 1, tx_id: None, truncated: false };
+        let q_exact = MAX_RDB_WIRE_FRAME_BYTES - encode_rdb_response(&RP::Query(q_base.clone())).unwrap().len();
+        let q_pad = |t: String| { let mut q = q_base.clone(); q.rows[0].values[1] = RdbValue::Text(t); RP::Query(q) };
+        assert_eq!(encode_rdb_response(&q_pad(format!("{}\"", "a".repeat(q_exact - 2)))).unwrap().len(), MAX_RDB_WIRE_FRAME_BYTES);
+        assert!(encode_rdb_response(&q_pad(format!("{}\"", "a".repeat(q_exact - 1)))).is_err());
         let (mut trail, mut flip) = (frame(1, br#"{"GetRoleAuthInfo":{"cluster":"","role_name":""}}"#), frame(1, br#"{"GetRoleAuthInfo":{"cluster":"","role_name":""}}"#));
         flip[10] ^= 1; trail.push(0);
         for bad in [frame(2, b"{}"), flip, trail, b"XXXXXX".to_vec(), vec![0; MAX_RDB_WIRE_FRAME_BYTES + 1]] { assert!(decode_rdb_request(&bad).is_err()); }
