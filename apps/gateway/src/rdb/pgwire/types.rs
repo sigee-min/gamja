@@ -532,4 +532,102 @@ async fn text_array_and_scalar_encoding_preserves_wire_contract() {
         want[1..5].copy_from_slice(&len.to_be_bytes());
         assert_eq!(got, want, "{fmts:?}");
     }
+    use {super::backend_buf::BackendBuf, RdbErrorCode as E};
+    let (max_c, min_c, m_col) = (isize::from(i16::MAX), isize::from(i16::MIN), meta(Int4));
+    let over_cols = vec![m_col.clone(); max_c as usize + 1];
+    let mut pr = BackendBuf::new();
+    for (fmts, code) in [
+        (&[0, 0][..], E::InternalError),
+        (&[2][..], E::FeatureNotSupported),
+    ] {
+        assert_eq!(
+            pr.row_description(&over_cols, fmts).map_err(|e| e.code),
+            Err(code)
+        );
+    }
+    let slice_cases = [
+        (0, true),
+        (max_c, true),
+        (max_c + 1, false),
+        (65_536, false),
+    ];
+    let copy_cases = [(0, true), (max_c, true), (-1, false), (min_c, false)];
+    for (tag, cases) in [
+        (b'T', slice_cases),
+        (b'D', slice_cases),
+        (b't', slice_cases),
+        (b'G', copy_cases),
+        (b'H', copy_cases),
+    ] {
+        for (n, ok) in cases {
+            let mut b = BackendBuf::new();
+            b.no_data();
+            let pre = b.len();
+            let res = match tag {
+                b'T' => b.row_description(&vec![m_col.clone(); n as usize], &[]),
+                b'D' => {
+                    b.data_row(&vec![None; n as usize]);
+                    b.check_overflow()
+                }
+                b't' => {
+                    b.parameter_description(&vec![23; n as usize]);
+                    b.check_overflow()
+                }
+                b'G' => {
+                    b.copy_in_response(n as i16);
+                    b.check_overflow()
+                }
+                _ => {
+                    b.copy_out_response(n as i16);
+                    b.check_overflow()
+                }
+            };
+            if !ok {
+                let want = if tag == b'T' {
+                    E::NumericValueOutOfRange
+                } else {
+                    E::OutOfMemory
+                };
+                assert_eq!(res.map_err(|e| e.code), Err(want), "{tag:?} {n}");
+                assert_eq!((b.len(), b.check_overflow().is_err()), (pre, tag != b'T'));
+                continue;
+            }
+            let mut wire = Vec::new();
+            assert!(res.is_ok(), "{tag:?} {n}");
+            b.flush_to(&mut wire).await.unwrap();
+            let frame = &wire[pre..];
+            let flen = i32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize;
+            assert_eq!((frame[0], frame.len()), (tag, flen + 1));
+            let mut p = &frame[5..];
+            if matches!(tag, b'G' | b'H') {
+                assert_eq!(p[0], 0);
+                p = &p[1..];
+            }
+            assert_eq!(isize::from(i16::from_be_bytes([p[0], p[1]])), n);
+            p = &p[2..];
+            match tag {
+                b'T' => (0..n).for_each(|_| p = &p[p.iter().position(|&c| c == 0).unwrap() + 19..]),
+                b'D' => (0..n).for_each(|_| {
+                    assert_eq!(&p[..4], &(-1i32).to_be_bytes());
+                    p = &p[4..];
+                }),
+                b't' => p = &p[n as usize * 4..],
+                _ => p = &p[n as usize * 2..],
+            }
+            assert!(p.is_empty(), "{tag:?} {n}");
+        }
+    }
+    let (mut hw, max_row, mut sink) = (BackendBuf::new(), vec![None; max_c as usize], Vec::new());
+    hw.data_row(&max_row);
+    hw.data_row(&max_row);
+    let pre = hw.len();
+    assert!(hw.should_flush() && hw.check_overflow().is_ok());
+    hw.copy_in_response(-1);
+    assert!(hw.check_overflow().is_err() && hw.len() == pre);
+    hw.flush_if_high_water(&mut sink).await.unwrap();
+    assert!(sink.is_empty());
+    hw.reset_for_fatal_error(&RdbError::out_of_memory("boom"));
+    assert!(hw.check_overflow().is_ok());
+    hw.flush_to(&mut sink).await.unwrap();
+    assert_eq!(sink[0], b'E');
 }

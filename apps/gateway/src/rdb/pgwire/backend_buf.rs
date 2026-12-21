@@ -213,12 +213,22 @@ impl BackendBuf {
         for &fmt in formats {
             super::types::parse_format_code(fmt, "result")?;
         }
-        let len = columns.iter().try_fold(2usize, |acc, col| {
+        let Some((count, n)) = checked_i16_count(columns.len()) else {
+            return Err(RdbError::new(
+                RdbErrorCode::NumericValueOutOfRange,
+                format!(
+                    "RowDescription column count {} exceeds protocol limit {}",
+                    columns.len(),
+                    i16::MAX
+                ),
+            ));
+        };
+        let len = columns[..n].iter().try_fold(2usize, |acc, col| {
             acc.checked_add(col.name.len())?.checked_add(19)
         });
         self.write_frame(b'T', len, |b| {
-            b.put_i16(columns.len() as i16);
-            for (col, fmt) in columns.iter().zip(resolved) {
+            b.put_i16(count);
+            for (col, fmt) in columns[..n].iter().zip(resolved) {
                 write_column_desc(b, col, fmt);
             }
         });
@@ -226,13 +236,17 @@ impl BackendBuf {
     }
 
     pub fn data_row(&mut self, encoded_fields: &[Option<Vec<u8>>]) {
-        let len = encoded_fields.iter().try_fold(2usize, |acc, field| {
+        let Some((count, n)) = checked_i16_count(encoded_fields.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        let len = encoded_fields[..n].iter().try_fold(2usize, |acc, field| {
             let f_len = field.as_ref().map_or(0, Vec::len);
             acc.checked_add(4)?.checked_add(f_len)
         });
         self.write_frame(b'D', len, |b| {
-            b.put_i16(encoded_fields.len() as i16);
-            for field in encoded_fields {
+            b.put_i16(count);
+            for field in &encoded_fields[..n] {
                 match field {
                     None => b.put_i32(-1),
                     Some(bytes) => {
@@ -276,34 +290,37 @@ impl BackendBuf {
     }
 
     pub fn parameter_description(&mut self, oids: &[u32]) {
-        let len = oids.len().checked_mul(4).and_then(|n| n.checked_add(2));
+        let Some((count, n)) = checked_i16_count(oids.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        let len = n.checked_mul(4).and_then(|bytes| bytes.checked_add(2));
         self.write_frame(b't', len, |b| {
-            b.put_i16(oids.len() as i16);
-            for &oid in oids {
+            b.put_i16(count);
+            for &oid in &oids[..n] {
                 b.put_i32(oid as i32);
             }
         });
     }
 
     pub fn copy_in_response(&mut self, num_cols: i16) {
-        let cols = usize::try_from(num_cols).unwrap_or(0);
-        let len = cols.checked_mul(2).and_then(|n| n.checked_add(3));
-        self.write_frame(b'G', len, |b| {
-            b.put_i8(0); // text format
-            b.put_i16(num_cols);
-            for _ in 0..num_cols {
-                b.put_i16(0);
-            }
-        });
+        self.write_copy_response(b'G', num_cols);
     }
 
     pub fn copy_out_response(&mut self, num_cols: i16) {
-        let cols = usize::try_from(num_cols).unwrap_or(0);
+        self.write_copy_response(b'H', num_cols);
+    }
+
+    fn write_copy_response(&mut self, tag: u8, num_cols: i16) {
+        let Ok(cols) = usize::try_from(num_cols) else {
+            self.overflowed = true;
+            return;
+        };
         let len = cols.checked_mul(2).and_then(|n| n.checked_add(3));
-        self.write_frame(b'H', len, |b| {
+        self.write_frame(tag, len, |b| {
             b.put_i8(0); // text format
             b.put_i16(num_cols);
-            for _ in 0..num_cols {
+            for _ in 0..cols {
                 b.put_i16(0);
             }
         });
@@ -354,6 +371,10 @@ impl BackendBuf {
             write_error_fields(b, sqlstate, message, detail, hint);
         });
     }
+}
+
+fn checked_i16_count(count: usize) -> Option<(i16, usize)> {
+    i16::try_from(count).ok().map(|wire| (wire, count))
 }
 
 fn write_column_desc(b: &mut BytesMut, col: &RdbColumnMeta, fmt: i16) {
