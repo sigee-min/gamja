@@ -39,6 +39,7 @@ struct InMemBucketReader {
     read_faults: RwLock<BTreeMap<(String, String), ReadFault>>,
     list_fault: std::sync::atomic::AtomicU8,
     list_prefixes: RwLock<BTreeSet<String>>,
+    list_buckets: RwLock<Vec<String>>,
     max_limit: AtomicUsize,
     authority_dataset: Option<DatasetId>,
 }
@@ -50,6 +51,7 @@ impl InMemBucketReader {
             read_faults: RwLock::new(BTreeMap::new()),
             list_fault: Default::default(),
             list_prefixes: RwLock::new(BTreeSet::new()),
+            list_buckets: RwLock::new(Vec::new()),
             max_limit: AtomicUsize::new(0),
             authority_dataset: None,
         }
@@ -88,13 +90,19 @@ impl InMemBucketReader {
 }
 
 impl table::auto_rag::SourceAuthority for InMemBucketReader {
-    fn dataset(&self, _bucket: &str) -> Result<DatasetId> {
-        self.authority_dataset.ok_or(Error::Unauthorized)
+    fn dataset(&self, bucket: &str) -> Result<DatasetId> {
+        match (self.authority_dataset, bucket) {
+            (None, _) => Err(Error::Unauthorized),
+            (Some(_), "b-alpha") => Ok(DatasetId(1)),
+            (Some(_), "b-beta") => Ok(DatasetId(2)),
+            (Some(ds), _) => Ok(ds),
+        }
     }
 
     fn head(&self, dataset: DatasetId, key: &str) -> Result<Option<model::ObjectInfo>> {
+        let bucket = ["b-alpha", "b-beta", "docs"][dataset.0.saturating_sub(1).min(2) as usize];
         let guard = self.objects.read();
-        let Some((etag, body)) = guard.get(&("docs".to_owned(), key.to_owned())) else {
+        let Some((etag, body)) = guard.get(&(bucket.to_owned(), key.to_owned())) else {
             return Ok(None);
         };
         let digest = blake3::hash(format!("{etag}:{}", body.len()).as_bytes());
@@ -119,7 +127,8 @@ impl table::auto_rag::SourceAuthority for InMemBucketReader {
     }
 
     fn read(&self, info: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
-        let k = ("docs".to_owned(), info.key.clone());
+        let b = ["b-alpha", "b-beta", "docs"][info.dataset_id.0.saturating_sub(1).min(2) as usize];
+        let k = (b.to_owned(), info.key.clone());
         match self.read_faults.read().get(&k) {
             Some(ReadFault::NotFound) => return Err(Error::NotFound),
             Some(ReadFault::Backend(msg)) => return Err(Error::backend_message(*msg)),
@@ -134,11 +143,9 @@ impl table::auto_rag::SourceAuthority for InMemBucketReader {
 impl AutoRagObjectReader for InMemBucketReader {
     fn verified_owner(
         &self,
-        _bucket: &str,
+        bucket: &str,
     ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
-        let Some(dataset) = self.authority_dataset else {
-            return Err(Error::Unauthorized);
-        };
+        let dataset = table::auto_rag::SourceAuthority::dataset(self, bucket)?;
         Ok(Some((
             "local".into(),
             contracts::containers::BucketInstance {
@@ -183,6 +190,7 @@ impl AutoRagObjectReader for InMemBucketReader {
         limit: usize,
     ) -> Result<(Vec<AutoRagListedObject>, Option<String>)> {
         self.list_prefixes.write().insert(prefix.to_owned());
+        self.list_buckets.write().push(bucket.to_owned());
         self.max_limit.fetch_max(limit, Ordering::Relaxed);
         match self.list_fault.load(Ordering::Relaxed) {
             1 => return Err(Error::backend_message("list fault")),
@@ -729,6 +737,116 @@ mod scale {
         assert_eq!(rec.and_then(|x| x.source_etag), Some("e-race".into()));
         let tid = fx.table_id(&done.target_table)?;
         assert_eq!(query_doc_chunks(fx.tr.engine(), tid, "docs", "a/1.txt")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_resumable_reconcile_across_buckets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("ir.img");
+        let r = Arc::new(InMemBucketReader::with_authority(DatasetId(42)));
+        let (al, bt) = ("b-alpha", "b-beta");
+        let req = |b: &str, pid: Option<&str>| PutBucketAutoIndexReq {
+            provider_id: pid.map(Into::into),
+            include_prefixes: Some(["a0/", "a1/", "a2/", "docs/"].map(Into::into).into()),
+            include_suffixes: Some(vec![".txt".into()]),
+            max_object_bytes: Some(64),
+            ..put_req(b, true)
+        };
+        let put =
+            |b: &str, k: &str, e: &str, v: &[u8]| r.put(b, &format!("docs/{k}.txt"), e, v.into());
+        let job = |w: &AutoRagWorker, b| Ok::<_, Error>(w.get_bucket_job(b)?.unwrap());
+        let fx = SingleNodeFixture::create(&img, 1 << 30)?;
+        let rt = fx.runtime(r.clone());
+        let w = rt.zero_egress_worker();
+        for b in [al, bt] {
+            for k in ["d0", "d1", "d2", "d3", "orphan"] {
+                put(b, k, &format!("e-{k}"), b"d");
+            }
+            put(b, "stale", "e-old", b"o");
+            put(b, "big", "e-big", &[b'x'; 80]);
+            rt.put_bucket_auto_index(&req(b, None))?;
+            rt.reconcile_bucket_auto_index(b)?;
+            r.remove(b, "docs/orphan.txt");
+            for k in ["stale", "extra"] {
+                put(b, k, &format!("e-{k}"), b"n");
+            }
+            let mut j = job(&w, b)?;
+            (j.backfill_done, j.last_reconciled_ms) = (true, Some(0));
+            w.put_bucket_job(&j)?;
+        }
+        rt.set_reconcile_interval_ms(1_000);
+        r.list_buckets.write().clear();
+        let ev: contracts::events::CloudEvent = serde_json::from_str(r#"{"specversion":"1.0","id":"l","source":"g","type":"io.gamja.storage.object.put","time_ms":1,"subject":"b-alpha/docs/live.txt","severity":"info","data":{"bucket":"b-alpha","key":"docs/live.txt","etag":"e-live"}}"#).unwrap();
+        for (tag, mode, want, pn) in [
+            ("rr-t1", 0, Some((al, true)), 0),
+            ("live-t2", 1, Some((bt, false)), 1),
+            ("rebind", 2, Some((al, true)), 1),
+            ("fault", 3, None, 1),
+        ] {
+            if mode == 1 {
+                put(al, "live", "e-live", b"l");
+                rt.enqueue_cloud_event(ev.clone(), None)?;
+            }
+            if mode == 2 {
+                rt.put_bucket_auto_index(&req(al, None))?;
+            }
+            r.list_prefixes.write().clear();
+            r.list_fault.store(u8::from(mode == 3), Ordering::Relaxed);
+            let err = rt.step_once(4).is_err();
+            r.list_fault.store(0, Ordering::Relaxed);
+            let seen = std::mem::take(&mut *r.list_buckets.write());
+            let pfxs = std::mem::take(&mut *r.list_prefixes.write());
+            assert_eq!(err, mode == 3, "{tag}");
+            if let Some((b, only)) = want {
+                let ok = (1..=2).contains(&seen.len())
+                    && seen.iter().all(|x| !only || x == b)
+                    && seen.iter().any(|x| x == b);
+                assert!(pfxs.contains("a0/") && ok, "{tag}: {seen:?}");
+            }
+            assert_eq!(
+                (
+                    rt.queue_stats().processed_events_total,
+                    job(&w, al)?.last_reconciled_ms
+                ),
+                (pn, Some(0)),
+                "{tag}"
+            );
+        }
+        drop((w, rt, fx));
+        let fx = SingleNodeFixture::open(&img)?;
+        let rt = fx.runtime(r.clone());
+        let w = rt.zero_egress_worker();
+        rt.set_reconcile_interval_ms(1_000);
+        assert_eq!(job(&w, al)?.last_reconciled_ms, Some(0));
+        rt.put_bucket_auto_index(&req(bt, Some("local-4d")))?; // oversized docs/big.txt stays
+        let done = || -> Result<bool> {
+            let jb = job(&w, bt)?;
+            Ok(job(&w, al)?.last_reconciled_ms > Some(0)
+                && jb.active_generation == 1
+                && jb.last_reconciled_ms > Some(0))
+        };
+        for _ in 0..64 {
+            if done()? {
+                break;
+            }
+            rt.step_once(4)?;
+        }
+        assert!(done()?);
+        let mut exp: Vec<_> = ["d0", "d1", "d2", "d3", "extra", "stale"]
+            .map(|k| (format!("docs/{k}.txt"), Some(format!("e-{k}"))))
+            .into();
+        let mut exp_a = exp.clone();
+        exp_a.push(("docs/live.txt".into(), Some("e-live".into())));
+        exp_a.sort();
+        exp.sort();
+        assert_eq!(
+            (
+                w.list_indexed_docs_page("bucket.b-alpha", 0, None, 64)?,
+                w.list_indexed_docs_page("bucket.b-beta", 1, None, 64)?
+            ),
+            (exp_a, exp)
+        );
         Ok(())
     }
 }
