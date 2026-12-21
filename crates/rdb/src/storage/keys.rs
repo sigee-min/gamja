@@ -1,7 +1,7 @@
 //! Order-preserving binary KV key encodings for SQL rows, secondary indexes, and sequences.
 
 use contracts::{
-    rdb::RdbValue,
+    rdb::{RdbValue, decimal_text::encode_decimal_order_key},
     table::{encode_escaped_bytes, ordered_f64, ordered_i64},
 };
 
@@ -146,7 +146,8 @@ pub(crate) fn order_value_min_len(val: &RdbValue) -> usize {
         | RdbValue::Float8(_)
         | RdbValue::Timestamp(_)
         | RdbValue::Timestamptz(_) => 9,
-        RdbValue::Numeric(s) | RdbValue::Text(s) | RdbValue::Jsonb(s) => s.len() + 3,
+        RdbValue::Numeric(s) => s.len() + 6,
+        RdbValue::Text(s) | RdbValue::Jsonb(s) => s.len() + 3,
         RdbValue::Bytea(b) => b.len() + 3,
         RdbValue::Uuid(_) => 17,
         RdbValue::Vector(v) => 5 + v.len() * 8,
@@ -310,7 +311,7 @@ fn encode_order_value_with(out: &mut Vec<u8>, val: &RdbValue, vec_f32: fn(f32) -
         }
         RdbValue::Numeric(s) => {
             out.push(0x04);
-            encode_escaped_bytes(s.as_bytes(), out);
+            encode_decimal_order_key(s, out);
         }
         RdbValue::Text(s) | RdbValue::Jsonb(s) => {
             out.push(0x05);

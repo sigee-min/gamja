@@ -4,7 +4,7 @@ use super::{TxScanTarget, drive_model_stream};
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, IndexMethod, TableMeta},
     exec::{RdbEngine, plan::is_order_pushdown_type, transaction::StatementSession},
-    expr::cast::cast_value,
+    expr::cast::{cast_value, sql_key_eq},
     storage::{
         branch_io::{read_key, visit_prefix_stream},
         keys::{
@@ -341,7 +341,7 @@ fn parent_key_match_flow(
     if indices
         .iter()
         .zip(vals)
-        .all(|(&i, v)| row.get(i) == Some(v))
+        .all(|(&i, v)| row.get(i).is_some_and(|rv| sql_key_eq(rv, v)))
     {
         ControlFlow::Break(())
     } else {

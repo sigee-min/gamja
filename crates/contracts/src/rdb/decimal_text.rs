@@ -43,3 +43,58 @@ pub fn parse_numeric_text(raw: &str) -> RdbResult<String> {
         .map(|_| raw.trim().to_owned())
         .ok_or_else(|| invalid_numeric(raw))
 }
+
+/// Append a canonical, prefix-free, lexicographically order-preserving encoding of `raw`
+/// using `0x00`-escaped framing terminated by `[0x00, 0x00]`.
+///
+/// Equal finite decimals share identical bytes regardless of spelling, leading/trailing zeros,
+/// signed zero, or exponent notation; non-finite text uses a distinct trailing tag.
+pub fn encode_decimal_order_key(raw: &str, out: &mut Vec<u8>) {
+    let Some((neg, _, exp, digs)) = parse_decimal(raw) else {
+        out.push(0x04);
+        crate::table::encode_escaped_bytes(raw.as_bytes(), out);
+        return;
+    };
+    let Some(e) = exp else {
+        out.extend_from_slice(&[0x02, 0x00, 0x00]);
+        return;
+    };
+    out.push(if neg { 0x01 } else { 0x03 });
+    let push_esc = |b: u8, out: &mut Vec<u8>| {
+        let b = if neg { !b } else { b };
+        if b == 0x00 {
+            out.extend_from_slice(&[0x00, 0xFF]);
+        } else {
+            out.push(b);
+        }
+    };
+    if e == 0 {
+        push_esc(0x80, out);
+    } else {
+        let mag = e.unsigned_abs();
+        let bytes = mag.to_be_bytes();
+        let start = mag.leading_zeros() as usize / 8;
+        let len = (16 - start) as u8;
+        push_esc(if e > 0 { 0x80 + len } else { 0x80 - len }, out);
+        for &b in &bytes[start..] {
+            push_esc(if e > 0 { b } else { !b }, out);
+        }
+    }
+    let mut pending_zeros = 0usize;
+    for d in digs {
+        if d == b'0' {
+            pending_zeros += 1;
+        } else {
+            out.reserve(pending_zeros + 1);
+            for _ in 0..pending_zeros {
+                out.push(if neg { 0xFE } else { b'0' });
+            }
+            pending_zeros = 0;
+            out.push(if neg { 0xFE - (d - b'0') } else { d });
+        }
+    }
+    if neg {
+        out.push(0xFF);
+    }
+    out.extend_from_slice(&[0x00, 0x00]);
+}
