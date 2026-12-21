@@ -1,7 +1,7 @@
 //! Pure RDB user-key parsing, branch ID parsing, TOAST owner keys, and scoped KV codecs.
 
 use super::super::{ExitCode, MaintenanceError, ScopeKind};
-use crate::storage::keys::RDB_NS_PREFIX;
+use crate::storage::keys::{RDB_NS_PREFIX, parse_sequence_key_tail};
 use branch::keys as bkeys;
 use contracts::branch::BranchId;
 use std::fmt::Display;
@@ -53,7 +53,15 @@ pub(super) fn parse_rdb_user_key(key: &[u8]) -> Result<Option<RdbUserKey<'_>>, M
                 table_oid,
             }))
         }
-        b'q' => Ok(Some(RdbUserKey::Sequence)),
+        b'q' => {
+            if parse_sequence_key_tail(tail).is_none() {
+                return Err(MaintenanceError::new(
+                    ExitCode::SourceUnsafe,
+                    "corrupt RDB sequence key length",
+                ));
+            }
+            Ok(Some(RdbUserKey::Sequence))
+        }
         _ => Ok(None),
     }
 }

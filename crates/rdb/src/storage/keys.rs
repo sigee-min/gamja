@@ -105,11 +105,34 @@ pub fn table_sequence_prefix(root_db_id: u32, table_oid: u32) -> Vec<u8> {
     key_prefix(b'q', root_db_id, Some(table_oid), 0)
 }
 
+/// Byte width of the suffix after the `q` tag in a sequence counter key (`db: u32`, `oid: u32`, `col_idx: u16`).
+pub const SEQUENCE_KEY_TAIL_LEN: usize = 4 + 4 + 2;
+
+/// Byte width of an encoded live sequence counter value (`i64` in big-endian order).
+pub const SEQUENCE_VALUE_LEN: usize = 8;
+
 /// Encode the sequence counter key for `(root_db_id, table_oid, col_idx)` (`SERIAL`/`IDENTITY` or synthetic rowid).
 pub fn sequence_key(root_db_id: u32, table_oid: u32, col_idx: u16) -> Vec<u8> {
     let mut out = key_prefix(b'q', root_db_id, Some(table_oid), 2);
     out.extend_from_slice(&col_idx.to_be_bytes());
     out
+}
+
+/// Parse the exact 10-byte tail (`root_db_id`, `table_oid`, `col_idx`) after `\x83rdb/q`.
+#[inline]
+pub fn parse_sequence_key_tail(tail: &[u8]) -> Option<(u32, u32, u16)> {
+    let bytes: &[u8; SEQUENCE_KEY_TAIL_LEN] = tail.try_into().ok()?;
+    let root_db_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let table_oid = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let col_idx = u16::from_be_bytes([bytes[8], bytes[9]]);
+    Some((root_db_id, table_oid, col_idx))
+}
+
+/// Decode a live sequence counter value (exactly 8 big-endian bytes).
+#[inline]
+pub fn decode_sequence_value(bytes: &[u8]) -> Option<i64> {
+    let raw: [u8; SEQUENCE_VALUE_LEN] = bytes.try_into().ok()?;
+    Some(i64::from_be_bytes(raw))
 }
 
 pub(crate) fn order_value_min_len(val: &RdbValue) -> usize {
