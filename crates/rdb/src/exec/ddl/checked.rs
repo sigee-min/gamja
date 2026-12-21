@@ -13,7 +13,10 @@ use super::super::{
 };
 use crate::{
     catalog::{ColumnDef, DatabaseMeta, IndexMeta, RdbCatalog, TableConstraint, TableMeta},
-    expr::{EvalRow, eval_immutable_default, prepare_missing_defaults, validate_immutable_expr},
+    expr::{
+        EvalContext, EvalRow, as_bool, eval_expr, eval_immutable_default, prepare_missing_defaults,
+        validate_immutable_expr,
+    },
     mvcc::SchemaFenceGuard,
     sql::{ast::Expr, parse_expr_str},
     storage::{
@@ -38,6 +41,7 @@ pub(super) struct AddColumnCheck {
     need_null_check: bool,
     is_seq: bool,
     need_unique_backfill: bool,
+    failed_check: Option<String>,
     bound_fks: Vec<BoundForeignKey>,
 }
 
@@ -103,6 +107,7 @@ impl RdbEngine {
         constraints: Vec<TableConstraint>,
     ) -> RdbResult<Option<AddColumnCheck>> {
         let default_val = eval_immutable_default(&column)?;
+        let mut failed_check = None;
         for con in &constraints {
             match con {
                 TableConstraint::PrimaryKey { .. } => {
@@ -118,18 +123,18 @@ impl RdbEngine {
                         columns: &eval_cols,
                         values: std::slice::from_ref(&default_val),
                     };
-                    eval_check_expr(
+                    let mut outbox = Vec::new();
+                    let mut ctx = EvalContext {
                         session,
-                        &expr,
-                        &erow,
-                        &[],
-                        &self.config.region,
-                        CheckConstraintCtx {
-                            table: &tbl.name,
-                            name,
-                            subject: "column default",
-                        },
-                    )?;
+                        params: &[],
+                        region: &self.config.region,
+                        outbox: &mut outbox,
+                    };
+                    let val = eval_expr(&expr, &erow, &mut ctx)?;
+                    session.check_timeout()?;
+                    if as_bool(&val)? == Some(false) && failed_check.is_none() {
+                        failed_check = Some(name.clone());
+                    }
                 }
                 TableConstraint::ForeignKey { .. } | TableConstraint::Unique { .. } => {}
             }
@@ -158,7 +163,12 @@ impl RdbEngine {
         if default_val.is_null() {
             bound_fks.clear();
         }
-        if !need_null_check && !is_seq && !need_unique_backfill && bound_fks.is_empty() {
+        if !need_null_check
+            && !is_seq
+            && !need_unique_backfill
+            && failed_check.is_none()
+            && bound_fks.is_empty()
+        {
             return Ok(None);
         }
         Ok(Some(AddColumnCheck {
@@ -166,6 +176,7 @@ impl RdbEngine {
             need_null_check,
             is_seq,
             need_unique_backfill,
+            failed_check,
             bound_fks,
         }))
     }
@@ -412,7 +423,10 @@ impl RdbEngine {
         check: &AddColumnCheck,
     ) -> RdbResult<()> {
         let (original, updated) = primary;
-        let needs_empty_check = check.need_null_check || check.is_seq || check.need_unique_backfill;
+        let needs_empty_check = check.need_null_check
+            || check.is_seq
+            || check.need_unique_backfill
+            || check.failed_check.is_some();
 
         // Pre-fetch bound parent metadata before holding `store_commit_lock`.
         let mut fk_targets = Vec::new();
@@ -448,6 +462,12 @@ impl RdbEngine {
         let (fences, has_rows) = self.with_fenced_snapshot(db, primary, &dep_tables, validate)?;
 
         if has_rows {
+            if let Some(name) = &check.failed_check {
+                return Err(RdbError::check_violation(format!(
+                    "column default for relation \"{}\" violates check constraint \"{name}\"",
+                    updated.name
+                )));
+            }
             if check.is_seq {
                 return Err(RdbError::feature_not_supported(
                     "ALTER TABLE ADD COLUMN SERIAL/IDENTITY on a nonempty table is not supported",

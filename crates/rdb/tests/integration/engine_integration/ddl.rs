@@ -2085,6 +2085,10 @@ async fn add_column_enforces_defaults_nullability_and_cas_reopen() {
             RdbErrorCode::FeatureNotSupported,
         ),
         (
+            "ALTER TABLE items ADD COLUMN chk_nn INT CHECK (chk_nn IS NOT NULL)",
+            RdbErrorCode::CheckViolation,
+        ),
+        (
             "ALTER TABLE items ADD COLUMN bad_chk INT DEFAULT 7 CHECK (bad_chk > 10)",
             RdbErrorCode::CheckViolation,
         ),
@@ -2261,18 +2265,42 @@ async fn add_column_enforces_defaults_nullability_and_cas_reopen() {
         .code,
         RdbErrorCode::FeatureNotSupported
     );
-    h.exec(
+    for (tail, state) in [
+        ("bad_nb INT CHECK (bad_nb IS NOT NULL) CHECK (1)", "42804"),
+        (
+            r#"bad_lc INT CHECK (bad_lc IS NOT NULL) CHECK (false AND "BAD_LC" > 0)"#,
+            "0A000",
+        ),
+        (
+            "bad_vol INT CHECK (bad_vol IS NOT NULL) CHECK (true OR now() IS NOT NULL)",
+            "0A000",
+        ),
+    ] {
+        let sql = format!("ALTER TABLE empty_t2 ADD COLUMN {tail}");
+        assert_eq!(h.err(&s, &sql).await.sqlstate(), state, "{tail}");
+    }
+    h.exec_all(
         &s,
-        "ALTER TABLE empty_t2 ADD COLUMN n INT NOT NULL DEFAULT 7 UNIQUE",
+        &[
+            "ALTER TABLE empty_t2 ADD COLUMN x INT CHECK (x IS NOT NULL)",
+            "ALTER TABLE empty_t2 ADD COLUMN n INT NOT NULL DEFAULT 7 UNIQUE",
+        ],
     )
     .await;
-    h.exec(&s, "INSERT INTO empty_t2 (id) VALUES (1)").await;
+    for bad in [
+        "INSERT INTO empty_t2 (id) VALUES (1)",
+        "INSERT INTO empty_t2 (id, x) VALUES (1, NULL)",
+    ] {
+        assert_eq!(h.err(&s, bad).await.sqlstate(), "23514", "{bad}");
+    }
+    h.exec(&s, "INSERT INTO empty_t2 (id, x) VALUES (1, 10)")
+        .await;
     assert_eq!(
-        h.exec(&s, "SELECT id, n FROM empty_t2").await.rows[0].values,
-        vec![I4(1), I4(7)]
+        h.exec(&s, "SELECT id, n, x FROM empty_t2").await.rows[0].values,
+        vec![I4(1), I4(7), I4(10)]
     );
     assert_eq!(
-        h.err(&s, "INSERT INTO empty_t2 (id, n) VALUES (2, 7)")
+        h.err(&s, "INSERT INTO empty_t2 (id, n, x) VALUES (2, 7, 10)")
             .await
             .code,
         RdbErrorCode::UniqueViolation
@@ -2313,8 +2341,14 @@ async fn add_column_enforces_defaults_nullability_and_cas_reopen() {
     // Reopen after pre-publication failure: original schema and bytes intact.
     let h = h.reopen();
     assert_items(&h, &s, &big).await;
+    for bad in [
+        "INSERT INTO empty_t2 (id) VALUES (2)",
+        "INSERT INTO empty_t2 (id, x) VALUES (2, NULL)",
+    ] {
+        assert_eq!(h.err(&s, bad).await.sqlstate(), "23514", "{bad}");
+    }
     assert_eq!(
-        h.err(&s, "INSERT INTO empty_t2 (id, n) VALUES (2, 7)")
+        h.err(&s, "INSERT INTO empty_t2 (id, n, x) VALUES (2, 7, 10)")
             .await
             .code,
         RdbErrorCode::UniqueViolation
@@ -2366,17 +2400,14 @@ async fn add_column_fences_races_and_binds_inline_fks() {
     let mut s_a = s.clone();
     s_a.tx_id = Some(tx_a);
     h.exec(&s_a, "INSERT INTO race_a (id) VALUES (1)").await;
-    h.assert_err_state(
-        &s,
-        "ALTER TABLE race_a ADD COLUMN nn INT NOT NULL",
-        RdbErrorCode::SerializationFailure,
-        "40001",
-    )
-    .await;
+    for col in ["nn INT NOT NULL", "chk_nn INT CHECK (chk_nn IS NOT NULL)"] {
+        let sql = format!("ALTER TABLE race_a ADD COLUMN {col}");
+        h.assert_err_state(&s, &sql, RdbErrorCode::SerializationFailure, "40001")
+            .await;
+    }
+    let race_a_meta = h.table(db_id, "public", "race_a");
     assert!(
-        h.table(db_id, "public", "race_a")
-            .column_index("nn")
-            .is_none()
+        race_a_meta.column_index("nn").is_none() && race_a_meta.column_index("chk_nn").is_none()
     );
     h.engine.commit_tx(&s, tx_a).await.unwrap();
     assert_eq!(
