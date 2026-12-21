@@ -135,6 +135,13 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
 }
 
 fn decode_binary_param(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
+    if let Some(res) = array::decode_binary_array_param(bytes, oid) {
+        return res;
+    }
+    decode_scalar_binary(bytes, oid)
+}
+
+fn decode_scalar_binary(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
     match oid {
         16 => {
             if bytes.len() != 1 {
