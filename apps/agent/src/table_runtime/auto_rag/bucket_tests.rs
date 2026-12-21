@@ -1297,6 +1297,54 @@ mod scale {
         assert!(rt.drain_pending()? >= 1 && rt.process_outbox_event(ev("5", "all/d.txt")).is_ok());
         let ok = |k: &str| (0..40).all(|i| idx(&format!("p-{i:03}"), k));
         assert!(q() == 4 && ok("all/b.txt") && ok("all/d.txt"));
+        // Scan failure discards tentative page matches; handler failure keeps the suffix.
+        let att = || -> Vec<u64> {
+            (0..40)
+                .map(|i| rt.stats(&format!("p-{i:03}")).unwrap().indexed_objects)
+                .collect()
+        };
+        let dlt =
+            |b: &[u64]| -> Vec<u64> { att().into_iter().zip(b).map(|(a, x)| a - x).collect() };
+        let b1 = att();
+        assert!(rc() == 2);
+        st.put_kv(&pk20, b"corrupt")?;
+        assert!(rt.enqueue_cloud_event(ev("6", "all/b.txt"), Some(b"four".into()))?);
+        assert!(rt.step_once(1)? >= 1 && dlt(&b1) == [0; 40]);
+        assert!(rt.step_once(1)? >= 1 && dlt(&b1)[..12] == [1; 12] && dlt(&b1)[12..] == [0; 28]);
+        assert!(is_c(rt.step_once(1).err()) && is_c(rt.step_once(1).err()));
+        assert!(dlt(&b1)[..12] == [1; 12] && dlt(&b1)[12..] == [0; 28] && q() == 4 && rc() == 0);
+        st.put_kv(&pk20, &saved20)?;
+        assert!(rt.step_once(1)? >= 1 && dlt(&b1)[..28] == [1; 28] && dlt(&b1)[28..] == [0; 12]);
+        assert!(rt.step_once(1)? >= 1 && q() == 5 && dlt(&b1) == [1; 40] && rc() == 0);
+        let b2 = att();
+        let sk20 = [ar::AUTO_RAG_STATS_PREFIX, b"p-020"].concat();
+        let snap = st.snapshot()?;
+        let mut bad = vec![(sk20.clone(), snap.get(&sk20)?.unwrap()[..].to_vec())];
+        bad.extend(
+            snap.scan_prefix(&[ar::AUTO_RAG_IDX_PREFIX, b"p-020/g0/"].concat(), None, 4)?
+                .entries
+                .clone(),
+        );
+        drop(snap);
+        assert!(bad.len() > 1);
+        for (k, _) in &bad {
+            st.put_kv(k, b"corrupt")?;
+        }
+        assert!(rt.enqueue_cloud_event(ev("7", "all/b.txt"), Some(b"four".into()))?);
+        assert!(rt.step_once(1)? >= 1 && rt.step_once(1)? >= 1 && is_c(rt.step_once(1).err()));
+        assert!((0..40).all(|i| {
+            let s = rt.stats(&format!("p-{i:03}"));
+            if i == 20 {
+                is_c(s.err())
+            } else {
+                s.unwrap().indexed_objects == b2[i] + u64::from(i < 20)
+            }
+        }));
+        for (k, v) in &bad {
+            st.put_kv(k, v)?;
+        }
+        assert!(rt.step_once(1)? >= 1 && dlt(&b2)[..28] == [1; 28] && dlt(&b2)[28..] == [0; 12]);
+        assert!(rt.step_once(1)? >= 1 && q() == 6 && dlt(&b2) == [1; 40] && rc() == 0);
         Ok(())
     }
 }
