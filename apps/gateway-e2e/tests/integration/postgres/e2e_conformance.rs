@@ -252,11 +252,16 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     );
     // 3b. Binary vector (16385), numeric (1700), and JSONB (3802) validation before binding.
     let (e22, sub) = (Err("22P02"), format!("[1.5,-0,{}]", f32::from_bits(1)));
-    let (nj, nu): (&[u8], &[u8]) = (br#"{"a":[null,"x\n\"y\u0041"]}"#, b"\x01{\"a\":null}");
+    let (v1, nj): (_, &[u8]) = (Ok(Some("[1]")), br#"{"a":[null,"x\n\"y\u0041"]}"#);
+    let (nu, mut bad): (&[u8], _) = (b"\x01{\"a\":null}", Vec::new());
     for (oid, fmt, raw, want) in [
         (16385, 1, Some(&[0, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 0, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 0, 0, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 1, 0, 1, 0x3f, 0x80, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 1, 1, 0, 0x3f, 0x80, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 1, 255, 255, 0x3f, 0x80, 0, 0][..]), e22),
+        (16385, 1, Some(&[0, 1, 0, 0, 0x3f, 0x80, 0, 0][..]), v1),
         (16385, 1, Some(&[0, 1, 0, 0, 0x7f, 0xc0, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 1, 0, 0, 0x7f, 0x80, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 1, 0, 0, 0xff, 0x80, 0, 0][..]), e22),
@@ -297,15 +302,39 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         (25, 0, Some(b"{"), Ok(Some("{"))),
         (25, 0, Some(b"1e+"), Ok(Some("1e+"))),
     ] {
-        let r = prod
-            .extended_query("SELECT $1", &[oid], &[raw], &[fmt], &[0])
-            .await;
-        let got = r
-            .error_sqlstate
-            .as_deref()
-            .map_or_else(|| Ok(r.rows[0][0].as_deref()), Err);
-        assert_eq!(got, want, "oid={oid} fmt={fmt} {raw:?}");
+        let p = [&b"\0SELECT $1\0\0\x01"[..], &u32::to_be_bytes(oid)].concat();
+        let l = raw.map_or(-1, |v| v.len() as i32).to_be_bytes();
+        let b = [&[0, 0, 0, 1, 0, fmt, 0, 1][..], &l, raw.unwrap_or(&[])];
+        let b = [b.concat().as_slice(), &[0, 1, 0, 0]].concat();
+        prod.write_frame(b'P', &p).await;
+        prod.write_frame(b'B', &b).await;
+        prod.write_frame(b'D', b"P\0").await;
+        prod.write_frame(b'E', b"\0\0\0\0\0").await;
+        prod.write_frame(b'C', b"S\0").await;
+        prod.write_frame(b'S', &[]).await;
+        let (mut bound, mut err, mut cell, mut ready) = (false, None, None, None);
+        while ready.is_none() {
+            match prod.read_frame().await {
+                (b'2', _) => bound = true,
+                (b'E', body) => err = Some(parse_error_fields(&body).0),
+                (b'D', body) if i32::from_be_bytes(body[2..6].try_into().unwrap()) >= 0 => {
+                    cell = Some(String::from_utf8_lossy(&body[6..]).into_owned());
+                }
+                (b'Z', body) => ready = Some(body),
+                _ => {}
+            }
+        }
+        let got = (
+            err.as_deref().map_or_else(|| Ok(cell.as_deref()), Err),
+            bound,
+            ready.as_deref(),
+        );
+        let exp = (want, want.is_ok(), Some(&b"I"[..]));
+        if got != exp {
+            bad.push(format!("oid={oid} {raw:?}: {got:?} != {exp:?}"));
+        }
     }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 
     // 3c. Checked text parsing for int2/int4/int8/float4/float8: Bind vs CAST parity.
     let e03 = Err("22003");
