@@ -115,19 +115,19 @@ pub fn apply_startup_params(
     if let Some(v) = params.remove("as_of") {
         session.as_of = Some(parse_as_of_generation(&v)?);
     }
-    if let Some(v) = params.remove("search_path") {
-        apply_session_kv("search_path", &v, session)?;
+    if let Some((k, v)) = params.remove_entry("search_path") {
+        apply_session_kv(k, &v, session, None)?;
     }
     if session.params.is_empty() {
         let options = params.remove("options");
         session.params = params;
         if let Some(v) = options {
-            parse_pg_options_with_direct_precedence(&v, session)?;
+            parse_pg_options(&v, session, true)?;
         }
     } else {
         for (k, v) in params {
             if k == "options" {
-                parse_pg_options(&v, session)?;
+                parse_pg_options(&v, session, false)?;
             } else {
                 session.params.insert(k, v);
             }
@@ -191,35 +191,21 @@ fn iter_pg_options(mut options: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-fn parse_pg_options(options: &str, session: &mut RdbSessionContext) -> RdbResult<()> {
-    for (k, v) in iter_pg_options(options) {
-        apply_session_kv(k, v, session)?;
-    }
-    Ok(())
-}
-
-/// Apply `options` onto a `session` whose `session.params` already holds the direct startup
-/// parameters moved in-place. Preserves the sorted `BTreeMap` traversal precedence where direct
-/// parameters lexicographically greater than `"options"` (e.g. `work_mem`, `statement_timeout`)
-/// take precedence over `options`, while `options` overrides direct parameters less than or equal
-/// to `"options"` (e.g. `application_name`, `branch`, `as_of`).
-fn parse_pg_options_with_direct_precedence(
+/// Apply `options` to `session`. When `direct_precedence` is true (`session.params` already holds
+/// direct startup params moved in-place), ordinary keys `> "options"` are deferred until after
+/// scanning options and skipped when a direct param exists, preserving `BTreeMap` order.
+fn parse_pg_options(
     options: &str,
     session: &mut RdbSessionContext,
+    direct_precedence: bool,
 ) -> RdbResult<()> {
-    let mut deferred_after_options: Vec<(String, &str)> = Vec::new();
+    let mut deferred = Vec::new();
     for (k, v) in iter_pg_options(options) {
-        let lower = k.to_ascii_lowercase();
-        if matches!(lower.as_str(), "search_path" | "branch" | "as_of")
-            || lower.as_str() <= "options"
-        {
-            apply_session_kv(k, v, session)?;
-        } else if !session.params.contains_key(&lower) {
-            deferred_after_options.push((lower, v));
-        }
+        let out = direct_precedence.then_some(&mut deferred);
+        apply_session_kv(k.to_ascii_lowercase(), v, session, out)?;
     }
-    for (k, v) in deferred_after_options {
-        session.params.insert(k, v.to_owned());
+    for (key, v) in deferred {
+        apply_session_kv(key, v, session, None)?;
     }
     Ok(())
 }
@@ -306,20 +292,24 @@ fn parse_search_path(raw: &str) -> RdbResult<Vec<String>> {
     Ok(paths)
 }
 
-fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) -> RdbResult<()> {
-    match key.to_ascii_lowercase().as_str() {
-        "search_path" => {
-            let paths = parse_search_path(val)?;
-            session.apply_set_assignment("search_path", &paths);
-        }
-        "branch" => {
-            session.branch = (!val.is_empty()).then(|| val.to_owned());
-        }
-        "as_of" => {
-            session.as_of = Some(parse_as_of_generation(val)?);
-        }
-        other => {
-            session.params.insert(other.to_owned(), val.to_owned());
+fn apply_session_kv<'a>(
+    key: String,
+    val: &'a str,
+    session: &mut RdbSessionContext,
+    deferred: Option<&mut Vec<(String, &'a str)>>,
+) -> RdbResult<()> {
+    match key.as_str() {
+        "search_path" => session.apply_set_assignment("search_path", &parse_search_path(val)?),
+        "branch" => session.branch = (!val.is_empty()).then(|| val.to_owned()),
+        "as_of" => session.as_of = Some(parse_as_of_generation(val)?),
+        _ => {
+            if let Some(deferred) = deferred.filter(|_| key.as_str() > "options") {
+                if !session.params.contains_key(&key) {
+                    deferred.push((key, val));
+                }
+            } else {
+                session.params.insert(key, val.to_owned());
+            }
         }
     }
     Ok(())
