@@ -4,7 +4,7 @@ mod array;
 mod numeric;
 
 use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue, parse_float4_text,
+    RdbColumnMeta, RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_float4_text,
     parse_float8_text, parse_int2_text, parse_int4_text, parse_int8_text, parse_jsonb_binary,
     parse_numeric_text, parse_timestamp_text, parse_uuid, parse_vector_text, validate_jsonb,
 };
@@ -63,7 +63,9 @@ pub(super) fn scalar_binary_len(val: &RdbValue) -> Option<usize> {
         RdbValue::Bytea(b) => b.len(),
         RdbValue::Text(s) => s.len(),
         RdbValue::Jsonb(s) => s.len().checked_add(1)?,
-        RdbValue::Vector(vec) => vec.len().checked_mul(4)?.checked_add(4)?,
+        RdbValue::Vector(vec) => usize::from(u16::try_from(vec.len()).ok()?)
+            .checked_mul(4)?
+            .checked_add(4)?,
     })
 }
 
@@ -92,11 +94,23 @@ pub(super) fn encode_scalar_binary_into(val: &RdbValue, out: &mut Vec<u8>) -> Rd
             out.extend_from_slice(s.as_bytes());
         }
         RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => {
-            out.extend_from_slice(&us.saturating_sub(PG_EPOCH_OFFSET_US).to_be_bytes());
+            let pg_us = us.checked_sub(PG_EPOCH_OFFSET_US).ok_or_else(|| {
+                RdbError::new(
+                    RdbErrorCode::NumericValueOutOfRange,
+                    "timestamp out of range for binary pgwire encoding",
+                )
+            })?;
+            out.extend_from_slice(&pg_us.to_be_bytes());
         }
         RdbValue::Vector(vec) => {
+            let dim = u16::try_from(vec.len()).map_err(|_| {
+                RdbError::new(
+                    RdbErrorCode::NumericValueOutOfRange,
+                    "vector dimension out of range for binary pgwire encoding",
+                )
+            })?;
             out.reserve(4 + vec.len() * 4);
-            out.extend_from_slice(&(vec.len() as u16).to_be_bytes());
+            out.extend_from_slice(&dim.to_be_bytes());
             out.extend_from_slice(&0u16.to_be_bytes());
             for &f in vec {
                 out.extend_from_slice(&f.to_bits().to_be_bytes());
@@ -254,4 +268,58 @@ fn decode_binary_timestamp(bytes: &[u8], kind: &str) -> RdbResult<i64> {
     i64::from_be_bytes(arr)
         .checked_add(PG_EPOCH_OFFSET_US)
         .ok_or_else(|| RdbError::invalid_text_rep(format!("{kind} out of range")))
+}
+
+#[cfg(test)]
+#[test]
+fn binary_scalar_bounds_reject_lossy_narrowing() {
+    use RdbColumnType::{Timestamp as T, Timestamptz as Tz, Vector};
+    use RdbValue as V;
+
+    let (min_us, max_pg_us) = (i64::MIN + PG_EPOCH_OFFSET_US, i64::MAX - PG_EPOCH_OFFSET_US);
+    let max_dim = usize::from(u16::MAX);
+    let col = |col_type: RdbColumnType| RdbColumnMeta {
+        name: "v".into(),
+        type_oid: col_type.pg_type_oid(),
+        col_type,
+        nullable: true,
+        table_oid: 0,
+        attr_num: 0,
+    };
+    let ts = |v: i64| Some(v.to_be_bytes().to_vec());
+    let vec_bytes = |v: &[f32]| {
+        let mut b = Vec::with_capacity(4 + v.len() * 4);
+        b.extend_from_slice(&(v.len() as u16).to_be_bytes());
+        b.extend_from_slice(&0u16.to_be_bytes());
+        for &f in v {
+            b.extend_from_slice(&f.to_bits().to_be_bytes());
+        }
+        Some(b)
+    };
+    let (max_v, ord_v) = (vec![0.0; max_dim], vec![1.5, -2.25]);
+    for (val, ty, want) in [
+        (V::Timestamp(min_us - 1), T, None),
+        (V::Timestamptz(min_us - 1), Tz, None),
+        (V::Vector(vec![0.0; max_dim + 1]), Vector(None), None),
+        (V::Timestamp(min_us), T, ts(i64::MIN)),
+        (V::Timestamptz(min_us), Tz, ts(i64::MIN)),
+        (V::Timestamp(i64::MAX), T, ts(max_pg_us)),
+        (V::Timestamptz(i64::MAX), Tz, ts(max_pg_us)),
+        (V::Timestamp(0), T, ts(-PG_EPOCH_OFFSET_US)),
+        (V::Timestamptz(PG_EPOCH_OFFSET_US), Tz, ts(0)),
+        (V::Vector(max_v.clone()), Vector(None), vec_bytes(&max_v)),
+        (V::Vector(ord_v.clone()), Vector(None), vec_bytes(&ord_v)),
+    ] {
+        let (oid, got) = (ty.pg_type_oid(), encode_pg_value(&val, &col(ty), 1));
+        match want {
+            None => assert_eq!(
+                got.map_err(|e| e.code),
+                Err(RdbErrorCode::NumericValueOutOfRange)
+            ),
+            Some(bytes) => {
+                assert_eq!(got.ok().flatten().as_deref(), Some(bytes.as_slice()));
+                assert_eq!(decode_pg_param(Some(&bytes), oid, 1).ok(), Some(val));
+            }
+        }
+    }
 }
