@@ -106,6 +106,44 @@ fn put_req(tid: TableId, pk: &str, sk: &str, val: &str, rv: ReturnValues) -> Put
         return_values: rv,
     }
 }
+fn scan_req(tid: TableId, limit: usize, cr: bool, filter: Option<FilterExpr>) -> ScanReq {
+    ScanReq {
+        table_id: tid,
+        index_name: None,
+        filter,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: cr,
+        segment: 0,
+        total_segments: 1,
+        limit,
+        exclusive_start_key: None,
+    }
+}
+fn query_req(
+    tid: TableId,
+    kc: (&str, &str, &str),
+    limit: usize,
+    cr: bool,
+    filter: Option<FilterExpr>,
+) -> QueryReq {
+    QueryReq {
+        table_id: tid,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: kc.0.into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(kc.1.into(), AttributeValue::S(kc.2.into()))]),
+        },
+        filter,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: cr,
+        scan_index_forward: true,
+        limit,
+        exclusive_start_key: None,
+    }
+}
 
 /// Thin transport-boundary wrapper over `contracts_test_support::MemTable`, preserving real
 /// item storage, update/condition evaluation and 2PC while exposing transport fault/spy controls
@@ -117,16 +155,7 @@ struct TableRpcBoundary {
     moved: Mutex<Option<Vec<u8>>>,
     deadlines: Mutex<Vec<u64>>,
     calls: AtomicUsize,
-    bw_q: Mutex<std::collections::VecDeque<Result<Vec<BatchWriteOp>>>>,
-    trace: Mutex<Vec<String>>,
-    page_cfg: Mutex<(bool, Option<TableKey>)>,
-}
-
-fn pk_s(it: &Item) -> &str {
-    match it.get("pk") {
-        Some(AttributeValue::S(s)) => s,
-        _ => "",
-    }
+    ctl: Mutex<(Vec<&'static str>, Vec<String>, u8)>,
 }
 
 impl TableRpcBoundary {
@@ -153,66 +182,45 @@ impl TableRpcBoundary {
             moved: Mutex::default(),
             deadlines: Mutex::default(),
             calls: AtomicUsize::new(0),
-            bw_q: Mutex::default(),
-            trace: Mutex::default(),
-            page_cfg: Mutex::default(),
+            ctl: Mutex::default(),
         }
     }
 
+    fn pk(i: &Item) -> &str {
+        match i.get("pk") {
+            Some(AttributeValue::S(s)) => s,
+            _ => "",
+        }
+    }
     fn page(
         &self,
-        start: Option<&TableKey>,
-        limit: usize,
-        fwd: bool,
-        ok: bool,
-    ) -> Result<(Vec<Item>, Option<TableKey>, usize)> {
-        let s = ScanReq {
-            table_id: self.schema.id,
-            index_name: None,
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: ok,
-            segment: 0,
-            total_segments: 1,
-            limit: 64,
-            exclusive_start_key: None,
-        };
-        let mut all = self.inner.scan(&s)?.items;
-        if !fwd {
-            all.reverse();
+        k: Option<&TableKey>,
+        n: usize,
+        f: bool,
+        o: bool,
+    ) -> (Vec<Item>, Option<TableKey>, usize) {
+        let mut r = self
+            .inner
+            .snapshot_rows()
+            .remove(&self.schema.id)
+            .unwrap_or_default();
+        if !f {
+            r.reverse();
         }
-        let sk = start.and_then(|k| match &k.pk {
-            KeyScalar::String(s) => Some(s.as_str()),
-            _ => None,
-        });
-        let rows: Vec<_> = all
-            .into_iter()
-            .filter(|it| sk.is_none_or(|s| if fwd { pk_s(it) > s } else { pk_s(it) < s }))
-            .collect();
-        let (sc, more) = (rows.len().min(limit), rows.len() > limit);
-        let mut items: Vec<_> = rows.into_iter().take(limit).collect();
-        self.trace.lock().unwrap().push(format!(
-            "R:{ok}:{}",
-            items.iter().map(pk_s).collect::<Vec<_>>().join(",")
-        ));
-        let (drop_pk, forced) = self.page_cfg.lock().unwrap().clone();
-        let last = forced.or_else(|| {
-            more.then(|| {
-                items
-                    .last()
-                    .and_then(|i| TableKey::from_item(i, &self.schema.key_schema).ok())
-            })
-            .flatten()
-        });
-        if drop_pk {
-            items.iter_mut().for_each(|i| {
+        if let Some(KeyScalar::String(s)) = k.map(|k| &k.pk) {
+            r.retain(|i| Self::pk(i) != s && (Self::pk(i) > s.as_str()) == f);
+        }
+        let sc = r.len().min(n);
+        r.truncate(n);
+        let mut c = self.ctl.lock().unwrap();
+        c.1.push(format!("R:{o}"));
+        if c.2 & 1 != 0 {
+            for i in &mut r {
                 i.remove("pk");
-            });
+            }
         }
-        Ok((items, last, sc))
+        (r, (c.2 & 2 != 0).then(|| tkey("pk-b", "sk-1")), sc)
     }
-
     fn new(tid: TableId, gid: ReplicaGroupId, pid: PartitionId) -> Self {
         let mut s = schema(tid, "orders");
         s.incarnation = 42;
@@ -258,26 +266,28 @@ impl contracts_test_support::TestTablePort for TableRpcBoundary {
         self.inner.batch_get(r)
     }
     fn batch_write(&self, r: &BatchWriteReq) -> Result<BatchWriteResp> {
+        let mut c = self.ctl.lock().unwrap();
         for op in r.tables.iter().flat_map(|t| &t.ops) {
-            let tag = match op {
-                BatchWriteOp::Put(i) => format!("P:{}", pk_s(i)),
+            c.1.push(match op {
+                BatchWriteOp::Put(i) => format!("P:{}", Self::pk(i)),
                 BatchWriteOp::Delete(k) => format!("D:{:?}", k.pk),
-            };
-            self.trace.lock().unwrap().push(tag);
+            });
         }
-        match self.bw_q.lock().unwrap().pop_front() {
-            Some(Ok(ops)) => Ok(BatchWriteResp {
-                unprocessed: (!ops.is_empty())
-                    .then_some(BatchWriteTableOps {
-                        table_id: self.schema.id,
-                        ops,
-                    })
-                    .into_iter()
-                    .collect(),
-            }),
-            Some(Err(e)) => Err(e),
-            None => self.inner.batch_write(r),
+        if c.0.is_empty() {
+            return self.inner.batch_write(r);
         }
+        let tid = self.schema.id;
+        let unprocessed = match c.0.remove(0) {
+            "mv" => return Err(partition_out_of_split_range(tid, 2)),
+            "unk" => return Err(Error::OutcomeUnknown("t".into())),
+            "bad" => return Err(Error::InvalidArgument("b".into())),
+            "" => vec![],
+            s => vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: vec![BatchWriteOp::Put(item(s, "sk-1", s))],
+            }],
+        };
+        Ok(BatchWriteResp { unprocessed })
     }
     fn query(&self, r: &QueryReq) -> Result<QueryResp> {
         let (items, last_evaluated_key, scanned_count) = self.page(
@@ -285,7 +295,7 @@ impl contracts_test_support::TestTablePort for TableRpcBoundary {
             r.limit,
             r.scan_index_forward,
             r.filter.is_some() && r.consistent_read,
-        )?;
+        );
         Ok(QueryResp {
             items,
             last_evaluated_key,
@@ -361,7 +371,7 @@ impl TableScanPort for TableRpcBoundary {
             r.limit,
             true,
             r.filter.is_some() && r.consistent_read,
-        )?;
+        );
         Ok(ScanResp {
             items,
             last_evaluated_key,
@@ -630,35 +640,9 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         Err(Error::Conflict(_))
     ));
     assert_eq!(get_val(), AttributeValue::S("cas-committed".into()));
-    let mut qreq = QueryReq {
-        table_id: tid,
-        index_name: None,
-        key_condition: KeyCondition {
-            expression: "pk = :pk".into(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("pk-1".into()))]),
-        },
-        filter: None,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: false,
-        scan_index_forward: true,
-        limit: 10,
-        exclusive_start_key: None,
-    };
+    let mut qreq = query_req(tid, ("pk = :pk", ":pk", "pk-1"), 10, false, None);
     assert_eq!(gw.query(&qreq)?.scanned_count, 1);
-    let mut sreq = ScanReq {
-        table_id: tid,
-        index_name: None,
-        filter: None,
-        projection_expr: None,
-        expr_attr_names: BTreeMap::new(),
-        consistent_read: false,
-        segment: 0,
-        total_segments: 1,
-        limit: 10,
-        exclusive_start_key: None,
-    };
+    let mut sreq = scan_req(tid, 10, false, None);
     assert_eq!(gw.scan(&sreq)?.scanned_count, 1);
     let before = be.calls.load(Ordering::Relaxed);
     assert_eq!(
@@ -1310,29 +1294,18 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         vec![mk_grp(g1, r1), mk_grp(g2, r2)],
     );
 
-    let (dir_calls, desc_calls, fail_schema, mut sch) = (
+    let (dir_calls, desc, mut sch) = (
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicBool::new(false)),
         schema(tid, "orders"),
     );
+    let mut gk = sch.key_schema.clone();
+    (gk.partition_key.name, gk.sort_key) = ("gpk".into(), None);
     sch.gsis.push(GlobalSecondaryIndex {
         name: "gsi1".into(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "gpk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: None,
-        },
+        key_schema: gk,
         projection: Projection::All,
     });
-    let (d1c, d2c, desc_c, fs_c) = (
-        d1.clone(),
-        d2.clone(),
-        desc_calls.clone(),
-        fail_schema.clone(),
-    );
     let state = Arc::new((
         dir_calls.clone(),
         sch.clone(),
@@ -1341,13 +1314,12 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         split_key.clone(),
         agents,
         groups.clone(),
-        desc_calls,
-        fail_schema,
+        desc.clone(),
     ));
     let handler: Arc<ControllerHandler> = Arc::new(move |req| {
         let st = state.clone();
         Box::pin(async move {
-            let (dc, sc, d1, d2, sk, ag, gr, desc, fs) = &*st;
+            let (dc, sc, d1, d2, sk, ag, gr, ds) = &*st;
             let ok = |v: Vec<u8>| ControllerHttpResponse::json(200, v);
             macro_rules! ctrl_route {
                 ($ty:ty, |$p:ident| $resp:expr) => {{
@@ -1367,12 +1339,8 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
                     directory: d1.clone(),
                 }),
                 "/v1/ctrl/tables/describe" => {
-                    desc.fetch_add(1, Ordering::Relaxed);
-                    if fs.load(Ordering::Relaxed) {
-                        return ControllerHttpResponse::json(
-                            503,
-                            transport::http_json::encode_status_error_body(503, "schema down"),
-                        );
+                    if ds.fetch_add(1, Ordering::Relaxed) >= 99 {
+                        return ControllerHttpResponse::json(503, vec![]);
                     }
                     ctrl_route!(DescribeTableRequest, |_p| DescribeTableReply {
                         schema: sc.clone(),
@@ -1483,7 +1451,7 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     pool.replace_group_leaders(1, &groups[..1])?;
     let pooled = pool.pooled_table_with_controller(ctrl_cli);
     pooled.put_cached_schema(sch)?;
-    pooled.put_cached_directory(d1)?;
+    pooled.put_cached_directory(d1.clone())?;
 
     for (pk, val, cr, b2_calls) in [("pk-z", "upper", true, 1), ("pk-a", "lower", false, 2)] {
         pooled.put_item(&put_req(tid, pk, "sk-1", val, ReturnValues::None))?;
@@ -1521,242 +1489,143 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     };
     assert_eq!(pooled.batch_get(&bg_r)?.tables[0].items.len(), 2);
 
-    let (put, del) = (
-        |pk: &str| BatchWriteOp::Put(item(pk, "sk-1", pk)),
-        |pk: &str| BatchWriteOp::Delete(tkey(pk, "sk-1")),
-    );
-    let bw = |ops| BatchWriteReq {
-        tables: vec![BatchWriteTableOps { table_id: tid, ops }],
-    };
-    let cnt = |k: &str| {
-        b1.trace
-            .lock()
-            .unwrap()
-            .iter()
-            .chain(b2.trace.lock().unwrap().iter())
-            .filter(|x| x.as_str() == k)
-            .count()
-    };
-    let rst = |d: &PartitionDirectorySnapshot| {
+    let pk_of = TableRpcBoundary::pk;
+    let load = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+    for (d, ops_s, q1, q2, unp, cnt, rd, rs) in [
+        (&d1, "b", "", "", "", "1", 0, 0),
+        (&d1, "y", "mv", "", "", "2", 1, 1),
+        (&d1, "y,-b", "mv", "", "", "2,2", 1, 1),
+        (&d2, "b,y", "mv", "mv", "", "2,2", 1, 1),
+        (&d2, "y,b,z,c", "pk-c", "mv,pk-y", "y,c", "2,1,2,1", 1, 1),
+        (&d2, "b,y", "-", "mv,mv", "!", "1,2", 1, 1),
+        (&d2, "b,y", "-", "unk", "!", "1,1", 0, 1),
+        (&d2, "b,y", "-", "bad", "!", "1,1", 0, 1),
+    ] {
         pooled.clear_cache();
         dir_calls.store(0, Ordering::Relaxed);
-        desc_c.store(0, Ordering::Relaxed);
-        for b in [&b1, &b2] {
-            b.trace.lock().unwrap().clear();
-            b.bw_q.lock().unwrap().clear();
-            *b.page_cfg.lock().unwrap() = (false, None);
+        desc.store(0, Ordering::Relaxed);
+        for (b, q) in [(&b1, q1), (&b2, q2)] {
+            let mut c = b.ctl.lock().unwrap();
+            *c = Default::default();
+            for s in q.split(',').filter(|s| !s.is_empty()) {
+                c.0.push(if s == "-" { "" } else { s });
+            }
         }
-        pooled.put_cached_directory(d.clone()).unwrap();
-    };
-    let push = |b: &Arc<TableRpcBoundary>, r| b.bw_q.lock().unwrap().push_back(r);
-    let mv = || partition_out_of_split_range(TableId(7), 2);
-    // Single-shard fast path (0 schema RPCs) + single-to-split Put & mixed Put/Delete.
-    rst(&d1c);
-    assert!(
-        pooled
-            .batch_write(&bw(vec![put("pk-b")]))?
-            .unprocessed
-            .is_empty()
-    );
-    assert_eq!(desc_c.load(Ordering::Relaxed), 0);
-    for (ops, k1, k2) in [
-        (vec![put("pk-y")], "P:pk-y", "P:pk-y"),
-        (
-            vec![put("pk-y"), del("pk-b")],
-            "P:pk-y",
-            "D:String(\"pk-b\")",
-        ),
-    ] {
-        rst(&d1c);
-        push(&b1, Err(mv()));
-        pooled.batch_write(&bw(ops))?;
+        pooled.put_cached_directory(d.clone())?;
+        let mut ops = vec![];
+        for s in ops_s.split(',') {
+            let k = format!("pk-{}", s.trim_start_matches('-'));
+            ops.push(if s.starts_with('-') {
+                BatchWriteOp::Delete(tkey(&k, "sk-1"))
+            } else {
+                BatchWriteOp::Put(item(&k, "sk-1", &k))
+            });
+        }
+        let mut got = vec![];
+        let res = pooled.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+        });
+        match res {
+            Ok(r) => {
+                for o in r.unprocessed.into_iter().flat_map(|t| t.ops) {
+                    if let BatchWriteOp::Put(i) = o {
+                        got.push(pk_of(&i)[3..].to_owned());
+                    }
+                }
+            }
+            Err(_) => got.push("!".into()),
+        }
+        let tr = [
+            b1.ctl.lock().unwrap().1.clone(),
+            b2.ctl.lock().unwrap().1.clone(),
+        ]
+        .concat();
+        let mut cs = vec![];
+        for s in ops_s.split(',') {
+            let tag = s
+                .strip_prefix('-')
+                .map_or_else(|| format!("P:pk-{s}"), |k| format!("D:String(\"pk-{k}\")"));
+            cs.push(tr.iter().filter(|x| **x == tag).count().to_string());
+        }
         assert_eq!(
-            (cnt(k1), cnt(k2), dir_calls.load(Ordering::Relaxed)),
-            (2, 2, 1)
+            (got.join(","), cs.join(","), load(&dir_calls), load(&desc)),
+            (unp.into(), cnt.into(), rd, rs)
         );
     }
-    // All-moved, partial move (no replay, unprocessed order [pk-y, pk-c]), repeated/unknown/fatal.
-    rst(&d2c);
-    push(&b1, Err(mv()));
-    push(&b2, Err(mv()));
-    assert!(
-        pooled
-            .batch_write(&bw(vec![put("pk-b"), put("pk-y")]))?
-            .unprocessed
-            .is_empty()
-    );
-    assert_eq!(
-        (
-            cnt("P:pk-b"),
-            cnt("P:pk-y"),
-            dir_calls.load(Ordering::Relaxed)
-        ),
-        (2, 2, 1)
-    );
-    rst(&d2c);
-    push(&b1, Ok(vec![put("pk-c")]));
-    push(&b2, Err(mv()));
-    push(&b2, Ok(vec![put("pk-y")]));
-    let unp: Vec<_> = pooled
-        .batch_write(&bw(vec![
-            put("pk-y"),
-            put("pk-b"),
-            put("pk-z"),
-            put("pk-c"),
-        ]))?
-        .unprocessed
-        .into_iter()
-        .flat_map(|t| t.ops)
-        .map(|o| match o {
-            BatchWriteOp::Put(i) => pk_s(&i).to_owned(),
-            _ => String::new(),
-        })
-        .collect();
-    assert_eq!(
-        (
-            unp,
-            cnt("P:pk-y"),
-            cnt("P:pk-b"),
-            cnt("P:pk-z"),
-            cnt("P:pk-c")
-        ),
-        (vec!["pk-y".into(), "pk-c".into()], 2, 1, 2, 1)
-    );
-    for (mk, n, rf) in [
-        (mv as fn() -> Error, 2, 1),
-        (|| Error::OutcomeUnknown("t".into()), 1, 0),
-        (|| Error::InvalidArgument("b".into()), 1, 0),
-    ] {
-        rst(&d2c);
-        push(&b1, Ok(vec![]));
-        push(&b2, Err(mk()));
-        if rf == 1 {
-            push(&b2, Err(mv()));
-        }
-        assert!(
-            pooled
-                .batch_write(&bw(vec![put("pk-b"), put("pk-y")]))
-                .is_err()
-        );
-        assert_eq!(
-            (
-                cnt("P:pk-b"),
-                cnt("P:pk-y"),
-                dir_calls.load(Ordering::Relaxed)
-            ),
-            (1, n, rf)
-        );
-    }
-    // Forward/backward paging oracle (filter, consistency, scanned_count) + cursor/schema/GSI.
     for (b, pk) in [(&b1, "pk-a"), (&b1, "pk-b"), (&b2, "pk-y"), (&b2, "pk-z")] {
         b.inner
             .put_item(&put_req(tid, pk, "sk-1", pk, ReturnValues::None))?;
     }
-    let flt = || {
-        Some(FilterExpr {
-            expression: "pk <> :x".into(),
-            expr_attr_names: Default::default(),
-            expr_attr_values: [(":x".into(), AttributeValue::S("!".into()))].into(),
-        })
-    };
-    let mk_s = |exclusive_start_key| ScanReq {
-        table_id: tid,
-        index_name: None,
-        filter: flt(),
-        projection_expr: None,
+    let f = Some(FilterExpr {
+        expression: "pk <> :x".into(),
         expr_attr_names: Default::default(),
-        consistent_read: true,
-        segment: 0,
-        total_segments: 1,
-        limit: 2,
-        exclusive_start_key,
-    };
-    let mk_q = |exclusive_start_key, scan_index_forward, idx: Option<&str>, kc: &str| QueryReq {
-        table_id: tid,
-        index_name: idx.map(Into::into),
-        key_condition: KeyCondition {
-            expression: kc.into(),
-            expr_attr_names: Default::default(),
-            expr_attr_values: [(":v".into(), AttributeValue::S("g1".into()))].into(),
-        },
-        filter: flt(),
-        projection_expr: None,
-        expr_attr_names: Default::default(),
-        consistent_read: true,
-        scan_index_forward,
-        limit: 2,
-        exclusive_start_key,
-    };
-    rst(&d2c);
-    for mode in [0, 1, 2] {
-        let (mut esk, mut got, mut sc) = (None, vec![], 0usize);
+        expr_attr_values: [(":x".into(), AttributeValue::S("!".into()))].into(),
+    });
+    let mut sr = scan_req(tid, 2, true, f.clone());
+    let mut qr = query_req(tid, ("gpk = :v", ":v", "g1"), 2, true, f);
+    for b in [&b1, &b2] {
+        *b.ctl.lock().unwrap() = Default::default();
+    }
+    for (m, exp) in [(0, "a,b,y,z"), (1, "a,b,y,z"), (2, "z,y,b,a")] {
+        let (mut esk, mut got, mut sc) = (None, vec![], 0);
         loop {
-            let (its, last, n) = if mode == 0 {
-                let r = pooled.scan(&mk_s(esk))?;
+            let (its, last, n) = if m == 0 {
+                sr.exclusive_start_key = esk;
+                let r = pooled.scan(&sr)?;
                 (r.items, r.last_evaluated_key, r.scanned_count)
             } else {
-                let r = pooled.query(&mk_q(esk, mode == 1, None, "dummy = :v"))?;
+                qr.exclusive_start_key = esk;
+                qr.scan_index_forward = m == 1;
+                let r = pooled.query(&qr)?;
                 (r.items, r.last_evaluated_key, r.scanned_count)
             };
             sc += n;
-            got.extend(its.iter().map(|i| pk_s(i).to_owned()));
-            esk = last;
-            if esk.is_none() {
+            for i in &its {
+                got.push(pk_of(i)[3..].to_owned());
+            }
+            if let Some(k) = last {
+                esk = Some(k);
+            } else {
                 break;
             }
         }
-        assert_eq!(
-            (got, sc),
-            (
-                if mode == 2 {
-                    ["pk-z", "pk-y", "pk-b", "pk-a"]
-                } else {
-                    ["pk-a", "pk-b", "pk-y", "pk-z"]
-                }
-                .into_iter()
-                .map(String::from)
-                .collect(),
-                4
-            )
-        );
+        assert_eq!((got.join(","), sc), (exp.into(), 4));
     }
     assert!(
-        b1.trace
-            .lock()
-            .unwrap()
+        [&b1, &b2]
             .iter()
-            .chain(b2.trace.lock().unwrap().iter())
-            .all(|s| s.starts_with("R:true:"))
+            .all(|b| b.ctl.lock().unwrap().1.iter().all(|s| s == "R:true"))
     );
-    rst(&d2c);
-    *b1.page_cfg.lock().unwrap() = (true, Some(tkey("pk-b", "sk-1")));
-    assert_eq!(
-        pooled.scan(&mk_s(None))?.last_evaluated_key,
-        Some(tkey("pk-b", "sk-1"))
-    );
-    b1.page_cfg.lock().unwrap().1 = None;
-    assert!(pooled.scan(&mk_s(None)).is_err());
-    *b1.page_cfg.lock().unwrap() = (false, None);
-    fs_c.store(true, Ordering::Relaxed);
-    pooled.invalidate_schema(tid);
-    assert!(pooled.scan(&mk_s(None)).is_err());
-    b1.trace.lock().unwrap().clear();
-    b2.trace.lock().unwrap().clear();
+    (
+        sr.exclusive_start_key,
+        qr.exclusive_start_key,
+        qr.scan_index_forward,
+        qr.index_name,
+    ) = (None, None, true, Some("gsi1".into()));
+    let gk = KeyScalar::String("g1".into()).encode_order_key()?;
+    let gsi_p = gsi_partition_index("gsi1", &gk, 2)?;
+    for (flag, ds, want_ok) in [(3, 0, true), (1, 0, false), (0, 99, false)] {
+        b1.ctl.lock().unwrap().2 = flag;
+        desc.store(ds, Ordering::Relaxed);
+        pooled.invalidate_schema(tid);
+        let r = pooled.scan(&sr);
+        assert_eq!(r.is_ok(), want_ok);
+        if flag == 3 {
+            assert_eq!(r?.last_evaluated_key, Some(tkey("pk-b", "sk-1")));
+        }
+    }
+    for b in [&b1, &b2] {
+        b.ctl.lock().unwrap().1.clear();
+    }
     assert!(
-        pooled
-            .query(&mk_q(None, true, Some("gsi1"), "gpk = :v"))
-            .is_err()
-            && b1.trace.lock().unwrap().is_empty()
-            && b2.trace.lock().unwrap().is_empty()
+        pooled.query(&qr).is_err()
+            && [&b1, &b2]
+                .iter()
+                .all(|b| b.ctl.lock().unwrap().1.is_empty())
     );
-    fs_c.store(false, Ordering::Relaxed);
-    let gsi_p = gsi_partition_index(
-        "gsi1",
-        &KeyScalar::String("g1".into()).encode_order_key()?,
-        2,
-    )?;
-    pooled.query(&mk_q(None, true, Some("gsi1"), "gpk = :v"))?;
-    assert_eq!([&b1, &b2][gsi_p].trace.lock().unwrap().len(), 1);
+    desc.store(0, Ordering::Relaxed);
+    pooled.query(&qr)?;
+    assert_eq!([&b1, &b2][gsi_p].ctl.lock().unwrap().1.len(), 1);
 
     ctrl_srv.shutdown()?;
     srv1.shutdown()?;
