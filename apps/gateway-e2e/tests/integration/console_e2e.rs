@@ -1904,6 +1904,89 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","
         assert_eq!(response.status, expected, "{case}: {path}");
     }
 
+    // Exact sort-key identity across get/query on main, branch, as_of_ms, pagination, and schema errors.
+    run_cases(
+        &a,
+        r#"
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"ws"},"sk":{"S":"v1"},"status":{"S":"main-trim"}}}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"ws"},"sk":{"S":" v1 "},"status":{"S":"main-padded"}}}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"ws"},"sk":{"S":" "},"status":{"S":"main-space"}}}
+POST /console/api/user/tables | 200 | {"name":"team_a_pk","partition_key":{"name":"pk","kind":"String"}}
+POST /console/api/user/tables/team_a_pk/items/put | 200 | {"item":{"pk":{"S":"p1"},"status":{"S":"pk-only"}}}
+POST /console/api/user/tables | 200 | {"name":"team_a_num","partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}}
+POST /console/api/user/tables/team_a_num/items/put | 200 | {"item":{"pk":{"S":"n1"},"sk":{"N":"1"},"status":{"S":"num-1"}}}
+"#,
+    )
+    .await;
+    let ws_ts = model::time::now_ms().max(as_of_ts + 1);
+    let ms_router = cluster.agent.microstore_router();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for shard in ms_router.shards().iter() {
+            let _ = shard.branch_store().record_timestamp(ws_ts)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::backend_message("ws timestamp cut worker failed"))??;
+    let ws_branch = a.post_ok(root, &create).await?["members"][0]["branch_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    run_cases(
+        &a,
+        &format!(
+            r#"
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {{"item":{{"pk":{{"S":"ws"}},"sk":{{"S":" v1 "}},"status":{{"S":"main-padded-v2"}}}}}}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {{"item":{{"pk":{{"S":"ws"}},"sk":{{"S":" v1 "}},"status":{{"S":"branch-padded"}}}},"branch_name":"{ws_branch}"}}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {{"item":{{"pk":{{"S":"ws"}},"sk":{{"S":" "}},"status":{{"S":"branch-space"}}}},"branch_name":"{ws_branch}"}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"ws","sk":"v1"}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":"v1"}},"status":{{"S":"main-trim"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"ws","sk":" v1 "}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" v1 "}},"status":{{"S":"main-padded-v2"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"ws","sk":" "}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" "}},"status":{{"S":"main-space"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"ws","sk":"v1"}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":"v1"}},"status":{{"S":"main-trim"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"ws","sk":" v1 "}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" v1 "}},"status":{{"S":"main-padded-v2"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"ws","sk":" "}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" "}},"status":{{"S":"main-space"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"ws","sk":" v1 ","branch_name":"{ws_branch}"}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" v1 "}},"status":{{"S":"branch-padded"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"ws","sk":" ","branch_name":"{ws_branch}"}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" "}},"status":{{"S":"branch-space"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"get","pk":"ws","sk":" v1 ","as_of_ms":{ws_ts}}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" v1 "}},"status":{{"S":"main-padded"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"ws","sk":" v1 ","as_of_ms":{ws_ts}}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" v1 "}},"status":{{"S":"main-padded"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {{"mode":"query","pk":"ws","sk":" ","as_of_ms":{ws_ts}}} | {{"count":1,"items":[{{"pk":{{"S":"ws"}},"sk":{{"S":" "}},"status":{{"S":"main-space"}}}}]}}
+POST /console/api/user/tables/team_a_orders/items/query | 400 | {{"mode":"get","pk":"ws"}}
+POST /console/api/user/tables/team_a_pk/items/query | 400 | {{"mode":"get","pk":"p1","sk":"v1"}}
+POST /console/api/user/tables/team_a_pk/items/query | 400 | {{"mode":"query","pk":"p1","sk":" "}}
+POST /console/api/user/tables/team_a_num/items/query | 400 | {{"mode":"query","pk":"n1","sk":" "}}
+POST /console/api/user/tables/team_a_num/items/query | 200 | {{"mode":"query","pk":"n1","sk":"1"}} | {{"count":1,"items":[{{"pk":{{"S":"n1"}},"sk":{{"N":"1"}},"status":{{"S":"num-1"}}}}]}}
+"#
+        ),
+    )
+    .await;
+    let p1 = a
+        .post_ok(query, &json!({"mode":"query","pk":"ws","limit":2}))
+        .await?;
+    let p2 = a
+        .post_ok(
+            query,
+            &json!({"mode":"query","pk":"ws","limit":2,"cursor":p1["next_cursor"]}),
+        )
+        .await?;
+    let mut sks: Vec<&str> = [
+        p1["items"].as_array().unwrap(),
+        p2["items"].as_array().unwrap(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|it| it["sk"]["S"].as_str().unwrap())
+    .collect();
+    sks.sort();
+    assert_eq!(
+        (
+            p1["count"].as_u64(),
+            p2["count"].as_u64(),
+            p2["next_cursor"].is_null(),
+            sks.as_slice()
+        ),
+        (Some(2), Some(1), true, [" ", " v1 ", "v1"].as_slice())
+    );
+
     // Phase 4: Route IAM requirements across admin/user routes and tenant tags.
     upsert_role(
         authority,

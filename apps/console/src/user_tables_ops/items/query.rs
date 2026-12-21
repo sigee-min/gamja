@@ -6,8 +6,9 @@ use super::{
 };
 use crate::user_table_codec::{decode_cursor, encode_cursor, parse_key_scalar_str};
 use contracts::table::{
-    AttributeType, GetItemReq, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, QueryReq, ScanReq,
-    TableKey, TablePort, TableScanPort, TableSchema, json_codec::encode_item,
+    AttributeType, GetItemReq, Item, KeyAttribute, KeyCondition, KeyScalar, MAX_QUERY_LIMIT,
+    QueryReq, ScanReq, TableKey, TablePort, TableScanPort, TableSchema, UNEXPECTED_SORT_KEY,
+    json_codec::encode_item,
 };
 use model::{Error, Result};
 use serde_json::Value;
@@ -57,6 +58,21 @@ fn parse_required_pk(
     parse_key_scalar_str(pk_raw, kind)
 }
 
+fn parse_sort_key<'a>(
+    schema: &'a TableSchema,
+    raw: Option<&str>,
+    required: bool,
+) -> Result<Option<(&'a KeyAttribute, KeyScalar)>> {
+    match (&schema.key_schema.sort_key, raw.filter(|s| !s.is_empty())) {
+        (Some(sk_attr), Some(raw)) => Ok(Some((sk_attr, parse_key_scalar_str(raw, sk_attr.kind)?))),
+        (Some(_), None) if required => {
+            Err(Error::InvalidArgument("get mode requires sort key".into()))
+        }
+        (None, Some(_)) => Err(Error::InvalidArgument(UNEXPECTED_SORT_KEY.into())),
+        (_, None) => Ok(None),
+    }
+}
+
 fn build_items_response(
     raw_items: Vec<Item>,
     last_evaluated_key: Option<TableKey>,
@@ -84,13 +100,7 @@ fn run_get_item(
         schema.key_schema.partition_key.kind,
         "get mode requires pk",
     )?;
-    let sk = match (&schema.key_schema.sort_key, req.sk.as_deref()) {
-        (Some(sk_attr), Some(raw)) if !raw.is_empty() => {
-            Some(parse_key_scalar_str(raw, sk_attr.kind)?)
-        }
-        (Some(_), _) => return Err(Error::InvalidArgument("get mode requires sort key".into())),
-        (None, _) => None,
-    };
+    let sk = parse_sort_key(schema, req.sk.as_deref(), true)?.map(|(_, scalar)| scalar);
     let key = TableKey { pk, sk };
     key.validate()?;
     let get_req = GetItemReq {
@@ -121,11 +131,7 @@ fn run_query_items(
     expr_attr_names.insert("#pk".into(), schema.key_schema.partition_key.name.clone());
     expr_attr_values.insert(":pk".into(), pk_scalar.to_attribute_value());
     let mut expression = "#pk = :pk".to_owned();
-    if let (Some(sk_attr), Some(sk_raw)) = (
-        &schema.key_schema.sort_key,
-        req.sk.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-    ) {
-        let sk_scalar = parse_key_scalar_str(sk_raw, sk_attr.kind)?;
+    if let Some((sk_attr, sk_scalar)) = parse_sort_key(schema, req.sk.as_deref(), false)? {
         expr_attr_names.insert("#sk".into(), sk_attr.name.clone());
         expr_attr_values.insert(":sk".into(), sk_scalar.to_attribute_value());
         expression.push_str(" AND #sk = :sk");
