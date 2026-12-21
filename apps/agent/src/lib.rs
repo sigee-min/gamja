@@ -14,6 +14,7 @@ mod block;
 mod catalog;
 pub mod config;
 pub mod lifecycle;
+mod object_reader;
 pub mod runtime;
 pub mod table_runtime;
 
