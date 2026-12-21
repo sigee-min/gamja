@@ -25,7 +25,13 @@ use crate::{
 use contracts::rdb::{RdbColumnType, RdbError, RdbResult, RdbValue};
 use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
-type ParentFkMeta = (Vec<IndexMeta>, Vec<RdbColumnType>, Arc<[RdbValue]>);
+struct ParentFkTarget<'a> {
+    fk: &'a BoundForeignKey,
+    target_tbl: &'a TableMeta,
+    indexes: Vec<IndexMeta>,
+    col_types: Vec<RdbColumnType>,
+    missing: Arc<[RdbValue]>,
+}
 
 pub(super) struct AddColumnCheck {
     default_val: RdbValue,
@@ -38,13 +44,6 @@ pub(super) struct AddColumnCheck {
 pub(super) enum PendingConstraintCheck {
     Check { name: String, expr: Expr },
     ForeignKey(BoundForeignKey),
-}
-
-fn fk_violation(table_name: &str, fk: &BoundForeignKey) -> RdbError {
-    RdbError::foreign_key_violation(format!(
-        "ALTER TABLE on table \"{table_name}\" violates foreign key constraint \"{}\" referencing \"{}\"",
-        fk.name, fk.target_tbl.name
-    ))
 }
 
 /// Bind a DDL `CHECK` or `FOREIGN KEY` constraint against `tbl` using the
@@ -171,12 +170,13 @@ impl RdbEngine {
         }))
     }
 
-    fn load_parent_meta(
+    fn load_parent_target<'a>(
         &self,
         db_id: u32,
-        target_tbl: &TableMeta,
+        fk: &'a BoundForeignKey,
+        target_tbl: &'a TableMeta,
         skip_cache: bool,
-    ) -> RdbResult<ParentFkMeta> {
+    ) -> RdbResult<ParentFkTarget<'a>> {
         let indexes = self
             .catalog
             .list_indexes_for_table(db_id, target_tbl.table_oid)?;
@@ -185,7 +185,46 @@ impl RdbEngine {
         } else {
             self.missing_defaults(target_tbl)
         };
-        Ok((indexes, target_tbl.column_types(), missing))
+        Ok(ParentFkTarget {
+            fk,
+            target_tbl,
+            indexes,
+            col_types: target_tbl.column_types(),
+            missing,
+        })
+    }
+
+    fn check_fk(
+        &self,
+        session: &StatementSession<'_>,
+        snap: &volume::Snapshot,
+        db: &DatabaseMeta,
+        table: &str,
+        target: &ParentFkTarget<'_>,
+        vals: &[RdbValue],
+    ) -> RdbResult<()> {
+        let lookup = ParentKeyLookup {
+            tx_id: None,
+            db,
+            root_db_id: db.parent_db_id.unwrap_or(db.db_id),
+            target_tbl: target.target_tbl,
+            target_indices: &target.fk.ref_indices,
+            vals,
+        };
+        if self.check_parent_key_exists_in_snapshot(
+            session,
+            snap,
+            &lookup,
+            &target.indexes,
+            &target.col_types,
+            &target.missing,
+        )? {
+            return Ok(());
+        }
+        Err(RdbError::foreign_key_violation(format!(
+            "ALTER TABLE on table \"{table}\" violates foreign key constraint \"{}\" referencing \"{}\"",
+            target.fk.name, target.fk.target_tbl.name
+        )))
     }
 
     /// Build deduplicated dependent parent version bumps in canonical `table_oid` order,
@@ -207,46 +246,57 @@ impl RdbEngine {
         by_oid.into_values().collect()
     }
 
-    /// Acquire schema fences for `primary` and distinct `dep_tables` in canonical
-    /// `(root_db_id, table_oid)` order, each paired with the version to commit on success.
-    fn acquire_schema_fences(
+    /// Acquire schema fences in canonical `(root_db_id, table_oid)` order, hold `store_commit_lock`
+    /// while `validate` reads one consistent snapshot, and return the uncommitted fences.
+    fn with_fenced_snapshot<T>(
         &self,
         db: &DatabaseMeta,
-        root_db_id: u32,
         primary: (&TableMeta, &TableMeta),
         dep_tables: &[(TableMeta, TableMeta)],
-    ) -> RdbResult<Vec<(SchemaFenceGuard<'_>, u64)>> {
-        let mut targets = BTreeMap::new();
-        targets.insert(
-            (root_db_id, primary.0.table_oid),
+        validate: impl FnOnce(&volume::Snapshot, &[u8]) -> RdbResult<T>,
+    ) -> RdbResult<(Vec<(SchemaFenceGuard<'_>, u64)>, T)> {
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let prefix = table_row_prefix(root_db_id, primary.0.table_oid);
+        let store = self.pin_store_for_database(root_db_id)?;
+        let mut targets = BTreeMap::from([(
+            primary.0.table_oid,
             (primary.0.name.as_str(), primary.1.schema_version),
-        );
+        )]);
         for (dep_orig, dep_updated) in dep_tables {
             targets
-                .entry((root_db_id, dep_orig.table_oid))
+                .entry(dep_orig.table_oid)
                 .or_insert((dep_orig.name.as_str(), dep_updated.schema_version));
         }
         let mut fences = Vec::with_capacity(targets.len());
-        for (tkey, (tname, new_ver)) in targets {
-            let pfx = table_row_prefix(tkey.0, tkey.1);
-            let fence =
-                self.tx_manager
-                    .begin_schema_fence(tkey, &pfx, db.branch_id.as_deref(), tname)?;
+        for (oid, (tname, new_ver)) in targets {
+            let pfx = table_row_prefix(root_db_id, oid);
+            let fence = self.tx_manager.begin_schema_fence(
+                (root_db_id, oid),
+                &pfx,
+                db.branch_id.as_deref(),
+                tname,
+            )?;
             fences.push((fence, new_ver));
         }
-        Ok(fences)
+        // Wait for any commit that already passed `TxManager::inner` before the fence(s).
+        let store_lock = store_commit_lock(&store);
+        let _store_guard = store_lock.lock();
+        let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+        Ok((fences, validate(&snap, &prefix)?))
     }
 
     /// Atomically publish `primary` and `dep_tables` via catalog CAS, committing fences only
     /// after publication succeeds. Never called while holding `store_commit_lock`.
     fn publish_fenced_catalog(
         &self,
+        session: &StatementSession<'_>,
         cluster: &str,
         primary: (&TableMeta, &TableMeta),
         dep_tables: &[(TableMeta, TableMeta)],
         new_indexes: &[IndexMeta],
         fences: Vec<(SchemaFenceGuard<'_>, u64)>,
     ) -> RdbResult<()> {
+        session.check_timeout()?;
         self.catalog.update_table_with_dependents(
             cluster,
             primary,
@@ -272,36 +322,25 @@ impl RdbEngine {
         check: &PendingConstraintCheck,
     ) -> RdbResult<()> {
         let (original, _updated) = primary;
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let child_prefix = table_row_prefix(root_db_id, original.table_oid);
-        let store = self.pin_store_for_database(root_db_id)?;
-
         // Pre-fetch parent metadata before holding `store_commit_lock`.
-        let (parent_meta, dep_tables) = match check {
+        let (parent_target, dep_tables) = match check {
             PendingConstraintCheck::Check { .. } => (None, Vec::new()),
             PendingConstraintCheck::ForeignKey(fk) => {
-                let meta = self.load_parent_meta(db.db_id, &fk.target_tbl, false)?;
+                let target = self.load_parent_target(db.db_id, fk, &fk.target_tbl, false)?;
                 let deps = Self::build_fk_dep_tables(original, std::iter::once(&fk.target_tbl));
-                (Some(meta), deps)
+                (Some(target), deps)
             }
         };
-        let fences = self.acquire_schema_fences(db, root_db_id, primary, &dep_tables)?;
-
         let child_col_types = original.column_types();
         let child_missing = self.missing_defaults(original);
         let eval_cols = table_eval_columns(original, Some(&original.name));
-
-        {
-            // Wait for any commit that already passed `TxManager::inner` before the fence(s).
-            let store_lock = store_commit_lock(&store);
-            let _store_guard = store_lock.lock();
-            let snap = store.snapshot().map_err(RdbError::from_model_error)?;
-            let mut user_err: Option<RdbError> = None;
+        let mut user_err: Option<RdbError> = None;
+        let validate = |snap: &volume::Snapshot, prefix: &[u8]| {
             visit_prefix_stream(
-                &snap,
+                snap,
                 db.branch_id.as_deref(),
                 None,
-                &child_prefix,
+                prefix,
                 volume::tree::MAX_SCAN,
                 |_, raw| {
                     let step = (|| -> RdbResult<()> {
@@ -335,24 +374,10 @@ impl RdbEngine {
                                 if fk_vals.iter().any(RdbValue::is_null) {
                                     return Ok(());
                                 }
-                                let meta = parent_meta.as_ref().ok_or_else(|| {
+                                let target = parent_target.as_ref().ok_or_else(|| {
                                     RdbError::internal("missing parent context for FK check")
                                 })?;
-                                let lookup = ParentKeyLookup {
-                                    tx_id: None,
-                                    db,
-                                    root_db_id,
-                                    target_tbl: &fk.target_tbl,
-                                    target_indices: &fk.ref_indices,
-                                    vals: &fk_vals,
-                                };
-                                let found = self.check_parent_key_exists_in_snapshot(
-                                    session, &snap, &lookup, &meta.0, &meta.1, &meta.2,
-                                )?;
-                                if !found {
-                                    return Err(fk_violation(&original.name, fk));
-                                }
-                                Ok(())
+                                self.check_fk(session, snap, db, &original.name, target, &fk_vals)
                             }
                         }
                     })();
@@ -363,14 +388,14 @@ impl RdbEngine {
                     Ok(ControlFlow::Continue(()))
                 },
             )
-            .map_err(RdbError::from_model_error)?;
-            if let Some(err) = user_err {
-                return Err(err);
-            }
+            .map_err(RdbError::from_model_error)
+        };
+        let (fences, ()) = self.with_fenced_snapshot(db, primary, &dep_tables, validate)?;
+        if let Some(err) = user_err {
+            return Err(err);
         }
 
-        session.check_timeout()?;
-        self.publish_fenced_catalog(cluster, primary, &dep_tables, &[], fences)
+        self.publish_fenced_catalog(session, cluster, primary, &dep_tables, &[], fences)
     }
 
     /// Serialize emptiness/FK checks and atomic catalog publication using the shared `TxManager`
@@ -387,67 +412,40 @@ impl RdbEngine {
         check: &AddColumnCheck,
     ) -> RdbResult<()> {
         let (original, updated) = primary;
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let prefix = table_row_prefix(root_db_id, original.table_oid);
-        let store = self.pin_store_for_database(root_db_id)?;
-
         let needs_empty_check = check.need_null_check || check.is_seq || check.need_unique_backfill;
 
         // Pre-fetch bound parent metadata before holding `store_commit_lock`.
-        let mut fk_contexts = Vec::new();
+        let mut fk_targets = Vec::new();
         if !needs_empty_check {
             for fk in &check.bound_fks {
-                let is_self = fk.target_tbl.table_oid == original.table_oid;
-                let self_has_new_col = is_self
-                    && fk
-                        .ref_indices
-                        .iter()
-                        .any(|&idx| idx >= original.columns.len());
-                let target_tbl = if is_self && !self_has_new_col {
-                    original
+                let (target_tbl, skip_cache) = if fk.target_tbl.table_oid == original.table_oid {
+                    let has_new = fk.ref_indices.iter().any(|&i| i >= original.columns.len());
+                    (if has_new { &fk.target_tbl } else { original }, has_new)
                 } else {
-                    &fk.target_tbl
+                    (&fk.target_tbl, false)
                 };
                 // Skip `missing_defaults_cache` when a self-FK references the unpublished column.
-                let meta = self.load_parent_meta(db.db_id, target_tbl, self_has_new_col)?;
-                fk_contexts.push((fk, target_tbl, meta));
+                fk_targets.push(self.load_parent_target(db.db_id, fk, target_tbl, skip_cache)?);
             }
         }
         let dep_tables =
             Self::build_fk_dep_tables(original, check.bound_fks.iter().map(|fk| &fk.target_tbl));
-        let fences = self.acquire_schema_fences(db, root_db_id, primary, &dep_tables)?;
-
-        let has_rows = {
-            // Wait for any commit that already passed `TxManager::inner` before the fence.
-            let store_lock = store_commit_lock(&store);
-            let _store_guard = store_lock.lock();
-            let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+        let default_val = std::slice::from_ref(&check.default_val);
+        let validate = |snap: &volume::Snapshot, prefix: &[u8]| {
             let mut has_rows = false;
-            visit_prefix_stream(&snap, db.branch_id.as_deref(), None, &prefix, 1, |_, _| {
+            visit_prefix_stream(snap, db.branch_id.as_deref(), None, prefix, 1, |_, _| {
                 has_rows = true;
                 Ok(ControlFlow::Break(()))
             })
             .map_err(RdbError::from_model_error)?;
             if has_rows {
-                for (fk, target_tbl, meta) in &fk_contexts {
-                    let lookup = ParentKeyLookup {
-                        tx_id: None,
-                        db,
-                        root_db_id,
-                        target_tbl,
-                        target_indices: &fk.ref_indices,
-                        vals: std::slice::from_ref(&check.default_val),
-                    };
-                    let found = self.check_parent_key_exists_in_snapshot(
-                        session, &snap, &lookup, &meta.0, &meta.1, &meta.2,
-                    )?;
-                    if !found {
-                        return Err(fk_violation(&updated.name, fk));
-                    }
+                for target in &fk_targets {
+                    self.check_fk(session, snap, db, &updated.name, target, default_val)?;
                 }
             }
-            has_rows
+            Ok(has_rows)
         };
+        let (fences, has_rows) = self.with_fenced_snapshot(db, primary, &dep_tables, validate)?;
 
         if has_rows {
             if check.is_seq {
@@ -469,7 +467,6 @@ impl RdbEngine {
             }
         }
 
-        session.check_timeout()?;
-        self.publish_fenced_catalog(cluster, primary, &dep_tables, new_indexes, fences)
+        self.publish_fenced_catalog(session, cluster, primary, &dep_tables, new_indexes, fences)
     }
 }
