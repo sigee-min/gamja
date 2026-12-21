@@ -435,27 +435,31 @@ mod scale {
                     .entries
                     .is_empty()
             );
+            let clean_ts = r.reconciled_at_ms;
             reader.remove("docs", "vanished.txt");
             reader.clear_read_fault("docs", "vanished.txt");
 
-            // Recorded read failure -> 0 work, 1 DLQ entry, no index record.
+            // Recorded read failure -> error, unchanged timestamp, good work survives, 1 DLQ.
             reader.put("docs", "read-err.txt", "e-err", b"boom".to_vec());
+            reader.put("docs", "z-ok.txt", "e-zok", b"survives".to_vec());
             reader.set_read_fault("docs", "read-err.txt", ReadFault::Backend("read boom"));
-            let r = rt.reconcile_bucket_auto_index("docs")?;
-            assert_eq!(
-                r.enqueued_missing_or_stale, 0,
-                "recorded read failure counted as repaired"
+            assert!(
+                rt.reconcile_bucket_auto_index("docs").is_err(),
+                "recorded read failure returned false success"
             );
-            assert_eq!(r.deleted_orphans, 0);
+            assert_eq!(
+                worker.get_bucket_job("docs")?.unwrap().last_reconciled_ms,
+                Some(clean_ts)
+            );
             assert!(
                 worker
-                    .get_index_record_for_generation(
-                        "bucket.docs",
-                        r.generation,
-                        "docs",
-                        "read-err.txt"
-                    )?
+                    .get_index_record_for_generation("bucket.docs", 0, "docs", "read-err.txt")?
                     .is_none()
+            );
+            assert!(
+                worker
+                    .get_index_record_for_generation("bucket.docs", 0, "docs", "z-ok.txt")?
+                    .is_some()
             );
             let dlq = rt.list_dlq(Some("bucket.docs"), 10, None)?;
             assert_eq!(dlq.entries.len(), 1);
@@ -520,17 +524,20 @@ mod scale {
                     .is_none()
             );
 
-            // Failed orphan deletion records DLQ, leaves index intact, reports 0.
+            // Failed orphan deletion -> error, unchanged timestamp, DLQ, index intact.
             reader.put("docs", "orphan-fail.txt", "e-of", b"owned doc".to_vec());
             let r = rt.reconcile_bucket_auto_index("docs")?;
             assert_eq!(r.enqueued_missing_or_stale, 1);
+            let ok_ts = r.reconciled_at_ms;
             mark_foreign_chunk(&engine, tid, "docs", "orphan-fail.txt")?;
             reader.remove("docs", "orphan-fail.txt");
-            let r = rt.reconcile_bucket_auto_index("docs")?;
-            assert_eq!(r.enqueued_missing_or_stale, 0);
+            assert!(
+                rt.reconcile_bucket_auto_index("docs").is_err(),
+                "failed orphan delete returned false success"
+            );
             assert_eq!(
-                r.deleted_orphans, 0,
-                "failed orphan delete counted as deleted"
+                worker.get_bucket_job("docs")?.unwrap().last_reconciled_ms,
+                Some(ok_ts)
             );
             assert!(
                 worker
@@ -590,16 +597,25 @@ mod scale {
             assert_eq!(r.enqueued_missing_or_stale, 1);
             assert_eq!(r.deleted_orphans, 0);
             assert!(query_doc_chunks(&engine, tid, "docs", "src-multi.txt")? >= 2);
+            let clean_ts = r.reconciled_at_ms;
 
-            // Source read failure recorded via process_event_for_generation -> 0 work, 1 DLQ.
+            // Source read failure -> error, unchanged timestamp, good work survives, 1 DLQ.
             reader.put("docs", "src-fail.txt", "e-sf", b"source fail".to_vec());
+            reader.put("docs", "z-src-ok.txt", "e-zs", b"survives".to_vec());
             reader.set_read_fault("docs", "src-fail.txt", ReadFault::Backend("src boom"));
-            let r = rt.reconcile_bucket_auto_index("docs")?;
-            assert_eq!(
-                r.enqueued_missing_or_stale, 0,
-                "source failure counted as repaired"
+            assert!(
+                rt.reconcile_bucket_auto_index("docs").is_err(),
+                "source failure returned false success"
             );
-            assert_eq!(r.deleted_orphans, 0);
+            assert_eq!(
+                worker.get_bucket_job("docs")?.unwrap().last_reconciled_ms,
+                Some(clean_ts)
+            );
+            assert!(
+                worker
+                    .get_index_record_for_generation("bucket.docs", 0, "docs", "z-src-ok.txt")?
+                    .is_some()
+            );
             let dlq = rt.list_dlq(Some("bucket.docs"), 10, None)?;
             assert_eq!(dlq.entries.len(), 1);
             assert_eq!(dlq.entries[0].object_key, "src-fail.txt");
@@ -611,6 +627,7 @@ mod scale {
             let r = rt.reconcile_bucket_auto_index("docs")?;
             assert_eq!(r.enqueued_missing_or_stale, 0);
             assert_eq!(r.deleted_orphans, 1);
+            let ok_ts = r.reconciled_at_ms;
             assert!(
                 worker
                     .get_index_record_for_generation(
@@ -622,14 +639,16 @@ mod scale {
                     .is_none()
             );
 
-            // Failed source-backed orphan delete leaves index intact and reports 0.
+            // Failed source-backed orphan delete -> error, unchanged timestamp, index intact.
             mark_foreign_chunk(&engine, tid, "docs", "src-multi.txt")?;
             reader.remove("docs", "src-multi.txt");
-            let r = rt.reconcile_bucket_auto_index("docs")?;
-            assert_eq!(r.enqueued_missing_or_stale, 0);
+            assert!(
+                rt.reconcile_bucket_auto_index("docs").is_err(),
+                "failed source orphan delete returned false success"
+            );
             assert_eq!(
-                r.deleted_orphans, 0,
-                "failed source orphan delete counted as deleted"
+                worker.get_bucket_job("docs")?.unwrap().last_reconciled_ms,
+                Some(ok_ts)
             );
             assert!(
                 worker
@@ -1035,6 +1054,80 @@ mod scale {
             let dtid = fx.table_id(&job(&w, b1)?.target_table)?;
             assert!(rt.discovery_stats().peak_reconcile_states <= 16 && job(&w, b0)?.backfill_done);
             assert_eq!(query_doc_chunks(fx.tr.engine(), dtid, b1, "d0.md")?, 1);
+        }
+        // C4i: failed background reconcile stays due with backoff, survives restart/rebind/delete, recovers cleanly.
+        {
+            let (fr, pth) = (
+                Arc::new(InMemBucketReader::new()),
+                dir.path().join("c4i.img"),
+            );
+            let [bf, bg] = ["b-i-fail", "b-i-good"];
+            fr.put(bf, "a-bad.md", "e1", b"bad".into());
+            fr.put(bf, "z-ok.md", "e2", b"ok".into());
+            fr.put(bg, "ok.md", "e3", b"ok".into());
+            fr.set_read_fault(bf, "a-bad.md", ReadFault::Backend("perm"));
+            let fx = SingleNodeFixture::create(&pth, 1 << 30)?;
+            let rt = fx.runtime(fr.clone());
+            let w = rt.zero_egress_worker();
+            rt.set_reconcile_interval_ms(1_000);
+            for b in [bf, bg] {
+                rt.put_bucket_auto_index(&put_req(b, true))?;
+                let mut j = job(&w, b)?;
+                (j.backfill_done, j.last_reconciled_ms) = (true, Some(0));
+                w.put_bucket_job(&j)?;
+            }
+            for _ in 0..10 {
+                if rt.step_bucket_jobs(1)? == 0 {
+                    break;
+                }
+            }
+            let wait = |ms| {
+                #[allow(clippy::disallowed_methods)]
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            };
+            let dlq_len = |rt: &AutoRagRuntime| -> Result<usize> {
+                Ok(rt
+                    .list_dlq(Some("bucket.b-i-fail"), 10, None)?
+                    .entries
+                    .len())
+            };
+            let quiet = |rt: &AutoRagRuntime| -> Result<()> {
+                assert!((0..4).any(|_| matches!(rt.step_bucket_jobs(1), Ok(0))));
+                Ok(())
+            };
+            let bftid = fx.table_id(&job(&w, bf)?.target_table)?;
+            assert!(job(&w, bg)?.last_reconciled_ms > Some(0));
+            assert_eq!(job(&w, bf)?.last_reconciled_ms, Some(0));
+            assert_eq!(query_doc_chunks(fx.tr.engine(), bftid, bf, "z-ok.md")?, 1);
+            assert_eq!(dlq_len(&rt)?, 1);
+            quiet(&rt)?;
+            assert_eq!(dlq_len(&rt)?, 1);
+            wait(80);
+            while rt.step_bucket_jobs(1)? > 0 {}
+            assert_eq!(job(&w, bf)?.last_reconciled_ms, Some(0));
+            assert_eq!(dlq_len(&rt)?, 2);
+            wait(80);
+            quiet(&rt)?;
+            assert_eq!(dlq_len(&rt)?, 2); // 2nd backoff doubled (124ms > 80ms)
+            drop((w, rt, fx));
+            let fx = SingleNodeFixture::open(&pth)?;
+            let rt = fx.runtime(fr.clone());
+            let w = rt.zero_egress_worker();
+            rt.set_reconcile_interval_ms(1_000);
+            while rt.step_bucket_jobs(1)? > 0 {}
+            assert_eq!(job(&w, bf)?.last_reconciled_ms, Some(0));
+            assert_eq!(dlq_len(&rt)?, 3);
+            fr.clear_read_fault(bf, "a-bad.md");
+            rt.delete_bucket_auto_index(bg)?;
+            wait(80);
+            while rt.step_bucket_jobs(1)? > 0 {}
+            let ts = job(&w, bf)?.last_reconciled_ms;
+            assert!(ts > Some(0));
+            let tid = fx.table_id(&job(&w, bf)?.target_table)?;
+            assert_eq!(query_doc_chunks(fx.tr.engine(), tid, bf, "a-bad.md")?, 1);
+            assert_eq!(query_doc_chunks(fx.tr.engine(), tid, bf, "z-ok.md")?, 1);
+            rt.put_bucket_auto_index(&put_req(bf, true))?;
+            assert_eq!(job(&w, bf)?.last_reconciled_ms, ts);
         }
         Ok(())
     }

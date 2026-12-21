@@ -323,21 +323,18 @@ impl AutoRagRuntime {
         // 4. Periodic 6h resumable reconciliation once backfill is complete.
         let interval = self.reconcile_interval_ms();
         let baseline = job.last_reconciled_ms.unwrap_or(job.updated_at_ms);
-        let in_progress = self
-            .repair_scheduler
-            .lock()
-            .reconciles
-            .contains_key(&job.bucket);
-        if in_progress || (interval > 0 && now.saturating_sub(baseline) >= interval) {
-            let slice_work = self.step_reconcile_slice_locked(
-                &policy,
-                &mut job,
-                expected_epoch,
-                &reader_arc,
-                page_limit,
-            )?;
-            work = work.saturating_add(slice_work);
-        }
+        let periodic_due = interval > 0 && now.saturating_sub(baseline) >= interval;
+        let slice_work = self.step_reconcile_slice_locked(
+            &policy,
+            &mut job,
+            expected_epoch,
+            &reader_arc,
+            page_limit,
+            periodic_due,
+            now,
+            interval,
+        )?;
+        work = work.saturating_add(slice_work);
 
         Ok(work)
     }
