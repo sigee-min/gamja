@@ -314,9 +314,8 @@ pub(super) fn append_list_page(
     budget: &mut super::ReplyBudget,
 ) -> Result<(), RespValue> {
     for mut item in items {
-        if let Some(AttributeValue::B(val)) = item.remove(ATTR_VAL) {
-            budget.push(out, RespValue::BulkString(Bytes::from(val)))?;
-        }
+        let val = schema::take_bytes(&mut item, ATTR_VAL, "ERR corrupt list element")?;
+        budget.push(out, RespValue::BulkString(Bytes::from(val)))?;
     }
     Ok(())
 }
