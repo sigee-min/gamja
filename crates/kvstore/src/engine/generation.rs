@@ -71,6 +71,7 @@ impl Publication {
         index_key: Option<(&Keyspace, &[u8])>,
         actions: &mut Vec<TransactWriteAction>,
     ) -> Result<(), RespValue> {
+        schema::check_collection_len(meta.len)?;
         let index = index_key
             .map(|(ks, raw_key)| schema::key_index_item(ks, raw_key, meta.version, meta.exp_ms))
             .transpose()?;

@@ -261,6 +261,71 @@ fn inconclusive_or_exhausted_recovery_never_publishes() {
     }
 }
 
+#[test]
+fn collection_length_bound_rejects_corrupt_reads_and_overflow_growth() {
+    let (engine, table, _) = make_engine(1000);
+    let mut s = SessionState::new(1, "ns", "cl", false);
+    let ks = s.keyspace();
+    let (pk, stripe) = (
+        schema::data_pk(&ks, b"z").unwrap(),
+        schema::stripe_pk(&ks, schema::key_stripe(b"z")).unwrap(),
+    );
+    let idx_sk = schema::encode_key_bytes(b"z");
+    assert_eq!(
+        exec(&engine, &mut s, &["ZADD", "z", "1", "m"]),
+        RespValue::integer(1)
+    );
+    let mut meta = schema::parse_meta(table.get_raw_row(&pk, schema::META_SK).unwrap()).unwrap();
+    let mut seed_len = |len| {
+        meta.len = len;
+        let item = schema::meta_item(pk.clone(), &mut meta);
+        table
+            .put_item(&PutItemReq {
+                table_id: TableId(99),
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    };
+    seed_len(i64::MAX as u64 + 1);
+    let (card, range) = (
+        exec(&engine, &mut s, &["ZCARD", "z"]),
+        exec(&engine, &mut s, &["ZRANGE", "z", "0", "-1"]),
+    );
+    assert!(
+        matches!(
+            (&card, &range),
+            (RespValue::SimpleError(_), RespValue::SimpleError(_))
+        ),
+        "ZCARD={card:?} ZRANGE={range:?}"
+    );
+    seed_len(i64::MAX as u64);
+    let snap = || {
+        (
+            table.rows_for_pk(&pk),
+            table.get_raw_row(&stripe, &idx_sk),
+            watermark(&table, &pk),
+        )
+    };
+    let before = snap();
+    let writes = table.transact_write_calls.load(Ordering::SeqCst);
+    assert!(matches!(
+        exec(&engine, &mut s, &["ZADD", "z", "2", "new"]),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
+    assert_eq!(snap(), before);
+    assert_eq!(
+        exec(&engine, &mut s, &["ZADD", "z", "3", "m"]),
+        RespValue::integer(0)
+    );
+    assert_eq!(
+        exec(&engine, &mut s, &["ZCARD", "z"]),
+        RespValue::integer(i64::MAX)
+    );
+}
+
 fn watermark(table: &RealKvTable, pk: &str) -> u64 {
     let Some(row) = table.get_raw_row(pk, schema::WATERMARK_SK) else {
         panic!("missing watermark")
