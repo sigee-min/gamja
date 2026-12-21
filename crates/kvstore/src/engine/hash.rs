@@ -317,6 +317,24 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
     conflict_err()
 }
 
+pub(super) fn take_hash_field(item: &mut Item, prefix: &str) -> Result<Vec<u8>, RespValue> {
+    let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
+        return Err(RespValue::error("ERR corrupt hash key"));
+    };
+    let field_enc = sk
+        .strip_prefix(prefix)
+        .ok_or_else(|| RespValue::error("ERR corrupt hash key"))?;
+    let raw_field = schema::decode_key_bytes(field_enc)?;
+    if schema::check_field_len(&raw_field).is_err()
+        || !field_enc
+            .bytes()
+            .all(|b| model::hex::nibble_lower(b).is_some())
+    {
+        return Err(RespValue::error("ERR corrupt hash key"));
+    }
+    Ok(raw_field)
+}
+
 pub(super) fn append_hash_page(
     pairs: &mut Vec<(RespValue, RespValue)>,
     items: Vec<Item>,
@@ -324,20 +342,7 @@ pub(super) fn append_hash_page(
     budget: &mut super::ReplyBudget,
 ) -> Result<(), RespValue> {
     for mut item in items {
-        let Some(AttributeValue::S(sk)) = item.remove(ATTR_SK) else {
-            return Err(RespValue::error("ERR corrupt hash key"));
-        };
-        let field_enc = sk
-            .strip_prefix(prefix)
-            .ok_or_else(|| RespValue::error("ERR corrupt hash key"))?;
-        let raw_field = schema::decode_key_bytes(field_enc)?;
-        if schema::check_field_len(&raw_field).is_err()
-            || !field_enc
-                .bytes()
-                .all(|b| model::hex::nibble_lower(b).is_some())
-        {
-            return Err(RespValue::error("ERR corrupt hash key"));
-        }
+        let raw_field = take_hash_field(&mut item, prefix)?;
         let val = schema::take_bytes(&mut item, ATTR_VAL, "ERR corrupt hash value")?;
         let pair = [
             RespValue::BulkString(Bytes::from(raw_field)),

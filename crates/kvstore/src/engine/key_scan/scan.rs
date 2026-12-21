@@ -4,8 +4,7 @@ use bytes::Bytes;
 use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT};
 
 use super::super::schema::{
-    self, ATTR_EXP_MS, ATTR_MEMBER, ATTR_RAW_KEY, ATTR_SK, ATTR_VAL, KEYSPACE_STRIPES, KeyType,
-    Keyspace,
+    self, ATTR_EXP_MS, ATTR_RAW_KEY, ATTR_SK, ATTR_VAL, KEYSPACE_STRIPES, KeyType, Keyspace,
 };
 use super::super::storage::conflict_err;
 use super::super::{KvEngine, QuerySkFilter, ReplyBudget, ScanCursorState, arity_err};
@@ -207,15 +206,9 @@ pub(in crate::engine) fn members(
     let malformed = || RespValue::error("ERR malformed collection row");
     for mut row in page.items {
         let member = if meta.kind == KeyType::Hash {
-            let Some(AttributeValue::S(sk)) = row.remove(ATTR_SK) else {
-                return Err(malformed());
-            };
-            schema::decode_key_bytes(sk.strip_prefix(&prefix).ok_or_else(malformed)?)?
+            super::super::hash::take_hash_field(&mut row, &prefix)?
         } else {
-            let Some(AttributeValue::B(m)) = row.remove(ATTR_MEMBER) else {
-                return Err(malformed());
-            };
-            m
+            super::super::set::take_set_member(&mut row, meta.version)?
         };
         if pattern.as_ref().is_some_and(|p| !p.matches(&member)) {
             continue;
