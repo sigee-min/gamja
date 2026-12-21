@@ -1465,8 +1465,8 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
         rc.expected_digest = Some(p.plan_digest.clone());
         async move { deploy_branch(&rc, sp, b, "cli", o).await }
     };
-    let [bi, bb, b2, b3, b4, b5] =
-        ["r-iam", "r-bad", "r2", "r3", "r4", "r5"].map(|n| BranchName::parse(n).unwrap());
+    let [bi, bm, bb, b2, b3, b4, b5] =
+        ["r-iam", "r-mix", "r-bad", "r2", "r3", "r4", "r5"].map(|n| BranchName::parse(n).unwrap());
     let (pi, c0) = (pl(s, &bi).await.unwrap(), c());
     let ri = dp(&pi, s, &bi).await.unwrap();
     let id = ri.stack_branch.unwrap().members[0].branch_id.clone();
@@ -1476,6 +1476,29 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
     assert!(!doc.contains("pending-branch-id") && doc.contains(id.as_str()));
     let pik = pl(s, &bi).await.unwrap();
     assert!(!pik.has_changes() && dp(&pik, s, &bi).await.unwrap().apply.applied.is_empty());
+    let extra = r#"{ Effect = "Allow", Action = "sqs:SendMessage", Resource = "*" }"#;
+    let mixed = validated(&FIXTURE_SPEC.replace(
+        r#"Resource = ["ref:bucket.assets/*", "ref:table.orders"] }]"#,
+        &format!(r#"Resource = ["ref:bucket.assets/*", "ref:table.orders"] }}, {extra}]"#),
+    ));
+    let pm = pl(&mixed, &bm).await.unwrap();
+    let rm = dp(&pm, &mixed, &bm).await.unwrap();
+    let ms = rm.stack_branch.unwrap();
+    let km = PhysicalId("iamPolicy:reader--r-mix".into());
+    assert_eq!(
+        client.cluster.live_resources()[&km].observed,
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:gamja:s3:::assets/*", "Condition": { "StringEquals": { CONDITION_KEY_BRANCH_ID: ms.members[0].branch_id } } },
+                { "Effect": "Allow", "Action": ["dynamodb:GetItem"], "Resource": "arn:gamja:table:us-east-1:acme:table/orders", "Condition": { "StringEquals": { CONDITION_KEY_BRANCH_ID: ms.members[1].branch_id } } },
+                { "Effect": "Allow", "Action": "sqs:SendMessage", "Resource": "*" }
+            ]
+        })
+    );
+    let pmk = pl(&mixed, &bm).await.unwrap();
+    let rmk = dp(&pmk, &mixed, &bm).await.unwrap();
+    assert!(!pmk.has_changes() && rmk.apply.applied.is_empty());
     // Reject swapped, foreign, drifted, and missing BranchId substitutions.
     let tb = StackTarget::new(ACCOUNT, "shop", bb.registry_target());
     let pb = pl(s, &bb).await.unwrap();
