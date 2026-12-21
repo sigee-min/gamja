@@ -82,8 +82,11 @@ impl WatchedController for PreviewController {
         ctx: ControllerContext,
         ns: String,
         name: String,
+        expected_uid: Option<&str>,
     ) -> Result<Option<Duration>, ()> {
-        self.reconcile(&ctx, &ns, &name).await.map_err(|_| ())
+        self.reconcile_for_uid(&ctx, &ns, &name, expected_uid)
+            .await
+            .map_err(|_| ())
     }
 
     fn sweep_interval(&self) -> Option<Duration> {
@@ -104,23 +107,28 @@ impl PreviewController {
         ns: &str,
         name: &str,
     ) -> Result<Option<Duration>, ReconcileError> {
-        let Some(mut cr) = CrRun::load(ctx, ns, name, &self.cluster_uid, KIND).await? else {
+        self.reconcile_for_uid(ctx, ns, name, None).await
+    }
+
+    async fn reconcile_for_uid(
+        &self,
+        ctx: &ControllerContext,
+        ns: &str,
+        name: &str,
+        expected_uid: Option<&str>,
+    ) -> Result<Option<Duration>, ReconcileError> {
+        let Some(mut cr) =
+            CrRun::load(ctx, ns, name, &self.cluster_uid, KIND, expected_uid).await?
+        else {
             return Ok(None);
         };
         let started = std::time::Instant::now();
         let result = self.execute(&mut cr).await;
-        let reason = match &result {
-            Ok(_) => READY,
-            Err(err) => err.reason,
-        };
-        ctx.metrics
-            .record_reconcile(KIND, reason, started.elapsed());
-        if let Err(err) = &result
-            && !cr.superseded
-        {
-            cr.set_outcome_condition(err.reason, &err.message).await?;
-            cr.emit_event(err.reason, &err.message, true).await;
-        }
+        let err = result
+            .as_ref()
+            .err()
+            .map(|e| (e.reason, e.message.as_str()));
+        cr.finish_outcome(started, err).await?;
         result
     }
 
@@ -156,6 +164,7 @@ impl PreviewController {
                 holder: cr.uid.clone(),
                 ..Default::default()
             });
+        cr.ensure_unchanged().await?;
         destroy_branch(&deploy_client, &account, &base, &branch, &manager)
             .await
             .map_err(deploy_error)?;
@@ -268,6 +277,7 @@ impl PreviewController {
                 .await?;
                 return Ok(None);
             }
+            cr.ensure_unchanged().await?;
             destroy_branch(
                 &deploy_client,
                 &account,
@@ -343,6 +353,7 @@ impl PreviewController {
             if !already_applied {
                 cr.set_outcome_condition(APPLYING, APPLYING).await?;
             }
+            cr.ensure_unchanged().await?;
             let report = deploy_branch(
                 &deploy_client,
                 &resolved,
