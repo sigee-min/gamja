@@ -3,7 +3,7 @@
 use super::{
     auth_flow::authenticate_connection,
     codec::{BackendBuf, FormatCodes, FrontendMessage, PgFrame, PgFrameReader},
-    extended::ExtendedState,
+    extended::{BindError, ExtendedState},
     preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
         CopyDirection, apply_parsed_set, apply_startup_params, classify_copy, split_sql_statements,
@@ -493,21 +493,21 @@ impl PgSession {
         params: &[Option<Vec<u8>>],
         result_formats: Vec<i16>,
     ) {
+        let stmt = match self
+            .extended
+            .bind_preflight(&portal, statement, params.len())
+        {
+            Ok(stmt) => stmt.clone(),
+            Err(err) => return self.record_bind_error(&err),
+        };
         if result_formats.len() > 1 {
-            let (sql, oids) = match self
-                .extended
-                .bind_preflight(&portal, statement, params.len())
-            {
-                Ok(stmt) => (stmt.sql.clone(), stmt.param_oids.clone()),
-                Err(err) => return self.record_extended_error(&err),
-            };
-            if let Err(err) = self.check_failed_tx_gate(&sql) {
+            if let Err(err) = self.check_failed_tx_gate(&stmt.sql) {
                 return self.record_extended_error(&err);
             }
             let desc = match self
                 .ctx
                 .backend
-                .describe_statement(&self.session, &sql, &oids)
+                .describe_statement(&self.session, &stmt.sql, &stmt.param_oids)
                 .await
             {
                 Ok(desc) => desc,
@@ -523,7 +523,7 @@ impl PgSession {
         }
         match self
             .extended
-            .bind(portal, statement, param_formats, params, result_formats)
+            .bind_resolved(portal, stmt, param_formats, params, result_formats)
         {
             Ok(()) => self.out.bind_complete(),
             Err(err) => self.record_extended_error(&err),
@@ -636,6 +636,13 @@ impl PgSession {
             let _ = self.out.flush_to(stream).await;
         }
         err
+    }
+
+    fn record_bind_error(&mut self, err: &BindError) {
+        match err {
+            BindError::ProtocolViolation(msg) => self.record_protocol_violation(msg),
+            BindError::Rdb(err) => self.record_extended_error(err),
+        }
     }
 
     fn record_extended_error(&mut self, err: &RdbError) {

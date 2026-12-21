@@ -34,6 +34,31 @@ pub struct BoundPortal {
     pub cursor: usize,
 }
 
+/// Error returned when a `Bind` request cannot install a portal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BindError {
+    /// Wire-level protocol violation reported as SQLSTATE `08P01`.
+    ProtocolViolation(String),
+    /// Standard RDB error (missing statement, duplicate portal, capacity, decode, or format).
+    Rdb(RdbError),
+}
+
+impl BindError {
+    /// Exact 5-character PostgreSQL SQLSTATE code string.
+    pub fn sqlstate(&self) -> &str {
+        match self {
+            Self::ProtocolViolation(_) => "08P01",
+            Self::Rdb(err) => err.sqlstate(),
+        }
+    }
+}
+
+impl From<RdbError> for BindError {
+    fn from(err: RdbError) -> Self {
+        Self::Rdb(err)
+    }
+}
+
 /// Per-session prepared statements and bound portals registry with deterministic caps.
 pub struct ExtendedState {
     statements: HashMap<String, PreparedStmt>,
@@ -107,11 +132,12 @@ impl ExtendedState {
         portal: &str,
         statement: &str,
         param_count: usize,
-    ) -> RdbResult<&PreparedStmt> {
+    ) -> Result<&PreparedStmt, BindError> {
         if param_count > MAX_POSITIONAL_PARAMS {
             return Err(RdbError::syntax(format!(
                 "bind parameter count {param_count} exceeds maximum ({MAX_POSITIONAL_PARAMS})",
-            )));
+            ))
+            .into());
         }
         let stmt = self.statements.get(statement).ok_or_else(|| {
             RdbError::undefined_object(format!("prepared statement \"{statement}\" does not exist"))
@@ -121,13 +147,21 @@ impl ExtendedState {
                 return Err(RdbError::new(
                     RdbErrorCode::DuplicateCursor,
                     format!("cursor \"{portal}\" already exists"),
-                ));
+                )
+                .into());
             }
         } else if self.portals.len() >= self.max_portals {
             return Err(RdbError::new(
                 RdbErrorCode::OutOfMemory,
                 format!("active portal limit exceeded (max {})", self.max_portals),
-            ));
+            )
+            .into());
+        }
+        if param_count != stmt.param_oids.len() {
+            return Err(BindError::ProtocolViolation(format!(
+                "bind message supplies {param_count} parameters, but prepared statement requires {}",
+                stmt.param_oids.len()
+            )));
         }
         Ok(stmt)
     }
@@ -139,36 +173,45 @@ impl ExtendedState {
         param_formats: &[i16],
         raw_params: &[Option<Vec<u8>>],
         result_formats: Vec<i16>,
+    ) -> Result<(), BindError> {
+        let stmt = self
+            .bind_preflight(&portal, statement, raw_params.len())?
+            .clone();
+        self.bind_resolved(portal, stmt, param_formats, raw_params, result_formats)
+            .map_err(BindError::Rdb)
+    }
+
+    pub(crate) fn bind_resolved(
+        &mut self,
+        portal: String,
+        stmt: PreparedStmt,
+        param_formats: &[i16],
+        raw_params: &[Option<Vec<u8>>],
+        result_formats: Vec<i16>,
     ) -> RdbResult<()> {
-        let stmt = self.bind_preflight(&portal, statement, raw_params.len())?;
+        debug_assert_eq!(raw_params.len(), stmt.param_oids.len());
         let param_fmts =
             FormatCodes::resolve(param_formats, raw_params.len()).ok_or_else(|| {
                 RdbError::syntax("Bind format code count must be 0, 1, or parameter count")
             })?;
         let mut params = Vec::with_capacity(raw_params.len());
-        let decode = |idx: usize, raw: &Option<Vec<u8>>, fmt: i16| {
-            let oid = stmt.param_oids.get(idx).copied().unwrap_or(0);
-            decode_pg_param(raw.as_deref(), oid, fmt)
-        };
         match param_fmts {
             FormatCodes::Broadcast(fmt) => {
-                for (idx, raw) in raw_params.iter().enumerate() {
-                    params.push(decode(idx, raw, fmt)?);
+                for (raw, &oid) in raw_params.iter().zip(&stmt.param_oids) {
+                    params.push(decode_pg_param(raw.as_deref(), oid, fmt)?);
                 }
             }
             FormatCodes::PerItem(many) => {
-                for (idx, (raw, &fmt)) in raw_params.iter().zip(many).enumerate() {
-                    params.push(decode(idx, raw, fmt)?);
+                for ((raw, &oid), &fmt) in raw_params.iter().zip(&stmt.param_oids).zip(many) {
+                    params.push(decode_pg_param(raw.as_deref(), oid, fmt)?);
                 }
             }
         }
-        let sql = stmt.sql.clone();
-        let param_oids = stmt.param_oids.clone();
         if let Some(old) = self.portals.insert(
             portal,
             BoundPortal {
-                sql,
-                param_oids,
+                sql: stmt.sql,
+                param_oids: stmt.param_oids,
                 params,
                 result_formats,
                 buffered: None,
