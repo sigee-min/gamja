@@ -10,11 +10,9 @@ use contracts::table::{
     ScanResp, TableId, TableKey, TablePort, TableScanPort, TableSchema, gsi_partition_index,
     is_partition_moved_error, is_schema_stale_error,
 };
-use model::Result;
+use model::{Error, Result};
 use std::sync::Arc;
 
-/// Dispatches `jobs` inline when `jobs.len() <= 1` and via `global_fanout_pool()` otherwise,
-/// preserving exact input order.
 pub(super) fn dispatch_fanout<J, R, F>(jobs: Vec<J>, run: F) -> Result<Vec<R>>
 where
     J: Send + 'static,
@@ -27,11 +25,9 @@ where
     model::exec::global_fanout_pool().map(jobs, run)
 }
 
-/// Collects parallel partition results in partition order, surfacing any stale-partition
-/// routing error immediately so [`PooledTableClient::execute_with_dir_retry`] refreshes.
 pub(super) fn collect_fanout_results<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
     let mut out = Vec::with_capacity(results.len());
-    let mut first_err: Option<model::Error> = None;
+    let mut first_err: Option<Error> = None;
     for res in results {
         match res {
             Ok(val) if first_err.is_none() => out.push(val),
@@ -45,52 +41,55 @@ pub(super) fn collect_fanout_results<T>(results: Vec<Result<T>>) -> Result<Vec<T
     first_err.map_or(Ok(out), Err)
 }
 
-fn find_start_partition(partitions: &[PartitionRange], pk: &[u8]) -> usize {
+fn find_start_partition(partitions: &[PartitionRange], pk: &[u8]) -> Result<usize> {
     let idx = partitions.partition_point(|p| p.start_key.as_slice() <= pk);
     if idx > 0 && partitions[idx - 1].contains(pk) {
-        idx - 1
+        Ok(idx - 1)
     } else {
-        0
+        Err(Error::NotFound)
     }
 }
 
 fn ordered_query_partitions(
     req: &QueryReq,
     partitions: &[PartitionRange],
-    schema: Option<&TableSchema>,
+    schema: &TableSchema,
 ) -> Result<Vec<usize>> {
-    if let Some((index_name, gsi_pk_bytes)) =
-        schema.and_then(|s| req.extract_gsi_partition_key_bytes(s))
-    {
-        let idx = gsi_partition_index(index_name, &gsi_pk_bytes, partitions.len())?;
-        return Ok(vec![idx]);
+    if let Some((index_name, gsi_pk_bytes)) = req.extract_gsi_partition_key_bytes(schema) {
+        return Ok(vec![gsi_partition_index(
+            index_name,
+            &gsi_pk_bytes,
+            partitions.len(),
+        )?]);
     }
     Ok(match (&req.exclusive_start_key, req.scan_index_forward) {
-        (Some(k), true) => {
-            let start = find_start_partition(partitions, &k.encode_partition_key()?);
-            (start..partitions.len()).collect()
-        }
-        (Some(k), false) => {
-            let start = find_start_partition(partitions, &k.encode_partition_key()?);
-            (0..=start).rev().collect()
-        }
+        (Some(k), true) => (find_start_partition(partitions, &k.encode_partition_key()?)?
+            ..partitions.len())
+            .collect(),
+        (Some(k), false) => (0..=find_start_partition(partitions, &k.encode_partition_key()?)?)
+            .rev()
+            .collect(),
         (None, true) => (0..partitions.len()).collect(),
         (None, false) => (0..partitions.len()).rev().collect(),
     })
 }
 
 impl PooledTableClient {
+    fn partition_client(&self, part: Option<&PartitionRange>) -> Result<Arc<TableClient>> {
+        match part {
+            Some(part) => self.client_for_range(part),
+            None if self.is_platform() => {
+                Err(Error::resource_exhausted("platform partition unavailable"))
+            }
+            None => self.primary_client(),
+        }
+    }
+
     pub(super) fn single_partition_client(
         &self,
         dir: &PartitionDirectorySnapshot,
     ) -> Result<Arc<TableClient>> {
-        match dir.partitions.first() {
-            Some(part) => self.client_for_range(part),
-            None if self.is_platform() => Err(model::Error::resource_exhausted(
-                "platform partition unavailable",
-            )),
-            None => self.primary_client(),
-        }
+        self.partition_client(dir.partitions.first())
     }
 
     pub(super) fn client_for_partition_id(
@@ -98,13 +97,7 @@ impl PooledTableClient {
         dir: &PartitionDirectorySnapshot,
         pid: PartitionId,
     ) -> Result<Arc<TableClient>> {
-        match dir.partitions.iter().find(|p| p.id == pid) {
-            Some(part) => self.client_for_range(part),
-            None if self.is_platform() => Err(model::Error::resource_exhausted(
-                "platform partition unavailable",
-            )),
-            None => self.primary_client(),
-        }
+        self.partition_client(dir.partitions.iter().find(|p| p.id == pid))
     }
 
     pub(super) fn execute_with_dir_retry<T>(
@@ -127,18 +120,13 @@ impl PooledTableClient {
         res
     }
 
-    fn key_from_last_item(&self, table_id: TableId, item: &Item) -> Option<TableKey> {
-        let schema = self.schema_for(table_id).ok()?;
-        TableKey::from_item(item, &schema.key_schema).ok()
-    }
-
     fn paginate_partitions<Req: Clone>(
         &self,
-        table_id: TableId,
         mut sub_req: Req,
         limit: usize,
         dir: &PartitionDirectorySnapshot,
         ordered: &[usize],
+        schema: Option<&TableSchema>,
         mut run: impl FnMut(
             &TableClient,
             &mut Req,
@@ -165,9 +153,13 @@ impl PooledTableClient {
                 break;
             }
             if items.len() >= limit && step + 1 < ordered.len() {
-                last_key = items
-                    .last()
-                    .and_then(|item| self.key_from_last_item(table_id, item));
+                let item = items.last().ok_or_else(|| {
+                    Error::corruption("missing boundary item for remaining partitions")
+                })?;
+                last_key = Some(match schema {
+                    Some(s) => TableKey::from_item(item, &s.key_schema)?,
+                    None => TableKey::from_item(item, &self.schema_for(dir.table_id)?.key_schema)?,
+                });
                 break;
             }
         }
@@ -180,16 +172,16 @@ impl PooledTableClient {
                 return self.single_partition_client(dir)?.scan(req);
             }
             let start = match &req.exclusive_start_key {
-                Some(k) => find_start_partition(&dir.partitions, &k.encode_partition_key()?),
+                Some(k) => find_start_partition(&dir.partitions, &k.encode_partition_key()?)?,
                 None => 0,
             };
             let ordered: Vec<usize> = (start..dir.partitions.len()).collect();
             let (items, last_evaluated_key, scanned_count) = self.paginate_partitions(
-                req.table_id,
                 req.clone(),
                 req.limit,
                 dir,
                 &ordered,
+                None,
                 |c, r, rem, clear| {
                     r.limit = rem;
                     if clear {
@@ -208,28 +200,26 @@ impl PooledTableClient {
     }
 
     pub(super) fn execute_query(&self, req: &QueryReq) -> Result<QueryResp> {
-        let schema = self.schema_for(req.table_id).ok();
-        if let Some(ref s) = schema
-            && let Some(pk_bytes) = req.extract_base_partition_key_bytes(s)
-        {
-            return self.execute_for_key(req.table_id, &pk_bytes, |c| c.query(req));
-        }
         self.execute_with_dir_retry(req.table_id, |dir| {
             if dir.partitions.len() <= 1 {
                 return self.single_partition_client(dir)?.query(req);
             }
-            let ordered = ordered_query_partitions(req, &dir.partitions, schema.as_deref())?;
+            let schema = self.schema_for(req.table_id)?;
+            if let Some(pk_bytes) = req.extract_base_partition_key_bytes(&schema) {
+                return self.client_for_range(dir.locate(&pk_bytes)?)?.query(req);
+            }
+            let ordered = ordered_query_partitions(req, &dir.partitions, &schema)?;
             if ordered.len() == 1 {
                 return self
                     .client_for_range(&dir.partitions[ordered[0]])?
                     .query(req);
             }
             let (items, last_evaluated_key, scanned_count) = self.paginate_partitions(
-                req.table_id,
                 req.clone(),
                 req.limit,
                 dir,
                 &ordered,
+                Some(&schema),
                 |c, r, rem, clear| {
                     r.limit = rem;
                     if clear {

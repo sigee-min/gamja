@@ -1,112 +1,67 @@
-//! Parallel key-grouped `BatchGet` and `BatchWrite` fan-out across partitions for
-//! [`PooledTableClient`], preserving deterministic merge order, `unprocessed_keys` /
-//! `unprocessed` aggregation, and 1-hop stale-directory retry semantics.
+//! Key-grouped `BatchGet` and `BatchWrite` fan-out for [`PooledTableClient`]:
+//! one attempt-local routing loop, original unprocessed order, and 1-hop refresh
+//! for moved work only.
 
 use super::dispatch_fanout;
-use crate::client::{TableClient, table_pooled::PooledTableClient};
+use crate::client::table_pooled::PooledTableClient;
 use contracts::table::{
     BatchGetReq, BatchGetResp, BatchWriteOp, BatchWriteReq, BatchWriteResp, BatchWriteTableOps,
-    PartitionDirectorySnapshot, PartitionId, TableId, TableKey, TablePort, batch_read,
-    is_partition_moved_error,
+    PartitionId, TableId, TableKey, TablePort, batch_read, is_partition_moved_error,
+    is_schema_stale_error,
 };
-use model::Result;
+use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
-
-fn group_and_resolve<V: Clone, Req>(
-    client: &PooledTableClient,
-    dir: &PartitionDirectorySnapshot,
-    items: &[V],
-    encode_pk: impl Fn(&V) -> Result<Vec<u8>>,
-    build_req: impl Fn(Vec<V>) -> Req,
-) -> Result<Vec<(Arc<TableClient>, Req)>> {
-    let mut grouped: BTreeMap<PartitionId, Vec<V>> = BTreeMap::new();
-    for item in items {
-        let range = dir.locate(&encode_pk(item)?)?;
-        grouped.entry(range.id).or_default().push(item.clone());
-    }
-    grouped
-        .into_iter()
-        .map(|(pid, values)| Ok((client.client_for_partition_id(dir, pid)?, build_req(values))))
-        .collect()
-}
 
 impl batch_read::BatchRoute for PooledTableClient {
     type Target = (TableId, Option<PartitionId>);
-    type Failure = model::Error;
-
-    fn error(error: model::Error) -> model::Error {
+    type Failure = Error;
+    fn error(error: Error) -> Error {
         error
     }
-
     fn target(&self, table: TableId, key: &TableKey) -> Result<Self::Target> {
         let dir = self.directory_for(table)?;
-        let partition = if dir.partitions.len() <= 1 {
-            None
-        } else {
-            Some(dir.locate(&key.encode_partition_key()?)?.id)
-        };
-        Ok((table, partition))
+        let pid = (dir.partitions.len() > 1)
+            .then(|| dir.locate(&key.encode_partition_key()?).map(|r| r.id))
+            .transpose()?;
+        Ok((table, pid))
     }
-
-    fn port(&self, (table, partition): Self::Target) -> Result<Arc<dyn TablePort>> {
+    fn port(&self, (table, pid): Self::Target) -> Result<Arc<dyn TablePort>> {
         let dir = self.directory_for(table)?;
-        Ok(match partition {
+        Ok(match pid {
             Some(pid) => self.client_for_partition_id(&dir, pid)?,
             None => self.single_partition_client(&dir)?,
         })
     }
-
     fn refresh(&self, table: TableId) -> Result<()> {
         self.refresh_directory(table).map(drop)
     }
 }
 
-fn collect_unprocessed_ops(tables: Vec<BatchWriteTableOps>) -> Vec<BatchWriteOp> {
-    tables.into_iter().flat_map(|t| t.ops).collect()
+fn collect_unprocessed(
+    tid: TableId,
+    all_ops: &[BatchWriteOp],
+    slots: &[usize],
+    resp: BatchWriteResp,
+    out: &mut Vec<(usize, BatchWriteOp)>,
+) -> Result<()> {
+    let mut cursor = 0usize;
+    for t in resp.unprocessed {
+        if t.table_id != tid {
+            return Err(Error::corruption("batch write unprocessed table mismatch"));
+        }
+        for op in t.ops {
+            let pos = (0..slots.len())
+                .map(|o| (cursor + o) % slots.len())
+                .find(|&i| all_ops[slots[i]] == op && !out.iter().any(|(s, _)| *s == slots[i]))
+                .ok_or_else(|| Error::corruption("batch write unprocessed op mismatch"))?;
+            out.push((slots[pos], op));
+            cursor = (pos + 1) % slots.len();
+        }
+    }
+    Ok(())
 }
 
 impl PooledTableClient {
-    fn execute_batch_jobs<Req, Resp, F>(
-        &self,
-        table_id: TableId,
-        jobs: Vec<(Arc<TableClient>, Req)>,
-        allow_retry: bool,
-        rpc: F,
-    ) -> Result<Vec<(Req, Result<Resp>)>>
-    where
-        Req: Send + 'static,
-        Resp: Send + 'static,
-        F: Fn(&TableClient, &Req) -> Result<Resp> + Send + Sync + 'static,
-    {
-        let mut outcomes = dispatch_fanout(jobs, move |(client, req)| {
-            let res = rpc(&client, &req);
-            (req, res)
-        })?;
-        let mut moved = 0usize;
-        let mut first_moved_idx = None;
-        for idx in 0..outcomes.len() {
-            match &outcomes[idx].1 {
-                Ok(_) => {}
-                Err(err) if allow_retry && is_partition_moved_error(err) => {
-                    moved += 1;
-                    first_moved_idx.get_or_insert(idx);
-                }
-                Err(_) => {
-                    return outcomes.swap_remove(idx).1.map(|_| Vec::new());
-                }
-            }
-        }
-        if moved == outcomes.len()
-            && let Some(idx) = first_moved_idx
-        {
-            return outcomes.swap_remove(idx).1.map(|_| Vec::new());
-        }
-        if moved > 0 {
-            let _ = self.refresh_directory(table_id)?;
-        }
-        Ok(outcomes)
-    }
-
     pub(in crate::client::table_pooled) fn execute_batch_get(
         &self,
         req: &BatchGetReq,
@@ -120,7 +75,7 @@ impl PooledTableClient {
     ) -> Result<BatchWriteResp> {
         let mut unprocessed = Vec::new();
         for entry in req.tables.iter().filter(|e| !e.ops.is_empty()) {
-            let ops = self.batch_write_table(entry, Self::MAX_MOVED_RETRIES)?;
+            let ops = self.batch_write_table(entry)?;
             if !ops.is_empty() {
                 unprocessed.push(BatchWriteTableOps {
                     table_id: entry.table_id,
@@ -131,65 +86,80 @@ impl PooledTableClient {
         Ok(BatchWriteResp { unprocessed })
     }
 
-    fn batch_write_table(
-        &self,
-        entry: &BatchWriteTableOps,
-        max_retries: usize,
-    ) -> Result<Vec<BatchWriteOp>> {
-        let mk_req = |ops| BatchWriteReq {
-            tables: vec![BatchWriteTableOps {
-                table_id: entry.table_id,
-                ops,
-            }],
-        };
-        let dir = self.directory_for(entry.table_id)?;
-        let schema = if dir.partitions.len() > 1
-            && entry.ops.iter().any(|o| matches!(o, BatchWriteOp::Put(_)))
-        {
-            Some(self.schema_for(entry.table_id)?)
-        } else {
-            None
-        };
-        let outcomes = Self::with_partition_moved_retry(
-            max_retries,
-            dir,
-            || self.refresh_directory(entry.table_id),
-            |dir, attempt| {
-                let jobs = if dir.partitions.len() <= 1 {
-                    vec![(
-                        self.single_partition_client(dir)?,
-                        mk_req(entry.ops.clone()),
-                    )]
-                } else {
-                    group_and_resolve(
-                        self,
-                        dir,
-                        &entry.ops,
-                        |op| match op {
-                            BatchWriteOp::Put(item) => {
-                                let s = schema.as_ref().ok_or(model::Error::NotFound)?;
-                                TableKey::from_item(item, &s.key_schema)?.encode_partition_key()
-                            }
-                            BatchWriteOp::Delete(key) => key.encode_partition_key(),
-                        },
-                        mk_req,
-                    )?
-                };
-                self.execute_batch_jobs(entry.table_id, jobs, attempt < max_retries, |c, r| {
-                    c.batch_write(r)
-                })
-            },
-        )?;
+    fn batch_write_table(&self, entry: &BatchWriteTableOps) -> Result<Vec<BatchWriteOp>> {
+        let tid = entry.table_id;
+        let mut dir = self.directory_for(tid)?;
+        let mut pending: Option<Vec<usize>> = None;
         let mut unprocessed = Vec::new();
-        for (sub_req, res) in outcomes {
-            if let Ok(resp) = res {
-                unprocessed.extend(collect_unprocessed_ops(resp.unprocessed));
+        let mut attempt = 0usize;
+        loop {
+            let count = pending.as_ref().map_or(entry.ops.len(), Vec::len);
+            let slot_at = |i| pending.as_ref().map_or(i, |s| s[i]);
+            let jobs = if dir.partitions.len() <= 1 {
+                let (slots, ops) = match pending.take() {
+                    None => ((0..entry.ops.len()).collect(), entry.ops.clone()),
+                    Some(s) => {
+                        let ops = s.iter().map(|&i| entry.ops[i].clone()).collect();
+                        (s, ops)
+                    }
+                };
+                vec![(self.single_partition_client(&dir)?, slots, ops)]
             } else {
-                for sub in sub_req.tables {
-                    unprocessed.extend(self.batch_write_table(&sub, 0)?);
+                let has_put =
+                    (0..count).any(|i| matches!(entry.ops[slot_at(i)], BatchWriteOp::Put(_)));
+                let schema = has_put.then(|| self.schema_for(tid)).transpose()?;
+                let mut grouped: BTreeMap<PartitionId, (Vec<usize>, Vec<BatchWriteOp>)> =
+                    BTreeMap::new();
+                for idx in 0..count {
+                    let slot = slot_at(idx);
+                    let op = &entry.ops[slot];
+                    let pk = match op {
+                        BatchWriteOp::Put(it) => TableKey::from_item(
+                            it,
+                            &schema.as_ref().ok_or(Error::NotFound)?.key_schema,
+                        )?
+                        .encode_partition_key()?,
+                        BatchWriteOp::Delete(k) => k.encode_partition_key()?,
+                    };
+                    let b = grouped.entry(dir.locate(&pk)?.id).or_default();
+                    b.0.push(slot);
+                    b.1.push(op.clone());
+                }
+                grouped
+                    .into_iter()
+                    .map(|(pid, (s, ops))| Ok((self.client_for_partition_id(&dir, pid)?, s, ops)))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let mut moved = Vec::new();
+            for (slots, res) in dispatch_fanout(jobs, move |(c, slots, ops)| {
+                let req = BatchWriteReq {
+                    tables: vec![BatchWriteTableOps { table_id: tid, ops }],
+                };
+                (slots, c.batch_write(&req))
+            })? {
+                match res {
+                    Ok(resp) => {
+                        collect_unprocessed(tid, &entry.ops, &slots, resp, &mut unprocessed)?
+                    }
+                    Err(e) if attempt < Self::MAX_MOVED_RETRIES && is_partition_moved_error(&e) => {
+                        moved.extend(slots);
+                    }
+                    Err(e) => {
+                        if is_schema_stale_error(&e) {
+                            self.invalidate_table(tid);
+                        }
+                        return Err(e);
+                    }
                 }
             }
+            if moved.is_empty() {
+                unprocessed.sort_unstable_by_key(|(s, _)| *s);
+                return Ok(unprocessed.into_iter().map(|(_, op)| op).collect());
+            }
+            moved.sort_unstable();
+            pending = Some(moved);
+            dir = self.refresh_directory(tid)?;
+            attempt += 1;
         }
-        Ok(unprocessed)
     }
 }
