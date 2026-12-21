@@ -36,8 +36,11 @@ use std::{
     future::Future,
     ops::Bound,
     pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -863,8 +866,29 @@ struct CrKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CrEntry {
     uid: String,
+    birth_gen: u64,
     secrets: BTreeSet<String>,
     trigger_hash: Option<u64>,
+}
+
+impl CrEntry {
+    fn same_snapshot(&self, other: &Self) -> bool {
+        self.uid == other.uid
+            && self.secrets == other.secrets
+            && self.trigger_hash == other.trigger_hash
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LiveNs {
+    epoch: u64,
+    init: Arc<AtomicU8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DelayEntry {
+    birth_gen: u64,
+    secs: u64,
 }
 
 type SecretRefs = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
@@ -930,78 +954,122 @@ fn update_secret_edges(
     if old == new {
         return;
     }
-    if !old.is_empty()
-        && let Some(by_secret) = secret_refs.get_mut(ns)
-    {
-        for secret in old.difference(new) {
-            if let Some(crs) = by_secret.get_mut(secret) {
-                crs.remove(name);
-                if crs.is_empty() {
-                    by_secret.remove(secret);
-                }
+    for secret in old.difference(new) {
+        remove_secret_edge(secret_refs, ns, secret, name);
+    }
+    for secret in new.difference(old) {
+        insert_secret_edge(secret_refs, ns, secret, name);
+    }
+}
+
+fn remove_secret_edge(secret_refs: &mut SecretRefs, ns: &str, secret: &str, name: &str) {
+    if let Some(by_secret) = secret_refs.get_mut(ns) {
+        if let Some(crs) = by_secret.get_mut(secret) {
+            crs.remove(name);
+            if crs.is_empty() {
+                by_secret.remove(secret);
             }
         }
         if by_secret.is_empty() {
             secret_refs.remove(ns);
         }
     }
-    let mut added = new.difference(old).peekable();
-    if added.peek().is_some() {
-        if !secret_refs.contains_key(ns) {
-            secret_refs.insert(ns.to_owned(), BTreeMap::new());
+}
+
+fn insert_secret_edge(secret_refs: &mut SecretRefs, ns: &str, secret: &str, name: &str) {
+    if !secret_refs.contains_key(ns) {
+        secret_refs.insert(ns.to_owned(), BTreeMap::new());
+    }
+    if let Some(by_secret) = secret_refs.get_mut(ns) {
+        if !by_secret.contains_key(secret) {
+            by_secret.insert(secret.to_owned(), BTreeSet::new());
         }
-        let Some(by_secret) = secret_refs.get_mut(ns) else {
-            return;
-        };
-        for secret in added {
-            if let Some(crs) = by_secret.get_mut(secret) {
-                crs.insert(name.to_owned());
-            } else {
-                let mut crs = BTreeSet::new();
-                crs.insert(name.to_owned());
-                by_secret.insert(secret.clone(), crs);
+        if let Some(crs) = by_secret.get_mut(secret) {
+            crs.insert(name.to_owned());
+        }
+    }
+}
+
+struct EdgeUpdate {
+    ns: String,
+    name: String,
+    old: BTreeSet<String>,
+    new: BTreeSet<String>,
+}
+
+impl EdgeUpdate {
+    fn step(&mut self, secret_refs: &mut SecretRefs, budget: &mut PollBudget) -> bool {
+        while budget.units > 0 {
+            match (self.old.first(), self.new.first()) {
+                (Some(o), Some(n)) if o == n => {
+                    self.old.pop_first();
+                    self.new.pop_first();
+                }
+                (Some(o), Some(n)) if o < n => {
+                    if let Some(secret) = self.old.pop_first() {
+                        remove_secret_edge(secret_refs, &self.ns, &secret, &self.name);
+                    }
+                }
+                (Some(_), None) => {
+                    if let Some(secret) = self.old.pop_first() {
+                        remove_secret_edge(secret_refs, &self.ns, &secret, &self.name);
+                    }
+                }
+                (None, Some(_)) | (Some(_), Some(_)) => {
+                    if let Some(secret) = self.new.pop_first() {
+                        insert_secret_edge(secret_refs, &self.ns, &secret, &self.name);
+                    }
+                }
+                (None, None) => return true,
             }
+            budget.units -= 1;
         }
+        self.old.is_empty() && self.new.is_empty()
     }
 }
 
 struct StagedRelist {
     base_gen: u64,
+    next_ns_epoch: u64,
+    next_birth_gen: u64,
     committed: BTreeMap<CrKey, CrEntry>,
     secret_refs: SecretRefs,
     changed: BTreeMap<CrKey, DynamicObject>,
-    retire_uids: BTreeMap<CrKey, String>,
+    retire_uids: BTreeMap<CrKey, (String, u64)>,
+    live_namespaces: BTreeMap<String, LiveNs>,
+    edge_update: Option<EdgeUpdate>,
+    scan_cursor: Option<CrKey>,
     matched_existing: usize,
-    add_ns: BTreeSet<String>,
+    matched_existing_ns: usize,
+    ns_added: bool,
 }
 
-enum TriggerOutput {
-    Empty,
-    One(Box<DynamicObject>),
-    Many(std::collections::btree_map::IntoValues<CrKey, DynamicObject>),
+struct PublishedRelist {
+    changed: BTreeMap<CrKey, DynamicObject>,
+    old_committed: BTreeMap<CrKey, CrEntry>,
+    old_secret_refs: SecretRefs,
+    old_live_ns: BTreeMap<String, LiveNs>,
+    old_dirty: Option<BTreeSet<String>>,
+    retire_uids: BTreeMap<CrKey, (String, u64)>,
 }
 
-impl Iterator for TriggerOutput {
-    type Item = Result<DynamicObject, watcher::Error>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Empty => None,
-            Self::One(_) => match std::mem::replace(self, Self::Empty) {
-                Self::One(item) => Some(Ok(*item)),
-                _ => None,
-            },
-            Self::Many(iter) => iter.next().map(Ok),
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            Self::Empty => (0, Some(0)),
-            Self::One(_) => (1, Some(1)),
-            Self::Many(iter) => iter.size_hint(),
-        }
-    }
+enum DisposalItem {
+    Committed {
+        map: BTreeMap<CrKey, CrEntry>,
+        cur_secrets: Option<BTreeSet<String>>,
+    },
+    SecretRefs {
+        map: SecretRefs,
+        cur_ns: Option<BTreeMap<String, BTreeSet<String>>>,
+        cur_crs: Option<BTreeSet<String>>,
+    },
+    LiveNamespaces(BTreeMap<String, LiveNs>),
+    DiscardLiveNamespaces(BTreeMap<String, LiveNs>),
+    RetireUids(BTreeMap<CrKey, (String, u64)>),
+    DiscardRetireUids(BTreeMap<CrKey, (String, u64)>),
+    Changed(BTreeMap<CrKey, DynamicObject>),
+    Names(BTreeSet<String>),
+    EdgeUpdate(EdgeUpdate),
 }
 
 fn namespace_empty(committed: &BTreeMap<CrKey, CrEntry>, ns: &str) -> bool {
@@ -1022,7 +1090,6 @@ const INIT_BOTH: u8 = INIT_SECRET | INIT_CM;
 
 struct NamespaceInitState {
     epoch: u64,
-    done: u8,
     secret_catchup: BTreeMap<String, String>,
     cm_catchup: BTreeMap<String, String>,
 }
@@ -1031,13 +1098,14 @@ struct NamespaceInitState {
 struct InventoryInner {
     generation: u64,
     next_ns_epoch: u64,
+    next_birth_gen: u64,
     committed: BTreeMap<CrKey, CrEntry>,
     secret_refs: SecretRefs,
-    live_namespaces: BTreeMap<String, u64>,
+    live_namespaces: BTreeMap<String, LiveNs>,
     ns_init: BTreeMap<String, NamespaceInitState>,
     dirty_namespaces: BTreeSet<String>,
     dirty_overflow: bool,
-    delays: BTreeMap<String, u64>,
+    delays: BTreeMap<String, DelayEntry>,
 }
 
 impl InventoryInner {
@@ -1064,27 +1132,35 @@ impl InventoryInner {
         }
         self.next_ns_epoch = self.next_ns_epoch.wrapping_add(1);
         let epoch = self.next_ns_epoch;
-        self.live_namespaces.insert(ns.to_owned(), epoch);
-        self.ns_init.insert(
+        self.live_namespaces.insert(
             ns.to_owned(),
-            NamespaceInitState {
+            LiveNs {
                 epoch,
-                done: 0,
-                secret_catchup: BTreeMap::new(),
-                cm_catchup: BTreeMap::new(),
+                init: Arc::new(AtomicU8::new(0)),
             },
         );
         self.mark_dirty(ns);
         true
     }
 
-    fn apply_live(&mut self, key: CrKey, entry: CrEntry) -> (bool, bool) {
+    fn apply_live(&mut self, key: CrKey, mut entry: CrEntry) -> (bool, bool) {
+        let next_gen = self.next_birth_gen.wrapping_add(1);
         if let Some(cur) = self.committed.get_mut(&key) {
-            if cur == &entry {
+            if cur.same_snapshot(&entry) {
                 return (false, false);
             }
             if cur.uid != entry.uid {
-                self.delays.remove(&cur.uid);
+                if self
+                    .delays
+                    .get(&cur.uid)
+                    .is_some_and(|d| d.birth_gen == cur.birth_gen)
+                {
+                    self.delays.remove(&cur.uid);
+                }
+                entry.birth_gen = next_gen;
+                self.next_birth_gen = next_gen;
+            } else {
+                entry.birth_gen = cur.birth_gen;
             }
             update_secret_edges(
                 &mut self.secret_refs,
@@ -1097,6 +1173,8 @@ impl InventoryInner {
             self.generation = self.generation.wrapping_add(1);
             return (true, false);
         }
+        entry.birth_gen = next_gen;
+        self.next_birth_gen = next_gen;
         if !entry.secrets.is_empty() {
             let empty = BTreeSet::new();
             update_secret_edges(
@@ -1130,7 +1208,13 @@ impl InventoryInner {
                 &empty,
             );
         }
-        self.delays.remove(uid);
+        if self
+            .delays
+            .get(uid)
+            .is_some_and(|d| d.birth_gen == old.birth_gen)
+        {
+            self.delays.remove(uid);
+        }
         self.generation = self.generation.wrapping_add(1);
         let removed = namespace_empty(&self.committed, &owned_key.namespace)
             && self.live_namespaces.remove(&owned_key.namespace).is_some();
@@ -1167,14 +1251,21 @@ impl WatchInventory {
     }
 
     fn begin_relist(&self) -> StagedRelist {
+        let inner = self.inner.read();
         StagedRelist {
-            base_gen: self.inner.read().generation,
+            base_gen: inner.generation,
+            next_ns_epoch: inner.next_ns_epoch,
+            next_birth_gen: inner.next_birth_gen,
             committed: BTreeMap::new(),
             secret_refs: SecretRefs::new(),
             changed: BTreeMap::new(),
             retire_uids: BTreeMap::new(),
+            live_namespaces: BTreeMap::new(),
+            edge_update: None,
+            scan_cursor: None,
             matched_existing: 0,
-            add_ns: BTreeSet::new(),
+            matched_existing_ns: 0,
+            ns_added: false,
         }
     }
 
@@ -1182,121 +1273,187 @@ impl WatchInventory {
         &self,
         staged: &mut StagedRelist,
         key: CrKey,
-        entry: CrEntry,
+        mut entry: CrEntry,
         obj: DynamicObject,
-    ) -> bool {
-        let prev_staged = staged.committed.get(&key);
-        let had_staged = prev_staged.is_some();
-        if prev_staged != Some(&entry) {
-            let empty = BTreeSet::new();
-            let old_secrets = prev_staged.map_or(&empty, |p| &p.secrets);
-            update_secret_edges(
-                &mut staged.secret_refs,
-                &key.namespace,
-                &key.name,
-                old_secrets,
-                &entry.secrets,
-            );
-        }
-        let (stale, changed, add_ns, is_new_match, replaced_uid) = {
+        budget: &mut PollBudget,
+    ) -> (bool, Option<BTreeSet<String>>) {
+        let had_staged = staged.committed.contains_key(&key);
+        let had_staged_ns = staged.live_namespaces.contains_key(&key.namespace);
+        let (
+            stale,
+            changed,
+            is_new_match,
+            is_new_ns_match,
+            prev_live_ns,
+            replaced_uid,
+            prev_birth_gen,
+        ) = {
             let inner = self.inner.read();
             if inner.generation != staged.base_gen {
-                (true, false, false, false, None)
+                (true, false, false, false, None, None, None)
             } else {
                 let prev_committed = inner.committed.get(&key);
-                let changed = prev_committed.is_none_or(|prev| prev != &entry);
-                let add_ns = !inner.live_namespaces.contains_key(&key.namespace);
+                let changed = prev_committed.is_none_or(|prev| !prev.same_snapshot(&entry));
+                let prev_live_ns = if had_staged_ns {
+                    None
+                } else {
+                    inner.live_namespaces.get(&key.namespace).cloned()
+                };
                 let is_new_match = !had_staged && prev_committed.is_some();
+                let is_new_ns_match = !had_staged_ns && prev_live_ns.is_some();
                 let replaced_uid = prev_committed
                     .filter(|prev| prev.uid != entry.uid)
-                    .map(|prev| prev.uid.clone());
-                (false, changed, add_ns, is_new_match, replaced_uid)
+                    .map(|prev| (prev.uid.clone(), prev.birth_gen));
+                let prev_birth_gen = prev_committed
+                    .filter(|prev| prev.uid == entry.uid)
+                    .map(|prev| prev.birth_gen);
+                (
+                    false,
+                    changed,
+                    is_new_match,
+                    is_new_ns_match,
+                    prev_live_ns,
+                    replaced_uid,
+                    prev_birth_gen,
+                )
             }
         };
         if stale {
-            return false;
+            return (false, None);
         }
+        if !had_staged_ns {
+            if let Some(live) = prev_live_ns {
+                staged.live_namespaces.insert(key.namespace.clone(), live);
+            } else {
+                staged.next_ns_epoch = staged.next_ns_epoch.wrapping_add(1);
+                staged.live_namespaces.insert(
+                    key.namespace.clone(),
+                    LiveNs {
+                        epoch: staged.next_ns_epoch,
+                        init: Arc::new(AtomicU8::new(0)),
+                    },
+                );
+                staged.ns_added = true;
+            }
+            staged.matched_existing_ns += usize::from(is_new_ns_match);
+        }
+        entry.birth_gen = prev_birth_gen.unwrap_or_else(|| {
+            staged.next_birth_gen = staged.next_birth_gen.wrapping_add(1);
+            staged.next_birth_gen
+        });
         if changed {
             staged.changed.insert(key.clone(), obj);
         } else if had_staged {
             staged.changed.remove(&key);
         }
-        if let Some(old_uid) = replaced_uid {
-            staged.retire_uids.insert(key.clone(), old_uid);
+        if let Some(old_pair) = replaced_uid {
+            staged.retire_uids.insert(key.clone(), old_pair);
         } else if had_staged {
             staged.retire_uids.remove(&key);
         }
-        if add_ns && !staged.add_ns.contains(&key.namespace) {
-            staged.add_ns.insert(key.namespace.clone());
-        }
         staged.matched_existing += usize::from(is_new_match);
-        staged.committed.insert(key, entry);
-        true
+        let need_edges = match staged.committed.get(&key) {
+            Some(prev) => prev.secrets != entry.secrets,
+            None => !entry.secrets.is_empty(),
+        };
+        let new_secrets = need_edges.then(|| entry.secrets.clone());
+        let old_secrets = staged
+            .committed
+            .insert(key.clone(), entry)
+            .map(|prev| prev.secrets);
+        if let Some(new) = new_secrets {
+            let mut edge = EdgeUpdate {
+                ns: key.namespace,
+                name: key.name,
+                old: old_secrets.unwrap_or_default(),
+                new,
+            };
+            if !edge.step(&mut staged.secret_refs, budget) {
+                staged.edge_update = Some(edge);
+            }
+            (true, None)
+        } else {
+            (true, old_secrets.filter(|s| !s.is_empty()))
+        }
     }
 
-    fn publish_relist(&self, staged: StagedRelist) -> TriggerOutput {
-        let (retire_uids, drop_ns, add_ns) = {
-            let inner = self.inner.read();
-            if inner.generation != staged.base_gen {
-                return TriggerOutput::Empty;
-            }
-            let mut retire_uids: Vec<String> = staged.retire_uids.into_values().collect();
-            if staged.matched_existing != inner.committed.len() {
-                for (key, old_entry) in &inner.committed {
-                    if !staged.committed.contains_key(key) {
-                        retire_uids.push(old_entry.uid.clone());
-                    }
-                }
-            }
-            let mut drop_ns = Vec::new();
-            for ns in inner.live_namespaces.keys() {
-                if namespace_empty(&staged.committed, ns) {
-                    drop_ns.push(ns.clone());
-                }
-            }
-            let add_ns: Vec<String> = staged
-                .add_ns
-                .into_iter()
-                .filter(|ns| !inner.live_namespaces.contains_key(ns))
-                .collect();
-            (retire_uids, drop_ns, add_ns)
+    fn publish_relist(
+        &self,
+        staged: Box<StagedRelist>,
+    ) -> Result<PublishedRelist, Box<StagedRelist>> {
+        let staged = *staged;
+        let mut inner = self.inner.write();
+        if inner.generation != staged.base_gen {
+            drop(inner);
+            return Err(Box::new(staged));
+        }
+        let ns_dropped = staged.matched_existing_ns != inner.live_namespaces.len();
+        let ns_changed = staged.ns_added || ns_dropped;
+        inner.generation = staged.base_gen.wrapping_add(1);
+        if inner.next_ns_epoch < staged.next_ns_epoch {
+            inner.next_ns_epoch = staged.next_ns_epoch;
+        }
+        if inner.next_birth_gen < staged.next_birth_gen {
+            inner.next_birth_gen = staged.next_birth_gen;
+        }
+        let old_committed = std::mem::replace(&mut inner.committed, staged.committed);
+        let old_secret_refs = std::mem::replace(&mut inner.secret_refs, staged.secret_refs);
+        let old_live_ns = std::mem::replace(&mut inner.live_namespaces, staged.live_namespaces);
+        let old_dirty = if ns_changed {
+            let dirty = std::mem::take(&mut inner.dirty_namespaces);
+            inner.dirty_overflow = true;
+            Some(dirty)
+        } else {
+            None
         };
-        let Some((old_committed, old_secret_refs, ns_changed)) = ({
-            let mut inner = self.inner.write();
-            if inner.generation != staged.base_gen {
-                None
-            } else {
-                inner.generation = staged.base_gen.wrapping_add(1);
-                let old_committed = std::mem::replace(&mut inner.committed, staged.committed);
-                let old_secret_refs = std::mem::replace(&mut inner.secret_refs, staged.secret_refs);
-                let mut ns_changed = false;
-                for ns in drop_ns {
-                    if inner.live_namespaces.remove(&ns).is_some() {
-                        inner.ns_init.remove(&ns);
-                        inner.mark_dirty(&ns);
-                        ns_changed = true;
-                    }
-                }
-                for ns in add_ns {
-                    ns_changed |= inner.activate_namespace(&ns);
-                }
-                if !retire_uids.is_empty() && !inner.delays.is_empty() {
-                    for uid in &retire_uids {
-                        inner.delays.remove(uid);
-                    }
-                }
-                Some((old_committed, old_secret_refs, ns_changed))
-            }
-        }) else {
-            return TriggerOutput::Empty;
-        };
-        drop(old_committed);
-        drop(old_secret_refs);
-        drop(retire_uids);
+        drop(inner);
         if ns_changed {
             self.notify_membership();
         }
-        TriggerOutput::Many(staged.changed.into_values())
+        Ok(PublishedRelist {
+            changed: staged.changed,
+            old_committed,
+            old_secret_refs,
+            old_live_ns,
+            old_dirty,
+            retire_uids: staged.retire_uids,
+        })
+    }
+
+    fn retire_delays_batch(&self, pairs: Vec<(String, u64)>) {
+        let mut inner = self.inner.write();
+        if inner.delays.is_empty() {
+            return;
+        }
+        for (uid, birth_gen) in pairs {
+            if inner
+                .delays
+                .get(&uid)
+                .is_some_and(|d| d.birth_gen == birth_gen)
+            {
+                inner.delays.remove(&uid);
+            }
+        }
+    }
+
+    fn clean_ns_init_batch(&self, pairs: Vec<(String, u64)>) {
+        let mut inner = self.inner.write();
+        if inner.ns_init.is_empty() {
+            return;
+        }
+        for (ns, old_epoch) in pairs {
+            if inner
+                .live_namespaces
+                .get(&ns)
+                .is_none_or(|live| live.epoch != old_epoch)
+                && inner
+                    .ns_init
+                    .get(&ns)
+                    .is_some_and(|state| state.epoch == old_epoch)
+            {
+                inner.ns_init.remove(&ns);
+            }
+        }
     }
 
     fn apply_live(&self, key: CrKey, entry: CrEntry) -> bool {
@@ -1326,13 +1483,8 @@ impl WatchInventory {
         if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
             return None;
         }
-        let epoch = *inner.live_namespaces.get(&key.namespace)?;
-        let done = inner
-            .ns_init
-            .get(&key.namespace)
-            .filter(|s| s.epoch == epoch)
-            .map_or(INIT_BOTH, |s| s.done);
-        Some((epoch, done))
+        let live = inner.live_namespaces.get(&key.namespace)?;
+        Some((live.epoch, live.init.load(Ordering::Relaxed)))
     }
 
     fn finish_reconcile_ok(
@@ -1343,16 +1495,27 @@ impl WatchInventory {
         watch_owned_secrets: bool,
     ) -> Option<bool> {
         let mut inner = self.inner.write();
-        inner.delays.remove(uid);
-        let has_secret_refs = !inner
-            .committed
-            .get(key)
-            .filter(|cur| cur.uid == uid)?
-            .secrets
-            .is_empty();
-        if start_done == INIT_BOTH || inner.live_namespaces.get(&key.namespace) != Some(&epoch) {
+        let cur = inner.committed.get(key).filter(|cur| cur.uid == uid)?;
+        let birth_gen = cur.birth_gen;
+        let has_secret_refs = !cur.secrets.is_empty();
+        if inner
+            .delays
+            .get(uid)
+            .is_some_and(|d| d.birth_gen == birth_gen)
+        {
+            inner.delays.remove(uid);
+        }
+        if start_done == INIT_BOTH {
             return Some(false);
         }
+        let Some(live) = inner
+            .live_namespaces
+            .get(&key.namespace)
+            .filter(|live| live.epoch == epoch)
+        else {
+            return Some(false);
+        };
+        let cur_done = live.init.load(Ordering::Relaxed);
         let relevant = INIT_CM
             | if watch_owned_secrets || has_secret_refs {
                 INIT_SECRET
@@ -1363,22 +1526,37 @@ impl WatchInventory {
         if missed == 0 {
             return Some(false);
         }
-        let Some(state) = inner
-            .ns_init
-            .get_mut(&key.namespace)
-            .filter(|s| s.epoch == epoch)
-        else {
-            return Some(true);
-        };
-        let already_finished = missed & state.done;
-        let still_pending = missed & !state.done;
-        if still_pending & INIT_SECRET != 0 {
-            state
-                .secret_catchup
-                .insert(key.name.clone(), uid.to_owned());
-        }
-        if still_pending & INIT_CM != 0 {
-            state.cm_catchup.insert(key.name.clone(), uid.to_owned());
+        let already_finished = missed & cur_done;
+        let still_pending = missed & !cur_done;
+        if still_pending != 0 {
+            let needs_reset = inner
+                .ns_init
+                .get(&key.namespace)
+                .is_none_or(|s| s.epoch != epoch);
+            if needs_reset {
+                inner.ns_init.insert(
+                    key.namespace.clone(),
+                    NamespaceInitState {
+                        epoch,
+                        secret_catchup: BTreeMap::new(),
+                        cm_catchup: BTreeMap::new(),
+                    },
+                );
+            }
+            if let Some(state) = inner
+                .ns_init
+                .get_mut(&key.namespace)
+                .filter(|s| s.epoch == epoch)
+            {
+                if still_pending & INIT_SECRET != 0 {
+                    state
+                        .secret_catchup
+                        .insert(key.name.clone(), uid.to_owned());
+                }
+                if still_pending & INIT_CM != 0 {
+                    state.cm_catchup.insert(key.name.clone(), uid.to_owned());
+                }
+            }
         }
         Some(already_finished != 0)
     }
@@ -1398,13 +1576,12 @@ impl WatchInventory {
             ns_init,
             ..
         } = &mut *inner;
-        if live_namespaces.get(ns) != Some(&epoch) {
-            return None;
-        }
+        let live = live_namespaces.get(ns).filter(|l| l.epoch == epoch)?;
+        let cur_done = live.init.load(Ordering::Relaxed) | bit;
+        live.init.store(cur_done, Ordering::Relaxed);
         let Some(state) = ns_init.get_mut(ns).filter(|s| s.epoch == epoch) else {
             return Some(false);
         };
-        state.done |= bit;
         let q = if bit == INIT_SECRET {
             &mut state.secret_catchup
         } else {
@@ -1425,8 +1602,7 @@ impl WatchInventory {
             }
         }
         let has_more = !q.is_empty();
-        if state.done == INIT_BOTH && state.secret_catchup.is_empty() && state.cm_catchup.is_empty()
-        {
+        if cur_done == INIT_BOTH && state.secret_catchup.is_empty() && state.cm_catchup.is_empty() {
             ns_init.remove(ns);
         }
         Some(has_more)
@@ -1441,7 +1617,11 @@ impl WatchInventory {
         batch: &mut RefBatch<'_>,
     ) -> Option<(Option<String>, bool)> {
         let inner = self.inner.read();
-        if inner.live_namespaces.get(ns) != Some(&epoch) {
+        if inner
+            .live_namespaces
+            .get(ns)
+            .is_none_or(|live| live.epoch != epoch)
+        {
             return None;
         }
         let Some(crs) = inner.secret_refs.get(ns).and_then(|m| m.get(secret)) else {
@@ -1472,7 +1652,11 @@ impl WatchInventory {
     }
 
     fn is_live_namespace(&self, ns: &str, epoch: u64) -> bool {
-        self.inner.read().live_namespaces.get(ns) == Some(&epoch)
+        self.inner
+            .read()
+            .live_namespaces
+            .get(ns)
+            .is_some_and(|live| live.epoch == epoch)
     }
 
     fn take_namespace_updates(
@@ -1497,7 +1681,7 @@ impl WatchInventory {
                     let Some(ns) = inner.dirty_namespaces.pop_first() else {
                         break;
                     };
-                    let epoch = inner.live_namespaces.get(&ns).copied();
+                    let epoch = inner.live_namespaces.get(&ns).map(|live| live.epoch);
                     sync.scratch.push((ns, epoch));
                 }
                 return sync.active || inner.dirty_overflow || !inner.dirty_namespaces.is_empty();
@@ -1540,7 +1724,7 @@ impl WatchInventory {
             };
             last_key.clear();
             last_key.push_str(key);
-            let desired = take_at(&mut live_it, &last_key).copied();
+            let desired = take_at(&mut live_it, &last_key).map(|live| live.epoch);
             let a_ep = take_at(&mut active_it, &last_key).map(|p| p.epoch);
             let s_ep = take_at(&mut starting_it, &last_key).map(|p| p.epoch);
             let p_ep = take_at(&mut pending_it, &last_key).copied();
@@ -1570,12 +1754,20 @@ impl WatchInventory {
 
     fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
         let mut inner = self.inner.write();
-        if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
+        let cur = inner.committed.get(key)?;
+        if cur.uid != uid {
             return None;
         }
-        let d = inner.delays.entry(uid.to_owned()).or_insert(1);
-        let delay = Duration::from_secs(*d);
-        *d = (*d * 2).min(300);
+        let birth_gen = cur.birth_gen;
+        let d = inner
+            .delays
+            .entry(uid.to_owned())
+            .or_insert(DelayEntry { birth_gen, secs: 1 });
+        if d.birth_gen != birth_gen {
+            *d = DelayEntry { birth_gen, secs: 1 };
+        }
+        let delay = Duration::from_secs(d.secs);
+        d.secs = (d.secs * 2).min(300);
         Some(delay)
     }
 
@@ -1619,6 +1811,7 @@ fn extract_cr<C: WatchedController>(obj: &DynamicObject) -> Option<(CrKey, CrEnt
         },
         CrEntry {
             uid: obj.uid().unwrap_or_default(),
+            birth_gen: 0,
             secrets,
             trigger_hash: trigger_hash(obj),
         },
@@ -1979,8 +2172,76 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
     }
 }
 
+#[derive(Default)]
+struct ReadyQueueState {
+    ready: VecDeque<Arc<PairWake>>,
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct ReadyQueue {
+    state: parking_lot::Mutex<ReadyQueueState>,
+}
+
+impl ReadyQueue {
+    fn register_waker(&self, waker: &Waker) {
+        let mut state = self.state.lock();
+        if state.waker.as_ref().is_none_or(|w| !w.will_wake(waker)) {
+            state.waker = Some(waker.clone());
+        }
+    }
+
+    fn push_ready_no_wake(&self, item: Arc<PairWake>) {
+        if !item.queued.swap(true, Ordering::SeqCst) {
+            self.state.lock().ready.push_back(item);
+        }
+    }
+
+    fn pop(&self) -> Option<Arc<PairWake>> {
+        self.state.lock().ready.pop_front()
+    }
+
+    fn has_ready(&self) -> bool {
+        !self.state.lock().ready.is_empty()
+    }
+}
+
+struct PairWake {
+    ns: String,
+    epoch: u64,
+    queued: AtomicBool,
+    queue: Arc<ReadyQueue>,
+}
+
+impl PairWake {
+    fn enqueue(self: Arc<Self>) {
+        if !self.queued.swap(true, Ordering::SeqCst) {
+            let queue = Arc::clone(&self.queue);
+            let waker = {
+                let mut state = queue.state.lock();
+                state.ready.push_back(self);
+                state.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
+impl Wake for PairWake {
+    fn wake(self: Arc<Self>) {
+        self.enqueue();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        Arc::clone(self).enqueue();
+    }
+}
+
 struct NamespaceWatchPair {
     epoch: u64,
+    wake: Arc<PairWake>,
     secret: TrackedWatcher<Secret>,
     config_map: TrackedWatcher<ConfigMap>,
     pending_refs: VecDeque<ObjectRef<DynamicObject>>,
@@ -2064,9 +2325,9 @@ struct NamespaceWatchScheduler {
     pending: BTreeMap<String, u64>,
     starting: BTreeMap<String, NamespaceWatchPair>,
     active: BTreeMap<String, NamespaceWatchPair>,
+    ready: Arc<ReadyQueue>,
     start_cursor: Option<String>,
     starting_cursor: Option<String>,
-    active_cursor: Option<String>,
     poll_active_first: bool,
 }
 
@@ -2090,6 +2351,12 @@ impl NamespaceWatchScheduler {
         };
         NamespaceWatchPair {
             epoch,
+            wake: Arc::new(PairWake {
+                ns: ns.to_owned(),
+                epoch,
+                queued: AtomicBool::new(false),
+                queue: Arc::clone(&self.ready),
+            }),
             secret: TrackedWatcher {
                 tracker: make_tracker(true, self.watch_owned_secrets, INIT_SECRET),
                 stream: watcher::watcher(
@@ -2168,39 +2435,35 @@ impl NamespaceWatchScheduler {
         Some((next_key, epoch))
     }
 
-    fn poll_tier(
-        map: &mut BTreeMap<String, NamespaceWatchPair>,
-        cursor: &mut Option<String>,
-        gvk: &ApiResource,
+    fn poll_starting(
+        &mut self,
         cx: &mut Context<'_>,
         budget: &mut PollBudget,
-        promoted: Option<&mut Vec<(String, u64)>>,
-    ) -> (Option<ObjectRef<DynamicObject>>, Vec<(String, u64)>) {
-        let start = cursor.clone();
+    ) -> Option<ObjectRef<DynamicObject>> {
+        let start = self.starting_cursor.clone();
         let mut hit = None;
         let mut finished = Vec::new();
-        let mut promoted = promoted;
+        let mut promoted = Vec::new();
         let mut step = |ns: &String, pair: &mut NamespaceWatchPair, budget: &mut PollBudget| {
-            let was_starting = promoted.is_some() && pair.is_starting();
+            let was_starting = pair.is_starting();
             let before = *budget;
-            let (item, dead) = pair.poll_next_ref(cx, gvk, budget);
+            let (item, dead) = pair.poll_next_ref(cx, &self.gvk, budget);
             let used = budget.units < before.units || budget.refs < before.refs;
             if dead {
                 finished.push((ns.clone(), pair.epoch));
-            } else if was_starting
-                && !pair.is_starting()
-                && let Some(out) = promoted.as_deref_mut()
-            {
-                out.push((ns.clone(), pair.epoch));
+            } else if was_starting && !pair.is_starting() {
+                promoted.push((ns.clone(), pair.epoch));
             }
             if item.is_some() || used {
-                *cursor = Some(ns.clone());
+                self.starting_cursor = Some(ns.clone());
             }
             item
         };
         let iter1 = match start.as_deref() {
-            Some(k) => map.range_mut::<str, _>((Bound::Excluded(k), Bound::Unbounded)),
-            None => map.range_mut::<str, _>(..),
+            Some(k) => self
+                .starting
+                .range_mut::<str, _>((Bound::Excluded(k), Bound::Unbounded)),
+            None => self.starting.range_mut::<str, _>(..),
         };
         for (ns, pair) in iter1 {
             if let Some(item) = step(ns, pair, budget) {
@@ -2215,7 +2478,10 @@ impl NamespaceWatchScheduler {
             && !budget.exhausted()
             && let Some(k) = start.as_deref()
         {
-            for (ns, pair) in map.range_mut::<str, _>((Bound::Unbounded, Bound::Included(k))) {
+            for (ns, pair) in self
+                .starting
+                .range_mut::<str, _>((Bound::Unbounded, Bound::Included(k)))
+            {
                 if let Some(item) = step(ns, pair, budget) {
                     hit = Some(item);
                     break;
@@ -2225,18 +2491,50 @@ impl NamespaceWatchScheduler {
                 }
             }
         }
-        (hit, finished)
-    }
-
-    fn remove_matching(
-        map: &mut BTreeMap<String, NamespaceWatchPair>,
-        entries: Vec<(String, u64)>,
-    ) {
-        for (ns, epoch) in entries {
-            if map.get(&ns).is_some_and(|p| p.epoch == epoch) {
-                map.remove(&ns);
+        for (ns, epoch) in finished {
+            if self.starting.get(&ns).is_some_and(|p| p.epoch == epoch) {
+                self.starting.remove(&ns);
             }
         }
+        for (ns, epoch) in promoted {
+            if self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
+                && let Some(pair) = self.starting.remove(&ns)
+            {
+                let wake = Arc::clone(&pair.wake);
+                self.active.insert(ns, pair);
+                self.ready.push_ready_no_wake(wake);
+            }
+        }
+        hit
+    }
+
+    fn poll_active(&mut self, budget: &mut PollBudget) -> Option<ObjectRef<DynamicObject>> {
+        while !budget.exhausted() {
+            let Some(wake) = self.ready.pop() else {
+                break;
+            };
+            let Some(pair) = self
+                .active
+                .get_mut(&wake.ns)
+                .filter(|p| p.epoch == wake.epoch)
+            else {
+                budget.units -= 1;
+                continue;
+            };
+            wake.queued.store(false, Ordering::SeqCst);
+            let pair_waker = Waker::from(Arc::clone(&wake));
+            let mut pair_cx = Context::from_waker(&pair_waker);
+            let (hit, dead) = pair.poll_next_ref(&mut pair_cx, &self.gvk, budget);
+            if dead {
+                self.active.remove(&wake.ns);
+            } else if hit.is_some() || budget.exhausted() {
+                self.ready.push_ready_no_wake(wake);
+            }
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        None
     }
 }
 
@@ -2245,6 +2543,7 @@ impl Stream for NamespaceWatchScheduler {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        this.ready.register_waker(cx.waker());
         while let Poll::Ready(Some(())) = this.wakeup.as_mut().poll_next(cx) {
             this.need_sync = true;
         }
@@ -2268,7 +2567,6 @@ impl Stream for NamespaceWatchScheduler {
             this.starting.insert(ns, pair);
             started += 1;
         }
-        let mut promoted = Vec::new();
         let mut budget = PollBudget::new();
         let active_first = this.poll_active_first;
         this.poll_active_first = !this.poll_active_first;
@@ -2277,42 +2575,18 @@ impl Stream for NamespaceWatchScheduler {
             if item.is_some() || budget.exhausted() {
                 break;
             }
-            if is_active {
-                let (hit, finished) = Self::poll_tier(
-                    &mut this.active,
-                    &mut this.active_cursor,
-                    &this.gvk,
-                    cx,
-                    &mut budget,
-                    None,
-                );
-                Self::remove_matching(&mut this.active, finished);
-                item = hit;
+            item = if is_active {
+                this.poll_active(&mut budget)
             } else {
-                let (hit, finished) = Self::poll_tier(
-                    &mut this.starting,
-                    &mut this.starting_cursor,
-                    &this.gvk,
-                    cx,
-                    &mut budget,
-                    Some(&mut promoted),
-                );
-                Self::remove_matching(&mut this.starting, finished);
-                item = hit;
-            }
-        }
-        for (ns, epoch) in promoted {
-            if this.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
-                && let Some(pair) = this.starting.remove(&ns)
-            {
-                this.active.insert(ns, pair);
-            }
+                this.poll_starting(cx, &mut budget)
+            };
         }
         if let Some(item) = item {
             Poll::Ready(Some(item))
         } else {
             if this.need_sync
                 || budget.exhausted()
+                || this.ready.has_ready()
                 || (!this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS)
             {
                 cx.waker().wake_by_ref();
@@ -2347,9 +2621,9 @@ fn related_watch_stream(
         pending: BTreeMap::new(),
         starting: BTreeMap::new(),
         active: BTreeMap::new(),
+        ready: Arc::new(ReadyQueue::default()),
         start_cursor: None,
         starting_cursor: None,
-        active_cursor: None,
         poll_active_first: false,
     })
 }
@@ -2400,6 +2674,444 @@ impl<C: WatchedController> crate::ControllerSpec for C {
     }
 }
 
+enum RelistPhase {
+    Idle,
+    Receiving(Box<StagedRelist>),
+    Finalizing(Box<StagedRelist>),
+    Emitting(BTreeMap<CrKey, DynamicObject>),
+}
+
+struct PrimaryWatchStream<C: WatchedController, S> {
+    stream: S,
+    inventory: WatchInventory,
+    phase: RelistPhase,
+    disposal: VecDeque<DisposalItem>,
+    _marker: std::marker::PhantomData<fn() -> C>,
+}
+
+impl<C: WatchedController, S> PrimaryWatchStream<C, S> {
+    fn new(stream: S, inventory: WatchInventory) -> Self {
+        Self {
+            stream,
+            inventory,
+            phase: RelistPhase::Idle,
+            disposal: VecDeque::new(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn enqueue_staged_disposal(&mut self, staged: Box<StagedRelist>) {
+        let staged = *staged;
+        if let Some(edge) = staged.edge_update {
+            self.disposal.push_back(DisposalItem::EdgeUpdate(edge));
+        }
+        if !staged.changed.is_empty() {
+            self.disposal
+                .push_back(DisposalItem::Changed(staged.changed));
+        }
+        if !staged.retire_uids.is_empty() {
+            self.disposal
+                .push_back(DisposalItem::DiscardRetireUids(staged.retire_uids));
+        }
+        if !staged.committed.is_empty() {
+            self.disposal.push_back(DisposalItem::Committed {
+                map: staged.committed,
+                cur_secrets: None,
+            });
+        }
+        if !staged.secret_refs.is_empty() {
+            self.disposal.push_back(DisposalItem::SecretRefs {
+                map: staged.secret_refs,
+                cur_ns: None,
+                cur_crs: None,
+            });
+        }
+        if !staged.live_namespaces.is_empty() {
+            self.disposal
+                .push_back(DisposalItem::DiscardLiveNamespaces(staged.live_namespaces));
+        }
+    }
+
+    fn discard_staged(&mut self) {
+        match std::mem::replace(&mut self.phase, RelistPhase::Idle) {
+            RelistPhase::Receiving(staged) | RelistPhase::Finalizing(staged) => {
+                self.enqueue_staged_disposal(staged);
+            }
+            RelistPhase::Emitting(changed) => {
+                if !changed.is_empty() {
+                    self.disposal.push_back(DisposalItem::Changed(changed));
+                }
+            }
+            RelistPhase::Idle => {}
+        }
+    }
+
+    fn pending_edges_empty(&self) -> bool {
+        match &self.phase {
+            RelistPhase::Receiving(staged) | RelistPhase::Finalizing(staged) => {
+                staged.edge_update.is_none()
+            }
+            RelistPhase::Idle | RelistPhase::Emitting(_) => true,
+        }
+    }
+
+    fn step_pending_edges(&mut self, budget: &mut PollBudget) -> bool {
+        let staged = match &mut self.phase {
+            RelistPhase::Receiving(staged) | RelistPhase::Finalizing(staged) => staged,
+            RelistPhase::Idle | RelistPhase::Emitting(_) => return true,
+        };
+        if let Some(edge) = staged.edge_update.as_mut() {
+            if edge.step(&mut staged.secret_refs, budget) {
+                staged.edge_update = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    }
+
+    fn step_disposal(&mut self, budget: &mut PollBudget) {
+        let mut delay_check: Option<Vec<(String, u64)>> = None;
+        let mut ns_check: Option<Vec<(String, u64)>> = None;
+        while budget.units > 0 {
+            let Some(task) = self.disposal.front_mut() else {
+                break;
+            };
+            let done = match task {
+                DisposalItem::Committed { map, cur_secrets } => {
+                    if let Some(secrets) = cur_secrets.as_mut() {
+                        if secrets.pop_first().is_some() {
+                            budget.units -= 1;
+                            false
+                        } else {
+                            *cur_secrets = None;
+                            false
+                        }
+                    } else if let Some((_, entry)) = map.pop_first() {
+                        budget.units -= 1;
+                        if !entry.secrets.is_empty() {
+                            *cur_secrets = Some(entry.secrets);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::SecretRefs {
+                    map,
+                    cur_ns,
+                    cur_crs,
+                } => {
+                    if let Some(crs) = cur_crs.as_mut() {
+                        if crs.pop_first().is_some() {
+                            budget.units -= 1;
+                            false
+                        } else {
+                            *cur_crs = None;
+                            false
+                        }
+                    } else if let Some(by_secret) = cur_ns.as_mut() {
+                        if let Some((_, crs)) = by_secret.pop_first() {
+                            budget.units -= 1;
+                            if !crs.is_empty() {
+                                *cur_crs = Some(crs);
+                            }
+                            false
+                        } else {
+                            *cur_ns = None;
+                            false
+                        }
+                    } else if let Some((_, by_secret)) = map.pop_first() {
+                        budget.units -= 1;
+                        if !by_secret.is_empty() {
+                            *cur_ns = Some(by_secret);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::LiveNamespaces(map) => {
+                    if let Some((ns, live)) = map.pop_first() {
+                        budget.units -= 1;
+                        ns_check.get_or_insert_with(Vec::new).push((ns, live.epoch));
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::DiscardLiveNamespaces(map) => {
+                    if map.pop_first().is_some() {
+                        budget.units -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::RetireUids(map) => {
+                    if let Some((_, pair)) = map.pop_first() {
+                        budget.units -= 1;
+                        delay_check.get_or_insert_with(Vec::new).push(pair);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::DiscardRetireUids(map) => {
+                    if map.pop_first().is_some() {
+                        budget.units -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::Changed(map) => {
+                    if map.pop_first().is_some() {
+                        budget.units -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::Names(set) => {
+                    if set.pop_first().is_some() {
+                        budget.units -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::EdgeUpdate(edge) => {
+                    if edge.old.pop_first().is_some() || edge.new.pop_first().is_some() {
+                        budget.units -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+            };
+            if done {
+                self.disposal.pop_front();
+            }
+        }
+        if let Some(pairs) = delay_check {
+            self.inventory.retire_delays_batch(pairs);
+        }
+        if let Some(pairs) = ns_check {
+            self.inventory.clean_ns_init_batch(pairs);
+        }
+    }
+
+    fn step_finalize(&mut self, budget: &mut PollBudget) {
+        let RelistPhase::Finalizing(staged) = &mut self.phase else {
+            return;
+        };
+        if budget.units == 0 {
+            return;
+        }
+        let done = {
+            let inner = self.inventory.inner.read();
+            if inner.generation != staged.base_gen {
+                drop(inner);
+                self.discard_staged();
+                return;
+            }
+            if staged.matched_existing == inner.committed.len() {
+                true
+            } else {
+                let bound = match staged.scan_cursor.as_ref() {
+                    Some(k) => (Bound::Excluded(k), Bound::Unbounded),
+                    None => (Bound::Unbounded, Bound::Unbounded),
+                };
+                let mut exhausted = true;
+                let mut last: Option<CrKey> = None;
+                for (key, old_entry) in inner.committed.range(bound) {
+                    if budget.units == 0 {
+                        exhausted = false;
+                        break;
+                    }
+                    budget.units -= 1;
+                    last = Some(key.clone());
+                    if !staged.committed.contains_key(key) {
+                        staged
+                            .retire_uids
+                            .insert(key.clone(), (old_entry.uid.clone(), old_entry.birth_gen));
+                    }
+                }
+                if !exhausted {
+                    staged.scan_cursor = last;
+                }
+                exhausted
+            }
+        };
+        if !done {
+            return;
+        }
+        let RelistPhase::Finalizing(staged) = std::mem::replace(&mut self.phase, RelistPhase::Idle)
+        else {
+            return;
+        };
+        match self.inventory.publish_relist(staged) {
+            Ok(published) => {
+                if !published.retire_uids.is_empty() {
+                    self.disposal
+                        .push_front(DisposalItem::RetireUids(published.retire_uids));
+                }
+                if !published.old_committed.is_empty() {
+                    self.disposal.push_back(DisposalItem::Committed {
+                        map: published.old_committed,
+                        cur_secrets: None,
+                    });
+                }
+                if !published.old_secret_refs.is_empty() {
+                    self.disposal.push_back(DisposalItem::SecretRefs {
+                        map: published.old_secret_refs,
+                        cur_ns: None,
+                        cur_crs: None,
+                    });
+                }
+                if !published.old_live_ns.is_empty() {
+                    self.disposal
+                        .push_back(DisposalItem::LiveNamespaces(published.old_live_ns));
+                }
+                if let Some(dirty) = published.old_dirty
+                    && !dirty.is_empty()
+                {
+                    self.disposal.push_back(DisposalItem::Names(dirty));
+                }
+                if !published.changed.is_empty() {
+                    self.phase = RelistPhase::Emitting(published.changed);
+                }
+            }
+            Err(aborted) => {
+                self.enqueue_staged_disposal(aborted);
+            }
+        }
+    }
+
+    fn handle_event(
+        &mut self,
+        event: Result<WatchEvent<DynamicObject>, watcher::Error>,
+        budget: &mut PollBudget,
+    ) -> Option<DynamicObject> {
+        match event {
+            Err(_) => {
+                // Discard incomplete relist without stalling unrelated namespace watches.
+                self.discard_staged();
+            }
+            Ok(WatchEvent::Init) => {
+                self.discard_staged();
+                self.phase = RelistPhase::Receiving(Box::new(self.inventory.begin_relist()));
+            }
+            Ok(WatchEvent::InitApply(obj)) => {
+                if let RelistPhase::Receiving(staged) = &mut self.phase
+                    && let Some((key, entry)) = extract_cr::<C>(&obj)
+                {
+                    let (ok, old_secrets) =
+                        self.inventory.stage_apply(staged, key, entry, obj, budget);
+                    if !ok {
+                        self.discard_staged();
+                    } else if let Some(old) = old_secrets {
+                        self.disposal.push_back(DisposalItem::Names(old));
+                    }
+                }
+            }
+            Ok(WatchEvent::InitDone) => {
+                if let RelistPhase::Receiving(staged) =
+                    std::mem::replace(&mut self.phase, RelistPhase::Idle)
+                {
+                    self.phase = RelistPhase::Finalizing(staged);
+                }
+            }
+            Ok(WatchEvent::Apply(obj)) => {
+                if let Some((key, entry)) = extract_cr::<C>(&obj)
+                    && self.inventory.apply_live(key, entry)
+                {
+                    return Some(obj);
+                }
+            }
+            Ok(WatchEvent::Delete(obj)) => {
+                if let Some((key, uid)) = cr_key_uid(&obj, C::KIND) {
+                    self.inventory.delete_live(&key, &uid);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl<C: WatchedController, S> Stream for PrimaryWatchStream<C, S>
+where
+    S: Stream<Item = Result<WatchEvent<DynamicObject>, watcher::Error>> + Unpin,
+{
+    type Item = Result<DynamicObject, watcher::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let mut budget = PollBudget::new();
+
+        if !this.step_pending_edges(&mut budget) {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+
+        if matches!(this.phase, RelistPhase::Finalizing(_)) {
+            this.step_finalize(&mut budget);
+            if matches!(this.phase, RelistPhase::Finalizing(_)) || budget.units == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+
+        if let RelistPhase::Emitting(changed) = &mut this.phase {
+            if let Some((_, obj)) = changed.pop_first() {
+                budget.units -= 1;
+                if changed.is_empty() {
+                    this.phase = RelistPhase::Idle;
+                }
+                this.step_disposal(&mut budget);
+                return Poll::Ready(Some(Ok(obj)));
+            }
+            this.phase = RelistPhase::Idle;
+        }
+
+        if !this.disposal.is_empty() {
+            this.step_disposal(&mut budget);
+            if !this.disposal.is_empty() || budget.units == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+
+        while budget.units > 0 {
+            match Pin::new(&mut this.stream).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(event)) => {
+                    budget.units -= 1;
+                    if let Some(obj) = this.handle_event(event, &mut budget) {
+                        return Poll::Ready(Some(Ok(obj)));
+                    }
+                    if !this.pending_edges_empty()
+                        || matches!(
+                            this.phase,
+                            RelistPhase::Finalizing(_) | RelistPhase::Emitting(_)
+                        )
+                        || !this.disposal.is_empty()
+                    {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
 /// Shared primary + per-namespace related watch loop for `GamjaStack` and `GamjaPreview`.
 async fn run_controller_watch<C: WatchedController>(
     ctx: ControllerContext,
@@ -2426,46 +3138,10 @@ async fn run_controller_watch<C: WatchedController>(
             std::future::ready(keep)
         });
 
-    let inv_primary = inventory.clone();
-    let mut staging: Option<StagedRelist> = None;
-    let trigger = reflector::reflector(writer, filtered).flat_map(move |event| {
-        let mut out = TriggerOutput::Empty;
-        match event {
-            Err(_) => {
-                // Discard incomplete relist without stalling unrelated namespace watches.
-                staging = None;
-            }
-            Ok(WatchEvent::Init) => {
-                staging = Some(inv_primary.begin_relist());
-            }
-            Ok(WatchEvent::InitApply(obj)) => {
-                if let (Some(staged), Some((key, entry))) =
-                    (staging.as_mut(), extract_cr::<C>(&obj))
-                    && !inv_primary.stage_apply(staged, key, entry, obj)
-                {
-                    staging = None;
-                }
-            }
-            Ok(WatchEvent::InitDone) => {
-                if let Some(staged) = staging.take() {
-                    out = inv_primary.publish_relist(staged);
-                }
-            }
-            Ok(WatchEvent::Apply(obj)) => {
-                if let Some((key, entry)) = extract_cr::<C>(&obj)
-                    && inv_primary.apply_live(key, entry)
-                {
-                    out = TriggerOutput::One(Box::new(obj));
-                }
-            }
-            Ok(WatchEvent::Delete(obj)) => {
-                if let Some((key, uid)) = cr_key_uid(&obj, C::KIND) {
-                    inv_primary.delete_live(&key, &uid);
-                }
-            }
-        }
-        stream::iter(out)
-    });
+    let trigger = PrimaryWatchStream::<C, _>::new(
+        Box::pin(reflector::reflector(writer, filtered)),
+        inventory.clone(),
+    );
 
     let related = related_watch_stream(
         client,
