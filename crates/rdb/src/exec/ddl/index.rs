@@ -301,45 +301,42 @@ impl RdbEngine {
         else {
             return Ok(());
         };
-        let is_last_backing = |cols: &[String]| {
+        let mut unique_constraints = tbl
+            .constraints
+            .iter()
+            .filter_map(|con| match con {
+                TableConstraint::Unique { name, columns } => Some((
+                    (!name.is_empty()).then_some(name.as_str()),
+                    columns.as_slice(),
+                )),
+                _ => None,
+            })
+            .chain(tbl.columns.iter().filter_map(|col| {
+                col.is_unique
+                    .then_some((None, std::slice::from_ref(&col.name)))
+            }));
+        if let Some((name, cols)) = unique_constraints.find(|(_, cols)| {
             index_covers_unique_columns(target, tbl.table_oid, cols)
                 && !primary_key_covers_unique_columns(&tbl, cols)
                 && !all_indexes.iter().any(|other| {
                     other.index_oid != target.index_oid
                         && index_covers_unique_columns(other, tbl.table_oid, cols)
                 })
-        };
-        for con in &tbl.constraints {
-            if let TableConstraint::Unique { name, columns } = con
-                && is_last_backing(columns)
-            {
-                let msg = if !name.is_empty() {
-                    format!(
-                        "cannot drop index \"{}\" because constraint \"{name}\" on table \"{}.{}\" requires it",
-                        target.name, tbl.schema_name, tbl.name
-                    )
-                } else {
-                    format!(
-                        "cannot drop index \"{}\" because a UNIQUE constraint on ({}) of table \"{}.{}\" requires it",
-                        target.name,
-                        columns.join(", "),
-                        tbl.schema_name,
-                        tbl.name
-                    )
-                };
-                return Err(RdbError::new(RdbErrorCode::DependentObjectsStillExist, msg));
-            }
-        }
-        for col in &tbl.columns {
-            if col.is_unique && is_last_backing(std::slice::from_ref(&col.name)) {
-                return Err(RdbError::new(
-                    RdbErrorCode::DependentObjectsStillExist,
-                    format!(
-                        "cannot drop index \"{}\" because a UNIQUE constraint on ({}) of table \"{}.{}\" requires it",
-                        target.name, col.name, tbl.schema_name, tbl.name
-                    ),
-                ));
-            }
+        }) {
+            let msg = match name {
+                Some(name) => format!(
+                    "cannot drop index \"{}\" because constraint \"{name}\" on table \"{}.{}\" requires it",
+                    target.name, tbl.schema_name, tbl.name
+                ),
+                None => format!(
+                    "cannot drop index \"{}\" because a UNIQUE constraint on ({}) of table \"{}.{}\" requires it",
+                    target.name,
+                    cols.join(", "),
+                    tbl.schema_name,
+                    tbl.name
+                ),
+            };
+            return Err(RdbError::new(RdbErrorCode::DependentObjectsStillExist, msg));
         }
         Ok(())
     }
