@@ -37,7 +37,8 @@ fn score_value(value: &AttributeValue) -> Option<f64> {
         return None;
     };
     let arr: [u8; 8] = bytes.as_slice().try_into().ok()?;
-    Some(f64::from_be_bytes(arr))
+    let score = f64::from_be_bytes(arr);
+    (!score.is_nan()).then_some(score)
 }
 
 /// `ZADD key score member [score member ...]`
