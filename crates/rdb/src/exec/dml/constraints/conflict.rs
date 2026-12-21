@@ -66,17 +66,13 @@ pub(in crate::exec::dml) fn resolve_conflict_target<'a>(
 }
 
 impl RdbEngine {
-    fn read_kv(&self, dctx: &DmlTableCtx<'_>, key: &[u8]) -> RdbResult<Option<Vec<u8>>> {
-        self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, key, None)
-    }
-
     fn load_conflict_row(
         &self,
         dctx: &DmlTableCtx<'_>,
         row_key: Vec<u8>,
         pk: Vec<u8>,
     ) -> RdbResult<Option<ConflictRow>> {
-        let Some(existing_bytes) = self.read_kv(dctx, &row_key)? else {
+        let Some(existing_bytes) = self.read_row_kv(dctx, &row_key)? else {
             return Ok(None);
         };
         let existing_vals = decode_tuple(
@@ -107,7 +103,7 @@ impl RdbEngine {
         let Some(ik) = keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, &[], values)? else {
             return Ok(None);
         };
-        let Some(existing_pk) = self.read_kv(dctx, &ik)? else {
+        let Some(existing_pk) = self.read_row_kv(dctx, &ik)? else {
             return Ok(None);
         };
         let rk = table_row_key(dctx.root_db_id, dctx.tbl.table_oid, &existing_pk);
@@ -154,7 +150,7 @@ impl RdbEngine {
         }
 
         if !matches!(target, Some(ConflictTarget::PrimaryKey))
-            && self.read_kv(dctx, row_key)?.is_some()
+            && self.read_row_kv(dctx, row_key)?.is_some()
         {
             return Err(RdbError::unique_violation(format!(
                 "duplicate key value violates primary key constraint on table \"{}\"",
@@ -166,13 +162,8 @@ impl RdbEngine {
             {
                 continue;
             }
-            if let Some(ik) = keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, &[], values)?
-                && self.read_kv(dctx, &ik)?.is_some()
-            {
-                return Err(RdbError::unique_violation(format!(
-                    "duplicate key value violates unique index \"{}\"",
-                    ix.name
-                )));
+            if let Some(ik) = keys::btree_index_key(dctx.root_db_id, dctx.tbl, ix, &[], values)? {
+                self.ensure_unique(dctx, &ik, ix)?;
             }
         }
         Ok(None)
