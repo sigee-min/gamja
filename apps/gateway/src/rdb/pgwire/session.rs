@@ -6,7 +6,8 @@ use super::{
     extended::{BindError, ExtendedState},
     preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
-        CopyDirection, apply_parsed_set, apply_startup_params, classify_copy, split_sql_statements,
+        CopyDirection, apply_parsed_set, apply_startup_params, classify_copy, is_rollback_or_abort,
+        split_sql_statements,
     },
     types::encode_pg_value,
 };
@@ -593,11 +594,7 @@ impl PgSession {
     }
 
     fn check_failed_tx_gate(&self, sql: &str) -> RdbResult<()> {
-        if !self.in_failed_tx {
-            return Ok(());
-        }
-        let upper = sql.trim().to_ascii_uppercase();
-        if upper.starts_with("ROLLBACK") || upper.starts_with("ABORT") {
+        if !self.in_failed_tx || is_rollback_or_abort(sql) {
             return Ok(());
         }
         Err(RdbError::new(

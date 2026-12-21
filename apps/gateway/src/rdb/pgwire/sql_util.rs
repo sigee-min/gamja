@@ -42,6 +42,15 @@ pub fn split_sql_statements(sql: &str) -> Vec<&str> {
     stmts
 }
 
+/// Return whether the first lexical token in `sql` (skipping lexer trivia) is
+/// `ROLLBACK` or `ABORT`. Malformed leading trivia fails closed as `false`.
+pub(crate) fn is_rollback_or_abort(sql: &str) -> bool {
+    matches!(
+        SqlCursor::new(sql).next_token(),
+        Ok(Some(tok)) if tok.is_kw("ROLLBACK") || tok.is_kw("ABORT")
+    )
+}
+
 /// Maximum positional `$N` placeholder ordinal allowed by the PostgreSQL wire protocol (`i16::MAX`).
 pub const MAX_POSITIONAL_PARAMS: usize = i16::MAX as usize;
 
