@@ -109,7 +109,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["logg
 tokio-stream = { version = "0.1.19", features = ["net", "time"] }
 tokio-util = { version = "0.7.20", features = ["codec", "io", "libc", "slab", "time"] }
 tower = { version = "0.5.3", default-features = false, features = ["balance", "buffer", "discover", "filter", "futures-core", "futures-util", "indexmap", "limit", "load", "load-shed", "make", "pin-project-lite", "ready-cache", "retry", "slab", "sync_wrapper", "tokio", "tokio-util", "tracing", "util"] }
-tracing = { version = "0.1.44", features = ["attributes", "log", "std", "tracing-attributes"] }
+tracing = { version = "0.1.45", features = ["attributes", "log", "std", "tracing-attributes"] }
 tracing-core = { version = "0.1.36", default-features = false, features = ["once_cell", "std"] }
 typenum = { version = "1.20.1", default-features = false, features = ["const-generics"] }
 writeable = { version = "0.6.4", features = ["alloc"] }
