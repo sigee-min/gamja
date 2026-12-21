@@ -3,8 +3,7 @@
 mod publish;
 
 use super::{
-    Append, BUFFER_CHARGE, BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, SLOTS, Shard,
-    ZERO_PAGE, approval,
+    Append, BUFFER_CHARGE, MAX_MUTATION_BYTES, PublishedRecord, SLOTS, Shard, ZERO_PAGE, approval,
     format::{Cursor, HEADER, Identity},
 };
 use crate::{
@@ -151,8 +150,8 @@ impl Shard {
     /// proofs contiguously with exactly ONE proof durability barrier.
     pub(in crate::journal) fn publish_batch(
         &self,
-        items: &mut [BatchPayload<'_>],
-        stamp: impl FnOnce(&mut [BatchPayload<'_>]) -> Result<()>,
+        items: &mut [approval::BatchRecord<'_>],
+        stamp: impl FnOnce(&mut [approval::BatchRecord<'_>]) -> Result<()>,
     ) -> Result<Vec<PublishedRecord>> {
         let count = items.len();
         if count == 0 || count > approval::MAX_BATCH {
@@ -171,13 +170,13 @@ impl Shard {
                 ));
             }
             let bytes =
-                self.checked_frame_bytes(item.descriptor, item.frames.iter().copied())? as u64;
+                self.checked_frame_bytes(item.descriptor, std::iter::once(item.payload))? as u64;
             let mut hasher = blake3::Hasher::new();
             if !item.descriptor.is_empty() {
                 hasher.update(item.descriptor);
             }
-            for frame in item.frames {
-                hasher.update(frame);
+            if !item.payload.is_empty() {
+                hasher.update(item.payload);
             }
             sizes[idx] = bytes;
             hashes[idx] = *hasher.finalize().as_bytes();
@@ -186,9 +185,9 @@ impl Shard {
         let _stage_memory = self
             .store
             .reserve_memory(BUFFER_CHARGE + count * PAGE_BYTES)?;
-        let mut reply_memories = Vec::with_capacity(count);
-        for item in items.iter() {
-            reply_memories.push(
+        let mut reply_memories = [const { None }; approval::MAX_BATCH];
+        for (slot, item) in reply_memories[..count].iter_mut().zip(items.iter()) {
+            *slot = Some(
                 self.store
                     .reserve_memory(item.encoded.len() + std::mem::size_of::<PublishedRecord>())?,
             );
@@ -259,11 +258,11 @@ impl Shard {
             match self.try_publish_fused(items, &plan, stamp, &mut reply_memories)? {
                 FusedPublish::Applied(result) => result,
                 FusedPublish::Fallback(stamp) => {
-                    self.publish_unfused(items, &plan, stamp, reply_memories)?
+                    self.publish_unfused(items, &plan, stamp, &mut reply_memories)?
                 }
             }
         } else {
-            self.publish_unfused(items, &plan, stamp, reply_memories)?
+            self.publish_unfused(items, &plan, stamp, &mut reply_memories)?
         };
 
         let mut state = self.state().map_err(|error| {

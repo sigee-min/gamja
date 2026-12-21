@@ -228,7 +228,7 @@ pub(crate) fn prepare_write(
         epoch,
         encoded: EncodedDecision::from_slice(&encoded),
         payload: PreparedPayload::Put {
-            descriptor,
+            descriptor: Bytes::from(descriptor),
             object: model::PutOutcome::Committed {
                 info: object,
                 stored_bytes,

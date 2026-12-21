@@ -131,12 +131,6 @@ pub struct Append<'a> {
     _memory: MemoryLease,
 }
 
-pub(super) struct BatchPayload<'a> {
-    pub encoded: &'a mut [u8],
-    pub descriptor: &'a [u8],
-    pub frames: &'a [&'a [u8]],
-}
-
 pub struct PublishedRecord {
     record: Record,
     _memory: MemoryLease,

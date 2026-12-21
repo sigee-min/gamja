@@ -7,12 +7,12 @@ mod tests;
 
 pub use publication::{BatchOutcomes, BatchPublication, Work};
 
+#[cfg(test)]
+use super::BatchRecord;
 use super::{
     Access, ApprovalJournal, Checkpoint, Decision, Payload, Receipt, ReplicatedRecord, Schedule,
     check_footprint,
 };
-#[cfg(test)]
-use super::{BatchRecord, MAX_BATCH};
 use crate::{Error, Result, Transaction, budget::MemoryLease, journal::Record};
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar + fail-closed poison fence for approval executor.

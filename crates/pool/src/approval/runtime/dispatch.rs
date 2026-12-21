@@ -56,6 +56,13 @@ impl EncodedDecision {
         }
     }
 
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
             Self::Inline { buf, len } => &mut buf[..*len],
@@ -86,7 +93,7 @@ pub(crate) enum PreparedPayload {
         projection_memory: Cell<Option<MemoryLease>>,
     },
     Put {
-        descriptor: Vec<u8>,
+        descriptor: Bytes,
         object: model::PutOutcome,
         staging: crate::blob::MaterializedGuard,
         _memory: MemoryLease,
@@ -105,13 +112,35 @@ pub(crate) enum PreparedPayload {
     },
 }
 
+impl PreparedWrite {
+    fn as_record(&mut self, batch_index: usize) -> BatchRecord<'_> {
+        let (descriptor, payload) = self.payload.record_parts();
+        BatchRecord {
+            batch_index,
+            epoch: self.epoch,
+            encoded: self.encoded.as_mut_slice(),
+            descriptor,
+            payload,
+        }
+    }
+}
+
 impl PreparedPayload {
-    fn record_parts(&self) -> (&[u8], &[u8]) {
+    pub(crate) fn record_parts(&self) -> (&[u8], &[u8]) {
         match self {
             Self::Block { body, .. } => (&[], body.as_deref().unwrap_or_default()),
             Self::Files { body, .. } => (&[], body),
             Self::Put { descriptor, .. } => (descriptor, &[]),
             Self::Merge { payload, .. } | Self::TableKv { payload, .. } => (&[], payload),
+        }
+    }
+
+    fn wire_payload(&self) -> Bytes {
+        match self {
+            Self::Block { body, .. } => body.clone().unwrap_or_default(),
+            Self::Files { body, .. } => body.clone(),
+            Self::Put { descriptor, .. } => descriptor.clone(),
+            Self::Merge { payload, .. } | Self::TableKv { payload, .. } => payload.clone(),
         }
     }
 }
@@ -125,24 +154,22 @@ enum BatchQuorum<G> {
     },
 }
 
-struct Survivor {
-    batch_index: usize,
-    epoch: u64,
-    payload: PreparedPayload,
+fn fail_survivors(
+    outcomes: &mut BatchOutcomes<Outcome>,
+    survivors: &BatchItems<(usize, PreparedWrite)>,
+    error: &Error,
+) {
+    for (batch_index, _) in survivors.iter() {
+        outcomes[*batch_index].1 = Err(error.duplicate());
+    }
 }
 
-struct PreparedBatch {
-    outcomes: BatchOutcomes<Outcome>,
-    survivors: BatchItems<Survivor>,
-    encoded: BatchItems<EncodedDecision>,
-    batch_class: Class,
-}
-
-impl PreparedBatch {
-    fn fail_survivors(&mut self, error: &Error) {
-        for s in self.survivors.iter() {
-            self.outcomes[s.batch_index].1 = Err(error.duplicate());
+fn map_routed_error(error: Error) -> Error {
+    match error {
+        Error::ResourceExhausted(_) | Error::InvalidArgument(_) => {
+            Error::outcome_unknown(format!("routed approval failed after append: {error}"))
         }
+        error => error,
     }
 }
 
@@ -264,18 +291,15 @@ impl Runtime {
         };
         let pool = &self.bound.pool;
         let shared = &self.bound.shared;
-        let mut prepared = PreparedBatch {
-            outcomes: BatchOutcomes::new(),
-            survivors: BatchItems::new(),
-            encoded: BatchItems::new(),
-            batch_class: Class::Block,
-        };
+        let mut outcomes = BatchOutcomes::new();
+        let mut survivors: BatchItems<(usize, PreparedWrite)> = BatchItems::new();
+        let mut batch_class = Class::Block;
         let grouped = items.len() > 1;
         for (idx, (receipt, job)) in items.into_iter().enumerate() {
             replies[idx] = Some(job.reply);
             drop(job.queued);
             let class = job.action.class();
-            let survivor_offset = prepared.survivors.len();
+            let survivor_offset = survivors.len();
             let result = io::with_class(class, || {
                 trace::with_trace(job.trace, || {
                     if grouped
@@ -329,15 +353,10 @@ impl Runtime {
             });
             let slot_outcome = match result {
                 Ok(Some(write)) => {
-                    if prepared.survivors.is_empty() {
-                        prepared.batch_class = class;
+                    if survivors.is_empty() {
+                        batch_class = class;
                     }
-                    prepared.survivors.push(Survivor {
-                        batch_index: idx,
-                        epoch: write.epoch,
-                        payload: write.payload,
-                    });
-                    prepared.encoded.push(write.encoded);
+                    survivors.push((idx, write));
                     Err(Error::OutcomeUnknown(
                         "approval batch item did not settle".into(),
                     ))
@@ -359,30 +378,38 @@ impl Runtime {
                     Err(error)
                 }
             };
-            prepared.outcomes.push((receipt, slot_outcome));
+            outcomes.push((receipt, slot_outcome));
         }
-        self.commit_and_project_mutations(&mut prepared, publication, active_quorum);
-        prepared.outcomes
+        self.commit_and_project_mutations(
+            &mut outcomes,
+            &mut survivors,
+            batch_class,
+            publication,
+            active_quorum,
+        );
+        outcomes
     }
 
     fn commit_and_project_mutations<G>(
         &self,
-        prepared: &mut PreparedBatch,
+        outcomes: &mut BatchOutcomes<Outcome>,
+        survivors: &mut BatchItems<(usize, PreparedWrite)>,
+        batch_class: Class,
         publication: BatchPublication<'_>,
         active_quorum: BatchQuorum<G>,
     ) {
-        if prepared.survivors.is_empty() {
+        if survivors.is_empty() {
             return;
         }
         if let Err(fence_error) = publication.healthy() {
-            prepared.fail_survivors(&fence_error);
+            fail_survivors(outcomes, survivors, &fence_error);
             return;
         }
 
         // A request may have waited across a role change after admission.
-        let stale_term = prepared.survivors.iter().any(|survivor| {
+        let stale_term = survivors.iter().any(|(_, write)| {
             matches!(
-                &survivor.payload,
+                &write.payload,
                 PreparedPayload::TableKv {
                     term: Some(expected),
                     ..
@@ -393,75 +420,47 @@ impl Runtime {
             )
         });
         if stale_term {
-            prepared.fail_survivors(&Error::Conflict("stale acquisition term".into()));
+            fail_survivors(
+                outcomes,
+                survivors,
+                &Error::Conflict("stale acquisition term".into()),
+            );
             return;
         }
 
         // Guarded cuts are admitted as singletons during preparation.
-        let cut_guard = match prepared.survivors.iter().next().map(|s| &s.payload) {
+        let cut_guard = match survivors.iter().next().map(|(_, w)| &w.payload) {
             Some(PreparedPayload::TableKv { cut_guard, .. }) => *cut_guard,
             _ => None,
         };
-        let mut frame_slices = [&[][..]; MAX_BATCH];
-        let mut records = Vec::with_capacity(prepared.survivors.len());
-        for ((survivor, encoded), frame) in prepared
-            .survivors
-            .iter()
-            .zip(prepared.encoded.iter_mut())
-            .zip(frame_slices.iter_mut())
-        {
-            let (descriptor, body) = survivor.payload.record_parts();
-            *frame = body;
-            records.push(BatchRecord {
-                batch_index: survivor.batch_index,
-                epoch: survivor.epoch,
-                encoded: encoded.as_mut_slice(),
-                descriptor,
-                frames: if body.is_empty() {
-                    &[]
-                } else {
-                    std::slice::from_ref(frame)
-                },
-            });
-        }
-
-        let survivors = &prepared.survivors;
-        let commit_result = io::with_class(prepared.batch_class, || match active_quorum {
+        let commit_result = io::with_class(batch_class, || match active_quorum {
             BatchQuorum::Primary {
                 coord,
                 term,
                 _guard: _quorum_guard,
-            } => self.commit_replicated_batch(
-                publication,
-                &coord,
-                term,
-                &mut records,
-                survivors,
-                cut_guard,
-            ),
-            BatchQuorum::Standalone if records.iter().any(table_kv::has_deadline) => {
-                Err(Error::Conflict("guarded quorum authority detached".into()))
-            }
+            } => self.commit_replicated_batch(publication, &coord, term, survivors, cut_guard),
             BatchQuorum::Standalone => {
+                if survivors
+                    .iter()
+                    .any(|(_, w)| table_kv::has_deadline(w.encoded.as_slice()))
+                {
+                    return Err(Error::Conflict("guarded quorum authority detached".into()));
+                }
                 if cut_guard.is_some() {
                     return Err(Error::Conflict("stack cut lost quorum authority".into()));
                 }
-                publication.commit_batch(&mut records, |idx, payload, record| {
-                    self.project_survivor(survivors, idx, payload, record)
-                })
+                publication.commit_batch(
+                    survivors,
+                    |(i, w)| w.as_record(*i),
+                    |_, (_, w), payload, record| self.project_survivor(w, payload, record),
+                )
             }
         });
-        drop(records);
 
         match commit_result {
             Ok(_) => {
-                for Survivor {
-                    batch_index,
-                    payload,
-                    ..
-                } in std::mem::take(&mut prepared.survivors)
-                {
-                    prepared.outcomes[batch_index].1 = Ok(match payload {
+                for (batch_index, write) in std::mem::take(survivors) {
+                    outcomes[batch_index].1 = Ok(match write.payload {
                         PreparedPayload::Block {
                             owner,
                             access,
@@ -479,22 +478,18 @@ impl Runtime {
                     });
                 }
             }
-            Err(error) => prepared.fail_survivors(&error),
+            Err(error) => fail_survivors(outcomes, survivors, &error),
         }
     }
 
     fn project_survivor(
         &self,
-        survivors: &BatchItems<Survivor>,
-        s_idx: usize,
+        write: &PreparedWrite,
         payload: Payload<'_>,
         record: &Record,
     ) -> Result<()> {
         let shared = &self.bound.shared;
-        if s_idx >= survivors.len() {
-            return Err(Error::OutcomeUnknown("missing survivor payload".into()));
-        }
-        match &survivors[s_idx].payload {
+        match &write.payload {
             PreparedPayload::Block { .. } => block::approval::project(
                 &shared.projection,
                 payload,
@@ -554,40 +549,19 @@ impl Runtime {
         publication: BatchPublication<'_>,
         coord: &QuorumCoordinator,
         term: AuthorityTerm,
-        records: &mut [BatchRecord<'_>],
-        survivors: &BatchItems<Survivor>,
+        survivors: &mut BatchItems<(usize, PreparedWrite)>,
         cut_guard: Option<StackCutProof>,
     ) -> Result<(usize, Vec<PublishedRecord>)> {
-        let payload_bytes = records.iter().fold(0usize, |acc, rec| {
-            rec.frames
-                .iter()
-                .fold(acc.saturating_add(rec.descriptor.len()), |n, f| {
-                    n.saturating_add(f.len())
-                })
+        let payload_bytes = survivors.iter().fold(0usize, |acc, (_, write)| {
+            let (descriptor, body) = write.payload.record_parts();
+            acc.saturating_add(descriptor.len())
+                .saturating_add(body.len())
         });
         let _repl_mem = self.bound.pool.store.reserve_memory(payload_bytes)?;
-        let wire_payloads: Vec<Bytes> = records
-            .iter()
-            .zip(survivors.iter())
-            .map(|(rec, survivor)| {
-                if rec.descriptor.is_empty()
-                    && rec.frames.len() == 1
-                    && let PreparedPayload::Merge { payload, .. }
-                    | PreparedPayload::TableKv { payload, .. } = &survivor.payload
-                    && payload.len() == rec.frames[0].len()
-                {
-                    return payload.clone();
-                }
-                let mut buf = Vec::with_capacity(
-                    rec.descriptor.len() + rec.frames.iter().map(|f| f.len()).sum::<usize>(),
-                );
-                buf.extend_from_slice(rec.descriptor);
-                for frame in rec.frames {
-                    buf.extend_from_slice(frame);
-                }
-                Bytes::from(buf)
-            })
-            .collect();
+        let mut wire_payloads = [const { Bytes::new() }; MAX_BATCH];
+        for (dst, (_, write)) in wire_payloads.iter_mut().zip(survivors.iter()) {
+            *dst = write.payload.wire_payload();
+        }
         let shard_id = self.shard_id();
         let dedicated_shard_quorum = coord.repl_state().store().id() == self.bound.pool.store.id();
         let _order_guard = coord.lock_batch_order();
@@ -604,27 +578,28 @@ impl Runtime {
                 "stack cut approval or snapshot changed".into(),
             ));
         }
-        table_kv::decide_batch(&self.bound.pool.store, coord, records)?;
-        let project_fn = |s_idx: usize, payload: Payload<'_>, record: &Record| {
-            self.project_survivor(survivors, s_idx, payload, record)
-        };
+        table_kv::decide_batch(&self.bound.pool.store, coord, survivors)?;
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();
         let replay = |payload: Payload<'_>, record: &Record, decision: Decision<'_>| {
             shared.project_with_router(self, payload, record, decision, router.as_ref())
         };
+        let project_fn =
+            |_: usize, (_, w): &(usize, PreparedWrite), payload: Payload<'_>, record: &Record| {
+                self.project_survivor(w, payload, record)
+            };
         if shard_id > 0 && !dedicated_shard_quorum {
             let (origin_incarnation, first_origin_seq) = publication.origin_identity()?;
-            let routed_items: Vec<replication::RoutedShardItem<'_>> = records
+            let routed_items: Vec<replication::RoutedShardItem<'_>> = survivors
                 .iter()
-                .zip(wire_payloads)
+                .zip(wire_payloads.iter_mut())
                 .enumerate()
-                .map(|(idx, (rec, payload))| replication::RoutedShardItem {
-                    epoch: rec.epoch,
+                .map(|(idx, ((_, w), payload))| replication::RoutedShardItem {
+                    epoch: w.epoch,
                     origin_incarnation,
                     origin_sequence: first_origin_seq + idx as u64,
-                    mutation: &rec.encoded[Decision::HEADER_BYTES..],
-                    payload,
+                    mutation: &w.encoded.as_slice()[Decision::HEADER_BYTES..],
+                    payload: std::mem::take(payload),
                 })
                 .collect();
             let global_entries =
@@ -632,31 +607,28 @@ impl Runtime {
                     .replicated_log()
                     .append_routed_entries(shard_id, term, &routed_items)?;
             let last_global_order = global_entries.last().map_or(0, |entry| entry.order);
-            let result = (|| {
+            return (|| {
                 coord.replicate_entries(global_entries)?;
                 let committed = publication.commit_batch_replicated(
                     term.get(),
-                    records,
+                    survivors,
+                    |(i, w)| w.as_record(*i),
                     |_, _| Ok(()),
                     replay,
                     project_fn,
                 )?;
                 coord.replicated_log().commit_through(last_global_order)?;
                 Ok(committed)
-            })();
-            return result.map_err(|error| match error {
-                Error::ResourceExhausted(_) | Error::InvalidArgument(_) => {
-                    Error::outcome_unknown(format!("routed approval failed after append: {error}"))
-                }
-                error => error,
-            });
+            })()
+            .map_err(map_routed_error);
         }
         publication.commit_batch_replicated(
             term.get(),
-            records,
+            survivors,
+            |(i, w)| w.as_record(*i),
             |_lane, published| {
                 let mut entries = Vec::with_capacity(published.len());
-                for (record, payload) in published.iter().zip(wire_payloads) {
+                for (record, payload) in published.iter().zip(wire_payloads.iter_mut()) {
                     let decision = Decision::decode(record)?;
                     let (origin_incarnation, origin_sequence) =
                         decision.origin.ok_or_else(|| {
@@ -670,7 +642,7 @@ impl Runtime {
                         origin_sequence,
                         mutation: decision.mutation.to_vec(),
                         payload_hash: ChunkId(record.extent().hash()),
-                        payload,
+                        payload: std::mem::take(payload),
                     });
                 }
                 coord.replicate_entries(entries)
