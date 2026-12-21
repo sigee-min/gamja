@@ -6,6 +6,7 @@ pub mod codec;
 mod ops;
 pub mod publication;
 pub mod scram;
+mod table_io;
 pub mod types;
 
 pub use types::{
@@ -17,9 +18,8 @@ use codec::{CatalogRecord, decode_catalog_record, encode_catalog_record};
 use contracts::{
     rdb::{RdbError, RdbErrorCode, RdbResult},
     table::{
-        AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
-        PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableId, TableKey,
-        platform_specs::rdb_platform_table_specs,
+        AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, KeyScalar, PlatformTableClient,
+        ReturnValues, TableId, TableKey, platform_specs::rdb_platform_table_specs,
     },
 };
 use model::{Error, cache::ShardedCache, time::now_ms};
@@ -91,10 +91,7 @@ impl RdbCatalog {
             .tables()
             .get_item(&GetItemReq {
                 table_id: tables.clusters,
-                key: TableKey {
-                    pk: KeyScalar::String(cid),
-                    sk: None,
-                },
+                key: table_io::table_key(&cid, None),
                 consistent_read: true,
                 projection_expr: Some("schema_epoch".into()),
                 expr_attr_names: BTreeMap::new(),
@@ -159,31 +156,25 @@ impl RdbCatalog {
             return Ok(());
         }
         let _ = self.get_or_init_cluster(&cid)?;
-        if self.get_role(&cid, "rds_iam")?.is_none() {
-            let oid = self.alloc_oid(&cid)?;
-            let _ = self.put_role_if_absent(&RoleMeta {
-                role_oid: oid,
-                cluster_id: cid.clone(),
-                name: "rds_iam".into(),
-                can_login: false,
-                is_superuser: false,
-                scram_verifier: None,
-                member_of: Vec::new(),
-                created_at_ms: now_ms(),
-            })?;
-        }
-        if self.get_role(&cid, "postgres")?.is_none() {
-            let oid = self.alloc_oid(&cid)?;
-            let _ = self.put_role_if_absent(&RoleMeta {
-                role_oid: oid,
-                cluster_id: cid.clone(),
-                name: "postgres".into(),
-                can_login: true,
-                is_superuser: true,
-                scram_verifier: self.bootstrap_scram_verifier.clone(),
-                member_of: vec!["rds_iam".into()],
-                created_at_ms: now_ms(),
-            })?;
+        for (name, is_admin) in [("rds_iam", false), ("postgres", true)] {
+            if self.get_role(&cid, name)?.is_none() {
+                let _ = self.put_role_if_absent(&RoleMeta {
+                    role_oid: self.alloc_oid(&cid)?,
+                    cluster_id: cid.clone(),
+                    name: name.into(),
+                    can_login: is_admin,
+                    is_superuser: is_admin,
+                    scram_verifier: is_admin
+                        .then(|| self.bootstrap_scram_verifier.clone())
+                        .flatten(),
+                    member_of: if is_admin {
+                        vec!["rds_iam".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    created_at_ms: now_ms(),
+                })?;
+            }
         }
         if self.get_database(&cid, "postgres")?.is_none() {
             let db_id = self.alloc_oid(&cid)?;
@@ -198,9 +189,8 @@ impl RdbCatalog {
                 extensions: Vec::new(),
                 created_at_ms: now_ms(),
             })? {
-                let schema_oid = self.alloc_oid(&cid)?;
                 self.put_schema(&SchemaMeta {
-                    schema_oid,
+                    schema_oid: self.alloc_oid(&cid)?,
                     db_id,
                     name: "public".into(),
                     owner: "postgres".into(),
@@ -319,22 +309,16 @@ impl RdbCatalog {
             expr_attr_names: BTreeMap::new(),
             expr_attr_values: BTreeMap::new(),
         };
-        match self.put_raw_conditional(tables.clusters, item, Some(cond)) {
-            Ok(()) => {
-                self.schema_epoch
-                    .store(created.schema_epoch, Ordering::Release);
-                Ok(created)
-            }
-            Err(Error::Conflict(_)) => {
-                let winner = self
-                    .load_cluster(tables.clusters, &cid)?
-                    .ok_or_else(|| RdbError::internal("cluster disappeared during CAS init"))?;
-                self.schema_epoch
-                    .store(winner.schema_epoch, Ordering::Release);
-                Ok(winner)
-            }
-            Err(err) => Err(RdbError::from_model_error(err)),
-        }
+        let cluster = match self.put_raw_conditional(tables.clusters, item, Some(cond)) {
+            Ok(()) => created,
+            Err(Error::Conflict(_)) => self
+                .load_cluster(tables.clusters, &cid)?
+                .ok_or_else(|| RdbError::internal("cluster disappeared during CAS init"))?,
+            Err(err) => return Err(RdbError::from_model_error(err)),
+        };
+        self.schema_epoch
+            .store(cluster.schema_epoch, Ordering::Release);
+        Ok(cluster)
     }
 
     fn load_cluster(&self, table_id: TableId, cid: &str) -> RdbResult<Option<ClusterMeta>> {
@@ -346,136 +330,20 @@ impl RdbCatalog {
             _ => Err(RdbError::internal("corrupt cluster catalog record")),
         }
     }
-
-    pub(super) fn get_raw(
-        &self,
-        table_id: TableId,
-        pk: &str,
-        sk: Option<&str>,
-    ) -> RdbResult<Option<BTreeMap<String, AttributeValue>>> {
-        let resp = self
-            .client
-            .tables()
-            .get_item(&GetItemReq {
-                table_id,
-                key: TableKey {
-                    pk: KeyScalar::String(pk.to_owned()),
-                    sk: sk.map(|v| KeyScalar::String(v.to_owned())),
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })
-            .map_err(RdbError::from_model_error)?;
-        Ok(resp.item)
-    }
-
-    pub(super) fn put_raw(
-        &self,
-        table_id: TableId,
-        item: BTreeMap<String, AttributeValue>,
-    ) -> RdbResult<()> {
-        self.put_raw_conditional(table_id, item, None)
-            .map_err(RdbError::from_model_error)
-    }
-
-    pub(super) fn put_raw_conditional(
-        &self,
-        table_id: TableId,
-        item: BTreeMap<String, AttributeValue>,
-        condition: Option<ConditionExpr>,
-    ) -> model::Result<()> {
-        self.client.tables().put_item(&PutItemReq {
-            table_id,
-            item,
-            condition,
-            return_values: ReturnValues::None,
-        })?;
-        Ok(())
-    }
-
-    pub(super) fn delete_raw(
-        &self,
-        table_id: TableId,
-        pk: &str,
-        sk: Option<&str>,
-    ) -> RdbResult<()> {
-        self.client
-            .tables()
-            .delete_item(&DeleteItemReq {
-                table_id,
-                key: TableKey {
-                    pk: KeyScalar::String(pk.to_owned()),
-                    sk: sk.map(|v| KeyScalar::String(v.to_owned())),
-                },
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .map_err(RdbError::from_model_error)?;
-        Ok(())
-    }
-
-    fn partition(table_id: TableId, pk_attr: &str, pk_val: &str, limit: usize) -> QueryReq {
-        QueryReq {
-            table_id,
-            index_name: None,
-            key_condition: KeyCondition {
-                expression: format!("{pk_attr} = :pk"),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":pk".into(),
-                    AttributeValue::S(pk_val.to_owned()),
-                )]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            scan_index_forward: true,
-            limit,
-            exclusive_start_key: None,
-        }
-    }
-
-    pub(super) fn query_pk(
-        &self,
-        table_id: TableId,
-        pk_attr: &str,
-        pk_val: &str,
-    ) -> RdbResult<Vec<BTreeMap<String, AttributeValue>>> {
-        let mut items = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page = self
-                .client
-                .tables()
-                .query(&QueryReq {
-                    exclusive_start_key: cursor.take(),
-                    ..Self::partition(table_id, pk_attr, pk_val, 512)
-                })
-                .map_err(RdbError::from_model_error)?;
-            items.extend(page.items);
-            match page.last_evaluated_key {
-                Some(k) => cursor = Some(k),
-                None => break,
-            }
-        }
-        Ok(items)
-    }
 }
 
 fn build_cluster_item(c: &ClusterMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
     let payload = encode_catalog_record(&CatalogRecord::Cluster(c.clone()))
         .map_err(RdbError::from_model_error)?;
-    let mut item = BTreeMap::new();
-    item.insert("cluster_id".into(), AttributeValue::S(c.cluster_id.clone()));
-    item.insert(
-        "schema_epoch".into(),
-        AttributeValue::N(c.schema_epoch.to_string()),
-    );
-    item.insert("next_oid".into(), AttributeValue::N(c.next_oid.to_string()));
-    item.insert("payload".into(), AttributeValue::B(payload));
-    Ok(item)
+    Ok(BTreeMap::from([
+        ("cluster_id".into(), AttributeValue::S(c.cluster_id.clone())),
+        (
+            "schema_epoch".into(),
+            AttributeValue::N(c.schema_epoch.to_string()),
+        ),
+        ("next_oid".into(), AttributeValue::N(c.next_oid.to_string())),
+        ("payload".into(), AttributeValue::B(payload)),
+    ]))
 }
 
 pub(super) fn decode_item_record(
