@@ -253,6 +253,64 @@ async fn data_api_tx_ownership_and_denied_rollback_isolation() {
             .contains("is not active")
     );
 
+    // 4. Preserve escape-string, doubled-quote, dollar-quote and UTF-8 literals during param rewriting/Parse (#4144).
+    let param_x = json!({"parameters": [{"name": "x", "value": {"stringValue": "ok"}}]});
+    for (sql, want) in [
+        (r"SELECT E'it\'s :x', :x", "it's :x"),
+        (r"SELECT E'it\'s :x isn\'t', :x", "it's :x isn't"),
+        (r"SELECT e'it\'s :x', :x", "it's :x"),
+        (r"SELECT E'\\', :x", r"\"),
+        (r"SELECT E'\\\' :x', :x", r"\' :x"),
+        (r"SELECT E'it''s :x', :x", "it's :x"),
+        (r"SELECT '한글' || E'이\'것 :x', :x", "한글이'것 :x"),
+        (r"SELECT $$it's :x $9$$, :x", "it's :x $9"),
+        (r"SELECT E'it\'s $9', :x", "it's $9"),
+    ] {
+        let (st, err, res) = alice.execute(sql, param_x.clone()).await;
+        assert_eq!((st, err), (200, None), "{sql}: {res}");
+        let row = &res["records"][0];
+        assert_eq!(
+            (&row[0]["stringValue"], &row[1]["stringValue"]),
+            (&json!(want), &json!("ok")),
+            "{sql}"
+        );
+    }
+    let (st, err, res) = alice.execute(r"SELECT E'it\'s :x', :x, $1", param_x).await;
+    assert_eq!(
+        (st, err.as_deref()),
+        (400, Some("BadRequestException")),
+        "{res}"
+    );
+    assert!(
+        res["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cannot mix"),
+        "{res}"
+    );
+
+    let mut pg = gamja_gateway::rdb::pgwire::extended::ExtendedState::default();
+    for sql in [
+        r"SELECT E'it\'s $9', $1",
+        r"SELECT e'it\'s $9', $1",
+        r"SELECT E'\\', $1",
+        r"SELECT E'\\\' $9', $1",
+        r"SELECT E'it''s $9', $1",
+        r"SELECT '한글', E'이\'것 $9', $1",
+        r"SELECT $$it's $9$$, $1",
+        r"SELECT $t$it's $9$t$, $1",
+    ] {
+        pg.parse("".into(), sql.into(), vec![]).unwrap();
+        assert_eq!(pg.get_stmt("").unwrap().param_oids.len(), 1, "{sql}");
+        pg.bind("".into(), "", &[], &[Some(b"ok".to_vec())], vec![])
+            .unwrap();
+        assert_eq!(
+            pg.get_portal("").unwrap().params,
+            [RdbValue::Text("ok".into())],
+            "{sql}"
+        );
+    }
+
     stack.shutdown().await;
 }
 

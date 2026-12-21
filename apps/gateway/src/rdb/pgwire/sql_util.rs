@@ -61,8 +61,8 @@ pub const MAX_POSITIONAL_PARAMS: usize = i16::MAX as usize;
 /// from triggering large allocations.
 pub fn count_positional_params(sql: &str) -> contracts::rdb::RdbResult<usize> {
     let mut max_idx = 0;
-    for (_, marker) in markers(sql) {
-        if let Marker::Positional(raw) = marker {
+    for item in markers(sql) {
+        if let (_, Marker::Positional(raw)) = item? {
             let n = raw.parse::<usize>().map_err(|_| {
                 contracts::rdb::RdbError::syntax(format!(
                     "positional parameter ${raw} exceeds maximum allowed ordinal ({MAX_POSITIONAL_PARAMS})"

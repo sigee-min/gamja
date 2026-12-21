@@ -19,7 +19,8 @@ pub fn rewrite_named_sql(sql: &str) -> Result<(String, Vec<String>), DataApiErro
     let mut ordered_names = Vec::new();
     let mut has_positional = false;
     let mut copied = 0;
-    for (offset, marker) in markers(sql) {
+    for item in markers(sql) {
+        let (offset, marker) = item.map_err(DataApiError::from_rdb_error)?;
         match marker {
             Marker::Named(name) => {
                 if has_positional {
@@ -44,7 +45,6 @@ pub fn rewrite_named_sql(sql: &str) -> Result<(String, Vec<String>), DataApiErro
                 }
                 has_positional = true;
             }
-            Marker::Semicolon => {}
         }
     }
     out.push_str(&sql[copied..]);
