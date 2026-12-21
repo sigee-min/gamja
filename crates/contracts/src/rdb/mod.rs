@@ -1,6 +1,7 @@
 //! Shared `gamja-rdb` distributed MVCC SQL contracts, SQLSTATE errors, wire DTOs,
 //! `RdbPort` trait, and `GJRDB1` BLAKE3-sealed binary RPC codec.
 
+pub mod bytea_text;
 pub mod codec;
 pub mod copy;
 pub mod data_api;
@@ -15,6 +16,7 @@ pub mod types;
 pub mod vector_text;
 
 pub use crate::sql_value::parse_uuid;
+pub use bytea_text::parse_bytea_text;
 pub use codec::{
     MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, apply_rdb_result_cap, decode_rdb_request,
     decode_rdb_response, encode_rdb_request_ref, encode_rdb_response,

@@ -38,3 +38,33 @@ fn pgwire_uuid_param_matches_sql_grammar() {
     assert_eq!(dec(None, 2950, 0).ok(), Some(Null));
     assert_eq!(dec(None, 2950, 1).ok(), Some(Null));
 }
+
+#[test]
+fn pgwire_bytea_param_matches_sql_grammar() {
+    use contracts::rdb::RdbValue::{Bytea, Null};
+    use gamja_gateway::rdb::pgwire::types::decode_pg_param as dec;
+    let err = Err(("22P02", "invalid hex bytea parameter".to_owned()));
+    for (raw, want) in [
+        ("\\x41", Ok(&b"A"[..])),
+        ("\\X41", Ok(b"A")),
+        ("\\xaB0f", Ok(b"\xab\x0f")),
+        ("\\X00Ff", Ok(b"\x00\xff")),
+        ("\\x", Ok(b"")),
+        ("\\X", Ok(b"")),
+        ("", Ok(b"")),
+        ("abc", Ok(b"abc")),
+        ("\\x0", err.clone()),
+        ("\\X0", err.clone()),
+        ("\\xgg", err.clone()),
+        ("\\Xgg", err),
+    ] {
+        let got = dec(Some(raw.as_bytes()), 17, 0).map_err(|e| (e.sqlstate(), e.message));
+        assert_eq!(got, want.map(|b| Bytea(b.to_vec())), "{raw}");
+    }
+    for b in [&b"\\X41"[..], b"\\Xgg", b"\\X0", b""] {
+        assert_eq!(dec(Some(b), 17, 1).ok(), Some(Bytea(b.to_vec())));
+    }
+    let nulls = (dec(None, 17, 0).ok(), dec(None, 17, 1).ok());
+    let arr = dec(Some(&[]), 1001, 1).err().map(|e| e.sqlstate());
+    assert_eq!((nulls, arr), ((Some(Null), Some(Null)), Some("0A000")));
+}
