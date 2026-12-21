@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
+    AttributeValue, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
 };
 
 use super::schema::{
@@ -13,6 +13,8 @@ use super::schema::{
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
+
+const CORRUPT_LIST_ELEMENT: &str = "ERR corrupt list element";
 
 /// `LPUSH key element [element ...]` / `RPUSH key element [element ...]`
 pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> RespValue {
@@ -202,7 +204,7 @@ pub(super) fn cmd_pop(
             // A concurrent pop may have removed a slot after we read the root.
             match engine.get_live_meta(&pk) {
                 Ok(current) if current.as_ref() != Some(&prev) => continue,
-                Ok(_) => return RespValue::error("ERR corrupt list element"),
+                Ok(_) => return RespValue::error(CORRUPT_LIST_ELEMENT),
                 Err(e) => return e,
             }
         };
@@ -286,6 +288,7 @@ pub(super) fn cmd_lrange(
         return e;
     }
     let mut out = Vec::new();
+    let mut next_seq = Some(lo_seq);
     let mut start_key = None;
     loop {
         let resp = match engine.query_pk(
@@ -297,8 +300,33 @@ pub(super) fn cmd_lrange(
             Ok(r) => r,
             Err(e) => return e,
         };
-        if let Err(e) = append_list_page(&mut out, resp.items, &mut budget) {
-            return e;
+        for mut item in resp.items {
+            let Some(seq) = next_seq.and_then(|expected_seq| {
+                let expected_sk = schema::list_sk(meta.version, expected_seq);
+                let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) else {
+                    return None;
+                };
+                if sk == &expected_sk {
+                    Some(expected_seq)
+                } else {
+                    // Preserve ERR corrupt list count for deleted slots whose remaining
+                    // rows are still canonical list keys in strictly increasing order.
+                    canonical_list_seq(sk, &expected_sk, expected_seq, hi_seq)
+                }
+            }) else {
+                return match engine.finish_collection(&pk, &meta, RespValue::Null) {
+                    RespValue::Null => RespValue::error(CORRUPT_LIST_ELEMENT),
+                    err => err,
+                };
+            };
+            let val = match schema::take_bytes(&mut item, ATTR_VAL, CORRUPT_LIST_ELEMENT) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if let Err(e) = budget.push(&mut out, RespValue::BulkString(Bytes::from(val))) {
+                return e;
+            }
+            next_seq = (seq < hi_seq).then(|| seq.checked_add(1)).flatten();
         }
         match resp.last_evaluated_key {
             Some(lk) => start_key = Some(lk),
@@ -310,14 +338,19 @@ pub(super) fn cmd_lrange(
     engine.finish_collection_count(&pk, &meta, RespValue::Array(out), count, expected)
 }
 
-pub(super) fn append_list_page(
-    out: &mut Vec<RespValue>,
-    items: Vec<Item>,
-    budget: &mut super::ReplyBudget,
-) -> Result<(), RespValue> {
-    for mut item in items {
-        let val = schema::take_bytes(&mut item, ATTR_VAL, "ERR corrupt list element")?;
-        budget.push(out, RespValue::BulkString(Bytes::from(val)))?;
+fn canonical_list_seq(sk: &str, expected_sk: &str, expected_seq: i64, hi_seq: i64) -> Option<i64> {
+    let (prefix, expected_hex) = expected_sk.rsplit_once(':')?;
+    let hex = sk.strip_prefix(prefix)?.strip_prefix(':')?;
+    if hex.len() != 16
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
     }
-    Ok(())
+    let delta = u64::from_str_radix(hex, 16)
+        .ok()?
+        .checked_sub(u64::from_str_radix(expected_hex, 16).ok()?)?;
+    let seq = expected_seq.checked_add_unsigned(delta)?;
+    (seq > expected_seq && seq <= hi_seq).then_some(seq)
 }

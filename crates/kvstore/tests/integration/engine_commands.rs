@@ -902,6 +902,38 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
         );
         put(lrows[2].1.clone());
     }
+    let (mut bad_lrow, bad_lsk) = (lrows[1].1.clone(), format!("{}0", lrows[1].0));
+    bad_lrow.insert(ATTR_SK.into(), AttributeValue::S(bad_lsk.clone()));
+    put(bad_lrow);
+    assert!(table.delete_raw_row(&lpk, &lrows[1].0));
+    let (lsnap, lr) = (table.rows_for_pk(&lpk), &["LRANGE", "ml", "0", "-1"][..]);
+    assert_eq!(table.get_raw_row(&lpk, META_SK).as_ref(), Some(&lmeta));
+    check_err(&mut sess, lr, "ERR corrupt list element", true);
+    assert_eq!(table.rows_for_pk(&lpk), lsnap);
+    assert!(table.delete_raw_row(&lpk, &bad_lsk));
+    put(lrows[1].1.clone());
+    let (lsnap, mid) = (table.rows_for_pk(&lpk), lrows[1].0.clone());
+    for sk in [
+        None,
+        Some(AttributeValue::N("1".into())),
+        Some(AttributeValue::S(lrows[0].0.clone())),
+        Some(AttributeValue::S(lrows[2].0.clone())),
+    ] {
+        let mid = mid.clone();
+        *table.query_page.lock() = Some(Box::new(move |_, p| {
+            let hit = p.items.first().and_then(|r| r.get(ATTR_SK));
+            if matches!(hit, Some(AttributeValue::S(k)) if *k == mid) {
+                let _ = match &sk {
+                    Some(v) => p.items[0].insert(ATTR_SK.into(), v.clone()),
+                    None => p.items[0].remove(ATTR_SK),
+                };
+            }
+            Ok(())
+        }));
+        check_err(&mut sess, lr, "ERR corrupt list element", true);
+        assert_eq!(table.rows_for_pk(&lpk), lsnap);
+    }
+    *table.query_page.lock() = None;
     check_ok(&mut sess);
     use kvstore::engine::schema::{ATTR_HEAD, ATTR_TAIL};
     let bounds_err = "ERR corrupt key metadata: invalid list bounds";
