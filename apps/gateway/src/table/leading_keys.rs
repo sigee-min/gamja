@@ -3,7 +3,7 @@
 use crate::table::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
-    mapper::{TableOpSpec, TargetOp},
+    mapper::{KeyPolicy, TableOpSpec},
 };
 use contracts::table::{
     AttributeType, KeyAttribute, KeyScalar, TableSchema, extract_key_condition_pk_value_token,
@@ -65,42 +65,19 @@ impl fmt::Display for LeadingKeysError {
 
 impl std::error::Error for LeadingKeysError {}
 
-/// Returns `true` when `op` operates on item partition keys and therefore requires
-/// `dynamodb:LeadingKeys` extraction whenever an authorization policy references it.
-pub(crate) const fn requires_leading_keys(op: TargetOp) -> bool {
-    matches!(
-        op,
-        TargetOp::PutItem
-            | TargetOp::GetItem
-            | TargetOp::UpdateItem
-            | TargetOp::DeleteItem
-            | TargetOp::Query
-            | TargetOp::BatchGetItem
-            | TargetOp::BatchWriteItem
-            | TargetOp::TransactGetItems
-            | TargetOp::TransactWriteItems
-    )
-}
-
-/// Extract deduplicated partition key string values for `table_name` under `op` using the
+/// Extract deduplicated partition key string values for `table_name` under `spec` using the
 /// request's single pre-parsed [`contracts::table::TableBranchContext`].
 pub(crate) fn extract_for_table_with_branch(
-    op: TargetOp,
+    spec: &'static TableOpSpec,
     table_name: &str,
     body: &Value,
     branch_ctx: Option<&contracts::table::TableBranchContext>,
     executor: &dyn PartitionExecutor,
 ) -> Result<Vec<String>, LeadingKeysError> {
-    if !requires_leading_keys(op) {
-        return Ok(Vec::new());
-    }
-    let branch_ctx = match op {
-        TargetOp::PutItem
-        | TargetOp::UpdateItem
-        | TargetOp::DeleteItem
-        | TargetOp::GetItem
-        | TargetOp::Query => branch_ctx,
-        _ => None,
+    let (extract, branch_ctx) = match spec.key_policy {
+        KeyPolicy::None => return Ok(Vec::new()),
+        KeyPolicy::Base(extract) => (extract, None),
+        KeyPolicy::Branch(extract) => (extract, branch_ctx),
     };
     let resolved = match branch_ctx {
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx),
@@ -116,11 +93,9 @@ pub(crate) fn extract_for_table_with_branch(
             "request body must be a JSON object",
         ));
     };
-    let spec = TableOpSpec::for_op(op);
     let mut keys = BTreeSet::new();
     if branch_ctx.is_some() {
-        let mismatch = spec
-            .extract_leading_keys(obj, table_name, &schema, &mut keys)
+        let mismatch = extract(obj, table_name, &schema, &mut keys)
             .map_err(LeadingKeysError::request_model)?;
         if mismatch {
             return Err(LeadingKeysError::request(
@@ -132,7 +107,7 @@ pub(crate) fn extract_for_table_with_branch(
         }
         return Ok(keys.into_iter().collect());
     }
-    let initial_request_err = match spec.extract_leading_keys(obj, table_name, &schema, &mut keys) {
+    let initial_request_err = match extract(obj, table_name, &schema, &mut keys) {
         Ok(false) => {
             executor.lock_authz_schema(table_name, schema);
             return Ok(keys.into_iter().collect());
@@ -148,7 +123,7 @@ pub(crate) fn extract_for_table_with_branch(
     match executor.try_refresh_schema_on_mismatch(table_name) {
         Ok(Some(fresh)) if fresh.as_ref() != schema.as_ref() => {
             keys.clear();
-            let retry = spec.extract_leading_keys(obj, table_name, &fresh, &mut keys);
+            let retry = extract(obj, table_name, &fresh, &mut keys);
             executor.lock_authz_schema(table_name, fresh);
             match retry {
                 Ok(false) => Ok(keys.into_iter().collect()),
@@ -174,15 +149,6 @@ pub(crate) fn extract_for_table_with_branch(
             ))
         }
     }
-}
-
-pub(crate) fn no_leading_keys(
-    _: &Map<String, Value>,
-    _: &str,
-    _: &TableSchema,
-    _: &mut BTreeSet<String>,
-) -> model::Result<bool> {
-    Ok(false)
 }
 
 pub(crate) fn extract_put_keys(

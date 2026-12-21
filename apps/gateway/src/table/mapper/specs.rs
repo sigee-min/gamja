@@ -1,9 +1,9 @@
 //! Exhaustive [`TABLE_OP_SPECS`] descriptor table and zero-allocation item-size validation.
 
 use super::{
-    AccessMode, TableOpSpec, TableScope, TargetOp, batch, handle_create_table, handle_delete_table,
-    handle_describe_table, handle_list_tables, handle_update_table, item, scan, transact,
-    transact_get,
+    AccessMode, KeyPolicy, TableOpSpec, TableScope, batch, handle_create_table,
+    handle_delete_table, handle_describe_table, handle_list_tables, handle_update_table, item,
+    scan, transact, transact_get,
 };
 use crate::table::{
     error::{DynamoError, DynamoErrorCode},
@@ -17,201 +17,131 @@ use contracts::{
     iam_actions::{dynamodb as ddb_act, gamjavector as vec_act},
     table::{MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN, MAX_ITEM_ATTR_NAME_BYTES, MAX_ITEM_BYTES},
 };
+use gateway_kit::{plane::PlaneClass, sigv4::VerificationFreshness};
 use serde_json::Value;
 
-macro_rules! op_spec {
-    ($op:ident, $targets:expr, $iam:expr, $mode:ident, $scope:ident, $dispatch:expr $(, max: $max:expr, val: $val:expr)? $(, keys: $keys:path)?) => {
-        TableOpSpec {
-            op: TargetOp::$op,
-            targets: $targets,
-            iam_action: $iam,
-            access_mode: AccessMode::$mode,
-            table_scope: TableScope::$scope,
-            max_item_bytes: op_spec!(@opt $($max)?),
-            validate_items: op_spec!(@val $($val)?),
-            leading_keys: op_spec!(@keys $($keys)?),
-            dispatch: $dispatch,
+macro_rules! define_table_ops {
+    (
+        $(
+            $op:ident = $disc:literal, $targets:expr, $iam:expr,
+            $mode:ident, $plane:ident, $freshness:ident, $scope:ident
+            $(, keys: $key_kind:ident($keys:path))?
+            $(, val: $val:expr)?
+            , dispatch: $dispatch:expr
+        );+ $(;)?
+    ) => {
+        /// Canonical operation identifier for DynamoDB JSON 1.0 and GamjaVector targets.
+        #[repr(usize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum TargetOp {
+            $($op = $disc,)+
         }
+
+        /// Single exhaustive registry of every DynamoDB JSON 1.0 and GamjaVector operation.
+        pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
+            $(
+                TableOpSpec {
+                    op: TargetOp::$op,
+                    targets: $targets,
+                    iam_action: $iam,
+                    access_mode: AccessMode::$mode,
+                    plane_class: PlaneClass::$plane,
+                    freshness: VerificationFreshness::$freshness,
+                    table_scope: TableScope::$scope,
+                    item_size: define_table_ops!(@val $($val)?),
+                    key_policy: define_table_ops!(@keys $($key_kind($keys))?),
+                    dispatch: $dispatch,
+                },
+            )+
+        ];
     };
-    (@opt) => { None };
-    (@opt $max:expr) => { Some($max) };
-    (@val) => { no_item_size_check };
-    (@val $val:expr) => { $val };
-    (@keys) => { leading_keys::no_leading_keys };
-    (@keys $keys:path) => { $keys };
+    (@val) => { None };
+    (@val $val:expr) => { Some((MAX_ITEM_BYTES, $val)) };
+    (@keys) => { KeyPolicy::None };
+    (@keys Base($keys:path)) => { KeyPolicy::Base($keys) };
+    (@keys Branch($keys:path)) => { KeyPolicy::Branch($keys) };
 }
 
-/// Single exhaustive registry of every DynamoDB JSON 1.0 and GamjaVector operation.
-///
-/// Order MUST match `TargetOp as usize` (enforced at compile time below).
-pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
-    op_spec!(
-        CreateTable,
-        &["DynamoDB_20120810.CreateTable"],
-        ddb_act::CREATE_TABLE,
-        Write,
-        SingleTableName,
-        |ctx, body| handle_create_table(body, ctx.control, ctx.caller_namespace)
-    ),
-    op_spec!(
-        DescribeTable,
-        &["DynamoDB_20120810.DescribeTable"],
-        ddb_act::DESCRIBE_TABLE,
-        Read,
-        SingleTableName,
-        |ctx, body| handle_describe_table(body, ctx.control, ctx.executor)
-    ),
-    op_spec!(
-        ListTables,
-        &["DynamoDB_20120810.ListTables"],
-        ddb_act::LIST_TABLES,
-        Read,
-        None,
-        |ctx, body| handle_list_tables(body, ctx.control)
-    ),
-    op_spec!(
-        DeleteTable,
-        &["DynamoDB_20120810.DeleteTable"],
-        ddb_act::DELETE_TABLE,
-        Write,
-        SingleTableName,
-        |ctx, body| handle_delete_table(body, ctx.control, ctx.executor, ctx.admission)
-    ),
-    op_spec!(PutItem, &["DynamoDB_20120810.PutItem"], ddb_act::PUT_ITEM, Write, SingleTableName,
-        |ctx, body| item::handle_put_item(body, ctx.branch_ctx, ctx.executor, ctx.admission),
-        max: MAX_ITEM_BYTES, val: validate_put_item_size, keys: leading_keys::extract_put_keys),
-    op_spec!(GetItem, &["DynamoDB_20120810.GetItem"], ddb_act::GET_ITEM, Read, SingleTableName,
-        |ctx, body| item::handle_get_item(body, ctx.branch_ctx, ctx.executor, ctx.admission),
-        keys: leading_keys::extract_key_attr_pk),
-    op_spec!(UpdateItem, &["DynamoDB_20120810.UpdateItem"], ddb_act::UPDATE_ITEM, Write, SingleTableName,
-        |ctx, body| item::handle_update_item(body, ctx.branch_ctx, ctx.executor, ctx.admission),
-        max: MAX_ITEM_BYTES, val: validate_expr_values_size, keys: leading_keys::extract_key_attr_pk),
-    op_spec!(DeleteItem, &["DynamoDB_20120810.DeleteItem"], ddb_act::DELETE_ITEM, Write, SingleTableName,
-        |ctx, body| item::handle_delete_item(body, ctx.branch_ctx, ctx.executor, ctx.admission),
-        keys: leading_keys::extract_key_attr_pk),
-    op_spec!(Query, &["DynamoDB_20120810.Query"], ddb_act::QUERY, Read, SingleTableName,
-        |ctx, body| item::handle_query(body, ctx.branch_ctx, ctx.executor, ctx.admission),
-        keys: leading_keys::extract_query_op_keys),
-    op_spec!(
-        Scan,
-        &["DynamoDB_20120810.Scan"],
-        ddb_act::SCAN,
-        Read,
-        SingleTableName,
-        |ctx, body| scan::handle_scan(body, ctx.branch_ctx, ctx.executor, ctx.admission)
-    ),
-    op_spec!(BatchGetItem, &["DynamoDB_20120810.BatchGetItem"], ddb_act::BATCH_GET_ITEM, Read, RequestItems,
-        |ctx, body| batch::handle_batch_get(body, ctx.executor, ctx.admission),
-        keys: leading_keys::extract_batch_get_keys),
-    op_spec!(BatchWriteItem, &["DynamoDB_20120810.BatchWriteItem"], ddb_act::BATCH_WRITE_ITEM, Write, RequestItems,
-        |ctx, body| batch::handle_batch_write(body, ctx.executor, ctx.admission),
-        max: MAX_ITEM_BYTES, val: validate_batch_write_item_sizes, keys: leading_keys::extract_batch_write_keys),
-    op_spec!(TransactGetItems, &["DynamoDB_20120810.TransactGetItems"], ddb_act::TRANSACT_GET_ITEMS, Read, TransactGetItems,
-        |ctx, body| transact_get::handle_transact_get(body, ctx.executor, ctx.admission),
-        keys: leading_keys::extract_transact_get_keys),
-    op_spec!(TransactWriteItems, &["DynamoDB_20120810.TransactWriteItems"], ddb_act::TRANSACT_WRITE_ITEMS, Write, TransactWriteItems,
-        |ctx, body| transact::handle_transact_write(body, ctx.executor, ctx.coordinator, ctx.admission),
-        max: MAX_ITEM_BYTES, val: validate_transact_write_item_sizes, keys: leading_keys::extract_transact_write_keys),
-    op_spec!(
-        QueryVectors,
-        &["GamjaVector_20260101.QueryVectors"],
-        vec_act::QUERY_VECTORS,
-        Read,
-        SingleTableName,
-        |ctx, body| dispatch_search(
-            SearchMode::Dense,
-            body,
-            ctx.branch_ctx,
-            ctx.executor,
-            ctx.vector_backend,
-            ctx.admission
-        )
-    ),
-    op_spec!(
-        CompactVectors,
-        &["GamjaVector_20260101.CompactVectors"],
-        vec_act::COMPACT_VECTORS,
-        Write,
-        SingleTableName,
-        |ctx, body| handle_target_compact_vectors(body, ctx.executor, ctx.vector_backend)
-    ),
-    op_spec!(
-        HybridSearch,
-        &[
-            "GamjaVector_20260101.HybridSearch",
-            "GamjaVector_20250101.HybridSearch"
-        ],
-        vec_act::HYBRID_SEARCH,
-        Read,
-        SingleTableName,
-        |ctx, body| dispatch_search(
-            SearchMode::Hybrid,
-            body,
-            ctx.branch_ctx,
-            ctx.executor,
-            ctx.vector_backend,
-            ctx.admission
-        )
-    ),
-    op_spec!(
-        MultiVectorSearch,
-        &[
-            "GamjaVector_20260101.MultiVectorSearch",
-            "GamjaVector_20250101.MultiVectorSearch"
-        ],
-        vec_act::MULTI_VECTOR_SEARCH,
-        Read,
-        SingleTableName,
-        |ctx, body| dispatch_search(
-            SearchMode::MultiVec,
-            body,
-            ctx.branch_ctx,
-            ctx.executor,
-            ctx.vector_backend,
-            ctx.admission
-        )
-    ),
-    op_spec!(
-        UpdateTable,
-        &["DynamoDB_20120810.UpdateTable"],
-        ddb_act::UPDATE_TABLE,
-        Write,
-        SingleTableName,
-        |ctx, body| handle_update_table(body, ctx.control, ctx.executor)
-    ),
-    op_spec!(
-        ListStreams,
-        &["DynamoDBStreams_20120810.ListStreams"],
-        ddb_act::LIST_STREAMS,
-        Read,
-        None,
-        |ctx, body| dispatch_stream(ctx, body, handle_list_streams)
-    ),
-    op_spec!(
-        DescribeStream,
-        &["DynamoDBStreams_20120810.DescribeStream"],
-        ddb_act::DESCRIBE_STREAM,
-        Read,
-        None,
-        |ctx, body| dispatch_stream(ctx, body, handle_describe_stream)
-    ),
-    op_spec!(
-        GetShardIterator,
-        &["DynamoDBStreams_20120810.GetShardIterator"],
-        ddb_act::GET_SHARD_ITERATOR,
-        Read,
-        None,
-        |ctx, body| dispatch_stream(ctx, body, handle_get_shard_iterator)
-    ),
-    op_spec!(
-        GetRecords,
-        &["DynamoDBStreams_20120810.GetRecords"],
-        ddb_act::GET_RECORDS,
-        Read,
-        None,
-        |ctx, body| dispatch_stream(ctx, body, handle_get_records)
-    ),
-];
+define_table_ops! {
+    CreateTable = 0, &["DynamoDB_20120810.CreateTable"], ddb_act::CREATE_TABLE,
+        Write, Control, LiveControlPlane, SingleTableName,
+        dispatch: |c, b| handle_create_table(b, c.control, c.caller_namespace);
+    DescribeTable = 1, &["DynamoDB_20120810.DescribeTable"], ddb_act::DESCRIBE_TABLE,
+        Read, Control, CachedDataPlane, SingleTableName,
+        dispatch: |c, b| handle_describe_table(b, c.control, c.executor);
+    ListTables = 2, &["DynamoDB_20120810.ListTables"], ddb_act::LIST_TABLES,
+        Read, Control, CachedDataPlane, None,
+        dispatch: |c, b| handle_list_tables(b, c.control);
+    DeleteTable = 3, &["DynamoDB_20120810.DeleteTable"], ddb_act::DELETE_TABLE,
+        Write, Control, LiveControlPlane, SingleTableName,
+        dispatch: |c, b| handle_delete_table(b, c.control, c.executor, c.admission);
+    PutItem = 4, &["DynamoDB_20120810.PutItem"], ddb_act::PUT_ITEM,
+        Write, Data, CachedDataPlane, SingleTableName,
+        keys: Branch(leading_keys::extract_put_keys), val: validate_put_item_size,
+        dispatch: |c, b| item::handle_put_item(b, c.branch_ctx, c.executor, c.admission);
+    GetItem = 5, &["DynamoDB_20120810.GetItem"], ddb_act::GET_ITEM,
+        Read, Data, CachedDataPlane, SingleTableName,
+        keys: Branch(leading_keys::extract_key_attr_pk),
+        dispatch: |c, b| item::handle_get_item(b, c.branch_ctx, c.executor, c.admission);
+    UpdateItem = 6, &["DynamoDB_20120810.UpdateItem"], ddb_act::UPDATE_ITEM,
+        Write, Data, CachedDataPlane, SingleTableName,
+        keys: Branch(leading_keys::extract_key_attr_pk), val: validate_expr_values_size,
+        dispatch: |c, b| item::handle_update_item(b, c.branch_ctx, c.executor, c.admission);
+    DeleteItem = 7, &["DynamoDB_20120810.DeleteItem"], ddb_act::DELETE_ITEM,
+        Write, Data, CachedDataPlane, SingleTableName,
+        keys: Branch(leading_keys::extract_key_attr_pk),
+        dispatch: |c, b| item::handle_delete_item(b, c.branch_ctx, c.executor, c.admission);
+    Query = 8, &["DynamoDB_20120810.Query"], ddb_act::QUERY,
+        Read, Data, CachedDataPlane, SingleTableName,
+        keys: Branch(leading_keys::extract_query_op_keys),
+        dispatch: |c, b| item::handle_query(b, c.branch_ctx, c.executor, c.admission);
+    Scan = 9, &["DynamoDB_20120810.Scan"], ddb_act::SCAN,
+        Read, Data, CachedDataPlane, SingleTableName,
+        dispatch: |c, b| scan::handle_scan(b, c.branch_ctx, c.executor, c.admission);
+    BatchGetItem = 10, &["DynamoDB_20120810.BatchGetItem"], ddb_act::BATCH_GET_ITEM,
+        Read, Data, CachedDataPlane, RequestItems,
+        keys: Base(leading_keys::extract_batch_get_keys),
+        dispatch: |c, b| batch::handle_batch_get(b, c.executor, c.admission);
+    BatchWriteItem = 11, &["DynamoDB_20120810.BatchWriteItem"], ddb_act::BATCH_WRITE_ITEM,
+        Write, Data, CachedDataPlane, RequestItems,
+        keys: Base(leading_keys::extract_batch_write_keys), val: validate_batch_write_item_sizes,
+        dispatch: |c, b| batch::handle_batch_write(b, c.executor, c.admission);
+    TransactGetItems = 12, &["DynamoDB_20120810.TransactGetItems"], ddb_act::TRANSACT_GET_ITEMS,
+        Read, Data, CachedDataPlane, TransactGetItems,
+        keys: Base(leading_keys::extract_transact_get_keys),
+        dispatch: |c, b| transact_get::handle_transact_get(b, c.executor, c.admission);
+    TransactWriteItems = 13, &["DynamoDB_20120810.TransactWriteItems"], ddb_act::TRANSACT_WRITE_ITEMS,
+        Write, Data, CachedDataPlane, TransactWriteItems,
+        keys: Base(leading_keys::extract_transact_write_keys), val: validate_transact_write_item_sizes,
+        dispatch: |c, b| transact::handle_transact_write(b, c.executor, c.coordinator, c.admission);
+    QueryVectors = 14, &["GamjaVector_20260101.QueryVectors"], vec_act::QUERY_VECTORS,
+        Read, Data, CachedDataPlane, SingleTableName,
+        dispatch: |c, b| dispatch_search(SearchMode::Dense, b, c.branch_ctx, c.executor, c.vector_backend, c.admission);
+    CompactVectors = 15, &["GamjaVector_20260101.CompactVectors"], vec_act::COMPACT_VECTORS,
+        Write, Control, LiveControlPlane, SingleTableName,
+        dispatch: |c, b| handle_target_compact_vectors(b, c.executor, c.vector_backend);
+    HybridSearch = 16, &["GamjaVector_20260101.HybridSearch", "GamjaVector_20250101.HybridSearch"], vec_act::HYBRID_SEARCH,
+        Read, Data, CachedDataPlane, SingleTableName,
+        dispatch: |c, b| dispatch_search(SearchMode::Hybrid, b, c.branch_ctx, c.executor, c.vector_backend, c.admission);
+    MultiVectorSearch = 17, &["GamjaVector_20260101.MultiVectorSearch", "GamjaVector_20250101.MultiVectorSearch"], vec_act::MULTI_VECTOR_SEARCH,
+        Read, Data, CachedDataPlane, SingleTableName,
+        dispatch: |c, b| dispatch_search(SearchMode::MultiVec, b, c.branch_ctx, c.executor, c.vector_backend, c.admission);
+    UpdateTable = 18, &["DynamoDB_20120810.UpdateTable"], ddb_act::UPDATE_TABLE,
+        Write, Control, LiveControlPlane, SingleTableName,
+        dispatch: |c, b| handle_update_table(b, c.control, c.executor);
+    ListStreams = 19, &["DynamoDBStreams_20120810.ListStreams"], ddb_act::LIST_STREAMS,
+        Read, Data, CachedDataPlane, StreamList,
+        dispatch: |c, b| dispatch_stream(c, b, handle_list_streams);
+    DescribeStream = 20, &["DynamoDBStreams_20120810.DescribeStream"], ddb_act::DESCRIBE_STREAM,
+        Read, Data, CachedDataPlane, StreamArn,
+        dispatch: |c, b| dispatch_stream(c, b, handle_describe_stream);
+    GetShardIterator = 21, &["DynamoDBStreams_20120810.GetShardIterator"], ddb_act::GET_SHARD_ITERATOR,
+        Read, Data, CachedDataPlane, StreamArn,
+        dispatch: |c, b| dispatch_stream(c, b, handle_get_shard_iterator);
+    GetRecords = 22, &["DynamoDBStreams_20120810.GetRecords"], ddb_act::GET_RECORDS,
+        Read, Data, CachedDataPlane, StreamIterator,
+        dispatch: |c, b| dispatch_stream(c, b, handle_get_records);
+}
 
 type StreamHandler = fn(
     &Value,
@@ -235,7 +165,6 @@ fn dispatch_stream(
 }
 
 const _: () = {
-    assert!(TABLE_OP_SPECS.len() == TargetOp::COUNT);
     let mut i = 0;
     while i < TABLE_OP_SPECS.len() {
         assert!(TABLE_OP_SPECS[i].op as usize == i);
@@ -244,10 +173,6 @@ const _: () = {
         i += 1;
     }
 };
-
-fn no_item_size_check(_: &Value, _: usize) -> Result<(), DynamoError> {
-    Ok(())
-}
 
 fn validate_put_item_size(body: &Value, max_bytes: usize) -> Result<(), DynamoError> {
     if let Some(item) = body.get("Item") {
