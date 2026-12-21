@@ -242,27 +242,19 @@ fn encode_array_binary(elems: &[RdbValue], elem_ty: &RdbColumnType) -> RdbResult
         out.extend_from_slice(&word.to_be_bytes());
     }
     for elem in elems {
-        if matches!(elem, RdbValue::Null) {
-            if !exact {
-                check_next_len(out.len(), 4)?;
-            }
+        let len_pos = out.len();
+        if !exact {
+            checked_binary_elem_end(len_pos, elem)?;
+        }
+        if elem.is_null() {
             out.extend_from_slice(&(-1i32).to_be_bytes());
             continue;
         }
-        if !exact {
-            let extra = scalar_binary_len(elem)
-                .map_or(Some(4), |n| n.checked_add(4))
-                .ok_or_else(array_size_overflow)?;
-            check_next_len(out.len(), extra)?;
-        }
-        let len_pos = out.len();
         out.extend_from_slice(&0i32.to_be_bytes());
         let payload_start = out.len();
         encode_scalar_binary_into(elem, &mut out)?;
-        let len = i32::try_from(out.len() - payload_start).map_err(|_| array_size_overflow())?;
-        if i32::try_from(out.len()).is_err() {
-            return Err(array_size_overflow());
-        }
+        let len = i32::try_from(check_next_len(out.len(), 0)? - payload_start)
+            .map_err(|_| array_size_overflow())?;
         out[len_pos..payload_start].copy_from_slice(&len.to_be_bytes());
     }
     Ok(out)
@@ -271,21 +263,11 @@ fn encode_array_binary(elems: &[RdbValue], elem_ty: &RdbColumnType) -> RdbResult
 fn binary_array_capacity(elems: &[RdbValue]) -> (i32, usize, bool) {
     let (mut has_null, mut cap, mut exact) = (0i32, ARRAY_HEADER_BYTES + ARRAY_DIM_BYTES, true);
     for elem in elems {
-        let is_null = matches!(elem, RdbValue::Null);
-        has_null |= i32::from(is_null);
+        has_null |= i32::from(elem.is_null());
         if exact {
-            let elem_len = if is_null {
-                Some(0)
-            } else {
-                scalar_binary_len(elem)
-            };
-            match elem_len
-                .and_then(|n| n.checked_add(4))
-                .and_then(|n| cap.checked_add(n))
-                .filter(|&n| i32::try_from(n).is_ok())
-            {
-                Some(next) => cap = next,
-                None => exact = false,
+            match checked_binary_elem_end(cap, elem) {
+                Ok(Some(next)) => cap = next,
+                Ok(None) | Err(_) => exact = false,
             }
         }
         if !exact && has_null == 1 {
@@ -295,6 +277,20 @@ fn binary_array_capacity(elems: &[RdbValue]) -> (i32, usize, bool) {
     (has_null, cap, exact)
 }
 
+/// Accounts for one binary array element's 4-byte prefix and optional known payload size.
+/// Returns `Ok(None)` for unknown payloads (e.g. `NUMERIC`) after checking the prefix fits.
+fn checked_binary_elem_end(cur: usize, elem: &RdbValue) -> RdbResult<Option<usize>> {
+    let payload = elem
+        .is_null()
+        .then_some(0)
+        .or_else(|| scalar_binary_len(elem));
+    let add = payload
+        .unwrap_or(0)
+        .checked_add(4)
+        .ok_or_else(array_size_overflow)?;
+    check_next_len(cur, add).map(|next| payload.map(|_| next))
+}
+
 fn needs_array_quotes(s: &str) -> bool {
     s.is_empty()
         || s.eq_ignore_ascii_case("NULL")
@@ -302,10 +298,9 @@ fn needs_array_quotes(s: &str) -> bool {
             .any(|c| matches!(c, ',' | '{' | '}' | '"' | '\\') || c.is_whitespace())
 }
 
-fn check_next_len(cur: usize, add: usize) -> RdbResult<()> {
+fn check_next_len(cur: usize, add: usize) -> RdbResult<usize> {
     cur.checked_add(add)
-        .and_then(|n| i32::try_from(n).ok())
-        .map(|_| ())
+        .filter(|&n| i32::try_from(n).is_ok())
         .ok_or_else(array_size_overflow)
 }
 
