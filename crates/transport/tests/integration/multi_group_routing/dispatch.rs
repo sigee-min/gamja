@@ -211,27 +211,23 @@ fn register_projection(
             let req = decode_projection_rpc_req(body)?;
             let mut projections = state.projections.lock();
             let resp = match req {
-                ProjectionRpcReq::Origin(id) => {
-                    let g = ReplicaGroupId([1; 16]);
-                    let participant = DecisionAuthority {
-                        group: g,
-                        term: AuthorityTerm(1),
-                    };
-                    let placement = BranchPlacement {
-                        participant,
-                        shard: 0,
-                        epoch: 1,
-                        revision: 1,
-                    };
-                    let o = state.branches.lock().get(&id).cloned().map(|branch| {
+                ProjectionRpcReq::Origin(id) => ProjectionRpcResp::Origin(
+                    state.branches.lock().get(&id).cloned().map(|branch| {
                         Box::new(ProjectionOrigin {
                             branch,
                             incarnation: 1,
-                            placement,
+                            placement: BranchPlacement {
+                                participant: DecisionAuthority {
+                                    group: ReplicaGroupId([1; 16]),
+                                    term: AuthorityTerm(1),
+                                },
+                                shard: 0,
+                                epoch: 1,
+                                revision: 1,
+                            },
                         })
-                    });
-                    ProjectionRpcResp::Origin(o)
-                }
+                    }),
+                ),
                 ProjectionRpcReq::Inspect(id) => {
                     ProjectionRpcResp::Inspect(projections.get(&id).cloned().map(|projection| {
                         Box::new(MountedProjection {
@@ -265,9 +261,7 @@ fn register_projection(
                     projections.insert(r.spec.projection_id, pref.clone());
                     ProjectionRpcResp::Create(pref)
                 }
-                ProjectionRpcReq::Get(id) if id.as_str() == "err-not-found" => {
-                    return Err(Error::NotFound);
-                }
+                ProjectionRpcReq::Get(id) if id.as_str() == "err" => return Err(Error::NotFound),
                 ProjectionRpcReq::Get(id) => ProjectionRpcResp::Get(projections.get(&id).cloned()),
                 ProjectionRpcReq::List => {
                     ProjectionRpcResp::List(projections.values().cloned().collect())
