@@ -5,8 +5,8 @@
 mod sweep;
 
 pub use sweep::{
-    DEFAULT_ORPHAN_GRACE_PERIOD, DEFAULT_ORPHAN_SWEEP_INTERVAL, OrphanCandidate, SweepScope,
-    orphan_candidate,
+    DEFAULT_ORPHAN_GRACE_PERIOD, DEFAULT_ORPHAN_SWEEP_INTERVAL, OrphanCandidate, SweepLimits,
+    SweepScope, orphan_candidate,
 };
 
 use crate::{
@@ -29,7 +29,7 @@ use stack::{
     target::{BranchName, ResolverOptions},
 };
 use stack_client::{StackDeployClient, StackRegistryClient};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 pub const KIND: &str = "GamjaPreview";
 
@@ -39,8 +39,8 @@ pub struct PreviewController {
     pub clock: Arc<dyn Clock>,
     pub sweep_interval: Duration,
     pub orphan_grace: Duration,
-    known_scopes: Arc<Mutex<BTreeMap<String, SweepScope>>>,
-    first_missing: Arc<Mutex<BTreeMap<StackTarget, u64>>>,
+    sweep_limits: SweepLimits,
+    sweep: Arc<Mutex<sweep::SweepState>>,
 }
 
 impl PreviewController {
@@ -50,8 +50,8 @@ impl PreviewController {
             clock: Arc::new(SystemClock),
             sweep_interval: DEFAULT_ORPHAN_SWEEP_INTERVAL,
             orphan_grace: DEFAULT_ORPHAN_GRACE_PERIOD,
-            known_scopes: Arc::default(),
-            first_missing: Arc::default(),
+            sweep_limits: SweepLimits::default(),
+            sweep: Arc::default(),
         }
     }
 
@@ -63,6 +63,11 @@ impl PreviewController {
     pub fn with_sweep_config(mut self, interval: Duration, grace: Duration) -> Self {
         self.sweep_interval = interval;
         self.orphan_grace = grace;
+        self
+    }
+
+    pub fn with_sweep_limits(mut self, limits: SweepLimits) -> Self {
+        self.sweep_limits = limits;
         self
     }
 }
@@ -95,6 +100,10 @@ impl WatchedController for PreviewController {
 
     async fn sweep_tick(&self, ctx: &ControllerContext) {
         let _ = self.sweep_once(ctx).await;
+    }
+
+    fn reset_sweep(&self) {
+        self.reset_sweep_state();
     }
 }
 
@@ -225,7 +234,7 @@ impl PreviewController {
         }
 
         let manager = manager_id(cr.cluster, &cr.ns, &cr.name);
-        self.known_scopes.lock().insert(
+        self.register_sweep_scope(
             manager.clone(),
             SweepScope {
                 account: account.clone(),
