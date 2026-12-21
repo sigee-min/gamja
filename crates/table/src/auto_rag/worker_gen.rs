@@ -2,16 +2,12 @@
 //! Generation-aware Auto-RAG indexing, bounded manifest cleanup, key-ordered document
 //! ETag scanning for reconciliation, and durable bucket auto-index job state persistence.
 
+mod cleanup;
+
 use super::{
-    catchup::{dirty_generation_prefix, dirty_policy_prefix},
     indexer::{AutoRagIndexer, PolicyRevisionSuperseded},
-    publication::Completion,
-    store::{
-        bucket_creation_key, decode_doc_meta_inline, disabled_reservation_key, dlq_policy_prefix,
-        doc_generation_prefix, doc_key, doc_policy_prefix, encode_job_inline, encode_stats_inline,
-        idx_generation_prefix, idx_policy_prefix, is_idx_key_for_generation, job_key,
-        load_idx_snap_for_generation, load_job_snap, load_stats_snap, policy_key, stats_key,
-    },
+    publication::{self, Completion},
+    store,
     worker::{
         AutoRagProcessOutcome, AutoRagWorker, ExecutedOutcome, NormalErrorAction, WORKER_RMW_LOCKS,
         policy_rmw_shard,
@@ -22,6 +18,7 @@ use contracts::{
     auto_rag::{
         AUTO_RAG_JOB_PREFIX, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
         BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord, DocChunkIndexRecord,
+        bucket_auto_index_policy_id,
         codec::{decode_bucket_creation_intent, decode_bucket_job, encode_bucket_creation_intent},
     },
     table::{TableId, TableName},
@@ -36,9 +33,7 @@ pub struct StagedBackfillChunk {
 impl AutoRagWorker {
     /// Persist a new disabled bucket policy and reserve its unused table name atomically.
     pub fn put_disabled_bucket_reservation(&self, policy: &AutoRagPolicy) -> Result<()> {
-        if policy.enabled
-            || policy.policy_id
-                != contracts::auto_rag::bucket_auto_index_policy_id(&policy.source_bucket)?
+        if policy.enabled || policy.policy_id != bucket_auto_index_policy_id(&policy.source_bucket)?
         {
             return Err(Error::InvalidArgument(
                 "invalid disabled bucket reservation".into(),
@@ -53,7 +48,7 @@ impl AutoRagWorker {
             .engine
             .store()
             .snapshot()?
-            .get_with(&disabled_reservation_key(policy_id), |_| Ok(()))?
+            .get_with(&store::disabled_reservation_key(policy_id), |_| Ok(()))?
             .is_some())
     }
 
@@ -65,9 +60,8 @@ impl AutoRagWorker {
         bucket: &str,
         object_key: &str,
     ) -> Result<Option<DocChunkIndexRecord>> {
-        let snap = self.engine.store().snapshot()?;
-        load_idx_snap_for_generation(
-            &snap,
+        store::load_idx_snap_for_generation(
+            &self.engine.store().snapshot()?,
             self.engine.slab_port().as_ref(),
             policy_id,
             generation,
@@ -189,7 +183,7 @@ impl AutoRagWorker {
         let slab = self.engine.slab_port();
         let mut out = Vec::with_capacity(object_keys.len());
         for &key in object_keys {
-            out.push(load_idx_snap_for_generation(
+            out.push(store::load_idx_snap_for_generation(
                 &snap,
                 slab.as_ref(),
                 policy_id,
@@ -362,52 +356,14 @@ impl AutoRagWorker {
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
         self.engine
-            .commit_auto_rag_tx(|tx| super::publication::require_idle(tx, policy_id))?;
-        let batch_cap = (self.engine.store().limits().write_limit().operations / 2).max(16);
-        let idx_prefix = idx_generation_prefix(policy_id, generation);
-        let doc_prefix = doc_generation_prefix(policy_id, generation);
-        let dirty_prefix = dirty_generation_prefix(policy_id, generation);
-        let mut total_deleted = 0usize;
-
-        loop {
-            let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-            let snap = self.engine.store().snapshot()?;
-            scan_snapshot_prefix(&snap, &idx_prefix, None, true, |k, v| {
-                if batch.len() >= batch_cap {
-                    return Ok(false);
-                }
-                if is_idx_key_for_generation(policy_id, generation, k) {
-                    batch.push((k.to_vec(), Some(v.to_vec())));
-                }
-                Ok(true)
-            })?;
-            for prefix in [&doc_prefix, &dirty_prefix] {
-                if batch.len() >= batch_cap {
-                    break;
-                }
-                scan_snapshot_prefix(&snap, prefix, None, true, |k, _v| {
-                    if batch.len() >= batch_cap {
-                        return Ok(false);
-                    }
-                    batch.push((k.to_vec(), None));
-                    Ok(true)
-                })?;
-            }
-            drop(snap);
-            if batch.is_empty() {
-                break;
-            }
-            let count = batch.len();
-            self.engine.commit_auto_rag_tx(|tx| {
-                for (k, raw_opt) in &batch {
-                    release_slab_blob_tx(tx, raw_opt.as_deref())?;
-                    tx.delete_auto_rag_kv(k)?;
-                }
-                Ok(())
-            })?;
-            total_deleted = total_deleted.saturating_add(count);
-        }
-        Ok(total_deleted)
+            .commit_auto_rag_tx(|tx| publication::require_idle(tx, policy_id))?;
+        cleanup::delete_bounded(
+            &self.engine,
+            policy_id,
+            Some(generation),
+            |_| Ok(()),
+            |_| Ok(()),
+        )
     }
 
     /// Bounded key-ordered page scan of indexed `(object_key, etag)` entries for `(policy_id, generation)`.
@@ -422,8 +378,8 @@ impl AutoRagWorker {
             return Ok(Vec::new());
         }
         let snap = self.engine.store().snapshot()?;
-        let prefix = doc_generation_prefix(policy_id, generation);
-        let start_after = after_key.map(|k| doc_key(policy_id, generation, k));
+        let prefix = store::doc_generation_prefix(policy_id, generation);
+        let start_after = after_key.map(|k| store::doc_key(policy_id, generation, k));
         let mut out = Vec::with_capacity(limit.min(256));
         scan_snapshot_prefix(&snap, &prefix, start_after.as_deref(), true, |k, v| {
             if out.len() >= limit {
@@ -435,7 +391,7 @@ impl AutoRagWorker {
             let object_key = std::str::from_utf8(rest)
                 .map_err(|_| Error::corruption("corrupt auto_rag doc key UTF-8"))?
                 .to_owned();
-            let meta = decode_doc_meta_inline(v)?;
+            let meta = store::decode_doc_meta_inline(v)?;
             out.push((object_key, meta.etag));
             Ok(true)
         })?;
@@ -447,10 +403,10 @@ impl AutoRagWorker {
         &self,
         bucket: &str,
     ) -> Result<Option<BucketAutoIndexCreationIntent>> {
-        self.engine
-            .store()
-            .snapshot()?
-            .get_with(&bucket_creation_key(bucket), decode_bucket_creation_intent)
+        self.engine.store().snapshot()?.get_with(
+            &store::bucket_creation_key(bucket),
+            decode_bucket_creation_intent,
+        )
     }
 
     /// Persist the creation intent before attempting catalog DDL.
@@ -459,13 +415,10 @@ impl AutoRagWorker {
         bucket: &str,
         intent: &BucketAutoIndexCreationIntent,
     ) -> Result<()> {
-        let key = bucket_creation_key(bucket);
+        let key = store::bucket_creation_key(bucket);
         let encoded = encode_bucket_creation_intent(intent)?;
         self.engine.commit_auto_rag_tx(|tx| {
-            super::publication::guard_bucket_stage(
-                tx,
-                &contracts::auto_rag::bucket_auto_index_policy_id(bucket)?,
-            )?;
+            publication::guard_bucket_stage(tx, &bucket_auto_index_policy_id(bucket)?)?;
             if let Some(prior) = tx.get(&key)? {
                 if prior == encoded {
                     return Ok(());
@@ -481,22 +434,21 @@ impl AutoRagWorker {
     /// Clear an abandoned intent once any table matching it has been dropped.
     pub fn delete_bucket_creation_intent(&self, bucket: &str) -> Result<()> {
         self.engine
-            .commit_auto_rag_tx(|tx| tx.delete_auto_rag_kv(&bucket_creation_key(bucket)))
+            .commit_auto_rag_tx(|tx| tx.delete_auto_rag_kv(&store::bucket_creation_key(bucket)))
     }
 
     /// Load durable bucket auto-index job state for `bucket`.
     pub fn get_bucket_job(&self, bucket: &str) -> Result<Option<BucketAutoIndexJobRecord>> {
-        let snap = self.engine.store().snapshot()?;
-        load_job_snap(&snap, bucket)
+        store::load_job_snap(&self.engine.store().snapshot()?, bucket)
     }
 
     /// Persist durable bucket auto-index job state for `job.bucket`.
     pub fn put_bucket_job(&self, job: &BucketAutoIndexJobRecord) -> Result<()> {
-        let key = job_key(&job.bucket);
-        let encoded = encode_job_inline(job)?;
+        let key = store::job_key(&job.bucket);
+        let encoded = store::encode_job_inline(job)?;
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&job.policy_id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
-            super::publication::guard_bucket_stage(tx, &job.policy_id)?;
+            publication::guard_bucket_stage(tx, &job.policy_id)?;
             tx.put_auto_rag_kv(&key, encoded)
         })
     }
@@ -507,11 +459,11 @@ impl AutoRagWorker {
         expected: &BucketAutoIndexJobRecord,
         next: &BucketAutoIndexJobRecord,
     ) -> Result<()> {
-        let key = job_key(&expected.bucket);
-        let encoded = encode_job_inline(next)?;
+        let key = store::job_key(&expected.bucket);
+        let encoded = store::encode_job_inline(next)?;
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&expected.policy_id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
-            super::publication::guard_bucket_stage(tx, &expected.policy_id)?;
+            publication::guard_bucket_stage(tx, &expected.policy_id)?;
             let current = tx.get(&key)?.ok_or(Error::NotFound)?;
             if decode_bucket_job(&current)? != *expected {
                 return Err(Error::conflict("bucket auto-index generation changed"));
@@ -522,32 +474,27 @@ impl AutoRagWorker {
 
     /// List visible bucket auto-index job records.
     pub fn list_bucket_jobs(&self) -> Result<Vec<BucketAutoIndexJobRecord>> {
-        let snap = self.engine.store().snapshot()?;
-        super::store::scan_visible(&snap, AUTO_RAG_JOB_PREFIX, decode_bucket_job, |row| {
-            &row.policy_id
-        })
+        store::scan_visible(
+            &self.engine.store().snapshot()?,
+            AUTO_RAG_JOB_PREFIX,
+            decode_bucket_job,
+            |row| &row.policy_id,
+        )
     }
 
     /// Delete durable bucket auto-index job state for `bucket`.
     pub fn delete_bucket_job(&self, bucket: &str) -> Result<()> {
-        let key = job_key(bucket);
+        let key = store::job_key(bucket);
         self.engine.commit_auto_rag_tx(|tx| {
-            super::publication::guard_bucket_stage(
-                tx,
-                &contracts::auto_rag::bucket_auto_index_policy_id(bucket)?,
-            )?;
-            if tx.contains_key(&key)? {
-                tx.delete_auto_rag_kv(&key)?;
-            }
-            Ok(())
+            publication::guard_bucket_stage(tx, &bucket_auto_index_policy_id(bucket)?)?;
+            cleanup::delete_if_present(tx, &key)
         })
     }
 
     /// Delete a policy and its `\x82rag_stats/`, `\x82rag_idx/`, `\x82rag_doc/`, and `\x82rag_dlq/`
     /// metadata in bounded batches so large corpora release all KV keys and slab extents cleanly.
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
-        let observed = self.get_policy(policy_id)?;
-        self.delete_observed(policy_id, observed.as_ref())
+        self.delete_observed(policy_id, self.get_policy(policy_id)?.as_ref())
     }
 
     pub fn delete_observed(&self, policy_id: &str, observed: Option<&AutoRagPolicy>) -> Result<()> {
@@ -562,78 +509,32 @@ impl AutoRagWorker {
     ) -> Result<()> {
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
-        let guard = |tx: &mut crate::engine::write_tx::TableWriteTx| {
-            if let Some((_, attempt)) = stage {
-                super::publication::guard_attempt(tx, policy_id, attempt)?;
-            } else {
-                super::publication::require_idle(tx, policy_id)?;
-            }
-            super::worker::guard_policy(tx, policy_id, observed)
-        };
-        let batch_cap = (self.engine.store().limits().write_limit().operations / 2).max(16);
-        let prefixes = [
-            (idx_policy_prefix(policy_id), true),
-            (doc_policy_prefix(policy_id), false),
-            (dirty_policy_prefix(policy_id), false),
-            (dlq_policy_prefix(policy_id), true),
-        ];
         // Keep the tail in the same approval as the policy, owner and stats.
         // Only spill full cleanup batches when a large manifest exceeds the
         // existing transaction bound. Every batch compares the original policy.
-        let mut batch = Vec::new();
-        for (prefix, has_slab) in prefixes {
-            loop {
-                let snap = self.engine.store().snapshot()?;
-                let mut more = false;
-                scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
-                    if batch.len() >= batch_cap {
-                        more = true;
-                        return Ok(false);
-                    }
-                    batch.push((k.to_vec(), has_slab.then(|| v.to_vec())));
-                    Ok(true)
-                })?;
-                drop(snap);
-                if !more {
-                    break;
+        cleanup::delete_bounded(
+            &self.engine,
+            policy_id,
+            None,
+            |tx| {
+                if let Some((_, attempt)) = stage {
+                    publication::guard_attempt(tx, policy_id, attempt)?;
+                } else {
+                    publication::require_idle(tx, policy_id)?;
                 }
-                self.engine.commit_auto_rag_tx(|tx| {
-                    guard(tx)?;
-                    let count = batch
-                        .iter()
-                        .filter(|(k, _)| k.starts_with(contracts::auto_rag::AUTO_RAG_DLQ_PREFIX))
-                        .count();
-                    if count > 0 {
-                        let snap = tx.snapshot_ref().ok_or_else(|| {
-                            Error::backend_message("auto-rag snapshot unavailable")
-                        })?;
-                        let mut stats = load_stats_snap(snap, policy_id)?;
-                        remove_dlq_entries(&mut stats, count as u64);
-                        tx.put_auto_rag_kv(&stats_key(policy_id), encode_stats_inline(&stats)?)?;
-                    }
-                    delete_policy_batch(tx, &batch)
-                })?;
-                batch.clear();
-            }
-        }
-        self.engine.commit_auto_rag_tx(|tx| {
-            guard(tx)?;
-            delete_policy_batch(tx, &batch)?;
-            if let Some((bucket, _)) = stage {
-                tx.delete_auto_rag_kv(&super::publication::stage_key(policy_id))?;
-                if tx.contains_key(&job_key(bucket))? {
-                    tx.delete_auto_rag_kv(&job_key(bucket))?;
+                super::worker::guard_policy(tx, policy_id, observed)
+            },
+            |tx| {
+                if let Some((bucket, _)) = stage {
+                    tx.delete_auto_rag_kv(&publication::stage_key(policy_id))?;
+                    cleanup::delete_if_present(tx, &store::job_key(bucket))?;
                 }
-            }
-            tx.delete_auto_rag_kv(&policy_key(policy_id))?;
-            tx.delete_auto_rag_kv(&stats_key(policy_id))?;
-            let reservation_key = disabled_reservation_key(policy_id);
-            if tx.contains_key(&reservation_key)? {
-                tx.delete_auto_rag_kv(&reservation_key)?;
-            }
-            Ok(())
-        })?;
-        Ok(())
+                tx.delete_auto_rag_kv(&store::policy_key(policy_id))?;
+                tx.delete_auto_rag_kv(&store::stats_key(policy_id))?;
+                cleanup::delete_if_present(tx, &store::disabled_reservation_key(policy_id))
+            },
+        )
+        .map(|_| ())
     }
 
     // A delete may predate table creation. Only a co-located catalog can
@@ -650,9 +551,9 @@ impl AutoRagWorker {
         self.engine.commit_auto_rag_tx(|tx| {
             for absent in [
                 crate::engine::global_table_name_key(&policy.target_table)?,
-                super::store::idx_key_for_generation(id, 0, &event.bucket, &event.object_key),
-                doc_key(id, 0, &event.object_key),
-                job_key(&event.bucket),
+                store::idx_key_for_generation(id, 0, &event.bucket, &event.object_key),
+                store::doc_key(id, 0, &event.object_key),
+                store::job_key(&event.bucket),
             ] {
                 if tx.contains_key(&absent)? {
                     return Err(Error::conflict(
@@ -661,19 +562,19 @@ impl AutoRagWorker {
                 }
                 tx.guard_key(&absent, None)?;
             }
-            super::publication::require_idle(tx, id)?;
+            publication::require_idle(tx, id)?;
             let snap = tx.snapshot_ref().ok_or(Error::NotFound)?;
-            if super::store::load_policy_snap(snap, id)?.as_ref() != Some(policy) {
+            if store::load_policy_snap(snap, id)?.as_ref() != Some(policy) {
                 return Err(PolicyRevisionSuperseded.into_error());
             }
-            let mut stats = load_stats_snap(snap, id)?;
-            tx.guard_key(&policy_key(id), None)?;
-            let skey = stats_key(id);
+            let mut stats = store::load_stats_snap(snap, id)?;
+            tx.guard_key(&store::policy_key(id), None)?;
+            let skey = store::stats_key(id);
             tx.guard_key(&skey, None)?;
             clear_replayed_entry(tx, &mut stats, key, blake3::hash(raw).as_bytes())?;
             stats.deleted_objects = stats.deleted_objects.saturating_add(1);
             stats.last_sync_ms = stats.last_sync_ms.max(event.timestamp_ms).max(now_ms());
-            tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)
+            tx.put_auto_rag_kv(&skey, store::encode_stats_inline(&stats)?)
         })
     }
 }
@@ -693,24 +594,6 @@ pub(super) fn clear_replayed_entry(
     tx.guard_key(key, None)?;
     release_slab_blob_tx(tx, Some(&raw))?;
     tx.delete_auto_rag_kv(key)?;
-    remove_dlq_entries(stats, 1);
-    Ok(())
-}
-
-fn remove_dlq_entries(stats: &mut contracts::auto_rag::AutoRagStats, count: u64) {
-    stats.dlq_count = stats.dlq_count.saturating_sub(count);
-    if stats.dlq_count == 0 {
-        stats.last_error = None;
-    }
-}
-
-fn delete_policy_batch(
-    tx: &mut crate::engine::write_tx::TableWriteTx,
-    batch: &[(Vec<u8>, Option<Vec<u8>>)],
-) -> Result<()> {
-    for (key, raw) in batch {
-        release_slab_blob_tx(tx, raw.as_deref())?;
-        tx.delete_auto_rag_kv(key)?;
-    }
+    cleanup::remove_dlq_entries(stats, 1);
     Ok(())
 }
