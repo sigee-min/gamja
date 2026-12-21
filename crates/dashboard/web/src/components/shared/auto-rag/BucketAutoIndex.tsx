@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { RefreshCw, Sparkles } from 'lucide-react';
+import { Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { FormField } from '@/components/shared/FormField';
 import { useToast } from '@/components/shared/notifications';
@@ -30,11 +30,14 @@ import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 
 const KEEP_PROVIDER = '__keep__';
-const parseList = (raw: string) =>
-  raw
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+const MAX_FILTER_RULES = 64;
+
+interface FilterRule {
+  id: number;
+  value: string;
+}
+
+const ruleValues = (rules: readonly FilterRule[]) => rules.map((r) => r.value);
 const sameList = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((v, i) => v === b[i]);
 const statusToneState = (s: BucketAutoIndexPhase) =>
@@ -76,12 +79,19 @@ export function BucketAutoIndex({
   const [error, setError] = React.useState<string | null>(null);
   const [unsupported, setUnsupported] = React.useState(false);
   const [providerChoice, setProviderChoice] = React.useState(KEEP_PROVIDER);
-  const [prefixesInput, setPrefixesInput] = React.useState('');
-  const [suffixesInput, setSuffixesInput] = React.useState('');
+  const [prefixes, setPrefixes] = React.useState<FilterRule[]>([]);
+  const [suffixes, setSuffixes] = React.useState<FilterRule[]>([]);
 
   const activeBucketRef = React.useRef(bucket);
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
+  const nextRuleIdRef = React.useRef(1);
+
+  const toRules = React.useCallback(
+    (items?: readonly string[]): FilterRule[] =>
+      (items ?? []).map((value) => ({ id: nextRuleIdRef.current++, value })),
+    [],
+  );
 
   const labelPhase = (state: BucketAutoIndexPhase) =>
     t(`bucket_auto_index.state_${state}`, undefined, locale);
@@ -91,10 +101,10 @@ export function BucketAutoIndex({
       setStatus(next);
       onStatusChange?.(next);
       setProviderChoice(next.provider_id ?? KEEP_PROVIDER);
-      setPrefixesInput((next.include_prefixes ?? []).join(', '));
-      setSuffixesInput((next.include_suffixes ?? []).join(', '));
+      setPrefixes(toRules(next.include_prefixes));
+      setSuffixes(toRules(next.include_suffixes));
     },
-    [onStatusChange],
+    [onStatusChange, toRules],
   );
 
   const runOp = React.useCallback(
@@ -163,8 +173,8 @@ export function BucketAutoIndex({
     setError(null);
     setUnsupported(false);
     setProviderChoice(KEEP_PROVIDER);
-    setPrefixesInput('');
-    setSuffixesInput('');
+    setPrefixes([]);
+    setSuffixes([]);
     void loadBucket();
     return () => abortRef.current?.abort();
   }, [bucket, loadBucket, onStatusChange]);
@@ -176,18 +186,21 @@ export function BucketAutoIndex({
     void loadBucket();
   }, [refreshNonce, loadBucket]);
 
+  const hasEmptySuffix = suffixes.some((r) => r.value.length === 0);
+
   const submitUpdate = (enabled: boolean, includeEdits: boolean) => {
+    if (includeEdits && hasEmptySuffix) return;
     const req: PutBucketAutoIndexReq = { bucket, enabled };
     if (includeEdits) {
       const nextProvider = providerChoice === KEEP_PROVIDER ? undefined : providerChoice;
       if (nextProvider !== undefined && nextProvider !== (status?.provider_id ?? undefined)) {
         req.provider_id = nextProvider;
       }
-      const nextPrefixes = parseList(prefixesInput);
+      const nextPrefixes = ruleValues(prefixes);
       if (!sameList(nextPrefixes, status?.include_prefixes ?? [])) {
         req.include_prefixes = nextPrefixes;
       }
-      const nextSuffixes = parseList(suffixesInput);
+      const nextSuffixes = ruleValues(suffixes);
       if (!sameList(nextSuffixes, status?.include_suffixes ?? [])) {
         req.include_suffixes = nextSuffixes;
       }
@@ -336,10 +349,10 @@ export function BucketAutoIndex({
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
-            if (!formDisabled && status) void submitUpdate(status.enabled, true);
+            if (!formDisabled && status && !hasEmptySuffix) void submitUpdate(status.enabled, true);
           }}
         >
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="max-w-md">
             <FormField label={t('bucket_auto_index.provider', undefined, locale)}>
               {(control) => (
                 <Select value={providerChoice} onValueChange={setProviderChoice} disabled={formDisabled}>
@@ -363,27 +376,95 @@ export function BucketAutoIndex({
                 </Select>
               )}
             </FormField>
+          </div>
 
-            {([
-              ['prefixes', prefixesInput, setPrefixesInput],
-              ['suffixes', suffixesInput, setSuffixesInput],
-            ] as const).map(([key, value, setValue]) => (
-              <div key={key} className="space-y-1">
-                <FormField label={t(`bucket_auto_index.${key}`, undefined, locale)}>
-                  {(control) => (
-                    <Input
-                      {...control}
-                      aria-label={t(`bucket_auto_index.${key}`, undefined, locale)}
-                      placeholder={t(`bucket_auto_index.${key}_placeholder`, undefined, locale)}
-                      value={value}
-                      disabled={formDisabled}
-                      onChange={(e) => setValue(e.target.value)}
-                    />
-                  )}
-                </FormField>
-                <p className="text-[11px] text-muted">{t('bucket_auto_index.list_hint', undefined, locale)}</p>
-              </div>
-            ))}
+          <div className="space-y-2">
+            <div className="grid gap-4 sm:grid-cols-2">
+              {([
+                ['prefixes', prefixes, setPrefixes, 'bucket_auto_index.add_prefix', true],
+                ['suffixes', suffixes, setSuffixes, 'bucket_auto_index.add_suffix', false],
+              ] as const).map(([key, rules, setRules, addKey, allowEmpty]) => {
+                const fieldLabel = t(`bucket_auto_index.${key}`, undefined, locale);
+                return (
+                  <fieldset key={key} className="min-w-0 space-y-2 rounded-md border border-line-soft p-3">
+                    <legend className="px-1 text-xs font-medium text-ink">{fieldLabel}</legend>
+                    {rules.length === 0 ? (
+                      <p className="text-xs text-muted">
+                        {t('bucket_auto_index.empty_rules', undefined, locale)}
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {rules.map((rule, index) => (
+                          <div key={rule.id} className="flex items-center gap-2">
+                            <Input
+                              aria-label={t(
+                                'bucket_auto_index.rule_input_aria',
+                                { field: fieldLabel, index: index + 1 },
+                                locale,
+                              )}
+                              aria-invalid={!allowEmpty && rule.value.length === 0}
+                              placeholder={t(`bucket_auto_index.${key}_placeholder`, undefined, locale)}
+                              value={rule.value}
+                              disabled={formDisabled}
+                              onChange={(e) => {
+                                const nextVal = e.target.value;
+                                setRules((prev) =>
+                                  prev.map((r) => (r.id === rule.id ? { ...r, value: nextVal } : r)),
+                                );
+                              }}
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              aria-label={t(
+                                'bucket_auto_index.remove_rule_aria',
+                                { field: fieldLabel, index: index + 1 },
+                                locale,
+                              )}
+                              disabled={formDisabled}
+                              onClick={() => setRules((prev) => prev.filter((r) => r.id !== rule.id))}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {!allowEmpty && hasEmptySuffix && (
+                      <p role="alert" className="text-[11px] text-danger-strong">
+                        {t('bucket_auto_index.suffix_required', undefined, locale)}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        icon={Plus}
+                        disabled={formDisabled || rules.length >= MAX_FILTER_RULES}
+                        onClick={() =>
+                          setRules((prev) => [...prev, { id: nextRuleIdRef.current++, value: '' }])
+                        }
+                      >
+                        {t(addKey, undefined, locale)}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        aria-label={t('bucket_auto_index.clear_rules', { field: fieldLabel }, locale)}
+                        disabled={formDisabled || rules.length === 0}
+                        onClick={() => setRules([])}
+                      >
+                        {t('bucket_auto_index.clear', undefined, locale)}
+                      </Button>
+                    </div>
+                  </fieldset>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-muted">{t('bucket_auto_index.list_hint', undefined, locale)}</p>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -396,12 +477,12 @@ export function BucketAutoIndex({
                   <Button type="button" size="sm" variant="outline" disabled={isBusy || unsupported} onClick={() => void submitUpdate(false, false)}>
                     {t('bucket_auto_index.disable', undefined, locale)}
                   </Button>
-                  <Button type="submit" size="sm" variant="primary" disabled={isBusy || unsupported}>
+                  <Button type="submit" size="sm" variant="primary" disabled={isBusy || unsupported || hasEmptySuffix}>
                     {t('bucket_auto_index.save', undefined, locale)}
                   </Button>
                 </>
               ) : (
-                <Button type="button" size="sm" variant="primary" disabled={formDisabled} onClick={() => void submitUpdate(true, true)}>
+                <Button type="button" size="sm" variant="primary" disabled={formDisabled || hasEmptySuffix} onClick={() => void submitUpdate(true, true)}>
                   {t('bucket_auto_index.enable', undefined, locale)}
                 </Button>
               )}

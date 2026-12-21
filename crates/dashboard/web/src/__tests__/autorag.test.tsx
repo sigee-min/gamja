@@ -2,6 +2,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
+import { BucketAutoIndex } from '@/components/shared/auto-rag/BucketAutoIndex';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
@@ -166,8 +167,10 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
 
     await user.click(screen.getByRole('combobox', { name: 'Embedding Provider' }));
     await user.click(await screen.findByRole('option', { name: /det-v1 \(deterministic V1, 64d\)/ }));
-    await user.type(screen.getByRole('textbox', { name: 'Include Prefixes' }), 'docs/');
-    await user.type(screen.getByRole('textbox', { name: 'Include Suffixes' }), '.md');
+    await user.click(screen.getByRole('button', { name: 'Add prefix' }));
+    await user.type(screen.getByRole('textbox', { name: 'Include Prefixes rule 1' }), 'docs/');
+    await user.click(screen.getByRole('button', { name: 'Add suffix' }));
+    await user.type(screen.getByRole('textbox', { name: 'Include Suffixes rule 1' }), '.md');
     await user.click(screen.getByRole('button', { name: 'Enable Auto-Index' }));
     await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenCalledWith({ bucket: 'ml-data', enabled: true, provider_id: 'det-v1', include_prefixes: ['docs/'], include_suffixes: ['.md'] }, 'csrf-user', { signal: expect.any(AbortSignal) }));
     expect(await screen.findByText('rag.ml-data')).toBeInTheDocument();
@@ -179,6 +182,58 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenLastCalledWith({ bucket: 'ml-data', enabled: false }, 'csrf-user', { signal: expect.any(AbortSignal) }));
     expect(screen.getByText('4')).toBeInTheDocument();
     expect(api.deleteUserAutoRag).not.toHaveBeenCalled();
+  });
+
+  it('BucketAutoIndex: preserves literal comma/spaced/empty rules across save, edit, reload, clear, pending-save, and bucket switch', async () => {
+    const user = userEvent.setup();
+    const mk = (b: string, pfx: string[], sfx: string[], prov = 'det-v1', rev = 2): autoIndexApi.BucketAutoIndexStatus => ({ revision: rev, bucket: b, policy_id: `bucket.${b}`, enabled: true, target_table: `rag.${b}`, provider_id: prov, include_prefixes: pfx, include_suffixes: sfx, max_object_bytes: 16_777_216, state: 'ready', indexed: 1, pending: 0, failed: 0, generation: 1, provider_fingerprint: 'fp' });
+    const put = vi.mocked(autoIndexApi.putBucketAutoIndex);
+    const get = vi.mocked(autoIndexApi.getBucketAutoIndex);
+    let resolveClear!: (v: autoIndexApi.BucketAutoIndexStatus) => void;
+    vi.mocked(autoIndexApi.listSafeEmbeddingProviders).mockResolvedValue(['det-v1', 'det-v2'].map((provider_id) => ({ provider_id, kind: 'deterministic' as const, dims: 64, max_input_tokens: 8192 })));
+    get.mockResolvedValueOnce(mk('ml-data', ['docs,2026/', ' lead/'], ['.tar,gz']))
+      .mockResolvedValueOnce(mk('ml-data', ['docs,2027/', ' lead/'], ['.tar,gz'], 'det-v2', 4))
+      .mockResolvedValueOnce(mk('other-b', [''], []));
+    put.mockResolvedValueOnce(mk('ml-data', ['docs,2026/', ' lead/'], ['.tar,gz'], 'det-v2', 3))
+      .mockResolvedValueOnce(mk('ml-data', ['docs,2027/', ' lead/'], ['.tar,gz'], 'det-v2', 4))
+      .mockImplementationOnce(() => new Promise((r) => (resolveClear = r)));
+
+    const { rerender } = wrap(<BucketAutoIndex bucket="ml-data" csrfToken="csrf-user" locale="en" />);
+    const p1 = await screen.findByRole('textbox', { name: 'Include Prefixes rule 1' });
+    expect(p1).toHaveValue('docs,2026/');
+    expect(screen.getByRole('textbox', { name: 'Include Prefixes rule 2' })).toHaveValue(' lead/');
+    expect(screen.getByRole('textbox', { name: 'Include Suffixes rule 1' })).toHaveValue('.tar,gz');
+    expect([p1, screen.getByRole('textbox', { name: 'Include Prefixes rule 2' })].some((el) => 'docs-private/file'.startsWith((el as HTMLInputElement).value))).toBe(false);
+
+    await user.click(screen.getByRole('combobox', { name: 'Embedding Provider' }));
+    await user.click(await screen.findByRole('option', { name: /det-v2/ }));
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(put).toHaveBeenLastCalledWith({ bucket: 'ml-data', enabled: true, provider_id: 'det-v2' }, 'csrf-user', { signal: expect.any(AbortSignal) }));
+
+    await user.clear(screen.getByRole('textbox', { name: 'Include Prefixes rule 1' }));
+    await user.type(screen.getByRole('textbox', { name: 'Include Prefixes rule 1' }), 'docs,2027/');
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(put).toHaveBeenLastCalledWith({ bucket: 'ml-data', enabled: true, include_prefixes: ['docs,2027/', ' lead/'] }, 'csrf-user', { signal: expect.any(AbortSignal) }));
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByRole('textbox', { name: 'Include Prefixes rule 1' })).toHaveValue('docs,2027/');
+    expect(screen.getByRole('textbox', { name: 'Include Prefixes rule 2' })).toHaveValue(' lead/');
+    expect(screen.getByRole('textbox', { name: 'Include Suffixes rule 1' })).toHaveValue('.tar,gz');
+
+    await user.click(screen.getByRole('button', { name: 'Clear Include Prefixes' }));
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Add prefix' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Disable Auto-Index' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: 'Include Suffixes rule 1' })).toBeDisabled();
+    resolveClear(mk('ml-data', [], ['.tar,gz'], 'det-v2', 5));
+    await waitFor(() => expect(put).toHaveBeenLastCalledWith({ bucket: 'ml-data', enabled: true, include_prefixes: [] }, 'csrf-user', { signal: expect.any(AbortSignal) }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Add prefix' })).toBeEnabled());
+
+    rerender(<TooltipProvider><NotificationProvider><BucketAutoIndex bucket="other-b" csrfToken="csrf-user" locale="en" /></NotificationProvider></TooltipProvider>);
+    expect(await screen.findByText('rag.other-b')).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Include Prefixes rule 1' })).toHaveValue('');
+    expect(screen.queryByRole('textbox', { name: 'Include Suffixes rule 1' })).not.toBeInTheDocument();
   });
 
   it('RagPlayground: search, replay, export, source nav, cross-bucket block, errors, gen change, stale switch, branch guard', async () => {
