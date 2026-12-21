@@ -21,24 +21,17 @@ use super::{
     },
     open_store_readonly,
     rebuild::{CrashPoint, RebuildConfig},
-    seal_report, write_exclusive_durable,
+    seal_report,
+    vector_rows::{VectorRowErrors, for_each_vector_row},
+    write_exclusive_durable,
 };
 use crate::{
-    catalog::IndexMethod,
-    expr::prepare_missing_defaults,
-    storage::{
-        branch_io::scan_prefix_all,
-        keys::{encode_target_order_key, table_row_key, table_row_prefix},
-        tuple::{decode_tuple, toast},
-    },
+    storage::{keys::table_row_key, tuple::toast},
     vector_idx::verify_persisted_vector_index,
 };
-use contracts::{
-    rdb::RdbValue,
-    slab::{
-        SlabPort,
-        acquisition::{self, AcquisitionState, Receipt},
-    },
+use contracts::slab::{
+    SlabPort,
+    acquisition::{self, AcquisitionState, Receipt},
 };
 use model::ChunkId;
 use std::{
@@ -232,12 +225,17 @@ fn verify_vector_indexes(
                 "vector index ({db_id}, {index_oid}) missing from catalog"
             )));
         };
-        let branch_id = catalog_pin
-            .databases
-            .iter()
-            .find(|d| d.db_id == db_id)
-            .and_then(|d| d.branch_id.as_deref());
-        let expected_pks = logical_non_null_vector_pks(dst_snap, catalog_pin, ix, branch_id, slab)?;
+        let mut expected_pks = BTreeSet::new();
+        for_each_vector_row(
+            dst_snap,
+            catalog_pin,
+            ix,
+            slab,
+            VectorRowErrors::VERIFY,
+            |pk, _| {
+                expected_pks.insert(pk);
+            },
+        )?;
         verify_persisted_vector_index((db_id, index_oid), dest_store, slab, &expected_pks)
             .map_err(|e| fail(format!("verify rebuilt vector index \"{}\": {e}", ix.name)))?
             .ok_or_else(|| {
@@ -391,50 +389,4 @@ pub fn verify_store(
         InspectionMode::CertifiedTarget,
         started.elapsed().as_millis() as u64,
     ))
-}
-
-fn logical_non_null_vector_pks(
-    snap: &Snapshot,
-    catalog_pin: &CatalogPin,
-    ix: &crate::catalog::IndexMeta,
-    branch_id: Option<&str>,
-    slab: &dyn SlabPort,
-) -> Result<BTreeSet<Vec<u8>>, MaintenanceError> {
-    if !matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
-        return Ok(BTreeSet::new());
-    }
-    let root_db_id = catalog_pin.root_of(ix.db_id).unwrap_or(ix.db_id);
-    let tbl = catalog_pin
-        .resolve_table(root_db_id, ix.table_oid, branch_id)
-        .ok_or_else(|| fail("missing table for vector index"))?;
-    let col_idx = ix
-        .columns
-        .first()
-        .and_then(|c| tbl.column_index(c))
-        .ok_or_else(|| fail("vector index missing column"))?;
-    let col_types = tbl.column_types();
-    let missing = prepare_missing_defaults(tbl);
-    let prefix = table_row_prefix(root_db_id, ix.table_oid);
-    let entries = scan_prefix_all(snap, branch_id, None, &prefix)
-        .map_err(|e| fail(format!("scan vec table: {e}")))?;
-    let mut out = BTreeSet::new();
-    for (k, v) in entries {
-        let vals = decode_tuple(&v, &col_types, &missing, slab)
-            .map_err(|e| fail(format!("decode vec row: {e}")))?;
-        if !matches!(vals.get(col_idx), Some(RdbValue::Vector(_))) {
-            continue;
-        }
-        let pk = if tbl.primary_key_cols.is_empty() {
-            k[prefix.len()..].to_vec()
-        } else {
-            let pk_vals: Vec<RdbValue> = tbl
-                .primary_key_cols
-                .iter()
-                .map(|&i| vals[i].clone())
-                .collect();
-            encode_target_order_key(&pk_vals)
-        };
-        out.insert(pk);
-    }
-    Ok(out)
 }
