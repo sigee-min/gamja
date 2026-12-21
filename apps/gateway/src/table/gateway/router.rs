@@ -1,21 +1,15 @@
 //! HTTP routing, SigV4/IAM authorization, and blocking task dispatch for `gamja-gw-table`.
 
-use super::{
-    plane::{classify_table_plane, freshness_for_table_op, plane_rejection_response},
-    schema_pin::PinnedSchemaExecutor,
-};
+use super::{plane::plane_rejection_response, schema_pin::PinnedSchemaExecutor};
 use crate::table::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    mapper::{
-        DispatchContext, TableControlPlane, TargetOp, dispatch_target_with_context,
-        inspect_target_auth,
-    },
+    mapper::{DispatchContext, TableControlPlane, TargetOp, inspect_target_auth},
     streams::{
         StreamDispatchContext,
-        authz::{StreamAuthzParams, authorize_stream_op, is_stream_op},
+        authz::{StreamAuthzParams, authorize_stream_op},
     },
     vector::VectorGatewayBackend,
 };
@@ -188,7 +182,6 @@ impl GatewayApp {
             .headers
             .get(contracts::headers::amz::TARGET)
             .and_then(|v| v.to_str().ok())
-            .map(Arc::<str>::from)
         else {
             return DynamoErrorMapper::to_http_response(
                 &DynamoError::validation("missing X-Amz-Target header"),
@@ -204,31 +197,30 @@ impl GatewayApp {
                 );
             }
         });
-        let auth_meta = match inspect_target_auth(&target, json_body.as_ref()) {
+        let auth_meta = match inspect_target_auth(target, json_body.as_ref()) {
             Ok(m) => m,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
-        let plane_class = classify_table_plane(auth_meta.op);
-        let freshness = freshness_for_table_op(auth_meta.op);
+        let spec = auth_meta.spec;
         let request_executor: Arc<dyn PartitionExecutor> = Arc::new(PinnedSchemaExecutor::new(
             Arc::clone(&self.executor),
             auth_meta.table_names.len(),
         ));
         let auth_ctx = TableAuthContext {
-            op: Some(auth_meta.op),
+            spec: Some(spec),
             body: Some(&json_body),
             branch_ctx: auth_meta.branch_ctx.as_ref(),
             executor: Some(&request_executor),
             source_ip: transport.source_ip,
             secure_transport: transport.secure_transport,
             request_id: Some(request_id),
-            freshness,
+            freshness: spec.freshness,
         };
         if request
             .headers
             .contains_key(contracts::headers::STACK_MUTATION)
         {
-            let _permit = match preauth.handoff(plane_class) {
+            let _permit = match preauth.handoff(spec.plane_class) {
                 Ok(permit) => permit,
                 Err(rej) => return plane_rejection_response(rej, req_id),
             };
@@ -251,7 +243,7 @@ impl GatewayApp {
                 contracts::authz::validate_namespace(&mutation_ctx.target.account)
                     .map_err(|_| DynamoError::access_denied("invalid signed table namespace"))?;
                 let mut invalidate_id = None;
-                let (effect, arn) = match auth_meta.op {
+                let (effect, arn) = match spec.op {
                     TargetOp::CreateTable => {
                         if mutation_ctx.action != Action::Create {
                             return Err(DynamoError::access_denied("invalid signed table request"));
@@ -271,7 +263,7 @@ impl GatewayApp {
                         )
                     }
                     TargetOp::UpdateTable | TargetOp::DeleteTable | TargetOp::DescribeTable => {
-                        let effect = match auth_meta.op {
+                        let effect = match spec.op {
                             TargetOp::UpdateTable => Effect::Stream(
                                 crate::table::mapper::decode_update_table(&json_body)?.1,
                             ),
@@ -301,10 +293,8 @@ impl GatewayApp {
                                     DynamoError::access_denied("invalid table owner namespace")
                                 })?;
                                 let arn = self.verifier.table_arn(owner_ns, name);
-                                if matches!(
-                                    auth_meta.op,
-                                    TargetOp::DeleteTable | TargetOp::UpdateTable
-                                ) {
+                                if matches!(spec.op, TargetOp::DeleteTable | TargetOp::UpdateTable)
+                                {
                                     invalidate_id = Some(schema.id);
                                 }
                                 request_executor.lock_authz_schema(name, schema);
@@ -319,7 +309,7 @@ impl GatewayApp {
                     }
                     _ => return Err(DynamoError::access_denied("unsupported stack operation")),
                 };
-                let mut check = auth::authz::AuthzRequest::new(auth_meta.iam_action, &arn);
+                let mut check = auth::authz::AuthzRequest::new(spec.iam_action, &arn);
                 check.request_id = Some(request_id);
                 check.source_ip = transport.source_ip;
                 check.secure_transport = transport.secure_transport;
@@ -341,14 +331,15 @@ impl GatewayApp {
                 Err(err) => DynamoErrorMapper::to_http_response(&err, req_id),
             };
         }
-        let (caller_namespace, stream_caller_ns) = if is_stream_op(auth_meta.op) {
+        let is_write = spec.access_mode.is_write();
+        let (caller_namespace, stream_caller_ns) = if let Some(mode) = spec.stream_authz() {
             match authorize_stream_op(
                 &self.verifier,
                 StreamAuthzParams {
                     region: self.control.region(),
                     stream_token_key: self.stream_token_key.as_deref(),
-                    op: auth_meta.op,
-                    action: auth_meta.iam_action,
+                    spec,
+                    mode,
                     body: json_body.as_ref(),
                 },
                 request,
@@ -363,10 +354,10 @@ impl GatewayApp {
             match self
                 .authorize_tables(
                     request,
-                    auth_meta.iam_action,
+                    spec.iam_action,
                     &auth_meta.table_names,
-                    auth_meta.table_scoped,
-                    auth_meta.access_mode.is_write(),
+                    spec.is_table_scoped(),
+                    is_write,
                     &auth_ctx,
                 )
                 .await
@@ -376,12 +367,11 @@ impl GatewayApp {
             }
         };
 
-        let plane_permit = match preauth.handoff(plane_class) {
+        let plane_permit = match preauth.handoff(spec.plane_class) {
             Ok(permit) => permit,
             Err(rej) => return plane_rejection_response(rej, req_id),
         };
 
-        let is_write = auth_meta.access_mode.is_write();
         let dispatch_branch_ctx = auth_meta.branch_ctx;
         let app = Arc::clone(self);
         run_blocking_request(
@@ -417,7 +407,7 @@ impl GatewayApp {
                     branch_ctx: dispatch_branch_ctx.as_ref(),
                     caller_namespace: &caller_namespace,
                 };
-                dispatch_target_with_context(&target, json_body.as_ref(), &dispatch_ctx)
+                spec.execute(&dispatch_ctx, json_body.as_ref())
             },
         )
         .await

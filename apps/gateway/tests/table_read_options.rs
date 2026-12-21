@@ -963,6 +963,30 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         [(5, false, false, false), (2, false, false, false)]
     );
 
+    for (target, body) in [
+        (
+            "GamjaVector_20250101.HybridSearch",
+            json!({"TableName": TABLE, "SparseIndex": "bm25_idx", "TextQuery": "hello"}),
+        ),
+        (
+            "GamjaVector_20250101.MultiVectorSearch",
+            json!({"TableName": TABLE, "IndexName": "mv_idx", "QueryVectors": [[1.0, 0.0, 0.0, 0.0]]}),
+        ),
+    ] {
+        client.call_ok(VEC, target, body, target).await;
+    }
+    for bad in [
+        "",
+        "DynamoDB_20120810.Unknown",
+        "dynamodb_20120810.getitem",
+        "DynamoDB_20120810.PutItem ",
+        "GamjaVector_20250101.QueryVectors",
+    ] {
+        client
+            .assert_validation_err(&backend, DDB, bad, json!({"TableName": TABLE}), bad)
+            .await;
+    }
+
     verify_write_condition_expressions(&client).await;
 
     gw.shutdown().await.unwrap();

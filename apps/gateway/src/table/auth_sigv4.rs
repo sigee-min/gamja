@@ -7,7 +7,7 @@ use crate::table::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
     leading_keys::LeadingKeysError,
-    mapper::TargetOp,
+    mapper::{TableOpSpec, TargetOp},
 };
 use auth::{
     authz::LazyResourceContext,
@@ -41,7 +41,7 @@ pub struct AuthIdentity {
 
 /// Optional per-request context passed to `SigV4Verifier` for lazy `LeadingKeys` / branch / network conditions.
 pub struct TableAuthContext<'a> {
-    pub op: Option<TargetOp>,
+    pub spec: Option<&'static TableOpSpec>,
     pub body: Option<&'a Arc<Value>>,
     pub branch_ctx: Option<&'a TableBranchContext>,
     pub executor: Option<&'a Arc<dyn PartitionExecutor>>,
@@ -54,7 +54,7 @@ pub struct TableAuthContext<'a> {
 impl Default for TableAuthContext<'_> {
     fn default() -> Self {
         Self {
-            op: None,
+            spec: None,
             body: None,
             branch_ctx: None,
             executor: None,
@@ -67,7 +67,7 @@ impl Default for TableAuthContext<'_> {
 }
 
 struct LeadingKeysContext {
-    op: TargetOp,
+    spec: &'static TableOpSpec,
     table: String,
     body: Arc<Value>,
     branch_ctx: Option<TableBranchContext>,
@@ -76,9 +76,9 @@ struct LeadingKeysContext {
 
 impl LeadingKeysContext {
     fn from_auth_ctx(table_name: Option<&str>, ctx: &TableAuthContext<'_>) -> Option<Self> {
-        match (ctx.op, table_name, ctx.body, ctx.executor) {
-            (Some(op), Some(table), Some(body), Some(executor)) => Some(Self {
-                op,
+        match (ctx.spec, table_name, ctx.body, ctx.executor) {
+            (Some(spec), Some(table), Some(body), Some(executor)) => Some(Self {
+                spec,
                 table: table.to_owned(),
                 body: Arc::clone(body),
                 branch_ctx: ctx.branch_ctx.cloned(),
@@ -172,15 +172,13 @@ impl SigV4Verifier {
         .await?;
 
         let leading_ctx = LeadingKeysContext::from_auth_ctx(table_name, ctx);
-        let op_requires_leading_keys = ctx
-            .op
-            .is_some_and(crate::table::leading_keys::requires_leading_keys);
+        let op_requires_leading_keys = ctx.spec.is_some_and(TableOpSpec::requires_leading_keys);
         let loader = move |needs: &ContextNeeds| -> Result<LazyResourceContext, GatewaySigV4Error> {
             let mut leading_keys = Vec::new();
             if needs.needs_leading_keys {
                 if let Some(lctx) = leading_ctx.as_ref() {
                     leading_keys = crate::table::leading_keys::extract_for_table_with_branch(
-                        lctx.op,
+                        lctx.spec,
                         &lctx.table,
                         lctx.body.as_ref(),
                         lctx.branch_ctx.as_ref(),
@@ -298,7 +296,7 @@ impl SigV4Verifier {
                 "access to platform-managed table '{table}' is forbidden"
             )));
         }
-        if ctx.op == Some(TargetOp::CreateTable) {
+        if ctx.spec.is_some_and(|s| s.op == TargetOp::CreateTable) {
             contracts::authz::validate_namespace(caller_namespace)
                 .map_err(|_| DynamoError::access_denied("invalid caller namespace"))?;
             return Ok(self.table_arn(caller_namespace, table));
