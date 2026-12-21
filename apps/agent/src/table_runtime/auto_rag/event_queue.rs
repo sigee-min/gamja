@@ -110,6 +110,7 @@ impl AutoRagRuntime {
         let job_work = {
             let _guard = self.process_lock.lock();
             self.step_bucket_jobs_locked(DEFAULT_BACKFILL_PAGE_LIMIT)?
+                .into_count()
         };
         Ok(processed.saturating_add(job_work).saturating_add(recovered))
     }
