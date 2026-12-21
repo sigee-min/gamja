@@ -81,58 +81,71 @@ pub(super) enum NumericUnaryOp {
     Abs,
 }
 
-pub(super) fn eval_unary(op: UnaryOp, v: RdbValue) -> RdbResult<RdbValue> {
+pub(super) fn eval_unary<'o>(op: UnaryOp, v: Cow<'o, RdbValue>) -> RdbResult<Cow<'o, RdbValue>> {
     match op {
-        UnaryOp::Not => Ok(as_bool(&v)?.map_or(RdbValue::Null, |b| RdbValue::Bool(!b))),
+        UnaryOp::Not => Ok(Cow::Owned(
+            as_bool(&v)?.map_or(RdbValue::Null, |b| RdbValue::Bool(!b)),
+        )),
         UnaryOp::Pos => eval_numeric_unary(v, NumericUnaryOp::Pos),
         UnaryOp::Neg => eval_numeric_unary(v, NumericUnaryOp::Neg),
     }
 }
 
-pub(super) fn eval_numeric_unary(v: RdbValue, op: NumericUnaryOp) -> RdbResult<RdbValue> {
+pub(super) fn eval_numeric_unary<'o>(
+    v: Cow<'o, RdbValue>,
+    op: NumericUnaryOp,
+) -> RdbResult<Cow<'o, RdbValue>> {
     macro_rules! int_unary {
         ($n:expr, $var:ident) => {
             match op {
-                NumericUnaryOp::Pos => Ok(RdbValue::$var($n)),
+                NumericUnaryOp::Pos => Ok(v),
                 NumericUnaryOp::Neg => $n
                     .checked_neg()
-                    .map(RdbValue::$var)
+                    .map(|x| Cow::Owned(RdbValue::$var(x)))
                     .ok_or_else(integer_overflow),
                 NumericUnaryOp::Abs => $n
                     .checked_abs()
-                    .map(RdbValue::$var)
+                    .map(|x| Cow::Owned(RdbValue::$var(x)))
                     .ok_or_else(integer_overflow),
             }
         };
     }
-    match v {
-        RdbValue::Null => Ok(RdbValue::Null),
-        RdbValue::Int2(n) => int_unary!(n, Int2),
-        RdbValue::Int4(n) => int_unary!(n, Int4),
-        RdbValue::Int8(n) => int_unary!(n, Int8),
-        RdbValue::Float4(f) => Ok(RdbValue::Float4(match op {
-            NumericUnaryOp::Pos => f,
-            NumericUnaryOp::Neg => -f,
-            NumericUnaryOp::Abs => f.abs(),
-        })),
-        RdbValue::Float8(f) => Ok(RdbValue::Float8(match op {
-            NumericUnaryOp::Pos => f,
-            NumericUnaryOp::Neg => -f,
-            NumericUnaryOp::Abs => f.abs(),
-        })),
+    macro_rules! float_unary {
+        ($f:expr, $var:ident) => {
+            Ok(match op {
+                NumericUnaryOp::Pos => v,
+                NumericUnaryOp::Neg => Cow::Owned(RdbValue::$var(-$f)),
+                NumericUnaryOp::Abs => Cow::Owned(RdbValue::$var($f.abs())),
+            })
+        };
+    }
+    match &*v {
+        RdbValue::Null => Ok(v),
+        RdbValue::Int2(n) => int_unary!(*n, Int2),
+        RdbValue::Int4(n) => int_unary!(*n, Int4),
+        RdbValue::Int8(n) => int_unary!(*n, Int8),
+        RdbValue::Float4(f) => float_unary!(*f, Float4),
+        RdbValue::Float8(f) => float_unary!(*f, Float8),
         RdbValue::Numeric(s) => {
-            let (neg, mag, exp, _) = parse_decimal(&s).ok_or_else(|| invalid_numeric(&s))?;
+            let (neg, mag, exp, _) = parse_decimal(s).ok_or_else(|| invalid_numeric(s))?;
             let out_neg = exp.is_some()
                 && match op {
                     NumericUnaryOp::Pos => neg,
                     NumericUnaryOp::Neg => !neg,
                     NumericUnaryOp::Abs => false,
                 };
-            Ok(RdbValue::Numeric(if out_neg {
-                format!("-{mag}")
+            if out_neg == neg && s.len() == mag.len() + usize::from(neg) {
+                return Ok(v);
+            }
+            let out = if out_neg {
+                let mut buf = String::with_capacity(mag.len() + 1);
+                buf.push('-');
+                buf.push_str(mag);
+                buf
             } else {
                 mag.to_owned()
-            }))
+            };
+            Ok(Cow::Owned(RdbValue::Numeric(out)))
         }
         _ => Err(RdbError::datatype_mismatch(match op {
             NumericUnaryOp::Abs => "abs requires numeric argument",
