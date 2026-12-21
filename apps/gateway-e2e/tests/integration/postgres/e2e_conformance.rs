@@ -1171,6 +1171,105 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             assert!(!tg.contains(&b'E') && ts[0].iter().map(|c| c.2).eq(wf.iter().copied()));
             assert_eq!(ds, [wb], "{q} {oids:?} {n} {rf:?}");
         }
+        // 4d2. pgwire text/binary array output codec (#3853).
+        let dec = |b: &[u8], n: i32| {
+            let (mut p, mut o) = (0usize, vec![]);
+            for _ in 0..n {
+                let l = i32::from_be_bytes(b[p..p + 4].try_into().unwrap());
+                o.push((l >= 0).then(|| b[p + 4..p + 4 + l as usize].to_vec()));
+                p += 4 + l.max(0) as usize;
+            }
+            assert_eq!(p, b.len());
+            o
+        };
+        let dr = |d: &[u8]| dec(&d[2..], i16::from_be_bytes([d[0], d[1]]).into());
+        let da = |b: &[u8]| {
+            let w = |i| i32::from_be_bytes(b[i..i + 4].try_into().unwrap());
+            let (nd, dm) = (w(0), (w(0) > 0).then(|| (w(12), w(16))));
+            let es = dec(&b[12 + (nd > 0) as usize * 8..], dm.map_or(0, |d| d.0));
+            (nd, w(4), w(8) as u32, dm, es)
+        };
+        let ab = |eo, s: &str| {
+            let f = |x| (x != "-").then(|| hx(x));
+            let es = if s.is_empty() {
+                vec![]
+            } else {
+                s.split(',').map(f).collect()
+            };
+            let (d, h) = (
+                (!es.is_empty()).then_some((es.len() as i32, 1)),
+                es.iter().any(Option::is_none),
+            );
+            (i32::from(d.is_some()), i32::from(h), eo, d, es)
+        };
+        let q = r#"ARRAY['a"b','c\d','{e}','f g','null']"#;
+        let t = r#"{"a\"b","c\\d","{e}","f g","null"}"#;
+        let (nm, nw) = ("ARRAY['1.20'::numeric,NULL]", "0002000000000002000107d0,-");
+        let (ni, iw) = ("ARRAY[1::int4,NULL,3::int4]", "00000001,-,00000003");
+        let cases = [
+            ("ARRAY['a,b']", 1009, r#"{"a,b"}"#, Some((25, "612c62"))),
+            ("ARRAY['a','b']", 1009, "{a,b}", Some((25, "61,62"))),
+            ("ARRAY[NULL]", 1009, "{NULL}", Some((25, "-"))),
+            ("ARRAY['NULL']", 1009, r#"{"NULL"}"#, Some((25, "4e554c4c"))),
+            ("ARRAY[]", 1009, "{}", Some((25, ""))),
+            ("ARRAY[]::int4[]", 1007, "{}", Some((23, ""))),
+            ("ARRAY[NULL::int4]", 1007, "{NULL}", Some((23, "-"))),
+            ("ARRAY['','a']", 1009, r#"{"",a}"#, Some((25, ",61"))),
+            (
+                q,
+                1009,
+                t,
+                Some((25, "612262,635c64,7b657d,662067,6e756c6c")),
+            ),
+            (ni, 1007, "{1,NULL,3}", Some((23, iw))),
+            (nm, 2277, "{1.20,NULL}", Some((1700, nw))),
+            ("NULL::text[]", 1009, "", None),
+        ];
+        let mut qx = async |s: &str, rf: &[i16], lim: u8| {
+            let p = mk_p(s, &[]);
+            let (b, e) = (
+                mk_b("ar", 0, rf),
+                [b"ar\0\0\0\0".as_slice(), &[lim]].concat(),
+            );
+            xf(
+                &mut prod,
+                &[(b'P', &p), (b'B', &b), (b'D', b"Par\0"), (b'E', &e)],
+            )
+            .await
+        };
+        for (expr, oid, wtxt, wbin) in cases {
+            for f in [0i16, 1] {
+                let (tg, ts, ds, _) = qx(&format!("SELECT {expr}"), &[f], 0).await;
+                let c = dr(&ds[0])[0].clone();
+                assert!(!tg.contains(&b'E') && (ts[0][0].1, ts[0][0].2) == (oid, f));
+                match (wbin, f) {
+                    (None, _) => assert_eq!(c, None, "{expr}"),
+                    (Some(_), 0) => assert_eq!(c.as_deref(), Some(wtxt.as_bytes()), "{expr}"),
+                    (Some((eo, s)), 1) => assert_eq!(da(&c.unwrap()), ab(eo, s), "{expr}"),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let (tg, ts, ds, _) = qx("SELECT ARRAY['a,b'],ARRAY[1::int4,2::int4]", &[1, 0], 0).await;
+        let (mc, ab1) = (dr(&ds[0]), ab(25, "612c62"));
+        assert!(!tg.contains(&b'E') && ts[0].iter().map(|c| (c.1, c.2)).eq([(1009, 1), (1007, 0)]));
+        assert!(da(mc[0].as_deref().unwrap()) == ab1 && mc[1].as_deref() == Some(b"{1,2}"));
+        let pq = "SELECT id,CASE WHEN id=1 THEN ARRAY['a,b'] ELSE ARRAY[NULL] END FROM items ORDER BY id";
+        let (t1, s1, d1, _) = qx(pq, &[0, 1], 1).await;
+        let (t2, _, d2, _) = xf(&mut prod, &[(b'E', b"ar\0\0\0\0\x01")]).await;
+        let (r1, r2) = (dr(&d1[0])[1].clone(), dr(&d2[0])[1].clone());
+        assert!(t1.contains(&b's') && t2.contains(&b'C') && (s1[0][1].1, s1[0][1].2) == (1009, 1));
+        assert!(da(&r1.unwrap()) == ab1 && da(&r2.unwrap()) == ab(25, "-"));
+        let ep = mk_p("SELECT ARRAY[ARRAY[1],ARRAY[2]]", &[]);
+        prod.write_frame(b'P', &ep).await;
+        prod.write_frame(b'B', &mk_b("ae", 0, &[1])).await;
+        prod.write_frame(b'D', b"Pae\0").await;
+        let er = ex_f(&mut prod, b'E', b"ae\0\0\0\0\0").await;
+        assert!(!er.0.contains(&b'D') && er.2.as_deref() == Some("0A000") && er.3 == b'I');
+        assert_eq!(
+            prod.query_ok("SELECT ARRAY['a,b']").await.rows[0][0].as_deref(),
+            Some(r#"{"a,b"}"#)
+        );
         prod.query_ok("BEGIN").await;
         let (pf, bf) = (mk_p("SELECT $1", &[23]), mk_b("rp", 0, &[]));
         for (t, b) in [(b'P', &pf[..]), (b'B', &bf[..]), (b'S', &[])] {
