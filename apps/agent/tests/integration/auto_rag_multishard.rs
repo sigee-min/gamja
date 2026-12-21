@@ -536,10 +536,9 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
                 if tb.load(Relaxed) {
                     break;
                 }
-                if let Ok(mut tx) = sb.begin_write() {
-                    let (d, p, v) = pair[n & 1];
-                    let _ = (tx.delete(d), tx.put(p, v), tx.commit());
-                }
+                let (d, p, v) = pair[n & 1];
+                let ops = [volume::KvOp::Delete(d), volume::KvOp::Put(p, v)];
+                let _ = sb.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT);
             }
         });
         assert!((0..400).all(|_| put("b-flip", "flip_tbl").as_ref().is_err_and(tc)));
