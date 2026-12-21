@@ -106,9 +106,11 @@ impl AutoRagRuntime {
                 sched.stats.record_turn(budget.raw_scanned, budget.probes);
                 let idle = sched.lane(DiscoveryLaneKind::Jobs).is_idle_done()
                     && (!self.enrolled || sched.lane(DiscoveryLaneKind::Creations).is_idle_done());
-                if idle && work_done == 0 && first_error.is_none() {
+                if idle || work_done > 0 || first_error.is_some() {
                     for l in &mut sched.lanes {
-                        l.reset_idle();
+                        if l.is_idle_done() {
+                            l.reset_idle();
+                        }
                     }
                 }
                 idle

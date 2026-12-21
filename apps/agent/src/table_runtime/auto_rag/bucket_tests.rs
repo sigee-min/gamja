@@ -961,6 +961,101 @@ mod scale {
                     && (st0 != 0 || st.peak_reconcile_states >= 1)
             );
         }
+        // C4h: independent lane rearming, bounded revisit, prune error recovery, and restart.
+        {
+            use super::super::reconcile::{
+                DEFAULT_DISCOVERY_BUDGET as B, revisit_bound_turns as bnd,
+            };
+            let (pth, br, now) = (
+                dir.path().join("c4h.img"),
+                Arc::new(InMemBucketReader::new()),
+                model::time::now_ms(),
+            );
+            let fx = SingleNodeFixture::create(&pth, 1 << 30)?;
+            let (b0, b1, b2, b3) = ("b-j-busy", "b-j-due", "b-j-delay", "b-z-prune");
+            (0..24).for_each(|k| br.put(b0, &format!("k{k:02}.md"), "e", b"b".into()));
+            for b in [b1, b2, b3] {
+                (0..2).for_each(|k| br.put(b, &format!("d{k}.md"), "e", b"ok".into()));
+            }
+            let rt0 = fx.runtime(br.clone());
+            let w = rt0.zero_egress_worker();
+            for b in [b0, b1, b2, b3] {
+                rt0.put_bucket_auto_index(&put_req(b, true))?;
+                let mut j = job(&w, b)?;
+                (
+                    j.owned,
+                    j.backfill_done,
+                    j.last_reconciled_ms,
+                    j.updated_at_ms,
+                ) = (false, b != b0, Some(now), now);
+                w.put_bucket_job(&j)?;
+            }
+            let set_j = |w: &AutoRagWorker, b, d, l| -> Result<()> {
+                let mut j = job(w, b)?;
+                (j.backfill_done, j.last_reconciled_ms) = (d, Some(l));
+                w.put_bucket_job(&j)
+            };
+            drop(rt0);
+            let rt = fx.runtime(br.clone()).with_enrollment(true);
+            rt.set_reconcile_interval_ms(50);
+            // 1. Creation intent after empty sweep while b-j-busy stays productive.
+            assert!(rt.step_bucket_jobs(1)? > 0 && !job(&w, b0)?.backfill_done);
+            let p1 = w.get_policy("bucket.b-j-due")?.unwrap();
+            let it = I {
+                provider_fingerprint: p1.provider_fingerprint(),
+                target_table: p1.target_table,
+                incarnation: 3,
+            };
+            w.put_bucket_creation_intent(b1, &it)?;
+            assert!((0..bnd(4, B)).any(|_| rt.step_bucket_jobs(1).is_err()));
+            assert!(!job(&w, b0)?.backfill_done);
+            // 2. Inverse + delayed due: Jobs quiet while Creations keeps failing.
+            set_j(&w, b0, true, now + 60_000)?;
+            set_j(&w, b3, true, now + 60_000)?;
+            assert!((0..bnd(4, B)).any(|_| rt.step_bucket_jobs(1).is_err()));
+            set_j(&w, b1, true, 0)?;
+            set_j(&w, b2, true, now.saturating_sub(60))?;
+            let ok = |b, l| job(&w, b).is_ok_and(|j| j.last_reconciled_ms > Some(l));
+            assert!((0..bnd(4, B)).any(|_| {
+                let _ = rt.step_bucket_jobs(4);
+                ok(b1, 0) && ok(b2, now)
+            }));
+            assert!(w.get_bucket_creation_intent(b1)?.is_some());
+            // 3. Repeated prune failure must not freeze discovery; recovery restores quiet return.
+            set_j(&w, b3, true, 0)?;
+            for _ in 0..bnd(4, B) {
+                let _ = rt.step_bucket_jobs(1);
+                if rt.repair_scheduler.lock().reconciles.contains_key(b3) {
+                    break;
+                }
+            }
+            let pk = [contracts::auto_rag::AUTO_RAG_JOB_PREFIX, b3.as_bytes()].concat();
+            let saved = fx.tr.engine().store().snapshot()?.get(&pk)?.unwrap();
+            let raw = |v: &[u8]| -> Result<()> {
+                let mut tx = fx.tr.engine().store().begin_write()?;
+                tx.put(&pk, v)?;
+                tx.commit().map(|_| ())
+            };
+            raw(b"corrupt")?;
+            let r0 = rt.discovery_stats().raw_scanned_total;
+            assert!(matches!(rt.step_bucket_jobs(1), Err(Error::Corruption(_))));
+            assert!(matches!(rt.step_bucket_jobs(1), Err(Error::Corruption(_))));
+            assert!(rt.discovery_stats().raw_scanned_total > r0);
+            raw(&saved)?;
+            // 4. Restart recovers persisted intent, zero duplicates, quiet return.
+            drop((w, rt, fx));
+            let fx = SingleNodeFixture::open(&pth)?;
+            let rt = fx.runtime(br).with_enrollment(true);
+            rt.set_reconcile_interval_ms(60_000);
+            let w = rt.zero_egress_worker();
+            assert!((0..bnd(4, B)).any(|_| rt.step_bucket_jobs(4).is_err()));
+            w.delete_bucket_creation_intent(b1)?;
+            set_j(&w, b0, false, now)?;
+            assert!((0..80).any(|_| matches!(rt.step_bucket_jobs(32), Ok(0))));
+            let dtid = fx.table_id(&job(&w, b1)?.target_table)?;
+            assert!(rt.discovery_stats().peak_reconcile_states <= 16 && job(&w, b0)?.backfill_done);
+            assert_eq!(query_doc_chunks(fx.tr.engine(), dtid, b1, "d0.md")?, 1);
+        }
         Ok(())
     }
 }
