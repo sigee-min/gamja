@@ -10,9 +10,9 @@ use http::StatusCode;
 use stack::{
     deploy::BranchDeployClient,
     engine::{
-        self, ApplyOptions, ApplyReport, DeploymentRecord, DriverRegistry, EngineError,
+        self, ApplyOptions, ApplyReport, DeploymentRecord, Digest, DriverRegistry, EngineError,
         JournalEntry, Lease, LeaseIntent, Plan, PlanOptions, ResourceGraph, StackStatePort,
-        StackTarget, StateError,
+        StackTarget, StateError, apply::BranchApplyContext, plan::BranchPlanContext,
     },
     spec::{self, ValidatedStack},
 };
@@ -223,6 +223,10 @@ impl BranchDeployClient for StackDeployClient {
             .map_err(|e| StackBranchError::Internal(format!("decode branch response: {e}")))
     }
 
+    fn expected_plan_digest(&self) -> Option<&Digest> {
+        self.apply_options.expected_plan_digest.as_ref()
+    }
+
     async fn plan_target(
         &self,
         target: &StackTarget,
@@ -230,13 +234,26 @@ impl BranchDeployClient for StackDeployClient {
         manager: &str,
         destroy: bool,
     ) -> Result<Plan, EngineError> {
+        self.plan_target_with_branch(target, graph, manager, destroy, None)
+            .await
+    }
+
+    async fn plan_target_with_branch(
+        &self,
+        target: &StackTarget,
+        graph: &ResourceGraph,
+        manager: &str,
+        destroy: bool,
+        branch: Option<&BranchPlanContext>,
+    ) -> Result<Plan, EngineError> {
         let state = self.registry_client(Vec::new(), manager, destroy);
-        engine::plan(
+        engine::plan::plan_with_branch(
             target,
             graph,
             &state,
             &self.drivers,
             &PlanOptions::default(),
+            branch,
         )
         .await
     }
@@ -249,6 +266,19 @@ impl BranchDeployClient for StackDeployClient {
         manager: &str,
         destroy: bool,
     ) -> Result<ApplyReport, EngineError> {
+        self.apply_target_with_branch(target, graph, spec, manager, destroy, None)
+            .await
+    }
+
+    async fn apply_target_with_branch(
+        &self,
+        target: &StackTarget,
+        graph: &ResourceGraph,
+        spec: Option<&ValidatedStack>,
+        manager: &str,
+        destroy: bool,
+        branch: Option<&BranchApplyContext>,
+    ) -> Result<ApplyReport, EngineError> {
         let compressed = if destroy {
             let (_, _, stored) = StackRegistryClient::public(self.registry.clone(), Vec::new())
                 .get(target)
@@ -258,12 +288,13 @@ impl BranchDeployClient for StackDeployClient {
             compress_spec(spec)?
         };
         let state = self.registry_client(compressed, manager, destroy);
-        Box::pin(engine::apply(
+        Box::pin(engine::apply::apply_with_branch(
             target,
             graph,
             &state,
             &self.drivers,
             &self.apply_options,
+            branch,
         ))
         .await
     }

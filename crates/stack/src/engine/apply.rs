@@ -6,8 +6,10 @@ use crate::engine::execute::{
     ExecContext, NodeExecInput, execute_node_change, execute_prune_item, execute_retirement,
 };
 use crate::engine::graph::ResourceGraph;
-use crate::engine::plan::{Cleanup, EvaluatedPlan, plan_with_record};
-use crate::engine::state::{StackStatePort, StackTarget};
+use crate::engine::plan::{BranchPlanContext, Cleanup, plan_with_record};
+use crate::engine::state::{
+    DeploymentRecord, JournalEntry, StackBranchBinding, StackStatePort, StackTarget,
+};
 use crate::engine::types::{
     AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange, FieldDiff,
 };
@@ -15,6 +17,66 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+
+/// Exact `stack_branch` creation transition (`None` or `PendingCreate` -> `Owned`)
+/// proved under the deployment lease and journal protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedBranchTransition {
+    before: Option<StackBranchBinding>,
+    after: StackBranchBinding,
+}
+
+impl OwnedBranchTransition {
+    /// Constructs a proved transition only from `None` or a matching `PendingCreate` to `Owned`.
+    pub fn new(before: Option<StackBranchBinding>, name: String, stack_id: String) -> Option<Self> {
+        if name.is_empty() || stack_id.is_empty() {
+            return None;
+        }
+        match &before {
+            None => {}
+            Some(StackBranchBinding::PendingCreate {
+                name: pending_name, ..
+            }) if pending_name == &name => {}
+            _ => return None,
+        }
+        Some(Self {
+            before,
+            after: StackBranchBinding::Owned { name, stack_id },
+        })
+    }
+
+    fn expected_prior(&self, current: &DeploymentRecord) -> Option<DeploymentRecord> {
+        if current.stack_branch() != Some(&self.after) {
+            return None;
+        }
+        let mut prior = current.clone();
+        prior.apply_journal(JournalEntry::StackBranchCleared).ok()?;
+        if let Some(StackBranchBinding::PendingCreate {
+            name,
+            creation_token,
+            as_of,
+            members,
+        }) = &self.before
+        {
+            prior
+                .apply_journal(JournalEntry::StackBranchPendingCreate {
+                    name: name.clone(),
+                    creation_token: creation_token.clone(),
+                    as_of: *as_of,
+                    members: members.clone(),
+                })
+                .ok()?;
+        }
+        Some(prior)
+    }
+}
+
+/// Branch plan binding and optional proved creation transition for [`apply_with_branch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchApplyContext {
+    pub plan: BranchPlanContext,
+    pub transition: Option<OwnedBranchTransition>,
+}
 
 /// Settle previously authorized, receipt-backed deletions under the current lease.
 /// Plan all new changes and dependency constraints before dispatching them.
@@ -24,6 +86,18 @@ pub async fn apply<S: StackStatePort + ?Sized>(
     state: &S,
     drivers: &DriverRegistry,
     opts: &ApplyOptions,
+) -> Result<ApplyReport, EngineError> {
+    apply_with_branch(target, graph, state, drivers, opts, None).await
+}
+
+/// Reconciles a branch target while validating an optional proved branch-creation transition.
+pub async fn apply_with_branch<S: StackStatePort + ?Sized>(
+    target: &StackTarget,
+    graph: &ResourceGraph,
+    state: &S,
+    drivers: &DriverRegistry,
+    opts: &ApplyOptions,
+    branch: Option<&BranchApplyContext>,
 ) -> Result<ApplyReport, EngineError> {
     let initial_lease = state
         .acquire_lease(
@@ -40,7 +114,7 @@ pub async fn apply<S: StackStatePort + ?Sized>(
         drivers,
         lease_slot: &lease_slot,
     };
-    let body = apply_under_lease(ctx, graph, opts, None);
+    let body = apply_under_lease(ctx, graph, opts, branch, None);
     let renew = async {
         loop {
             tokio::time::sleep(opts.lease_renew_interval).await;
@@ -68,6 +142,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     ctx: ExecContext<'_, S>,
     graph: &ResourceGraph,
     opts: &ApplyOptions,
+    branch: Option<&BranchApplyContext>,
     conflict: Option<&super::ResourceAddr>,
 ) -> Result<ApplyReport, EngineError> {
     let concurrency = opts.concurrency.max(1);
@@ -119,7 +194,40 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     for entry in settled {
         original.apply_journal(entry)?;
     }
-    let EvaluatedPlan {
+    let branch_plan = branch.map(|b| &b.plan);
+    let evaluated = plan_with_record(
+        graph,
+        &original,
+        ctx.drivers,
+        concurrency,
+        Some(&ctx),
+        branch_plan,
+    )
+    .await?;
+
+    if let Some(expected) = &opts.expected_plan_digest
+        && *expected != evaluated.plan.plan_digest
+    {
+        let matches_transition = match branch.and_then(|b| b.transition.as_ref()) {
+            Some(transition) => match (
+                transition.expected_prior(&original),
+                transition.expected_prior(&evaluated.record),
+            ) {
+                (Some(orig_prior), Some(rec_prior)) => {
+                    evaluated.digest_for(&orig_prior, &rec_prior, branch_plan)? == *expected
+                }
+                _ => false,
+            },
+            None => false,
+        };
+        if !matches_transition {
+            return Err(EngineError::PlanStale {
+                expected: expected.clone(),
+                actual: evaluated.plan.plan_digest,
+            });
+        }
+    }
+    let crate::engine::plan::EvaluatedPlan {
         prepared,
         plan,
         record,
@@ -127,16 +235,8 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         existing,
         detach,
         cleanup,
-    } = plan_with_record(graph, &original, ctx.drivers, concurrency, Some(&ctx)).await?;
-
-    if let Some(expected) = &opts.expected_plan_digest
-        && *expected != plan.plan_digest
-    {
-        return Err(EngineError::PlanStale {
-            expected: expected.clone(),
-            actual: plan.plan_digest,
-        });
-    }
+        ..
+    } = evaluated;
     if !plan.errors.is_empty() {
         return Err(EngineError::PlanErrors(plan.errors));
     }
@@ -252,7 +352,8 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
                 source: super::DriverError::Conflict,
             }) = &wave
         {
-            let mut fresh = Box::pin(apply_under_lease(ctx, graph, opts, Some(addr))).await?;
+            let mut fresh =
+                Box::pin(apply_under_lease(ctx, graph, opts, branch, Some(addr))).await?;
             report.applied.append(&mut fresh.applied);
             fresh.applied = report.applied;
             fresh.resumed_pending += report.resumed_pending;

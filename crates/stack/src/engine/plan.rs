@@ -26,12 +26,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct EvaluatedPlan {
     pub(crate) prepared: BTreeMap<ResourceAddr, super::ResourceNode>,
+    pub(crate) observations: BTreeMap<ResourceAddr, Live>,
     pub(crate) plan: Plan,
     pub(crate) record: DeploymentRecord,
     pub(crate) recovery: Vec<JournalEntry>,
     pub(crate) existing: BTreeMap<ResourceAddr, InventoryItem>,
     pub(crate) detach: Vec<Vec<Cleanup>>,
     pub(crate) cleanup: Vec<Vec<Cleanup>>,
+}
+
+/// Canonical branch target context bound into [`PlanDigestInput`] for branch plans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPlanContext {
+    pub target: StackTarget,
+    pub main_generation: u64,
+    pub members: Vec<contracts::branch_stack::MemberSpec>,
 }
 
 type CleanupDigestKey<'a> = (&'a ResourceAddr, &'a PhysicalId, Option<ChangeAction>);
@@ -50,6 +60,31 @@ struct PlanDigestInput<'a> {
     detach_tasks: Vec<Vec<CleanupDigestKey<'a>>>,
     cleanup_tasks: Vec<Vec<CleanupDigestKey<'a>>>,
     spec_digest: &'a Digest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<&'a BranchPlanContext>,
+}
+
+impl EvaluatedPlan {
+    pub(crate) fn digest_for(
+        &self,
+        original: &DeploymentRecord,
+        recovered: &DeploymentRecord,
+        branch: Option<&BranchPlanContext>,
+    ) -> Result<Digest, EngineError> {
+        canonical_json_digest(&PlanDigestInput {
+            original,
+            recovered,
+            prepared: self.prepared.values().collect(),
+            observations: self.observations.iter().collect(),
+            changes: &self.plan.changes,
+            errors: &self.plan.errors,
+            detach: &self.plan.detach,
+            detach_tasks: digest_keys(&self.detach),
+            cleanup_tasks: digest_keys(&self.cleanup),
+            spec_digest: &self.plan.spec_digest,
+            branch,
+        })
+    }
 }
 
 /// Computes a deterministic reconcile plan. Signed reads coordinate a lease
@@ -60,6 +95,18 @@ pub async fn plan<S: StackStatePort + Clone + 'static>(
     state: &S,
     drivers: &DriverRegistry,
     opts: &PlanOptions,
+) -> Result<Plan, EngineError> {
+    plan_with_branch(target, graph, state, drivers, opts, None).await
+}
+
+/// Computes a deterministic reconcile plan bound to an optional [`BranchPlanContext`].
+pub async fn plan_with_branch<S: StackStatePort + Clone + 'static>(
+    target: &StackTarget,
+    graph: &ResourceGraph,
+    state: &S,
+    drivers: &DriverRegistry,
+    opts: &PlanOptions,
+    branch: Option<&BranchPlanContext>,
 ) -> Result<Plan, EngineError> {
     let record = state.load(target).await?;
     for pending in record.pending().values() {
@@ -83,10 +130,10 @@ pub async fn plan<S: StackStatePort + Clone + 'static>(
                 .is_ok_and(|d| d.observation_requires_lease())
         })
     {
-        return leased_plan(target, graph, state.clone(), drivers, opts).await;
+        return leased_plan(target, graph, state.clone(), drivers, opts, branch).await;
     }
     Ok(
-        plan_with_record(graph, &record, drivers, opts.concurrency, None)
+        plan_with_record(graph, &record, drivers, opts.concurrency, None, branch)
             .await?
             .plan,
     )
@@ -109,6 +156,7 @@ pub(crate) async fn plan_with_record(
     drivers: &DriverRegistry,
     concurrency: usize,
     fence: Option<&dyn super::MutationFence>,
+    branch: Option<&BranchPlanContext>,
 ) -> Result<EvaluatedPlan, EngineError> {
     let recovery = project_pending(original, drivers, fence).await?;
     let record = recovery.record;
@@ -176,38 +224,29 @@ pub(crate) async fn plan_with_record(
     });
     errors.dedup();
 
-    let plan_digest = canonical_json_digest(&PlanDigestInput {
-        original,
-        recovered: &record,
-        prepared: observed.prepared.values().collect(),
-        observations: observed.observations.iter().collect(),
-        changes: &changes,
-        errors: &errors,
-        detach: &detach,
-        detach_tasks: digest_keys(&detach_waves),
-        cleanup_tasks: digest_keys(&cleanup),
-        spec_digest: graph.spec_digest(),
-    })?;
     let plan = Plan {
         format: PLAN_FORMAT_V1.to_owned(),
         base_generation: record.generation,
         spec_digest: graph.spec_digest().clone(),
-        plan_digest,
+        plan_digest: Digest::default(),
         changes,
         errors,
         detach,
         retire: record.retiring().values().cloned().collect(),
         recovery_entries: recovery.entries.len(),
     };
-    Ok(EvaluatedPlan {
+    let mut evaluated = EvaluatedPlan {
         prepared: observed.prepared,
+        observations: observed.observations,
         plan,
         record,
         recovery: recovery.entries,
         existing: observed.existing,
         detach: detach_waves,
         cleanup,
-    })
+    };
+    evaluated.plan.plan_digest = evaluated.digest_for(original, &evaluated.record, branch)?;
+    Ok(evaluated)
 }
 
 fn digest_keys(waves: &[Vec<Cleanup>]) -> Vec<Vec<CleanupDigestKey<'_>>> {
@@ -229,6 +268,7 @@ async fn leased_plan<S: StackStatePort + Clone + 'static>(
     state: S,
     drivers: &DriverRegistry,
     opts: &PlanOptions,
+    branch: Option<&BranchPlanContext>,
 ) -> Result<Plan, EngineError> {
     use super::{MutationFence, execute::ExecContext};
     let (ready, lease) = tokio::sync::oneshot::channel();
@@ -260,8 +300,15 @@ async fn leased_plan<S: StackStatePort + Clone + 'static>(
             lease_slot: &parking_lot::Mutex::new(lease),
         };
         let record = state.load(target).await?;
-        let evaluated =
-            plan_with_record(graph, &record, drivers, opts.concurrency, Some(&ctx)).await?;
+        let evaluated = plan_with_record(
+            graph,
+            &record,
+            drivers,
+            opts.concurrency,
+            Some(&ctx),
+            branch,
+        )
+        .await?;
         ctx.checkpoint().await?;
         Ok(evaluated.plan)
     }
