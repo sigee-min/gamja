@@ -381,8 +381,7 @@ impl Parser<'_> {
             });
         }
         if self.consume_if(&Token::LParen) {
-            let is_row_ctor = !quoted && first == "row";
-            return self.parse_fn_args(None, first, is_row_ctor);
+            return self.parse_fn_args(None, first, !quoted);
         }
         Ok(Expr::Column {
             table: None,
@@ -394,7 +393,7 @@ impl Parser<'_> {
         &mut self,
         schema: Option<String>,
         name: String,
-        is_row_ctor: bool,
+        allow_syntax_form: bool,
     ) -> RdbResult<Expr> {
         let (args, star, distinct) = if self.consume_if(&Token::Star) {
             self.expect(&Token::RParen)?;
@@ -402,7 +401,7 @@ impl Parser<'_> {
         } else {
             let distinct = self.consume_kw("DISTINCT");
             let mut args = Vec::new();
-            if self.peek() != &Token::RParen {
+            if (allow_syntax_form && name == "coalesce") || self.peek() != &Token::RParen {
                 self.parse_nonempty_expr_list_into(&mut args)?;
             }
             self.expect(&Token::RParen)?;
@@ -449,7 +448,7 @@ impl Parser<'_> {
                 },
             );
         }
-        if is_row_ctor {
+        if allow_syntax_form && name == "row" {
             return Ok(Expr::Row(args));
         }
         Ok(Expr::Function {
