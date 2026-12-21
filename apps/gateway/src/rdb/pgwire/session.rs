@@ -311,9 +311,19 @@ impl PgSession {
             return self.dispatch_copy(stream, sql, dir).await;
         }
         let res = self.execute_and_update_session(sql, params, &[]).await?;
-        self.emit_query_result(stream, &res, result_formats, 0, None, false)
-            .await?;
-        Ok(())
+        if !res.columns.is_empty() {
+            self.out.row_description(&res.columns, result_formats)?;
+            self.out.check_overflow()?;
+        }
+        emit_query_result(
+            &mut self.out,
+            stream,
+            &res,
+            result_formats,
+            0,
+            res.rows.len(),
+        )
+        .await
     }
 
     async fn execute_and_update_session(
@@ -348,55 +358,6 @@ impl PgSession {
             _ => {}
         }
         Ok(res)
-    }
-
-    async fn emit_query_result<S: AsyncWrite + Unpin>(
-        &mut self,
-        stream: &mut S,
-        res: &RdbQueryResult,
-        result_formats: &[i16],
-        start_row: usize,
-        max_rows: Option<usize>,
-        already_described: bool,
-    ) -> RdbResult<(usize, bool)> {
-        if !already_described && start_row == 0 && !res.columns.is_empty() {
-            self.out.row_description(&res.columns, result_formats)?;
-            self.out.check_overflow()?;
-        }
-        let formats = FormatCodes::resolve(result_formats, res.columns.len())
-            .ok_or_else(|| RdbError::internal("result format count does not match column count"))?;
-        let end = match max_rows {
-            Some(limit) if limit > 0 => (start_row + limit).min(res.rows.len()),
-            _ => res.rows.len(),
-        };
-        for row in &res.rows[start_row..end] {
-            let cells: Vec<Option<Vec<u8>>> = match formats {
-                FormatCodes::Broadcast(fmt) => row
-                    .values
-                    .iter()
-                    .map(|val| encode_pg_value(val, fmt))
-                    .collect(),
-                FormatCodes::PerItem(many) => row
-                    .values
-                    .iter()
-                    .zip(many)
-                    .map(|(val, &fmt)| encode_pg_value(val, fmt))
-                    .collect(),
-            };
-            self.out.data_row(&cells);
-            self.out.check_overflow()?;
-            self.out.flush_if_high_water(stream).await?;
-        }
-        let suspended = end < res.rows.len();
-        if suspended {
-            self.out.portal_suspended();
-        } else if matches!(res.command_tag, RdbCommandTag::Empty) {
-            self.out.empty_query_response();
-        } else {
-            self.out.command_complete(&res.command_tag.to_pg_tag());
-        }
-        self.out.check_overflow()?;
-        Ok((end, suspended))
     }
 
     async fn dispatch_copy<S: AsyncRead + AsyncWrite + Unpin>(
@@ -581,7 +542,6 @@ impl PgSession {
     ) -> RdbResult<()> {
         let mut portal = self.extended.take_portal(portal_name)?;
         self.check_failed_tx_gate(&portal.sql)?;
-        let limit = (max_rows > 0).then_some(max_rows as usize);
         let res = match portal.buffered.take() {
             Some(r) => r,
             None => {
@@ -593,22 +553,43 @@ impl PgSession {
             }
         };
 
-        let (end, suspended) = self
-            .emit_query_result(
+        let start = portal.cursor;
+        let end = if max_rows > 0 {
+            start.saturating_add(max_rows as usize).min(res.rows.len())
+        } else {
+            res.rows.len()
+        };
+        if end == res.rows.len() {
+            return emit_query_result(
+                &mut self.out,
                 stream,
                 &res,
                 &portal.result_formats,
-                portal.cursor,
-                limit,
-                true,
+                start,
+                end,
             )
-            .await?;
-        if suspended {
-            portal.cursor = end;
-            portal.buffered = Some(res);
-            self.extended.put_portal(portal_name.to_owned(), portal)?;
+            .await;
         }
-        Ok(())
+        portal.cursor = end;
+        portal.buffered = Some(res);
+        self.extended.put_portal(portal_name.to_owned(), portal)?;
+        let portal = self.extended.get_portal(portal_name)?;
+        let Some(res) = portal.buffered.as_ref() else {
+            return Err(RdbError::internal("suspended portal missing result"));
+        };
+        let emit_res = emit_query_result(
+            &mut self.out,
+            stream,
+            res,
+            &portal.result_formats,
+            start,
+            end,
+        )
+        .await;
+        if emit_res.is_err() {
+            let _ = self.extended.close(b'P', portal_name);
+        }
+        emit_res
     }
 
     fn check_failed_tx_gate(&self, sql: &str) -> RdbResult<()> {
@@ -671,4 +652,43 @@ impl PgSession {
             }
         }
     }
+}
+
+async fn emit_query_result<S: AsyncWrite + Unpin>(
+    out: &mut BackendBuf,
+    stream: &mut S,
+    res: &RdbQueryResult,
+    result_formats: &[i16],
+    start_row: usize,
+    end: usize,
+) -> RdbResult<()> {
+    let formats = FormatCodes::resolve(result_formats, res.columns.len())
+        .ok_or_else(|| RdbError::internal("result format count does not match column count"))?;
+    for row in &res.rows[start_row..end] {
+        let cells: Vec<Option<Vec<u8>>> = match formats {
+            FormatCodes::Broadcast(fmt) => row
+                .values
+                .iter()
+                .map(|val| encode_pg_value(val, fmt))
+                .collect(),
+            FormatCodes::PerItem(many) => row
+                .values
+                .iter()
+                .zip(many)
+                .map(|(val, &fmt)| encode_pg_value(val, fmt))
+                .collect(),
+        };
+        out.data_row(&cells);
+        out.check_overflow()?;
+        out.flush_if_high_water(stream).await?;
+    }
+    if end < res.rows.len() {
+        out.portal_suspended();
+    } else if matches!(res.command_tag, RdbCommandTag::Empty) {
+        out.empty_query_response();
+    } else {
+        out.command_complete(&res.command_tag.to_pg_tag());
+    }
+    out.check_overflow()?;
+    Ok(())
 }
