@@ -84,7 +84,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
     {
         Ok(Cow::Owned(match expr {
             Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => unreachable!(),
-            Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?)?,
+            Expr::Unary { op, expr } => return eval_unary(*op, self.eval_operand(expr)?),
             Expr::IsNull { expr, negated } => {
                 RdbValue::Bool(self.eval_operand(expr)?.is_null() != *negated)
             }
@@ -385,7 +385,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
             }
             "abs" => {
                 let val = self.eval_unary_arg(args, "abs")?;
-                eval_numeric_unary(val.into_owned(), NumericUnaryOp::Abs)?
+                return eval_numeric_unary(val, NumericUnaryOp::Abs);
             }
             _ => return Err(undefined_function(name)),
         }))

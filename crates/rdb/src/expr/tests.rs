@@ -449,6 +449,11 @@ fn length_and_octet_length_semantics() {
         ("abs('-0.00'::numeric)", N("0.00".into())),
         ("-'1.20e+3'::numeric", N("-1.20e+3".into())),
         ("abs('-1.20e-3'::numeric)", N("1.20e-3".into())),
+        ("+' -1.20E+3 '::numeric", N("-1.20E+3".into())),
+        ("abs(' +1.20E+3 '::numeric)", N("1.20E+3".into())),
+        ("-' +0.00 '::numeric", N("0.00".into())),
+        ("+'-0.00E+9'::numeric", N("0.00E+9".into())),
+        ("-'0.00E+9'::numeric", N("0.00E+9".into())),
         ("-NULL::numeric", RdbValue::Null),
         ("abs(NULL::numeric)", RdbValue::Null),
         ("CAST(1.75 AS integer)", RdbValue::Int4(2)),
@@ -465,6 +470,54 @@ fn length_and_octet_length_semantics() {
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
+    }
+    // Borrowed numeric unary normalization, malformed input, and single evaluation.
+    for (sql, raw, want) in [
+        ("+c", "12.50", Ok(N("12.50".into()))),
+        ("+c", "-12.50", Ok(N("-12.50".into()))),
+        ("+c", " +12.50 ", Ok(N("12.50".into()))),
+        ("+c", " -12.50 ", Ok(N("-12.50".into()))),
+        ("+c", "-0.00", Ok(N("0.00".into()))),
+        ("-c", "12.50", Ok(N("-12.50".into()))),
+        ("-c", "-12.50", Ok(N("12.50".into()))),
+        ("abs(c)", "12.50", Ok(N("12.50".into()))),
+        ("abs(c)", "-12.50", Ok(N("12.50".into()))),
+        ("(+c) IS NULL", "12.50", Ok(RdbValue::Bool(false))),
+        ("abs(c) IS NULL", "12.50", Ok(RdbValue::Bool(false))),
+        ("+c", "bad", Err("22P02")),
+        ("-c", "NaN", Err("22P02")),
+        (
+            "abs(c)",
+            "1e9999999999999999999999999999999999999999",
+            Err("22P02"),
+        ),
+    ] {
+        let (expr, vals) = (crate::sql::parse_expr_str(sql).unwrap(), [N(raw.into())]);
+        let r = EvalRow {
+            columns: &cols,
+            values: &vals,
+        };
+        let got = eval_expr(&expr, &r, &mut ctx);
+        match want {
+            Ok(w) => {
+                assert_eq!(got.unwrap(), w, "{sql} {raw}");
+                hits.set(0);
+                let nh = |e: &Expr| {
+                    matches!(e, Expr::Column { name, .. } if name == "c").then(|| {
+                        hits.set(hits.get() + 1);
+                        N(raw.into())
+                    })
+                };
+                let b =
+                    eval_expr_with_agg(&expr, &r, &mut ctx, Some(&nh), &mut |_, _| unreachable!());
+                assert_eq!((b.unwrap(), hits.get()), (w, 1), "count {sql} {raw}");
+            }
+            Err(code) => {
+                let err = got.unwrap_err();
+                let msg = format!("invalid input syntax for type numeric: \"{raw}\"");
+                assert_eq!((err.sqlstate(), err.message.as_str()), (code, msg.as_str()));
+            }
+        }
     }
     // Hash/equality contract and collision controls for SQL grouping/DISTINCT keys.
     use std::hash::{BuildHasher, Hasher};
