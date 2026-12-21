@@ -1,17 +1,19 @@
 use super::{ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work};
-use crate::wire::{Decoder, Encoder, block};
-use contracts::block::{BlockOwner, SECTOR_BYTES};
+use crate::wire::{Encoder, block};
+use contracts::block::{Access, Attachment, BlockAdmin, BlockOwner, RelocationRequest, SECTOR_BYTES};
 use hyper::Response;
-use model::io::{
-    Class,
-    trace::{self, Operation, Stage},
+use model::{
+    Error, Result,
+    io::{
+        Class,
+        trace::{self, Operation, Stage},
+    },
 };
-use model::{Error, Result};
 use pki::PeerRole;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 mod ready;
-mod staging;
 pub(super) use ready::ReadyLane;
 
 pub(super) fn start_checkpoint(state: &ServerState) -> Option<tokio::task::JoinHandle<Result<()>>> {
@@ -37,7 +39,7 @@ fn start_background(
     }
     Some(tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        model::io::with_class(model::io::Class::Background, operation)
+        model::io::with_class(Class::Background, operation)
     }))
 }
 
@@ -50,20 +52,16 @@ pub(super) fn background_result(
     }
 }
 
-fn authorize(d: &mut Decoder<'_>, writer: [u8; 16]) -> Result<contracts::block::Access> {
-    let access = block::decode(d)?;
-    if access.attachment.writer != writer {
-        return Err(Error::Unauthorized);
+fn notify_checkpoint(checkpoint: Option<Arc<Notify>>, owner: &dyn BlockOwner) {
+    if let Some(checkpoint) = checkpoint
+        && owner.background_checkpoint_due()
+    {
+        checkpoint.notify_one();
     }
-    Ok(access)
 }
 
 fn writer(request: &RpcRequest, local: Option<[u8; 16]>) -> Result<[u8; 16]> {
-    request
-        .peer()
-        .map(|p| p.fingerprint())
-        .or(local)
-        .ok_or(Error::Unauthorized)
+    request.peer().map(|p| p.fingerprint()).or(local).ok_or(Error::Unauthorized)
 }
 
 pub(super) async fn admin(
@@ -73,16 +71,11 @@ pub(super) async fn admin(
 ) -> Response<ResponseBody> {
     let Some(admin) = state.block_admin().filter(|admin| {
         if admin.identity != [0; 16] {
-            request
-                .peer()
-                .is_some_and(|peer| peer.fingerprint() == admin.identity)
+            request.peer().is_some_and(|peer| peer.fingerprint() == admin.identity)
         } else {
             // Identity-less BlockAdminPeer is only permitted in role-based mTLS modes
             // where RBAC already verified CsiController | Controller | CliAdmin.
-            matches!(
-                role,
-                Some(PeerRole::CsiController | PeerRole::Controller | PeerRole::CliAdmin)
-            )
+            matches!(role, Some(PeerRole::CsiController | PeerRole::Controller | PeerRole::CliAdmin))
         }
     }) else {
         return reply_error(Error::Unauthorized);
@@ -116,119 +109,86 @@ pub(super) async fn admin(
     .await
 }
 
-fn dispatch_admin(
-    admin: &dyn contracts::block::BlockAdmin,
-    bytes: &[u8],
-    input_reserved: bool,
-    recovery: &mut bool,
-) -> Result<Vec<u8>> {
-    let (command, mut decoder) = Decoder::request(bytes)?;
-    let volume = contracts::block::VolumeId(model::binary::read_bytes(decoder.take(16)?)?);
-    volume.validate()?;
-    let shard = contracts::routing::ShardId(decoder.u32()?);
-    let epoch = contracts::routing::OwnerEpoch(decoder.u64()?);
-    let pool: [u8; 16] = model::binary::read_bytes(decoder.take(16)?)?;
-    if epoch.0 == 0 || shard != admin.shard() || pool != admin.pool_id() {
-        return Err(Error::InvalidArgument(
-            "Block administration scope does not match owner".into(),
-        ));
-    }
-    match command {
-        block::RELOCATE => {
-            let action = block::decode_action(&mut decoder)?;
-            let id = model::binary::read_bytes(decoder.take(16)?)?;
-            let target_pool = model::binary::read_bytes(decoder.take(16)?)?;
-            let attachment = contracts::block::Attachment {
-                generation: decoder.u64()?,
-                writer: model::binary::read_bytes(decoder.take(16)?)?,
-            };
-            attachment.validate()?;
-            decoder.finish()?;
-            let request = contracts::block::RelocationRequest {
-                id,
-                target_pool,
-                source: contracts::block::Access {
-                    volume,
-                    shard,
-                    owner_epoch: epoch,
-                    attachment,
-                },
-            };
-            let result = model::io::with_class(model::io::Class::Background, || {
-                admin.relocate(request, action)
-            })?;
-            let mut response = Encoder::response();
-            block::encode_state(&mut response, result);
-            return response.finish();
+macro_rules! admin_arm {
+    ($admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, Create, $bytes:expr) => {
+        $admin.create($vol, $ep, $bytes)?
+    };
+    ($admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, Grant, $att:expr) => {{
+        let r = $admin.grant($vol, $ep, $att);
+        if r.as_ref().is_err_and(Error::is_reserve_exhausted) {
+            *$rec = true;
         }
-        block::BEGIN_IMPORT
-        | block::IMPORT_ROWS
-        | block::IMPORT_BATCH
-        | block::CHECK_IMPORT
-        | block::PUBLISH_IMPORT => {
-            let import = block::decode_import(&mut decoder, volume, epoch)?;
-            let target = admin.import().ok_or(Error::InvalidArgument(
-                "owner does not support Block import".into(),
-            ))?;
-            return model::io::with_class(model::io::Class::Background, || {
-                staging::dispatch(target, command, import, decoder, input_reserved)
-            });
+        r?
+    }};
+    ($admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, Revoke, $att:expr) => {
+        $admin.revoke($vol, $ep, $att)?
+    };
+    ($admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, Delete) => {
+        $admin.delete($vol, $ep)?
+    };
+    ($admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, VerifyRelocation, $proof:expr) => {
+        $admin.verify_relocation($vol, $ep, $proof)?
+    };
+    ($admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, ActivateRelocation, $proof:expr, $writer:expr) => {
+        $admin.activate_relocation($vol, $ep, $proof, Attachment { generation: $proof.writer_generation, writer: $writer })?
+    };
+    ($admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, Relocate, $action:expr, $id:expr, $target_pool:expr, $attachment:expr) => {
+        model::io::with_class(Class::Background, || {
+            $admin.relocate(RelocationRequest { id: $id, target_pool: $target_pool, source: Access { volume: $vol, shard: $shard, owner_epoch: $ep, attachment: $attachment } }, $action)
+        })?
+    };
+    ($admin:ident, $imp:expr, $res:ident, BeginImport, $resume:expr) => {
+        $admin.begin_import($imp, $resume)?
+    };
+    ($admin:ident, $imp:expr, $res:ident, ImportRows, $rev:expr, $after:expr) => {
+        $admin.import_rows($imp, $rev, $after)?
+    };
+    ($admin:ident, $imp:expr, $res:ident, ImportBatch, $rev:expr, $seq:expr, $changes:expr) => {
+        if $res {
+            $admin.import_reserved_batch($imp, $rev, $seq, &$changes)?
+        } else {
+            $admin.import_batch($imp, $rev, $seq, &$changes)?
         }
-        block::CREATE => {
-            let capacity = decoder.u64()?;
-            decoder.finish()?;
-            admin.create(volume, epoch, capacity)?;
-        }
-        block::GRANT | block::REVOKE => {
-            let attachment = contracts::block::Attachment {
-                generation: decoder.u64()?,
-                writer: model::binary::read_bytes(decoder.take(16)?)?,
-            };
-            attachment.validate()?;
-            decoder.finish()?;
-            if command == block::GRANT {
-                let result = admin.grant(volume, epoch, attachment);
-                if result
-                    .as_ref()
-                    .is_err_and(|error| error.is_reserve_exhausted())
-                {
-                    *recovery = true;
-                }
-                result?;
-            } else {
-                admin.revoke(volume, epoch, attachment)?;
-            }
-        }
-        block::VERIFY_RELOCATION | block::ACTIVATE_RELOCATION => {
-            let proof = contracts::block::Relocation {
-                source_pool: model::binary::read_bytes(decoder.take(16)?)?,
-                bytes: decoder.u64()?,
-                writer_generation: decoder.u64()?,
-            };
-            if command == block::ACTIVATE_RELOCATION {
-                let attachment = contracts::block::Attachment {
-                    generation: proof.writer_generation,
-                    writer: model::binary::read_bytes(decoder.take(16)?)?,
-                };
-                decoder.finish()?;
-                admin.activate_relocation(volume, epoch, proof, attachment)?;
-            } else {
-                decoder.finish()?;
-                admin.verify_relocation(volume, epoch, proof)?;
-            }
-        }
-        block::DELETE => {
-            decoder.finish()?;
-            admin.delete(volume, epoch)?;
-        }
-        _ => {
-            return Err(Error::InvalidArgument(
-                "unknown Block administration command".into(),
-            ));
-        }
-    }
-    Encoder::response().finish()
+    };
+    ($admin:ident, $imp:expr, $res:ident, CheckImport, $rev:expr, $seq:expr) => {
+        $admin.check_import($imp, $rev, $seq)?
+    };
+    ($admin:ident, $imp:expr, $res:ident, PublishImport, $rev:expr, $seq:expr) => {
+        $admin.publish_import($imp, $rev, $seq)?
+    };
 }
+
+macro_rules! gen_dispatch {
+    ($($tag:literal => $name:ident, $grp:ident, ($($f:ident : $k:ident),*) => $reply:ident;)*) => {
+        fn dispatch_admin(admin: &dyn BlockAdmin, bytes: &[u8], input_reserved: bool, recovery: &mut bool) -> Result<Vec<u8>> {
+            let (cmd, vol, shard, ep, mut d) = block::decode_admin_head(bytes, admin.shard(), admin.pool_id())?;
+            let mut response = Encoder::response();
+            match cmd {
+                $( $tag => gen_dispatch!(@step admin, vol, shard, ep, input_reserved, recovery, d, response, $name, $grp, ($($f : $k),*), $reply), )*
+                _ => return Err(Error::InvalidArgument("unknown Block administration command".into())),
+            }
+            response.finish()
+        }
+    };
+    (@step $admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, $d:ident, $resp:ident, $name:ident, admin, ($($f:ident : $k:ident),*), $reply:ident) => {{
+        $( let $f = block::dec_field!(&mut $d, $k); )*
+        $d.finish()?;
+        let out = admin_arm!($admin, $vol, $shard, $ep, $res, $rec, $name $(, $f)*);
+        block::enc_reply!(&mut $resp, $reply, out);
+    }};
+    (@step $admin:ident, $vol:ident, $shard:ident, $ep:ident, $res:ident, $rec:ident, $d:ident, $resp:ident, $name:ident, import, ($($f:ident : $k:ident),*), $reply:ident) => {{
+        let import = block::decode_import(&mut $d, $vol, $ep)?;
+        let target = $admin.import().ok_or(Error::InvalidArgument("owner does not support Block import".into()))?;
+        model::io::with_class(Class::Background, || {
+            $( let $f = block::dec_field!(&mut $d, $k); )*
+            $d.finish()?;
+            let out = admin_arm!(target, import, $res, $name $(, $f)*);
+            block::enc_reply!(&mut $resp, $reply, out);
+            Ok::<(), Error>(())
+        })?;
+    }};
+}
+block::for_each_admin_op!(gen_dispatch);
 
 pub(super) async fn call(
     request: RpcRequest,
@@ -237,88 +197,69 @@ pub(super) async fn call(
     state: &ServerState,
 ) -> Response<ResponseBody> {
     let writer = super::or_reply!(writer(&request, local));
-    let maximum = owner
-        .max_io_bytes()
-        .min(block::WIRE_LIMIT)
-        .min(state.config.max_stream_bytes.min(usize::MAX as u64) as usize);
+    let maximum = block::io_limit(owner.max_io_bytes(), state.config.max_stream_bytes);
     let checkpoint = state.block_checkpoint.clone();
-    let ready_owner = state.block_ready.as_ref().map(|_| owner.clone());
-    let dispatch = move |bytes: Vec<u8>| {
-        let (command, mut d) = Decoder::request(&bytes)?;
-        if trace::enabled()
-            && let Some(trace) = trace::current()
-        {
-            trace.set_operation(match command {
-                block::WRITE | block::WRITE_AND_FLUSH => Operation::Write,
-                block::FLUSH => Operation::Flush,
-                _ => Operation::Other,
-            });
-        }
-        let mut response = Encoder::response();
-        if command == block::LIMIT {
-            d.finish()?;
-            response.u32(maximum as u32);
-            return response.finish().map(|bytes| (bytes, None));
-        }
-        let access = authorize(&mut d, writer)?;
-        if command == block::FLUSH {
-            d.finish()?;
-            owner.flush(access)?;
-        } else {
-            let offset = d.u64()?;
-            let length = d.u32()? as usize;
-            block::bounds(offset, length, maximum)?;
-            match command {
-                block::WRITE | block::WRITE_AND_FLUSH => {
-                    let data = d.take(length)?;
-                    d.finish()?;
-                    if length == SECTOR_BYTES && owner.coalesces_sector_writes() {
-                        let at = bytes.len() - length;
-                        let data = bytes::Bytes::from(bytes).slice(at..);
-                        if command == block::WRITE_AND_FLUSH {
-                            owner.write_buffered_and_flush(access, offset, data)?;
-                        } else {
-                            owner.write_buffered(access, offset, data)?;
-                        }
-                    } else if command == block::WRITE_AND_FLUSH {
-                        owner.write_and_flush(access, offset, data)?;
-                    } else {
-                        owner.write(access, offset, data)?;
-                    }
-                }
-                block::DISCARD => {
-                    d.finish()?;
-                    owner.discard(access, offset, length)?;
-                }
-                _ => return Err(Error::InvalidArgument("unknown block RPC command".into())),
-            }
-        }
-        let wake = checkpoint.filter(|_| owner.background_checkpoint_due());
-        response.finish().map(|bytes| (bytes, wake))
-    };
     let (prepared, bytes) = super::or_reply!(
         work::prepare_message_class(request.into_body(), state, Class::Block).await
     );
-    if let (Some(lane), Some(owner)) = (&state.block_ready, ready_owner) {
-        match ready_sector(&bytes, writer, maximum) {
-            Ok(Some(sector)) => {
-                return lane
-                    .submit(
-                        owner,
-                        state.block_checkpoint.clone(),
-                        prepared,
-                        bytes,
-                        sector,
-                    )
-                    .await;
+    if let Some(lane) = &state.block_ready
+        && bytes.get(10) == Some(&block::WRITE_AND_FLUSH)
+    {
+        match block::decode_io(&bytes, writer, maximum) {
+            Ok((block::WRITE_AND_FLUSH, Some((access, Some((offset, SECTOR_BYTES)))), _)) => {
+                return lane.submit(owner, checkpoint, prepared, bytes, (access, offset)).await;
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(error) => return work::observed_reply(reply_error(error), prepared.trace()),
         }
     }
     work::run_message_then(
         prepared,
-        move || dispatch(bytes),
+        move || {
+            let (cmd, target, data_at) = block::decode_io(&bytes, writer, maximum)?;
+            if trace::enabled()
+                && let Some(trace) = trace::current()
+            {
+                trace.set_operation(match cmd {
+                    block::WRITE | block::WRITE_AND_FLUSH => Operation::Write,
+                    block::FLUSH => Operation::Flush,
+                    _ => Operation::Other,
+                });
+            }
+            let mut response = Encoder::response();
+            let Some((access, range)) = target else {
+                response.u32(maximum as u32);
+                return response.finish().map(|bytes| (bytes, None));
+            };
+            let Some((offset, length)) = range else {
+                owner.flush(access)?;
+                return response
+                    .finish()
+                    .map(|bytes| (bytes, checkpoint.filter(|_| owner.background_checkpoint_due())));
+            };
+            match cmd {
+                block::WRITE | block::WRITE_AND_FLUSH => {
+                    let flush = cmd == block::WRITE_AND_FLUSH;
+                    if length == SECTOR_BYTES && owner.coalesces_sector_writes() {
+                        let data = bytes::Bytes::from(bytes).slice(data_at..);
+                        if flush {
+                            owner.write_buffered_and_flush(access, offset, data)?;
+                        } else {
+                            owner.write_buffered(access, offset, data)?;
+                        }
+                    } else if flush {
+                        owner.write_and_flush(access, offset, &bytes[data_at..])?;
+                    } else {
+                        owner.write(access, offset, &bytes[data_at..])?;
+                    }
+                }
+                block::DISCARD => owner.discard(access, offset, length)?,
+                _ => return Err(Error::InvalidArgument("unknown block RPC command".into())),
+            }
+            response
+                .finish()
+                .map(|bytes| (bytes, checkpoint.filter(|_| owner.background_checkpoint_due())))
+        },
         |result| {
             let (bytes, wake) = result?;
             if let Some(checkpoint) = wake {
@@ -345,22 +286,12 @@ pub(super) async fn read(
         trace.set_operation(Operation::Read);
         trace.mark(Stage::BodyReady);
     }
-    let (access, offset, length) = super::or_reply!((|| {
-        let (command, mut d) = Decoder::request(&bytes)?;
-        if command != block::READ {
-            return Err(Error::InvalidArgument("invalid block read command".into()));
-        }
-        let access = authorize(&mut d, writer)?;
-        let offset = d.u64()?;
-        let length = d.u32()? as usize;
-        d.finish()?;
-        let limit = owner
-            .max_io_bytes()
-            .min(block::WIRE_LIMIT)
-            .min(state.config.max_stream_bytes.min(usize::MAX as u64) as usize);
-        block::bounds(offset, length, limit)?;
-        Ok((access, offset, length))
-    })());
+    let limit = block::io_limit(owner.max_io_bytes(), state.config.max_stream_bytes);
+    let (block::READ, Some((access, Some((offset, length)))), _) =
+        super::or_reply!(block::decode_io(&bytes, writer, limit))
+    else {
+        return reply_error(Error::InvalidArgument("invalid block read command".into()));
+    };
     // Each data frame contains at most the requested range, even when the
     // channel can hold two frames and the producer is constructing a third.
     let frame_payload = length.min(crate::wire::FRAME_BYTES);
@@ -379,25 +310,4 @@ pub(super) async fn read(
         output.write_all(&bytes)?;
         Ok(())
     })
-}
-
-fn ready_sector(
-    bytes: &[u8],
-    writer: [u8; 16],
-    maximum: usize,
-) -> Result<Option<(contracts::block::Access, u64)>> {
-    let (command, mut d) = Decoder::request(bytes)?;
-    if command != block::WRITE_AND_FLUSH {
-        return Ok(None);
-    }
-    let access = authorize(&mut d, writer)?;
-    let offset = d.u64()?;
-    let length = d.u32()? as usize;
-    if length != SECTOR_BYTES {
-        return Ok(None);
-    }
-    block::bounds(offset, length, maximum)?;
-    d.take(length)?;
-    d.finish()?;
-    Ok(Some((access, offset)))
 }
