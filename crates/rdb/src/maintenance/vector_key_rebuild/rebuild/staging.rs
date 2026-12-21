@@ -9,13 +9,13 @@ use super::{
             IndexEntryKind, InspectionPlan, PlannedMarker, PlannedRow, ScopeKind, ScratchTracker,
             encode_scoped_live, encode_scoped_marker, scoped_toast_owner_key,
         },
-        vector_rows::{VectorRowErrors, for_each_vector_row},
+        vector_rows::{VectorRowErrors, for_each_vector_row, resolve_vector_binding},
     },
     CrashPoint, RebuildConfig,
 };
 use crate::{
     storage::{RdbStoreRouter, keys::table_row_key},
-    vector_idx::{VectorIndexRegistry, persisted_vector_index_dim},
+    vector_idx::{VectorIndexRegistry, validated_vector_index_dim},
 };
 pub(super) use batch::io_err;
 use batch::{KV_BATCH_SIZE, PendingBatch, classify_str_error};
@@ -241,34 +241,50 @@ pub(super) fn build_staged_store(
         store: Arc::clone(&dst.store),
         durability: dst.durability,
     }));
+    // Validate every in-scope source vector index binding and manifest config before rewriting any index.
+    let mut source_indexes = Vec::with_capacity(plan.vector_index_keys.len());
+    for &(db_id, index_oid) in &plan.vector_index_keys {
+        let ix = vec_catalog.get(&(db_id, index_oid)).ok_or_else(|| {
+            MaintenanceError::new(
+                ExitCode::SourceUnsafe,
+                format!("missing vector index catalog entry ({db_id}, {index_oid})"),
+            )
+        })?;
+        let binding = resolve_vector_binding(src.catalog_pin, ix, VectorRowErrors::REBUILD)?;
+        let dim =
+            validated_vector_index_dim((db_id, index_oid), src.store, src.slab, binding.expected)
+                .map_err(|e| {
+                    MaintenanceError::new(
+                        ExitCode::SourceUnsafe,
+                        format!(
+                            "vector rebuild index \"{}\" ({db_id}, {index_oid}): {e}",
+                            ix.name
+                        ),
+                    )
+                })?
+                .ok_or_else(|| {
+                    MaintenanceError::new(
+                        ExitCode::SourceUnsafe,
+                        format!(
+                            "vector rebuild index \"{}\" ({db_id}, {index_oid}): missing manifest",
+                            ix.name
+                        ),
+                    )
+                })?;
+        source_indexes.push((ix, binding, dim));
+    }
     let mut rebuilt_vecs = 0u64;
     let dst_snap = dst
         .store
         .snapshot()
         .map_err(|e| MaintenanceError::new(ExitCode::IoError, format!("staging snapshot: {e}")))?;
-    for &(db_id, index_oid) in &plan.vector_index_keys {
-        let ix = vec_catalog.get(&(db_id, index_oid)).ok_or_else(|| {
-            MaintenanceError::new(ExitCode::SourceUnsafe, "missing vector index catalog entry")
-        })?;
-        let dim = persisted_vector_index_dim((db_id, index_oid), src.store, src.slab)
-            .map_err(|e| {
-                MaintenanceError::new(
-                    ExitCode::SourceUnsafe,
-                    format!("read source vector index dim \"{}\": {e}", ix.name),
-                )
-            })?
-            .ok_or_else(|| {
-                MaintenanceError::new(
-                    ExitCode::SourceUnsafe,
-                    format!("source vector index \"{}\" missing manifest", ix.name),
-                )
-            })?;
+    for (ix, binding, dim) in source_indexes {
         let mut initial = Vec::new();
         let mut seen = BTreeSet::new();
         for_each_vector_row(
             &dst_snap,
-            src.catalog_pin,
             ix,
+            &binding,
             dst.slab,
             VectorRowErrors::REBUILD,
             |pk, vec| {

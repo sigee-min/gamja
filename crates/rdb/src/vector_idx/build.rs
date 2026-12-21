@@ -1,14 +1,12 @@
 //! Bulk construction and statement-deadline checks for durable `pgvector` indexes.
 
 use super::{
-    CachedPostingStorage, LiveVectorIndex, VectorIndexRegistry, check_dim, new_directory,
+    CachedPostingStorage, LiveVectorIndex, VectorIndexRegistry, check_dim, effective_metric,
+    new_directory,
     persist::{DurableBuildBatch, RecordMapping, persist_full_index},
     pk_hash64,
 };
-use crate::{
-    catalog::{IndexMeta, VectorOpClass},
-    exec::check_statement_deadline,
-};
+use crate::{catalog::IndexMeta, exec::check_statement_deadline};
 use contracts::{rdb::RdbResult, slab::SlabPort};
 use std::{collections::BTreeMap, time::Instant};
 use vector::spfresh::{VectorUpsert, lire::apply_mutations_checked};
@@ -31,10 +29,7 @@ impl VectorIndexRegistry {
     ) -> RdbResult<()> {
         check_statement_deadline(deadline)?;
         let key = (meta.db_id, meta.index_oid);
-        let metric = meta
-            .vector_op_class
-            .unwrap_or(VectorOpClass::L2)
-            .to_distance_metric();
+        let metric = effective_metric(meta);
         let effective_dim = dim.max(initial.first().map_or(0, |(_, v)| v.len())).max(1);
         let mut live = LiveVectorIndex {
             method: meta.method,

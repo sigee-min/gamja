@@ -1,10 +1,10 @@
 //! Read-only snapshot reconstruction and validation for persisted `crates/rdb` `pgvector` indexes.
 
 use super::codec::{
-    VectorIndexManifest, decode_manifest, decode_record, manifest_key, posting_prefix, raw_key,
-    record_prefix,
+    VectorIndexManifest, VectorIndexMeta, decode_manifest, decode_record, manifest_key,
+    posting_prefix, raw_key, record_prefix,
 };
-use crate::vector_idx::{VectorIndexKey, pk_hash64};
+use crate::vector_idx::{ExpectedVectorConfig, VectorIndexKey, pk_hash64};
 use contracts::{rdb::RdbResult, slab::SlabPort};
 use model::Error;
 use std::{
@@ -31,12 +31,43 @@ pub(super) fn scan_prefix_entries(
         .collect::<model::Result<Vec<_>>>()?)
 }
 
+fn check_expected_config(meta: &VectorIndexMeta, expected: ExpectedVectorConfig) -> RdbResult<()> {
+    if meta.method != expected.method {
+        return Err(Error::corruption(format!(
+            "persisted vector index method mismatch (stored {}, expected {})",
+            meta.method.as_str(),
+            expected.method.as_str()
+        ))
+        .into());
+    }
+    if meta.metric != expected.metric {
+        return Err(Error::corruption(format!(
+            "persisted vector index metric mismatch (stored {:?}, expected {:?})",
+            meta.metric, expected.metric
+        ))
+        .into());
+    }
+    if let Some(dim) = expected.dim
+        && meta.dim != dim
+    {
+        return Err(Error::corruption(format!(
+            "persisted vector index dimension mismatch (stored {}, expected {dim})",
+            meta.dim
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Hydrate a persisted vector index (`CentroidDirectory` from `SlabFabric`, postings & record
-/// mappings from `volume::Store`). Returns `Ok(None)` when no persisted manifest exists.
+/// mappings from `volume::Store`). When `expected` is provided, checks the manifest's method,
+/// metric, and explicit dimension before loading directory or posting state. Returns `Ok(None)`
+/// when no persisted manifest exists.
 pub(in crate::vector_idx) fn hydrate_persisted_index(
     key: VectorIndexKey,
     store: &Store,
     slab: &dyn SlabPort,
+    expected: Option<ExpectedVectorConfig>,
 ) -> RdbResult<Option<HydratedVectorIndex>> {
     let snap = store.snapshot()?;
     let Some(manifest) = snap
@@ -45,6 +76,9 @@ pub(in crate::vector_idx) fn hydrate_persisted_index(
     else {
         return Ok(None);
     };
+    if let Some(expected) = expected {
+        check_expected_config(&manifest.meta, expected)?;
+    }
     let dir_bytes = slab.get(&manifest.dir_extent_ptr)?;
     let directory = CentroidDirectory::decode(&dir_bytes)?;
 
@@ -112,25 +146,29 @@ pub(in crate::vector_idx) fn hydrate_persisted_index(
     }))
 }
 
-/// Return the persisted dimension of a vector index without exposing internal hydration DTOs.
-pub(crate) fn persisted_vector_index_dim(
+/// Validate the persisted configuration of a vector index against `expected` at the shared
+/// hydration boundary and return its persisted dimension. Returns `Ok(None)` if no manifest
+/// exists.
+pub(crate) fn validated_vector_index_dim(
     key: VectorIndexKey,
     store: &Store,
     slab: &dyn SlabPort,
+    expected: ExpectedVectorConfig,
 ) -> RdbResult<Option<usize>> {
-    Ok(hydrate_persisted_index(key, store, slab)?.map(|h| h.manifest.meta.dim))
+    Ok(hydrate_persisted_index(key, store, slab, Some(expected))?.map(|h| h.manifest.meta.dim))
 }
 
-/// Verify a persisted vector index internally against the exact expected live row PK set,
-/// checking record-map bijection, posting membership, record versions, and real `pk_hash64`
-/// values. Returns `Ok(None)` if no manifest exists.
+/// Verify a persisted vector index internally against `expected` and the exact expected live row
+/// PK set, checking configuration agreement, record-map bijection, posting membership, record
+/// versions, and real `pk_hash64` values. Returns `Ok(None)` if no manifest exists.
 pub(crate) fn verify_persisted_vector_index(
     key: VectorIndexKey,
     store: &Store,
     slab: &dyn SlabPort,
+    expected: ExpectedVectorConfig,
     expected_pks: &BTreeSet<Vec<u8>>,
 ) -> RdbResult<Option<usize>> {
-    let Some(hydrated) = hydrate_persisted_index(key, store, slab)? else {
+    let Some(hydrated) = hydrate_persisted_index(key, store, slab, Some(expected))? else {
         return Ok(None);
     };
     if hydrated.id_to_pk.len() != hydrated.pk_to_meta.len() {
