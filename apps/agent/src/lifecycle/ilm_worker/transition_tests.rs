@@ -573,5 +573,95 @@ fn ilm_physical_transition_marker_unverified_and_three_fault_points() -> Result<
                 Err(model::Error::NotFound)
             )
     );
+    // BoundedSourcesReader: discard failed prefixes, reject oversize/premature EOF, preserve order.
+    use std::io::{ErrorKind as Ek, Read, Write};
+    type Step<'a> = (&'a [u8], u8);
+    type State<'a> = (std::collections::VecDeque<Step<'a>>, Vec<(u64, u64, u64)>);
+    struct Svc<'a>(parking_lot::Mutex<State<'a>>);
+    impl contracts::ObjectService for Svc<'_> {
+        fn head_object(&self, _: DatasetId, _: &str) -> Result<model::ObjectInfo> {
+            unreachable!()
+        }
+        fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+            unreachable!()
+        }
+        fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn put_object(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: &mut dyn Read,
+            _: ObjectCondition,
+            _: &[u8],
+        ) -> Result<model::PutOutcome> {
+            unreachable!()
+        }
+        fn list_objects(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<model::ObjectPage> {
+            unreachable!()
+        }
+        fn get_range(
+            &self,
+            o: &model::ObjectInfo,
+            off: u64,
+            len: u64,
+            w: &mut dyn Write,
+        ) -> Result<()> {
+            let mut g = self.0.lock();
+            g.1.push((o.generation, off, len));
+            let (b, fail) = g.0.pop_front().expect("step");
+            let _ = w.write_all(b);
+            (fail == 0)
+                .then_some(())
+                .ok_or_else(|| model::Error::Io(std::io::Error::other("boom")))
+        }
+    }
+    let ck = |sz: &[u64], st: &[Step<'_>], e, want: &[u8], log: &[(u64, u64, u64)]| -> Result<()> {
+        let srcs: Vec<_> = (0..sz.len())
+            .map(|i| {
+                let mut o = reopened.clone();
+                (o.generation, o.size) = (i as u64, sz[i]);
+                o
+            })
+            .collect();
+        let svc = Svc(parking_lot::Mutex::new((
+            st.iter().copied().collect(),
+            vec![],
+        )));
+        let mut r = crate::object_reader::BoundedSourcesReader::new(&svc, &srcs);
+        let mut got = vec![];
+        assert_eq!((r.read(&mut [])?, svc.0.lock().1.len()), (0, 0));
+        if let Some(k) = e {
+            assert_eq!(r.read_to_end(&mut got).unwrap_err().kind(), k);
+        }
+        if !want.is_empty() {
+            r.read_to_end(&mut got)?;
+        }
+        assert_eq!(got.as_slice(), want);
+        assert_eq!(svc.0.lock().1.as_slice(), log);
+        Ok(())
+    };
+    let (w, ab, cd, ok) = (vec![b'x'; 1 << 20], &b"ab"[..], &b"cd"[..], &b"abcd"[..]);
+    let (n, big, c0) = (w.len() as u64, [w.as_slice(), ok].concat(), (0, 0, 4));
+    let (o, u, v) = (
+        Some(Ek::Other),
+        Some(Ek::UnexpectedEof),
+        Some(Ek::InvalidData),
+    );
+    ck(&[4], &[(ab, 1), (ok, 0)], o, ok, &[c0, c0])?;
+    let wlog = [(0, 0, n), (0, n, 4), (0, n, 4)];
+    ck(&[n + 4], &[(&w, 0), (ab, 1), (ok, 0)], o, &big, &wlog)?;
+    let two = [(1, 0, 2), (2, 0, 2)];
+    ck(&[0, 2, 2], &[(ab, 0), (cd, 0)], None, ok, &two)?;
+    ck(&[4], &[(ab, 0), (cd, 0)], None, ok, &[c0, (0, 2, 2)])?;
+    ck(&[4], &[(&[], 0)], u, &[], &[c0])?;
+    ck(&[4], &[(b"abcde", 0), (ok, 0)], v, ok, &[c0, c0])?;
     Ok(())
 }
