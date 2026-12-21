@@ -1,9 +1,8 @@
 //! Shared daemon configuration defaults, port checks,
 //! and declarative environment-override helpers (`EnvReader`).
 
-use model::{Error, Result, env, text::csv_entries};
+use model::{Error, Result, env};
 use std::{
-    collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
@@ -181,13 +180,6 @@ where
         }
     }
 
-    /// Overwrite `*target` as a [`PathBuf`] when `key` is non-empty.
-    pub fn set_path(&self, key: &str, target: &mut PathBuf) {
-        if let Some(v) = self.get(key) {
-            *target = PathBuf::from(v);
-        }
-    }
-
     /// Overwrite `*target = Some(PathBuf::from(v))` when `key` is non-empty.
     pub fn set_opt_path(&self, key: &str, target: &mut Option<PathBuf>) {
         if let Some(v) = self.get(key) {
@@ -218,23 +210,6 @@ where
         Ok(())
     }
 
-    /// Parse and assign `*target = Some(val)` when `key` is non-empty.
-    pub fn set_opt_parsed<T>(
-        &self,
-        key: &str,
-        target: &mut Option<T>,
-        err_msg: &'static str,
-    ) -> Result<()>
-    where
-        T: FromStr,
-        T::Err: std::fmt::Display,
-    {
-        if let Some(val) = self.parse(key, err_msg)? {
-            *target = Some(val);
-        }
-        Ok(())
-    }
-
     /// Parse and assign a boolean env override when `key` is non-empty.
     pub fn set_bool(&self, key: &str, target: &mut bool) -> Result<()> {
         if let Some(v) = self.get(key) {
@@ -255,21 +230,6 @@ where
         }
     }
 
-    /// Parse comma-separated trimmed items using `parse_item` when `key` is non-empty.
-    pub fn set_csv_mapped<T>(
-        &self,
-        key: &str,
-        target: &mut Vec<T>,
-        mut parse_item: impl FnMut(&str) -> Result<T>,
-    ) -> Result<()> {
-        if let Some(v) = self.get(key) {
-            *target = csv_entries(&v)
-                .map(&mut parse_item)
-                .collect::<Result<Vec<_>>>()?;
-        }
-        Ok(())
-    }
-
     /// Parse `GAMJA_METRICS_BIND` supporting `"off" | "none" | "disabled"` -> `None`.
     pub fn set_metrics_bind(&self, target: &mut Option<SocketAddr>) -> Result<()> {
         if let Some(v) = self.get(env::METRICS_BIND) {
@@ -281,29 +241,6 @@ where
                         .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND".into()))?,
                 )
             };
-        }
-        Ok(())
-    }
-
-    /// Parse comma-separated `<name>=<u64>` pairs into `target` when `key` is non-empty.
-    pub fn insert_u64_map(
-        &self,
-        key: &str,
-        target: &mut BTreeMap<String, u64>,
-        format_err: &'static str,
-        id_err: &'static str,
-    ) -> Result<()> {
-        if let Some(v) = self.get(key) {
-            for entry in csv_entries(&v) {
-                let (name, ds) = entry
-                    .split_once('=')
-                    .ok_or(Error::InvalidArgument(format_err.into()))?;
-                let id = ds
-                    .trim()
-                    .parse::<u64>()
-                    .map_err(|_| Error::InvalidArgument(id_err.into()))?;
-                target.insert(name.trim().to_owned(), id);
-            }
         }
         Ok(())
     }
@@ -373,60 +310,107 @@ where
     ) -> Result<()> {
         let mut wire = target.unwrap_or_default();
         let mut changed = false;
-        changed |= self.apply_plane_budget(
-            &mut wire.preauth,
+        for (slot, max_conc, rps, burst) in [
             (
+                &mut wire.preauth,
                 env::PREAUTH_MAX_CONCURRENT,
-                "invalid GAMJA_PREAUTH_MAX_CONCURRENT",
+                env::PREAUTH_RATE_LIMIT_RPS,
+                env::PREAUTH_BURST,
             ),
             (
-                env::PREAUTH_RATE_LIMIT_RPS,
-                "invalid GAMJA_PREAUTH_RATE_LIMIT_RPS",
+                &mut wire.control,
+                env::CP_MAX_CONCURRENT,
+                env::CP_RATE_LIMIT_RPS,
+                env::CP_BURST,
             ),
-            (env::PREAUTH_BURST, "invalid GAMJA_PREAUTH_BURST"),
-        )?;
-        changed |= self.apply_plane_budget(
-            &mut wire.control,
-            (env::CP_MAX_CONCURRENT, "invalid GAMJA_CP_MAX_CONCURRENT"),
-            (env::CP_RATE_LIMIT_RPS, "invalid GAMJA_CP_RATE_LIMIT_RPS"),
-            (env::CP_BURST, "invalid GAMJA_CP_BURST"),
-        )?;
-        changed |= self.apply_plane_budget(
-            &mut wire.data,
-            (env::DP_MAX_CONCURRENT, "invalid GAMJA_DP_MAX_CONCURRENT"),
-            (env::DP_RATE_LIMIT_RPS, "invalid GAMJA_DP_RATE_LIMIT_RPS"),
-            (env::DP_BURST, "invalid GAMJA_DP_BURST"),
-        )?;
+            (
+                &mut wire.data,
+                env::DP_MAX_CONCURRENT,
+                env::DP_RATE_LIMIT_RPS,
+                env::DP_BURST,
+            ),
+        ] {
+            let mut b = slot.unwrap_or_default();
+            let mut c = false;
+            if let Some(v) = crate::config::parse_env(self, max_conc, None)? {
+                b.max_concurrent = Some(v);
+                c = true;
+            }
+            if let Some(v) = crate::config::parse_env(self, rps, None)? {
+                b.rate_limit_rps = Some(v);
+                c = true;
+            }
+            if let Some(v) = crate::config::parse_env(self, burst, None)? {
+                b.burst = Some(v);
+                c = true;
+            }
+            if c {
+                *slot = Some(b);
+                changed = true;
+            }
+        }
         if changed {
             *target = Some(wire);
         }
         Ok(())
     }
+}
 
-    fn apply_plane_budget(
-        &self,
-        target: &mut Option<crate::config::PlaneBudgetLimitsWire>,
-        max_conc: (&'static str, &'static str),
-        rps: (&'static str, &'static str),
-        burst: (&'static str, &'static str),
-    ) -> Result<bool> {
-        let mut budget = target.unwrap_or_default();
-        let mut changed = false;
-        if let Some(v) = self.parse::<usize>(max_conc.0, max_conc.1)? {
-            budget.max_concurrent = Some(v);
-            changed = true;
+/// Apply ordered typed environment-variable bindings onto `target` via [`EnvReader`].
+#[macro_export]
+macro_rules! bind_env {
+    ($target:expr, $env:expr; $($items:tt)*) => {{
+        let __t = &mut *$target;
+        let __e: &$crate::EnvReader<_> = $env;
+        $crate::bind_env!(@step __t, __e; $($items)*);
+    }};
+    (@step $t:ident, $e:ident;) => {};
+    (@step $t:ident, $e:ident; str $k:expr => $($f:ident).+ , $($r:tt)*) => {
+        $e.set_str($k, &mut $t.$($f).+);
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; str_any [$($k:expr),+ $(,)?] => $($f:ident).+ , $($r:tt)*) => {
+        $e.set_str_any(&[$($k),+], &mut $t.$($f).+);
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; opt_str $k:expr => $($f:ident).+ , $($r:tt)*) => {
+        $e.set_opt_str($k, &mut $t.$($f).+);
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; opt_path $k:expr => $($f:ident).+ , $($r:tt)*) => {
+        $e.set_opt_path($k, &mut $t.$($f).+);
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; csv_paths $k:expr => $($f:ident).+ , $($r:tt)*) => {
+        if let Some(v) = $e.get($k) {
+            $t.$($f).+ = $crate::split_csv_entries(&v).into_iter().map(::std::path::PathBuf::from).collect();
         }
-        if let Some(v) = self.parse::<u64>(rps.0, rps.1)? {
-            budget.rate_limit_rps = Some(v);
-            changed = true;
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; bool $k:expr => $($f:ident).+ , $($r:tt)*) => {
+        $e.set_bool($k, &mut $t.$($f).+)?;
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; parse $k:expr => $($f:ident).+ $(: $err:literal)? , $($r:tt)*) => {
+        if let Some(v) = $crate::config::parse_env($e, $k, $crate::bind_env!(@err $($err)?))? {
+            $t.$($f).+ = v;
         }
-        if let Some(v) = self.parse::<u64>(burst.0, burst.1)? {
-            budget.burst = Some(v);
-            changed = true;
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; opt_parse $k:expr => $($f:ident).+ $(: $err:literal)? , $($r:tt)*) => {
+        if let Some(v) = $crate::config::parse_env($e, $k, $crate::bind_env!(@err $($err)?))? {
+            $t.$($f).+ = Some(v);
         }
-        if changed {
-            *target = Some(budget);
-        }
-        Ok(changed)
-    }
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; metrics_bind => $($f:ident).+ , $($r:tt)*) => {
+        $e.set_metrics_bind(&mut $t.$($f).+)?;
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@step $t:ident, $e:ident; |$c:ident, $ev:ident| $body:block , $($r:tt)*) => {
+        { let ($c, $ev) = (&mut *$t, $e); $body }
+        $crate::bind_env!(@step $t, $e; $($r)*);
+    };
+    (@err) => { None };
+    (@err $msg:literal) => { Some($msg) };
 }

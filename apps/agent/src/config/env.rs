@@ -6,7 +6,6 @@ use super::{
 use contracts::replication::ReplicaId;
 use gateway_kit::EnvReader;
 use model::{Error, Result, env};
-use std::path::PathBuf;
 use transport::{BootstrapConfig, BootstrapMode};
 
 impl AgentConfig {
@@ -40,285 +39,117 @@ impl AgentConfig {
 
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.apply_identity_and_bind_env(&env)?;
-        self.apply_gc_and_ec_env(&env)?;
-        self.apply_storage_env(&env)?;
-        self.apply_subsystems_env(&env)
-    }
-
-    fn apply_identity_and_bind_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_str_any(&[env::NODE_ID, "HOSTNAME"], &mut self.identity.node_id);
-        env.set_str("GAMJA_RACK", &mut self.identity.rack);
-        if let Some(v) = env.get("GAMJA_REPLICA_ID") {
-            self.identity.replica_id = Some(ReplicaId(parse_hex16(&v)?));
-        }
-        env.set_csv_mapped(env::DEVICES, &mut self.datasets.devices, |s| {
-            Ok(PathBuf::from(s))
-        })?;
-        env.set_opt_path(env::METADATA_DIR, &mut self.datasets.metadata_directory);
-        env.set_opt_str(
-            "GAMJA_EXPECTED_POOL_ID",
-            &mut self.identity.expected_pool_id,
-        );
-        env.set_parsed(
-            env::AGENT_BIND,
-            &mut self.network.rpc_bind,
-            "invalid GAMJA_AGENT_BIND",
-        )?;
-        env.set_opt_str("GAMJA_AGENT_ADVERTISE", &mut self.network.advertise_addr);
-        env.set_opt_str(env::ID_VAULT_URL, &mut self.network.id_vault_url);
-        env.set_metrics_bind(&mut self.network.metrics_bind)?;
-        env.set_parsed(
-            "GAMJA_HEARTBEAT_INTERVAL_MS",
-            &mut self.network.heartbeat_interval_ms,
-            "invalid GAMJA_HEARTBEAT_INTERVAL_MS",
-        )?;
-        env.set_opt_parsed(
-            "GAMJA_MEMORY_BYTES",
-            &mut self.limits.memory_bytes,
-            "invalid GAMJA_MEMORY_BYTES",
-        )?;
-        env.set_parsed(
-            "GAMJA_MAX_BLOCKING_WORKERS",
-            &mut self.network.max_blocking_workers,
-            "invalid GAMJA_MAX_BLOCKING_WORKERS",
-        )?;
-        env.set_parsed(
-            env::DRAIN_TIMEOUT_SECS,
-            &mut self.network.drain_timeout_seconds,
-            "invalid GAMJA_DRAIN_TIMEOUT_SECS",
-        )?;
-        env.set_csv_mapped(
-            "GAMJA_JOIN_CANDIDATES",
-            &mut self.datasets.join_candidates,
-            |s| Ok(PathBuf::from(s)),
-        )?;
-        env.set_opt_path(env::TLS_DIR, &mut self.security.tls_dir);
-        env.set_opt_str(
-            env::S3_FUNCTION_ENDPOINT,
-            &mut self.network.s3_function_endpoint,
-        );
-        env.set_bool(
-            "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN",
-            &mut self.security.allow_console_admin,
-        )
-    }
-
-    fn apply_gc_and_ec_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_parsed(
-            "GAMJA_GC_INTERVAL_SECS",
-            &mut self.gc.interval_secs,
-            "invalid GAMJA_GC_INTERVAL_SECS",
-        )?;
-        env.set_parsed(
-            "GAMJA_GC_BANDWIDTH_MIB_S",
-            &mut self.gc.bandwidth_mib_s,
-            "invalid GAMJA_GC_BANDWIDTH_MIB_S",
-        )?;
-        env.set_parsed(
-            "GAMJA_GC_SNAPSHOT_PIN_TTL_SECS",
-            &mut self.gc.snapshot_pin_ttl_secs,
-            "invalid GAMJA_GC_SNAPSHOT_PIN_TTL_SECS",
-        )?;
-        env.set_parsed(
-            "GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS",
-            &mut self.gc.high_pressure_pin_ttl_secs,
-            "invalid GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS",
-        )?;
-        env.set_parsed(
-            "GAMJA_SCRUB_INTERVAL_SECS",
-            &mut self.gc.scrub_interval_secs,
-            "invalid GAMJA_SCRUB_INTERVAL_SECS",
-        )?;
-        env.set_bool("GAMJA_EC_AUTO_SEAL_ENABLED", &mut self.ec.auto_seal_enabled)?;
-        env.set_parsed(
-            "GAMJA_EC_AUTO_SEAL_INTERVAL_SECS",
-            &mut self.ec.auto_seal_interval_secs,
-            "invalid GAMJA_EC_AUTO_SEAL_INTERVAL_SECS",
-        )?;
-        env.set_parsed(
-            "GAMJA_EC_ORPHAN_GRACE_SECS",
-            &mut self.ec.orphan_grace_secs,
-            "invalid GAMJA_EC_ORPHAN_GRACE_SECS",
-        )?;
-        env.set_parsed(
-            "GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS",
-            &mut self.ec.orphan_scrub_interval_secs,
-            "invalid GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS",
-        )?;
-        env.set_parsed(
-            "GAMJA_ILM_INTERVAL_SECS",
-            &mut self.lifecycle.ilm_interval_secs,
-            "invalid GAMJA_ILM_INTERVAL_SECS",
-        )?;
-        env.set_parsed(
-            "GAMJA_ILM_BATCH_SIZE",
-            &mut self.lifecycle.ilm_batch_size,
-            "invalid GAMJA_ILM_BATCH_SIZE",
-        )?;
-        env.set_parsed(
-            "GAMJA_SNAPSHOT_INTERVAL_SECS",
-            &mut self.lifecycle.snapshot_interval_secs,
-            "invalid GAMJA_SNAPSHOT_INTERVAL_SECS",
-        )
-    }
-
-    fn apply_storage_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        if let Some(v) = env.get("GAMJA_MEDIA_CLASS") {
-            self.storage.media_class = match v.to_ascii_lowercase().as_str() {
-                "nvme" => placement::MediaClass::Nvme,
-                "ssd" => placement::MediaClass::Ssd,
-                "hdd" => placement::MediaClass::Hdd,
-                _ => return Err(Error::InvalidArgument("invalid GAMJA_MEDIA_CLASS".into())),
-            };
-        }
-        env.set_parsed(
-            "GAMJA_NVME_SHARDS_PER_DISK",
-            &mut self.storage.nvme_shards_per_disk,
-            "invalid GAMJA_NVME_SHARDS_PER_DISK",
-        )?;
-        env.set_parsed(
-            "GAMJA_SSD_SHARDS_PER_DISK",
-            &mut self.storage.ssd_shards_per_disk,
-            "invalid GAMJA_SSD_SHARDS_PER_DISK",
-        )?;
-        env.set_opt_str("GAMJA_ZONE", &mut self.storage.zone);
-        if let Some(v) = env.get("GAMJA_TIER_ROLE") {
-            self.storage.tier_role = Some(match v.to_ascii_lowercase().as_str() {
-                "hot" => placement::TierRole::Hot,
-                "cold" => placement::TierRole::Cold,
-                "hybrid" => placement::TierRole::Hybrid,
-                _ => return Err(Error::InvalidArgument("invalid GAMJA_TIER_ROLE".into())),
-            });
-        }
-        env.set_opt_parsed(
-            "GAMJA_PRIMARY_AFFINITY",
-            &mut self.storage.primary_affinity,
-            "invalid GAMJA_PRIMARY_AFFINITY",
-        )?;
-        env.set_opt_parsed(
-            "GAMJA_MAX_CONNECTIONS",
-            &mut self.storage.max_connections,
-            "invalid GAMJA_MAX_CONNECTIONS",
-        )?;
-        env.set_opt_parsed(
-            "GAMJA_MEMTABLE_BUDGET_BYTES",
-            &mut self.storage.memtable_budget_bytes,
-            "invalid GAMJA_MEMTABLE_BUDGET_BYTES",
-        )?;
-        env.set_opt_parsed(
-            "GAMJA_WAL_GROUP_COMMIT_MAX",
-            &mut self.storage.wal_group_commit_max,
-            "invalid GAMJA_WAL_GROUP_COMMIT_MAX",
-        )?;
-        env.set_opt_parsed(
-            "GAMJA_SCRUB_IOPS_CAP",
-            &mut self.storage.scrub_iops_cap,
-            "invalid GAMJA_SCRUB_IOPS_CAP",
-        )?;
-        env.set_opt_parsed(
-            "GAMJA_BACKGROUND_WORKER_THREADS",
-            &mut self.storage.background_worker_threads,
-            "invalid GAMJA_BACKGROUND_WORKER_THREADS",
-        )
-    }
-
-    fn apply_subsystems_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        if let Some(dataset) = env.parse::<u64>(env::NFS_DATASET, "invalid GAMJA_NFS_DATASET")? {
-            let root_mode = env
-                .get("GAMJA_NFS_ROOT_MODE")
-                .map(|m| {
-                    u32::from_str_radix(m.trim_start_matches("0o"), 8)
-                        .map_err(|e| Error::invalid_input("invalid GAMJA_NFS_ROOT_MODE", e))
-                })
-                .transpose()?;
-            self.nfs_root = Some(NfsRootConfig {
-                dataset,
-                create: env.get_bool("GAMJA_NFS_CREATE")?.unwrap_or(true),
-                read_only: env.get_bool("GAMJA_NFS_READ_ONLY")?.unwrap_or(false),
-                root_mode,
-                root_uid: env.parse("GAMJA_NFS_ROOT_UID", "invalid GAMJA_NFS_ROOT_UID")?,
-                root_gid: env.parse("GAMJA_NFS_ROOT_GID", "invalid GAMJA_NFS_ROOT_GID")?,
-            });
-        }
-        if let Some(shard) = env.parse::<u32>("GAMJA_BLOCK_SHARD", "invalid GAMJA_BLOCK_SHARD")? {
-            self.block.get_or_insert_with(BlockConfig::default).shard = shard;
-        }
-        if let Some(v) = env.get("GAMJA_BLOCK_WRITER") {
-            self.block
-                .get_or_insert_with(BlockConfig::default)
-                .local_writer = Some(v);
-        }
-        if let Some(v) = env.get("GAMJA_BLOCK_ADMIN_ID") {
-            self.block
-                .get_or_insert_with(BlockConfig::default)
-                .admin_identity = Some(v);
-        }
-        if env.has(env::CONTROLLER) {
-            let boot = BootstrapConfig::from_env_with(env.getter())?;
-            match boot.mode {
-                BootstrapMode::Cluster {
-                    controller_seeds,
-                    join_token,
-                    pki_dir,
-                    node_id,
-                    dns_names,
-                    ip_addrs,
-                    renew_before_secs,
-                    ..
-                } => {
-                    self.identity.node_id = node_id;
-                    self.cluster = Some(ClusterConfig {
-                        controller_seeds,
-                        join_token: join_token.map(|t| contracts::SecretString::new(t.as_str())),
-                        pki_dir,
-                        dns_names,
-                        ip_addrs,
-                        renew_before_secs,
+        gateway_kit::bind_env!(self, &env;
+            str_any [env::NODE_ID, "HOSTNAME"] => identity.node_id,
+            str "GAMJA_RACK" => identity.rack,
+            |c, e| {
+                if let Some(v) = e.get("GAMJA_REPLICA_ID") {
+                    c.identity.replica_id = Some(ReplicaId(parse_hex16(&v)?));
+                }
+            },
+            csv_paths env::DEVICES => datasets.devices,
+            opt_path env::METADATA_DIR => datasets.metadata_directory,
+            opt_str "GAMJA_EXPECTED_POOL_ID" => identity.expected_pool_id,
+            parse env::AGENT_BIND => network.rpc_bind,
+            opt_str "GAMJA_AGENT_ADVERTISE" => network.advertise_addr,
+            opt_str env::ID_VAULT_URL => network.id_vault_url,
+            metrics_bind => network.metrics_bind,
+            parse "GAMJA_HEARTBEAT_INTERVAL_MS" => network.heartbeat_interval_ms,
+            opt_parse "GAMJA_MEMORY_BYTES" => limits.memory_bytes,
+            parse "GAMJA_MAX_BLOCKING_WORKERS" => network.max_blocking_workers,
+            parse env::DRAIN_TIMEOUT_SECS => network.drain_timeout_seconds,
+            csv_paths "GAMJA_JOIN_CANDIDATES" => datasets.join_candidates,
+            opt_path env::TLS_DIR => security.tls_dir,
+            opt_str env::S3_FUNCTION_ENDPOINT => network.s3_function_endpoint,
+            bool "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN" => security.allow_console_admin,
+            parse "GAMJA_GC_INTERVAL_SECS" => gc.interval_secs,
+            parse "GAMJA_GC_BANDWIDTH_MIB_S" => gc.bandwidth_mib_s,
+            parse "GAMJA_GC_SNAPSHOT_PIN_TTL_SECS" => gc.snapshot_pin_ttl_secs,
+            parse "GAMJA_GC_HIGH_PRESSURE_PIN_TTL_SECS" => gc.high_pressure_pin_ttl_secs,
+            parse "GAMJA_SCRUB_INTERVAL_SECS" => gc.scrub_interval_secs,
+            bool "GAMJA_EC_AUTO_SEAL_ENABLED" => ec.auto_seal_enabled,
+            parse "GAMJA_EC_AUTO_SEAL_INTERVAL_SECS" => ec.auto_seal_interval_secs,
+            parse "GAMJA_EC_ORPHAN_GRACE_SECS" => ec.orphan_grace_secs,
+            parse "GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS" => ec.orphan_scrub_interval_secs,
+            parse "GAMJA_ILM_INTERVAL_SECS" => lifecycle.ilm_interval_secs,
+            parse "GAMJA_ILM_BATCH_SIZE" => lifecycle.ilm_batch_size,
+            parse "GAMJA_SNAPSHOT_INTERVAL_SECS" => lifecycle.snapshot_interval_secs,
+            parse "GAMJA_MEDIA_CLASS" => storage.media_class,
+            parse "GAMJA_NVME_SHARDS_PER_DISK" => storage.nvme_shards_per_disk,
+            parse "GAMJA_SSD_SHARDS_PER_DISK" => storage.ssd_shards_per_disk,
+            opt_str "GAMJA_ZONE" => storage.zone,
+            opt_parse "GAMJA_TIER_ROLE" => storage.tier_role,
+            opt_parse "GAMJA_PRIMARY_AFFINITY" => storage.primary_affinity,
+            opt_parse "GAMJA_MAX_CONNECTIONS" => storage.max_connections,
+            opt_parse "GAMJA_MEMTABLE_BUDGET_BYTES" => storage.memtable_budget_bytes,
+            opt_parse "GAMJA_WAL_GROUP_COMMIT_MAX" => storage.wal_group_commit_max,
+            opt_parse "GAMJA_SCRUB_IOPS_CAP" => storage.scrub_iops_cap,
+            opt_parse "GAMJA_BACKGROUND_WORKER_THREADS" => storage.background_worker_threads,
+            |c, e| {
+                if let Some(dataset) = gateway_kit::config::parse_env(e, env::NFS_DATASET, None)? {
+                    let root_mode = e
+                        .get("GAMJA_NFS_ROOT_MODE")
+                        .map(|m| {
+                            u32::from_str_radix(m.trim_start_matches("0o"), 8)
+                                .map_err(|err| Error::invalid_input("invalid GAMJA_NFS_ROOT_MODE", err))
+                        })
+                        .transpose()?;
+                    c.nfs_root = Some(NfsRootConfig {
+                        dataset,
+                        create: e.get_bool("GAMJA_NFS_CREATE")?.unwrap_or(true),
+                        read_only: e.get_bool("GAMJA_NFS_READ_ONLY")?.unwrap_or(false),
+                        root_mode,
+                        root_uid: gateway_kit::config::parse_env(e, "GAMJA_NFS_ROOT_UID", None)?,
+                        root_gid: gateway_kit::config::parse_env(e, "GAMJA_NFS_ROOT_GID", None)?,
                     });
                 }
-                BootstrapMode::ClusterK8s {
-                    controller_seeds,
-                    pki_dir,
-                    node_id,
-                    dns_names,
-                    ip_addrs,
-                    renew_before_secs,
-                    ..
-                } => {
-                    self.identity.node_id = node_id;
-                    self.cluster = Some(ClusterConfig {
-                        controller_seeds,
-                        join_token: None,
-                        pki_dir,
-                        dns_names,
-                        ip_addrs,
-                        renew_before_secs,
-                    });
+                if let Some(shard) = gateway_kit::config::parse_env(e, "GAMJA_BLOCK_SHARD", None)? {
+                    c.block.get_or_insert_with(BlockConfig::default).shard = shard;
                 }
-                BootstrapMode::DirectAgent { .. } => {}
-            }
-        }
-        if let Some(cluster) = self.cluster.as_mut() {
-            if let Some(raw) = env.get(env::CERT_DNS) {
-                cluster.dns_names = model::text::split_csv(&raw);
-            }
-            if let Some(raw) = env.get(env::CERT_IPS) {
-                cluster.ip_addrs = model::text::split_csv(&raw);
-            }
-        }
+                for (key, is_writer) in [("GAMJA_BLOCK_WRITER", true), ("GAMJA_BLOCK_ADMIN_ID", false)] {
+                    if let Some(v) = e.get(key) {
+                        let block = c.block.get_or_insert_with(BlockConfig::default);
+                        if is_writer {
+                            block.local_writer = Some(v);
+                        } else {
+                            block.admin_identity = Some(v);
+                        }
+                    }
+                }
+                if e.has(env::CONTROLLER) {
+                    let boot = BootstrapConfig::from_env_with(e.getter())?;
+                    let parsed = match boot.mode {
+                        BootstrapMode::Cluster {
+                            controller_seeds, join_token, pki_dir, node_id, dns_names, ip_addrs,
+                            renew_before_secs, ..
+                        } => Some((
+                            controller_seeds,
+                            join_token.map(|t| contracts::SecretString::new(t.as_str())),
+                            pki_dir, node_id, dns_names, ip_addrs, renew_before_secs,
+                        )),
+                        BootstrapMode::ClusterK8s {
+                            controller_seeds, pki_dir, node_id, dns_names, ip_addrs,
+                            renew_before_secs, ..
+                        } => Some((
+                            controller_seeds, None, pki_dir, node_id, dns_names, ip_addrs,
+                            renew_before_secs,
+                        )),
+                        BootstrapMode::DirectAgent { .. } => None,
+                    };
+                    if let Some((controller_seeds, join_token, pki_dir, node_id, dns_names, ip_addrs, renew_before_secs)) = parsed {
+                        c.identity.node_id = node_id;
+                        c.cluster = Some(ClusterConfig {
+                            controller_seeds, join_token, pki_dir, dns_names, ip_addrs,
+                            renew_before_secs,
+                        });
+                    }
+                }
+                if let Some(cluster) = c.cluster.as_mut() {
+                    e.set_csv(env::CERT_DNS, &mut cluster.dns_names);
+                    e.set_csv(env::CERT_IPS, &mut cluster.ip_addrs);
+                }
+            },
+        );
         Ok(())
     }
 }

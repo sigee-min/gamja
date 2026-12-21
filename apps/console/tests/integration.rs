@@ -869,6 +869,47 @@ async fn console_binary_cli_and_shutdown() -> Result<()> {
     }
 
     let pw = "pw-isolation-123";
+    let env_load = |extra: &[(&str, &str)]| {
+        gamja_console::ConsoleConfig::from_env_with(|k| {
+            [
+                ("GAMJA_AGENT", "127.0.0.1:7000"),
+                ("GAMJA_TLS_DIR", "/tmp/pki"),
+            ]
+            .iter()
+            .chain(extra)
+            .find(|(ek, _)| *ek == k)
+            .map(|(_, v)| (*v).into())
+        })
+    };
+    let pem =
+        format!("-----BEGIN CERTIFICATE-----\n{TEST_SAML_CERT_B64}\n-----END CERTIFICATE-----\n");
+    let c = env_load(&[
+        ("GAMJA_NFS_PORT", "2050"),
+        ("GAMJA_CONSOLE_INTERVAL_SECS", "10"),
+        ("GAMJA_ADMIN_BOOTSTRAP_PASSWORD", "env-secret-pw"),
+        ("GAMJA_SCIM_ENABLED", "false"),
+        ("GAMJA_SAML_ENTITY_ID", "https://idp.local/m"),
+        ("GAMJA_SAML_SSO_URL", "https://idp.local/s"),
+        ("GAMJA_SAML_LABEL", "Corp"),
+        ("GAMJA_SAML_IDP_CERT_PEM", &pem),
+    ])?;
+    assert!(
+        (c.nfs_public_port, c.interval_seconds) == (2050, 10)
+            && c.auth.scim.as_ref().is_some_and(|s| !s.enabled)
+            && c.auth
+                .saml
+                .as_ref()
+                .is_some_and(|s| s.core.label.as_deref() == Some("Corp"))
+            && !format!("{c:?}").contains("env-secret-pw")
+    );
+    assert!(
+        env_load(&[
+            ("GAMJA_ADMIN_BOOTSTRAP_PASSWORD", "a"),
+            ("GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE", "/tmp/p")
+        ])
+        .is_err()
+    );
+    assert!(env_load(&[("GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE", "rel/p")]).is_err());
     let h = DirectHarness::start(pw, None, None, None).await?;
     let dir = h._dir.path();
     let config = dir.join("console.toml");
