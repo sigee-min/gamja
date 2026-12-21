@@ -2,7 +2,6 @@
 
 use super::{decode_scalar_binary, encode_scalar_binary, encode_scalar_text};
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
-use std::sync::LazyLock;
 
 const ARRAY_HEADER_BYTES: usize = 12;
 const ARRAY_DIM_BYTES: usize = 8;
@@ -17,29 +16,8 @@ pub(super) fn decode_binary_array_param(bytes: &[u8], oid: u32) -> Option<RdbRes
             "binary anyarray parameters are not supported",
         )));
     }
-    let elem_oid = concrete_array_elem_oid(oid)?;
+    let elem_oid = RdbColumnType::pg_array_elem_oid(oid)?;
     Some(decode_array_binary(bytes, elem_oid))
-}
-
-/// `(array_oid, element_oid)` pairs derived from canonical [`RdbColumnType::pg_type_oid`].
-fn concrete_array_elem_oid(oid: u32) -> Option<u32> {
-    static MAP: LazyLock<[(u32, u32); 7]> = LazyLock::new(|| {
-        [
-            RdbColumnType::Bool,
-            RdbColumnType::Int2,
-            RdbColumnType::Int4,
-            RdbColumnType::Text,
-            RdbColumnType::Int8,
-            RdbColumnType::Float4,
-            RdbColumnType::Float8,
-        ]
-        .map(|elem| {
-            let elem_oid = elem.pg_type_oid();
-            (RdbColumnType::Array(Box::new(elem)).pg_type_oid(), elem_oid)
-        })
-    });
-    MAP.iter()
-        .find_map(|&(arr_oid, elem_oid)| (arr_oid == oid).then_some(elem_oid))
 }
 
 fn decode_array_binary(bytes: &[u8], expected_elem_oid: u32) -> RdbResult<RdbValue> {
