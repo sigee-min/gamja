@@ -134,13 +134,13 @@ fn check_len(raw: &[u8], max: usize, label: &str) -> Result<(), RespValue> {
     Ok(())
 }
 
-fn check_key_bound(key: String, max: usize, label: &str) -> Result<String, RespValue> {
-    if key.len() > max {
+fn check_key_len(len: usize, max: usize, label: &str) -> Result<(), RespValue> {
+    if len > max {
         return Err(RespValue::error(format!(
             "ERR {label} key exceeds maximum length"
         )));
     }
-    Ok(key)
+    Ok(())
 }
 
 /// Build data partition key `d:{ns}:{cluster}:{db}:{key_hex}` with strict length validation.
@@ -152,7 +152,8 @@ pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {
     let mut pk = String::with_capacity(5 + ns.len() + cl.len() + db_len + key.len() * 2);
     let _ = write!(&mut pk, "d:{ns}:{cl}:{db}:");
     hex_encode_into(&mut pk, key);
-    check_key_bound(pk, MAX_PARTITION_KEY_BYTES, "partition")
+    check_key_len(pk.len(), MAX_PARTITION_KEY_BYTES, "partition")?;
+    Ok(pk)
 }
 
 /// Build 16-way striped keyspace index partition key `K:{ns}:{cluster}:{db}:{stripe:02}`.
@@ -162,12 +163,8 @@ pub fn stripe_pk(ks: &Keyspace, stripe: u8) -> Result<String, RespValue> {
         return Err(RespValue::error("ERR invalid keyspace stripe"));
     }
     let pk = format!("K:{}:{}:{}:{stripe:02}", ks.namespace, ks.cluster, ks.db);
-    check_key_bound(pk, MAX_PARTITION_KEY_BYTES, "partition")
-}
-
-/// Validate a sort key against `MAX_SORT_KEY_BYTES`.
-fn check_sk(sk: String) -> Result<String, RespValue> {
-    check_key_bound(sk, MAX_SORT_KEY_BYTES, "sort")
+    check_key_len(pk.len(), MAX_PARTITION_KEY_BYTES, "partition")?;
+    Ok(pk)
 }
 
 pub(super) fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
@@ -181,19 +178,55 @@ pub(super) fn check_collection_len(len: u64) -> Result<u64, RespValue> {
         .map_err(|_| RespValue::error("ERR collection length overflow"))
 }
 
-fn sort_sk(prefix: &str, ver: u64, score: Option<u64>, raw: &[u8]) -> Result<String, RespValue> {
+fn check_sk_tail(prefix_len: usize, has_score: bool, raw: &[u8]) -> Result<usize, RespValue> {
     check_field_len(raw)?;
-    let extra = if score.is_some() { 34 } else { 17 };
-    let mut sk = String::with_capacity(prefix.len() + extra + raw.len() * 2);
+    let tail_len = usize::from(has_score) * 17 + raw.len() * 2;
+    check_key_len(
+        prefix_len.saturating_add(tail_len),
+        MAX_SORT_KEY_BYTES,
+        "sort",
+    )?;
+    Ok(tail_len)
+}
+
+fn write_sort_sk_tail(sk: &mut String, score: Option<u64>, raw: &[u8]) {
+    if let Some(ordered) = score {
+        hex_encode_into(sk, &ordered.to_be_bytes());
+        sk.push(':');
+    }
+    hex_encode_into(sk, raw);
+}
+
+fn sort_sk(prefix: &str, ver: u64, score: Option<u64>, raw: &[u8]) -> Result<String, RespValue> {
+    let prefix_len = prefix.len() + 17;
+    let tail_len = check_sk_tail(prefix_len, score.is_some(), raw)?;
+    let mut sk = String::with_capacity(prefix_len + tail_len);
     sk.push_str(prefix);
     hex_encode_into(&mut sk, &ver.to_be_bytes());
     sk.push(':');
-    if let Some(ordered) = score {
-        hex_encode_into(&mut sk, &ordered.to_be_bytes());
-        sk.push(':');
+    write_sort_sk_tail(&mut sk, score, raw);
+    Ok(sk)
+}
+
+/// Compare `actual` against `ZS:{ver}:{score}:{member}` reusing `buf` (prefixed with `zset_score_prefix(ver)`).
+pub(super) fn zset_score_sk_matches(
+    buf: &mut String,
+    prefix_len: usize,
+    score: f64,
+    member: &[u8],
+    actual: &str,
+) -> bool {
+    debug_assert!(buf.len() >= prefix_len);
+    buf.truncate(prefix_len);
+    let Ok(tail_len) = check_sk_tail(prefix_len, true, member) else {
+        return false;
+    };
+    if actual.len() != prefix_len + tail_len || !actual.as_bytes().starts_with(buf.as_bytes()) {
+        return false;
     }
-    hex_encode_into(&mut sk, raw);
-    check_sk(sk)
+    buf.reserve(tail_len);
+    write_sort_sk_tail(buf, Some(ordered_f64(score)), member);
+    actual.as_bytes()[prefix_len..] == buf.as_bytes()[prefix_len..]
 }
 
 /// Hash sub-row sort key `H:{ver_hex16}:{field_hex}`.
@@ -248,10 +281,10 @@ pub fn table_key(pk: impl Into<String>, sk: impl Into<String>) -> TableKey {
 
 fn index_coords(ks: &Keyspace, key: &[u8]) -> Result<(String, String), RespValue> {
     check_len(key, MAX_KEY_BYTES, "key")?;
-    Ok((
-        stripe_pk(ks, key_stripe(key))?,
-        check_sk(encode_key_bytes(key))?,
-    ))
+    let pk = stripe_pk(ks, key_stripe(key))?;
+    let sk = encode_key_bytes(key);
+    check_key_len(sk.len(), MAX_SORT_KEY_BYTES, "sort")?;
+    Ok((pk, sk))
 }
 
 /// Build a keyspace stripe index item for `SCAN`.

@@ -224,7 +224,8 @@ pub(super) fn cmd_zrange(
 
     let total_len = meta.len as usize;
     let from_back = total_len > 0 && lo > total_len.saturating_sub(1).saturating_sub(hi);
-    let prefix = schema::zset_score_prefix(meta.version);
+    let mut sk_buf = schema::zset_score_prefix(meta.version);
+    let prefix_len = sk_buf.len();
     let (target_lo, target_hi) = if from_back {
         (total_len - 1 - hi, total_len - 1 - lo)
     } else {
@@ -243,7 +244,7 @@ pub(super) fn cmd_zrange(
         let page_limit = (need_total - seen).min(budget.page_limit(MAX_QUERY_LIMIT));
         let resp = match engine.query_pk_dir(
             &pk,
-            QuerySkFilter::BeginsWith(&prefix),
+            QuerySkFilter::BeginsWith(&sk_buf[..prefix_len]),
             page_limit,
             start_key,
             !from_back,
@@ -261,10 +262,11 @@ pub(super) fn cmd_zrange(
             let Some(score) = decode_score(&item) else {
                 return RespValue::error("ERR corrupt sorted set score");
             };
-            let Ok(expected_sk) = schema::zset_score_sk(meta.version, score, &member) else {
-                return RespValue::error("ERR corrupt sorted set key");
-            };
-            if !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == &expected_sk) {
+            if !matches!(
+                item.get(ATTR_SK),
+                Some(AttributeValue::S(sk))
+                    if schema::zset_score_sk_matches(&mut sk_buf, prefix_len, score, &member, sk)
+            ) {
                 return RespValue::error("ERR corrupt sorted set key");
             }
             if seen >= target_lo {
