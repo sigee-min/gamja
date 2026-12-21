@@ -31,6 +31,15 @@ pub(in crate::router) enum TableAction {
     MultiVecSearch,
 }
 
+impl TableAction {
+    pub(super) const fn allows_branch(self) -> bool {
+        matches!(
+            self,
+            Self::ItemsQuery | Self::ItemsPut | Self::ItemsUpdate | Self::ItemsDelete
+        )
+    }
+}
+
 fn browser_kind(query: &str) -> Option<bool> {
     match query {
         "browser=table" => Some(false),
@@ -45,8 +54,9 @@ fn merge_branch_selector(header: Option<&str>, body: Option<String>) -> Result<O
         (Some(h), Some(b)) if h != b => Err(Error::InvalidArgument(
             "conflicting x-gamja-branch header and branch_name field".into(),
         )),
-        (Some(h), _) => Ok(Some(h.to_owned())),
-        (None, Some(b)) => Ok(Some(b.to_owned())),
+        (Some(h), _) | (None, Some(h)) => {
+            Ok((h != contracts::branch::MAIN_BRANCH).then(|| h.to_owned()))
+        }
         (None, None) => Ok(None),
     }
 }
@@ -83,12 +93,11 @@ impl UserRouterState {
     ) -> ApiResult<serde_json::Value> {
         use TableAction::*;
         let (auth, body_bytes) = (ctx.auth, ctx.body_bytes);
-        let (name, allows_branch) = match action {
-            List | Create => ("", false),
-            Delete | HybridSearch | MultiVecSearch => (seg.ok_or(Error::NotFound)?, false),
-            ItemsQuery | ItemsPut | ItemsUpdate | ItemsDelete => {
-                (seg.ok_or(Error::NotFound)?, true)
-            }
+        let allows_branch = action.allows_branch();
+        let name = if matches!(action, List | Create) {
+            ""
+        } else {
+            seg.ok_or(Error::NotFound)?
         };
         if !matches!(action, List | Create) {
             validate_segment_id(name)?;
@@ -128,7 +137,8 @@ impl UserRouterState {
                             auth,
                             Some(name),
                             vector,
-                            ctx.branch_hdr,
+                            ctx.branch_hdr
+                                .filter(|s| *s != contracts::branch::MAIN_BRANCH),
                             parse_json(body_bytes)?,
                         )
                         .await;

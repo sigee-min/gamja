@@ -117,10 +117,11 @@ impl UserRouterState {
         let branch_hdr = parse_branch_header(req.headers())?;
         let as_of_hdr = parse_as_of_header(req.headers())?;
         let last_event_id = events_stream::parse_last_event_id(req.headers())?;
-        let normalized_branch = branch_hdr
+        let explicit_branch = branch_hdr
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != contracts::branch::MAIN_BRANCH);
+            .filter(|s| !s.is_empty());
+        let normalized_branch = explicit_branch.filter(|s| *s != contracts::branch::MAIN_BRANCH);
         if !matches!(route.action, StackBranch(_))
             && let Some(b) = normalized_branch
         {
@@ -152,7 +153,11 @@ impl UserRouterState {
             is_get: method == Method::GET,
             query: &query,
             body_bytes: &body_bytes,
-            branch_hdr: normalized_branch,
+            branch_hdr: if matches!(route.action, Table(op) if op.allows_branch()) {
+                explicit_branch
+            } else {
+                normalized_branch
+            },
             as_of_hdr,
         };
         if !matches!(route.action, Table(_)) {
