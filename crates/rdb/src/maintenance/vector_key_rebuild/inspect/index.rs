@@ -3,7 +3,7 @@
 
 use super::{
     CatalogPin, ExitCode, IndexEntryKind, InspectionMode, MaintenanceError, ObjectCounts,
-    PlannedIndexEntry, PlannedRow, ScopeKind, hex_bytes,
+    PlannedIndexEntry, PlannedRow, ScopeKind,
     provenance::{PkCandidates, encoded_key_has_vector_zero, resolve_marker_pk},
     scan::{RawIndexEntry, RawOverlayValue, ScratchTracker},
 };
@@ -193,7 +193,7 @@ fn check_main_indexes(
                     ExitCode::SourceUnsafe,
                     format!(
                         "stale index: orphan main index entry 0x{}",
-                        hex_bytes(&orphan[..orphan.len().min(24)])
+                        model::hex::encode(&orphan[..orphan.len().min(24)])
                     ),
                 ));
             }

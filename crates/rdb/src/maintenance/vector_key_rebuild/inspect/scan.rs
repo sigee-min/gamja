@@ -2,7 +2,7 @@
 
 mod keys;
 
-use super::{CatalogPin, ExitCode, MaintenanceError, ScopeKind, hex_bytes};
+use super::{CatalogPin, ExitCode, MaintenanceError, ScopeKind};
 use crate::storage::{branch_io::RDB_COMMIT_SEQ_KEY, keys::decode_sequence_value};
 use branch::keys as bkeys;
 use contracts::slab::release_intent::RDB_VECTOR_PREFIX;
@@ -329,7 +329,7 @@ fn classify_entry(
         ExitCode::SourceUnsafe,
         format!(
             "unknown key prefix in source store (coverage incomplete): 0x{}",
-            hex_bytes(&k[..k.len().min(16)])
+            model::hex::encode(&k[..k.len().min(16)])
         ),
     ))
 }
