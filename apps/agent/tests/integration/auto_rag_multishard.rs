@@ -561,14 +561,16 @@ mod durability {
 
     const LOST_CONFIRMATION: i32 = 74;
 
+    type HeadHook = Arc<dyn Fn(&str) + Send + Sync>;
     struct Source {
         dataset: DatasetId,
         object: Option<(u64, Vec<u8>)>,
         fail_read: bool,
-        fail_key: Option<&'static str>,
+        fail_key: Option<String>,
         heads: usize,
         replace_after_check: Option<(u64, Vec<u8>)>,
         stop_before_ack: bool,
+        on_head: Option<HeadHook>,
     }
 
     struct Reader(RwLock<Source>);
@@ -636,12 +638,17 @@ mod durability {
             {
                 s.object = Some(new);
             }
+            let hook = s.on_head.clone();
+            drop(s);
+            if let Some(h) = hook {
+                h(key);
+            }
             Ok(Some(info))
         }
 
         fn read(&self, info: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
             let s = self.0.read();
-            if s.fail_read || s.fail_key == Some(info.key.as_str()) {
+            if s.fail_read || s.fail_key.as_deref() == Some(info.key.as_str()) {
                 return Err(Error::backend_message(format!(
                     "temporary range failure {}",
                     "x".repeat(5000)
@@ -684,6 +691,7 @@ mod durability {
             heads: 0,
             replace_after_check: None,
             stop_before_ack: false,
+            on_head: None,
         })));
         let key = "fruit/ledger.txt";
         let put = |id| make_put_event(id, "harvest", key, 1_700_000_000_000);
@@ -820,7 +828,7 @@ mod durability {
             reader.0.write().fail_read = true;
             rpc.process_outbox_event(put("ok-1"))?;
             rpc.process_outbox_event(make_put_event("bad-1", "harvest", fk, 1_700_000_000_000))?;
-            (reader.0.write().fail_read, reader.0.write().fail_key) = (false, Some(fk));
+            (reader.0.write().fail_read, reader.0.write().fail_key) = (false, Some(fk.into()));
             let es = dlq();
             let i = usize::from(es[0].object_key != key);
             let (ok, fail) = (es[i].entry_id.clone(), es[1 - i].entry_id.clone());
@@ -847,6 +855,93 @@ mod durability {
             let saved = reader.0.write().object.take();
             assert_eq!(run(q(Some(pid), Some(&fail), 1)), (1, 1, 0, vec![fail]));
             reader.0.write().object = saved;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+            use std::{sync::mpsc, thread, time::Duration};
+            let w2 = AutoRagWorker::zero_egress(rt.engine().clone())
+                .with_table_target(Arc::new(router.engine_for_table(id)?.engine().clone()))
+                .with_source(reader.clone());
+            let (cur, rw) = (w.get_policy(pid)?.unwrap(), || reader.0.write());
+            let mut chg = cur.clone();
+            chg.prefix_filter = "other/".into();
+            let seed = |t| -> Result<Vec<_>> {
+                rw().fail_read = true;
+                for (s, k) in [("a", key), ("b", fk)] {
+                    rpc.process_outbox_event(make_put_event(&format!("{t}{s}"), "harvest", k, 0))?;
+                }
+                rw().fail_read = false;
+                Ok(dlq())
+            };
+            let one = |e: &str| w.replay_dlq_filtered(Some(pid), Some(e), 1);
+            let nf = |e: &str| matches!(one(e), Err(Error::NotFound));
+            for c in ["live", "rep", "del", "pol"] {
+                let es = seed(c)?;
+                let (k1, e2) = (es[0].object_key.clone(), es[1].entry_id.clone());
+                let k2 = es[1].object_key.clone();
+                let ((wtx, wrx), (dtx, drx)) = (mpsc::channel(), mpsc::channel());
+                let drx = parking_lot::Mutex::new(drx);
+                let (st, fi) = (AtomicUsize::new(0), AtomicBool::new(false));
+                let (wc, pc, ec) = (w2.clone(), pid.clone(), e2.clone());
+                if c == "rep" {
+                    rw().fail_key = Some(k2);
+                }
+                rw().on_head = Some(Arc::new(move |hk| {
+                    let n = st.fetch_add(1, SeqCst);
+                    if hk == k1 && !fi.swap(true, SeqCst) {
+                        if matches!(c, "live" | "pol") {
+                            let _ = wtx.send(());
+                            thread::sleep(Duration::from_millis(20));
+                        } else {
+                            wc.replay_dlq_filtered(Some(&pc), Some(&ec), 1).unwrap();
+                        }
+                    } else if c == "live" && hk != k1 && n >= 3 && fi.swap(false, SeqCst) {
+                        drx.lock()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("blocked");
+                    }
+                }));
+                let r = thread::scope(|s| {
+                    if matches!(c, "live" | "pol") {
+                        let (dst, wr, cr) = (if c == "pol" { &chg } else { &cur }, &w, &cur);
+                        s.spawn(move || {
+                            let _ = wrx.recv();
+                            wr.replace_policy(dst, Some(cr)).unwrap();
+                            let _ = dtx.send(());
+                        });
+                    }
+                    w.replay_dlq(Some(pid), 2)
+                })?;
+                (rw().on_head, rw().fail_key) = (None, None);
+                let t = (r.attempted, r.recovered, r.still_failing);
+                let ok1 = || one(&e2).unwrap().recovered;
+                if c == "pol" {
+                    w.replace_policy(&cur, Some(&chg))?;
+                }
+                match c {
+                    "live" => assert_eq!(t, (2, 2, 0)),
+                    "rep" => assert_eq!((t, dlq()[0].retry_count, ok1()), ((2, 1, 1), 2, 1)),
+                    "del" => assert_eq!((t, nf(&e2)), ((1, 1, 0), true)),
+                    _ => assert_eq!((t, ok1()), ((2, 1, 1), 1)),
+                }
+            }
+            let (ce, n0) = (
+                seed("cmp")?[1].entry_id.clone(),
+                w.stats(pid)?.indexed_objects,
+            );
+            let (a, b) = thread::scope(|s| {
+                let h = s.spawn(|| w.replay_dlq(Some(pid), 2));
+                Ok::<_, Error>((w.replay_dlq(Some(pid), 2)?, h.join().unwrap()?))
+            })?;
+            assert_eq!(
+                (a.attempted + b.attempted, a.recovered + b.recovered),
+                (2, 2)
+            );
+            assert_eq!((a.still_failing + b.still_failing, nf(&ce)), (0, true));
+            assert_eq!(w.stats(pid)?.indexed_objects - n0, 2);
+            let saved = rw().object.take();
+            let mut df = make_put_event("dfk", "harvest", fk, 0);
+            df.event_type = "io.gamja.storage.object.delete".into();
+            rpc.process_outbox_event(df)?;
+            rw().object = saved;
             // A stale backfill payload must use the same authority as replay.
             let backfill = w.clone().with_dataset(Some(DatasetId(42)));
             let stale = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
