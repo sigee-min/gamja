@@ -62,6 +62,8 @@ struct PlanDigestInput<'a> {
     spec_digest: &'a Digest,
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<&'a BranchPlanContext>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    branch_nodes: Vec<(&'a ResourceAddr, &'a Digest)>,
 }
 
 impl EvaluatedPlan {
@@ -69,20 +71,28 @@ impl EvaluatedPlan {
         &self,
         original: &DeploymentRecord,
         recovered: &DeploymentRecord,
+        prepared: &BTreeMap<ResourceAddr, super::ResourceNode>,
+        changes: &[Change],
         branch: Option<&BranchPlanContext>,
+        branch_nodes: &[(&ResourceAddr, &Digest)],
     ) -> Result<Digest, EngineError> {
         canonical_json_digest(&PlanDigestInput {
             original,
             recovered,
-            prepared: self.prepared.values().collect(),
+            prepared: prepared.values().collect(),
             observations: self.observations.iter().collect(),
-            changes: &self.plan.changes,
+            changes,
             errors: &self.plan.errors,
             detach: &self.plan.detach,
             detach_tasks: digest_keys(&self.detach),
             cleanup_tasks: digest_keys(&self.cleanup),
             spec_digest: &self.plan.spec_digest,
             branch,
+            branch_nodes: if branch.is_some() {
+                branch_nodes.to_vec()
+            } else {
+                Vec::new()
+            },
         })
     }
 }
@@ -245,7 +255,23 @@ pub(crate) async fn plan_with_record(
         detach: detach_waves,
         cleanup,
     };
-    evaluated.plan.plan_digest = evaluated.digest_for(original, &evaluated.record, branch)?;
+    let branch_nodes: Vec<_> = if branch.is_some() {
+        graph
+            .nodes()
+            .iter()
+            .map(|(a, n)| (a, &n.desired_digest))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    evaluated.plan.plan_digest = evaluated.digest_for(
+        original,
+        &evaluated.record,
+        &evaluated.prepared,
+        &evaluated.plan.changes,
+        branch,
+        &branch_nodes,
+    )?;
     Ok(evaluated)
 }
 

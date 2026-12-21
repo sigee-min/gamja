@@ -499,13 +499,6 @@ impl InMemoryDeployClient {
         }
     }
 
-    fn reviewed(&self, plan: &Plan) -> Self {
-        Self {
-            expected_digest: Some(plan.plan_digest.clone()),
-            ..self.clone()
-        }
-    }
-
     fn insert_branch(
         &self,
         name: &str,
@@ -618,31 +611,31 @@ impl BranchDeployClient for InMemoryDeployClient {
         self.calls.fetch_add(1, SeqCst);
         self.state.release_lease(t, l).await?;
         let hook = self.faults.lock().on_release.take();
-        if let Some((target, swap)) = hook {
+        if let Some((tgt, swap)) = hook {
             let l = self
                 .state
-                .acquire_lease(&target, "d", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+                .acquire_lease(&tgt, "d", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
                 .await?;
             if swap {
-                let b = target.target.trim_start_matches("branch/");
-                let (name, id) = (format!("{}--{b}", target.stack), "01JSW1".into());
+                let name = format!("{}--{}", tgt.stack, &tgt.target[7..]);
                 self.state
-                    .journal(&target, &l, JournalEntry::StackBranchCleared)
+                    .journal(&tgt, &l, JournalEntry::StackBranchCleared)
                     .await?;
                 self.state
                     .journal(
-                        &target,
+                        &tgt,
                         &l,
-                        JournalEntry::StackBranchOwned { name, stack_id: id },
+                        JournalEntry::StackBranchOwned {
+                            name,
+                            stack_id: "01JSW1".into(),
+                        },
                     )
                     .await?;
             } else {
-                let g = self.state.load(&target).await?.generation + 1;
-                self.state
-                    .commit(&target, &l, g, &Digest::default())
-                    .await?;
+                let g = self.state.load(&tgt).await?.generation + 1;
+                self.state.commit(&tgt, &l, g, &Digest::default()).await?;
             }
-            self.state.release_lease(&target, &l).await?;
+            self.state.release_lease(&tgt, &l).await?;
         }
         Ok(())
     }
@@ -795,15 +788,6 @@ impl BranchDeployClient for InMemoryDeployClient {
         &self,
         t: &StackTarget,
         g: &ResourceGraph,
-        m: &str,
-        d: bool,
-    ) -> Result<Plan, EngineError> {
-        self.plan_target_with_branch(t, g, m, d, None).await
-    }
-    async fn plan_target_with_branch(
-        &self,
-        t: &StackTarget,
-        g: &ResourceGraph,
         _m: &str,
         _d: bool,
         b: Option<&BranchPlanContext>,
@@ -813,16 +797,6 @@ impl BranchDeployClient for InMemoryDeployClient {
             .await
     }
     async fn apply_target(
-        &self,
-        t: &StackTarget,
-        g: &ResourceGraph,
-        s: Option<&ValidatedStack>,
-        m: &str,
-        d: bool,
-    ) -> Result<ApplyReport, EngineError> {
-        self.apply_target_with_branch(t, g, s, m, d, None).await
-    }
-    async fn apply_target_with_branch(
         &self,
         t: &StackTarget,
         g: &ResourceGraph,
@@ -1472,7 +1446,7 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
 
     // deploy_branch refuses unsupported action before creating any stack branch.
     let client = InMemoryDeployClient::new();
-    client.deploy_main(&main_stack).await;
+    let main_rec = client.deploy_main(&main_stack).await;
     let unsupported = validated(&FIXTURE_SPEC.replace(
         r#"Action = ["s3:GetObject", "dynamodb:GetItem"]"#,
         r#"Action = ["s3:DeleteBucket", "dynamodb:GetItem"]"#,
@@ -1491,58 +1465,153 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
     ));
     assert_eq!(client.branch_creates.load(SeqCst), 0);
 
-    let s = validated(&stack_toml("shop", "[buckets.assets]\n[queues.jobs]\n"));
-    let mt = StackTarget::new(ACCOUNT, "shop", "main");
-    let mems = collect_branch_members(&s, &client.deploy_main(&s).await).unwrap();
-    let [b1, b2, b3, b4, b5] =
-        ["r1", "r2", "r3", "r4", "r5"].map(|n| BranchName::parse(n).unwrap());
     let (o, c) = (&ResolverOptions::default(), || {
         client.branch_creates.load(SeqCst)
     });
     let pl = |sp, b| plan_branch(&client, sp, b, "cli", o);
     let dp = |p: &Plan, sp, b| {
-        let rc = client.reviewed(p);
+        let mut rc = client.clone();
+        rc.expected_digest = Some(p.plan_digest.clone());
         async move { deploy_branch(&rc, sp, b, "cli", o).await }
     };
-    let (p1, c0) = (pl(&s, &b1).await.unwrap(), c());
-    let r1 = dp(&p1, &s, &b1).await.unwrap();
+    let [bi, bb, b2, b3, b4, b5] =
+        ["r-iam", "r-bad", "r2", "r3", "r4", "r5"].map(|n| BranchName::parse(n).unwrap());
+    let (pi, c0) = (pl(&main_stack, &bi).await.unwrap(), c());
+    let ri = dp(&pi, &main_stack, &bi).await.unwrap();
+    let sbi = ri.stack_branch.unwrap();
+    let doc = client.cluster.live_resources()[&PhysicalId("iamPolicy:reader--r-iam".into())]
+        .observed
+        .to_string();
     assert_eq!(
-        (c(), r1.hints.len(), r1.apply.applied.len()),
-        (c0 + 1, 1, 1)
+        (c(), ri.hints.len(), ri.apply.applied.len()),
+        (c0 + 1, 3, 4)
     );
-    let p1k = pl(&s, &b1).await.unwrap();
-    assert!(!p1k.has_changes() && dp(&p1k, &s, &b1).await.unwrap().apply.applied.is_empty());
+    assert!(!doc.contains("pending-branch-id") && doc.contains(sbi.members[0].branch_id.as_str()));
+    let pik = pl(&main_stack, &bi).await.unwrap();
+    assert!(
+        !pik.has_changes()
+            && dp(&pik, &main_stack, &bi)
+                .await
+                .unwrap()
+                .apply
+                .applied
+                .is_empty()
+    );
+    // Reject swapped, foreign, drifted, and missing BranchId substitutions before any policy apply.
+    let (tb, pb) = (
+        StackTarget::new(ACCOUNT, "shop", bb.registry_target()),
+        pl(&main_stack, &bb).await.unwrap(),
+    );
+    client
+        .journal_entry(
+            &tb,
+            JournalEntry::StackBranchOwned {
+                name: "shop--r-bad".into(),
+                stack_id: "01JBAD".into(),
+            },
+        )
+        .await;
+    let sbb = fake_stack_ref_with_id("shop--r-bad", "01JBAD", &members);
+    let rb = BranchTarget::resolve_with_options(
+        &main_stack,
+        &main_rec,
+        &bb,
+        REGION,
+        ACCOUNT,
+        Some(&sbb),
+        o,
+    );
+    let (gb, pol0) = (
+        lower(&main_stack, &rb).unwrap(),
+        client.live_ids(ResourceKind::IamPolicy).len(),
+    );
+    let tr = engine::apply::OwnedBranchTransition::new(None, "shop--r-bad".into(), "01JBAD".into())
+        .unwrap()
+        .with_receipt(&sbb, REGION, rb.branch_members().to_vec());
+    let bc = BranchApplyContext {
+        plan: BranchPlanContext {
+            target: tb.clone(),
+            main_generation: main_rec.generation,
+            members: members.clone(),
+        },
+        transition: tr,
+    };
+    let (bad_addr, opts) = (
+        addr(ResourceKind::IamPolicy, "reader"),
+        ApplyOptions::with_expected_plan(&pb),
+    );
+    let (bid_ptr, o_bid) = (
+        "/Statement/0/Condition/StringEquals/gamja:BranchId",
+        sbb.members[1].branch_id.as_str(),
+    );
+    for (ptr, val) in [
+        (bid_ptr, Some(json!(o_bid))),
+        (bid_ptr, Some(json!("stk/01JFOREIGN000000000000000/s3/00"))),
+        ("/Statement/0/Action", Some(json!(["s3:PutObject"]))),
+        ("/Statement/0/Condition", None),
+    ] {
+        let mut nodes: Vec<_> = gb.nodes().values().cloned().collect();
+        let n = nodes.iter_mut().find(|n| n.addr == bad_addr).unwrap();
+        if let Some(v) = val {
+            *n.desired.pointer_mut(ptr).unwrap() = v;
+        } else {
+            n.desired["Statement"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("Condition");
+        }
+        n.desired_digest = engine::canonical_json_digest(&n.desired).unwrap();
+        assert!(matches!(
+            engine::apply::apply_with_branch(
+                &tb,
+                &ResourceGraph::new(nodes).unwrap(),
+                &client.state,
+                &client.drivers,
+                &opts,
+                Some(&bc)
+            )
+            .await,
+            Err(EngineError::PlanStale { .. })
+        ));
+    }
+    assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), pol0);
+    // No-member branch (0 creates), PendingCreate replay, foreign branch, and stale matrix.
     let (nm, c1) = (validated(&stack_toml("shop", "[queues.jobs]\n")), c());
     assert!(dp(&pl(&nm, &b2).await.unwrap(), &nm, &b2).await.is_ok() && c() == c1);
-    let p3 = pl(&s, &b3).await.unwrap();
+    let p3 = pl(&main_stack, &b3).await.unwrap();
     client.faults.lock().fail_journal_owned = true;
-    assert!(dp(&p3, &s, &b3).await.is_err());
+    assert!(dp(&p3, &main_stack, &b3).await.is_err());
     let (id3, r3) = (
         client.branch_id("shop--r3"),
-        dp(&pl(&s, &b3).await.unwrap(), &s, &b3).await.unwrap(),
+        dp(&pl(&main_stack, &b3).await.unwrap(), &main_stack, &b3)
+            .await
+            .unwrap(),
     );
     assert_eq!((c(), r3.stack_branch.unwrap().stack_id), (c1 + 1, id3));
-    let (c2, q0) = (c(), client.live_ids(ResourceKind::Queue).len());
-    client.insert_branch("shop--r4", "01JF", &mems, None, AsOfPoint::Latest);
+    let (c2, q0) = (c(), client.live_ids(ResourceKind::IamPolicy).len());
+    client.insert_branch("shop--r4", "01JF", &members, None, AsOfPoint::Latest);
     assert!(
         matches!(
-            dp(&p3, &s, &b4).await,
+            dp(&p3, &main_stack, &b4).await,
             Err(DeployError::StackBranchOwnership { .. })
         ) && c() == c2
     );
     client.branches.lock().remove("shop--r4");
-    let t4 = StackTarget::new(ACCOUNT, "shop", b4.registry_target());
+    let (t4, mt) = (
+        StackTarget::new(ACCOUNT, "shop", b4.registry_target()),
+        StackTarget::new(ACCOUNT, "shop", "main"),
+    );
     for (p, b, h) in [
-        (&p1, &b1, None),
-        (&p1k, &b2, None),
-        (&pl(&s, &b4).await.unwrap(), &b4, Some((t4, true))),
-        (&pl(&s, &b5).await.unwrap(), &b5, Some((mt, false))),
+        (&pi, &bi, None),
+        (&pik, &b2, None),
+        (&pl(&main_stack, &b4).await.unwrap(), &b4, Some((t4, true))),
+        (&pl(&main_stack, &b5).await.unwrap(), &b5, Some((mt, false))),
     ] {
         client.faults.lock().on_release = h;
         assert!(matches!(
-            dp(p, &s, b).await,
+            dp(p, &main_stack, b).await,
             Err(DeployError::Engine(EngineError::PlanStale { .. }))
         ));
     }
-    assert_eq!(client.live_ids(ResourceKind::Queue).len(), q0);
+    assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), q0);
 }

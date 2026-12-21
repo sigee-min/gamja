@@ -453,6 +453,103 @@ pub(crate) fn bind_branch_iam_policy(
     Ok(())
 }
 
+/// Reconstructs the canonical pre-create IAM policy (with `<pending-branch-id>`) from a
+/// post-create bound policy, proving via [`bind_branch_iam_policy`] that every substituted
+/// `gamja:BranchId` matches the exact authoritative `branch_id` for its matched CoW member.
+/// Returns `None` on missing, ambiguous, swapped, or foreign IDs or any round-trip mismatch.
+pub(crate) fn unbind_created_branch_iam_policy(
+    policy_addr: &ResourceAddr,
+    post_create: &Value,
+    region: &str,
+    account: &str,
+    members: &[BranchMemberEntry],
+) -> Option<Value> {
+    if members.is_empty() {
+        return Some(post_create.clone());
+    }
+    if members.iter().any(|m| m.branch_id.is_none()) {
+        return None;
+    }
+    let mut prior = post_create.clone();
+    for stmt in prior
+        .as_object_mut()?
+        .get_mut("Statement")?
+        .as_array_mut()?
+    {
+        let obj = stmt.as_object_mut()?;
+        let (is_not_resource, _, resources) =
+            parse_exclusive_string_list(obj, "Resource", "NotResource").ok()?;
+        if is_not_resource {
+            continue;
+        }
+        let mut matched: Option<&BranchMemberEntry> = None;
+        for res in &resources {
+            let arn_parts = (res != "*").then(|| split_arn_parts(res)).flatten();
+            for m in members {
+                match classify_resource_for_target(
+                    arn_parts,
+                    m.addr.kind,
+                    &m.physical,
+                    region,
+                    account,
+                ) {
+                    MemberMatch::Disjoint => {}
+                    MemberMatch::Exact(_) if matched.is_none_or(|prev| prev.addr == m.addr) => {
+                        matched = Some(m);
+                    }
+                    MemberMatch::Exact(_) | MemberMatch::Ambiguous => return None,
+                }
+            }
+        }
+        let Some(member) = matched else {
+            continue;
+        };
+        let cond = obj.get_mut("Condition")?.as_object_mut()?;
+        let eq = cond.get_mut("StringEquals")?.as_object_mut()?;
+        if eq.remove(CONDITION_KEY_BRANCH_ID)?.as_str()? != member.branch_id.as_deref()? {
+            return None;
+        }
+        if eq.is_empty() {
+            cond.remove("StringEquals");
+        }
+        if cond.is_empty() {
+            obj.remove("Condition");
+        }
+    }
+    let mut rebound = prior.clone();
+    bind_branch_iam_policy(
+        policy_addr,
+        &mut rebound,
+        region,
+        account,
+        members,
+        &[],
+        true,
+    )
+    .ok()?;
+    if rebound != *post_create {
+        return None;
+    }
+    let pending: Vec<_> = members
+        .iter()
+        .map(|m| BranchMemberEntry {
+            branch_id: None,
+            ..m.clone()
+        })
+        .collect();
+    bind_branch_iam_policy(
+        policy_addr,
+        &mut prior,
+        region,
+        account,
+        &pending,
+        &[],
+        false,
+    )
+    .ok()?;
+    Some(prior)
+}
+
 fn clone_with_split_sid(
     obj: &Map<String, Value>,
     base_sid: Option<&str>,

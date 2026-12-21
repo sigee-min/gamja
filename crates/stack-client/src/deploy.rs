@@ -233,17 +233,6 @@ impl BranchDeployClient for StackDeployClient {
         graph: &ResourceGraph,
         manager: &str,
         destroy: bool,
-    ) -> Result<Plan, EngineError> {
-        self.plan_target_with_branch(target, graph, manager, destroy, None)
-            .await
-    }
-
-    async fn plan_target_with_branch(
-        &self,
-        target: &StackTarget,
-        graph: &ResourceGraph,
-        manager: &str,
-        destroy: bool,
         branch: Option<&BranchPlanContext>,
     ) -> Result<Plan, EngineError> {
         let state = self.registry_client(Vec::new(), manager, destroy);
@@ -259,18 +248,6 @@ impl BranchDeployClient for StackDeployClient {
     }
 
     async fn apply_target(
-        &self,
-        target: &StackTarget,
-        graph: &ResourceGraph,
-        spec: Option<&ValidatedStack>,
-        manager: &str,
-        destroy: bool,
-    ) -> Result<ApplyReport, EngineError> {
-        self.apply_target_with_branch(target, graph, spec, manager, destroy, None)
-            .await
-    }
-
-    async fn apply_target_with_branch(
         &self,
         target: &StackTarget,
         graph: &ResourceGraph,
