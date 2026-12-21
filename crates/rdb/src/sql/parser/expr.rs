@@ -451,6 +451,9 @@ impl Parser<'_> {
         if allow_syntax_form && name == "row" {
             return Ok(Expr::Row(args));
         }
+        if allow_syntax_form && name == "nullif" && args.len() != 2 {
+            return Err(RdbError::syntax("NULLIF requires 2 arguments"));
+        }
         Ok(Expr::Function {
             schema,
             name,

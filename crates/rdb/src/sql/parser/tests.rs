@@ -349,7 +349,33 @@ fn rejects_duplicate_limit_and_offset_clauses() {
         "SELECT * FROM t AS OF SYSTEM TIME 1 a AS OF SYSTEM TIME 2",
         "SELECT * FROM t AS a AS OF SYSTEM TIME 1 AS OF SYSTEM TIME 2",
         r#"SELECT * FROM t AS "OF" SYSTEM TIME 1"#,
+        "SELECT NULLIF()",
+        "SELECT NULLIF(1)",
+        "SELECT nullif(1, 2, 3)",
+        "SELECT CASE WHEN FALSE THEN NULLIF(1) ELSE 7 END",
+        "SELECT NULLIF(1, NULLIF(2, 3, 4))",
+        "SELECT NULLIF(*)",
+        "SELECT NULLIF(DISTINCT 1, 2)",
     ] {
         assert_eq!(parse_sql(sql).unwrap_err().sqlstate(), "42601", "{sql}");
+    }
+    for (sql, sch, nm, len) in [
+        ("SELECT NULLIF(1, 2)", None, "nullif", 2),
+        ("SELECT NULLIF(NULLIF(a, b), 1 / 0)", None, "nullif", 2),
+        (r#"SELECT "nullif"(1)"#, None, "nullif", 1),
+        (r#"SELECT "NULLIF"(1, 2, 3)"#, None, "NULLIF", 3),
+        ("SELECT s.nullif(1)", Some("s"), "nullif", 1),
+    ] {
+        assert!(
+            matches!(
+                parse_sql(sql),
+                Ok(Statement::Select(s)) if matches!(
+                    s.projection.as_slice(),
+                    [SelectItem::Expr { expr: Expr::Function { schema, name, args, .. }, .. }]
+                        if schema.as_deref() == sch && name == nm && args.len() == len
+                )
+            ),
+            "{sql}"
+        );
     }
 }
