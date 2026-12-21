@@ -44,14 +44,22 @@ fn check_counts(
     }))
 }
 
-fn logical_view_multiset(
-    snap: &Snapshot,
+fn table_inventory(plan: &InspectionPlan) -> BTreeSet<(u32, u32)> {
+    plan.rows
+        .iter()
+        .map(|r| (r.root_db_id, r.table_oid))
+        .collect()
+}
+
+fn verify_pair(
+    src: &Snapshot,
+    dst: &Snapshot,
     cat: &CatalogPin,
     root: u32,
     oid: u32,
     scope: ViewScope<'_>,
     slab: &dyn SlabPort,
-) -> Result<BTreeMap<[u8; 32], usize>, MaintenanceError> {
+) -> Result<(), MaintenanceError> {
     let (bid, as_of) = match scope {
         ViewScope::Branch(b) => (Some(b), None),
         ViewScope::AsOf(g) => (None, Some(AsOfPoint::Generation(g))),
@@ -60,17 +68,21 @@ fn logical_view_multiset(
         .resolve_table(root, oid, bid)
         .ok_or_else(|| fail("missing table in view check"))?;
     let (col_types, missing) = (tbl.column_types(), prepare_missing_defaults(tbl));
-    let entries = scan_prefix_all(snap, bid, as_of, &table_row_prefix(root, oid))
-        .map_err(|e| fail(format!("scan view: {e}")))?;
-    let mut counts = BTreeMap::new();
-    for (_, v) in entries {
-        let vals = decode_tuple(&v, &col_types, &missing, slab)
-            .map_err(|e| fail(format!("decode view row: {e}")))?;
-        let mut h = blake3::Hasher::new();
-        hash_values_bit_exact(&vals, &mut h);
-        tally(&mut counts, *h.finalize().as_bytes());
-    }
-    Ok(counts)
+    let prefix = table_row_prefix(root, oid);
+    let multiset = |snap: &Snapshot| -> Result<BTreeMap<[u8; 32], usize>, MaintenanceError> {
+        let entries = scan_prefix_all(snap, bid, as_of, &prefix)
+            .map_err(|e| fail(format!("scan view: {e}")))?;
+        let mut counts = BTreeMap::new();
+        for (_, v) in entries {
+            let vals = decode_tuple(&v, &col_types, &missing, slab)
+                .map_err(|e| fail(format!("decode view row: {e}")))?;
+            let mut h = blake3::Hasher::new();
+            hash_values_bit_exact(&vals, &mut h);
+            tally(&mut counts, *h.finalize().as_bytes());
+        }
+        Ok(counts)
+    };
+    check_counts(&multiset(src)?, &multiset(dst)?, root, oid, scope)
 }
 
 pub(super) fn verify_branch_views(
@@ -80,6 +92,7 @@ pub(super) fn verify_branch_views(
     cat: &CatalogPin,
     slab: &dyn SlabPort,
 ) -> Result<u64, MaintenanceError> {
+    let tables = table_inventory(plan);
     let mut verified = 0u64;
     for bid in &plan.branches {
         let _ = parse_branch_id(bid)?;
@@ -87,16 +100,8 @@ pub(super) fn verify_branch_views(
             continue;
         };
         let root = db.parent_db_id.unwrap_or(db.db_id);
-        let oids: BTreeSet<u32> = plan
-            .rows
-            .iter()
-            .filter(|r| r.root_db_id == root)
-            .map(|r| r.table_oid)
-            .collect();
-        for oid in oids {
-            let sc = ViewScope::Branch(bid);
-            let f = |s| logical_view_multiset(s, cat, root, oid, sc, slab);
-            check_counts(&f(src)?, &f(dst)?, root, oid, sc)?;
+        for &(_, oid) in tables.range((root, 0)..=(root, u32::MAX)) {
+            verify_pair(src, dst, cat, root, oid, ViewScope::Branch(bid), slab)?;
         }
         verified = verified.saturating_add(1);
     }
@@ -119,17 +124,11 @@ pub(super) fn verify_as_of_views(
             cuts.insert(g);
         }
     }
-    let tables: BTreeSet<(u32, u32)> = plan
-        .rows
-        .iter()
-        .map(|r| (r.root_db_id, r.table_oid))
-        .collect();
+    let tables = table_inventory(plan);
     let mut verified = 0u64;
     for cut in cuts {
         for &(root, oid) in &tables {
-            let sc = ViewScope::AsOf(cut);
-            let f = |s| logical_view_multiset(s, cat, root, oid, sc, slab);
-            check_counts(&f(src)?, &f(dst)?, root, oid, sc)?;
+            verify_pair(src, dst, cat, root, oid, ViewScope::AsOf(cut), slab)?;
         }
         verified = verified.saturating_add(1);
     }
