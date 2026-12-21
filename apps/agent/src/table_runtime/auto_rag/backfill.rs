@@ -38,18 +38,40 @@ impl AutoRagRuntime {
 
     pub(super) fn step_bucket_jobs_locked(&self, page_limit: usize) -> Result<usize> {
         io::with_class(io::Class::Background, || {
-            let mut first_error = if self.enrolled {
+            let first_error = if self.enrolled {
                 self.resume_creations().err()
             } else {
                 None
             };
             let jobs = self.zero_egress_worker().list_bucket_jobs()?;
+            let start = {
+                let mut sched = self.repair_scheduler.lock();
+                sched
+                    .reconciles
+                    .retain(|bucket, _| jobs.iter().any(|j| j.bucket == *bucket));
+                match &sched.last_bucket {
+                    Some(prev) => jobs
+                        .iter()
+                        .position(|j| j.bucket.as_str() > prev.as_str())
+                        .unwrap_or(0),
+                    None => 0,
+                }
+            };
+            let len = jobs.len();
             let mut work_done = 0usize;
-            for job in jobs {
+            for offset in 0..len {
+                let job = jobs[(start + offset) % len].clone();
+                let bucket = job.bucket.clone();
                 match self.advance_single_job(job, page_limit) {
-                    Ok(work) => work_done = work_done.saturating_add(work),
+                    Ok(0) => {}
+                    Ok(work) => {
+                        self.repair_scheduler.lock().last_bucket = Some(bucket);
+                        work_done = work;
+                        break;
+                    }
                     Err(err) => {
-                        first_error.get_or_insert(err);
+                        self.repair_scheduler.lock().last_bucket = Some(bucket);
+                        return Err(first_error.unwrap_or(err));
                     }
                 }
             }
@@ -67,6 +89,7 @@ impl AutoRagRuntime {
 
         let expected_epoch = *self.policy_gate.read();
         let Some(policy) = self.get_policy(&job.policy_id)? else {
+            self.drop_reconcile_state(&job.bucket);
             if self.enrolled && job.owned {
                 self.finish_deletion(&job)?;
                 return Ok(1);
@@ -76,17 +99,25 @@ impl AutoRagRuntime {
         self.check_binding(&policy)?;
         match self.recover_bucket_binding(&policy, &mut job)? {
             BucketBinding::Active => {}
-            BucketBinding::Recovered => return Ok(1),
-            BucketBinding::Broken(_) => return Ok(0),
+            BucketBinding::Recovered => {
+                self.drop_reconcile_state(&job.bucket);
+                return Ok(1);
+            }
+            BucketBinding::Broken(_) => {
+                self.drop_reconcile_state(&job.bucket);
+                return Ok(0);
+            }
         }
 
         work += self.drain_retired_generations(&mut job, now)?;
 
         if !policy.enabled {
+            self.drop_reconcile_state(&job.bucket);
             return Ok(work);
         }
 
         let Some(reader_arc) = self.reader.load_full() else {
+            self.drop_reconcile_state(&job.bucket);
             return Ok(work);
         };
         let reader = Arc::clone(reader_arc.as_ref());
@@ -94,13 +125,16 @@ impl AutoRagRuntime {
         // An interrupted page may have published targets without committing their
         // manifests and statistics. Leave the cursor untouched until the owner
         // resolves those intents, even on the last (possibly empty) page.
-        if let Some(table) = job
+        let gate_table = job
             .pending_generation
             .as_ref()
             .map(|p| p.table_id)
-            .or_else(|| (!job.backfill_done).then_some(job.active_table_id))
-            && self.zero_egress_worker().has_pending_publications(table)?
+            .unwrap_or(job.active_table_id);
+        if self
+            .zero_egress_worker()
+            .has_pending_publications(gate_table)?
         {
+            self.drop_reconcile_state(&job.bucket);
             return Ok(work);
         }
 
@@ -205,14 +239,23 @@ impl AutoRagRuntime {
             return Ok(work.max(usize::from(!job.backfill_done || has_objects)));
         }
 
-        // 4. Periodic 6h reconciliation once backfill is complete.
+        // 4. Periodic 6h resumable reconciliation once backfill is complete.
         let interval = self.reconcile_interval_ms();
         let baseline = job.last_reconciled_ms.unwrap_or(job.updated_at_ms);
-        if interval > 0 && now.saturating_sub(baseline) >= interval {
-            let report = self.reconcile_bucket_locked(&job.bucket)?;
-            work = work.saturating_add(
-                (report.enqueued_missing_or_stale + report.deleted_orphans) as usize,
-            );
+        let in_progress = self
+            .repair_scheduler
+            .lock()
+            .reconciles
+            .contains_key(&job.bucket);
+        if in_progress || (interval > 0 && now.saturating_sub(baseline) >= interval) {
+            let slice_work = self.step_reconcile_slice_locked(
+                &policy,
+                &mut job,
+                expected_epoch,
+                &reader_arc,
+                page_limit,
+            )?;
+            work = work.saturating_add(slice_work);
         }
 
         Ok(work)

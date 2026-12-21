@@ -21,36 +21,118 @@ use model::{DatasetId, Error, Result};
 use parking_lot::RwLock;
 use placement::MediaClass;
 use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 use table::auto_rag::default_rag_table_schema;
 use transport::AutoRagRpcHandler;
 
+type ObjMap = BTreeMap<(String, String), (String, Vec<u8>)>;
+
 #[derive(Default)]
 struct InMemoryObjectReader {
-    objects: RwLock<HashMap<(String, String), Vec<u8>>>,
+    objects: RwLock<ObjMap>,
+    list_calls: AtomicUsize,
+    list_buckets: RwLock<Vec<String>>,
+    list_fault: AtomicBool,
+    sourced: bool,
+}
+
+fn bucket_ds(b: &str) -> DatasetId {
+    DatasetId(if b == "b-beta" { 2 } else { 1 })
 }
 
 impl InMemoryObjectReader {
     fn put(&self, bucket: &str, key: &str, bytes: &[u8]) {
+        self.put_etag(bucket, key, &format!("etag-{key}"), bytes);
+    }
+
+    fn put_etag(&self, b: &str, k: &str, etag: &str, v: &[u8]) {
         self.objects
             .write()
-            .insert((bucket.to_owned(), key.to_owned()), bytes.to_vec());
+            .insert((b.into(), k.into()), (etag.into(), v.to_vec()));
+    }
+    fn remove(&self, b: &str, k: &str) {
+        self.objects.write().remove(&(b.into(), k.into()));
+    }
+    fn take_trace(&self) -> (usize, Vec<String>) {
+        (
+            self.list_calls.swap(0, Ordering::Relaxed),
+            std::mem::take(&mut *self.list_buckets.write()),
+        )
+    }
+}
+
+impl table::auto_rag::SourceAuthority for InMemoryObjectReader {
+    fn dataset(&self, b: &str) -> Result<DatasetId> {
+        Ok(bucket_ds(b))
+    }
+    fn head(&self, ds: DatasetId, key: &str) -> Result<Option<model::ObjectInfo>> {
+        let b = if ds == DatasetId(2) {
+            "b-beta"
+        } else {
+            "b-alpha"
+        };
+        let Some((etag, body)) = self.objects.read().get(&(b.into(), key.into())).cloned() else {
+            return Ok(None);
+        };
+        let h = blake3::hash(format!("{etag}:{}", body.len()).as_bytes());
+        let inode = u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap());
+        let mut info = model::ObjectInfo::from_file(
+            ds,
+            key.into(),
+            model::FileReference {
+                export_id: [1; 16],
+                inode,
+                generation: 1,
+                change: 1,
+            },
+            body.len() as u64,
+            None,
+            vec![],
+            None,
+        )?;
+        info.version = model::ObjectVersion(*blake3::hash(&body).as_bytes());
+        Ok(Some(info))
+    }
+    fn read(&self, info: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
+        let b = if info.dataset_id == DatasetId(2) {
+            "b-beta"
+        } else {
+            "b-alpha"
+        };
+        let (etag, body) = self
+            .objects
+            .read()
+            .get(&(b.into(), info.key.clone()))
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        Ok((body, etag, Some("text/plain".into())))
     }
 }
 
 impl AutoRagObjectReader for InMemoryObjectReader {
     fn verified_owner(
         &self,
-        _: &str,
+        b: &str,
     ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
         Ok(Some((
             "team-a".into(),
             contracts::containers::BucketInstance {
-                dataset: DatasetId(1),
+                dataset: bucket_ds(b),
                 revision: 1,
                 owner_generation: 7,
             },
         )))
+    }
+    fn authority(self: Arc<Self>) -> Option<Arc<dyn table::auto_rag::SourceAuthority>> {
+        self.sourced
+            .then_some(self as Arc<dyn table::auto_rag::SourceAuthority>)
     }
     fn read_object(
         &self,
@@ -60,13 +142,48 @@ impl AutoRagObjectReader for InMemoryObjectReader {
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>> {
         let guard = self.objects.read();
-        let data = guard
+        let (_, data) = guard
             .get(&(bucket.to_owned(), key.to_owned()))
             .ok_or(Error::NotFound)?;
         if data.len() as u64 > max_bytes {
             return Ok(None);
         }
         Ok(Some(data.clone()))
+    }
+    fn list_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(
+        Vec<gamja_agent::table_runtime::AutoRagListedObject>,
+        Option<String>,
+    )> {
+        self.list_calls.fetch_add(1, Ordering::Relaxed);
+        self.list_buckets.write().push(bucket.to_owned());
+        if self.list_fault.load(Ordering::Relaxed) {
+            return Err(Error::backend_message("injected listing fault"));
+        }
+        let mut out = Vec::new();
+        for ((b, k), (etag, bytes)) in self.objects.read().iter() {
+            if b != bucket || !k.starts_with(prefix) || after.is_some_and(|a| k.as_str() <= a) {
+                continue;
+            }
+            if out.len() == limit {
+                let next = out
+                    .last()
+                    .map(|o: &gamja_agent::table_runtime::AutoRagListedObject| o.key.clone());
+                return Ok((out, next));
+            }
+            out.push(gamja_agent::table_runtime::AutoRagListedObject {
+                key: k.clone(),
+                etag: etag.clone(),
+                content_type: Some("text/plain".into()),
+                size: bytes.len() as u64,
+            });
+        }
+        Ok((out, None))
     }
 }
 
@@ -707,4 +824,155 @@ mod durability {
         drained(&pair)?;
         pair.shutdown()
     }
+}
+
+#[test]
+fn interleaved_resumable_reconcile_across_buckets() -> Result<()> {
+    use contracts::{
+        auto_rag::PutBucketAutoIndexReq,
+        embedding::{EmbeddingProviderSpec, ProviderRequest},
+    };
+    let dir = tempfile::tempdir()?;
+    let reader = Arc::new(InMemoryObjectReader {
+        sourced: true,
+        ..Default::default()
+    });
+    let req = |b: &str, pid: Option<&str>| PutBucketAutoIndexReq {
+        bucket: b.into(),
+        enabled: true,
+        target_table: None,
+        provider_id: pid.map(Into::into),
+        sparse_bm25: Some(true),
+        include_prefixes: Some(["e0/", "e1/", "e2/", "docs/"].map(Into::into).into()),
+        include_suffixes: Some(vec![".txt".into()]),
+        max_object_bytes: Some(64),
+    };
+    let docs = |rt: &gamja_agent::table_runtime::TableRuntime, b: &str, g| {
+        table::auto_rag::AutoRagWorker::zero_egress(rt.engine().clone()).list_indexed_docs_page(
+            &format!("bucket.{b}"),
+            g,
+            None,
+            64,
+        )
+    };
+    for (b, t) in [("b-alpha", "a"), ("b-beta", "b")] {
+        for i in 0..4 {
+            reader.put_etag(b, &format!("docs/d{i}.txt"), &format!("e-{t}-{i}"), b"doc");
+        }
+        reader.put_etag(b, "docs/big.txt", "e-big", &[b'x'; 80]);
+        reader.put_etag(b, "docs/stale.txt", &format!("e-{t}-s0"), b"old");
+        reader.put_etag(b, "docs/orphan.txt", "e-orph", b"gone");
+    }
+    let (mut exp_a, mut exp_b) = {
+        let (_r, tr, rpc) = open_k4_router(dir.path())?;
+        let rt = tr.metadata_authority_engine()?;
+        let rag = rt.auto_rag();
+        let w = table::auto_rag::AutoRagWorker::zero_egress(rt.engine().clone());
+        rag.attach_object_reader(reader.clone());
+        rag.set_reconcile_interval_ms(0);
+        for b in ["b-alpha", "b-beta"] {
+            rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(req(b, None)))?;
+            rpc.handle(AutoRagRpcReq::ReconcileBucketAutoIndex { bucket: b.into() })?;
+            reader.remove(b, "docs/orphan.txt");
+            reader.put_etag(b, "docs/stale.txt", "e-new", b"updated");
+            reader.put_etag(b, "docs/new.txt", "e-miss", b"added");
+            reader.put_etag(b, "docs/big.txt", "e-big2", &[b'y'; 80]);
+            rpc.handle(AutoRagRpcReq::ReconcileBucketAutoIndex { bucket: b.into() })?;
+        }
+        let (ea, eb) = (docs(&rt, "b-alpha", 0)?, docs(&rt, "b-beta", 0)?);
+        for b in ["b-alpha", "b-beta"] {
+            let mut job = w.get_bucket_job(b)?.unwrap();
+            (job.backfill_done, job.last_reconciled_ms) = (true, Some(0));
+            w.put_bucket_job(&job)?;
+            reader.put_etag(b, "docs/stale.txt", "e-s2", b"stale-2");
+            reader.put_etag(b, "docs/extra.txt", "e-x2", b"extra-2");
+        }
+        rag.set_reconcile_interval_ms(1_000);
+        reader.take_trace();
+        assert!(rag.step_once(4)? > 0);
+        let (c1, s1) = reader.take_trace();
+        assert!(
+            (1..=2).contains(&c1) && s1.iter().all(|b| b == "b-alpha"),
+            "turn1 c={c1} s={s1:?}"
+        );
+        assert_eq!(
+            w.get_bucket_job("b-alpha")?.unwrap().last_reconciled_ms,
+            Some(0)
+        );
+        reader.put_etag("b-alpha", "docs/live.txt", "etag-live", b"live");
+        rpc.handle(AutoRagRpcReq::EnqueueEvent {
+            event: make_put_event("live", "b-alpha", "docs/live.txt", 1_700_000_000_000),
+            dataset_hint_id: None,
+        })?;
+        assert!(rag.step_once(4)? > 0);
+        let (c2, s2) = reader.take_trace();
+        assert!(
+            (1..=2).contains(&c2) && s2.contains(&"b-beta".into()),
+            "turn2 c={c2} s={s2:?}"
+        );
+        assert_eq!(rag.queue_stats().processed_events_total, 1);
+        assert_eq!(
+            w.get_bucket_job("b-alpha")?.unwrap().last_reconciled_ms,
+            Some(0)
+        );
+        reader.list_fault.store(true, Ordering::Relaxed);
+        assert!(rag.step_once(4).is_err());
+        reader.list_fault.store(false, Ordering::Relaxed);
+        assert_eq!(
+            w.get_bucket_job("b-alpha")?.unwrap().last_reconciled_ms,
+            Some(0)
+        );
+        tr.shutdown();
+        (ea, eb)
+    };
+    for e in [&mut exp_a, &mut exp_b] {
+        e.iter_mut().find(|(k, _)| k == "docs/stale.txt").unwrap().1 = Some("e-s2".into());
+        e.push(("docs/extra.txt".into(), Some("e-x2".into())));
+    }
+    exp_a.push(("docs/live.txt".into(), Some("etag-live".into())));
+    for e in [&mut exp_a, &mut exp_b] {
+        e.sort_by(|x, y| x.0.cmp(&y.0));
+    }
+    let (_r, tr, rpc) = open_k4_router(dir.path())?;
+    let rt = tr.metadata_authority_engine()?;
+    let w = table::auto_rag::AutoRagWorker::zero_egress(rt.engine().clone());
+    rt.auto_rag().attach_object_reader(reader.clone());
+    rt.auto_rag().set_reconcile_interval_ms(1_000);
+    assert_eq!(
+        w.get_bucket_job("b-alpha")?.unwrap().last_reconciled_ms,
+        Some(0)
+    );
+    rpc.handle(AutoRagRpcReq::Provider {
+        account: "team-a".into(),
+        request: ProviderRequest::CreateEmbeddingProvider(EmbeddingProviderSpec::deterministic(
+            "local-8d", 8, 7,
+        )),
+    })?;
+    reader.remove("b-beta", "docs/big.txt");
+    rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(req(
+        "b-beta",
+        Some("local-8d"),
+    )))?;
+    for _ in 0..64 {
+        let (ja, jb) = (
+            w.get_bucket_job("b-alpha")?.unwrap(),
+            w.get_bucket_job("b-beta")?.unwrap(),
+        );
+        if ja.last_reconciled_ms > Some(0)
+            && jb.active_generation == 1
+            && jb.last_reconciled_ms > Some(0)
+        {
+            break;
+        }
+        let _ = rt.auto_rag().step_once(4)?;
+    }
+    assert!(w.get_bucket_job("b-alpha")?.unwrap().last_reconciled_ms > Some(0));
+    assert_eq!(w.get_bucket_job("b-beta")?.unwrap().active_generation, 1);
+    assert!(w.get_bucket_job("b-beta")?.unwrap().last_reconciled_ms > Some(0));
+    assert_eq!(
+        (docs(&rt, "b-alpha", 0)?, docs(&rt, "b-beta", 1)?),
+        (exp_a, exp_b)
+    );
+    tr.shutdown();
+    Ok(())
 }

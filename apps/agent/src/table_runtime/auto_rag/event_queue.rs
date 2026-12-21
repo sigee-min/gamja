@@ -74,36 +74,43 @@ impl AutoRagRuntime {
         true
     }
 
-    /// Drain up to `limit` queued events under `io::Class::Background` (P2).
+    /// Drain up to `limit` queued events under `io::Class::Background` (P2),
+    /// then release `process_lock` before advancing one bounded repair turn.
     pub fn step_once(&self, limit: usize) -> Result<usize> {
-        let _guard = self.process_lock.lock();
-        let count = self.queue.lock().len().min(limit.max(1));
-        // Recovery gates the head event. A blocked pass leaves it queued just like
-        // a failed policy read, while idle recovery has no event to charge.
-        let recovered = self
-            .zero_egress_worker()
-            .recover_publications(limit.clamp(1, 16))
-            .inspect_err(|_| {
-                if count > 0 {
+        let (recovered, processed) = {
+            let _guard = self.process_lock.lock();
+            let count = self.queue.lock().len().min(limit.max(1));
+            // Recovery gates the head event. A blocked pass leaves it queued just like
+            // a failed policy read, while idle recovery has no event to charge.
+            let recovered = self
+                .zero_egress_worker()
+                .recover_publications(limit.clamp(1, 16))
+                .inspect_err(|_| {
+                    if count > 0 {
+                        self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                })?;
+            let mut processed = 0;
+            while processed < count {
+                // Keep the head in the queue until it completes, including in the capacity
+                // check. Producers can append while the worker performs I/O.
+                let Some(item) = self.queue.lock().front().cloned() else {
+                    break;
+                };
+                if let Err(err) = self.process_item_locked(&mut item.lock()) {
                     self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
                 }
-            })?;
-        let mut processed = 0;
-        while processed < count {
-            // Keep the head in the queue until it completes, including in the capacity
-            // check. Producers can append while the worker performs I/O.
-            let Some(item) = self.queue.lock().front().cloned() else {
-                break;
-            };
-            if let Err(err) = self.process_item_locked(&mut item.lock()) {
-                self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                return Err(err);
+                self.queue.lock().pop_front();
+                self.processed_events_total.fetch_add(1, Ordering::Relaxed);
+                processed += 1;
             }
-            self.queue.lock().pop_front();
-            self.processed_events_total.fetch_add(1, Ordering::Relaxed);
-            processed += 1;
-        }
-        let job_work = self.step_bucket_jobs_locked(DEFAULT_BACKFILL_PAGE_LIMIT)?;
+            (recovered, processed)
+        };
+        let job_work = {
+            let _guard = self.process_lock.lock();
+            self.step_bucket_jobs_locked(DEFAULT_BACKFILL_PAGE_LIMIT)?
+        };
         Ok(processed.saturating_add(job_work).saturating_add(recovered))
     }
 
@@ -281,7 +288,16 @@ impl AutoRagRuntime {
                 worker.process_event_for_policy(&policy, full_evt)
             };
             match dispatch {
-                Ok(outcome) => return Ok(outcome),
+                Ok(outcome) => {
+                    if outcome.as_ref().is_some_and(|o| o.succeeded) {
+                        self.invalidate_reconcile_key(
+                            &policy.source_bucket,
+                            &policy.policy_id,
+                            &full_evt.object_key,
+                        );
+                    }
+                    return Ok(outcome);
+                }
                 Err(err) if PolicyRevisionSuperseded::is_err(&err) => continue,
                 Err(err) => return Err(err),
             }
