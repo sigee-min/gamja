@@ -367,6 +367,7 @@ impl<'a> CrRun<'a> {
         name: &str,
         cluster: &'a str,
         kind: &'static str,
+        expected_uid: Option<&str>,
     ) -> Result<Option<Self>, &'static str> {
         let gvk = api_resource(kind);
         let api = Api::<DynamicObject>::namespaced_with(ctx.client.clone(), ns, &gvk);
@@ -374,6 +375,9 @@ impl<'a> CrRun<'a> {
             return Ok(None);
         };
         let uid = obj.uid().ok_or(API)?;
+        if expected_uid.is_some_and(|expected| expected != uid) {
+            return Ok(None);
+        }
         let deleting = obj.metadata.deletion_timestamp.is_some();
         Ok(Some(Self {
             ctx,
@@ -615,6 +619,24 @@ impl<'a> CrRun<'a> {
         let _ = events.create(&PostParams::default(), &event).await;
     }
 
+    pub(crate) async fn finish_outcome(
+        &mut self,
+        started: std::time::Instant,
+        err: Option<(&'static str, &str)>,
+    ) -> Result<(), &'static str> {
+        let reason = err.map_or(READY, |(r, _)| r);
+        self.ctx
+            .metrics
+            .record_reconcile(self.gvk.kind.as_str(), reason, started.elapsed());
+        if let Some((reason, message)) = err
+            && !self.superseded
+        {
+            self.set_outcome_condition(reason, message).await?;
+            self.emit_event(reason, message, true).await;
+        }
+        Ok(())
+    }
+
     pub async fn resolve_secrets(
         &mut self,
         client: &PublicClient,
@@ -828,39 +850,207 @@ impl Checkpoint for CrRun<'_> {
     }
 }
 
-/// Per-namespace watch index for Secret references and owned ConfigMaps/Secrets.
-#[derive(Default)]
-pub struct TenantWatchState {
-    pub secrets: BTreeMap<String, BTreeSet<String>>,
-    pub crs: BTreeSet<String>,
-    pub stop: Option<watch::Sender<()>>,
+/// Canonical identity key for a watched custom resource.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CrKey {
+    namespace: String,
+    kind: &'static str,
+    name: String,
 }
 
-pub type TenantWatchIndex = Arc<parking_lot::Mutex<BTreeMap<String, TenantWatchState>>>;
+/// Committed watch ownership snapshot for one custom resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CrEntry {
+    uid: String,
+    secrets: BTreeSet<String>,
+    trigger_hash: Option<u64>,
+}
 
-impl TenantWatchState {
-    pub fn update_cr(
-        &mut self,
-        name: &str,
-        remove: bool,
-        referenced_secrets: impl IntoIterator<Item = String>,
-    ) {
-        self.secrets.retain(|_, refs| {
-            refs.remove(name);
-            !refs.is_empty()
-        });
-        if remove {
-            self.crs.remove(name);
-            return;
-        }
-        self.crs.insert(name.to_owned());
-        for secret in referenced_secrets {
-            self.secrets
-                .entry(secret)
-                .or_default()
-                .insert(name.to_owned());
+type SubTx = mpsc::UnboundedSender<(String, watch::Receiver<()>)>;
+
+#[derive(Default)]
+struct InventoryInner {
+    committed: BTreeMap<CrKey, CrEntry>,
+    secret_refs: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    subscriptions: BTreeMap<String, watch::Sender<()>>,
+    staging: Option<BTreeMap<CrKey, (CrEntry, DynamicObject)>>,
+    delays: BTreeMap<String, u64>,
+}
+
+impl InventoryInner {
+    fn rebuild_secret_refs(&mut self) {
+        self.secret_refs.clear();
+        for (key, entry) in &self.committed {
+            if entry.secrets.is_empty() {
+                continue;
+            }
+            let by_secret = self.secret_refs.entry(key.namespace.clone()).or_default();
+            for secret in &entry.secrets {
+                by_secret
+                    .entry(secret.clone())
+                    .or_default()
+                    .insert(key.name.clone());
+            }
         }
     }
+
+    fn retire_missing_delays(&mut self) {
+        let live_uids: BTreeSet<&str> = self.committed.values().map(|e| e.uid.as_str()).collect();
+        self.delays
+            .retain(|uid, _| live_uids.contains(uid.as_str()));
+    }
+
+    fn reconcile_subscriptions(&mut self, tx: &SubTx) {
+        let required: BTreeSet<String> =
+            self.committed.keys().map(|k| k.namespace.clone()).collect();
+        self.subscriptions.retain(|ns, stop| {
+            if required.contains(ns) {
+                true
+            } else {
+                let _ = stop.send(());
+                false
+            }
+        });
+        for ns in required {
+            if !self.subscriptions.contains_key(&ns) {
+                let (stop, done) = watch::channel(());
+                self.subscriptions.insert(ns.clone(), stop);
+                let _ = tx.send((ns, done));
+            }
+        }
+    }
+
+    fn commit_relist(&mut self, tx: &SubTx) -> Vec<DynamicObject> {
+        let Some(staged) = self.staging.take() else {
+            return Vec::new();
+        };
+        let mut next = BTreeMap::new();
+        let mut wakeups = Vec::new();
+        for (key, (entry, obj)) in staged {
+            if self.committed.get(&key).is_none_or(|prev| prev != &entry) {
+                wakeups.push(obj);
+            }
+            next.insert(key, entry);
+        }
+        self.committed = next;
+        self.rebuild_secret_refs();
+        self.retire_missing_delays();
+        self.reconcile_subscriptions(tx);
+        wakeups
+    }
+
+    fn apply_live(&mut self, key: CrKey, entry: CrEntry, tx: &SubTx) -> bool {
+        let changed = self.committed.get(&key).is_none_or(|prev| prev != &entry);
+        self.committed.insert(key, entry);
+        self.rebuild_secret_refs();
+        self.retire_missing_delays();
+        self.reconcile_subscriptions(tx);
+        changed
+    }
+
+    fn delete_live(&mut self, key: &CrKey, uid: &str, tx: &SubTx) -> bool {
+        if self.committed.get(key).is_none_or(|cur| cur.uid != uid) {
+            return false;
+        }
+        self.committed.remove(key);
+        self.rebuild_secret_refs();
+        self.retire_missing_delays();
+        self.reconcile_subscriptions(tx);
+        true
+    }
+}
+
+/// Shared watch ownership inventory tracking committed CR identities, Secret reference edges,
+/// per-namespace related watch subscriptions, staged relists, and UID-scoped retry backoff.
+#[derive(Clone, Default)]
+struct WatchInventory(Arc<parking_lot::Mutex<InventoryInner>>);
+
+impl WatchInventory {
+    fn should_apply_delete(&self, key: &CrKey, uid: &str) -> bool {
+        self.0
+            .lock()
+            .committed
+            .get(key)
+            .is_some_and(|cur| cur.uid == uid)
+    }
+
+    fn is_live(&self, key: &CrKey, uid: &str) -> bool {
+        self.should_apply_delete(key, uid)
+    }
+
+    fn clear_delay(&self, uid: &str) {
+        self.0.lock().delays.remove(uid);
+    }
+
+    fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
+        let mut inner = self.0.lock();
+        if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
+            return None;
+        }
+        let d = inner.delays.entry(uid.to_owned()).or_insert(1);
+        let delay = Duration::from_secs(*d);
+        *d = (*d * 2).min(300);
+        Some(delay)
+    }
+
+    fn secret_refs_for(&self, ns: &str, secret: &str) -> BTreeSet<String> {
+        self.0
+            .lock()
+            .secret_refs
+            .get(ns)
+            .and_then(|by_secret| by_secret.get(secret))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn stop_all(&self) {
+        let mut inner = self.0.lock();
+        inner.staging = None;
+        for (_, stop) in std::mem::take(&mut inner.subscriptions) {
+            let _ = stop.send(());
+        }
+    }
+}
+
+fn trigger_hash(obj: &DynamicObject) -> Option<u64> {
+    predicates::generation
+        .combine(predicates::annotations)
+        .combine(|o: &DynamicObject| Some(u64::from(o.metadata.deletion_timestamp.is_some())))
+        .hash_property(obj)
+}
+
+fn extract_cr<C: WatchedController>(obj: &DynamicObject) -> Option<(CrKey, CrEntry)> {
+    let namespace = obj.namespace()?;
+    let secrets = C::extract_stack_spec(obj)
+        .and_then(|mut spec| {
+            crate::secret_resolver::grouped(&mut spec)
+                .ok()
+                .map(|groups| groups.into_keys().collect())
+        })
+        .unwrap_or_default();
+    Some((
+        CrKey {
+            namespace,
+            kind: C::KIND,
+            name: obj.name_any(),
+        },
+        CrEntry {
+            uid: obj.uid().unwrap_or_default(),
+            secrets,
+            trigger_hash: trigger_hash(obj),
+        },
+    ))
+}
+
+fn cr_key_uid(obj: &DynamicObject, kind: &'static str) -> Option<(CrKey, String)> {
+    Some((
+        CrKey {
+            namespace: obj.namespace()?,
+            kind,
+            name: obj.name_any(),
+        },
+        obj.uid().unwrap_or_default(),
+    ))
 }
 
 fn controller_owner_name<'a>(
@@ -873,12 +1063,106 @@ fn controller_owner_name<'a>(
         .map(|r| r.name.as_str())
 }
 
+type RelatedMeta = (Option<String>, Option<String>);
+
+struct RelatedWatchTracker {
+    inventory: WatchInventory,
+    namespace: String,
+    kind: &'static str,
+    api_version: String,
+    match_secret_refs: bool,
+    match_owner: bool,
+    committed: BTreeMap<String, RelatedMeta>,
+    staging: Option<BTreeMap<String, RelatedMeta>>,
+    initialized: bool,
+}
+
+impl RelatedWatchTracker {
+    fn affected_crs(&self, name: &str, owner: Option<&str>, names: &mut BTreeSet<String>) {
+        if self.match_secret_refs {
+            names.extend(self.inventory.secret_refs_for(&self.namespace, name));
+        }
+        if self.match_owner
+            && let Some(owner) = owner
+        {
+            names.insert(owner.to_owned());
+        }
+    }
+
+    fn meta<K: Resource>(&self, obj: &PartialObjectMeta<K>) -> (String, RelatedMeta) {
+        let owner = controller_owner_name(obj.owner_references(), self.kind, &self.api_version)
+            .map(str::to_owned);
+        (obj.name_any(), (obj.resource_version(), owner))
+    }
+
+    fn handle_event<K: Resource>(
+        &mut self,
+        event: Result<WatchEvent<PartialObjectMeta<K>>, watcher::Error>,
+    ) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let Ok(event) = event else {
+            self.staging = None;
+            return names;
+        };
+        match event {
+            WatchEvent::Init => {
+                self.staging = Some(BTreeMap::new());
+            }
+            WatchEvent::InitApply(obj) => {
+                let (name, meta) = self.meta(&obj);
+                self.staging
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(name, meta);
+            }
+            WatchEvent::InitDone => {
+                let Some(next) = self.staging.take() else {
+                    return names;
+                };
+                if self.initialized {
+                    for (name, meta) in &next {
+                        let prev = self.committed.get(name);
+                        if prev != Some(meta) {
+                            self.affected_crs(name, meta.1.as_deref(), &mut names);
+                            if let Some(prev_owner) = prev.and_then(|p| p.1.as_deref()) {
+                                self.affected_crs(name, Some(prev_owner), &mut names);
+                            }
+                        }
+                    }
+                    for (name, prev) in &self.committed {
+                        if !next.contains_key(name) {
+                            self.affected_crs(name, prev.1.as_deref(), &mut names);
+                        }
+                    }
+                } else {
+                    self.initialized = true;
+                }
+                self.committed = next;
+            }
+            WatchEvent::Apply(obj) => {
+                let (name, meta) = self.meta(&obj);
+                let prev = self.committed.insert(name.clone(), meta.clone());
+                self.affected_crs(&name, meta.1.as_deref(), &mut names);
+                if let Some(prev_owner) = prev.and_then(|p| p.1) {
+                    self.affected_crs(&name, Some(&prev_owner), &mut names);
+                }
+            }
+            WatchEvent::Delete(obj) => {
+                let (name, meta) = self.meta(&obj);
+                let prev = self.committed.remove(&name);
+                let owner = meta.1.as_deref().or_else(|| prev.as_ref()?.1.as_deref());
+                self.affected_crs(&name, owner, &mut names);
+            }
+        }
+        names
+    }
+}
+
 /// Build the per-namespace metadata-only related watch stream for Secrets and ConfigMaps
 /// (never requesting cluster-wide Secret or ConfigMap access).
-pub fn related_watch_stream(
+fn related_watch_stream(
     client: kube::Client,
     kind: &'static str,
-    index: TenantWatchIndex,
+    inventory: WatchInventory,
     rx: mpsc::UnboundedReceiver<(String, watch::Receiver<()>)>,
     watch_owned_secrets: bool,
 ) -> Pin<Box<dyn Stream<Item = ObjectRef<DynamicObject>> + Send>> {
@@ -886,34 +1170,27 @@ pub fn related_watch_stream(
     let api_version = format!("{GROUP}/{VERSION}");
     UnboundedReceiverStream::new(rx)
         .flat_map_unordered(None, move |(ns, mut done)| {
-            let secrets_stream = watcher::watcher(
+            let mut secret_tracker = RelatedWatchTracker {
+                inventory: inventory.clone(),
+                namespace: ns.clone(),
+                kind,
+                api_version: api_version.clone(),
+                match_secret_refs: true,
+                match_owner: watch_owned_secrets,
+                committed: BTreeMap::new(),
+                staging: None,
+                initialized: false,
+            };
+            let gvk_secret = gvk.clone();
+            let ns_secret = ns.clone();
+            let secrets = watcher::watcher(
                 Api::<PartialObjectMeta<Secret>>::namespaced(client.clone(), &ns),
                 Default::default(),
             )
             .default_backoff()
-            .touched_objects();
-            let lookup = index.clone();
-            let namespace = ns.clone();
-            let gvk_secret = gvk.clone();
-            let api_ver_secret = api_version.clone();
-            let secrets = secrets_stream.flat_map(move |res| {
-                let mut names = BTreeSet::new();
-                if let Ok(o) = res {
-                    if let Some(refs) = lookup
-                        .lock()
-                        .get(&namespace)
-                        .and_then(|t| t.secrets.get(&o.name_any()))
-                    {
-                        names.extend(refs.iter().cloned());
-                    }
-                    if watch_owned_secrets
-                        && let Some(owner) =
-                            controller_owner_name(o.owner_references(), kind, &api_ver_secret)
-                    {
-                        names.insert(owner.to_owned());
-                    }
-                }
-                let ns = namespace.clone();
+            .flat_map(move |event| {
+                let names = secret_tracker.handle_event(event);
+                let ns = ns_secret.clone();
                 let gvk = gvk_secret.clone();
                 stream::iter(
                     names
@@ -922,20 +1199,33 @@ pub fn related_watch_stream(
                 )
             });
 
+            let mut cm_tracker = RelatedWatchTracker {
+                inventory: inventory.clone(),
+                namespace: ns.clone(),
+                kind,
+                api_version: api_version.clone(),
+                match_secret_refs: false,
+                match_owner: true,
+                committed: BTreeMap::new(),
+                staging: None,
+                initialized: false,
+            };
             let gvk_cm = gvk.clone();
-            let api_ver_cm = api_version.clone();
+            let ns_cm = ns.clone();
             let outputs = watcher::watcher(
                 Api::<PartialObjectMeta<ConfigMap>>::namespaced(client.clone(), &ns),
                 Default::default(),
             )
             .default_backoff()
-            .touched_objects()
-            .filter_map(move |res| {
-                let owner = res.ok().and_then(|o| {
-                    controller_owner_name(o.owner_references(), kind, &api_ver_cm)
-                        .map(|name| ObjectRef::new_with(name, gvk_cm.clone()).within(&ns))
-                });
-                std::future::ready(owner)
+            .flat_map(move |event| {
+                let names = cm_tracker.handle_event(event);
+                let ns = ns_cm.clone();
+                let gvk = gvk_cm.clone();
+                stream::iter(
+                    names
+                        .into_iter()
+                        .map(move |name| ObjectRef::new_with(&name, gvk.clone()).within(&ns)),
+                )
             });
 
             stream::select(secrets, outputs)
@@ -958,6 +1248,7 @@ pub(crate) trait WatchedController: Clone + Send + Sync + 'static {
         ctx: ControllerContext,
         ns: String,
         name: String,
+        expected_uid: Option<&str>,
     ) -> impl Future<Output = Result<Option<Duration>, ()>> + Send;
 
     fn sweep_interval(&self) -> Option<Duration> {
@@ -972,7 +1263,7 @@ pub(crate) trait WatchedController: Clone + Send + Sync + 'static {
 struct WatchState<C> {
     ctx: ControllerContext,
     controller: C,
-    delays: parking_lot::Mutex<BTreeMap<String, u64>>,
+    inventory: WatchInventory,
 }
 
 #[async_trait::async_trait]
@@ -1001,89 +1292,121 @@ async fn run_controller_watch<C: WatchedController>(
     let api = Api::<DynamicObject>::all_with(client.clone(), &res);
     let writer = Writer::new(res.clone());
     let reader = writer.as_reader();
-    let index = TenantWatchIndex::default();
-    let subscribed = index.clone();
+    let inventory = WatchInventory::default();
     let (tx, rx) = mpsc::unbounded_channel();
-    let primary = watcher::watcher(api, Default::default()).inspect(move |event| {
-        let Ok(event) = event else { return };
-        let mut index = subscribed.lock();
-        let obj = match event {
-            WatchEvent::Init => {
-                index.clear();
-                return;
+
+    // Drop obsolete deletes for reused names before they reach the reflector store.
+    let del_guard = inventory.clone();
+    let filtered = watcher::watcher(api, Default::default())
+        .default_backoff()
+        .filter(move |event| {
+            let keep = match event {
+                Ok(WatchEvent::Delete(obj)) => cr_key_uid(obj, C::KIND)
+                    .is_some_and(|(key, uid)| del_guard.should_apply_delete(&key, &uid)),
+                _ => true,
+            };
+            std::future::ready(keep)
+        });
+
+    let inv_primary = inventory.clone();
+    let trigger = reflector::reflector(writer, filtered).flat_map(move |event| {
+        let mut items: Vec<Result<DynamicObject, watcher::Error>> = Vec::new();
+        match event {
+            Err(_) => {
+                // Discard incomplete relist without stalling unrelated namespace watches.
+                inv_primary.0.lock().staging = None;
             }
-            WatchEvent::InitDone => return,
-            WatchEvent::Apply(o) | WatchEvent::InitApply(o) | WatchEvent::Delete(o) => o,
-        };
-        let Some(ns) = obj.namespace() else { return };
-        let remove = matches!(event, WatchEvent::Delete(_));
-        let secrets = if remove {
-            Vec::new()
-        } else if let Some(mut spec) = C::extract_stack_spec(obj)
-            && let Ok(groups) = crate::secret_resolver::grouped(&mut spec)
-        {
-            groups.into_keys().collect()
-        } else {
-            Vec::new()
-        };
-        let tenant = index.entry(ns.clone()).or_default();
-        tenant.update_cr(&obj.name_any(), remove, secrets);
-        if tenant.crs.is_empty() {
-            index.remove(&ns);
-        } else if tenant.stop.is_none() {
-            let (stop, done) = watch::channel(());
-            tenant.stop = Some(stop);
-            let _ = tx.send((ns, done));
+            Ok(WatchEvent::Init) => {
+                inv_primary.0.lock().staging = Some(BTreeMap::new());
+            }
+            Ok(WatchEvent::InitApply(obj)) => {
+                if let Some((key, entry)) = extract_cr::<C>(&obj) {
+                    inv_primary
+                        .0
+                        .lock()
+                        .staging
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(key, (entry, obj));
+                }
+            }
+            Ok(WatchEvent::InitDone) => {
+                for obj in inv_primary.0.lock().commit_relist(&tx) {
+                    items.push(Ok(obj));
+                }
+            }
+            Ok(WatchEvent::Apply(obj)) => {
+                if let Some((key, entry)) = extract_cr::<C>(&obj)
+                    && inv_primary.0.lock().apply_live(key, entry, &tx)
+                {
+                    items.push(Ok(obj));
+                }
+            }
+            Ok(WatchEvent::Delete(obj)) => {
+                if let Some((key, uid)) = cr_key_uid(&obj, C::KIND) {
+                    inv_primary.0.lock().delete_live(&key, &uid, &tx);
+                }
+            }
         }
+        stream::iter(items)
     });
-    let trigger = reflector::reflector(writer, primary)
-        .applied_objects()
-        .predicate_filter(
-            predicates::generation
-                .combine(predicates::annotations)
-                .combine(|obj: &DynamicObject| {
-                    Some(u64::from(obj.metadata.deletion_timestamp.is_some()))
-                }),
-            Default::default(),
-        );
-    let related = related_watch_stream(client, C::KIND, index, rx, C::WATCH_OWNED_SECRETS);
+
+    let related = related_watch_stream(
+        client,
+        C::KIND,
+        inventory.clone(),
+        rx,
+        C::WATCH_OWNED_SECRETS,
+    );
     let ctrl = Controller::for_stream_with(trigger, reader, res)
         .with_config(Config::default().concurrency(ctx.config.max_concurrent_reconciles as u16))
         .reconcile_on(related);
     let loop_ctx = ctx.clone();
     let loop_ctrl = controller.clone();
+    let shutdown_inventory = inventory.clone();
     let state = Arc::new(WatchState {
         ctx,
         controller,
-        delays: parking_lot::Mutex::default(),
+        inventory,
     });
     let events = ctrl.run(
         |obj, state: Arc<WatchState<C>>| {
             async move {
-                let uid = obj.uid().unwrap_or_default();
+                let Some(uid) = obj.uid() else {
+                    return Ok::<_, std::convert::Infallible>(Action::await_change());
+                };
                 let ns = obj.namespace().unwrap_or_default();
-                let delay = match state
+                let name = obj.name_any();
+                let key = CrKey {
+                    namespace: ns.clone(),
+                    kind: C::KIND,
+                    name: name.clone(),
+                };
+                if !state.inventory.is_live(&key, &uid) {
+                    return Ok(Action::await_change());
+                }
+                let action = match state
                     .controller
-                    .reconcile_watched(state.ctx.clone(), ns, obj.name_any())
+                    .reconcile_watched(state.ctx.clone(), ns, name, Some(&uid))
                     .await
                 {
                     Ok(hint) => {
-                        state.delays.lock().remove(&uid);
-                        let resync = state
-                            .ctx
-                            .config
-                            .jittered_resync_interval(getrandom::u64().unwrap_or_default());
-                        hint.map_or(resync, |h| h.min(resync))
+                        state.inventory.clear_delay(&uid);
+                        if state.inventory.is_live(&key, &uid) {
+                            let resync = state
+                                .ctx
+                                .config
+                                .jittered_resync_interval(getrandom::u64().unwrap_or_default());
+                            Action::requeue(hint.map_or(resync, |h| h.min(resync)))
+                        } else {
+                            Action::await_change()
+                        }
                     }
-                    Err(()) => {
-                        let mut delays = state.delays.lock();
-                        let d = delays.entry(uid).or_insert(1);
-                        let delay = Duration::from_secs(*d);
-                        *d = (*d * 2).min(300);
-                        delay
-                    }
+                    Err(()) => match state.inventory.record_failure(&key, &uid) {
+                        Some(delay) => Action::requeue(delay),
+                        None => Action::await_change(),
+                    },
                 };
-                Ok::<_, std::convert::Infallible>(Action::requeue(delay))
+                Ok::<_, std::convert::Infallible>(action)
             }
             .boxed()
         },
@@ -1104,7 +1427,10 @@ async fn run_controller_watch<C: WatchedController>(
     tokio::pin!(events);
     loop {
         tokio::select! {
-            _ = shutdown.changed() => return Ok(()),
+            _ = shutdown.changed() => {
+                shutdown_inventory.stop_all();
+                return Ok(());
+            }
             _ = async {
                 match sweep_tick.as_mut() {
                     Some(tick) => { tick.tick().await; }
@@ -1113,6 +1439,7 @@ async fn run_controller_watch<C: WatchedController>(
             } => loop_ctrl.sweep_tick(&loop_ctx).await,
             event = events.next() => {
                 if event.is_none() {
+                    shutdown_inventory.stop_all();
                     return Err(model::Error::backend_message(format!("{} watcher stopped", C::KIND)));
                 }
             }
