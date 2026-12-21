@@ -1,12 +1,12 @@
 //! Configuration for stateless `gamja-gw-registry` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, OriginSecurity,
-    RuntimeLimits, TransferBounds, TransferLimits, loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, OriginSecurity, RuntimeLimits, TransferBounds,
+    TransferLimits, loopback_addr,
 };
 use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 const DEFAULT_PORT: u16 = 5000;
 
@@ -162,36 +162,18 @@ impl RegistryGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for RegistryGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::REGISTRY;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        self.origin.apply_env(
-            env,
-            &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
-        )?;
-        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
-        self.authz.apply_env(env, "GAMJA_REGISTRY_ROLE_CLAIM")?;
-        env.set_str(gamja_env::REGISTRY_REGION, &mut self.region);
-        Ok(())
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    RegistryGatewayConfig,
+    BaseSpec::REGISTRY,
+    env: [
+        custom |cfg, env| {
+            cfg.origin.apply_env(
+                env,
+                &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
+            )?;
+        },
+        str gamja_env::ID_VAULT_URL => id_vault_url,
+        authz "GAMJA_REGISTRY_ROLE_CLAIM",
+        str gamja_env::REGISTRY_REGION => region,
+    ],
+);

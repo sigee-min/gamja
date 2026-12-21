@@ -3,12 +3,11 @@
 use crate::sqs::error::SqsWireFormat;
 use contracts::sqs::{MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES};
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, RuntimeLimits,
-    apply_origin_auth_env, default_connections, default_timeout_secs, loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits, default_connections, default_timeout_secs,
+    loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// Minimal identity authority settings for SigV4/STS verification.
 pub type AuthSettings = auth::OriginAuthFileSettings;
@@ -153,61 +152,18 @@ impl SqsGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for SqsGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::SQS;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_str(gamja_env::SQS_REGION, &mut self.region);
-        self.authz.apply_env(env)?;
-        apply_origin_auth_env(env, &mut self.auth)?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_CONNECTIONS",
-            &mut self.max_connections,
-            "invalid GAMJA_SQS_MAX_CONNECTIONS",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_BLOCKING_WORKERS",
-            &mut self.max_blocking_workers,
-            "invalid GAMJA_SQS_MAX_BLOCKING_WORKERS",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_BODY_BYTES",
-            &mut self.max_body_bytes,
-            "invalid GAMJA_SQS_MAX_BODY_BYTES",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
-            &mut self.max_inflight_body_bytes,
-            "invalid GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES",
-        )?;
-        env.set_parsed(
-            gamja_env::SQS_MAX_INFLIGHT_RESPONSE_BYTES,
-            &mut self.max_inflight_response_bytes,
-            "invalid GAMJA_SQS_MAX_INFLIGHT_RESPONSE_BYTES",
-        )?;
-        env.set_parsed(
-            "GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
-            &mut self.body_read_timeout_seconds,
-            "invalid GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
-        )
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    SqsGatewayConfig,
+    BaseSpec::SQS,
+    env: [
+        str gamja_env::SQS_REGION => region,
+        authz,
+        origin_auth,
+        parse "GAMJA_SQS_MAX_CONNECTIONS" => max_connections,
+        parse "GAMJA_SQS_MAX_BLOCKING_WORKERS" => max_blocking_workers,
+        parse "GAMJA_SQS_MAX_BODY_BYTES" => max_body_bytes,
+        parse "GAMJA_SQS_MAX_INFLIGHT_BODY_BYTES" => max_inflight_body_bytes,
+        parse gamja_env::SQS_MAX_INFLIGHT_RESPONSE_BYTES => max_inflight_response_bytes,
+        parse "GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS" => body_read_timeout_seconds,
+    ],
+);

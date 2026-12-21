@@ -5,17 +5,10 @@ use function::{
     ports::RuntimePolicyConfig,
     runtime::{SANDBOX_RSS_OVERHEAD_MIB, parse_internal_endpoint},
 };
-use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, apply_origin_auth_env,
-    default_connections,
-};
+use gateway_kit::{BaseConfig, BaseConfigWire, BaseSpec, default_connections};
 use model::{Error, Result, env};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use transport::http_client::EgressPolicy;
 
 const DEFAULT_FUNCTION_DRAIN_SECS: u64 = 70;
@@ -258,50 +251,20 @@ impl FunctionGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for FunctionGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::FUNCTION;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-        self.config_dir = Some(base_dir.to_owned());
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_str(env::FUNCTION_REGION, &mut self.region);
-        env.set_parsed(
-            env::FUNCTION_MAX_CONNECTIONS,
-            &mut self.max_connections,
-            "invalid Function max_connections",
-        )?;
-        env.set_opt_str(
-            env::FUNCTION_S3_ENDPOINT,
-            &mut self.internal_gateways.s3_endpoint,
-        );
-        env.set_opt_str(
-            env::FUNCTION_SQS_ENDPOINT,
-            &mut self.internal_gateways.sqs_endpoint,
-        );
-        env.set_opt_str(
-            env::FUNCTION_TABLE_ENDPOINT,
-            &mut self.internal_gateways.table_endpoint,
-        );
-        env.set_opt_str(env::ID_VAULT_URL, &mut self.id_vault_url);
-        self.authz.apply_env(env)?;
-        apply_origin_auth_env(env, &mut self.auth)
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    FunctionGatewayConfig,
+    BaseSpec::FUNCTION,
+    resolve_paths: |cfg, dir| {
+        cfg.config_dir = Some(dir.to_owned());
+    },
+    env: [
+        str env::FUNCTION_REGION => region,
+        parse env::FUNCTION_MAX_CONNECTIONS => max_connections: "invalid Function max_connections",
+        opt_str env::FUNCTION_S3_ENDPOINT => internal_gateways.s3_endpoint,
+        opt_str env::FUNCTION_SQS_ENDPOINT => internal_gateways.sqs_endpoint,
+        opt_str env::FUNCTION_TABLE_ENDPOINT => internal_gateways.table_endpoint,
+        opt_str env::ID_VAULT_URL => id_vault_url,
+        authz,
+        origin_auth,
+    ],
+);

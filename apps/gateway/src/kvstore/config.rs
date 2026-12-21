@@ -11,9 +11,8 @@ use crate::kvstore::resp_server::{
     DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS, DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
 };
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, PlaneIsolationLimits,
-    RoleClaimAuthzSettings, RuntimeLimits, apply_origin_auth_env, loopback_addr,
-    resolve_relative_path,
+    BaseConfig, BaseConfigWire, BaseSpec, PlaneIsolationLimits, RoleClaimAuthzSettings,
+    RuntimeLimits, loopback_addr, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -236,85 +235,44 @@ impl KvGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for KvGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::KVSTORE;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-        self.tls.resolve_paths(base_dir);
-    }
-
-    fn process_env_get() -> Result<gateway_kit::EnvLookup> {
+gateway_kit::impl_gateway_config_spec!(
+    KvGatewayConfig,
+    BaseSpec::KVSTORE,
+    resolve_paths: |cfg, dir| {
+        cfg.tls.resolve_paths(dir);
+    },
+    process_env: || {
         // A non-Unicode NODE_ID is explicit and must never trigger generation.
         let node_id = std::env::var_os(gamja_env::NODE_ID)
-            .map(|raw| raw.into_string())
+            .map(std::ffi::OsString::into_string)
             .transpose()
             .map_err(|_| Error::InvalidArgument("invalid Pub/Sub pod_id: expected ASCII".into()))?;
         Ok(Box::new(move |key: &str| match key {
             gamja_env::NODE_ID => node_id.clone(),
             _ => std::env::var(key).ok(),
         }))
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_parsed(
-            gamja_env::KVSTORE_ADDR,
-            &mut self.base.bind,
-            "invalid GAMJA_KVSTORE_ADDR",
-        )?;
-        env.set_parsed(
-            gamja_env::KVSTORE_API_BIND,
-            &mut self.api_bind,
-            "invalid GAMJA_KVSTORE_API_BIND",
-        )?;
-        env.set_str(
-            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST",
-            &mut self.public_endpoint_host,
-        );
-        env.set_parsed(
-            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
-            &mut self.public_endpoint_port,
-            "invalid GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT",
-        )?;
-        env.set_str(gamja_env::KVSTORE_REGION, &mut self.region);
-        env.set_str(gamja_env::KVSTORE_CLUSTER, &mut self.cluster);
+    },
+    env: [
+        parse gamja_env::KVSTORE_ADDR => base.bind,
+        parse gamja_env::KVSTORE_API_BIND => api_bind,
+        str "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST" => public_endpoint_host,
+        parse "GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT" => public_endpoint_port,
+        str gamja_env::KVSTORE_REGION => region,
+        str gamja_env::KVSTORE_CLUSTER => cluster,
         // Preserve explicit empty and untrimmed IDs for lossless validation.
-        if let Some(raw) = env.getter()(gamja_env::NODE_ID) {
-            self.pod_id = Some(raw);
-        }
-        env.set_parsed(
-            "GAMJA_KVSTORE_TLS_MODE",
-            &mut self.tls.mode,
-            "invalid GAMJA_KVSTORE_TLS_MODE (expected \"direct\", \"server_tls\", or \"edge_mtls\")",
-        )?;
-        env.set_opt_path("GAMJA_KVSTORE_TLS_CERT", &mut self.tls.cert_path);
-        env.set_opt_path("GAMJA_KVSTORE_TLS_KEY", &mut self.tls.key_path);
-        self.authz.apply_env(env, "GAMJA_KVSTORE_ROLE_CLAIM")?;
-        apply_origin_auth_env(env, &mut self.auth)?;
-        env.set_parsed(
-            "GAMJA_KVSTORE_MAX_CONNECTIONS",
-            &mut self.max_connections,
-            "invalid GAMJA_KVSTORE_MAX_CONNECTIONS",
-        )?;
-        env.set_parsed(
-            "GAMJA_KVSTORE_MAX_BLOCKING_WORKERS",
-            &mut self.max_blocking_workers,
-            "invalid GAMJA_KVSTORE_MAX_BLOCKING_WORKERS",
-        )
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+        custom |cfg, env| {
+            if let Some(raw) = env.getter()(gamja_env::NODE_ID) {
+                cfg.pod_id = Some(raw);
+            }
+        },
+        parse "GAMJA_KVSTORE_TLS_MODE" => tls.mode: "invalid GAMJA_KVSTORE_TLS_MODE (expected \"direct\", \"server_tls\", or \"edge_mtls\")",
+        custom |cfg, env| {
+            env.set_opt_path("GAMJA_KVSTORE_TLS_CERT", &mut cfg.tls.cert_path);
+            env.set_opt_path("GAMJA_KVSTORE_TLS_KEY", &mut cfg.tls.key_path);
+        },
+        authz "GAMJA_KVSTORE_ROLE_CLAIM",
+        origin_auth,
+        parse "GAMJA_KVSTORE_MAX_CONNECTIONS" => max_connections,
+        parse "GAMJA_KVSTORE_MAX_BLOCKING_WORKERS" => max_blocking_workers,
+    ],
+);

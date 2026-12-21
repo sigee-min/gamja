@@ -1,12 +1,11 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, RuntimeLimits,
-    apply_origin_auth_env, default_connections, default_timeout_secs, loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits, default_connections, default_timeout_secs,
+    loopback_addr,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 const DEFAULT_PORT: u16 = 8000;
 /// Minimum allowed per-request body size limit (4 KiB).
@@ -134,61 +133,26 @@ impl TableGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for TableGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::TABLE;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_str("GAMJA_TABLE_REGION", &mut self.region);
-        self.authz.apply_env(env)?;
-        apply_origin_auth_env(env, &mut self.auth)?;
-        env.set_parsed(
-            "GAMJA_TABLE_MAX_CONNECTIONS",
-            &mut self.max_connections,
-            "invalid GAMJA_TABLE_MAX_CONNECTIONS",
-        )?;
-        env.set_parsed(
-            "GAMJA_TABLE_MAX_BLOCKING_WORKERS",
-            &mut self.max_blocking_workers,
-            "invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS",
-        )?;
-        env.set_parsed(
-            "GAMJA_TABLE_MAX_BODY_BYTES",
-            &mut self.max_body_bytes,
-            "invalid GAMJA_TABLE_MAX_BODY_BYTES",
-        )?;
-        env.set_parsed(
-            "GAMJA_TABLE_MAX_INFLIGHT_BODY_BYTES",
-            &mut self.max_inflight_body_bytes,
-            "invalid GAMJA_TABLE_MAX_INFLIGHT_BODY_BYTES",
-        )?;
-        env.set_opt_parsed(
-            "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
-            &mut self.body_read_timeout_seconds,
-            "invalid GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
-        )?;
-        env.set_parsed(
-            "GAMJA_TABLE_LRU_CAP",
-            &mut self.directory_cache_capacity,
-            "invalid GAMJA_TABLE_LRU_CAP",
-        )
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    TableGatewayConfig,
+    BaseSpec::TABLE,
+    env: [
+        str "GAMJA_TABLE_REGION" => region,
+        authz,
+        origin_auth,
+        parse "GAMJA_TABLE_MAX_CONNECTIONS" => max_connections,
+        parse "GAMJA_TABLE_MAX_BLOCKING_WORKERS" => max_blocking_workers,
+        parse "GAMJA_TABLE_MAX_BODY_BYTES" => max_body_bytes,
+        parse "GAMJA_TABLE_MAX_INFLIGHT_BODY_BYTES" => max_inflight_body_bytes,
+        custom |cfg, env| {
+            if let Some(v) = gateway_kit::config::parse_env(
+                env,
+                "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
+                None,
+            )? {
+                cfg.body_read_timeout_seconds = Some(v);
+            }
+        },
+        parse "GAMJA_TABLE_LRU_CAP" => directory_cache_capacity,
+    ],
+);

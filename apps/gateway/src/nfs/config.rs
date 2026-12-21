@@ -1,13 +1,10 @@
 //! Configuration for `gamja-gw-nfs` (TOML + environment overrides + explicit CIDR allowlist).
 
-use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, default_connections,
-    loopback_addr,
-};
+use gateway_kit::{BaseConfig, BaseConfigWire, BaseSpec, default_connections, loopback_addr};
 use ipnet::IpNet;
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::Path};
+use std::net::IpAddr;
 
 /// Parsed allowed peer lists: exact IP addresses and `(network, prefix_len)` CIDRs.
 pub type AllowedPeers = (Vec<IpAddr>, Vec<(IpAddr, u8)>);
@@ -131,48 +128,25 @@ impl NfsGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for NfsGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::NFS;
-    const HAS_PLANES: bool = false;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        if let Some(ds) = env.parse::<u64>(gamja_env::NFS_DATASET, "invalid GAMJA_NFS_DATASET")? {
-            self.state_dataset = ds;
-            self.root_dataset = Some(ds);
-        }
-        env.set_parsed(
-            "GAMJA_NFS_STATE_DATASET",
-            &mut self.state_dataset,
-            "invalid GAMJA_NFS_STATE_DATASET",
-        )?;
-        env.set_csv("GAMJA_NFS_ALLOWED_PEERS", &mut self.allowed_peers);
-        env.set_bool("GAMJA_NFS_ROOT_SQUASH", &mut self.root_squash)?;
-        env.set_bool("GAMJA_NFS_READ_ONLY", &mut self.read_only)?;
-        env.set_opt_str("GAMJA_NFS_PRINCIPAL", &mut self.principal);
-        env.set_parsed(
-            "GAMJA_NFS_LEASE_SECS",
-            &mut self.lease_seconds,
-            "invalid GAMJA_NFS_LEASE_SECS",
-        )?;
-        self.authz.apply_env(env)
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    NfsGatewayConfig,
+    BaseSpec::NFS,
+    has_planes: false,
+    env: [
+        custom |cfg, env| {
+            if let Some(ds) = env.parse::<u64>(gamja_env::NFS_DATASET, "invalid GAMJA_NFS_DATASET")? {
+                cfg.state_dataset = ds;
+                cfg.root_dataset = Some(ds);
+            }
+        },
+        parse "GAMJA_NFS_STATE_DATASET" => state_dataset,
+        custom |cfg, env| {
+            env.set_csv("GAMJA_NFS_ALLOWED_PEERS", &mut cfg.allowed_peers);
+        },
+        bool "GAMJA_NFS_ROOT_SQUASH" => root_squash,
+        bool "GAMJA_NFS_READ_ONLY" => read_only,
+        opt_str "GAMJA_NFS_PRINCIPAL" => principal,
+        parse "GAMJA_NFS_LEASE_SECS" => lease_seconds,
+        authz,
+    ],
+);
