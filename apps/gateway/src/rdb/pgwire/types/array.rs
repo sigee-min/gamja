@@ -8,18 +8,23 @@ use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue
 const ARRAY_HEADER_BYTES: usize = 12;
 const ARRAY_DIM_BYTES: usize = 8;
 const ANYARRAY_OID: u32 = 2277;
+const BYTEA_ARRAY_OID: u32 = 1001;
 
 /// Decode a PostgreSQL binary (`array_recv`) parameter when `oid` is an array type.
 ///
 /// Returns `None` for non-array OIDs so scalar parameter decoding stays separate.
 pub(super) fn decode_binary_array_param(bytes: &[u8], oid: u32) -> Option<RdbResult<RdbValue>> {
-    if oid == ANYARRAY_OID {
-        return Some(Err(RdbError::feature_not_supported(
-            "binary anyarray parameters are not supported",
-        )));
-    }
-    let elem_oid = RdbColumnType::pg_array_elem_oid(oid)?;
-    Some(decode_array_binary(bytes, elem_oid))
+    let msg = match oid {
+        ANYARRAY_OID => "binary anyarray parameters are not supported",
+        BYTEA_ARRAY_OID => "binary bytea[] parameters are not supported",
+        _ => {
+            return Some(decode_array_binary(
+                bytes,
+                RdbColumnType::pg_array_elem_oid(oid)?,
+            ));
+        }
+    };
+    Some(Err(RdbError::feature_not_supported(msg)))
 }
 
 fn decode_array_binary(bytes: &[u8], expected_elem_oid: u32) -> RdbResult<RdbValue> {
