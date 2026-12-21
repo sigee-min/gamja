@@ -236,6 +236,82 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     expect(screen.queryByRole('textbox', { name: 'Include Suffixes rule 1' })).not.toBeInTheDocument();
   });
 
+  it.each([
+    { name: 'selects literal __keep__ with filter edit', from: undefined, pick: /^__keep__ /, pfx: 'docs, 1/', expected: { bucket: 'ml-data', enabled: true, provider_id: '__keep__', include_prefixes: ['docs, 1/'] } },
+    { name: 'switches away from __keep__', from: '__keep__', pick: /^det-v2 /, pfx: undefined, expected: { bucket: 'ml-data', enabled: true, provider_id: 'det-v2' } },
+    { name: 'keeps explicit __keep__ binding', from: '__keep__', pick: /^__keep__ /, pfx: 'a, b/', expected: { bucket: 'ml-data', enabled: true, include_prefixes: ['a, b/'] } },
+    { name: 'keeps __keep__ via no-change action', from: '__keep__', pick: 'BM25 only / keep current', pfx: 'a, b/', expected: { bucket: 'ml-data', enabled: true, include_prefixes: ['a, b/'] } },
+  ])('BucketAutoIndex provider identity: $name', async ({ from, pick, pfx, expected }) => {
+    const user = userEvent.setup();
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const status: autoIndexApi.BucketAutoIndexStatus = { revision: 2, bucket: 'ml-data', policy_id: 'bucket.ml-data', enabled: true, target_table: 'rag.ml-data', provider_id: from, include_prefixes: [], include_suffixes: [], max_object_bytes: 16_777_216, state: 'ready', indexed: 1, pending: 0, failed: 0, generation: 1, provider_fingerprint: 'fp' };
+    vi.mocked(autoIndexApi.getBucketAutoIndex).mockResolvedValue(status);
+    vi.mocked(autoIndexApi.listSafeEmbeddingProviders).mockResolvedValue(['__keep__', 'keep', 'det-v2'].map((provider_id) => ({ provider_id, kind: 'deterministic' as const, dims: 64, max_input_tokens: 8192 })));
+    vi.mocked(autoIndexApi.putBucketAutoIndex).mockResolvedValue(status);
+    try {
+      wrap(<BucketAutoIndex bucket="ml-data" csrfToken="csrf-user" locale="en" />);
+      await screen.findByText('rag.ml-data');
+      await user.click(screen.getByRole('combobox', { name: 'Embedding Provider' }));
+      expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['BM25 only / keep current', '__keep__ (deterministic, 64d)', 'keep (deterministic, 64d)', 'det-v2 (deterministic, 64d)']);
+      await user.click(screen.getByRole('option', { name: pick }));
+      if (pfx) { await user.click(screen.getByRole('button', { name: 'Add prefix' })); await user.type(screen.getByRole('textbox', { name: 'Include Prefixes rule 1' }), pfx); }
+      await user.click(screen.getByRole('button', { name: 'Save settings' }));
+      await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenCalledWith(expected, 'csrf-user', { signal: expect.any(AbortSignal) }));
+      expect(errSpy.mock.calls.flat().join(' ')).not.toMatch(/same key|duplicate/i);
+    } finally { errSpy.mockRestore(); }
+  });
+
+  it.each([
+    { mode: 'empty', err: null, msg: 'No embedding providers are configured.', retry: false },
+    { mode: 'failed', err: new Error('SECRET_TOKEN_ERR'), msg: /Could not load embedding providers/, retry: true },
+    { mode: 'malformed', err: new Error('Invalid embedding provider list response'), msg: /incomplete or invalid/, retry: true },
+  ])('BucketAutoIndex discovery state: $mode', async ({ mode, err, msg, retry }) => {
+    const user = userEvent.setup();
+    const status: autoIndexApi.BucketAutoIndexStatus = { revision: 2, bucket: 'ml-data', policy_id: 'bucket.ml-data', enabled: true, target_table: 'rag.ml-data', include_prefixes: ['p/'], include_suffixes: [], max_object_bytes: 16_777_216, state: 'ready', indexed: 3, pending: 0, failed: 0, generation: 1, provider_fingerprint: 'fp' };
+    vi.mocked(autoIndexApi.getBucketAutoIndex).mockResolvedValue(status);
+    vi.mocked(autoIndexApi.putBucketAutoIndex).mockResolvedValue({ ...status, revision: 3, include_prefixes: ['p/q'] });
+    const listMock = vi.mocked(autoIndexApi.listSafeEmbeddingProviders);
+    if (err) {
+      listMock.mockRejectedValueOnce(mode === 'malformed' ? new autoIndexApi.ProviderListFormatError() : err).mockResolvedValueOnce([{ provider_id: 'det-v2', kind: 'deterministic', dims: 64, max_input_tokens: 8192 }]);
+    } else listMock.mockResolvedValueOnce([]);
+    wrap(<BucketAutoIndex bucket="ml-data" csrfToken="csrf-user" locale="en" />);
+    expect(await screen.findByText('rag.ml-data')).toBeInTheDocument();
+    expect(await screen.findByText(msg)).toBeInTheDocument();
+    expect(screen.queryByText(/SECRET_TOKEN_ERR/)).not.toBeInTheDocument();
+    await user.type(screen.getByRole('textbox', { name: 'Include Prefixes rule 1' }), 'q');
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenCalledWith({ bucket: 'ml-data', enabled: true, include_prefixes: ['p/q'] }, 'csrf-user', { signal: expect.any(AbortSignal) }));
+    if (retry) {
+      await waitFor(() => expect(screen.getByRole('combobox', { name: 'Embedding Provider' })).toBeEnabled());
+      await user.click(screen.getByRole('button', { name: 'Retry' }));
+      await waitFor(() => expect(screen.queryByText(msg)).not.toBeInTheDocument());
+      await user.click(screen.getByRole('combobox', { name: 'Embedding Provider' }));
+      expect(await screen.findByRole('option', { name: /det-v2/ })).toBeInTheDocument();
+    } else expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  });
+
+  it('BucketAutoIndex rejects malformed wire lists and ignores stale out-of-order provider responses', async () => {
+    const user = userEvent.setup();
+    const real = await vi.importActual<typeof autoIndexApi>('@/lib/api/storage/autoIndex');
+    const row = (id: string) => ({ provider_id: id, dims: 8, max_input_tokens: 64, kind: { Deterministic: { version: 'V1', seed: 1 } } });
+    for (const payload of [{}, [row('ok'), { api_key: 'RAW_SECRET' }], [row('dup'), row('dup')]]) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } })));
+      await expect(real.listSafeEmbeddingProviders('csrf')).rejects.toThrow(/Invalid embedding provider list response/);
+    }
+    vi.unstubAllGlobals();
+    let resolveB1!: (v: autoIndexApi.SafeEmbeddingProvider[]) => void;
+    const mk = (b: string): autoIndexApi.BucketAutoIndexStatus => ({ revision: 1, bucket: b, policy_id: `bucket.${b}`, enabled: true, target_table: `rag.${b}`, max_object_bytes: 1024, state: 'ready', indexed: 1, pending: 0, failed: 0, generation: 1, provider_fingerprint: 'fp' });
+    vi.mocked(autoIndexApi.getBucketAutoIndex).mockResolvedValueOnce(mk('b1')).mockResolvedValueOnce(mk('b2'));
+    vi.mocked(autoIndexApi.listSafeEmbeddingProviders).mockImplementationOnce(() => new Promise((r) => (resolveB1 = r))).mockResolvedValueOnce([{ provider_id: 'b2-p', kind: 'deterministic', dims: 64, max_input_tokens: 8192 }]);
+    const { rerender } = wrap(<BucketAutoIndex bucket="b1" csrfToken="csrf-user" locale="en" />);
+    rerender(<TooltipProvider><NotificationProvider><BucketAutoIndex bucket="b2" csrfToken="csrf-user" locale="en" /></NotificationProvider></TooltipProvider>);
+    expect(await screen.findByText('rag.b2')).toBeInTheDocument();
+    resolveB1([{ provider_id: 'STALE_B1', kind: 'deterministic', dims: 64, max_input_tokens: 8192 }]);
+    await user.click(screen.getByRole('combobox', { name: 'Embedding Provider' }));
+    expect(await screen.findByRole('option', { name: /b2-p/ })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /STALE_B1/ })).not.toBeInTheDocument();
+  });
+
   it('RagPlayground: search, replay, export, source nav, cross-bucket block, errors, gen change, stale switch, branch guard', async () => {
     const user = userEvent.setup(); const writeText = vi.fn().mockResolvedValue(undefined); Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     const pg = (bucket: string, generation = 1, br?: string) => <TooltipProvider><NotificationProvider><RagPlayground bucket={bucket} csrfToken="csrf-u" branchName={br} status={{ revision: 1, bucket, policy_id: `bucket.${bucket}`, enabled: true, target_table: `rag.${bucket}`, max_object_bytes: 16_777_216, state: 'ready', indexed: 3, pending: 0, failed: 0, generation, provider_fingerprint: 'fp-1' }} /></NotificationProvider></TooltipProvider>;
