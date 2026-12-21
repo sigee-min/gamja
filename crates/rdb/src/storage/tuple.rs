@@ -63,6 +63,16 @@ pub(crate) fn encode_row(
             "tuple value count does not match table schema column count".into(),
         ));
     }
+    let col_count = u16::try_from(values.len()).map_err(|_| {
+        Error::InvalidArgument(
+            format!(
+                "tuple column count {} exceeds u16 maximum ({})",
+                values.len(),
+                u16::MAX
+            )
+            .into(),
+        )
+    })?;
     let mut guard = toast::Writer {
         local: ScopedSlabWrite::new(slab),
         pending: None,
@@ -98,7 +108,7 @@ pub(crate) fn encode_row(
         32 + values.len().div_ceil(8) + field_bytes.len() + toast_ptrs.len() * 64,
         |w| {
             w.write_u64_be(schema_version);
-            w.write_u16_be(values.len() as u16);
+            w.write_u16_be(col_count);
             if let Some(inc) = guard.incarnation() {
                 inc.encode(w);
             }
@@ -385,7 +395,11 @@ fn read_typed_field(
     slab: &dyn SlabPort,
 ) -> Result<RdbValue> {
     match ty {
-        RdbColumnType::Bool => Ok(RdbValue::Bool(r.read_u8()? != 0)),
+        RdbColumnType::Bool => match r.read_u8()? {
+            0 => Ok(RdbValue::Bool(false)),
+            1 => Ok(RdbValue::Bool(true)),
+            _ => Err(Error::corruption("invalid bool tag")),
+        },
         RdbColumnType::Int2 => Ok(RdbValue::Int2(i16::from_be_bytes(r.read_bytes::<2>()?))),
         RdbColumnType::Int4 => Ok(RdbValue::Int4(i32::from_be_bytes(r.read_bytes::<4>()?))),
         RdbColumnType::Int8 => Ok(RdbValue::Int8(i64::from_be_bytes(r.read_bytes::<8>()?))),
