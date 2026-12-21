@@ -1004,5 +1004,100 @@ GET /console/api/user/catalog | 200 | - | {}",
     for r in [bad_put, bad_get] {
         assert_eq!(user.client.send(r).await.unwrap().status.as_u16(), 400);
     }
-    h.shutdown().await
+    h.shutdown().await?;
+    // Conflicting explicit `main` vs named branch selectors must fail closed (400) before dispatch.
+    use super::common::{cluster_ca_pem, cluster_leaf, edge_client};
+    use contracts::{branch::*, branch_rpc::*, controller::PeerRole, table::*};
+    struct Br(Arc<MemTable>, Arc<MemTable>, BranchOwner, Arc<AtomicUsize>);
+    macro_rules! br_impl {
+        (tap $($m:ident($r:ty)->$o:ty;)*) => { $(fn $m(&self, r: &$r) -> Result<$o> { if r.table_id == TableId(7) { self.3.fetch_add(1, Ordering::SeqCst); } self.0.$m(r) })* };
+        (raw $($m:ident($r:ty)->$o:ty;)*) => { $(fn $m(&self, r: &$r) -> Result<$o> { self.0.$m(r) })* };
+        (val $($m:ident($r:ty)->$o:ty;)*) => { $(fn $m(&self, r: $r) -> Result<$o> { self.0.$m(r) })* };
+        (br $s:expr, $r:expr; $($v:ident=>$m:ident),*) => { match $r { $(BranchTableRpcReq::$v { req, ctx } => BranchTableRpcResp::$v((if ctx.branch_name.as_deref() == Some("stage") { &$s.1 } else { &$s.0 }).$m(&req)?),)* _ => return Err(Error::NotFound) } };
+    }
+    impl TablePort for Br {
+        br_impl!(tap put_item(PutItemReq)->PutItemResp; get_item(GetItemReq)->GetItemResp; update_item(UpdateItemReq)->UpdateItemResp; delete_item(DeleteItemReq)->DeleteItemResp; query(QueryReq)->QueryResp;);
+        br_impl!(raw batch_get(BatchGetReq)->BatchGetResp; batch_write(BatchWriteReq)->BatchWriteResp; transact_write(TransactWriteReq)->TransactWriteResp; prepare_transact_item(PrepareTransactReq)->PrepareTransactResp; commit_transact(CommitTransactReq)->(); abort_transact(AbortTransactReq)->(););
+        br_impl!(val table_metrics(TableId)->TableMetricsSnapshot;);
+    }
+    impl TableScanPort for Br {
+        br_impl!(tap scan(ScanReq)->ScanResp;);
+    }
+    impl transport::BranchRpcHandler for Br {
+        fn handle_branch(&self, r: BranchRpcReq) -> Result<BranchRpcResp> {
+            match r {
+                BranchRpcReq::GetBranch(b) => Ok(BranchRpcResp::Branch(Some(serde_json::from_value(json!({"branch_id":b,"scope":{"kind":"table","target":"orders"},"base_generation":1,"base_timestamp_ms":1,"created_at_ms":1,"overlay_key_count":0,"status":"active","owner":self.2})).unwrap()))),
+                BranchRpcReq::ResolveAsOf(_) => Ok(BranchRpcResp::ResolvedGen(1)),
+                _ => Err(Error::NotFound),
+            }
+        }
+        fn handle_table_branch(&self, r: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
+            self.3.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                br_impl!(br self, r; PutItem=>put_item, GetItem=>get_item, UpdateItem=>update_item, DeleteItem=>delete_item, Query=>query, Scan=>scan),
+            )
+        }
+        fn handle_stack_branch(&self, _: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+            Err(Error::NotFound)
+        }
+    }
+    let idp = start_idp("br-user", &["operators"], "console").await;
+    let main_t = Arc::new(MemTable::new());
+    let stage_t = Arc::new(MemTable::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let schema: TableSchema = serde_json::from_str(r#"{"id":7,"name":"orders","ownership":{"User":{"namespace":"root"}},"key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1,"incarnation":0,"stream_specification":null,"schema_version":0}"#).unwrap();
+    let get_k: GetItemReq = serde_json::from_str(r#"{"table_id":7,"key":{"pk":{"String":"k"},"sk":null},"consistent_read":false,"projection_expr":null,"expr_attr_names":{}}"#).unwrap();
+    for (t, v) in [(&main_t, "main-v"), (&stage_t, "stage-v")] {
+        t.create_table(&schema)?;
+        t.put_item(&serde_json::from_str(&format!(r#"{{"table_id":7,"item":{{"pk":{{"S":"k"}},"v":{{"S":"{v}"}}}},"condition":null,"return_values":"None"}}"#)).unwrap())?;
+    }
+    let (dir, ca) = (tempfile::tempdir()?, cluster_ca_pem());
+    let (ac, ak) = cluster_leaf(PeerRole::Agent, "a");
+    let (cc, ck) = cluster_leaf(PeerRole::Console, "c");
+    transport::bootstrap::write_pki_files_atomic(dir.path(), &ca, &cc, &ck)?;
+    let owner = BranchOwner::parse(format!("v1 {} root sub br-user", idp.issuer))?;
+    let br = Arc::new(Br(main_t.clone(), stage_t.clone(), owner, calls.clone()));
+    let mut sc = transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap());
+    (sc.allow_console_admin, sc.max_connections) = (true, 64);
+    let ts = transport::TableServices::new(br.clone()).with_scan(br.clone());
+    let ts = ts
+        .with_directory(main_t.clone())
+        .with_platform_ensure(main_t);
+    let svcs = transport::MultiplexServices::default().with_table(ts);
+    let svcs = svcs.with_extension(&transport::BranchRpcExtension::new(br.clone()))?;
+    let ag = transport::start_multiplex_tls(sc, svcs, &ac, &ak, &ca)?;
+    let mut cfg = gamja_console::ConsoleConfig::default();
+    (cfg.public_origin, cfg.allow_insecure_loopback) = (ORIGIN.into(), true);
+    cfg.auth.bootstrap_admin_password = Some("pw-br-123456".into());
+    let mut boot = gamja_console::config::BootstrapSettings::default();
+    (boot.node_id, boot.agent_addr) = (Some("c".into()), Some(ag.address().to_string()));
+    boot.tls_dir = Some(dir.path().to_path_buf());
+    cfg.base.bootstrap = Some(boot);
+    let unode = gamja_console::ConsoleUserNode::start(cfg).await?;
+    let auth = unode.authority().unwrap().clone();
+    let oidc = Some(idp.oidc_config_for("console"));
+    let ext = auth::ExternalAuthState {
+        oidc,
+        ..Default::default()
+    };
+    auth.reload_external_auth(ext).await?;
+    let pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["tables-console:*","dynamodb:*"],"Resource":"*"},{"Effect":"Allow","Action":"branch:GetBranch","Resource":"arn:gamja:branch::root:stack/stage"}]}"#;
+    let trust = oidc_trust(&idp.issuer, "operators");
+    seed_role(&auth, "root", "br", &trust, pol, false);
+    let (sess, cli) = (idp.login(&auth).await?, edge_client());
+    for row in "POST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|400|-\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|400|-\nPOST|orders/items/put|x-gamja-branch=main|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}},\"branch_name\":\"stage\"}|400|-\nPOST|orders/items/put|x-gamja-branch=stage|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}},\"branch_name\":\"main\"}|400|-\nPOST|orders/items/update|x-gamja-branch=main|{\"key\":{\"pk\":{\"S\":\"k\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"branch_name\":\"stage\"}|400|-\nPOST|orders/items/update|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"k\"}},\"set\":{\"v\":{\"S\":\"x\"}},\"remove\":[],\"branch_name\":\"main\"}|400|-\nPOST|orders/items/delete|x-gamja-branch=main|{\"key\":{\"pk\":{\"S\":\"k\"}},\"branch_name\":\"stage\"}|400|-\nPOST|orders/items/delete|x-gamja-branch=stage|{\"key\":{\"pk\":{\"S\":\"k\"}},\"branch_name\":\"main\"}|400|-\nPOST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|200|main-v\nPOST|orders/items/query|x-gamja-branch= main |{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"   \"}|200|main-v\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|200|stage-v\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v\nPOST|orders/items/query|x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\"}|200|main-v\nPOST|orders/items/query|x-gamja-branch=stage|{\"mode\":\"get\",\"pk\":\"k\"}|200|stage-v\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"main\"}|200|main-v\nPOST|orders/items/query|-|{\"mode\":\"get\",\"pk\":\"k\",\"branch_name\":\"stage\"}|200|stage-v\nPOST|orders/items/query|x-gamja-branch=other|{\"mode\":\"get\",\"pk\":\"k\"}|403|-\nPOST|orders/items/put|x-gamja-branch=main,x-gamja-as-of=123|{\"item\":{\"pk\":{\"S\":\"k\"},\"v\":{\"S\":\"x\"}}}|400|-\nPOST|orders/items/query|x-gamja-branch=main,x-gamja-branch=main|{\"mode\":\"get\",\"pk\":\"k\"}|400|-\nGET||x-gamja-branch=main|-|200|-".lines() {
+        let f: Vec<_> = row.split('|').collect();
+        let url = format!("https://{}/console/api/user/tables{}{}", unode.http_addr(), if f[1].is_empty() { "" } else { "/" }, f[1]);
+        let mut r = HttpRequest::new(f[0].parse().unwrap(), url).header("cookie", &format!("gamja_session={}", sess.cookie)).unwrap().header("origin", ORIGIN).unwrap().header("x-csrf-token", &sess.csrf_token).unwrap();
+        for kv in f[2].split(',').filter(|s| *s != "-") { let (k, v) = kv.split_once('=').unwrap(); r.headers.append(http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(), http::HeaderValue::from_str(v).unwrap()); }
+        let (before, resp) = (calls.load(Ordering::SeqCst), cli.send(if f[3] == "-" { r } else { r.header("content-type", "application/json").unwrap().body(f[3]) }).await.unwrap());
+        let (st, txt) = (resp.status.as_u16(), resp.text().unwrap().to_owned());
+        assert_eq!(st, f[4].parse::<u16>().unwrap(), "{row}: {txt}");
+        if st >= 400 { assert!(calls.load(Ordering::SeqCst) == before && !txt.contains("main-v") && !txt.contains("stage-v") && br.0.get_item(&get_k)?.item.unwrap()["v"] == AttributeValue::S("main-v".into()) && stage_t.get_item(&get_k)?.item.unwrap()["v"] == AttributeValue::S("stage-v".into()), "{row}: {txt}"); }
+        if f[5] != "-" { assert_eq!(serde_json::from_str::<Value>(&txt).unwrap()["items"][0]["v"]["S"], f[5], "{row}"); }
+    }
+    unode.shutdown().await?;
+    ag.shutdown()?;
+    idp.shutdown().await;
+    Ok(())
 }
