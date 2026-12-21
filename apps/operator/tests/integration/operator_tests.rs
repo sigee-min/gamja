@@ -2485,34 +2485,104 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         }
         let bad = |p: &String| p.contains("churn-00") || p.contains("hold-00");
         assert!(!starts.lock().keys().any(bad), "{kind} stale");
-        for n in [10usize, 1000] {
+        let send_batch = |lines: String| {
+            let _ = prim_tx.send(
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(KubeBody::from(lines.into_bytes()))
+                    .expect("batch"),
+            );
+        };
+        let push_ns = |buf: &mut String, ev: &str, ns: &str, u: &str| {
+            use std::fmt::Write as _;
+            let o = make_cr(ns, "app", u, "");
+            let _ = writeln!(buf, "{{\"type\":\"{ev}\",\"object\":{o}}}");
+        };
+        for n in [64usize, 65, 1000, 10_000] {
             lmt[1].store(0, Ordering::SeqCst);
             let before = lmt[3].load(Ordering::SeqCst);
             let t0 = std::time::Instant::now();
-            let mut lats = Vec::with_capacity(n);
+            let (ns0, ns1) = (format!("s{n}-00000"), format!("s{n}-00001"));
+            let (u0, u1, r0) = (format!("u{n}-0"), format!("u{n}-1"), format!("r{n}-0"));
+            let mut batch = String::with_capacity(n * 320);
             for i in 0..n {
-                let ts = std::time::Instant::now();
-                let ns = format!("s{n}-{i}");
-                send_ns("ADDED", &ns, &ns);
-                wait_ev("prim").await;
-                lats.push(ts.elapsed().as_micros());
+                let (ns, u) = (format!("s{n}-{i:05}"), format!("u{n}-{i}"));
+                push_ns(&mut batch, "ADDED", &ns, &u);
             }
-            for i in 0..n {
-                wait_ns(&format!("s{n}-{i}")).await;
+            push_ns(&mut batch, "ADDED", &ns0, &r0);
+            push_ns(&mut batch, "DELETED", &ns0, &u0);
+            push_ns(&mut batch, "DELETED", &ns1, &u1);
+            send_batch(batch);
+            wait_ev("prim").await;
+            let tp = std::time::Instant::now();
+            let sev =
+                json!({"type":"MODIFIED","object":sec_obj("source-3",&format!("p{n}"),false)});
+            let _ = sec_tx.send(watch_line(sev));
+            assert_eq!(next(&mut rec_rx, 5000, "concurrent primary").await, cr_path);
+            let prim_us = tp.elapsed().as_micros();
+            let prefix = format!("/api/v1/namespaces/s{n}-");
+            let mut first_ms = None;
+            loop {
+                let a = active.lock();
+                let n_live = a
+                    .iter()
+                    .filter(|(k, v)| k.starts_with(&prefix) && **v > 0)
+                    .count();
+                drop(a);
+                if first_ms.is_none() && n_live > 0 {
+                    first_ms = Some(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                if n_live == (n - 1) * 2 {
+                    break;
+                }
+                assert!(
+                    t0.elapsed() < Duration::from_secs(60),
+                    "{kind} n={n} {n_live}"
+                );
+                tokio::task::yield_now().await;
             }
-            lats.sort_unstable();
+            let last_ms = t0.elapsed().as_secs_f64() * 1e3;
             let p = lmt[1].load(Ordering::SeqCst);
             assert!(p <= 16, "{kind} n={n} peak={p}");
-            let ms = t0.elapsed().as_secs_f64() * 1e3;
             let ls = lmt[3].load(Ordering::SeqCst) - before;
-            let us = (lats[n / 2], lats[n * 95 / 100], lats[n - 1]);
-            println!("{kind} n={n} p={p} l={ls} ms={ms:.1} us={us:?}");
-            if n == 10 {
-                for i in 0..n {
-                    let ns = format!("s{n}-{i}");
-                    send_ns("DELETED", &ns, &ns);
-                    wait_ev("prim").await;
-                }
+            let (dk, rk) = (
+                format!("/api/v1/namespaces/{ns1}/secrets"),
+                format!("/api/v1/namespaces/{ns0}/secrets"),
+            );
+            let a = active.lock();
+            assert_eq!(a.get(&dk).copied().unwrap_or(0), 0, "{kind} n={n} del live");
+            assert_eq!(a.get(&rk).copied().unwrap_or(0), 1, "{kind} n={n} rep dead");
+            drop(a);
+            println!(
+                "{kind} n={n} p={p} l={ls} first_ms={:.1} last_ms={last_ms:.1} prim_us={prim_us}",
+                first_ms.unwrap_or(0.0)
+            );
+            let mut del = String::with_capacity(n * 320);
+            for i in 0..n {
+                let (ns, u) = (
+                    format!("s{n}-{i:05}"),
+                    if i == 0 {
+                        r0.clone()
+                    } else {
+                        format!("u{n}-{i}")
+                    },
+                );
+                push_ns(&mut del, "DELETED", &ns, &u);
+            }
+            send_batch(del);
+            wait_ev("prim").await;
+            let td = std::time::Instant::now();
+            while active
+                .lock()
+                .iter()
+                .any(|(k, v)| k.starts_with(&prefix) && *v > 0)
+            {
+                assert!(
+                    td.elapsed() < Duration::from_secs(60),
+                    "{kind} n={n} del leak"
+                );
+                tokio::task::yield_now().await;
             }
         }
         // 8. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
@@ -2541,21 +2611,34 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             rec_rx.try_recv().is_err(),
             "{kind} leaked retry after missed delete"
         );
-        // Shutdown during staging discards tenant-c without starting its watcher.
+        // Shutdown during staging + overflow discards tenant-c and shut-* without starting watchers.
         hold_next.store(1, Ordering::SeqCst);
         *once_list.lock() = Some(
             json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":"13","continue":"p2"},"items":[make_cr("tenant-c","held","uh","source")]}),
         );
         prim_tx.send(expired()).expect("staged shutdown");
         wait_ev("p2-hold").await;
+        let mut shut_batch = String::new();
+        for i in 0..100 {
+            push_ns(
+                &mut shut_batch,
+                "ADDED",
+                &format!("shut-{i:03}"),
+                &format!("sh{i}"),
+            );
+        }
+        send_batch(shut_batch);
         stop_tx.send(true).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(1), run_task)
             .await
             .expect("exit")
             .expect("join")?;
         assert!(
-            !starts.lock().keys().any(|p| p.contains("tenant-c")),
-            "{kind} staged tenant-c watcher started on shutdown"
+            !starts
+                .lock()
+                .keys()
+                .any(|p| p.contains("tenant-c") || p.contains("shut-")),
+            "{kind} staged tenant-c or shut-* watcher started on shutdown"
         );
         assert!(
             active.lock().values().all(|&n| n == 0),

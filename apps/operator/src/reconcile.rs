@@ -875,8 +875,8 @@ const MAX_CONCURRENT_INIT_PAIRS: usize = 8;
 /// Maximum new namespace watch pairs admitted in a single scheduler poll turn
 /// so startup bursts yield promptly to primary watch and already-active streams.
 const MAX_STARTS_PER_TURN: usize = 4;
-/// Bound on coalesced namespace invalidation hints before falling back to a full diff
-/// against `live_namespaces`, keeping retained state O(live) independent of event history.
+/// Bound on coalesced namespace invalidation hints before switching to a resumable
+/// ordered sweep, and maximum keys visited or applied per scheduler poll turn.
 const MAX_DIRTY_NAMESPACES: usize = 64;
 
 fn update_secret_edges(
@@ -1265,60 +1265,103 @@ impl WatchInventory {
         self.inner.read().live_namespaces.get(ns) == Some(&epoch)
     }
 
-    fn take_namespace_delta(
+    fn take_namespace_updates(
         &self,
+        sync: &mut NamespaceSyncState,
         active: &BTreeMap<String, NamespaceWatchPair>,
         starting: &BTreeMap<String, NamespaceWatchPair>,
         pending: &BTreeMap<String, u64>,
-    ) -> NamespaceDelta {
-        let mut inner = self.inner.write();
-        if !inner.dirty_overflow {
-            let dirty = std::mem::take(&mut inner.dirty_namespaces);
-            let updates = dirty
-                .into_iter()
-                .map(|ns| {
-                    let epoch = inner.live_namespaces.get(&ns).copied();
-                    (ns, epoch)
-                })
-                .collect();
-            return NamespaceDelta::Partial(updates);
+    ) -> bool {
+        fn take_at<'a, V>(
+            it: &mut std::iter::Peekable<std::collections::btree_map::Range<'a, String, V>>,
+            key: &str,
+        ) -> Option<&'a V> {
+            it.next_if(|(k, _)| k.as_str() == key).map(|(_, v)| v)
         }
-        inner.dirty_overflow = false;
-        inner.dirty_namespaces.clear();
-        let desired = &inner.live_namespaces;
-        let stale = |ns: &String, epoch: u64| desired.get(ns) != Some(&epoch);
-        let drop_active = active
-            .iter()
-            .filter(|(ns, pair)| stale(ns, pair.epoch))
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        let drop_starting = starting
-            .iter()
-            .filter(|(ns, pair)| stale(ns, pair.epoch))
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        let drop_pending = pending
-            .iter()
-            .filter(|(ns, epoch)| stale(ns, **epoch))
-            .map(|(ns, _)| ns.clone())
-            .collect();
-        let add_pending = desired
-            .iter()
-            .filter(|(ns, epoch)| {
-                let current = active
-                    .get(*ns)
-                    .map(|p| p.epoch)
-                    .or_else(|| starting.get(*ns).map(|p| p.epoch))
-                    .or_else(|| pending.get(*ns).copied());
-                current != Some(**epoch)
-            })
-            .map(|(ns, epoch)| (ns.clone(), *epoch))
-            .collect();
-        NamespaceDelta::Full {
-            drop_active,
-            drop_starting,
-            drop_pending,
-            add_pending,
+
+        sync.scratch.clear();
+        {
+            let mut inner = self.inner.write();
+            if inner.dirty_overflow && !sync.active {
+                inner.dirty_overflow = false;
+                inner.dirty_namespaces.clear();
+                sync.active = true;
+                sync.cursor = None;
+                sync.dirty_first = true;
+            } else if !inner.dirty_namespaces.is_empty() && (!sync.active || sync.dirty_first) {
+                sync.dirty_first = false;
+                for _ in 0..MAX_DIRTY_NAMESPACES {
+                    let Some(ns) = inner.dirty_namespaces.pop_first() else {
+                        break;
+                    };
+                    let epoch = inner.live_namespaces.get(&ns).copied();
+                    sync.scratch.push((ns, epoch));
+                }
+                return sync.active || inner.dirty_overflow || !inner.dirty_namespaces.is_empty();
+            } else if sync.active {
+                sync.dirty_first = true;
+            } else {
+                return false;
+            }
+        }
+
+        let inner = self.inner.read();
+        let start_bound = match sync.cursor.as_deref() {
+            Some(k) => (Bound::Excluded(k), Bound::Unbounded),
+            None => (Bound::Unbounded, Bound::Unbounded),
+        };
+        let mut live_it = inner
+            .live_namespaces
+            .range::<str, _>(start_bound)
+            .peekable();
+        let mut active_it = active.range::<str, _>(start_bound).peekable();
+        let mut starting_it = starting.range::<str, _>(start_bound).peekable();
+        let mut pending_it = pending.range::<str, _>(start_bound).peekable();
+
+        let mut visited = 0usize;
+        let mut exhausted = false;
+        let mut last_key = String::new();
+        while visited < MAX_DIRTY_NAMESPACES {
+            let next_key = [
+                live_it.peek().map(|(k, _)| k.as_str()),
+                active_it.peek().map(|(k, _)| k.as_str()),
+                starting_it.peek().map(|(k, _)| k.as_str()),
+                pending_it.peek().map(|(k, _)| k.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let Some(key) = next_key else {
+                exhausted = true;
+                break;
+            };
+            last_key.clear();
+            last_key.push_str(key);
+            let desired = take_at(&mut live_it, &last_key).copied();
+            let a_ep = take_at(&mut active_it, &last_key).map(|p| p.epoch);
+            let s_ep = take_at(&mut starting_it, &last_key).map(|p| p.epoch);
+            let p_ep = take_at(&mut pending_it, &last_key).copied();
+            visited += 1;
+
+            let unchanged = desired.is_some_and(|epoch| {
+                matches!(
+                    (a_ep, s_ep, p_ep),
+                    (Some(e), None, None) | (None, Some(e), None) | (None, None, Some(e)) if e == epoch
+                )
+            });
+            if !unchanged {
+                sync.scratch.push((last_key.clone(), desired));
+            }
+        }
+        if exhausted {
+            sync.cursor = None;
+            let more = inner.dirty_overflow || !inner.dirty_namespaces.is_empty();
+            drop(inner);
+            sync.active = false;
+            more
+        } else {
+            sync.cursor = Some(last_key);
+            true
         }
     }
 
@@ -1629,14 +1672,12 @@ impl NamespaceWatchPair {
     }
 }
 
-enum NamespaceDelta {
-    Partial(Vec<(String, Option<u64>)>),
-    Full {
-        drop_active: Vec<String>,
-        drop_starting: Vec<String>,
-        drop_pending: Vec<String>,
-        add_pending: Vec<(String, u64)>,
-    },
+#[derive(Default)]
+struct NamespaceSyncState {
+    active: bool,
+    cursor: Option<String>,
+    dirty_first: bool,
+    scratch: Vec<(String, Option<u64>)>,
 }
 
 struct NamespaceWatchScheduler {
@@ -1648,6 +1689,7 @@ struct NamespaceWatchScheduler {
     watch_owned_secrets: bool,
     wakeup: Pin<Box<dyn Stream<Item = ()> + Send>>,
     need_sync: bool,
+    sync: NamespaceSyncState,
     pending: BTreeMap<String, u64>,
     starting: BTreeMap<String, NamespaceWatchPair>,
     active: BTreeMap<String, NamespaceWatchPair>,
@@ -1700,49 +1742,40 @@ impl NamespaceWatchScheduler {
         }
     }
 
-    fn sync_desired(&mut self) {
-        match self
-            .inventory
-            .take_namespace_delta(&self.active, &self.starting, &self.pending)
+    fn apply_namespace_update(&mut self, ns: String, desired_epoch: Option<u64>) {
+        let Some(epoch) = desired_epoch else {
+            self.active.remove(&ns);
+            self.starting.remove(&ns);
+            self.pending.remove(&ns);
+            return;
+        };
+        if self.active.get(&ns).is_some_and(|p| p.epoch == epoch)
+            || self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
         {
-            NamespaceDelta::Partial(updates) => {
-                for (ns, desired_epoch) in updates {
-                    let Some(epoch) = desired_epoch else {
-                        self.active.remove(&ns);
-                        self.starting.remove(&ns);
-                        self.pending.remove(&ns);
-                        continue;
-                    };
-                    if self.active.get(&ns).is_some_and(|p| p.epoch == epoch)
-                        || self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
-                    {
-                        continue;
-                    }
-                    self.active.remove(&ns);
-                    self.starting.remove(&ns);
-                    self.pending.insert(ns, epoch);
-                }
-            }
-            NamespaceDelta::Full {
-                drop_active,
-                drop_starting,
-                drop_pending,
-                add_pending,
-            } => {
-                for ns in drop_active {
-                    self.active.remove(&ns);
-                }
-                for ns in drop_starting {
-                    self.starting.remove(&ns);
-                }
-                for ns in drop_pending {
-                    self.pending.remove(&ns);
-                }
-                for (ns, epoch) in add_pending {
-                    self.pending.insert(ns, epoch);
-                }
-            }
+            self.pending.remove(&ns);
+            return;
         }
+        if !self.inventory.is_live_namespace(&ns, epoch) {
+            return;
+        }
+        self.active.remove(&ns);
+        self.starting.remove(&ns);
+        self.pending.insert(ns, epoch);
+    }
+
+    fn sync_desired(&mut self) -> bool {
+        let more = self.inventory.take_namespace_updates(
+            &mut self.sync,
+            &self.active,
+            &self.starting,
+            &self.pending,
+        );
+        let mut scratch = std::mem::take(&mut self.sync.scratch);
+        for (ns, desired_epoch) in scratch.drain(..) {
+            self.apply_namespace_update(ns, desired_epoch);
+        }
+        self.sync.scratch = scratch;
+        more
     }
 
     fn pop_next_pending(&mut self) -> Option<(String, u64)> {
@@ -1831,14 +1864,21 @@ impl Stream for NamespaceWatchScheduler {
             this.need_sync = true;
         }
         if this.need_sync {
-            this.need_sync = false;
-            this.sync_desired();
+            this.need_sync = this.sync_desired();
         }
         let mut started = 0;
-        while this.starting.len() < MAX_CONCURRENT_INIT_PAIRS && started < MAX_STARTS_PER_TURN {
+        let mut checked = 0;
+        while this.starting.len() < MAX_CONCURRENT_INIT_PAIRS
+            && started < MAX_STARTS_PER_TURN
+            && checked < MAX_DIRTY_NAMESPACES
+        {
             let Some((ns, epoch)) = this.pop_next_pending() else {
                 break;
             };
+            checked += 1;
+            if !this.inventory.is_live_namespace(&ns, epoch) {
+                continue;
+            }
             let pair = this.make_pair(&ns, epoch);
             this.starting.insert(ns, pair);
             started += 1;
@@ -1880,12 +1920,14 @@ impl Stream for NamespaceWatchScheduler {
                 this.active.insert(ns, pair);
             }
         }
-        if !this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS {
-            cx.waker().wake_by_ref();
-        }
         if let Some(item) = item {
             Poll::Ready(Some(item))
         } else {
+            if this.need_sync
+                || (!this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS)
+            {
+                cx.waker().wake_by_ref();
+            }
             Poll::Pending
         }
     }
@@ -1912,6 +1954,7 @@ fn related_watch_stream(
         })
         .boxed(),
         need_sync: true,
+        sync: NamespaceSyncState::default(),
         pending: BTreeMap::new(),
         starting: BTreeMap::new(),
         active: BTreeMap::new(),
