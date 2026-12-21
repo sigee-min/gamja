@@ -139,7 +139,7 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
     for n in 1u8..=3 {
         for (r, media, cls, role, cap) in [
             (n, MediaClass::Nvme, "nvme-hot", "hot", 64u64 << 20),
-            (n + 10, MediaClass::Hdd, "hdd-cold", "cold", 256u64 << 20),
+            (n + 10, MediaClass::Hdd, "hdd-cold", "cold", 1u64 << 30),
         ] {
             let store = Pool::create_self_contained_image(
                 dir.path().join(format!("d{r}.img")),
@@ -372,6 +372,34 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
     )?;
     let composed_sp = assert_layout(&fabric, &composed, &hot, true, None)?;
     assert_eq!(composed_sp.slab_ids, orig_sp.slab_ids);
+    let (dom, mut bad_sum) = (obj.domain_id(), cloned.clone());
+    let s1 = obj.compose_objects(
+        dom,
+        std::slice::from_ref(&orig),
+        "s1",
+        ObjectCondition::Missing,
+        &[],
+    )?;
+    assert_eq!(
+        assert_layout(&fabric, &s1, &hot, true, Some(&ord_sum))?.slab_ids,
+        orig_sp.slab_ids
+    );
+    let mut bm = object_meta::decode_object(&bad_sum)?;
+    bm.storage_profile.as_mut().unwrap().verified_checksum = Some("00".repeat(32));
+    bad_sum.application_metadata = object_meta::encode(&bm)?;
+    let self_cl = obj.clone_object(dom, &orig, &orig.key, ObjectCondition::Any, &[]);
+    let bad_co = obj.compose_objects(
+        dom,
+        std::slice::from_ref(&bad_sum),
+        "bs",
+        ObjectCondition::Missing,
+        &[],
+    );
+    assert!(matches!(
+        (self_cl, bad_co),
+        (Err(Error::InvalidArgument(_)), Err(Error::Corruption(_)))
+    ));
+    assert!(matches!(obj.head_object(ds, "bs"), Err(Error::NotFound)));
 
     // Interruption after >= 1 physical write and before publication: no partial result; retry succeeds once.
     let mid_req = PublicationRequest {
@@ -487,6 +515,33 @@ fn profile_publication_identity_actual_layouts_rotation_and_recovery() -> Result
         obj2.put_composed_once(&x_req, [0; 16], &[cloned.clone(), cloned.clone()])?,
         x_info.clone().replayed()
     );
+    let (d2, mut wds, mut big) = (obj2.domain_id(), cloned.clone(), cloned.clone());
+    (wds.dataset_id, big.size) = (DatasetId(ds.0 + 1), u64::MAX);
+    let mut bad_r = x_req.clone();
+    bad_r.request_id = ChunkId::from_bytes(b"pub-bad-src");
+    for s in [vec![], vec![wds]] {
+        assert_eq!(
+            obj2.put_composed_once(&x_req, [0; 16], &s)?,
+            x_info.clone().replayed()
+        );
+        assert!(matches!(
+            obj2.put_composed_once(&bad_r, d2, &s),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    let ovf = obj2.compose_objects(
+        d2,
+        &[big.clone(), big],
+        "ovf",
+        ObjectCondition::Missing,
+        &[],
+    );
+    let xbs = obj2.clone_object(d2, &bad_sum, "xbs", ObjectCondition::Missing, &[]);
+    assert!(matches!(
+        (ovf, xbs),
+        (Err(Error::InvalidArgument(_)), Err(Error::Corruption(_)))
+    ));
+    assert!(matches!(obj2.head_object(ds, "xbs"), Err(Error::NotFound)));
     // Reject zero/unrelated domains before native reuse or streamed relocation.
     let mut unrelated = obj2.domain_id();
     unrelated[0] ^= 1;

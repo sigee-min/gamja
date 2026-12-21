@@ -16,14 +16,6 @@ impl<'a> ComposePinGuard<'a> {
             armed: true,
         }
     }
-
-    fn pins_slot(&mut self) -> &mut ComposedPins {
-        &mut self.pins
-    }
-
-    fn disarm(mut self) {
-        self.armed = false;
-    }
 }
 
 impl Drop for ComposePinGuard<'_> {
@@ -57,34 +49,44 @@ fn extract_compose_receipts(sources: &[ObjectInfo]) -> Result<(DatasetId, Vec<Pr
 }
 
 impl SmallObjects {
-    fn commit_composed_with_retry<F>(
+    fn check_domain(&self, domain: [u8; 16], msg: &'static str) -> Result<()> {
+        if domain != self.blob.store().id() {
+            return Err(Error::InvalidArgument(msg.into()));
+        }
+        Ok(())
+    }
+
+    fn commit_native_with_retry(
         &self,
         dataset: DatasetId,
-        receipts: &[PreparedReceipt],
+        fallback_meta: Option<&[u8]>,
         retry_exhausted_msg: &'static str,
-        mut commit: F,
-    ) -> Result<ObjectInfo>
-    where
-        F: FnMut(
+        mut prepare_kv: impl FnMut(
+            &mut dyn volume::kv::RawKv,
+            &mut ComposedPins,
+        ) -> Result<PreparedReceipt>,
+        mut commit: impl FnMut(
             &mut dyn FnMut(&volume::kv::WriteTransaction<'_>) -> Result<PreparedReceipt>,
         ) -> Result<NativeCommit>,
-    {
+    ) -> Result<ObjectInfo> {
         for _ in 0..RETRIES {
             let mut guard = ComposePinGuard::new(&self.blob);
             let mut prepared = false;
             let result = commit(&mut |tx| {
                 prepared = true;
-                tx.with_raw_kv(|raw| {
-                    self.blob
-                        .compose_receipts_kv(raw, receipts, guard.pins_slot())
-                })
+                tx.with_raw_kv(|raw| prepare_kv(raw, &mut guard.pins))
             });
             match result {
                 Ok(NativeCommit::Published(object)) => {
-                    guard.disarm();
-                    let meta = self
-                        .metadata
-                        .object_metadata(object.dataset_id, object.receipt.operation_id)?;
+                    guard.armed = false;
+                    let meta = match fallback_meta {
+                        Some(m) if !contracts::object_meta::active_metadata_finalizer() => {
+                            m.to_vec()
+                        }
+                        _ => self
+                            .metadata
+                            .object_metadata(object.dataset_id, object.receipt.operation_id)?,
+                    };
                     return ObjectInfo::from_blob(object, meta);
                 }
                 Ok(NativeCommit::OperationCollision(_)) => {
@@ -92,13 +94,10 @@ impl SmallObjects {
                     self.blob.allocate_operation(dataset)?;
                 }
                 Err(error @ Error::OutcomeUnknown(_)) => {
-                    guard.disarm();
+                    guard.armed = false;
                     return Err(error);
                 }
-                Err(Error::Conflict(_)) if prepared => {
-                    drop(guard);
-                    continue;
-                }
+                Err(Error::Conflict(_)) if prepared => continue,
                 Err(error) => return Err(error),
             }
         }
@@ -127,42 +126,17 @@ impl contracts::ObjectCloning for SmallObjects {
                 "native clone requires a Blob source".into(),
             ));
         };
-        if domain != self.blob.store().id() {
-            return Err(Error::InvalidArgument("native clone domain differs".into()));
-        }
-        for _ in 0..RETRIES {
-            let mut prepared = false;
-            let result = self.metadata.commit_native_clone(
-                domain,
-                source,
-                target,
-                condition,
-                metadata,
-                |tx| {
-                    prepared = true;
-                    tx.with_raw_kv(|raw| self.blob.clone_receipt_kv(raw, receipt))
-                },
-            );
-            match result {
-                Ok(NativeCommit::Published(object)) => {
-                    let meta = if contracts::object_meta::active_metadata_finalizer() {
-                        self.metadata
-                            .object_metadata(object.dataset_id, object.receipt.operation_id)?
-                    } else {
-                        metadata.to_vec()
-                    };
-                    return ObjectInfo::from_blob(object, meta);
-                }
-                Ok(NativeCommit::OperationCollision(_)) => {
-                    self.blob.allocate_operation(source.dataset_id)?;
-                }
-                Err(Error::Conflict(_)) if prepared => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "native clone retry limit reached".into(),
-        ))
+        self.check_domain(domain, "native clone domain differs")?;
+        self.commit_native_with_retry(
+            source.dataset_id,
+            Some(metadata),
+            "native clone retry limit reached",
+            |raw, _| self.blob.clone_receipt_kv(raw, receipt),
+            |prepare| {
+                self.metadata
+                    .commit_native_clone(domain, source, target, condition, metadata, prepare)
+            },
+        )
     }
 
     fn compose_objects(
@@ -174,16 +148,13 @@ impl contracts::ObjectCloning for SmallObjects {
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
         contracts::object_meta::validate_application_metadata(metadata)?;
-        if domain != self.blob.store().id() {
-            return Err(Error::InvalidArgument(
-                "native compose domain differs".into(),
-            ));
-        }
+        self.check_domain(domain, "native compose domain differs")?;
         let (dataset, receipts) = extract_compose_receipts(sources)?;
-        self.commit_composed_with_retry(
+        self.commit_native_with_retry(
             dataset,
-            &receipts,
+            None,
             "native compose retry limit reached",
+            |raw, pins| self.blob.compose_receipts_kv(raw, &receipts, pins),
             |prepare| {
                 self.metadata
                     .commit_native_object(domain, dataset, target, condition, metadata, prepare)
@@ -211,11 +182,7 @@ impl ObjectPublication for SmallObjects {
         domain: [u8; 16],
         sources: &[ObjectInfo],
     ) -> Result<ObjectInfo> {
-        if domain != self.blob.store().id() {
-            return Err(Error::InvalidArgument(
-                "native compose domain differs".into(),
-            ));
-        }
+        self.check_domain(domain, "native compose domain differs")?;
         if let Some(existing) = self.lookup_publication(request)? {
             return Ok(existing);
         }
@@ -226,10 +193,11 @@ impl ObjectPublication for SmallObjects {
                 "composed publication sources must match request dataset".into(),
             ));
         }
-        self.commit_composed_with_retry(
+        self.commit_native_with_retry(
             dataset,
-            &receipts,
+            None,
             "native composed publication retry limit reached",
+            |raw, pins| self.blob.compose_receipts_kv(raw, &receipts, pins),
             |prepare| {
                 self.metadata
                     .commit_native_publication(domain, request, prepare)
