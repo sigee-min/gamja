@@ -116,13 +116,7 @@ pub struct AutoRagQueueStats {
 pub(super) struct QueuedAutoRagItem {
     pub(super) event: AutoRagObjectEvent,
     pub(super) dataset_hint: Option<DatasetId>,
-    pub(super) pending: Option<PendingPolicies>,
-}
-
-#[derive(Default)]
-pub(super) struct PendingPolicies {
-    pub(super) ids: VecDeque<String>,
-    pub(super) max_object_bytes: u64,
+    pub(super) traversal: Option<super::event_queue::PolicyTraversal>,
 }
 
 pub(crate) enum UpsertPrecondition {

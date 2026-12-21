@@ -7,6 +7,7 @@ pub(in crate::transaction) use cursor::{
     bounded_overlay_bounds, finalize_scan, is_bounded_range_empty, materialize_candidate,
     merge_scan_rows, reserve_raw_scan_row, reserve_scan_lease, retain_row, validate_scan_bounds,
 };
+pub use merge::PrefixPageCursor;
 pub(in crate::transaction) use merge::{collect_scan, collect_scan_prefix};
 
 use std::{fmt, ops::Deref};

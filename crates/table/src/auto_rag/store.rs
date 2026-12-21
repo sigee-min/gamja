@@ -328,6 +328,22 @@ pub struct VisiblePage<T> {
     pub next_after: Option<Vec<u8>>,
 }
 
+/// Decode one entry and invoke `visit` only when it is visible (non-staged) in `snap`.
+pub(super) fn visit_visible_entry<T>(
+    snap: &Snapshot,
+    key: &[u8],
+    raw: &[u8],
+    decode: fn(&[u8]) -> Result<T>,
+    policy_id: fn(&T) -> &str,
+    mut visit: impl FnMut(&[u8], T) -> Result<()>,
+) -> Result<()> {
+    let entry = decode(raw)?;
+    if !staged(snap, policy_id(&entry))? {
+        visit(key, entry)?;
+    }
+    Ok(())
+}
+
 /// Scans at most `limit` raw entries under `prefix` strictly after `after`,
 /// filtering out staged bucket records from the same snapshot while preserving
 /// physical-key pagination and propagating decoding and storage errors.
@@ -350,10 +366,10 @@ pub(super) fn scan_visible_page<T>(
     let raw_scanned = page.entries.len();
     let mut entries = Vec::with_capacity(raw_scanned);
     for (key, raw) in &page.entries {
-        let entry = decode(raw)?;
-        if !staged(snap, policy_id(&entry))? {
-            entries.push((key.clone(), entry));
-        }
+        visit_visible_entry(snap, key, raw, decode, policy_id, |k, v| {
+            entries.push((k.to_vec(), v));
+            Ok(())
+        })?;
     }
     Ok(VisiblePage {
         entries,

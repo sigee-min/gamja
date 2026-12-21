@@ -122,6 +122,7 @@ fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
         })
         .unwrap();
     let baseline = delta_store.snapshot().unwrap();
+    delta_store.checkpoint().unwrap();
     delta_store
         .transaction(|tx| {
             tx.put(b"block", b"new header")?;
@@ -156,6 +157,35 @@ fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
         next.visit_prefix_changes(&foreign.snapshot().unwrap(), b"block", |_, _| Ok(()))
             .is_err()
     );
+    let mem = || delta_store.budget_stats().used_bytes;
+    let (bu, bv) = (mem(), delta_store.activity().read_views);
+    let snap = delta_store.snapshot().unwrap();
+    let view = mem() - bu;
+    let exp = snap.scan_prefix(b"block/", None, 128).unwrap();
+    let exp = exp.entries.clone();
+    let mut cur = volume::PrefixPageCursor::new(snap, b"block/").unwrap();
+    delta_store.put_kv(b"block/z", b"later").unwrap();
+    let su = mem();
+    let (mut got, mut hits) = (Vec::new(), 0usize);
+    let mut f = |_: &_, k: &[u8], v: &[u8]| {
+        hits += 1;
+        if hits == 1 || hits == 4 {
+            return Err(Error::InvalidArgument("x".into()));
+        }
+        got.push((k.to_vec(), v.to_vec()));
+        Ok(())
+    };
+    assert!(view > 0 && delta_store.activity().read_views == bv + 1);
+    assert!(cur.visit_page(None, 1, &mut f).is_err() && mem() == su);
+    let (cnt, a) = cur.visit_page(None, 1, &mut f).unwrap();
+    assert!(cnt == 1 && a.is_some() && mem() > su);
+    assert!(cur.visit_page(a.as_deref(), 2, &mut f).is_err() && mem() == su);
+    assert!(cur.visit_page(a.as_deref(), 2, &mut f).unwrap() == (2, None));
+    let eof = cur.visit_page(Some(&got[3].0), 2, |_, _, _| Ok(()));
+    assert!(got[..2] == exp[..2] && got[2..] == exp[1..] && mem() == su);
+    drop(cur);
+    let v = delta_store.activity().read_views;
+    assert!(eof.unwrap() == (0, None) && mem() == su - view && v == bv);
 
     let scan_store = create(&dir.path().join("scan"), Limits::default());
     scan_store
