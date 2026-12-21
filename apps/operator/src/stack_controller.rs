@@ -3,9 +3,10 @@
 use crate::{
     ControllerContext,
     reconcile::{
-        APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, PLAN, READY, SECRET, WatchedController,
-        build_public_client, change_action_labels, deploy_error, engine_error_reason, manager_id,
-        plan_resource_counts, validate_role_arn, verify_post_apply,
+        APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, OutputIntent, PLAN, READY, SECRET,
+        WatchedController, build_public_client, change_action_labels, deploy_error,
+        engine_error_reason, manager_id, plan_resource_counts, validate_role_arn,
+        verify_post_apply,
     },
 };
 use flate2::{Compression, write::GzEncoder};
@@ -215,19 +216,23 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         .await
         .map_err(|e| e.reason)?;
     }
-    cr.ensure_unchanged().await?;
     if let Some(data) = outputs {
-        let output_name = format!("{}-gamja", cr.name);
-        cr.sync_config_map(&output_name, data).await?;
-        cr.save_status(json!({
-            "lastAppliedDigest": digest,
-            "lastSyncTime": Timestamp::now().to_string()
-        }))
-        .await?;
-        cr.set_outcome_condition(READY, READY).await
+        cr.apply_outputs(OutputIntent::publish_config_map(data))
+            .await?;
+        cr.ensure_unchanged().await?;
+        cr.save_status_with_outcome(
+            json!({
+                "lastAppliedDigest": digest,
+                "lastSyncTime": Timestamp::now().to_string()
+            }),
+            READY,
+            READY,
+        )
+        .await
     } else {
-        cr.cleanup_secrets(&client, journal).await?;
+        cr.retire_outputs(&client, journal, false).await?;
         state.delete(&target).await.map_err(|_| APPLY)?;
+        cr.ensure_unchanged().await?;
         cr.emit_event("Destroyed", "Destroyed", false).await;
         cr.set_finalizer(false).await
     }

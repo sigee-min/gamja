@@ -15,7 +15,7 @@ use k8s_openapi::{
 };
 use kube::{
     Api, Resource, ResourceExt,
-    api::{DeleteParams, DynamicObject, Patch, PatchParams, PostParams},
+    api::{DeleteParams, DynamicObject, Patch, PatchParams, PostParams, Preconditions},
     core::{ApiResource, GroupVersionKind, PartialObjectMeta},
 };
 use kube_runtime::{
@@ -271,9 +271,38 @@ pub async fn verify_post_apply(
     Ok(record.inventory().len())
 }
 
-pub fn is_owned_by_controller(refs: &[OwnerReference], uid: &str) -> bool {
-    refs.iter()
-        .any(|r| r.uid == uid && r.controller == Some(true))
+/// Desired state of the optional `{name}-gamja` output Secret.
+pub enum SecretOutput {
+    /// Not managed by this CR kind (`GamjaStack`).
+    Unmanaged,
+    /// Must be absent if owned by this CR (`GamjaPreview` without `exportSecrets`).
+    Absent,
+    /// Must match these exported secret bytes (`GamjaPreview` with `exportSecrets`).
+    Present(BTreeMap<String, Vec<u8>>),
+}
+
+/// Desired output publication or retirement intent for a verified `CrRun`.
+pub enum OutputIntent {
+    Publish {
+        config_map: BTreeMap<String, String>,
+        secret: SecretOutput,
+    },
+    Retire {
+        include_secret: bool,
+    },
+}
+
+impl OutputIntent {
+    pub fn publish_config_map(config_map: BTreeMap<String, String>) -> Self {
+        Self::Publish {
+            config_map,
+            secret: SecretOutput::Unmanaged,
+        }
+    }
+}
+
+fn is_version_conflict(err: &kube::Error) -> bool {
+    matches!(err, kube::Error::Api(e) if matches!(e.code, 409 | 412))
 }
 
 /// Fetch secret values for `stack.outputs.exportSecrets` using the deploy credentials.
@@ -417,7 +446,14 @@ impl<'a> CrRun<'a> {
             .api
             .patch(&self.name, &PatchParams::default(), &Patch::Merge(patch))
             .await
-            .map_err(|_| API)?;
+            .map_err(|err| {
+                if is_version_conflict(&err) {
+                    self.superseded = true;
+                    APPLYING
+                } else {
+                    API
+                }
+            })?;
         Ok(())
     }
 
@@ -432,7 +468,14 @@ impl<'a> CrRun<'a> {
             .api
             .patch_status(&self.name, &PatchParams::default(), &Patch::Merge(patch))
             .await
-            .map_err(|_| API)?;
+            .map_err(|err| {
+                if is_version_conflict(&err) {
+                    self.superseded = true;
+                    APPLYING
+                } else {
+                    API
+                }
+            })?;
         Ok(())
     }
 
@@ -468,14 +511,22 @@ impl<'a> CrRun<'a> {
         self.save_status(json!({"secretVersions": versions})).await
     }
 
-    pub async fn set_conditions(
-        &mut self,
-        ready: bool,
-        synced: bool,
-        degraded: bool,
+    fn outcome_flags(&self, reason: &'static str) -> [bool; 3] {
+        let ready = reason == READY;
+        let degraded = !ready
+            && reason != APPLYING
+            && reason != EXPIRED
+            && (self.deleting || !matches!(reason, DRIFTED | STACK_BUSY | FOREIGN));
+        [ready, ready, degraded]
+    }
+
+    fn status_with_conditions(
+        &self,
+        mut status: Value,
+        flags: [bool; 3],
         reason: &'static str,
         message: &str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Value, &'static str> {
         let generation = self.obj.metadata.generation.ok_or(API)?;
         let now = Timestamp::now().to_string();
         let old = self.obj.data["status"]["conditions"].as_array();
@@ -498,13 +549,41 @@ impl<'a> CrRun<'a> {
                 "lastTransitionTime": time
             })
         };
-        let conditions =
-            [("Ready", ready), ("Synced", synced), ("Degraded", degraded)].map(condition);
-        self.save_status(json!({
-            "observedGeneration": generation,
-            "conditions": conditions
-        }))
-        .await
+        let conditions = [
+            ("Ready", flags[0]),
+            ("Synced", flags[1]),
+            ("Degraded", flags[2]),
+        ]
+        .map(condition);
+        let obj = status.as_object_mut().ok_or(API)?;
+        obj.insert("observedGeneration".into(), json!(generation));
+        obj.insert("conditions".into(), json!(conditions));
+        Ok(status)
+    }
+
+    pub async fn set_conditions(
+        &mut self,
+        ready: bool,
+        synced: bool,
+        degraded: bool,
+        reason: &'static str,
+        message: &str,
+    ) -> Result<(), &'static str> {
+        let body =
+            self.status_with_conditions(json!({}), [ready, synced, degraded], reason, message)?;
+        self.save_status(body).await
+    }
+
+    /// Atomically patch additional status fields together with `observedGeneration` and outcome conditions.
+    pub async fn save_status_with_outcome(
+        &mut self,
+        status: Value,
+        reason: &'static str,
+        message: &str,
+    ) -> Result<(), &'static str> {
+        let body =
+            self.status_with_conditions(status, self.outcome_flags(reason), reason, message)?;
+        self.save_status(body).await
     }
 
     /// Standard GamjaStack/GamjaPreview condition transition for a reconcile outcome reason.
@@ -513,12 +592,7 @@ impl<'a> CrRun<'a> {
         reason: &'static str,
         message: &str,
     ) -> Result<(), &'static str> {
-        let ready = reason == READY;
-        let degraded = !ready
-            && reason != APPLYING
-            && reason != EXPIRED
-            && (self.deleting || !matches!(reason, DRIFTED | STACK_BUSY | FOREIGN));
-        self.set_conditions(ready, ready, degraded, reason, message)
+        self.save_status_with_outcome(json!({}), reason, message)
             .await
     }
 
@@ -581,8 +655,18 @@ impl<'a> CrRun<'a> {
         Ok(())
     }
 
+    fn owns_output(&self, refs: &[OwnerReference]) -> bool {
+        refs.iter().any(|r| {
+            r.uid == self.uid
+                && r.controller == Some(true)
+                && r.api_version == self.gvk.api_version
+                && r.kind == self.gvk.kind
+                && r.name == self.name
+        })
+    }
+
     async fn sync_owned_resource<K, D>(
-        &self,
+        &mut self,
         name: &str,
         data: D,
         mut base: K,
@@ -601,24 +685,42 @@ impl<'a> CrRun<'a> {
         let owner = self.obj.controller_owner_ref(&self.gvk).ok_or(API)?;
         let pp = PostParams::default();
         if let Some(mut obj) = api.get_opt(name).await.map_err(|_| API)? {
-            if !is_owned_by_controller(obj.owner_references(), &self.uid) {
+            if !self.owns_output(obj.owner_references()) {
+                return Err(FOREIGN);
+            }
+            if obj.meta().deletion_timestamp.is_some() {
+                return Err(APPLYING);
+            }
+            if obj.uid().is_none() || obj.resource_version().is_none() {
                 return Err(API);
             }
             let slot = data_field(&mut obj);
             if slot.as_ref() != Some(&data) {
                 *slot = Some(data);
-                api.replace(name, &pp, &obj).await.map_err(|_| API)?;
+                self.ensure_unchanged().await?;
+                match api.replace(name, &pp, &obj).await {
+                    Ok(_) => {}
+                    Err(kube::Error::Api(err)) if matches!(err.code, 404 | 409 | 412) => {
+                        return Err(APPLYING);
+                    }
+                    Err(_) => return Err(API),
+                }
             }
         } else {
             *data_field(&mut base) = Some(data);
             base.meta_mut().name = Some(name.to_owned());
             base.meta_mut().owner_references = Some(vec![owner]);
-            api.create(&pp, &base).await.map_err(|_| API)?;
+            self.ensure_unchanged().await?;
+            match api.create(&pp, &base).await {
+                Ok(_) => {}
+                Err(kube::Error::Api(err)) if err.code == 409 => return Err(APPLYING),
+                Err(_) => return Err(API),
+            }
         }
         Ok(())
     }
 
-    async fn delete_owned_resource<K>(&self, name: &str) -> Result<(), &'static str>
+    async fn delete_owned_resource<K>(&mut self, name: &str) -> Result<(), &'static str>
     where
         K: Resource<Scope = k8s_openapi::NamespaceResourceScope>
             + Clone
@@ -630,45 +732,88 @@ impl<'a> CrRun<'a> {
         let Some(obj) = api.get_opt(name).await.map_err(|_| API)? else {
             return Ok(());
         };
-        if !is_owned_by_controller(obj.owner_references(), &self.uid) {
+        if !self.owns_output(obj.owner_references()) {
             return Ok(());
         }
-        match api.delete(name, &DeleteParams::default()).await {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(err)) if err.code == 404 => Ok(()),
-            Err(_) => Err(API),
+        if obj.meta().deletion_timestamp.is_some() {
+            return Err(APPLYING);
+        }
+        let uid = obj.uid().ok_or(API)?;
+        let rv = obj.resource_version().ok_or(API)?;
+        self.ensure_unchanged().await?;
+        let dp = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: Some(uid),
+                resource_version: Some(rv),
+            }),
+            ..DeleteParams::default()
+        };
+        match api.delete(name, &dp).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(err)) if err.code == 404 => return Ok(()),
+            Err(err) if is_version_conflict(&err) => return Err(APPLYING),
+            Err(_) => return Err(API),
+        }
+        match api.get_opt(name).await.map_err(|_| API)? {
+            None => Ok(()),
+            Some(cur) if self.owns_output(cur.owner_references()) => Err(APPLYING),
+            Some(_) => Ok(()),
         }
     }
 
-    pub async fn sync_config_map(
-        &self,
-        name: &str,
-        data: BTreeMap<String, String>,
+    /// Reconcile desired output ConfigMap/Secret state for this verified CR run.
+    /// Returns the `status.outputs` object when managing a Secret slot (`GamjaPreview`).
+    pub async fn apply_outputs(
+        &mut self,
+        intent: OutputIntent,
+    ) -> Result<Option<Value>, &'static str> {
+        self.ensure_unchanged().await?;
+        let name = format!("{}-gamja", self.name);
+        match intent {
+            OutputIntent::Publish { config_map, secret } => {
+                // Retire removed credentials before updating the ConfigMap.
+                if matches!(secret, SecretOutput::Absent) {
+                    self.delete_owned_resource::<Secret>(&name).await?;
+                }
+                self.sync_owned_resource(&name, config_map, ConfigMap::default(), |cm| {
+                    &mut cm.data
+                })
+                .await?;
+                match secret {
+                    SecretOutput::Unmanaged => Ok(None),
+                    SecretOutput::Absent => Ok(Some(json!({"configMap": name}))),
+                    SecretOutput::Present(data) => {
+                        let encoded = data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
+                        let base = Secret {
+                            type_: Some("Opaque".into()),
+                            ..Default::default()
+                        };
+                        self.sync_owned_resource(&name, encoded, base, |s| &mut s.data)
+                            .await?;
+                        Ok(Some(json!({"configMap": name, "secret": name})))
+                    }
+                }
+            }
+            OutputIntent::Retire { include_secret } => {
+                if include_secret {
+                    self.delete_owned_resource::<Secret>(&name).await?;
+                }
+                self.delete_owned_resource::<ConfigMap>(&name).await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Retire owned Kubernetes output resources before cleaning up journaled Secrets Manager entries.
+    pub async fn retire_outputs(
+        &mut self,
+        client: &PublicClient,
+        journal: Journal,
+        include_secret: bool,
     ) -> Result<(), &'static str> {
-        self.sync_owned_resource(name, data, ConfigMap::default(), |cm| &mut cm.data)
-            .await
-    }
-
-    pub async fn sync_secret(
-        &self,
-        name: &str,
-        data: BTreeMap<String, Vec<u8>>,
-    ) -> Result<(), &'static str> {
-        let encoded = data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
-        let base = Secret {
-            type_: Some("Opaque".into()),
-            ..Default::default()
-        };
-        self.sync_owned_resource(name, encoded, base, |s| &mut s.data)
-            .await
-    }
-
-    pub async fn delete_owned_config_map(&self, name: &str) -> Result<(), &'static str> {
-        self.delete_owned_resource::<ConfigMap>(name).await
-    }
-
-    pub async fn delete_owned_secret(&self, name: &str) -> Result<(), &'static str> {
-        self.delete_owned_resource::<Secret>(name).await
+        self.apply_outputs(OutputIntent::Retire { include_secret })
+            .await?;
+        self.cleanup_secrets(client, journal).await
     }
 }
 

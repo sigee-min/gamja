@@ -3,12 +3,15 @@ use super::super::{
     json_response, k8s_status, mock,
 };
 use super::*;
+use crate::support::{ObjectCtl, handle_namespaced_object};
 use gamja_operator::stack_controller::StackController;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 struct Cluster {
     cr: Value,
-    outputs: Option<Value>,
+    outputs: BTreeMap<(String, String), Value>,
+    cm_ctl: ObjectCtl,
     events: Vec<Value>,
     secret: &'static str,
 }
@@ -29,15 +32,16 @@ impl Cluster {
             self.events.push(body.clone());
             return ok(&body);
         }
-        if path.contains("/configmaps") {
-            if method != http::Method::GET {
-                self.outputs = Some(body);
-            }
-            return self
-                .outputs
-                .as_ref()
-                .map(ok)
-                .unwrap_or_else(|| k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent"));
+        if let Some((_, tail)) = path.split_once("/configmaps") {
+            return handle_namespaced_object(
+                &mut self.outputs,
+                &mut self.cm_ctl,
+                method,
+                "tenant-a",
+                tail,
+                path,
+                body,
+            );
         }
         assert!(path.contains("/gamjastacks/shop"));
         if method == http::Method::PATCH {
@@ -76,7 +80,8 @@ pub(super) async fn exercise(
         "spec":{"apiVersion":"stack.gamja.io/v1alpha1","name":"shop","roleArn":ROLE,
         "queues":{"work":{"attributes":{"DelaySeconds":"1"}},"keep":{"deletionPolicy":"retain"}},
         "outputs":{"exportSecrets":{"TOKEN":{"secretKeyRef":{"name":"source","key":"token"}}}}}}),
-        outputs: None,
+        outputs: BTreeMap::new(),
+        cm_ctl: ObjectCtl::default(),
         events: vec![],
         secret: "sentinel-first",
     }));
@@ -241,7 +246,9 @@ pub(super) async fn exercise(
             generation
         );
         assert_eq!(
-            c.outputs.as_ref().expect("outputs")["metadata"]["ownerReferences"][0]["uid"],
+            c.outputs
+                .get(&("tenant-a".into(), "shop-gamja".into()))
+                .expect("outputs")["metadata"]["ownerReferences"][0]["uid"],
             "shop-uid"
         );
     }
@@ -331,6 +338,7 @@ pub(super) async fn exercise(
     }
     let c = cluster.lock();
     assert_eq!(c.cr["metadata"]["finalizers"], json!([]));
+    assert!(c.outputs.is_empty());
     assert!(!c.events.is_empty());
     assert!(
         !json!([c.events, c.cr, c.outputs])

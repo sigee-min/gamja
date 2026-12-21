@@ -12,10 +12,10 @@ pub use sweep::{
 use crate::{
     ControllerContext,
     reconcile::{
-        API, APPLYING, CrRun, EXPIRED, FOREIGN, INVALID, PLAN, READY, ReconcileError, SECRET,
-        WatchedController, build_public_client, change_action_labels, deploy_error,
-        engine_error_reason, fetch_exported_secrets, manager_id, plan_resource_counts,
-        validate_role_arn, verify_post_apply,
+        API, APPLYING, CrRun, EXPIRED, FOREIGN, INVALID, OutputIntent, PLAN, READY, ReconcileError,
+        SECRET, SecretOutput, WatchedController, build_public_client, change_action_labels,
+        deploy_error, engine_error_reason, fetch_exported_secrets, manager_id,
+        plan_resource_counts, validate_role_arn, verify_post_apply,
     },
 };
 use k8s_openapi::jiff::Timestamp;
@@ -159,8 +159,9 @@ impl PreviewController {
         destroy_branch(&deploy_client, &account, &base, &branch, &manager)
             .await
             .map_err(deploy_error)?;
-        let output_name = format!("{}-gamja", cr.name);
-        cleanup_preview_outputs(cr, &client, &output_name).await?;
+        let journal = cr.load_secret_journal()?;
+        cr.retire_outputs(&client, journal, true).await?;
+        cr.ensure_unchanged().await?;
         cr.emit_event("Destroyed", "Preview destroyed", false).await;
         cr.set_finalizer(false).await?;
         Ok(None)
@@ -253,7 +254,6 @@ impl PreviewController {
                 holder: cr.uid.clone(),
                 ..Default::default()
             });
-        let output_name = format!("{}-gamja", cr.name);
         let now_ms = self.clock.now_ms();
 
         // TTL expiry: destroy branch resources and mark Ready=False/Expired without deleting CR.
@@ -262,6 +262,10 @@ impl PreviewController {
             let already_expired = cr.obj.data["status"]["expired"].as_bool() == Some(true)
                 && cr.obj.data["status"]["observedGeneration"].as_i64() == generation;
             if already_expired {
+                cr.apply_outputs(OutputIntent::Retire {
+                    include_secret: true,
+                })
+                .await?;
                 return Ok(None);
             }
             destroy_branch(
@@ -273,18 +277,22 @@ impl PreviewController {
             )
             .await
             .map_err(deploy_error)?;
-            cleanup_preview_outputs(cr, &client, &output_name).await?;
-            cr.save_status(json!({
-                "branch": validated.branch.as_str(),
-                "expiresAt": expires_at_str,
-                "expired": true,
-                "outputs": Value::Null,
-                "secretVersions": [],
-                "resources": {"total": 0, "create": 0, "update": 0, "delete": 0, "orphan": 0},
-            }))
+            let journal = cr.load_secret_journal()?;
+            cr.retire_outputs(&client, journal, true).await?;
+            cr.ensure_unchanged().await?;
+            cr.save_status_with_outcome(
+                json!({
+                    "branch": validated.branch.as_str(),
+                    "expiresAt": expires_at_str,
+                    "expired": true,
+                    "outputs": Value::Null,
+                    "secretVersions": [],
+                    "resources": {"total": 0, "create": 0, "update": 0, "delete": 0, "orphan": 0},
+                }),
+                EXPIRED,
+                "Preview TTL expired",
+            )
             .await?;
-            cr.set_conditions(false, false, false, EXPIRED, "Preview TTL expired")
-                .await?;
             cr.emit_event(EXPIRED, "Preview TTL expired", false).await;
             return Ok(None);
         }
@@ -404,33 +412,36 @@ impl PreviewController {
         };
 
         cr.ensure_unchanged().await?;
-
-        // Outputs ConfigMap (non-secret values matching Outputs::for_target)
-        cr.sync_config_map(&output_name, outputs).await?;
-
-        // Optional Outputs Secret (ONLY when stack.outputs.exportSecrets is non-empty)
-        let outputs_status = if resolved.as_spec().outputs.export_secrets.is_empty() {
-            cr.delete_owned_secret(&output_name).await?;
-            json!({"configMap": output_name})
+        let secret = if resolved.as_spec().outputs.export_secrets.is_empty() {
+            SecretOutput::Absent
         } else {
-            let secret_values =
-                fetch_exported_secrets(&client, &resolved.as_spec().outputs.export_secrets).await?;
-            cr.sync_secret(&output_name, secret_values).await?;
-            json!({"configMap": output_name, "secret": output_name})
+            SecretOutput::Present(
+                fetch_exported_secrets(&client, &resolved.as_spec().outputs.export_secrets).await?,
+            )
         };
-
+        let outputs_status = cr
+            .apply_outputs(OutputIntent::Publish {
+                config_map: outputs,
+                secret,
+            })
+            .await?
+            .ok_or(API)?;
+        cr.ensure_unchanged().await?;
         let sync_time = format_timestamp_ms(self.clock.now_ms())?;
-        cr.save_status(json!({
-            "branch": validated.branch.as_str(),
-            "expiresAt": expires_at_str,
-            "expired": false,
-            "outputs": outputs_status,
-            "lastAppliedDigest": spec_digest,
-            "lastSyncTime": sync_time,
-            "resources": counts,
-        }))
+        cr.save_status_with_outcome(
+            json!({
+                "branch": validated.branch.as_str(),
+                "expiresAt": expires_at_str,
+                "expired": false,
+                "outputs": outputs_status,
+                "lastAppliedDigest": spec_digest,
+                "lastSyncTime": sync_time,
+                "resources": counts,
+            }),
+            READY,
+            READY,
+        )
         .await?;
-        cr.set_outcome_condition(READY, READY).await?;
 
         let remaining_ms = expires_at_ms.saturating_sub(self.clock.now_ms());
         Ok(Some(Duration::from_millis(remaining_ms.max(1))))
@@ -444,17 +455,6 @@ fn plan_deploy_error(err: DeployError) -> ReconcileError {
         }
         other => deploy_error(other),
     }
-}
-
-async fn cleanup_preview_outputs(
-    cr: &CrRun<'_>,
-    client: &transport::public_client::PublicClient,
-    output_name: &str,
-) -> Result<(), &'static str> {
-    let journal = cr.load_secret_journal()?;
-    cr.cleanup_secrets(client, journal).await?;
-    cr.delete_owned_config_map(output_name).await?;
-    cr.delete_owned_secret(output_name).await
 }
 
 fn resolve_created_at_ms(cr: &CrRun<'_>, prior: &Value, clock: &dyn Clock) -> u64 {
