@@ -10,7 +10,9 @@ mod tests;
 pub use resync::{FullResyncAssembler, encode_full_resync_page};
 
 use crate::{
-    binary_serde::{LenWidth, WireConfig, WireInput, decode_exact, decode_prefix, encode_into},
+    binary_serde::{
+        LenWidth, WireConfig, WireInput, WireSink, decode_exact, decode_prefix, encode_into,
+    },
     controller::{
         AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, HeartbeatBatchReply,
         HeartbeatBatchRequest, LivenessDeltaReply, MAX_CTRL_AGENTS_PER_FRAME, MAX_CTRL_FRAME_BYTES,
@@ -18,7 +20,7 @@ use crate::{
         NodeDescriptor, ReplicaGroupRecord, SnapshotResyncCursor, TopologyDelta,
         WatchTopologyDeltaReply, WatchTopologyDeltaRequest, delta_wire::MAX_ADDR_BYTES,
     },
-    replication::{ReplicaGroupId, ReplicaId},
+    replication::ReplicaId,
 };
 use model::{
     ChunkId, Error, Result,
@@ -72,16 +74,26 @@ fn as_corrupt(err: Error, label: &'static str) -> Error {
     }
 }
 
-fn validate_cluster_map_bounds(map: &ClusterMapEpoch) -> Result<()> {
-    if map.agents.len() > MAX_CTRL_AGENTS_PER_FRAME
-        || map.replica_groups.len() > MAX_CTRL_GROUPS_PER_FRAME
-        || map.unavailable_replicas.len() > MAX_CTRL_UNAVAILABLE_PER_FRAME
+type ClusterMapSlice<'a> = (
+    &'a ClusterMapEpoch,
+    &'a [AgentRecord],
+    &'a [ReplicaGroupRecord],
+    &'a [ReplicaId],
+);
+
+fn validate_cluster_map_slice((m, a, g, u): ClusterMapSlice<'_>) -> Result<()> {
+    if a.len() > MAX_CTRL_AGENTS_PER_FRAME
+        || g.len() > MAX_CTRL_GROUPS_PER_FRAME
+        || u.len() > MAX_CTRL_UNAVAILABLE_PER_FRAME
     {
         return Err(Error::InvalidArgument(
             "ClusterMapEpoch record count exceeds frame bound".into(),
         ));
     }
-    map.validate()
+    m.decision_group.map_or(Ok(()), |id| id.validate())?;
+    a.iter().try_for_each(AgentRecord::validate)?;
+    g.iter().try_for_each(ReplicaGroupRecord::validate)?;
+    u.iter().try_for_each(|id| id.validate())
 }
 
 fn validate_topology_delta_bounds(delta: &TopologyDelta) -> Result<()> {
@@ -98,35 +110,8 @@ fn validate_topology_delta_bounds(delta: &TopologyDelta) -> Result<()> {
     delta.validate()
 }
 
-type ClusterMapWire = (
-    u64,
-    u64,
-    u64,
-    Option<ReplicaGroupId>,
-    Vec<AgentRecord>,
-    Vec<ReplicaGroupRecord>,
-    Vec<ReplicaId>,
-);
-
-fn encode_cluster_map(w: &mut BinaryWriter, m: &ClusterMapEpoch) -> Result<()> {
-    validate_cluster_map_bounds(m)?;
-    encode_into(
-        w.as_mut_vec(),
-        &(
-            m.epoch,
-            m.revision,
-            m.min_term,
-            m.decision_group,
-            &m.agents,
-            &m.replica_groups,
-            &m.unavailable_replicas,
-        ),
-        CTRL_WIRE_CONFIG,
-    )
-}
-
 fn decode_cluster_map(input: &mut WireInput<'_>) -> Result<ClusterMapEpoch> {
-    let (epoch, revision, min_term, decision_group, agents, replica_groups, unavailable_replicas): ClusterMapWire =
+    let (epoch, revision, min_term, decision_group, agents, replica_groups, unavailable_replicas) =
         decode_prefix(input, CTRL_WIRE_CONFIG)?;
     let map = ClusterMapEpoch {
         epoch,
@@ -137,7 +122,13 @@ fn decode_cluster_map(input: &mut WireInput<'_>) -> Result<ClusterMapEpoch> {
         replica_groups,
         unavailable_replicas,
     };
-    validate_cluster_map_bounds(&map).map_err(|e| as_corrupt(e, "ClusterMapEpoch"))?;
+    validate_cluster_map_slice((
+        &map,
+        &map.agents,
+        &map.replica_groups,
+        &map.unavailable_replicas,
+    ))
+    .map_err(|e| as_corrupt(e, "ClusterMapEpoch"))?;
     Ok(map)
 }
 
@@ -152,9 +143,9 @@ pub fn compute_node_descriptor_hash(desc: &NodeDescriptor) -> Result<u64> {
     Ok(u64::from_le_bytes(prefix))
 }
 
-fn encode_topology_delta_payload(buf: &mut Vec<u8>, d: &TopologyDelta) -> Result<()> {
+fn encode_topology_delta_payload<S: WireSink>(sink: &mut S, d: &TopologyDelta) -> Result<()> {
     encode_into(
-        buf,
+        sink,
         &(
             d.from_revision,
             d.to_revision,
@@ -170,6 +161,13 @@ fn encode_topology_delta_payload(buf: &mut Vec<u8>, d: &TopologyDelta) -> Result
     )
 }
 
+pub(super) fn topology_delta_encoded_len(delta: &TopologyDelta) -> Result<usize> {
+    validate_topology_delta_bounds(delta)?;
+    let mut len = 32usize;
+    encode_topology_delta_payload(&mut len, delta)?;
+    Ok(len)
+}
+
 /// Compute the deterministic BLAKE3 digest over a [`TopologyDelta`]'s canonical binary payload.
 pub fn compute_topology_delta_hash(delta: &TopologyDelta) -> Result<[u8; 32]> {
     let mut buf = Vec::with_capacity(128);
@@ -178,33 +176,21 @@ pub fn compute_topology_delta_hash(delta: &TopologyDelta) -> Result<[u8; 32]> {
     Ok(ChunkId::from_bytes(&buf).0)
 }
 
-pub(super) fn encode_topology_delta(w: &mut BinaryWriter, delta: &TopologyDelta) -> Result<()> {
+fn encode_topology_delta(w: &mut BinaryWriter, delta: &TopologyDelta) -> Result<()> {
     validate_topology_delta_bounds(delta)?;
-    let mut buf = Vec::with_capacity(128);
-    buf.extend_from_slice(TOPOLOGY_DELTA_HASH_DOMAIN);
-    encode_topology_delta_payload(&mut buf, delta)?;
-    let expected = ChunkId::from_bytes(&buf).0;
+    let hash_pos = w.len();
+    w.write_bytes(&[0u8; 32]);
+    encode_topology_delta_payload(w.as_mut_vec(), delta)?;
+    let expected =
+        ChunkId::from_parts([TOPOLOGY_DELTA_HASH_DOMAIN, &w.as_mut_vec()[hash_pos + 32..]]).0;
     if delta.delta_hash != [0u8; 32] && !ct_eq(&delta.delta_hash, &expected) {
         return Err(Error::InvalidArgument(
             "topology delta_hash does not match canonical payload".into(),
         ));
     }
-    w.write_bytes(&expected);
-    w.write_bytes(&buf[TOPOLOGY_DELTA_HASH_DOMAIN.len()..]);
+    w.as_mut_vec()[hash_pos..hash_pos + 32].copy_from_slice(&expected);
     Ok(())
 }
-
-type TopologyDeltaWire = (
-    u64,
-    u64,
-    u64,
-    bool,
-    Vec<AgentRecord>,
-    Vec<ReplicaId>,
-    Vec<ReplicaGroupRecord>,
-    Vec<ReplicaGroupId>,
-    Vec<ReplicaId>,
-);
 
 fn decode_topology_delta(input: &mut WireInput<'_>) -> Result<TopologyDelta> {
     let delta_hash = input.take::<32>()?;
@@ -221,7 +207,7 @@ fn decode_topology_delta(input: &mut WireInput<'_>) -> Result<TopologyDelta> {
         upserted_groups,
         removed_groups,
         unavailable_replicas,
-    ): TopologyDeltaWire = decode_prefix(input, CTRL_WIRE_CONFIG)?;
+    ) = decode_prefix(input, CTRL_WIRE_CONFIG)?;
     let wire_payload = &payload_before[..payload_before.len().saturating_sub(input.len())];
     let delta = TopologyDelta {
         from_revision,
@@ -248,105 +234,6 @@ fn decode_topology_delta(input: &mut WireInput<'_>) -> Result<TopologyDelta> {
 
 #[derive(Deserialize)]
 struct FeaturesOwned(#[serde(with = "crate::binary_serde::vec_u8_len")] Vec<String>);
-
-pub(super) fn write_features(w: &mut BinaryWriter, features: &[String]) -> Result<()> {
-    w.write_len_u8(features.len(), u8::MAX as usize, "active_features")?;
-    for f in features {
-        w.write_str_u16(f, MAX_FEATURE_NAME_BYTES, "feature", WIRE_ENDIAN)?;
-    }
-    Ok(())
-}
-
-fn encode_watch_reply_body(w: &mut BinaryWriter, reply: &WatchTopologyDeltaReply) -> Result<()> {
-    if reply.leader_addr.len() > MAX_ADDR_BYTES {
-        return Err(Error::InvalidArgument(
-            "watch topology delta reply leader_addr exceeds MAX_ADDR_BYTES".into(),
-        ));
-    }
-    if let Some(cursor) = reply.next_snapshot_cursor {
-        cursor.validate()?;
-        if reply.full_snapshot.is_none() || cursor.snapshot_revision != reply.revision {
-            return Err(Error::InvalidArgument(
-                "watch topology delta reply invalid next_snapshot_cursor".into(),
-            ));
-        }
-    }
-    let is_noop = if reply.full_snapshot.is_none() && reply.next_snapshot_cursor.is_none() {
-        match &reply.delta {
-            None => true,
-            Some(delta) => {
-                validate_topology_delta_bounds(delta)?;
-                if delta.delta_hash != [0u8; 32]
-                    && !ct_eq(&delta.delta_hash, &compute_topology_delta_hash(delta)?)
-                {
-                    return Err(Error::InvalidArgument(
-                        "topology delta_hash does not match canonical payload".into(),
-                    ));
-                }
-                delta.is_noop_for(reply.revision, reply.epoch)
-            }
-        }
-    } else {
-        false
-    };
-
-    let mut flags = 0u8;
-    if reply.active_features.is_some() {
-        flags |= WATCH_REPLY_FLAG_FEATURES;
-    }
-    if reply.leader_id != ZERO_REPLICA_ID {
-        flags |= WATCH_REPLY_FLAG_HAS_LEADER_ID;
-    }
-    if is_noop {
-        flags |= WATCH_REPLY_FLAG_NOOP;
-    } else {
-        if reply.delta.is_some() {
-            flags |= WATCH_REPLY_FLAG_HAS_DELTA;
-        }
-        if reply.full_snapshot.is_some() {
-            flags |= WATCH_REPLY_FLAG_HAS_SNAPSHOT;
-        }
-        if !reply.leader_addr.is_empty() {
-            flags |= WATCH_REPLY_FLAG_HAS_LEADER_ADDR;
-        }
-        if reply.next_snapshot_cursor.is_some() {
-            flags |= WATCH_REPLY_FLAG_HAS_NEXT_CURSOR;
-        }
-    }
-    w.write_u8(flags);
-    w.write_u64(reply.revision, WIRE_ENDIAN);
-    w.write_u64(reply.epoch, WIRE_ENDIAN);
-    if flags & WATCH_REPLY_FLAG_HAS_LEADER_ID != 0 {
-        w.write_bytes(&reply.leader_id.0);
-    }
-    if flags & WATCH_REPLY_FLAG_HAS_LEADER_ADDR != 0 {
-        w.write_str_u16(
-            &reply.leader_addr,
-            MAX_ADDR_BYTES,
-            "leader_addr",
-            WIRE_ENDIAN,
-        )?;
-    }
-    if flags & WATCH_REPLY_FLAG_HAS_DELTA != 0
-        && let Some(delta) = &reply.delta
-    {
-        encode_topology_delta(w, delta)?;
-    }
-    if flags & WATCH_REPLY_FLAG_HAS_SNAPSHOT != 0
-        && let Some(snapshot) = &reply.full_snapshot
-    {
-        encode_cluster_map(w, snapshot)?;
-    }
-    if flags & WATCH_REPLY_FLAG_HAS_NEXT_CURSOR != 0
-        && let Some(cursor) = &reply.next_snapshot_cursor
-    {
-        encode_into(w.as_mut_vec(), cursor, CTRL_WIRE_CONFIG)?;
-    }
-    if let Some(features) = &reply.active_features {
-        write_features(w, features)?;
-    }
-    Ok(())
-}
 
 fn decode_watch_reply_body(input: &mut WireInput<'_>) -> Result<WatchTopologyDeltaReply> {
     let flags = input.take::<1>()?[0];
@@ -612,14 +499,103 @@ pub fn decode_watch_topology_delta_request(bytes: &[u8]) -> Result<WatchTopology
     Ok(val)
 }
 
-pub fn encode_watch_topology_delta_reply(r: &WatchTopologyDeltaReply) -> Result<Vec<u8>> {
+pub(super) fn encode_watch_reply_sealed(
+    reply: &WatchTopologyDeltaReply,
+    delta: Option<&TopologyDelta>,
+    snapshot: Option<ClusterMapSlice<'_>>,
+    next_cursor: Option<SnapshotResyncCursor>,
+    hint: usize,
+) -> Result<Vec<u8>> {
     encode_ctrl_sealed(
         Magic::CtrlWatchDeltaRep,
         WATCH_REPLY_VERSION,
-        48,
+        hint,
         "WatchTopologyDeltaReply",
-        |w| encode_watch_reply_body(w, r),
+        |w| {
+            if reply.leader_addr.len() > MAX_ADDR_BYTES {
+                return Err(Error::InvalidArgument(
+                    "watch topology delta reply leader_addr exceeds MAX_ADDR_BYTES".into(),
+                ));
+            }
+            if let Some(cursor) = next_cursor {
+                cursor.validate()?;
+                if snapshot.is_none() || cursor.snapshot_revision != reply.revision {
+                    return Err(Error::InvalidArgument(
+                        "watch topology delta reply invalid next_snapshot_cursor".into(),
+                    ));
+                }
+            }
+            let is_noop = snapshot.is_none()
+                && next_cursor.is_none()
+                && match delta {
+                    None => true,
+                    Some(d) if d.is_noop_for(reply.revision, reply.epoch) => {
+                        validate_topology_delta_bounds(d)?;
+                        if d.delta_hash != [0u8; 32]
+                            && !ct_eq(&d.delta_hash, &compute_topology_delta_hash(d)?)
+                        {
+                            return Err(Error::InvalidArgument(
+                                "topology delta_hash does not match canonical payload".into(),
+                            ));
+                        }
+                        true
+                    }
+                    Some(_) => false,
+                };
+            let (delta, snapshot, next_cursor, leader_addr) = if is_noop {
+                (None, None, None, None)
+            } else {
+                let addr = (!reply.leader_addr.is_empty()).then_some(reply.leader_addr.as_str());
+                (delta, snapshot, next_cursor, addr)
+            };
+            let flags = (u8::from(reply.active_features.is_some()) * WATCH_REPLY_FLAG_FEATURES)
+                | (u8::from(reply.leader_id != ZERO_REPLICA_ID) * WATCH_REPLY_FLAG_HAS_LEADER_ID)
+                | (u8::from(is_noop) * WATCH_REPLY_FLAG_NOOP)
+                | (u8::from(delta.is_some()) * WATCH_REPLY_FLAG_HAS_DELTA)
+                | (u8::from(snapshot.is_some()) * WATCH_REPLY_FLAG_HAS_SNAPSHOT)
+                | (u8::from(leader_addr.is_some()) * WATCH_REPLY_FLAG_HAS_LEADER_ADDR)
+                | (u8::from(next_cursor.is_some()) * WATCH_REPLY_FLAG_HAS_NEXT_CURSOR);
+            w.write_u8(flags);
+            w.write_u64(reply.revision, WIRE_ENDIAN);
+            w.write_u64(reply.epoch, WIRE_ENDIAN);
+            if reply.leader_id != ZERO_REPLICA_ID {
+                w.write_bytes(&reply.leader_id.0);
+            }
+            if let Some(addr) = leader_addr {
+                w.write_str_u16(addr, MAX_ADDR_BYTES, "leader_addr", WIRE_ENDIAN)?;
+            }
+            if let Some(d) = delta {
+                encode_topology_delta(w, d)?;
+            }
+            if let Some(s) = snapshot {
+                validate_cluster_map_slice(s)?;
+                let (m, a, g, u) = s;
+                encode_into(
+                    w.as_mut_vec(),
+                    &(m.epoch, m.revision, m.min_term, m.decision_group, a, g, u),
+                    CTRL_WIRE_CONFIG,
+                )?;
+            }
+            if let Some(cursor) = next_cursor {
+                encode_into(w.as_mut_vec(), &cursor, CTRL_WIRE_CONFIG)?;
+            }
+            if let Some(features) = &reply.active_features {
+                w.write_len_u8(features.len(), u8::MAX as usize, "active_features")?;
+                for f in features {
+                    w.write_str_u16(f, MAX_FEATURE_NAME_BYTES, "feature", WIRE_ENDIAN)?;
+                }
+            }
+            Ok(())
+        },
     )
+}
+
+pub fn encode_watch_topology_delta_reply(r: &WatchTopologyDeltaReply) -> Result<Vec<u8>> {
+    let snapshot = r
+        .full_snapshot
+        .as_ref()
+        .map(|s| (s, &*s.agents, &*s.replica_groups, &*s.unavailable_replicas));
+    encode_watch_reply_sealed(r, r.delta.as_ref(), snapshot, r.next_snapshot_cursor, 48)
 }
 
 pub fn decode_watch_topology_delta_reply(bytes: &[u8]) -> Result<WatchTopologyDeltaReply> {
