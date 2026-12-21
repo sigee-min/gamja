@@ -846,8 +846,28 @@ async fn exec_op(sess: &ConsoleSession, op: &str) -> Value {
     .unwrap()
 }
 
+fn sanitize_route(path: &str) -> String {
+    path.split_once('?')
+        .map_or(path, |(p, _)| p)
+        .split('/')
+        .map(|s| {
+            if s.len() >= 16 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                "{id}"
+            } else {
+                s
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 async fn run_cases(sess: &ConsoleSession, spec: &str) {
-    for line in spec.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for (idx, line) in spec
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .enumerate()
+    {
         let mut p = line.split(" | ");
         let (m, path) = p.next().unwrap().split_once(' ').unwrap();
         let codes: Vec<u16> = p
@@ -857,14 +877,21 @@ async fn run_cases(sess: &ConsoleSession, spec: &str) {
             .map(|c| c.parse().unwrap())
             .collect();
         let body = p.next().filter(|s| !s.is_empty() && *s != "-").map(j);
+        let (route, started) = (sanitize_route(path), std::time::Instant::now());
         let r = sess
             .send(m.parse().unwrap(), path, &[], body.as_ref())
             .await
-            .unwrap();
+            .unwrap_or_else(|e| {
+                panic!(
+                    "case #{idx} {m} {route} failed after {}ms: {e}",
+                    started.elapsed().as_millis()
+                )
+            });
         let (st, txt) = (r.status.as_u16(), r.text().unwrap());
         assert!(
             codes.contains(&st),
-            "{m} {path}: got {st}, expected {codes:?}: {txt}"
+            "case #{idx} {m} {route} after {}ms: got {st}, expected {codes:?}: {txt}",
+            started.elapsed().as_millis()
         );
         if let Some(e) = p.next().filter(|s| !s.is_empty()) {
             assert_subset(&j(txt), &j(e));
@@ -1295,7 +1322,7 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
 
     // Seed real buckets, shares, objects, files, quota, block volumes, and owners table.
     let bucket_a = cluster.create_owned_bucket(authority, "bucket-a", "tenant-a")?;
-    let _bucket_b = cluster.create_owned_bucket(authority, "bucket-b", "tenant-b")?;
+    let bucket_b = cluster.create_owned_bucket(authority, "bucket-b", "tenant-b")?;
     let (seed_c, seed_k) = ConsoleCluster::sign_leaf_bytes(
         &cluster.ca,
         cluster.next_serial(),
@@ -1982,6 +2009,69 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     run_cases(&a, &format!("POST {hs} | 400 | {{\"dense_index\":\"missing_idx\",\"dense_vector\":[0.1,0.2],\"top_k\":3}}")).await;
     for (h, s) in [((BRANCH, "feat-x"), 404), (historical, 400)] {
         assert_eq!(a.send(Method::POST, hs, &[h], Some(&q)).await?.status, s);
+    }
+    // Unfinished creation intent: delete (write guard) and reconcile + waiting writer must not deadlock.
+    {
+        use contracts::auto_rag::{BucketAutoIndexCreationIntent, PolicyBinding, SourceOwner};
+        let (rag_rt, mut b_pol) = cluster
+            .agent
+            .table_router()
+            .unwrap()
+            .all_shard_engines()?
+            .into_iter()
+            .find_map(|rt| {
+                rt.auto_rag()
+                    .get_policy("bucket.bucket-a")
+                    .ok()?
+                    .map(|p| (rt, p))
+            })
+            .expect("autorag authority shard");
+        let rag_w = table::auto_rag::AutoRagWorker::zero_egress(rag_rt.engine().clone());
+        let mut b_inst = bucket_b.bucket_instance();
+        b_inst.owner_generation = authority
+            .authz_store()
+            .get_bucket_owner("bucket-b")?
+            .unwrap()
+            .generation;
+        (b_pol.policy_id, b_pol.source_bucket, b_pol.target_table) = (
+            "bucket.bucket-b".into(),
+            "bucket-b".into(),
+            "rag.bucket-b".into(),
+        );
+        b_pol.source_owner = Some(SourceOwner::verified("tenant-b".into(), b_inst)?);
+        let seed_intent = || -> Result<()> {
+            let mut p = b_pol.clone();
+            p.binding = Some(PolicyBinding::new(p.binding.unwrap().owner)?);
+            rag_w.upsert_policy(&p)?;
+            rag_w.put_bucket_creation_intent(
+                "bucket-b",
+                &BucketAutoIndexCreationIntent {
+                    target_table: p.target_table.clone(),
+                    incarnation: contracts::table::allocate_table_incarnation(),
+                    provider_fingerprint: p.provider_fingerprint(),
+                },
+            )
+        };
+        tokio::task::block_in_place(|| -> Result<()> {
+            let ar = rag_rt.auto_rag();
+            seed_intent()?;
+            ar.delete_bucket_auto_index("bucket-b")?;
+            assert!(ar.get_policy("bucket.bucket-b")?.is_none());
+            seed_intent()?;
+            let (w_res, r_res) = std::thread::scope(|s| {
+                let w = s.spawn(|| ar.delete_policy("bucket.bucket-b"));
+                let r = ar.reconcile_bucket_auto_index("bucket-b");
+                (w.join().expect("writer"), r)
+            });
+            assert!(
+                w_res.is_ok() && matches!(r_res, Ok(_) | Err(Error::NotFound | Error::Conflict(_)))
+            );
+            assert!(matches!(
+                ar.delete_bucket_auto_index("bucket-b"),
+                Ok(()) | Err(Error::NotFound)
+            ));
+            Ok(())
+        })?;
     }
     e.stop().await;
     let _ = s3_gw.shutdown().await;

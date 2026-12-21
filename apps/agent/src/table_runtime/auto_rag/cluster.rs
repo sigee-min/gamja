@@ -38,24 +38,13 @@ impl AutoRagRuntime {
             .ok_or_else(|| Error::conflict("controller generation changed"))
     }
 
+    /// Finalize an initial bucket Auto-Index table creation without locking `policy_gate`.
+    /// Callers must already hold a `policy_gate` read or write guard.
     pub(super) fn finish_initial_create(
         &self,
         policy: &AutoRagPolicy,
         intent: &BucketAutoIndexCreationIntent,
     ) -> Result<()> {
-        let expected_epoch = *self.policy_gate.read();
-        self.finish_initial_create_fenced(policy, intent, expected_epoch)
-    }
-
-    pub(super) fn finish_initial_create_fenced(
-        &self,
-        policy: &AutoRagPolicy,
-        intent: &BucketAutoIndexCreationIntent,
-        expected_epoch: u64,
-    ) -> Result<()> {
-        if *self.policy_gate.read() != expected_epoch {
-            return Err(Error::conflict("policy changed during creation recovery"));
-        }
         self.check_binding(policy)?;
         if intent.target_table != policy.target_table
             || intent.provider_fingerprint != policy.provider_fingerprint()
@@ -73,6 +62,18 @@ impl AutoRagRuntime {
         let job = Self::fresh_job(policy, row.active.table_id, at, now_ms());
         self.zero_egress_worker()
             .put_bucket_policy_and_job(policy, &job, Some(policy))
+    }
+
+    pub(super) fn finish_initial_create_fenced(
+        &self,
+        policy: &AutoRagPolicy,
+        intent: &BucketAutoIndexCreationIntent,
+        expected_epoch: u64,
+    ) -> Result<()> {
+        if *self.policy_gate.read() != expected_epoch {
+            return Err(Error::conflict("policy changed during creation recovery"));
+        }
+        self.finish_initial_create(policy, intent)
     }
 
     pub(super) fn step_creations_slice(
