@@ -42,27 +42,29 @@ fn sadd_atomic(
             planned.push((sk, m));
         }
 
-        let existing_sks: HashSet<String> = if is_new {
+        let existing: HashSet<Vec<u8>> = if is_new {
             HashSet::new()
         } else {
             let keys: Vec<TableKey> = planned
                 .iter()
                 .map(|(sk, _)| schema::table_key(pk.to_owned(), sk.clone()))
                 .collect();
-            engine
-                .batch_get_chunked(&keys)?
-                .into_iter()
-                .filter_map(|item| match item.get(ATTR_SK) {
-                    Some(AttributeValue::S(sk)) => Some(sk.clone()),
-                    _ => None,
-                })
-                .collect()
+            let requested: HashSet<&[u8]> = operands.iter().copied().collect();
+            let mut found = HashSet::with_capacity(keys.len());
+            for mut item in engine.batch_get_chunked(&keys)? {
+                let member = take_set_member(&mut item, meta.version)?;
+                if !requested.contains(member.as_slice()) {
+                    return Err(RespValue::error("ERR corrupt set key"));
+                }
+                found.insert(member);
+            }
+            found
         };
 
         let mut added = 0u64;
         let mut actions = Vec::with_capacity(planned.len() + 2 + publication.extra_actions());
         for (sk, raw_member) in planned {
-            if !existing_sks.contains(&sk) {
+            if !existing.contains(raw_member) {
                 added += 1;
                 actions.push(TransactWriteAction::Put {
                     table_id: engine.table_id(),
@@ -174,7 +176,11 @@ pub fn cmd_sismember(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespVa
         Err(e) => return e,
     };
     let reply = match engine.get_item(schema::table_key(&pk, sk)) {
-        Ok(Some(_)) => RespValue::integer(1),
+        Ok(Some(mut item)) => match take_set_member(&mut item, meta.version) {
+            Ok(member) if member == args[1].as_ref() => RespValue::integer(1),
+            Ok(_) => RespValue::error("ERR corrupt set key"),
+            Err(e) => e,
+        },
         Ok(None) => RespValue::integer(0),
         Err(e) => e,
     };

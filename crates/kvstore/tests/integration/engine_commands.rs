@@ -667,6 +667,35 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
             }
         }
     };
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r_obs = reads.clone();
+    *table.read_observer.lock() = Some(Box::new(move |_, _| _ = r_obs.fetch_add(1, SeqCst)));
+    let cnt = || {
+        (
+            table.query_calls.load(SeqCst),
+            table.batch_get_calls.load(SeqCst),
+            table.transact_write_calls.load(SeqCst),
+            reads.load(SeqCst),
+        )
+    };
+    let pcheck = |s: &mut SessionState, err: &'static str, snap: &[_]| {
+        for ver in [RespVersion::Resp2, RespVersion::Resp3] {
+            s.resp_version = ver;
+            for (cmd, bg) in [
+                (&["SISMEMBER", "ms", "a"][..], 0),
+                (&["SADD", "ms", "a"], 1),
+                (&["SADD", "ms", "a", "a"], 1),
+                (&["SADD", "ms", "a", "b"], 1),
+                (&["SADD", "ms", "b", "a"], 1),
+            ] {
+                let (a, b) = (cnt(), exec(&engine, s, cmd));
+                let c = cnt();
+                assert_eq!(b, RespValue::error(err), "{cmd:?} {ver:?}");
+                assert_eq!((c.0 - a.0, c.1 - a.1, c.2 - a.2, c.3 - a.3), (0, bg, 0, 2));
+                assert_eq!(table.rows_for_pk(&spk), snap);
+            }
+        }
+    };
     for (bad, err) in [
         (None, sem),
         (Some(AttributeValue::S("x".into())), sem),
@@ -676,7 +705,9 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     ] {
         patch(&srows[1].1, M, bad);
         assert_eq!(table.get_raw_row(&spk, META_SK).as_ref(), Some(&smeta));
-        scheck(&mut sess, err, &table.rows_for_pk(&spk));
+        let snap = table.rows_for_pk(&spk);
+        scheck(&mut sess, err, &snap);
+        pcheck(&mut sess, err, &snap);
         put(srows[1].1.clone());
     }
     let snap = table.rows_for_pk(&spk);
@@ -696,6 +727,23 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
         scheck(&mut sess, sek, &snap);
     }
     *table.query_page.lock() = None;
+    *table.read_observer.lock() = None;
+    let bin: &[u8] = b"\x00\xff";
+    for (cmd, want) in [
+        (&[&b"SISMEMBER"[..], b"ms", b""][..], 1),
+        (&[b"SISMEMBER", b"ms", b"a"], 1),
+        (&[b"SISMEMBER", b"ms", b"z"], 0),
+        (&[b"SADD", b"ms", b"a", bin, bin], 1),
+        (&[b"SISMEMBER", b"ms", bin], 1),
+        (&[b"SADD", b"ms", b"b", b"a", b"b", b"c"], 2),
+        (&[b"SREM", b"ms", bin, b"b", b"c"], 3),
+    ] {
+        let args: Vec<_> = cmd
+            .iter()
+            .map(|p| bytes::Bytes::copy_from_slice(p))
+            .collect();
+        assert_eq!(engine.execute(&mut sess, &args), RespValue::integer(want));
+    }
     sess.resp_version = RespVersion::Resp2;
     assert_eq!(exec(&engine, &mut sess, &["SMEMBERS", "ms"]), swant);
     let s1 = [
