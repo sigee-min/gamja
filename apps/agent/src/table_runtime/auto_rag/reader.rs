@@ -151,7 +151,7 @@ impl AutoRagObjectReader for CatalogAutoRagObjectReader {
             return Err(Error::conflict("Auto-RAG bucket binding changed"));
         }
         let info = self.head(dataset, key)?.ok_or(Error::NotFound)?;
-        if info.size > max_bytes {
+        if !within_object_limit(info.size, max_bytes) {
             return Ok(None);
         }
         self.read(&info).map(|(bytes, _, _)| Some(bytes))
@@ -182,6 +182,11 @@ impl AutoRagObjectReader for CatalogAutoRagObjectReader {
         }
         Ok((out, page.next_cursor))
     }
+}
+
+/// Single agent-side object size gate shared by live reads, backfill, and reconcile.
+pub(super) fn within_object_limit(size: u64, max_bytes: u64) -> bool {
+    size <= max_bytes
 }
 
 /// Ordered, coalesced, pairwise-disjoint UTF-8 byte-prefix ranges for `policy`.
@@ -295,6 +300,7 @@ pub(super) struct PolicyObjectPage {
     pub(super) objects: Vec<AutoRagListedObject>,
     pub(super) cursor_after_key: Option<String>,
     pub(super) has_more: bool,
+    pub(super) raw_count: usize,
 }
 
 /// Single ordered, resumable listing cursor over a policy's coalesced prefix ranges.
@@ -350,6 +356,7 @@ impl<'a> PolicyObjectCursor<'a> {
         let bucket = &self.policy.source_bucket;
         let mut objects = Vec::new();
         let mut remaining = limit;
+        let mut raw_count = 0usize;
 
         while self.next_range < self.ranges.len() && remaining > 0 {
             let prefix = self.ranges[self.next_range];
@@ -358,6 +365,7 @@ impl<'a> PolicyObjectCursor<'a> {
             validate_listed_page(prefix, after, remaining, &raw, raw_next.as_deref())?;
 
             let raw_len = raw.len();
+            raw_count += raw_len;
             let last_raw = raw.last().map(|o| o.key.clone());
             let range_next =
                 raw_next.or_else(|| (raw_len >= remaining).then_some(last_raw.clone()?));
@@ -385,6 +393,7 @@ impl<'a> PolicyObjectCursor<'a> {
             objects,
             cursor_after_key: self.last_cursor.clone(),
             has_more: !self.is_done(),
+            raw_count,
         })
     }
 }

@@ -3,7 +3,10 @@
 //! bounded concurrency (default 4 per bucket), drain-gated retirement, and periodic 6h reconcile.
 
 use super::{
-    reader::{AutoRagListedObject, AutoRagObjectReader, PolicyObjectCursor, list_exact_object},
+    reader::{
+        AutoRagListedObject, AutoRagObjectReader, PolicyObjectCursor, list_exact_object,
+        within_object_limit,
+    },
     runtime::AutoRagRuntime,
 };
 use contracts::{
@@ -441,7 +444,9 @@ impl AutoRagRuntime {
                 })
             {
                 ok_total = ok_total.saturating_add(1);
-            } else if worker.has_source() || obj.size <= policy.max_object_bytes || prev.is_some() {
+            } else if within_object_limit(obj.size, policy.max_object_bytes)
+                || (!worker.has_source() && prev.is_some())
+            {
                 pending.push((obj, prev));
             }
         }
@@ -549,7 +554,7 @@ fn stage_backfill_sub_batch(
         // Catalog workers fetch the authoritative snapshot after observing
         // the target. Offline readers supply the payload here.
         if !worker.has_source() {
-            let read = if obj.size > policy.max_object_bytes {
+            let read = if !within_object_limit(obj.size, policy.max_object_bytes) {
                 Ok(None)
             } else {
                 reader.read_object(&evt.bucket, &evt.object_key, None, policy.max_object_bytes)
@@ -610,7 +615,7 @@ fn catch_up_page(
         let object = list_exact_object(reader, bucket, &key)?;
         let payload = match &object {
             _ if worker.has_source() => None,
-            Some(obj) if obj.size <= policy.max_object_bytes => {
+            Some(obj) if within_object_limit(obj.size, policy.max_object_bytes) => {
                 match reader.read_object(bucket, &key, None, policy.max_object_bytes) {
                     Ok(bytes) => bytes,
                     Err(Error::NotFound) => None,
