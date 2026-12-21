@@ -1,6 +1,9 @@
 //! Per-transaction buffered state: KV write buffer, SSI read sets, RAII TOAST staging,
 //! transactional `pgvector` ops, `SAVEPOINT` stack, and statement-level atomicity checkpoints.
 
+mod checkpoint;
+pub use checkpoint::StatementCheckpoint;
+
 use crate::{storage::tuple, vector_idx::VectorIndexKey};
 use contracts::{
     rdb::{RdbError, RdbIsolationLevel, RdbOutboxMessage, RdbResult, RdbTxId},
@@ -92,38 +95,6 @@ pub(super) struct RollbackUndo {
     pub(super) row_lock_undos: Vec<(Vec<u8>, RowLockUndo)>,
 }
 
-/// Shared staged transaction state captured by both statement checkpoints and named savepoints.
-#[derive(Clone, Debug)]
-struct StagedCheckpoint {
-    writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    allocated_toast_len: usize,
-    pending_len: usize,
-    staged_vector_ops_len: usize,
-    unique_reservations: BTreeMap<UniqueReservationKey, ReservationMode>,
-    staged_schema_versions: BTreeMap<(u32, u32), u64>,
-}
-
-/// Snapshot of a transaction's staged state for `SAVEPOINT <name>` / `ROLLBACK TO SAVEPOINT`.
-#[derive(Clone, Debug)]
-struct SavepointFrame {
-    name: String,
-    read_only: bool,
-    effective_settings: BTreeMap<String, Vec<String>>,
-    pending_session_settings: BTreeMap<String, Vec<String>>,
-    outbox: Vec<RdbOutboxMessage>,
-    row_lock_changes_len: usize,
-    staged: StagedCheckpoint,
-}
-
-/// Internal statement-level atomicity checkpoint so a mid-statement constraint violation inside
-/// an explicit `BEGIN ... COMMIT` transaction never leaves partial KV writes, TOAST extents,
-/// outbox entries, staged `pgvector` mutations, or leaked unique-key reservations behind.
-#[derive(Clone, Debug)]
-pub struct StatementCheckpoint {
-    outbox_len: usize,
-    staged: StagedCheckpoint,
-}
-
 /// Active interactive MVCC transaction state.
 ///
 /// Newly allocated TOAST extents are owned by [`StagedExtents`], guaranteeing automatic
@@ -153,7 +124,7 @@ pub struct TxState {
     pub read_prefixes: BTreeSet<Vec<u8>>,
     /// RAII guard owning newly allocated TOAST pointers (released automatically on drop).
     pub allocated_toast: StagedExtents,
-    pub(super) pending: Vec<crate::storage::tuple::toast::Pending>,
+    pub(super) pending: Vec<tuple::toast::Pending>,
     /// Staged `aws_sqs.send_message(...)` outbox entries (persisted atomically on commit, dropped on rollback).
     pub outbox: Vec<RdbOutboxMessage>,
     /// Staged `pgvector` index mutations (applied atomically on commit, discarded on rollback).
@@ -165,11 +136,8 @@ pub struct TxState {
     /// Minimum table `schema_version` used when staging row writes in this transaction.
     pub(super) staged_schema_versions: BTreeMap<(u32, u32), u64>,
     /// Named savepoint stack.
-    savepoints: Vec<SavepointFrame>,
+    savepoints: Vec<checkpoint::SavepointFrame>,
 }
-
-// Drop detached preparations only after the manager releases its map lock.
-type RollbackCleanup = (RollbackUndo, Vec<tuple::toast::Pending>);
 
 impl TxState {
     pub(super) fn new(tx_id: RdbTxId, start_seq: u64, now_ms: u64, params: BeginTxParams) -> Self {
@@ -238,105 +206,6 @@ impl TxState {
         self.staged_vector_ops
             .push(StagedVectorOp::Delete { key, pk });
     }
-
-    fn capture_staged(&self) -> StagedCheckpoint {
-        StagedCheckpoint {
-            writes: self.writes.clone(),
-            allocated_toast_len: self.allocated_toast.len(),
-            pending_len: self.pending.len(),
-            staged_vector_ops_len: self.staged_vector_ops.len(),
-            unique_reservations: self.unique_reservations.clone(),
-            staged_schema_versions: self.staged_schema_versions.clone(),
-        }
-    }
-
-    fn restore_staged(&mut self, cp: StagedCheckpoint) -> RollbackCleanup {
-        self.allocated_toast
-            .truncate_and_release(cp.allocated_toast_len);
-        let detached = self.pending.split_off(cp.pending_len);
-        self.writes = cp.writes;
-        self.staged_vector_ops.truncate(cp.staged_vector_ops_len);
-        let (mut released_reservations, mut downgraded_reservations) = (Vec::new(), Vec::new());
-        for (k, &mode) in &self.unique_reservations {
-            match cp.unique_reservations.get(k) {
-                None => released_reservations.push(k.clone()),
-                Some(&ReservationMode::Shared) if mode == ReservationMode::Exclusive => {
-                    downgraded_reservations.push(k.clone());
-                }
-                _ => {}
-            }
-        }
-        self.unique_reservations = cp.unique_reservations;
-        self.staged_schema_versions = cp.staged_schema_versions;
-        (
-            RollbackUndo {
-                released_reservations,
-                downgraded_reservations,
-                row_lock_undos: Vec::new(),
-            },
-            detached,
-        )
-    }
-
-    /// Capture a statement-level rollback checkpoint before executing a DML statement.
-    pub fn checkpoint_statement(&self) -> StatementCheckpoint {
-        StatementCheckpoint {
-            outbox_len: self.outbox.len(),
-            staged: self.capture_staged(),
-        }
-    }
-
-    /// Restore a statement-level checkpoint on mid-statement error, immediately releasing
-    /// any TOAST extents allocated by the failed statement, discarding its staged vector ops,
-    /// and returning reservation changes and detached preparations for cleanup.
-    pub(super) fn restore_statement(&mut self, cp: StatementCheckpoint) -> RollbackCleanup {
-        let cleanup = self.restore_staged(cp.staged);
-        self.outbox.truncate(cp.outbox_len);
-        cleanup
-    }
-
-    pub fn create_savepoint(&mut self, name: &str) {
-        self.savepoints.push(SavepointFrame {
-            name: name.to_owned(),
-            read_only: self.read_only,
-            effective_settings: self.effective_settings.clone(),
-            pending_session_settings: self.pending_session_settings.clone(),
-            outbox: self.outbox.clone(),
-            row_lock_changes_len: self.row_lock_changes.len(),
-            staged: self.capture_staged(),
-        });
-    }
-
-    fn savepoint_index(&self, name: &str) -> RdbResult<usize> {
-        self.savepoints
-            .iter()
-            .rposition(|sp| sp.name == name)
-            .ok_or_else(|| {
-                RdbError::undefined_object(format!("savepoint \"{name}\" does not exist"))
-            })
-    }
-
-    pub fn release_savepoint(&mut self, name: &str) -> RdbResult<()> {
-        let pos = self.savepoint_index(name)?;
-        self.savepoints.truncate(pos);
-        Ok(())
-    }
-
-    /// Roll back to `name`, truncating and immediately releasing any TOAST extents allocated
-    /// after that savepoint via [`StagedExtents::truncate_and_release`], discarding staged
-    /// `pgvector` mutations, and returning reservation changes and detached preparations.
-    pub(super) fn rollback_to_savepoint(&mut self, name: &str) -> RdbResult<RollbackCleanup> {
-        let pos = self.savepoint_index(name)?;
-        let frame = self.savepoints[pos].clone();
-        let mut cleanup = self.restore_staged(frame.staged);
-        self.read_only = frame.read_only;
-        self.effective_settings = frame.effective_settings;
-        self.pending_session_settings = frame.pending_session_settings;
-        self.outbox = frame.outbox;
-        cleanup.0.row_lock_undos = self.row_lock_changes.split_off(frame.row_lock_changes_len);
-        self.savepoints.truncate(pos + 1);
-        Ok(cleanup)
-    }
 }
 
 impl super::TxManager {
@@ -351,29 +220,16 @@ impl super::TxManager {
         types: &[contracts::rdb::RdbColumnType],
         values: &[contracts::rdb::RdbValue],
     ) -> RdbResult<()> {
-        let staged_schema =
-            crate::storage::keys::parse_row_key_table(&key).map(|tkey| (tkey, schema_version));
-        self.stage_encoded(
-            tx_id,
-            key,
-            old_key,
-            staged_schema,
-            |slab, durability, owner| {
-                tuple::encode_row(
-                    schema_version,
-                    types,
-                    values,
-                    slab,
-                    Some((durability, owner)),
-                )
-            },
-        )
+        let tkey = crate::storage::keys::parse_row_key_table(&key).map(|t| (t, schema_version));
+        self.stage_encoded(tx_id, key, old_key, tkey, |slab, d, owner| {
+            tuple::encode_row(schema_version, types, values, slab, Some((d, owner)))
+        })
     }
 
     /// Stage an independent copy of an encoded row with fresh TOAST pins.
     pub fn stage_row_copy(&self, tx_id: RdbTxId, key: Vec<u8>, source: &[u8]) -> RdbResult<()> {
-        self.stage_encoded(tx_id, key, None, None, |_, durability, owner| {
-            tuple::toast::copy_row(source, durability, owner)
+        self.stage_encoded(tx_id, key, None, None, |_, d, owner| {
+            tuple::toast::copy_row(source, d, owner)
         })
     }
 
@@ -396,22 +252,20 @@ impl super::TxManager {
             )));
         }
         let (slab, durability, branch) = self.with_tx_mut(tx_id, |tx| {
-            Ok((
-                Arc::clone(tx.allocated_toast.slab()),
-                Arc::clone(&tx.durability),
-                tx.branch.clone(),
-            ))
+            let slab = Arc::clone(tx.allocated_toast.slab());
+            Ok((slab, Arc::clone(&tx.durability), tx.branch.clone()))
         })?;
-        let owner = match branch {
-            Some(name) => branch::keys::branch_overlay_key(
-                &contracts::branch::BranchId::parse(&name).map_err(RdbError::from_model_error)?,
-                &key,
-            )
-            .map_err(RdbError::from_model_error)?,
-            None => key.clone(),
-        };
-        let (enc, pending) =
-            encode(slab.as_ref(), durability, &owner).map_err(RdbError::from_model_error)?;
+        let (enc, pending) = (|| {
+            let owner = match branch {
+                Some(name) => {
+                    let id = contracts::branch::BranchId::parse(&name)?;
+                    branch::keys::branch_overlay_key(&id, &key)?
+                }
+                None => key.clone(),
+            };
+            encode(slab.as_ref(), durability, &owner)
+        })()
+        .map_err(RdbError::from_model_error)?;
         let mut local = StagedExtents::from_extents(slab, enc.allocated_toast_ptrs);
         self.with_tx_mut(tx_id, |tx| {
             if let Some(old) = old_key {
@@ -423,9 +277,7 @@ impl super::TxManager {
             }
             tx.allocated_toast
                 .track_batch(&local.disarm_after_kv_commit());
-            if let Some(guard) = pending {
-                tx.pending.push(guard);
-            }
+            tx.pending.extend(pending);
             Ok(())
         })
     }
