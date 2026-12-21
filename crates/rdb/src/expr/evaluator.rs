@@ -353,12 +353,18 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         return Ok(Cow::Owned(RdbValue::Int4(b.len() as i32)));
                     }
                     ("trim" | "btrim", RdbValue::Text(s)) => {
-                        let trimmed = s.trim_matches(' ');
-                        return Ok(if trimmed.len() == s.len() {
-                            val
-                        } else {
-                            Cow::Owned(RdbValue::Text(trimmed.to_owned()))
-                        });
+                        let (start, end) = trim_spaces_range(s);
+                        if start == 0 && end == s.len() {
+                            return Ok(val);
+                        }
+                        if matches!(val, Cow::Owned(_)) {
+                            let mut out = val.into_owned();
+                            if let RdbValue::Text(t) = &mut out {
+                                trim_spaces_in_place(t, start, end);
+                            }
+                            return Ok(Cow::Owned(out));
+                        }
+                        return Ok(Cow::Owned(RdbValue::Text(s[start..end].to_owned())));
                     }
                     ("lower" | "upper", RdbValue::Text(s)) => {
                         let lower = name == "lower";
@@ -378,7 +384,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 }
                 val.to_pg_text_cow().map_or(RdbValue::Null, |s| match name {
                     "lower" | "upper" => RdbValue::Text(fold_case_cow(s, name == "lower")),
-                    "trim" | "btrim" => RdbValue::Text(s.trim_matches(' ').to_owned()),
+                    "trim" | "btrim" => RdbValue::Text(trim_spaces_cow(s)),
                     "octet_length" => RdbValue::Int4(s.len() as i32),
                     _ => RdbValue::Int4(s.chars().count() as i32),
                 })
@@ -457,6 +463,33 @@ fn fold_changed_case(s: &str, pos: usize, lower: bool) -> String {
         s.to_lowercase()
     } else {
         s.to_uppercase()
+    }
+}
+
+fn trim_spaces_range(s: &str) -> (usize, usize) {
+    let bytes = s.as_bytes();
+    let end = bytes.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+    let start = bytes[..end].iter().position(|&b| b != b' ').unwrap_or(0);
+    (start, end)
+}
+
+fn trim_spaces_in_place(t: &mut String, start: usize, end: usize) {
+    if end < t.len() {
+        t.truncate(end);
+    }
+    if start > 0 {
+        t.drain(..start);
+    }
+}
+
+fn trim_spaces_cow(s: Cow<'_, str>) -> String {
+    let (start, end) = trim_spaces_range(&s);
+    match s {
+        Cow::Owned(mut t) => {
+            trim_spaces_in_place(&mut t, start, end);
+            t
+        }
+        Cow::Borrowed(b) => b[start..end].to_owned(),
     }
 }
 
