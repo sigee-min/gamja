@@ -66,6 +66,14 @@ macro_rules! pg_type_mappings {
                 _ => return None,
             })
         }
+
+        /// Map a canonical PostgreSQL array type OID to its element type OID.
+        pub const fn pg_array_elem_oid(oid: u32) -> Option<u32> {
+            match oid {
+                $($($arr => Some($oid),)?)*
+                _ => None,
+            }
+        }
     };
 }
 
