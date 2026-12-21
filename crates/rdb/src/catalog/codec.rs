@@ -37,7 +37,7 @@ fn read_str(r: &mut BinaryReader<'_>) -> Result<String> {
 }
 
 fn write_str_vec(w: &mut BinaryWriter, items: &[String]) -> Result<()> {
-    w.write_u32_be(items.len() as u32);
+    w.write_len_u32(items.len(), MAX_ITEMS, "rdb_cat_str_list", Endian::Big)?;
     for item in items {
         write_str(w, item)?;
     }
@@ -172,7 +172,7 @@ fn read_constraint(r: &mut BinaryReader<'_>) -> Result<TableConstraint> {
 
 /// Encode a [`CatalogRecord`] into a BLAKE3-sealed `GJRDC1` binary frame.
 pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
-    seal_versioned_frame(
+    let frame = seal_versioned_frame(
         RDB_CATALOG_MAGIC,
         RDB_CATALOG_VERSION,
         Endian::Big,
@@ -203,7 +203,7 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                         Endian::Big,
                     )?;
                     w.write_u64_be(d.base_snapshot_seq);
-                    w.write_u32_be(d.extensions.len() as u32);
+                    w.write_len_u32(d.extensions.len(), MAX_ITEMS, "extensions", Endian::Big)?;
                     for ext in &d.extensions {
                         write_str(w, &ext.name)?;
                         write_str(w, &ext.version)?;
@@ -225,7 +225,7 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     write_str(w, &t.schema_name)?;
                     write_str(w, &t.name)?;
                     write_str(w, &t.owner)?;
-                    w.write_u32_be(t.columns.len() as u32);
+                    w.write_len_u32(t.columns.len(), MAX_ITEMS, "columns", Endian::Big)?;
                     for col in &t.columns {
                         write_str(w, &col.name)?;
                         write_col_type(w, &col.col_type, 0)?;
@@ -242,13 +242,16 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                             Endian::Big,
                         )?;
                     }
-                    w.write_u32_be(t.constraints.len() as u32);
+                    w.write_len_u32(t.constraints.len(), MAX_ITEMS, "constraints", Endian::Big)?;
                     for c in &t.constraints {
                         write_constraint(w, c)?;
                     }
-                    w.write_u32_be(t.primary_key_cols.len() as u32);
+                    w.write_len_u32(t.primary_key_cols.len(), MAX_ITEMS, "pk_cols", Endian::Big)?;
                     for &idx in &t.primary_key_cols {
-                        w.write_u32_be(idx as u32);
+                        let idx = u32::try_from(idx).map_err(|_| {
+                            Error::invalid_input("pk_cols", format!("index {idx} exceeds u32::MAX"))
+                        })?;
+                        w.write_u32_be(idx);
                     }
                     w.write_u64_be(t.schema_version);
                     w.write_u64_be(t.created_at_ms);
@@ -296,7 +299,17 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
             }
             Ok(())
         },
-    )
+    )?;
+    if frame.len() > MAX_CATALOG_BYTES {
+        return Err(Error::invalid_input(
+            "rdb_catalog",
+            format!(
+                "record size {} exceeds bound {MAX_CATALOG_BYTES}",
+                frame.len()
+            ),
+        ));
+    }
+    Ok(frame)
 }
 
 /// Decode and BLAKE3-verify a `GJRDC1` binary frame into [`CatalogRecord`].
@@ -525,5 +538,102 @@ mod tests {
                 Err(Error::Corruption(_))
             ));
         }
+    }
+
+    #[test]
+    fn encode_enforces_reader_bounds() {
+        let bad = |rec| {
+            assert!(matches!(
+                encode_catalog_record(&rec),
+                Err(Error::InvalidArgument(_))
+            ));
+        };
+        let rt = |rec: &CatalogRecord| {
+            let bytes = encode_catalog_record(rec).unwrap();
+            assert_eq!(decode_catalog_record(&bytes).unwrap(), *rec);
+            bytes.len()
+        };
+        let col = ColumnDef {
+            name: "c".into(),
+            col_type: Int4,
+            nullable: false,
+            default_sql: None,
+            is_serial: false,
+            is_identity: false,
+            is_primary_key: false,
+            is_unique: false,
+        };
+        let mut t = TableMeta {
+            table_oid: 1,
+            db_id: 1,
+            schema_name: String::new(),
+            name: String::new(),
+            owner: String::new(),
+            columns: vec![col.clone(); MAX_ITEMS],
+            constraints: Vec::new(),
+            primary_key_cols: Vec::new(),
+            schema_version: 0,
+            created_at_ms: 0,
+        };
+        rt(&CatalogRecord::Table(t.clone()));
+        t.columns.push(col);
+        bad(CatalogRecord::Table(t.clone()));
+        t.columns.clear();
+        t.constraints = vec![
+            TableConstraint::Check {
+                name: String::new(),
+                expr_sql: String::new()
+            };
+            MAX_ITEMS + 1
+        ];
+        bad(CatalogRecord::Table(t.clone()));
+        t.constraints.clear();
+        t.primary_key_cols = vec![0; MAX_ITEMS + 1];
+        bad(CatalogRecord::Table(t.clone()));
+        #[cfg(target_pointer_width = "64")]
+        {
+            t.primary_key_cols = vec![usize::try_from(u32::MAX).unwrap() + 1];
+            bad(CatalogRecord::Table(t));
+        }
+        let d = DatabaseMeta {
+            db_id: 1,
+            cluster_id: String::new(),
+            name: String::new(),
+            owner: String::new(),
+            parent_db_id: None,
+            branch_id: None,
+            base_snapshot_seq: 0,
+            extensions: vec![
+                ExtensionMeta {
+                    name: String::new(),
+                    version: String::new(),
+                    schema: String::new()
+                };
+                MAX_ITEMS + 1
+            ],
+            created_at_ms: 0,
+        };
+        bad(CatalogRecord::Database(d));
+        let mut r = RoleMeta {
+            role_oid: 1,
+            cluster_id: String::new(),
+            name: String::new(),
+            can_login: false,
+            is_superuser: false,
+            scram_verifier: Some(String::new()),
+            member_of: vec![String::new(); MAX_ITEMS],
+            created_at_ms: 0,
+        };
+        rt(&CatalogRecord::Role(r.clone()));
+        r.member_of.push(String::new());
+        bad(CatalogRecord::Role(r.clone()));
+        assert!(super::super::ops::build_role_item(&r).is_err());
+        r.member_of.clear();
+        let fit = MAX_CATALOG_BYTES - rt(&CatalogRecord::Role(r.clone()));
+        r.scram_verifier = Some("a".repeat(fit));
+        assert_eq!(rt(&CatalogRecord::Role(r.clone())), MAX_CATALOG_BYTES);
+        r.scram_verifier = Some("a".repeat(fit + 1));
+        bad(CatalogRecord::Role(r.clone()));
+        assert!(super::super::ops::build_role_item(&r).is_err());
     }
 }
