@@ -19,6 +19,8 @@ use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use volume::{Snapshot, Store};
 
+mod schema;
+
 pub(crate) struct DeltaCut {
     pub store: Arc<Store>,
     pub(super) main: DatabaseMeta,
@@ -74,7 +76,8 @@ impl DeltaCut {
             return Err(Error::conflict("RDB lineage mismatch"));
         }
         let store = adapter.store_for_root(main.db_id, pin_store)?;
-        let (tables, drift, has_unique_indexes) = compare_schema(adapter, &main, &child)?;
+        let (tables, drift, has_unique_indexes) =
+            schema::compare(&adapter.engine.catalog, &main, &child)?;
         let prefix = if restore_cut.is_some() {
             keys::history_namespace(&db_row_prefix(main.db_id))
         } else {
@@ -336,66 +339,6 @@ impl DeltaCut {
             row,
         )))
     }
-}
-
-fn compare_schema(
-    adapter: &RdbBranchAdapter<'_>,
-    main: &DatabaseMeta,
-    child: &DatabaseMeta,
-) -> Result<(BTreeMap<u32, TableMeta>, Vec<BranchDiffEntry>, bool)> {
-    let cat = &adapter.engine.catalog;
-    let mut drift = Vec::new();
-    let mut record = |schema: &str, table: &str, change| {
-        drift.push(BranchDiffEntry {
-            service: MemberService::Rdb,
-            key: DiffKey::RdbSchema {
-                database: main.name.clone(),
-                schema: schema.into(),
-                table: table.into(),
-            },
-            change,
-            base_etag: None,
-            branch_etag: None,
-            main_etag: None,
-        });
-    };
-    let tables: BTreeMap<_, _> = cat
-        .list_tables(main.db_id)
-        .map_err(Error::backend)?
-        .into_iter()
-        .map(|t| (t.table_oid, t))
-        .collect();
-    let mut other: BTreeMap<_, _> = cat
-        .list_tables(child.db_id)
-        .map_err(Error::backend)?
-        .into_iter()
-        .map(|mut t| {
-            t.db_id = main.db_id;
-            (t.table_oid, t)
-        })
-        .collect();
-    for (oid, t) in &tables {
-        match other.remove(oid) {
-            None => record(&t.schema_name, &t.name, BranchDiffKind::Deleted),
-            Some(c) if &c != t => record(&t.schema_name, &t.name, BranchDiffKind::Modified),
-            _ => {}
-        }
-    }
-    for t in other.values() {
-        record(&t.schema_name, &t.name, BranchDiffKind::Added);
-    }
-    let mut schemas = cat.list_schemas(child.db_id).map_err(Error::backend)?;
-    schemas.iter_mut().for_each(|s| s.db_id = main.db_id);
-    let mut child_indexes = cat.list_indexes(child.db_id).map_err(Error::backend)?;
-    child_indexes.iter_mut().for_each(|i| i.db_id = main.db_id);
-    let main_indexes = cat.list_indexes(main.db_id).map_err(Error::backend)?;
-    if schemas != cat.list_schemas(main.db_id).map_err(Error::backend)?
-        || child_indexes != main_indexes
-        || main.extensions != child.extensions
-    {
-        record("", "", BranchDiffKind::Modified);
-    }
-    Ok((tables, drift, main_indexes.iter().any(|i| i.unique)))
 }
 
 impl RdbBranchAdapter<'_> {
