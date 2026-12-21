@@ -687,7 +687,7 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
             put(zrows[i].1.clone());
         }
     }
-    let (tf, cf) = (table.clone(), clock);
+    let (tf, cf) = (table.clone(), clock.clone());
     table.set_before_query_hook(Box::new(move || {
         let mut s = SessionState::new(2, "ns", "cl", false);
         let e = KvEngine::new(TableId(7), tf.clone(), cf.clone(), None);
@@ -790,6 +790,58 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
         check_err(&mut sess, &["HGETALL", "mh"], "ERR corrupt hash key", false);
     }
     *table.query_page.lock() = None;
+    let bs = bytes::Bytes::from_static;
+    let bin = bs(&[0, 255]);
+    exec(&engine, &mut sess, &["SET", "se", ""]);
+    exec(&engine, &mut sess, &["MSET", "me", ""]);
+    exec(&engine, &mut sess, &["SET", "sd", "7"]);
+    exec(&engine, &mut sess, &["SET", "sx", "v", "PX", "5"]);
+    let set_b = [bs(b"SET"), bs(b"sb"), bin.clone()];
+    assert_eq!(engine.execute(&mut sess, &set_b), RespValue::ok());
+    clock.advance_ms(10);
+    let (_, xmeta, _) = load(b"sx", "");
+    patch(&xmeta, ATTR_VAL, None);
+    let e = RespValue::bulk("");
+    let n = RespValue::Null;
+    let ni = RespValue::error("ERR value is not an integer or out of range");
+    let wt = RespValue::error(ERR_WRONGTYPE);
+    let mg_ok = RespValue::Array(vec![
+        e.clone(),
+        e.clone(),
+        RespValue::BulkString(bin),
+        e.clone(),
+        n.clone(),
+        n.clone(),
+        n,
+    ]);
+    let mg = &["MGET", "se", "me", "sb", "se", "miss", "sx", "mh"][..];
+    for (cmd, want) in [
+        (&["GET", "se"][..], e.clone()),
+        (&["GET", "me"], e),
+        (&["GET", "sx"], RespValue::Null),
+        (&["GET", "mh"], wt),
+        (mg, mg_ok),
+        (&["INCR", "se"], ni),
+        (&["INCR", "mi"], RespValue::integer(1)),
+    ] {
+        assert_eq!(exec(&engine, &mut sess, cmd), want, "{cmd:?}");
+    }
+    let (dpk, dmeta, _) = load(b"sd", "");
+    patch(&dmeta, ATTR_VAL, None);
+    let drow = table.get_raw_row(&dpk, META_SK).expect("damaged");
+    let bad_err = "ERR corrupt key metadata: missing value";
+    check_err(&mut sess, &["GET", "sd"], bad_err, false);
+    check_err(&mut sess, &["MGET", "se", "sd"], bad_err, true);
+    for cmd in [&["INCR", "sd"][..], &["DECR", "sd"], &["INCRBY", "sd", "5"]] {
+        check_err(&mut sess, cmd, bad_err, false);
+        assert_eq!(table.get_raw_row(&dpk, META_SK).as_ref(), Some(&drow));
+    }
+    for cmd in ["EXISTS", "DEL"] {
+        assert_eq!(
+            exec(&engine, &mut sess, &[cmd, "sd"]),
+            RespValue::integer(1)
+        );
+    }
 }
 
 #[test]
