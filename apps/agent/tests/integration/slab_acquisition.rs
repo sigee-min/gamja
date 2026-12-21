@@ -198,11 +198,15 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     use contracts::rdb::{RdbColumnType, RdbValue};
     use rdb::{
         mvcc::{BeginTxParams, TxManager},
-        storage::{branch_io, keys::table_row_key, tuple},
+        storage::{
+            branch_io,
+            keys::{encode_order_key, table_row_key},
+            tuple,
+        },
         vector_idx::VectorIndexRegistry,
     };
     let mut pair = K4ReplicatedAgentPair::start("toast-history", 90)?;
-    let key = table_row_key(9, 5, b"k");
+    let key = table_row_key(9, 5, &encode_order_key(&[RdbValue::Text("k".into())]));
     let raw = vec![23; 8192];
     let cid = ContentId::from_bytes(&raw);
     let route = Acquisition::new(Acquisition::operation_id(2, [3; 28]), 0, &key, &raw);
@@ -238,7 +242,7 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
         result.unwrap()
     };
     // A pre-ledger tuple stays readable but cannot authorize deletion.
-    let legacy_key = table_row_key(9, 5, b"legacy");
+    let legacy_key = table_row_key(9, 5, &encode_order_key(&[RdbValue::Text("legacy".into())]));
     let legacy = tuple::encode_tuple(1, &types, &values, slab.as_ref())?;
     assert!(tuple::collect_toast_acquisitions(&legacy.bytes).is_err());
     lane.commit_table_kv_batch(
@@ -254,7 +258,7 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
             &[branch_io::LogicalMutation::Delete(legacy_key.clone())],
         )
         .unwrap_err();
-    assert!(format!("{err:?}").contains("legacy TOAST"));
+    assert!(format!("{err:?}").contains("legacy TOAST"), "{err:?}");
     assert_eq!(
         store.snapshot()?.get(&legacy_key)?.unwrap().as_ref(),
         legacy.bytes.as_slice()
@@ -282,7 +286,7 @@ fn toast_occurrences_move_to_history_and_retire_after_promotion() -> Result<()> 
     assert_eq!(refs.len(), 2);
     assert_ne!(refs[0].id.token(), refs[1].id.token());
     assert_eq!(refs[0].ptr, refs[1].ptr);
-    let copy_key = table_row_key(9, 5, b"copy");
+    let copy_key = table_row_key(9, 5, &encode_order_key(&[RdbValue::Text("copy".into())]));
     let id = begin();
     tx.stage_row_copy(id, copy_key.clone(), &row).unwrap();
     commit(id);
