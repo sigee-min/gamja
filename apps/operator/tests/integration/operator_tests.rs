@@ -2044,25 +2044,31 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             json!({"apiVersion":"v1","kind":"SecretList","metadata":{"resourceVersion":"1"},"items":[]}),
         ));
         let err_next = Arc::new(AtomicUsize::new(0));
+        let hold_next = Arc::new(AtomicUsize::new(0));
+        let p2_gate = Arc::new(tokio::sync::Notify::new());
         let starts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
         let active = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
-        let (st, ac, cl, ol, sl, ef) = (
+        let (st, ac, cl, ol, sl, ef, hf, pg) = (
             starts.clone(),
             active.clone(),
             cur_list.clone(),
             once_list.clone(),
             sec_list.clone(),
             err_next.clone(),
+            hold_next.clone(),
+            p2_gate.clone(),
         );
         let cp = cr_prefix.clone();
         let service = tower::service_fn(move |req: Request<KubeBody>| {
-            let (st, ac, cl, ol, sl, ef) = (
+            let (st, ac, cl, ol, sl, ef, hf, pg) = (
                 st.clone(),
                 ac.clone(),
                 cl.clone(),
                 ol.clone(),
                 sl.clone(),
                 ef.clone(),
+                hf.clone(),
+                pg.clone(),
             );
             let (prx, srx, crx, rtx, etx) = (
                 prim_rx.clone(),
@@ -2096,13 +2102,19 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                             "interrupted",
                         ));
                     }
+                    if query.contains("continue=p2") && hf.swap(0, Ordering::SeqCst) > 0 {
+                        let _ = etx.send("p2-hold");
+                        pg.notified().await;
+                        return Ok(json_response(StatusCode::OK, &cl.lock().clone()));
+                    }
                     let body = ol.lock().take().unwrap_or_else(|| cl.lock().clone());
                     return Ok(json_response(StatusCode::OK, &body));
                 }
                 if req.method() == Method::GET
                     && (path == sp
                         || path == cm
-                        || path.starts_with("/api/v1/namespaces/tenant-b/"))
+                        || path.starts_with("/api/v1/namespaces/tenant-b/")
+                        || path.starts_with("/api/v1/namespaces/tenant-c/"))
                 {
                     if watch {
                         *st.lock().entry(path.clone()).or_default() += 1;
@@ -2257,10 +2269,25 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             "{kind} owned secret policy"
         );
 
-        // 4. Changed refs during relist (same generation) forces fresh read and rewires edges.
+        // 4. Staged ref change keeps before snapshot coherent until InitDone, then rewires edges.
         let cm_before = counts(&starts).1;
-        *cur_list.lock() = list_json("4", vec![make_cr("tenant-a", "shop", "u1", "source-2")]);
+        hold_next.store(1, Ordering::SeqCst);
+        *once_list.lock() = Some(
+            json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":"4","continue":"p2"},"items":[make_cr("tenant-a","shop","u1","source-2")]}),
+        );
+        *cur_list.lock() = list_json("4", vec![]);
         prim_tx.send(expired()).expect("changed refs");
+        wait_ev("p2-hold").await;
+        sec_ev("MODIFIED", "source", "5", false);
+        expect_rec(&mut rec_rx, 500, "before-snapshot secret wake").await;
+        sec_ev("ADDED", "source-2", "6", false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
+                .await
+                .is_err(),
+            "{kind} staged secret woke prematurely"
+        );
+        p2_gate.notify_one();
         wait_ev("prim").await;
         expect_rec(&mut rec_rx, 500, "changed refs wake").await;
         assert_eq!(
@@ -2268,14 +2295,14 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             cm_before,
             "{kind} cm restarted on ref change"
         );
-        sec_ev("MODIFIED", "source", "5", false);
+        sec_ev("MODIFIED", "source", "7", false);
         assert!(
             tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
                 .await
                 .is_err(),
             "{kind} old secret still triggers"
         );
-        sec_ev("ADDED", "source-2", "6", false);
+        sec_ev("ADDED", "source-2", "8", false);
         expect_rec(&mut rec_rx, 500, "new secret wake").await;
 
         // 5. Missed delete on Secret watch relist wakes shop.
@@ -2347,6 +2374,25 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         assert_eq!(both, [cr_path.clone(), shop_b.clone()], "{kind} shared");
         tokio::time::advance(Duration::from_millis(2100)).await;
         assert_eq!(next(&mut rec_rx, 500, "b retry").await, shop_b);
+        // ConfigMap owner transfer wakes both prior and new owner.
+        let own_cm = |rv: &str, owner: &str, uid: &str| json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"shared-cm","namespace":"tenant-a","resourceVersion":rv,"ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":owner,"uid":uid,"controller":true}]}});
+        cm_tx
+            .send(watch_line(
+                json!({"type":"ADDED","object":own_cm("10","shop","u2")}),
+            ))
+            .expect("cm own");
+        assert_eq!(next(&mut rec_rx, 500, "cm own").await, cr_path);
+        cm_tx
+            .send(watch_line(
+                json!({"type":"MODIFIED","object":own_cm("11","shop-b","u3")}),
+            ))
+            .expect("cm xfer");
+        let mut xfer = [
+            next(&mut rec_rx, 500, "xfer1").await,
+            next(&mut rec_rx, 500, "xfer2").await,
+        ];
+        xfer.sort();
+        assert_eq!(xfer, [cr_path.clone(), shop_b.clone()], "{kind} owner xfer");
         send_cr("DELETED", "shop-b", "u3", "source-3", None);
         wait_ev("prim").await;
         tokio::time::advance(Duration::from_millis(100)).await;
@@ -2360,9 +2406,19 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         check_counts(&starts, s2, c2, "oracle churn");
         tokio::time::advance(Duration::from_millis(4500)).await;
         assert!(rec_rx.try_recv().is_err(), "{kind} deleted u3 retried");
+        // Relist same-name UID replacement retires u2 backoff and ignores obsolete DELETE(u2).
+        *cur_list.lock() = list_json("12", vec![make_cr("tenant-a", "shop", "u2r", "source-3")]);
+        prim_tx.send(expired()).expect("relist uid replace");
+        wait_ev("prim").await;
+        assert_eq!(next(&mut rec_rx, 500, "u2r wake").await, cr_path);
+        send_cr("DELETED", "shop", "u2", "source-3", None);
+        wait_ev("prim").await;
+        check_counts(&active, 1, 1, "relist stale delete stopped watch");
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        assert_eq!(next(&mut rec_rx, 500, "u2r fresh +1s").await, cr_path);
 
         // 8. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
-        send_cr("DELETED", "shop", "u2", "source-3", None);
+        send_cr("DELETED", "shop", "u2r", "source-3", None);
         wait_ev("prim").await;
         tokio::time::advance(Duration::from_millis(100)).await;
         check_counts(&active, 0, 0, "last live delete leaked watch");
@@ -2386,11 +2442,22 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             rec_rx.try_recv().is_err(),
             "{kind} leaked retry after missed delete"
         );
+        // Shutdown during staging discards tenant-c without starting its watcher.
+        hold_next.store(1, Ordering::SeqCst);
+        *once_list.lock() = Some(
+            json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":"13","continue":"p2"},"items":[make_cr("tenant-c","held","uh","source")]}),
+        );
+        prim_tx.send(expired()).expect("staged shutdown");
+        wait_ev("p2-hold").await;
         stop_tx.send(true).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(1), run_task)
             .await
             .expect("exit")
             .expect("join")?;
+        assert!(
+            !starts.lock().keys().any(|p| p.contains("tenant-c")),
+            "{kind} staged tenant-c watcher started on shutdown"
+        );
         assert!(
             active.lock().values().all(|&n| n == 0),
             "{kind} active watches after shutdown"
