@@ -420,6 +420,19 @@ impl Plan {
             || !self.retire.is_empty()
             || self.changes.iter().any(|c| c.action != ChangeAction::NoOp)
     }
+
+    /// Returns the deterministic redacted projection used for review output,
+    /// file export, and reviewed-apply equality checks without altering `plan_digest`.
+    pub fn redacted_review(&self) -> Self {
+        let mut projected = self.clone();
+        for change in &mut projected.changes {
+            for field in std::sync::Arc::make_mut(&mut change.fields) {
+                field.before = serde_json::json!("[redacted]");
+                field.after = serde_json::json!("[redacted]");
+            }
+        }
+        projected
+    }
 }
 
 /// Drift detection result wrapping the underlying [`Plan`].

@@ -515,6 +515,43 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
         p.detach,
         vec![vec![leaf.addr.clone()], vec![mid.addr.clone()]]
     );
+    let projected = p.redacted_review();
+    let raw = serde_json::to_value(&projected).unwrap();
+    let idx = raw["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| !c["fields"].as_array().unwrap().is_empty())
+        .unwrap();
+    let red = &raw["changes"][idx]["fields"][0];
+    assert_eq!(
+        (&projected.plan_digest, &red["before"], &red["after"]),
+        (&p.plan_digest, &json!("[redacted]"), &json!("[redacted]"))
+    );
+    assert_eq!(
+        serde_json::from_slice::<Plan>(&serde_json::to_vec(&raw).unwrap()).unwrap(),
+        projected
+    );
+    let mut bad_cases: Vec<_> = [("baseGeneration", json!(p.base_generation + 1)), ("detach", json!([])), ("recoveryEntries", json!(1)), ("changes", json!([])), ("retire", json!([{"addr": old.addr, "old": {"id": "1", "digest": "0".repeat(64), "physical": "p", "deletion": "delete", "deps": [], "bindings": []}}]))].into_iter().map(|(k, v)| { let mut b = raw.clone(); b[k] = v; b }).collect();
+    for (f, v) in [
+        ("action", json!("noOp")),
+        (
+            "fields",
+            json!([{"path": "/x", "before": "[redacted]", "after": "[redacted]", "immutable": true}]),
+        ),
+        (
+            "fields",
+            json!([{"path": "/fifo", "before": false, "after": "[redacted]", "immutable": true}]),
+        ),
+    ] {
+        let mut b = raw.clone();
+        b["changes"][idx][f] = v;
+        bad_cases.push(b);
+    }
+    for bad in bad_cases {
+        assert_eq!(bad["planDigest"], json!(p.plan_digest));
+        assert_ne!(serde_json::from_value::<Plan>(bad).unwrap(), projected);
+    }
     f.cluster.clear_events();
     f.apply_pinned(&g2).await;
     let events = f.cluster.events();
