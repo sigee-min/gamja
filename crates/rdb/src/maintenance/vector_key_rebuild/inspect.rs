@@ -9,9 +9,7 @@ mod integrity;
 mod provenance;
 mod scan;
 
-use super::{
-    CatalogPin, ExitCode, InspectionMode, MaintenanceError, SourcePin, TOOL_REVISION, hex_bytes,
-};
+use super::{CatalogPin, ExitCode, InspectionMode, MaintenanceError, SourcePin, TOOL_REVISION};
 use crate::storage::branch_io::{read_main_last_gen_snap, read_persisted_commit_seq_snap};
 use branch::keys as bkeys;
 use contracts::{rdb::RdbValue, slab::SlabPort};
@@ -224,7 +222,7 @@ pub(super) fn inspect_snapshot_with_mode(
     Ok(InspectionPlan {
         pin: SourcePin {
             source_id: source_id.to_owned(),
-            store_id_hex: hex_bytes(&store_id),
+            store_id_hex: model::hex::encode(&store_id),
             store_generation: snap.generation(),
             commit_seq,
             main_last_gen,

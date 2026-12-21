@@ -14,7 +14,7 @@
 mod views;
 
 use super::{
-    CatalogPin, ExitCode, InspectionMode, MaintenanceError, SourcePin, TOOL_REVISION, hex_bytes,
+    CatalogPin, ExitCode, InspectionMode, MaintenanceError, SourcePin, TOOL_REVISION,
     inspect::{
         InspectionPlan, PlannedRow, ScopeKind, hash_values_bit_exact, inspect_snapshot_with_mode,
         scoped_toast_owner_key,
@@ -432,7 +432,7 @@ pub(super) fn verify_candidate_store(
     Ok(VerifyReport {
         source_pin: src_plan.pin.clone(),
         dest_id,
-        dest_store_id_hex: hex_bytes(&dest_store.id()),
+        dest_store_id_hex: model::hex::encode(&dest_store.id()),
         dest_generation: dst_snap.generation(),
         dest_fingerprint,
         dest_checksum: dst_plan.source_checksum,
