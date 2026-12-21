@@ -164,7 +164,7 @@ impl Parser<'_> {
             self.reject_concurrently()?;
             let if_exists = self.parse_if_exists()?;
             let (schema, name) = self.parse_qualified_name()?;
-            let _ = self.parse_drop_action();
+            self.reject_drop_cascade("INDEX")?;
             return Ok(Statement::DropIndex {
                 schema,
                 name,
@@ -174,7 +174,7 @@ impl Parser<'_> {
         if self.consume_kw("EXTENSION") {
             let if_exists = self.parse_if_exists()?;
             let name = self.expect_ident()?;
-            let _ = self.parse_drop_action();
+            self.reject_drop_cascade("EXTENSION")?;
             return Ok(Statement::DropExtension { name, if_exists });
         }
         if self.consume_kw("ROLE") || self.consume_kw("USER") {
@@ -191,6 +191,26 @@ impl Parser<'_> {
             let _ = self.consume_kw("RESTRICT");
         }
         cascade
+    }
+
+    fn reject_drop_cascade(&mut self, target: &str) -> RdbResult<()> {
+        if self.parse_drop_action() {
+            self.ensure_stmt_end()?;
+            return Err(RdbError::feature_not_supported(format!(
+                "DROP {target} CASCADE is not supported"
+            )));
+        }
+        Ok(())
+    }
+
+    fn ensure_stmt_end(&self) -> RdbResult<()> {
+        if !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            return Err(RdbError::syntax(format!(
+                "unexpected trailing token {:?}",
+                self.peek()
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn parse_truncate(&mut self) -> RdbResult<Statement> {
@@ -281,12 +301,7 @@ impl Parser<'_> {
             ));
         }
         if let Some(opt) = unsupported {
-            if !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                return Err(RdbError::syntax(format!(
-                    "unexpected trailing token {:?}",
-                    self.peek()
-                )));
-            }
+            self.ensure_stmt_end()?;
             return Err(RdbError::feature_not_supported(format!(
                 "CREATE DATABASE {opt} option is not supported"
             )));
