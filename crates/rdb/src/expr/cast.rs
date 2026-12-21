@@ -7,11 +7,11 @@ mod numeric;
 use super::jsonb::validate_jsonb;
 pub use compare::compare_values;
 pub(crate) use compare::{hash_sql_key, sql_key_eq};
-pub use contracts::rdb::parse_vector_text;
 use contracts::rdb::{
     RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_numeric_text,
 };
 pub(super) use contracts::rdb::{invalid_numeric, parse_decimal};
+pub use contracts::rdb::{parse_uuid, parse_vector_text};
 pub use like::like_match;
 use like::like_match_bytes;
 pub(super) use numeric::to_f64_checked;
@@ -137,26 +137,6 @@ pub(super) fn to_vector_cow(val: &RdbValue) -> RdbResult<Cow<'_, [f32]>> {
     (!out.is_empty())
         .then_some(out)
         .ok_or_else(|| RdbError::invalid_text_rep("vector must have at least 1 dimension"))
-}
-
-pub fn parse_uuid(raw: &str) -> RdbResult<[u8; 16]> {
-    let err =
-        || RdbError::invalid_text_rep(format!("invalid input syntax for type uuid: \"{raw}\""));
-    let trimmed = raw.trim();
-    let body = match trimmed.strip_prefix('{') {
-        Some(rest) => rest.strip_suffix('}').ok_or_else(err)?,
-        None => trimmed,
-    };
-    let (mut bytes, mut out) = (body.bytes(), [0u8; 16]);
-    for pos in 0..32usize {
-        let mut b = bytes.next().ok_or_else(err)?;
-        if b == b'-' && pos != 0 && pos.is_multiple_of(4) {
-            b = bytes.next().ok_or_else(err)?;
-        }
-        let d = model::hex::nibble(b).ok_or_else(err)?;
-        out[pos / 2] |= d << if pos.is_multiple_of(2) { 4 } else { 0 };
-    }
-    bytes.next().map_or(Ok(out), |_| Err(err()))
 }
 
 pub fn to_timestamp_us(val: &RdbValue) -> RdbResult<i64> {

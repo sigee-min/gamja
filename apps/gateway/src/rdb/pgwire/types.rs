@@ -3,7 +3,7 @@
 use contracts::rdb::{
     RdbColumnType, RdbError, RdbResult, RdbValue, parse_float4_text, parse_float8_text,
     parse_int2_text, parse_int4_text, parse_int8_text, parse_jsonb_binary, parse_numeric_text,
-    parse_timestamp_text, parse_vector_text, validate_jsonb,
+    parse_timestamp_text, parse_uuid, parse_vector_text, validate_jsonb,
 };
 use model::hex;
 
@@ -94,7 +94,9 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
             }
         }
         3802 => validate_jsonb(text).map(RdbValue::Jsonb),
-        2950 => parse_uuid_str(text).map(RdbValue::Uuid),
+        2950 => parse_uuid(text)
+            .map(RdbValue::Uuid)
+            .map_err(|_| RdbError::invalid_text_rep(format!("invalid uuid: {text}"))),
         1114 => parse_timestamp_text(text).map(RdbValue::Timestamp),
         1184 => parse_timestamp_text(text).map(RdbValue::Timestamptz),
         16385 => parse_vector_text(text).map(RdbValue::Vector),
@@ -171,12 +173,6 @@ fn decode_binary_param(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
             Ok(RdbValue::Text(s.to_owned()))
         }
     }
-}
-
-fn parse_uuid_str(raw: &str) -> RdbResult<[u8; 16]> {
-    let compact: String = raw.chars().filter(|&c| c != '-').collect();
-    hex::decode_array_exact::<16>(&compact, "invalid uuid")
-        .map_err(|_| RdbError::invalid_text_rep(format!("invalid uuid: {raw}")))
 }
 
 fn decode_binary_timestamp(bytes: &[u8], kind: &str) -> RdbResult<i64> {
