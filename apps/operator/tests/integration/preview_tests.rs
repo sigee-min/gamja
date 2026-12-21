@@ -241,14 +241,36 @@ impl MockCluster {
                     "optimistic concurrency resourceVersion mismatch on {path}"
                 );
                 if is_status {
-                    if !cr["status"].is_object() {
-                        cr["status"] = json!({});
-                    }
-                    for (k, v) in body["status"].as_object().expect("status patch") {
-                        if v.is_null() {
-                            cr["status"].as_object_mut().expect("obj").remove(k);
-                        } else {
-                            cr["status"][k] = v.clone();
+                    let mut pending = vec![(Vec::<String>::new(), &body["status"])];
+                    while let Some((keys, src)) = pending.pop() {
+                        let mut dst = &mut cr["status"];
+                        for key in &keys {
+                            if !dst.is_object() {
+                                *dst = json!({});
+                            }
+                            dst = dst
+                                .as_object_mut()
+                                .expect("obj")
+                                .entry(key.clone())
+                                .or_insert_with(|| json!({}));
+                        }
+                        let Some(src_obj) = src.as_object() else {
+                            *dst = src.clone();
+                            continue;
+                        };
+                        if !dst.is_object() {
+                            *dst = json!({});
+                        }
+                        let dst_obj = dst.as_object_mut().expect("obj");
+                        for (k, v) in src_obj {
+                            if v.is_null() {
+                                dst_obj.remove(k);
+                            } else if v.is_object() {
+                                pending
+                                    .push(([keys.as_slice(), std::slice::from_ref(k)].concat(), v));
+                            } else {
+                                dst_obj.insert(k.clone(), v.clone());
+                            }
                         }
                     }
                 } else {
@@ -2061,7 +2083,9 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
                 == "True"
         };
         rec(p).await.unwrap();
-        if !p {
+        if p {
+            h.cluster.lock().previews.get_mut(&pk).unwrap()["status"]["unrelated"] = json!("keep");
+        } else {
             h.cluster.lock().configmaps.remove(o);
             rec(p).await.unwrap();
             assert_eq!(
@@ -2086,6 +2110,14 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
         for mode in ["rv", "replace", "404", "delay"] {
             reset(&mut h.cluster.lock(), true);
             rec(p).await.unwrap();
+            if p {
+                let c = h.cluster.lock();
+                assert_eq!(
+                    c.previews[&pk]["status"]["outputs"],
+                    json!({"configMap":"pr-o-gamja","secret":"pr-o-gamja"})
+                );
+                assert_eq!(c.previews[&pk]["status"]["unrelated"], "keep");
+            }
             let before = {
                 let mut c = h.cluster.lock();
                 reset(&mut c, false);
@@ -2123,18 +2155,41 @@ async fn outputs_safe_across_replacement_conflict_delay_expiry_and_recreation() 
                 }
                 rec(p).await.unwrap();
             }
+            if p {
+                rec(p).await.unwrap();
+            }
             let c = h.cluster.lock();
             let uid = (if p { &c.secrets } else { &c.configmaps })
                 .get(o)
                 .and_then(|v| v["metadata"]["uid"].as_str());
             assert_eq!(uid, (mode == "replace").then_some("rep-uid"));
             let ok = if p {
-                c.previews[&pk]["status"]["outputs"] == json!({"configMap":"pr-o-gamja"})
+                let st = &c.previews[&pk]["status"];
+                st["outputs"] == json!({"configMap":"pr-o-gamja"})
+                    && st["unrelated"] == "keep"
+                    && st["deployment"].is_object()
                     && !c.previews[&pk].to_string().contains(SENTINEL_SECRET)
             } else {
                 c.stacks[&sk]["metadata"]["finalizers"] == json!([])
             };
             assert!(ok, "{p}:{mode}");
+        }
+        if p {
+            reset(&mut h.cluster.lock(), true);
+            rec(p).await.unwrap();
+            assert_eq!(
+                h.cluster.lock().previews[&pk]["status"]["outputs"],
+                json!({"configMap":"pr-o-gamja","secret":"pr-o-gamja"})
+            );
+            clock.advance_secs(3660);
+            rec(p).await.unwrap();
+            rec(p).await.unwrap();
+            let c = h.cluster.lock();
+            let st = &c.previews[&pk]["status"];
+            assert_eq!(st["expired"], true);
+            assert!(st.get("outputs").is_none());
+            assert_eq!(st["unrelated"], "keep");
+            assert!(st["deployment"].is_object());
         }
         {
             let mut c = h.cluster.lock();

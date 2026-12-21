@@ -762,7 +762,7 @@ impl<'a> CrRun<'a> {
     }
 
     /// Reconcile desired output ConfigMap/Secret state for this verified CR run.
-    /// Returns the `status.outputs` object when managing a Secret slot (`GamjaPreview`).
+    /// Returns the `status.outputs` merge-patch object when managing a Secret slot (`GamjaPreview`).
     pub async fn apply_outputs(
         &mut self,
         intent: OutputIntent,
@@ -781,7 +781,9 @@ impl<'a> CrRun<'a> {
                 .await?;
                 match secret {
                     SecretOutput::Unmanaged => Ok(None),
-                    SecretOutput::Absent => Ok(Some(json!({"configMap": name}))),
+                    SecretOutput::Absent => {
+                        Ok(Some(json!({"configMap": name, "secret": Value::Null})))
+                    }
                     SecretOutput::Present(data) => {
                         let encoded = data.into_iter().map(|(k, v)| (k, ByteString(v))).collect();
                         let base = Secret {
