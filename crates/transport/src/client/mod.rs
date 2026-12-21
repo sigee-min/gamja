@@ -137,6 +137,14 @@ impl Target {
         }
     }
 
+    #[cfg(feature = "sqs")]
+    pub(crate) fn covered_group_leaders(&self) -> Result<Vec<Connection>> {
+        match self {
+            Self::Direct(conn) => Ok(vec![conn.clone()]),
+            Self::Pooled(pool) => pool.covered_group_leader_connections(),
+        }
+    }
+
     pub(crate) fn all_ready_nodes(&self) -> Result<Vec<(String, Connection)>> {
         match self {
             Self::Direct(conn) => Ok(vec![("direct".to_owned(), conn.clone())]),

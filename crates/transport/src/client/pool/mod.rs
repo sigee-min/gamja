@@ -51,7 +51,7 @@ use model::{Error, Result, cache::ShardedCache};
 #[allow(clippy::disallowed_types)]
 // Paired with std::sync::Condvar for generation change notifications.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -121,6 +121,7 @@ struct PoolState {
     generation: u64,
     endpoints: Vec<AgentEndpoint>,
     group_leaders: BTreeMap<ReplicaGroupId, ReplicaId>,
+    sub_quorum_groups: BTreeSet<ReplicaGroupId>,
     decision_group: Option<ReplicaGroupId>,
     group_topology_active: bool,
     config: AgentPoolConfig,
@@ -154,6 +155,7 @@ impl AgentPool {
                     generation: 1,
                     endpoints,
                     group_leaders: BTreeMap::new(),
+                    sub_quorum_groups: BTreeSet::new(),
                     decision_group: None,
                     group_topology_active: false,
                     config,
@@ -243,11 +245,16 @@ impl AgentPool {
             }
             if let Some(groups) = replica_groups {
                 next.group_topology_active = true;
-                let next_leaders: BTreeMap<ReplicaGroupId, ReplicaId> = groups
-                    .iter()
-                    .filter(|g| !g.sub_quorum_fail_closed)
-                    .map(|g| (g.group_id, g.leader_replica))
-                    .collect();
+                let mut next_leaders = BTreeMap::new();
+                let mut next_sub_quorum = BTreeSet::new();
+                for group in groups {
+                    if group.sub_quorum_fail_closed {
+                        next_leaders.remove(&group.group_id);
+                        next_sub_quorum.insert(group.group_id);
+                    } else if !next_sub_quorum.contains(&group.group_id) {
+                        next_leaders.insert(group.group_id, group.leader_replica);
+                    }
+                }
                 if let Some(home) = decision_group {
                     home.validate()?;
                     if next.decision_group.is_some_and(|saved| saved != home) {
@@ -256,8 +263,9 @@ impl AgentPool {
                     changed |= next.decision_group.is_none();
                     next.decision_group = Some(home);
                 }
-                if next.group_leaders != next_leaders {
+                if next.group_leaders != next_leaders || next.sub_quorum_groups != next_sub_quorum {
                     next.group_leaders = next_leaders;
+                    next.sub_quorum_groups = next_sub_quorum;
                     changed = true;
                 }
             }
@@ -443,6 +451,18 @@ impl AgentPool {
             .collect()
     }
 
+    /// Return keep-alive connections covering every known replica group from one topology
+    /// snapshot, deduplicating shared leader endpoints only after verifying complete coverage.
+    /// Fails closed when any known group is sub-quorum or lacks a ready leader endpoint.
+    #[cfg(feature = "sqs")]
+    pub(crate) fn covered_group_leader_connections(&self) -> Result<Vec<super::Connection>> {
+        let state = self.inner.state.load();
+        collect_covered_group_leader_addrs(&state)?
+            .into_iter()
+            .map(|addr| self.peer_connection(addr))
+            .collect()
+    }
+
     pub(super) fn node_address(&self, node_id: &str) -> Result<SocketAddr> {
         let state = self.inner.state.load();
         let ep = state
@@ -499,17 +519,19 @@ fn rendezvous_score(group_id: ReplicaGroupId, key: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+fn ready_leader_endpoint(endpoints: &[AgentEndpoint], leader: ReplicaId) -> Option<&AgentEndpoint> {
+    endpoints
+        .iter()
+        .find(|ep| ep.replica_id == Some(leader) && ep.ready)
+}
+
 fn select_group_leader_for_key<'a>(state: &'a PoolState, key: &[u8]) -> Result<&'a AgentEndpoint> {
     if state.group_leaders.len() <= 1 {
         return select_primary(&state.endpoints);
     }
     let mut best: Option<([u8; 32], [u8; 16], &'a AgentEndpoint)> = None;
     for (&group_id, &leader_replica) in &state.group_leaders {
-        let Some(ep) = state
-            .endpoints
-            .iter()
-            .find(|ep| ep.replica_id == Some(leader_replica) && ep.ready)
-        else {
+        let Some(ep) = ready_leader_endpoint(&state.endpoints, leader_replica) else {
             continue;
         };
         let score = rendezvous_score(group_id, key);
@@ -527,10 +549,7 @@ fn collect_group_leader_endpoints(state: &PoolState) -> Vec<AgentEndpoint> {
     let mut seen = Vec::with_capacity(state.group_leaders.len());
     let mut out = Vec::with_capacity(state.group_leaders.len());
     for &leader_replica in state.group_leaders.values() {
-        if let Some(ep) = state
-            .endpoints
-            .iter()
-            .find(|ep| ep.replica_id == Some(leader_replica) && ep.ready)
+        if let Some(ep) = ready_leader_endpoint(&state.endpoints, leader_replica)
             && !seen.contains(&ep.address)
         {
             seen.push(ep.address);
@@ -538,6 +557,35 @@ fn collect_group_leader_endpoints(state: &PoolState) -> Vec<AgentEndpoint> {
         }
     }
     out
+}
+
+#[cfg(feature = "sqs")]
+fn collect_covered_group_leader_addrs(state: &PoolState) -> Result<Vec<SocketAddr>> {
+    if !state.group_topology_active {
+        return Ok(vec![select_primary(&state.endpoints)?.address]);
+    }
+    if let Some(&group_id) = state.sub_quorum_groups.first() {
+        return Err(Error::ResourceExhausted(
+            format!("replica group leader unavailable for group {group_id}").into(),
+        ));
+    }
+    if state.group_leaders.is_empty() {
+        return Err(Error::ResourceExhausted(
+            "no replica groups available".into(),
+        ));
+    }
+    let mut addrs = Vec::with_capacity(state.group_leaders.len());
+    for (&group_id, &leader_replica) in &state.group_leaders {
+        let ep = ready_leader_endpoint(&state.endpoints, leader_replica).ok_or_else(|| {
+            Error::ResourceExhausted(
+                format!("replica group leader unavailable for group {group_id}").into(),
+            )
+        })?;
+        addrs.push(ep.address);
+    }
+    addrs.sort_unstable();
+    addrs.dedup();
+    Ok(addrs)
 }
 
 fn validate_endpoints(endpoints: &[AgentEndpoint]) -> Result<()> {
