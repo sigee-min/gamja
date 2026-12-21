@@ -1,5 +1,6 @@
 //! Sorted Set (ZSet) commands: `ZADD`, `ZREM`, `ZRANGE`, `ZSCORE`, `ZCARD`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
@@ -55,27 +56,25 @@ pub fn cmd_zadd(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         Err(e) => return e,
     };
 
-    let mut order: Vec<Vec<u8>> = Vec::with_capacity(pair_count);
-    let mut dedup: HashMap<Vec<u8>, f64> = HashMap::with_capacity(pair_count);
+    let mut pairs: Vec<(&[u8], f64)> = Vec::with_capacity(pair_count);
+    let mut index: HashMap<&[u8], usize> = HashMap::with_capacity(pair_count);
     for pair in args[1..].as_chunks::<2>().0 {
         let score = match schema::parse_f64_arg(&pair[0]) {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let member = pair[1].to_vec();
-        if let Err(e) = schema::zset_score_sk(0, score, &member) {
+        let member = pair[1].as_ref();
+        if let Err(e) = schema::check_field_len(member) {
             return e;
         }
-        if !dedup.contains_key(&member) {
-            order.push(member.clone());
+        match index.entry(member) {
+            Entry::Occupied(entry) => pairs[*entry.get()].1 = score,
+            Entry::Vacant(entry) => {
+                entry.insert(pairs.len());
+                pairs.push((member, score));
+            }
         }
-        dedup.insert(member, score);
     }
-
-    let pairs: Vec<(Vec<u8>, f64)> = order
-        .into_iter()
-        .filter_map(|m| dedup.get(&m).copied().map(|sc| (m, sc)))
-        .collect();
 
     match zadd_atomic(engine, ks, &args[0], &pk, &pairs) {
         Ok(n) => RespValue::integer(n as i64),
@@ -88,7 +87,7 @@ fn zadd_atomic(
     ks: &Keyspace,
     raw_key: &[u8],
     pk: &str,
-    operands: &[(Vec<u8>, f64)],
+    operands: &[(&[u8], f64)],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
         let raw_meta = engine.get_raw_meta(pk)?;
@@ -102,7 +101,7 @@ fn zadd_atomic(
             current,
             operands
                 .iter()
-                .map(|(member, score)| (member.as_slice(), Some(*score))),
+                .map(|&(member, score)| (member, Some(score))),
         )?;
         meta.len = meta.len.saturating_add(added);
         if actions.is_empty() {
