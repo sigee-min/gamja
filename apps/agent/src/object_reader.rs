@@ -3,9 +3,43 @@
 
 use contracts::ObjectService;
 use model::ObjectInfo;
-use std::io::Read;
+use std::io::{Read, Write};
 
 const WINDOW_BYTES: usize = 1024 * 1024;
+
+/// Bounded single-buffer sink that discards unpublished bytes on any error or unwind.
+struct WindowWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+    overflowed: bool,
+    published: bool,
+}
+
+impl Write for WindowWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.overflowed || data.len() > self.limit.saturating_sub(self.buf.len()) {
+            self.overflowed = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "range response exceeded requested window",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for WindowWriter<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.buf.clear();
+        }
+    }
+}
 
 /// Bounded streaming `Read` adapter over one or more `ObjectService` source ranges.
 /// Holds at most [`WINDOW_BYTES`] in memory regardless of total object/part size.
@@ -42,12 +76,36 @@ impl<'a> BoundedSourcesReader<'a> {
                 continue;
             }
             let chunk_len = remaining.min(WINDOW_BYTES as u64);
-            self.buf.reserve(chunk_len as usize);
-            self.svc
-                .get_range(src, self.source_offset, chunk_len, &mut self.buf)
-                .map_err(std::io::Error::other)?;
-            self.source_offset = self.source_offset.saturating_add(self.buf.len() as u64);
-            return Ok(self.buf.len());
+            let limit = chunk_len as usize;
+            self.buf.reserve(limit);
+            let mut writer = WindowWriter {
+                buf: &mut self.buf,
+                limit,
+                overflowed: false,
+                published: false,
+            };
+            let res = self
+                .svc
+                .get_range(src, self.source_offset, chunk_len, &mut writer)
+                .map_err(std::io::Error::other);
+            let (overflowed, written) = (writer.overflowed, writer.buf.len());
+            if overflowed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "range response exceeded requested window",
+                ));
+            }
+            res?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "range response returned zero bytes before source end",
+                ));
+            }
+            writer.published = true;
+            drop(writer);
+            self.source_offset = self.source_offset.saturating_add(written as u64);
+            return Ok(written);
         }
         Ok(0)
     }
