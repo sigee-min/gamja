@@ -104,7 +104,7 @@ impl RdbEngine {
         platform_tables: PlatformTableClient,
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
-    ) -> Arc<Self> {
+    ) -> RdbResult<Arc<Self>> {
         Self::open_with_clock(
             store_router,
             slab,
@@ -122,7 +122,7 @@ impl RdbEngine {
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
         clock: Arc<dyn Clock>,
-    ) -> Arc<Self> {
+    ) -> RdbResult<Arc<Self>> {
         // Keep `open` strictly lazy w.r.t. `_gamja.rdb.*` platform-table creation so idle
         // `gamja-agent` nodes do not allocate local `TableId`s before `gamja-controller`
         // assigns cluster-authoritative IDs. Persisted `commit_seq` recovers immediately from
@@ -133,13 +133,13 @@ impl RdbEngine {
             config.idle_in_transaction_timeout_ms,
             clock,
         ));
-        let _ = tx_manager.recover_from_stores(&store_router.all_stores());
+        tx_manager.recover_from_stores(&store_router.all_stores())?;
         let catalog = Arc::new(RdbCatalog::with_bootstrap_scram_verifier(
             platform_tables,
             config.bootstrap_scram_verifier.clone(),
         ));
         let vector_indexes = Arc::new(VectorIndexRegistry::with_router(Arc::clone(&store_router)));
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             branch_writer: None,
             store_router,
             slab,
@@ -153,7 +153,7 @@ impl RdbEngine {
             schema_guard: Default::default(),
             rows_scanned: Arc::new(AtomicU64::new(0)),
             missing_defaults_cache: Arc::new(model::cache::ShardedCache::new(4096)),
-        })
+        }))
     }
 
     pub fn with_branch_writer(

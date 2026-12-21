@@ -1734,7 +1734,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         new_platform_client(&u_store, &slab),
         None,
         rdb::RdbConfig::default(),
-    );
+    )
+    .unwrap();
     let dup_res = u_eng
         .execute_statement(&s, "INSERT INTO vu VALUES (3, '[-0.0]')", &[])
         .await;
@@ -1775,7 +1776,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
                 new_platform_client(&st, &slab),
                 None,
                 rdb::RdbConfig::default(),
-            );
+            )
+            .unwrap();
             (st, eng)
         };
         let (st, eng) = open_eng(path);
@@ -2052,7 +2054,8 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         plat,
         None,
         RdbConfig::default(),
-    );
+    )
+    .unwrap();
     let s = RdbSessionContext::default();
     let big = "b".repeat(5000);
     let big_u = "u".repeat(5000);
@@ -2297,7 +2300,8 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
             s0_plat,
             None,
             RdbConfig::default(),
-        );
+        )
+        .unwrap();
         s0_eng
             .execute_statement(&s, "DROP DATABASE b_toast", &[])
             .await
@@ -2332,7 +2336,8 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
             plat,
             None,
             RdbConfig::default(),
-        );
+        )
+        .unwrap();
         eng.execute_statement(
             &s,
             "CREATE TABLE bt_ack (id INT PRIMARY KEY, note TEXT)",
@@ -2400,7 +2405,8 @@ async fn offline_vector_key_rebuild_multishard_slabfabric_drill() {
         d_plat,
         None,
         RdbConfig::default(),
-    );
+    )
+    .unwrap();
     let got = row_values(
         d_eng
             .execute_statement(&s, "SELECT payload FROM bt ORDER BY v", &[])

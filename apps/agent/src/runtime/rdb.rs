@@ -93,7 +93,7 @@ pub struct RdbExtensionDeps {
 
 /// Build the `:7000` `/v1/rdb/*` RPC extension backed by unconditional [`MicroStoreRouter`],
 /// `SlabFabric`, `_gamja.rdb.*` platform tables, and `SqsEngine` transactional outbox delivery.
-pub fn build_rdb_extension(deps: RdbExtensionDeps) -> (RdbRpcExtension, Arc<RdbEngine>) {
+pub fn build_rdb_extension(deps: RdbExtensionDeps) -> Result<(RdbRpcExtension, Arc<RdbEngine>)> {
     let mut config = RdbConfig::default();
     if let Ok(region) = std::env::var(model::env::RDB_REGION)
         && !region.trim().is_empty()
@@ -128,7 +128,8 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> (RdbRpcExtension, Arc<RdbE
         Some(deps.sqs),
         config,
     )
+    .map_err(model::Error::backend)?
     .with_branch_writer(deps.branch_writer);
     let ext = RdbRpcExtension::new(Arc::clone(&engine) as Arc<dyn RdbPort>);
-    (ext, engine)
+    Ok((ext, engine))
 }

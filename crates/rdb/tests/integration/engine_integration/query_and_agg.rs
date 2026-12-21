@@ -2458,7 +2458,8 @@ async fn materialized_composite_equijoin_covers_dups_resize_outer_and_budget() {
             max_query_bytes: 1600,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let q = "SELECT l.id, r.a FROM cm_l l INNER JOIN cm_br r ON l.a=r.a AND l.b=r.a AND l.c=r.a";
     assert_eq!(got(low.execute_statement(&s, q, &[]).await.unwrap()), "5:9");
 }

@@ -99,7 +99,8 @@ impl RdbHarness {
             platform,
             Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
             RdbConfig::default(),
-        );
+        )
+        .unwrap();
         Self {
             _dir: dir,
             store,
@@ -128,7 +129,8 @@ impl RdbHarness {
             platform,
             Some(Arc::clone(&sqs) as Arc<dyn SqsPort>),
             RdbConfig::default(),
-        );
+        )
+        .unwrap();
         Self {
             _dir,
             store,

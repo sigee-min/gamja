@@ -198,7 +198,7 @@ pub(super) fn init_data_services(
             table: Arc::clone(&opened_tables.table_port),
             ensure: Arc::clone(&opened_tables.ensure_port),
             sqs: Arc::clone(sqs_extension.engine()) as Arc<dyn contracts::sqs::SqsPort>,
-        });
+        })?;
     let projection_rpc = Arc::new(AgentProjectionRpc::routed(
         Arc::clone(router),
         catalog.clone(),
@@ -648,4 +648,39 @@ pub(super) fn init_replication_and_shield(
         },
         services,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AgentNode, test_support::replicated_pair::k4_agent_cfg};
+    use rdb::storage::branch_io::RDB_COMMIT_SEQ_KEY as KEY;
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    use volume::{DEFAULT_KV_COMMIT_TIMEOUT as TO, KvOp};
+
+    #[test]
+    fn rdb_recovery_error_fails_startup_before_rpc_registration() -> model::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let addr0 = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let cfg = k4_agent_cfg("rdb-bad-seq", "rack-a", &data, addr0, false, 32);
+        let node = AgentNode::start(cfg.clone())?;
+        let store = node.microstore_router().shards()[0]
+            .engine_composition_store()
+            .0;
+        store.commit_kv_ops(&[KvOp::Put(KEY, b"bad")], TO)?;
+        drop(store);
+        node.shutdown()?;
+        let listener = transport::PreboundListener::bind_loopback_ephemeral()?;
+        let addr = listener.addr();
+        let err = AgentNode::start_with_listener(cfg, listener)
+            .err()
+            .ok_or_else(|| model::Error::conflict("expected RDB recovery error"))?;
+        let msg = err.to_string();
+        assert!(
+            msg.contains("corrupt RDB persisted commit_seq length"),
+            "{msg}"
+        );
+        assert!(TcpStream::connect(addr).is_err());
+        Ok(())
+    }
 }
