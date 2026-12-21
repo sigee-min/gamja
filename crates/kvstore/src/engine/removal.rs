@@ -47,6 +47,9 @@ impl Removal {
             }
 
             let removed = existing.len();
+            let Some(remaining) = engine.checked_remove_len(&pk, &prev, removed as u64)? else {
+                continue;
+            };
             let delete = |key| TransactWriteAction::Delete {
                 table_id: engine.table_id(),
                 key,
@@ -60,12 +63,12 @@ impl Removal {
                 actions.push(delete(schema::table_key(&pk, sk)));
             }
             let publication = engine.publication(&pk, Some(&prev), false)?;
-            if prev.len <= removed as u64 {
+            if remaining == 0 {
                 publication.retire(engine, &pk, &mut actions);
                 actions.push(delete(schema::key_index_key(ks, key)?));
             } else {
                 let mut next = prev.clone();
-                next.len -= removed as u64;
+                next.len = remaining;
                 next.rev = KeyMeta::next_rev(Some(&prev));
                 publication.publish(engine, &pk, &mut next, &mut actions);
             }
