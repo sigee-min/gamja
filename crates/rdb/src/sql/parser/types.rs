@@ -2,7 +2,10 @@
 
 use super::Parser;
 use crate::sql::token::Token;
-use contracts::rdb::{RdbColumnType, RdbError, RdbResult};
+use contracts::{
+    rdb::{RdbColumnType, RdbError, RdbResult},
+    table::MAX_VECTOR_DIMENSION,
+};
 
 impl Parser<'_> {
     pub(super) fn parse_column_type(&mut self) -> RdbResult<RdbColumnType> {
@@ -62,8 +65,13 @@ impl Parser<'_> {
                 }
             }
             "vector" => RdbColumnType::Vector(
-                self.parse_optional_type_modifiers("vector dimension", 1, 16_384, false)?
-                    .map(|d| d as u32),
+                self.parse_optional_type_modifiers(
+                    "vector dimension",
+                    1,
+                    i64::from(MAX_VECTOR_DIMENSION),
+                    false,
+                )?
+                .map(|d| d as u32),
             ),
             other => match [
                 ("smallserial", RdbColumnType::Int2),

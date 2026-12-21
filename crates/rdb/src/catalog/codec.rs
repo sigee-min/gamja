@@ -4,7 +4,7 @@ use super::types::{
     ClusterMeta, ColumnDef, DatabaseMeta, ExtensionMeta, IndexMeta, IndexMethod, RoleMeta,
     SchemaMeta, SnapshotMeta, TableConstraint, TableMeta, VectorOpClass,
 };
-use contracts::rdb::RdbColumnType;
+use contracts::{rdb::RdbColumnType, table::MAX_VECTOR_DIMENSION};
 use model::{
     Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
@@ -74,8 +74,14 @@ macro_rules! scalar_col_type_tags {
             match ty {
                 $(RdbColumnType::$variant => w.write_u8($tag),)*
                 RdbColumnType::Vector(dim) => {
+                    let dim = dim
+                        .map(|d| {
+                            check_vector_dim(d)
+                                .map_err(|msg| Error::invalid_input("vector_dim", msg))
+                        })
+                        .transpose()?;
                     w.write_u8(14);
-                    w.write_opt(*dim, |w, d| {
+                    w.write_opt(dim, |w, d| {
                         w.write_u32_be(d);
                         Ok(())
                     })?;
@@ -95,7 +101,10 @@ macro_rules! scalar_col_type_tags {
             match r.read_u8()? {
                 $($tag => Ok(RdbColumnType::$variant),)*
                 14 => {
-                    let dim = r.read_opt("vector_dim", BinaryReader::read_u32_be)?;
+                    let dim = r
+                        .read_opt("vector_dim", BinaryReader::read_u32_be)?
+                        .map(|d| check_vector_dim(d).map_err(Error::corruption))
+                        .transpose()?;
                     Ok(RdbColumnType::Vector(dim))
                 }
                 15 => Ok(RdbColumnType::Array(Box::new(read_col_type(r, depth + 1)?))),
@@ -178,6 +187,15 @@ fn read_constraint(r: &mut BinaryReader<'_>) -> Result<TableConstraint> {
         }),
         _ => Err(Error::corruption("unknown table constraint tag")),
     }
+}
+
+fn check_vector_dim(dim: u32) -> std::result::Result<u32, String> {
+    if (1..=u32::from(MAX_VECTOR_DIMENSION)).contains(&dim) {
+        return Ok(dim);
+    }
+    Err(format!(
+        "vector dimension {dim} out of range 1..={MAX_VECTOR_DIMENSION}"
+    ))
 }
 
 fn check_pk_col(idx: usize, col_count: usize) -> std::result::Result<u32, String> {
@@ -545,7 +563,9 @@ mod tests {
             (Timestamp, &[12]),
             (Timestamptz, &[13]),
             (Vector(None), &[14, 0]),
+            (Vector(Some(1)), &[14, 1, 0, 0, 0, 1]),
             (Vector(Some(128)), &[14, 1, 0, 0, 0, 128]),
+            (Vector(Some(16_384)), &[14, 1, 0, 0, 64, 0]),
             (arr(4), &[15, 15, 15, 15, 3]),
         ];
         for (ty, tag) in cases {
@@ -557,15 +577,36 @@ mod tests {
         let Ok(CatalogRecord::Table(mut t)) = decode_catalog_record(&seal(&[3])) else {
             unreachable!()
         };
-        t.columns[0].col_type = arr(5);
-        let err = encode_catalog_record(&CatalogRecord::Table(t));
-        assert!(matches!(err, Err(Error::InvalidArgument(_))));
-        for bad in [&[15, 15, 15, 15, 15, 3][..], &[0], &[16], &[255]] {
-            assert!(matches!(
-                decode_catalog_record(&seal(bad)),
-                Err(Error::Corruption(_))
-            ));
-        }
+        let bad_enc: Vec<_> = [
+            arr(5),
+            Vector(Some(0)),
+            Vector(Some(16_385)),
+            Vector(Some(65_537)),
+            Array(Box::new(Vector(Some(0)))),
+        ]
+        .into_iter()
+        .filter(|ty| {
+            t.columns[0].col_type = ty.clone();
+            !matches!(
+                encode_catalog_record(&CatalogRecord::Table(t.clone())),
+                Err(Error::InvalidArgument(_))
+            )
+        })
+        .collect();
+        let bad_dec: Vec<_> = [
+            &[15, 15, 15, 15, 15, 3][..],
+            &[0],
+            &[16],
+            &[255],
+            &[14, 1, 0, 0, 0, 0],
+            &[14, 1, 0, 0, 64, 1],
+            &[14, 1, 0, 1, 0, 1],
+            &[15, 14, 1, 0, 0, 0, 0],
+        ]
+        .into_iter()
+        .filter(|b| !matches!(decode_catalog_record(&seal(b)), Err(Error::Corruption(_))))
+        .collect();
+        assert_eq!((bad_enc, bad_dec), (vec![], vec![]));
         let seal_flags = |flags| {
             let mut tail = [0u8; 26];
             tail[0] = flags;
