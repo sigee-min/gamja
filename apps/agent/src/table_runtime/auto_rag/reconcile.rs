@@ -38,16 +38,6 @@ const DEFAULT_REPAIR_KEYS_PER_TURN: usize = 32;
 const MAX_RECONCILE_STATES: usize = 16;
 pub(super) const DEFAULT_DISCOVERY_BUDGET: usize = 16;
 
-/// Upper bound in turns to revisit any visible key in a discovery lane under `budget`,
-/// independent of work remaining in a sibling lane.
-#[cfg(test)]
-pub(super) const fn revisit_bound_turns(visible_keys: usize, budget: usize) -> usize {
-    // Reserve 1 probe for prune, half for the sibling lane, and 2 units (raw+probe) per key.
-    let min_keys = budget.saturating_sub(1) / 4;
-    let step = if min_keys == 0 { 1 } else { min_keys };
-    2 * (visible_keys.div_ceil(step) + 1)
-}
-
 enum ReconcileDisposition {
     NoWork,
     Failed,
