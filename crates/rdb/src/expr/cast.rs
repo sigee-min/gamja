@@ -8,7 +8,8 @@ use super::jsonb::validate_jsonb;
 pub use compare::compare_values;
 pub(crate) use compare::{hash_sql_key, sql_key_eq};
 use contracts::rdb::{
-    RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_numeric_text,
+    RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_bytea_text,
+    parse_numeric_text,
 };
 pub(super) use contracts::rdb::{invalid_numeric, parse_decimal};
 pub use contracts::rdb::{parse_uuid, parse_vector_text};
@@ -77,13 +78,7 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
         RdbColumnType::Bytea => match val {
             RdbValue::Bytea(b) => Ok(RdbValue::Bytea(b.clone())),
             RdbValue::Text(s) => {
-                if let Some(hex) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("\\X")) {
-                    let bytes = model::hex::decode_vec(hex)
-                        .map_err(|_| RdbError::invalid_text_rep("invalid bytea hex literal"))?;
-                    Ok(RdbValue::Bytea(bytes))
-                } else {
-                    Ok(RdbValue::Bytea(s.as_bytes().to_vec()))
-                }
+                parse_bytea_text(s, "invalid bytea hex literal").map(RdbValue::Bytea)
             }
             _ => Err(RdbError::datatype_mismatch("cannot cast value to bytea")),
         },

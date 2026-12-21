@@ -4,11 +4,11 @@ mod array;
 mod numeric;
 
 use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_float4_text,
-    parse_float8_text, parse_int2_text, parse_int4_text, parse_int8_text, parse_jsonb_binary,
-    parse_numeric_text, parse_timestamp_text, parse_uuid, parse_vector_text, validate_jsonb,
+    RdbColumnMeta, RdbColumnType, RdbError, RdbErrorCode, RdbResult, RdbValue, parse_bytea_text,
+    parse_float4_text, parse_float8_text, parse_int2_text, parse_int4_text, parse_int8_text,
+    parse_jsonb_binary, parse_numeric_text, parse_timestamp_text, parse_uuid, parse_vector_text,
+    validate_jsonb,
 };
-use model::hex;
 
 /// Microseconds between Unix epoch (`1970-01-01`) and PostgreSQL epoch (`2000-01-01`).
 const PG_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
@@ -183,15 +183,7 @@ fn decode_text_param(text: &str, oid: u32) -> RdbResult<RdbValue> {
         700 => parse_float4_text(text, true).map(RdbValue::Float4),
         701 => parse_float8_text(text, true).map(RdbValue::Float8),
         1700 => parse_numeric_text(text).map(RdbValue::Numeric),
-        17 => {
-            if let Some(hex_part) = text.strip_prefix("\\x") {
-                hex::decode_vec(hex_part)
-                    .map(RdbValue::Bytea)
-                    .map_err(|_| RdbError::invalid_text_rep("invalid hex bytea parameter"))
-            } else {
-                Ok(RdbValue::Bytea(text.as_bytes().to_vec()))
-            }
-        }
+        17 => parse_bytea_text(text, "invalid hex bytea parameter").map(RdbValue::Bytea),
         3802 => validate_jsonb(text).map(RdbValue::Jsonb),
         2950 => parse_uuid(text)
             .map(RdbValue::Uuid)

@@ -251,6 +251,7 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         (None, vec![vec![Some("1".into()), Some("alpha".into())]])
     );
     // 3b. Binary vector (16385), numeric (1700), and JSONB (3802) validation before binding.
+    prod.query_ok("CREATE TABLE bytea_t (v bytea)").await;
     let (e22, sub) = (Err("22P02"), format!("[1.5,-0,{}]", f32::from_bits(1)));
     let (nj, nu): (&[u8], &[u8]) = (br#"{"a":[null,"x\n\"y\u0041"]}"#, b"\x01{\"a\":null}");
     let (mut bad, hx) = (Vec::new(), |s: &str| model::hex::decode_vec(s).unwrap());
@@ -418,7 +419,56 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             ok(&w.map(Some))
         );
     }
+    let e_b = (Err("22P02".into()), false, b"I".to_vec());
+    let bytea_specs =
+        "\\x41:41 \\X41:41 \\xaB0f:ab0f \\X00Ff:00ff \\x: \\X: : abc:616263 \\x0 \\X0 \\xgg \\Xgg";
+    for spec in bytea_specs.split(' ') {
+        let mut it = spec.split(':');
+        let (raw, hex_w) = (it.next().unwrap(), it.next());
+        let (cast, b_raw) = (format!("SELECT '{raw}'::bytea"), Some(raw.as_bytes()));
+        if let Some(h) = hex_w {
+            let (wb, wt) = (hx(h), format!("\\x{h}").into_bytes());
+            for (rf, exp) in [(0, wt.as_slice()), (1, wb.as_slice())] {
+                let w = ok(&[Some(exp)]);
+                assert_eq!(rt("SELECT $1", 17, 0, &[b_raw], &[rf]).await, w, "{raw}");
+                assert_eq!(rt(&cast, 25, 0, &[], &[rf]).await, w, "{raw}");
+            }
+        } else {
+            let ec = (Err("22P02".into()), true, b"I".to_vec());
+            let ins = "INSERT INTO bytea_t (v) VALUES ($1)";
+            assert_eq!(rt("SELECT $1", 17, 0, &[b_raw], &[0]).await, e_b, "{raw}");
+            assert_eq!(rt(ins, 17, 0, &[b_raw], &[0]).await, e_b, "{raw}");
+            assert_eq!(rt(&cast, 25, 0, &[], &[0]).await, ec, "{raw}");
+        }
+    }
+    for raw in [&b"\\X41"[..], b"\\Xgg", b"\\X0"] {
+        assert_eq!(
+            rt("SELECT $1", 17, 1, &[Some(raw)], &[1]).await,
+            ok(&[Some(raw)])
+        );
+    }
+    let n0 = rt("SELECT $1", 17, 0, &[None], &[0]).await;
+    assert_eq!(
+        (n0, rt("SELECT $1", 17, 1, &[None], &[1]).await),
+        (ok(&[None]), ok(&[None]))
+    );
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+    let cnt = prod.query_ok("SELECT COUNT(*) FROM bytea_t").await;
+    assert_eq!(cnt.rows[0][0].as_deref(), Some("0"));
+    for raw in ["\\xgg", "\\Xgg"] {
+        let b = prod
+            .extended_query("SELECT $1", &[17], &[Some(raw.as_bytes())], &[0], &[0])
+            .await;
+        let c = prod.simple_query(&format!("SELECT '{raw}'::bytea")).await;
+        assert_eq!(
+            (b.error_sqlstate.as_deref(), b.error_message.as_deref()),
+            (Some("22P02"), Some("invalid hex bytea parameter"))
+        );
+        assert_eq!(
+            (c.error_sqlstate.as_deref(), c.error_message.as_deref()),
+            (Some("22P02"), Some("invalid bytea hex literal"))
+        );
+    }
 
     // 3c. Checked text parsing for int2/int4/int8/float4/float8: Bind vs CAST parity.
     let e03 = Err("22003");
