@@ -173,6 +173,18 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         auth_rt
             .auto_rag()
             .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
+        let (ast, rag) = (auth_rt.engine().store(), auth_rt.auto_rag());
+        let pr = |p: &[u8], s: &str| [p, s.as_bytes()].concat();
+        let (pub_pfx, ip) = (ar::AUTO_RAG_PUBLICATION_PREFIX, ar::AUTO_RAG_POLICY_PREFIX);
+        let ij = ar::AUTO_RAG_JOB_PREFIX;
+        let wr = |k: &[u8], v: Option<&[u8]>| {
+            let op = v.map_or(volume::KvOp::Delete(k), |b| volume::KvOp::Put(k, b));
+            ast.commit_kv_ops(&[op], volume::DEFAULT_KV_COMMIT_TIMEOUT)
+        };
+        wr(&pr(ij, "b-empty"), Some(b"bad"))?;
+        let r0 = rag.get_bucket_auto_index("b-empty");
+        assert!(matches!(r0, Err(Error::Corruption(_))), "got {r0:?}");
+        wr(&pr(ij, "b-empty"), None)?;
         let req_v1: CreateAutoRagPolicyReq = serde_json::from_str(
             r#"{"policy_id":"pol-precreate","source_bucket":"kb-docs","prefix_filter":"guides/","target_table":"kb_chunks","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
         )
@@ -464,11 +476,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         std::thread::scope(|s| (0..3).for_each(|t| _ = s.spawn(move || run(t))));
         eng.delete_table(vid)?;
         // Bounded bucket status & ownership snapshot contract (#4160).
-        let (ast, rag) = (auth_rt.engine().store(), auth_rt.auto_rag());
         let bp = rag.get_policy("pol-precreate")?.unwrap();
-        let pr = |p: &[u8], s: &str| [p, s.as_bytes()].concat();
-        let (pb, ip) = (ar::AUTO_RAG_PUBLICATION_PREFIX, ar::AUTO_RAG_POLICY_PREFIX);
-        let ij = ar::AUTO_RAG_JOB_PREFIX;
         let mp = |id: &str, b: &str, t: &str| {
             let mut p = bp.clone();
             (p.policy_id, p.source_bucket, p.target_table) = (id.into(), b.into(), t.into());
@@ -481,21 +489,12 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
             );
             ac::encode_bucket_job(&j(s)).unwrap()
         };
-        let wr = |k: &[u8], v: Option<&[u8]>| -> Result<()> {
-            let mut tx = ast.begin_write()?;
-            match v {
-                Some(b) => tx.put(k, b)?,
-                None => tx.delete(k)?,
-            }
-            tx.commit().map(|_| ())
-        };
         let mut sd = |k: Vec<u8>, v: Vec<u8>| (wr(&k, Some(&v)), seeded.push(k)).0;
         for i in 0..18 {
             let (id, b) = (format!("bucket.s{i:02}"), format!("s{i:02}"));
-            let sk = format!("policy/{id}/stack");
             sd(pr(ip, &id), mp(&id, &b, "shared_tbl"))?;
             sd(pr(ij, &b), mj(&b, &id, "shared_tbl", 77))?;
-            sd(pr(pb, &sk), b"1".into())?;
+            sd(pr(pub_pfx, &format!("policy/{id}/stack")), b"1".into())?;
         }
         sd(pr(ip, "z-sib"), mp("z-sib", "b-own", "tz"))?;
         sd(pr(ip, "a-sib"), mp("a-sib", "b-own", "ta"))?;
@@ -529,13 +528,11 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         let jv = mj("flip", "bucket.flip", "flip_tbl", 77);
         wr(&jf, Some(&jv))?;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (sb, tb, pf, jb) = (Arc::clone(ast), Arc::clone(&stop), fk.clone(), jf.clone());
+        let (sb, tb, pf, jb) = (Arc::clone(ast), Arc::clone(&stop), fk, jf);
+        let (pk, jk) = (pf.clone(), jb.clone());
         let fl = std::thread::spawn(move || {
             let pair = [(&jb, &pf, &fv), (&pf, &jb, &jv)];
-            for n in 0usize.. {
-                if tb.load(Relaxed) {
-                    break;
-                }
+            for n in (0usize..).take_while(|_| !tb.load(Relaxed)) {
                 let (d, p, v) = pair[n & 1];
                 let ops = [volume::KvOp::Delete(d), volume::KvOp::Put(p, v)];
                 let _ = sb.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT);
@@ -544,7 +541,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         assert!((0..400).all(|_| put("b-flip", "flip_tbl").as_ref().is_err_and(tc)));
         stop.store(true, Relaxed);
         fl.join().unwrap();
-        let _ = (wr(&fk, None)?, wr(&jf, None)?);
+        let _ = (wr(&pk, None)?, wr(&jk, None)?);
         table_router.shutdown();
     }
 

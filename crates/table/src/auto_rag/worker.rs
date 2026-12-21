@@ -164,6 +164,17 @@ impl MetadataSnapshot {
                 Ok(super::store::ScanStep::Continue)
             },
         )?;
+        // If nothing exists past rag_policy/, still check rag_job/<bucket> on this snapshot.
+        if !job_loaded {
+            self.cursor.visit_page(
+                Some(&super::store::before_slash_prefix(AUTO_RAG_JOB_PREFIX)),
+                1,
+                |snap, _, _| {
+                    out.job = super::store::load_job_snap(snap, bucket)?;
+                    Ok(())
+                },
+            )?;
+        }
         out.other_policies.sort_unstable();
         Ok(out)
     }
