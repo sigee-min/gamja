@@ -2046,9 +2046,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let err_next = Arc::new(AtomicUsize::new(0));
         let hold_next = Arc::new(AtomicUsize::new(0));
         let p2_gate = Arc::new(tokio::sync::Notify::new());
+        let (list_hold_tx, list_hold_rx) = watch::channel(false);
+        let lm = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
         let starts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
         let active = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
-        let (st, ac, cl, ol, sl, ef, hf, pg) = (
+        let (st, ac, cl, ol, sl, ef, hf, pg, lmt) = (
             starts.clone(),
             active.clone(),
             cur_list.clone(),
@@ -2057,10 +2059,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             err_next.clone(),
             hold_next.clone(),
             p2_gate.clone(),
+            lm.clone(),
         );
         let cp = cr_prefix.clone();
         let service = tower::service_fn(move |req: Request<KubeBody>| {
-            let (st, ac, cl, ol, sl, ef, hf, pg) = (
+            let (st, ac, cl, ol, sl, ef, hf, pg, lm, mut lhr) = (
                 st.clone(),
                 ac.clone(),
                 cl.clone(),
@@ -2069,6 +2072,8 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 ef.clone(),
                 hf.clone(),
                 pg.clone(),
+                lm.clone(),
+                list_hold_rx.clone(),
             );
             let (prx, srx, crx, rtx, etx) = (
                 prim_rx.clone(),
@@ -2110,12 +2115,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                     let body = ol.lock().take().unwrap_or_else(|| cl.lock().clone());
                     return Ok(json_response(StatusCode::OK, &body));
                 }
-                if req.method() == Method::GET
-                    && (path == sp
-                        || path == cm
-                        || path.starts_with("/api/v1/namespaces/tenant-b/")
-                        || path.starts_with("/api/v1/namespaces/tenant-c/"))
-                {
+                if req.method() == Method::GET && path.starts_with("/api/v1/namespaces/") {
                     if watch {
                         *st.lock().entry(path.clone()).or_default() += 1;
                         *ac.lock().entry(path.clone()).or_default() += 1;
@@ -2132,6 +2132,27 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                         }
                         pending::<()>().await;
                     }
+                    struct Lg(Arc<[AtomicUsize; 4]>, bool);
+                    impl Drop for Lg {
+                        fn drop(&mut self) {
+                            self.0[0].fetch_sub(1, Ordering::SeqCst);
+                            if !self.1 {
+                                self.0[2].fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    lm[3].fetch_add(1, Ordering::SeqCst);
+                    let cur = lm[0].fetch_add(1, Ordering::SeqCst) + 1;
+                    lm[1].fetch_max(cur, Ordering::SeqCst);
+                    let mut g = Lg(lm, false);
+                    if path.contains("/fail-") {
+                        g.1 = true;
+                        return Ok(k8s_status(StatusCode::INTERNAL_SERVER_ERROR, "X", "fail"));
+                    }
+                    if path.contains("/hold-") {
+                        let _ = lhr.wait_for(|h| !*h).await;
+                    }
+                    g.1 = true;
                     let body = if path == sp {
                         let _ = etx.send("sec-list");
                         sl.lock().clone()
@@ -2417,7 +2438,85 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         tokio::time::advance(Duration::from_millis(1000)).await;
         assert_eq!(next(&mut rec_rx, 500, "u2r fresh +1s").await, cr_path);
 
+        list_hold_tx.send(true).expect("hold");
+        lmt[1].store(0, Ordering::SeqCst);
+        let send_ns = |ev, ns: &str, u: &str| {
+            let o = make_cr(ns, "app", u, "");
+            let _ = prim_tx.send(watch_line(json!({"type":ev,"object":o})));
+        };
+        for i in 0..12 {
+            send_ns("ADDED", &format!("hold-{i:02}"), &format!("h{i}"));
+            wait_ev("prim").await;
+        }
+        send_ns("ADDED", "fail-00", "f0");
+        wait_ev("prim").await;
+        for c in 0..4 {
+            for ev in ["ADDED", "DELETED"] {
+                send_ns(ev, "churn-00", &format!("c{c}"));
+                wait_ev("prim").await;
+            }
+        }
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let peak = lmt[1].load(Ordering::SeqCst);
+        assert!(peak > 0 && peak <= 16, "{kind} peak={peak}");
+        sec_ev("MODIFIED", "source-3", "20", false);
+        assert_eq!(next(&mut rec_rx, 500, "active").await, cr_path);
+        send_ns("DELETED", "hold-00", "h0");
+        wait_ev("prim").await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(lmt[2].load(Ordering::SeqCst) >= 2, "{kind} cancel");
+        list_hold_tx.send(false).expect("release");
+        let wait_ns = async |ns: &str| {
+            let w = format!("/api/v1/namespaces/{ns}/secrets");
+            for _ in 0..4096 {
+                if starts.lock().contains_key(&w) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!("{kind} missed {w}");
+        };
+        for i in 1..12 {
+            wait_ns(&format!("hold-{i:02}")).await;
+        }
+        let bad = |p: &String| p.contains("churn-00") || p.contains("hold-00");
+        assert!(!starts.lock().keys().any(bad), "{kind} stale");
+        for n in [10usize, 1000] {
+            lmt[1].store(0, Ordering::SeqCst);
+            let before = lmt[3].load(Ordering::SeqCst);
+            let t0 = std::time::Instant::now();
+            let mut lats = Vec::with_capacity(n);
+            for i in 0..n {
+                let ts = std::time::Instant::now();
+                let ns = format!("s{n}-{i}");
+                send_ns("ADDED", &ns, &ns);
+                wait_ev("prim").await;
+                lats.push(ts.elapsed().as_micros());
+            }
+            for i in 0..n {
+                wait_ns(&format!("s{n}-{i}")).await;
+            }
+            lats.sort_unstable();
+            let p = lmt[1].load(Ordering::SeqCst);
+            assert!(p <= 16, "{kind} n={n} peak={p}");
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let ls = lmt[3].load(Ordering::SeqCst) - before;
+            let us = (lats[n / 2], lats[n * 95 / 100], lats[n - 1]);
+            println!("{kind} n={n} p={p} l={ls} ms={ms:.1} us={us:?}");
+            if n == 10 {
+                for i in 0..n {
+                    let ns = format!("s{n}-{i}");
+                    send_ns("DELETED", &ns, &ns);
+                    wait_ev("prim").await;
+                }
+            }
+        }
         // 8. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
+        let (s2, c2) = counts(&starts);
         send_cr("DELETED", "shop", "u2r", "source-3", None);
         wait_ev("prim").await;
         tokio::time::advance(Duration::from_millis(100)).await;
