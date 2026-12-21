@@ -6,7 +6,7 @@
 //! before serving any read or write. Marker presence alone never clears a store: actual key data
 //! across rows, indexes, vector record PKs, and branch overlay/history keys is always validated.
 
-use super::{branch_io::visit_raw_prefix, keys::RDB_NS_PREFIX};
+use super::keys::RDB_NS_PREFIX;
 use branch::keys as bkeys;
 use contracts::{
     rdb::{RdbError, decimal_text::parse_decimal},
@@ -155,19 +155,37 @@ pub fn check_store_numeric_key_format(
         (bkeys::HIST_GEN, "branch_hist_gen"),
     ];
     for (prefix, ctx) in prefixes {
-        let mut format_err: Option<NumericKeyFormatError> = None;
-        let scan_res = visit_raw_prefix(snap, prefix, volume::tree::MAX_SCAN, |k, v| {
-            if let Err(err) = inspect_entry(&mut state, prefix, k, v, ctx) {
-                format_err = Some(err);
-                return Err(Error::corruption("numeric_key_format_rejected"));
-            }
-            Ok(())
-        });
-        if let Some(err) = format_err {
-            return Err(err);
+        if !snap.may_contain_prefix(prefix) {
+            continue;
         }
-        if let Err(err) = scan_res {
-            return Err(NumericKeyFormatError::Storage(err.to_string()));
+        let cloned = snap
+            .try_clone()
+            .map_err(|e| NumericKeyFormatError::Storage(e.to_string()))?;
+        let mut cursor = volume::PrefixPageCursor::new(cloned, prefix)
+            .map_err(|e| NumericKeyFormatError::Storage(e.to_string()))?;
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let mut format_err: Option<NumericKeyFormatError> = None;
+            let (visited, next_after) = cursor
+                .visit_page(after.as_deref(), volume::tree::MAX_SCAN, |_snap, k, v| {
+                    if let Err(err) = inspect_entry(&mut state, prefix, k, v, ctx) {
+                        format_err = Some(err);
+                        return Err(Error::corruption("numeric_key_format_rejected"));
+                    }
+                    Ok(())
+                })
+                .map_err(|err| {
+                    format_err
+                        .take()
+                        .unwrap_or_else(|| NumericKeyFormatError::Storage(err.to_string()))
+                })?;
+            if let Some(err) = format_err {
+                return Err(err);
+            }
+            if visited == 0 || next_after.is_none() {
+                break;
+            }
+            after = next_after;
         }
     }
 

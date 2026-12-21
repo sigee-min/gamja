@@ -29,10 +29,7 @@ use contracts::{
     rdb::{RdbError, RdbResult, RdbTxId},
     slab::SlabPort,
 };
-use model::{
-    cache::ShardedCache,
-    time::{Clock, SystemClock},
-};
+use model::time::{Clock, SystemClock};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -43,7 +40,6 @@ use std::{
 };
 
 const MAX_COMMIT_HISTORY: usize = 512;
-const OBSERVED_STORES_CAP: usize = 1024;
 /// Default maximum concurrent active MVCC transactions per engine.
 pub const MAX_ACTIVE_TXS: usize = 4096;
 /// Default idle-in-transaction session timeout (5 minutes).
@@ -99,7 +95,7 @@ pub struct TxManager {
     max_active_txs: usize,
     idle_timeout_ms: u64,
     clock: Arc<dyn Clock>,
-    observed_stores: ShardedCache<usize, ()>,
+    observed_stores: sequence::ObservedStores,
     inner: Mutex<TxManagerInner>,
 }
 
@@ -125,7 +121,7 @@ impl TxManager {
             max_active_txs: max_active_txs.max(1),
             idle_timeout_ms,
             clock,
-            observed_stores: ShardedCache::new(OBSERVED_STORES_CAP),
+            observed_stores: sequence::ObservedStores::new(),
             inner: Mutex::new(TxManagerInner {
                 active: BTreeMap::new(),
                 history: VecDeque::with_capacity(MAX_COMMIT_HISTORY),
