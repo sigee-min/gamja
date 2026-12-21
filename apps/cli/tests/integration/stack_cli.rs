@@ -397,24 +397,20 @@ pub(super) async fn lifecycle(
     run("deploy --yes", 0).await;
     assert_eq!(traffic.puts.load(SeqCst), 3);
     // Brand-new CoW branch: read-only plan (0 writes), reviewed first apply, interactive confirm.
-    let wp = || (traffic.writes.load(SeqCst), traffic.puts.load(SeqCst));
+    let (wp, py) = (
+        || (traffic.writes.load(SeqCst), traffic.puts.load(SeqCst)),
+        "import pty,os,sys\np,f=pty.fork()\nif p==0:os.execvpe(sys.argv[1],sys.argv[1:],os.environ)\nos.write(f,b'yes\\n')\nwhile True:\n try:\n  if not os.read(f,4096):break\n except OSError:break\nsys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))",
+    );
     let w0 = wp();
-    run(
-        "stack plan --target branch/pr-1 --format json --out plan.json",
-        0,
-    )
-    .await;
+    run("stack plan --target branch/pr-1 --format json --out p", 0).await;
     assert_eq!(wp(), w0);
-    run("stack apply --target branch/pr-1 --yes --plan plan.json", 0).await;
+    run("stack apply --target branch/pr-1 --yes --plan p", 0).await;
     run("stack plan --target branch/pr-1 --format json", 0).await;
-    let py = "import pty,os,sys\np,f=pty.fork()\nif p==0:os.execvpe(sys.argv[1],sys.argv[1:],os.environ)\nos.write(f,b'yes\\n')\nwhile True:\n try:\n  if not os.read(f,4096):break\n except OSError:break\nsys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))";
-    let tty = tokio::process::Command::from(command("stack apply --target branch/pr-2"));
-    let cmd_args: Vec<_> = tty.as_std().get_args().map(ToOwned::to_owned).collect();
     let mut p = tokio::process::Command::new("python3");
     p.args(["-c", py, env!("CARGO_BIN_EXE_gamja")])
-        .args(cmd_args)
-        .current_dir(dir.path());
-    p.env_clear()
+        .args(command("stack apply --target branch/pr-2").get_args())
+        .current_dir(dir.path())
+        .env_clear()
         .env("GAMJA_ENDPOINT", format!("http://{addr}"))
         .env("GAMJA_CONTEXTS_FILE", &profiles);
     assert!(p.status().await.unwrap().success() && traffic.branches.lock().len() == 2);

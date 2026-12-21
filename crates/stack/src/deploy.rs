@@ -503,9 +503,23 @@ async fn check_branch_record(
     Ok(None)
 }
 
-struct EnsuredStackBranch {
-    stack_branch: Option<StackRef>,
-    transition: Option<OwnedBranchTransition>,
+fn plan_stale(expected: &Digest, actual: Digest) -> DeployError {
+    DeployError::Engine(EngineError::PlanStale {
+        expected: expected.clone(),
+        actual,
+    })
+}
+
+fn branch_plan_ctx(
+    spec: &ValidatedStack,
+    main: &DeploymentRecord,
+    target: &StackTarget,
+) -> Result<BranchPlanContext, DeployError> {
+    Ok(BranchPlanContext {
+        target: target.clone(),
+        main_generation: main.generation,
+        members: collect_branch_members(spec, main).map_err(EngineError::PlanErrors)?,
+    })
 }
 
 async fn ensure_stack_branch(
@@ -515,16 +529,18 @@ async fn ensure_stack_branch(
     members: Vec<MemberSpec>,
     manager: &str,
     expected_prior: Option<(&DeploymentRecord, &Digest)>,
-) -> Result<EnsuredStackBranch, DeployError> {
-    let initial = client.load_deployment(branch_target).await?;
-    if let Some((expected_rec, expected_digest)) = expected_prior
-        && initial != *expected_rec
-    {
-        return Err(DeployError::Engine(EngineError::PlanStale {
-            expected: expected_digest.clone(),
-            actual: Digest::default(),
-        }));
-    }
+) -> Result<(Option<StackRef>, Option<OwnedBranchTransition>), DeployError> {
+    let load_checked = || async {
+        let rec = client.load_deployment(branch_target).await?;
+        if let Some((expected_rec, expected_digest)) = expected_prior
+            && rec != *expected_rec
+        {
+            let _ = check_branch_record(client, sb_name, &rec, &members).await?;
+            return Err(plan_stale(expected_digest, Digest::default()));
+        }
+        Ok(rec)
+    };
+    let initial = load_checked().await?;
     // Reject an unowned pre-existing branch or mismatched owned branch before acquiring a lease.
     if !matches!(
         initial.stack_branch(),
@@ -532,10 +548,7 @@ async fn ensure_stack_branch(
     ) {
         let existing = check_branch_record(client, sb_name, &initial, &members).await?;
         if existing.is_some() || members.is_empty() {
-            return Ok(EnsuredStackBranch {
-                stack_branch: existing,
-                transition: None,
-            });
+            return Ok((existing, None));
         }
     }
 
@@ -543,16 +556,7 @@ async fn ensure_stack_branch(
         .acquire_deployment_lease(branch_target, manager, false)
         .await?;
     let outcome = async {
-        let record = client.load_deployment(branch_target).await?;
-        if let Some((expected_rec, expected_digest)) = expected_prior
-            && record != *expected_rec
-        {
-            let _ = check_branch_record(client, sb_name, &record, &members).await?;
-            return Err(DeployError::Engine(EngineError::PlanStale {
-                expected: expected_digest.clone(),
-                actual: Digest::default(),
-            }));
-        }
+        let record = load_checked().await?;
         let req = match record.stack_branch() {
             Some(StackBranchBinding::PendingCreate {
                 name,
@@ -571,10 +575,7 @@ async fn ensure_stack_branch(
             _ => {
                 let existing = check_branch_record(client, sb_name, &record, &members).await?;
                 if existing.is_some() || members.is_empty() {
-                    return Ok(EnsuredStackBranch {
-                        stack_branch: existing,
-                        transition: None,
-                    });
+                    return Ok((existing, None));
                 }
                 let creation_token = generate_creation_token()?;
                 let as_of = AsOfPoint::Latest;
@@ -605,10 +606,7 @@ async fn ensure_stack_branch(
             sb_name.to_owned(),
             created.stack_id.clone(),
         );
-        Ok(EnsuredStackBranch {
-            stack_branch: Some(created),
-            transition,
-        })
+        Ok((Some(created), transition))
     }
     .await;
     let _ = client.release_deployment_lease(branch_target, &lease).await;
@@ -743,12 +741,7 @@ pub async fn plan_branch(
     match lower(spec, &resolver) {
         Ok(graph) => {
             assert_no_main_graph_overlap(&graph, &main)?;
-            let members = collect_branch_members(spec, &main).map_err(EngineError::PlanErrors)?;
-            let branch_ctx = BranchPlanContext {
-                target: branch_target.clone(),
-                main_generation: main.generation,
-                members,
-            };
+            let branch_ctx = branch_plan_ctx(spec, &main, &branch_target)?;
             Ok(client
                 .plan_target(&branch_target, &graph, manager, false, Some(&branch_ctx))
                 .await?)
@@ -822,7 +815,7 @@ pub async fn deploy_branch(
     let (account, main, branch_target, sb_name) =
         prepare_branch(client, spec, branch, resolver_opts).await?;
 
-    let expected_digest = client.expected_plan_digest().cloned();
+    let expected_digest = client.expected_plan_digest();
     let (initial_record, initial_live) = if expected_digest.is_some() {
         (
             Some(client.load_deployment(&branch_target).await?),
@@ -847,13 +840,8 @@ pub async fn deploy_branch(
 
     // 2. Ensure the CoW stack branch over main's supported data members (create-if-absent)
     //    and prove/record ownership by stack_id in the branch deployment record.
-    let members = collect_branch_members(spec, &main).map_err(EngineError::PlanErrors)?;
-    let branch_ctx = BranchPlanContext {
-        target: branch_target.clone(),
-        main_generation: main.generation,
-        members: members.clone(),
-    };
-    if let (Some(expected), Some(record)) = (&expected_digest, &initial_record) {
+    let mut plan_ctx = branch_plan_ctx(spec, &main, &branch_target)?;
+    if let (Some(expected), Some(record)) = (expected_digest, &initial_record) {
         verify_branch_ownership(&sb_name, record, initial_live.as_ref(), OwnershipMode::Plan)?;
         assert_no_main_graph_overlap(&preview_graph, &main)?;
         let preview_plan = client
@@ -862,14 +850,11 @@ pub async fn deploy_branch(
                 &preview_graph,
                 manager,
                 false,
-                Some(&branch_ctx),
+                Some(&plan_ctx),
             )
             .await?;
         if preview_plan.plan_digest != *expected {
-            return Err(DeployError::Engine(EngineError::PlanStale {
-                expected: expected.clone(),
-                actual: preview_plan.plan_digest,
-            }));
+            return Err(plan_stale(expected, preview_plan.plan_digest));
         }
         if !preview_plan.errors.is_empty() {
             return Err(DeployError::Engine(EngineError::PlanErrors(
@@ -877,17 +862,15 @@ pub async fn deploy_branch(
             )));
         }
     }
-    let expected_prior = initial_record.as_ref().zip(expected_digest.as_ref());
-    let ensured = ensure_stack_branch(
+    let (stack_branch, ensured_transition) = ensure_stack_branch(
         client,
         &branch_target,
         &sb_name,
-        members,
+        plan_ctx.members.clone(),
         manager,
-        expected_prior,
+        initial_record.as_ref().zip(expected_digest),
     )
     .await?;
-    let stack_branch = ensured.stack_branch;
 
     // 3. Resolve through the single TargetResolver and apply to `branch/<name>`.
     let resolver = BranchTarget::resolve_with_options(
@@ -902,7 +885,8 @@ pub async fn deploy_branch(
     let graph = lower(spec, &resolver)?;
     assert_no_main_graph_overlap(&graph, &main)?;
 
-    let apply_ctx = if expected_digest.is_some() {
+    let mut transition = None;
+    if expected_digest.is_some() {
         if let Some(created) = &stack_branch {
             let live_after = client.get_stack_branch(&sb_name).await?;
             verify_owned_stack_id(
@@ -911,27 +895,16 @@ pub async fn deploy_branch(
                 live_after.as_ref(),
                 OwnershipMode::Plan,
             )?;
+            transition = ensured_transition.and_then(|t| {
+                t.with_receipt(created, client.region(), resolver.branch_members().to_vec())
+            });
         }
         let main_after = load_required_main(client, &account, &branch_target.stack).await?;
-        let members_after =
-            collect_branch_members(spec, &main_after).map_err(EngineError::PlanErrors)?;
-        let transition = ensured.transition.and_then(|t| {
-            let created = stack_branch.as_ref()?;
-            t.with_receipt(created, client.region(), resolver.branch_members().to_vec())
-        });
-        BranchApplyContext {
-            plan: BranchPlanContext {
-                target: branch_target.clone(),
-                main_generation: main_after.generation,
-                members: members_after,
-            },
-            transition,
-        }
-    } else {
-        BranchApplyContext {
-            plan: branch_ctx,
-            transition: None,
-        }
+        plan_ctx = branch_plan_ctx(spec, &main_after, &branch_target)?;
+    }
+    let apply_ctx = BranchApplyContext {
+        plan: plan_ctx,
+        transition,
     };
 
     let apply = client

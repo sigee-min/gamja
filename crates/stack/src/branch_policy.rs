@@ -516,17 +516,11 @@ pub(crate) fn unbind_created_branch_iam_policy(
             obj.remove("Condition");
         }
     }
+    let bind = |doc: &mut Value, ms: &[BranchMemberEntry], bound: bool| {
+        bind_branch_iam_policy(policy_addr, doc, region, account, ms, &[], bound).ok()
+    };
     let mut rebound = prior.clone();
-    bind_branch_iam_policy(
-        policy_addr,
-        &mut rebound,
-        region,
-        account,
-        members,
-        &[],
-        true,
-    )
-    .ok()?;
+    bind(&mut rebound, members, true)?;
     if rebound != *post_create {
         return None;
     }
@@ -537,16 +531,7 @@ pub(crate) fn unbind_created_branch_iam_policy(
             ..m.clone()
         })
         .collect();
-    bind_branch_iam_policy(
-        policy_addr,
-        &mut prior,
-        region,
-        account,
-        &pending,
-        &[],
-        false,
-    )
-    .ok()?;
+    bind(&mut prior, &pending, false)?;
     Some(prior)
 }
 

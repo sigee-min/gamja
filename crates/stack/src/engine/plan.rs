@@ -62,8 +62,8 @@ struct PlanDigestInput<'a> {
     spec_digest: &'a Digest,
     #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<&'a BranchPlanContext>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    branch_nodes: Vec<(&'a ResourceAddr, &'a Digest)>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    branch_nodes: &'a [(&'a ResourceAddr, &'a Digest)],
 }
 
 impl EvaluatedPlan {
@@ -88,11 +88,7 @@ impl EvaluatedPlan {
             cleanup_tasks: digest_keys(&self.cleanup),
             spec_digest: &self.plan.spec_digest,
             branch,
-            branch_nodes: if branch.is_some() {
-                branch_nodes.to_vec()
-            } else {
-                Vec::new()
-            },
+            branch_nodes,
         })
     }
 }
