@@ -92,9 +92,6 @@ pub(super) fn execute_lsi_query(
         start_after,
         req.scan_index_forward,
         |k, v| {
-            if !page.has_budget() {
-                return Ok(false);
-            }
             let (row_pk, _, base_sk) = keys::decode_lsi_key(req.table_id, lsi_id, k)?;
             let base_key = TableKey {
                 pk: row_pk,
@@ -113,7 +110,7 @@ pub(super) fn execute_lsi_query(
                 return Ok(true);
             };
             page.accept_secondary(base_key.pk, item, |_| Ok(k.to_vec()))?;
-            Ok(true)
+            Ok(!page.is_full())
         },
     )?;
 
@@ -166,9 +163,6 @@ pub(super) fn execute_gsi_query(
             ));
         }
         for (candidate, row) in batch.drain(..).zip(rows) {
-            if !page.has_budget() {
-                return Ok(false);
-            }
             if let Some(row) = row
                 && let Some(item) = current_gsi_projection(schema, gsi, &candidate, row, now_secs)?
             {
@@ -176,6 +170,9 @@ pub(super) fn execute_gsi_query(
                 page.accept_secondary(pk, item, |pk| {
                     keys::gsi_key(req.table_id, gsi_id, pk, sk.as_ref(), &candidate.base)
                 })?;
+                if page.is_full() {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -187,9 +184,6 @@ pub(super) fn execute_gsi_query(
         start_after,
         req.scan_index_forward,
         |k, _| {
-            if !page.has_budget() {
-                return Ok(false);
-            }
             let (pk, sk, base) = keys::decode_gsi_key(req.table_id, gsi_id, k)?;
             candidates.push(GsiCandidate {
                 index: TableKey { pk, sk },

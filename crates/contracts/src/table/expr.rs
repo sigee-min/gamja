@@ -398,6 +398,7 @@ impl QueryReq {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryResp {
     pub items: Vec<Item>,
+    /// Exclusive resume key. A full evaluation budget yields a key even at a partition boundary.
     pub last_evaluated_key: Option<TableKey>,
     #[serde(with = "crate::binary_serde::usize_u32")]
     pub scanned_count: usize,

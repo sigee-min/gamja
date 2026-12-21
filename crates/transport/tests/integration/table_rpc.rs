@@ -197,8 +197,14 @@ impl TableRpcBoundary {
         k: Option<&TableKey>,
         n: usize,
         f: bool,
-        o: bool,
-    ) -> (Vec<Item>, Option<TableKey>, usize) {
+        flt: Option<&FilterExpr>,
+        proj: Option<&str>,
+    ) -> Result<(Vec<Item>, Option<TableKey>, usize)> {
+        let mut c = self.ctl.lock().unwrap();
+        c.1.push(format!("R:{}", flt.is_some()));
+        if c.2 & 4 != 0 {
+            return Err(Error::InvalidArgument("peer-err".into()));
+        }
         let mut r = self
             .inner
             .snapshot_rows()
@@ -212,14 +218,25 @@ impl TableRpcBoundary {
         }
         let sc = r.len().min(n);
         r.truncate(n);
-        let mut c = self.ctl.lock().unwrap();
-        c.1.push(format!("R:{o}"));
-        if c.2 & 1 != 0 {
+        let last = r
+            .last()
+            .filter(|_| sc >= n && c.2 & 2 == 0)
+            .map(|i| TableKey::from_item(i, &self.schema.key_schema))
+            .transpose()?;
+        if let Some(flt) = flt {
+            r.retain(|i| {
+                !flt.expr_attr_values
+                    .values()
+                    .any(|v| i.get("pk") == Some(v))
+            });
+        }
+        if proj.is_some() || c.2 & 1 != 0 {
             for i in &mut r {
                 i.remove("pk");
+                i.remove("sk");
             }
         }
-        (r, (c.2 & 2 != 0).then(|| tkey("pk-b", "sk-1")), sc)
+        Ok((r, last, sc))
     }
     fn new(tid: TableId, gid: ReplicaGroupId, pid: PartitionId) -> Self {
         let mut s = schema(tid, "orders");
@@ -294,8 +311,9 @@ impl contracts_test_support::TestTablePort for TableRpcBoundary {
             r.exclusive_start_key.as_ref(),
             r.limit,
             r.scan_index_forward,
-            r.filter.is_some() && r.consistent_read,
-        );
+            r.filter.as_ref(),
+            r.projection_expr.as_deref(),
+        )?;
         Ok(QueryResp {
             items,
             last_evaluated_key,
@@ -370,8 +388,9 @@ impl TableScanPort for TableRpcBoundary {
             r.exclusive_start_key.as_ref(),
             r.limit,
             true,
-            r.filter.is_some() && r.consistent_read,
-        );
+            r.filter.as_ref(),
+            r.projection_expr.as_deref(),
+        )?;
         Ok(ScanResp {
             items,
             last_evaluated_key,
@@ -1556,18 +1575,37 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         b.inner
             .put_item(&put_req(tid, pk, "sk-1", pk, ReturnValues::None))?;
     }
-    let f = Some(FilterExpr {
-        expression: "pk <> :x".into(),
-        expr_attr_names: Default::default(),
-        expr_attr_values: [(":x".into(), AttributeValue::S("!".into()))].into(),
-    });
-    let mut sr = scan_req(tid, 2, true, f.clone());
-    let mut qr = query_req(tid, ("gpk = :v", ":v", "g1"), 2, true, f);
-    for b in [&b1, &b2] {
-        *b.ctl.lock().unwrap() = Default::default();
-    }
-    for (m, exp) in [(0, "a,b,y,z"), (1, "a,b,y,z"), (2, "z,y,b,a")] {
-        let (mut esk, mut got, mut sc) = (None, vec![], 0);
+    let mut sr = scan_req(tid, 2, true, None);
+    let mut qr = query_req(tid, ("gpk = :v", ":v", "g1"), 2, true, None);
+    for (m, lim, excl, proj, exp) in [
+        (0, 2, "!", false, "a,b,y,z"),
+        (1, 2, "!", false, "a,b,y,z"),
+        (2, 2, "!", false, "z,y,b,a"),
+        (0, 2, "pk-a,pk-b", true, "y,z"),
+        (1, 2, "pk-b", true, "a,y,z"),
+        (1, 2, "pk-a,pk-b", true, "y,z"),
+        (2, 2, "pk-y", true, "z,b,a"),
+        (2, 2, "pk-y,pk-z", true, "b,a"),
+        (1, 1, "pk-a", true, "b,y,z"),
+        (0, 3, "pk-b", true, "a,y,z"),
+        (0, 2, "pk-b", true, "a,y,z"),
+    ] {
+        let f = Some(FilterExpr {
+            expression: "pk <> :x0".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: excl
+                .split(',')
+                .enumerate()
+                .map(|(i, p)| (format!(":x{i}"), AttributeValue::S(p.into())))
+                .collect(),
+        });
+        let p = proj.then(|| "val".into());
+        (sr.limit, sr.filter, sr.projection_expr) = (lim, f.clone(), p.clone());
+        (qr.limit, qr.filter, qr.projection_expr) = (lim, f, p);
+        for b in [&b1, &b2] {
+            *b.ctl.lock().unwrap() = Default::default();
+        }
+        let (mut esk, mut got, mut sc, mut pg) = (None, vec![], 0, 0);
         loop {
             let (its, last, n) = if m == 0 {
                 sr.exclusive_start_key = esk;
@@ -1579,10 +1617,18 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
                 let r = pooled.query(&qr)?;
                 (r.items, r.last_evaluated_key, r.scanned_count)
             };
-            sc += n;
-            for i in &its {
-                got.push(pk_of(i)[3..].to_owned());
+            assert!(n <= lim && its.iter().all(|i| !proj || !i.contains_key("pk")));
+            if pg == 0 && lim == 2 {
+                let (other, cur) = if m == 2 { (&b1, "pk-y") } else { (&b2, "pk-b") };
+                assert!(other.ctl.lock().unwrap().1.is_empty());
+                assert_eq!(last, Some(tkey(cur, "sk-1")));
             }
+            sc += n;
+            pg += 1;
+            got.extend(its.iter().filter_map(|i| match i.get("val") {
+                Some(AttributeValue::S(v)) => Some(v[3..].to_owned()),
+                _ => None,
+            }));
             if let Some(k) = last {
                 esk = Some(k);
             } else {
@@ -1590,12 +1636,12 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
             }
         }
         assert_eq!((got.join(","), sc), (exp.into(), 4));
+        assert!(
+            [&b1, &b2]
+                .iter()
+                .all(|b| b.ctl.lock().unwrap().1.iter().all(|s| s == "R:true"))
+        );
     }
-    assert!(
-        [&b1, &b2]
-            .iter()
-            .all(|b| b.ctl.lock().unwrap().1.iter().all(|s| s == "R:true"))
-    );
     (
         sr.exclusive_start_key,
         qr.exclusive_start_key,
@@ -1604,19 +1650,34 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     ) = (None, None, true, Some("gsi1".into()));
     let gk = KeyScalar::String("g1".into()).encode_order_key()?;
     let gsi_p = gsi_partition_index("gsi1", &gk, 2)?;
-    for (flag, ds, want_ok) in [(3, 0, true), (1, 0, false), (0, 99, false)] {
-        b1.ctl.lock().unwrap().2 = flag;
+    for (f1, f2, ds, want_ok, want_b2) in [
+        (1, 0, 0, true, 0),
+        (3, 0, 0, false, 0),
+        (2, 0, 99, false, 0),
+        (0, 4, 0, false, 1),
+    ] {
+        for (b, fl) in [(&b1, f1), (&b2, f2)] {
+            *b.ctl.lock().unwrap() = (vec![], vec![], fl);
+        }
+        sr.limit = if f2 == 4 { 3 } else { 2 };
         desc.store(ds, Ordering::Relaxed);
         pooled.invalidate_schema(tid);
         let r = pooled.scan(&sr);
-        assert_eq!(r.is_ok(), want_ok);
-        if flag == 3 {
+        assert_eq!(
+            (r.is_ok(), b2.ctl.lock().unwrap().1.len()),
+            (want_ok, want_b2)
+        );
+        if f1 == 1 {
             assert_eq!(r?.last_evaluated_key, Some(tkey("pk-b", "sk-1")));
+        } else if f2 == 4 {
+            assert!(matches!(r, Err(Error::InvalidArgument(m)) if m == "peer-err"));
         }
     }
     for b in [&b1, &b2] {
         b.ctl.lock().unwrap().1.clear();
     }
+    desc.store(99, Ordering::Relaxed);
+    pooled.invalidate_schema(tid);
     assert!(
         pooled.query(&qr).is_err()
             && [&b1, &b2]
