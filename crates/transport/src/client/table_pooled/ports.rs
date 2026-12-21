@@ -200,6 +200,15 @@ impl PooledTableClient {
         }
         self.execute_for_key(id, &key, send)
     }
+
+    #[cfg(feature = "object")]
+    pub fn call_branch_op<R: contracts::table::branch_rpc::BranchTableOp>(
+        &self,
+        req: &R,
+        ctx: &contracts::table::TableBranchContext,
+    ) -> Result<R::Response> {
+        self.call_branch_table(req.as_branch_rpc(ctx))?.try_into()
+    }
 }
 
 macro_rules! pooled_validated {
