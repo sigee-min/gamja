@@ -36,16 +36,16 @@ pub fn encode_pg_value(
         ));
     }
     if format == 0 {
-        return Ok(Some(encode_scalar_text(val)?.into_bytes()));
+        return Ok(Some(encode_scalar_text(val)?.into_owned().into_bytes()));
     }
     encode_scalar_binary(val).map(Some)
 }
 
-fn encode_scalar_text(val: &RdbValue) -> RdbResult<String> {
+fn encode_scalar_text(val: &RdbValue) -> RdbResult<std::borrow::Cow<'_, str>> {
     if matches!(val, RdbValue::Null | RdbValue::Array(_)) {
         return Err(RdbError::internal("expected scalar pgwire value"));
     }
-    val.to_pg_text()
+    val.to_pg_text_cow()
         .ok_or_else(|| RdbError::internal("missing scalar pgwire text representation"))
 }
 
@@ -322,4 +322,55 @@ fn binary_scalar_bounds_reject_lossy_narrowing() {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn text_array_and_scalar_encoding_preserves_wire_contract() {
+    use RdbColumnType::{Array, Bool, Int4, Jsonb, Numeric, Text};
+    use RdbValue as V;
+    let enc = |v: V, ty: RdbColumnType| {
+        let oid = ty.pg_type_oid();
+        let meta = RdbColumnMeta {
+            name: "v".into(),
+            type_oid: oid,
+            col_type: ty,
+            nullable: true,
+            table_oid: 0,
+            attr_num: 0,
+        };
+        encode_pg_value(&v, &meta, 0).ok().flatten()
+    };
+    let arr = |t| Array(Box::new(t));
+    let chk = |v, t, want: &[u8]| assert_eq!(enc(v, t).as_deref(), Some(want));
+    let raw = "|NULL|null|Null|nUlL|a,b|a\"b\\c|{x}| \t\n\u{00a0}|한글";
+    let elems = raw.split('|').map(|s| V::Text(s.into())).chain([V::Null]);
+    let w = "{\"\",\"NULL\",\"null\",\"Null\",\"nUlL\",\"a,b\",\"a\\\"b\\\\c\",\"{x}\",\" \t\n\u{00a0}\",한글,NULL}";
+    chk(V::Array(vec![]), arr(Text), b"{}");
+    chk(V::Array(elems.collect()), arr(Text), w.as_bytes());
+    let (n, j) = (V::Numeric("12.30".into()), V::Jsonb(r#"{"a":1}"#.into()));
+    chk(
+        V::Array(vec![V::Int4(-42), V::Null]),
+        arr(Int4),
+        b"{-42,NULL}",
+    );
+    chk(
+        V::Array(vec![n.clone(), V::Null]),
+        arr(Numeric),
+        b"{12.30,NULL}",
+    );
+    chk(
+        V::Array(vec![j, V::Null]),
+        arr(Jsonb),
+        br#"{"{\"a\":1}",NULL}"#,
+    );
+    chk(
+        V::Array(vec![V::Bool(true), V::Bool(false)]),
+        arr(Bool),
+        b"{t,f}",
+    );
+    assert_eq!(enc(V::Null, Text), None);
+    chk(V::Text("NULL".into()), Text, b"NULL");
+    chk(n, Numeric, b"12.30");
+    chk(V::Int4(-42), Int4, b"-42");
 }
