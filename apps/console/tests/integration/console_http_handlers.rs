@@ -916,3 +916,41 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
             assert_eq!(charged.load(Ordering::SeqCst), 0);
         });
 }
+
+#[tokio::test]
+async fn admin_route_binding_precedence_and_fail_closed_contract() -> Result<()> {
+    let pw = "pw-admin-binding-123";
+    let h = super::common::DirectHarness::start(pw, None, None, None).await?;
+    let adm = super::common::Session::login_local(&h.origin, pw).await;
+    adm.run_cases(
+        r#"
+GET /console/api/admin/shield/policy | 404
+GET /console/api/admin/shield/status | 503
+HEAD /console/api/ops/doctor | 404
+POST /console/api/hooks/delete | 404
+POST /console/api/hooks//delete | 404
+POST /console/api/admin/ops/preview | 400 | not-json
+GET /console/api/admin/branches | 400
+GET /console/api/admin/autorag/dlq | 400
+GET /console/api/admin/autorag/p1/dlq | 400
+GET /console/api/snapshot | 200 | - | {}
+GET /console/api/cluster/snapshot | 200 | - | {}
+GET /console/api/admin/unknown | 404
+GET /auth/v1/authz/roles | 200 | - | {}
+"#,
+    )
+    .await;
+    let anon = super::common::Session::anon();
+    for p in [
+        "/console/api/admin/shield/policy",
+        "/console/api/admin/autorag/dlq",
+        "/console/api/admin/branches",
+    ] {
+        let r = anon
+            .send(HttpRequest::get(format!("{}{p}", h.origin)))
+            .await
+            .unwrap();
+        assert_eq!(r.status.as_u16(), 401, "anon GET {p}");
+    }
+    h.shutdown().await
+}

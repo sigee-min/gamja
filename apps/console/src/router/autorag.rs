@@ -5,25 +5,35 @@ use super::{
     AdminRouterState,
     catalog_codec::{ReplayAutoRagDlqBody, parse_dlq_limit},
     codec::{parse_optional_json, parse_query, query_param, to_val},
-    requirements_admin::AdminHandler,
 };
 use crate::autorag_ops::parse_upsert_autorag_payload;
 use contracts::auto_rag::validate_policy_id;
 use model::Error;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AutoRagAction {
+    List,
+    Upsert,
+    DlqList,
+    DlqReplay,
+    DlqGet,
+    Delete,
+    Get,
+}
+
 impl AdminRouterState {
     pub(super) async fn handle_admin_autorag_route(
         &self,
-        handler: AdminHandler,
+        action: AutoRagAction,
         seg: Option<&str>,
         query: &str,
         body: &[u8],
         caller: &crate::shared::auth_gate::ConsoleHttpAuth,
     ) -> model::Result<serde_json::Value> {
-        use AdminHandler::*;
+        use AutoRagAction::*;
         let autorag = &self.catalogs.autorag;
-        match handler {
-            AutoRagList => {
+        match action {
+            List => {
                 let params = parse_query(query)?;
                 let policies = autorag.list_statuses(
                     query_param(&params, "bucket"),
@@ -31,7 +41,7 @@ impl AdminRouterState {
                 )?;
                 Ok(serde_json::json!({ "policies": policies }))
             }
-            AutoRagDlqList => {
+            DlqList => {
                 let params = parse_query(query)?;
                 to_val(autorag.list_dlq(
                     query_param(&params, "policy_id"),
@@ -39,7 +49,7 @@ impl AdminRouterState {
                     query_param(&params, "after"),
                 )?)
             }
-            AutoRagDlqGet => {
+            DlqGet => {
                 let policy_id = seg.ok_or(Error::NotFound)?;
                 validate_policy_id(policy_id)?;
                 let params = parse_query(query)?;
@@ -54,12 +64,12 @@ impl AdminRouterState {
                     "next_cursor": page.next_cursor,
                 }))
             }
-            AutoRagGet => {
+            Get => {
                 let policy_id = seg.ok_or(Error::NotFound)?;
                 validate_policy_id(policy_id)?;
                 to_val(autorag.get_status(policy_id)?)
             }
-            AutoRagUpsert => {
+            Upsert => {
                 let req = parse_upsert_autorag_payload(body)?;
                 to_val(
                     autorag
@@ -72,7 +82,7 @@ impl AdminRouterState {
                         .await?,
                 )
             }
-            AutoRagDelete => {
+            Delete => {
                 let policy_id = seg.ok_or(Error::NotFound)?;
                 validate_policy_id(policy_id)?;
                 autorag.delete_policy(autorag.get_status(policy_id)?.policy)?;
@@ -81,7 +91,7 @@ impl AdminRouterState {
                     "policy_id": policy_id,
                 }))
             }
-            AutoRagDlqReplay => {
+            DlqReplay => {
                 let policy_id = seg.ok_or(Error::NotFound)?;
                 validate_policy_id(policy_id)?;
                 let req: ReplayAutoRagDlqBody = parse_optional_json(body)?;
@@ -90,7 +100,6 @@ impl AdminRouterState {
                     req.entry_id.as_deref(),
                 )?)
             }
-            _ => Err(Error::NotFound),
         }
     }
 }

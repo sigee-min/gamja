@@ -12,7 +12,7 @@ use super::{
     enforce_resolved_requirement, gate_delegated_request, into_http_reply, not_found_reply,
     reject_untrusted_transport,
     requirements::{ResolvedRequirement, resolve_policy},
-    requirements_admin::{AdminHandler, match_admin_route, resolve_admin_requirement},
+    requirements_admin::{AdminAction, match_admin_route, resolve_admin_requirement},
     serve_surface, sse_hub,
 };
 use crate::{
@@ -36,17 +36,13 @@ use auth::{
     },
 };
 use bytes::Bytes;
-use contracts::{
-    security_shield::ShieldPolicyUpdate,
-    unified_view::{DeleteProjectionReq, ProjectionId},
-};
+use contracts::unified_view::{DeleteProjectionReq, ProjectionId};
 use gateway_kit::http::ClusterTlsSlot;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpListener;
-use transport::{QuarantineRequest, RestoreWormRequest, SealWormRequest, UnquarantineRequest};
 
 /// Admin Console shell mount point.
 const ADMIN_CONSOLE_ROOT: &str = "/console/";
@@ -316,7 +312,8 @@ impl AdminRouterState {
             return Err(Error::NotFound.into());
         }
 
-        if route.handler == AdminHandler::EventsSse {
+        use AdminAction::*;
+        if route.action == EventsSse {
             let last_event_id = req
                 .headers()
                 .get("last-event-id")
@@ -325,60 +322,86 @@ impl AdminRouterState {
             return Ok(self.handle_sse(&query, last_event_id).await?);
         }
 
-        let body_bytes = if matches!(method, Method::POST | Method::PUT) {
+        let body = if matches!(method, Method::POST | Method::PUT) {
             read_json_body(req).await?
         } else {
             Bytes::new()
         };
 
-        let json_ct = HeaderValue::from_static("application/json; charset=utf-8");
-        match route.handler {
-            AdminHandler::UiSnapshot => {
-                let bytes = self.console_ui.snapshot().await?;
-                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
-            }
-            AdminHandler::UiClusterSnapshot => {
-                let bytes = self.console_ui.cluster_snapshot().await?;
-                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
-            }
-            AdminHandler::UiAudit => {
+        let ui_ok = |bytes: Vec<u8>| {
+            Ok(bytes_response(
+                StatusCode::OK,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+                Bytes::from(bytes),
+            ))
+        };
+        let val = match route.action {
+            UiSnapshot => return ui_ok(self.console_ui.snapshot().await?),
+            UiClusterSnapshot => return ui_ok(self.console_ui.cluster_snapshot().await?),
+            UiAudit => {
                 let (after_seq, limit) = super::console_ui::parse_audit_query(&query)?;
-                let bytes = self.console_ui.audit_log(after_seq, limit).await?;
-                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+                return ui_ok(self.console_ui.audit_log(after_seq, limit).await?);
             }
-            AdminHandler::UiPlacementPreview => {
-                let bytes = self
-                    .console_ui
-                    .preview_placement(body_bytes.to_vec())
-                    .await?;
-                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
+            UiPlacementPreview => {
+                return ui_ok(self.console_ui.preview_placement(body.to_vec()).await?);
             }
-            AdminHandler::UiOpsPreview => {
-                let bytes = self.dispatch_admin_op(&session, body_bytes, false).await?;
-                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
-            }
-            AdminHandler::UiOpsExecute => {
-                let bytes = self.dispatch_admin_op(&session, body_bytes, true).await?;
-                return Ok(bytes_response(StatusCode::OK, json_ct, Bytes::from(bytes)));
-            }
-            AdminHandler::Autopilot => {
+            UiOpsPreview => return ui_ok(self.dispatch_admin_op(&session, body, false).await?),
+            UiOpsExecute => return ui_ok(self.dispatch_admin_op(&session, body, true).await?),
+            Autopilot => {
                 let reply = self
                     .autopilot
-                    .forward_route(
-                        method == Method::GET,
-                        method == Method::POST,
-                        &path,
-                        body_bytes,
-                    )
+                    .forward_route(method == Method::GET, method == Method::POST, &path, body)
                     .await?;
                 return Ok(bytes_response(reply.status, reply.content_type, reply.body));
             }
-            _ => {}
-        }
-
-        let val = self
-            .dispatch_admin_json(route.handler, seg, &query, &body_bytes, &session)
-            .await?;
+            Ops(action) => self.handle_ops_route(action, seg, &query, &body).await?,
+            EventsHooks(action) => {
+                self.handle_events_hooks_route(action, seg, &query, &body)
+                    .await?
+            }
+            Branch(action) => {
+                let owner = self.resolve_branch_owner(&session).await?;
+                self.handle_admin_branch_route(action, &query, &body, owner)?
+            }
+            AutoRag(action) => {
+                self.handle_admin_autorag_route(action, seg, &query, &body, &session)
+                    .await?
+            }
+            ShieldStatus => to_val(self.shield.status().await?)?,
+            ShieldPolicyPut => to_val(self.shield.update_policy(parse_json(&body)?).await?)?,
+            ShieldWormSeal => to_val(
+                self.shield
+                    .seal_worm(parse_json(&body)?, &session.principal)
+                    .await?,
+            )?,
+            ShieldWormRestore => to_val(self.shield.restore_worm(parse_json(&body)?).await?)?,
+            ShieldQuarantine => to_val(
+                self.shield
+                    .quarantine(parse_json(&body)?, &session.principal)
+                    .await?,
+            )?,
+            ShieldUnquarantine => to_val(self.shield.unquarantine(parse_json(&body)?).await?)?,
+            ProjectionList => {
+                let params = super::codec::parse_query(&query)?;
+                let source_kind = super::codec::query_param(&params, "source_kind");
+                let list = self.catalogs.projections.list_projections(source_kind)?;
+                serde_json::json!({ "projections": list })
+            }
+            ProjectionCreate => {
+                let (req, _) = parse_create_projection_payload(&body, &session.principal)?;
+                to_val(self.catalogs.projections.create_projection(&req)?)?
+            }
+            ProjectionDelete => {
+                let projection_id = ProjectionId::parse(seg.ok_or(Error::NotFound)?)?;
+                self.catalogs
+                    .projections
+                    .delete_projection(&DeleteProjectionReq {
+                        projection_id: projection_id.clone(),
+                    })?;
+                serde_json::json!({ "deleted": true, "projection_id": projection_id })
+            }
+            Delegated | NotFound | EventsSse => return Err(Error::NotFound.into()),
+        };
         Ok(json_response(&val)?)
     }
 
@@ -397,103 +420,5 @@ impl AdminRouterState {
         .map_err(|_| {
             UserApiError::Forbidden("invalid authenticated principal for branch authorization")
         })
-    }
-
-    async fn dispatch_admin_json(
-        &self,
-        handler: AdminHandler,
-        seg: Option<&str>,
-        query: &str,
-        body: &[u8],
-        session: &ConsoleHttpAuth,
-    ) -> ApiResult<serde_json::Value> {
-        use AdminHandler::*;
-        match handler {
-            OpsTelemetry
-            | OpsDoctor
-            | OpsPreflight
-            | OpsQuotasList
-            | OpsQuotasUpsert
-            | OpsIlmList
-            | OpsIlmUpsert
-            | OpsBackupSchedulesList
-            | OpsBackupSchedulesUpsert
-            | OpsErasure
-            | AuthConfigGet
-            | AuthConfigPut
-            | AuthOidcTest
-            | AuthScimRotate
-            | PlatformTablesList
-            | PlatformTableInspect
-            | TableHybridSearch
-            | TableMultiVecSearch => Ok(self.handle_ops_route(handler, seg, query, body).await?),
-            EventsOutbox | HooksList | HooksUpsert | HooksTest | HooksDelete | HooksDlqList
-            | HooksDlqReplay => Ok(self
-                .handle_events_hooks_route(handler, seg, query, body)
-                .await?),
-            BranchList
-            | BranchCreate
-            | BranchDiffGet
-            | BranchDiffPost
-            | BranchMerge
-            | BranchDelete
-            | BranchResolveAsOfGet
-            | BranchResolveAsOfPost => {
-                let owner = self.resolve_branch_owner(session).await?;
-                Ok(self.handle_admin_branch_route(handler, query, body, owner)?)
-            }
-            AutoRagList | AutoRagUpsert | AutoRagDlqList | AutoRagDlqReplay | AutoRagDlqGet
-            | AutoRagDelete | AutoRagGet => Ok(self
-                .handle_admin_autorag_route(handler, seg, query, body, session)
-                .await?),
-            ShieldStatus => Ok(to_val(self.shield.status().await?)?),
-            ShieldPolicyPut => {
-                let update: ShieldPolicyUpdate = parse_json(body)?;
-                Ok(to_val(self.shield.update_policy(update).await?)?)
-            }
-            ShieldWormSeal => {
-                let req: SealWormRequest = parse_json(body)?;
-                Ok(to_val(
-                    self.shield.seal_worm(req, &session.principal).await?,
-                )?)
-            }
-            ShieldWormRestore => {
-                let req: RestoreWormRequest = parse_json(body)?;
-                Ok(to_val(self.shield.restore_worm(req).await?)?)
-            }
-            ShieldQuarantine => {
-                let req: QuarantineRequest = parse_json(body)?;
-                Ok(to_val(
-                    self.shield.quarantine(req, &session.principal).await?,
-                )?)
-            }
-            ShieldUnquarantine => {
-                let req: UnquarantineRequest = parse_json(body)?;
-                Ok(to_val(self.shield.unquarantine(req).await?)?)
-            }
-            ProjectionList => {
-                let params = super::codec::parse_query(query)?;
-                let source_kind = super::codec::query_param(&params, "source_kind");
-                let list = self.catalogs.projections.list_projections(source_kind)?;
-                Ok(serde_json::json!({ "projections": list }))
-            }
-            ProjectionCreate => {
-                let (req, _) = parse_create_projection_payload(body, &session.principal)?;
-                Ok(to_val(self.catalogs.projections.create_projection(&req)?)?)
-            }
-            ProjectionDelete => {
-                let projection_id = ProjectionId::parse(seg.ok_or(Error::NotFound)?)?;
-                self.catalogs
-                    .projections
-                    .delete_projection(&DeleteProjectionReq {
-                        projection_id: projection_id.clone(),
-                    })?;
-                Ok(serde_json::json!({ "deleted": true, "projection_id": projection_id }))
-            }
-            ShieldPolicyGet | Delegated | UiSnapshot | UiClusterSnapshot | UiPlacementPreview
-            | UiAudit | UiOpsPreview | UiOpsExecute | EventsSse | Autopilot => {
-                Err(Error::NotFound.into())
-            }
-        }
     }
 }
