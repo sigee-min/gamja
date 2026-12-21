@@ -121,6 +121,59 @@ impl UserRouterState {
                         .providers(&account, request)?,
                 )?)
             }
+            AutoRagBucket(op) => {
+                use contracts::auto_rag::{
+                    GetBucketAutoIndexReq, PutBucketAutoIndexReq, ReconcileBucketAutoIndexReq,
+                };
+                let region = &self.function_region;
+                match op {
+                    "get" => {
+                        let req: GetBucketAutoIndexReq = parse_json(ctx.body_bytes)?;
+                        Ok(to_val(
+                            self.user_ops
+                                .user_get_bucket_auto_index(ctx.auth, region, &req.bucket)
+                                .await?,
+                        )?)
+                    }
+                    "put" => {
+                        let req: PutBucketAutoIndexReq = parse_json(ctx.body_bytes)?;
+                        req.validate()?;
+                        if let Some(provider_id) = &req.provider_id {
+                            contracts::embedding::validate_provider_id(provider_id)?;
+                            let account = crate::shared::auth_gate::resolve_caller_namespace(
+                                &self.authority,
+                                auth,
+                            )
+                            .await?;
+                            let arn =
+                                contracts::authz::Arn::rag_provider(region, &account, provider_id)
+                                    .to_gamja_arn();
+                            crate::shared::auth_gate::require_authorized(
+                                &self.authority,
+                                auth,
+                                contracts::iam_actions::rag::GET,
+                                &arn,
+                                "embedding provider access denied",
+                            )
+                            .await?;
+                        }
+                        Ok(to_val(
+                            self.user_ops
+                                .user_put_bucket_auto_index(ctx.auth, region, &req)
+                                .await?,
+                        )?)
+                    }
+                    "reconcile" => {
+                        let req: ReconcileBucketAutoIndexReq = parse_json(ctx.body_bytes)?;
+                        Ok(to_val(
+                            self.user_ops
+                                .user_reconcile_bucket_auto_index(ctx.auth, region, &req.bucket)
+                                .await?,
+                        )?)
+                    }
+                    _ => Err(Error::NotFound.into()),
+                }
+            }
             AutoRagList => {
                 let params = parse_query(ctx.query)?;
                 let policies = self

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
+import { BucketAutoIndex } from '@/components/shared/auto-rag/BucketAutoIndex';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type { Locale } from '@/lib/types';
@@ -39,13 +39,7 @@ export function BucketTools({
         />
       </TabsContent>
       <TabsContent value="autorag">
-        <AutoRagPanel
-          scope="user"
-          csrfToken={csrfToken}
-          locale={locale}
-          defaultBucket={selectedBucket}
-          availableBuckets={[selectedBucket]}
-        />
+        <BucketAutoIndex bucket={selectedBucket} csrfToken={csrfToken} locale={locale} />
       </TabsContent>
     </Tabs>
   );

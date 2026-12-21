@@ -228,8 +228,10 @@ impl UserRouterState {
             ProjectionsList | ProjectionsCreate | ProjectionsDelete => {
                 self.handle_user_projections(ctx, handler, seg).await
             }
-            AutoRagList | AutoRagProvider(_) | AutoRagUpsert | AutoRagDlqReplay | AutoRagDlqGet
-            | AutoRagDelete | AutoRagGet => self.handle_user_autorag(ctx, handler, seg).await,
+            AutoRagList | AutoRagProvider(_) | AutoRagBucket(_) | AutoRagUpsert
+            | AutoRagDlqReplay | AutoRagDlqGet | AutoRagDelete | AutoRagGet => {
+                self.handle_user_autorag(ctx, handler, seg).await
+            }
             Functions(op) => self.dispatch_user_functions(ctx, op).await,
             Kv(op) => {
                 self.user_ops

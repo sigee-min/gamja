@@ -10,6 +10,8 @@ import {
   parseExemptList,
 } from '@/components/admin/shield/shieldTypes';
 import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
+import { BucketAutoIndex } from '@/components/shared/auto-rag/BucketAutoIndex';
+import * as autoIndexApi from '@/lib/api/storage/autoIndex';
 import {
   buildAutoRagPolicyPayload,
   computeAutoRagPolicyChanges,
@@ -44,6 +46,17 @@ vi.mock('@/lib/api', async (importOriginal) => {
     updateShieldPolicy: vi.fn(),
     restoreShieldWorm: vi.fn(),
     unquarantineShieldPrincipal: vi.fn(),
+  };
+});
+
+vi.mock('@/lib/api/storage/autoIndex', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api/storage/autoIndex')>();
+  return {
+    ...actual,
+    getBucketAutoIndex: vi.fn(),
+    putBucketAutoIndex: vi.fn(),
+    reconcileBucketAutoIndex: vi.fn(),
+    listSafeEmbeddingProviders: vi.fn(),
   };
 });
 
@@ -1321,5 +1334,74 @@ describe('ShieldSection & shieldTypes helpers', () => {
 
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
     expect(api.restoreShieldWorm).not.toHaveBeenCalled();
+  });
+});
+
+describe('BucketAutoIndex safety & staleness', () => {
+  it('strips secret provider fields, rejects stale cross-bucket responses, and renders 403/501 explicitly', async () => {
+    expect(
+      autoIndexApi.toSafeEmbeddingProvider({
+        provider_id: 'oai',
+        dims: 128,
+        max_input_tokens: 4096,
+        row_etag: 'etag-1',
+        kind: {
+          OpenAiCompatible: {
+            endpoint_url: 'https://secret.example/v1',
+            model: 'text-embed',
+            credentials: { secret_arn: 'arn:secret', role_arn: 'arn:role' },
+          },
+        },
+      }),
+    ).toEqual({
+      provider_id: 'oai',
+      kind: 'openai_compatible',
+      dims: 128,
+      max_input_tokens: 4096,
+      model: 'text-embed',
+    });
+
+    let resolveB1!: (v: autoIndexApi.BucketAutoIndexStatus) => void;
+    let resolveB2!: (v: autoIndexApi.BucketAutoIndexStatus) => void;
+    const mk = (bucket: string, indexed: number): autoIndexApi.BucketAutoIndexStatus => ({
+      revision: 1,
+      bucket,
+      policy_id: `bucket.${bucket}`,
+      enabled: true,
+      target_table: `rag.${bucket}`,
+      max_object_bytes: 1024,
+      state: 'ready',
+      indexed,
+      pending: 0,
+      failed: 0,
+      generation: 1,
+      provider_fingerprint: 'fp',
+    });
+    vi.mocked(autoIndexApi.listSafeEmbeddingProviders).mockResolvedValue([]);
+    vi.mocked(autoIndexApi.getBucketAutoIndex)
+      .mockReset()
+      .mockImplementationOnce(() => new Promise((r) => (resolveB1 = r)))
+      .mockImplementationOnce(() => new Promise((r) => (resolveB2 = r)))
+      .mockRejectedValueOnce(new api.ApiError(501, 'not configured', 'NotImplemented'))
+      .mockRejectedValueOnce(new api.ApiError(403, 'denied', 'AccessDenied'));
+
+    const { rerender } = wrap(<BucketAutoIndex bucket="b1" csrfToken="csrf" />);
+    expect(screen.getByRole('status')).toHaveTextContent('Loading Auto-Index status...');
+    rerender(<BucketAutoIndex bucket="b2" csrfToken="csrf" />);
+    await act(async () => resolveB1(mk('b1', 99)));
+    expect(screen.queryByText('rag.b1')).not.toBeInTheDocument();
+    await act(async () => resolveB2(mk('b2', 7)));
+    expect(screen.getByText('rag.b2')).toBeInTheDocument();
+    expect(screen.getByText('7')).toBeInTheDocument();
+
+    rerender(<BucketAutoIndex bucket="b3" csrfToken="csrf" />);
+    expect(
+      await screen.findByText('Auto-Index is unavailable on this gateway'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enable Auto-Index' })).toBeDisabled();
+
+    rerender(<BucketAutoIndex bucket="b4" csrfToken="csrf" />);
+    expect(await screen.findByText('Access denied for bucket Auto-Index.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Enable Auto-Index' })).toBeDisabled();
   });
 });

@@ -67,6 +67,7 @@ pub(super) enum UserHandler {
     ProjectionsDelete,
     AutoRagList,
     AutoRagProvider(&'static str),
+    AutoRagBucket(&'static str),
     AutoRagUpsert,
     AutoRagDlqReplay,
     AutoRagDlqGet,
@@ -182,6 +183,9 @@ user_routes! {
     Post P::Exact("/console/api/user/autorag/provider/get")                => body_scoped(rag::GET)                            => H::AutoRagProvider("get"),
     Post P::Exact("/console/api/user/autorag/provider/list")               => body_scoped(rag::LIST)                           => H::AutoRagProvider("list"),
     Post P::Exact("/console/api/user/autorag/provider/delete")             => body_scoped(rag::DELETE)                         => H::AutoRagProvider("delete"),
+    Post P::Exact("/console/api/user/autorag/bucket/get")                  => body_scoped(s3_actions::GET_BUCKET_AUTO_INDEX)     => H::AutoRagBucket("get"),
+    Post P::Exact("/console/api/user/autorag/bucket/put")                  => body_scoped(s3_actions::PUT_BUCKET_AUTO_INDEX)     => H::AutoRagBucket("put"),
+    Post P::Exact("/console/api/user/autorag/bucket/reconcile")            => body_scoped(s3_actions::PUT_BUCKET_AUTO_INDEX)     => H::AutoRagBucket("reconcile"),
     Post P::Exact("/console/api/user/autorag")                             => body_scoped("storage:AutoRagManage")             => H::AutoRagUpsert,
     Post P::Exact("/console/api/user/autorag/create")                      => body_scoped("storage:AutoRagManage")             => H::AutoRagUpsert,
     Post P::Exact("/console/api/user/autorag/upsert")                      => body_scoped("storage:AutoRagManage")             => H::AutoRagUpsert,
@@ -316,5 +320,18 @@ mod tests {
             resolve_user_requirement(&Method::HEAD, "/console/api/user/stack-branches", ""),
             None
         );
+        // Bucket Auto-Index routes precede `/autorag/{id}` and expose no DELETE/GET.
+        for op in ["get", "put", "reconcile"] {
+            let path = format!("/console/api/user/autorag/bucket/{op}");
+            assert_eq!(
+                match_user_route(&Method::POST, &path).unwrap().0.handler,
+                UserHandler::AutoRagBucket(op)
+            );
+            assert_eq!(resolve_user_requirement(&Method::DELETE, &path, ""), None);
+            assert_ne!(
+                match_user_route(&Method::GET, &path).map(|(r, _)| r.handler),
+                Some(UserHandler::AutoRagBucket(op))
+            );
+        }
     }
 }

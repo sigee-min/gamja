@@ -62,6 +62,7 @@ zeroize.workspace = true
 [dev-dependencies]
 auth = { path = "../../crates/auth", features = ["test-support"] }
 gamja-gateway = { path = "../gateway", default-features = false, features = ["function"] }
+s3 = { path = "../../crates/s3", features = ["test-support"] }
 rawzip.workspace = true
 tokio-util.workspace = true
 allocation-counter.workspace = true
