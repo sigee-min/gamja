@@ -21,6 +21,19 @@ fn length_and_octet_length_semantics() {
         ("$1", RdbValue::Int4(3), RdbValue::Int4(3)),
         ("NULL", RdbValue::Null, RdbValue::Null),
         ("'가a'", RdbValue::Int4(2), RdbValue::Int4(4)),
+        ("coalesce(NULL, NULL)", RdbValue::Null, RdbValue::Null),
+        ("coalesce($1, 1 / 0)", RdbValue::Int4(3), RdbValue::Int4(3)),
+        ("coalesce($2, 1 / 0)", RdbValue::Int4(1), RdbValue::Int4(1)),
+        (
+            "coalesce(NULL, '가a', 1 / 0)",
+            RdbValue::Int4(2),
+            RdbValue::Int4(4),
+        ),
+        (
+            "pg_catalog.coalesce(NULL, '가a', aws_sqs.send_message('q', 'b'))",
+            RdbValue::Int4(2),
+            RdbValue::Int4(4),
+        ),
     ] {
         for (f, w) in [("length", wl), ("octet_length", wo)] {
             let expr = crate::sql::parse_expr_str(&format!("{f}({arg})")).unwrap();
@@ -58,6 +71,12 @@ fn length_and_octet_length_semantics() {
         ("aws_sqs.now()", "42883"),
         ("bogus.lower(1 / 0)", "42883"),
         ("bogus.lower(aws_sqs.send_message('q', 'b'))", "42883"),
+        ("bogus.coalesce('a')", "42883"),
+        ("coalesce(DISTINCT 'a')", "42601"),
+        ("coalesce(*)", "42601"),
+        ("coalesce(NULL, 1 / 0)", "22012"),
+        ("coalesce(1 / 0, 'a')", "22012"),
+        ("pg_catalog.coalesce(DISTINCT 'a')", "42883"),
         ("aws_commons.create_sqs_queue_arn()", "42883"),
         (
             "aws_commons.create_sqs_queue_arn('q','us-east-1','000000000000',aws_sqs.send_message('q','b'))",
@@ -139,6 +158,10 @@ fn length_and_octet_length_semantics() {
         ),
         ("aws_sqs.send_message('q','b')", "staged"),
         ("aws_sqs.send_message('q','b','g','d')", "staged"),
+        (
+            "coalesce(NULL, aws_sqs.send_message('q','b'), 1 / 0)",
+            "staged",
+        ),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         assert_eq!(
@@ -147,11 +170,11 @@ fn length_and_octet_length_semantics() {
             "{sql}"
         );
     }
-    assert_eq!(ctx.outbox.len(), 2);
-    for (m, (g, d)) in ctx
-        .outbox
-        .drain(..)
-        .zip([(None, None), (Some("g"), Some("d"))])
+    assert_eq!(ctx.outbox.len(), 3);
+    for (m, (g, d)) in
+        ctx.outbox
+            .drain(..)
+            .zip([(None, None), (Some("g"), Some("d")), (None, None)])
     {
         assert_eq!((m.queue_url_or_arn.as_str(), m.body.as_str()), ("q", "b"));
         assert_eq!(m.message_group_id.as_deref(), g);
