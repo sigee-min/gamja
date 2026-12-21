@@ -2,7 +2,7 @@
 
 use super::{
     auth_flow::authenticate_connection,
-    codec::{BackendBuf, FrontendMessage, PgFrame, PgFrameReader, resolve_format},
+    codec::{BackendBuf, FormatCodes, FrontendMessage, PgFrame, PgFrameReader},
     extended::ExtendedState,
     preauth::{PreAuthLease, PreAuthMemoryBudget, handshake_deadline_expired, run_before_deadline},
     sql_util::{
@@ -234,16 +234,10 @@ impl PgSession {
                 param_formats,
                 params,
                 result_formats,
-            } => match self.extended.bind(
-                portal,
-                &statement,
-                &param_formats,
-                &params,
-                result_formats,
-            ) {
-                Ok(()) => self.out.bind_complete(),
-                Err(err) => self.record_extended_error(&err),
-            },
+            } => {
+                self.handle_bind(portal, &statement, &param_formats, &params, result_formats)
+                    .await;
+            }
             FrontendMessage::Describe { kind, name } => {
                 if let Err(err) = self.handle_describe(kind, &name).await {
                     self.record_extended_error(&err);
@@ -366,20 +360,29 @@ impl PgSession {
         already_described: bool,
     ) -> RdbResult<(usize, bool)> {
         if !already_described && start_row == 0 && !res.columns.is_empty() {
-            self.out.row_description(&res.columns, result_formats);
+            self.out.row_description(&res.columns, result_formats)?;
             self.out.check_overflow()?;
         }
+        let formats = FormatCodes::resolve(result_formats, res.columns.len())
+            .ok_or_else(|| RdbError::internal("result format count does not match column count"))?;
         let end = match max_rows {
             Some(limit) if limit > 0 => (start_row + limit).min(res.rows.len()),
             _ => res.rows.len(),
         };
         for row in &res.rows[start_row..end] {
-            let cells: Vec<Option<Vec<u8>>> = row
-                .values
-                .iter()
-                .enumerate()
-                .map(|(i, val)| encode_pg_value(val, resolve_format(result_formats, i)))
-                .collect();
+            let cells: Vec<Option<Vec<u8>>> = match formats {
+                FormatCodes::Broadcast(fmt) => row
+                    .values
+                    .iter()
+                    .map(|val| encode_pg_value(val, fmt))
+                    .collect(),
+                FormatCodes::PerItem(many) => row
+                    .values
+                    .iter()
+                    .zip(many)
+                    .map(|(val, &fmt)| encode_pg_value(val, fmt))
+                    .collect(),
+            };
             self.out.data_row(&cells);
             self.out.check_overflow()?;
             self.out.flush_if_high_water(stream).await?;
@@ -482,6 +485,51 @@ impl PgSession {
         Ok(())
     }
 
+    async fn handle_bind(
+        &mut self,
+        portal: String,
+        statement: &str,
+        param_formats: &[i16],
+        params: &[Option<Vec<u8>>],
+        result_formats: Vec<i16>,
+    ) {
+        if result_formats.len() > 1 {
+            let (sql, oids) = match self
+                .extended
+                .bind_preflight(&portal, statement, params.len())
+            {
+                Ok(stmt) => (stmt.sql.clone(), stmt.param_oids.clone()),
+                Err(err) => return self.record_extended_error(&err),
+            };
+            if let Err(err) = self.check_failed_tx_gate(&sql) {
+                return self.record_extended_error(&err);
+            }
+            let desc = match self
+                .ctx
+                .backend
+                .describe_statement(&self.session, &sql, &oids)
+                .await
+            {
+                Ok(desc) => desc,
+                Err(err) => return self.record_extended_error(&err),
+            };
+            if FormatCodes::resolve(&result_formats, desc.columns.len()).is_none() {
+                return self.record_protocol_violation(&format!(
+                    "bind message has {} result formats but query has {} columns",
+                    result_formats.len(),
+                    desc.columns.len()
+                ));
+            }
+        }
+        match self
+            .extended
+            .bind(portal, statement, param_formats, params, result_formats)
+        {
+            Ok(()) => self.out.bind_complete(),
+            Err(err) => self.record_extended_error(&err),
+        }
+    }
+
     async fn handle_describe(&mut self, kind: u8, name: &str) -> RdbResult<()> {
         match kind {
             b'S' => {
@@ -497,7 +545,7 @@ impl PgSession {
                 if desc.columns.is_empty() {
                     self.out.no_data();
                 } else {
-                    self.out.row_description(&desc.columns, &[]);
+                    self.out.row_description(&desc.columns, &[])?;
                 }
                 Ok(())
             }
@@ -517,7 +565,7 @@ impl PgSession {
                 if desc.columns.is_empty() {
                     self.out.no_data();
                 } else {
-                    self.out.row_description(&desc.columns, &result_formats);
+                    self.out.row_description(&desc.columns, &result_formats)?;
                 }
                 Ok(())
             }
@@ -595,15 +643,25 @@ impl PgSession {
         self.record_error(err);
     }
 
+    fn record_protocol_violation(&mut self, message: &str) {
+        self.extended_failed = true;
+        self.mark_tx_failed(false);
+        self.out.protocol_error_response("08P01", message);
+    }
+
     fn record_error(&mut self, err: &RdbError) {
+        self.mark_tx_failed(err.code == RdbErrorCode::QueryCanceled);
+        self.out.error_response(err);
+    }
+
+    fn mark_tx_failed(&mut self, cleared_by_cancel: bool) {
         if self.session.tx_id.is_some() {
             self.in_failed_tx = true;
-            if err.code == RdbErrorCode::QueryCanceled {
+            if cleared_by_cancel {
                 // The engine has already rolled back the transaction. Keep
                 // the protocol failed-transaction state, not its stale ID.
                 self.session.tx_id = None;
             }
         }
-        self.out.error_response(err);
     }
 }

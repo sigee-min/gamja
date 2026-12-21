@@ -339,7 +339,7 @@ where
     let fmt_bytes = take_slice(body, &mut pos, nfmt * 2, "truncated Bind format codes")?;
     validate_format_codes(fmt_bytes, "Bind format")?;
     let nparams = read_nonneg_count(body, &mut pos, 4, "Bind parameter")?;
-    if nfmt > 1 && nfmt != nparams {
+    if !format_arity_matches(nfmt, nparams) {
         return Err(RdbError::syntax(
             "Bind format code count must be 0, 1, or parameter count",
         ));
@@ -537,10 +537,28 @@ pub use super::backend_buf::{
     BackendBuf, DEFAULT_MAX_PENDING_OUTPUT_BYTES, FLUSH_HIGH_WATER_BYTES,
 };
 
-pub fn resolve_format(formats: &[i16], col_idx: usize) -> i16 {
-    match formats.len() {
-        0 => 0,
-        1 => formats[0],
-        _ => formats.get(col_idx).copied().unwrap_or(0),
+/// Canonical PostgreSQL Bind format arity rule: `0` (default text), `1` (broadcast),
+/// or exactly `expected` codes.
+pub(super) const fn format_arity_matches(format_count: usize, expected: usize) -> bool {
+    format_count <= 1 || format_count == expected
+}
+
+/// Validated format codes for a known parameter or output column count.
+#[derive(Clone, Copy)]
+pub(super) enum FormatCodes<'a> {
+    Broadcast(i16),
+    PerItem(&'a [i16]),
+}
+
+impl<'a> FormatCodes<'a> {
+    pub(super) fn resolve(formats: &'a [i16], expected: usize) -> Option<Self> {
+        if !format_arity_matches(formats.len(), expected) {
+            return None;
+        }
+        match formats {
+            [] => Some(Self::Broadcast(0)),
+            [single] => Some(Self::Broadcast(*single)),
+            many => Some(Self::PerItem(many)),
+        }
     }
 }

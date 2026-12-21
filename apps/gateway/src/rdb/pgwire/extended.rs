@@ -1,7 +1,7 @@
 //! Extended Query (`Parse`, `Bind`, `Describe`, `Execute`, `Close`) statement & portal state.
 
 use super::{
-    codec::resolve_format,
+    codec::FormatCodes,
     sql_util::{MAX_POSITIONAL_PARAMS, count_positional_params},
     types::decode_pg_param,
 };
@@ -102,24 +102,21 @@ impl ExtendedState {
         Ok(())
     }
 
-    pub fn bind(
-        &mut self,
-        portal: String,
+    pub fn bind_preflight(
+        &self,
+        portal: &str,
         statement: &str,
-        param_formats: &[i16],
-        raw_params: &[Option<Vec<u8>>],
-        result_formats: Vec<i16>,
-    ) -> RdbResult<()> {
-        if raw_params.len() > MAX_POSITIONAL_PARAMS {
+        param_count: usize,
+    ) -> RdbResult<&PreparedStmt> {
+        if param_count > MAX_POSITIONAL_PARAMS {
             return Err(RdbError::syntax(format!(
-                "bind parameter count {} exceeds maximum ({MAX_POSITIONAL_PARAMS})",
-                raw_params.len()
+                "bind parameter count {param_count} exceeds maximum ({MAX_POSITIONAL_PARAMS})",
             )));
         }
         let stmt = self.statements.get(statement).ok_or_else(|| {
             RdbError::undefined_object(format!("prepared statement \"{statement}\" does not exist"))
         })?;
-        if self.portals.contains_key(&portal) {
+        if self.portals.contains_key(portal) {
             if !portal.is_empty() {
                 return Err(RdbError::new(
                     RdbErrorCode::DuplicateCursor,
@@ -132,11 +129,38 @@ impl ExtendedState {
                 format!("active portal limit exceeded (max {})", self.max_portals),
             ));
         }
+        Ok(stmt)
+    }
+
+    pub fn bind(
+        &mut self,
+        portal: String,
+        statement: &str,
+        param_formats: &[i16],
+        raw_params: &[Option<Vec<u8>>],
+        result_formats: Vec<i16>,
+    ) -> RdbResult<()> {
+        let stmt = self.bind_preflight(&portal, statement, raw_params.len())?;
+        let param_fmts =
+            FormatCodes::resolve(param_formats, raw_params.len()).ok_or_else(|| {
+                RdbError::syntax("Bind format code count must be 0, 1, or parameter count")
+            })?;
         let mut params = Vec::with_capacity(raw_params.len());
-        for (idx, raw) in raw_params.iter().enumerate() {
+        let decode = |idx: usize, raw: &Option<Vec<u8>>, fmt: i16| {
             let oid = stmt.param_oids.get(idx).copied().unwrap_or(0);
-            let fmt = resolve_format(param_formats, idx);
-            params.push(decode_pg_param(raw.as_deref(), oid, fmt)?);
+            decode_pg_param(raw.as_deref(), oid, fmt)
+        };
+        match param_fmts {
+            FormatCodes::Broadcast(fmt) => {
+                for (idx, raw) in raw_params.iter().enumerate() {
+                    params.push(decode(idx, raw, fmt)?);
+                }
+            }
+            FormatCodes::PerItem(many) => {
+                for (idx, (raw, &fmt)) in raw_params.iter().zip(many).enumerate() {
+                    params.push(decode(idx, raw, fmt)?);
+                }
+            }
         }
         let sql = stmt.sql.clone();
         let param_oids = stmt.param_oids.clone();

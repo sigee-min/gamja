@@ -1,6 +1,6 @@
 //! Bounded PostgreSQL v3 backend message encoder.
 
-use super::codec::resolve_format;
+use super::codec::FormatCodes;
 use bytes::{BufMut, BytesMut};
 use contracts::rdb::{RdbColumnMeta, RdbError, RdbErrorCode, RdbResult};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -72,7 +72,15 @@ impl BackendBuf {
     pub fn reset_for_fatal_error(&mut self, err: &RdbError) {
         self.buf.clear();
         self.overflowed = false;
-        self.write_frame_unbounded(b'E', |b| write_error_fields(b, err));
+        self.write_frame_unbounded(b'E', |b| {
+            write_error_fields(
+                b,
+                err.sqlstate(),
+                &err.message,
+                err.detail.as_deref(),
+                err.hint.as_deref(),
+            );
+        });
     }
 
     pub async fn flush_to<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> RdbResult<()> {
@@ -199,24 +207,28 @@ impl BackendBuf {
         self.write_frame(b'Z', Some(1), |b| b.put_u8(tx_status));
     }
 
-    pub fn row_description(&mut self, columns: &[RdbColumnMeta], formats: &[i16]) {
+    pub fn row_description(&mut self, columns: &[RdbColumnMeta], formats: &[i16]) -> RdbResult<()> {
+        let formats = FormatCodes::resolve(formats, columns.len())
+            .ok_or_else(|| RdbError::internal("result format count does not match column count"))?;
         let len = columns.iter().try_fold(2usize, |acc, col| {
             acc.checked_add(col.name.len())?.checked_add(19)
         });
         self.write_frame(b'T', len, |b| {
             b.put_i16(columns.len() as i16);
-            for (idx, col) in columns.iter().enumerate() {
-                let fmt = resolve_format(formats, idx);
-                b.put_slice(col.name.as_bytes());
-                b.put_u8(0);
-                b.put_i32(col.table_oid as i32);
-                b.put_i16(col.attr_num);
-                b.put_i32(col.type_oid as i32);
-                b.put_i16(super::types::pg_type_size(col.type_oid));
-                b.put_i32(-1);
-                b.put_i16(fmt);
+            match formats {
+                FormatCodes::Broadcast(fmt) => {
+                    for col in columns {
+                        write_column_desc(b, col, fmt);
+                    }
+                }
+                FormatCodes::PerItem(many) => {
+                    for (col, &fmt) in columns.iter().zip(many) {
+                        write_column_desc(b, col, fmt);
+                    }
+                }
             }
         });
+        Ok(())
     }
 
     pub fn data_row(&mut self, encoded_fields: &[Option<Vec<u8>>]) {
@@ -312,32 +324,70 @@ impl BackendBuf {
     }
 
     pub fn error_response(&mut self, err: &RdbError) {
+        self.write_error_response(
+            err.sqlstate(),
+            &err.message,
+            err.detail.as_deref(),
+            err.hint.as_deref(),
+        );
+    }
+
+    pub fn protocol_error_response(&mut self, sqlstate: &str, message: &str) {
+        self.write_error_response(sqlstate, message, None, None);
+    }
+
+    fn write_error_response(
+        &mut self,
+        sqlstate: &str,
+        message: &str,
+        detail: Option<&str>,
+        hint: Option<&str>,
+    ) {
         let len = err_field_len("ERROR")
             .and_then(|n| n.checked_add(err_field_len("ERROR")?))
-            .and_then(|n| n.checked_add(err_field_len(err.sqlstate())?))
-            .and_then(|n| n.checked_add(err_field_len(&err.message)?))
-            .and_then(|n| match &err.detail {
+            .and_then(|n| n.checked_add(err_field_len(sqlstate)?))
+            .and_then(|n| n.checked_add(err_field_len(message)?))
+            .and_then(|n| match detail {
                 Some(detail) => n.checked_add(err_field_len(detail)?),
                 None => Some(n),
             })
-            .and_then(|n| match &err.hint {
+            .and_then(|n| match hint {
                 Some(hint) => n.checked_add(err_field_len(hint)?),
                 None => Some(n),
             })
             .and_then(|n| n.checked_add(1));
-        self.write_frame(b'E', len, |b| write_error_fields(b, err));
+        self.write_frame(b'E', len, |b| {
+            write_error_fields(b, sqlstate, message, detail, hint);
+        });
     }
 }
 
-fn write_error_fields(b: &mut BytesMut, err: &RdbError) {
+fn write_column_desc(b: &mut BytesMut, col: &RdbColumnMeta, fmt: i16) {
+    b.put_slice(col.name.as_bytes());
+    b.put_u8(0);
+    b.put_i32(col.table_oid as i32);
+    b.put_i16(col.attr_num);
+    b.put_i32(col.type_oid as i32);
+    b.put_i16(super::types::pg_type_size(col.type_oid));
+    b.put_i32(-1);
+    b.put_i16(fmt);
+}
+
+fn write_error_fields(
+    b: &mut BytesMut,
+    sqlstate: &str,
+    message: &str,
+    detail: Option<&str>,
+    hint: Option<&str>,
+) {
     write_err_field(b, b'S', "ERROR");
     write_err_field(b, b'V', "ERROR");
-    write_err_field(b, b'C', err.sqlstate());
-    write_err_field(b, b'M', &err.message);
-    if let Some(detail) = &err.detail {
+    write_err_field(b, b'C', sqlstate);
+    write_err_field(b, b'M', message);
+    if let Some(detail) = detail {
         write_err_field(b, b'D', detail);
     }
-    if let Some(hint) = &err.hint {
+    if let Some(hint) = hint {
         write_err_field(b, b'H', hint);
     }
     b.put_u8(0);
