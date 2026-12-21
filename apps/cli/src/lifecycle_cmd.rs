@@ -16,7 +16,7 @@ use pool::{
 };
 use serde_json::{Value, json};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, File},
     io::{BufWriter, Read, Write},
@@ -655,7 +655,7 @@ fn visit_dir(root: &Path, cur: &Path, out: &mut Vec<BackupFileEntry>) -> Result<
                 .strip_prefix(root)
                 .map_err(|e| Error::invalid_input("invalid backup input path", e))?;
             out.push(BackupFileEntry {
-                key: rel.to_string_lossy().replace('\\', "/"),
+                key: encode_backup_key(rel)?,
                 path,
             });
         }
@@ -663,21 +663,43 @@ fn visit_dir(root: &Path, cur: &Path, out: &mut Vec<BackupFileEntry>) -> Result<
     Ok(())
 }
 
-fn sanitize_relative_path(key: &str) -> Result<PathBuf> {
-    let mut clean = PathBuf::new();
-    for comp in Path::new(key).components() {
-        match comp {
-            Component::Normal(part) => clean.push(part),
-            Component::CurDir => {}
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "restored object key contains unsafe path component".into(),
-                ));
-            }
-        }
+fn backup_component<'a>(raw: &'a OsStr, label: &str) -> Result<&'a str> {
+    let s = raw
+        .to_str()
+        .ok_or_else(|| Error::InvalidArgument(format!("{label} is not valid UTF-8").into()))?;
+    let mut comps = Path::new(s).components();
+    if s.contains(['/', '\0'])
+        || !matches!(comps.next(), Some(Component::Normal(p)) if p == raw)
+        || comps.next().is_some()
+    {
+        return Err(Error::InvalidArgument(
+            format!("{label} contains unsafe path component").into(),
+        ));
     }
-    if clean.as_os_str().is_empty() {
+    Ok(s)
+}
+
+fn encode_backup_key(rel: &Path) -> Result<String> {
+    let parts = rel
+        .components()
+        .map(|comp| match comp {
+            Component::Normal(raw) => backup_component(raw, "backup input path"),
+            _ => Err(Error::InvalidArgument(
+                "backup input path contains unsafe path component".into(),
+            )),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if parts.is_empty() {
+        return Err(Error::InvalidArgument("empty backup input path".into()));
+    }
+    Ok(parts.join("/"))
+}
+
+fn sanitize_relative_path(key: &str) -> Result<PathBuf> {
+    if key.is_empty() {
         return Err(Error::InvalidArgument("empty restored object key".into()));
     }
-    Ok(clean)
+    key.split('/')
+        .map(|part| backup_component(OsStr::new(part), "restored object key"))
+        .collect()
 }
