@@ -12,7 +12,7 @@ use crate::{
         plan::{ParentKeyLookup, fk_ref_reservation_key},
         transaction::StatementSession,
     },
-    expr::cast::cast_value,
+    expr::cast::{cast_value, sql_key_eq},
     mvcc::{ReservationMode, UniqueConflictPolicy},
 };
 use contracts::rdb::{RdbError, RdbResult, RdbTxId, RdbValue};
@@ -85,7 +85,10 @@ fn cast_ref_vals_for_child(
             continue;
         }
         let casted = cast_value(val, ctype).ok()?;
-        if cast_value(&casted, ptype).ok().as_ref() != Some(val) {
+        if !cast_value(&casted, ptype)
+            .ok()
+            .is_some_and(|rt| sql_key_eq(&rt, val))
+        {
             return None;
         }
         out.push(casted);
@@ -226,8 +229,12 @@ impl RdbEngine {
         let mut entries = Vec::new();
         for (fk_idx, target) in dctx.inbound_fks.iter().enumerate() {
             if target.ref_indices.iter().any(|&i| old_vals[i].is_null())
-                || new_vals
-                    .is_some_and(|nv| target.ref_indices.iter().all(|&i| nv[i] == old_vals[i]))
+                || new_vals.is_some_and(|nv| {
+                    target
+                        .ref_indices
+                        .iter()
+                        .all(|&i| sql_key_eq(&nv[i], &old_vals[i]))
+                })
             {
                 continue;
             }
@@ -267,7 +274,11 @@ impl RdbEngine {
                     removed: Vec::new(),
                 });
             for entry in entries {
-                if !group.removed.contains(&entry) {
+                if !group.removed.iter().any(|(i, v)| {
+                    *i == entry.0
+                        && v.len() == entry.1.len()
+                        && v.iter().zip(&entry.1).all(|(a, b)| sql_key_eq(a, b))
+                }) {
                     group.removed.push(entry);
                 }
             }

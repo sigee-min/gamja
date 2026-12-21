@@ -4,6 +4,7 @@
 
 pub mod branch_io;
 pub mod gc_roots;
+pub mod key_format;
 pub mod keys;
 pub mod tuple;
 
