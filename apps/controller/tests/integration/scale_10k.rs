@@ -454,5 +454,79 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
                 .last_heartbeat_ms
                 > 1_000
     );
+    use contracts::controller::{SnapshotResyncCursor as C, WatchTopologyDeltaReply as W};
+    use model::ErrorKind::{Corruption as Co, OutcomeUnknown as Ou};
+    use std::{collections::VecDeque as Q, sync::Arc};
+    use transport::{ControllerHttpResponse as R, MultiplexServices as Ms, ServerConfig as Sc};
+    let tp = pki::test_support::TestPki::generate("r")?;
+    let (sc, sk) = tp.issue_bytes(PeerRole::Controller, "c")?;
+    let (cc, ck) = tp.issue_bytes(PeerRole::Agent, "a")?;
+    let q = Arc::new(parking_lot::Mutex::new((Q::new(), 0)));
+    let hq = q.clone();
+    let h: Arc<transport::ControllerHandler> = Arc::new(move |_| {
+        let mut s = hq.lock();
+        s.1 += 1;
+        let b = s.0.pop_front().unwrap_or_default();
+        Box::pin(async move { R::binary(200, b) })
+    });
+    let m = Ms::default().with_controller_api(h);
+    let scfg = Sc::mtls((Ipv4Addr::LOCALHOST, 0).into());
+    let srv = transport::start_controller_tls(scfg, m, &sc, &sk, tp.ca_bytes())?;
+    let u = vec![format!("https://{}", srv.address())];
+    let cli = ControllerClient::connect_mtls(u, tp.ca_bytes(), &cc, &ck)?;
+    let d0 = contracts::controller::TopologyDelta::default().with_computed_hash()?;
+    let b: W = de(
+        r#"{"revision":7,"epoch":3,"leader_id":"00000000000000000000000000000001","leader_addr":"","full_snapshot":{"epoch":3,"revision":7,"min_term":1}}"#,
+    );
+    let a0 = mk_agent_record(rep_u16(1), "n", "r", 1, ReplicaRole::Standalone, None);
+    let g0 = mk_group(group_id(1), rep_u16(1), vec![rep_u16(1)]);
+    let mk = |rev, k: u16, f: &str, cur: i32| {
+        let mut p = b.clone();
+        (p.revision, p.active_features) = (rev, Some(vec![f.into()]));
+        p.delta = (rev == 7 && k == 1).then(|| d0.clone());
+        let mut c = C {
+            snapshot_revision: rev,
+            ..C::default()
+        };
+        (c.agent_offset, c.group_offset) = (cur.clamp(0, 266) as u32, u32::from(k == 267));
+        p.next_snapshot_cursor = (cur >= 0).then_some(c);
+        let (s, mut a) = (p.full_snapshot.as_mut().unwrap(), a0.clone());
+        (s.revision, a.replica_id) = (rev, rep_u16(k));
+        match k {
+            0 => {}
+            267 => s.replica_groups.push(g0.clone()),
+            268 => s.unavailable_replicas.push(rep_u16(2)),
+            _ => s.agents.push(a),
+        }
+        contracts::controller::binary_codec::encode_watch_topology_delta_reply(&p).unwrap()
+    };
+    let run = |v: Vec<Vec<u8>>| {
+        *q.lock() = (v.into(), 0);
+        (cli.watch_topology_delta(&watch_req(0)), q.lock().1)
+    };
+    let pg = (1..=268).map(|i| mk(7, i, "f1", if i < 268 { i.into() } else { -1 }));
+    let (o, n) = run(pg.collect());
+    let o = o?;
+    let s = o.full_snapshot.unwrap();
+    let ids = s.agents.iter().map(|a| a.replica_id);
+    assert!(n == 268 && ids.eq((1..=266).map(rep_u16)));
+    assert!(s.replica_groups.iter().eq([&g0]) && s.unavailable_replicas == [rep_u16(2)]);
+    assert!(o.delta.as_ref() == Some(&d0) && o.active_features == Some(vec!["f1".into()]));
+    let p1 = mk(7, 1, "f1", 1);
+    let (r2, n2) = run(vec![p1.clone(), mk(8, 2, "f2", -1)]);
+    let (r2, f2) = (r2?, Some(vec!["f2".into()]));
+    let rs = r2.full_snapshot.unwrap();
+    assert!(n2 == 2 && r2.revision == 8 && r2.delta.is_none() && r2.active_features == f2);
+    assert!(rs.agents[0].replica_id == rep_u16(2));
+    for (p, n, ek) in [
+        (vec![mk(7, 0, "f1", 0)], 1, Co),
+        (vec![p1.clone(), mk(7, 0, "f1", -1)], 2, Co),
+        (vec![p1.clone(), mk(7, 0, "f1", 1)], 2, Co),
+        (vec![p1, mk(7, 2, "f2", -1)], 2, Co),
+        ((1..=6).map(|rv| mk(rv, 1, "f1", 1)).collect(), 6, Ou),
+    ] {
+        let (e, r) = run(p);
+        assert!(r == n && e.unwrap_err().kind() == ek);
+    }
     c.shutdown()
 }

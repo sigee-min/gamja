@@ -336,6 +336,7 @@ fn codec_fixture_bytes_and_boundaries() {
     base.labels = (0..64)
         .map(|i| (format!("k{i:099}"), "v".repeat(250)))
         .collect();
+    assert!(encoded_len(&base, CTRL_WIRE_CONFIG).unwrap() * 100_000 >= 268 * MAX_CTRL_FRAME_BYTES);
     let mut r: WatchTopologyDeltaReply = serde_json::from_str(r#"{"revision":7,"epoch":3,"leader_id":"00000000000000000000000000000001","leader_addr":"10.0.0.1:7443","active_features":["f1"],"full_snapshot":{"epoch":3,"revision":7,"min_term":2,"decision_group":"09090909090909090909090909090909","replica_groups":[{"group_id":"09090909090909090909090909090909","leader_replica":"00000000000000000000000000000001","term":2,"members":["00000000000000000000000000000001"],"last_promotion_ms":1,"sub_quorum_fail_closed":false}],"unavailable_replicas":["00000000000000000000000000000002"]}}"#).unwrap();
     let d = TopologyDelta::default().with_computed_hash().unwrap();
     r.delta = Some(d.clone());
@@ -384,6 +385,30 @@ fn codec_fixture_bytes_and_boundaries() {
             .is_err()
         );
     }
+    let m = crate::controller::MAX_FULL_RESYNC_RECORDS;
+    let (mut asm, mut fin) = (FullResyncAssembler::new(), None);
+    let g0 = r.full_snapshot.as_ref().unwrap().replica_groups[0].clone();
+    base.labels.clear();
+    for (e, v, n, g, u, nx, ok) in [
+        (3, 7, 0, 0, 0, 0, false),
+        (3, 7, m, m, m, m, false),
+        (3, 7, 1, 0, 0, 1, true),
+        (4, 7, 1, 0, 0, m + 1, false),
+        (3, 8, 1, 0, 0, m + 1, false),
+        (3, 7, 0, 0, m + 1, m + 1, false),
+        (3, 7, 1, 0, 0, m + 1, true),
+    ] {
+        let mut p = r.clone();
+        p.epoch = e;
+        p.next_snapshot_cursor = (nx <= m).then(|| serde_json::from_str(&format!(r#"{{"snapshot_revision":7,"agent_offset":{nx},"group_offset":{g},"unavailable_offset":{u}}}"#)).unwrap());
+        let s = p.full_snapshot.as_mut().unwrap();
+        (s.epoch, s.revision, s.agents) = (e, v, vec![base.clone(); n]);
+        (s.replica_groups, s.unavailable_replicas) = (vec![g0.clone(); g], vec![replica_id(1); u]);
+        let res = asm.push_reply(p);
+        assert!(res.is_ok() == ok && (ok || matches!(res, Err(Error::Corruption(_)))));
+        fin = res.unwrap_or(fin);
+    }
+    assert_eq!(fin.unwrap().agents.len(), 2);
 
     #[cfg(feature = "table")]
     {

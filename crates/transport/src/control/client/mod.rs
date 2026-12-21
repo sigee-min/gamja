@@ -146,7 +146,6 @@ impl ControllerClient {
         original: &WatchTopologyDeltaRequest,
         mut page: WatchTopologyDeltaReply,
     ) -> Result<WatchTopologyDeltaReply> {
-        const MAX_FULL_RESYNC_PAGES: usize = 256;
         const MAX_RESYNC_RESTARTS: usize = 4;
 
         let mut assembler = binary_codec::FullResyncAssembler::new();
@@ -155,7 +154,9 @@ impl ControllerClient {
         let mut active_features = page.active_features.clone();
         let mut restarts = 0usize;
 
-        for _ in 0..=MAX_FULL_RESYNC_PAGES {
+        // Bounded by validated progress: each accepted nonterminal page advances >= 1 record
+        // below 3 * MAX_FULL_RESYNC_RECORDS, and revision restarts are capped at MAX_RESYNC_RESTARTS.
+        loop {
             if page.revision != active_revision {
                 restarts += 1;
                 if restarts > MAX_RESYNC_RESTARTS {
@@ -203,9 +204,6 @@ impl ControllerClient {
                 snapshot_cursor: Some(cursor),
             })?;
         }
-        Err(model::Error::Corruption(
-            "full-resync exceeded maximum page count".into(),
-        ))
     }
 
     pub fn get_placement_policy(&self, policy_id: Option<&str>) -> Result<PlacementPolicyRecord> {
