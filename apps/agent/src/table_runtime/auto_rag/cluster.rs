@@ -43,6 +43,19 @@ impl AutoRagRuntime {
         policy: &AutoRagPolicy,
         intent: &BucketAutoIndexCreationIntent,
     ) -> Result<()> {
+        let expected_epoch = *self.policy_gate.read();
+        self.finish_initial_create_fenced(policy, intent, expected_epoch)
+    }
+
+    pub(super) fn finish_initial_create_fenced(
+        &self,
+        policy: &AutoRagPolicy,
+        intent: &BucketAutoIndexCreationIntent,
+        expected_epoch: u64,
+    ) -> Result<()> {
+        if *self.policy_gate.read() != expected_epoch {
+            return Err(Error::conflict("policy changed during creation recovery"));
+        }
         self.check_binding(policy)?;
         if intent.target_table != policy.target_table
             || intent.provider_fingerprint != policy.provider_fingerprint()
@@ -62,19 +75,37 @@ impl AutoRagRuntime {
             .put_bucket_policy_and_job(policy, &job, Some(policy))
     }
 
-    pub(super) fn resume_creations(&self) -> Result<()> {
+    pub(super) fn step_creations_slice(
+        &self,
+        budget: &mut super::reconcile::RepairBudget,
+        share: usize,
+    ) -> Result<usize> {
         let worker = self.zero_egress_worker();
-        let mut error = None;
-        for policy in worker.list_policies()? {
-            if policy.enabled
-                && contracts::auto_rag::is_bucket_auto_index_policy_id(&policy.policy_id)
-                && let Some(intent) = worker.get_bucket_creation_intent(&policy.source_bucket)?
-                && let Err(err) = self.finish_initial_create(&policy, &intent)
-            {
-                error.get_or_insert(err);
-            }
-        }
-        error.map_or(Ok(()), Err)
+        self.step_discovery_lane(
+            super::reconcile::DiscoveryLaneKind::Creations,
+            budget,
+            share,
+            |after, ask| worker.list_policies_page(after, ask),
+            |p| p.enabled && contracts::auto_rag::is_bucket_auto_index_policy_id(&p.policy_id),
+            |policy| {
+                let Some(intent) = worker.get_bucket_creation_intent(&policy.source_bucket)? else {
+                    return Ok(0);
+                };
+                let expected_epoch = *self.policy_gate.read();
+                let Some(current) = self.get_policy(&policy.policy_id)? else {
+                    return Ok(0);
+                };
+                if !current.enabled
+                    || current.source_bucket != policy.source_bucket
+                    || current.target_table != policy.target_table
+                    || current.binding != policy.binding
+                {
+                    return Ok(0);
+                }
+                self.finish_initial_create_fenced(&current, &intent, expected_epoch)?;
+                Ok(1)
+            },
+        )
     }
 
     pub(super) fn prepare_pending(

@@ -31,55 +31,131 @@ pub(super) enum BucketBinding {
     Broken(Error),
 }
 
+fn job_identity(j: &BucketAutoIndexJobRecord) -> impl Eq + '_ {
+    (
+        &j.policy_id,
+        &j.bucket,
+        &j.target_table,
+        j.active_table_id,
+        j.active_generation,
+        &j.active_provider_fingerprint,
+        j.owned,
+        j.pending_generation
+            .as_ref()
+            .map(|p| (p.table_id, p.generation)),
+    )
+}
+
 impl AutoRagRuntime {
     /// Execute one bounded backfill / generation-reindex / retirement-drain / periodic-reconcile
-    /// step across all persisted bucket auto-index jobs under `io::Class::Background`.
+    /// step across persisted bucket auto-index jobs under `io::Class::Background`.
     pub fn step_bucket_jobs(&self, page_limit: usize) -> Result<usize> {
         let _guard = self.process_lock.lock();
         self.step_bucket_jobs_locked(page_limit)
     }
 
     pub(super) fn step_bucket_jobs_locked(&self, page_limit: usize) -> Result<usize> {
+        use super::reconcile::{DiscoveryLaneKind, RepairBudget};
         io::with_class(io::Class::Background, || {
-            let first_error = if self.enrolled {
-                self.resume_creations().err()
-            } else {
-                None
-            };
-            let jobs = self.zero_egress_worker().list_bucket_jobs()?;
-            let start = {
+            let mut budget = RepairBudget::discovery();
+            let mut first_error = self.prune_one_reconcile_state(&mut budget).err();
+            let first_lane = {
                 let mut sched = self.repair_scheduler.lock();
-                sched
-                    .reconciles
-                    .retain(|bucket, _| jobs.iter().any(|j| j.bucket == *bucket));
-                match &sched.last_bucket {
-                    Some(prev) => jobs
-                        .iter()
-                        .position(|j| j.bucket.as_str() > prev.as_str())
-                        .unwrap_or(0),
-                    None => 0,
-                }
+                let lane = sched.next_lane;
+                sched.next_lane = lane.flip();
+                lane
             };
-            let len = jobs.len();
+            let order: &[DiscoveryLaneKind] = if self.enrolled {
+                &[first_lane, first_lane.flip()]
+            } else {
+                &[DiscoveryLaneKind::Jobs]
+            };
             let mut work_done = 0usize;
-            for offset in 0..len {
-                let job = jobs[(start + offset) % len].clone();
-                let bucket = job.bucket.clone();
-                match self.advance_single_job(job, page_limit) {
-                    Ok(0) => {}
-                    Ok(work) => {
-                        self.repair_scheduler.lock().last_bucket = Some(bucket);
-                        work_done = work;
+            for (idx, &lane) in order.iter().enumerate() {
+                let share = if self.enrolled && idx == 0 {
+                    let other_idle = self
+                        .repair_scheduler
+                        .lock()
+                        .lane(lane.flip())
+                        .is_idle_done();
+                    if other_idle {
+                        budget.keys_left()
+                    } else {
+                        (budget.keys_left() / 2).max(1)
+                    }
+                } else {
+                    budget.keys_left()
+                };
+                let res = match lane {
+                    DiscoveryLaneKind::Creations => self.step_creations_slice(&mut budget, share),
+                    DiscoveryLaneKind::Jobs => self.step_jobs_slice(page_limit, &mut budget, share),
+                };
+                match res {
+                    Ok(work) if work > 0 => {
+                        work_done = work_done.saturating_add(work);
                         break;
                     }
+                    Ok(_) => {}
                     Err(err) => {
-                        self.repair_scheduler.lock().last_bucket = Some(bucket);
-                        return Err(first_error.unwrap_or(err));
+                        first_error.get_or_insert(err);
                     }
                 }
             }
-            first_error.map_or(Ok(work_done), Err)
+            let all_idle = {
+                let mut sched = self.repair_scheduler.lock();
+                sched.stats.record_turn(budget.raw_scanned, budget.probes);
+                let idle = sched.lane(DiscoveryLaneKind::Jobs).is_idle_done()
+                    && (!self.enrolled || sched.lane(DiscoveryLaneKind::Creations).is_idle_done());
+                if idle && work_done == 0 && first_error.is_none() {
+                    for l in &mut sched.lanes {
+                        l.reset_idle();
+                    }
+                }
+                idle
+            };
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            Ok(if work_done > 0 {
+                work_done
+            } else {
+                usize::from(!all_idle)
+            })
         })
+    }
+
+    fn step_jobs_slice(
+        &self,
+        page_limit: usize,
+        budget: &mut super::reconcile::RepairBudget,
+        share: usize,
+    ) -> Result<usize> {
+        let worker = self.zero_egress_worker();
+        self.step_discovery_lane(
+            super::reconcile::DiscoveryLaneKind::Jobs,
+            budget,
+            share,
+            |after, ask| worker.list_bucket_jobs_page(after, ask),
+            |_| true,
+            |job| {
+                let current = match worker.get_bucket_job(&job.bucket) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => {
+                        self.drop_reconcile_state(&job.bucket);
+                        return Ok(0);
+                    }
+                    Err(err) => {
+                        self.drop_reconcile_state(&job.bucket);
+                        return Err(err);
+                    }
+                };
+                if job_identity(&job) != job_identity(&current) {
+                    self.drop_reconcile_state(&job.bucket);
+                    return Ok(0);
+                }
+                self.advance_single_job(current, page_limit)
+            },
+        )
     }
 
     fn advance_single_job(

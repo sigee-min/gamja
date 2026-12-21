@@ -36,6 +36,7 @@ const RECONCILE_PAGE_SIZE: usize = contracts::MAX_OBJECT_BATCH;
 const DEFAULT_REPAIR_PAGES_PER_TURN: usize = 2;
 const DEFAULT_REPAIR_KEYS_PER_TURN: usize = 32;
 const MAX_RECONCILE_STATES: usize = 16;
+pub(super) const DEFAULT_DISCOVERY_BUDGET: usize = 16;
 
 enum ReconcileDisposition {
     NoWork,
@@ -49,9 +50,11 @@ enum ReconcileTurn {
     Completed(ReconcileBucketAutoIndexResp),
 }
 
-struct RepairBudget {
+pub(super) struct RepairBudget {
     pages_left: usize,
     keys_left: usize,
+    pub(super) raw_scanned: usize,
+    pub(super) probes: usize,
 }
 
 impl RepairBudget {
@@ -59,6 +62,8 @@ impl RepairBudget {
         Self {
             pages_left: DEFAULT_REPAIR_PAGES_PER_TURN,
             keys_left: page_limit.clamp(1, DEFAULT_REPAIR_KEYS_PER_TURN),
+            raw_scanned: 0,
+            probes: 0,
         }
     }
 
@@ -66,15 +71,142 @@ impl RepairBudget {
         Self {
             pages_left: usize::MAX,
             keys_left: usize::MAX,
+            raw_scanned: 0,
+            probes: 0,
+        }
+    }
+
+    pub(super) fn discovery() -> Self {
+        Self {
+            pages_left: usize::MAX,
+            keys_left: DEFAULT_DISCOVERY_BUDGET,
+            raw_scanned: 0,
+            probes: 0,
+        }
+    }
+
+    pub(super) fn keys_left(&self) -> usize {
+        self.keys_left
+    }
+
+    pub(super) fn charge_raw(&mut self, count: usize) {
+        self.raw_scanned = self.raw_scanned.saturating_add(count);
+        self.keys_left = self.keys_left.saturating_sub(count);
+    }
+
+    pub(super) fn take_probe(&mut self) -> bool {
+        if self.keys_left == 0 {
+            return false;
+        }
+        self.keys_left -= 1;
+        self.probes = self.probes.saturating_add(1);
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DiscoveryLaneKind {
+    #[default]
+    Creations,
+    Jobs,
+}
+
+impl DiscoveryLaneKind {
+    pub(super) fn flip(self) -> Self {
+        match self {
+            Self::Creations => Self::Jobs,
+            Self::Jobs => Self::Creations,
         }
     }
 }
 
-/// Bounded in-memory scheduler state for resumable background reconciliation.
+#[derive(Default)]
+pub(super) struct DiscoveryLane {
+    cursor: Option<Vec<u8>>,
+    cycle_anchor: Option<Vec<u8>>,
+    sweep_active: bool,
+    wrapped: bool,
+    idle_done: bool,
+}
+
+impl DiscoveryLane {
+    pub(super) fn is_idle_done(&self) -> bool {
+        self.idle_done
+    }
+
+    pub(super) fn reset_idle(&mut self) {
+        self.cycle_anchor = None;
+        self.sweep_active = false;
+        self.wrapped = false;
+        self.idle_done = false;
+    }
+
+    fn begin_sweep(&mut self) {
+        if !self.sweep_active && !self.idle_done {
+            self.cycle_anchor = self.cursor.clone();
+            self.wrapped = false;
+            self.sweep_active = true;
+        }
+    }
+
+    fn mark_progress_at(&mut self, key: Vec<u8>) {
+        self.cursor = Some(key);
+        self.reset_idle();
+    }
+
+    fn finish_item(&mut self, key: Vec<u8>) -> bool {
+        let done = self.sweep_active
+            && self.wrapped
+            && self
+                .cycle_anchor
+                .as_deref()
+                .is_some_and(|anchor| key.as_slice() >= anchor);
+        self.cursor = Some(key);
+        if done {
+            self.reset_idle();
+            self.idle_done = true;
+        }
+        done
+    }
+
+    fn finish_eof(&mut self) -> bool {
+        self.cursor = None;
+        if !self.sweep_active || self.wrapped || self.cycle_anchor.is_none() {
+            self.reset_idle();
+            self.idle_done = true;
+            true
+        } else {
+            self.wrapped = true;
+            false
+        }
+    }
+
+    fn finish_page(&mut self, next_after: Option<Vec<u8>>) -> bool {
+        match next_after {
+            Some(key) => self.finish_item(key),
+            None => self.finish_eof(),
+        }
+    }
+}
+
+/// Bounded in-memory scheduler state for resumable background discovery and reconciliation.
 #[derive(Default)]
 pub(super) struct RepairScheduler {
-    pub(super) last_bucket: Option<String>,
+    pub(super) lanes: [DiscoveryLane; 2],
+    pub(super) next_lane: DiscoveryLaneKind,
+    pub(super) last_pruned_bucket: Option<String>,
     pub(super) reconciles: BTreeMap<String, ReconcileState>,
+    pub(super) stats: super::runtime::DiscoveryStats,
+}
+
+impl RepairScheduler {
+    pub(super) fn lane(&self, kind: DiscoveryLaneKind) -> &DiscoveryLane {
+        &self.lanes[kind as usize]
+    }
+
+    pub(super) fn lane_mut(&mut self, kind: DiscoveryLaneKind) -> &mut DiscoveryLane {
+        &mut self.lanes[kind as usize]
+    }
 }
 
 pub(super) struct ReconcileState {
@@ -186,6 +318,135 @@ fn current_source_dataset(
 impl AutoRagRuntime {
     pub(super) fn drop_reconcile_state(&self, bucket: &str) {
         self.repair_scheduler.lock().reconciles.remove(bucket);
+    }
+
+    pub(super) fn step_discovery_lane<T>(
+        &self,
+        lane: DiscoveryLaneKind,
+        budget: &mut RepairBudget,
+        share: usize,
+        list_page: impl Fn(Option<&[u8]>, usize) -> Result<table::auto_rag::worker::VisiblePage<T>>,
+        probe_needed: impl Fn(&T) -> bool,
+        mut handle: impl FnMut(T) -> Result<usize>,
+    ) -> Result<usize> {
+        let allowance = share.min(budget.keys_left());
+        if allowance < 2 {
+            return Ok(0);
+        }
+        let mut did_wrap_empty = false;
+        let page = loop {
+            let after = {
+                let mut sched = self.repair_scheduler.lock();
+                let state = sched.lane_mut(lane);
+                if state.is_idle_done() {
+                    return Ok(0);
+                }
+                state.begin_sweep();
+                state.cursor.clone()
+            };
+            let ask = (allowance.min(budget.keys_left()) / 2).max(1);
+            let page = list_page(after.as_deref(), ask)?;
+            budget.charge_raw(page.raw_scanned);
+            if page.raw_scanned == 0
+                && page.next_after.is_none()
+                && after.is_some()
+                && !did_wrap_empty
+            {
+                if self.repair_scheduler.lock().lane_mut(lane).finish_eof() {
+                    return Ok(0);
+                }
+                did_wrap_empty = true;
+                continue;
+            }
+            break page;
+        };
+        for (phys_key, entry) in page.entries {
+            if !probe_needed(&entry) {
+                if self
+                    .repair_scheduler
+                    .lock()
+                    .lane_mut(lane)
+                    .finish_item(phys_key)
+                {
+                    return Ok(0);
+                }
+                continue;
+            }
+            if !budget.take_probe() {
+                return Ok(0);
+            }
+            match handle(entry) {
+                Ok(0) => {
+                    if self
+                        .repair_scheduler
+                        .lock()
+                        .lane_mut(lane)
+                        .finish_item(phys_key)
+                    {
+                        return Ok(0);
+                    }
+                }
+                Ok(work) => {
+                    let mut sched = self.repair_scheduler.lock();
+                    sched.lane_mut(lane).mark_progress_at(phys_key);
+                    if lane == DiscoveryLaneKind::Creations {
+                        sched.lane_mut(DiscoveryLaneKind::Jobs).reset_idle();
+                    }
+                    return Ok(work);
+                }
+                Err(err) => {
+                    self.repair_scheduler
+                        .lock()
+                        .lane_mut(lane)
+                        .mark_progress_at(phys_key);
+                    return Err(err);
+                }
+            }
+        }
+        self.repair_scheduler
+            .lock()
+            .lane_mut(lane)
+            .finish_page(page.next_after);
+        Ok(0)
+    }
+
+    /// Reclaim at most one deleted, staged or rebound retained reconcile state per turn
+    /// using a single point lookup charged to `budget`.
+    pub(super) fn prune_one_reconcile_state(&self, budget: &mut RepairBudget) -> Result<()> {
+        let bucket = {
+            let sched = self.repair_scheduler.lock();
+            let next = match sched.last_pruned_bucket.as_deref() {
+                Some(prev) => sched
+                    .reconciles
+                    .range::<str, _>((std::ops::Bound::Excluded(prev), std::ops::Bound::Unbounded))
+                    .next()
+                    .or_else(|| sched.reconciles.iter().next()),
+                None => sched.reconciles.iter().next(),
+            };
+            next.map(|(b, _)| b.clone())
+        };
+        let Some(bucket) = bucket else {
+            return Ok(());
+        };
+        if !budget.take_probe() {
+            return Ok(());
+        }
+        self.repair_scheduler.lock().last_pruned_bucket = Some(bucket.clone());
+        let keep = match self.zero_egress_worker().get_bucket_job(&bucket) {
+            Ok(Some(job)) => {
+                let sched = self.repair_scheduler.lock();
+                sched
+                    .reconciles
+                    .get(&bucket)
+                    .is_some_and(|state| state.matches_job(&job))
+            }
+            Ok(None) | Err(Error::Conflict(_)) | Err(Error::NotFound) => false,
+            Err(err) => return Err(err),
+        };
+        if !keep {
+            self.drop_reconcile_state(&bucket);
+        }
+        Ok(())
     }
 
     pub(super) fn invalidate_reconcile_key(&self, bucket: &str, policy_id: &str, key: &str) {
@@ -334,10 +595,12 @@ impl AutoRagRuntime {
                 ReconcileTurn::Paused if background.is_none() => {}
                 ReconcileTurn::Paused => {
                     let done = (state.work_total() - prev).max(1) as usize;
-                    self.repair_scheduler
-                        .lock()
-                        .reconciles
-                        .insert(bucket.clone(), state);
+                    let mut sched = self.repair_scheduler.lock();
+                    sched.reconciles.insert(bucket.clone(), state);
+                    sched.stats.peak_reconcile_states = sched
+                        .stats
+                        .peak_reconcile_states
+                        .max(sched.reconciles.len());
                     return Ok((None, done));
                 }
             }

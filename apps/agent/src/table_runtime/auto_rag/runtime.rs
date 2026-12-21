@@ -78,6 +78,31 @@ impl Embedder for PolicyFencedEmbedder {
     }
 }
 
+/// Snapshot of bounded repair discovery counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveryStats {
+    pub raw_scanned_total: u64,
+    pub probes_total: u64,
+    pub last_turn_raw_scanned: u64,
+    pub last_turn_probes: u64,
+    pub max_turn_raw_scanned: u64,
+    pub max_turn_probes: u64,
+    pub peak_reconcile_states: usize,
+    pub reconcile_states: usize,
+}
+
+impl DiscoveryStats {
+    pub(super) fn record_turn(&mut self, raw_scanned: usize, probes: usize) {
+        let (raw, probes) = (raw_scanned as u64, probes as u64);
+        self.raw_scanned_total = self.raw_scanned_total.saturating_add(raw);
+        self.probes_total = self.probes_total.saturating_add(probes);
+        self.last_turn_raw_scanned = raw;
+        self.last_turn_probes = probes;
+        self.max_turn_raw_scanned = self.max_turn_raw_scanned.max(raw);
+        self.max_turn_probes = self.max_turn_probes.max(probes);
+    }
+}
+
 /// Snapshot of the agent-local P2 Auto-RAG queue and execution counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoRagQueueStats {
@@ -213,6 +238,14 @@ impl AutoRagRuntime {
 
     pub(super) fn reconcile_interval_ms(&self) -> u64 {
         self.reconcile_interval_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn discovery_stats(&self) -> DiscoveryStats {
+        let sched = self.repair_scheduler.lock();
+        DiscoveryStats {
+            reconcile_states: sched.reconciles.len(),
+            ..sched.stats
+        }
     }
 
     /// Monotonic epoch bumped on every policy upsert or delete on this runtime.

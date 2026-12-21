@@ -318,6 +318,49 @@ pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Optio
     Ok(policy)
 }
 
+/// Bounded physical-key page of visible Auto-RAG metadata entries.
+/// `raw_scanned` counts raw entries read before staged filtering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisiblePage<T> {
+    pub entries: Vec<(Vec<u8>, T)>,
+    pub raw_scanned: usize,
+    pub next_after: Option<Vec<u8>>,
+}
+
+/// Scans at most `limit` raw entries under `prefix` strictly after `after`,
+/// filtering out staged bucket records from the same snapshot while preserving
+/// physical-key pagination and propagating decoding and storage errors.
+pub(super) fn scan_visible_page<T>(
+    snap: &Snapshot,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+    decode: fn(&[u8]) -> Result<T>,
+    policy_id: fn(&T) -> &str,
+) -> Result<VisiblePage<T>> {
+    if limit == 0 {
+        return Ok(VisiblePage {
+            entries: Vec::new(),
+            raw_scanned: 0,
+            next_after: after.map(<[u8]>::to_vec),
+        });
+    }
+    let page = snap.scan_prefix(prefix, after, limit.clamp(1, volume::tree::MAX_SCAN))?;
+    let raw_scanned = page.entries.len();
+    let mut entries = Vec::with_capacity(raw_scanned);
+    for (key, raw) in &page.entries {
+        let entry = decode(raw)?;
+        if !staged(snap, policy_id(&entry))? {
+            entries.push((key.clone(), entry));
+        }
+    }
+    Ok(VisiblePage {
+        entries,
+        raw_scanned,
+        next_after: page.next_cursor.clone(),
+    })
+}
+
 /// A point read must report the fence. A scan omits just the staged bucket
 /// from the same snapshot and still propagates decoding and storage errors.
 pub(super) fn scan_visible<T>(
@@ -327,14 +370,22 @@ pub(super) fn scan_visible<T>(
     policy_id: fn(&T) -> &str,
 ) -> Result<Vec<T>> {
     let mut out = Vec::new();
-    crate::engine::store_io::scan_snapshot_prefix(snap, prefix, None, true, |_, raw| {
-        let entry = decode(raw)?;
-        if !staged(snap, policy_id(&entry))? {
-            out.push(entry);
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = scan_visible_page(
+            snap,
+            prefix,
+            after.as_deref(),
+            volume::tree::MAX_SCAN,
+            decode,
+            policy_id,
+        )?;
+        out.extend(page.entries.into_iter().map(|(_, entry)| entry));
+        after = page.next_after;
+        if after.is_none() {
+            return Ok(out);
         }
-        Ok(true)
-    })?;
-    Ok(out)
+    }
 }
 
 pub(super) fn staged(snap: &Snapshot, id: &str) -> Result<bool> {

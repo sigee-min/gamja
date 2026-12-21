@@ -95,6 +95,8 @@ pub(super) enum NormalErrorAction {
     ReturnOutcome,
 }
 
+pub use super::store::VisiblePage;
+
 /// Summary returned by [`AutoRagWorker::replay_dlq`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayDlqReport {
@@ -274,6 +276,23 @@ impl AutoRagWorker {
         super::store::scan_visible(&snap, AUTO_RAG_POLICY_PREFIX, decode_policy, |row| {
             &row.policy_id
         })
+    }
+
+    /// List one bounded physical-key page of visible Auto-RAG policies.
+    pub fn list_policies_page(
+        &self,
+        after_key: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<VisiblePage<AutoRagPolicy>> {
+        let snap = self.engine.store().snapshot()?;
+        super::store::scan_visible_page(
+            &snap,
+            AUTO_RAG_POLICY_PREFIX,
+            after_key,
+            limit,
+            decode_policy,
+            |row| &row.policy_id,
+        )
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.
