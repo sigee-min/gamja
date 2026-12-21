@@ -360,6 +360,9 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
         (true, v(Some(2)), v(Some(2)), V(vec![1.0, nan]), inv),
         (false, v(Some(2)), v(Some(2)), V(vec![1.0, inf]), inv),
         (false, v(Some(1024)), v(Some(1024)), V(bad_big), inv),
+        (false, Ct::Bool, Ct::Bool, RdbValue::Bool(false), None),
+        (false, Ct::Bool, Ct::Bool, RdbValue::Bool(true), None),
+        (false, Ct::Bool, Ct::Bool, Null, None),
         (
             false,
             aa.clone(),
@@ -387,15 +390,39 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
         }
         sl.release_batch(&enc.allocated_toast_ptrs).unwrap();
     }
-    let bad_arr = seal_versioned_frame(RDB_TUPLE_MAGIC, 1, Endian::Big, 20, |w| {
-        w.write_bytes(&[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1]);
-        Ok(())
-    });
+    let hdr = [0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0];
+    for (ty, tail) in [
+        (ai, &[0, 1, 0, 1][..]),
+        (Ct::Bool, &[2]),
+        (ar(ar(Ct::Bool)), &[0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 2]),
+    ] {
+        let frame = seal_versioned_frame(RDB_TUPLE_MAGIC, 1, Endian::Big, 24, |w| {
+            w.write_bytes(&hdr);
+            w.write_bytes(tail);
+            Ok(())
+        });
+        assert_eq!(
+            decode_tuple(&frame.unwrap(), &[ty], &[], sl)
+                .unwrap_err()
+                .kind(),
+            Ek::Corruption
+        );
+    }
+    let (mut c65, mut r65) = (vec![Ct::Bool; 65_536], vec![Null; 65_536]);
+    let max = encode_tuple(1, &c65[..65_535], &r65[..65_535], sl).unwrap();
     assert_eq!(
-        decode_tuple(&bad_arr.unwrap(), &[ai], &[], sl)
-            .unwrap_err()
-            .kind(),
-        Ek::Corruption
+        decode_tuple(&max.bytes, &c65[..65_535], &[], sl).unwrap(),
+        r65[..65_535]
+    );
+    assert_eq!(
+        encode_tuple(1, &c65, &r65, sl).unwrap_err().kind(),
+        Ek::InvalidArgument
+    );
+    (c65[0], r65[0]) = (Ct::Text, b.clone());
+    let no_slab = &contracts_test_support::InlineOnly;
+    assert_eq!(
+        encode_tuple(1, &c65, &r65, no_slab).unwrap_err().kind(),
+        Ek::InvalidArgument
     );
     let nz_t = [v(Some(1)), Ct::Float4, Ct::Float8];
     let nz = encode_tuple(1, &nz_t, &[V(vec![-0.0]), F4(nan), F8(f64::INFINITY)], sl).unwrap();
