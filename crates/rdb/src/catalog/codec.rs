@@ -1,13 +1,19 @@
 //! BLAKE3-sealed binary codec (`GJRDC1`) for `_gamja.rdb.*` catalog records.
 
+mod fields;
+
 use super::types::{
     ClusterMeta, ColumnDef, DatabaseMeta, ExtensionMeta, IndexMeta, IndexMethod, RoleMeta,
-    SchemaMeta, SnapshotMeta, TableConstraint, TableMeta, VectorOpClass,
+    SchemaMeta, SnapshotMeta, TableMeta, VectorOpClass,
 };
-use contracts::{rdb::RdbColumnType, table::MAX_VECTOR_DIMENSION};
+use fields::{
+    read_col_type, read_constraint, read_list, read_opt_str, read_str, read_str_vec,
+    write_col_type, write_constraint, write_list, write_opt_str, write_opt_u32, write_str,
+    write_str_vec,
+};
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{BinaryReader, Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
 pub const RDB_CATALOG_MAGIC: &[u8; 6] = &Magic::RdbCatalogV1.as_6();
@@ -35,167 +41,6 @@ pub enum CatalogRecord {
     Index(IndexMeta),
     Role(RoleMeta),
     Snapshot(SnapshotMeta),
-}
-
-fn write_str(w: &mut BinaryWriter, s: &str) -> Result<()> {
-    w.write_str_u32(s, MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)
-}
-
-fn read_str(r: &mut BinaryReader<'_>) -> Result<String> {
-    r.read_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)
-        .map(str::to_owned)
-}
-
-fn write_str_vec(w: &mut BinaryWriter, items: &[String]) -> Result<()> {
-    w.write_len_u32(items.len(), MAX_ITEMS, "rdb_cat_str_list", Endian::Big)?;
-    for item in items {
-        write_str(w, item)?;
-    }
-    Ok(())
-}
-
-fn read_str_vec(r: &mut BinaryReader<'_>) -> Result<Vec<String>> {
-    let len = r.read_len_u32(MAX_ITEMS, "rdb_cat_str_list", Endian::Big)?;
-    let mut out = Vec::with_capacity(len);
-    for _ in 0..len {
-        out.push(read_str(r)?);
-    }
-    Ok(out)
-}
-
-macro_rules! scalar_col_type_tags {
-    ($($variant:ident => $tag:literal),* $(,)?) => {
-        fn write_col_type(w: &mut BinaryWriter, ty: &RdbColumnType, depth: u8) -> Result<()> {
-            if depth > 4 {
-                return Err(Error::InvalidArgument(
-                    "nested array type depth exceeded".into(),
-                ));
-            }
-            match ty {
-                $(RdbColumnType::$variant => w.write_u8($tag),)*
-                RdbColumnType::Vector(dim) => {
-                    let dim = dim
-                        .map(|d| {
-                            check_vector_dim(d)
-                                .map_err(|msg| Error::invalid_input("vector_dim", msg))
-                        })
-                        .transpose()?;
-                    w.write_u8(14);
-                    w.write_opt(dim, |w, d| {
-                        w.write_u32_be(d);
-                        Ok(())
-                    })?;
-                }
-                RdbColumnType::Array(inner) => {
-                    w.write_u8(15);
-                    write_col_type(w, inner, depth + 1)?;
-                }
-            }
-            Ok(())
-        }
-
-        fn read_col_type(r: &mut BinaryReader<'_>, depth: u8) -> Result<RdbColumnType> {
-            if depth > 4 {
-                return Err(Error::corruption("nested array type depth exceeded"));
-            }
-            match r.read_u8()? {
-                $($tag => Ok(RdbColumnType::$variant),)*
-                14 => {
-                    let dim = r
-                        .read_opt("vector_dim", BinaryReader::read_u32_be)?
-                        .map(|d| check_vector_dim(d).map_err(Error::corruption))
-                        .transpose()?;
-                    Ok(RdbColumnType::Vector(dim))
-                }
-                15 => Ok(RdbColumnType::Array(Box::new(read_col_type(r, depth + 1)?))),
-                _ => Err(Error::corruption("unknown RdbColumnType tag")),
-            }
-        }
-    };
-}
-
-scalar_col_type_tags! {
-    Bool => 1,
-    Int2 => 2,
-    Int4 => 3,
-    Int8 => 4,
-    Float4 => 5,
-    Float8 => 6,
-    Numeric => 7,
-    Text => 8,
-    Bytea => 9,
-    Jsonb => 10,
-    Uuid => 11,
-    Timestamp => 12,
-    Timestamptz => 13,
-}
-
-fn write_constraint(w: &mut BinaryWriter, c: &TableConstraint) -> Result<()> {
-    match c {
-        TableConstraint::PrimaryKey { name, columns } => {
-            w.write_u8(1);
-            write_str(w, name)?;
-            write_str_vec(w, columns)
-        }
-        TableConstraint::Unique { name, columns } => {
-            w.write_u8(2);
-            write_str(w, name)?;
-            write_str_vec(w, columns)
-        }
-        TableConstraint::Check { name, expr_sql } => {
-            w.write_u8(3);
-            write_str(w, name)?;
-            write_str(w, expr_sql)
-        }
-        TableConstraint::ForeignKey {
-            name,
-            columns,
-            ref_schema,
-            ref_table,
-            ref_columns,
-        } => {
-            w.write_u8(4);
-            write_str(w, name)?;
-            write_str_vec(w, columns)?;
-            write_str(w, ref_schema)?;
-            write_str(w, ref_table)?;
-            write_str_vec(w, ref_columns)
-        }
-    }
-}
-
-fn read_constraint(r: &mut BinaryReader<'_>) -> Result<TableConstraint> {
-    match r.read_u8()? {
-        1 => Ok(TableConstraint::PrimaryKey {
-            name: read_str(r)?,
-            columns: read_str_vec(r)?,
-        }),
-        2 => Ok(TableConstraint::Unique {
-            name: read_str(r)?,
-            columns: read_str_vec(r)?,
-        }),
-        3 => Ok(TableConstraint::Check {
-            name: read_str(r)?,
-            expr_sql: read_str(r)?,
-        }),
-        4 => Ok(TableConstraint::ForeignKey {
-            name: read_str(r)?,
-            columns: read_str_vec(r)?,
-            ref_schema: read_str(r)?,
-            ref_table: read_str(r)?,
-            ref_columns: read_str_vec(r)?,
-        }),
-        _ => Err(Error::corruption("unknown table constraint tag")),
-    }
-}
-
-fn check_vector_dim(dim: u32) -> std::result::Result<u32, String> {
-    if (1..=u32::from(MAX_VECTOR_DIMENSION)).contains(&dim) {
-        return Ok(dim);
-    }
-    Err(format!(
-        "vector dimension {dim} out of range 1..={MAX_VECTOR_DIMENSION}"
-    ))
 }
 
 fn check_pk_col(idx: usize, col_count: usize) -> std::result::Result<u32, String> {
@@ -231,23 +76,14 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     write_str(w, &d.cluster_id)?;
                     write_str(w, &d.name)?;
                     write_str(w, &d.owner)?;
-                    w.write_opt(d.parent_db_id, |w, pid| {
-                        w.write_u32_be(pid);
-                        Ok(())
-                    })?;
-                    w.write_opt_str_u32(
-                        d.branch_id.as_deref(),
-                        MAX_CATALOG_BYTES,
-                        "rdb_cat_str",
-                        Endian::Big,
-                    )?;
+                    write_opt_u32(w, d.parent_db_id)?;
+                    write_opt_str(w, d.branch_id.as_deref())?;
                     w.write_u64_be(d.base_snapshot_seq);
-                    w.write_len_u32(d.extensions.len(), MAX_ITEMS, "extensions", Endian::Big)?;
-                    for ext in &d.extensions {
+                    write_list(w, &d.extensions, "extensions", |w, ext| {
                         write_str(w, &ext.name)?;
                         write_str(w, &ext.version)?;
-                        write_str(w, &ext.schema)?;
-                    }
+                        write_str(w, &ext.schema)
+                    })?;
                     w.write_u64_be(d.created_at_ms);
                 }
                 CatalogRecord::Schema(s) => {
@@ -264,8 +100,7 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     write_str(w, &t.schema_name)?;
                     write_str(w, &t.name)?;
                     write_str(w, &t.owner)?;
-                    w.write_len_u32(t.columns.len(), MAX_ITEMS, "columns", Endian::Big)?;
-                    for col in &t.columns {
+                    write_list(w, &t.columns, "columns", |w, col| {
                         write_str(w, &col.name)?;
                         write_col_type(w, &col.col_type, 0)?;
                         let flags = (u8::from(col.nullable) * COL_FLAG_NULLABLE)
@@ -274,24 +109,16 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                             | (u8::from(col.is_primary_key) * COL_FLAG_PRIMARY_KEY)
                             | (u8::from(col.is_unique) * COL_FLAG_UNIQUE);
                         w.write_u8(flags);
-                        w.write_opt_str_u32(
-                            col.default_sql.as_deref(),
-                            MAX_CATALOG_BYTES,
-                            "rdb_cat_str",
-                            Endian::Big,
-                        )?;
-                    }
-                    w.write_len_u32(t.constraints.len(), MAX_ITEMS, "constraints", Endian::Big)?;
-                    for c in &t.constraints {
-                        write_constraint(w, c)?;
-                    }
-                    w.write_len_u32(t.primary_key_cols.len(), MAX_ITEMS, "pk_cols", Endian::Big)?;
-                    for &idx in &t.primary_key_cols {
+                        write_opt_str(w, col.default_sql.as_deref())
+                    })?;
+                    write_list(w, &t.constraints, "constraints", write_constraint)?;
+                    write_list(w, &t.primary_key_cols, "pk_cols", |w, &idx| {
                         w.write_u32_be(
                             check_pk_col(idx, t.columns.len())
                                 .map_err(|msg| Error::invalid_input("pk_cols", msg))?,
                         );
-                    }
+                        Ok(())
+                    })?;
                     w.write_u64_be(t.schema_version);
                     w.write_u64_be(t.created_at_ms);
                 }
@@ -319,12 +146,7 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     write_str(w, &role.name)?;
                     let flags = (role.can_login as u8) | ((role.is_superuser as u8) << 1);
                     w.write_u8(flags);
-                    w.write_opt_str_u32(
-                        role.scram_verifier.as_deref(),
-                        MAX_CATALOG_BYTES,
-                        "rdb_cat_str",
-                        Endian::Big,
-                    )?;
+                    write_opt_str(w, role.scram_verifier.as_deref())?;
                     write_str_vec(w, &role.member_of)?;
                     w.write_u64_be(role.created_at_ms);
                 }
@@ -371,38 +193,23 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             next_oid: r.read_u32_be()?,
             created_at_ms: r.read_u64_be()?,
         }),
-        2 => {
-            let db_id = r.read_u32_be()?;
-            let cluster_id = read_str(&mut r)?;
-            let name = read_str(&mut r)?;
-            let owner = read_str(&mut r)?;
-            let parent_db_id = r.read_opt("parent_db_id", BinaryReader::read_u32_be)?;
-            let branch_id = r
-                .read_opt_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?
-                .map(str::to_owned);
-            let base_snapshot_seq = r.read_u64_be()?;
-            let ext_len = r.read_len_u32(MAX_ITEMS, "extensions", Endian::Big)?;
-            let mut extensions = Vec::with_capacity(ext_len);
-            for _ in 0..ext_len {
-                extensions.push(ExtensionMeta {
-                    name: read_str(&mut r)?,
-                    version: read_str(&mut r)?,
-                    schema: read_str(&mut r)?,
-                });
-            }
-            let created_at_ms = r.read_u64_be()?;
-            CatalogRecord::Database(DatabaseMeta {
-                db_id,
-                cluster_id,
-                name,
-                owner,
-                parent_db_id,
-                branch_id,
-                base_snapshot_seq,
-                extensions,
-                created_at_ms,
-            })
-        }
+        2 => CatalogRecord::Database(DatabaseMeta {
+            db_id: r.read_u32_be()?,
+            cluster_id: read_str(&mut r)?,
+            name: read_str(&mut r)?,
+            owner: read_str(&mut r)?,
+            parent_db_id: r.read_opt("parent_db_id", BinaryReader::read_u32_be)?,
+            branch_id: read_opt_str(&mut r)?,
+            base_snapshot_seq: r.read_u64_be()?,
+            extensions: read_list(&mut r, "extensions", |r| {
+                Ok(ExtensionMeta {
+                    name: read_str(r)?,
+                    version: read_str(r)?,
+                    schema: read_str(r)?,
+                })
+            })?,
+            created_at_ms: r.read_u64_be()?,
+        }),
         3 => CatalogRecord::Schema(SchemaMeta {
             schema_oid: r.read_u32_be()?,
             db_id: r.read_u32_be()?,
@@ -415,21 +222,16 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             let schema_name = read_str(&mut r)?;
             let name = read_str(&mut r)?;
             let owner = read_str(&mut r)?;
-            let col_len = r.read_len_u32(MAX_ITEMS, "columns", Endian::Big)?;
-            let mut columns = Vec::with_capacity(col_len);
-            for _ in 0..col_len {
-                let cname = read_str(&mut r)?;
-                let col_type = read_col_type(&mut r, 0)?;
+            let columns = read_list(&mut r, "columns", |r| {
+                let cname = read_str(r)?;
+                let col_type = read_col_type(r, 0)?;
                 let flags = r.read_u8()?;
                 if flags & !COL_FLAGS_VALID != 0 {
                     return Err(Error::corruption(format!(
                         "unknown column flag bits: {flags:#04x}"
                     )));
                 }
-                let default_sql = r
-                    .read_opt_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?
-                    .map(str::to_owned);
-                columns.push(ColumnDef {
+                Ok(ColumnDef {
                     name: cname,
                     col_type,
                     nullable: (flags & COL_FLAG_NULLABLE) != 0,
@@ -437,23 +239,15 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
                     is_identity: (flags & COL_FLAG_IDENTITY) != 0,
                     is_primary_key: (flags & COL_FLAG_PRIMARY_KEY) != 0,
                     is_unique: (flags & COL_FLAG_UNIQUE) != 0,
-                    default_sql,
-                });
-            }
-            let con_len = r.read_len_u32(MAX_ITEMS, "constraints", Endian::Big)?;
-            let mut constraints = Vec::with_capacity(con_len);
-            for _ in 0..con_len {
-                constraints.push(read_constraint(&mut r)?);
-            }
-            let pk_len = r.read_len_u32(MAX_ITEMS, "pk_cols", Endian::Big)?;
-            let mut primary_key_cols = Vec::with_capacity(pk_len);
-            for _ in 0..pk_len {
+                    default_sql: read_opt_str(r)?,
+                })
+            })?;
+            let constraints = read_list(&mut r, "constraints", read_constraint)?;
+            let primary_key_cols = read_list(&mut r, "pk_cols", |r| {
                 let idx = r.read_u32_be()? as usize;
                 check_pk_col(idx, columns.len()).map_err(Error::corruption)?;
-                primary_key_cols.push(idx);
-            }
-            let schema_version = r.read_u64_be()?;
-            let created_at_ms = r.read_u64_be()?;
+                Ok(idx)
+            })?;
             CatalogRecord::Table(TableMeta {
                 table_oid,
                 db_id,
@@ -463,59 +257,41 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
                 columns,
                 constraints,
                 primary_key_cols,
-                schema_version,
-                created_at_ms,
+                schema_version: r.read_u64_be()?,
+                created_at_ms: r.read_u64_be()?,
             })
         }
-        5 => {
-            let index_oid = r.read_u32_be()?;
-            let db_id = r.read_u32_be()?;
-            let schema_name = read_str(&mut r)?;
-            let table_oid = r.read_u32_be()?;
-            let table_name = read_str(&mut r)?;
-            let name = read_str(&mut r)?;
-            let unique = r.read_bool()?;
-            let method = IndexMethod::from_u8(r.read_u8()?)
-                .ok_or_else(|| Error::corruption("unknown index method"))?;
-            let columns = read_str_vec(&mut r)?;
-            let vector_op_class = r.read_opt("vector_op_class", |r| {
+        5 => CatalogRecord::Index(IndexMeta {
+            index_oid: r.read_u32_be()?,
+            db_id: r.read_u32_be()?,
+            schema_name: read_str(&mut r)?,
+            table_oid: r.read_u32_be()?,
+            table_name: read_str(&mut r)?,
+            name: read_str(&mut r)?,
+            unique: r.read_bool()?,
+            method: IndexMethod::from_u8(r.read_u8()?)
+                .ok_or_else(|| Error::corruption("unknown index method"))?,
+            columns: read_str_vec(&mut r)?,
+            vector_op_class: r.read_opt("vector_op_class", |r| {
                 VectorOpClass::from_u8(r.read_u8()?)
                     .ok_or_else(|| Error::corruption("unknown vector op class"))
-            })?;
-            let created_at_ms = r.read_u64_be()?;
-            CatalogRecord::Index(IndexMeta {
-                index_oid,
-                db_id,
-                schema_name,
-                table_oid,
-                table_name,
-                name,
-                unique,
-                method,
-                columns,
-                vector_op_class,
-                created_at_ms,
-            })
-        }
+            })?,
+            created_at_ms: r.read_u64_be()?,
+        }),
         6 => {
             let role_oid = r.read_u32_be()?;
             let cluster_id = read_str(&mut r)?;
             let name = read_str(&mut r)?;
             let flags = r.read_u8()?;
-            let scram_verifier = r
-                .read_opt_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?
-                .map(str::to_owned);
-            let member_of = read_str_vec(&mut r)?;
-            let created_at_ms = r.read_u64_be()?;
             CatalogRecord::Role(RoleMeta {
                 role_oid,
                 cluster_id,
                 name,
                 can_login: (flags & 1) != 0,
                 is_superuser: (flags & 2) != 0,
-                scram_verifier,
-                member_of,
-                created_at_ms,
+                scram_verifier: read_opt_str(&mut r)?,
+                member_of: read_str_vec(&mut r)?,
+                created_at_ms: r.read_u64_be()?,
             })
         }
         7 => CatalogRecord::Snapshot(SnapshotMeta {
@@ -532,7 +308,10 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RdbColumnType::*, *};
+    use super::super::types::TableConstraint;
+    use super::*;
+    use contracts::rdb::RdbColumnType::{self, *};
+    use model::binary::BinaryWriter;
 
     #[test]
     fn col_type_wire_tags() {
