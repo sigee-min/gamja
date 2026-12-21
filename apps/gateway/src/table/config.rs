@@ -1,30 +1,19 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits, default_connections, default_timeout_secs,
-    loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits,
+    config::{
+        DEFAULT_CLOCK_SKEW_SECS, DEFAULT_MAX_BLOCKING_WORKERS_CAP, DEFAULT_MAX_INFLIGHT_BODY_BYTES,
+        DEFAULT_REGION, effective_body_read_timeout, validate_body_limits, validate_conn_active,
+        validate_region,
+    },
+    default_connections, default_timeout_secs, loopback_addr,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 const DEFAULT_PORT: u16 = 8000;
-/// Minimum allowed per-request body size limit (4 KiB).
-pub const MIN_BODY_BYTES: usize = 4096;
-/// Hard ceiling for a single request body size limit (64 MiB).
-pub const MAX_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
-/// Default process-wide aggregate buffered request body ceiling (64 MiB).
-pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
-/// Hard ceiling for process-wide aggregate buffered request body memory (256 MiB).
-pub const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
-/// Default request body read deadline in seconds.
-pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-
-/// Optional declarative authz bootstrap & staleness settings for `gamja-gw-table`.
-pub type AuthzSettings = gateway_kit::AuthzSettings;
-
-/// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
-pub type AuthSettings = auth::OriginAuthFileSettings;
 
 /// Top-level configuration for `gamja-gw-table`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -36,8 +25,8 @@ pub struct TableGatewayConfig {
     )]
     pub base: BaseConfig,
     pub region: String,
-    pub auth: AuthSettings,
-    pub authz: AuthzSettings,
+    pub auth: auth::OriginAuthFileSettings,
+    pub authz: gateway_kit::AuthzSettings,
     pub max_connections: usize,
     pub max_active_requests: usize,
     pub max_blocking_workers: usize,
@@ -59,9 +48,9 @@ impl Default for TableGatewayConfig {
     fn default() -> Self {
         Self {
             base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
-            region: "us-east-1".to_owned(),
-            auth: AuthSettings::default(),
-            authz: AuthzSettings::default(),
+            region: DEFAULT_REGION.to_owned(),
+            auth: Default::default(),
+            authz: Default::default(),
             max_connections: default_connections(),
             max_active_requests: 32,
             max_blocking_workers: 16,
@@ -70,7 +59,7 @@ impl Default for TableGatewayConfig {
             max_inflight_body_bytes: DEFAULT_MAX_INFLIGHT_BODY_BYTES,
             body_read_timeout_seconds: None,
             request_timeout_seconds: default_timeout_secs(),
-            max_clock_skew_seconds: 300,
+            max_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECS,
             default_rcu: 0,
             default_wcu: 0,
             burst_seconds: 5,
@@ -80,54 +69,31 @@ impl Default for TableGatewayConfig {
 }
 
 impl TableGatewayConfig {
-    /// Return the shared async runtime worker limits.
-    pub const fn runtime_limits(&self) -> RuntimeLimits {
-        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
     /// Resolve the effective request body read deadline in seconds.
-    ///
-    /// When `body_read_timeout_seconds` is omitted, derives
-    /// `min(DEFAULT_BODY_READ_TIMEOUT_SECS, request_timeout_seconds)` so legacy
-    /// configs with a short `request_timeout_seconds` remain valid.
     pub const fn effective_body_read_timeout_seconds(&self) -> u64 {
-        match self.body_read_timeout_seconds {
-            Some(secs) => secs,
-            None if self.request_timeout_seconds < DEFAULT_BODY_READ_TIMEOUT_SECS => {
-                self.request_timeout_seconds
-            }
-            None => DEFAULT_BODY_READ_TIMEOUT_SECS,
-        }
+        effective_body_read_timeout(self.body_read_timeout_seconds, self.request_timeout_seconds)
     }
 
     pub fn validate(&self) -> Result<()> {
         self.authz.validate()?;
-        if self.region.is_empty() || self.region.len() > 64 {
-            return Err(Error::InvalidArgument("invalid AWS region".into()));
-        }
+        validate_region(&self.region)?;
         self.auth.to_auth_config()?;
-        let body_read_timeout = self.effective_body_read_timeout_seconds();
-        if self.max_connections == 0
-            || self.max_connections > 512
-            || self.max_active_requests == 0
-            || self.max_active_requests > 256
-            || !(MIN_BODY_BYTES..=MAX_BODY_BYTES_CEILING).contains(&self.max_body_bytes)
-            || self.max_inflight_body_bytes < self.max_body_bytes
-            || self.max_inflight_body_bytes > MAX_INFLIGHT_BODY_BYTES_CEILING
-            || self.request_timeout_seconds == 0
-            || body_read_timeout == 0
-            || body_read_timeout > self.request_timeout_seconds
-            || self.burst_seconds == 0
-            || self.burst_seconds > 300
-            || self.directory_cache_capacity == 0
-            || self.directory_cache_capacity > 1_048_576
+        let err = BaseSpec::TABLE.invalid_limits_err;
+        validate_conn_active(self.max_connections, self.max_active_requests, 256, err)?;
+        validate_body_limits(
+            self.max_body_bytes,
+            self.max_inflight_body_bytes,
+            self.effective_body_read_timeout_seconds(),
+            self.request_timeout_seconds,
+            err,
+        )?;
+        if !(1..=300).contains(&self.burst_seconds)
+            || !(1..=1_048_576).contains(&self.directory_cache_capacity)
         {
-            return Err(Error::InvalidArgument(
-                BaseSpec::TABLE.invalid_limits_err.into(),
-            ));
+            return Err(Error::InvalidArgument(err.into()));
         }
-        self.runtime_limits()
-            .validate(128, BaseSpec::TABLE.invalid_limits_err)?;
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+            .validate(DEFAULT_MAX_BLOCKING_WORKERS_CAP, err)?;
         self.base
             .validate_with_max_active(&BaseSpec::TABLE, self.max_active_requests)
     }
@@ -140,19 +106,9 @@ gateway_kit::impl_gateway_config_spec!(
         str "GAMJA_TABLE_REGION" => region,
         authz,
         origin_auth,
-        parse "GAMJA_TABLE_MAX_CONNECTIONS" => max_connections,
-        parse "GAMJA_TABLE_MAX_BLOCKING_WORKERS" => max_blocking_workers,
-        parse "GAMJA_TABLE_MAX_BODY_BYTES" => max_body_bytes,
-        parse "GAMJA_TABLE_MAX_INFLIGHT_BODY_BYTES" => max_inflight_body_bytes,
-        custom |cfg, env| {
-            if let Some(v) = gateway_kit::config::parse_env(
-                env,
-                "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS",
-                None,
-            )? {
-                cfg.body_read_timeout_seconds = Some(v);
-            }
-        },
+        pool "GAMJA_TABLE",
+        body_limits "GAMJA_TABLE",
+        opt_parse "GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS" => body_read_timeout_seconds,
         parse "GAMJA_TABLE_LRU_CAP" => directory_cache_capacity,
     ],
 );

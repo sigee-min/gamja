@@ -8,12 +8,17 @@ pub use base::{
     BaseConfig, BaseConfigWire, BaseSpec, MAX_DRAIN_TIMEOUT_SECS, MIN_DRAIN_TIMEOUT_SECS,
 };
 pub use limits::{
-    DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS, MAX_CONTROL_PLANE_CONCURRENT,
-    MAX_DATA_PLANE_CONCURRENT, MAX_IO_WORKER_THREADS, MAX_PLANE_BURST,
-    MAX_PLANE_CONCURRENCY_RETRY_AFTER_SECS, MAX_PLANE_RATE_LIMIT_RPS, MAX_PREAUTH_CONCURRENT,
-    MAX_STREAM_BUFFER_BYTES, MAX_STREAM_BUFFER_COUNT, MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS,
+    DEFAULT_BODY_READ_TIMEOUT_SECS, DEFAULT_CLOCK_SKEW_SECS, DEFAULT_CLUSTER,
+    DEFAULT_MAX_BLOCKING_WORKERS_CAP, DEFAULT_MAX_CONNECTIONS_CAP, DEFAULT_MAX_INFLIGHT_BODY_BYTES,
+    DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS, DEFAULT_REGION, MAX_BODY_BYTES_CEILING,
+    MAX_CONTROL_PLANE_CONCURRENT, MAX_DATA_PLANE_CONCURRENT, MAX_INFLIGHT_BODY_BYTES_CEILING,
+    MAX_IO_WORKER_THREADS, MAX_PLANE_BURST, MAX_PLANE_CONCURRENCY_RETRY_AFTER_SECS,
+    MAX_PLANE_RATE_LIMIT_RPS, MAX_PREAUTH_CONCURRENT, MAX_STREAM_BUFFER_BYTES,
+    MAX_STREAM_BUFFER_COUNT, MIN_BODY_BYTES, MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS,
     MIN_STREAM_BUFFER_BYTES, MIN_STREAM_BUFFER_COUNT, PlaneBudgetLimits, PlaneBudgetLimitsWire,
     PlaneIsolationLimits, PlaneIsolationLimitsWire, RuntimeLimits, TransferBounds, TransferLimits,
+    effective_body_read_timeout, effective_inflight_body_bytes, validate_body_limits,
+    validate_cluster_name, validate_conn_active, validate_region,
 };
 #[cfg(feature = "authority")]
 pub use security::apply_origin_auth_env;
@@ -237,6 +242,23 @@ macro_rules! impl_gateway_config_spec {
         let err = $crate::impl_gateway_config_spec!(@err $($err)?);
         if let Some(v) = $crate::config::parse_env($env, $key, err)? { $self.$($field).+ = v; }
         $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; opt_parse $key:expr => $($field:ident).+ $(: $err:literal)? , $($rest:tt)*) => {
+        let err = $crate::impl_gateway_config_spec!(@err $($err)?);
+        if let Some(v) = $crate::config::parse_env($env, $key, err)? { $self.$($field).+ = Some(v); }
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; pool $prefix:literal , $($rest:tt)*) => {
+        $crate::impl_gateway_config_spec!(@env $self, $env;
+            parse concat!($prefix, "_MAX_CONNECTIONS") => max_connections,
+            parse concat!($prefix, "_MAX_BLOCKING_WORKERS") => max_blocking_workers,
+            $($rest)*);
+    };
+    (@env $self:ident, $env:ident; body_limits $prefix:literal , $($rest:tt)*) => {
+        $crate::impl_gateway_config_spec!(@env $self, $env;
+            parse concat!($prefix, "_MAX_BODY_BYTES") => max_body_bytes,
+            parse concat!($prefix, "_MAX_INFLIGHT_BODY_BYTES") => max_inflight_body_bytes,
+            $($rest)*);
     };
     (@env $self:ident, $env:ident; bool $key:expr => $($field:ident).+ , $($rest:tt)*) => {
         $env.set_bool($key, &mut $self.$($field).+)?;

@@ -2,6 +2,7 @@
 
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, TransferBounds, TransferLimits,
+    config::{DEFAULT_REGION, MAX_IO_WORKER_THREADS, validate_region},
     default_workers, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
@@ -45,15 +46,13 @@ impl KmsSettings {
         env.set_opt_str("GAMJA_KMS_REGION", &mut self.region);
         env.set_opt_str("GAMJA_KMS_DEFAULT_KEY_ID", &mut self.default_key_id);
         env.set_opt_str("GAMJA_KMS_ACCESS_KEY_ID", &mut self.access_key_id);
-        let mut sk: Option<String> = None;
-        env.set_opt_str("GAMJA_KMS_SECRET_ACCESS_KEY", &mut sk);
-        if let Some(v) = sk {
-            self.secret_access_key = Some(contracts::SecretString::new(v));
-        }
-        let mut st: Option<String> = None;
-        env.set_opt_str("GAMJA_KMS_SESSION_TOKEN", &mut st);
-        if let Some(v) = st {
-            self.session_token = Some(contracts::SecretString::new(v));
+        for (key, slot) in [
+            ("GAMJA_KMS_SECRET_ACCESS_KEY", &mut self.secret_access_key),
+            ("GAMJA_KMS_SESSION_TOKEN", &mut self.session_token),
+        ] {
+            if let Some(v) = env.get(key) {
+                *slot = Some(contracts::SecretString::new(v));
+            }
         }
         Ok(())
     }
@@ -149,7 +148,7 @@ pub struct S3GatewayConfig {
 impl Default for S3GatewayConfig {
     fn default() -> Self {
         Self {
-            region: "us-east-1".to_owned(),
+            region: DEFAULT_REGION.to_owned(),
             base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             stream: TransferLimits::default(),
             runtime: RuntimeLimits::default(),
@@ -164,15 +163,17 @@ impl Default for S3GatewayConfig {
 
 impl S3GatewayConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.region.trim().is_empty() || self.region.len() > 64 {
+        if self.region.trim().is_empty() {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
         }
+        validate_region(&self.region)?;
         self.authz.validate()?;
         self.auth.to_auth_config()?;
         self.kms.validate()?;
         self.limits
             .validate(&self.stream, BaseSpec::S3.invalid_limits_err)?;
-        self.runtime.validate(64, BaseSpec::S3.invalid_limits_err)?;
+        self.runtime
+            .validate(MAX_IO_WORKER_THREADS, BaseSpec::S3.invalid_limits_err)?;
         self.base.validate(&BaseSpec::S3)
     }
 }

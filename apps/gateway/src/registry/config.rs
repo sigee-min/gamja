@@ -2,7 +2,9 @@
 
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, OriginSecurity, RuntimeLimits, TransferBounds,
-    TransferLimits, loopback_addr,
+    TransferLimits,
+    config::{DEFAULT_REGION, MAX_IO_WORKER_THREADS, validate_region},
+    loopback_addr,
 };
 use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -108,7 +110,7 @@ impl Default for RegistryGatewayConfig {
             auth: AuthSettings::default(),
             id_vault_url: "https://gamja-id:8084".to_owned(),
             authz: AuthzSettings::default(),
-            region: "us-east-1".to_owned(),
+            region: DEFAULT_REGION.to_owned(),
         }
     }
 }
@@ -137,12 +139,11 @@ impl RegistryGatewayConfig {
         self.authz
             .validate("invalid gamja-gw-registry authz configuration")?;
         self.origin_url()?;
-        if self.region.is_empty()
-            || self.region.len() > 64
-            || !self
-                .region
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        validate_region(&self.region)?;
+        if !self
+            .region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
         }
@@ -157,7 +158,7 @@ impl RegistryGatewayConfig {
             "non-loopback gamja-gw-registry requires an HTTPS public_origin",
         )?;
         self.runtime
-            .validate(64, BaseSpec::REGISTRY.invalid_limits_err)?;
+            .validate(MAX_IO_WORKER_THREADS, BaseSpec::REGISTRY.invalid_limits_err)?;
         self.base.validate(&BaseSpec::REGISTRY)
     }
 }

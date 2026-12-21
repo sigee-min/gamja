@@ -4,7 +4,18 @@ use crate::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
+pub const DEFAULT_REGION: &str = "us-east-1";
+pub const DEFAULT_CLUSTER: &str = "default";
+pub const DEFAULT_CLOCK_SKEW_SECS: u64 = 300;
+pub const MIN_BODY_BYTES: usize = 4096;
+pub const MAX_BODY_BYTES_CEILING: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
+pub const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_MAX_CONNECTIONS_CAP: usize = 512;
+pub const DEFAULT_MAX_BLOCKING_WORKERS_CAP: usize = 128;
 /// Maximum explicit Tokio I/O worker threads allowed by gateway configuration.
 pub const MAX_IO_WORKER_THREADS: usize = 64;
 /// Minimum streaming body chunk buffer size in bytes (`4 KiB`).
@@ -16,8 +27,79 @@ pub const MIN_STREAM_BUFFER_COUNT: usize = 1;
 /// Maximum streaming body buffer count (`8`).
 pub const MAX_STREAM_BUFFER_COUNT: usize = 8;
 
-const fn default_active_requests() -> usize {
-    8
+const fn invalid_arg(err_msg: &'static str) -> Error {
+    Error::InvalidArgument(Cow::Borrowed(err_msg))
+}
+
+/// Validate a non-empty bounded AWS region string (`1..=64` bytes).
+pub const fn validate_region(region: &str) -> Result<()> {
+    if region.is_empty() || region.len() > 64 {
+        return Err(invalid_arg("invalid AWS region"));
+    }
+    Ok(())
+}
+
+/// Validate a non-empty bounded cluster name (`1..=128` bytes, no `/` or `:`).
+pub fn validate_cluster_name(cluster: &str, err_msg: &'static str) -> Result<()> {
+    if cluster.is_empty() || cluster.len() > 128 || cluster.contains('/') || cluster.contains(':') {
+        return Err(invalid_arg(err_msg));
+    }
+    Ok(())
+}
+
+/// Validate `max_connections` in `1..=512` and `max_active_requests` in `1..=active_cap`.
+pub const fn validate_conn_active(
+    conn: usize,
+    active: usize,
+    active_cap: usize,
+    err: &'static str,
+) -> Result<()> {
+    if conn == 0 || conn > DEFAULT_MAX_CONNECTIONS_CAP || active == 0 || active > active_cap {
+        return Err(invalid_arg(err));
+    }
+    Ok(())
+}
+
+/// Resolve aggregate buffered body ceiling, preserving explicit values (including `0`).
+pub const fn effective_inflight_body_bytes(
+    override_bytes: Option<usize>,
+    max_body: usize,
+) -> usize {
+    match override_bytes {
+        Some(v) => v,
+        None if max_body > DEFAULT_MAX_INFLIGHT_BODY_BYTES => max_body,
+        None => DEFAULT_MAX_INFLIGHT_BODY_BYTES,
+    }
+}
+
+/// Resolve request body read deadline, preserving explicit values (including `0`).
+pub const fn effective_body_read_timeout(override_secs: Option<u64>, req_timeout: u64) -> u64 {
+    match override_secs {
+        Some(v) => v,
+        None if req_timeout < DEFAULT_BODY_READ_TIMEOUT_SECS => req_timeout,
+        None => DEFAULT_BODY_READ_TIMEOUT_SECS,
+    }
+}
+
+/// Validate shared HTTP body admission bounds and derived timeout/in-flight ceilings.
+pub const fn validate_body_limits(
+    max_body: usize,
+    inflight: usize,
+    body_timeout: u64,
+    req_timeout: u64,
+    err: &'static str,
+) -> Result<()> {
+    if max_body < MIN_BODY_BYTES
+        || max_body > MAX_BODY_BYTES_CEILING
+        || inflight < max_body
+        || inflight > MAX_INFLIGHT_BODY_BYTES_CEILING
+        || req_timeout == 0
+        || body_timeout == 0
+        || body_timeout > req_timeout
+    {
+        return Err(invalid_arg(err));
+    }
+    Ok(())
 }
 
 /// Shared async runtime concurrency limits (`max_blocking_workers` and optional `io_worker_threads`).
@@ -56,12 +138,12 @@ impl RuntimeLimits {
     /// Validate `max_blocking_workers` in `1..=max_blocking_upper` and `io_worker_threads` in `1..=64`.
     pub const fn validate(&self, max_blocking_upper: usize, err_msg: &'static str) -> Result<()> {
         if self.max_blocking_workers == 0 || self.max_blocking_workers > max_blocking_upper {
-            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
+            return Err(invalid_arg(err_msg));
         }
         if let Some(workers) = self.io_worker_threads
             && (workers == 0 || workers > MAX_IO_WORKER_THREADS)
         {
-            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
+            return Err(invalid_arg(err_msg));
         }
         Ok(())
     }
@@ -192,13 +274,21 @@ pub struct PlaneBudgetLimits {
 }
 
 impl PlaneBudgetLimits {
+    const fn unbounded(max_concurrent: usize) -> Self {
+        Self {
+            max_concurrent,
+            rate_limit_rps: 0,
+            burst: 0,
+        }
+    }
+
     /// Fail-closed validation of concurrency and rate-limit bounds for a single plane.
     pub fn validate(&self, max_concurrent_cap: usize, err_msg: &'static str) -> Result<()> {
         let rate_invalid = self.rate_limit_rps > MAX_PLANE_RATE_LIMIT_RPS
             || self.burst > MAX_PLANE_BURST
             || (self.rate_limit_rps > 0 && self.burst == 0);
         if !(1..=max_concurrent_cap).contains(&self.max_concurrent) || rate_invalid {
-            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
+            return Err(Error::InvalidArgument(Cow::Borrowed(err_msg)));
         }
         Ok(())
     }
@@ -297,21 +387,9 @@ impl PlaneIsolationLimits {
             .clamp(1, MAX_CONTROL_PLANE_CONCURRENT);
         let data_conc = base.clamp(1, MAX_DATA_PLANE_CONCURRENT);
         Self {
-            preauth: PlaneBudgetLimits {
-                max_concurrent: preauth_conc,
-                rate_limit_rps: 0,
-                burst: 0,
-            },
-            control: PlaneBudgetLimits {
-                max_concurrent: control_conc,
-                rate_limit_rps: 0,
-                burst: 0,
-            },
-            data: PlaneBudgetLimits {
-                max_concurrent: data_conc,
-                rate_limit_rps: 0,
-                burst: 0,
-            },
+            preauth: PlaneBudgetLimits::unbounded(preauth_conc),
+            control: PlaneBudgetLimits::unbounded(control_conc),
+            data: PlaneBudgetLimits::unbounded(data_conc),
             concurrency_retry_after_secs: DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS,
         }
     }
@@ -333,6 +411,6 @@ impl PlaneIsolationLimits {
 
 impl Default for PlaneIsolationLimits {
     fn default() -> Self {
-        Self::default_for_max_active(default_active_requests())
+        Self::default_for_max_active(8)
     }
 }

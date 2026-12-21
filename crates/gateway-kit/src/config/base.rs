@@ -25,179 +25,36 @@ pub struct BaseSpec {
     pub port_collision_err: &'static str,
 }
 
+macro_rules! base_specs {
+    ($($id:ident: ($name:literal, $env:expr, $limits:literal, $prefix:literal)),* $(,)?) => {
+        $(pub const $id: Self = Self {
+            service_name: $name,
+            bind_env_key: $env,
+            invalid_bind_err: concat!("invalid GAMJA_", stringify!($id), "_BIND"),
+            config_too_large_err: concat!($name, " config exceeds 128 KiB"),
+            config_utf8_err: concat!($name, " config must be UTF-8"),
+            invalid_toml_err: concat!("invalid ", $name, " TOML config"),
+            invalid_limits_err: concat!("invalid ", $name, " ", $limits),
+            port_collision_err: concat!($prefix, " bind and metrics_bind cannot share a port"),
+        };)*
+    };
+}
+
 impl BaseSpec {
-    const fn standard(
-        service_name: &'static str,
-        bind_env_key: &'static str,
-        errs: [&'static str; 6],
-    ) -> Self {
-        Self {
-            service_name,
-            bind_env_key,
-            invalid_bind_err: errs[0],
-            config_too_large_err: errs[1],
-            config_utf8_err: errs[2],
-            invalid_toml_err: errs[3],
-            invalid_limits_err: errs[4],
-            port_collision_err: errs[5],
-        }
+    base_specs! {
+        CONSOLE: ("gamja-console", env::CONSOLE_BIND, "resource or sampling bounds", "console"),
+        S3: ("gamja-gw-s3", env::S3_BIND, "resource limits", "S3"),
+        TABLE: ("gamja-gw-table", env::TABLE_BIND, "resource limits", "table gateway"),
+        WEBDAV: ("gamja-gw-webdav", env::WEBDAV_BIND, "resource limits", "WebDAV"),
+        REGISTRY: ("gamja-gw-registry", env::REGISTRY_BIND, "worker or drain limits", "registry"),
+        NFS: ("gamja-gw-nfs", env::NFS_BIND, "limits", "NFS"),
+        SQS: ("gamja-gw-sqs", env::SQS_BIND, "resource limits", "SQS"),
+        FUNCTION: ("gamja-gw-function", env::FUNCTION_BIND, "resource limits", "Function"),
+        RDB: ("gamja-gw-rdb", env::RDB_BIND, "resource limits", "RDB"),
+        KVSTORE: ("gamja-gw-kvstore", env::KVSTORE_BIND, "resource limits", "KVStore"),
+        ID_VAULT: ("gamja-id", env::ID_VAULT_BIND, "resource limits", "id-vault"),
+        AUTOPILOT: ("gamja-autopilot", env::AUTOPILOT_BIND, "resource limits", "autopilot"),
     }
-
-    pub const CONSOLE: Self = Self::standard(
-        "gamja-console",
-        env::CONSOLE_BIND,
-        [
-            "invalid GAMJA_CONSOLE_BIND",
-            "gamja-console config exceeds 128 KiB",
-            "gamja-console config must be UTF-8",
-            "invalid gamja-console TOML config",
-            "invalid gamja-console resource or sampling bounds",
-            "console bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const S3: Self = Self::standard(
-        "gamja-gw-s3",
-        env::S3_BIND,
-        [
-            "invalid GAMJA_S3_BIND",
-            "gamja-gw-s3 config exceeds 128 KiB",
-            "gamja-gw-s3 config must be UTF-8",
-            "invalid gamja-gw-s3 TOML config",
-            "invalid gamja-gw-s3 resource limits",
-            "S3 bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const TABLE: Self = Self::standard(
-        "gamja-gw-table",
-        env::TABLE_BIND,
-        [
-            "invalid GAMJA_TABLE_BIND",
-            "gamja-gw-table config exceeds 128 KiB",
-            "gamja-gw-table config must be UTF-8",
-            "invalid gamja-gw-table TOML config",
-            "invalid gamja-gw-table resource limits",
-            "table gateway bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const WEBDAV: Self = Self::standard(
-        "gamja-gw-webdav",
-        env::WEBDAV_BIND,
-        [
-            "invalid GAMJA_WEBDAV_BIND",
-            "gamja-gw-webdav config exceeds 128 KiB",
-            "gamja-gw-webdav config must be UTF-8",
-            "invalid gamja-gw-webdav TOML config",
-            "invalid gamja-gw-webdav resource limits",
-            "WebDAV bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const REGISTRY: Self = Self::standard(
-        "gamja-gw-registry",
-        env::REGISTRY_BIND,
-        [
-            "invalid GAMJA_REGISTRY_BIND",
-            "gamja-gw-registry config exceeds 128 KiB",
-            "gamja-gw-registry config must be UTF-8",
-            "invalid gamja-gw-registry TOML config",
-            "invalid gamja-gw-registry worker or drain limits",
-            "registry bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const NFS: Self = Self::standard(
-        "gamja-gw-nfs",
-        env::NFS_BIND,
-        [
-            "invalid GAMJA_NFS_BIND",
-            "gamja-gw-nfs config exceeds 128 KiB",
-            "gamja-gw-nfs config must be UTF-8",
-            "invalid gamja-gw-nfs TOML config",
-            "invalid gamja-gw-nfs limits",
-            "NFS bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const SQS: Self = Self::standard(
-        "gamja-gw-sqs",
-        env::SQS_BIND,
-        [
-            "invalid GAMJA_SQS_BIND",
-            "gamja-gw-sqs config exceeds 128 KiB",
-            "gamja-gw-sqs config must be UTF-8",
-            "invalid gamja-gw-sqs TOML config",
-            "invalid gamja-gw-sqs resource limits",
-            "SQS bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const FUNCTION: Self = Self::standard(
-        "gamja-gw-function",
-        env::FUNCTION_BIND,
-        [
-            "invalid GAMJA_FUNCTION_BIND",
-            "gamja-gw-function config exceeds 128 KiB",
-            "gamja-gw-function config must be UTF-8",
-            "invalid gamja-gw-function TOML config",
-            "invalid gamja-gw-function resource limits",
-            "Function bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const RDB: Self = Self::standard(
-        "gamja-gw-rdb",
-        env::RDB_BIND,
-        [
-            "invalid GAMJA_RDB_BIND",
-            "gamja-gw-rdb config exceeds 128 KiB",
-            "gamja-gw-rdb config must be UTF-8",
-            "invalid gamja-gw-rdb TOML config",
-            "invalid gamja-gw-rdb resource limits",
-            "RDB bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const KVSTORE: Self = Self::standard(
-        "gamja-gw-kvstore",
-        env::KVSTORE_BIND,
-        [
-            "invalid GAMJA_KVSTORE_BIND",
-            "gamja-gw-kvstore config exceeds 128 KiB",
-            "gamja-gw-kvstore config must be UTF-8",
-            "invalid gamja-gw-kvstore TOML config",
-            "invalid gamja-gw-kvstore resource limits",
-            "KVStore bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const ID_VAULT: Self = Self::standard(
-        "gamja-id",
-        env::ID_VAULT_BIND,
-        [
-            "invalid GAMJA_ID_VAULT_BIND",
-            "gamja-id config exceeds 128 KiB",
-            "gamja-id config must be UTF-8",
-            "invalid gamja-id TOML config",
-            "invalid gamja-id resource limits",
-            "id-vault bind and metrics_bind cannot share a port",
-        ],
-    );
-
-    pub const AUTOPILOT: Self = Self::standard(
-        "gamja-autopilot",
-        env::AUTOPILOT_BIND,
-        [
-            "invalid GAMJA_AUTOPILOT_BIND",
-            "gamja-autopilot config exceeds 128 KiB",
-            "gamja-autopilot config must be UTF-8",
-            "invalid gamja-autopilot TOML config",
-            "invalid gamja-autopilot resource limits",
-            "autopilot bind and metrics_bind cannot share a port",
-        ],
-    );
 }
 
 // Distinguish a missing key from an explicit value, including JSON null.
