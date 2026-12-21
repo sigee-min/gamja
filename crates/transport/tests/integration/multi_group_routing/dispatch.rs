@@ -5,7 +5,7 @@ use contracts::{
         AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply, DLQ_PAGE_SIZE,
         rpc::{
             AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
-            decode_autorag_rpc_req, encode_autorag_rpc_resp,
+            PolicyMutation, decode_autorag_rpc_req, encode_autorag_rpc_resp,
         },
     },
     block::{BlockVolumeInfo, BlockVolumeStatus},
@@ -311,7 +311,12 @@ fn register_autorag(
         move |body| {
             state.autorag_calls.fetch_add(1, Ordering::Relaxed);
             let req = decode_autorag_rpc_req(body)?;
-            if let AutoRagRpcReq::ReplayDlq { limit, .. } = &req {
+            if let AutoRagRpcReq::ReplayDlq { limit, .. }
+            | AutoRagRpcReq::Mutate {
+                change: PolicyMutation::Replay { limit, .. },
+                ..
+            } = &req
+            {
                 REPLAY_LIMITS[idx].store(*limit, Ordering::Relaxed);
             }
             if let Some(res) = state.autorag_script.lock().pop_front() {
