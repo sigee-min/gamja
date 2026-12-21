@@ -5,7 +5,7 @@ use crate::{
     reconcile::{
         APPLY, APPLYING, CrRun, DRIFTED, FOREIGN, INVALID, PLAN, READY, SECRET, WatchedController,
         build_public_client, change_action_labels, deploy_error, engine_error_reason, manager_id,
-        validate_role_arn,
+        plan_resource_counts, validate_role_arn, verify_post_apply,
     },
 };
 use flate2::{Compression, write::GzEncoder};
@@ -63,7 +63,9 @@ impl StackController {
         let reason = result.err().unwrap_or(READY);
         ctx.metrics
             .record_reconcile(KIND, reason, started.elapsed());
-        if let Err(reason) = result {
+        if let Err(reason) = result
+            && !cr.superseded
+        {
             cr.set_outcome_condition(reason, reason).await?;
             cr.emit_event(reason, reason, true).await;
         }
@@ -135,32 +137,28 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         )
     };
     let state = StackRegistryClient::public(client.clone(), compressed).managed(
-        manager,
+        manager.clone(),
         false,
         cr.deleting,
     );
     let drivers = DriverSet::standard(client.clone());
-    let plan = plan(&target, &graph, &state, &drivers, &PlanOptions::default())
-        .await
-        .map_err(|e| engine_error_reason(&e, PLAN))?;
-    if plan.has_errors() {
+    let pre_drift = DriftReport::from_plan(
+        plan(&target, &graph, &state, &drivers, &PlanOptions::default())
+            .await
+            .map_err(|e| engine_error_reason(&e, PLAN))?,
+    );
+    if pre_drift.plan.has_errors() {
         return Err(engine_error_reason(
-            &EngineError::PlanErrors(plan.errors),
+            &EngineError::PlanErrors(pre_drift.plan.errors),
             PLAN,
         ));
     }
     let digest = format!("sha256:{}", graph.spec_digest().0);
-    let mut counts =
-        json!({"total": graph.len(), "create": 0, "update": 0, "delete": 0, "orphan": 0});
-    for change in &plan.changes {
-        if let Some((key, _)) = change_action_labels(change.action) {
-            counts[key] = json!(counts[key].as_u64().unwrap_or_default() + 1);
-        }
-    }
-    let drift =
-        !cr.deleting && plan.has_changes() && cr.obj.data["status"]["lastAppliedDigest"] == digest;
+    let counts = plan_resource_counts(&pre_drift.plan, graph.len());
+    let drift_detected =
+        !cr.deleting && pre_drift.has_drift && cr.obj.data["status"]["lastAppliedDigest"] == digest;
     cr.save_status(json!({"resources": counts})).await?;
-    if drift {
+    if drift_detected {
         cr.set_outcome_condition(DRIFTED, DRIFTED).await?;
         if cr
             .obj
@@ -171,16 +169,16 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
             return Ok(());
         }
     }
-    if plan.has_changes()
+    if pre_drift.has_drift
         || summary.manager.is_none()
         || summary.spec_digest != graph.spec_digest().0
     {
-        if !drift {
+        if !drift_detected {
             cr.set_outcome_condition(APPLYING, APPLYING).await?;
         }
         let opts = ApplyOptions {
             holder: cr.uid.clone(),
-            ..ApplyOptions::with_expected_plan(&plan)
+            ..ApplyOptions::with_expected_plan(&pre_drift.plan)
         };
         let report = apply(&target, &graph, &state, &drivers, &opts)
             .boxed()
@@ -194,7 +192,30 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         if let Some(failed) = report.failed {
             return Err(deploy_error(DeployError::ApplyFailed(failed)).reason);
         }
+        let post_drift = drift(&target, &graph, &state, &drivers, &PlanOptions::default())
+            .await
+            .map_err(|e| engine_error_reason(&e, PLAN))?;
+        let pending_reason = if drift_detected { DRIFTED } else { APPLYING };
+        if post_drift.has_drift && !post_drift.plan.has_errors() {
+            cr.ensure_unchanged().await?;
+            cr.save_status(json!({
+                "resources": plan_resource_counts(&post_drift.plan, graph.len())
+            }))
+            .await?;
+            return Err(pending_reason);
+        }
+        verify_post_apply(
+            &registry,
+            &target,
+            &manager,
+            &graph.spec_digest().0,
+            &post_drift,
+            pending_reason,
+        )
+        .await
+        .map_err(|e| e.reason)?;
     }
+    cr.ensure_unchanged().await?;
     if let Some(data) = outputs {
         let output_name = format!("{}-gamja", cr.name);
         cr.sync_config_map(&output_name, data).await?;

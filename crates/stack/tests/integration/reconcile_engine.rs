@@ -307,6 +307,15 @@ async fn plan_rules_drift_and_expected_plan_digest() {
             .action,
         ChangeAction::Update
     );
+    assert_eq!(
+        stack::engine::DriftReport::from_plan(drift_report.plan.clone()),
+        drift_report
+    );
+    let mut pending_plan = f.plan(&g_adopt).await;
+    pending_plan.changes.clear();
+    pending_plan.recovery_entries = 1;
+    let pending_drift = stack::engine::DriftReport::from_plan(pending_plan);
+    assert!(pending_drift.has_drift && pending_drift.drifted.is_empty());
 }
 
 #[tokio::test]

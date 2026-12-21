@@ -3,10 +3,9 @@
 
 use crate::{
     engine::{
-        ApplyReport, ChangeAction, DeletionPolicy, DeploymentRecord, Digest, DriftReport,
-        EngineError, FailedChange, JournalEntry, Lease, PLAN_FORMAT_V1, PhysicalName, Plan,
-        ResourceAddr, ResourceGraph, StackBranchBinding, StackTarget, StateError,
-        canonical_json_digest,
+        ApplyReport, DeletionPolicy, DeploymentRecord, Digest, DriftReport, EngineError,
+        FailedChange, JournalEntry, Lease, PLAN_FORMAT_V1, PhysicalName, Plan, ResourceAddr,
+        ResourceGraph, StackBranchBinding, StackTarget, StateError, canonical_json_digest,
     },
     lower::{TargetResolver, lower},
     outputs::Outputs,
@@ -636,14 +635,12 @@ async fn prepare_branch(
     Ok((account, main, branch_target, sb_name))
 }
 
-/// Computes a read-only plan for a branch target without creating or mutating any stack branch.
-pub async fn plan_branch(
+async fn resolve_existing_branch(
     client: &(impl BranchDeployClient + ?Sized),
     spec: &ValidatedStack,
     branch: &BranchName,
-    manager: &str,
     resolver_opts: &ResolverOptions,
-) -> Result<Plan, DeployError> {
+) -> Result<(DeploymentRecord, u64, StackTarget, BranchTarget), DeployError> {
     let (account, main, branch_target, sb_name) =
         prepare_branch(client, spec, branch, resolver_opts).await?;
     let branch_record = client.load_deployment(&branch_target).await?;
@@ -663,6 +660,19 @@ pub async fn plan_branch(
         existing_branch.as_ref(),
         resolver_opts,
     );
+    Ok((main, branch_record.generation, branch_target, resolver))
+}
+
+/// Computes a read-only plan for a branch target without creating or mutating any stack branch.
+pub async fn plan_branch(
+    client: &(impl BranchDeployClient + ?Sized),
+    spec: &ValidatedStack,
+    branch: &BranchName,
+    manager: &str,
+    resolver_opts: &ResolverOptions,
+) -> Result<Plan, DeployError> {
+    let (main, base_generation, branch_target, resolver) =
+        resolve_existing_branch(client, spec, branch, resolver_opts).await?;
     match lower(spec, &resolver) {
         Ok(graph) => {
             assert_no_main_graph_overlap(&graph, &main)?;
@@ -676,7 +686,7 @@ pub async fn plan_branch(
                 canonical_json_digest(&(&spec_digest, &errors)).map_err(DeployError::Engine)?;
             Ok(Plan {
                 format: PLAN_FORMAT_V1.to_owned(),
-                base_generation: branch_record.generation,
+                base_generation,
                 spec_digest,
                 plan_digest,
                 changes: Vec::new(),
@@ -690,6 +700,26 @@ pub async fn plan_branch(
     }
 }
 
+/// Computes read-only outputs for an already-converged branch target without acquiring a lease.
+pub async fn branch_outputs(
+    client: &(impl BranchDeployClient + ?Sized),
+    spec: &ValidatedStack,
+    branch: &BranchName,
+    resolver_opts: &ResolverOptions,
+) -> Result<BTreeMap<String, String>, DeployError> {
+    let (main, _gen, _branch_target, resolver) =
+        resolve_existing_branch(client, spec, branch, resolver_opts).await?;
+    let graph = lower(spec, &resolver)?;
+    assert_no_main_graph_overlap(&graph, &main)?;
+    Ok(Outputs::for_target(
+        spec,
+        &graph,
+        &resolver,
+        client.endpoint(),
+        client.region(),
+    ))
+}
+
 /// Computes read-only drift for a branch target.
 pub async fn drift_branch(
     client: &(impl BranchDeployClient + ?Sized),
@@ -699,18 +729,7 @@ pub async fn drift_branch(
     resolver_opts: &ResolverOptions,
 ) -> Result<DriftReport, DeployError> {
     let plan = plan_branch(client, spec, branch, manager, resolver_opts).await?;
-    let drifted = plan
-        .changes
-        .iter()
-        .filter(|c| c.action != ChangeAction::NoOp)
-        .cloned()
-        .collect();
-    let has_drift = plan.has_changes() || plan.has_errors();
-    Ok(DriftReport {
-        plan,
-        drifted,
-        has_drift,
-    })
+    Ok(DriftReport::from_plan(plan))
 }
 
 /// Deploys `spec` onto `branch/<name>` backed by a CoW stack branch of `main`'s data inventory.

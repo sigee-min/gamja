@@ -885,6 +885,64 @@ async fn deploy_destroy_idempotency_crash_resume_and_main_overlap_guard() {
             .has_drift
     );
 
+    // Equivalent TOML and exported CRD StackSpec produce identical main/branch plans, drifts, digests, and errors.
+    let crd_json = serde_json::to_value(branch_spec.as_spec()).unwrap();
+    let crd_spec = validate(&serde_json::from_value(crd_json).unwrap()).unwrap();
+    let main_cfg = MainTarget {
+        region: REGION,
+        account: ACCOUNT,
+    };
+    let (toml_g, crd_g) = (
+        lower(&branch_spec, &main_cfg).unwrap(),
+        lower(&crd_spec, &main_cfg).unwrap(),
+    );
+    let main_t = StackTarget::new(ACCOUNT, "shop", "main");
+    assert_eq!(toml_g.spec_digest(), crd_g.spec_digest());
+    assert_eq!(
+        toml_g.nodes().keys().collect::<Vec<_>>(),
+        crd_g.nodes().keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        engine::drift(
+            &main_t,
+            &toml_g,
+            &client.state,
+            &client.drivers,
+            &PlanOptions::default()
+        )
+        .await
+        .unwrap(),
+        engine::drift(
+            &main_t,
+            &crd_g,
+            &client.state,
+            &client.drivers,
+            &PlanOptions::default()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        drift_branch(&client, &branch_spec, &branch, "cli", &opts)
+            .await
+            .unwrap(),
+        drift_branch(&client, &crd_spec, &branch, "cli", &opts)
+            .await
+            .unwrap()
+    );
+    let bad_crd = validate(
+        &serde_json::from_value(serde_json::to_value(bad_trigger.as_spec()).unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        drift_branch(&client, &bad_trigger, &branch, "cli", &opts)
+            .await
+            .unwrap(),
+        drift_branch(&client, &bad_crd, &branch, "cli", &opts)
+            .await
+            .unwrap()
+    );
+
     let branch_target = StackTarget::new(ACCOUNT, "shop", branch.registry_target());
     let fn_id = client.state.load(&branch_target).await.unwrap().inventory()
         [&addr(ResourceKind::Function, "ingest")]
