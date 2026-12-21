@@ -161,12 +161,14 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
     {
         let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
         // Attach reader only to the primary authority engine (non-primary shards are not even spawned yet!).
-        table_router
-            .metadata_authority_engine()?
+        let auth_rt = table_router.metadata_authority_engine()?;
+        assert_eq!(
+            auth_rt.telemetry_snapshot(Default::default()),
+            Default::default()
+        );
+        auth_rt
             .auto_rag()
             .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
-
-        // 1. Upsert AutoRagPolicy BEFORE `target_table` ("kb_chunks") exists!
         let req_v1: CreateAutoRagPolicyReq = serde_json::from_str(
             r#"{"policy_id":"pol-precreate","source_bucket":"kb-docs","prefix_filter":"guides/","target_table":"kb_chunks","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
         )
@@ -368,6 +370,102 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
             std::array::from_fn(|i| c[i].load(Relaxed) - s0[i]),
             [4, 1, 3, 2, 7, 6]
         );
+        // Consistent per-shard inventory (#4110): snapshot match, failures, recovery, overlap.
+        use contracts::table::TableTelemetrySummary as Ts;
+        use table::{engine::codec::VecIndexManifest as Vm, keys};
+        let mut vp = policy_v1.clone();
+        vp.target_table = "kb_vec_inv".into();
+        vp.provider_id = Some("p".into());
+        vp.provider_dims = Some(4);
+        let vid = TableId(9000);
+        rt.engine()
+            .create_table(&default_rag_table_schema(vid, &vp, "root")?)?;
+        let st = rt.engine().store();
+        let raw = |k: &[u8], v: Option<&[u8]>| -> Result<()> {
+            let mut tx = st.begin_write()?;
+            match v {
+                Some(b) => tx.put(k, b)?,
+                None => tx.delete(k)?,
+            }
+            tx.commit().map(|_| ())
+        };
+        let mk = Vm::meta_key(
+            vid,
+            keys::deterministic_index_id(vp.effective_vector_index_name()),
+        )?;
+        let mut mv = Vm::default();
+        (mv.list_count, mv.total_bytes) = (1, 128);
+        let mv = mv.encode();
+        raw(&mk, Some(&mv))?;
+        let snap = st.snapshot()?;
+        let listed = rt.engine().list_tables_from_snap(&snap)?;
+        let chk = || {
+            let s = rt.telemetry_snapshot(Ts::default());
+            assert_eq!((s.vector_segments, s.vector_segment_bytes), (1, 128));
+            let mut a = [s.tables.len() as u64, 0, 0, 0];
+            for x in &s.tables {
+                a[1] += x.item_count;
+                a[2] += x.total_bytes;
+                a[3] += x.cdc_events_pending;
+            }
+            assert_eq!(
+                a,
+                [a[0], s.items_total, s.total_bytes, s.cdc_events_pending]
+            );
+            a
+        };
+        let good = chk();
+        let mut exp = [listed.len() as u64, 0, 0, 0];
+        for s in &listed {
+            let m = rt.engine().table_metrics_from_snap(&snap, s.id)?;
+            exp[1] += m.item_count;
+            exp[2] += m.total_bytes;
+            exp[3] += m.cdc_events_pending;
+        }
+        assert_eq!(good, exp);
+        let ck = keys::meta_key(target_tid, b"counters")?;
+        let pk = keys::global_meta_key(b"ddl/pending/p")?;
+        let cv = st.get(&ck)?.unwrap();
+        let put = |i: u32| {
+            j(format!(
+                r#"{{"table_id":{},"item":{{"pk":{{"S":"k{i}"}},"sk":{{"S":"0"}},"body":{{"S":"v{i}"}}}},"return_values":"None"}}"#,
+                vid.get()
+            ))
+        };
+        raw(&ck, None)?;
+        assert_eq!(chk(), good);
+        raw(&ck, Some(&cv))?;
+        rt.engine().put_item(&put(0))?;
+        raw(&mk, Some(b"bad"))?;
+        assert_eq!(chk(), good);
+        raw(&mk, Some(&mv))?;
+        let rec = chk();
+        assert_eq!(rec[1], good[1] + 1);
+        raw(&pk, Some(b"1"))?;
+        assert_eq!(chk(), rec);
+        raw(&pk, None)?;
+        let bar = std::sync::Barrier::new(3);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                bar.wait();
+                for i in 1..25 {
+                    _ = rt.engine().put_item(&put(i)).unwrap();
+                }
+            });
+            sc.spawn(|| {
+                bar.wait();
+                for _ in 0..40 {
+                    rt.metrics().refresh_inventory(rt.engine());
+                }
+            });
+            sc.spawn(|| {
+                bar.wait();
+                for _ in 0..40 {
+                    chk();
+                }
+            });
+        });
+        rt.engine().delete_table(vid)?;
         table_router.shutdown();
     }
 

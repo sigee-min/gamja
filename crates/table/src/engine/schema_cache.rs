@@ -516,11 +516,16 @@ impl TableEngine {
     ///
     /// Unbound hidden staging/draining generation tables are never returned.
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
-        let snap = self.store.snapshot()?;
-        super::ddl::publication::check_list(&snap)?;
+        self.list_tables_from_snap(&self.store.snapshot()?)
+    }
+
+    /// Lists all active name-bound table schemas from an existing immutable snapshot
+    /// in ascending `TableId` order.
+    pub fn list_tables_from_snap(&self, snap: &volume::Snapshot) -> Result<Vec<TableSchema>> {
+        super::ddl::publication::check_list(snap)?;
         let prefix = keys::global_meta_key(b"table_names/")?;
         let mut out = Vec::new();
-        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
+        store_io::scan_snapshot_prefix(snap, &prefix, None, true, |_k, v| {
             let id = decode_name_binding(v)?;
             if snap.get(&dropping_key(id)?)?.is_none()
                 && let Some(schema) =
