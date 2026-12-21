@@ -42,7 +42,7 @@ use contracts::{
 use gamja_operator::{
     ControllerContext, NamespaceCredentials, OPERATOR_SERVICE_ACCOUNT, OperatorConfig,
     OperatorMetrics,
-    preview_controller::{PreviewController, SweepScope},
+    preview_controller::{PreviewController, SweepLimits, SweepScope},
     stack_controller::StackController,
 };
 use gateway_kit::{
@@ -121,6 +121,7 @@ struct MockCluster {
     cm_ctl: ObjectCtl,
     secret_ctl: ObjectCtl,
     events: Vec<Value>,
+    k8s_fault: &'static str,
 }
 
 impl MockCluster {
@@ -136,6 +137,7 @@ impl MockCluster {
             cm_ctl: ObjectCtl::default(),
             secret_ctl: ObjectCtl::default(),
             events: Vec::new(),
+            k8s_fault: "",
         }
     }
 
@@ -191,25 +193,21 @@ impl MockCluster {
         }
 
         // 4. Cluster-wide list of GamjaStack / GamjaPreview
-        if method == Method::GET
-            && let Some((kind, items)) = match path {
-                "/apis/stack.gamja.io/v1alpha1/gamjastacks" => Some((
-                    "GamjaStackList",
-                    self.stacks.values().cloned().collect::<Vec<_>>(),
-                )),
-                "/apis/stack.gamja.io/v1alpha1/gamjapreviews" => Some((
-                    "GamjaPreviewList",
-                    self.previews.values().cloned().collect::<Vec<_>>(),
-                )),
-                _ => None,
+        if method == Method::GET && path.starts_with("/apis/stack.gamja.io/v1alpha1/gamja") {
+            let stack = path.ends_with("/gamjastacks");
+            if stack && self.k8s_fault == "410" {
+                return k8s_status(StatusCode::GONE, "Expired", "stale");
             }
-        {
-            return ok(&json!({
-                "apiVersion": "stack.gamja.io/v1alpha1",
-                "kind": kind,
-                "metadata": {"resourceVersion": "1"},
-                "items": items
-            }));
+            let (kind, items) = if stack {
+                ("GamjaStackList", &self.stacks)
+            } else {
+                ("GamjaPreviewList", &self.previews)
+            };
+            let cont = (stack && self.k8s_fault == "dup").then_some("dup");
+            let items: Vec<_> = items.values().cloned().collect();
+            return ok(
+                &json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"metadata":{"resourceVersion":"1","continue":cont},"items":items}),
+            );
         }
 
         // 6. Namespaced GamjaStack / GamjaPreview CRUD & status patches
@@ -232,6 +230,10 @@ impl MockCluster {
                 &mut self.stacks
             };
             let key = (ns.to_owned(), name.to_owned());
+            if method == Method::GET && is_preview && self.k8s_fault == "500" && name == "pr-orphan"
+            {
+                return k8s_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "boom");
+            }
             let Some(cr) = store.get_mut(&key) else {
                 return k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent");
             };
@@ -291,6 +293,7 @@ impl MockCluster {
 }
 
 type SqsFault = (usize, usize, usize, u16, Option<Box<dyn FnOnce() + Send>>);
+type ListFault = (&'static str, usize, Vec<String>);
 
 struct PreviewHarness {
     agent: TestAgent,
@@ -301,6 +304,7 @@ struct PreviewHarness {
     sqs_pool: AgentPool,
     cluster: Arc<Mutex<MockCluster>>,
     sqs_fault: Arc<Mutex<SqsFault>>,
+    list_fault: Arc<Mutex<ListFault>>,
     ctx: ControllerContext,
     endpoint: String,
     cli_client: Arc<PublicClient>,
@@ -405,6 +409,7 @@ impl PreviewHarness {
 
         let (stop_edge, stop_edge_rx) = watch::channel(false);
         let sqs_fault = Arc::new(Mutex::new(SqsFault::default()));
+        let list_fault = Arc::new(Mutex::new(ListFault::default()));
         let edge_svc = svc.clone();
         let edge_sqs_gw = sqs_gw.clone();
         let edge_ddb_gw = ddb_gw.clone();
@@ -414,6 +419,7 @@ impl PreviewHarness {
         let edge_iam_pool = agent.peer(PeerRole::Console)?;
         let edge_clock = clock.clone();
         let edge_sqs_fault = sqs_fault.clone();
+        let edge_list_fault = list_fault.clone();
         let edge_task = tokio::spawn(serve_api_http(
             listener,
             None,
@@ -429,6 +435,7 @@ impl PreviewHarness {
                 let iam_pool = edge_iam_pool.clone();
                 let clock = edge_clock.clone();
                 let sqs_fault = edge_sqs_fault.clone();
+                let list_fault = edge_list_fault.clone();
                 async move {
                     let path = req.uri().path().to_owned();
                     let target = req
@@ -473,6 +480,20 @@ impl PreviewHarness {
                         } else {
                             handle_ddb_http(&ddb_gw, &table_pool, clock.as_ref(), sigv4).await
                         };
+                    }
+                    if contracts::public_api::is_stack_path(&path) {
+                        let (parts, body) = req.into_parts();
+                        let bytes = body.collect().await.expect("stack body").to_bytes();
+                        if let Some(resp) = intercept_stack_list(&list_fault, &bytes) {
+                            return resp;
+                        }
+                        return id_vault::http::handle_http_body(
+                            svc,
+                            Request::from_parts(parts, Full::new(bytes)),
+                            peer.map(|a| a.ip()),
+                            None,
+                        )
+                        .await;
                     }
                     id_vault::http::handle_hyper_request(svc, req, peer.map(|a| a.ip()), None).await
                 }
@@ -556,6 +577,7 @@ impl PreviewHarness {
             sqs_pool,
             cluster,
             sqs_fault,
+            list_fault,
             ctx,
             endpoint,
             cli_client,
@@ -774,6 +796,66 @@ impl PreviewHarness {
         self.k8s_task.abort();
         self.agent.node.shutdown()
     }
+}
+
+fn intercept_stack_list(hook: &Mutex<ListFault>, body: &[u8]) -> Option<Response<Full<Bytes>>> {
+    use contracts::stack_rpc::{
+        Call, Operation::ListDeployments, Reply, Response::Page, StackError, Summary, decode,
+        encode,
+    };
+    let req = decode::<Call<stack::registry::Registry>>(body).ok()?;
+    let ListDeployments { page, .. } = req.op else {
+        return None;
+    };
+    let mut hk = hook.lock();
+    hk.1 += 1;
+    if hk.0.is_empty() {
+        return None;
+    }
+    let acct = req.target.account;
+    hk.2.push(acct.clone());
+    let mk = |m: String| Summary {
+        manager: Some(m),
+        ..Default::default()
+    };
+    let (st, reply): (u16, Reply<stack::registry::Registry>) =
+        match (acct.as_str(), page.as_deref(), hk.0) {
+            ("beta", _, _) => (
+                200,
+                Ok(Page {
+                    items: vec![],
+                    next: None,
+                }),
+            ),
+            (_, None, _) => (
+                200,
+                Ok(Page {
+                    items: (0..31)
+                        .map(|i| (format!("s{i}/main"), mk("cli".into())))
+                        .chain([(
+                            "shop/branch/pr-orphan".into(),
+                            mk(format!("operator:{CLUSTER_UID}/preview-orphan/pr-orphan")),
+                        )])
+                        .collect(),
+                    next: Some("p2".into()),
+                }),
+            ),
+            (_, _, "err") => (500, Err(StackError::Storage("err".into()))),
+            _ => (
+                200,
+                Ok(Page {
+                    items: vec![],
+                    next: Some("p2".into()),
+                }),
+            ),
+        };
+    Some(
+        Response::builder()
+            .status(st)
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(Full::new(Bytes::from(encode(&reply).expect("enc"))))
+            .expect("resp"),
+    )
 }
 
 async fn handle_iam_stack_http(
@@ -1720,9 +1802,78 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     assert_eq!(controller.sweep_once(&h.ctx).await, 0);
     assert!(h.queue_exists("work--pr-orphan").await?);
 
-    // Past 1h grace (61m elapsed): orphan sweep destroys ONLY `pr-orphan`!
+    // Discovery barrier (410, dup cursor), multi-page fairness, bounds, later-page fault, failed GET, CR recreation & leader turnover.
     clock.advance_secs(2 * 60);
-    assert_eq!(controller.sweep_once(&h.ctx).await, 1);
+    for f in ["410", "dup"] {
+        h.cluster.lock().k8s_fault = f;
+        h.list_fault.lock().1 = 0;
+        assert_eq!(
+            (controller.sweep_once(&h.ctx).await, h.list_fault.lock().1),
+            (0, 0),
+            "{f}"
+        );
+    }
+    h.cluster.lock().k8s_fault = "";
+    let paged = PreviewController::new(CLUSTER_UID)
+        .with_clock(clock.clone())
+        .with_sweep_config(Duration::from_secs(600), Duration::from_secs(0))
+        .with_sweep_limits(SweepLimits {
+            discovery_page_limit: 1,
+            max_registry_pages: 2,
+            max_candidates: 2,
+            max_lookups: 4,
+            max_cleanups: 1,
+            ..Default::default()
+        });
+    for (k, a) in [("shop", ACCOUNT), ("beta", "beta")] {
+        let scope = SweepScope {
+            account: a.into(),
+            namespace: "shop".into(),
+            role_arn: DEPLOY_ROLE.into(),
+        };
+        paged.register_sweep_scope(k, scope);
+    }
+    for f in ["err", "dup"] {
+        h.list_fault.lock().0 = f;
+        h.list_fault.lock().2.clear();
+        for _ in 0..2 {
+            h.list_fault.lock().1 = 0;
+            assert_eq!(paged.sweep_once(&h.ctx).await, 0, "{f}");
+            assert!(
+                h.list_fault.lock().1 <= 2 && paged.peak_buffered_rows() <= 32,
+                "{f}"
+            );
+        }
+        assert!(h.list_fault.lock().2.iter().any(|a| a == "beta"), "{f}");
+        assert!(h.queue_exists("work--pr-orphan").await?, "{f}");
+        paged.reset_sweep_state();
+    }
+    h.list_fault.lock().0 = "";
+    h.cluster.lock().k8s_fault = "500";
+    assert_eq!(controller.sweep_once(&h.ctx).await, 0);
+    h.cluster.lock().k8s_fault = "";
+    let spec = json!({"stack": base_stack_spec_json(false), "appServiceAccount": "preview-app"});
+    h.insert_preview("preview-orphan", "pr-orphan", "uid-2", spec, None);
+    assert_eq!(controller.sweep_once(&h.ctx).await, 0);
+    h.cluster
+        .lock()
+        .previews
+        .remove(&("preview-orphan".into(), "pr-orphan".into()));
+    for secs in [0, 59 * 60] {
+        clock.advance_secs(secs);
+        assert_eq!(controller.sweep_once(&h.ctx).await, 0);
+    }
+    clock.advance_secs(2 * 60);
+    controller.reset_sweep_state();
+    assert_eq!(controller.sweep_once(&h.ctx).await, 0);
+    clock.advance_secs(61 * 60);
+    assert_eq!(
+        (
+            controller.sweep_once(&h.ctx).await,
+            controller.sweep_once(&h.ctx).await
+        ),
+        (1, 0)
+    );
 
     assert!(!h.queue_exists("work--pr-orphan").await?);
     h.assert_branch_absent("pr-orphan")?;

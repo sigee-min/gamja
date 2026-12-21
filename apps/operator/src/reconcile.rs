@@ -1258,6 +1258,8 @@ pub(crate) trait WatchedController: Clone + Send + Sync + 'static {
     fn sweep_tick(&self, _ctx: &ControllerContext) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
+
+    fn reset_sweep(&self) {}
 }
 
 struct WatchState<C> {
@@ -1424,10 +1426,20 @@ async fn run_controller_watch<C: WatchedController>(
         None
     };
 
+    struct SweepResetGuard<C: WatchedController>(C);
+    impl<C: WatchedController> Drop for SweepResetGuard<C> {
+        fn drop(&mut self) {
+            self.0.reset_sweep();
+        }
+    }
+    let _sweep_reset = SweepResetGuard(loop_ctrl.clone());
+    let mut active_sweep: Option<Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+
     tokio::pin!(events);
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
+                drop(active_sweep);
                 shutdown_inventory.stop_all();
                 return Ok(());
             }
@@ -1436,9 +1448,27 @@ async fn run_controller_watch<C: WatchedController>(
                     Some(tick) => { tick.tick().await; }
                     None => std::future::pending::<()>().await,
                 }
-            } => loop_ctrl.sweep_tick(&loop_ctx).await,
+            } => {
+                if active_sweep.is_none() {
+                    let ctx = loop_ctx.clone();
+                    let ctrl = loop_ctrl.clone();
+                    active_sweep = Some(Box::pin(async move {
+                        ctrl.sweep_tick(&ctx).await;
+                    }));
+                }
+            }
+            () = async {
+                if let Some(fut) = active_sweep.as_mut() {
+                    fut.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if active_sweep.is_some() => {
+                active_sweep = None;
+            }
             event = events.next() => {
                 if event.is_none() {
+                    drop(active_sweep);
                     shutdown_inventory.stop_all();
                     return Err(model::Error::backend_message(format!("{} watcher stopped", C::KIND)));
                 }
