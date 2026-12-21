@@ -482,7 +482,8 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     let g0 = mk_group(group_id(1), rep_u16(1), vec![rep_u16(1)]);
     let mk = |rev, k: u16, f: &str, cur: i32| {
         let mut p = b.clone();
-        (p.revision, p.active_features) = (rev, Some(vec![f.into()]));
+        let ep = if rev == 8 { 4 } else { 3 };
+        (p.revision, p.epoch, p.active_features) = (rev, ep, Some(vec![f.into()]));
         p.delta = (rev == 7 && k == 1).then(|| d0.clone());
         let mut c = C {
             snapshot_revision: rev,
@@ -491,7 +492,7 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
         (c.agent_offset, c.group_offset) = (cur.clamp(0, 266) as u32, u32::from(k == 267));
         p.next_snapshot_cursor = (cur >= 0).then_some(c);
         let (s, mut a) = (p.full_snapshot.as_mut().unwrap(), a0.clone());
-        (s.revision, a.replica_id) = (rev, rep_u16(k));
+        (s.revision, s.epoch, a.replica_id) = (rev, ep, rep_u16(k));
         match k {
             0 => {}
             267 => s.replica_groups.push(g0.clone()),
@@ -500,12 +501,41 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
         }
         contracts::controller::binary_codec::encode_watch_topology_delta_reply(&p).unwrap()
     };
-    let run = |v: Vec<Vec<u8>>| {
+    let tamper = |f: Vec<u8>, rv: u64, ep: u64| {
+        let (m, le) = (
+            model::binary::Magic::CtrlWatchDeltaRep.as_bytes(),
+            model::binary::Endian::Little,
+        );
+        let ver = u16::from_le_bytes([f[6], f[7]]);
+        let mut body = model::binary::open_sealed_frame(&f, m, ver, le, "w")
+            .unwrap()
+            .remaining()
+            .to_vec();
+        body[1..9].copy_from_slice(&rv.to_le_bytes());
+        body[9..17].copy_from_slice(&ep.to_le_bytes());
+        model::binary::seal_versioned_frame(m, ver, le, body.len(), |w| {
+            w.write_bytes(&body);
+            Ok(())
+        })
+        .unwrap()
+    };
+    let (w0, cr) = (
+        watch_req(0),
+        contracts::controller::WatchTopologyDeltaRequest {
+            snapshot_cursor: Some(C {
+                snapshot_revision: 7,
+                agent_offset: 1,
+                ..C::default()
+            }),
+            ..watch_req(0)
+        },
+    );
+    let run = |req: &_, v: Vec<Vec<u8>>| {
         *q.lock() = (v.into(), 0);
-        (cli.watch_topology_delta(&watch_req(0)), q.lock().1)
+        (cli.watch_topology_delta(req), q.lock().1)
     };
     let pg = (1..=268).map(|i| mk(7, i, "f1", if i < 268 { i.into() } else { -1 }));
-    let (o, n) = run(pg.collect());
+    let (o, n) = run(&w0, pg.collect());
     let o = o?;
     let s = o.full_snapshot.unwrap();
     let ids = s.agents.iter().map(|a| a.replica_id);
@@ -513,19 +543,33 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     assert!(s.replica_groups.iter().eq([&g0]) && s.unavailable_replicas == [rep_u16(2)]);
     assert!(o.delta.as_ref() == Some(&d0) && o.active_features == Some(vec!["f1".into()]));
     let p1 = mk(7, 1, "f1", 1);
-    let (r2, n2) = run(vec![p1.clone(), mk(8, 2, "f2", -1)]);
+    let (r2, n2) = run(&w0, vec![p1.clone(), mk(8, 2, "f2", -1)]);
     let (r2, f2) = (r2?, Some(vec!["f2".into()]));
     let rs = r2.full_snapshot.unwrap();
-    assert!(n2 == 2 && r2.revision == 8 && r2.delta.is_none() && r2.active_features == f2);
-    assert!(rs.agents[0].replica_id == rep_u16(2));
-    for (p, n, ek) in [
-        (vec![mk(7, 0, "f1", 0)], 1, Co),
-        (vec![p1.clone(), mk(7, 0, "f1", -1)], 2, Co),
-        (vec![p1.clone(), mk(7, 0, "f1", 1)], 2, Co),
-        (vec![p1, mk(7, 2, "f2", -1)], 2, Co),
-        ((1..=6).map(|rv| mk(rv, 1, "f1", 1)).collect(), 6, Ou),
+    assert!(n2 == 2 && r2.revision == 8 && r2.epoch == 4 && rs.epoch == 4);
+    assert!(
+        r2.delta.is_none() && r2.active_features == f2 && rs.agents[0].replica_id == rep_u16(2)
+    );
+    let (pm, pt) = (mk(7, 2, "f1", 2), mk(7, 2, "f1", -1));
+    assert!(run(&w0, vec![mk(7, 1, "f1", -1)]).0.is_ok() && run(&cr, vec![pt.clone()]).0.is_ok());
+    for (req, p, n, ek) in [
+        (&w0, vec![mk(7, 0, "f1", 0)], 1, Co),
+        (&w0, vec![p1.clone(), mk(7, 0, "f1", -1)], 2, Co),
+        (&w0, vec![p1.clone(), mk(7, 0, "f1", 1)], 2, Co),
+        (&w0, vec![p1.clone(), mk(7, 2, "f2", -1)], 2, Co),
+        (&w0, vec![tamper(p1.clone(), 7, 99)], 1, Co),
+        (&w0, vec![tamper(p1.clone(), 8, 3)], 1, Co),
+        (&w0, vec![p1.clone(), tamper(pm.clone(), 7, 99)], 2, Co),
+        (&w0, vec![p1.clone(), tamper(pm, 8, 3)], 2, Co),
+        (&w0, vec![p1.clone(), tamper(pt.clone(), 7, 99)], 2, Co),
+        (&w0, vec![p1, tamper(pt.clone(), 8, 3)], 2, Co),
+        (&w0, vec![tamper(pt.clone(), 7, 99)], 1, Co),
+        (&w0, vec![tamper(pt.clone(), 8, 3)], 1, Co),
+        (&cr, vec![tamper(pt.clone(), 7, 99)], 1, Co),
+        (&cr, vec![tamper(pt, 8, 3)], 1, Co),
+        (&w0, (1..=6).map(|rv| mk(rv, 1, "f1", 1)).collect(), 6, Ou),
     ] {
-        let (e, r) = run(p);
+        let (e, r) = run(req, p);
         assert!(r == n && e.unwrap_err().kind() == ek);
     }
     c.shutdown()

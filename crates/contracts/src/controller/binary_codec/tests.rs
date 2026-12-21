@@ -329,6 +329,40 @@ fn codec_fixture_bytes_and_boundaries() {
     let (ef, en) = encode_full_resync_page(&r, None).unwrap();
     let ed = decode_watch_topology_delta_reply(&ef).unwrap();
     assert!(en.is_none() && FullResyncAssembler::new().push_reply(ed).unwrap() == r.full_snapshot);
+    let raw = |rev: u64, ep: u64, s_rev: u64, s_ep: u64| {
+        let mut b = [0u8; 54];
+        b[0] = WATCH_REPLY_FLAG_HAS_SNAPSHOT;
+        for (i, v) in [rev, ep, s_ep, s_rev, 2].into_iter().enumerate() {
+            b[1 + i * 8..9 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        seal_versioned_frame(
+            Magic::CtrlWatchDeltaRep.as_bytes(),
+            WATCH_REPLY_VERSION,
+            WIRE_ENDIAN,
+            54,
+            |w| {
+                w.write_bytes(&b);
+                Ok(())
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(raw(7, 3, 7, 3), ef);
+    for (sr, se) in [(8, 3), (7, 99)] {
+        let mut bad_r = r.clone();
+        let s = bad_r.full_snapshot.as_mut().unwrap();
+        (s.revision, s.epoch) = (sr, se);
+        for res in [
+            encode_watch_topology_delta_reply(&bad_r),
+            encode_full_resync_page(&bad_r, None).map(|(f, _)| f),
+        ] {
+            assert!(matches!(res, Err(Error::InvalidArgument(_))));
+        }
+        assert!(matches!(
+            decode_watch_topology_delta_reply(&raw(7, 3, sr, se)),
+            Err(Error::Corruption(_))
+        ));
+    }
     let mut bad = ef;
     *bad.last_mut().unwrap() ^= 1;
     assert!(decode_watch_topology_delta_reply(&bad).is_err());
@@ -389,26 +423,35 @@ fn codec_fixture_bytes_and_boundaries() {
     let (mut asm, mut fin) = (FullResyncAssembler::new(), None);
     let g0 = r.full_snapshot.as_ref().unwrap().replica_groups[0].clone();
     base.labels.clear();
-    for (e, v, n, g, u, nx, ok) in [
-        (3, 7, 0, 0, 0, 0, false),
-        (3, 7, m, m, m, m, false),
-        (3, 7, 1, 0, 0, 1, true),
-        (4, 7, 1, 0, 0, m + 1, false),
-        (3, 8, 1, 0, 0, m + 1, false),
-        (3, 7, 0, 0, m + 1, m + 1, false),
-        (3, 7, 1, 0, 0, m + 1, true),
+    for (re, rv, e, v, n, g, u, nx, ok) in [
+        (3, 7, 3, 7, 0, 0, 0, 0, false),
+        (3, 7, 3, 7, m, m, m, m, false),
+        (99, 7, 3, 7, 1, 0, 0, 1, false),
+        (3, 8, 3, 7, 1, 0, 0, 1, false),
+        (3, 7, 3, 7, 1, 0, 0, 1, true),
+        (99, 7, 3, 7, 1, 0, 0, 2, false),
+        (3, 8, 3, 7, 1, 0, 0, 2, false),
+        (3, 7, 3, 7, 1, 0, 0, 2, true),
+        (99, 7, 3, 7, 1, 0, 0, m + 1, false),
+        (3, 8, 3, 7, 1, 0, 0, m + 1, false),
+        (3, 7, 4, 7, 1, 0, 0, m + 1, false),
+        (3, 7, 3, 8, 1, 0, 0, m + 1, false),
+        (3, 7, 3, 7, 0, 0, m + 1, m + 1, false),
+        (3, 7, 3, 7, 1, 0, 0, m + 1, true),
     ] {
         let mut p = r.clone();
-        p.epoch = e;
+        (p.epoch, p.revision) = (re, rv);
         p.next_snapshot_cursor = (nx <= m).then(|| serde_json::from_str(&format!(r#"{{"snapshot_revision":7,"agent_offset":{nx},"group_offset":{g},"unavailable_offset":{u}}}"#)).unwrap());
         let s = p.full_snapshot.as_mut().unwrap();
         (s.epoch, s.revision, s.agents) = (e, v, vec![base.clone(); n]);
         (s.replica_groups, s.unavailable_replicas) = (vec![g0.clone(); g], vec![replica_id(1); u]);
         let res = asm.push_reply(p);
         assert!(res.is_ok() == ok && (ok || matches!(res, Err(Error::Corruption(_)))));
+        assert!(ok || fin.is_none());
         fin = res.unwrap_or(fin);
     }
-    assert_eq!(fin.unwrap().agents.len(), 2);
+    let fin = fin.unwrap();
+    assert!((fin.epoch, fin.revision, fin.agents.len()) == (3, 7, 3));
 
     #[cfg(feature = "table")]
     {

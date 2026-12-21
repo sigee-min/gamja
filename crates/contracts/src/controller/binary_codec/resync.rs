@@ -4,7 +4,10 @@
 //! `<= MAX_CTRL_FRAME_BYTES` (8 MiB) binary frames addressed by [`SnapshotResyncCursor`],
 //! and reassembles them fail-closed on the receiver.
 
-use super::{CTRL_WIRE_CONFIG, encode_watch_reply_sealed, topology_delta_encoded_len};
+use super::{
+    CTRL_WIRE_CONFIG, as_corrupt, encode_watch_reply_sealed, topology_delta_encoded_len,
+    validate_snapshot_envelope,
+};
 use crate::{
     binary_serde::encoded_len,
     controller::{
@@ -55,11 +58,12 @@ pub fn encode_full_resync_page(
     let snapshot = reply.full_snapshot.as_ref().ok_or_else(|| {
         Error::InvalidArgument("encode_full_resync_page requires full_snapshot".into())
     })?;
-    if snapshot.revision != reply.revision {
-        return Err(Error::InvalidArgument(
-            "full_snapshot revision must match WatchTopologyDeltaReply revision".into(),
-        ));
-    }
+    validate_snapshot_envelope(
+        reply.revision,
+        reply.epoch,
+        snapshot.revision,
+        snapshot.epoch,
+    )?;
     let (agents, groups, unavail) = (
         &snapshot.agents,
         &snapshot.replica_groups,
@@ -184,11 +188,8 @@ impl FullResyncAssembler {
         let page = reply.full_snapshot.ok_or_else(|| {
             Error::Corruption("full-resync reply missing full_snapshot page".into())
         })?;
-        if page.revision != reply.revision {
-            return Err(Error::Corruption(
-                "full-resync page revision does not match reply revision".into(),
-            ));
-        }
+        validate_snapshot_envelope(reply.revision, reply.epoch, page.revision, page.epoch)
+            .map_err(|e| as_corrupt(e, "WatchTopologyDeltaReply"))?;
 
         if let Some(existing) = &self.assembled
             && (existing.revision != page.revision

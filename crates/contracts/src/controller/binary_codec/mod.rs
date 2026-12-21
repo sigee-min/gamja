@@ -67,11 +67,25 @@ pub(super) const CTRL_WIRE_CONFIG: WireConfig = WireConfig {
     label: "control wire",
 };
 
-fn as_corrupt(err: Error, label: &'static str) -> Error {
+pub(super) fn as_corrupt(err: Error, label: &'static str) -> Error {
     match err {
         Error::Corruption(detail) => Error::Corruption(detail),
         other => Error::Corruption(format!("corrupt {label}: {other}").into()),
     }
+}
+
+pub(super) fn validate_snapshot_envelope(
+    reply_revision: u64,
+    reply_epoch: u64,
+    snapshot_revision: u64,
+    snapshot_epoch: u64,
+) -> Result<()> {
+    if snapshot_revision != reply_revision || snapshot_epoch != reply_epoch {
+        return Err(Error::InvalidArgument(
+            "full_snapshot revision and epoch must match WatchTopologyDeltaReply".into(),
+        ));
+    }
+    Ok(())
 }
 
 type ClusterMapSlice<'a> = (
@@ -110,8 +124,15 @@ fn validate_topology_delta_bounds(delta: &TopologyDelta) -> Result<()> {
     delta.validate()
 }
 
-fn decode_cluster_map(input: &mut WireInput<'_>) -> Result<ClusterMapEpoch> {
-    let (epoch, revision, min_term, decision_group, agents, replica_groups, unavailable_replicas) =
+fn decode_cluster_map(
+    input: &mut WireInput<'_>,
+    reply_revision: u64,
+    reply_epoch: u64,
+) -> Result<ClusterMapEpoch> {
+    let (epoch, revision): (u64, u64) = decode_prefix(input, CTRL_WIRE_CONFIG)?;
+    validate_snapshot_envelope(reply_revision, reply_epoch, revision, epoch)
+        .map_err(|e| as_corrupt(e, "WatchTopologyDeltaReply"))?;
+    let (min_term, decision_group, agents, replica_groups, unavailable_replicas) =
         decode_prefix(input, CTRL_WIRE_CONFIG)?;
     let map = ClusterMapEpoch {
         epoch,
@@ -294,7 +315,7 @@ fn decode_watch_reply_body(input: &mut WireInput<'_>) -> Result<WatchTopologyDel
         .then(|| decode_topology_delta(input))
         .transpose()?;
     let full_snapshot = (flags & WATCH_REPLY_FLAG_HAS_SNAPSHOT != 0)
-        .then(|| decode_cluster_map(input))
+        .then(|| decode_cluster_map(input, revision, epoch))
         .transpose()?;
     let next_snapshot_cursor = if flags & WATCH_REPLY_FLAG_HAS_NEXT_CURSOR != 0 {
         let cursor: SnapshotResyncCursor = decode_prefix(input, CTRL_WIRE_CONFIG)?;
@@ -506,6 +527,9 @@ pub(super) fn encode_watch_reply_sealed(
     next_cursor: Option<SnapshotResyncCursor>,
     hint: usize,
 ) -> Result<Vec<u8>> {
+    if let Some((m, _, _, _)) = snapshot {
+        validate_snapshot_envelope(reply.revision, reply.epoch, m.revision, m.epoch)?;
+    }
     encode_ctrl_sealed(
         Magic::CtrlWatchDeltaRep,
         WATCH_REPLY_VERSION,
