@@ -49,40 +49,70 @@ fn encode_scalar_text(val: &RdbValue) -> RdbResult<String> {
         .ok_or_else(|| RdbError::internal("missing scalar pgwire text representation"))
 }
 
+pub(super) fn scalar_binary_len(val: &RdbValue) -> Option<usize> {
+    Some(match val {
+        RdbValue::Null | RdbValue::Array(_) | RdbValue::Numeric(_) => return None,
+        RdbValue::Bool(_) => 1,
+        RdbValue::Int2(_) => 2,
+        RdbValue::Int4(_) | RdbValue::Float4(_) => 4,
+        RdbValue::Int8(_)
+        | RdbValue::Float8(_)
+        | RdbValue::Timestamp(_)
+        | RdbValue::Timestamptz(_) => 8,
+        RdbValue::Uuid(_) => 16,
+        RdbValue::Bytea(b) => b.len(),
+        RdbValue::Text(s) => s.len(),
+        RdbValue::Jsonb(s) => s.len().checked_add(1)?,
+        RdbValue::Vector(vec) => vec.len().checked_mul(4)?.checked_add(4)?,
+    })
+}
+
 fn encode_scalar_binary(val: &RdbValue) -> RdbResult<Vec<u8>> {
-    Ok(match val {
+    let mut out = Vec::with_capacity(scalar_binary_len(val).unwrap_or(0));
+    encode_scalar_binary_into(val, &mut out)?;
+    Ok(out)
+}
+
+pub(super) fn encode_scalar_binary_into(val: &RdbValue, out: &mut Vec<u8>) -> RdbResult<()> {
+    match val {
         RdbValue::Null | RdbValue::Array(_) => {
             return Err(RdbError::internal("expected scalar pgwire value"));
         }
-        RdbValue::Bool(b) => vec![u8::from(*b)],
-        RdbValue::Int2(v) => v.to_be_bytes().to_vec(),
-        RdbValue::Int4(v) => v.to_be_bytes().to_vec(),
-        RdbValue::Int8(v) => v.to_be_bytes().to_vec(),
-        RdbValue::Float4(v) => v.to_bits().to_be_bytes().to_vec(),
-        RdbValue::Float8(v) => v.to_bits().to_be_bytes().to_vec(),
-        RdbValue::Bytea(b) => b.clone(),
-        RdbValue::Uuid(u) => u.to_vec(),
+        RdbValue::Bool(b) => out.push(u8::from(*b)),
+        RdbValue::Int2(v) => out.extend_from_slice(&v.to_be_bytes()),
+        RdbValue::Int4(v) => out.extend_from_slice(&v.to_be_bytes()),
+        RdbValue::Int8(v) => out.extend_from_slice(&v.to_be_bytes()),
+        RdbValue::Float4(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
+        RdbValue::Float8(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
+        RdbValue::Bytea(b) => out.extend_from_slice(b),
+        RdbValue::Uuid(u) => out.extend_from_slice(u),
         RdbValue::Jsonb(s) => {
-            let mut out = Vec::with_capacity(1 + s.len());
+            out.reserve(1 + s.len());
             out.push(1); // PostgreSQL JSONB binary wire version 1
             out.extend_from_slice(s.as_bytes());
-            out
         }
         RdbValue::Timestamp(us) | RdbValue::Timestamptz(us) => {
-            us.saturating_sub(PG_EPOCH_OFFSET_US).to_be_bytes().to_vec()
+            out.extend_from_slice(&us.saturating_sub(PG_EPOCH_OFFSET_US).to_be_bytes());
         }
         RdbValue::Vector(vec) => {
-            let mut out = Vec::with_capacity(4 + vec.len() * 4);
+            out.reserve(4 + vec.len() * 4);
             out.extend_from_slice(&(vec.len() as u16).to_be_bytes());
             out.extend_from_slice(&0u16.to_be_bytes());
             for &f in vec {
                 out.extend_from_slice(&f.to_bits().to_be_bytes());
             }
-            out
         }
-        RdbValue::Numeric(s) => numeric::encode_binary_numeric(s)?,
-        RdbValue::Text(s) => s.as_bytes().to_vec(),
-    })
+        RdbValue::Numeric(s) => {
+            let bytes = numeric::encode_binary_numeric(s)?;
+            if out.is_empty() {
+                *out = bytes;
+            } else {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        RdbValue::Text(s) => out.extend_from_slice(s.as_bytes()),
+    }
+    Ok(())
 }
 
 /// Decode an incoming PostgreSQL Bind parameter into [`RdbValue`].
