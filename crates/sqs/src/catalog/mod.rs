@@ -144,21 +144,17 @@ impl SqsCatalog {
             .ensure
             .ensure_platform_tables(&platform_table_specs())
             .map_err(SqsError::from_model_error)?;
-        let queues_id = reply
-            .tables
-            .iter()
-            .find(|t| t.name == SQS_QUEUES_TABLE)
-            .map(|t| t.table_id)
-            .ok_or_else(|| SqsError::internal("missing _gamja.sqs.queues table"))?;
-        let move_tasks_id = reply
-            .tables
-            .iter()
-            .find(|t| t.name == SQS_MOVE_TASKS_TABLE)
-            .map(|t| t.table_id)
-            .ok_or_else(|| SqsError::internal("missing _gamja.sqs.move_tasks table"))?;
+        let find = |name: &str| {
+            reply
+                .tables
+                .iter()
+                .find(|t| t.name == name)
+                .map(|t| t.table_id)
+                .ok_or_else(|| SqsError::internal(format!("missing {name} table")))
+        };
         let ensured = EnsuredSqsTables {
-            queues_id,
-            move_tasks_id,
+            queues_id: find(SQS_QUEUES_TABLE)?,
+            move_tasks_id: find(SQS_MOVE_TASKS_TABLE)?,
         };
         *guard = Some(ensured);
         Ok(ensured)

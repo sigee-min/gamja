@@ -900,6 +900,15 @@ async fn list_limits_and_continuation_gating() {
         table.1.lock().forced_key = None;
         table.1.lock().mark_deleting = true;
         assert!(list(None, None).await.unwrap().0.is_empty());
+        if !dlq_op {
+            table.1.lock().forced_key = Some(TableKey {
+                pk: KeyScalar::String("root".into()),
+                sk: Some(KeyScalar::String("lim-dlq".into())),
+            });
+            let (empty, cont) = list(Some(1), None).await.unwrap();
+            assert_eq!((empty.len(), cont.as_deref()), (0, Some("lim-dlq")));
+            table.1.lock().forced_key = None;
+        }
         table.1.lock().mark_deleting = false;
         let calls = table.1.lock().calls;
         for bad in [0, 1001] {

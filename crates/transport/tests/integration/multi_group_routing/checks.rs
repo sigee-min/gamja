@@ -15,8 +15,9 @@ use contracts::{
     rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
     replication::{ReplicaGroupId, ReplicaId},
     sqs::{
-        CreateQueueReq, GetQueueAttributesReq, GetQueueUrlReq, ListQueuesReq, SendMessageReq,
-        SqsPort,
+        ChangeMessageVisibilityReq, CreateQueueReq, ExecutionCondition, GetQueueAttributesReq,
+        GetQueueUrlReq, ListQueuesReq, ListQueuesResp, SendMessageBatchEntry, SendMessageBatchReq,
+        SendMessageReq, SqsError, SqsErrorCode, SqsPort, SqsRpcRequest,
     },
     unified_view::{
         CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
@@ -25,7 +26,7 @@ use contracts::{
 };
 use model::{DatasetId, Error, ObjectCondition, Result};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, atomic::Ordering},
 };
@@ -185,6 +186,147 @@ pub(super) fn verify_sqs(
             listed.queue_urls.into_iter().collect::<BTreeSet<_>>(),
             expected_urls
         );
+        let mut a: BTreeMap<_, _> = (0..1001)
+            .map(|i| (format!("https://sqs.local/root/pg-{i:04}"), String::new()))
+            .collect();
+        let mid = "https://sqs.local/root/pg-0500-b".to_owned();
+        let mut oracle: Vec<_> = a.keys().cloned().chain([mid.clone()]).collect();
+        oracle.sort();
+        *state_a.sqs_queues.lock() = std::mem::take(&mut a);
+        *state_b.sqs_queues.lock() = BTreeMap::from([(mid, String::new())]);
+        let lreq = |next_token, max_results| ListQueuesReq {
+            namespace: "root".into(),
+            queue_name_prefix: Some("pg-".into()),
+            next_token,
+            max_results,
+        };
+        for max in [1000, 333] {
+            let (mut got, mut tok) = (Vec::new(), None);
+            while {
+                let p = sqs.list_queues(&lreq(tok.take(), Some(max))).await.unwrap();
+                got.extend(p.queue_urls);
+                tok = p.next_token;
+                tok.is_some()
+            } {}
+            assert_eq!(got, oracle, "max={max}");
+        }
+        let (sa, sb) = (&state_a.sqs_list_script, &state_b.sqs_list_script);
+        let pg = |u: &[&str], t: Option<&str>| {
+            Ok(ListQueuesResp {
+                queue_urls: u.iter().map(|s| (*s).into()).collect(),
+                next_token: t.map(Into::into),
+            })
+        };
+        let (u1, u2) = ("https://sqs.local/root/d1", "https://sqs.local/root/d2");
+        sa.lock().extend([pg(&[], Some("k")), pg(&[u1], None)]);
+        sb.lock().push_back(pg(&[u2, u1], None));
+        let got = sqs.list_queues(&lreq(None, Some(10))).await.unwrap();
+        assert_eq!(got.queue_urls, [u1, u2]);
+        let (xa, xb) = ("https://b.local/root/a", "https://a.local/root/z");
+        sa.lock().push_back(pg(&[xa], None));
+        sb.lock().push_back(pg(&[xb], None));
+        let got = sqs.list_queues(&lreq(Some(xb.into()), Some(10))).await;
+        assert_eq!(got.unwrap().queue_urls, [xa]);
+        let errs = [
+            (vec![], vec![], Some(0), SqsErrorCode::InvalidParameterValue),
+            (
+                vec![],
+                vec![],
+                Some(1001),
+                SqsErrorCode::InvalidParameterValue,
+            ),
+            (
+                vec![pg(&[], Some("a")), pg(&[], Some("b")), pg(&[], Some("a"))],
+                vec![pg(&[], None)],
+                Some(10),
+                SqsErrorCode::InternalError,
+            ),
+            (
+                vec![Err(SqsError::access_denied("x"))],
+                vec![pg(&[u1], None)],
+                Some(10),
+                SqsErrorCode::AccessDenied,
+            ),
+        ];
+        for (a, b, max, code) in errs {
+            sa.lock().extend(a);
+            sb.lock().extend(b);
+            let e = sqs.list_queues(&lreq(None, max)).await.unwrap_err();
+            assert_eq!(e.code, code);
+            sa.lock().clear();
+            sb.lock().clear();
+        }
+        let url = expected_urls.iter().next().unwrap().clone();
+        let entry = SendMessageBatchEntry {
+            id: "1".into(),
+            message_body: "b".into(),
+            ..Default::default()
+        };
+        let batch = SendMessageBatchReq {
+            queue_url: url.clone(),
+            entries: vec![entry],
+        };
+        let vis = ChangeMessageVisibilityReq {
+            execution: None,
+            queue_url: url.clone(),
+            receipt_handle: "r".into(),
+            visibility_timeout: 5,
+        };
+        let exec = ExecutionCondition {
+            message_id: "m".into(),
+            expires_at_ms: 9,
+            max_attempts: 2,
+        };
+        let adm = ChangeMessageVisibilityReq {
+            execution: Some(exec),
+            ..vis.clone()
+        };
+        state_a.sqs_frames.lock().clear();
+        state_b.sqs_frames.lock().clear();
+        sqs.change_message_visibility(&vis).await.unwrap();
+        assert_eq!(sqs.claim_execution(&adm).await.unwrap().receipt_gen, 2);
+        sqs.send_message_batch(&batch).await.unwrap();
+        assert_eq!(
+            sqs.get_queue_authz_info(&url).await.unwrap().namespace,
+            "root"
+        );
+        let (fa, fb) = (
+            state_a.sqs_frames.lock().clone(),
+            state_b.sqs_frames.lock().clone(),
+        );
+        let got = if fa.is_empty() {
+            fb
+        } else {
+            assert!(fb.is_empty());
+            fa
+        };
+        let reqs = [
+            SqsRpcRequest::ChangeMessageVisibility(vis),
+            SqsRpcRequest::ChangeMessageVisibility(adm),
+            SqsRpcRequest::SendMessageBatch(batch),
+            SqsRpcRequest::GetQueueAuthzInfo { queue_url: url },
+        ];
+        for (wire, req) in got.iter().zip(reqs) {
+            let p = serde_json::to_vec(&req).unwrap();
+            let want = model::binary::seal_versioned_frame(
+                contracts::sqs::SQS_WIRE_MAGIC,
+                1,
+                model::binary::Endian::Big,
+                5 + p.len(),
+                |w| {
+                    w.write_u8(1);
+                    w.write_bytes_u32(
+                        &p,
+                        contracts::sqs::MAX_SQS_WIRE_FRAME_BYTES,
+                        "sqs_rpc",
+                        model::binary::Endian::Big,
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(wire, &want);
+        }
+        assert_eq!(got.len(), 4);
     });
     Ok(())
 }

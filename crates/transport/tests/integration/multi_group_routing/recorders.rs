@@ -13,6 +13,7 @@ use contracts::{
         RdbError, RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap,
         RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
     },
+    sqs::{ListQueuesResp, SqsError},
     unified_view::{ProjectionId, ProjectionRef},
 };
 use model::{
@@ -416,6 +417,8 @@ impl RdbPort for RecordingRdb {
 #[derive(Default)]
 pub(super) struct RecordingGroupState {
     pub(super) sqs_queues: Mutex<BTreeMap<String, String>>,
+    pub(super) sqs_frames: Mutex<Vec<Vec<u8>>>,
+    pub(super) sqs_list_script: Mutex<VecDeque<std::result::Result<ListQueuesResp, SqsError>>>,
     pub(super) branches: Mutex<BTreeMap<BranchId, BranchRef>>,
     pub(super) projections: Mutex<BTreeMap<ProjectionId, ProjectionRef>>,
     pub(super) policies: Mutex<BTreeMap<String, AutoRagPolicy>>,
