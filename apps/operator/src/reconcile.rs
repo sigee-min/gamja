@@ -38,9 +38,9 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Wake, Waker},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -2172,8 +2172,76 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
     }
 }
 
+#[derive(Default)]
+struct ReadyQueueState {
+    ready: VecDeque<Arc<PairWake>>,
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct ReadyQueue {
+    state: parking_lot::Mutex<ReadyQueueState>,
+}
+
+impl ReadyQueue {
+    fn register_waker(&self, waker: &Waker) {
+        let mut state = self.state.lock();
+        if state.waker.as_ref().is_none_or(|w| !w.will_wake(waker)) {
+            state.waker = Some(waker.clone());
+        }
+    }
+
+    fn push_ready_no_wake(&self, item: Arc<PairWake>) {
+        if !item.queued.swap(true, Ordering::SeqCst) {
+            self.state.lock().ready.push_back(item);
+        }
+    }
+
+    fn pop(&self) -> Option<Arc<PairWake>> {
+        self.state.lock().ready.pop_front()
+    }
+
+    fn has_ready(&self) -> bool {
+        !self.state.lock().ready.is_empty()
+    }
+}
+
+struct PairWake {
+    ns: String,
+    epoch: u64,
+    queued: AtomicBool,
+    queue: Arc<ReadyQueue>,
+}
+
+impl PairWake {
+    fn enqueue(self: Arc<Self>) {
+        if !self.queued.swap(true, Ordering::SeqCst) {
+            let queue = Arc::clone(&self.queue);
+            let waker = {
+                let mut state = queue.state.lock();
+                state.ready.push_back(self);
+                state.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
+impl Wake for PairWake {
+    fn wake(self: Arc<Self>) {
+        self.enqueue();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        Arc::clone(self).enqueue();
+    }
+}
+
 struct NamespaceWatchPair {
     epoch: u64,
+    wake: Arc<PairWake>,
     secret: TrackedWatcher<Secret>,
     config_map: TrackedWatcher<ConfigMap>,
     pending_refs: VecDeque<ObjectRef<DynamicObject>>,
@@ -2257,9 +2325,9 @@ struct NamespaceWatchScheduler {
     pending: BTreeMap<String, u64>,
     starting: BTreeMap<String, NamespaceWatchPair>,
     active: BTreeMap<String, NamespaceWatchPair>,
+    ready: Arc<ReadyQueue>,
     start_cursor: Option<String>,
     starting_cursor: Option<String>,
-    active_cursor: Option<String>,
     poll_active_first: bool,
 }
 
@@ -2283,6 +2351,12 @@ impl NamespaceWatchScheduler {
         };
         NamespaceWatchPair {
             epoch,
+            wake: Arc::new(PairWake {
+                ns: ns.to_owned(),
+                epoch,
+                queued: AtomicBool::new(false),
+                queue: Arc::clone(&self.ready),
+            }),
             secret: TrackedWatcher {
                 tracker: make_tracker(true, self.watch_owned_secrets, INIT_SECRET),
                 stream: watcher::watcher(
@@ -2361,39 +2435,35 @@ impl NamespaceWatchScheduler {
         Some((next_key, epoch))
     }
 
-    fn poll_tier(
-        map: &mut BTreeMap<String, NamespaceWatchPair>,
-        cursor: &mut Option<String>,
-        gvk: &ApiResource,
+    fn poll_starting(
+        &mut self,
         cx: &mut Context<'_>,
         budget: &mut PollBudget,
-        promoted: Option<&mut Vec<(String, u64)>>,
-    ) -> (Option<ObjectRef<DynamicObject>>, Vec<(String, u64)>) {
-        let start = cursor.clone();
+    ) -> Option<ObjectRef<DynamicObject>> {
+        let start = self.starting_cursor.clone();
         let mut hit = None;
         let mut finished = Vec::new();
-        let mut promoted = promoted;
+        let mut promoted = Vec::new();
         let mut step = |ns: &String, pair: &mut NamespaceWatchPair, budget: &mut PollBudget| {
-            let was_starting = promoted.is_some() && pair.is_starting();
+            let was_starting = pair.is_starting();
             let before = *budget;
-            let (item, dead) = pair.poll_next_ref(cx, gvk, budget);
+            let (item, dead) = pair.poll_next_ref(cx, &self.gvk, budget);
             let used = budget.units < before.units || budget.refs < before.refs;
             if dead {
                 finished.push((ns.clone(), pair.epoch));
-            } else if was_starting
-                && !pair.is_starting()
-                && let Some(out) = promoted.as_deref_mut()
-            {
-                out.push((ns.clone(), pair.epoch));
+            } else if was_starting && !pair.is_starting() {
+                promoted.push((ns.clone(), pair.epoch));
             }
             if item.is_some() || used {
-                *cursor = Some(ns.clone());
+                self.starting_cursor = Some(ns.clone());
             }
             item
         };
         let iter1 = match start.as_deref() {
-            Some(k) => map.range_mut::<str, _>((Bound::Excluded(k), Bound::Unbounded)),
-            None => map.range_mut::<str, _>(..),
+            Some(k) => self
+                .starting
+                .range_mut::<str, _>((Bound::Excluded(k), Bound::Unbounded)),
+            None => self.starting.range_mut::<str, _>(..),
         };
         for (ns, pair) in iter1 {
             if let Some(item) = step(ns, pair, budget) {
@@ -2408,7 +2478,10 @@ impl NamespaceWatchScheduler {
             && !budget.exhausted()
             && let Some(k) = start.as_deref()
         {
-            for (ns, pair) in map.range_mut::<str, _>((Bound::Unbounded, Bound::Included(k))) {
+            for (ns, pair) in self
+                .starting
+                .range_mut::<str, _>((Bound::Unbounded, Bound::Included(k)))
+            {
                 if let Some(item) = step(ns, pair, budget) {
                     hit = Some(item);
                     break;
@@ -2418,18 +2491,50 @@ impl NamespaceWatchScheduler {
                 }
             }
         }
-        (hit, finished)
-    }
-
-    fn remove_matching(
-        map: &mut BTreeMap<String, NamespaceWatchPair>,
-        entries: Vec<(String, u64)>,
-    ) {
-        for (ns, epoch) in entries {
-            if map.get(&ns).is_some_and(|p| p.epoch == epoch) {
-                map.remove(&ns);
+        for (ns, epoch) in finished {
+            if self.starting.get(&ns).is_some_and(|p| p.epoch == epoch) {
+                self.starting.remove(&ns);
             }
         }
+        for (ns, epoch) in promoted {
+            if self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
+                && let Some(pair) = self.starting.remove(&ns)
+            {
+                let wake = Arc::clone(&pair.wake);
+                self.active.insert(ns, pair);
+                self.ready.push_ready_no_wake(wake);
+            }
+        }
+        hit
+    }
+
+    fn poll_active(&mut self, budget: &mut PollBudget) -> Option<ObjectRef<DynamicObject>> {
+        while !budget.exhausted() {
+            let Some(wake) = self.ready.pop() else {
+                break;
+            };
+            let Some(pair) = self
+                .active
+                .get_mut(&wake.ns)
+                .filter(|p| p.epoch == wake.epoch)
+            else {
+                budget.units -= 1;
+                continue;
+            };
+            wake.queued.store(false, Ordering::SeqCst);
+            let pair_waker = Waker::from(Arc::clone(&wake));
+            let mut pair_cx = Context::from_waker(&pair_waker);
+            let (hit, dead) = pair.poll_next_ref(&mut pair_cx, &self.gvk, budget);
+            if dead {
+                self.active.remove(&wake.ns);
+            } else if hit.is_some() || budget.exhausted() {
+                self.ready.push_ready_no_wake(wake);
+            }
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        None
     }
 }
 
@@ -2438,6 +2543,7 @@ impl Stream for NamespaceWatchScheduler {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        this.ready.register_waker(cx.waker());
         while let Poll::Ready(Some(())) = this.wakeup.as_mut().poll_next(cx) {
             this.need_sync = true;
         }
@@ -2461,7 +2567,6 @@ impl Stream for NamespaceWatchScheduler {
             this.starting.insert(ns, pair);
             started += 1;
         }
-        let mut promoted = Vec::new();
         let mut budget = PollBudget::new();
         let active_first = this.poll_active_first;
         this.poll_active_first = !this.poll_active_first;
@@ -2470,42 +2575,18 @@ impl Stream for NamespaceWatchScheduler {
             if item.is_some() || budget.exhausted() {
                 break;
             }
-            if is_active {
-                let (hit, finished) = Self::poll_tier(
-                    &mut this.active,
-                    &mut this.active_cursor,
-                    &this.gvk,
-                    cx,
-                    &mut budget,
-                    None,
-                );
-                Self::remove_matching(&mut this.active, finished);
-                item = hit;
+            item = if is_active {
+                this.poll_active(&mut budget)
             } else {
-                let (hit, finished) = Self::poll_tier(
-                    &mut this.starting,
-                    &mut this.starting_cursor,
-                    &this.gvk,
-                    cx,
-                    &mut budget,
-                    Some(&mut promoted),
-                );
-                Self::remove_matching(&mut this.starting, finished);
-                item = hit;
-            }
-        }
-        for (ns, epoch) in promoted {
-            if this.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
-                && let Some(pair) = this.starting.remove(&ns)
-            {
-                this.active.insert(ns, pair);
-            }
+                this.poll_starting(cx, &mut budget)
+            };
         }
         if let Some(item) = item {
             Poll::Ready(Some(item))
         } else {
             if this.need_sync
                 || budget.exhausted()
+                || this.ready.has_ready()
                 || (!this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS)
             {
                 cx.waker().wake_by_ref();
@@ -2540,9 +2621,9 @@ fn related_watch_stream(
         pending: BTreeMap::new(),
         starting: BTreeMap::new(),
         active: BTreeMap::new(),
+        ready: Arc::new(ReadyQueue::default()),
         start_cursor: None,
         starting_cursor: None,
-        active_cursor: None,
         poll_active_first: false,
     })
 }
