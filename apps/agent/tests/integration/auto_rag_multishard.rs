@@ -476,6 +476,7 @@ mod durability {
         dataset: DatasetId,
         object: Option<(u64, Vec<u8>)>,
         fail_read: bool,
+        fail_key: Option<&'static str>,
         heads: usize,
         replace_after_check: Option<(u64, Vec<u8>)>,
         stop_before_ack: bool,
@@ -551,7 +552,7 @@ mod durability {
 
         fn read(&self, info: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
             let s = self.0.read();
-            if s.fail_read {
+            if s.fail_read || s.fail_key == Some(info.key.as_str()) {
                 return Err(Error::backend_message(format!(
                     "temporary range failure {}",
                     "x".repeat(5000)
@@ -590,6 +591,7 @@ mod durability {
             dataset: DatasetId(42),
             object: Some((1, b"old".to_vec())),
             fail_read: true,
+            fail_key: None,
             heads: 0,
             replace_after_check: None,
             stop_before_ack: false,
@@ -699,6 +701,63 @@ mod durability {
             assert_eq!(reader.0.read().heads, 6);
             assert_eq!(rag.stats(pid)?.dlq_count, 0);
             assert_eq!(rag.stats(pid)?.failed_events, 2);
+            // Direct agent replay: real IDs, budget exhaustion, selector rejection.
+            use AutoRagRpcReq::{Mutate, ReplayDlq as Rd};
+            use AutoRagRpcResp::{ReplayReport as Rr, Replayed as Rpd};
+            use contracts::auto_rag::rpc::PolicyMutation::Replay as MR;
+            let fk = "fruit/fail.txt";
+            let exp = rag.get_policy(pid)?.unwrap().binding.unwrap();
+            let q = |p: Option<&str>, e: Option<&str>, limit| Rd {
+                policy_id: p.map(Into::into),
+                entry_id: e.map(Into::into),
+                limit,
+            };
+            let m = |limit| {
+                let (policy_id, expected) = (pid.clone(), exp.clone());
+                Mutate {
+                    policy_id,
+                    change: MR {
+                        expected,
+                        entry_id: None,
+                        limit,
+                    },
+                }
+            };
+            let dlq = || rag.list_dlq(Some(pid), 10, None).unwrap().entries;
+            let run = |r| match rpc.handle(r).unwrap() {
+                Rr(x) | Rpd(x, _) => (x.attempted, x.recovered, x.still_failing, x.replayed_ids),
+                o => panic!("{o:?}"),
+            };
+            reader.0.write().fail_read = true;
+            rpc.process_outbox_event(put("ok-1"))?;
+            rpc.process_outbox_event(make_put_event("bad-1", "harvest", fk, 1_700_000_000_000))?;
+            (reader.0.write().fail_read, reader.0.write().fail_key) = (false, Some(fk));
+            let es = dlq();
+            let i = usize::from(es[0].object_key != key);
+            let (ok, fail) = (es[i].entry_id.clone(), es[1 - i].entry_id.clone());
+            for r in [q(None, Some(&ok), 1), q(None, None, 0), m(0)] {
+                assert!(matches!(rpc.handle(r), Err(Error::InvalidArgument(_))));
+            }
+            assert_eq!(dlq().len(), 2);
+            assert_eq!(run(q(Some(pid), Some(&fail), 1)), (1, 0, 1, vec![]));
+            let (a, rc, sf, ids) = run(q(None, None, 1));
+            assert!((a, rc + sf, dlq().len()) == (1, 1, 2 - rc));
+            let got_ok = if rc == 1 {
+                ids
+            } else {
+                run(q(None, None, 2)).3
+            };
+            assert_eq!(got_ok, [ok]);
+            reader.0.write().fail_read = true;
+            rpc.process_outbox_event(put("ok-2"))?;
+            reader.0.write().fail_read = false;
+            let es = dlq();
+            let ok2 = es[usize::from(es[0].entry_id == fail)].entry_id.clone();
+            assert_eq!(run(m(2)), (2, 1, 1, vec![ok2]));
+            reader.0.write().fail_key = None;
+            let saved = reader.0.write().object.take();
+            assert_eq!(run(q(Some(pid), Some(&fail), 1)), (1, 1, 0, vec![fail]));
+            reader.0.write().object = saved;
             // A stale backfill payload must use the same authority as replay.
             let backfill = w.clone().with_dataset(Some(DatasetId(42)));
             let stale = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(

@@ -543,6 +543,7 @@ impl AutoRagRuntime {
             total.attempted += part.attempted;
             total.recovered += part.recovered;
             total.still_failing += part.still_failing;
+            total.replayed_ids.extend(part.replayed_ids);
             after_policy = Some(policy_id);
         }
         Ok(total)

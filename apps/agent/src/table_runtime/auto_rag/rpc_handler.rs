@@ -288,6 +288,39 @@ fn extract_event_bucket_key(event: &CloudEvent) -> Option<(&str, &str)> {
     Some((bucket, object_key))
 }
 
+pub(super) fn validate_replay_args(
+    policy_id: Option<&str>,
+    entry_id: Option<&str>,
+    limit: usize,
+) -> Result<()> {
+    if limit == 0 {
+        return Err(Error::InvalidArgument(
+            "replay_dlq limit must be >= 1".into(),
+        ));
+    }
+    if let Some(pid) = policy_id {
+        validate_policy_id(pid)?;
+    }
+    if let Some(eid) = entry_id {
+        if policy_id.is_none() {
+            return Err(Error::InvalidArgument(
+                "replay_dlq entry_id requires policy_id".into(),
+            ));
+        }
+        validate_policy_id(eid)?;
+    }
+    Ok(())
+}
+
+pub(super) fn replay_report(part: table::auto_rag::ReplayDlqReport) -> AutoRagDlqReplayReport {
+    AutoRagDlqReplayReport {
+        attempted: part.attempted,
+        recovered: part.recovered,
+        still_failing: part.still_failing,
+        replayed_ids: part.replayed_ids,
+    }
+}
+
 /// Reserve room for the batch envelope and the sealed RPC frame.
 const STATUS_BATCH_PAYLOAD_BYTES: usize = MAX_EXT_RPC_WIRE_BYTES - 128;
 
@@ -453,12 +486,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 entry_id,
                 limit,
             } => {
-                if let Some(pid) = policy_id.as_deref() {
-                    validate_policy_id(pid)?;
-                }
-                if let Some(eid) = entry_id.as_deref() {
-                    validate_policy_id(eid)?;
-                }
+                validate_replay_args(policy_id.as_deref(), entry_id.as_deref(), limit)?;
                 let authority = self.authority_engine()?;
                 let part = match policy_id.as_deref() {
                     Some(pid) => {
@@ -468,12 +496,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     }
                     None => authority.auto_rag().replay_dlq(None, limit)?,
                 };
-                Ok(AutoRagRpcResp::ReplayReport(AutoRagDlqReplayReport {
-                    attempted: part.attempted,
-                    recovered: part.recovered,
-                    still_failing: part.still_failing,
-                    replayed_ids: Vec::new(),
-                }))
+                Ok(AutoRagRpcResp::ReplayReport(replay_report(part)))
             }
             AutoRagRpcReq::DrainNow => {
                 let authority = self.authority_engine()?;
