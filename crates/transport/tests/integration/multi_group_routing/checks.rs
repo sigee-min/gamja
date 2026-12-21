@@ -461,6 +461,71 @@ pub(super) fn verify_branches(
         panic!("expected Branches");
     };
     assert_eq!(all_branches.len(), 16);
+    use super::dispatch::{BRANCH_LIST_CALLS as CALLS, GroupMockExtension};
+    use transport::{AgentPoolConfig, DirectPeerPool, MultiplexServices, ServerConfig};
+    use {BranchRpcReq as BQ, BranchRpcResp as BR, std::mem::discriminant as d};
+    let (bq, vq) = (&BQ::ListBranches { scope: None }, &BQ::ListBlockVolumes);
+    let vols = |c: &transport::BranchClient| match c.call(vq)? {
+        BR::BlockVolumes(v) => Ok(v.into_iter().map(|b| b.volume_id).collect::<Vec<_>>()),
+        _ => panic!("expected BlockVolumes"),
+    };
+    let take = || CALLS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let [a, b] = <[_; 2]>::try_from(pool.endpoints()).unwrap();
+    let ab = vec![a.clone(), b.clone()];
+    let unav = d(&Error::resource_exhausted(""));
+    let g = |i, l, sub_quorum_fail_closed| ReplicaGroupRecord {
+        group_id: ReplicaGroupId([i; 16]),
+        leader_replica: ReplicaId([l; 16]),
+        term: contracts::replication::AuthorityTerm(1),
+        members: vec![ReplicaId([l; 16])],
+        erasure: None,
+        last_promotion_ms: 1,
+        sub_quorum_fail_closed,
+    };
+    let (nb, va, vb) = (state_b.branches.lock().len(), "vol-group-a", "vol-group-b");
+    let (g11, g22, g12) = (g(1, 1, false), g(2, 2, false), g(1, 2, false));
+    let (v1, v2, ob, both) = (g11.clone(), g22.clone(), &[vb][..], &[va, vb][..]);
+    let cases = [
+        (2, vec![a.clone()], None, None),
+        (3, vec![a, AgentEndpoint { ready: false, ..b }], None, None),
+        (4, ab.clone(), Some(vec![v1, g(2, 2, true)]), None),
+        (5, ab.clone(), Some(vec![]), None),
+        (6, ab.clone(), Some(vec![g12, v2]), Some((nb, [0, 2], ob))),
+        (7, ab, Some(vec![g11, g22]), Some((16, [2, 2], both))),
+    ];
+    for (rev, eps, grps, want) in cases {
+        match grps {
+            Some(gs) => pool.replace_topology(rev, eps, &gs)?,
+            None => pool.replace_endpoints(rev, eps)?,
+        }
+        take();
+        let (br, vr, got) = (branch_cli.call(bq), vols(&branch_cli), take());
+        let Some((n, cnt, vs)) = want else {
+            assert_eq!((d(&br.unwrap_err()), d(&vr.unwrap_err())), (unav, unav));
+            assert_eq!(got, [0, 0]);
+            continue;
+        };
+        let BR::Branches(bs) = br? else { panic!() };
+        let exp: Vec<String> = vs.iter().map(|s| (*s).into()).collect();
+        assert_eq!((bs.len(), vr?, got), (n, exp, cnt));
+    }
+    use pki::PeerRole as R;
+    let tc = crate::common::TestCerts::new("branch-direct")?;
+    let (sc, cc) = (tc.issue(R::Agent, "a")?, tc.issue(R::Console, "c")?);
+    let st = Arc::new(RecordingGroupState::default());
+    let tag = "group-b";
+    let ext = GroupMockExtension { tag, state: st };
+    let svcs = MultiplexServices::default().with_extension(&ext)?;
+    let srv = sc.serve(ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()), svcs)?;
+    let dp = DirectPeerPool::new_mtls(&cc.ca_pem, &cc.cert_pem, &cc.key_pem)?;
+    let dc = dp.branch_client(srv.address(), std::time::Duration::from_secs(5))?;
+    let cfg = AgentPoolConfig::mtls(&cc.ca_pem, &cc.cert_pem, &cc.key_pem)?;
+    let ac = AgentPool::direct(AgentEndpoint::direct(srv.address()), cfg)?.branch_client()?;
+    let exp_d = (vec![vb.into()], BR::Branches(vec![]));
+    for c in [&dc, &ac] {
+        assert_eq!((vols(c)?, c.call(bq)?), exp_d);
+    }
+    srv.shutdown()?;
     let mut duplicate = state_a.branches.lock().values().next().unwrap().clone();
     duplicate.owner = Some(BranchOwner::parse("v1 https://issuer root sub bob")?);
     let id = duplicate.branch_id.clone();

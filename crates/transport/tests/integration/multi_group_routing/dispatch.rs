@@ -8,6 +8,7 @@ use contracts::{
             decode_autorag_rpc_req, encode_autorag_rpc_resp,
         },
     },
+    block::{BlockVolumeInfo, BlockVolumeStatus},
     branch::{BranchRef, BranchStatus},
     branch_rpc::{
         BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
@@ -18,6 +19,7 @@ use contracts::{
         ProjectionRpcReq, ProjectionRpcResp, decode_projection_rpc_req, encode_projection_rpc_resp,
     },
     replication::{AuthorityTerm, ReplicaGroupId},
+    routing::{OwnerEpoch, ShardId},
     sqs::{
         CreateQueueResp, GetQueueAttributesResp, GetQueueUrlResp, ListQueuesResp, QueueAuthzInfo,
         SendMessageResp, SqsError, SqsOperation as O, SqsRpcRequest as Q, SqsRpcResponse as R,
@@ -29,7 +31,10 @@ use contracts::{
 use model::{Error, Result};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use transport::{
     CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
@@ -169,7 +174,14 @@ fn register_sqs(
     })
 }
 
-fn register_branch(router: &mut MultiplexRouter, state: Arc<RecordingGroupState>) -> Result<()> {
+pub(super) static BRANCH_LIST_CALLS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+fn register_branch(
+    router: &mut MultiplexRouter,
+    tag: &'static str,
+    state: Arc<RecordingGroupState>,
+) -> Result<()> {
+    let idx = usize::from(tag != "group-a");
     register_routes(router, [PATH_BRANCH_CALL], move |body| {
         let req = decode_branch_rpc_req(body)?;
         let mut branches = state.branches.lock();
@@ -191,7 +203,19 @@ fn register_branch(router: &mut MultiplexRouter, state: Arc<RecordingGroupState>
             }
             BranchRpcReq::GetBranch(id) => BranchRpcResp::Branch(branches.get(&id).cloned()),
             BranchRpcReq::ListBranches { .. } => {
+                BRANCH_LIST_CALLS[idx].fetch_add(1, Ordering::Relaxed);
                 BranchRpcResp::Branches(branches.values().cloned().collect())
+            }
+            BranchRpcReq::ListBlockVolumes => {
+                BRANCH_LIST_CALLS[idx].fetch_add(1, Ordering::Relaxed);
+                BranchRpcResp::BlockVolumes(vec![BlockVolumeInfo {
+                    volume_id: format!("vol-{tag}"),
+                    shard: ShardId(idx as u32 + 1),
+                    owner_epoch: OwnerEpoch(1),
+                    capacity_bytes: 1024,
+                    status: BlockVolumeStatus::Detached,
+                    attachment_generation: 1,
+                }])
             }
             _ => BranchRpcResp::Unit,
         };
@@ -367,7 +391,7 @@ impl RpcServiceExtension for GroupMockExtension {
 
     fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
         register_sqs(router, self.tag, Arc::clone(&self.state))?;
-        register_branch(router, Arc::clone(&self.state))?;
+        register_branch(router, self.tag, Arc::clone(&self.state))?;
         register_projection(router, Arc::clone(&self.state))?;
         register_autorag(router, Arc::clone(&self.state))
     }
