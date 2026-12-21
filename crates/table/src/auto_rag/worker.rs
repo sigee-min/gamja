@@ -97,6 +97,32 @@ pub(super) enum NormalErrorAction {
 
 pub use super::store::VisiblePage;
 
+/// Pinned snapshot for streaming visible policies across bounded physical-key pages
+/// at a single visibility boundary.
+pub struct PolicySnapshot(volume::Snapshot);
+
+impl PolicySnapshot {
+    /// Stream at most `limit` physical policy rows strictly after `after_key`,
+    /// invoking `visit` only for visible (non-staged) policies from this snapshot.
+    /// Returns `(raw_scanned, next_after)`.
+    pub fn visit_page(
+        &self,
+        after_key: Option<&[u8]>,
+        limit: usize,
+        mut visit: impl FnMut(AutoRagPolicy) -> Result<()>,
+    ) -> Result<(usize, Option<Vec<u8>>)> {
+        super::store::scan_visible_page_with(
+            &self.0,
+            AUTO_RAG_POLICY_PREFIX,
+            after_key,
+            limit,
+            decode_policy,
+            |row| &row.policy_id,
+            |_, policy| visit(policy),
+        )
+    }
+}
+
 /// Summary returned by [`AutoRagWorker::replay_dlq`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayDlqReport {
@@ -269,6 +295,11 @@ impl AutoRagWorker {
             Ok(true)
         })?;
         Ok(policies)
+    }
+
+    /// Acquire a pinned storage snapshot for streaming policies at one visibility boundary.
+    pub fn policy_snapshot(&self) -> Result<PolicySnapshot> {
+        Ok(PolicySnapshot(self.engine.store().snapshot()?))
     }
 
     /// List visible Auto-RAG policies.

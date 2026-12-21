@@ -3,10 +3,7 @@
 use super::{
     DEFAULT_AUTO_RAG_BATCH_LIMIT,
     backfill::{BucketBinding, DEFAULT_BACKFILL_PAGE_LIMIT},
-    runtime::{
-        AutoRagQueueStats, AutoRagRuntime, MAX_POLICY_REVISION_RETRIES, PendingPolicies,
-        QueuedAutoRagItem,
-    },
+    runtime::{AutoRagQueueStats, AutoRagRuntime, MAX_POLICY_REVISION_RETRIES, QueuedAutoRagItem},
 };
 use contracts::{
     auto_rag::{AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord},
@@ -14,8 +11,40 @@ use contracts::{
 };
 use model::{DatasetId, Error, Result, io};
 use parking_lot::Mutex;
-use std::sync::{Arc, atomic::Ordering};
-use table::auto_rag::{AutoRagProcessOutcome, PolicyRevisionSuperseded};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, atomic::Ordering},
+};
+use table::auto_rag::{AutoRagProcessOutcome, PolicyRevisionSuperseded, worker::PolicySnapshot};
+
+/// Fixed physical-row budget per `process_lock` slice during event policy selection.
+pub(super) const POLICY_SELECTION_PAGE_LIMIT: usize = 16;
+
+enum ItemProgress {
+    Yielded,
+    Done,
+}
+
+enum TraversalPhase {
+    Sizing {
+        cursor: Option<Vec<u8>>,
+        any_match: bool,
+        max_object_bytes: u64,
+    },
+    Dispatch {
+        cursor: Option<Vec<u8>>,
+        eof: bool,
+        page_ids: VecDeque<String>,
+        hydrated: bool,
+        max_object_bytes: u64,
+        read_error: Option<Error>,
+    },
+}
+
+pub(super) struct PolicyTraversal {
+    snap: Option<PolicySnapshot>,
+    phase: TraversalPhase,
+}
 
 impl AutoRagRuntime {
     /// Non-blocking enqueue onto the bounded P2 Auto-RAG queue (`Ok(false)` when full).
@@ -34,15 +63,18 @@ impl AutoRagRuntime {
     /// Finish processing an outbox event before its owner advances the durable cursor.
     pub fn process_outbox_event(&self, event: CloudEvent) -> Result<()> {
         let mut item = Self::cloud_event_item(event, None)?;
-        let _guard = self.process_lock.lock();
-        match self.process_item_locked(&mut item) {
-            Ok(()) => {
-                self.processed_events_total.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(err) => {
-                self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                Err(err)
+        loop {
+            let _guard = self.process_lock.lock();
+            match self.step_item_locked(&mut item) {
+                Ok(ItemProgress::Done) => {
+                    self.processed_events_total.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Ok(ItemProgress::Yielded) => continue,
+                Err(err) => {
+                    self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                    return Err(err);
+                }
             }
         }
     }
@@ -61,7 +93,7 @@ impl AutoRagRuntime {
         Ok(QueuedAutoRagItem {
             event,
             dataset_hint,
-            pending: None,
+            traversal: None,
         })
     }
 
@@ -75,43 +107,63 @@ impl AutoRagRuntime {
     }
 
     /// Drain up to `limit` queued events under `io::Class::Background` (P2),
-    /// then release `process_lock` before advancing one bounded repair turn.
+    /// releasing `process_lock` between bounded slices and before advancing one repair turn.
     pub fn step_once(&self, limit: usize) -> Result<usize> {
-        let (recovered, processed) = {
-            let _guard = self.process_lock.lock();
-            let count = self.queue.lock().len().min(limit.max(1));
-            // Recovery gates the head event. A blocked pass leaves it queued just like
-            // a failed policy read, while idle recovery has no event to charge.
-            let recovered = self
-                .zero_egress_worker()
-                .recover_publications(limit.clamp(1, 16))
-                .inspect_err(|_| {
-                    if count > 0 {
-                        self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                    }
-                })?;
-            let mut processed = 0;
-            while processed < count {
+        let limit = limit.max(1);
+        let count = self.queue.lock().len().min(limit);
+        let (recovered, work) = {
+            let mut recovered = 0usize;
+            let mut did_recover = false;
+            let mut processed = 0usize;
+            let mut work = 0usize;
+            let mut yielded = false;
+            while !yielded && (!did_recover || processed < count) {
+                let _guard = self.process_lock.lock();
+                if !did_recover {
+                    did_recover = true;
+                    // Recovery gates the head event. A blocked pass leaves it queued just like
+                    // a failed policy read, while idle recovery has no event to charge.
+                    recovered = self
+                        .zero_egress_worker()
+                        .recover_publications(limit.clamp(1, 16))
+                        .inspect_err(|_| {
+                            if count > 0 {
+                                self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                        })?;
+                }
+                if processed >= count {
+                    break;
+                }
                 // Keep the head in the queue until it completes, including in the capacity
                 // check. Producers can append while the worker performs I/O.
                 let Some(item) = self.queue.lock().front().cloned() else {
                     break;
                 };
-                if let Err(err) = self.process_item_locked(&mut item.lock()) {
-                    self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                    return Err(err);
+                match self.step_item_locked(&mut item.lock()) {
+                    Ok(ItemProgress::Done) => {
+                        self.queue.lock().pop_front();
+                        self.processed_events_total.fetch_add(1, Ordering::Relaxed);
+                        processed += 1;
+                        work += 1;
+                    }
+                    Ok(ItemProgress::Yielded) => {
+                        work += 1;
+                        yielded = true;
+                    }
+                    Err(err) => {
+                        self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(err);
+                    }
                 }
-                self.queue.lock().pop_front();
-                self.processed_events_total.fetch_add(1, Ordering::Relaxed);
-                processed += 1;
             }
-            (recovered, processed)
+            (recovered, work)
         };
         let job_work = {
             let _guard = self.process_lock.lock();
             self.step_bucket_jobs_locked(DEFAULT_BACKFILL_PAGE_LIMIT)?
         };
-        Ok(processed.saturating_add(job_work).saturating_add(recovered))
+        Ok(work.saturating_add(job_work).saturating_add(recovered))
     }
 
     /// Drain all currently queued Auto-RAG events (useful for deterministic test verification).
@@ -137,57 +189,172 @@ impl AutoRagRuntime {
         }
     }
 
-    fn process_item_locked(&self, item: &mut QueuedAutoRagItem) -> Result<()> {
+    fn step_item_locked(&self, item: &mut QueuedAutoRagItem) -> Result<ItemProgress> {
         io::with_class(io::Class::Background, || {
-            let event = &mut item.event;
-            let pending = match &mut item.pending {
-                Some(pending) => pending,
-                slot @ None => {
-                    let mut pending = PendingPolicies::default();
-                    for policy in self.zero_egress_worker().list_policies()? {
-                        if policy.matches_object(&event.bucket, &event.object_key) {
-                            pending.max_object_bytes =
-                                pending.max_object_bytes.max(policy.max_object_bytes);
-                            pending.ids.push_back(policy.policy_id);
-                        }
+            let worker = self.zero_egress_worker();
+            let authority = worker.has_source();
+            let mut reset = false;
+            let result = self.advance_item_slice(&worker, authority, item, &mut reset);
+            if reset || matches!(result, Ok(ItemProgress::Done)) {
+                item.traversal = None;
+            }
+            result
+        })
+    }
+
+    fn advance_item_slice(
+        &self,
+        worker: &table::auto_rag::AutoRagWorker,
+        authority: bool,
+        item: &mut QueuedAutoRagItem,
+        reset: &mut bool,
+    ) -> Result<ItemProgress> {
+        let traversal = match &mut item.traversal {
+            Some(traversal) => traversal,
+            slot @ None => {
+                let needs_sizing = !authority
+                    && item.event.kind == AutoRagEventKind::Put
+                    && item.event.payload.is_none()
+                    && self.reader.load().is_some();
+                let phase = if needs_sizing {
+                    TraversalPhase::Sizing {
+                        cursor: None,
+                        any_match: false,
+                        max_object_bytes: 0,
                     }
-                    slot.insert(pending)
-                }
+                } else {
+                    TraversalPhase::Dispatch {
+                        cursor: None,
+                        eof: false,
+                        page_ids: VecDeque::new(),
+                        hydrated: true,
+                        max_object_bytes: 0,
+                        read_error: None,
+                    }
+                };
+                slot.insert(PolicyTraversal {
+                    snap: Some(worker.policy_snapshot()?),
+                    phase,
+                })
+            }
+        };
+        let mut rows_left = POLICY_SELECTION_PAGE_LIMIT;
+        let event = &mut item.event;
+        let dataset_hint = item.dataset_hint;
+        if let TraversalPhase::Sizing {
+            cursor,
+            any_match,
+            max_object_bytes,
+        } = &mut traversal.phase
+        {
+            let snap = match &traversal.snap {
+                Some(snap) => snap,
+                None => traversal.snap.insert(worker.policy_snapshot()?),
             };
-            let mut read_error = None;
-            let authority = self.zero_egress_worker().has_source();
+            let (raw, next_after) = snap
+                .visit_page(cursor.as_deref(), rows_left, |policy| {
+                    if policy.matches_object(&event.bucket, &event.object_key) {
+                        *any_match = true;
+                        *max_object_bytes = (*max_object_bytes).max(policy.max_object_bytes);
+                    }
+                    Ok(())
+                })
+                .inspect_err(|_| *reset = true)?;
+            rows_left = rows_left.saturating_sub(raw);
+            if let Some(next) = next_after {
+                *cursor = Some(next);
+                return Ok(ItemProgress::Yielded);
+            }
+            if !*any_match {
+                return Ok(ItemProgress::Done);
+            }
+            traversal.phase = TraversalPhase::Dispatch {
+                cursor: None,
+                eof: false,
+                page_ids: VecDeque::new(),
+                hydrated: false,
+                max_object_bytes: *max_object_bytes,
+                read_error: None,
+            };
+            if rows_left == 0 {
+                return Ok(ItemProgress::Yielded);
+            }
+        }
+        let TraversalPhase::Dispatch {
+            cursor,
+            eof,
+            page_ids,
+            hydrated,
+            max_object_bytes,
+            read_error,
+        } = &mut traversal.phase
+        else {
+            unreachable!()
+        };
+        if !*hydrated {
+            *hydrated = true;
             if !authority
                 && event.kind == AutoRagEventKind::Put
                 && event.payload.is_none()
-                && !pending.ids.is_empty()
                 && let Some(reader) = self.reader.load().as_deref()
             {
                 match reader.read_object(
                     &event.bucket,
                     &event.object_key,
-                    item.dataset_hint,
-                    pending.max_object_bytes,
+                    dataset_hint,
+                    *max_object_bytes,
                 ) {
                     Ok(bytes) => event.payload = bytes,
-                    Err(error) => read_error = Some(error),
+                    Err(error) => *read_error = Some(error),
                 }
             }
-
-            while let Some(policy_id) = pending.ids.front() {
-                if let Some(outcome) = self.process_policy_event_locked(
-                    policy_id,
-                    event,
-                    item.dataset_hint,
-                    read_error.as_ref(),
-                )? && !outcome.succeeded
-                {
-                    self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                }
-                // A retry only visits unfinished policies. Failed outcomes are durably in DLQ.
-                pending.ids.pop_front();
+        }
+        if page_ids.is_empty() && !*eof {
+            let snap = match &traversal.snap {
+                Some(snap) => snap,
+                None => traversal.snap.insert(worker.policy_snapshot()?),
+            };
+            // Drop snapshot on scan error so retries observe repaired rows without
+            // replaying pages completed before `cursor`.
+            let (_, next_after) = snap
+                .visit_page(cursor.as_deref(), rows_left, |policy| {
+                    if policy.matches_object(&event.bucket, &event.object_key) {
+                        page_ids.push_back(policy.policy_id);
+                    }
+                    Ok(())
+                })
+                .inspect_err(|_| traversal.snap = None)?;
+            match next_after {
+                Some(next) => *cursor = Some(next),
+                None => *eof = true,
             }
-            Ok(())
+        }
+        self.dispatch_page_ids(page_ids, event, dataset_hint, read_error.as_ref())?;
+        Ok(if *eof {
+            ItemProgress::Done
+        } else {
+            ItemProgress::Yielded
         })
+    }
+
+    fn dispatch_page_ids(
+        &self,
+        page_ids: &mut VecDeque<String>,
+        event: &AutoRagObjectEvent,
+        dataset_hint: Option<DatasetId>,
+        read_error: Option<&Error>,
+    ) -> Result<()> {
+        while let Some(policy_id) = page_ids.front() {
+            if let Some(outcome) =
+                self.process_policy_event_locked(policy_id, event, dataset_hint, read_error)?
+                && !outcome.succeeded
+            {
+                self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+            }
+            // A retry only visits unfinished policies. Failed outcomes are durably in DLQ.
+            page_ids.pop_front();
+        }
+        Ok(())
     }
 
     fn process_policy_event_locked(
