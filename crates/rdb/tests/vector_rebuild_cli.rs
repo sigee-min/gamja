@@ -100,4 +100,38 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
     run("C2 --mod certified --report K", 3, "--mod");
     run("verify --dest D --catalog P --report M", 3, "--report");
     assert!(hash(&p[6]) == h_cert && !p[2].exists() && hash(&p[0]) == pre.0);
+    let bin = env!("CARGO_BIN_EXE_rdb_vector_key_rebuild");
+    let mut bad_pin = pin.clone();
+    let (db_id, t) = (bad_pin.databases[0].db_id, &bad_pin.tables[0]);
+    bad_pin.indexes.push(rdb::catalog::IndexMeta {
+        index_oid: 9999,
+        db_id,
+        schema_name: t.schema_name.clone(),
+        table_oid: t.table_oid,
+        table_name: t.name.clone(),
+        name: "idx_m".into(),
+        unique: false,
+        method: rdb::catalog::IndexMethod::Hnsw,
+        columns: vec!["v".into()],
+        vector_op_class: Some(rdb::catalog::VectorOpClass::L2),
+        created_at_ms: 0,
+    });
+    let (bad_cat, d_pre) = (d.path().join("out/c2"), hash(&p[4]));
+    bad_pin.write_to_file(&bad_cat).unwrap();
+    let args = [
+        "verify",
+        "--dest",
+        p[4].to_str().unwrap(),
+        "--catalog",
+        bad_cat.to_str().unwrap(),
+    ];
+    let out = Command::new(bin).args(args).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(10)
+            && out.stdout.is_empty()
+            && err.contains(&format!("({db_id}, 9999)"))
+            && hash(&p[4]) == d_pre,
+        "{err}"
+    );
 }

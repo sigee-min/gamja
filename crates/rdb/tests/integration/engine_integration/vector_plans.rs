@@ -1719,6 +1719,134 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             .code,
         ExitCode::VerificationFailed
     );
+    // Complete prefix loss, manifest-only loss, branch ownership, unrelated DB, observed extras,
+    // and legitimately empty HNSW + SPFresh sibling indexes.
+    let vpfx = |d: u32, o: u32| [RDB_VECTOR_PREFIX, &d.to_be_bytes(), &o.to_be_bytes()].concat();
+    let cp_wipe = |src: &std::path::Path, tag: &str, pfxs: &[&[u8]]| {
+        let p = _dir.path().join(format!("vec_{tag}.img"));
+        fs::copy(src, &p).unwrap();
+        let st = open_store(&p, 32 << 20, false);
+        let mut ks = Vec::new();
+        for f in pfxs {
+            let page = st.scan_prefix(f, None, 64).unwrap();
+            ks.extend(page.entries.iter().map(|(k, _)| k.clone()));
+        }
+        let ops: Vec<_> = ks.iter().map(|k| volume::KvOp::Delete(k)).collect();
+        if !ops.is_empty() {
+            st.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+                .unwrap();
+        }
+        p
+    };
+    let assert_fail = |p: &std::path::Path, c: &CatalogPin, s: &dyn SlabPort, pair: &str| {
+        let h0 = hash_file(p);
+        let e = verify_store(p, c, s, 1024).unwrap_err();
+        let ok = e.code == ExitCode::VerificationFailed && e.message.contains(pair);
+        assert!(ok && hash_file(p) == h0, "{pair}: {e}");
+    };
+    let (sp_base, dst_hash) = (vpfx(db, sp_oid), hash_file(&dst_path));
+    let sp_m = [sp_base.as_slice(), b"m"].concat();
+    let sp_pair = format!("({db}, {sp_oid})");
+    assert_fail(
+        &cp_wipe(&dst_path, "full", &[&sp_base]),
+        &independent_cat,
+        slab.as_ref(),
+        &sp_pair,
+    );
+    assert_fail(
+        &cp_wipe(&dst_path, "man", &[&sp_m]),
+        &independent_cat,
+        slab.as_ref(),
+        &sp_pair,
+    );
+    let sp_ix = independent_cat
+        .indexes
+        .iter()
+        .find(|i| i.index_oid == sp_oid)
+        .unwrap()
+        .clone();
+    let mut o_db = independent_cat
+        .databases
+        .iter()
+        .find(|d| d.db_id == db)
+        .unwrap()
+        .clone();
+    (o_db.db_id, o_db.parent_db_id, o_db.branch_id, o_db.name) = (99_001, None, None, "o".into());
+    let mut cat_other = independent_cat.clone();
+    cat_other.databases.push(o_db);
+    cat_other.indexes.push(rdb::catalog::IndexMeta {
+        db_id: 99_001,
+        index_oid: 99_002,
+        method: rdb::catalog::IndexMethod::Hnsw,
+        ..sp_ix.clone()
+    });
+    let clean = verify_store(&dst_path, &cat_other, slab.as_ref(), 1024);
+    assert!(clean.unwrap().is_clean_target());
+    let b_id = independent_cat
+        .database_for_branch("rdb/b_del")
+        .unwrap()
+        .db_id;
+    let mut cat_b = independent_cat.clone();
+    cat_b.indexes.push(rdb::catalog::IndexMeta {
+        db_id: b_id,
+        index_oid: 99_003,
+        method: rdb::catalog::IndexMethod::Hnsw,
+        name: "ib".into(),
+        ..sp_ix
+    });
+    assert_fail(
+        &dst_path,
+        &cat_b,
+        slab.as_ref(),
+        &format!("({b_id}, 99003)"),
+    );
+    let extra_p = cp_wipe(&dst_path, "extra", &[]);
+    let ek = [vpfx(b_id, sp_oid).as_slice(), b"k", &1u64.to_be_bytes()].concat();
+    let ops = [volume::KvOp::Put(&ek, &[0u8; 18])];
+    open_store(&extra_p, 32 << 20, false)
+        .commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+        .unwrap();
+    assert_fail(
+        &extra_p,
+        &independent_cat,
+        slab.as_ref(),
+        &format!("({b_id}, {sp_oid})"),
+    );
+    assert_eq!(hash_file(&dst_path), dst_hash);
+    let eh = RdbHarness::new();
+    let ddl = [
+        "CREATE TABLE vt (id INT PRIMARY KEY, v vector(1))",
+        "CREATE INDEX ih ON vt USING hnsw (v vector_l2_ops)",
+        "CREATE INDEX isp ON vt USING spfresh (v vector_l2_ops)",
+        "CREATE TABLE kt (id INT PRIMARY KEY)",
+        "INSERT INTO kt VALUES (1)",
+    ];
+    eh.exec_all(&s, &ddl).await;
+    let ed = eh.db_id(&s);
+    let ecat = CatalogPin::capture(eh.engine.catalog(), &s.cluster).unwrap();
+    let ixs = eh.engine.catalog().list_indexes(ed).unwrap();
+    let (esrc, eslab) = (eh._dir.path().join("rdb-test.img"), Arc::clone(&eh.slab));
+    drop((eh.engine, eh.store));
+    assert!(
+        verify_store(&esrc, &ecat, eslab.as_ref(), 1024)
+            .unwrap()
+            .is_clean_target()
+    );
+    for ix in ixs {
+        let p = cp_wipe(&esrc, &ix.name, &[&vpfx(ed, ix.index_oid)]);
+        assert_fail(
+            &p,
+            &ecat,
+            eslab.as_ref(),
+            &format!("({ed}, {})", ix.index_oid),
+        );
+    }
+    assert_fail(
+        &cp_wipe(&esrc, "empty", &[RDB_VECTOR_PREFIX, b"\x83rdb/r"]),
+        &ecat,
+        eslab.as_ref(),
+        "scope",
+    );
     // Unrebuilt legacy store: verify_store blocks with MixedState; vu holds only -0.0 and NULL,
     // so re-inserting -0.0 on a new id misses the legacy +0.0-encoded key and duplicates -0.0.
     let unrebuilt_path = _dir.path().join("unrebuilt.img");
