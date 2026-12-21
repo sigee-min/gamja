@@ -50,6 +50,15 @@ impl SqsRpcClient {
         let resp = Self::call_on(conn, req.rpc_path(), payload).await?;
         extract(resp).ok_or_else(unexpected_resp)
     }
+
+    async fn call_list_queues(conn: Connection, req: &ListQueuesReq) -> SqsResult<ListQueuesResp> {
+        let body = encode_rpc_request_ref(SqsRpcRequestRef::ListQueues(req))
+            .map_err(SqsError::from_model_error)?;
+        match Self::call_on(conn, SqsOperation::ListQueues.rpc_path(), body).await? {
+            SqsRpcResponse::ListQueues(v) => Ok(v),
+            _ => Err(unexpected_resp()),
+        }
+    }
 }
 
 pub(super) fn format_sqs_shard_key(ns: &str, name: &str) -> Vec<u8> {
@@ -108,16 +117,20 @@ macro_rules! sqs_client_from_inventory {
 
             fn list_queues<'a>(&'a self, req: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
                 Box::pin(async move {
-                    let conns = self.target.all_group_leaders().map_err(SqsError::from_model_error)?;
-                    if conns.len() <= 1 {
-                        return self
-                            .call(SqsRpcRequestRef::ListQueues(req), |r| match r {
-                                SqsRpcResponse::ListQueues(v) => Some(v),
-                                _ => None,
-                            })
-                            .await;
+                    let mut conns = self
+                        .target
+                        .covered_group_leaders()
+                        .map_err(SqsError::from_model_error)?;
+                    match conns.len() {
+                        0 => Err(SqsError::from_model_error(model::Error::ResourceExhausted(
+                            "no gamja-agent endpoints available".into(),
+                        ))),
+                        1 => match conns.pop() {
+                            Some(conn) => Self::call_list_queues(conn, req).await,
+                            None => Err(unexpected_resp()),
+                        },
+                        _ => merge_list_queues(conns, req).await,
                     }
-                    merge_list_queues(conns, req).await
                 })
             }
 
