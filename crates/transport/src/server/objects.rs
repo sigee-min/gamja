@@ -2,11 +2,18 @@ use super::{
     ResponseBody, ServerState, dispatch::RpcRequest, limits, limits::InboundBody, reply_error,
     response, work,
 };
-use crate::wire::{self, Decoder, Encoder};
-use contracts::{ObjectService, shard::ReadRequest};
+use crate::wire::{
+    self, Encoder,
+    objects::{self, Op},
+};
+use contracts::{
+    ObjectService,
+    s3_events::{ObjectCreatedKind, S3EventOwner},
+    shard::ReadRequest,
+};
 use hyper::{HeaderMap, Response};
 use model::{Error, ObjectVersion, Result, io::Class};
-use std::{num::NonZeroU64, sync::Arc};
+use std::{io::Read, num::NonZeroU64, sync::Arc};
 
 pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<()> {
     let value = super::single_header(
@@ -36,73 +43,64 @@ pub(super) fn activation(body: &InboundBody, digest: Option<[u8; 32]>) -> Respon
     }
     let mut reply = Encoder::response();
     reply.u8(u8::from(digest.is_some()));
-    if let Some(digest) = digest {
-        reply.fixed(&digest);
+    if let Some(d) = digest {
+        reply.fixed(&d);
     }
-    match reply.finish() {
-        Ok(bytes) => response(200, bytes),
-        Err(error) => reply_error(error),
-    }
+    reply
+        .finish()
+        .map_or_else(reply_error, |b| response(200, b))
 }
 
-fn publication_kind(
-    headers: &hyper::HeaderMap,
-) -> Result<Option<contracts::s3_events::ObjectCreatedKind>> {
+fn pub_kind(h: &HeaderMap) -> Result<Option<ObjectCreatedKind>> {
     super::single_header(
-        headers,
+        h,
         contracts::headers::S3_PUBLICATION_KIND,
         "duplicate S3 publication kind",
         "invalid S3 publication kind",
     )?
-    .map(contracts::s3_events::ObjectCreatedKind::from_wire_name)
+    .map(ObjectCreatedKind::from_wire_name)
     .transpose()
 }
 
-pub(super) fn publication_owner(
-    request: &RpcRequest,
-) -> Result<contracts::s3_events::S3EventOwner> {
-    use contracts::s3_events::S3EventOwner;
+pub(super) fn publication_owner(req: &RpcRequest) -> Result<S3EventOwner> {
     let invalid = || Error::InvalidArgument("invalid S3 publication owner".into());
-    if !request
+    if !req
         .headers()
         .contains_key(contracts::headers::S3_PUBLICATION_OWNER)
     {
         return Ok(S3EventOwner::Unverified);
     }
-    if !request
+    if !req
         .peer()
-        .is_some_and(|peer| peer.principal().role == pki::PeerRole::GatewayS3)
+        .is_some_and(|p| p.principal().role == pki::PeerRole::GatewayS3)
     {
         return Err(Error::Unauthorized);
     }
     let raw = super::single_header(
-        request.headers(),
+        req.headers(),
         contracts::headers::S3_PUBLICATION_OWNER,
         "invalid S3 publication owner",
         "invalid S3 publication owner",
     )?
     .ok_or_else(invalid)?;
-    let (namespace, generation) = raw.split_once(':').ok_or_else(invalid)?;
-    contracts::authz::validate_namespace(namespace)?;
-    let mut fields = generation.split(':');
-    if !(0..3).all(|_| {
-        fields
-            .next()
-            .is_some_and(|field| field.parse::<u64>().is_ok())
-    }) || fields.next().is_some()
+    let (ns, gen_str) = raw.split_once(':').ok_or_else(invalid)?;
+    contracts::authz::validate_namespace(ns)?;
+    let mut fields = gen_str.split(':');
+    if !(0..3).all(|_| fields.next().is_some_and(|f| f.parse::<u64>().is_ok()))
+        || fields.next().is_some()
     {
         return Err(invalid());
     }
     Ok(S3EventOwner::Verified {
-        namespace: namespace.to_owned(),
-        bucket_generation: generation.to_owned(),
+        namespace: ns.to_owned(),
+        bucket_generation: gen_str.to_owned(),
     })
 }
 
-fn with_object_context<T>(
+fn with_ctx<T>(
     principal: Option<&str>,
-    owner: contracts::s3_events::S3EventOwner,
-    kind: Option<contracts::s3_events::ObjectCreatedKind>,
+    owner: S3EventOwner,
+    kind: Option<ObjectCreatedKind>,
     f: impl FnOnce() -> T,
 ) -> T {
     contracts::shield::with_optional_caller_principal(principal, || {
@@ -112,274 +110,153 @@ fn with_object_context<T>(
     })
 }
 
-fn require_cloning(service: &dyn ObjectService) -> Result<&dyn contracts::ObjectCloning> {
-    service.cloning().ok_or(Error::InvalidArgument(
+fn clone_svc(s: &dyn ObjectService) -> Result<&dyn contracts::ObjectCloning> {
+    s.cloning().ok_or(Error::InvalidArgument(
         "owner has no object cloning capability".into(),
     ))
 }
-
-fn require_publication(service: &dyn ObjectService) -> Result<&dyn contracts::ObjectPublication> {
-    service.publication().ok_or(Error::InvalidArgument(
+fn pub_svc(s: &dyn ObjectService) -> Result<&dyn contracts::ObjectPublication> {
+    s.publication().ok_or(Error::InvalidArgument(
         "owner has no durable publication capability".into(),
     ))
 }
 
-fn read_compose_sources(d: &mut Decoder<'_>) -> Result<([u8; 16], Vec<model::ObjectInfo>)> {
-    let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
-    let count = usize::from(d.u16()?);
-    if count == 0 || count > 10_000 {
-        return Err(Error::InvalidArgument(
-            "invalid compose source count".into(),
-        ));
-    }
-    let mut sources = Vec::with_capacity(count);
-    for _ in 0..count {
-        sources.push(d.publication_result()?);
-    }
-    Ok((domain, sources))
+fn dispatch(
+    rt: u8,
+    svc: &dyn ObjectService,
+    bytes: &[u8],
+    inp: Option<&mut dyn Read>,
+) -> Result<Vec<u8>> {
+    let mut res = Encoder::response();
+    let obj = match (objects::decode(rt, bytes)?, inp) {
+        (Op::Head(ds, k), _) => svc.head_object(ds, &k)?,
+        (Op::CloneObj(d, s, t, c, m), _) => clone_svc(svc)?.clone_object(d, &s, &t, c, &m)?,
+        (Op::Compose((d, s), t, c, m), _) => clone_svc(svc)?.compose_objects(d, &s, &t, c, &m)?,
+        (Op::ComposeOnce(r, (d, s)), _) => pub_svc(svc)?.put_composed_once(&r, d, &s)?,
+        (Op::Write(ds, k, c, m), Some(i)) => svc.put_object(ds, &k, i, c, &m)?.into_info(),
+        (Op::WriteOnce(r), Some(i)) => pub_svc(svc)?.put_object_once(&r, i)?.into_info(),
+        (Op::Delete(ds, k, c), _) => {
+            svc.delete_object(ds, &k, c)?;
+            return res.finish();
+        }
+        (Op::Rename(ds, a, b), _) => {
+            svc.rename_object(ds, &a, &b)?;
+            return res.finish();
+        }
+        (Op::List(ds, p, a, l), _) => {
+            let max = objects::check_list_limit(usize::from(l))?;
+            objects::encode_page(&mut res, svc.list_objects(ds, &p, a.as_deref(), max)?, max)?;
+            return res.finish();
+        }
+        (Op::Lookup(r), _) => {
+            let o = pub_svc(svc)?.lookup_publication(&r)?;
+            res.u8(u8::from(o.is_some()));
+            let Some(o) = o else {
+                return res.finish();
+            };
+            o
+        }
+        (Op::Probe(), _) => {
+            let c = svc.cloning();
+            res.u8(u8::from(c.is_some()));
+            if let Some(c) = c {
+                res.fixed(&c.domain_id());
+                res.u64(c.max_bytes());
+            }
+            return res.finish();
+        }
+        _ => return Err(Error::InvalidArgument("invalid object command".into())),
+    };
+    res.publication_result(&obj)?;
+    res.finish()
 }
 
 pub(super) async fn call(
-    request: RpcRequest,
-    service: Arc<dyn ObjectService>,
+    req: RpcRequest,
+    svc: Arc<dyn ObjectService>,
     state: &ServerState,
-    owner: contracts::s3_events::S3EventOwner,
+    owner: S3EventOwner,
 ) -> Response<ResponseBody> {
-    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
-    let kind = super::or_reply!(publication_kind(request.headers()));
-    work::message_class(request.into_body(), state, Class::S3, move |bytes| {
-        with_object_context(principal.as_deref(), owner, kind, || {
-            dispatch(service.as_ref(), bytes)
+    let principal = super::or_reply!(super::extract_caller_principal(req.headers()));
+    let kind = super::or_reply!(pub_kind(req.headers()));
+    work::message_class(req.into_body(), state, Class::S3, move |b| {
+        with_ctx(principal.as_deref(), owner, kind, || {
+            dispatch(0, svc.as_ref(), b, None)
         })
     })
     .await
 }
-
 pub(super) async fn clone_op(
-    request: RpcRequest,
-    service: Arc<dyn ObjectService>,
+    req: RpcRequest,
+    svc: Arc<dyn ObjectService>,
     state: &ServerState,
-    owner: contracts::s3_events::S3EventOwner,
+    owner: S3EventOwner,
 ) -> Response<ResponseBody> {
-    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
-    work::message_class(request.into_body(), state, Class::S3, move |bytes| {
-        with_object_context(principal.as_deref(), owner, None, || {
-            dispatch_clone(service.as_ref(), bytes)
+    let principal = super::or_reply!(super::extract_caller_principal(req.headers()));
+    work::message_class(req.into_body(), state, Class::S3, move |b| {
+        with_ctx(principal.as_deref(), owner, None, || {
+            dispatch(1, svc.as_ref(), b, None)
         })
     })
     .await
 }
-
-fn dispatch_clone(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
-    let (command, mut d) = Decoder::request(bytes)?;
-    if command != wire::CLONE_OBJECT {
-        return Err(Error::InvalidArgument(
-            "invalid object clone command".into(),
-        ));
-    }
-    let mut result = Encoder::response();
-    match d.u8()? {
-        0 => {
-            d.finish()?;
-            if let Some(cloning) = service.cloning() {
-                result.u8(1);
-                result.fixed(&cloning.domain_id());
-                result.u64(cloning.max_bytes());
-            } else {
-                result.u8(0);
-            }
-        }
-        1 => {
-            let domain: [u8; 16] = model::binary::read_bytes(d.take(16)?)?;
-            let (source, target, condition, metadata) = (
-                d.publication_result()?,
-                d.string()?,
-                d.condition()?,
-                d.metadata()?,
-            );
-            d.finish()?;
-            let cloned = require_cloning(service)?
-                .clone_object(domain, &source, &target, condition, &metadata)?;
-            result.publication_result(&cloned)?;
-        }
-        2 => {
-            let (domain, sources) = read_compose_sources(&mut d)?;
-            let (target, condition, metadata) = (d.string()?, d.condition()?, d.metadata()?);
-            d.finish()?;
-            let composed = require_cloning(service)?
-                .compose_objects(domain, &sources, &target, condition, &metadata)?;
-            result.publication_result(&composed)?;
-        }
-        3 => {
-            let req = d.publication_request()?;
-            let (domain, sources) = read_compose_sources(&mut d)?;
-            d.finish()?;
-            let published =
-                require_publication(service)?.put_composed_once(&req, domain, &sources)?;
-            result.publication_result(&published)?;
-        }
-        _ => {
-            return Err(Error::InvalidArgument(
-                "unknown object clone sub-operation".into(),
-            ));
-        }
-    }
-    result.finish()
-}
-
-fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
-    let (command, mut d) = Decoder::request(bytes)?;
-    let mut result = Encoder::response();
-    match command {
-        wire::HEAD => {
-            let (dataset, key) = (d.dataset()?, d.string()?);
-            d.finish()?;
-            result.publication_result(&service.head_object(dataset, &key)?)?;
-        }
-        wire::DELETE => {
-            let (dataset, key, condition) = (d.dataset()?, d.string()?, d.condition()?);
-            d.finish()?;
-            service.delete_object(dataset, &key, condition)?;
-        }
-        wire::RENAME => {
-            let (dataset, source, target) = (d.dataset()?, d.string()?, d.string()?);
-            d.finish()?;
-            service.rename_object(dataset, &source, &target)?;
-        }
-        wire::LIST => {
-            let (dataset, prefix, after, limit) = (
-                d.dataset()?,
-                d.string()?,
-                d.optional_string()?,
-                usize::from(d.u16()?),
-            );
-            d.finish()?;
-            if !(1..=contracts::MAX_OBJECT_BATCH).contains(&limit) {
-                return Err(Error::InvalidArgument("invalid object list limit".into()));
-            }
-            let maximum = limit.min(wire::MAX_WIRE_OBJECT_BATCH);
-            let page = service.list_objects(dataset, &prefix, after.as_deref(), maximum)?;
-            if page.objects.len() > maximum {
-                return Err(Error::Corruption(
-                    "backend object batch exceeds contract".into(),
-                ));
-            }
-            result.u16(model::binary::checked_u16_len(
-                page.objects.len(),
-                "object list page count",
-            )?);
-            for object in page.objects {
-                result.publication_result(&object)?;
-            }
-            result.optional_string(page.next_cursor.as_deref())?;
-        }
-        wire::LOOKUP_PUBLICATION => {
-            let request = d.publication_request()?;
-            d.finish()?;
-            let object = require_publication(service)?.lookup_publication(&request)?;
-            result.u8(u8::from(object.is_some()));
-            if let Some(object) = object {
-                result.publication_result(&object)?;
-            }
-        }
-        _ => return Err(Error::InvalidArgument("unknown object command".into())),
-    }
-    result.finish()
-}
-
 pub(super) async fn write(
-    request: RpcRequest,
-    service: Arc<dyn ObjectService>,
+    req: RpcRequest,
+    svc: Arc<dyn ObjectService>,
     state: &ServerState,
-    owner: contracts::s3_events::S3EventOwner,
+    owner: S3EventOwner,
 ) -> Response<ResponseBody> {
-    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
-    let kind = super::or_reply!(publication_kind(request.headers()));
-    let max_stream_bytes = state.config.max_stream_bytes;
+    let principal = super::or_reply!(super::extract_caller_principal(req.headers()));
+    let kind = super::or_reply!(pub_kind(req.headers()));
+    let max_stream = state.config.max_stream_bytes;
     work::upload_class(
-        request.into_body(),
+        req.into_body(),
         state,
         Class::S3,
-        4 + wire::MAX_OBJECT_WRITE_HEADER,
+        4 + objects::MAX_WRITE_HEADER,
         move |input| {
-            with_object_context(principal.as_deref(), owner, kind, || {
-                let mut header = [0; 4];
-                input.read_exact(&mut header)?;
-                let length = u32::from_le_bytes(header) as usize;
-                if length > wire::MAX_OBJECT_WRITE_HEADER {
-                    return Err(Error::InvalidArgument("oversized object RPC header".into()));
-                }
-                let mut header = vec![0; length];
-                input.read_exact(&mut header)?;
-                let (command, mut d) = Decoder::request(&header)?;
-                let mut input = wire::input::BoundedInput::new(input, max_stream_bytes);
-                let object = match command {
-                    wire::WRITE_OBJECT => {
-                        let (dataset, key, condition, metadata) =
-                            (d.dataset()?, d.string()?, d.condition()?, d.metadata()?);
-                        d.finish()?;
-                        service.put_object(dataset, &key, &mut input, condition, &metadata)?
-                    }
-                    wire::WRITE_OBJECT_ONCE => {
-                        let request = d.publication_request()?;
-                        d.finish()?;
-                        require_publication(service.as_ref())?
-                            .put_object_once(&request, &mut input)?
-                    }
-                    _ => {
-                        return Err(Error::InvalidArgument(
-                            "unknown object write command".into(),
-                        ));
-                    }
-                };
-                let mut result = Encoder::response();
-                result.publication_result(object.info())?;
-                result.finish()
+            with_ctx(principal.as_deref(), owner, kind, || {
+                let hdr = objects::read_write_header(input)?;
+                let mut bounded = wire::input::BoundedInput::new(input, max_stream);
+                dispatch(2, svc.as_ref(), &hdr, Some(&mut bounded))
             })
         },
     )
     .await
 }
-
 pub(super) async fn read(
-    request: RpcRequest,
-    service: Arc<dyn ObjectService>,
+    req: RpcRequest,
+    svc: Arc<dyn ObjectService>,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let principal = super::or_reply!(super::extract_caller_principal(request.headers()));
+    let principal = super::or_reply!(super::extract_caller_principal(req.headers()));
     let permit = super::or_reply!(work::admit_class(state, Class::S3, wire::MAX_MESSAGE).await);
     let bytes = super::or_reply!(
         limits::body(
-            request.into_body(),
+            req.into_body(),
             wire::MAX_MESSAGE,
-            state.config.request_timeout,
+            state.config.request_timeout
         )
         .await
     );
-    let (dataset, key, version, offset, length) = super::or_reply!((|| {
-        let (command, mut d) = Decoder::request(&bytes)?;
-        if command != wire::RANGE {
-            return Err(Error::InvalidArgument(
-                "invalid object range command".into(),
-            ));
-        }
-        let (dataset, key) = (d.dataset()?, d.string()?);
-        let version = ObjectVersion(model::binary::read_bytes(d.take(32)?)?);
-        let (offset, length) = (d.u64()?, d.u64()?);
-        if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
-            return Err(Error::InvalidArgument("invalid object range".into()));
-        }
-        d.finish()?;
-        Ok((dataset, key, version, offset, length))
-    })());
+    let Op::Range(dataset, key, version, offset, length) =
+        super::or_reply!(objects::decode(3, &bytes))
+    else {
+        return reply_error(Error::InvalidArgument(
+            "invalid object range command".into(),
+        ));
+    };
+    if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
+        return reply_error(Error::InvalidArgument("invalid object range".into()));
+    }
     work::stream(permit, length, move |output| {
         contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
             let reply = contracts::shard::read(
-                &service,
+                &svc,
                 ReadRequest {
                     dataset,
                     key: &key,
-                    expected_version: Some(version),
+                    expected_version: Some(ObjectVersion(version)),
                 },
             )?;
             if offset + length > reply.object.size {
