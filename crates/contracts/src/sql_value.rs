@@ -22,81 +22,70 @@ pub enum RdbColumnType {
     Array(Box<RdbColumnType>),
 }
 
+macro_rules! pg_type_mappings {
+    ($(($var:ident $(($pat:pat => $init:expr))?, $oid:literal, $name:literal, $len:literal $(=> $arr:literal)?)),* $(,)?) => {
+        /// Canonical built-in PostgreSQL types `(oid, typname, typlen)`.
+        pub const PG_BUILTINS: &[(u32, &str, i16)] = &[$(($oid, $name, $len)),*];
+
+        /// Canonical PostgreSQL `pg_type.typlen` for `oid` (`-1` for variable-length or unknown).
+        pub fn pg_type_size(oid: u32) -> i16 {
+            Self::PG_BUILTINS
+                .iter()
+                .find_map(|&(o, _, len)| (o == oid).then_some(len))
+                .unwrap_or(-1)
+        }
+
+        /// Canonical PostgreSQL `pg_type.oid` identifier.
+        pub fn pg_type_oid(&self) -> u32 {
+            match self {
+                $(Self::$var $(($pat))? => $oid,)*
+                Self::Array(inner) => match inner.as_ref() {
+                    $($(Self::$var => $arr,)?)*
+                    _ => 2277, // anyarray
+                },
+            }
+        }
+
+        /// Canonical PostgreSQL type display name.
+        pub fn pg_type_name(&self) -> String {
+            match self {
+                Self::Vector(Some(dim)) => format!("vector({dim})"),
+                Self::Array(inner) => format!("{}[]", inner.pg_type_name()),
+                $(Self::$var $(($pat))? => $name.into(),)*
+            }
+        }
+
+        /// Map a PostgreSQL parameter type OID to its canonical [`RdbColumnType`].
+        pub fn from_pg_oid(oid: u32) -> Option<Self> {
+            if oid == 1043 {
+                return Some(Self::Text); // varchar input alias
+            }
+            Some(match oid {
+                $($oid => Self::$var $(($init))?,)*
+                $($($arr => Self::Array(Box::new(Self::$var)),)?)*
+                _ => return None,
+            })
+        }
+    };
+}
+
 impl RdbColumnType {
-    /// Canonical built-in PostgreSQL types `(oid, typname, typlen)`.
-    pub const PG_BUILTINS: &[(u32, &str, i16)] = &[
-        (16, "bool", 1),
-        (17, "bytea", -1),
-        (20, "int8", 8),
-        (21, "int2", 2),
-        (23, "int4", 4),
-        (25, "text", -1),
-        (700, "float4", 4),
-        (701, "float8", 8),
-        (1114, "timestamp", 8),
-        (1184, "timestamptz", 8),
-        (1700, "numeric", -1),
-        (2950, "uuid", 16),
-        (3802, "jsonb", -1),
-        (16385, "vector", -1),
-    ];
-
-    /// Canonical PostgreSQL `pg_type.typlen` for `oid` (`-1` for variable-length or unknown).
-    pub fn pg_type_size(oid: u32) -> i16 {
-        Self::PG_BUILTINS
-            .iter()
-            .find_map(|&(o, _, len)| (o == oid).then_some(len))
-            .unwrap_or(-1)
-    }
-
-    const fn pg_builtin(&self) -> Option<(u32, &'static str, i16)> {
-        let idx = match self {
-            Self::Bool => 0,
-            Self::Bytea => 1,
-            Self::Int8 => 2,
-            Self::Int2 => 3,
-            Self::Int4 => 4,
-            Self::Text => 5,
-            Self::Float4 => 6,
-            Self::Float8 => 7,
-            Self::Timestamp => 8,
-            Self::Timestamptz => 9,
-            Self::Numeric => 10,
-            Self::Uuid => 11,
-            Self::Jsonb => 12,
-            Self::Vector(_) => 13,
-            Self::Array(_) => return None,
-        };
-        Some(Self::PG_BUILTINS[idx])
-    }
-
-    /// Canonical PostgreSQL `pg_type.oid` identifier.
-    pub fn pg_type_oid(&self) -> u32 {
-        match (self, self.pg_builtin()) {
-            (_, Some((oid, _, _))) => oid,
-            (Self::Array(inner), None) => match inner.as_ref() {
-                Self::Bool => 1000,
-                Self::Int2 => 1005,
-                Self::Int4 => 1007,
-                Self::Text => 1009,
-                Self::Int8 => 1016,
-                Self::Float4 => 1021,
-                Self::Float8 => 1022,
-                _ => 2277, // anyarray
-            },
-            _ => unreachable!(),
-        }
-    }
-
-    /// Canonical PostgreSQL type display name.
-    pub fn pg_type_name(&self) -> String {
-        match (self, self.pg_builtin()) {
-            (Self::Vector(Some(dim)), _) => format!("vector({dim})"),
-            (Self::Array(inner), _) => format!("{}[]", inner.pg_type_name()),
-            (_, Some((_, name, _))) => name.into(),
-            _ => unreachable!(),
-        }
-    }
+    pg_type_mappings!(
+        (Bool, 16, "bool", 1 => 1000),
+        (Bytea, 17, "bytea", -1),
+        (Int8, 20, "int8", 8 => 1016),
+        (Int2, 21, "int2", 2 => 1005),
+        (Int4, 23, "int4", 4 => 1007),
+        (Text, 25, "text", -1 => 1009),
+        (Float4, 700, "float4", 4 => 1021),
+        (Float8, 701, "float8", 8 => 1022),
+        (Timestamp, 1114, "timestamp", 8),
+        (Timestamptz, 1184, "timestamptz", 8),
+        (Numeric, 1700, "numeric", -1),
+        (Uuid, 2950, "uuid", 16),
+        (Jsonb, 3802, "jsonb", -1),
+        (Vector(_ => None), 16385, "vector", -1),
+    );
 }
 
 /// Typed SQL runtime/wire value covering scalar, JSONB, UUID, temporal, pgvector, and arrays.
