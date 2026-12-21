@@ -650,15 +650,21 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     let scheck = |s: &mut SessionState, err: &'static str, snap: &[_]| {
         for ver in [RespVersion::Resp2, RespVersion::Resp3] {
             s.resp_version = ver;
-            let (q0, b0) = (
-                table.query_calls.load(SeqCst),
-                table.batch_get_calls.load(SeqCst),
-            );
-            let got = exec(&engine, s, &["SMEMBERS", "ms"]);
-            assert_eq!(got, RespValue::error(err), "{ver:?}");
-            assert_eq!(table.query_calls.load(SeqCst) - q0, 1);
-            assert_eq!(table.batch_get_calls.load(SeqCst) - b0, 0);
-            assert_eq!(table.rows_for_pk(&spk), snap);
+            for cmd in [
+                &["SMEMBERS", "ms"][..],
+                &["SSCAN", "ms", "0"],
+                &["SSCAN", "ms", "0", "MATCH", "nope*"],
+            ] {
+                let (q0, b0) = (
+                    table.query_calls.load(SeqCst),
+                    table.batch_get_calls.load(SeqCst),
+                );
+                let got = exec(&engine, s, cmd);
+                assert_eq!(got, RespValue::error(err), "{cmd:?} {ver:?}");
+                assert_eq!(table.query_calls.load(SeqCst) - q0, 1);
+                assert_eq!(table.batch_get_calls.load(SeqCst) - b0, 0);
+                assert_eq!(table.rows_for_pk(&spk), snap);
+            }
         }
     };
     for (bad, err) in [
@@ -692,6 +698,14 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     *table.query_page.lock() = None;
     sess.resp_version = RespVersion::Resp2;
     assert_eq!(exec(&engine, &mut sess, &["SMEMBERS", "ms"]), swant);
+    let s1 = [
+        RespValue::bulk("1"),
+        RespValue::Array(vec![RespValue::bulk("")]),
+    ];
+    assert_eq!(
+        exec(&engine, &mut sess, &["SSCAN", "ms", "0", "COUNT", "1"]),
+        RespValue::Array(s1.into())
+    );
     let zadd = ["ZADD", "mz", "1", "", "2", "b", "3", "c", "4", "d"];
     exec(&engine, &mut sess, &zadd);
     let (zpk, zmeta, zrows) = load(b"mz", "ZS:");
@@ -968,7 +982,13 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
             page.items.push(r);
             Ok(())
         }));
-        check_err(&mut sess, &["HGETALL", "mh"], "ERR corrupt hash key", false);
+        for cmd in [
+            &["HGETALL", "mh"][..],
+            &["HSCAN", "mh", "0"],
+            &["HSCAN", "mh", "0", "MATCH", "nope*"],
+        ] {
+            check_err(&mut sess, cmd, "ERR corrupt hash key", false);
+        }
     }
     *table.query_page.lock() = None;
     let bs = bytes::Bytes::from_static;
@@ -988,11 +1008,22 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
         let hsnap = table.rows_for_pk(&hpk);
         assert_eq!(table.get_raw_row(&hpk, META_SK).as_ref(), Some(&hmeta));
         check_err(&mut sess, &["HGETALL", "mh"], err, true);
+        for cmd in [
+            &["HSCAN", "mh", "0"][..],
+            &["HSCAN", "mh", "0", "MATCH", "nope*"],
+        ] {
+            check_err(&mut sess, cmd, err, false);
+        }
         assert_eq!(table.rows_for_pk(&hpk), hsnap);
         assert!(table.delete_raw_row(&hpk, &bad_sk));
     }
     put(hrows[2].1.clone());
     check_ok(&mut sess);
+    let h1 = vec![RespValue::bulk(""), RespValue::bulk("")];
+    assert_eq!(
+        exec(&engine, &mut sess, &["HSCAN", "mh", "0", "COUNT", "1"]),
+        RespValue::Array(vec![RespValue::bulk("2"), RespValue::Array(h1)])
+    );
     let mut want_hb = Vec::new();
     for (f, v) in [
         (bs(b""), bs(b"")),

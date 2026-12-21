@@ -96,6 +96,19 @@ pub fn cmd_srem(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     super::removal::SREM.remove(engine, ks, args)
 }
 
+pub(super) fn take_set_member(item: &mut Item, version: u64) -> Result<Vec<u8>, RespValue> {
+    let Some(AttributeValue::B(member)) = item.remove(ATTR_MEMBER) else {
+        return Err(RespValue::error("ERR corrupt set member"));
+    };
+    let Ok(expected_sk) = schema::set_sk(version, &member) else {
+        return Err(RespValue::error("ERR corrupt set key"));
+    };
+    if !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == &expected_sk) {
+        return Err(RespValue::error("ERR corrupt set key"));
+    }
+    Ok(member)
+}
+
 /// `SMEMBERS key`
 pub(super) fn cmd_smembers(
     engine: &KvEngine,
@@ -129,15 +142,10 @@ pub(super) fn cmd_smembers(
             Err(e) => return e,
         };
         for mut item in resp.items {
-            let Some(AttributeValue::B(member)) = item.remove(ATTR_MEMBER) else {
-                return RespValue::error("ERR corrupt set member");
+            let member = match take_set_member(&mut item, meta.version) {
+                Ok(member) => member,
+                Err(e) => return e,
             };
-            let Ok(expected_sk) = schema::set_sk(meta.version, &member) else {
-                return RespValue::error("ERR corrupt set key");
-            };
-            if !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == &expected_sk) {
-                return RespValue::error("ERR corrupt set key");
-            }
             if let Err(e) = budget.push(&mut out, RespValue::BulkString(Bytes::from(member))) {
                 return e;
             }
