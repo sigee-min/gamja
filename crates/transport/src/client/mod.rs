@@ -129,14 +129,6 @@ impl Target {
         }
     }
 
-    #[cfg(all(feature = "object", feature = "block"))]
-    pub(crate) fn all_group_leaders(&self) -> Result<Vec<Connection>> {
-        match self {
-            Self::Direct(conn) => Ok(vec![conn.clone()]),
-            Self::Pooled(pool) => pool.all_group_leader_connections(),
-        }
-    }
-
     #[cfg(feature = "table")]
     pub(crate) fn covered_group_leaders(&self) -> Result<Vec<Connection>> {
         match self {
@@ -198,18 +190,6 @@ impl Target {
         let body = encode(req)?;
         self.for_key(key)?
             .call_raw_binary(path, body, limit, decode)
-    }
-
-    #[cfg(all(feature = "object", feature = "block"))]
-    pub(crate) fn fanout_binary<Req: ?Sized, Resp: Send + 'static>(
-        &self,
-        path: &'static str,
-        req: &Req,
-        limit: usize,
-        encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
-        decode: fn(&[u8]) -> Result<Resp>,
-    ) -> Result<Vec<Resp>> {
-        Self::fanout_on(self.all_group_leaders()?, path, req, limit, encode, decode)
     }
 
     #[cfg(feature = "table")]

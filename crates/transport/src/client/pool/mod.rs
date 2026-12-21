@@ -441,16 +441,6 @@ impl AgentPool {
         Ok((addr, self.peer_connection(addr)?))
     }
 
-    /// Return keep-alive connections for every unique healthy `ReplicaGroup` leader (deduped by
-    /// socket address). Resolves zero-overhead to `[primary_connection()]` in 1-group clusters.
-    #[cfg(all(feature = "object", feature = "block"))]
-    pub(crate) fn all_group_leader_connections(&self) -> Result<Vec<super::Connection>> {
-        self.all_group_leader_endpoints()?
-            .into_iter()
-            .map(|ep| self.peer_connection(ep.address))
-            .collect()
-    }
-
     /// Return keep-alive connections covering every known replica group from one topology
     /// snapshot, deduplicating shared leader endpoints only after verifying complete coverage.
     /// Fails closed when any known group is sub-quorum or lacks a ready leader endpoint.
