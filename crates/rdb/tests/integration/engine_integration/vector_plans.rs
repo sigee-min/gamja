@@ -1747,7 +1747,13 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     let (bp, xp) = (format!("({bid}, 99003)"), format!("({bid}, {sp_oid})"));
     let (p0, p1) = (format!("({ed}, {i0})"), format!("({ed}, {i1})"));
     drop((eh.engine, eh.store));
-    let (cats, to) = ([ic, &co, &cb, &ecat], volume::DEFAULT_KV_COMMIT_TIMEOUT);
+    let mut eo = ecat.clone();
+    eo.databases.push(co.databases.last().unwrap().clone());
+    eo.indexes.push(co.indexes.last().unwrap().clone());
+    let (cats, to) = (
+        [ic, &co, &cb, &ecat, &eo],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    );
     let s0 = slab.as_ref() as &dyn SlabPort;
     let (fxs, vf) = (
         [(&dst_path, s0), (&esrc, esl.as_ref())],
@@ -1760,11 +1766,12 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         ("branch", 2, &[][..], &[][..], &bp),
         ("extra", 0, &[][..], &ek[..], &xp),
         ("eok", 3, &[][..], &[][..], ""),
+        ("eother", 4, &[][..], &[][..], ""),
         ("e0", 3, &[&ep0[..]][..], &[][..], &p0),
         ("e1", 3, &[&ep1[..]][..], &[][..], &p1),
         ("scope", 3, &sc[..], &[][..], "scope"),
     ] {
-        let (src, sl) = fxs[usize::from(ci == 3)];
+        let (src, sl) = fxs[usize::from(ci >= 3)];
         let p = _dir.path().join(format!("v_{t}.img"));
         fs::copy(src, &p).unwrap();
         if !ws.is_empty() || !put.is_empty() {
@@ -1783,6 +1790,34 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             Err(q) => !w.is_empty() && q.code == vf && q.message.contains(w),
         };
         assert!(ok && hash_file(&p) == h0, "{t}: {r:?} want {w}");
+        if ci >= 3 {
+            let pin = inventory_image(&p, cats[ci], sl, InspectionMode::SourceLegacy)
+                .unwrap()
+                .pin;
+            let (d, rp) = (
+                _dir.path().join(format!("rd_{t}.img")),
+                _dir.path().join(format!("rr_{t}.txt")),
+            );
+            let mut rc = RebuildConfig::new(p.clone(), d.clone(), pin);
+            rc.report_path = Some(rp.clone());
+            let rr = rebuild_store(&rc, cats[ci], sl, None);
+            let (dx, rx) = (d.exists(), rp.exists());
+            let rok = match &rr {
+                Ok(_) => {
+                    w.is_empty()
+                        && dx
+                        && rx
+                        && verify_store(&d, cats[ci], sl, 1024).is_ok_and(|v| v.is_clean_target())
+                }
+                Err(q) => !w.is_empty() && q.code == vf && q.message.contains(w) && !dx && !rx,
+            };
+            let st_gone = !_dir.path().join(format!("rd_{t}.img.staging")).exists()
+                && !_dir.path().join(format!("rr_{t}.txt.staging")).exists();
+            assert!(
+                rok && st_gone && hash_file(&p) == h0,
+                "rebuild {t}: {rr:?} want {w}"
+            );
+        }
     }
     assert_eq!(hash_file(&dst_path), dh);
     // Unrebuilt legacy store: verify_store blocks with MixedState; vu holds only -0.0 and NULL,

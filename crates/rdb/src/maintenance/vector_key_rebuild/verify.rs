@@ -282,6 +282,16 @@ fn proven_store_root_db_ids(
     Ok(roots)
 }
 
+fn expected_vector_index_keys(
+    plan: &InspectionPlan,
+    catalog_pin: &CatalogPin,
+) -> Result<BTreeSet<(u32, u32)>, MaintenanceError> {
+    let store_roots = proven_store_root_db_ids(plan, catalog_pin)?;
+    let mut expected = catalog_pin.expected_vector_indexes(&store_roots)?;
+    expected.extend(plan.vector_index_keys.iter().copied());
+    Ok(expected)
+}
+
 fn verify_vector_indexes(
     dst_snap: &Snapshot,
     dest_store: &Store,
@@ -386,10 +396,12 @@ pub(super) fn verify_candidate_store(
     config.trigger_crash(CrashPoint::DuringVerification)?;
 
     verify_bound_toast_receipts(&dst_snap, &dst_plan, slab)?;
+    let mut expected_vector_indexes = expected_vector_index_keys(src_plan, catalog_pin)?;
+    expected_vector_indexes.extend(expected_vector_index_keys(&dst_plan, catalog_pin)?);
     let vector_indexes_verified = verify_vector_indexes(
         &dst_snap,
         dest_store,
-        &src_plan.vector_index_keys,
+        &expected_vector_indexes,
         catalog_pin,
         slab,
     )?;
@@ -460,9 +472,7 @@ pub fn verify_store(
         ));
     }
     verify_bound_toast_receipts(&snap, &plan, slab)?;
-    let store_roots = proven_store_root_db_ids(&plan, catalog_pin)?;
-    let mut expected_vector_indexes = catalog_pin.expected_vector_indexes(&store_roots)?;
-    expected_vector_indexes.extend(plan.vector_index_keys.iter().copied());
+    let expected_vector_indexes = expected_vector_index_keys(&plan, catalog_pin)?;
     verify_vector_indexes(&snap, &store, &expected_vector_indexes, catalog_pin, slab)?;
     Ok(super::plan_to_inventory_report(
         plan,
