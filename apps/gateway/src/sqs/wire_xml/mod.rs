@@ -3,5 +3,5 @@
 mod parse;
 mod render;
 
-pub use parse::decode_query_request;
+pub(super) use parse::decode_query_request;
 pub use render::encode_xml_response;

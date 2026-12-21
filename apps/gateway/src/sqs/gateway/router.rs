@@ -122,7 +122,7 @@ impl SqsGatewayApp {
 
             // Decode an unbound request, authenticate, bind the caller namespace, then authorize the
             // canonical queue ARN before returning any existence errors (`NonExistentQueue`).
-            let (op_name, parsed) = match fmt {
+            let decoded = match fmt {
                 SqsWireFormat::Json10 => {
                     let target = parts
                         .headers
@@ -131,21 +131,18 @@ impl SqsGatewayApp {
                         .and_then(|s| s.strip_prefix("AmazonSQS."))
                         .unwrap_or("");
                     if target.is_empty() {
-                        return to_http_error(
-                            &SqsError::missing_param("Missing X-Amz-Target AmazonSQS.<Operation>"),
-                            fmt,
-                            &req_id,
-                        );
-                    }
-                    match decode_json_request(target, &body_bytes) {
-                        Ok(r) => (target.to_owned(), r),
-                        Err(e) => return to_http_error(&e, fmt, &req_id),
+                        Err(SqsError::missing_param(
+                            "Missing X-Amz-Target AmazonSQS.<Operation>",
+                        ))
+                    } else {
+                        decode_json_request(target, &body_bytes).map(|r| (target.to_owned(), r))
                     }
                 }
-                SqsWireFormat::QueryXml => match decode_query_request(path, query, &body_bytes) {
-                    Ok(pair) => pair,
-                    Err(e) => return to_http_error(&e, fmt, &req_id),
-                },
+                SqsWireFormat::QueryXml => decode_query_request(path, query, &body_bytes),
+            };
+            let (op_name, parsed) = match decoded {
+                Ok(pair) => pair,
+                Err(e) => return to_http_error(&e, fmt, &req_id),
             };
 
             let op = parsed.op();
