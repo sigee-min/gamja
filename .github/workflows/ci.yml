@@ -161,7 +161,7 @@ jobs:
 
       - name: Install nextest for harness self-test
         if: needs.plan.outputs.pipeline_tests == 'true'
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -233,7 +233,7 @@ jobs:
 
       - name: Install cargo-nextest v0.9.152
         if: needs.plan.outputs.compile == 'true'
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-nextest@0.9.152
 
@@ -396,7 +396,7 @@ jobs:
 
       - name: Install cargo-nextest v0.9.152
         if: steps.plan.outputs.has_tests == 'true'
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-nextest@0.9.152
 
