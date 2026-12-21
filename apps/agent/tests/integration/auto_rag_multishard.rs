@@ -157,7 +157,13 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         b"Post-restart Auto-RAG indexing across K=4 MicroStoreShards without split-brain.",
     );
 
-    let target_tid;
+    let (target_tid, saved, mut seeded);
+    seeded = Vec::new();
+    let rq = |b, t| {
+        let s = format!(r#"{{"bucket":"{b}","enabled":false,"target_table":"{t}"}}"#);
+        serde_json::from_str::<ar::PutBucketAutoIndexReq>(&s).unwrap()
+    };
+    use contracts::auto_rag::{self as ar, codec as ac, is_auto_index_table_conflict as tc};
     {
         let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
         // Attach reader only to the primary authority engine (non-primary shards are not even spawned yet!).
@@ -167,6 +173,18 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         auth_rt
             .auto_rag()
             .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
+        let (ast, rag) = (auth_rt.engine().store(), auth_rt.auto_rag());
+        let pr = |p: &[u8], s: &str| [p, s.as_bytes()].concat();
+        let (pub_pfx, ip) = (ar::AUTO_RAG_PUBLICATION_PREFIX, ar::AUTO_RAG_POLICY_PREFIX);
+        let ij = ar::AUTO_RAG_JOB_PREFIX;
+        let wr = |k: &[u8], v: Option<&[u8]>| {
+            let op = v.map_or(volume::KvOp::Delete(k), |b| volume::KvOp::Put(k, b));
+            ast.commit_kv_ops(&[op], volume::DEFAULT_KV_COMMIT_TIMEOUT)
+        };
+        wr(&pr(ij, "b-empty"), Some(b"bad"))?;
+        let r0 = rag.get_bucket_auto_index("b-empty");
+        assert!(matches!(r0, Err(Error::Corruption(_))), "got {r0:?}");
+        wr(&pr(ij, "b-empty"), None)?;
         let req_v1: CreateAutoRagPolicyReq = serde_json::from_str(
             r#"{"policy_id":"pol-precreate","source_bucket":"kb-docs","prefix_filter":"guides/","target_table":"kb_chunks","sparse_index_name":"bm25_idx","chunk_tokens":64,"chunk_overlap":8,"sparse_bm25":true,"max_object_bytes":1048576,"enabled":true}"#,
         )
@@ -457,6 +475,73 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         };
         std::thread::scope(|s| (0..3).for_each(|t| _ = s.spawn(move || run(t))));
         eng.delete_table(vid)?;
+        // Bounded bucket status & ownership snapshot contract (#4160).
+        let bp = rag.get_policy("pol-precreate")?.unwrap();
+        let mp = |id: &str, b: &str, t: &str| {
+            let mut p = bp.clone();
+            (p.policy_id, p.source_bucket, p.target_table) = (id.into(), b.into(), t.into());
+            ac::encode_policy(&p).unwrap()
+        };
+        let mj = |b: &str, id: &str, t: &str, tid: u64| {
+            let f = r#""active_generation":0,"owned":true,"activated_at":1,"active_provider_fingerprint":"","backfill_done":true,"backfill_indexed":0,"backfill_pending":0,"backfill_failed":0,"retiring_generations":[],"updated_at_ms":1"#;
+            let s = format!(
+                r#"{{"bucket":"{b}","policy_id":"{id}","target_table":"{t}","active_table_id":{tid},{f}}}"#
+            );
+            ac::encode_bucket_job(&j(s)).unwrap()
+        };
+        let mut sd = |k: Vec<u8>, v: Vec<u8>| (wr(&k, Some(&v)), seeded.push(k)).0;
+        for i in 0..18 {
+            let (id, b) = (format!("bucket.s{i:02}"), format!("s{i:02}"));
+            sd(pr(ip, &id), mp(&id, &b, "shared_tbl"))?;
+            sd(pr(ij, &b), mj(&b, &id, "shared_tbl", 77))?;
+            sd(pr(pub_pfx, &format!("policy/{id}/stack")), b"1".into())?;
+        }
+        sd(pr(ip, "z-sib"), mp("z-sib", "b-own", "tz"))?;
+        sd(pr(ip, "a-sib"), mp("a-sib", "b-own", "ta"))?;
+        sd(pr(ip, "zz-pol"), mp("zz-pol", "other", "shared_tbl"))?;
+        let zj = mj("zz-job", "bucket.zz-job", "job_tbl", 77);
+        sd(pr(ij, "zz-job"), zj)?;
+        let e0 = rag.get_bucket_auto_index("b-empty")?;
+        assert!(!e0.enabled && e0.revision == 0 && e0.other_policies.is_empty());
+        let put = |b, t| rag.put_bucket_auto_index(&rq(b, t));
+        assert!(put("b-chk", "shared_tbl").is_err_and(|e| tc(&e)));
+        assert!(put("b-chk", "job_tbl").is_err_and(|e| tc(&e)));
+        assert_eq!(put("b-own", "own_tbl")?.other_policies, ["a-sib", "z-sib"]);
+        let mut op = policy_v1.clone();
+        op.target_table = "own_tbl".into();
+        let sc = default_rag_table_schema(TableId(3000), &op, "root")?.into();
+        let oid = table_router.create_table(&sc)?.id.get();
+        let oj = mj("b-own", "bucket.b-own", "own_tbl", oid);
+        wr(&pr(ij, "b-own"), Some(&oj))?;
+        assert_eq!(put("b-own", "own_tbl")?.other_policies, ["a-sib", "z-sib"]);
+        saved = serde_json::to_vec(&rag.get_bucket_auto_index("b-own")?).unwrap();
+        for bad in [pr(ip, "zzz-bad"), pr(ij, "zzz-bad")] {
+            wr(&bad, Some(b"bad"))?;
+            let get = || rag.get_bucket_auto_index("b-own");
+            let r = bad.starts_with(ip).then(get);
+            assert!(r.is_none_or(|x| matches!(x, Err(Error::Corruption(_)))));
+            assert!(matches!(put("b-chk", "ok_tbl"), Err(Error::Corruption(_))));
+            wr(&bad, None)?;
+        }
+        let (fk, jf) = (pr(ip, "bucket.flip"), pr(ij, "flip"));
+        let fv = mp("bucket.flip", "flip", "flip_tbl");
+        let jv = mj("flip", "bucket.flip", "flip_tbl", 77);
+        wr(&jf, Some(&jv))?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sb, tb, pf, jb) = (Arc::clone(ast), Arc::clone(&stop), fk, jf);
+        let (pk, jk) = (pf.clone(), jb.clone());
+        let fl = std::thread::spawn(move || {
+            let pair = [(&jb, &pf, &fv), (&pf, &jb, &jv)];
+            for n in (0usize..).take_while(|_| !tb.load(Relaxed)) {
+                let (d, p, v) = pair[n & 1];
+                let ops = [volume::KvOp::Delete(d), volume::KvOp::Put(p, v)];
+                let _ = sb.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT);
+            }
+        });
+        assert!((0..400).all(|_| put("b-flip", "flip_tbl").as_ref().is_err_and(tc)));
+        stop.store(true, Relaxed);
+        fl.join().unwrap();
+        let _ = (wr(&pk, None)?, wr(&jk, None)?);
         table_router.shutdown();
     }
 
@@ -467,6 +552,17 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
             .metadata_authority_engine()?
             .auto_rag()
             .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
+        let (a, st) = (table_router.metadata_authority_engine()?, &saved);
+        let p = |b, t| a.auto_rag().put_bucket_auto_index(&rq(b, t));
+        let got = serde_json::to_vec(&a.auto_rag().get_bucket_auto_index("b-own")?).unwrap();
+        assert_eq!(&got, st);
+        assert!(p("b-chk", "shared_tbl").is_err_and(|e| tc(&e)));
+        assert!(p("b-chk", "job_tbl").is_err_and(|e| tc(&e)));
+        assert_eq!(p("b-own", "own_tbl")?.other_policies, ["a-sib", "z-sib"]);
+        a.auto_rag().delete_bucket_auto_index("b-own")?;
+        let mut tx = a.engine().store().begin_write()?;
+        seeded.iter().try_for_each(|k| tx.delete(k))?;
+        tx.commit()?;
 
         let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
             AutoRagRpcResp::Policies(p) => p,

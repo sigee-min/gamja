@@ -20,10 +20,10 @@ use crate::{
     engine::TableEngine,
 };
 use contracts::auto_rag::{
-    AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagObjectEvent, AutoRagPolicy,
-    AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord,
-    DLQ_PAGE_SIZE, DocChunkIndexRecord,
-    codec::{AutoRagDlqRecord, DlqSource, bound_dlq_error, decode_policy},
+    AUTO_RAG_JOB_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage,
+    AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply,
+    BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
+    codec::{AutoRagDlqRecord, DlqSource, bound_dlq_error, decode_bucket_job, decode_policy},
     is_bucket_auto_index_policy_id,
 };
 use model::{
@@ -96,6 +96,140 @@ pub(super) enum NormalErrorAction {
 }
 
 pub use super::store::VisiblePage;
+
+/// Evidence collected from a single pinned snapshot for bucket auto-index status.
+#[derive(Default)]
+pub struct BucketStatusEvidence {
+    pub toggle_policy: Option<AutoRagPolicy>,
+    pub other_policies: Vec<String>,
+    pub job: Option<BucketAutoIndexJobRecord>,
+    pub stats: AutoRagStats,
+    pub has_disabled_reservation: bool,
+}
+
+/// Pinned cursor streaming visible Auto-RAG bucket jobs and policies in bounded
+/// physical-row pages (at most 16 raw rows per page, including staged rows)
+/// over one immutable snapshot without re-walking the B+Tree between pages.
+pub struct MetadataSnapshot {
+    cursor: volume::PrefixPageCursor,
+}
+
+impl MetadataSnapshot {
+    pub fn read_bucket_status(
+        &mut self,
+        bucket: &str,
+        policy_id: &str,
+    ) -> Result<BucketStatusEvidence> {
+        let mut out = BucketStatusEvidence::default();
+        let mut job_loaded = false;
+        let mut details_loaded = false;
+        super::store::stream_bounded_pages(
+            &mut self.cursor,
+            Some(super::store::before_slash_prefix(AUTO_RAG_POLICY_PREFIX)),
+            |snap, key, raw| {
+                if !job_loaded {
+                    out.job = super::store::load_job_snap(snap, bucket)?;
+                    job_loaded = true;
+                }
+                if !key.starts_with(AUTO_RAG_POLICY_PREFIX) {
+                    return Ok(super::store::ScanStep::Stop);
+                }
+                super::store::visit_visible_entry(
+                    snap,
+                    key,
+                    raw,
+                    decode_policy,
+                    |row| &row.policy_id,
+                    |_, policy| {
+                        if policy.source_bucket == bucket {
+                            if policy.policy_id == policy_id {
+                                if !details_loaded {
+                                    out.stats = super::store::load_stats_snap(snap, policy_id)?;
+                                    if out.job.is_none() {
+                                        out.has_disabled_reservation =
+                                            super::store::has_disabled_reservation_snap(
+                                                snap, policy_id,
+                                            )?;
+                                    }
+                                    details_loaded = true;
+                                }
+                                out.toggle_policy.get_or_insert(policy);
+                            } else {
+                                out.other_policies.push(policy.policy_id);
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+                Ok(super::store::ScanStep::Continue)
+            },
+        )?;
+        // If nothing exists past rag_policy/, still check rag_job/<bucket> on this snapshot.
+        if !job_loaded {
+            self.cursor.visit_page(
+                Some(&super::store::before_slash_prefix(AUTO_RAG_JOB_PREFIX)),
+                1,
+                |snap, _, _| {
+                    out.job = super::store::load_job_snap(snap, bucket)?;
+                    Ok(())
+                },
+            )?;
+        }
+        out.other_policies.sort_unstable();
+        Ok(out)
+    }
+
+    pub fn is_table_unshared(&mut self, policy_id: &str, table_name: &str) -> Result<bool> {
+        let mut unshared = true;
+        super::store::stream_bounded_pages(
+            &mut self.cursor,
+            Some(super::store::before_slash_prefix(AUTO_RAG_JOB_PREFIX)),
+            |snap, key, raw| {
+                if key.starts_with(AUTO_RAG_JOB_PREFIX) {
+                    super::store::visit_visible_entry(
+                        snap,
+                        key,
+                        raw,
+                        decode_bucket_job,
+                        |row| &row.policy_id,
+                        |_, job| {
+                            if job.policy_id != policy_id && job.target_table == table_name {
+                                unshared = false;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                } else if key.starts_with(AUTO_RAG_POLICY_PREFIX) {
+                    super::store::visit_visible_entry(
+                        snap,
+                        key,
+                        raw,
+                        decode_policy,
+                        |row| &row.policy_id,
+                        |_, policy| {
+                            if policy.policy_id != policy_id && policy.target_table == table_name {
+                                unshared = false;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                } else if key < AUTO_RAG_POLICY_PREFIX {
+                    return Ok(super::store::ScanStep::Jump(
+                        super::store::before_slash_prefix(AUTO_RAG_POLICY_PREFIX),
+                    ));
+                } else {
+                    return Ok(super::store::ScanStep::Stop);
+                }
+                Ok(if unshared {
+                    super::store::ScanStep::Continue
+                } else {
+                    super::store::ScanStep::Stop
+                })
+            },
+        )?;
+        Ok(unshared)
+    }
+}
 
 /// Pinned snapshot for streaming visible policies across bounded physical-key pages
 /// at a single visibility boundary, reusing the active B+Tree cursor between pages.
@@ -298,6 +432,14 @@ impl AutoRagWorker {
             Ok(true)
         })?;
         Ok(policies)
+    }
+
+    /// Acquire a pinned storage snapshot for streaming policies and jobs at one visibility boundary.
+    pub fn metadata_snapshot(&self) -> Result<MetadataSnapshot> {
+        let snap = self.engine.store().snapshot()?;
+        Ok(MetadataSnapshot {
+            cursor: volume::PrefixPageCursor::new(snap, super::store::AUTO_RAG_ROOT_PREFIX)?,
+        })
     }
 
     /// Acquire a pinned storage snapshot for streaming policies at one visibility boundary.
