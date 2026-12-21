@@ -914,102 +914,75 @@ fn update_secret_edges(
     }
 }
 
+struct StagedRelist {
+    base_gen: u64,
+    committed: BTreeMap<CrKey, CrEntry>,
+    secret_refs: SecretRefs,
+    changed: BTreeMap<CrKey, DynamicObject>,
+    retire_uids: BTreeMap<CrKey, String>,
+    matched_existing: usize,
+    add_ns: BTreeSet<String>,
+}
+
+enum TriggerOutput {
+    Empty,
+    One(Box<DynamicObject>),
+    Many(std::collections::btree_map::IntoValues<CrKey, DynamicObject>),
+}
+
+impl Iterator for TriggerOutput {
+    type Item = Result<DynamicObject, watcher::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(_) => match std::mem::replace(self, Self::Empty) {
+                Self::One(item) => Some(Ok(*item)),
+                _ => None,
+            },
+            Self::Many(iter) => iter.next().map(Ok),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(_) => (1, Some(1)),
+            Self::Many(iter) => iter.size_hint(),
+        }
+    }
+}
+
+fn namespace_empty(committed: &BTreeMap<CrKey, CrEntry>, ns: &str) -> bool {
+    let probe = CrKey {
+        namespace: ns.to_owned(),
+        kind: "",
+        name: String::new(),
+    };
+    committed
+        .range(&probe..)
+        .next()
+        .is_none_or(|(k, _)| k.namespace != ns)
+}
+
 #[derive(Default)]
 struct InventoryInner {
+    generation: u64,
     committed: BTreeMap<CrKey, CrEntry>,
     secret_refs: SecretRefs,
     subscriptions: BTreeMap<String, watch::Sender<()>>,
-    staging: Option<BTreeMap<CrKey, (CrEntry, DynamicObject)>>,
     delays: BTreeMap<String, u64>,
 }
 
 impl InventoryInner {
-    fn namespace_empty(&self, ns: &str) -> bool {
-        let probe = CrKey {
-            namespace: ns.to_owned(),
-            kind: "",
-            name: String::new(),
-        };
-        self.committed
-            .range(&probe..)
-            .next()
-            .is_none_or(|(k, _)| k.namespace != ns)
-    }
-
-    fn rebuild_secret_refs(&mut self) {
-        self.secret_refs.clear();
-        for (key, entry) in &self.committed {
-            if entry.secrets.is_empty() {
-                continue;
-            }
-            let by_secret = self.secret_refs.entry(key.namespace.clone()).or_default();
-            for secret in &entry.secrets {
-                by_secret
-                    .entry(secret.clone())
-                    .or_default()
-                    .insert(key.name.clone());
-            }
-        }
-    }
-
-    fn retire_missing_delays(&mut self) {
-        if self.delays.is_empty() {
-            return;
-        }
-        let live_uids: BTreeSet<&str> = self.committed.values().map(|e| e.uid.as_str()).collect();
-        self.delays
-            .retain(|uid, _| live_uids.contains(uid.as_str()));
-    }
-
-    fn reconcile_subscriptions(&mut self, tx: &SubTx) {
-        let mut drop_ns = Vec::new();
-        for ns in self.subscriptions.keys() {
-            if self.namespace_empty(ns) {
-                drop_ns.push(ns.clone());
-            }
-        }
-        for ns in drop_ns {
-            if let Some(stop) = self.subscriptions.remove(&ns) {
-                let _ = stop.send(());
-            }
-        }
-        let mut last_ns: Option<&str> = None;
-        for key in self.committed.keys() {
-            if last_ns == Some(key.namespace.as_str()) {
-                continue;
-            }
-            last_ns = Some(&key.namespace);
-            if !self.subscriptions.contains_key(&key.namespace) {
-                let (stop, done) = watch::channel(());
-                self.subscriptions.insert(key.namespace.clone(), stop);
-                let _ = tx.send((key.namespace.clone(), done));
-            }
-        }
-    }
-
-    fn commit_relist(&mut self, tx: &SubTx) -> Vec<DynamicObject> {
-        let Some(staged) = self.staging.take() else {
-            return Vec::new();
-        };
-        let mut next = BTreeMap::new();
-        let mut wakeups = Vec::new();
-        for (key, (entry, obj)) in staged {
-            if self.committed.get(&key).is_none_or(|prev| prev != &entry) {
-                wakeups.push(obj);
-            }
-            next.insert(key, entry);
-        }
-        self.committed = next;
-        self.rebuild_secret_refs();
-        self.retire_missing_delays();
-        self.reconcile_subscriptions(tx);
-        wakeups
-    }
-
-    fn apply_live(&mut self, key: CrKey, entry: CrEntry, tx: &SubTx) -> bool {
+    fn apply_live(
+        &mut self,
+        key: CrKey,
+        entry: CrEntry,
+    ) -> (bool, Option<(String, watch::Receiver<()>)>) {
         if let Some(cur) = self.committed.get_mut(&key) {
             if cur == &entry {
-                return false;
+                return (false, None);
             }
             if cur.uid != entry.uid {
                 self.delays.remove(&cur.uid);
@@ -1022,61 +995,219 @@ impl InventoryInner {
                 &entry.secrets,
             );
             *cur = entry;
-            return true;
+            self.generation = self.generation.wrapping_add(1);
+            return (true, None);
         }
         if !entry.secrets.is_empty() {
+            let empty = BTreeSet::new();
             update_secret_edges(
                 &mut self.secret_refs,
                 &key.namespace,
                 &key.name,
-                &BTreeSet::new(),
+                &empty,
                 &entry.secrets,
             );
         }
-        if !self.subscriptions.contains_key(&key.namespace) {
+        let sub = if !self.subscriptions.contains_key(&key.namespace) {
             let (stop, done) = watch::channel(());
             self.subscriptions.insert(key.namespace.clone(), stop);
-            let _ = tx.send((key.namespace.clone(), done));
-        }
+            Some((key.namespace.clone(), done))
+        } else {
+            None
+        };
         self.committed.insert(key, entry);
-        true
+        self.generation = self.generation.wrapping_add(1);
+        (true, sub)
     }
 
-    fn delete_live(&mut self, key: &CrKey, uid: &str) -> bool {
+    fn delete_live(&mut self, key: &CrKey, uid: &str) -> Option<watch::Sender<()>> {
         if self.committed.get(key).is_none_or(|cur| cur.uid != uid) {
-            return false;
+            return None;
         }
-        let Some((owned_key, old)) = self.committed.remove_entry(key) else {
-            return false;
-        };
+        let (owned_key, old) = self.committed.remove_entry(key)?;
         if !old.secrets.is_empty() {
+            let empty = BTreeSet::new();
             update_secret_edges(
                 &mut self.secret_refs,
                 &owned_key.namespace,
                 &owned_key.name,
                 &old.secrets,
-                &BTreeSet::new(),
+                &empty,
             );
         }
         self.delays.remove(uid);
-        if self.namespace_empty(&owned_key.namespace)
-            && let Some(stop) = self.subscriptions.remove(&owned_key.namespace)
-        {
-            let _ = stop.send(());
+        self.generation = self.generation.wrapping_add(1);
+        if namespace_empty(&self.committed, &owned_key.namespace) {
+            self.subscriptions.remove(&owned_key.namespace)
+        } else {
+            None
         }
-        true
     }
 }
 
 /// Shared watch ownership inventory tracking committed CR identities, Secret reference edges,
 /// per-namespace related watch subscriptions, staged relists, and UID-scoped retry backoff.
 #[derive(Clone, Default)]
-struct WatchInventory(Arc<parking_lot::Mutex<InventoryInner>>);
+struct WatchInventory(Arc<parking_lot::RwLock<InventoryInner>>);
 
 impl WatchInventory {
+    fn begin_relist(&self) -> StagedRelist {
+        StagedRelist {
+            base_gen: self.0.read().generation,
+            committed: BTreeMap::new(),
+            secret_refs: SecretRefs::new(),
+            changed: BTreeMap::new(),
+            retire_uids: BTreeMap::new(),
+            matched_existing: 0,
+            add_ns: BTreeSet::new(),
+        }
+    }
+
+    fn stage_apply(
+        &self,
+        staged: &mut StagedRelist,
+        key: CrKey,
+        entry: CrEntry,
+        obj: DynamicObject,
+    ) -> bool {
+        let prev_staged = staged.committed.get(&key);
+        let had_staged = prev_staged.is_some();
+        if prev_staged != Some(&entry) {
+            let empty = BTreeSet::new();
+            let old_secrets = prev_staged.map_or(&empty, |p| &p.secrets);
+            update_secret_edges(
+                &mut staged.secret_refs,
+                &key.namespace,
+                &key.name,
+                old_secrets,
+                &entry.secrets,
+            );
+        }
+        let (stale, changed, add_ns, is_new_match, replaced_uid) = {
+            let inner = self.0.read();
+            if inner.generation != staged.base_gen {
+                (true, false, false, false, None)
+            } else {
+                let prev_committed = inner.committed.get(&key);
+                let changed = prev_committed.is_none_or(|prev| prev != &entry);
+                let add_ns = !inner.subscriptions.contains_key(&key.namespace);
+                let is_new_match = !had_staged && prev_committed.is_some();
+                let replaced_uid = prev_committed
+                    .filter(|prev| prev.uid != entry.uid)
+                    .map(|prev| prev.uid.clone());
+                (false, changed, add_ns, is_new_match, replaced_uid)
+            }
+        };
+        if stale {
+            return false;
+        }
+        if changed {
+            staged.changed.insert(key.clone(), obj);
+        } else if had_staged {
+            staged.changed.remove(&key);
+        }
+        if let Some(old_uid) = replaced_uid {
+            staged.retire_uids.insert(key.clone(), old_uid);
+        } else if had_staged {
+            staged.retire_uids.remove(&key);
+        }
+        if add_ns && !staged.add_ns.contains(&key.namespace) {
+            staged.add_ns.insert(key.namespace.clone());
+        }
+        staged.matched_existing += usize::from(is_new_match);
+        staged.committed.insert(key, entry);
+        true
+    }
+
+    fn publish_relist(&self, staged: StagedRelist, tx: &SubTx) -> TriggerOutput {
+        let (retire_uids, drop_ns, new_subs) = {
+            let inner = self.0.read();
+            if inner.generation != staged.base_gen {
+                return TriggerOutput::Empty;
+            }
+            let mut retire_uids: Vec<String> = staged.retire_uids.into_values().collect();
+            if staged.matched_existing != inner.committed.len() {
+                for (key, old_entry) in &inner.committed {
+                    if !staged.committed.contains_key(key) {
+                        retire_uids.push(old_entry.uid.clone());
+                    }
+                }
+            }
+            let mut drop_ns = Vec::new();
+            for ns in inner.subscriptions.keys() {
+                if namespace_empty(&staged.committed, ns) {
+                    drop_ns.push(ns.clone());
+                }
+            }
+            let mut new_subs = Vec::with_capacity(staged.add_ns.len());
+            for ns in staged.add_ns {
+                if !inner.subscriptions.contains_key(&ns) {
+                    let (stop, done) = watch::channel(());
+                    new_subs.push((ns, stop, done));
+                }
+            }
+            (retire_uids, drop_ns, new_subs)
+        };
+        let Some((old_committed, old_secret_refs, stopped, to_send)) = ({
+            let mut inner = self.0.write();
+            if inner.generation != staged.base_gen {
+                None
+            } else {
+                inner.generation = staged.base_gen.wrapping_add(1);
+                let old_committed = std::mem::replace(&mut inner.committed, staged.committed);
+                let old_secret_refs = std::mem::replace(&mut inner.secret_refs, staged.secret_refs);
+                let mut stopped = Vec::with_capacity(drop_ns.len());
+                for ns in drop_ns {
+                    if let Some(stop) = inner.subscriptions.remove(&ns) {
+                        stopped.push(stop);
+                    }
+                }
+                let mut to_send = Vec::with_capacity(new_subs.len());
+                for (ns, stop, done) in new_subs {
+                    if !inner.subscriptions.contains_key(&ns) {
+                        inner.subscriptions.insert(ns.clone(), stop);
+                        to_send.push((ns, done));
+                    }
+                }
+                if !retire_uids.is_empty() && !inner.delays.is_empty() {
+                    for uid in &retire_uids {
+                        inner.delays.remove(uid);
+                    }
+                }
+                Some((old_committed, old_secret_refs, stopped, to_send))
+            }
+        }) else {
+            return TriggerOutput::Empty;
+        };
+        drop(old_committed);
+        drop(old_secret_refs);
+        drop(retire_uids);
+        for stop in stopped {
+            let _ = stop.send(());
+        }
+        for item in to_send {
+            let _ = tx.send(item);
+        }
+        TriggerOutput::Many(staged.changed.into_values())
+    }
+
+    fn apply_live(&self, key: CrKey, entry: CrEntry, tx: &SubTx) -> bool {
+        let (wake, sub) = self.0.write().apply_live(key, entry);
+        if let Some(item) = sub {
+            let _ = tx.send(item);
+        }
+        wake
+    }
+
+    fn delete_live(&self, key: &CrKey, uid: &str) {
+        if let Some(stop) = self.0.write().delete_live(key, uid) {
+            let _ = stop.send(());
+        }
+    }
+
     fn should_apply_delete(&self, key: &CrKey, uid: &str) -> bool {
         self.0
-            .lock()
+            .read()
             .committed
             .get(key)
             .is_some_and(|cur| cur.uid == uid)
@@ -1087,11 +1218,11 @@ impl WatchInventory {
     }
 
     fn clear_delay(&self, uid: &str) {
-        self.0.lock().delays.remove(uid);
+        self.0.write().delays.remove(uid);
     }
 
     fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
-        let mut inner = self.0.lock();
+        let mut inner = self.0.write();
         if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
             return None;
         }
@@ -1103,7 +1234,7 @@ impl WatchInventory {
 
     fn secret_refs_for(&self, ns: &str, secret: &str) -> BTreeSet<String> {
         self.0
-            .lock()
+            .read()
             .secret_refs
             .get(ns)
             .and_then(|by_secret| by_secret.get(secret))
@@ -1112,9 +1243,12 @@ impl WatchInventory {
     }
 
     fn stop_all(&self) {
-        let mut inner = self.0.lock();
-        inner.staging = None;
-        for (_, stop) in std::mem::take(&mut inner.subscriptions) {
+        let stopped = {
+            let mut inner = self.0.write();
+            inner.generation = inner.generation.wrapping_add(1);
+            std::mem::take(&mut inner.subscriptions)
+        };
+        for (_, stop) in stopped {
             let _ = stop.send(());
         }
     }
@@ -1419,45 +1553,44 @@ async fn run_controller_watch<C: WatchedController>(
         });
 
     let inv_primary = inventory.clone();
+    let mut staging: Option<StagedRelist> = None;
     let trigger = reflector::reflector(writer, filtered).flat_map(move |event| {
-        let mut items: Vec<Result<DynamicObject, watcher::Error>> = Vec::new();
+        let mut out = TriggerOutput::Empty;
         match event {
             Err(_) => {
                 // Discard incomplete relist without stalling unrelated namespace watches.
-                inv_primary.0.lock().staging = None;
+                staging = None;
             }
             Ok(WatchEvent::Init) => {
-                inv_primary.0.lock().staging = Some(BTreeMap::new());
+                staging = Some(inv_primary.begin_relist());
             }
             Ok(WatchEvent::InitApply(obj)) => {
-                if let Some((key, entry)) = extract_cr::<C>(&obj) {
-                    inv_primary
-                        .0
-                        .lock()
-                        .staging
-                        .get_or_insert_with(BTreeMap::new)
-                        .insert(key, (entry, obj));
+                if let (Some(staged), Some((key, entry))) =
+                    (staging.as_mut(), extract_cr::<C>(&obj))
+                    && !inv_primary.stage_apply(staged, key, entry, obj)
+                {
+                    staging = None;
                 }
             }
             Ok(WatchEvent::InitDone) => {
-                for obj in inv_primary.0.lock().commit_relist(&tx) {
-                    items.push(Ok(obj));
+                if let Some(staged) = staging.take() {
+                    out = inv_primary.publish_relist(staged, &tx);
                 }
             }
             Ok(WatchEvent::Apply(obj)) => {
                 if let Some((key, entry)) = extract_cr::<C>(&obj)
-                    && inv_primary.0.lock().apply_live(key, entry, &tx)
+                    && inv_primary.apply_live(key, entry, &tx)
                 {
-                    items.push(Ok(obj));
+                    out = TriggerOutput::One(Box::new(obj));
                 }
             }
             Ok(WatchEvent::Delete(obj)) => {
                 if let Some((key, uid)) = cr_key_uid(&obj, C::KIND) {
-                    inv_primary.0.lock().delete_live(&key, &uid);
+                    inv_primary.delete_live(&key, &uid);
                 }
             }
         }
-        stream::iter(items)
+        stream::iter(out)
     });
 
     let related = related_watch_stream(
