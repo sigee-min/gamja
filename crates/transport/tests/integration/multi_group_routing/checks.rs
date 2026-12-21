@@ -176,6 +176,8 @@ pub(super) fn verify_sqs(
             expected_urls
         );
         assert!(listed.next_token.is_none());
+        let u = expected_urls.into_iter().next().unwrap();
+        let owner_a = state_a.sqs_queues.lock().contains_key(&u);
         let mid = "https://sqs.local/root/pg-0500-b";
         let mut o: Vec<_> = (0..1001)
             .map(|i| format!("https://sqs.local/root/pg-{i:04}"))
@@ -242,7 +244,6 @@ pub(super) fn verify_sqs(
             sa.lock().clear();
             sb.lock().clear();
         }
-        let u = expected_urls.into_iter().next().unwrap();
         let batch = SendMessageBatchReq {
             queue_url: u.clone(),
             entries: vec![SendMessageBatchEntry {
@@ -274,12 +275,9 @@ pub(super) fn verify_sqs(
             sqs.get_queue_authz_info(&u).await.unwrap().namespace,
             "root"
         );
-        let (fa, fb) = (
-            state_a.sqs_frames.lock().clone(),
-            state_b.sqs_frames.lock().clone(),
-        );
-        assert!(fa.is_empty() ^ fb.is_empty());
-        let got = if fa.is_empty() { fb } else { fa };
+        let (fa, fb) = (state_a.sqs_frames.lock(), state_b.sqs_frames.lock());
+        let (got, other) = if owner_a { (&*fa, &*fb) } else { (&*fb, &*fa) };
+        assert!(other.is_empty());
         let reqs = [
             SqsRpcRequest::ChangeMessageVisibility(vis),
             SqsRpcRequest::ChangeMessageVisibility(adm),

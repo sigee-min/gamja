@@ -80,8 +80,10 @@ fn register_sqs(
     ]
     .map(O::rpc_path);
     register_routes(router, paths, move |body| {
-        state.sqs_frames.lock().push(body.to_vec());
         let req = decode_rpc_request(body)?;
+        if !matches!(req, Q::ListQueues(_)) {
+            state.sqs_frames.lock().push(body.to_vec());
+        }
         let mut queues = state.sqs_queues.lock();
         let missing = || R::SqsErr(SqsError::non_existent_queue());
         let url_for = |ns: &str, name: &str| format!("https://sqs.local/{ns}/{name}");
