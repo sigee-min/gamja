@@ -309,11 +309,7 @@ impl CatalogPin {
     /// Lookup map from `(root_db_id, table_oid)` to `&TableMeta`.
     /// Note: branch databases share their root's `root_db_id` prefix in KV storage.
     pub fn tables_by_storage_key(&self) -> BTreeMap<(u32, u32), &TableMeta> {
-        let root_by_db: BTreeMap<u32, u32> = self
-            .databases
-            .iter()
-            .map(|d| (d.db_id, d.parent_db_id.unwrap_or(d.db_id)))
-            .collect();
+        let root_by_db = self.root_by_db();
         let mut out = BTreeMap::new();
         for t in &self.tables {
             if let Some(&root) = root_by_db.get(&t.db_id) {
@@ -325,11 +321,7 @@ impl CatalogPin {
 
     /// Indexes grouped by `(root_db_id, table_oid)`.
     pub fn indexes_by_storage_table(&self) -> BTreeMap<(u32, u32), Vec<&IndexMeta>> {
-        let root_by_db: BTreeMap<u32, u32> = self
-            .databases
-            .iter()
-            .map(|d| (d.db_id, d.parent_db_id.unwrap_or(d.db_id)))
-            .collect();
+        let root_by_db = self.root_by_db();
         let mut out: BTreeMap<(u32, u32), Vec<&IndexMeta>> = BTreeMap::new();
         for ix in &self.indexes {
             if let Some(&root) = root_by_db.get(&ix.db_id) {
@@ -351,11 +343,7 @@ impl CatalogPin {
 
     /// Resolve a `(root_db_id, table_oid)` table belonging to a specific branch (or root).
     pub fn table_for_storage(&self, root_db_id: u32, table_oid: u32) -> Option<&TableMeta> {
-        let root_by_db: BTreeMap<u32, u32> = self
-            .databases
-            .iter()
-            .map(|d| (d.db_id, d.parent_db_id.unwrap_or(d.db_id)))
-            .collect();
+        let root_by_db = self.root_by_db();
         self.tables
             .iter()
             .find(|t| t.table_oid == table_oid && root_by_db.get(&t.db_id) == Some(&root_db_id))
@@ -423,6 +411,13 @@ impl CatalogPin {
             .iter()
             .find(|d| d.db_id == db_id)
             .map(|d| d.parent_db_id.unwrap_or(d.db_id))
+    }
+
+    fn root_by_db(&self) -> BTreeMap<u32, u32> {
+        self.databases
+            .iter()
+            .map(|d| (d.db_id, d.parent_db_id.unwrap_or(d.db_id)))
+            .collect()
     }
 
     fn as_records(&self) -> Vec<CatalogRecord> {
