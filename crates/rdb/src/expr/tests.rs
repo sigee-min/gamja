@@ -77,6 +77,8 @@ fn length_and_octet_length_semantics() {
         ("'' || 123", i(3), i(3)),
         ("($2 || 'a') || ''", i(2), i(2)),
         ("'' || ($2 || 'a')", i(2), i(2)),
+        ("btrim(lower('  가A  ')) || $2", i(3), i(5)),
+        ("lower('AB') || btrim(lower('  가  '))", i(3), i(5)),
     ] {
         for (f, w) in [("length", wl), ("octet_length", wo)] {
             let expr = crate::sql::parse_expr_str(&format!("{f}({arg})")).unwrap();
@@ -94,6 +96,7 @@ fn length_and_octet_length_semantics() {
         crate::sql::parse_expr_str("octet_length(CASE WHEN FALSE THEN 1/0 ELSE c END)").unwrap();
     let got = eval_expr_with_agg(&be, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
     assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
+    let t = |s: &str| RdbValue::Text(s.into());
     for (sql, want) in [
         ("($2::text) IS NULL", RdbValue::Bool(false)),
         ("(CAST($1 AS bytea)) IS NOT NULL", RdbValue::Bool(true)),
@@ -138,6 +141,21 @@ fn length_and_octet_length_semantics() {
         ("'{}'::jsonb || ''", RdbValue::Text("{}".into())),
         ("($2 || '') IS NULL", RdbValue::Bool(false)),
         ("('' || $2) IS NULL", RdbValue::Bool(false)),
+        ("btrim(lower('  A  ')) || $2", t("ax")),
+        ("$2 || btrim(lower('  가  '))", t("x가")),
+        ("btrim(lower(' A ')) || btrim(lower(' B '))", t("ab")),
+        ("lower('A') || btrim(lower(' B '))", t("ab")),
+        ("lower('A') || c", t("a가a")),
+        ("c || lower('A')", t("가aa")),
+        ("btrim(lower('   A   ')) || $2 || c", t("ax가a")),
+        ("$2 || 'y' || c", t("xy가a")),
+        ("btrim(lower('  A  ')) || 123", t("a123")),
+        ("123 || btrim(lower('  A  '))", t("123a")),
+        ("btrim(lower(' A ')) || (1=1)", t("at")),
+        ("btrim(lower('  A  ')) || abs('-1.5'::numeric)", t("a1.5")),
+        ("btrim(lower(' A ')) || CAST('{}' AS jsonb)", t("a{}")),
+        ("btrim(lower(' A ')) || NULL", RdbValue::Null),
+        ("NULL || btrim(lower(' A '))", RdbValue::Null),
         ("coalesce($2)", RdbValue::Text("x".into())),
         ("coalesce(NULL)", RdbValue::Null),
     ] {
@@ -156,6 +174,10 @@ fn length_and_octet_length_semantics() {
         let got = eval_expr_with_agg(&ce, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
         assert_eq!((got.unwrap(), hits.get()), (i(5), 1), "{sql}");
     }
+    hits.set(0);
+    let ne = crate::sql::parse_expr_str("octet_length(btrim(lower(c)) || '!')").unwrap();
+    let got = eval_expr_with_agg(&ne, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
+    assert_eq!((got.unwrap(), hits.get()), (i(6), 1));
     hits.set(0);
     let pe = crate::sql::parse_expr_str("btrim(lower(c))").unwrap();
     let ph = |e: &Expr| {
@@ -263,6 +285,7 @@ fn length_and_octet_length_semantics() {
         ("ARRAY[1] <-> ARRAY[CAST('NaN' AS float4)]", "22P02"),
         ("'' || (1 / 0)", "22012"),
         ("(1 / 0) || ''", "22012"),
+        ("NULL || (1 / 0)", "22012"),
         ("(1 / 0) || aws_sqs.send_message('q','b')", "22012"),
     ] {
         let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
