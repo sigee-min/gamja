@@ -1128,160 +1128,104 @@ mod scale {
             assert_eq!(query_doc_chunks(fx.tr.engine(), tid, bf, "z-ok.md")?, 1);
             rt.put_bucket_auto_index(&put_req(bf, true))?;
             assert_eq!(job(&w, bf)?.last_reconciled_ms, ts);
-        }
-        // C4j: bounded retiring-generation cleanup, deferral, fairness, restart, and residual check.
-        {
+            // C4j: bounded retiring-generation cleanup, deferral, fairness, restart, and residual check.
             use super::super::generation::AutoRagBranchReader as BrT;
-            use contracts::auto_rag::{
-                AUTO_RAG_DIRTY_PREFIX as DY, AUTO_RAG_DOC_PREFIX as DC, AUTO_RAG_IDX_PREFIX as IX,
-                GenerationRetirement as GR,
-            };
+            use contracts::auto_rag::{self as ar, GenerationRetirement as GR};
             use contracts::branch::{BranchId, BranchRef};
             struct Br(std::sync::atomic::AtomicU8);
             impl BrT for Br {
                 fn list_branches(&self) -> Result<Vec<BranchRef>> {
-                    Ok(match self.0.load(Ordering::Relaxed) {
-                        2 => return Err(Error::backend_message("unavail")),
-                        1 => vec![serde_json::from_str(r#"{"branch_id":"p","scope":{"kind":"table","target":"bucket_b_ret"},"base_generation":1,"base_timestamp_ms":10,"created_at_ms":10,"overlay_key_count":0,"status":"active"}"#).unwrap()],
-                        _ => vec![],
-                    })
+                    match self.0.load(Ordering::Relaxed) {
+                        2 => Err(Error::backend_message("unavail")),
+                        1 => Ok(vec![serde_json::from_str(r#"{"branch_id":"p","scope":{"kind":"table","target":"bucket_b_ret"},"base_generation":1,"base_timestamp_ms":10,"created_at_ms":10,"overlay_key_count":0,"status":"active"}"#).unwrap()]),
+                        _ => Ok(vec![]),
+                    }
                 }
                 fn pinned_table(&self, _: &BranchId, _: &str) -> Result<TableId> {
                     Ok(TableId(9004))
                 }
             }
+            let k = |p: &[u8], s: &[u8]| [p, s].concat();
             let cnt = |s: &volume::Store, p: &[u8]| {
-                Ok::<_, Error>(s.snapshot()?.scan_prefix(p, None, 128)?.entries.len())
+                let sn = s.snapshot().unwrap();
+                sn.scan_prefix(p, None, 128).unwrap().entries.len()
             };
-            let (k, pth, r) = (
-                |p: &[u8], s: &[u8]| [p, s].concat(),
-                dir.path().join("c4j.img"),
-                Arc::new(InMemBucketReader::new()),
-            );
-            let fx = SingleNodeFixture::create(&pth, 1 << 30)?;
-            let (st, rt, br) = (
-                fx.tr.engine().store(),
-                fx.runtime(r.clone()),
-                Arc::new(Br(1.into())),
-            );
-            let (w, brd): (_, Arc<dyn BrT>) = (rt.zero_egress_worker(), br.clone());
+            let (st, eng) = (fx.tr.engine().store(), fx.tr.engine());
+            let bn = Arc::new(Br(1.into()));
+            let brd: Arc<dyn BrT> = bn.clone();
             rt.attach_branch_reader(Arc::downgrade(&brd));
-            rt.set_reconcile_interval_ms(1_000);
-            r.put("b-ret", "docs/live.txt", "e-l", b"live".into());
-            r.put("b-ret-z", "due.txt", "e-d", b"due".into());
-            for b in ["b-ret", "b-ret-z"] {
-                rt.put_bucket_auto_index(&put_req(b, true))?;
-            }
+            rt.set_reconcile_interval_ms(60_000);
+            fr.put("b-ret", "docs/live.txt", "e-l", b"l".into());
+            fr.put("b-ret-z", "due.txt", "e-d", b"d".into());
+            rt.put_bucket_auto_index(&put_req("b-ret", true))?;
+            rt.put_bucket_auto_index(&put_req("b-ret-z", true))?;
             let (mut ja, mut jz) = (job(&w, "b-ret")?, job(&w, "b-ret-z")?);
-            (
-                ja.activated_at,
-                ja.backfill_done,
-                ja.last_reconciled_ms,
-                jz.backfill_done,
-                jz.last_reconciled_ms,
-            ) = (100, true, Some(u64::MAX / 2), true, Some(0));
-            let base = (*fx.tr.engine().get_table_schema(ja.active_table_id)?).clone();
-            for (g, tid, act) in [
-                (1, 9001, None),
-                (2, 9002, None),
-                (3, 9003, None),
-                (4, 9004, Some(5)),
-            ] {
-                let mut sc = base.clone();
+            (ja.activated_at, ja.backfill_done) = (100, true);
+            ja.last_reconciled_ms = Some(u64::MAX / 2);
+            (jz.backfill_done, jz.last_reconciled_ms) = (true, Some(0));
+            let base = (*eng.get_table_schema(ja.active_table_id)?).clone();
+            for g in 1..=4u64 {
+                let (mut sc, tid, act) = (base.clone(), 9000 + g, (g == 4).then_some(5u64));
                 sc.id = TableId(tid);
-                fx.tr.engine().create_hidden_generation_table(
-                    &sc,
-                    &serde_json::from_value(serde_json::json!({"n":g,"provider_fingerprint":"fp"}))
-                        .unwrap(),
-                )?;
+                let v = serde_json::json!({"n":g,"provider_fingerprint":"fp"});
+                eng.create_hidden_generation_table(&sc, &serde_json::from_value(v).unwrap())?;
                 ja.retiring_generations.push(serde_json::from_value(serde_json::json!({"generation":g,"table_id":tid,"activated_at":act,"state":"Pending","owned":true,"swapped_at_ms":0,"drain_until_ms":0})).unwrap());
             }
             w.put_bucket_job(&ja)?;
             w.put_bucket_job(&jz)?;
-            let (g3i, g3s) = (k(IX, b"bucket.b-ret/g3/"), k(IX, b"bucket.b-ret/g3/sub/"));
+            let g3i = k(ar::AUTO_RAG_IDX_PREFIX, b"bucket.b-ret/g3/");
+            let (g3s, g3y) = (k(&g3i, b"sub/"), 3u64.to_be_bytes());
+            let pk = |p: &[u8], s: &[u8]| k(p, &k(b"bucket.b-ret/", s));
+            let pfxs: &[(&[u8], &[u8], usize, usize)] = &[
+                (ar::AUTO_RAG_IDX_PREFIX, b"g2/", 32, 0),
+                (ar::AUTO_RAG_IDX_PREFIX, b"g3/d", 40, 0),
+                (ar::AUTO_RAG_IDX_PREFIX, b"g3/sub/", 40, 40),
+                (ar::AUTO_RAG_IDX_PREFIX, b"g3/z", 10, 0),
+                (ar::AUTO_RAG_DOC_PREFIX, b"g3/", 5, 0),
+                (ar::AUTO_RAG_DIRTY_PREFIX, &g3y, 5, 0),
+                (ar::AUTO_RAG_IDX_PREFIX, b"g30/", 1, 1),
+                (ar::AUTO_RAG_IDX_PREFIX, b"g0/", 1, 2),
+            ];
             let mut tx = st.begin_write()?;
-            for (p, n) in [
-                (k(IX, b"bucket.b-ret/g2/"), 32),
-                (k(&g3i, b"d"), 40),
-                (g3s.clone(), 40),
-                (k(&g3i, b"z"), 10),
-                (k(DC, b"bucket.b-ret/g3/"), 5),
-                (k(DY, &k(b"bucket.b-ret/", &3u64.to_be_bytes())), 5),
-                (k(IX, b"bucket.b-ret/g30/"), 1),
-                (k(IX, b"bucket.b-ret/g0/"), 1),
-            ] {
-                for i in 0..n {
-                    tx.put(&k(&p, format!("{i:02}").as_bytes()), b"m")?;
-                }
+            for (p, s, n, _) in pfxs {
+                let pre = pk(p, s);
+                (0..*n).try_for_each(|i| tx.put(&k(&pre, format!("{i:02}").as_bytes()), b"m"))?;
             }
             tx.commit()?;
             let mut lv = ev.clone();
-            (lv.subject, lv.data) = (
-                "b-ret/docs/live.txt".into(),
-                serde_json::json!({"bucket":"b-ret","key":"docs/live.txt","etag":"e-l"}),
-            );
+            lv.subject = "b-ret/docs/live.txt".into();
+            lv.data = serde_json::json!({"bucket":"b-ret","key":"docs/live.txt","etag":"e-l"});
             rt.enqueue_cloud_event(lv, None)?;
-            let (mut due, mut unav) = (false, 0u8);
-            for _ in 0..12 {
+            let rs = |w: &AutoRagWorker| job(w, "b-ret").map(|j| j.retiring_generations);
+            let (mut due, mut unav, mut i) = (false, 0u8, 0);
+            while i < 12 && !(due && unav >= 2) {
+                i += 1;
                 rt.step_bucket_jobs(4)?;
-                let c = job(&w, "b-ret")?;
-                if c.retiring_generations[2].state == GR::Retiring
-                    && (1..50).contains(&(cnt(st, &g3i)? - cnt(st, &g3s)?))
-                {
+                let g = rs(&w)?;
+                let rem = cnt(st, &g3i) - cnt(st, &g3s);
+                if g[2].state == GR::Retiring && (1..50).contains(&rem) {
                     due |= job(&w, "b-ret-z")?.last_reconciled_ms > Some(0);
-                    if rt.queue_stats().processed_events_total == 0 {
-                        rt.step_once(1)?;
-                    }
-                    if unav < 2 {
-                        br.0.store(2, Ordering::Relaxed);
-                        unav += 1;
-                    }
-                    assert!(
-                        fx.tr.engine().get_table_schema(TableId(9003)).is_err()
-                            && c.retiring_generations[3].state == GR::Pending
-                            && fx.tr.engine().get_table_schema(TableId(9004)).is_ok()
-                    );
-                    if due && unav == 2 {
-                        break;
-                    }
+                    (unav == 0).then(|| rt.step_once(1)).transpose()?;
+                    bn.0.store(2, Ordering::Relaxed);
+                    unav += 1;
+                    let has = |id| eng.get_table_schema(TableId(id)).is_ok();
+                    assert!(!has(9003) && has(9004) && g[3].state == GR::Pending);
                 }
             }
-            assert!(due && unav == 2 && rt.queue_stats().processed_events_total == 1);
+            assert!(due && unav >= 2 && rt.queue_stats().processed_events_total == 1);
             let mut tx = st.begin_write()?;
             tx.put(&k(&g3i, b"d00-late"), b"x")?;
             tx.commit()?;
-            drop((w, rt, fx, brd, br));
+            drop((w, rt, fx, brd, bn));
             let fx = SingleNodeFixture::open(&pth)?;
-            let (rt, st) = (fx.runtime(r), fx.tr.engine().store());
+            let (rt, st, eng) = (fx.runtime(fr), fx.tr.engine().store(), fx.tr.engine());
             let (w, ok): (_, Arc<dyn BrT>) = (rt.zero_egress_worker(), Arc::new(Br(0.into())));
             rt.attach_branch_reader(Arc::downgrade(&ok));
-            assert_eq!(
-                job(&w, "b-ret")?.retiring_generations[2].state,
-                GR::Retiring
-            );
+            assert_eq!(rs(&w)?[2].state, GR::Retiring);
             while rt.step_bucket_jobs(4)? > 0 {}
-            assert!(
-                job(&w, "b-ret")?
-                    .retiring_generations
-                    .iter()
-                    .all(|r| r.state == GR::Dropped)
-                    && (9001..=9004).all(|id| fx
-                        .tr
-                        .engine()
-                        .get_table_schema(TableId(id))
-                        .is_err())
-            );
-            for (p, n) in [
-                (k(IX, b"bucket.b-ret/g2/"), 0),
-                (g3s, 40),
-                (g3i, 40),
-                (k(DC, b"bucket.b-ret/g3/"), 0),
-                (k(DY, &k(b"bucket.b-ret/", &3u64.to_be_bytes())), 0),
-                (k(IX, b"bucket.b-ret/g30/"), 1),
-                (k(IX, b"bucket.b-ret/g0/"), 2),
-            ] {
-                assert_eq!(cnt(st, &p)?, n);
-            }
+            assert!(rs(&w)?.iter().all(|g| g.state == GR::Dropped));
+            assert!((9001..=9004).all(|id| eng.get_table_schema(TableId(id)).is_err()));
+            assert!(pfxs.iter().all(|(p, s, _, n)| cnt(st, &pk(p, s)) == *n));
             fx.run_gc()?;
         }
         Ok(())
