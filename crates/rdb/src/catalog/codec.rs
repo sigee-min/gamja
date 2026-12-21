@@ -14,6 +14,16 @@ pub const RDB_CATALOG_MAGIC: &[u8; 6] = &Magic::RdbCatalogV1.as_6();
 const RDB_CATALOG_VERSION: u16 = 1;
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ITEMS: usize = 4096;
+const COL_FLAG_NULLABLE: u8 = 1 << 0;
+const COL_FLAG_SERIAL: u8 = 1 << 1;
+const COL_FLAG_IDENTITY: u8 = 1 << 2;
+const COL_FLAG_PRIMARY_KEY: u8 = 1 << 3;
+const COL_FLAG_UNIQUE: u8 = 1 << 4;
+const COL_FLAGS_VALID: u8 = COL_FLAG_NULLABLE
+    | COL_FLAG_SERIAL
+    | COL_FLAG_IDENTITY
+    | COL_FLAG_PRIMARY_KEY
+    | COL_FLAG_UNIQUE;
 
 /// Unified catalog record variant stored in `_gamja.rdb.*` binary `payload` attribute.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,11 +239,11 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     for col in &t.columns {
                         write_str(w, &col.name)?;
                         write_col_type(w, &col.col_type, 0)?;
-                        let flags = (col.nullable as u8)
-                            | ((col.is_serial as u8) << 1)
-                            | ((col.is_identity as u8) << 2)
-                            | ((col.is_primary_key as u8) << 3)
-                            | ((col.is_unique as u8) << 4);
+                        let flags = (u8::from(col.nullable) * COL_FLAG_NULLABLE)
+                            | (u8::from(col.is_serial) * COL_FLAG_SERIAL)
+                            | (u8::from(col.is_identity) * COL_FLAG_IDENTITY)
+                            | (u8::from(col.is_primary_key) * COL_FLAG_PRIMARY_KEY)
+                            | (u8::from(col.is_unique) * COL_FLAG_UNIQUE);
                         w.write_u8(flags);
                         w.write_opt_str_u32(
                             col.default_sql.as_deref(),
@@ -264,7 +274,7 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     w.write_u32_be(ix.table_oid);
                     write_str(w, &ix.table_name)?;
                     write_str(w, &ix.name)?;
-                    w.write_u8(ix.unique as u8);
+                    w.write_bool(ix.unique);
                     w.write_u8(ix.method as u8);
                     write_str_vec(w, &ix.columns)?;
                     w.write_opt(ix.vector_op_class, |w, op| {
@@ -382,17 +392,22 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
                 let cname = read_str(&mut r)?;
                 let col_type = read_col_type(&mut r, 0)?;
                 let flags = r.read_u8()?;
+                if flags & !COL_FLAGS_VALID != 0 {
+                    return Err(Error::corruption(format!(
+                        "unknown column flag bits: {flags:#04x}"
+                    )));
+                }
                 let default_sql = r
                     .read_opt_str_u32(MAX_CATALOG_BYTES, "rdb_cat_str", Endian::Big)?
                     .map(str::to_owned);
                 columns.push(ColumnDef {
                     name: cname,
                     col_type,
-                    nullable: (flags & 1) != 0,
-                    is_serial: (flags & 2) != 0,
-                    is_identity: (flags & 4) != 0,
-                    is_primary_key: (flags & 8) != 0,
-                    is_unique: (flags & 16) != 0,
+                    nullable: (flags & COL_FLAG_NULLABLE) != 0,
+                    is_serial: (flags & COL_FLAG_SERIAL) != 0,
+                    is_identity: (flags & COL_FLAG_IDENTITY) != 0,
+                    is_primary_key: (flags & COL_FLAG_PRIMARY_KEY) != 0,
+                    is_unique: (flags & COL_FLAG_UNIQUE) != 0,
                     default_sql,
                 });
             }
@@ -428,7 +443,7 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             let table_oid = r.read_u32_be()?;
             let table_name = read_str(&mut r)?;
             let name = read_str(&mut r)?;
-            let unique = r.read_u8()? != 0;
+            let unique = r.read_bool()?;
             let method = IndexMethod::from_u8(r.read_u8()?)
                 .ok_or_else(|| Error::corruption("unknown index method"))?;
             let columns = read_str_vec(&mut r)?;
@@ -490,17 +505,17 @@ mod tests {
 
     #[test]
     fn col_type_wire_tags() {
-        let mut hdr = [0u8; 29];
-        (hdr[0], hdr[24]) = (4, 1);
-        let seal = |tag: &[u8]| {
-            let body = [&hdr[..], tag, &[0u8; 26]].concat();
+        let seal_body = |body: &[u8]| {
             let f = |w: &mut BinaryWriter| {
-                w.write_bytes(&body);
+                w.write_bytes(body);
                 Ok(())
             };
             seal_versioned_frame(RDB_CATALOG_MAGIC, RDB_CATALOG_VERSION, Endian::Big, 64, f)
                 .unwrap()
         };
+        let mut hdr = [0u8; 29];
+        (hdr[0], hdr[24]) = (4, 1);
+        let seal = |tag: &[u8]| seal_body(&[&hdr[..], tag, &[0u8; 26]].concat());
         let arr = |n| (0..n).fold(Int4, |t, _| Array(Box::new(t)));
         let cases: &[(RdbColumnType, &[u8])] = &[
             (Bool, &[1]),
@@ -538,6 +553,37 @@ mod tests {
                 Err(Error::Corruption(_))
             ));
         }
+        let seal_flags = |flags| {
+            let mut tail = [0u8; 26];
+            tail[0] = flags;
+            seal_body(&[&hdr[..], &[3], &tail].concat())
+        };
+        for flags in 0..=0x1f {
+            let f = seal_flags(flags);
+            let r = decode_catalog_record(&f).unwrap();
+            assert_eq!(encode_catalog_record(&r).unwrap(), f);
+        }
+        let seal_unique = |u| {
+            let mut body = [0u8; 40];
+            (body[0], body[25]) = (5, u);
+            seal_body(&body)
+        };
+        for u in [0, 1] {
+            let f = seal_unique(u);
+            let r = decode_catalog_record(&f).unwrap();
+            assert_eq!(encode_catalog_record(&r).unwrap(), f);
+        }
+        let is_ok_or_wrong_err =
+            |f: Vec<u8>| !matches!(decode_catalog_record(&f), Err(Error::Corruption(_)));
+        let bad_flags: Vec<_> = [0x20, 0x21, 0x3f, 0xff]
+            .into_iter()
+            .filter(|&b| is_ok_or_wrong_err(seal_flags(b)))
+            .collect();
+        let bad_unique: Vec<_> = [2, 255]
+            .into_iter()
+            .filter(|&b| is_ok_or_wrong_err(seal_unique(b)))
+            .collect();
+        assert_eq!((bad_flags, bad_unique), (vec![], vec![]));
     }
 
     #[test]
