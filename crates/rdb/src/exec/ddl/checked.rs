@@ -1,19 +1,21 @@
 //! Binding, fenced snapshot validation, and CAS publication for checked `ADD COLUMN`
 //! and `ADD CONSTRAINT` DDL operations.
 
+mod foreign_key;
+
+use self::foreign_key::ParentFkTarget;
 use super::super::{
     RdbEngine,
     dml::{
         BoundForeignKey, CheckConstraintCtx, FkDef, FkErrors, bind_check_constraint,
         bind_foreign_key,
     },
-    plan::ParentKeyLookup,
     table_eval_columns,
     transaction::StatementSession,
 };
 use crate::{
     catalog::{ColumnDef, DatabaseMeta, IndexMeta, RdbCatalog, TableConstraint, TableMeta},
-    expr::{EvalRow, eval_immutable_default, prepare_missing_defaults, validate_immutable_expr},
+    expr::{EvalRow, eval_immutable_default, validate_immutable_expr},
     mvcc::SchemaFenceGuard,
     sql::{ast::Expr, parse_expr_str},
     storage::{
@@ -22,16 +24,8 @@ use crate::{
         tuple::decode_tuple,
     },
 };
-use contracts::rdb::{RdbColumnType, RdbError, RdbResult, RdbValue};
-use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
-
-struct ParentFkTarget<'a> {
-    fk: &'a BoundForeignKey,
-    target_tbl: &'a TableMeta,
-    indexes: Vec<IndexMeta>,
-    col_types: Vec<RdbColumnType>,
-    missing: Arc<[RdbValue]>,
-}
+use contracts::rdb::{RdbError, RdbResult, RdbValue};
+use std::{collections::BTreeMap, ops::ControlFlow};
 
 pub(super) struct AddColumnCheck {
     default_val: RdbValue,
@@ -137,15 +131,13 @@ impl RdbEngine {
         tbl.constraints.extend(constraints);
         tbl.schema_version = tbl.schema_version.saturating_add(1);
         let mut bound_fks = Vec::new();
-        let mut eval_cols = None;
         for con in &tbl.constraints[first_new_con..] {
             if !matches!(con, TableConstraint::ForeignKey { .. }) {
                 continue;
             }
-            let cols = eval_cols.get_or_insert_with(|| table_eval_columns(tbl, Some(&tbl.name)));
             session.check_timeout()?;
             if let Some(PendingConstraintCheck::ForeignKey(bound)) =
-                bind_ddl_constraint(&self.catalog, db_id, tbl, cols, con)?
+                bind_ddl_constraint(&self.catalog, db_id, tbl, &[], con)?
             {
                 bound_fks.push(bound);
             }
@@ -169,82 +161,6 @@ impl RdbEngine {
             failed_check,
             bound_fks,
         }))
-    }
-
-    fn load_parent_target<'a>(
-        &self,
-        db_id: u32,
-        fk: &'a BoundForeignKey,
-        target_tbl: &'a TableMeta,
-        skip_cache: bool,
-    ) -> RdbResult<ParentFkTarget<'a>> {
-        let indexes = self
-            .catalog
-            .list_indexes_for_table(db_id, target_tbl.table_oid)?;
-        let missing = if skip_cache {
-            prepare_missing_defaults(target_tbl).into()
-        } else {
-            self.missing_defaults(target_tbl)
-        };
-        Ok(ParentFkTarget {
-            fk,
-            target_tbl,
-            indexes,
-            col_types: target_tbl.column_types(),
-            missing,
-        })
-    }
-
-    fn check_fk(
-        &self,
-        session: &StatementSession<'_>,
-        snap: &volume::Snapshot,
-        db: &DatabaseMeta,
-        table: &str,
-        target: &ParentFkTarget<'_>,
-        vals: &[RdbValue],
-    ) -> RdbResult<()> {
-        let lookup = ParentKeyLookup {
-            tx_id: None,
-            db,
-            root_db_id: db.parent_db_id.unwrap_or(db.db_id),
-            target_tbl: target.target_tbl,
-            target_indices: &target.fk.ref_indices,
-            vals,
-        };
-        if self.check_parent_key_exists_in_snapshot(
-            session,
-            snap,
-            &lookup,
-            &target.indexes,
-            &target.col_types,
-            &target.missing,
-        )? {
-            return Ok(());
-        }
-        Err(RdbError::foreign_key_violation(format!(
-            "ALTER TABLE on table \"{table}\" violates foreign key constraint \"{}\" referencing \"{}\"",
-            target.fk.name, target.fk.target_tbl.name
-        )))
-    }
-
-    /// Build deduplicated dependent parent version bumps in canonical `table_oid` order,
-    /// excluding self-references already covered by `primary`.
-    fn build_fk_dep_tables<'a>(
-        original: &TableMeta,
-        targets: impl IntoIterator<Item = &'a TableMeta>,
-    ) -> Vec<(TableMeta, TableMeta)> {
-        let mut by_oid = BTreeMap::new();
-        for target in targets {
-            if target.table_oid != original.table_oid {
-                by_oid.entry(target.table_oid).or_insert_with(|| {
-                    let mut bumped = target.clone();
-                    bumped.schema_version = bumped.schema_version.saturating_add(1);
-                    (target.clone(), bumped)
-                });
-            }
-        }
-        by_oid.into_values().collect()
     }
 
     /// Acquire schema fences in canonical `(root_db_id, table_oid)` order, hold `store_commit_lock`
@@ -324,78 +240,65 @@ impl RdbEngine {
     ) -> RdbResult<()> {
         let (original, _updated) = primary;
         // Pre-fetch parent metadata before holding `store_commit_lock`.
-        let (parent_target, dep_tables) = match check {
-            PendingConstraintCheck::Check { .. } => (None, Vec::new()),
+        let (fk_targets, dep_tables) = match check {
+            PendingConstraintCheck::Check { .. } => (Vec::new(), Vec::new()),
             PendingConstraintCheck::ForeignKey(fk) => {
-                let target = self.load_parent_target(db.db_id, fk, &fk.target_tbl, false)?;
-                let deps = Self::build_fk_dep_tables(original, std::iter::once(&fk.target_tbl));
-                (Some(target), deps)
+                ParentFkTarget::prepare(self, db.db_id, original, std::slice::from_ref(fk), true)?
             }
         };
         let child_col_types = original.column_types();
         let child_missing = self.missing_defaults(original);
         let eval_cols = table_eval_columns(original, Some(&original.name));
-        let mut user_err: Option<RdbError> = None;
-        let validate = |snap: &volume::Snapshot, prefix: &[u8]| {
-            visit_prefix_stream(
-                snap,
-                db.branch_id.as_deref(),
-                None,
-                prefix,
-                volume::tree::MAX_SCAN,
-                |_, raw| {
-                    let step = (|| -> RdbResult<()> {
-                        session.check_timeout()?;
-                        let vals =
-                            decode_tuple(raw, &child_col_types, &child_missing, self.slab.as_ref())
-                                .map_err(RdbError::from_model_error)?;
-                        session.check_timeout()?;
-                        match check {
-                            PendingConstraintCheck::Check { name, expr } => {
-                                let erow = EvalRow {
-                                    columns: &eval_cols,
-                                    values: &vals,
-                                };
-                                if CheckConstraintCtx::eval(
-                                    session,
-                                    expr,
-                                    &erow,
-                                    &[],
-                                    &self.config.region,
-                                )? {
-                                    Ok(())
-                                } else {
-                                    Err(CheckConstraintCtx {
-                                        table: &original.name,
-                                        name,
-                                        subject: "existing row",
-                                    }
-                                    .violation())
-                                }
-                            }
-                            PendingConstraintCheck::ForeignKey(fk) => {
-                                let fk_vals: Vec<RdbValue> =
-                                    fk.child_indices.iter().map(|&i| vals[i].clone()).collect();
-                                if fk_vals.iter().any(RdbValue::is_null) {
-                                    return Ok(());
-                                }
-                                let target = parent_target.as_ref().ok_or_else(|| {
-                                    RdbError::internal("missing parent context for FK check")
-                                })?;
-                                self.check_fk(session, snap, db, &original.name, target, &fk_vals)
-                            }
-                        }
-                    })();
-                    if let Err(e) = step {
-                        user_err = Some(e);
-                        return Ok(ControlFlow::Break(()));
+        let mut user_err = None;
+        let check_row = |snap: &volume::Snapshot, raw: &[u8]| -> RdbResult<()> {
+            session.check_timeout()?;
+            let vals = decode_tuple(raw, &child_col_types, &child_missing, self.slab.as_ref())
+                .map_err(RdbError::from_model_error)?;
+            session.check_timeout()?;
+            match check {
+                PendingConstraintCheck::Check { name, expr } => {
+                    let erow = EvalRow {
+                        columns: &eval_cols,
+                        values: &vals,
+                    };
+                    if CheckConstraintCtx::eval(session, expr, &erow, &[], &self.config.region)? {
+                        return Ok(());
                     }
-                    Ok(ControlFlow::Continue(()))
-                },
-            )
-            .map_err(RdbError::from_model_error)
+                    Err(CheckConstraintCtx {
+                        table: &original.name,
+                        name,
+                        subject: "existing row",
+                    }
+                    .violation())
+                }
+                PendingConstraintCheck::ForeignKey(fk) => {
+                    let fk_vals: Vec<RdbValue> =
+                        fk.child_indices.iter().map(|&i| vals[i].clone()).collect();
+                    let target = fk_targets
+                        .first()
+                        .ok_or_else(|| RdbError::internal("missing parent context for FK check"))?;
+                    target.check_values(self, session, snap, db, &original.name, &fk_vals)
+                }
+            }
         };
-        let (fences, ()) = self.with_fenced_snapshot(db, primary, &dep_tables, validate)?;
+        let (fences, ()) =
+            self.with_fenced_snapshot(db, primary, &dep_tables, |snap, prefix| {
+                visit_prefix_stream(
+                    snap,
+                    db.branch_id.as_deref(),
+                    None,
+                    prefix,
+                    volume::tree::MAX_SCAN,
+                    |_, raw| match check_row(snap, raw) {
+                        Ok(()) => Ok(ControlFlow::Continue(())),
+                        Err(e) => {
+                            user_err = Some(e);
+                            Ok(ControlFlow::Break(()))
+                        }
+                    },
+                )
+                .map_err(RdbError::from_model_error)
+            })?;
         if let Some(err) = user_err {
             return Err(err);
         }
@@ -423,37 +326,29 @@ impl RdbEngine {
             || check.failed_check.is_some();
 
         // Pre-fetch bound parent metadata before holding `store_commit_lock`.
-        let mut fk_targets = Vec::new();
-        if !needs_empty_check {
-            for fk in &check.bound_fks {
-                let (target_tbl, skip_cache) = if fk.target_tbl.table_oid == original.table_oid {
-                    let has_new = fk.ref_indices.iter().any(|&i| i >= original.columns.len());
-                    (if has_new { &fk.target_tbl } else { original }, has_new)
-                } else {
-                    (&fk.target_tbl, false)
-                };
-                // Skip `missing_defaults_cache` when a self-FK references the unpublished column.
-                fk_targets.push(self.load_parent_target(db.db_id, fk, target_tbl, skip_cache)?);
-            }
-        }
-        let dep_tables =
-            Self::build_fk_dep_tables(original, check.bound_fks.iter().map(|fk| &fk.target_tbl));
+        let (fk_targets, dep_tables) = ParentFkTarget::prepare(
+            self,
+            db.db_id,
+            original,
+            &check.bound_fks,
+            !needs_empty_check,
+        )?;
         let default_val = std::slice::from_ref(&check.default_val);
-        let validate = |snap: &volume::Snapshot, prefix: &[u8]| {
-            let mut has_rows = false;
-            visit_prefix_stream(snap, db.branch_id.as_deref(), None, prefix, 1, |_, _| {
-                has_rows = true;
-                Ok(ControlFlow::Break(()))
-            })
-            .map_err(RdbError::from_model_error)?;
-            if has_rows {
-                for target in &fk_targets {
-                    self.check_fk(session, snap, db, &updated.name, target, default_val)?;
+        let (fences, has_rows) =
+            self.with_fenced_snapshot(db, primary, &dep_tables, |snap, prefix| {
+                let mut has_rows = false;
+                visit_prefix_stream(snap, db.branch_id.as_deref(), None, prefix, 1, |_, _| {
+                    has_rows = true;
+                    Ok(ControlFlow::Break(()))
+                })
+                .map_err(RdbError::from_model_error)?;
+                if has_rows {
+                    for target in &fk_targets {
+                        target.check_values(self, session, snap, db, &updated.name, default_val)?;
+                    }
                 }
-            }
-            Ok(has_rows)
-        };
-        let (fences, has_rows) = self.with_fenced_snapshot(db, primary, &dep_tables, validate)?;
+                Ok(has_rows)
+            })?;
 
         if has_rows {
             if let Some(name) = &check.failed_check {
