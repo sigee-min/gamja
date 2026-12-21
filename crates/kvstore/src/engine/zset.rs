@@ -260,24 +260,26 @@ pub(super) fn cmd_zrange(
             break;
         }
         for mut item in resp.items {
-            if let (Some(AttributeValue::B(member)), Some(score)) =
-                (item.remove(ATTR_MEMBER), decode_score(&item))
-            {
-                if seen >= target_lo {
-                    let member = RespValue::BulkString(Bytes::from(member));
-                    if with_scores {
-                        let pair = [member, RespValue::Double(score)];
-                        if let Err(e) = budget.push_scored(&mut out, pair) {
-                            return e;
-                        }
-                    } else if let Err(e) = budget.push(&mut out, member) {
+            let Some(AttributeValue::B(member)) = item.remove(ATTR_MEMBER) else {
+                return RespValue::error("ERR corrupt sorted set member");
+            };
+            let Some(score) = decode_score(&item) else {
+                return RespValue::error("ERR corrupt sorted set score");
+            };
+            if seen >= target_lo {
+                let member = RespValue::BulkString(Bytes::from(member));
+                if with_scores {
+                    let pair = [member, RespValue::Double(score)];
+                    if let Err(e) = budget.push_scored(&mut out, pair) {
                         return e;
                     }
+                } else if let Err(e) = budget.push(&mut out, member) {
+                    return e;
                 }
-                seen += 1;
-                if seen >= need_total {
-                    break;
-                }
+            }
+            seen += 1;
+            if seen >= need_total {
+                break;
             }
         }
         match resp.last_evaluated_key {
