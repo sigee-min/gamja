@@ -6,10 +6,12 @@ import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import * as autoIndexApi from '@/lib/api/storage/autoIndex';
+import * as downloadApi from '@/lib/api/storage/download';
+import { RagPlayground } from '@/components/shared/auto-rag/RagPlayground';
 import type { AutoRagStatusReply } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { BucketTools } from '@/views/user/browser/BucketTools';
-import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
+import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC, SAMPLE_TABLE } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -31,9 +33,11 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getCatalog: vi.fn(),
     getUserUsage: vi.fn(),
     containerCommand: vi.fn(),
-    getUserEndpoints: vi.fn(),
+    getUserEndpoints: vi.fn(), getUserTables: vi.fn(), hybridSearchTable: vi.fn(), hybridSearchUserTable: vi.fn(),
   };
 });
+
+vi.mock('@/lib/api/storage/download', () => ({ download: vi.fn() }));
 
 vi.mock('@/lib/api/storage/autoIndex', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api/storage/autoIndex')>();
@@ -135,6 +139,7 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     vi.mocked(api.listUserProjections).mockResolvedValue([]);
     vi.mocked(api.getUserEndpoints).mockResolvedValue({ s3: 'https://s3.gamja.local' });
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [] });
   });
 
   it('BucketTools: renders bucket-scoped Auto-Index control with safe providers, reconcile, disable-via-PUT, and no policy-id/DLQ editor', async () => {
@@ -174,6 +179,28 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenLastCalledWith({ bucket: 'ml-data', enabled: false }, 'csrf-user', { signal: expect.any(AbortSignal) }));
     expect(screen.getByText('4')).toBeInTheDocument();
     expect(api.deleteUserAutoRag).not.toHaveBeenCalled();
+  });
+
+  it('RagPlayground: search, replay, export, source nav, cross-bucket block, errors, gen change, stale switch, branch guard', async () => {
+    const user = userEvent.setup(); const writeText = vi.fn().mockResolvedValue(undefined); Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const pg = (bucket: string, generation = 1, br?: string) => <TooltipProvider><NotificationProvider><RagPlayground bucket={bucket} csrfToken="csrf-u" branchName={br} status={{ revision: 1, bucket, policy_id: `bucket.${bucket}`, enabled: true, target_table: `rag.${bucket}`, max_object_bytes: 16_777_216, state: 'ready', indexed: 3, pending: 0, failed: 0, generation, provider_fingerprint: 'fp-1' }} /></NotificationProvider></TooltipProvider>;
+    const click = (name: string | RegExp) => user.click(screen.getByRole('button', { name }));
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [{ ...SAMPLE_TABLE, name: 'rag.ml-data' }] }); vi.mocked(downloadApi.download).mockResolvedValue(undefined);
+    vi.mocked(api.hybridSearchUserTable).mockResolvedValue({ table: 'rag.ml-data', table_id: 1, plan: null, items: [{ key: { pk: { S: 'a' } }, score: 1.5, sparse_rank: 1, dense_rank: null, item: { bucket: { S: 'ml-data' }, object_key: { S: "docs/it's.md" }, chunk_index: { N: '0' }, body: { S: 'raft consensus' } } }, { key: { pk: { S: 'b' } }, score: 0.4, sparse_rank: 2, dense_rank: null, item: { bucket: { S: 'other-bucket' }, object_key: { S: 'secret.md' }, body: { S: 'cross' } } }] });
+    vi.mocked(api.getCatalog).mockResolvedValue({ buckets: ['ml-data'], prefixes: [], objects: [{ key: "docs/it's.md", size: 10, modified_unix_seconds: 1, version: 'v1' }] });
+    const view = render(pg('ml-data'));
+    await user.type(await screen.findByRole('textbox', { name: 'Lexical Query (BM25)' }), 'raft'); await user.type(screen.getByRole('textbox', { name: 'Dense Vector' }), '0.1, 0.2, 0.3'); await click('Run Search');
+    expect(await screen.findByText('Dense vector must contain exactly 4 numbers')).toBeInTheDocument(); expect(api.hybridSearchUserTable).not.toHaveBeenCalled();
+    await user.clear(screen.getByRole('textbox', { name: 'Dense Vector' })); await click('Run Search');
+    expect(await screen.findByText('raft consensus')).toBeInTheDocument(); expect(screen.getByText('Cross-bucket source omitted')).toBeInTheDocument(); expect(screen.getAllByText(/no query embedding generated/i).length).toBeGreaterThan(0);
+    expect(api.hybridSearchTable).not.toHaveBeenCalled(); expect(api.hybridSearchUserTable).toHaveBeenCalledWith('rag.ml-data', expect.objectContaining({ sparse_index: 'bm25_idx', text_query: 'raft', dense_vector: null, include_item: true }), 'csrf-u', expect.any(Object));
+    await click(/docs\/it's\.md/); await waitFor(() => expect(downloadApi.download).toHaveBeenCalledWith('/console/api/user/objects/download?share=ml-data&path=docs%2Fit%27s.md&version=v1', "it's.md"));
+    await click('Copy CLI'); expect(writeText).toHaveBeenCalledWith(expect.stringContaining('"$CONSOLE_COOKIE"')); expect(writeText.mock.calls[0][0]).not.toContain('csrf-u');
+    await click('Replay'); await waitFor(() => expect(api.hybridSearchUserTable).toHaveBeenCalledTimes(2)); view.rerender(pg('ml-data', 2)); expect(await screen.findByText(/gen 1 → live gen 2/)).toBeInTheDocument();
+    let res!: (v: Awaited<ReturnType<typeof api.hybridSearchUserTable>>) => void; vi.mocked(api.hybridSearchUserTable).mockReturnValueOnce(new Promise((r) => { res = r; })); await click('Run Search');
+    vi.mocked(api.getUserTables).mockResolvedValueOnce({ tables: [{ ...SAMPLE_TABLE, name: 'rag.bucket-b', sparse_indexes: [] }] }); view.rerender(pg('bucket-b'));
+    res({ table: 'rag.ml-data', table_id: 1, plan: null, items: [{ key: { pk: { S: 'stale' } }, score: 9, item: { body: { S: 'STALE_HIT' } } }] });
+    expect(await screen.findByText(/No sparse index is configured/)).toBeInTheDocument(); expect(screen.queryByText('STALE_HIT')).not.toBeInTheDocument(); view.rerender(pg('bucket-b', 1, 'feat-x')); expect(await screen.findByText(/not supported on branch feat-x/)).toBeInTheDocument();
   });
 
   it('Admin DataView: renders Auto-RAG Pipelines section with Radix filter, Replay, and PaginationBar', async () => {

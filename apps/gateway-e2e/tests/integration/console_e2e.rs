@@ -216,7 +216,10 @@ fn tenant_template_policy(volume_actions: Value) -> String {
             {
                 "Effect": "Allow",
                 "Action": ["tables-console:*", "dynamodb:*", "gamjavector:*"],
-                "Resource": "arn:aws:dynamodb:*:*:table/team_${aws:PrincipalTag/tenant_suffix}_*"
+                "Resource": [
+                    "arn:aws:dynamodb:*:*:table/team_${aws:PrincipalTag/tenant_suffix}_*",
+                    "arn:aws:dynamodb:*:*:table/rag.bucket-${aws:PrincipalTag/tenant_suffix}"
+                ]
             },
             {
                 "Effect": "Allow", "Action": volume_actions,
@@ -1189,6 +1192,7 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
 async fn console_tenant_isolation_branches_as_of_and_route_iam() -> Result<()> {
     let cluster = ConsoleCluster::start_with_agent_config("console-tenant-e2e", 41, |cfg| {
         cfg.block = Some(Default::default());
+        cfg.limits.memory_bytes = Some(128 * 1024 * 1024);
     })?;
     let pw = "console-pw-w25-123";
     let set_endpoints = |cfg: &mut ConsoleConfig| {
@@ -1200,8 +1204,34 @@ async fn console_tenant_isolation_branches_as_of_and_route_iam() -> Result<()> {
     let (admin, origin) = cluster
         .start_admin("console-admin-e2e", pw, None, set_endpoints)
         .await?;
+    use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
+    use gamja_gateway::s3::{S3GatewayConfig, S3GatewayNode};
+    let mut sc = S3GatewayConfig::default();
+    (sc.base.bind, sc.base.metrics_bind) = (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), None);
+    let agent_addr = Some(cluster.agent.rpc_addr().to_string());
+    let tls_dir = Some(cluster.issue_pki_dir(PeerRole::GatewayS3, "s3")?);
+    sc.base.bootstrap = Some(transport::BootstrapSettings {
+        agent_addr,
+        tls_dir,
+        ..Default::default()
+    });
+    (sc.auth.public_origin, sc.auth.allow_insecure_loopback) = (origin.clone(), true);
+    let s3_gw = S3GatewayNode::start(sc).await?;
+    let (ec, ek) =
+        ConsoleCluster::sign_leaf_bytes(&cluster.ca, cluster.next_serial(), PeerRole::Edge, "e")?;
+    let ca = cluster.ca.cert_pem().as_bytes();
+    let etls = gateway_kit::http::ClusterTlsReloader::new().install_material(&ec, &ek, ca)?;
+    let gw = s3_gw.s3_addr().to_string();
+    let e = EdgeUnderTest::start(EdgeRole::Data, etls, |u| {
+        u.gw_s3 = UpstreamTarget::new(gw, "localhost");
+    })
+    .await;
+    let s3_url = format!("http://{}", e.addr);
     let user = cluster
-        .start_user("console-user-e2e", &origin, pw, set_endpoints)
+        .start_user("console-user-e2e", &origin, pw, |cfg| {
+            set_endpoints(cfg);
+            cfg.s3_endpoint = Some(s3_url.clone());
+        })
         .await?;
     let authority = admin.authority().unwrap();
     let user_auth = user.authority().unwrap();
@@ -1538,7 +1568,7 @@ PUT /console/api/admin/auth/config | 200 | {{"settings":{{"expected_revision":0,
         &a,
         &format!(
             r#"
-GET /console/api/user/endpoints | 200 | - | {{"s3":"https://s3.wave25.test"}}
+GET /console/api/user/endpoints | 200 | - | {{"s3":"{s3_url}"}}
 GET /console/api/user/objects/summary?bucket=bucket-a | 200 | - | {{"soft_bytes":1000000}}
 GET /console/api/user/objects/summary?bucket=bucket-b | 403
 POST /console/api/user/objects/copy | 200 | {{"source_bucket":"bucket-a","source_key":"hello.txt","dest_bucket":"bucket-a","dest_key":"hello-copy.txt"}}
@@ -1887,6 +1917,74 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
         ),
     )
     .await;
+
+    // Phase 5: Tenant RAG Playground E2E (auto-index, 128->129, retrieval, replay, authz).
+    let (ds, rb) = (DatasetId(bucket_a.dataset), json!({"bucket":"bucket-a"}));
+    let rec = "/console/api/user/autorag/bucket/reconcile";
+    let hs = "/console/api/user/tables/rag.bucket-a/hybrid-search";
+    let raft = "raft consensus leader election quorum log replication";
+    run_cases(&a, r#"POST /console/api/user/autorag/bucket/put | 200 | {"bucket":"bucket-a","enabled":true,"include_suffixes":[".md"]} | {"target_table":"rag.bucket-a"}"#).await;
+    let put =
+        |k: &str, v: &[u8]| obj_cli.put_object_bytes(ds, k, v, model::ObjectCondition::Any, &[]);
+    put("docs/raft.md", raft.as_bytes())?;
+    put("docs/b.md", b"nvme")?;
+    put("docs/c.md", b"oidc")?;
+    let e1 = a.post_ok(rec, &rb).await?;
+    let g1 = a
+        .post_ok("/console/api/user/autorag/bucket/get", &rb)
+        .await?;
+    assert!(
+        e1["enqueued_missing_or_stale"].as_u64().unwrap() <= 3
+            && g1["indexed"].as_u64().unwrap() >= 3
+    );
+    let ms = cluster.agent.microstore_router();
+    let st = || {
+        ms.shards()
+            .iter()
+            .try_for_each(|s| s.runtime().settle_all_pending_objects())
+    };
+    for i in 0..contracts::MAX_OBJECT_BATCH - 5 {
+        put(&format!("p/{i:03}.txt"), b"")?;
+        if i % 32 == 31 || i + 1 == contracts::MAX_OBJECT_BATCH - 5 {
+            tokio::task::block_in_place(st)?;
+        }
+    }
+    run_cases(&a, r#"POST /console/api/user/autorag/bucket/reconcile | 200 | {"bucket":"bucket-a"} | {"enqueued_missing_or_stale":0}"#).await;
+    put("p/overflow.md", b"overflowsentinel")?;
+    tokio::task::block_in_place(st)?;
+    assert!(
+        a.post_ok(rec, &rb).await?["enqueued_missing_or_stale"]
+            .as_u64()
+            .unwrap()
+            <= 1
+    );
+    run_cases(&a, r#"POST /console/api/user/autorag/bucket/reconcile | 200 | {"bucket":"bucket-a"} | {"enqueued_missing_or_stale":0}"#).await;
+    let ts = a.get_ok("/console/api/user/tables").await?;
+    let tb = ts["tables"].as_array().unwrap();
+    let si = &tb.iter().find(|t| t["name"] == "rag.bucket-a").unwrap()["sparse_indexes"][0]["name"];
+    let q = json!({"sparse_index":si,"text_query":"raft consensus quorum","top_k":3,"include_item":true,"explain":true});
+    let (r1, r2) = (a.post_ok(hs, &q).await?, a.post_ok(hs, &q).await?);
+    let ov = a.post_ok(hs, &json!({"sparse_index":si,"text_query":"overflowsentinel","top_k":3,"include_item":true})).await?;
+    let (i1, i2) = (&r1["items"][0], &r2["items"][0]);
+    assert_eq!(i1["item"]["object_key"]["S"], "docs/raft.md");
+    assert_eq!(ov["items"][0]["item"]["object_key"]["S"], "p/overflow.md");
+    assert_eq!((&i1["key"], &i1["score"]), (&i2["key"], &i2["score"]));
+    let pb = json!({"bucket":"bucket-a","key":"docs/raft.md","method":"GET","expires_secs":300});
+    let u = a.post_ok("/console/api/user/objects/presign", &pb).await?;
+    let dl = cluster
+        .edge_client
+        .send(HttpRequest::new(Method::GET, u["url"].as_str().unwrap()))
+        .await
+        .unwrap();
+    assert_eq!((dl.status.as_u16(), dl.text().unwrap()), (200, raft));
+    let bc = format!("POST {hs} | 403 | {q}\nPOST /console/api/user/objects/presign | 403 | {pb}");
+    run_cases(&b, &bc).await;
+    run_cases(&a, &format!("POST {hs} | 400 | {{\"dense_index\":\"missing_idx\",\"dense_vector\":[0.1,0.2],\"top_k\":3}}")).await;
+    for (h, s) in [((BRANCH, "feat-x"), 404), (historical, 400)] {
+        assert_eq!(a.send(Method::POST, hs, &[h], Some(&q)).await?.status, s);
+    }
+    e.stop().await;
+    let _ = s3_gw.shutdown().await;
 
     idp.shutdown().await;
     let _ = (&user_auth, &plat, owners_tid);
