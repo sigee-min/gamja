@@ -153,14 +153,24 @@ impl KvEngine {
         if matches!(checked, RespValue::SimpleError(_)) || actual as u64 == expected {
             return checked;
         }
-        let kind = match meta.kind {
-            KeyType::Set => "set",
-            KeyType::Hash => "hash",
-            KeyType::List => "list",
-            KeyType::ZSet => "sorted set",
-            KeyType::String | KeyType::Deleted => "collection",
-        };
-        RespValue::error(format!("ERR corrupt {kind} count"))
+        corrupt_count_err(meta.kind)
+    }
+
+    /// Reject count underflow before retiring or updating a collection root.
+    /// Rechecks the fence on underflow so concurrent root edits retry.
+    pub(super) fn checked_remove_len(
+        &self,
+        pk: &str,
+        prev: &KeyMeta,
+        removed: u64,
+    ) -> Result<Option<u64>, RespValue> {
+        if let Some(remaining) = prev.len.checked_sub(removed) {
+            return Ok(Some(remaining));
+        }
+        if !self.collection_unchanged(pk, Some(prev))? {
+            return Ok(None);
+        }
+        Err(corrupt_count_err(prev.kind))
     }
 
     pub(super) fn batch_get_field_keys(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
@@ -332,6 +342,17 @@ fn preflight_rpc(req: &TableRpcRequest) -> Result<(), RespValue> {
     encode_rpc_request(req)
         .map(|_| ())
         .map_err(|e| RespValue::error(format!("ERR request exceeds TablePort frame budget: {e}")))
+}
+
+fn corrupt_count_err(kind: KeyType) -> RespValue {
+    let kind = match kind {
+        KeyType::Set => "set",
+        KeyType::Hash => "hash",
+        KeyType::List => "list",
+        KeyType::ZSet => "sorted set",
+        KeyType::String | KeyType::Deleted => "collection",
+    };
+    RespValue::error(format!("ERR corrupt {kind} count"))
 }
 
 pub(crate) fn conflict_err() -> RespValue {

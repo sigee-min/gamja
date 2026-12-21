@@ -159,12 +159,11 @@ fn zrem_atomic(
             return Ok(0);
         }
 
-        let mut next = prev.clone();
-        next.len = next.len.saturating_sub(removed);
-        next.rev = KeyMeta::next_rev(Some(&prev));
-
-        if next.len == 0 {
-            let publication = engine.publication(pk, Some(&prev), false)?;
+        let Some(remaining) = engine.checked_remove_len(pk, &prev, removed)? else {
+            continue;
+        };
+        let publication = engine.publication(pk, Some(&prev), false)?;
+        if remaining == 0 {
             publication.retire(engine, pk, &mut actions);
             let idx = schema::key_index_key(ks, raw_key)?;
             actions.push(TransactWriteAction::Delete {
@@ -173,7 +172,9 @@ fn zrem_atomic(
                 condition: None,
             });
         } else {
-            let publication = engine.publication(pk, Some(&prev), false)?;
+            let mut next = prev.clone();
+            next.len = remaining;
+            next.rev = KeyMeta::next_rev(Some(&prev));
             publication.publish(engine, pk, &mut next, &mut actions);
         }
 

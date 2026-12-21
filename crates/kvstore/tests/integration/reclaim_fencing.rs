@@ -278,15 +278,7 @@ fn collection_length_bound_rejects_corrupt_reads_and_overflow_growth() {
     let mut meta = schema::parse_meta(table.get_raw_row(&pk, schema::META_SK).unwrap()).unwrap();
     let mut seed_len = |len| {
         meta.len = len;
-        let item = schema::meta_item(pk.clone(), &mut meta);
-        table
-            .put_item(&PutItemReq {
-                table_id: TableId(99),
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            })
-            .unwrap();
+        put_meta(&table, &pk, &mut meta);
     };
     seed_len(i64::MAX as u64 + 1);
     let (card, range) = (
@@ -324,6 +316,92 @@ fn collection_length_bound_rejects_corrupt_reads_and_overflow_growth() {
         exec(&engine, &mut s, &["ZCARD", "z"]),
         RespValue::integer(i64::MAX)
     );
+}
+
+fn put_meta(table: &RealKvTable, pk: &str, meta: &mut schema::KeyMeta) {
+    let item = schema::meta_item(pk.to_owned(), meta);
+    let result = table.put_item(&PutItemReq {
+        table_id: TableId(99),
+        item,
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn collection_remove_underflow_checks_fence_before_retiring() {
+    for (add, rem, kind, label) in [
+        ("HSET", "HDEL", schema::KeyType::Hash, "hash"),
+        ("SADD", "SREM", schema::KeyType::Set, "set"),
+        ("ZADD", "ZREM", schema::KeyType::ZSet, "sorted set"),
+    ] {
+        let (engine, table, _) = make_engine(1000);
+        let mut s = SessionState::new(1, "ns", "cl", false);
+        let ks = s.keyspace();
+        let pk = schema::data_pk(&ks, b"k").unwrap();
+        let stripe = schema::stripe_pk(&ks, schema::key_stripe(b"k")).unwrap();
+        let idx_sk = schema::encode_key_bytes(b"k");
+        let (add_args, check_c) = match kind {
+            schema::KeyType::Hash => (
+                vec![add, "k", "a", "1", "b", "2", "c", "3"],
+                (vec!["HGET", "k", "c"], RespValue::bulk("3")),
+            ),
+            schema::KeyType::ZSet => (
+                vec![add, "k", "1", "a", "2", "b", "3", "c"],
+                (vec!["ZSCORE", "k", "c"], RespValue::Double(3.0)),
+            ),
+            _ => (
+                vec![add, "k", "a", "b", "c"],
+                (vec!["SISMEMBER", "k", "c"], RespValue::integer(1)),
+            ),
+        };
+        assert_eq!(exec(&engine, &mut s, &add_args), RespValue::integer(3));
+        let mut meta =
+            schema::parse_meta(table.get_raw_row(&pk, schema::META_SK).unwrap()).unwrap();
+        meta.len = 1;
+        put_meta(&table, &pk, &mut meta);
+        let snap = || {
+            (
+                table.rows_for_pk(&pk),
+                table.get_raw_row(&stripe, &idx_sk),
+                watermark(&table, &pk),
+            )
+        };
+        let (before, writes) = (snap(), table.transact_write_calls.load(Ordering::SeqCst));
+        assert_eq!(
+            exec(&engine, &mut s, &[rem, "k", "a", "b"]),
+            RespValue::error(format!("ERR corrupt {label} count"))
+        );
+        assert_eq!(
+            (table.transact_write_calls.load(Ordering::SeqCst), snap()),
+            (writes, before)
+        );
+        let (table_cb, pk_cb, mut repaired) = (table.clone(), pk.clone(), meta.clone());
+        table
+            .before_batch_get_hook
+            .lock()
+            .replace(Box::new(move || {
+                (repaired.len, repaired.rev) = (3, repaired.rev + 1);
+                put_meta(&table_cb, &pk_cb, &mut repaired);
+            }));
+        let reads = table.batch_get_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            exec(&engine, &mut s, &[rem, "k", "a", "a", "missing", "b"]),
+            RespValue::integer(2)
+        );
+        assert_eq!(table.batch_get_calls.load(Ordering::SeqCst), reads + 2);
+        let after = schema::parse_meta(table.get_raw_row(&pk, schema::META_SK).unwrap()).unwrap();
+        assert_eq!(after.len, 1);
+        assert_eq!(exec(&engine, &mut s, &check_c.0), check_c.1);
+        assert_eq!(
+            exec(&engine, &mut s, &[rem, "k", "c", "c", "missing"]),
+            RespValue::integer(1)
+        );
+        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+        assert!(table.get_raw_row(&stripe, &idx_sk).is_none());
+        assert_eq!(watermark(&table, &pk), 1);
+    }
 }
 
 fn watermark(table: &RealKvTable, pk: &str) -> u64 {
