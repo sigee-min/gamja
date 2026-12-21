@@ -1,6 +1,6 @@
 use contracts::{
     ObjectService,
-    auto_rag::AutoRagPolicy,
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy},
     branch::{BranchId, BranchRef},
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
@@ -434,4 +434,7 @@ pub(super) struct RecordingGroupState {
     pub(super) short_status_replies: Mutex<VecDeque<usize>>,
     pub(super) point_status_reads: AtomicUsize,
     pub(super) events: Mutex<Vec<Option<u64>>>,
+    pub(super) autorag_calls: AtomicUsize,
+    pub(super) autorag_dlq: Mutex<Vec<AutoRagDlqEntry>>,
+    pub(super) autorag_script: Mutex<VecDeque<Result<contracts::auto_rag::rpc::AutoRagRpcResp>>>,
 }
