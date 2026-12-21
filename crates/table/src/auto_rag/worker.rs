@@ -98,28 +98,33 @@ pub(super) enum NormalErrorAction {
 pub use super::store::VisiblePage;
 
 /// Pinned snapshot for streaming visible policies across bounded physical-key pages
-/// at a single visibility boundary.
-pub struct PolicySnapshot(volume::Snapshot);
+/// at a single visibility boundary, reusing the active B+Tree cursor between pages.
+pub struct PolicySnapshot {
+    snap: volume::Snapshot,
+    cursor: volume::PrefixPageCursor,
+}
 
 impl PolicySnapshot {
     /// Stream at most `limit` physical policy rows strictly after `after_key`,
     /// invoking `visit` only for visible (non-staged) policies from this snapshot.
     /// Returns `(raw_scanned, next_after)`.
     pub fn visit_page(
-        &self,
+        &mut self,
         after_key: Option<&[u8]>,
         limit: usize,
         mut visit: impl FnMut(AutoRagPolicy) -> Result<()>,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        super::store::scan_visible_page_with(
-            &self.0,
-            AUTO_RAG_POLICY_PREFIX,
-            after_key,
-            limit,
-            decode_policy,
-            |row| &row.policy_id,
-            |_, policy| visit(policy),
-        )
+        let snap = &self.snap;
+        self.cursor.visit_page(snap, after_key, limit, |key, raw| {
+            super::store::visit_visible_entry(
+                snap,
+                key,
+                raw,
+                decode_policy,
+                |row| &row.policy_id,
+                |_, policy| visit(policy),
+            )
+        })
     }
 }
 
@@ -299,7 +304,10 @@ impl AutoRagWorker {
 
     /// Acquire a pinned storage snapshot for streaming policies at one visibility boundary.
     pub fn policy_snapshot(&self) -> Result<PolicySnapshot> {
-        Ok(PolicySnapshot(self.engine.store().snapshot()?))
+        Ok(PolicySnapshot {
+            snap: self.engine.store().snapshot()?,
+            cursor: volume::PrefixPageCursor::new(AUTO_RAG_POLICY_PREFIX)?,
+        })
     }
 
     /// List visible Auto-RAG policies.

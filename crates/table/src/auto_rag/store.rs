@@ -328,32 +328,25 @@ pub struct VisiblePage<T> {
     pub next_after: Option<Vec<u8>>,
 }
 
-/// Scans at most `limit` raw entries under `prefix` strictly after `after`,
-/// filtering out staged bucket records from the same snapshot while preserving
-/// physical-key pagination and propagating decoding and storage errors.
-pub(super) fn scan_visible_page_with<T>(
+/// Decode one entry and invoke `visit` only when it is visible (non-staged) in `snap`.
+pub(super) fn visit_visible_entry<T>(
     snap: &Snapshot,
-    prefix: &[u8],
-    after: Option<&[u8]>,
-    limit: usize,
+    key: &[u8],
+    raw: &[u8],
     decode: fn(&[u8]) -> Result<T>,
     policy_id: fn(&T) -> &str,
     mut visit: impl FnMut(&[u8], T) -> Result<()>,
-) -> Result<(usize, Option<Vec<u8>>)> {
-    if limit == 0 {
-        return Ok((0, after.map(<[u8]>::to_vec)));
+) -> Result<()> {
+    let entry = decode(raw)?;
+    if !staged(snap, policy_id(&entry))? {
+        visit(key, entry)?;
     }
-    let page = snap.scan_prefix(prefix, after, limit.clamp(1, volume::tree::MAX_SCAN))?;
-    let raw_scanned = page.entries.len();
-    for (key, raw) in &page.entries {
-        let entry = decode(raw)?;
-        if !staged(snap, policy_id(&entry))? {
-            visit(key, entry)?;
-        }
-    }
-    Ok((raw_scanned, page.next_cursor.clone()))
+    Ok(())
 }
 
+/// Scans at most `limit` raw entries under `prefix` strictly after `after`,
+/// filtering out staged bucket records from the same snapshot while preserving
+/// physical-key pagination and propagating decoding and storage errors.
 pub(super) fn scan_visible_page<T>(
     snap: &Snapshot,
     prefix: &[u8],
@@ -362,16 +355,26 @@ pub(super) fn scan_visible_page<T>(
     decode: fn(&[u8]) -> Result<T>,
     policy_id: fn(&T) -> &str,
 ) -> Result<VisiblePage<T>> {
-    let mut entries = Vec::new();
-    let (raw_scanned, next_after) =
-        scan_visible_page_with(snap, prefix, after, limit, decode, policy_id, |k, v| {
+    if limit == 0 {
+        return Ok(VisiblePage {
+            entries: Vec::new(),
+            raw_scanned: 0,
+            next_after: after.map(<[u8]>::to_vec),
+        });
+    }
+    let page = snap.scan_prefix(prefix, after, limit.clamp(1, volume::tree::MAX_SCAN))?;
+    let raw_scanned = page.entries.len();
+    let mut entries = Vec::with_capacity(raw_scanned);
+    for (key, raw) in &page.entries {
+        visit_visible_entry(snap, key, raw, decode, policy_id, |k, v| {
             entries.push((k.to_vec(), v));
             Ok(())
         })?;
+    }
     Ok(VisiblePage {
         entries,
         raw_scanned,
-        next_after,
+        next_after: page.next_cursor.clone(),
     })
 }
 

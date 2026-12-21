@@ -6,7 +6,10 @@ use super::{
     runtime::{AutoRagQueueStats, AutoRagRuntime, MAX_POLICY_REVISION_RETRIES, QueuedAutoRagItem},
 };
 use contracts::{
-    auto_rag::{AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord},
+    auto_rag::{
+        AUTO_RAG_POLICY_PREFIX, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
+        BucketAutoIndexJobRecord,
+    },
     events::CloudEvent,
 };
 use model::{DatasetId, Error, Result, io};
@@ -28,8 +31,9 @@ enum ItemProgress {
 enum TraversalPhase {
     Sizing {
         cursor: Option<Vec<u8>>,
-        any_match: bool,
         max_object_bytes: u64,
+        page_ids: VecDeque<String>,
+        overflow: bool,
     },
     Dispatch {
         cursor: Option<Vec<u8>>,
@@ -219,8 +223,9 @@ impl AutoRagRuntime {
                 let phase = if needs_sizing {
                     TraversalPhase::Sizing {
                         cursor: None,
-                        any_match: false,
                         max_object_bytes: 0,
+                        page_ids: VecDeque::new(),
+                        overflow: false,
                     }
                 } else {
                     TraversalPhase::Dispatch {
@@ -243,19 +248,24 @@ impl AutoRagRuntime {
         let dataset_hint = item.dataset_hint;
         if let TraversalPhase::Sizing {
             cursor,
-            any_match,
             max_object_bytes,
+            page_ids,
+            overflow,
         } = &mut traversal.phase
         {
-            let snap = match &traversal.snap {
+            let snap = match &mut traversal.snap {
                 Some(snap) => snap,
                 None => traversal.snap.insert(worker.policy_snapshot()?),
             };
             let (raw, next_after) = snap
                 .visit_page(cursor.as_deref(), rows_left, |policy| {
                     if policy.matches_object(&event.bucket, &event.object_key) {
-                        *any_match = true;
                         *max_object_bytes = (*max_object_bytes).max(policy.max_object_bytes);
+                        if page_ids.len() < POLICY_SELECTION_PAGE_LIMIT {
+                            page_ids.push_back(policy.policy_id);
+                        } else {
+                            *overflow = true;
+                        }
                     }
                     Ok(())
                 })
@@ -265,13 +275,21 @@ impl AutoRagRuntime {
                 *cursor = Some(next);
                 return Ok(ItemProgress::Yielded);
             }
-            if !*any_match {
+            if page_ids.is_empty() {
                 return Ok(ItemProgress::Done);
             }
+            let (next_cursor, eof) = if *overflow {
+                let after = page_ids
+                    .back()
+                    .map(|id| [AUTO_RAG_POLICY_PREFIX, id.as_bytes()].concat());
+                (after, false)
+            } else {
+                (None, true)
+            };
             traversal.phase = TraversalPhase::Dispatch {
-                cursor: None,
-                eof: false,
-                page_ids: VecDeque::new(),
+                cursor: next_cursor,
+                eof,
+                page_ids: std::mem::take(page_ids),
                 hydrated: false,
                 max_object_bytes: *max_object_bytes,
                 read_error: None,
@@ -310,7 +328,7 @@ impl AutoRagRuntime {
             }
         }
         if page_ids.is_empty() && !*eof {
-            let snap = match &traversal.snap {
+            let snap = match &mut traversal.snap {
                 Some(snap) => snap,
                 None => traversal.snap.insert(worker.policy_snapshot()?),
             };

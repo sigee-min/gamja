@@ -24,7 +24,7 @@ pub(super) use scan::{
     read_payload, reserve_raw_scan_row, reserve_scan_lease, retain_row, retain_value,
     validate_scan_bounds,
 };
-pub use scan::{Scan, Value};
+pub use scan::{PrefixPageCursor, Scan, Value};
 
 /// Committed-root `PageRead` adapter backed by the Store's verified page cache.
 /// Never reads uncommitted/pending pages.
