@@ -6,7 +6,7 @@ use contracts::auto_rag::{
     AutoRagDlqPage, AutoRagStatusReply, BUCKET_AUTO_INDEX_POLICY_PREFIX, DLQ_PAGE_SIZE,
     rpc::{
         AutoRagDlqReplayReport, AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp,
-        MAX_AUTORAG_STATUS_BATCH, decode_autorag_rpc_req, decode_autorag_rpc_resp,
+        MAX_AUTORAG_STATUS_BATCH, PolicyMutation, decode_autorag_rpc_req, decode_autorag_rpc_resp,
         encode_autorag_rpc_req, encode_autorag_rpc_resp,
     },
     validate_policy_id,
@@ -122,11 +122,17 @@ impl AutoRagClient {
                     validate_policy_id(eid)?;
                 }
                 match policy_id {
-                    Some(_) => AutoRagService::call_keyed(&self.target, &autorag_shard_key(req), req),
+                    Some(_) => validate_replay_reply(
+                        req,
+                        AutoRagService::call_keyed(&self.target, &autorag_shard_key(req), req)?,
+                    ),
                     None => self.replay_all_dlq(*limit),
                 }
             }
-            other => AutoRagService::call_keyed(&self.target, &autorag_shard_key(other), req),
+            other => validate_replay_reply(
+                other,
+                AutoRagService::call_keyed(&self.target, &autorag_shard_key(other), req)?,
+            ),
         }
     }
 
@@ -142,16 +148,11 @@ impl AutoRagClient {
                 entry_id: None,
                 limit: remaining,
             };
-            let AutoRagRpcResp::ReplayReport(part) = AutoRagService::call_on(&conn, &req)? else {
+            let AutoRagRpcResp::ReplayReport(part) =
+                validate_replay_reply(&req, AutoRagService::call_on(&conn, &req)?)?
+            else {
                 return Err(unexpected_rpc_reply("ReplayReport"));
             };
-            if part.attempted > remaining
-                || part.recovered.checked_add(part.still_failing) != Some(part.attempted)
-                || part.replayed_ids.len() != part.recovered
-                || part.replayed_ids.iter().any(String::is_empty)
-            {
-                return Err(Error::corruption("inconsistent Auto-RAG DLQ replay report"));
-            }
             report.attempted += part.attempted;
             report.recovered += part.recovered;
             report.still_failing += part.still_failing;
@@ -179,6 +180,55 @@ impl AutoRagClient {
         }
         Ok(statuses)
     }
+}
+
+fn validate_replay_reply(req: &AutoRagRpcReq, resp: AutoRagRpcResp) -> Result<AutoRagRpcResp> {
+    let (budget, entry_id, policy) = match req {
+        AutoRagRpcReq::ReplayDlq {
+            entry_id, limit, ..
+        } => (*limit, entry_id.as_deref(), None),
+        AutoRagRpcReq::Mutate {
+            policy_id,
+            change:
+                PolicyMutation::Replay {
+                    expected,
+                    entry_id,
+                    limit,
+                },
+        } => (
+            *limit,
+            entry_id.as_deref(),
+            Some((policy_id.as_str(), expected)),
+        ),
+        _ => return Ok(resp),
+    };
+    let report = match (policy, &resp) {
+        (None, AutoRagRpcResp::ReplayReport(report)) => report,
+        (Some((policy_id, expected)), AutoRagRpcResp::Replayed(report, status))
+            if status.policy.policy_id == policy_id =>
+        {
+            expected.check(&status.policy)?;
+            report
+        }
+        (None, _) => return Err(unexpected_rpc_reply("ReplayReport")),
+        (Some(_), _) => return Err(unexpected_rpc_reply("Auto-RAG replay and committed status")),
+    };
+    let max_attempts = if entry_id.is_some() {
+        budget.min(1)
+    } else {
+        budget
+    };
+    if report.attempted > max_attempts
+        || report.recovered.checked_add(report.still_failing) != Some(report.attempted)
+        || report.replayed_ids.len() != report.recovered
+        || report
+            .replayed_ids
+            .iter()
+            .any(|id| id.is_empty() || entry_id.is_some_and(|want| id != want))
+    {
+        return Err(Error::corruption("inconsistent Auto-RAG DLQ replay report"));
+    }
+    Ok(resp)
 }
 
 fn read_statuses_on(

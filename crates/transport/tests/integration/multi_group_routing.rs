@@ -8,8 +8,11 @@ mod recorders;
 use crate::common::TestCerts;
 use contracts::{
     auto_rag::{
-        AutoRagDlqEntry as DE, AutoRagDlqPage,
-        rpc::{AutoRagDlqReplayReport as Rr, AutoRagRpcReq as AQ, AutoRagRpcResp as AR},
+        AutoRagDlqEntry as DE, AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply, PolicyBinding,
+        PolicyOwner,
+        rpc::{
+            AutoRagDlqReplayReport as Rr, AutoRagRpcReq as AQ, AutoRagRpcResp as AR, PolicyMutation,
+        },
     },
     controller::ReplicaGroupRecord,
     projection::DeleteProjectionReq,
@@ -386,7 +389,8 @@ fn verify_sqs_list_coverage(
                 }
                 let rl = || [fi, si].map(|i| dispatch::REPLAY_LIMITS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
                 assert_eq!(((ac(la), ac(lb)), rl()), ((0, 0), [0, 0]));
-                let rr = |at, rc, sf, ids: &[&str]| Ok(AR::ReplayReport(Rr { attempted: at, recovered: rc, still_failing: sf, replayed_ids: ids.iter().map(|x| (*x).into()).collect() }));
+                let rep = |at, rc, sf, ids: &[&str]| Rr { attempted: at, recovered: rc, still_failing: sf, replayed_ids: ids.iter().map(|x| (*x).into()).collect() };
+                let rr = |at, rc, sf, ids: &[&str]| Ok(AR::ReplayReport(rep(at, rc, sf, ids)));
                 let (co, ia) = (disc(&E::corruption("")), disc(&E::InvalidArgument("".into())));
                 for (lim, r1, r2, wl, want) in [
                     (1, rr(1, 1, 0, &["a1"]), rr(1, 1, 0, &["b1"]), [1, 0], Ok((1, 1, 0, &["a1"][..]))),
@@ -403,6 +407,44 @@ fn verify_sqs_list_coverage(
                     match want {
                         Ok((at, rc, sf, ids)) => assert!(matches!(got, Ok(AR::ReplayReport(rp)) if (rp.attempted, rp.recovered, rp.still_failing) == (at, rc, sf) && rp.replayed_ids == ids), "lim={lim}"),
                         Err(k) => assert_eq!(disc(&got.unwrap_err()), k, "lim={lim}"),
+                    }
+                }
+                let binding = PolicyBinding::new(PolicyOwner::User("alice".into())).unwrap();
+                let rpd = |at, rc, sf, ids: &[&str], pid: &str, b| Ok(AR::Replayed(rep(at, rc, sf, ids), Box::new(AutoRagStatusReply { policy: AutoRagPolicy { policy_id: pid.into(), binding: b, ..la.policies.lock()[&rkey].clone() }, stats: Default::default(), dlq_entries: vec![], dlq_next_cursor: None })));
+                let mr = |e: Option<&str>, limit| AQ::Mutate { policy_id: rkey.clone(), change: PolicyMutation::Replay { expected: binding.clone(), entry_id: e.map(Into::into), limit } };
+                let (p, b) = (Some(rkey.as_str()), Some(binding.clone()));
+                let _ = (ac(la), ac(lb));
+                for (i, (req, reply, wl, want)) in [
+                    (rq(p, None, 2), rr(0, 0, 0, &[]), 2, Ok((0, 0, 0, &[][..]))),
+                    (rq(p, None, 3), rr(3, 2, 1, &["e1", "e2"]), 3, Ok((3, 2, 1, &["e1", "e2"]))),
+                    (rq(p, Some("e1"), 2), rr(1, 1, 0, &["e1"]), 2, Ok((1, 1, 0, &["e1"]))),
+                    (mr(None, 2), rpd(0, 0, 0, &[], &rkey, b.clone()), 2, Ok((0, 0, 0, &[]))),
+                    (mr(None, 3), rpd(2, 1, 1, &["e1"], &rkey, b.clone()), 3, Ok((2, 1, 1, &["e1"]))),
+                    (rq(p, None, 2), rr(2, 1, 0, &["e1"]), 2, Err(co)),
+                    (mr(None, 2), rpd(2, 1, 0, &["e1"], &rkey, b.clone()), 2, Err(co)),
+                    (rq(p, None, 1), rr(2, 2, 0, &["e1", "e2"]), 1, Err(co)),
+                    (rq(p, Some("e1"), 2), rr(2, 1, 1, &["e1"]), 2, Err(co)),
+                    (rq(p, None, 2), rr(1, 1, 0, &[]), 2, Err(co)),
+                    (mr(None, 2), rpd(1, 1, 0, &[""], &rkey, b.clone()), 2, Err(co)),
+                    (rq(p, Some("e1"), 2), rr(1, 1, 0, &["e2"]), 2, Err(co)),
+                    (mr(Some("e1"), 2), rpd(1, 1, 0, &["e2"], &rkey, b.clone()), 2, Err(co)),
+                    (rq(p, None, 2), Ok(AR::Unit), 2, Err(co)),
+                    (mr(None, 2), rr(0, 0, 0, &[]), 2, Err(co)),
+                    (mr(None, 2), rpd(0, 0, 0, &[], &rkey, None), 2, Err(conf)),
+                    (mr(None, 2), rpd(0, 0, 0, &[], "other", b), 2, Err(co)),
+                    (mr(None, 2), Err(E::InvalidArgument("x".into())), 2, Err(ia)),
+                ].into_iter().enumerate() {
+                    la.autorag_script.lock().clear(); lb.autorag_script.lock().clear();
+                    la.autorag_script.lock().push_back(reply);
+                    let is_mut = matches!(req, AQ::Mutate { .. });
+                    let got = rcli.call(&req);
+                    let expect_rl = if fi == 0 { [wl, 0] } else { [0, wl] };
+                    assert_eq!(((ac(la), ac(lb)), rl()), ((1, 0), expect_rl), "row={i}");
+                    match (want, got) {
+                        (Ok((at, rc, sf, ids)), Ok(AR::Replayed(rp, st))) if is_mut => assert!(st.policy.policy_id == rkey && st.policy.binding.as_ref() == Some(&binding) && (rp.attempted, rp.recovered, rp.still_failing) == (at, rc, sf) && rp.replayed_ids == ids, "row={i}"),
+                        (Ok((at, rc, sf, ids)), Ok(AR::ReplayReport(rp))) if !is_mut => assert!((rp.attempted, rp.recovered, rp.still_failing) == (at, rc, sf) && rp.replayed_ids == ids, "row={i}"),
+                        (Err(k), Err(e)) => assert_eq!(disc(&e), k, "row={i}"),
+                        (w, g) => panic!("row={i}: want={w:?} got={g:?}"),
                     }
                 }
                 f.autorag_script.lock().clear(); s.autorag_script.lock().clear();
