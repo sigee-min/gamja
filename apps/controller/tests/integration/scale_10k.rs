@@ -456,3 +456,102 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     );
     c.shutdown()
 }
+
+#[test]
+fn paged_resync_268_pages_and_fail_closed_controls() -> Result<()> {
+    use contracts::controller::{
+        SnapshotResyncCursor as C, TopologyDelta, WatchTopologyDeltaReply as R,
+        binary_codec::encode_watch_topology_delta_reply as enc,
+    };
+    use std::{collections::VecDeque, sync::Arc};
+    let pki = pki::test_support::TestPki::generate("r268")?;
+    let (sc, sk) = pki.issue_bytes(PeerRole::Controller, "c")?;
+    let (cc, ck) = pki.issue_bytes(PeerRole::Agent, "a")?;
+    let q = Arc::new(parking_lot::Mutex::new((VecDeque::new(), 0)));
+    let hq = q.clone();
+    let h: Arc<transport::ControllerHandler> = Arc::new(move |_| {
+        let mut s = hq.lock();
+        let b: Vec<u8> = s.0.pop_front().unwrap_or_default();
+        s.1 += 1;
+        Box::pin(async move { transport::ControllerHttpResponse::binary(200, b) })
+    });
+    let cfg = transport::ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into());
+    let svcs = transport::MultiplexServices::default().with_controller_api(h);
+    let srv = transport::start_controller_tls(cfg, svcs, &sc, &sk, pki.ca_bytes())?;
+    let url = vec![format!("https://{}", srv.address())];
+    let cli = ControllerClient::connect_mtls(url, pki.ca_bytes(), &cc, &ck)?;
+    let d0 = TopologyDelta::default().with_computed_hash()?;
+    let base: R = de(
+        r#"{"revision":7,"epoch":3,"leader_id":"00000000000000000000000000000001","leader_addr":"127.0.0.1:7443","full_snapshot":{"epoch":3,"revision":7,"min_term":1}}"#,
+    );
+    let a0 = mk_agent_record(rep_u16(1), "n", "r", 1000, ReplicaRole::Standalone, None);
+    let g0 = mk_group(group_id(1), rep_u16(1), vec![rep_u16(1)]);
+    let mk = |rev, k: u16, f: &str, cur: Option<(u32, u32, u32)>| {
+        let mut p = base.clone();
+        (p.revision, p.delta, p.active_features) = (
+            rev,
+            (rev == 7 && k == 1).then(|| d0.clone()),
+            Some(vec![f.into()]),
+        );
+        let c = |(a, g, u)| C {
+            snapshot_revision: rev,
+            agent_offset: a,
+            group_offset: g,
+            unavailable_offset: u,
+        };
+        p.next_snapshot_cursor = cur.map(c);
+        let s = p.full_snapshot.as_mut().unwrap();
+        s.revision = rev;
+        match k {
+            0 => {}
+            267 => s.replica_groups.push(g0.clone()),
+            268 => s.unavailable_replicas.push(rep_u16(2)),
+            _ => {
+                s.agents.push(a0.clone());
+                s.agents[0].replica_id = rep_u16(k);
+            }
+        }
+        enc(&p).unwrap()
+    };
+    let run = |pages: Vec<Vec<u8>>| {
+        *q.lock() = (pages.into(), 0);
+        let res = cli.watch_topology_delta(&watch_req(0));
+        (res, q.lock().1)
+    };
+    let cur = |i: u16| (i < 268).then(|| (i.min(266).into(), u32::from(i == 267), 0));
+    let (res, reqs) = run((1..=268).map(|i| mk(7, i, "f1", cur(i))).collect());
+    let out = res?;
+    let s = out.full_snapshot.unwrap();
+    let ids: Vec<_> = s.agents.iter().map(|a| a.replica_id).collect();
+    let want: Vec<_> = (1..=266).map(rep_u16).collect();
+    assert!(
+        reqs == 268
+            && out.delta.as_ref() == Some(&d0)
+            && out.active_features == Some(vec!["f1".into()])
+    );
+    assert!(
+        ids == want && s.replica_groups.iter().eq([&g0]) && s.unavailable_replicas == [rep_u16(2)]
+    );
+    let p1 = mk(7, 1, "f1", Some((1, 0, 0)));
+    let (rs, rr) = run(vec![p1.clone(), mk(8, 2, "f2", None)]);
+    let r2 = rs?;
+    assert!(
+        rr == 2
+            && r2.revision == 8
+            && r2.delta.is_none()
+            && r2.active_features == Some(vec!["f2".into()])
+            && r2.full_snapshot.unwrap().agents[0].replica_id == rep_u16(2)
+    );
+    for (p, n) in [
+        (vec![mk(7, 0, "f1", Some((0, 0, 0)))], 1),
+        (vec![p1.clone(), mk(7, 0, "f1", None)], 2),
+        (vec![p1.clone(), mk(7, 0, "f1", Some((1, 0, 0)))], 2),
+        (vec![p1, mk(7, 2, "f2", None)], 2),
+    ] {
+        let (e, r) = run(p);
+        assert!(r == n && matches!(e, Err(Error::Corruption(_))));
+    }
+    let (e, r) = run((1..=6).map(|rv| mk(rv, 1, "f1", Some((1, 0, 0)))).collect());
+    assert!(r == 6 && matches!(e, Err(Error::OutcomeUnknown(_))));
+    Ok(())
+}

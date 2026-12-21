@@ -162,7 +162,6 @@ pub fn encode_full_resync_page(
 #[derive(Clone, Debug, Default)]
 pub struct FullResyncAssembler {
     assembled: Option<ClusterMapEpoch>,
-    expected_cursor: Option<SnapshotResyncCursor>,
 }
 
 impl FullResyncAssembler {
@@ -174,8 +173,10 @@ impl FullResyncAssembler {
     ///
     /// Returns `Ok(None)` when additional pages remain (caller should request the reply's
     /// `next_snapshot_cursor`), or `Ok(Some(ClusterMapEpoch))` once the final page completes the
-    /// snapshot. Fails closed with [`Error::Corruption`] on revision/epoch drift, cursor mismatch,
-    /// or total records exceeding [`MAX_FULL_RESYNC_RECORDS`].
+    /// snapshot. Only a standalone empty snapshot may finish with zero records; every continuation
+    /// or nonterminal page must advance at least one record and stay below the record cap when
+    /// requesting another page. Fails closed with [`Error::Corruption`] on revision/epoch drift,
+    /// zero progress, cursor mismatch, or total records exceeding [`MAX_FULL_RESYNC_RECORDS`].
     pub fn push_reply(
         &mut self,
         reply: WatchTopologyDeltaReply,
@@ -220,6 +221,15 @@ impl FullResyncAssembler {
             ));
         }
 
+        let progressed = !page.agents.is_empty()
+            || !page.replica_groups.is_empty()
+            || !page.unavailable_replicas.is_empty();
+        if !progressed && (self.assembled.is_some() || reply.next_snapshot_cursor.is_some()) {
+            return Err(Error::Corruption(
+                "full-resync page made no forward progress".into(),
+            ));
+        }
+
         if let Some(next_cursor) = reply.next_snapshot_cursor {
             if next_cursor.snapshot_revision != page.revision
                 || (next_cursor.agent_offset as usize) != next_agents
@@ -230,11 +240,12 @@ impl FullResyncAssembler {
                     "full-resync next_snapshot_cursor does not match accumulated counts".into(),
                 ));
             }
-            if let Some(prev) = self.expected_cursor
-                && next_cursor == prev
+            if next_agents == MAX_FULL_RESYNC_RECORDS
+                && next_groups == MAX_FULL_RESYNC_RECORDS
+                && next_unavailable == MAX_FULL_RESYNC_RECORDS
             {
                 return Err(Error::Corruption(
-                    "full-resync next_snapshot_cursor made no forward progress".into(),
+                    "full-resync continuation requested at MAX_FULL_RESYNC_RECORDS cap".into(),
                 ));
             }
         }
@@ -252,12 +263,10 @@ impl FullResyncAssembler {
             .unavailable_replicas
             .extend(page.unavailable_replicas);
 
-        if let Some(next_cursor) = reply.next_snapshot_cursor {
-            self.expected_cursor = Some(next_cursor);
+        if reply.next_snapshot_cursor.is_some() {
             return Ok(None);
         }
 
-        self.expected_cursor = None;
         Ok(self.assembled.take())
     }
 }

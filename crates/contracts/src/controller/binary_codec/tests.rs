@@ -336,6 +336,8 @@ fn codec_fixture_bytes_and_boundaries() {
     base.labels = (0..64)
         .map(|i| (format!("k{i:099}"), "v".repeat(250)))
         .collect();
+    let lb = 100_000 * encoded_len(&base, CTRL_WIRE_CONFIG).unwrap();
+    assert!(lb.div_ceil(MAX_CTRL_FRAME_BYTES) >= 268);
     let mut r: WatchTopologyDeltaReply = serde_json::from_str(r#"{"revision":7,"epoch":3,"leader_id":"00000000000000000000000000000001","leader_addr":"10.0.0.1:7443","active_features":["f1"],"full_snapshot":{"epoch":3,"revision":7,"min_term":2,"decision_group":"09090909090909090909090909090909","replica_groups":[{"group_id":"09090909090909090909090909090909","leader_replica":"00000000000000000000000000000001","term":2,"members":["00000000000000000000000000000001"],"last_promotion_ms":1,"sub_quorum_fail_closed":false}],"unavailable_replicas":["00000000000000000000000000000002"]}}"#).unwrap();
     let d = TopologyDelta::default().with_computed_hash().unwrap();
     r.delta = Some(d.clone());
@@ -384,6 +386,37 @@ fn codec_fixture_bytes_and_boundaries() {
             .is_err()
         );
     }
+    let max = crate::controller::MAX_FULL_RESYNC_RECORDS;
+    let g0 = r.full_snapshot.as_ref().unwrap().replica_groups[0].clone();
+    let mut bare = base.clone();
+    bare.labels.clear();
+    let mk = |ep, rv, n, u, cur: Option<u32>| {
+        let (mut p, f) = (r.clone(), u32::from(n == max));
+        p.epoch = ep;
+        let c = |x| SnapshotResyncCursor {
+            snapshot_revision: 7,
+            agent_offset: x,
+            group_offset: x * f,
+            unavailable_offset: x * f,
+        };
+        p.next_snapshot_cursor = cur.map(c);
+        let s = p.full_snapshot.as_mut().unwrap();
+        (s.epoch, s.revision) = (ep, rv);
+        s.agents = vec![bare.clone(); n];
+        s.replica_groups = vec![g0.clone(); n * f as usize];
+        s.unavailable_replicas = vec![replica_id(1); u];
+        p
+    };
+    let mut part = FullResyncAssembler::new();
+    let sat = mk(3, 7, max, max, Some(max as u32));
+    assert!(matches!(part.push_reply(sat), Err(Error::Corruption(_))));
+    part.push_reply(mk(3, 7, 1, 0, Some(1))).unwrap();
+    for (ep, rv, u) in [(4, 7, 0), (3, 8, 0), (3, 7, max + 1)] {
+        let bad = mk(ep, rv, usize::from(u == 0), u, None);
+        assert!(matches!(part.push_reply(bad), Err(Error::Corruption(_))));
+    }
+    let fin = part.push_reply(mk(3, 7, 1, 0, None)).unwrap().unwrap();
+    assert_eq!(fin.agents.len(), 2);
 
     #[cfg(feature = "table")]
     {
