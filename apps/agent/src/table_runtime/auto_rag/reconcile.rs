@@ -5,7 +5,11 @@
 //! metadata `\x82rag_doc/<policy_id>/g<gen>/<key>` in bounded pages: enqueues/indexes missing
 //! or stale documents and deletes orphaned documents whose S3 objects were removed.
 
-use super::{backfill::BucketBinding, reader::AutoRagListedObject, runtime::AutoRagRuntime};
+use super::{
+    backfill::BucketBinding,
+    reader::{AutoRagListedObject, PolicyObjectCursor},
+    runtime::AutoRagRuntime,
+};
 use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, ReconcileBucketAutoIndexResp,
@@ -82,8 +86,7 @@ impl AutoRagRuntime {
         let worker = self.worker_for_policy(&policy, expected_epoch)?;
         let active_gen = job.active_generation;
         let active_table_id = job.active_table_id;
-        let mut bucket_cursor: Option<String> = None;
-        let mut bucket_eof = false;
+        let mut bucket_cursor = PolicyObjectCursor::new(&policy, None);
         let mut bucket_buf: VecDeque<AutoRagListedObject> = VecDeque::new();
 
         let mut idx_cursor: Option<String> = None;
@@ -94,28 +97,12 @@ impl AutoRagRuntime {
         let mut deleted_orphans = 0u64;
 
         loop {
-            while bucket_buf.is_empty() && !bucket_eof {
-                let (page, next) = reader.list_objects(
-                    bucket,
-                    "",
-                    bucket_cursor.as_deref(),
-                    RECONCILE_PAGE_SIZE,
-                )?;
-                let last_key = page.last().map(|o| o.key.clone());
-                let page_len = page.len();
-                for obj in page {
-                    if obj.size <= policy.max_object_bytes
-                        && policy.matches_object(bucket, &obj.key)
-                    {
+            while bucket_buf.is_empty() && !bucket_cursor.is_done() {
+                let page = bucket_cursor.next_page(reader.as_ref(), RECONCILE_PAGE_SIZE)?;
+                for obj in page.objects {
+                    if obj.size <= policy.max_object_bytes {
                         bucket_buf.push_back(obj);
                     }
-                }
-                if let Some(cursor) =
-                    next.or_else(|| (page_len >= RECONCILE_PAGE_SIZE).then_some(last_key?))
-                {
-                    bucket_cursor = Some(cursor);
-                } else {
-                    bucket_eof = true;
                 }
             }
 
