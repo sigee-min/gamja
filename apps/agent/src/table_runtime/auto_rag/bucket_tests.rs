@@ -1345,6 +1345,83 @@ mod scale {
         }
         assert!(rt.step_once(1)? >= 1 && dlt(&b2)[..28] == [1; 28] && dlt(&b2)[28..] == [0; 12]);
         assert!(rt.step_once(1)? >= 1 && q() == 6 && dlt(&b2) == [1; 40] && rc() == 0);
+        // C4n: snapshot replacement recomputes the uncommitted suffix and its read.
+        let lim = |lo: usize, hi: usize, cap: u64| -> Result<()> {
+            (lo..hi).try_for_each(|i| {
+                let mut p = rt.get_policy(&format!("p-{i:03}"))?.unwrap();
+                p.max_object_bytes = cap;
+                up(&p).map(|_| ())
+            })
+        };
+        let dlq = |p: usize| {
+            rt.list_dlq(Some(&format!("p-{p:03}")), 32, None)
+                .unwrap()
+                .entries
+                .len()
+        };
+        let dlq_all = || (0..40).map(dlq).collect::<Vec<_>>();
+        let rb = |v| r.max_read_bytes.swap(v, Ordering::Relaxed);
+        let far = || std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let check = |bi: &[u64], bd: &[usize], f: &dyn Fn(usize) -> Option<bool>| {
+            (0..40).all(|i| match f(i) {
+                Some(ok) => att()[i] - bi[i] == u64::from(ok) && dlq(i) - bd[i] == usize::from(!ok),
+                None => att()[i] == bi[i] && dlq(i) == bd[i],
+            })
+        };
+        // (id, key, pre_cap, suf_cap, pre20, post20, fault)
+        let cases: &[(&str, &str, u64, u64, u64, u64, bool)] = &[
+            ("8", "all/h.txt", 8, 8, 8, 64, false),
+            ("9", "all/l.txt", 64, 8, 64, 8, false),
+            ("10", "all/e.txt", 64, 64, 64, 64, true),
+            ("11", "all/u.txt", 64, 64, 64, 64, false),
+        ];
+        for (idx, &(id, key, pre, suf, pre20, post20, fault)) in cases.iter().enumerate() {
+            lim(0, 16, pre)?;
+            lim(16, 40, suf)?;
+            lim(20, 21, pre20)?;
+            r.put("docs", key, &format!("e-{id}"), vec![b'x'; 32]);
+            if fault {
+                r.set_read_fault("docs", key, ReadFault::Backend("boom"));
+            }
+            let (bi, bd, pre_ok) = (att(), dlq_all(), pre == 64 && !fault);
+            let _ = (rb(0), rc());
+            assert!(rt.enqueue_cloud_event(ev(id, key), None)?);
+            assert!((0..4).all(|_| rt.step_once(1).unwrap() >= 1) && rc() == 1 && rb(0) == pre);
+            assert!(check(&bi, &bd, &|i| (i < 16).then_some(pre_ok)));
+            st.put_kv(&pk20, b"corrupt")?;
+            assert!(st.expire_stale_snapshot_pins_at(far(), 95) >= 1);
+            assert!(rt.step_once(1).is_err() && is_c(rt.step_once(1).err()));
+            r.clear_read_fault("docs", key);
+            st.put_kv(&pk20, &saved20)?;
+            if pre20 != post20 {
+                lim(20, 21, post20)?;
+            }
+            let want_lim = suf.max(post20);
+            assert!(rt.drain_pending()? >= 1 && q() == 7 + idx as u64);
+            assert_eq!((id, rc(), rb(0)), (id, 1, want_lim));
+            assert!(check(&bi, &bd, &|i| {
+                Some(if i < 16 {
+                    pre_ok
+                } else {
+                    (if i == 20 { post20 } else { suf }) == 64
+                })
+            }));
+        }
+        // Retry of failure recording keeps the bound read error without re-reading.
+        lim(0, 40, 64)?;
+        r.put("docs", "all/f.txt", "e-12", vec![b'z'; 32]);
+        r.set_read_fault("docs", "all/f.txt", ReadFault::Backend("boom"));
+        let (bf_i, bf_d) = (att(), dlq_all());
+        let saved_sk20 = st.snapshot()?.get(&sk20)?.unwrap()[..].to_vec();
+        st.put_kv(&sk20, b"corrupt")?;
+        let _ = rc();
+        assert!(rt.enqueue_cloud_event(ev("12", "all/f.txt"), None)?);
+        assert!((0..5).any(|_| is_c(rt.step_once(1).err())) && rc() == 1);
+        assert!((0..40).all(|i| dlq(i) - bf_d[i] == usize::from(i < 20)));
+        st.put_kv(&sk20, &saved_sk20)?;
+        assert!(rt.drain_pending()? >= 1 && q() == 11 && rc() == 0);
+        assert!(check(&bf_i, &bf_d, &|_| Some(false)));
+        r.clear_read_fault("docs", "all/f.txt");
         Ok(())
     }
 }
