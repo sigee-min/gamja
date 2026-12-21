@@ -239,6 +239,52 @@ async fn sql_ddl_dml_joins_aggregates_upsert_returning_jsonb_and_copy() {
         vec![I4(100)]
     );
 
+    // Canonical PostgreSQL types: scalars, arrays, aliases, unknowns, and Describe metadata.
+    use contracts::rdb::RdbColumnType as T;
+    let pg = [
+        (16, "bool", 1, T::Bool, Some(1000)),
+        (17, "bytea", -1, T::Bytea, None),
+        (20, "int8", 8, T::Int8, Some(1016)),
+        (21, "int2", 2, T::Int2, Some(1005)),
+        (23, "int4", 4, T::Int4, Some(1007)),
+        (25, "text", -1, T::Text, Some(1009)),
+        (700, "float4", 4, T::Float4, Some(1021)),
+        (701, "float8", 8, T::Float8, Some(1022)),
+        (1114, "timestamp", 8, T::Timestamp, None),
+        (1184, "timestamptz", 8, T::Timestamptz, None),
+        (1700, "numeric", -1, T::Numeric, None),
+        (2950, "uuid", 16, T::Uuid, None),
+        (3802, "jsonb", -1, T::Jsonb, None),
+        (16385, "vector", -1, T::Vector(None), None),
+    ];
+    let want_b: Vec<_> = pg.iter().map(|&(o, n, l, _, _)| (o, n, l)).collect();
+    assert_eq!(T::PG_BUILTINS, want_b.as_slice());
+    let mut desc = vec![(1043, T::Text)];
+    for (oid, name, len, ty, arr_oid) in pg {
+        let (arr, ao) = (T::Array(Box::new(ty.clone())), arr_oid.unwrap_or(2277));
+        assert_eq!(ty.pg_type_oid(), oid);
+        assert_eq!(ty.pg_type_name(), name);
+        assert_eq!(T::pg_type_size(oid), len);
+        assert_eq!(T::from_pg_oid(oid), Some(ty.clone()));
+        assert_eq!(arr.pg_type_oid(), ao);
+        assert_eq!(arr.pg_type_name(), format!("{name}[]"));
+        assert_eq!(T::from_pg_oid(ao), arr_oid.map(|_| arr.clone()));
+        desc.push((oid, ty));
+        if let Some(a) = arr_oid {
+            desc.push((a, arr));
+        }
+    }
+    for (oid, want) in [(1043, Some(T::Text)), (0, None), (2277, None), (999, None)] {
+        assert_eq!((T::from_pg_oid(oid), T::pg_type_size(oid)), (want, -1));
+    }
+    assert_eq!(T::Vector(Some(3)).pg_type_oid(), 16385);
+    assert_eq!(T::Vector(Some(3)).pg_type_name(), "vector(3)");
+    for (poid, want) in desc {
+        let r = h.engine.describe_statement(&s, "SELECT $1", &[poid]).await;
+        let c = &r.unwrap().columns[0];
+        assert_eq!((&c.col_type, c.type_oid), (&want, want.pg_type_oid()));
+    }
+
     // Explicit NULL (literal, bound parameter, expression) must not allocate a sequence value.
     for (tbl, col_def) in [
         ("serial_null_t", "id SERIAL PRIMARY KEY"),

@@ -98,7 +98,7 @@ pub(super) fn resolve_expr_type(
         Expr::Param(idx) => Ok(param_oids
             .get(idx.saturating_sub(1))
             .copied()
-            .and_then(pg_oid_to_column_type)),
+            .and_then(RdbColumnType::from_pg_oid)),
         Expr::Column { table, name } => Ok(lookup
             .resolve(table.as_deref(), name)
             .and_then(|i| input_types.get(i).cloned())),
@@ -210,33 +210,4 @@ pub(super) fn resolve_expr_type(
         }
         Expr::Row(_) => Ok(None),
     }
-}
-
-/// Map a PostgreSQL parameter type OID to its canonical [`RdbColumnType`].
-pub(super) fn pg_oid_to_column_type(oid: u32) -> Option<RdbColumnType> {
-    use RdbColumnType as T;
-    Some(match oid {
-        16 => T::Bool,
-        17 => T::Bytea,
-        20 => T::Int8,
-        21 => T::Int2,
-        23 => T::Int4,
-        25 | 1043 => T::Text,
-        700 => T::Float4,
-        701 => T::Float8,
-        1114 => T::Timestamp,
-        1184 => T::Timestamptz,
-        1700 => T::Numeric,
-        2950 => T::Uuid,
-        3802 => T::Jsonb,
-        16385 => T::Vector(None),
-        1000 => T::Array(Box::new(T::Bool)),
-        1005 => T::Array(Box::new(T::Int2)),
-        1007 => T::Array(Box::new(T::Int4)),
-        1009 => T::Array(Box::new(T::Text)),
-        1016 => T::Array(Box::new(T::Int8)),
-        1021 => T::Array(Box::new(T::Float4)),
-        1022 => T::Array(Box::new(T::Float8)),
-        _ => return None,
-    })
 }
