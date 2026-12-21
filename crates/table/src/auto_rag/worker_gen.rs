@@ -44,12 +44,7 @@ impl AutoRagWorker {
 
     /// Check whether this policy was created by disabling auto-index on an unused name.
     pub fn has_disabled_bucket_reservation(&self, policy_id: &str) -> Result<bool> {
-        Ok(self
-            .engine
-            .store()
-            .snapshot()?
-            .get_with(&store::disabled_reservation_key(policy_id), |_| Ok(()))?
-            .is_some())
+        store::has_disabled_reservation_snap(&self.engine.store().snapshot()?, policy_id)
     }
 
     /// Look up the persisted [`DocChunkIndexRecord`] for `(policy_id, generation, bucket, object_key)`.

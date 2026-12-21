@@ -378,6 +378,61 @@ pub(super) fn scan_visible_page<T>(
     })
 }
 
+pub(crate) const BOUNDED_SCAN_PAGE_LIMIT: usize = 16;
+pub(crate) const AUTO_RAG_ROOT_PREFIX: &[u8] = b"\x82rag_";
+
+pub(crate) fn before_slash_prefix(prefix: &[u8]) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    if let Some(last) = out.last_mut() {
+        debug_assert_eq!(*last, b'/');
+        *last = b'.';
+    }
+    out
+}
+
+pub(crate) fn has_disabled_reservation_snap(snap: &Snapshot, policy_id: &str) -> Result<bool> {
+    Ok(snap
+        .get_with(&disabled_reservation_key(policy_id), |_| Ok(()))?
+        .is_some())
+}
+
+pub(super) enum ScanStep {
+    Continue,
+    Jump(Vec<u8>),
+    Stop,
+}
+
+/// Stream at most `BOUNDED_SCAN_PAGE_LIMIT` physical rows per page (including
+/// invisible staged rows) from one pinned `PrefixPageCursor`, reusing the
+/// active B+Tree leaf cursor across pages.
+pub(super) fn stream_bounded_pages(
+    cursor: &mut volume::PrefixPageCursor,
+    mut after: Option<Vec<u8>>,
+    mut visit: impl FnMut(&Snapshot, &[u8], &[u8]) -> Result<ScanStep>,
+) -> Result<()> {
+    loop {
+        let mut next_step = ScanStep::Continue;
+        let (_, next_after) = cursor.visit_page(
+            after.as_deref(),
+            BOUNDED_SCAN_PAGE_LIMIT,
+            |snap, key, raw| {
+                if matches!(next_step, ScanStep::Continue) {
+                    next_step = visit(snap, key, raw)?;
+                }
+                Ok(())
+            },
+        )?;
+        match next_step {
+            ScanStep::Stop => return Ok(()),
+            ScanStep::Jump(target) => after = Some(target),
+            ScanStep::Continue => match next_after {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            },
+        }
+    }
+}
+
 /// A point read must report the fence. A scan omits just the staged bucket
 /// from the same snapshot and still propagates decoding and storage errors.
 pub(super) fn scan_visible<T>(

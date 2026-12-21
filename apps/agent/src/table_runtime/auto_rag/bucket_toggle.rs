@@ -466,23 +466,19 @@ impl AutoRagRuntime {
     pub fn get_bucket_auto_index(&self, bucket: &str) -> Result<BucketAutoIndexStatus> {
         validate_bucket_name(bucket)?;
         let policy_id = bucket_auto_index_policy_id(bucket)?;
-        let worker = self.zero_egress_worker();
-        let all_policies = worker.list_policies()?;
+        let evidence = self
+            .zero_egress_worker()
+            .metadata_snapshot()?
+            .read_bucket_status(bucket, &policy_id)?;
+        let other_policies = evidence.other_policies;
+        let toggle_policy = evidence.toggle_policy;
+        let job = evidence.job;
+        let stats = evidence.stats;
+        let has_reservation = evidence.has_disabled_reservation;
 
-        let mut other_policies: Vec<String> = all_policies
-            .iter()
-            .filter(|p| p.source_bucket == bucket && p.policy_id != policy_id)
-            .map(|p| p.policy_id.clone())
-            .collect();
-        other_policies.sort_unstable();
-
-        let toggle_policy = all_policies
-            .into_iter()
-            .find(|p| p.policy_id == policy_id && p.source_bucket == bucket);
         if let Some(policy) = &toggle_policy {
             self.check_binding(policy)?;
         }
-        let job = worker.get_bucket_job(bucket)?;
 
         let Some(policy) = toggle_policy else {
             return Ok(BucketAutoIndexStatus {
@@ -506,8 +502,6 @@ impl AutoRagRuntime {
                 other_policies,
             });
         };
-
-        let stats = worker.stats(&policy.policy_id)?;
         let (state, indexed, pending, failed, generation, provider_fingerprint, last_reconciled_ms) =
             match job {
                 Some(ref j) => {
@@ -558,7 +552,9 @@ impl AutoRagRuntime {
                     )
                 }
                 None => {
-                    self.require_disabled_reservation(&policy)?;
+                    if policy.enabled || !has_reservation {
+                        return Err(unowned_table(&policy.target_table));
+                    }
                     (
                         BucketAutoIndexPhase::Disabled,
                         stats.indexed_objects,
@@ -724,15 +720,10 @@ impl AutoRagRuntime {
     }
 
     pub(crate) fn check_unshared_bucket_table(&self, policy_id: &str, name: &str) -> Result<()> {
-        let worker = self.zero_egress_worker();
-        if worker
-            .list_policies()?
-            .iter()
-            .any(|policy| policy.policy_id != policy_id && policy.target_table == name)
-            || worker
-                .list_bucket_jobs()?
-                .iter()
-                .any(|job| job.policy_id != policy_id && job.target_table == name)
+        if !self
+            .zero_egress_worker()
+            .metadata_snapshot()?
+            .is_table_unshared(policy_id, name)?
         {
             return Err(unowned_table(name));
         }
