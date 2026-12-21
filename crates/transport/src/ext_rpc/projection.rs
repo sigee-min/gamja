@@ -24,11 +24,11 @@ ext_rpc_service!(
 );
 
 impl ProjectionClient {
-    /// The ready set is a transport optimization only. A positive reply
-    /// requires durable placement at the receiver. Never send a mutation
+    /// Query every replica group leader from a single pool snapshot before
+    /// asserting projection absence or unique ownership. Never send a mutation
     /// while searching for the unique endpoint.
-    fn locate(&self, request: &ProjectionRpcReq) -> Result<(Connection, ProjectionRpcResp)> {
-        let connections = self.target.all_group_leaders()?;
+    fn locate(&self, request: &ProjectionRpcReq) -> Result<Option<(Connection, ProjectionRpcResp)>> {
+        let connections = self.target.covered_group_leaders()?;
         let path = ProjectionService::rpc_path(request);
         let bytes = ProjectionService::encode_req(request)?;
         let mut result = None;
@@ -55,15 +55,24 @@ impl ProjectionClient {
                 return Err(Error::conflict("ambiguous projection owner"));
             }
         }
-        result.ok_or(Error::NotFound)
+        Ok(result)
     }
 
     pub fn call(&self, req: &ProjectionRpcReq) -> Result<ProjectionRpcResp> {
         match req {
             ProjectionRpcReq::List => {
                 let mut by_id = BTreeMap::new();
-                for items in fanout_pages!(self, req, ProjectionRpcResp::List, "ProjectionList") {
-                    for item in items? {
+                for page in self.target.fanout_covered_binary(
+                    ProjectionService::rpc_path(req),
+                    req,
+                    MAX_EXT_RPC_WIRE_BYTES,
+                    ProjectionService::encode_req,
+                    ProjectionService::decode_resp,
+                )? {
+                    let ProjectionRpcResp::List(items) = page else {
+                        return Err(unexpected_rpc_reply("ProjectionList"));
+                    };
+                    for item in items {
                         if by_id.insert(item.projection_id.clone(), item).is_some() {
                             return Err(Error::conflict("multiple projection owners"));
                         }
@@ -71,25 +80,26 @@ impl ProjectionClient {
                 }
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
             }
-            ProjectionRpcReq::Origin(_) | ProjectionRpcReq::Inspect(_) => {
-                self.locate(req).map(|(_, v)| v)
-            }
-            ProjectionRpcReq::Get(_) if self.target.is_multi_group() => match self.locate(req) {
-                Ok((_, v)) => Ok(v),
-                Err(Error::NotFound) => Ok(ProjectionRpcResp::Get(None)),
-                Err(e) => Err(e),
-            },
+            ProjectionRpcReq::Origin(_) | ProjectionRpcReq::Inspect(_) => self
+                .locate(req)?
+                .map(|(_, v)| v)
+                .ok_or(Error::NotFound),
+            ProjectionRpcReq::Get(_) => Ok(self
+                .locate(req)?
+                .map_or(ProjectionRpcResp::Get(None), |(_, v)| v)),
             ProjectionRpcReq::CreateOverlay(_, proof) => {
-                let (conn, observed) =
-                    self.locate(&ProjectionRpcReq::Origin(proof.branch.branch_id.clone()))?;
+                let (conn, observed) = self
+                    .locate(&ProjectionRpcReq::Origin(proof.branch.branch_id.clone()))?
+                    .ok_or(Error::NotFound)?;
                 if observed != ProjectionRpcResp::Origin(Some(proof.clone())) {
                     return Err(Error::conflict("projection origin changed"));
                 }
                 ProjectionService::call_on(&conn, req)
             }
             ProjectionRpcReq::DeleteBound(delete, expected) => {
-                let (conn, observed) =
-                    self.locate(&ProjectionRpcReq::Inspect(delete.projection_id.clone()))?;
+                let (conn, observed) = self
+                    .locate(&ProjectionRpcReq::Inspect(delete.projection_id.clone()))?
+                    .ok_or(Error::NotFound)?;
                 if !matches!(observed, ProjectionRpcResp::Inspect(Some(mount)) if mount.incarnation == *expected)
                 {
                     return Err(Error::conflict("projection replaced"));
@@ -98,7 +108,6 @@ impl ProjectionClient {
             }
             other => {
                 let id = match other {
-                    ProjectionRpcReq::Get(id) => id,
                     ProjectionRpcReq::Create(r) => &r.spec.projection_id,
                     ProjectionRpcReq::Delete(r) => &r.projection_id,
                     _ => unreachable!(),

@@ -137,7 +137,7 @@ impl Target {
         }
     }
 
-    #[cfg(feature = "sqs")]
+    #[cfg(any(feature = "files", feature = "sqs"))]
     pub(crate) fn covered_group_leaders(&self) -> Result<Vec<Connection>> {
         match self {
             Self::Direct(conn) => Ok(vec![conn.clone()]),
@@ -157,11 +157,6 @@ impl Target {
             Self::Direct(_) => vec!["direct".to_owned()],
             Self::Pooled(pool) => pool.endpoints().into_iter().map(|ep| ep.node_id).collect(),
         }
-    }
-
-    #[cfg(feature = "files")]
-    pub(crate) fn is_multi_group(&self) -> bool {
-        matches!(self, Self::Pooled(pool) if pool.is_multi_group())
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -214,7 +209,37 @@ impl Target {
         encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
         decode: fn(&[u8]) -> Result<Resp>,
     ) -> Result<Vec<Resp>> {
-        let conns = self.all_group_leaders()?;
+        Self::fanout_on(self.all_group_leaders()?, path, req, limit, encode, decode)
+    }
+
+    #[cfg(feature = "files")]
+    pub(crate) fn fanout_covered_binary<Req: ?Sized, Resp: Send + 'static>(
+        &self,
+        path: &'static str,
+        req: &Req,
+        limit: usize,
+        encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
+        decode: fn(&[u8]) -> Result<Resp>,
+    ) -> Result<Vec<Resp>> {
+        Self::fanout_on(
+            self.covered_group_leaders()?,
+            path,
+            req,
+            limit,
+            encode,
+            decode,
+        )
+    }
+
+    #[cfg(feature = "table")]
+    fn fanout_on<Req: ?Sized, Resp: Send + 'static>(
+        conns: Vec<Connection>,
+        path: &'static str,
+        req: &Req,
+        limit: usize,
+        encode: impl FnOnce(&Req) -> Result<Vec<u8>>,
+        decode: fn(&[u8]) -> Result<Resp>,
+    ) -> Result<Vec<Resp>> {
         let body = encode(req)?;
         if conns.len() <= 1 {
             let conn = conns.into_iter().next().ok_or_else(|| {

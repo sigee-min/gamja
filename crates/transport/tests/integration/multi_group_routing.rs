@@ -8,9 +8,12 @@ mod recorders;
 use crate::common::TestCerts;
 use contracts::{
     controller::ReplicaGroupRecord,
+    projection::DeleteProjectionReq,
+    projection_rpc::{ProjectionRpcReq as PQ, ProjectionRpcResp as PR},
     rdb::RdbPort,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     sqs::{ListQueuesReq, SqsErrorCode, SqsPort},
+    unified_view::{CreateProjectionReq, MountProjectionSpec, ProjectionId},
 };
 use dispatch::GroupMockExtension;
 use model::Result;
@@ -147,7 +150,6 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         .build()?;
     let sqs_pool = mk_pool(PeerRole::GatewaySqs, "gw-sqs-1")?;
     checks::verify_sqs(&rt, &sqs_pool, &leader_a.state, &leader_b.state)?;
-    verify_sqs_list_coverage(&rt, &certs, &sqs_pool, &leader_a, &leader_b)?;
 
     let rdb_pool = mk_pool(PeerRole::GatewayRdb, "gw-rdb-1")?;
     checks::verify_rdb(
@@ -166,6 +168,7 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         &leader_a.state,
         &leader_b.state,
     )?;
+    verify_sqs_list_coverage(&rt, &certs, &sqs_pool, &console_pool, &leader_a, &leader_b)?;
 
     leader_a.server.shutdown()?;
     leader_b.server.shutdown()?;
@@ -176,10 +179,13 @@ fn verify_sqs_list_coverage(
     rt: &tokio::runtime::Runtime,
     certs: &TestCerts,
     pool: &AgentPool,
+    proj_pool: &AgentPool,
     leader_a: &LeaderNode,
     leader_b: &LeaderNode,
 ) -> Result<()> {
+    use {model::Error as E, std::mem::discriminant as disc};
     let (a, b) = (leader_a.endpoint.clone(), leader_b.endpoint.clone());
+    let (la, lb) = (&leader_a.state, &leader_b.state);
     let unready_b = AgentEndpoint {
         ready: false,
         ..b.clone()
@@ -188,14 +194,56 @@ fn verify_sqs_list_coverage(
         .into_iter()
         .map(|n| format!("https://sqs.local/root/{n}"))
         .collect();
-    leader_a.state.sqs_queues.lock().clear();
-    *leader_b.state.sqs_queues.lock() = want.iter().map(|u| (u.clone(), String::new())).collect();
-    let sqs = pool.sqs_client()?;
+    la.sqs_queues.lock().clear();
+    *lb.sqs_queues.lock() = want.iter().map(|u| (u.clone(), String::new())).collect();
+    let (sqs, pcli) = (pool.sqs_client()?, proj_pool.projection_client()?);
+    let pid = |s: &str| ProjectionId::parse(s).unwrap();
+    let pv = la.projections.lock().values().next().unwrap().clone();
+    let ph = lb.projections.lock().values().next().unwrap().clone();
+    let br = la.branches.lock().values().next().unwrap().clone();
+    let (idv, idh, bid) = (&pv.projection_id, &ph.projection_id, &br.branch_id);
+    let (miss, new_id) = (pid("cov-miss"), pid("cov-new"));
+    let req = Box::new(CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: new_id.clone(),
+        export_path: "/mnt/cov-new".into(),
+        source: pv.source,
+        mode: pv.mode,
+        rbac: pv.rbac,
+        entries: vec![],
+    }));
+    let del = |id: &ProjectionId| DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    let PR::Origin(Some(org)) = pcli.call(&PQ::Origin(bid.clone()))? else {
+        panic!("missing origin");
+    };
+    let ops = |id: &ProjectionId| {
+        [
+            PQ::List,
+            PQ::Get(idh.clone()),
+            PQ::Get(id.clone()),
+            PQ::Origin(bid.clone()),
+            PQ::Inspect(id.clone()),
+            PQ::CreateOverlay(req.clone(), org.clone()),
+            PQ::DeleteBound(del(id), 1),
+        ]
+    };
+    let call = |r: &PQ| pcli.call(r);
+    let err = |r: &PQ| disc(&call(r).unwrap_err());
+    let unav = disc(&E::ResourceExhausted("".into()));
+    let conf = disc(&E::conflict(""));
+    let ok_ph = PR::Get(Some(ph.clone()));
     let subq = |id| ReplicaGroupRecord {
         sub_quorum_fail_closed: true,
         ..group_record(id, 2)
     };
     let (g, ov) = (group_record, Err(SqsErrorCode::OverLimit));
+    let direct = |role, cn| -> Result<_> {
+        let c = certs.issue(role, cn)?;
+        let cfg = AgentPoolConfig::mtls(&c.ca_pem, &c.cert_pem, &c.key_pem)?;
+        let d = DirectPeerPool::new_mtls(&c.ca_pem, &c.cert_pem, &c.key_pem)?;
+        Ok((d, AgentPool::direct(b.clone(), cfg)?))
+    };
     rt.block_on(async {
         async fn list(
             cli: &transport::SqsRpcClient,
@@ -214,27 +262,36 @@ fn verify_sqs_list_coverage(
         let cases = [
             (10, vec![a.clone()], None, ov.clone()),
             (11, vec![a.clone(), unready_b], None, ov.clone()),
-            (12, ab.clone(), None, ok.clone()),
             (
-                13,
+                12,
                 ab.clone(),
                 Some(vec![g(1, 1), g(2, 2), subq(3)]),
                 ov.clone(),
             ),
+            (13, ab.clone(), Some(vec![g(1, 1), subq(2)]), ov.clone()),
             (14, ab.clone(), Some(vec![subq(1)]), ov),
-            (15, ab, Some(vec![g(1, 2), g(2, 2)]), ok),
+            (15, ab.clone(), Some(vec![g(1, 1), g(2, 2)]), ok.clone()),
+            (16, ab, Some(vec![g(1, 2), g(2, 2)]), ok),
         ];
         for (rev, eps, grps, expect) in cases {
-            match grps {
-                Some(gs) => pool.replace_topology(rev, eps, &gs).unwrap(),
-                None => pool.replace_endpoints(rev, eps).unwrap(),
+            for p in [pool, proj_pool] {
+                match &grps {
+                    Some(gs) => p.replace_topology(rev, eps.clone(), gs).unwrap(),
+                    None => p.replace_endpoints(rev, eps.clone()).unwrap(),
+                }
             }
             let got = list(&sqs, None, None)
                 .await
                 .map(|r| r.queue_urls)
                 .map_err(|e| e.code);
             assert_eq!(got, expect, "rev={rev}");
-            if rev == 12 {
+            if expect.is_err() {
+                for r in ops(idv) {
+                    assert_eq!(err(&r), unav, "rev={rev} req={r:?}");
+                }
+                let lp = la.projections.lock();
+                assert!(lp.contains_key(idv) && !lp.contains_key(&new_id));
+            } else if rev == 15 {
                 let p1 = list(&sqs, None, Some(2)).await.unwrap();
                 let p2 = list(&sqs, p1.next_token.clone(), Some(2)).await.unwrap();
                 assert!(p1.next_token.is_some());
@@ -248,18 +305,42 @@ fn verify_sqs_list_coverage(
                         SqsErrorCode::InvalidParameterValue
                     );
                 }
+                let n = la.projections.lock().len() + lb.projections.lock().len();
+                assert!(matches!(call(&PQ::List).unwrap(), PR::List(v) if v.len() == n));
+                assert_eq!(call(&PQ::Get(idh.clone())).unwrap(), ok_ph);
+                assert_eq!(call(&PQ::Get(miss.clone())).unwrap(), PR::Get(None));
+                assert_eq!(err(&PQ::Get(pid("err"))), disc(&E::NotFound));
+                let mut stale = org.clone();
+                stale.incarnation = 9;
+                assert_eq!(err(&PQ::CreateOverlay(req.clone(), stale)), conf);
+                let co = call(&PQ::CreateOverlay(req.clone(), org.clone())).unwrap();
+                assert!(matches!(co, PR::Create(_)));
+                assert_eq!(call(&PQ::DeleteBound(del(idv), 1)).unwrap(), PR::Unit);
+                la.projections.lock().insert(idh.clone(), ph.clone());
+                lb.branches.lock().insert(bid.clone(), br.clone());
+                for r in ops(idh) {
+                    assert_eq!(err(&r), conf);
+                }
+                la.projections.lock().remove(idh);
+                lb.branches.lock().remove(bid);
+            } else {
+                let nb = lb.projections.lock().len();
+                assert!(matches!(call(&PQ::List).unwrap(), PR::List(v) if v.len() == nb));
             }
         }
-        let c = certs.issue(PeerRole::GatewaySqs, "gw-sqs-direct").unwrap();
-        let cfg = AgentPoolConfig::mtls(&c.ca_pem, &c.cert_pem, &c.key_pem).unwrap();
-        let d = DirectPeerPool::new_mtls(&c.ca_pem, &c.cert_pem, &c.key_pem)
-            .unwrap()
-            .sqs_client(b.address, Duration::from_secs(5))
-            .unwrap();
-        let u = AgentPool::direct(b, cfg).unwrap().sqs_client().unwrap();
-        for cli in [d, u] {
+        let (d, u) = direct(PeerRole::GatewaySqs, "gw-sqs-direct").unwrap();
+        let d = d.sqs_client(b.address, Duration::from_secs(5)).unwrap();
+        for cli in [d, u.sqs_client().unwrap()] {
             assert_eq!(list(&cli, None, None).await.unwrap().queue_urls, want);
         }
     });
+    let (d, u) = direct(PeerRole::Console, "console-direct")?;
+    let dp = d.projection_client(b.address, Duration::from_secs(5))?;
+    for dc in [&pcli, &dp, &u.projection_client()?] {
+        assert_eq!(dc.call(&PQ::Get(idh.clone()))?, ok_ph);
+        assert_eq!(dc.call(&PQ::Get(miss.clone()))?, PR::Get(None));
+    }
+    lb.projections.lock().clear();
+    assert_eq!(pcli.call(&PQ::List)?, PR::List(vec![]));
     Ok(())
 }
