@@ -380,20 +380,38 @@ pub(super) const fn format_arity_matches(format_count: usize, expected: usize) -
 
 /// Validated format codes for a known parameter or output column count.
 #[derive(Clone, Copy)]
-pub(super) enum FormatCodes<'a> {
-    Broadcast(i16),
-    PerItem(&'a [i16]),
+pub(super) struct FormatCodes<'a> {
+    formats: &'a [i16],
+    remaining: usize,
 }
 
 impl<'a> FormatCodes<'a> {
     pub(super) fn resolve(formats: &'a [i16], expected: usize) -> Option<Self> {
-        if !format_arity_matches(formats.len(), expected) {
-            return None;
-        }
-        match formats {
-            [] => Some(Self::Broadcast(0)),
-            [single] => Some(Self::Broadcast(*single)),
-            many => Some(Self::PerItem(many)),
-        }
+        format_arity_matches(formats.len(), expected).then_some(Self {
+            formats,
+            remaining: expected,
+        })
     }
 }
+
+impl Iterator for FormatCodes<'_> {
+    type Item = i16;
+
+    fn next(&mut self) -> Option<i16> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        Some(match self.formats {
+            [] => 0,
+            [single] => *single,
+            [first, rest @ ..] => {
+                self.formats = rest;
+                *first
+            }
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl ExactSizeIterator for FormatCodes<'_> {}

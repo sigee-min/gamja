@@ -607,21 +607,13 @@ async fn emit_query_result<S: AsyncWrite + Unpin>(
     let formats = FormatCodes::resolve(result_formats, res.columns.len())
         .ok_or_else(|| RdbError::internal("result format count does not match column count"))?;
     for row in &res.rows[start_row..end] {
-        let cells: Vec<Option<Vec<u8>>> = match formats {
-            FormatCodes::Broadcast(fmt) => row
-                .values
-                .iter()
-                .zip(&res.columns)
-                .map(|(val, col)| encode_pg_value(val, col, fmt))
-                .collect::<RdbResult<_>>()?,
-            FormatCodes::PerItem(many) => row
-                .values
-                .iter()
-                .zip(&res.columns)
-                .zip(many)
-                .map(|((val, col), &fmt)| encode_pg_value(val, col, fmt))
-                .collect::<RdbResult<_>>()?,
-        };
+        let cells: Vec<Option<Vec<u8>>> = row
+            .values
+            .iter()
+            .zip(&res.columns)
+            .zip(formats)
+            .map(|((val, col), fmt)| encode_pg_value(val, col, fmt))
+            .collect::<RdbResult<_>>()?;
         out.data_row(&cells);
         out.check_overflow()?;
         out.flush_if_high_water(stream).await?;
