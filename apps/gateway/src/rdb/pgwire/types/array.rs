@@ -1,6 +1,8 @@
 //! PostgreSQL v3 text (`array_out`) and binary (`array_send` / `array_recv`) array codec.
 
-use super::{decode_scalar_binary, encode_scalar_binary, encode_scalar_text};
+use super::{
+    decode_scalar_binary, encode_scalar_binary_into, encode_scalar_text, scalar_binary_len,
+};
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue};
 
 const ARRAY_HEADER_BYTES: usize = 12;
@@ -223,30 +225,63 @@ fn encode_array_binary(elems: &[RdbValue], elem_ty: &RdbColumnType) -> RdbResult
         return Ok(out);
     }
     let dim = i32::try_from(elems.len()).map_err(|_| array_size_overflow())?;
-    let has_null = i32::from(elems.iter().any(RdbValue::is_null));
-    let mut out = Vec::with_capacity(ARRAY_HEADER_BYTES + ARRAY_DIM_BYTES);
-    out.extend_from_slice(&1i32.to_be_bytes()); // ndim = 1
-    out.extend_from_slice(&has_null.to_be_bytes());
-    out.extend_from_slice(&elem_oid.to_be_bytes());
-    out.extend_from_slice(&dim.to_be_bytes());
-    out.extend_from_slice(&1i32.to_be_bytes()); // lower bound = 1
+    let (has_null, cap, exact) = binary_array_capacity(elems);
+    let mut out = Vec::with_capacity(cap);
+    for word in [1, has_null, elem_oid as i32, dim, 1] {
+        out.extend_from_slice(&word.to_be_bytes());
+    }
     for elem in elems {
         if matches!(elem, RdbValue::Null) {
-            check_next_len(out.len(), 4)?;
+            if !exact {
+                check_next_len(out.len(), 4)?;
+            }
             out.extend_from_slice(&(-1i32).to_be_bytes());
             continue;
         }
-        let payload = encode_scalar_binary(elem)?;
-        let len = i32::try_from(payload.len()).map_err(|_| array_size_overflow())?;
-        let extra = payload
-            .len()
-            .checked_add(4)
-            .ok_or_else(array_size_overflow)?;
-        check_next_len(out.len(), extra)?;
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(&payload);
+        if !exact {
+            let extra = scalar_binary_len(elem)
+                .map_or(Some(4), |n| n.checked_add(4))
+                .ok_or_else(array_size_overflow)?;
+            check_next_len(out.len(), extra)?;
+        }
+        let len_pos = out.len();
+        out.extend_from_slice(&0i32.to_be_bytes());
+        let payload_start = out.len();
+        encode_scalar_binary_into(elem, &mut out)?;
+        let len = i32::try_from(out.len() - payload_start).map_err(|_| array_size_overflow())?;
+        if i32::try_from(out.len()).is_err() {
+            return Err(array_size_overflow());
+        }
+        out[len_pos..payload_start].copy_from_slice(&len.to_be_bytes());
     }
     Ok(out)
+}
+
+fn binary_array_capacity(elems: &[RdbValue]) -> (i32, usize, bool) {
+    let (mut has_null, mut cap, mut exact) = (0i32, ARRAY_HEADER_BYTES + ARRAY_DIM_BYTES, true);
+    for elem in elems {
+        let is_null = matches!(elem, RdbValue::Null);
+        has_null |= i32::from(is_null);
+        if exact {
+            let elem_len = if is_null {
+                Some(0)
+            } else {
+                scalar_binary_len(elem)
+            };
+            match elem_len
+                .and_then(|n| n.checked_add(4))
+                .and_then(|n| cap.checked_add(n))
+                .filter(|&n| i32::try_from(n).is_ok())
+            {
+                Some(next) => cap = next,
+                None => exact = false,
+            }
+        }
+        if !exact && has_null == 1 {
+            break;
+        }
+    }
+    (has_null, cap, exact)
 }
 
 fn needs_array_quotes(s: &str) -> bool {
