@@ -1996,7 +1996,13 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         (true, "gamjapreviews", "GamjaPreview"),
     ] {
         let make_cr = |ns: &str, name: &str, uid: &str, sec: &str| {
-            let stack = json!({"apiVersion":"stack.gamja.io/v1alpha1","name":name,"outputs":{"exportSecrets":{"TOKEN":{"secretKeyRef":{"name":sec,"key":"token"}}}}});
+            let outputs = if sec.is_empty() {
+                json!({})
+            } else {
+                json!({"exportSecrets":{"TOKEN":{"secretKeyRef":{"name":sec,"key":"token"}}}})
+            };
+            let stack =
+                json!({"apiVersion":"stack.gamja.io/v1alpha1","name":name,"outputs":outputs});
             let spec = if is_preview {
                 json!({"stack":stack,"appServiceAccount":"preview-app"})
             } else {
@@ -2012,7 +2018,8 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             }
             json!({"apiVersion":"v1","kind":"Secret","metadata":m})
         };
-        let cr_path = format!("/apis/stack.gamja.io/v1alpha1/namespaces/tenant-a/{plural}/shop");
+        let cr_prefix = format!("/apis/stack.gamja.io/v1alpha1/namespaces/tenant-a/{plural}/");
+        let cr_path = format!("{cr_prefix}shop");
         let (pp, sp, cm) = (
             format!("/apis/stack.gamja.io/v1alpha1/{plural}"),
             "/api/v1/namespaces/tenant-a/secrets",
@@ -2021,10 +2028,12 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let (rec_tx, mut rec_rx) = mpsc::unbounded_channel::<String>();
         let (prim_tx, prim_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
         let (sec_tx, sec_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
+        let (cm_tx, cm_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
         let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<&'static str>();
-        let (prim_rx, sec_rx) = (
+        let (prim_rx, sec_rx, cm_rx) = (
             Arc::new(tokio::sync::Mutex::new(prim_rx)),
             Arc::new(tokio::sync::Mutex::new(sec_rx)),
+            Arc::new(tokio::sync::Mutex::new(cm_rx)),
         );
         let cur_list = Arc::new(Mutex::new(list_json(
             "1",
@@ -2045,7 +2054,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             sec_list.clone(),
             err_next.clone(),
         );
-        let cp = cr_path.clone();
+        let cp = cr_prefix.clone();
         let service = tower::service_fn(move |req: Request<KubeBody>| {
             let (st, ac, cl, ol, sl, ef) = (
                 st.clone(),
@@ -2055,9 +2064,10 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 sl.clone(),
                 ef.clone(),
             );
-            let (prx, srx, rtx, etx) = (
+            let (prx, srx, crx, rtx, etx) = (
                 prim_rx.clone(),
                 sec_rx.clone(),
+                cm_rx.clone(),
                 rec_tx.clone(),
                 evt_tx.clone(),
             );
@@ -2103,17 +2113,25 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                                 k8s_status(StatusCode::GONE, "Expired", "closed")
                             }));
                         }
+                        if path == cm {
+                            return Ok(crx.lock().await.recv().await.unwrap_or_else(|| {
+                                k8s_status(StatusCode::GONE, "Expired", "closed")
+                            }));
+                        }
                         pending::<()>().await;
                     }
                     let body = if path == sp {
                         let _ = etx.send("sec-list");
                         sl.lock().clone()
                     } else {
+                        if path == cm {
+                            let _ = etx.send("cm-list");
+                        }
                         json!({"apiVersion":"v1","kind":if path.ends_with("/secrets"){"SecretList"}else{"ConfigMapList"},"metadata":{"resourceVersion":"1"},"items":[]})
                     };
                     return Ok(json_response(StatusCode::OK, &body));
                 }
-                if req.method() == Method::GET && path == cp {
+                if req.method() == Method::GET && path.starts_with(&cp) {
                     let _ = rtx.send(path);
                     return Ok(k8s_status(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -2166,17 +2184,16 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 "{kind} {msg}"
             );
         };
+        let counts = |m: &Arc<Mutex<BTreeMap<String, usize>>>| {
+            let m = m.lock();
+            (
+                m.get(sp).copied().unwrap_or(0),
+                m.get(cm).copied().unwrap_or(0),
+            )
+        };
         let check_counts =
             |map: &Arc<Mutex<BTreeMap<String, usize>>>, s: usize, c: usize, msg: &str| {
-                let m = map.lock();
-                assert_eq!(
-                    (
-                        m.get(sp).copied().unwrap_or(0),
-                        m.get(cm).copied().unwrap_or(0)
-                    ),
-                    (s, c),
-                    "{kind} {msg}"
-                );
+                assert_eq!(counts(map), (s, c), "{kind} {msg}");
             };
 
         // 1. Initial list, escalated backoff (+1s/+2s/+4s -> next +8s), namespaced watches only.
@@ -2222,19 +2239,16 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         check_counts(&active, 1, 1, "dropped on interrupted relist");
         wait_ev("prim").await;
         check_counts(&starts, 1, 1, "restarted after interrupted relist");
-        for (ev, rv) in [("ADDED", "2"), ("MODIFIED", "3")] {
+        let sec_ev = |t, n, rv, own| {
             sec_tx
-                .send(watch_line(
-                    json!({"type":ev,"object":sec_obj("source", rv, false)}),
-                ))
-                .expect("sec");
+                .send(watch_line(json!({"type":t,"object":sec_obj(n,rv,own)})))
+                .expect(n);
+        };
+        for (ev, rv) in [("ADDED", "2"), ("MODIFIED", "3")] {
+            sec_ev(ev, "source", rv, false);
             expect_rec(&mut rec_rx, 500, "secret wake").await;
         }
-        sec_tx
-            .send(watch_line(
-                json!({"type":"MODIFIED","object":sec_obj("shop-gamja", "4", true)}),
-            ))
-            .expect("owned");
+        sec_ev("MODIFIED", "shop-gamja", "4", true);
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(200), rec_rx.recv())
                 .await
@@ -2244,32 +2258,24 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         );
 
         // 4. Changed refs during relist (same generation) forces fresh read and rewires edges.
-        let cm_before = starts.lock().get(cm).copied().unwrap_or(0);
+        let cm_before = counts(&starts).1;
         *cur_list.lock() = list_json("4", vec![make_cr("tenant-a", "shop", "u1", "source-2")]);
         prim_tx.send(expired()).expect("changed refs");
         wait_ev("prim").await;
         expect_rec(&mut rec_rx, 500, "changed refs wake").await;
         assert_eq!(
-            starts.lock().get(cm).copied().unwrap_or(0),
+            counts(&starts).1,
             cm_before,
             "{kind} cm restarted on ref change"
         );
-        sec_tx
-            .send(watch_line(
-                json!({"type":"MODIFIED","object":sec_obj("source", "5", false)}),
-            ))
-            .expect("old sec");
+        sec_ev("MODIFIED", "source", "5", false);
         assert!(
             tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
                 .await
                 .is_err(),
             "{kind} old secret still triggers"
         );
-        sec_tx
-            .send(watch_line(
-                json!({"type":"ADDED","object":sec_obj("source-2", "6", false)}),
-            ))
-            .expect("new sec");
+        sec_ev("ADDED", "source-2", "6", false);
         expect_rec(&mut rec_rx, 500, "new secret wake").await;
 
         // 5. Missed delete on Secret watch relist wakes shop.
@@ -2279,12 +2285,17 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         expect_rec(&mut rec_rx, 3000, "missed secret delete").await;
 
         // 6. Same-name new UID retires u1 backoff (+1s fresh); obsolete DELETE(u1) is ignored.
-        for (ev, uid) in [("ADDED", "u2"), ("DELETED", "u1")] {
+        let send_cr = |ev, n, u, s, st: Option<Value>| {
+            let mut o = make_cr("tenant-a", n, u, s);
+            if let Some(v) = st {
+                o["status"] = v;
+            }
             prim_tx
-                .send(watch_line(
-                    json!({"type":ev,"object":make_cr("tenant-a","shop",uid,"source-2")}),
-                ))
+                .send(watch_line(json!({"type":ev,"object":o})))
                 .expect(ev);
+        };
+        for (ev, uid) in [("ADDED", "u2"), ("DELETED", "u1")] {
+            send_cr(ev, "shop", uid, "source-2", None);
             wait_ev("prim").await;
             if ev == "ADDED" {
                 expect_rec(&mut rec_rx, 500, "u2 wake").await;
@@ -2295,8 +2306,77 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         tokio::time::advance(Duration::from_millis(1000)).await;
         expect_rec(&mut rec_rx, 500, "u2 fresh +1s backoff").await;
 
-        // 7. Missed CR delete during relist stops watches and retires retry entries; shutdown leaves zero.
-        *cur_list.lock() = list_json("8", vec![]);
+        // 7. Status storm, live same-gen rewire, shared refs, retry isolation, oracle relist.
+        let next = async |rx: &mut mpsc::UnboundedReceiver<String>, ms, m| {
+            tokio::time::timeout(Duration::from_millis(ms), rx.recv())
+                .await
+                .expect(m)
+                .expect(m)
+        };
+        let (s0, c0) = counts(&starts);
+        for i in 0..8 {
+            send_cr("MODIFIED", "shop", "u2", "source-2", Some(json!({"p": i})));
+            wait_ev("prim").await;
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(rec_rx.try_recv().is_err(), "{kind} status storm woke");
+        check_counts(&starts, s0, c0, "status storm churn");
+        send_cr("MODIFIED", "shop", "u2", "source-3", None);
+        wait_ev("prim").await;
+        expect_rec(&mut rec_rx, 500, "live same-gen rewire").await;
+        tokio::time::advance(Duration::from_millis(1500)).await;
+        assert!(rec_rx.try_recv().is_err(), "{kind} u2 backoff reset");
+        sec_ev("MODIFIED", "source-2", "8", false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
+                .await
+                .is_err()
+        );
+        let (s1, c1) = counts(&starts);
+        let (shop_b, shop_c) = (format!("{cr_prefix}shop-b"), format!("{cr_prefix}shop-c"));
+        send_cr("ADDED", "shop-b", "u3", "source-3", None);
+        wait_ev("prim").await;
+        assert_eq!(next(&mut rec_rx, 500, "shared add").await, shop_b);
+        check_counts(&starts, s1, c1, "second CR churn");
+        sec_ev("MODIFIED", "source-3", "9", false);
+        let mut both = [
+            next(&mut rec_rx, 500, "w1").await,
+            next(&mut rec_rx, 500, "w2").await,
+        ];
+        both.sort();
+        assert_eq!(both, [cr_path.clone(), shop_b.clone()], "{kind} shared");
+        tokio::time::advance(Duration::from_millis(2100)).await;
+        assert_eq!(next(&mut rec_rx, 500, "b retry").await, shop_b);
+        send_cr("DELETED", "shop-b", "u3", "source-3", None);
+        wait_ev("prim").await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        check_counts(&active, 1, 1, "non-last delete stopped watch");
+        let (s2, c2) = counts(&starts);
+        *cur_list.lock() = list_json("9", vec![make_cr("tenant-a", "shop", "u2", "source-3")]);
+        prim_tx.send(expired()).expect("oracle relist");
+        wait_ev("prim").await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(rec_rx.try_recv().is_err(), "{kind} oracle diff");
+        check_counts(&starts, s2, c2, "oracle churn");
+        tokio::time::advance(Duration::from_millis(4500)).await;
+        assert!(rec_rx.try_recv().is_err(), "{kind} deleted u3 retried");
+
+        // 8. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
+        send_cr("DELETED", "shop", "u2", "source-3", None);
+        wait_ev("prim").await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        check_counts(&active, 0, 0, "last live delete leaked watch");
+        send_cr("ADDED", "shop-c", "u4", "", None);
+        wait_ev("prim").await;
+        assert_eq!(next(&mut rec_rx, 500, "zero sec").await, shop_c);
+        check_counts(&starts, s2 + 1, c2 + 1, "zero-secret CR re-subscribe");
+        let ocm = json!({"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"shop-c-gamja","namespace":"tenant-a","resourceVersion":"2","ownerReferences":[{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"shop-c","uid":"u4","controller":true}]}}});
+        cm_tx.send(watch_line(ocm)).expect("owned cm");
+        assert_eq!(next(&mut rec_rx, 500, "cm add").await, shop_c);
+        cm_tx.send(expired()).expect("cm relist");
+        wait_ev("cm-list").await;
+        assert_eq!(next(&mut rec_rx, 3000, "missed cm del").await, shop_c);
+        *cur_list.lock() = list_json("10", vec![]);
         prim_tx.send(expired()).expect("empty relist");
         wait_ev("prim").await;
         tokio::time::advance(Duration::from_millis(100)).await;

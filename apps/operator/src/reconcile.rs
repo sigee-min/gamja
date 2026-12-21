@@ -867,17 +867,75 @@ struct CrEntry {
 }
 
 type SubTx = mpsc::UnboundedSender<(String, watch::Receiver<()>)>;
+type SecretRefs = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+
+fn update_secret_edges(
+    secret_refs: &mut SecretRefs,
+    ns: &str,
+    name: &str,
+    old: &BTreeSet<String>,
+    new: &BTreeSet<String>,
+) {
+    if old == new {
+        return;
+    }
+    if !old.is_empty()
+        && let Some(by_secret) = secret_refs.get_mut(ns)
+    {
+        for secret in old.difference(new) {
+            if let Some(crs) = by_secret.get_mut(secret) {
+                crs.remove(name);
+                if crs.is_empty() {
+                    by_secret.remove(secret);
+                }
+            }
+        }
+        if by_secret.is_empty() {
+            secret_refs.remove(ns);
+        }
+    }
+    let mut added = new.difference(old).peekable();
+    if added.peek().is_some() {
+        if !secret_refs.contains_key(ns) {
+            secret_refs.insert(ns.to_owned(), BTreeMap::new());
+        }
+        let Some(by_secret) = secret_refs.get_mut(ns) else {
+            return;
+        };
+        for secret in added {
+            if let Some(crs) = by_secret.get_mut(secret) {
+                crs.insert(name.to_owned());
+            } else {
+                let mut crs = BTreeSet::new();
+                crs.insert(name.to_owned());
+                by_secret.insert(secret.clone(), crs);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct InventoryInner {
     committed: BTreeMap<CrKey, CrEntry>,
-    secret_refs: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    secret_refs: SecretRefs,
     subscriptions: BTreeMap<String, watch::Sender<()>>,
     staging: Option<BTreeMap<CrKey, (CrEntry, DynamicObject)>>,
     delays: BTreeMap<String, u64>,
 }
 
 impl InventoryInner {
+    fn namespace_empty(&self, ns: &str) -> bool {
+        let probe = CrKey {
+            namespace: ns.to_owned(),
+            kind: "",
+            name: String::new(),
+        };
+        self.committed
+            .range(&probe..)
+            .next()
+            .is_none_or(|(k, _)| k.namespace != ns)
+    }
+
     fn rebuild_secret_refs(&mut self) {
         self.secret_refs.clear();
         for (key, entry) in &self.committed {
@@ -895,27 +953,36 @@ impl InventoryInner {
     }
 
     fn retire_missing_delays(&mut self) {
+        if self.delays.is_empty() {
+            return;
+        }
         let live_uids: BTreeSet<&str> = self.committed.values().map(|e| e.uid.as_str()).collect();
         self.delays
             .retain(|uid, _| live_uids.contains(uid.as_str()));
     }
 
     fn reconcile_subscriptions(&mut self, tx: &SubTx) {
-        let required: BTreeSet<String> =
-            self.committed.keys().map(|k| k.namespace.clone()).collect();
-        self.subscriptions.retain(|ns, stop| {
-            if required.contains(ns) {
-                true
-            } else {
-                let _ = stop.send(());
-                false
+        let mut drop_ns = Vec::new();
+        for ns in self.subscriptions.keys() {
+            if self.namespace_empty(ns) {
+                drop_ns.push(ns.clone());
             }
-        });
-        for ns in required {
-            if !self.subscriptions.contains_key(&ns) {
+        }
+        for ns in drop_ns {
+            if let Some(stop) = self.subscriptions.remove(&ns) {
+                let _ = stop.send(());
+            }
+        }
+        let mut last_ns: Option<&str> = None;
+        for key in self.committed.keys() {
+            if last_ns == Some(key.namespace.as_str()) {
+                continue;
+            }
+            last_ns = Some(&key.namespace);
+            if !self.subscriptions.contains_key(&key.namespace) {
                 let (stop, done) = watch::channel(());
-                self.subscriptions.insert(ns.clone(), stop);
-                let _ = tx.send((ns, done));
+                self.subscriptions.insert(key.namespace.clone(), stop);
+                let _ = tx.send((key.namespace.clone(), done));
             }
         }
     }
@@ -940,22 +1007,63 @@ impl InventoryInner {
     }
 
     fn apply_live(&mut self, key: CrKey, entry: CrEntry, tx: &SubTx) -> bool {
-        let changed = self.committed.get(&key).is_none_or(|prev| prev != &entry);
+        if let Some(cur) = self.committed.get_mut(&key) {
+            if cur == &entry {
+                return false;
+            }
+            if cur.uid != entry.uid {
+                self.delays.remove(&cur.uid);
+            }
+            update_secret_edges(
+                &mut self.secret_refs,
+                &key.namespace,
+                &key.name,
+                &cur.secrets,
+                &entry.secrets,
+            );
+            *cur = entry;
+            return true;
+        }
+        if !entry.secrets.is_empty() {
+            update_secret_edges(
+                &mut self.secret_refs,
+                &key.namespace,
+                &key.name,
+                &BTreeSet::new(),
+                &entry.secrets,
+            );
+        }
+        if !self.subscriptions.contains_key(&key.namespace) {
+            let (stop, done) = watch::channel(());
+            self.subscriptions.insert(key.namespace.clone(), stop);
+            let _ = tx.send((key.namespace.clone(), done));
+        }
         self.committed.insert(key, entry);
-        self.rebuild_secret_refs();
-        self.retire_missing_delays();
-        self.reconcile_subscriptions(tx);
-        changed
+        true
     }
 
-    fn delete_live(&mut self, key: &CrKey, uid: &str, tx: &SubTx) -> bool {
+    fn delete_live(&mut self, key: &CrKey, uid: &str) -> bool {
         if self.committed.get(key).is_none_or(|cur| cur.uid != uid) {
             return false;
         }
-        self.committed.remove(key);
-        self.rebuild_secret_refs();
-        self.retire_missing_delays();
-        self.reconcile_subscriptions(tx);
+        let Some((owned_key, old)) = self.committed.remove_entry(key) else {
+            return false;
+        };
+        if !old.secrets.is_empty() {
+            update_secret_edges(
+                &mut self.secret_refs,
+                &owned_key.namespace,
+                &owned_key.name,
+                &old.secrets,
+                &BTreeSet::new(),
+            );
+        }
+        self.delays.remove(uid);
+        if self.namespace_empty(&owned_key.namespace)
+            && let Some(stop) = self.subscriptions.remove(&owned_key.namespace)
+        {
+            let _ = stop.send(());
+        }
         true
     }
 }
@@ -1345,7 +1453,7 @@ async fn run_controller_watch<C: WatchedController>(
             }
             Ok(WatchEvent::Delete(obj)) => {
                 if let Some((key, uid)) = cr_key_uid(&obj, C::KIND) {
-                    inv_primary.0.lock().delete_live(&key, &uid, &tx);
+                    inv_primary.0.lock().delete_live(&key, &uid);
                 }
             }
         }
