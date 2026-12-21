@@ -74,7 +74,7 @@ litemap = { version = "0.8.3", default-features = false, features = ["alloc"] }
 lock_api = { version = "0.4.14", features = ["arc_lock", "atomic_usize"] }
 memchr = { version = "2.8.4", features = ["alloc", "std"] }
 miniz_oxide = { version = "0.9.1", features = ["simd", "simd-adler32", "with-alloc"] }
-mio = { version = "1.2.5", default-features = false, features = ["net", "os-ext", "os-poll"] }
+mio = { version = "1.2.6", default-features = false, features = ["net", "os-ext", "os-poll"] }
 num-bigint = { version = "0.4.8", features = ["std"] }
 num-integer = { version = "0.1.47", default-features = false, features = ["i128", "std"] }
 num-traits = { version = "0.2.19", features = ["i128", "std"] }
