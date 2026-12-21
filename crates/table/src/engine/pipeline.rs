@@ -577,5 +577,73 @@ mod w22_table_tests {
         let (r, enc) = count_encodes(|| engine.delete_item(&del_req));
         assert!(r.unwrap().attributes.is_some());
         assert_eq!(enc, 1, "delete_item must encode row_key once");
+
+        use contracts::table::{FilterExpr, KeyCondition, QueryReq};
+        let s = |v: &str| AttributeValue::S(v.into());
+        for (sk, v) in [("s1", "v1"), ("s2", "v2")] {
+            let item = BTreeMap::from([
+                ("pk".into(), s("p1")),
+                ("sk".into(), s(sk)),
+                ("v".into(), s(v)),
+            ]);
+            engine
+                .put_item(&PutItemReq {
+                    table_id: tid,
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .unwrap();
+        }
+        for (limit, after, excl, want, cursor) in [
+            (2, None, None, &["s1", "s2"][..], None),
+            (1, None, None, &["s1"][..], Some("s1")),
+            (1, Some("s1"), None, &["s2"][..], None),
+            (1, None, Some("v1"), &[][..], Some("s1")),
+            (2, None, Some("v1"), &["s2"][..], None),
+            (1, Some("s1"), Some("v2"), &[][..], None),
+        ] {
+            let resp = engine
+                .query(&QueryReq {
+                    table_id: tid,
+                    index_name: None,
+                    key_condition: KeyCondition {
+                        expression: "pk = :p".into(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(":p".into(), s("p1"))]),
+                    },
+                    filter: excl.map(|v| FilterExpr {
+                        expression: "v <> :x".into(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: BTreeMap::from([(":x".into(), s(v))]),
+                    }),
+                    projection_expr: Some("sk".into()),
+                    expr_attr_names: BTreeMap::new(),
+                    scan_index_forward: true,
+                    consistent_read: false,
+                    limit,
+                    exclusive_start_key: after.map(|sk| TableKey {
+                        pk: KeyScalar::String("p1".into()),
+                        sk: Some(KeyScalar::String(sk.into())),
+                    }),
+                })
+                .unwrap();
+            let got: Vec<_> = resp
+                .items
+                .iter()
+                .filter_map(|i| match i.get("sk") {
+                    Some(AttributeValue::S(x)) => Some(x.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let last = resp.last_evaluated_key.and_then(|k| match k.sk {
+                Some(KeyScalar::String(x)) => Some(x),
+                _ => None,
+            });
+            assert_eq!(
+                (got.as_slice(), last.as_deref(), resp.scanned_count),
+                (want, cursor, limit)
+            );
+        }
     }
 }
