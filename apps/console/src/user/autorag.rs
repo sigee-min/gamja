@@ -9,10 +9,7 @@ use crate::{
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
-use auth::{
-    sigv4::{SigV4Credentials, sha256_hex, sign_v4},
-    sts::UserStsScope,
-};
+use auth::sigv4::{sha256_hex, sign_v4};
 use contracts::{
     authz::Arn,
     auto_rag::{
@@ -334,79 +331,63 @@ impl UserOpsService {
             return Err(auto_index_gateway_failure());
         };
 
-        let (creds, lease) = if let Some(bearer) = bearer_s3_signing_creds(auth) {
-            if bearer.expiration <= crate::user_ops::now_secs() {
-                return Err(Error::Unauthorized.into());
-            }
-            (bearer, None)
-        } else if !auth.cookie.is_empty() {
-            let lease = self
-                .authority
-                .lease_function_sts(&auth.cookie, &auth.csrf_token, UserStsScope::S3)
-                .await?;
-            let c = lease.credentials();
-            let creds = S3SigningCreds {
-                access_key: c.access_key_id.clone(),
-                secret_key: zeroize::Zeroizing::new(c.secret_access_key.expose_secret().to_owned()),
-                session_token: Some(c.session_token.clone()),
-                expiration: c.expiration,
-            };
-            (creds, Some(lease))
-        } else {
-            return Err(Error::Unauthorized.into());
-        };
-
-        let result = async {
-            let req = sign_auto_index_request(
-                method,
-                &parsed.origin,
-                &parsed.authority,
-                region,
-                bucket,
-                body,
-                &creds,
-            )?;
-            let response = client
-                .send(req)
-                .await
-                .map_err(|_| auto_index_gateway_failure())?;
-            if response_leaks_creds(&response, &creds) {
-                return Err(auto_index_gateway_failure());
-            }
-            if !response.status.is_success() {
-                return Err(map_auto_index_gateway_error(&response));
-            }
-            Ok(response)
+        let (creds, now) = self
+            .resolve_s3_signing_creds(auth, 900, Some("console-auto-index"), true)
+            .await?;
+        let path = format!("/{bucket}");
+        let query = s3::AUTO_INDEX_QUERY_KEY;
+        let date = format_amz_date_utc(now);
+        let hash = sha256_hex(&body);
+        let mut headers = vec![
+            ("host", parsed.authority.as_str()),
+            (amz::DATE, date.as_str()),
+            (amz::CONTENT_SHA256, hash.as_str()),
+        ];
+        if let Some(token) = creds.session_token.as_deref() {
+            headers.push((amz::SECURITY_TOKEN, token));
         }
-        .await;
-        if let Some(lease) = lease {
-            lease.finish().await?;
+        let authorization = sign_v4(
+            creds.sigv4_credentials(region),
+            method.as_str(),
+            &path,
+            query,
+            &headers,
+            &date,
+            &hash,
+        );
+        let mut req =
+            HttpRequest::new(method, format!("{}{path}?{query}", parsed.origin)).body(body);
+        for (k, v) in headers {
+            req = req.header(k, v).map_err(|_| auto_index_gateway_failure())?;
         }
-        result
+        let req = req
+            .header("content-type", "application/json")
+            .and_then(|r| r.header("authorization", &authorization))
+            .map_err(|_| auto_index_gateway_failure())?;
+        let response = client
+            .send(req)
+            .await
+            .map_err(|_| auto_index_gateway_failure())?;
+        let secrets = [
+            Some(creds.access_key.as_str()),
+            Some(creds.secret_key.as_str()),
+            creds.session_token.as_deref(),
+        ];
+        if secrets.into_iter().flatten().any(|secret| {
+            !secret.is_empty()
+                && (response
+                    .headers
+                    .values()
+                    .any(|v| v.to_str().is_ok_and(|s| s.contains(secret)))
+                    || std::str::from_utf8(&response.body).is_ok_and(|b| b.contains(secret)))
+        }) {
+            return Err(auto_index_gateway_failure());
+        }
+        if !response.status.is_success() {
+            return Err(map_auto_index_gateway_error(&response));
+        }
+        Ok(response)
     }
-}
-
-struct S3SigningCreds {
-    access_key: String,
-    secret_key: zeroize::Zeroizing<String>,
-    session_token: Option<String>,
-    expiration: u64,
-}
-
-fn bearer_s3_signing_creds(auth: &UserHttpAuth) -> Option<S3SigningCreds> {
-    if !auth.cookie.is_empty() {
-        return None;
-    }
-    let (ak, cred) = (
-        auth.signing_access_key.as_ref()?,
-        auth.signing_credential.as_ref()?,
-    );
-    Some(S3SigningCreds {
-        access_key: ak.clone(),
-        secret_key: zeroize::Zeroizing::new(cred.secret_key.expose_secret().to_owned()),
-        session_token: cred.session_token.clone(),
-        expiration: cred.expires_at?,
-    })
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -414,75 +395,6 @@ fn is_loopback_host(host: &str) -> bool {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
-}
-
-fn sign_auto_index_request(
-    method: Method,
-    origin: &str,
-    host: &str,
-    region: &str,
-    bucket: &str,
-    body: Vec<u8>,
-    creds: &S3SigningCreds,
-) -> ApiResult<HttpRequest> {
-    let path = format!("/{bucket}");
-    let query = s3::AUTO_INDEX_QUERY_KEY;
-    let date = format_amz_date_utc(crate::user_ops::now_secs());
-    let hash = sha256_hex(&body);
-    let mut headers = vec![
-        ("host", host),
-        (amz::DATE, date.as_str()),
-        (amz::CONTENT_SHA256, hash.as_str()),
-    ];
-    if let Some(token) = creds.session_token.as_deref() {
-        headers.push((amz::SECURITY_TOKEN, token));
-    }
-    let authorization = sign_v4(
-        SigV4Credentials {
-            access_key: &creds.access_key,
-            secret_key: &creds.secret_key,
-            region,
-            service: "s3",
-        },
-        method.as_str(),
-        &path,
-        query,
-        &headers,
-        &date,
-        &hash,
-    );
-    let url = format!("{origin}{path}?{query}");
-    let mut request = HttpRequest::new(method, url).body(body);
-    for (k, v) in headers {
-        request = request
-            .header(k, v)
-            .map_err(|_| auto_index_gateway_failure())?;
-    }
-    request
-        .header("content-type", "application/json")
-        .and_then(|r| r.header("authorization", &authorization))
-        .map_err(|_| auto_index_gateway_failure())
-}
-
-fn response_leaks_creds(response: &HttpResponse, creds: &S3SigningCreds) -> bool {
-    let secrets = [
-        Some(creds.access_key.as_str()),
-        creds.session_token.as_deref(),
-    ];
-    for secret in secrets.into_iter().flatten() {
-        if secret.is_empty() {
-            continue;
-        }
-        if response
-            .headers
-            .values()
-            .any(|v| v.to_str().is_ok_and(|s| s.contains(secret)))
-            || std::str::from_utf8(&response.body).is_ok_and(|b| b.contains(secret))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn parse_auto_index_json<T: DeserializeOwned>(body: &[u8]) -> ApiResult<T> {

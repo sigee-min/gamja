@@ -145,59 +145,14 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
       objects: [{ key: 'readme.md', size: 256, modified_unix_seconds: 1_700_000_000, version: 'v1' }],
     });
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
-    const baseStatus: autoIndexApi.BucketAutoIndexStatus = {
-      revision: 1,
-      bucket: 'ml-data',
-      policy_id: 'bucket.ml-data',
-      enabled: false,
-      target_table: 'rag.ml-data',
-      provider_id: null,
-      include_prefixes: [],
-      include_suffixes: [],
-      max_object_bytes: 16_777_216,
-      state: 'disabled',
-      indexed: 0,
-      pending: 0,
-      failed: 0,
-      generation: 0,
-      provider_fingerprint: '',
-      last_reconciled_ms: null,
-      other_policies: [],
-    };
-    const enabledStatus: autoIndexApi.BucketAutoIndexStatus = {
-      ...baseStatus,
-      revision: 2,
-      enabled: true,
-      provider_id: 'det-v1',
-      include_prefixes: ['docs/'],
-      include_suffixes: ['.md'],
-      state: 'ready',
-      indexed: 4,
-      generation: 1,
-      provider_fingerprint: 'fp-1',
-    };
-    vi.mocked(autoIndexApi.getBucketAutoIndex)
-      .mockResolvedValueOnce(baseStatus)
-      .mockResolvedValueOnce({ ...enabledStatus, last_reconciled_ms: 1_700_000_005_000 });
-    vi.mocked(autoIndexApi.listSafeEmbeddingProviders).mockResolvedValue([
-      { provider_id: 'det-v1', kind: 'deterministic', dims: 64, max_input_tokens: 8192, version: 'V1' },
-    ]);
-    vi.mocked(autoIndexApi.putBucketAutoIndex)
-      .mockResolvedValueOnce(enabledStatus)
-      .mockResolvedValueOnce({ ...enabledStatus, revision: 3, enabled: false, state: 'disabled' });
-    vi.mocked(autoIndexApi.reconcileBucketAutoIndex).mockResolvedValue({
-      bucket: 'ml-data',
-      policy_id: 'bucket.ml-data',
-      generation: 1,
-      enqueued_missing_or_stale: 2,
-      deleted_orphans: 1,
-      reconciled_at_ms: 1_700_000_005_000,
-    });
+    const base: autoIndexApi.BucketAutoIndexStatus = { revision: 1, bucket: 'ml-data', policy_id: 'bucket.ml-data', enabled: false, target_table: 'rag.ml-data', max_object_bytes: 16_777_216, state: 'disabled', indexed: 0, pending: 0, failed: 0, generation: 0, provider_fingerprint: '' };
+    const enabled: autoIndexApi.BucketAutoIndexStatus = { ...base, revision: 2, enabled: true, provider_id: 'det-v1', include_prefixes: ['docs/'], include_suffixes: ['.md'], state: 'ready', indexed: 4, generation: 1 };
+    vi.mocked(autoIndexApi.getBucketAutoIndex).mockResolvedValueOnce(base).mockResolvedValueOnce({ ...enabled, last_reconciled_ms: 1_700_000_005_000 });
+    vi.mocked(autoIndexApi.listSafeEmbeddingProviders).mockResolvedValue([{ provider_id: 'det-v1', kind: 'deterministic', dims: 64, max_input_tokens: 8192, version: 'V1' }]);
+    vi.mocked(autoIndexApi.putBucketAutoIndex).mockResolvedValueOnce(enabled).mockResolvedValueOnce({ ...enabled, revision: 3, enabled: false, state: 'disabled' });
+    vi.mocked(autoIndexApi.reconcileBucketAutoIndex).mockResolvedValue({ bucket: 'ml-data', policy_id: 'bucket.ml-data', generation: 1, enqueued_missing_or_stale: 2, deleted_orphans: 1, reconciled_at_ms: 1_700_000_005_000 });
 
-    const { container } = wrap(
-      <BucketTools csrfToken="csrf-user" locale="en" selectedBucket="ml-data" />,
-    );
-
+    const { container } = wrap(<BucketTools csrfToken="csrf-user" locale="en" selectedBucket="ml-data" />);
     await user.click(await screen.findByRole('tab', { name: 'Auto-RAG' }));
     expect(await screen.findByText('Bucket Auto-Index')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'New Auto-RAG Policy' })).not.toBeInTheDocument();
@@ -209,36 +164,14 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     await user.type(screen.getByRole('textbox', { name: 'Include Prefixes' }), 'docs/');
     await user.type(screen.getByRole('textbox', { name: 'Include Suffixes' }), '.md');
     await user.click(screen.getByRole('button', { name: 'Enable Auto-Index' }));
-
-    await waitFor(() =>
-      expect(autoIndexApi.putBucketAutoIndex).toHaveBeenCalledWith(
-        {
-          bucket: 'ml-data',
-          enabled: true,
-          provider_id: 'det-v1',
-          include_prefixes: ['docs/'],
-          include_suffixes: ['.md'],
-        },
-        'csrf-user',
-        { signal: expect.any(AbortSignal) },
-      ),
-    );
+    await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenCalledWith({ bucket: 'ml-data', enabled: true, provider_id: 'det-v1', include_prefixes: ['docs/'], include_suffixes: ['.md'] }, 'csrf-user', { signal: expect.any(AbortSignal) }));
     expect(await screen.findByText('rag.ml-data')).toBeInTheDocument();
     expect(screen.getByText('4')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Reconcile' }));
-    expect(
-      await screen.findByText('Reconciled gen 1: 2 enqueued, 1 orphans removed.'),
-    ).toBeInTheDocument();
-
+    expect(await screen.findByText('Reconciled gen 1: 2 enqueued, 1 orphans removed.')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Disable Auto-Index' }));
-    await waitFor(() =>
-      expect(autoIndexApi.putBucketAutoIndex).toHaveBeenLastCalledWith(
-        { bucket: 'ml-data', enabled: false },
-        'csrf-user',
-        { signal: expect.any(AbortSignal) },
-      ),
-    );
+    await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenLastCalledWith({ bucket: 'ml-data', enabled: false }, 'csrf-user', { signal: expect.any(AbortSignal) }));
     expect(screen.getByText('4')).toBeInTheDocument();
     expect(api.deleteUserAutoRag).not.toHaveBeenCalled();
   });

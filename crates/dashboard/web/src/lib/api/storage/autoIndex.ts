@@ -59,92 +59,71 @@ export interface SafeEmbeddingProvider {
 }
 
 const BASE = '/console/api/user/autorag/bucket';
-const PROVIDER_LIST_PATH = '/console/api/user/autorag/provider/list';
+const asRec = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === 'object' ? (v as Record<string, unknown>) : null;
 
 /** Project an embedding provider wire record down to safe display fields only. */
 export function toSafeEmbeddingProvider(raw: unknown): SafeEmbeddingProvider | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const r = raw as Record<string, unknown>;
+  const r = asRec(raw);
+  const kind = r && asRec(r.kind);
   if (
+    !r ||
+    !kind ||
     typeof r.provider_id !== 'string' ||
     !r.provider_id.trim() ||
     typeof r.dims !== 'number' ||
-    typeof r.max_input_tokens !== 'number' ||
-    !r.kind ||
-    typeof r.kind !== 'object'
+    typeof r.max_input_tokens !== 'number'
   ) {
     return null;
   }
-  const kindObj = r.kind as Record<string, unknown>;
-  if ('Deterministic' in kindObj && kindObj.Deterministic && typeof kindObj.Deterministic === 'object') {
-    const det = kindObj.Deterministic as Record<string, unknown>;
+  const base = { provider_id: r.provider_id, dims: r.dims, max_input_tokens: r.max_input_tokens };
+  const det = asRec(kind.Deterministic);
+  if (det) {
     return {
-      provider_id: r.provider_id,
+      ...base,
       kind: 'deterministic',
-      dims: r.dims,
-      max_input_tokens: r.max_input_tokens,
       ...(typeof det.version === 'string' ? { version: det.version } : {}),
     };
   }
-  if (
-    'OpenAiCompatible' in kindObj &&
-    kindObj.OpenAiCompatible &&
-    typeof kindObj.OpenAiCompatible === 'object'
-  ) {
-    const oai = kindObj.OpenAiCompatible as Record<string, unknown>;
+  const oai = asRec(kind.OpenAiCompatible);
+  if (oai) {
     return {
-      provider_id: r.provider_id,
+      ...base,
       kind: 'openai_compatible',
-      dims: r.dims,
-      max_input_tokens: r.max_input_tokens,
       ...(typeof oai.model === 'string' ? { model: oai.model } : {}),
     };
   }
   return null;
 }
 
-export function isAutoIndexUnsupportedError(err: unknown): boolean {
-  return (
-    err instanceof ApiError &&
-    (err.status === 501 ||
-      err.code === 'NotImplemented' ||
-      err.code === 'AutoIndexUnsupportedTopology')
-  );
-}
+export const isAutoIndexUnsupportedError = (err: unknown): boolean =>
+  err instanceof ApiError &&
+  (err.status === 501 ||
+    err.code === 'NotImplemented' ||
+    err.code === 'AutoIndexUnsupportedTopology');
 
-export function getBucketAutoIndex(
-  bucket: string,
-  csrf: string,
-  options?: RequestOptions,
-): Promise<BucketAutoIndexStatus> {
-  return jsonPost<BucketAutoIndexStatus>(`${BASE}/get`, { bucket }, csrf, options);
-}
+export const getBucketAutoIndex = (bucket: string, csrf: string, options?: RequestOptions) =>
+  jsonPost<BucketAutoIndexStatus>(`${BASE}/get`, { bucket }, csrf, options);
 
-export function putBucketAutoIndex(
+export const putBucketAutoIndex = (
   req: PutBucketAutoIndexReq,
   csrf: string,
   options?: RequestOptions,
-): Promise<BucketAutoIndexStatus> {
-  return jsonPost<BucketAutoIndexStatus>(`${BASE}/put`, req, csrf, options);
-}
+) => jsonPost<BucketAutoIndexStatus>(`${BASE}/put`, req, csrf, options);
 
-export function reconcileBucketAutoIndex(
-  bucket: string,
-  csrf: string,
-  options?: RequestOptions,
-): Promise<ReconcileBucketAutoIndexResp> {
-  return jsonPost<ReconcileBucketAutoIndexResp>(`${BASE}/reconcile`, { bucket }, csrf, options);
-}
+export const reconcileBucketAutoIndex = (bucket: string, csrf: string, options?: RequestOptions) =>
+  jsonPost<ReconcileBucketAutoIndexResp>(`${BASE}/reconcile`, { bucket }, csrf, options);
 
 export async function listSafeEmbeddingProviders(
   csrf: string,
   options?: RequestOptions,
 ): Promise<SafeEmbeddingProvider[]> {
-  const rows = await jsonPost<unknown>(PROVIDER_LIST_PATH, 'ListEmbeddingProviders', csrf, options);
-  if (!Array.isArray(rows)) {
-    throw new Error('Invalid embedding provider list response');
-  }
-  return rows
-    .map(toSafeEmbeddingProvider)
-    .filter((p): p is SafeEmbeddingProvider => p !== null);
+  const rows = await jsonPost<unknown>(
+    '/console/api/user/autorag/provider/list',
+    'ListEmbeddingProviders',
+    csrf,
+    options,
+  );
+  if (!Array.isArray(rows)) throw new Error('Invalid embedding provider list response');
+  return rows.map(toSafeEmbeddingProvider).filter((p): p is SafeEmbeddingProvider => p !== null);
 }
