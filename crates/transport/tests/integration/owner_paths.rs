@@ -355,8 +355,25 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         start_objects(ServerConfig::loopback(0, TOKEN), owner.clone(), 0),
         Err(Error::InvalidArgument(_))
     ));
+    let (held, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    struct Lease(Arc<AtomicUsize>, usize);
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Ordering::AcqRel);
+        }
+    }
     let mut cfg = ServerConfig::loopback(0, TOKEN);
     (cfg.max_stream_bytes, cfg.object_activation_digest) = (4, Some(digest));
+    let (h, p) = (held.clone(), peak.clone());
+    cfg.memory_reserve = Some(Arc::new(move |b| {
+        let cur = h.fetch_add(b, Ordering::AcqRel) + b;
+        if cur > 8 << 20 {
+            h.fetch_sub(b, Ordering::AcqRel);
+            return Err(Error::ResourceExhausted("budget".into()));
+        }
+        p.fetch_max(cur, Ordering::AcqRel);
+        Ok(Box::new(Lease(h.clone(), b)))
+    }));
     let l = start_objects(cfg, owner.clone(), epoch)?;
     let ccfg = ClientConfig::new(l.address(), TOKEN);
     assert!(matches!(
@@ -398,7 +415,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
 
     let (cur, stale) = (
         ObjectClient::with_config(ccfg.clone(), epoch)?,
-        ObjectClient::with_config(ccfg, epoch - 1)?,
+        ObjectClient::with_config(ccfg.clone(), epoch - 1)?,
     );
     let unauth = ObjectClient::with_config(
         ClientConfig::new(l.address(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
@@ -412,6 +429,77 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
     assert!(matches!(
         cur.put_object_bytes(ds, "too-large", b"12345", ObjectCondition::Missing, &[]),
         Err(Error::ResourceExhausted(_))
+    ));
+    type Gate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+    struct StepReader(bool, bool, Option<std::time::Instant>, Option<Gate>);
+    impl Read for StepReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                buf[..2].copy_from_slice(b"12");
+                return Ok(2);
+            }
+            if let Some((tx, rx)) = self.3.take() {
+                tx.send(()).unwrap();
+                rx.recv().unwrap();
+                buf[..2].copy_from_slice(b"34");
+                return Ok(2);
+            }
+            if self.1 {
+                self.2 = Some(std::time::Instant::now());
+                return Err(std::io::Error::other("reader boom"));
+            }
+            Ok(0)
+        }
+    }
+    let ms = ObjectCondition::Missing;
+    let lim = Duration::from_millis(500);
+    for (tag, dl) in [
+        ("1s", Duration::from_secs(1)),
+        ("2s", Duration::from_secs(2)),
+    ] {
+        let mut lc = ccfg.clone();
+        (lc.max_stream_bytes, lc.timeout) = (4, dl);
+        let sc = ObjectClient::with_config(lc, epoch)?;
+        let ((rtx, rrx), (gtx, grx)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let ccli = sc.clone();
+        let conc = std::thread::spawn(move || {
+            let mut r = StepReader(false, false, None, Some((rtx, grx)));
+            ccli.put_object(ds, &format!("conc-{tag}"), &mut r, ms, &[])
+        });
+        rrx.recv().unwrap();
+        let (mut sr, t0) = (
+            StepReader(false, true, None, None),
+            std::time::Instant::now(),
+        );
+        let e5 = sc.put_object(ds, &format!("s5-{tag}"), &mut &b"12345"[..], ms, &[]);
+        let d5 = t0.elapsed();
+        let ef = sc.put_object(ds, &format!("sf-{tag}"), &mut sr, ms, &[]);
+        let df = sr.2.unwrap().elapsed();
+        let s4 = sc.put_object(ds, &format!("s4-{tag}"), &mut &b"1234"[..], ms, &[]);
+        gtx.send(()).unwrap();
+        let c4 = conc.join().unwrap()?;
+        assert!(
+            matches!(e5, Err(Error::ResourceExhausted(_))) && d5 < lim,
+            "{tag}: {e5:?} {d5:?}"
+        );
+        assert!(
+            matches!(ef, Err(Error::Io(_))) && df < lim,
+            "{tag}: {ef:?} {df:?}"
+        );
+        assert!(s4?.into_info().size == 4 && c4.into_info().size == 4);
+        assert!(matches!(
+            cur.head_object(ds, &format!("s5-{tag}")),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            cur.head_object(ds, &format!("sf-{tag}")),
+            Err(Error::NotFound)
+        ));
+    }
+    assert!(matches!(
+        stale.put_object(ds, "rej", &mut &b"1234"[..], ms, &[]),
+        Err(Error::Conflict(_))
     ));
     let exact = cur
         .put_object_bytes(ds, "exact", b"1234", ObjectCondition::Missing, &[])?
@@ -514,6 +602,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
     assert_eq!(send("/v1/objects", &rn)?, (200, ok.to_vec()));
     assert_eq!(send("/v1/objects", &dl)?, (200, ok.to_vec()));
     l.shutdown()?;
+    assert!(held.load(Ordering::Acquire) == 0 && peak.load(Ordering::Acquire) <= 8 << 20);
     drop((owner, pool));
 
     let mut out = vec![];

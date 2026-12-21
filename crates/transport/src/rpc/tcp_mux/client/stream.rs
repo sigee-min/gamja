@@ -16,7 +16,7 @@ use model::{Error, Result};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -30,7 +30,7 @@ struct InFlightGuard {
     inner: Arc<TcpMuxInner>,
     qos: QosTier,
     opcode: u8,
-    upload: Option<tokio::task::JoinHandle<()>>,
+    upload: Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>,
 }
 
 impl InFlightGuard {
@@ -47,13 +47,15 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let unfinished = self.upload.take().is_some_and(|upload| {
+        let unfinished = self.upload.take().and_then(|(upload, reset_sent)| {
             let unfinished = !upload.is_finished();
             upload.abort();
-            unfinished
+            unfinished.then_some(reset_sent)
         });
         let mut map = self.inner.shard_for(self.stream_id).lock();
-        if map.remove(&self.stream_id).is_some() || unfinished {
+        let removed = map.remove(&self.stream_id).is_some();
+        let needs_reset = unfinished.is_some_and(|sent| !sent.load(Ordering::Acquire));
+        if removed || needs_reset {
             reset_upload(&self.inner, self.qos, self.opcode, self.stream_id);
         }
     }
@@ -190,7 +192,7 @@ async fn send_request(
     head_bytes: Bytes,
     upload_rx: Option<mpsc::Receiver<Result<Bytes>>>,
     inline_body: Option<Bytes>,
-) -> Result<Option<tokio::task::JoinHandle<()>>> {
+) -> Result<Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>> {
     if let Some(mut rx) = upload_rx {
         let (first_parts, overflow, eof) = next_upload_first_frame(
             qos,
@@ -203,49 +205,47 @@ async fn send_request(
         .await?;
         inner.sched.push(qos, first_parts)?;
         if !eof {
-            let inner = inner.clone();
+            let reset_sent = Arc::new(AtomicBool::new(false));
+            let upload = UploadStream {
+                inner: inner.clone(),
+                qos,
+                opcode,
+                stream_id,
+                reset_sent: reset_sent.clone(),
+            };
             let handle = tokio::spawn(async move {
                 if let Some(chunk) = overflow
-                    && !push_upload_chunk(&inner, qos, opcode, stream_id, chunk)
+                    && !upload.push_chunk(chunk)
                 {
                     return;
                 }
                 while let Some(item) = rx.recv().await {
-                    let Ok(chunk) = item else {
-                        if let Ok(fin_err) = FrameHeader::new(
-                            qos,
-                            FLAG_FIN | FLAG_ERROR,
-                            opcode,
-                            stream_id,
-                            0,
-                            inner.credit_gate.window_units(),
-                        ) {
-                            push_upload_frame(
-                                &inner,
-                                qos,
-                                opcode,
-                                stream_id,
-                                FrameParts::empty(fin_err),
-                            );
+                    let chunk = match item {
+                        Ok(chunk) => chunk,
+                        Err(err) => {
+                            upload.fail(err);
+                            return;
                         }
-                        return;
                     };
-                    if !push_upload_chunk(&inner, qos, opcode, stream_id, chunk) {
+                    if !upload.push_chunk(chunk) {
                         return;
                     }
                 }
-                if let Ok(fin) = FrameHeader::new(
-                    qos,
+                match FrameHeader::new(
+                    upload.qos,
                     FLAG_FIN,
-                    opcode,
-                    stream_id,
+                    upload.opcode,
+                    upload.stream_id,
                     0,
-                    inner.credit_gate.window_units(),
+                    upload.inner.credit_gate.window_units(),
                 ) {
-                    push_upload_frame(&inner, qos, opcode, stream_id, FrameParts::empty(fin));
+                    Ok(fin) => {
+                        upload.push_frame(FrameParts::empty(fin));
+                    }
+                    Err(err) => upload.fail(err),
                 }
             });
-            return Ok(Some(handle));
+            return Ok(Some((handle, reset_sent)));
         }
         return Ok(None);
     }
@@ -267,64 +267,73 @@ async fn send_request(
     Ok(None)
 }
 
-fn push_upload_chunk(
-    inner: &TcpMuxInner,
+struct UploadStream {
+    inner: Arc<TcpMuxInner>,
     qos: QosTier,
     opcode: u8,
     stream_id: u32,
-    chunk: Bytes,
-) -> bool {
-    let mut offset = 0usize;
-    let total = chunk.len();
-    while offset < total {
-        let end = (offset + STREAM_CHUNK_BYTES).min(total);
-        let Ok(hdr) = FrameHeader::new(
-            qos,
-            0,
-            opcode,
-            stream_id,
-            (end - offset) as u32,
-            inner.credit_gate.window_units(),
-        ) else {
-            return false;
-        };
-        if !push_upload_frame(
-            inner,
-            qos,
-            opcode,
-            stream_id,
-            FrameParts::single(hdr, chunk.slice(offset..end)),
-        ) {
-            return false;
-        }
-        offset = end;
-    }
-    true
+    reset_sent: Arc<AtomicBool>,
 }
 
-/// Serialize a producer's enqueue with cancellation so no data can be
-/// appended after a reset that discarded the stream's queued frames.
-fn push_upload_frame(
-    inner: &TcpMuxInner,
-    qos: QosTier,
-    opcode: u8,
-    stream_id: u32,
-    parts: FrameParts,
-) -> bool {
-    let mut map = inner.shard_for(stream_id).lock();
-    if !map.contains_key(&stream_id) {
-        return false;
+impl UploadStream {
+    fn push_chunk(&self, chunk: Bytes) -> bool {
+        let mut offset = 0usize;
+        let total = chunk.len();
+        while offset < total {
+            let end = (offset + STREAM_CHUNK_BYTES).min(total);
+            let hdr = match FrameHeader::new(
+                self.qos,
+                0,
+                self.opcode,
+                self.stream_id,
+                (end - offset) as u32,
+                self.inner.credit_gate.window_units(),
+            ) {
+                Ok(hdr) => hdr,
+                Err(err) => {
+                    self.fail(err);
+                    return false;
+                }
+            };
+            if !self.push_frame(FrameParts::single(hdr, chunk.slice(offset..end))) {
+                return false;
+            }
+            offset = end;
+        }
+        true
     }
-    if inner.sched.push(qos, parts).is_ok() {
-        return true;
+
+    /// Serialize a producer's enqueue with cancellation so no data can be
+    /// appended after a reset that discarded the stream's queued frames.
+    fn push_frame(&self, parts: FrameParts) -> bool {
+        let mut map = self.inner.shard_for(self.stream_id).lock();
+        if !map.contains_key(&self.stream_id) {
+            return false;
+        }
+        if let Err(err) = self.inner.sched.push(self.qos, parts) {
+            self.fail_locked(&mut map, err);
+            return false;
+        }
+        true
     }
-    reset_upload(inner, qos, opcode, stream_id);
-    if let Some(entry) = map.remove(&stream_id) {
-        let _ = entry.tx.try_send(Err(Error::ResourceExhausted(
-            "GJRPC01 outbound upload queue exhausted".into(),
-        )));
+
+    fn fail(&self, err: Error) {
+        let mut map = self.inner.shard_for(self.stream_id).lock();
+        self.fail_locked(&mut map, err);
     }
-    false
+
+    fn fail_locked(
+        &self,
+        map: &mut std::collections::HashMap<u32, InFlightEntry>,
+        err: Error,
+    ) {
+        let Some(entry) = map.remove(&self.stream_id) else {
+            return;
+        };
+        self.reset_sent.store(true, Ordering::Release);
+        reset_upload(&self.inner, self.qos, self.opcode, self.stream_id);
+        let _ = entry.tx.try_send(Err(err));
+    }
 }
 
 fn reset_upload(inner: &TcpMuxInner, qos: QosTier, opcode: u8, stream_id: u32) {
