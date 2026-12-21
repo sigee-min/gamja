@@ -274,10 +274,10 @@ fn validate_listed_page(
             ));
         }
         if let Some(last) = page.last()
-            && cursor.as_bytes() < last.key.as_bytes()
+            && cursor.as_bytes() != last.key.as_bytes()
         {
             return Err(Error::corruption(
-                "auto-rag object listing cursor regressed before last object",
+                "auto-rag object listing cursor did not match last object key",
             ));
         }
     }
