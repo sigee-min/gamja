@@ -1,13 +1,12 @@
 //! Configuration for stateless `gamja-gw-webdav` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, OriginSecurity,
-    OriginSecurityView, OriginSecurityViewMut, RuntimeLimits, default_nfs_host, default_nfs_port,
-    loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, OriginSecurity, OriginSecurityView,
+    OriginSecurityViewMut, RuntimeLimits, default_nfs_host, default_nfs_port, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{net::IpAddr, path::Path};
+use std::net::IpAddr;
 
 const DEFAULT_PORT: u16 = 8081;
 
@@ -123,38 +122,17 @@ impl WebdavGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for WebdavGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::WEBDAV;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        self.origin_view_mut()
-            .apply_env(env, &[gamja_env::PUBLIC_ORIGIN])?;
-        env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
-        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
-        self.authz.apply_env(env, "GAMJA_WEBDAV_ROLE_CLAIM")?;
-        env.set_parsed(
-            "GAMJA_WEBDAV_MAX_FILE_BYTES",
-            &mut self.max_file_bytes,
-            "invalid GAMJA_WEBDAV_MAX_FILE_BYTES",
-        )
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    WebdavGatewayConfig,
+    BaseSpec::WEBDAV,
+    env: [
+        custom |cfg, env| {
+            cfg.origin_view_mut()
+                .apply_env(env, &[gamja_env::PUBLIC_ORIGIN])?;
+        },
+        bool "GAMJA_WEBDAV_READ_ONLY" => read_only,
+        str gamja_env::ID_VAULT_URL => id_vault_url,
+        authz "GAMJA_WEBDAV_ROLE_CLAIM",
+        parse "GAMJA_WEBDAV_MAX_FILE_BYTES" => max_file_bytes,
+    ],
+);

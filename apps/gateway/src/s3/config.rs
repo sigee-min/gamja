@@ -1,12 +1,11 @@
 //! Configuration for stateless `gamja-gw-s3` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, RuntimeLimits,
-    TransferBounds, TransferLimits, apply_origin_auth_env, default_workers, loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, TransferBounds, TransferLimits,
+    default_workers, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 const DEFAULT_PORT: u16 = 9000;
 
@@ -178,39 +177,17 @@ impl S3GatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for S3GatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::S3;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_str(gamja_env::S3_REGION, &mut self.region);
-        self.authz.apply_env(env)?;
-        apply_origin_auth_env(env, &mut self.auth)?;
-        env.set_parsed(
-            "GAMJA_S3_MAX_CONNECTIONS",
-            &mut self.stream.max_connections,
-            "invalid GAMJA_S3_MAX_CONNECTIONS",
-        )?;
-        self.kms.apply_env(env)?;
-        env.set_opt_str(gamja_env::S3_FUNCTION_ENDPOINT, &mut self.function_endpoint);
-        Ok(())
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    S3GatewayConfig,
+    BaseSpec::S3,
+    env: [
+        str gamja_env::S3_REGION => region,
+        authz,
+        origin_auth,
+        parse "GAMJA_S3_MAX_CONNECTIONS" => stream.max_connections,
+        custom |cfg, env| {
+            cfg.kms.apply_env(env)?;
+        },
+        opt_str gamja_env::S3_FUNCTION_ENDPOINT => function_endpoint,
+    ],
+);

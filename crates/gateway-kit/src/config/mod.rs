@@ -167,3 +167,93 @@ impl<C: GatewayConfigSpec> GatewayConfig for C {
         self.validate_config()
     }
 }
+
+/// Parse an env override via [`std::str::FromStr`], defaulting the label to `"invalid {key}"`.
+pub fn parse_env<T: std::str::FromStr, F: Fn(&str) -> Option<String>>(
+    env: &EnvReader<F>,
+    key: &str,
+    err_msg: Option<&'static str>,
+) -> Result<Option<T>>
+where
+    T::Err: std::fmt::Display,
+{
+    env.get(key)
+        .map(|raw| {
+            raw.parse::<T>().map_err(|e| match err_msg {
+                Some(msg) => Error::invalid_input(msg, e),
+                None => {
+                    let mut msg = String::with_capacity(key.len() + 64);
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut msg, format_args!("invalid {key}: {e}"));
+                    Error::InvalidArgument(msg.into())
+                }
+            })
+        })
+        .transpose()
+}
+
+/// Derive a [`GatewayConfigSpec`] adapter from one ordered role environment declaration.
+#[macro_export]
+macro_rules! impl_gateway_config_spec {
+    (
+        $cfg:ident,
+        $spec:expr
+        $(, has_planes: $has_planes:expr)?
+        $(, resolve_paths: |$rp_self:ident, $rp_dir:ident| $rp_body:block)?
+        $(, process_env: || $pe_body:block)?
+        , env: [ $($items:tt)* ] $(,)?
+    ) => {
+        impl $crate::GatewayConfigSpec for $cfg {
+            const SPEC: $crate::BaseSpec = $spec;
+            $(const HAS_PLANES: bool = $has_planes;)?
+
+            fn base(&self) -> &$crate::BaseConfig { &self.base }
+            fn base_mut(&mut self) -> &mut $crate::BaseConfig { &mut self.base }
+            fn resolve_paths(&mut self, base_dir: &std::path::Path) {
+                self.authz.resolve_paths(base_dir);
+                $(let ($rp_self, $rp_dir) = (&mut *self, base_dir); $rp_body)?
+            }
+            $(fn process_env_get() -> model::Result<$crate::EnvLookup> { $pe_body })?
+            fn apply_service_env<F: Fn(&str) -> Option<String>>(
+                &mut self,
+                env: &$crate::EnvReader<F>,
+            ) -> model::Result<()> {
+                $crate::impl_gateway_config_spec!(@env self, env; $($items)*);
+                Ok(())
+            }
+            fn validate_config(&self) -> model::Result<()> { self.validate() }
+        }
+    };
+    (@env $self:ident, $env:ident;) => {};
+    (@env $self:ident, $env:ident; str $key:expr => $($field:ident).+ , $($rest:tt)*) => {
+        $env.set_str($key, &mut $self.$($field).+);
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; opt_str $key:expr => $($field:ident).+ , $($rest:tt)*) => {
+        $env.set_opt_str($key, &mut $self.$($field).+);
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; parse $key:expr => $($field:ident).+ $(: $err:literal)? , $($rest:tt)*) => {
+        let err = $crate::impl_gateway_config_spec!(@err $($err)?);
+        if let Some(v) = $crate::config::parse_env($env, $key, err)? { $self.$($field).+ = v; }
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; bool $key:expr => $($field:ident).+ , $($rest:tt)*) => {
+        $env.set_bool($key, &mut $self.$($field).+)?;
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; authz $($claim:expr)? , $($rest:tt)*) => {
+        $self.authz.apply_env($env $(, $claim)?)?;
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; origin_auth , $($rest:tt)*) => {
+        $crate::apply_origin_auth_env($env, &mut $self.auth)?;
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@env $self:ident, $env:ident; custom |$c:ident, $e:ident| $body:block , $($rest:tt)*) => {
+        { let ($c, $e) = (&mut *$self, $env); $body }
+        $crate::impl_gateway_config_spec!(@env $self, $env; $($rest)*);
+    };
+    (@err) => { None };
+    (@err $msg:literal) => { Some($msg) };
+}

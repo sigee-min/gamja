@@ -1,13 +1,12 @@
 //! Configuration for stateless `gamja-gw-rdb` (`:5432` PostgreSQL v3 + `:8086` RDS Data API + `:9090` probes).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, GatewayConfigSpec, RuntimeLimits,
-    apply_origin_auth_env, check_distinct_port, default_connections, default_timeout_secs,
-    loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits, check_distinct_port, default_connections,
+    default_timeout_secs, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::Path};
+use std::net::SocketAddr;
 
 /// Optional TOML bootstrap block (`GAMJA_CONTROLLER` / `GAMJA_AGENT` overrides).
 pub type BootstrapSettings = transport::BootstrapSettings;
@@ -196,63 +195,20 @@ impl RdbGatewayConfig {
     }
 }
 
-impl GatewayConfigSpec for RdbGatewayConfig {
-    const SPEC: BaseSpec = BaseSpec::RDB;
-
-    fn base(&self) -> &BaseConfig {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut BaseConfig {
-        &mut self.base
-    }
-
-    fn resolve_paths(&mut self, base_dir: &Path) {
-        self.authz.resolve_paths(base_dir);
-    }
-
-    fn apply_service_env<F: Fn(&str) -> Option<String>>(
-        &mut self,
-        env: &EnvReader<F>,
-    ) -> Result<()> {
-        env.set_parsed(
-            gamja_env::RDB_ADDR,
-            &mut self.base.bind,
-            "invalid GAMJA_RDB_ADDR",
-        )?;
-        env.set_parsed(
-            gamja_env::RDB_DATA_API_BIND,
-            &mut self.data_api_bind,
-            "invalid GAMJA_RDB_DATA_API_BIND",
-        )?;
-        env.set_parsed(
-            gamja_env::RDB_DATA_API_ADDR,
-            &mut self.data_api_bind,
-            "invalid GAMJA_RDB_DATA_API_ADDR",
-        )?;
-        env.set_str(gamja_env::RDB_REGION, &mut self.region);
-        env.set_str(gamja_env::RDB_CLUSTER, &mut self.cluster);
-        env.set_opt_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
-        env.set_parsed(
-            gamja_env::RDB_TLS_MODE,
-            &mut self.pg_tls.mode,
-            "invalid GAMJA_RDB_TLS_MODE (expected \"direct\" or \"edge_mtls\")",
-        )?;
-        self.authz.apply_env(env)?;
-        apply_origin_auth_env(env, &mut self.auth)?;
-        env.set_parsed(
-            "GAMJA_RDB_MAX_CONNECTIONS",
-            &mut self.max_connections,
-            "invalid GAMJA_RDB_MAX_CONNECTIONS",
-        )?;
-        env.set_parsed(
-            "GAMJA_RDB_MAX_BLOCKING_WORKERS",
-            &mut self.max_blocking_workers,
-            "invalid GAMJA_RDB_MAX_BLOCKING_WORKERS",
-        )
-    }
-
-    fn validate_config(&self) -> Result<()> {
-        self.validate()
-    }
-}
+gateway_kit::impl_gateway_config_spec!(
+    RdbGatewayConfig,
+    BaseSpec::RDB,
+    env: [
+        parse gamja_env::RDB_ADDR => base.bind,
+        parse gamja_env::RDB_DATA_API_BIND => data_api_bind,
+        parse gamja_env::RDB_DATA_API_ADDR => data_api_bind,
+        str gamja_env::RDB_REGION => region,
+        str gamja_env::RDB_CLUSTER => cluster,
+        opt_str gamja_env::ID_VAULT_URL => id_vault_url,
+        parse gamja_env::RDB_TLS_MODE => pg_tls.mode: "invalid GAMJA_RDB_TLS_MODE (expected \"direct\" or \"edge_mtls\")",
+        authz,
+        origin_auth,
+        parse "GAMJA_RDB_MAX_CONNECTIONS" => max_connections,
+        parse "GAMJA_RDB_MAX_BLOCKING_WORKERS" => max_blocking_workers,
+    ],
+);

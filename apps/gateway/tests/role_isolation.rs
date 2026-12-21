@@ -97,3 +97,73 @@ fn compiled_roles_accept_cli_and_env_selection_with_preserved_service_identity()
         assert_eq!(rest, &os(&["serve"])[..]);
     }
 }
+
+#[cfg(any(
+    feature = "function",
+    feature = "kvstore",
+    feature = "nfs",
+    feature = "table",
+))]
+#[test]
+fn role_config_adapters_preserve_precedence_and_error_order() {
+    use gamja_gateway::*;
+    use gateway_kit::GatewayConfigSpec;
+    fn env(spec: &str) -> impl Fn(&str) -> Option<String> + '_ {
+        move |k| {
+            spec.split(',')
+                .find_map(|p| p.split_once('=').filter(|x| x.0 == k).map(|x| x.1.into()))
+        }
+    }
+    fn err<C: GatewayConfigSpec>(spec: &str, want: &str) {
+        let e = C::from_env_with(env(spec)).err().expect("err").to_string();
+        assert!(e.contains(want), "want '{want}', got '{e}'");
+    }
+    #[cfg(feature = "function")]
+    {
+        let bad = "GAMJA_FUNCTION_MAX_CONNECTIONS=x,GAMJA_SECURITY_MAX_STALENESS_SECS=y";
+        err::<function::FunctionGatewayConfig>(bad, "invalid Function max_connections:");
+        let mut c = function::FunctionGatewayConfig::default();
+        c.authz.bootstrap_file = Some("authz.json".into());
+        c.resolve_paths(std::path::Path::new("/tmp/fn"));
+        assert_eq!(
+            c.authz.bootstrap_file.as_deref(),
+            Some(std::path::Path::new("/tmp/fn/authz.json"))
+        );
+    }
+    #[cfg(feature = "kvstore")]
+    {
+        let ok =
+            "GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST=127.0.0.1,GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT=6379";
+        kvstore::KvGatewayConfig::from_env_with(env(ok)).expect("valid");
+        err::<kvstore::KvGatewayConfig>(
+            "GAMJA_KVSTORE_TLS_MODE=bad,GAMJA_KVSTORE_MAX_CONNECTIONS=y",
+            "invalid GAMJA_KVSTORE_TLS_MODE",
+        );
+        err::<kvstore::KvGatewayConfig>(&format!("{ok},GAMJA_NODE_ID="), "invalid Pub/Sub pod_id");
+    }
+    #[cfg(feature = "nfs")]
+    {
+        let c = nfs::NfsGatewayConfig::from_env_with(env(
+            "GAMJA_NFS_DATASET=7,GAMJA_NFS_STATE_DATASET=9",
+        ))
+        .unwrap();
+        assert_eq!((c.state_dataset, c.root_dataset), (9, Some(7)));
+        err::<nfs::NfsGatewayConfig>(
+            "GAMJA_NFS_DATASET=x,GAMJA_NFS_LEASE_SECS=y",
+            "invalid GAMJA_NFS_DATASET:",
+        );
+    }
+    #[cfg(feature = "table")]
+    {
+        let bad = "GAMJA_TABLE_MAX_CONNECTIONS=x,GAMJA_TABLE_LRU_CAP=y";
+        err::<table::TableGatewayConfig>(bad, "invalid GAMJA_TABLE_MAX_CONNECTIONS:");
+        let mut c: table::TableGatewayConfig =
+            gateway_kit::parse_toml_config("region = \"file\"\n", &table::TableGatewayConfig::SPEC)
+                .unwrap();
+        c.apply_env_with(env("GAMJA_TABLE_REGION=env,GAMJA_TABLE_BODY_READ_TIMEOUT_SECONDS=7,GAMJA_SQS_MAX_BODY_BYTES=bad")).unwrap();
+        assert_eq!(
+            (c.region.as_str(), c.body_read_timeout_seconds),
+            ("env", Some(7))
+        );
+    }
+}
