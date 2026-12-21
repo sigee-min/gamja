@@ -666,12 +666,15 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     assert_eq!(empty, RespValue::Array(vec![]));
     let em = "ERR corrupt sorted set member";
     let es = "ERR corrupt sorted set score";
+    let nans = [f64::NAN.to_bits(), 0xfff8_0000_0000_0020].map(|b| b.to_be_bytes().to_vec());
     let bads = [
         (M, None, em),
         (M, Some(AttributeValue::S("x".into())), em),
         (S, None, es),
         (S, Some(AttributeValue::S("1".into())), es),
         (S, Some(AttributeValue::B(vec![0; 7])), es),
+        (S, Some(AttributeValue::B(nans[0].clone())), es),
+        (S, Some(AttributeValue::B(nans[1].clone())), es),
     ];
     for (i, lo, hi) in [(0, "1", "1"), (1, "0", "1"), (3, "2", "2"), (2, "2", "3")] {
         for (a, v, e) in &bads {
@@ -686,6 +689,45 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
             }
             put(zrows[i].1.clone());
         }
+    }
+    let zadd_ord = ["ZADD", "mz", "-inf", "n0", "-0.0", "z0", "inf", "p0"];
+    assert_eq!(exec(&engine, &mut sess, &zadd_ord), RespValue::integer(3));
+    let ord = [
+        ("n0", f64::NEG_INFINITY),
+        ("z0", 0.0),
+        ("", 1.0),
+        ("b", 2.0),
+        ("c", 3.0),
+        ("d", 4.0),
+        ("p0", f64::INFINITY),
+    ];
+    let zr = ["ZRANGE", "mz", "0", "-1", "WITHSCORES"];
+    let want_ord = ord
+        .into_iter()
+        .flat_map(|(m, s)| [RespValue::bulk(m), RespValue::Double(s)])
+        .collect();
+    assert_eq!(exec(&engine, &mut sess, &zr), RespValue::Array(want_ord));
+    let snap = table.rows_for_pk(&zpk);
+    for (member, sfx, attr) in [("n0", ":6e30", S), ("c", ":", "sc63")] {
+        let (_, row) = snap
+            .iter()
+            .find(|(sk, _)| sk.starts_with("ZM:") && sk.ends_with(sfx))
+            .expect("zm");
+        assert!(matches!(row.get(attr), Some(AttributeValue::B(b)) if b.len() == 8));
+        for nan in &nans {
+            patch(row, attr, Some(AttributeValue::B(nan.clone())));
+            let before = table.rows_for_pk(&zpk);
+            for cmd in [
+                &["ZSCORE", "mz", member][..],
+                &["ZADD", "mz", "9", "b", "9", member][..],
+                &["ZREM", "mz", "b", member][..],
+            ] {
+                let got = exec(&engine, &mut sess, cmd);
+                assert_eq!(got, RespValue::error(es), "{cmd:?}");
+                assert_eq!(table.rows_for_pk(&zpk), before, "{cmd:?}");
+            }
+        }
+        put(row.clone());
     }
     let (tf, cf) = (table.clone(), clock.clone());
     table.set_before_query_hook(Box::new(move || {
