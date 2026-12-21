@@ -1,6 +1,8 @@
-//! Recovery and allocation of the MVCC commit sequence.
+//! Recovery and allocation of the MVCC commit sequence and store NUMERIC key-format admission.
 use super::TxManager;
-use crate::storage::branch_io::read_persisted_commit_seq;
+use crate::storage::{
+    branch_io::read_persisted_commit_seq_snap, key_format::check_store_numeric_key_format,
+};
 use contracts::rdb::{RdbError, RdbResult};
 use std::sync::{Arc, atomic::Ordering};
 use volume::Store;
@@ -29,24 +31,25 @@ impl TxManager {
         Ok(previous.max(floor) + 1)
     }
 
-    /// Monotonically recover `commit_seq` from the persisted system metadata key across `stores`.
+    /// Monotonically recover `commit_seq` and verify `NUMERIC` key format across `stores`.
     pub fn recover_from_stores(&self, stores: &[Arc<Store>]) -> RdbResult<u64> {
         for store in stores {
-            let persisted = read_persisted_commit_seq(store).map_err(RdbError::from_model_error)?;
-            if persisted > 0 {
-                self.commit_seq.fetch_max(persisted, Ordering::AcqRel);
-            }
-            self.observed_stores.insert(Arc::as_ptr(store) as usize, ());
+            self.ensure_store_seq_recovered(store)?;
         }
         Ok(self.current_commit_seq())
     }
 
-    pub(super) fn ensure_store_seq_recovered(&self, store: &Arc<Store>) -> RdbResult<()> {
+    /// Admit `store` once via the single key-format check and monotonic `commit_seq` recovery.
+    /// Failed admission never updates `commit_seq` or `observed_stores` and never mutates `store`.
+    pub(crate) fn ensure_store_seq_recovered(&self, store: &Arc<Store>) -> RdbResult<()> {
         let ptr_key = Arc::as_ptr(store) as usize;
         if self.observed_stores.get(&ptr_key).is_some() {
             return Ok(());
         }
-        let persisted = read_persisted_commit_seq(store).map_err(RdbError::from_model_error)?;
+        let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+        check_store_numeric_key_format(&snap)?;
+        let persisted =
+            read_persisted_commit_seq_snap(&snap).map_err(RdbError::from_model_error)?;
         if persisted > 0 {
             self.commit_seq.fetch_max(persisted, Ordering::AcqRel);
         }

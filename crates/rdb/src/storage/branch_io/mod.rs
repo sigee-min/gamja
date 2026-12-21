@@ -18,7 +18,7 @@ pub use ops::{
     commit_branch_mutations_locked, read_key, scan_prefix_all, visit_prefix_stream,
     visit_range_stream,
 };
-pub(crate) use ops::{CommitMode, commit_at, superseded_intra_tx_toast};
+pub(crate) use ops::{CommitMode, commit_at, superseded_intra_tx_toast, visit_raw_prefix};
 
 use super::keys::{RDB_NS_PREFIX, is_rdb_row_key};
 use crate::storage::commit_rdb_kv_ops_durable;

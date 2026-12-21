@@ -251,17 +251,23 @@ impl RdbEngine {
     /// Resolve the single authoritative shard [`Store`] owning root database family `root_db_id`.
     pub(crate) fn store_for_database(&self, root_db_id: u32) -> RdbResult<Arc<Store>> {
         let key = shard_key_for_database(root_db_id);
-        self.store_router
+        let store = self
+            .store_router
             .store_for_shard(&key)
-            .map_err(RdbError::from_model_error)
+            .map_err(RdbError::from_model_error)?;
+        self.tx_manager.ensure_store_seq_recovered(&store)?;
+        Ok(store)
     }
 
     /// Resolve and durably pin the single authoritative shard [`Store`] owning `root_db_id` for writes.
     pub(crate) fn pin_store_for_database(&self, root_db_id: u32) -> RdbResult<Arc<Store>> {
         let key = shard_key_for_database(root_db_id);
-        self.store_router
+        let store = self
+            .store_router
             .pin_store_for_shard(&key)
-            .map_err(RdbError::from_model_error)
+            .map_err(RdbError::from_model_error)?;
+        self.tx_manager.ensure_store_seq_recovered(&store)?;
+        Ok(store)
     }
 
     pub(crate) fn resolve_table_and_indexes(

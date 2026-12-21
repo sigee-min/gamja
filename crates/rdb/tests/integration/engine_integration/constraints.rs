@@ -1959,61 +1959,27 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
             assert_eq!(h.rows(&s, &q).await, n);
         }
     }
-
-    // Exact NUMERIC identity and order across PK, UNIQUE, index build, FK, casts, and reopen.
-    let (nu, enc) = (
-        |x: &str| RdbValue::Numeric(x.into()),
-        |v: &[RdbValue]| rdb::storage::keys::encode_order_key(v),
-    );
+    // Exact NUMERIC identity/order and fail-closed persisted key-format admission (#4126).
+    let nu = |x: &str| RdbValue::Numeric(x.into());
+    let enc = rdb::storage::keys::encode_order_key;
     let nv = "VALUES(1,'10'),(2,'2'),(3,'-2'),(4,'-10'),(5,'-1.2'),(6,'-1.23'),(7,'0.0'),(8,'1e309'),(9,'1e308'),(10,'-1e309'),(11,'9007199254740993'),(12,'9007199254740992'),(13,'10000000000000000000000000000000000000002'),(14,'10000000000000000000000000000000000000001')";
-    for b in [
-        "CREATE TABLE n_uq(id INT PRIMARY KEY,n NUMERIC UNIQUE);INSERT INTO n_uq VALUES(1,'1.00'),(2,'-0')",
-        "CREATE TABLE n_pk(n NUMERIC PRIMARY KEY,tag TEXT);INSERT INTO n_pk VALUES('1','one'),('0.00','zero'),('1e2','hun'),('1.5','half'),('5','five')",
-        "CREATE TABLE n_dup(id INT PRIMARY KEY,n NUMERIC);INSERT INTO n_dup VALUES(1,'1'),(2,'1.0')",
-        "CREATE TABLE n_cmp(id INT PRIMARY KEY,a NUMERIC,b TEXT,UNIQUE(a,b));INSERT INTO n_cmp VALUES(1,'1',NULL),(2,'1.0',NULL),(3,'1','x')",
-        "CREATE TABLE n_c(id INT PRIMARY KEY,pid NUMERIC REFERENCES n_pk(n));CREATE TABLE n_ci(id INT PRIMARY KEY,pid NUMERIC REFERENCES n_pk(n));CREATE INDEX idx_n_ci ON n_ci(pid)",
-        "CREATE TABLE n_cm(id INT PRIMARY KEY,pid INT REFERENCES n_pk(n));CREATE TABLE n_pi(id INT PRIMARY KEY);INSERT INTO n_pi VALUES(2);CREATE TABLE n_cn(id INT PRIMARY KEY,pid NUMERIC REFERENCES n_pi(id))",
-        "CREATE TABLE n_oi(id INT PRIMARY KEY,n NUMERIC);CREATE INDEX idx_n_o ON n_oi(n);CREATE TABLE n_os(id INT PRIMARY KEY,n NUMERIC)",
-    ] {
-        h.exec_all(&s, &b.split(';').collect::<Vec<_>>()).await;
+    let ddl = format!(
+        "CREATE TABLE n_uq(id INT PRIMARY KEY,n NUMERIC UNIQUE);INSERT INTO n_uq VALUES(1,'1.00'),(2,'-0');CREATE TABLE n_pk(n NUMERIC PRIMARY KEY,tag TEXT);INSERT INTO n_pk VALUES('1','one'),('0.00','zero'),('1e2','hun'),('1.5','half'),('5','five');CREATE TABLE n_dup(id INT PRIMARY KEY,n NUMERIC);INSERT INTO n_dup VALUES(1,'1'),(2,'1.0');CREATE TABLE n_cmp(id INT PRIMARY KEY,a NUMERIC,b TEXT,UNIQUE(a,b));INSERT INTO n_cmp VALUES(1,'1',NULL),(2,'1.0',NULL),(3,'1','x');CREATE TABLE n_c(id INT PRIMARY KEY,pid NUMERIC REFERENCES n_pk(n));CREATE TABLE n_ci(id INT PRIMARY KEY,pid NUMERIC REFERENCES n_pk(n));CREATE INDEX idx_n_ci ON n_ci(pid);CREATE TABLE n_cm(id INT PRIMARY KEY,pid INT REFERENCES n_pk(n));CREATE TABLE n_pi(id INT PRIMARY KEY);INSERT INTO n_pi VALUES(2);CREATE TABLE n_cn(id INT PRIMARY KEY,pid NUMERIC REFERENCES n_pi(id));CREATE TABLE n_oi(id INT PRIMARY KEY,n NUMERIC);CREATE INDEX idx_n_o ON n_oi(n);CREATE TABLE n_os(id INT PRIMARY KEY,n NUMERIC);INSERT INTO n_oi {nv};INSERT INTO n_os {nv}"
+    );
+    h.exec_all(&s, &ddl.split(';').collect::<Vec<_>>()).await;
+    for q in "INSERT INTO n_uq VALUES(3,'1.0');INSERT INTO n_uq VALUES(3,'1');INSERT INTO n_uq VALUES(3,'10e-1');INSERT INTO n_uq VALUES(3,'0.1e1');INSERT INTO n_uq VALUES(3,'0.00');UPDATE n_uq SET n='1.0' WHERE id=2;INSERT INTO n_pk VALUES('1.0','dup');INSERT INTO n_pk VALUES('-0','dup');CREATE UNIQUE INDEX idx_n_dup ON n_dup(n);INSERT INTO n_cmp VALUES(4,'1.0','x')".split(';') { assert_eq!(h.err(&s, q).await.sqlstate(), "23505", "{q}"); }
+    h.exec_all(&s, &"INSERT INTO n_c VALUES(1,'1.0'),(2,'0.00'),(3,'100'),(4,NULL);INSERT INTO n_ci VALUES(1,'10e-1'),(2,'0.0');INSERT INTO n_cm VALUES(1,1);INSERT INTO n_cn VALUES(1,'2.0');UPDATE n_uq SET n='1.000' WHERE id=1;DELETE FROM n_pk WHERE n=1.5".split(';').collect::<Vec<_>>()).await;
+    for q in "INSERT INTO n_cm VALUES(2,2);DELETE FROM n_pk WHERE n=1;DELETE FROM n_pk WHERE n='-0'::numeric;DELETE FROM n_pk WHERE n=100;DELETE FROM n_pi WHERE id=2".split(';') { assert_eq!(h.err(&s, q).await.sqlstate(), "23503", "{q}"); }
+    for r in "INSERT INTO n_uq VALUES(4,'1e2')|INSERT INTO n_uq VALUES(5,'100')|23505|23505;DELETE FROM n_pk WHERE n=5|INSERT INTO n_c VALUES(9,'5.0')|40001|23503".split(';') {
+        let p: Vec<_> = r.split('|').collect();
+        let (t1, i1) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+        let (t2, i2) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+        h.exec(&t1, p[0]).await;
+        assert_eq!(h.err(&t2, p[1]).await.sqlstate(), p[2]);
+        h.engine.commit_tx(&t1, i1).await.unwrap();
+        assert_eq!(h.err(&t2, p[1]).await.sqlstate(), p[3]);
+        h.engine.rollback_tx(&t2, i2).await.unwrap();
     }
-    for tbl in ["n_oi", "n_os"] {
-        h.exec(&s, &format!("INSERT INTO {tbl} {nv}")).await;
-    }
-    for q in "INSERT INTO n_uq VALUES(3,'1.0');INSERT INTO n_uq VALUES(3,'1');INSERT INTO n_uq VALUES(3,'10e-1');INSERT INTO n_uq VALUES(3,'0.1e1');INSERT INTO n_uq VALUES(3,'0.00');UPDATE n_uq SET n='1.0' WHERE id=2;INSERT INTO n_pk VALUES('1.0','dup');INSERT INTO n_pk VALUES('-0','dup');CREATE UNIQUE INDEX idx_n_dup ON n_dup(n);INSERT INTO n_cmp VALUES(4,'1.0','x')".split(';') {
-        assert_eq!(h.err(&s, q).await.sqlstate(), "23505", "{q}");
-    }
-    h.exec_all(
-        &s,
-        &[
-            "INSERT INTO n_c VALUES(1,'1.0'),(2,'0.00'),(3,'100'),(4,NULL)",
-            "INSERT INTO n_ci VALUES(1,'10e-1'),(2,'0.0')",
-            "INSERT INTO n_cm VALUES(1,1)",
-            "INSERT INTO n_cn VALUES(1,'2.0')",
-            "UPDATE n_uq SET n='1.000' WHERE id=1",
-            "DELETE FROM n_pk WHERE n=1.5",
-        ],
-    )
-    .await;
-    for q in "INSERT INTO n_cm VALUES(2,2);DELETE FROM n_pk WHERE n=1;DELETE FROM n_pk WHERE n='-0'::numeric;DELETE FROM n_pk WHERE n=100;DELETE FROM n_pi WHERE id=2".split(';') {
-        assert_eq!(h.err(&s, q).await.sqlstate(), "23503", "{q}");
-    }
-    let (tx1, id1) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
-    let (tx2, id2) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
-    h.exec(&tx1, "INSERT INTO n_uq VALUES(4,'1e2')").await;
-    let e = h.err(&tx2, "INSERT INTO n_uq VALUES(5,'100')").await;
-    assert_eq!(e.sqlstate(), "23505");
-    h.engine.commit_tx(&tx1, id1).await.unwrap();
-    let e = h.err(&tx2, "INSERT INTO n_uq VALUES(5,'100')").await;
-    assert_eq!(e.sqlstate(), "23505");
-    h.engine.rollback_tx(&tx2, id2).await.unwrap();
-    let (txp, idp) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
-    let (txc, idc) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
-    h.exec(&txp, "DELETE FROM n_pk WHERE n=5").await;
-    let e = h.err(&txc, "INSERT INTO n_c VALUES(9,'5.0')").await;
-    assert_eq!(e.sqlstate(), "40001");
-    h.engine.rollback_tx(&txp, idp).await.unwrap();
-    h.engine.rollback_tx(&txc, idc).await.unwrap();
     let h = h.reopen();
     let uq = [[I4(1), nu("1.000")], [I4(2), nu("-0")], [I4(4), nu("1e2")]];
     assert_eq!(h.rows(&s, "SELECT id,n FROM n_uq ORDER BY id").await, uq);
@@ -2022,25 +1988,101 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
     }
     let ord = h.rows(&s, "SELECT id FROM n_oi ORDER BY n").await;
     assert_eq!(ord, h.rows(&s, "SELECT id FROM n_os ORDER BY n").await);
-    let want = [10, 4, 3, 6, 5, 7, 2, 1, 12, 11, 14, 13, 9, 8];
-    assert_eq!(ord, want.map(|x| vec![I4(x)]));
-    for (al, r) in [
-        ("1 1.0 10e-1 0.1e1 +1.0e+0", "1"),
-        ("-0 0 0.00 +0e999", "0"),
-        ("-1.20", "-1.2"),
-    ] {
-        for a in al.split(' ') {
-            assert_eq!(enc(&[nu(a)]), enc(&[nu(r)]), "{a}");
-        }
+    let w0 = [10, 4, 3, 6, 5, 7, 2, 1, 12, 11, 14, 13, 9, 8];
+    assert_eq!(ord, w0.map(|x| vec![I4(x)]));
+    for r in "1 1.0 10e-1 0.1e1 +1.0e+0=1;-0 0 0.00 +0e999=0;-1.20=-1.2".split(';') {
+        let (xs, d) = r.split_once('=').unwrap();
+        assert!(xs.split(' ').all(|a| enc(&[nu(a)]) == enc(&[nu(d)])), "{r}");
     }
-    let ch: Vec<_> = "-1e309 -1e308 -10 -2 -1.23 -1.20001 -1.2 1.2 1.20001 1.23 2 10 10000000000000000000000000000000000000001 10000000000000000000000000000000000000002"
-        .split(' ')
-        .collect();
-    for w in ch.windows(2) {
-        assert!(enc(&[nu(w[0])]) < enc(&[nu(w[1])]), "{w:?}");
-    }
+    for w in "-1e309 -1e308 -10 -2 -1.23 -1.20001 -1.2 1.2 1.20001 1.23 2 10 10000000000000000000000000000000000000001 10000000000000000000000000000000000000002".split(' ').collect::<Vec<_>>().windows(2) { assert!(enc(&[nu(w[0])]) < enc(&[nu(w[1])]), "{w:?}"); }
     assert!(enc(&[nu("1"), t("z")]) < enc(&[nu("1.1"), t("a")]));
     assert!(enc(&[nu("-1.23"), t("z")]) < enc(&[nu("-1.2"), t("a")]));
     assert_ne!(enc(&[nu("NaN")]), enc(&[nu("nan")]));
     assert_ne!(RdbValue::Float8(-0.0), RdbValue::Float8(0.0));
+    use crate::support::{new_platform_client as npc, open_store as os};
+    use rdb::storage::{key_format as kf, keys as rk};
+    use {branch::keys as bk, rdb::SingleStoreRouter as Sr, std::sync::Arc, volume::KvOp};
+    let (mk, mv) = (
+        kf::RDB_NUMERIC_KEY_FORMAT_KEY,
+        &kf::RDB_NUMERIC_KEY_FORMAT_VALUE,
+    );
+    assert_eq!(h.store.get(mk).unwrap().as_deref(), Some(&mv[..]));
+    let bid = contracts::branch::BranchId::parse("rdb/b1").unwrap();
+    let lg = b"\x041.0\0\0";
+    let z: &[u8] = &[];
+    let lr = rk::table_row_key(1, 1, lg);
+    let cr = rk::table_row_key(1, 1, &enc(&[nu("1.0")]));
+    let e0 = bk::encode_live_value(z).unwrap();
+    let ov = bk::branch_overlay_key(&bid, &lr).unwrap();
+    let hi = bk::branch_hist_key(&lr, 2).unwrap();
+    let oh = bk::branch_ohist_key(&bid, &lr, 2).unwrap();
+    let hg = bk::branch_hist_gen_key(2, &lr).unwrap();
+    let cm = rk::table_row_key(1, 1, &[enc(&[t("k")]).as_slice(), lg].concat());
+    let sf = rk::table_row_key(1, 1, &enc(&[I4(1), t("\x041\0\0")]));
+    let ix = rk::index_entry_key(1, 1, 2, lg, Some(&enc(&[I4(1)])));
+    let bkk = rk::table_row_key(1, 1, &[4, 2, 1, 0, 0]);
+    let hgk = bk::HistoryChangeKind::Put.encode();
+    let (tb, ab) = (bk::encode_tombstone(), bk::encode_absent());
+    let vk = b"\x83rdb/v\0\0\0\x01\0\0\0\x02k\0\0\0\0\0\0\0\x01";
+    let vv = b"\x01\0\0\0\0\0\0\0\0\x01\0\0\0\x06\x041.0\0\0";
+    let td = tempfile::tempdir().unwrap();
+    let to = volume::DEFAULT_KV_COMMIT_TIMEOUT;
+    let op = |st: &Arc<volume::Store>, r: Arc<dyn rdb::RdbStoreRouter>| {
+        let sl = Arc::clone(&h.slab) as Arc<dyn contracts::slab::SlabPort>;
+        rdb::RdbEngine::open(r, sl, npc(st, &h.slab), None, Default::default())
+    };
+    struct L(Arc<volume::Store>);
+    impl rdb::RdbStoreRouter for L {
+        fn store_for_shard(&self, _: &[u8]) -> model::Result<Arc<volume::Store>> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+    type Kv<'a> = (&'a [u8], &'a [u8]);
+    let rows: [(&str, &[Kv<'_>], &str); 14] = [
+        ("safe", &[(&sf, z)], ""),
+        ("row", &[(&lr, z)], "legacy"),
+        ("cmp", &[(&cm, z)], "legacy"),
+        ("idx", &[(&ix, z)], "legacy"),
+        ("vec", &[(vk, vv)], "legacy"),
+        ("ov", &[(&ov, &e0)], "legacy"),
+        ("hi", &[(&hi, &e0)], "legacy"),
+        ("oh", &[(&oh, &ab)], "legacy"),
+        ("hg", &[(&hg, &hgk)], "legacy"),
+        ("mx", &[(mk, mv), (&cr, z), (&lr, z)], "mixed"),
+        ("mh", &[(&cr, z), (&hi, &tb)], "mixed"),
+        ("bk", &[(&bkk, z)], "undeterminable"),
+        ("bm", &[(mk, &[0, 2])], "undeterminable"),
+        ("late", &[(&lr, z)], "legacy"),
+    ];
+    for (n, es, w) in rows {
+        let p = td.path().join(format!("{n}.img"));
+        let st = os(&p, 16 << 20, true);
+        if n == "late" {
+            let le = op(&st, Arc::new(Sr::new(Arc::clone(&st)))).unwrap();
+            let q = "CREATE TABLE lt(id INT PRIMARY KEY,n NUMERIC)";
+            le.execute_statement(&s, q, &[]).await.unwrap();
+        }
+        let ops: Vec<_> = es.iter().map(|(k, v)| KvOp::Put(k, v)).collect();
+        st.commit_kv_ops(&ops, to).unwrap();
+        drop(st);
+        let (bf, st) = (
+            model::fs::read_bounded(&p, 32 << 20).unwrap(),
+            os(&p, 16 << 20, false),
+        );
+        let r = if n == "late" {
+            let le = op(&st, Arc::new(L(Arc::clone(&st)))).unwrap();
+            le.execute_statement(&s, "SELECT * FROM lt", &[])
+                .await
+                .map(drop)
+        } else {
+            op(&st, Arc::new(Sr::new(Arc::clone(&st)))).map(drop)
+        };
+        let m = r.as_ref().err().map_or("", |x| &x.message);
+        assert!(
+            m.contains(w) && (!w.is_empty() || r.is_ok() && st.get(mk).unwrap().is_none()),
+            "{n}"
+        );
+        drop((r, st));
+        assert_eq!(bf, model::fs::read_bounded(&p, 32 << 20).unwrap(), "{n}");
+    }
 }

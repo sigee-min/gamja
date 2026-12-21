@@ -132,7 +132,7 @@ pub(super) fn visit_raw_ordered(
     }
 }
 
-pub(super) fn visit_raw_prefix(
+pub(crate) fn visit_raw_prefix(
     snap: &Snapshot,
     prefix: &[u8],
     page_size: usize,
@@ -414,11 +414,20 @@ pub(crate) fn commit_at(
         }
     }
 
+    let stamp_numeric_format = !req.mutations.is_empty()
+        && !matches!(mode, CommitMode::Reclaim(_))
+        && crate::storage::key_format::should_stamp_numeric_key_format(&pre_snap)?;
     let seq_be = req.commit_seq.to_be_bytes().to_vec();
     if let CommitMode::Reclaim(page) = &mode
         && let Some((key, _)) = &page.checkpoint
     {
         owned_ops.push((key.clone(), Some(seq_be.clone())));
+    }
+    if stamp_numeric_format {
+        owned_ops.push((
+            crate::storage::key_format::RDB_NUMERIC_KEY_FORMAT_KEY.to_vec(),
+            Some(crate::storage::key_format::RDB_NUMERIC_KEY_FORMAT_VALUE.to_vec()),
+        ));
     }
     owned_ops.push((RDB_COMMIT_SEQ_KEY.to_vec(), Some(seq_be)));
     owned_ops.extend(

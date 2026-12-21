@@ -3,7 +3,11 @@
 mod keys;
 
 use super::{CatalogPin, ExitCode, MaintenanceError, ScopeKind};
-use crate::storage::{branch_io::RDB_COMMIT_SEQ_KEY, keys::decode_sequence_value};
+use crate::storage::{
+    branch_io::RDB_COMMIT_SEQ_KEY,
+    key_format::{RDB_NUMERIC_KEY_FORMAT_KEY, validate_numeric_key_format_marker},
+    keys::decode_sequence_value,
+};
 use branch::keys as bkeys;
 use contracts::slab::release_intent::RDB_VECTOR_PREFIX;
 use keys::{RdbUserKey, parse_rdb_user_key};
@@ -139,6 +143,7 @@ fn is_known_passthrough(key: &[u8]) -> bool {
         || key.starts_with(RDB_TS_PREFIX)
         || key.starts_with(RDB_OUTBOX_PREFIX)
         || key == RDB_COMMIT_SEQ_KEY
+        || key == RDB_NUMERIC_KEY_FORMAT_KEY
         || key.starts_with(TABLE_RELEASE_PREFIX)
         || (bkeys::is_internal_branch_key(key)
             && !key.starts_with(bkeys::OVERLAY)
@@ -317,6 +322,10 @@ fn classify_entry(
         return Ok(());
     }
     if is_known_passthrough(&k) {
+        if k == RDB_NUMERIC_KEY_FORMAT_KEY {
+            validate_numeric_key_format_marker(Some(&v))
+                .map_err(|e| MaintenanceError::new(ExitCode::SourceUnsafe, e.to_string()))?;
+        }
         out.passthrough_kv.push((k, v));
         return Ok(());
     }

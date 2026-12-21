@@ -82,7 +82,12 @@ fn scan_order_value_for_vector_zero(cur: &mut &[u8], depth: u8) -> Result<bool, 
             take_bytes(cur, 8)?;
             Ok(false)
         }
-        0x04..=0x06 => loop {
+        0x04 => {
+            crate::storage::key_format::consume_canonical_numeric_component(cur)
+                .map_err(|e| MaintenanceError::new(ExitCode::SourceUnsafe, e.to_string()))?;
+            Ok(false)
+        }
+        0x05 | 0x06 => loop {
             let b = take_bytes(cur, 1)?[0];
             if b == 0x00 {
                 let next = take_bytes(cur, 1)?[0];
