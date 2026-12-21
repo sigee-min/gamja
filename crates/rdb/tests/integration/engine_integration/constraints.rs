@@ -1983,8 +1983,8 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
     let h = h.reopen();
     let uq = [[I4(1), nu("1.000")], [I4(2), nu("-0")], [I4(4), nu("1e2")]];
     assert_eq!(h.rows(&s, "SELECT id,n FROM n_uq ORDER BY id").await, uq);
-    for q in ["DELETE FROM n_pk WHERE n=1", "DELETE FROM n_pi WHERE id=2"] {
-        assert_eq!(h.err(&s, q).await.sqlstate(), "23503", "{q}");
+    for q in "DELETE FROM n_pk WHERE n=1;DELETE FROM n_pi WHERE id=2".split(';') {
+        assert_eq!(h.err(&s, q).await.sqlstate(), "23503");
     }
     let ord = h.rows(&s, "SELECT id FROM n_oi ORDER BY n").await;
     assert_eq!(ord, h.rows(&s, "SELECT id FROM n_os ORDER BY n").await);
@@ -1992,9 +1992,9 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
     assert_eq!(ord, w0.map(|x| vec![I4(x)]));
     for r in "1 1.0 10e-1 0.1e1 +1.0e+0=1;-0 0 0.00 +0e999=0;-1.20=-1.2".split(';') {
         let (xs, d) = r.split_once('=').unwrap();
-        assert!(xs.split(' ').all(|a| enc(&[nu(a)]) == enc(&[nu(d)])), "{r}");
+        assert!(xs.split(' ').all(|a| enc(&[nu(a)]) == enc(&[nu(d)])));
     }
-    for w in "-1e309 -1e308 -10 -2 -1.23 -1.20001 -1.2 1.2 1.20001 1.23 2 10 10000000000000000000000000000000000000001 10000000000000000000000000000000000000002".split(' ').collect::<Vec<_>>().windows(2) { assert!(enc(&[nu(w[0])]) < enc(&[nu(w[1])]), "{w:?}"); }
+    for w in "-1e309 -1e308 -10 -2 -1.23 -1.20001 -1.2 1.2 1.20001 1.23 2 10 10000000000000000000000000000000000000001 10000000000000000000000000000000000000002".split(' ').collect::<Vec<_>>().windows(2) { assert!(enc(&[nu(w[0])]) < enc(&[nu(w[1])])); }
     assert!(enc(&[nu("1"), t("z")]) < enc(&[nu("1.1"), t("a")]));
     assert!(enc(&[nu("-1.23"), t("z")]) < enc(&[nu("-1.2"), t("a")]));
     assert_ne!(enc(&[nu("NaN")]), enc(&[nu("nan")]));
@@ -2002,34 +2002,29 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
     use crate::support::{new_platform_client as npc, open_store as os};
     use rdb::storage::{key_format as kf, keys as rk};
     use {branch::keys as bk, rdb::SingleStoreRouter as Sr, std::sync::Arc, volume::KvOp};
-    let (mk, mv) = (
-        kf::RDB_NUMERIC_KEY_FORMAT_KEY,
-        &kf::RDB_NUMERIC_KEY_FORMAT_VALUE,
-    );
+    let mk = kf::RDB_NUMERIC_KEY_FORMAT_KEY;
+    let mv = &kf::RDB_NUMERIC_KEY_FORMAT_VALUE;
     assert_eq!(h.store.get(mk).unwrap().as_deref(), Some(&mv[..]));
     let bid = contracts::branch::BranchId::parse("rdb/b1").unwrap();
     let lg = b"\x041.0\0\0";
     let z: &[u8] = &[];
-    let lr = rk::table_row_key(1, 1, lg);
-    let cr = rk::table_row_key(1, 1, &enc(&[nu("1.0")]));
+    let tr = |p: &[u8]| rk::table_row_key(1, 1, p);
+    let lr = tr(lg);
+    let cr = tr(&enc(&[nu("1.0")]));
     let e0 = bk::encode_live_value(z).unwrap();
-    let ov = bk::branch_overlay_key(&bid, &lr).unwrap();
     let hi = bk::branch_hist_key(&lr, 2).unwrap();
-    let oh = bk::branch_ohist_key(&bid, &lr, 2).unwrap();
-    let hg = bk::branch_hist_gen_key(2, &lr).unwrap();
-    let cm = rk::table_row_key(1, 1, &[enc(&[t("k")]).as_slice(), lg].concat());
-    let sf = rk::table_row_key(1, 1, &enc(&[I4(1), t("\x041\0\0")]));
-    let ix = rk::index_entry_key(1, 1, 2, lg, Some(&enc(&[I4(1)])));
-    let bkk = rk::table_row_key(1, 1, &[4, 2, 1, 0, 0]);
-    let hgk = bk::HistoryChangeKind::Put.encode();
-    let (tb, ab) = (bk::encode_tombstone(), bk::encode_absent());
-    let vk = b"\x83rdb/v\0\0\0\x01\0\0\0\x02k\0\0\0\0\0\0\0\x01";
-    let vv = b"\x01\0\0\0\0\0\0\0\0\x01\0\0\0\x06\x041.0\0\0";
+    let vk: &[u8] = b"\x83rdb/v\0\0\0\x01\0\0\0\x02k\0\0\0\0\0\0\0\x01";
+    let vv: &[u8] = b"\x01\0\0\0\0\0\0\0\0\x01\0\0\0\x06\x041.0\0\0";
     let td = tempfile::tempdir().unwrap();
-    let to = volume::DEFAULT_KV_COMMIT_TIMEOUT;
-    let op = |st: &Arc<volume::Store>, r: Arc<dyn rdb::RdbStoreRouter>| {
-        let sl = Arc::clone(&h.slab) as Arc<dyn contracts::slab::SlabPort>;
-        rdb::RdbEngine::open(r, sl, npc(st, &h.slab), None, Default::default())
+    let sl = Arc::clone(&h.slab) as Arc<dyn contracts::slab::SlabPort>;
+    let lt = "CREATE TABLE lt(id INT PRIMARY KEY,n NUMERIC)";
+    let ohk = bk::branch_ohist_key;
+    let hgk = bk::HistoryChangeKind::Put.encode();
+    let ab = bk::encode_absent();
+    let ixk = rk::index_entry_key;
+    let hgk2 = bk::branch_hist_gen_key;
+    let op = |st: &Arc<_>, r| {
+        rdb::RdbEngine::open(r, sl.clone(), npc(st, &h.slab), None, Default::default())
     };
     struct L(Arc<volume::Store>);
     impl rdb::RdbStoreRouter for L {
@@ -2037,52 +2032,52 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
             Ok(Arc::clone(&self.0))
         }
     }
-    type Kv<'a> = (&'a [u8], &'a [u8]);
-    let rows: [(&str, &[Kv<'_>], &str); 14] = [
-        ("safe", &[(&sf, z)], ""),
-        ("row", &[(&lr, z)], "legacy"),
-        ("cmp", &[(&cm, z)], "legacy"),
-        ("idx", &[(&ix, z)], "legacy"),
-        ("vec", &[(vk, vv)], "legacy"),
-        ("ov", &[(&ov, &e0)], "legacy"),
-        ("hi", &[(&hi, &e0)], "legacy"),
-        ("oh", &[(&oh, &ab)], "legacy"),
-        ("hg", &[(&hg, &hgk)], "legacy"),
-        ("mx", &[(mk, mv), (&cr, z), (&lr, z)], "mixed"),
-        ("mh", &[(&cr, z), (&hi, &tb)], "mixed"),
-        ("bk", &[(&bkk, z)], "undeterminable"),
-        ("bm", &[(mk, &[0, 2])], "undeterminable"),
-        ("late", &[(&lr, z)], "legacy"),
-    ];
-    for (n, es, w) in rows {
-        let p = td.path().join(format!("{n}.img"));
+    let kv = |k: &[u8], v: &[u8]| (k.to_vec(), v.to_vec());
+    let ws = ["", "legacy", "mixed", "undeterminable"];
+    let to = volume::DEFAULT_KV_COMMIT_TIMEOUT;
+    for (i, wi) in [0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 1]
+        .into_iter()
+        .enumerate()
+    {
+        let p = td.path().join(format!("{i}.img"));
         let st = os(&p, 16 << 20, true);
-        if n == "late" {
-            let le = op(&st, Arc::new(Sr::new(Arc::clone(&st)))).unwrap();
-            let q = "CREATE TABLE lt(id INT PRIMARY KEY,n NUMERIC)";
-            le.execute_statement(&s, q, &[]).await.unwrap();
-        }
+        let es = match i {
+            0 => vec![kv(&tr(&enc(&[I4(1), t("\x041\0\0")])), z)],
+            1 => vec![kv(&lr, z)],
+            2 => vec![kv(&tr(&[enc(&[t("k")]).as_slice(), lg].concat()), z)],
+            3 => vec![kv(&ixk(1, 1, 2, lg, Some(&enc(&[I4(1)]))), z)],
+            4 => vec![kv(vk, vv)],
+            5 => vec![kv(&bk::branch_overlay_key(&bid, &lr).unwrap(), &e0)],
+            6 => vec![kv(&hi, &e0)],
+            7 => vec![kv(&ohk(&bid, &lr, 2).unwrap(), &ab)],
+            8 => vec![kv(&hgk2(2, &lr).unwrap(), &hgk)],
+            9 => vec![kv(mk, mv), kv(&cr, z), kv(&lr, z)],
+            10 => vec![kv(&cr, z), kv(&hi, &bk::encode_tombstone())],
+            11 => vec![kv(&tr(&[4, 2, 1, 0, 0]), z)],
+            12 => vec![kv(mk, &[0, 2])],
+            _ => {
+                let le = op(&st, Arc::new(Sr::new(st.clone()))).unwrap();
+                le.execute_statement(&s, lt, &[]).await.unwrap();
+                vec![kv(&lr, z)]
+            }
+        };
         let ops: Vec<_> = es.iter().map(|(k, v)| KvOp::Put(k, v)).collect();
         st.commit_kv_ops(&ops, to).unwrap();
         drop(st);
-        let (bf, st) = (
-            model::fs::read_bounded(&p, 32 << 20).unwrap(),
-            os(&p, 16 << 20, false),
-        );
-        let r = if n == "late" {
-            let le = op(&st, Arc::new(L(Arc::clone(&st)))).unwrap();
+        let bf = model::fs::read_bounded(&p, 32 << 20).unwrap();
+        let st = os(&p, 16 << 20, false);
+        let r = if i == 13 {
+            let le = op(&st, Arc::new(L(st.clone()))).unwrap();
             le.execute_statement(&s, "SELECT * FROM lt", &[])
                 .await
                 .map(drop)
         } else {
-            op(&st, Arc::new(Sr::new(Arc::clone(&st)))).map(drop)
+            op(&st, Arc::new(Sr::new(st.clone()))).map(drop)
         };
-        let m = r.as_ref().err().map_or("", |x| &x.message);
-        assert!(
-            m.contains(w) && (!w.is_empty() || r.is_ok() && st.get(mk).unwrap().is_none()),
-            "{n}"
-        );
+        let (w, m) = (ws[wi], r.as_ref().err().map_or("", |x| &x.message));
+        let ok = !w.is_empty() || r.is_ok() && st.get(mk).unwrap().is_none();
+        assert!(m.contains(w) && ok, "{i}");
         drop((r, st));
-        assert_eq!(bf, model::fs::read_bounded(&p, 32 << 20).unwrap(), "{n}");
+        assert_eq!(bf, model::fs::read_bounded(&p, 32 << 20).unwrap(), "{i}");
     }
 }
