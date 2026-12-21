@@ -37,7 +37,7 @@ impl AgentConfig {
         Ok(cfg)
     }
 
-    pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
+    pub fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         gateway_kit::bind_env!(self, &env;
             str_any [env::NODE_ID, "HOSTNAME"] => identity.node_id,
@@ -86,21 +86,36 @@ impl AgentConfig {
             opt_parse "GAMJA_SCRUB_IOPS_CAP" => storage.scrub_iops_cap,
             opt_parse "GAMJA_BACKGROUND_WORKER_THREADS" => storage.background_worker_threads,
             |c, e| {
-                if let Some(dataset) = gateway_kit::config::parse_env(e, env::NFS_DATASET, None)? {
-                    let root_mode = e
-                        .get("GAMJA_NFS_ROOT_MODE")
-                        .map(|m| {
-                            u32::from_str_radix(m.trim_start_matches("0o"), 8)
-                                .map_err(|err| Error::invalid_input("invalid GAMJA_NFS_ROOT_MODE", err))
-                        })
-                        .transpose()?;
+                let dataset = gateway_kit::config::parse_env(e, env::NFS_DATASET, None)?;
+                let create = e.get_bool("GAMJA_NFS_CREATE")?;
+                let read_only = e.get_bool("GAMJA_NFS_READ_ONLY")?;
+                let root_mode = e
+                    .get("GAMJA_NFS_ROOT_MODE")
+                    .map(|m| {
+                        u32::from_str_radix(m.trim_start_matches("0o"), 8)
+                            .map_err(|err| Error::invalid_input("invalid GAMJA_NFS_ROOT_MODE", err))
+                    })
+                    .transpose()?;
+                let root_uid = gateway_kit::config::parse_env(e, "GAMJA_NFS_ROOT_UID", None)?;
+                let root_gid = gateway_kit::config::parse_env(e, "GAMJA_NFS_ROOT_GID", None)?;
+                if let Some(root) = c
+                    .nfs_root
+                    .as_mut()
+                    .filter(|r| dataset.is_none_or(|d| d == r.dataset))
+                {
+                    root.create = create.unwrap_or(root.create);
+                    root.read_only = read_only.unwrap_or(root.read_only);
+                    root.root_mode = root_mode.or(root.root_mode);
+                    root.root_uid = root_uid.or(root.root_uid);
+                    root.root_gid = root_gid.or(root.root_gid);
+                } else if let Some(dataset) = dataset {
                     c.nfs_root = Some(NfsRootConfig {
                         dataset,
-                        create: e.get_bool("GAMJA_NFS_CREATE")?.unwrap_or(true),
-                        read_only: e.get_bool("GAMJA_NFS_READ_ONLY")?.unwrap_or(false),
+                        create: create.unwrap_or(true),
+                        read_only: read_only.unwrap_or(false),
                         root_mode,
-                        root_uid: gateway_kit::config::parse_env(e, "GAMJA_NFS_ROOT_UID", None)?,
-                        root_gid: gateway_kit::config::parse_env(e, "GAMJA_NFS_ROOT_GID", None)?,
+                        root_uid,
+                        root_gid,
                     });
                 }
                 if let Some(shard) = gateway_kit::config::parse_env(e, "GAMJA_BLOCK_SHARD", None)? {
