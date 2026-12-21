@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 
 use contracts::table::order_key::{ordered_f64, ordered_i64};
 use contracts::table::{
-    AttributeValue, ConditionExpr, Item, KeyScalar, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES,
-    TableKey,
+    AttributeValue, Item, KeyScalar, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES, TableKey,
 };
 use model::hex::{decode_vec as hex_decode, encode as hex_encode};
 use serde::{Deserialize, Serialize};
@@ -33,17 +32,18 @@ pub const MAX_CMD_KEYS: usize = 1_024;
 /// Maximum length of `namespace` or `cluster` identifier.
 pub const MAX_TENANT_SEGMENT_BYTES: usize = 128;
 
+pub use self::row::{
+    ATTR_HEAD, ATTR_LEN, ATTR_REV, ATTR_TAIL, ATTR_VAL, attr_not_exists_condition, get_i64_attr,
+    get_u64_attr, meta_cas_condition, meta_item, parse_meta,
+};
+pub(super) use self::row::{binary_item, take_bytes};
+use self::row::{insert_expiry, n_attr, s_attr};
 pub use super::generation::is_generation_watermark;
 /// Primary key, metadata root/watermark, and shared metadata attribute names.
 pub use contracts::table::kv_retirement::{
     ATTR_EXP_MS, ATTR_INCARNATION, ATTR_PK, ATTR_SK, ATTR_TTL_SECS, ATTR_TYPE, ATTR_VERSION,
     META_SK, WATERMARK_SK,
 };
-pub const ATTR_REV: &str = "r";
-pub const ATTR_VAL: &str = "val";
-pub const ATTR_HEAD: &str = "head";
-pub const ATTR_TAIL: &str = "tail";
-pub const ATTR_LEN: &str = "len";
 pub const ATTR_RAW_KEY: &str = "k";
 pub const ATTR_SCORE: &str = "sc";
 pub const ATTR_MEMBER: &str = "m";
@@ -96,6 +96,7 @@ impl Keyspace {
 }
 
 mod metadata;
+mod row;
 
 pub use self::metadata::{KeyMeta, KeyType, is_live, ttl_secs_for};
 
@@ -122,15 +123,29 @@ pub fn decode_key_bytes(encoded: &str) -> Result<Vec<u8>, RespValue> {
 pub use contracts::table::kv_retirement::parse_subrow_version;
 pub(super) use contracts::table::kv_retirement::{HASH, LIST, SET, ZM, ZS};
 
+fn check_len(raw: &[u8], max: usize, label: &str) -> Result<(), RespValue> {
+    if raw.len() > max {
+        return Err(RespValue::error(format!(
+            "ERR {label} length {} exceeds maximum {max} bytes",
+            raw.len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_key_bound(key: String, max: usize, label: &str) -> Result<String, RespValue> {
+    if key.len() > max {
+        return Err(RespValue::error(format!(
+            "ERR {label} key exceeds maximum length"
+        )));
+    }
+    Ok(key)
+}
+
 /// Build data partition key `d:{ns}:{cluster}:{db}:{key_hex}` with strict length validation.
 pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {
     ks.validate()?;
-    if key.len() > MAX_KEY_BYTES {
-        return Err(RespValue::error(format!(
-            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
-            key.len()
-        )));
-    }
+    check_len(key, MAX_KEY_BYTES, "key")?;
     let pk = format!(
         "d:{}:{}:{}:{}",
         ks.namespace,
@@ -138,10 +153,7 @@ pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {
         ks.db,
         encode_key_bytes(key)
     );
-    if pk.len() > MAX_PARTITION_KEY_BYTES {
-        return Err(RespValue::error("ERR partition key exceeds maximum length"));
-    }
-    Ok(pk)
+    check_key_bound(pk, MAX_PARTITION_KEY_BYTES, "partition")
 }
 
 /// Build 16-way striped keyspace index partition key `K:{ns}:{cluster}:{db}:{stripe:02}`.
@@ -151,28 +163,16 @@ pub fn stripe_pk(ks: &Keyspace, stripe: u8) -> Result<String, RespValue> {
         return Err(RespValue::error("ERR invalid keyspace stripe"));
     }
     let pk = format!("K:{}:{}:{}:{stripe:02}", ks.namespace, ks.cluster, ks.db);
-    if pk.len() > MAX_PARTITION_KEY_BYTES {
-        return Err(RespValue::error("ERR partition key exceeds maximum length"));
-    }
-    Ok(pk)
+    check_key_bound(pk, MAX_PARTITION_KEY_BYTES, "partition")
 }
 
 /// Validate a sort key against `MAX_SORT_KEY_BYTES`.
 fn check_sk(sk: String) -> Result<String, RespValue> {
-    if sk.len() > MAX_SORT_KEY_BYTES {
-        return Err(RespValue::error("ERR sort key exceeds maximum length"));
-    }
-    Ok(sk)
+    check_key_bound(sk, MAX_SORT_KEY_BYTES, "sort")
 }
 
 pub(super) fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
-    if raw.len() > MAX_FIELD_BYTES {
-        return Err(RespValue::error(format!(
-            "ERR field/member length {} exceeds maximum {MAX_FIELD_BYTES} bytes",
-            raw.len()
-        )));
-    }
-    Ok(())
+    check_len(raw, MAX_FIELD_BYTES, "field/member")
 }
 
 fn field_sk(prefix: &str, version: u64, raw: &[u8]) -> Result<String, RespValue> {
@@ -235,164 +235,8 @@ pub fn table_key(pk: impl Into<String>, sk: impl Into<String>) -> TableKey {
     }
 }
 
-fn s_attr(v: impl Into<String>) -> AttributeValue {
-    AttributeValue::S(v.into())
-}
-
-fn n_attr(v: impl ToString) -> AttributeValue {
-    AttributeValue::N(v.to_string())
-}
-
-/// Build an optimistic CAS `ConditionExpr` guarding metadata root `sk = "R"`.
-///
-/// When `prev` is `Some`, fences `(inc, r, v, t, exp_ms)` with a non-reused lifetime
-/// identifier so tombstone removal + same-type recreation cannot satisfy a stale fence (ABA).
-pub fn meta_cas_condition(prev: Option<&KeyMeta>) -> ConditionExpr {
-    let Some(m) = prev else {
-        return attr_not_exists_condition();
-    };
-    let mut values = BTreeMap::from([
-        (
-            ":expected_inc".to_owned(),
-            s_attr(format!("{:032x}", m.incarnation)),
-        ),
-        (":expected_rev".to_owned(), n_attr(m.rev)),
-        (":expected_ver".to_owned(), n_attr(m.version)),
-        (":expected_type".to_owned(), s_attr(m.kind.as_tag())),
-    ]);
-    let exp_clause = match m.exp_ms {
-        Some(exp_ms) => {
-            values.insert(":expected_exp".to_owned(), n_attr(exp_ms));
-            format!("{ATTR_EXP_MS} = :expected_exp")
-        }
-        None => format!("attribute_not_exists({ATTR_EXP_MS})"),
-    };
-    ConditionExpr {
-        expression: format!(
-            "{ATTR_INCARNATION} = :expected_inc AND {ATTR_REV} = :expected_rev AND {ATTR_VERSION} = :expected_ver AND {ATTR_TYPE} = :expected_type AND {exp_clause}"
-        ),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: values,
-    }
-}
-
-/// Build an `attribute_not_exists(pk)` condition expression.
-pub fn attr_not_exists_condition() -> ConditionExpr {
-    ConditionExpr {
-        expression: format!("attribute_not_exists({ATTR_PK})"),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::new(),
-    }
-}
-
-/// Hash fields and list elements share a binary row with a type-specific sort key.
-pub(super) fn binary_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
-    Item::from([
-        (ATTR_PK.into(), AttributeValue::S(pk.to_owned())),
-        (ATTR_SK.into(), AttributeValue::S(sk)),
-        (ATTR_VAL.into(), AttributeValue::B(val)),
-    ])
-}
-
-/// Serialize `KeyMeta` into a DDB `Item` for `sk = "R"`.
-/// Moves the payload into the row, leaving the generation and CAS fields available.
-pub fn meta_item(pk: String, meta: &mut KeyMeta) -> Item {
-    let mut item = BTreeMap::from([
-        (ATTR_PK.to_owned(), s_attr(pk)),
-        (ATTR_SK.to_owned(), s_attr(META_SK)),
-        (ATTR_TYPE.to_owned(), s_attr(meta.kind.as_tag())),
-        (ATTR_VERSION.to_owned(), n_attr(meta.version)),
-        (ATTR_REV.to_owned(), n_attr(meta.rev)),
-        (
-            ATTR_INCARNATION.to_owned(),
-            s_attr(format!("{:032x}", meta.incarnation)),
-        ),
-    ]);
-    if let Some(exp_ms) = meta.exp_ms {
-        item.insert(ATTR_EXP_MS.to_owned(), n_attr(exp_ms));
-        item.insert(ATTR_TTL_SECS.to_owned(), n_attr(ttl_secs_for(exp_ms)));
-    }
-    if let Some(val) = meta.val.take() {
-        item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val));
-    }
-    match meta.kind {
-        KeyType::List => {
-            item.insert(ATTR_HEAD.to_owned(), n_attr(meta.head));
-            item.insert(ATTR_TAIL.to_owned(), n_attr(meta.tail));
-            item.insert(ATTR_LEN.to_owned(), n_attr(meta.len));
-        }
-        KeyType::Hash | KeyType::Set | KeyType::ZSet => {
-            item.insert(ATTR_LEN.to_owned(), n_attr(meta.len));
-        }
-        KeyType::String | KeyType::Deleted => {}
-    }
-    item
-}
-
-/// Parse a DDB metadata item (`sk = "R"`) into `KeyMeta`.
-pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
-    let tag = match item.get(ATTR_TYPE) {
-        Some(AttributeValue::S(s)) => s.as_str(),
-        _ => return Err(RespValue::error("ERR corrupt key metadata: missing type")),
-    };
-    let kind = KeyType::from_tag(tag)
-        .ok_or_else(|| RespValue::error("ERR corrupt key metadata: unknown type"))?;
-    let version = get_u64_attr(&item, ATTR_VERSION)?
-        .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing version"))?;
-    let rev = get_u64_attr(&item, ATTR_REV)?
-        .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing revision"))?;
-    let incarnation = match item.get(ATTR_INCARNATION) {
-        Some(AttributeValue::S(s)) if s.len() == 32 => u128::from_str_radix(s, 16)
-            .map_err(|_| RespValue::error("ERR corrupt key metadata: invalid incarnation"))?,
-        _ => {
-            return Err(RespValue::error(
-                "ERR corrupt key metadata: missing incarnation",
-            ));
-        }
-    };
-    let exp_ms = get_u64_attr(&item, ATTR_EXP_MS)?;
-    let val = match item.remove(ATTR_VAL) {
-        Some(AttributeValue::B(b)) => Some(b),
-        None => None,
-        _ => return Err(RespValue::error("ERR corrupt key metadata: invalid value")),
-    };
-    let (head, tail) = if kind == KeyType::List {
-        (
-            get_i64_attr(&item, ATTR_HEAD)?
-                .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing head"))?,
-            get_i64_attr(&item, ATTR_TAIL)?
-                .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing tail"))?,
-        )
-    } else {
-        (0, 0)
-    };
-    let len = match kind {
-        KeyType::String | KeyType::Deleted => 0,
-        KeyType::List | KeyType::Hash | KeyType::Set | KeyType::ZSet => {
-            get_u64_attr(&item, ATTR_LEN)?
-                .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing length"))?
-        }
-    };
-    Ok(KeyMeta {
-        kind,
-        version,
-        rev,
-        incarnation,
-        exp_ms,
-        val,
-        head,
-        tail,
-        len,
-    })
-}
-
 fn index_coords(ks: &Keyspace, key: &[u8]) -> Result<(String, String), RespValue> {
-    if key.len() > MAX_KEY_BYTES {
-        return Err(RespValue::error(format!(
-            "ERR key length {} exceeds maximum {MAX_KEY_BYTES} bytes",
-            key.len()
-        )));
-    }
+    check_len(key, MAX_KEY_BYTES, "key")?;
     Ok((
         stripe_pk(ks, key_stripe(key))?,
         check_sk(encode_key_bytes(key))?,
@@ -413,10 +257,7 @@ pub fn key_index_item(
         (ATTR_RAW_KEY.to_owned(), AttributeValue::B(key.to_vec())),
         (ATTR_VERSION.to_owned(), n_attr(version)),
     ]);
-    if let Some(exp) = exp_ms {
-        item.insert(ATTR_EXP_MS.to_owned(), n_attr(exp));
-        item.insert(ATTR_TTL_SECS.to_owned(), n_attr(ttl_secs_for(exp)));
-    }
+    insert_expiry(&mut item, exp_ms);
     Ok(item)
 }
 
@@ -426,67 +267,25 @@ pub fn key_index_key(ks: &Keyspace, key: &[u8]) -> Result<TableKey, RespValue> {
     Ok(table_key(pk, sk))
 }
 
-/// Extract a required binary attribute from a DDB `Item`.
-pub(super) fn take_bytes(
-    item: &mut Item,
-    name: &str,
-    err: &'static str,
-) -> Result<Vec<u8>, RespValue> {
-    match item.remove(name) {
-        Some(AttributeValue::B(b)) => Ok(b),
-        _ => Err(RespValue::error(err)),
-    }
-}
-
-/// Extract optional `u64` attribute from a DDB `Item`.
-pub fn get_u64_attr(item: &Item, name: &str) -> Result<Option<u64>, RespValue> {
-    match item.get(name) {
-        None => Ok(None),
-        Some(AttributeValue::N(s)) => s
-            .parse::<u64>()
-            .map(Some)
-            .map_err(|_| RespValue::error(format!("ERR corrupt numeric attribute '{name}'"))),
-        _ => Err(RespValue::error(format!(
-            "ERR corrupt attribute type for '{name}'"
-        ))),
-    }
-}
-
-/// Extract optional `i64` attribute from a DDB `Item`.
-pub fn get_i64_attr(item: &Item, name: &str) -> Result<Option<i64>, RespValue> {
-    match item.get(name) {
-        None => Ok(None),
-        Some(AttributeValue::N(s)) => s
-            .parse::<i64>()
-            .map(Some)
-            .map_err(|_| RespValue::error(format!("ERR corrupt integer attribute '{name}'"))),
-        _ => Err(RespValue::error(format!(
-            "ERR corrupt attribute type for '{name}'"
-        ))),
-    }
-}
-
 /// Parse an ASCII base-10 `i64` command argument.
 pub fn parse_i64_arg(raw: &[u8]) -> Result<i64, RespValue> {
-    let s = std::str::from_utf8(raw)
-        .map_err(|_| RespValue::error("ERR value is not an integer or out of range"))?;
-    s.parse::<i64>()
-        .map_err(|_| RespValue::error("ERR value is not an integer or out of range"))
+    std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| RespValue::error("ERR value is not an integer or out of range"))
 }
 
 /// Parse an ASCII `f64` command argument, rejecting `NaN` fail-closed and normalizing `-0.0`.
 pub fn parse_f64_arg(raw: &[u8]) -> Result<f64, RespValue> {
-    let s =
-        std::str::from_utf8(raw).map_err(|_| RespValue::error("ERR value is not a valid float"))?;
+    let err = || RespValue::error("ERR value is not a valid float");
+    let s = std::str::from_utf8(raw).map_err(|_| err())?;
     let v = match s.to_ascii_lowercase().as_str() {
         "inf" | "+inf" | "infinity" | "+infinity" => f64::INFINITY,
         "-inf" | "-infinity" => f64::NEG_INFINITY,
-        _ => s
-            .parse::<f64>()
-            .map_err(|_| RespValue::error("ERR value is not a valid float"))?,
+        _ => s.parse::<f64>().map_err(|_| err())?,
     };
     if v.is_nan() {
-        return Err(RespValue::error("ERR value is not a valid float"));
+        return Err(err());
     }
     Ok(if v == 0.0 { 0.0 } else { v })
 }
