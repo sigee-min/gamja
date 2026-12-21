@@ -2,8 +2,10 @@ use crate::common;
 
 use bytes::Bytes;
 use common::{MockClock, RealKvTable, exec};
-use contracts::table::TableId;
-use kvstore::{KvEngine, RespValue, RespVersion, SessionState, resp::encode_to_bytes};
+use contracts::table::{AttributeValue, KeyScalar, TableId, TableKey};
+use kvstore::{
+    KvEngine, RespValue, RespVersion, SessionState, engine::schema, resp::encode_to_bytes,
+};
 use std::sync::{Arc, atomic::Ordering};
 
 fn fixture(version: RespVersion) -> (KvEngine, SessionState, Arc<RealKvTable>) {
@@ -217,5 +219,90 @@ fn scan_charges_nested_array_and_cursor_digit_growth() {
             RespValue::Array(vec![RespValue::bulk("11"), first[1].clone()])
         );
         assert_eq!(size, 0);
+
+        // Corrupt live index identity and continuation coordinates must fail closed without cursors.
+        let (engine, mut session, table) = fixture(version);
+        let k0 = (b'a'..=b'z')
+            .find(|&c| schema::key_stripe(&[c]) == 0)
+            .unwrap();
+        let k0_s = String::from_utf8(vec![k0]).unwrap();
+        exec(&engine, &mut session, &["SET", &k0_s, "v"]);
+        let (corrupt, w0, b0) = (
+            RespValue::error("ERR corrupt keyspace index key"),
+            table.transact_write_calls.load(Ordering::SeqCst),
+            table.batch_get_calls.load(Ordering::SeqCst),
+        );
+        for (case, cmd) in [
+            (0u8, &["SCAN", "0", "COUNT", "1"][..]),
+            (0, &["SCAN", "0", "MATCH", "nope*", "COUNT", "1"]),
+            (1, &["SCAN", "0", "COUNT", "1"]),
+            (2, &["SCAN", "0", "COUNT", "1"]),
+            (3, &["SCAN", "0", "COUNT", "1"]),
+        ] {
+            *table.query_page.lock() = Some(Box::new(move |req, page| {
+                if let Some(row) = page.items.first_mut() {
+                    let Some(AttributeValue::S(pk)) = req.key_condition.expr_attr_values.get(":pk")
+                    else {
+                        unreachable!()
+                    };
+                    let pk = KeyScalar::String(pk.clone());
+                    match case {
+                        0 => _ = row.insert("k".into(), AttributeValue::B(b"other".into())),
+                        1 => _ = row.remove("k"),
+                        2 => page.last_evaluated_key = Some(TableKey { pk, sk: None }),
+                        _ => {
+                            let sk = Some(KeyScalar::String(String::new()));
+                            page.last_evaluated_key = Some(TableKey { pk, sk });
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            let q0 = table.query_calls.load(Ordering::SeqCst);
+            assert_eq!(exec(&engine, &mut session, cmd), corrupt, "{case}");
+            assert_eq!(table.query_calls.load(Ordering::SeqCst) - q0, 1);
+            assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), w0);
+            assert_eq!(table.batch_get_calls.load(Ordering::SeqCst), b0);
+            assert_eq!(
+                exec(&engine, &mut session, &["SCAN", "1"]),
+                RespValue::error("ERR invalid cursor")
+            );
+        }
+        *table.query_page.lock() = None;
+        let bin = Bytes::from_static(b"\x00\xff");
+        for k in [Bytes::new(), bin.clone()] {
+            let args = [Bytes::from_static(b"SET"), k, Bytes::from_static(b"v")];
+            assert_eq!(
+                engine.execute_with_budget(&mut session, &args, &mut (256 * 1024)),
+                RespValue::ok()
+            );
+        }
+        let (mut cur, mut got, mut n, w1) = (
+            "0".to_owned(),
+            Vec::new(),
+            0u64,
+            table.transact_write_calls.load(Ordering::SeqCst),
+        );
+        loop {
+            let RespValue::Array(p) = exec(&engine, &mut session, &["SCAN", &cur, "COUNT", "1"])
+            else {
+                panic!("expected SCAN array");
+            };
+            let (RespValue::BulkString(next), RespValue::Array(ks)) = (&p[0], &p[1]) else {
+                panic!("expected cursor and keys");
+            };
+            got.extend(ks.iter().cloned());
+            if next.as_ref() == b"0" {
+                break;
+            }
+            n += 1;
+            cur = std::str::from_utf8(next).unwrap().to_owned();
+            assert_eq!(cur, n.to_string());
+        }
+        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), w1);
+        assert_eq!(got.len(), 3);
+        for k in [Bytes::new(), bin, Bytes::copy_from_slice(&[k0])] {
+            assert!(got.contains(&RespValue::BulkString(k)));
+        }
     }
 }

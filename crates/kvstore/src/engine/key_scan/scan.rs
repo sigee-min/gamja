@@ -4,7 +4,8 @@ use bytes::Bytes;
 use contracts::table::{AttributeValue, KeyScalar, MAX_QUERY_LIMIT};
 
 use super::super::schema::{
-    self, ATTR_EXP_MS, ATTR_RAW_KEY, ATTR_SK, ATTR_VAL, KEYSPACE_STRIPES, KeyType, Keyspace,
+    self, ATTR_EXP_MS, ATTR_PK, ATTR_RAW_KEY, ATTR_SK, ATTR_VAL, KEYSPACE_STRIPES, KeyType,
+    Keyspace,
 };
 use super::super::storage::conflict_err;
 use super::super::{KvEngine, QuerySkFilter, ReplyBudget, ScanCursorState, arity_err};
@@ -83,23 +84,30 @@ pub(in crate::engine) fn cmd_scan(
                 if !live {
                     continue;
                 }
-                let raw_key = match item.remove(ATTR_RAW_KEY) {
-                    Some(AttributeValue::B(b)) => b,
-                    _ => match item.get(ATTR_SK) {
-                        Some(AttributeValue::S(sk)) => schema::decode_key_bytes(sk)?,
-                        _ => continue,
-                    },
+                let Some(AttributeValue::B(raw_key)) = item.remove(ATTR_RAW_KEY) else {
+                    return Err(corrupt_index_key());
                 };
+                let (Some(AttributeValue::S(row_pk)), Some(AttributeValue::S(row_sk))) =
+                    (item.get(ATTR_PK), item.get(ATTR_SK))
+                else {
+                    return Err(corrupt_index_key());
+                };
+                check_index_coords(ks, &pk, &raw_key, row_pk, row_sk)?;
                 if pattern.as_ref().is_some_and(|pat| !pat.matches(&raw_key)) {
                     continue;
                 }
                 budget.push(&mut results, RespValue::BulkString(Bytes::from(raw_key)))?;
             }
             if let Some(last_key) = resp.last_evaluated_key {
-                start_sk = Some(match last_key.sk {
-                    Some(KeyScalar::String(s)) => s,
-                    _ => String::new(),
-                });
+                let (KeyScalar::String(last_pk), Some(KeyScalar::String(last_sk))) =
+                    (last_key.pk, last_key.sk)
+                else {
+                    return Err(corrupt_index_key());
+                };
+                let raw_key =
+                    schema::decode_key_bytes(&last_sk).map_err(|_| corrupt_index_key())?;
+                check_index_coords(ks, &pk, &raw_key, &last_pk, &last_sk)?;
+                start_sk = Some(last_sk);
             } else {
                 stripe += 1;
             }
@@ -116,6 +124,29 @@ pub(in crate::engine) fn cmd_scan(
         Ok(RespValue::Array(vec![cursor, RespValue::Array(results)]))
     })()
     .unwrap_or_else(|e| e)
+}
+
+fn corrupt_index_key() -> RespValue {
+    RespValue::error("ERR corrupt keyspace index key")
+}
+
+/// Validate `(row_pk, row_sk)` against `schema::key_index_key` for `raw_key` in stripe `pk`.
+fn check_index_coords(
+    ks: &Keyspace,
+    pk: &str,
+    raw_key: &[u8],
+    row_pk: &str,
+    row_sk: &str,
+) -> Result<(), RespValue> {
+    let expected = schema::key_index_key(ks, raw_key).map_err(|_| corrupt_index_key())?;
+    match (expected.pk, expected.sk) {
+        (KeyScalar::String(epk), Some(KeyScalar::String(esk)))
+            if epk == pk && row_pk == pk && row_sk == esk =>
+        {
+            Ok(())
+        }
+        _ => Err(corrupt_index_key()),
+    }
 }
 
 fn invalid_cursor() -> RespValue {
