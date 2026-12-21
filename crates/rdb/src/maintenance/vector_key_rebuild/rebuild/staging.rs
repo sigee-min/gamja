@@ -1,4 +1,6 @@
-//! Staged batch writer, atomic `BOUND` TOAST reference commits, and index rebuild execution.
+//! Staged rebuild phases and index rebuild execution delegating batching to `staging::batch`.
+
+mod batch;
 
 use super::{
     super::{
@@ -17,25 +19,19 @@ use crate::{
         RdbStoreRouter,
         branch_io::scan_prefix_all,
         keys::{encode_target_order_key, table_row_key, table_row_prefix},
-        tuple::{decode_tuple, toast},
+        tuple::decode_tuple,
     },
     vector_idx::{VectorIndexRegistry, persisted_vector_index_dim},
 };
+pub(super) use batch::io_err;
+use batch::{KV_BATCH_SIZE, PendingBatch, classify_str_error};
 use branch::keys as bkeys;
-use contracts::{
-    rdb::RdbValue,
-    slab::{SlabPort, acquisition::AcquiredExtent},
-    storage::{KvBatchOp, KvDurabilityPort},
-};
-use model::ChunkId;
+use contracts::{rdb::RdbValue, slab::SlabPort, storage::KvDurabilityPort};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store};
-
-const KV_BATCH_SIZE: usize = 256;
-const MAX_BOUND_PUBLISH_PER_BATCH: usize = 32;
+use volume::{Snapshot, Store};
 
 struct StagingRouter {
     store: Arc<Store>,
@@ -53,155 +49,6 @@ impl RdbStoreRouter for StagingRouter {
 
     fn durability_for_store(&self, _store: &Store) -> model::Result<Arc<dyn KvDurabilityPort>> {
         Ok(Arc::clone(&self.durability))
-    }
-}
-
-struct PendingBatch<'a> {
-    ops: Vec<(Vec<u8>, Vec<u8>)>,
-    publish: Vec<AcquiredExtent>,
-    pending_guards: Vec<toast::Pending>,
-    epoch: Option<u64>,
-    scratch: &'a mut ScratchTracker,
-    tracked_bytes: u64,
-}
-
-impl<'a> PendingBatch<'a> {
-    fn new(scratch: &'a mut ScratchTracker) -> Self {
-        Self {
-            ops: Vec::new(),
-            publish: Vec::new(),
-            pending_guards: Vec::new(),
-            epoch: None,
-            scratch,
-            tracked_bytes: 0,
-        }
-    }
-
-    fn push_kv(&mut self, k: Vec<u8>, v: Vec<u8>) {
-        let sz = (k.len() + v.len()) as u64;
-        self.scratch.add(sz);
-        self.tracked_bytes = self.tracked_bytes.saturating_add(sz);
-        self.ops.push((k, v));
-    }
-
-    fn stage_bound(
-        &mut self,
-        owner_key: &[u8],
-        copied_bytes: &[u8],
-        pending: Option<toast::Pending>,
-    ) -> Result<(), MaintenanceError> {
-        let refs = toast::references(copied_bytes)
-            .map_err(|e| MaintenanceError::new(ExitCode::ToastError, format!("TOAST refs: {e}")))?;
-        let Some(inc) = refs.incarnation else {
-            return Err(MaintenanceError::new(
-                ExitCode::ToastError,
-                "copied BOUND TOAST row missing incarnation header",
-            ));
-        };
-        if inc.owner != ChunkId::from_bytes(owner_key) {
-            return Err(MaintenanceError::new(
-                ExitCode::ToastError,
-                "copied BOUND TOAST owner mismatch",
-            ));
-        }
-        if self
-            .epoch
-            .replace(inc.epoch)
-            .is_some_and(|e| e != inc.epoch)
-        {
-            return Err(MaintenanceError::new(
-                ExitCode::ToastError,
-                "TOAST acquisition authority epoch changed within batch",
-            ));
-        }
-        self.publish.extend(refs.bound());
-        if let Some(guard) = pending {
-            self.pending_guards.push(guard);
-        }
-        Ok(())
-    }
-
-    fn flush_if_full(
-        &mut self,
-        store: &Store,
-        durability: &dyn KvDurabilityPort,
-    ) -> Result<(), MaintenanceError> {
-        if self.ops.len() >= KV_BATCH_SIZE {
-            self.flush(store, durability)?;
-        }
-        Ok(())
-    }
-
-    fn flush(
-        &mut self,
-        store: &Store,
-        durability: &dyn KvDurabilityPort,
-    ) -> Result<(), MaintenanceError> {
-        if self.ops.is_empty() {
-            return Ok(());
-        }
-        let auth_epoch = if self.publish.is_empty() {
-            None
-        } else {
-            let port = durability.acquisitions().ok_or_else(|| {
-                MaintenanceError::new(
-                    ExitCode::ToastError,
-                    "row has BOUND TOAST requiring shard acquisition ledger",
-                )
-            })?;
-            let (_, live_epoch) = port.authority().map_err(|e| {
-                MaintenanceError::new(ExitCode::ToastError, format!("TOAST authority: {e}"))
-            })?;
-            if self.epoch != Some(live_epoch) {
-                return Err(MaintenanceError::new(
-                    ExitCode::ToastError,
-                    "stale or mixed TOAST acquisition epoch before commit",
-                ));
-            }
-            Some((port, live_epoch))
-        };
-        durability
-            .before_write(0)
-            .map_err(|e| io_err("before_write", &e))?;
-        if let Some((port, live_epoch)) = auth_epoch {
-            let batch_ops: Vec<KvBatchOp<'_>> = self
-                .ops
-                .iter()
-                .map(|(k, v)| KvBatchOp::Put(k.as_slice(), v.as_slice()))
-                .collect();
-            // Keep `self.pending_guards` alive across commit_references; on error they drop
-            // without calling `published(...)` so unpublished acquisitions are cancelled.
-            port.commit_references(live_epoch, &self.publish, &[], &batch_ops)
-                .map_err(|e| io_err("commit BOUND TOAST references", &e))?;
-        } else {
-            let kv_ops: Vec<KvOp<'_>> = self
-                .ops
-                .iter()
-                .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
-                .collect();
-            store
-                .commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
-                .map_err(|e| io_err("commit staging batch", &e))?;
-        }
-        let generation = store
-            .generation()
-            .map_err(|e| io_err("staging generation", &e))?;
-        durability
-            .after_commit(0, generation)
-            .map_err(|e| io_err("after_commit", &e))?;
-        if auth_epoch.is_some() {
-            let published: HashSet<[u8; 32]> = self.publish.iter().map(|e| e.id.token()).collect();
-            for guard in &mut self.pending_guards {
-                guard.published(&published);
-            }
-            self.pending_guards.clear();
-            self.publish.clear();
-            self.epoch = None;
-        }
-        self.scratch.sub(self.tracked_bytes);
-        self.tracked_bytes = 0;
-        self.ops.clear();
-        Ok(())
     }
 }
 
@@ -241,16 +88,15 @@ pub(super) fn build_staged_store(
 ) -> Result<(u64, u64), MaintenanceError> {
     let mut scratch = ScratchTracker::default();
     scratch.add(plan.peak_scratch_bytes);
-    let mut batch = PendingBatch::new(&mut scratch);
+    let mut batch = PendingBatch::new(&mut scratch, &dst.store, &dst.durability);
     let mut row_key_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut idx_key_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
     // 1. Passthrough metadata and sequences.
     for (k, v) in plan.passthrough_kv.iter().chain(&plan.sequences) {
-        batch.push_kv(k.clone(), v.clone());
-        batch.flush_if_full(&dst.store, dst.durability.as_ref())?;
+        batch.enqueue_kv(k.clone(), v.clone())?;
     }
-    batch.flush(&dst.store, dst.durability.as_ref())?;
+    batch.flush()?;
 
     // Identify scoped owners that contain BOUND TOAST rows (moved and unmoved) so each
     // owner's live/tombstone Op::Put is committed atomically in the exact same
@@ -308,24 +154,22 @@ pub(super) fn build_staged_store(
     let mut written_rows = 0usize;
     for (r, new_uk) in plain_rows {
         if written_rows == half_rows && config.crash_at == Some(CrashPoint::DuringRowCopy) {
-            batch.flush(&dst.store, dst.durability.as_ref())?;
+            batch.flush()?;
             config.trigger_crash(CrashPoint::DuringRowCopy)?;
         }
         let old_uk = table_row_key(r.root_db_id, r.table_oid, &r.old_pk);
         row_key_map.insert(old_uk, new_uk.clone());
         let (full_k, full_v) = encode_scoped_live(&r.scope, &new_uk, &r.raw_tuple)?;
-        batch.push_kv(full_k, full_v);
-        batch.flush_if_full(&dst.store, dst.durability.as_ref())?;
+        batch.enqueue_kv(full_k, full_v)?;
         written_rows += 1;
     }
     for (m, new_uk) in plain_markers {
         let old_uk = table_row_key(m.root_db_id, m.table_oid, &m.old_pk);
         row_key_map.insert(old_uk, new_uk.clone());
         let (full_k, full_v) = encode_scoped_marker(&m.scope, &new_uk, m.absent)?;
-        batch.push_kv(full_k, full_v);
-        batch.flush_if_full(&dst.store, dst.durability.as_ref())?;
+        batch.enqueue_kv(full_k, full_v)?;
     }
-    batch.flush(&dst.store, dst.durability.as_ref())?;
+    batch.flush()?;
 
     // 3. Write each BOUND TOAST owner group (moved and unmoved) in one atomic
     //    `commit_references` batch, holding every `Pending` guard alive until it succeeds.
@@ -343,22 +187,7 @@ pub(super) fn build_staged_store(
             let old_uk = table_row_key(r.root_db_id, r.table_oid, &r.old_pk);
             row_key_map.insert(old_uk, new_uk.clone());
             let payload = if r.is_bound_toast {
-                if batch.publish.len() >= MAX_BOUND_PUBLISH_PER_BATCH {
-                    return Err(MaintenanceError::new(
-                        ExitCode::ToastError,
-                        "single BOUND TOAST owner group exceeds acquisition publish bound",
-                    ));
-                }
-                let (copied, pending) =
-                    toast::copy_row(&r.raw_tuple, Arc::clone(&dst.durability), &owner_key)
-                        .map_err(|e| {
-                            MaintenanceError::new(
-                                ExitCode::ToastError,
-                                format!("rebind TOAST: {e}"),
-                            )
-                        })?;
-                batch.stage_bound(&owner_key, &copied.bytes, pending)?;
-                copied.bytes
+                batch.stage_bound_copy(&owner_key, &r.raw_tuple)?
             } else {
                 r.raw_tuple.clone()
             };
@@ -372,7 +201,7 @@ pub(super) fn build_staged_store(
             let (full_k, full_v) = encode_scoped_marker(&m.scope, &new_uk, m.absent)?;
             batch.push_kv(full_k, full_v);
         }
-        batch.flush(&dst.store, dst.durability.as_ref())?;
+        batch.flush()?;
     }
 
     // 4. Write rebuilt B-tree secondary indexes across all 4 scopes.
@@ -388,15 +217,14 @@ pub(super) fn build_staged_store(
             }
             IndexEntryKind::Absent => encode_scoped_marker(&entry.scope, &entry.target_key, true)?,
         };
-        batch.push_kv(full_k, full_v);
-        batch.flush_if_full(&dst.store, dst.durability.as_ref())?;
+        batch.enqueue_kv(full_k, full_v)?;
         if idx + 1 == crash_after_indexes && config.crash_at == Some(CrashPoint::DuringIndexBuild) {
-            batch.flush(&dst.store, dst.durability.as_ref())?;
+            batch.flush()?;
             config.trigger_crash(CrashPoint::DuringIndexBuild)?;
         }
     }
     if config.crash_at == Some(CrashPoint::DuringIndexBuild) {
-        batch.flush(&dst.store, dst.durability.as_ref())?;
+        batch.flush()?;
         config.trigger_crash(CrashPoint::DuringIndexBuild)?;
     }
 
@@ -408,10 +236,9 @@ pub(super) fn build_staged_store(
             .unwrap_or(old_uk);
         let hgen_key = bkeys::branch_hist_gen_key(write_gen, target_uk)
             .map_err(|e| MaintenanceError::new(ExitCode::Internal, format!("hist_gen key: {e}")))?;
-        batch.push_kv(hgen_key, kind.encode().to_vec());
-        batch.flush_if_full(&dst.store, dst.durability.as_ref())?;
+        batch.enqueue_kv(hgen_key, kind.encode().to_vec())?;
     }
-    batch.flush(&dst.store, dst.durability.as_ref())?;
+    batch.flush()?;
     drop(batch);
 
     // 6. Rebuild all dependent vector indexes from target tuples using the real durability router.
@@ -525,27 +352,4 @@ fn collect_target_vector_entries(
         }
     }
     Ok(out)
-}
-
-pub(super) fn io_err(ctx: &str, err: &model::Error) -> MaintenanceError {
-    let code = if matches!(err, model::Error::ResourceExhausted(_)) {
-        ExitCode::DiskExhausted
-    } else {
-        classify_str_error(&err.to_string())
-    };
-    MaintenanceError::new(code, format!("{ctx}: {err}"))
-}
-
-fn classify_str_error(msg: &str) -> ExitCode {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("no space")
-        || lower.contains("enospc")
-        || lower.contains("exhausted")
-        || lower.contains("capacity")
-        || lower.contains("out of space")
-    {
-        ExitCode::DiskExhausted
-    } else {
-        ExitCode::IoError
-    }
 }
