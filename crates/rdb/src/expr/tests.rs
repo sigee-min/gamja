@@ -237,6 +237,8 @@ fn length_and_octet_length_semantics() {
         ("COALESCE()", "42601"),
         ("CASE WHEN TRUE THEN 1 ELSE COALESCE() END", "42601"),
         (r#""COALESCE"()"#, "42883"),
+        (r#""coalesce"()"#, "42883"),
+        ("pg_catalog.coalesce()", "42883"),
         ("coalesce(NULL, 1 / 0)", "22012"),
         ("coalesce(1 / 0, 'a')", "22012"),
         ("pg_catalog.coalesce(DISTINCT 'a')", "42883"),

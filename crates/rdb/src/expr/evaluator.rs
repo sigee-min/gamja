@@ -305,7 +305,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
         }
 
         Ok(Cow::Owned(match name {
-            "coalesce" => {
+            "coalesce" if !args.is_empty() => {
                 for a in args {
                     let v = self.eval_operand(a)?;
                     if !v.is_null() {
