@@ -155,9 +155,9 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         return self.eval_operand(result);
                     }
                 }
-                else_expr
+                return else_expr
                     .as_deref()
-                    .map_or(Ok(RdbValue::Null), |e| self.eval(e))?
+                    .map_or(Ok(Cow::Owned(RdbValue::Null)), |e| self.eval_operand(e));
             }
             Expr::Array(elems) => RdbValue::Array(self.eval_all(elems)?),
             Expr::Row(_) => {
