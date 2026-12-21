@@ -652,35 +652,24 @@ pub(super) fn init_replication_and_shield(
 
 #[cfg(test)]
 mod tests {
-    use crate::{AgentNode, test_support::replicated_pair::k4_agent_cfg};
-    use rdb::storage::branch_io::RDB_COMMIT_SEQ_KEY as KEY;
-    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-    use volume::{DEFAULT_KV_COMMIT_TIMEOUT as TO, KvOp};
-
     #[test]
     fn rdb_recovery_error_fails_startup_before_rpc_registration() -> model::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let data = dir.path().join("data");
-        let addr0 = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let cfg = k4_agent_cfg("rdb-bad-seq", "rack-a", &data, addr0, false, 32);
-        let node = AgentNode::start(cfg.clone())?;
-        let store = node.microstore_router().shards()[0]
-            .engine_composition_store()
-            .0;
-        store.commit_kv_ops(&[KvOp::Put(KEY, b"bad")], TO)?;
-        drop(store);
-        node.shutdown()?;
-        let listener = transport::PreboundListener::bind_loopback_ephemeral()?;
-        let addr = listener.addr();
-        let err = AgentNode::start_with_listener(cfg, listener)
-            .err()
-            .ok_or_else(|| model::Error::conflict("expected RDB recovery error"))?;
-        let msg = err.to_string();
-        assert!(
-            msg.contains("corrupt RDB persisted commit_seq length"),
-            "{msg}"
-        );
-        assert!(TcpStream::connect(addr).is_err());
+        use crate::{AgentNode, test_support::replicated_pair::k4_agent_cfg};
+        use rdb::storage::branch_io::RDB_COMMIT_SEQ_KEY as K;
+        use volume::{DEFAULT_KV_COMMIT_TIMEOUT as TO, KvOp};
+        let d = tempfile::tempdir()?;
+        let c = k4_agent_cfg("s", "a", d.path(), ([127, 0, 0, 1], 0).into(), false, 32);
+        let n = AgentNode::start(c.clone())?;
+        let (s, _) = n.microstore_router().shards()[0].engine_composition_store();
+        s.commit_kv_ops(&[KvOp::Put(K, b"bad")], TO)?;
+        drop(s);
+        n.shutdown()?;
+        let l = transport::PreboundListener::bind_loopback_ephemeral()?;
+        let a = l.addr();
+        let e = AgentNode::start_with_listener(c, l).err().unwrap();
+        let m = e.to_string();
+        assert!(m.contains("corrupt RDB persisted commit_seq length"), "{m}");
+        assert!(std::net::TcpStream::connect(a).is_err());
         Ok(())
     }
 }
