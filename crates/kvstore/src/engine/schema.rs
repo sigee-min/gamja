@@ -1,6 +1,7 @@
 //! Single-authority DynamoDB keyspace schema, key encoding, and expiry rules.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use contracts::table::order_key::{ordered_f64, ordered_i64};
 use contracts::table::{
@@ -146,13 +147,11 @@ fn check_key_bound(key: String, max: usize, label: &str) -> Result<String, RespV
 pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {
     ks.validate()?;
     check_len(key, MAX_KEY_BYTES, "key")?;
-    let pk = format!(
-        "d:{}:{}:{}:{}",
-        ks.namespace,
-        ks.cluster,
-        ks.db,
-        encode_key_bytes(key)
-    );
+    let (ns, cl, db) = (ks.namespace.as_str(), ks.cluster.as_str(), ks.db);
+    let db_len = 1 + usize::from(db >= 10) + usize::from(db >= 100);
+    let mut pk = String::with_capacity(5 + ns.len() + cl.len() + db_len + key.len() * 2);
+    let _ = write!(&mut pk, "d:{ns}:{cl}:{db}:");
+    hex_encode_into(&mut pk, key);
     check_key_bound(pk, MAX_PARTITION_KEY_BYTES, "partition")
 }
 
