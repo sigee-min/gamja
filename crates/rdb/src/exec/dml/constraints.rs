@@ -28,9 +28,11 @@ use crate::{
     expr::{EvalContext, EvalRow, as_bool, eval_expr},
     mvcc::{ReservationMode, UniqueConflictPolicy},
     sql::ast::Expr,
-    storage::keys::{encode_order_key, sequence_key, table_row_key},
+    storage::keys::{
+        SEQUENCE_VALUE_LEN, decode_sequence_value, encode_order_key, sequence_key, table_row_key,
+    },
 };
-use contracts::rdb::{RdbError, RdbResult, RdbValue};
+use contracts::rdb::{RdbError, RdbErrorCode, RdbResult, RdbValue};
 use std::collections::BTreeSet;
 
 pub(crate) struct CheckConstraintCtx<'a> {
@@ -98,11 +100,25 @@ impl RdbEngine {
         col_idx: u16,
     ) -> RdbResult<i64> {
         let skey = sequence_key(dctx.root_db_id, dctx.tbl.table_oid, col_idx);
-        let cur = self
-            .read_row_kv(dctx, &skey)?
-            .and_then(|b| b.try_into().ok().map(i64::from_be_bytes))
-            .unwrap_or(0);
-        let next = cur.saturating_add(1);
+        let cur = match self.read_row_kv(dctx, &skey)? {
+            None => 0,
+            Some(bytes) => decode_sequence_value(&bytes).ok_or_else(|| {
+                RdbError::internal(format!(
+                    "corrupt sequence counter value for table \"{}\" slot {col_idx} (expected {SEQUENCE_VALUE_LEN} bytes, got {})",
+                    dctx.tbl.name,
+                    bytes.len()
+                ))
+            })?,
+        };
+        let next = cur.checked_add(1).ok_or_else(|| {
+            RdbError::new(
+                RdbErrorCode::NumericValueOutOfRange,
+                format!(
+                    "nextval: reached maximum value of sequence for table \"{}\" slot {col_idx}",
+                    dctx.tbl.name
+                ),
+            )
+        })?;
         self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
             tx.stage_put(skey, next.to_be_bytes().to_vec());
             Ok(())

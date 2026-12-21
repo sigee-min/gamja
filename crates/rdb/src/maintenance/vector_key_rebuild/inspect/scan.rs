@@ -3,7 +3,7 @@
 mod keys;
 
 use super::{CatalogPin, ExitCode, MaintenanceError, ScopeKind, hex_bytes};
-use crate::storage::branch_io::RDB_COMMIT_SEQ_KEY;
+use crate::storage::{branch_io::RDB_COMMIT_SEQ_KEY, keys::decode_sequence_value};
 use branch::keys as bkeys;
 use contracts::slab::release_intent::RDB_VECTOR_PREFIX;
 use keys::{RdbUserKey, parse_rdb_user_key};
@@ -181,9 +181,25 @@ fn push_scoped_rdb_entry(
                 payload,
             });
         }
-        Some(RdbUserKey::Sequence) | None => {
+        Some(RdbUserKey::Sequence) => {
+            if let RawOverlayValue::Live(raw) = &payload {
+                validate_sequence_value(raw)?;
+            }
             out.passthrough_kv.push((raw_k, raw_v));
         }
+        None => {
+            out.passthrough_kv.push((raw_k, raw_v));
+        }
+    }
+    Ok(())
+}
+
+fn validate_sequence_value(raw: &[u8]) -> Result<(), MaintenanceError> {
+    if decode_sequence_value(raw).is_none() {
+        return Err(MaintenanceError::new(
+            ExitCode::SourceUnsafe,
+            "corrupt RDB sequence value length",
+        ));
     }
     Ok(())
 }
@@ -243,7 +259,10 @@ fn classify_entry(
                     payload: RawOverlayValue::Live(v),
                 });
             }
-            RdbUserKey::Sequence => out.sequences.push((k, v)),
+            RdbUserKey::Sequence => {
+                validate_sequence_value(&v)?;
+                out.sequences.push((k, v));
+            }
         }
         return Ok(());
     }

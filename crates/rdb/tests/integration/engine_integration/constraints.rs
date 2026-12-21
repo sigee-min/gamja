@@ -1918,4 +1918,45 @@ async fn create_table_binds_constraints_and_resolves_schemas() {
             [&[0x09, 0, 0, 0, 1][..], &want.to_be_bytes()].concat()
         );
     }
+
+    // Sequence counter width, exhaustion, corruption, and rollback.
+    use volume::{DEFAULT_KV_COMMIT_TIMEOUT as T, KvOp::Put};
+    let (db, mb, tb) = (h.db_id(&s), i64::MAX.to_be_bytes(), 2i64.to_be_bytes());
+    let sk = |x, i| rdb::storage::keys::sequence_key(db, h.table(db, "public", x).table_oid, i);
+    let ss = "INSERT INTO sq_s(v) VALUES(0)";
+    let sr = "INSERT INTO sq_r VALUES(0)";
+    let put = |k: &[u8], b: &[u8]| h.store.commit_kv_ops(&[Put(k, b)], T).unwrap();
+    let ddl = [
+        "CREATE TABLE sq_s(id BIGSERIAL PRIMARY KEY,v INT)",
+        "CREATE TABLE sq_r(v INT)",
+        "CREATE TABLE sq_i(id SERIAL PRIMARY KEY,v INT)",
+    ];
+    h.exec_all(&s, &ddl).await;
+    for (t, w) in [("sq_i", I4(1)), ("sq_s", RdbValue::Int8(1))] {
+        let q = format!("INSERT INTO {t}(v) VALUES(0) RETURNING id");
+        assert_eq!(h.rows(&s, &q).await, [[w]]);
+    }
+    h.exec_all(&s, &[ss, "INSERT INTO sq_r VALUES(1),(2)"])
+        .await;
+    let (txs, tid) = h.begin(&s, RdbIsolationLevel::ReadCommitted).await;
+    h.exec_all(&txs, &[ss, sr]).await;
+    h.engine.rollback_tx(&txs, tid).await.unwrap();
+    let ts = [
+        (sk("sq_s", 0), ss, "sq_s"),
+        (sk("sq_r", u16::MAX), sr, "sq_r"),
+    ];
+    for (k, ins, t) in ts {
+        let q = format!("SELECT COUNT(*) FROM {t}");
+        assert_eq!(h.store.get(&k).unwrap().as_deref(), Some(&tb[..]));
+        put(&k, &(i64::MAX - 1).to_be_bytes());
+        h.exec(&s, ins).await;
+        let n = h.rows(&s, &q).await;
+        for b in [&mb[..], &[], &[0; 7], &[0; 9]] {
+            put(&k, b);
+            let st = if b.len() == 8 { "22003" } else { "XX000" };
+            assert_eq!(h.err(&s, ins).await.sqlstate(), st);
+            assert_eq!(h.store.get(&k).unwrap().as_deref(), Some(b));
+            assert_eq!(h.rows(&s, &q).await, n);
+        }
+    }
 }

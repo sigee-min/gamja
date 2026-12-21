@@ -1957,6 +1957,65 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             "{name}"
         );
     }
+
+    // Sequence key/value width checks across scopes and valid rebuild preservation.
+    use {branch::keys as bk, volume::KvOp::Put};
+    let bid = contracts::branch::BranchId::parse("rdb/b_del").unwrap();
+    let ok = rdb::storage::keys::sequence_key(db, vp_oid, u16::MAX);
+    let (sh, lg) = (ok[..ok.len() - 1].to_vec(), [ok.as_slice(), &[0]].concat());
+    let (mb, pk) = (i64::MAX.to_be_bytes(), bk::HistoryChangeKind::Put.encode());
+    let c = &independent_cat;
+    let m = InspectionMode::SourceLegacy;
+    let sl = slab.as_ref();
+    let tmo = volume::DEFAULT_KV_COMMIT_TIMEOUT;
+    let lv = |b: &[u8]| bk::encode_live_value(b).unwrap();
+    let w = |p: &std::path::Path, ops: &[volume::KvOp<'_>]| {
+        fs::copy(&src_path, p).unwrap();
+        let st = open_store(p, 32 << 20, false);
+        st.commit_kv_ops(ops, tmo).unwrap();
+    };
+    let mut bad = Vec::new();
+    let ps = [(&sh[..], &mb[..]), (&lg, &mb), (&ok, &[]), (&ok, &[0; 7])];
+    for (u, r) in ps.into_iter().chain([(&ok[..], &[0; 9][..])]) {
+        bad.push((u.to_vec(), r.to_vec()));
+        bad.push((bk::branch_overlay_key(&bid, u).unwrap(), lv(r)));
+        bad.push((bk::branch_hist_key(u, 1).unwrap(), lv(r)));
+        bad.push((bk::branch_ohist_key(&bid, u, 1).unwrap(), lv(r)));
+        if u.len() != ok.len() {
+            bad.push((bk::branch_hist_gen_key(1, u).unwrap(), pk.to_vec()));
+        }
+    }
+    for (i, (k, v)) in bad.into_iter().enumerate() {
+        let p = _dir.path().join(format!("bs{i}.img"));
+        w(&p, &[Put(&k, &v)]);
+        assert_eq!(
+            inventory_image(&p, c, sl, m).unwrap_err().code,
+            ExitCode::SourceUnsafe
+        );
+        if matches!(i, 0 | 1 | 10 | 11) {
+            let d = _dir.path().join(format!("bd{i}.img"));
+            let rc = RebuildConfig::new(p, d.clone(), inv.pin.clone());
+            let re = rebuild_store(&rc, c, sl, None).unwrap_err();
+            assert_eq!((re.code, d.exists()), (ExitCode::SourceUnsafe, false));
+        }
+    }
+    let (tm, ab) = (bk::encode_tombstone(), bk::encode_absent());
+    let keep = [
+        (ok.clone(), mb.to_vec()),
+        (bk::branch_overlay_key(&bid, &ok).unwrap(), lv(&mb)),
+        (bk::branch_hist_key(&ok, 1).unwrap(), tm.to_vec()),
+        (bk::branch_ohist_key(&bid, &ok, 1).unwrap(), ab.to_vec()),
+        (bk::branch_hist_gen_key(1, &ok).unwrap(), pk.to_vec()),
+    ];
+    let (ok_p, ok_d) = (_dir.path().join("os.img"), _dir.path().join("od.img"));
+    let ops: Vec<_> = keep.iter().map(|(k, v)| Put(k, v)).collect();
+    w(&ok_p, &ops);
+    let pin = inventory_image(&ok_p, c, sl, m).unwrap().pin;
+    rebuild_store(&RebuildConfig::new(ok_p, ok_d.clone(), pin), c, sl, None).unwrap();
+    let dst = open_store(&ok_d, 32 << 20, false);
+    for (k, v) in keep {
+        assert_eq!(dst.get(&k).unwrap().as_deref(), Some(v.as_slice()));
+    }
 }
 
 #[tokio::test]
