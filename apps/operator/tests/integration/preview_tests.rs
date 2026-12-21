@@ -88,6 +88,7 @@ const REGION: &str = "us-east-1";
 const ACCOUNT: &str = "acme";
 const CLUSTER_UID: &str = "cluster-a";
 const DEPLOY_ROLE: &str = "arn:gamja:iam::acme:role/DeployRole";
+const ORPHAN_ROLE: &str = "arn:gamja:iam::acme:role/OrphanRole";
 const SENTINEL_SECRET: &str = "sentinel-preview-secret-999";
 
 fn pct_encode(raw: &str) -> String {
@@ -122,6 +123,7 @@ struct MockCluster {
     secret_ctl: ObjectCtl,
     events: Vec<Value>,
     k8s_fault: &'static str,
+    on_get: Option<(bool, Box<dyn FnOnce() + Send>)>,
 }
 
 impl MockCluster {
@@ -138,6 +140,7 @@ impl MockCluster {
             secret_ctl: ObjectCtl::default(),
             events: Vec::new(),
             k8s_fault: "",
+            on_get: None,
         }
     }
 
@@ -158,6 +161,9 @@ impl MockCluster {
         // 1. ServiceAccount TokenRequest
         if method == Method::POST && path.ends_with("/token") {
             let parts: Vec<&str> = path.split('/').collect();
+            if self.k8s_fault == "tok" && parts[4] == "preview-orphan" {
+                return k8s_status(StatusCode::FORBIDDEN, "Forbidden", "denied");
+            }
             let token_req: TokenRequest = serde_json::from_value(body).expect("TokenRequest body");
             return mint_token_response(
                 &self.issuer,
@@ -230,9 +236,17 @@ impl MockCluster {
                 &mut self.stacks
             };
             let key = (ns.to_owned(), name.to_owned());
-            if method == Method::GET && is_preview && self.k8s_fault == "500" && name == "pr-orphan"
-            {
-                return k8s_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "boom");
+            if method == Method::GET && is_preview && name == "pr-orphan" {
+                if self.k8s_fault == "500" {
+                    return k8s_status(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "boom");
+                }
+                if let Some((skip, cb)) = self.on_get.take() {
+                    if skip {
+                        self.on_get = Some((false, cb));
+                    } else {
+                        cb();
+                    }
+                }
             }
             let Some(cr) = store.get_mut(&key) else {
                 return k8s_status(StatusCode::NOT_FOUND, "NotFound", "absent");
@@ -315,7 +329,7 @@ struct PreviewHarness {
 
 impl PreviewHarness {
     async fn start(namespaces: &[&str]) -> Result<Self> {
-        let agent = TestAgent::start("preview-agent", 512 << 20, now_secs() * 1000)?;
+        let agent = TestAgent::start("preview-agent", 1024 << 20, now_secs() * 1000)?;
         let clock = agent.clock.clone();
         let vault_pool = agent.peer(PeerRole::IdVault)?;
         let sqs_pool = agent.peer(PeerRole::GatewaySqs)?;
@@ -356,7 +370,12 @@ impl PreviewHarness {
                 service_account: OPERATOR_SERVICE_ACCOUNT.into(),
                 audience: "gamja-sts".into(),
                 account: ACCOUNT.into(),
-                role_arn: DEPLOY_ROLE.into(),
+                role_arn: if *ns == "preview-orphan" {
+                    ORPHAN_ROLE
+                } else {
+                    DEPLOY_ROLE
+                }
+                .into(),
             })
             .collect();
         replace_cluster_oidc_issuer(&authority, issuer.clone(), bindings).await?;
@@ -384,6 +403,10 @@ impl PreviewHarness {
             .map(|ns| format!("system:serviceaccount:{ns}:{OPERATOR_SERVICE_ACCOUNT}"))
             .collect();
         upsert_web_identity_role(&svc, ACCOUNT, "DeployRole", json!(trust_subs), "deploy-all")?;
+        if namespaces.contains(&"preview-orphan") {
+            let s = json!(["system:serviceaccount:preview-orphan:gamja-stack"]);
+            upsert_web_identity_role(&svc, ACCOUNT, "OrphanRole", s, "deploy-all")?;
+        }
         svc.authority.sync_authz_epoch()?;
 
         let sqs_gw = open_readonly_gateway(
@@ -810,9 +833,14 @@ fn list_hook(hk: &Mutex<(&'static str, usize, bool)>, b: &[u8]) -> Option<Respon
     let mut items = Vec::new();
     if !err && !beta && page.is_none() {
         let mgr = format!("operator:{CLUSTER_UID}/preview-orphan/pr-orphan");
-        for (k, m) in (0..31)
-            .map(|i| (format!("s{i}/main"), "cli".into()))
-            .chain([("shop/branch/pr-orphan".into(), mgr)])
+        let n = h.0.strip_prefix("inelig").and_then(|s| s.parse().ok());
+        let row = |i| match n {
+            Some(_) => (format!("a{i:04}/branch/p{i:04}"), format!("{mgr}{i}")),
+            None => (format!("s{i}/main"), "cli".into()),
+        };
+        for (k, m) in (0..n.unwrap_or(31))
+            .map(row)
+            .chain([("shop/branch/pr-orphan".into(), mgr.clone())])
         {
             items.push((
                 k,
@@ -826,7 +854,7 @@ fn list_hook(hk: &Mutex<(&'static str, usize, bool)>, b: &[u8]) -> Option<Respon
     let r: Reply<stack::registry::Registry> = if err {
         Err(StackError::Storage("err".into()))
     } else {
-        let next = (!beta).then(|| "p2".into());
+        let next = (!beta && !h.0.starts_with("inelig")).then(|| "p2".into());
         Ok(Page { items, next })
     };
     let b = Full::new(Bytes::from(encode(&r).expect("enc")));
@@ -1698,7 +1726,8 @@ async fn preview_ttl_expiry_destroys_resources_keeps_cr_and_ttl_raise_redeploys(
 #[tokio::test]
 async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_and_cli() -> Result<()>
 {
-    let (h, clock, _) = PreviewHarness::start_with_main(&["shop", "preview-orphan"]).await?;
+    let (h, clock, _) =
+        PreviewHarness::start_with_main(&["shop", "preview-orphan", "preview-peer"]).await?;
     let (main_digest_before, _) = snapshot_main(&h).await?;
     let mut controller = PreviewController::new(CLUSTER_UID)
         .with_clock(clock.clone())
@@ -1710,7 +1739,10 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
             ..Default::default()
         });
 
-    let spec = json!({"stack": base_stack_spec_json(false), "appServiceAccount": "preview-app"});
+    let peer_spec =
+        json!({"stack": base_stack_spec_json(false), "appServiceAccount": "preview-app"});
+    let mut spec = peer_spec.clone();
+    spec["stack"]["roleArn"] = json!(ORPHAN_ROLE);
     h.insert_preview(
         "preview-orphan",
         "pr-orphan",
@@ -1822,40 +1854,102 @@ async fn preview_orphan_sweep_enforces_grace_and_refuses_main_foreign_cluster_an
     assert!(!h.queue_exists("work--pr-orphan").await?);
     h.assert_branch_absent("pr-orphan")?;
 
-    // ALL THREE REFUSALS VERIFIED:
-    let (main_digest_after, _) = snapshot_main(&h).await?;
-    assert_eq!(main_digest_after, main_digest_before);
+    // ALL THREE REFUSALS VERIFIED (free foreign/cli before extra scope-fencing redeploys):
+    let reg = StackRegistryClient::public(h.cli_client.clone(), vec![]);
+    let fm = "operator:cluster-b/preview-foreign/pr-foreign";
+    for (c, b, m) in [
+        (&deploy_client_a, &foreign_branch, fm),
+        (&cli_deploy_client, &cli_branch, "cli"),
+    ] {
+        let t = b.registry_target();
+        let (s, r, _) = reg
+            .get(&StackTarget::new(ACCOUNT, "shop", &t))
+            .await
+            .unwrap();
+        assert!(s.manager.as_deref() == Some(m) && !r.inventory().is_empty());
+        destroy_branch(c, ACCOUNT, "shop", b, m).await.unwrap();
+    }
 
-    let registry = StackRegistryClient::public(h.cli_client.clone(), vec![]);
-    let (foreign_summary, foreign_record, _) = registry
-        .get(&StackTarget::new(ACCOUNT, "shop", "branch/pr-foreign"))
-        .await
-        .expect("foreign branch");
-    assert_eq!(
-        foreign_summary.manager.as_deref(),
-        Some("operator:cluster-b/preview-foreign/pr-foreign")
-    );
-    assert!(!foreign_record.inventory().is_empty());
-
-    let (cli_summary, cli_record, _) = registry
-        .get(&StackTarget::new(ACCOUNT, "shop", "branch/pr-cli"))
-        .await
-        .expect("cli branch");
-    assert_eq!(cli_summary.manager.as_deref(), Some("cli"));
-    assert!(!cli_record.inventory().is_empty());
-
-    destroy_branch(
-        &deploy_client_a,
-        ACCOUNT,
-        "shop",
-        &foreign_branch,
-        "operator:cluster-b/preview-foreign/pr-foreign",
-    )
-    .await
-    .expect("cleanup foreign");
-    destroy_branch(&cli_deploy_client, ACCOUNT, "shop", &cli_branch, "cli")
-        .await
-        .expect("cleanup cli");
+    // Scope fencing (403 refusal, ABA rev fence, restart recovery) and cleanup_cursor bounds.
+    let (po, lim, mut seq) = ("preview-orphan", SweepLimits::default(), 0);
+    let g = Duration::from_secs;
+    let rm = |ns: &str, n: &str| h.cluster.lock().previews.remove(&(ns.into(), n.into()));
+    let mut rd = |c: &PreviewController, ns: &'static str, n: &'static str, sp: &Value| {
+        seq += 1;
+        let ck = (ns.into(), format!("{n}-gamja"));
+        h.cluster.lock().configmaps.remove(&ck);
+        h.insert_preview(ns, n, &format!("u-{seq}"), sp.clone(), None);
+        let (h, c) = (&h, c.clone());
+        async move {
+            c.reconcile(&h.ctx, ns, n).await.expect("rd");
+            h.cluster.lock().previews.remove(&(ns.into(), n.into()));
+        }
+    };
+    let sc = |s| {
+        PreviewController::new(CLUSTER_UID)
+            .with_clock(clock.clone())
+            .with_sweep_config(g(600), g(s))
+            .with_sweep_limits(lim)
+    };
+    let cw = sc(0);
+    rd(&cw, po, "pr-orphan", &spec).await;
+    rd(&cw, "preview-peer", "pr-peer", &peer_spec).await;
+    let mut ctx_f = h.ctx.clone();
+    ctx_f.credentials = Arc::new(NamespaceCredentials::with_clock(
+        h.ctx.client.clone(),
+        HttpClient::new(HttpClientConfig::default())?,
+        &h.endpoint,
+        "gamja-sts",
+        h.agent.clock.clone(),
+    ));
+    h.cluster.lock().k8s_fault = "tok";
+    assert_eq!(cw.sweep_once(&ctx_f).await, 1);
+    assert!(h.queue_exists("work--pr-orphan").await? && !h.queue_exists("work--pr-peer").await?);
+    h.cluster.lock().k8s_fault = "";
+    let (cb, mr) = (cw.clone(), format!("operator:{CLUSTER_UID}/{po}/pr-orphan"));
+    let sw = |r: &str| SweepScope {
+        account: ACCOUNT.into(),
+        namespace: po.into(),
+        role_arn: r.into(),
+    };
+    h.cluster.lock().on_get = Some((
+        true,
+        Box::new(move || {
+            cb.register_sweep_scope(mr.clone(), sw(DEPLOY_ROLE));
+            cb.register_sweep_scope(mr, sw(ORPHAN_ROLE));
+        }),
+    ));
+    assert!(cw.sweep_once(&h.ctx).await == 0 && h.queue_exists("work--pr-orphan").await?);
+    let rst = sc(0);
+    assert_eq!(rst.sweep_once(&h.ctx).await, 0);
+    for (k, v) in [("pr-ka", &spec), ("pr-kb", &peer_spec)] {
+        h.insert_preview(po, k, k, v.clone(), None);
+    }
+    assert_eq!(rst.sweep_once(&h.ctx).await, 0);
+    rm(po, "pr-kb");
+    assert!(rst.sweep_once(&h.ctx).await == 1 && !h.queue_exists("work--pr-orphan").await?);
+    rm(po, "pr-ka");
+    for (lb, n) in [("inelig20", 20usize), ("inelig2000", 2000usize)] {
+        let s = sc(3600);
+        rd(&s, po, "pr-orphan", &spec).await;
+        assert_eq!(s.sweep_once(&h.ctx).await, 0);
+        clock.advance_secs(10);
+        *h.list_fault.lock() = (lb, 0, false);
+        for _ in 0..(n / lim.max_lookups + 2) {
+            assert_eq!(s.sweep_once(&h.ctx).await, 0);
+        }
+        clock.advance_secs(3595);
+        let (t0, mut t, mut d) = (std::time::Instant::now(), 0, 0);
+        while d == 0 && t < 200 {
+            t += 1;
+            d = s.sweep_once(&h.ctx).await;
+        }
+        let v = s.peak_cleanup_visits();
+        assert!(d == 1 && v <= lim.max_candidates && !h.queue_exists("work--pr-orphan").await?);
+        eprintln!("{lb}: turns={t} visits={v} ms={}", t0.elapsed().as_millis());
+        h.list_fault.lock().0 = "";
+    }
+    assert_eq!(snapshot_main(&h).await?.0, main_digest_before);
 
     h.shutdown().await
 }
