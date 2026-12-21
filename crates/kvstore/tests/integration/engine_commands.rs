@@ -609,7 +609,7 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
 #[test]
 fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     use contracts::table::{PutItemReq, ReturnValues::None as NoRet, TablePort};
-    use kvstore::engine::schema::{ATTR_MEMBER as M, ATTR_SCORE as S, META_SK};
+    use kvstore::engine::schema::{ATTR_MEMBER as M, ATTR_SCORE as S, ATTR_SK, META_SK};
     let (engine, table, clock) = make_engine(1_000, None);
     let mut sess = SessionState::new(1, "ns", "cl", false);
     let ks = sess.keyspace();
@@ -666,30 +666,77 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     assert_eq!(empty, RespValue::Array(vec![]));
     let em = "ERR corrupt sorted set member";
     let es = "ERR corrupt sorted set score";
+    let ek = "ERR corrupt sorted set key";
     let nans = [f64::NAN.to_bits(), 0xfff8_0000_0000_0020].map(|b| b.to_be_bytes().to_vec());
+    let nine = 9.0f64.to_be_bytes().to_vec();
     let bads = [
         (M, None, em),
         (M, Some(AttributeValue::S("x".into())), em),
+        (M, Some(AttributeValue::B(b"x".to_vec())), ek),
         (S, None, es),
         (S, Some(AttributeValue::S("1".into())), es),
         (S, Some(AttributeValue::B(vec![0; 7])), es),
         (S, Some(AttributeValue::B(nans[0].clone())), es),
         (S, Some(AttributeValue::B(nans[1].clone())), es),
+        (S, Some(AttributeValue::B(nine)), ek),
     ];
     for (i, lo, hi) in [(0, "1", "1"), (1, "0", "1"), (3, "2", "2"), (2, "2", "3")] {
         for (a, v, e) in &bads {
             patch(&zrows[i].1, a, v.clone());
             assert_eq!(table.get_raw_row(&zpk, META_SK).as_ref(), Some(&zmeta));
-            for cmd in [
-                &["ZRANGE", "mz", lo, hi][..],
-                &["ZRANGE", "mz", lo, hi, "WITHSCORES"][..],
-            ] {
-                let got = exec(&engine, &mut sess, cmd);
-                assert_eq!(got, RespValue::error(*e), "{cmd:?} {i} {a}");
+            let snap = table.rows_for_pk(&zpk);
+            for ver in [RespVersion::Resp2, RespVersion::Resp3] {
+                sess.resp_version = ver;
+                for cmd in [
+                    &["ZRANGE", "mz", lo, hi][..],
+                    &["ZRANGE", "mz", lo, hi, "WITHSCORES"][..],
+                ] {
+                    let (q0, b0) = (
+                        table.query_calls.load(SeqCst),
+                        table.batch_get_calls.load(SeqCst),
+                    );
+                    let got = exec(&engine, &mut sess, cmd);
+                    assert_eq!(got, RespValue::error(*e), "{cmd:?} {ver:?} {i} {a}");
+                    assert_eq!(table.query_calls.load(SeqCst) - q0, 1);
+                    assert_eq!(table.batch_get_calls.load(SeqCst) - b0, 0);
+                    assert_eq!(table.rows_for_pk(&zpk), snap, "{cmd:?}");
+                }
             }
             put(zrows[i].1.clone());
         }
     }
+    sess.resp_version = RespVersion::Resp2;
+    assert_eq!(exec(&engine, &mut sess, &["ZRANGE", "mz", "0", "-1"]), want);
+    let upper_sk = zrows[1].0.to_ascii_uppercase();
+    for sk in [
+        None,
+        Some(AttributeValue::N("1".into())),
+        Some(AttributeValue::S(upper_sk)),
+    ] {
+        *table.query_page.lock() = Some(Box::new(move |_, p| {
+            let _ = match &sk {
+                Some(v) => p.items[0].insert(ATTR_SK.into(), v.clone()),
+                None => p.items[0].remove(ATTR_SK),
+            };
+            Ok(())
+        }));
+        for cmd in [&["ZRANGE", "mz", "0", "1"][..], &["ZRANGE", "mz", "2", "3"]] {
+            assert_eq!(exec(&engine, &mut sess, cmd), RespValue::error(ek));
+        }
+    }
+    *table.query_page.lock() = None;
+    exec(&engine, &mut sess, &["ZADD", "zt", "2", "b", "2", "a"]);
+    let zt = RespValue::Array(vec![RespValue::bulk("a"), RespValue::bulk("b")]);
+    assert_eq!(exec(&engine, &mut sess, &["ZRANGE", "zt", "0", "-1"]), zt);
+    assert_eq!(
+        exec(&engine, &mut sess, &["ZRANGE", "zt", "1", "1"]),
+        RespValue::Array(vec![RespValue::bulk("b")])
+    );
+    let zr_lim = ["ZRANGE", "mz", "0", "1"].map(|s| bytes::Bytes::from_static(s.as_bytes()));
+    assert_eq!(
+        engine.execute_with_budget(&mut sess, &zr_lim, &mut 4),
+        RespValue::error("ERR collection exceeds response frame limit")
+    );
     let zadd_ord = ["ZADD", "mz", "-inf", "n0", "-0.0", "z0", "inf", "p0"];
     assert_eq!(exec(&engine, &mut sess, &zadd_ord), RespValue::integer(3));
     let ord = [
@@ -737,7 +784,7 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     }));
     let err = RespValue::error("ERR concurrent modification conflict; retry command");
     assert_eq!(exec(&engine, &mut sess, &["ZRANGE", "mz", "0", "1"]), err);
-    use kvstore::engine::schema::{ATTR_SK, ATTR_VAL};
+    use kvstore::engine::schema::ATTR_VAL;
     let hset = ["HSET", "mh", "", "", "b", "vb", "c", "vc"];
     exec(&engine, &mut sess, &hset);
     exec(&engine, &mut sess, &["RPUSH", "ml", "", "b", "c"]);

@@ -267,6 +267,12 @@ pub(super) fn cmd_zrange(
             let Some(score) = decode_score(&item) else {
                 return RespValue::error("ERR corrupt sorted set score");
             };
+            let Ok(expected_sk) = schema::zset_score_sk(meta.version, score, &member) else {
+                return RespValue::error("ERR corrupt sorted set key");
+            };
+            if !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == &expected_sk) {
+                return RespValue::error("ERR corrupt sorted set key");
+            }
             if seen >= target_lo {
                 let member = RespValue::BulkString(Bytes::from(member));
                 if with_scores {
