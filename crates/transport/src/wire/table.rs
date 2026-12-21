@@ -4,8 +4,8 @@
 use contracts::{
     binary_serde::{LenWidth, WireConfig, WireInput, decode_exact, decode_prefix, encode_into},
     table::{
-        MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, SplitPurgePage, SplitPurgeReq, SplitSealReq,
-        TableId, decode_table_schema, encode_table_schema,
+        MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, SplitPurgeReq, SplitSealReq, TableId,
+        decode_table_schema, encode_table_schema,
     },
 };
 use model::{Error, Result, binary::Endian};
@@ -149,7 +149,6 @@ fn owned_opt_blob(b: Option<Blob<'_>>) -> Option<Vec<u8>> {
 fn dec_blob(input: WireInput<'_>) -> Result<Vec<u8>> {
     Ok(dec::<Blob<'_>>(input)?.0.into_owned())
 }
-
 fn de_cow_bytes<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Cow<'static, [u8]>, D::Error> {
@@ -169,9 +168,9 @@ fn key_range_ref<'a>(
 }
 
 fn decode_key_range(input: &mut WireInput<'_>) -> Result<(TableId, Vec<u8>, Option<Vec<u8>>)> {
-    let KeyRange(table_id, s, e) = decode_prefix(input, BOUNDARY_WIRE_CONFIG)?;
-    validate_range(table_id, &s.0, e.as_ref().map(|b| b.0.as_ref()))?;
-    Ok((table_id, s.0.into_owned(), owned_opt_blob(e)))
+    let KeyRange(id, s, e) = decode_prefix(input, BOUNDARY_WIRE_CONFIG)?;
+    validate_range(id, &s.0, e.as_ref().map(|b| b.0.as_ref()))?;
+    Ok((id, s.0.into_owned(), owned_opt_blob(e)))
 }
 
 fn validate_range(table_id: TableId, start_pk: &[u8], end_pk: Option<&[u8]>) -> Result<()> {
@@ -197,8 +196,20 @@ fn validate_boundary(key: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn start_frame(kind: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(SPLIT_WIRE_MAGIC);
+    out.push(kind);
+    out
+}
+
 fn enc(out: &mut Vec<u8>, v: &impl Serialize) -> Result<()> {
     encode_into(out, v, SPLIT_WIRE_CONFIG)
+}
+
+fn enc_json(out: &mut Vec<u8>, tag: u8, v: &impl Serialize) -> Result<()> {
+    out.push(tag);
+    serde_json::to_writer(out, v).map_err(|_| Error::corruption("invalid split GSI frame"))
 }
 
 fn dec<'a, T: Deserialize<'a>>(input: WireInput<'a>) -> Result<T> {
@@ -224,9 +235,7 @@ pub(crate) fn encode_split_request(
     primary: Option<SplitPrimary>,
 ) -> Result<Vec<u8>> {
     use TableSplitRequest::*;
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(SPLIT_WIRE_MAGIC);
-    out.push(KIND_REQ);
+    let mut out = start_frame(KIND_REQ);
     enc(&mut out, &primary)?;
     let tag = req.tag();
     match req {
@@ -240,25 +249,22 @@ pub(crate) fn encode_split_request(
             table_id,
             start_pk,
             end_pk,
-        } => enc(
-            &mut out,
-            &(tag, key_range_ref(*table_id, start_pk, end_pk)?),
-        )?,
+        } => {
+            enc(
+                &mut out,
+                &(tag, key_range_ref(*table_id, start_pk, end_pk)?),
+            )?;
+        }
         ExportRangeSnapshotPage {
             table_id,
             start_pk,
             end_pk,
             after_key,
             max_page_bytes,
-        } => enc(
-            &mut out,
-            &(
-                tag,
-                key_range_ref(*table_id, start_pk, end_pk)?,
-                opt_blob(after_key),
-                *max_page_bytes,
-            ),
-        )?,
+        } => {
+            let kr = key_range_ref(*table_id, start_pk, end_pk)?;
+            enc(&mut out, &(tag, kr, opt_blob(after_key), *max_page_bytes))?;
+        }
         ImportRangeSnapshot { bytes, op_id } => {
             if bytes.is_empty() {
                 return Err(Error::InvalidArgument(
@@ -268,11 +274,7 @@ pub(crate) fn encode_split_request(
             check_snapshot_len(bytes, 24, "split snapshot payload exceeds size limit")?;
             enc(&mut out, &(tag, *op_id, blob(bytes)))?;
         }
-        Gsi { req: msg } => {
-            out.push(tag);
-            serde_json::to_writer(&mut out, msg)
-                .map_err(|_| Error::corruption("invalid split GSI frame"))?;
-        }
+        Gsi { req } => enc_json(&mut out, tag, req)?,
         SealSplitRange { req } => {
             validate_range(req.table_id, &req.start_pk, req.end_pk.as_deref())?;
             enc(&mut out, &(tag, req))?;
@@ -281,9 +283,7 @@ pub(crate) fn encode_split_request(
             validate_range(req.table_id, &req.keep_start_pk, req.keep_end_pk.as_deref())?;
             enc(&mut out, &(tag, req))?;
         }
-        SyncTableSchema { schema } => {
-            enc(&mut out, &(tag, blob(&encode_table_schema(schema)?)))?;
-        }
+        SyncTableSchema { schema } => enc(&mut out, &(tag, blob(&encode_table_schema(schema)?)))?,
         DropTableSchema { table_id } => {
             table_id.validate()?;
             enc(&mut out, &(tag, *table_id))?;
@@ -305,22 +305,21 @@ pub(crate) fn decode_split_request(
         cmd::Publication => Publication {
             request: dec_blob(input)?,
         },
-        cmd::FindMedianSplitKey => {
+        t @ (cmd::FindMedianSplitKey | cmd::ExportRangeSnapshot) => {
             let (table_id, start_pk, end_pk) = decode_key_range(&mut input)?;
             ensure_eof(input)?;
-            FindMedianSplitKey {
-                table_id,
-                start_pk,
-                end_pk,
-            }
-        }
-        cmd::ExportRangeSnapshot => {
-            let (table_id, start_pk, end_pk) = decode_key_range(&mut input)?;
-            ensure_eof(input)?;
-            ExportRangeSnapshot {
-                table_id,
-                start_pk,
-                end_pk,
+            if t == cmd::FindMedianSplitKey {
+                FindMedianSplitKey {
+                    table_id,
+                    start_pk,
+                    end_pk,
+                }
+            } else {
+                ExportRangeSnapshot {
+                    table_id,
+                    start_pk,
+                    end_pk,
+                }
             }
         }
         cmd::ExportRangeSnapshotPage => {
@@ -357,26 +356,23 @@ pub(crate) fn decode_split_request(
         }
         cmd::PurgeFencedOutSplitRange => {
             let (table_id, keep_start_pk, keep_end_pk) = decode_key_range(&mut input)?;
-            let (after_row_key, op_id): (Option<Blob<'_>>, u64) =
-                decode_exact(input, CURSOR_WIRE_CONFIG)?;
+            let (after, op_id): (Option<Blob<'_>>, u64) = decode_exact(input, CURSOR_WIRE_CONFIG)?;
             PurgeFencedOutSplitRange {
                 req: SplitPurgeReq {
                     table_id,
                     keep_start_pk,
                     keep_end_pk,
-                    after_row_key: owned_opt_blob(after_row_key),
+                    after_row_key: owned_opt_blob(after),
                     op_id,
                 },
             }
         }
         cmd::SyncTableSchema => {
-            let Blob(enc) = decode_exact(
-                input,
-                WireConfig {
-                    max_bytes: MAX_WIRE_FRAME_BYTES,
-                    ..SPLIT_WIRE_CONFIG
-                },
-            )?;
+            let cfg = WireConfig {
+                max_bytes: MAX_WIRE_FRAME_BYTES,
+                ..SPLIT_WIRE_CONFIG
+            };
+            let Blob(enc) = decode_exact(input, cfg)?;
             SyncTableSchema {
                 schema: Box::new(decode_table_schema(&enc)?),
             }
@@ -393,9 +389,7 @@ pub(crate) fn decode_split_request(
 
 pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>> {
     use TableSplitResponse::*;
-    let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(SPLIT_WIRE_MAGIC);
-    out.push(KIND_RESP);
+    let mut out = start_frame(KIND_RESP);
     let tag = resp.tag();
     match resp {
         Publication(b) => enc(&mut out, &(tag, blob(b)))?,
@@ -409,20 +403,16 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
             check_snapshot_len(b, 16, "exported split snapshot exceeds frame limit")?;
             enc(&mut out, &(tag, blob(b)))?;
         }
-        RangeSnapshotPage((bytes, next_after_key)) => {
+        RangeSnapshotPage((bytes, next)) => {
             check_snapshot_len(
                 bytes,
                 16,
                 "exported split snapshot page exceeds frame limit",
             )?;
-            enc(&mut out, &(tag, blob(bytes), opt_blob(next_after_key)))?;
+            enc(&mut out, &(tag, blob(bytes), opt_blob(next)))?;
         }
         ImportedRows(rows) => enc(&mut out, &(tag, *rows))?,
-        Gsi(msg) => {
-            out.push(tag);
-            serde_json::to_writer(&mut out, msg)
-                .map_err(|_| Error::corruption("invalid split GSI frame"))?;
-        }
+        Gsi(msg) => enc_json(&mut out, tag, msg)?,
         SealedEpoch(epoch) => enc(&mut out, &(tag, *epoch))?,
         PurgedPage(page) => enc(&mut out, &(tag, page))?,
         Ack => out.push(tag),
@@ -441,17 +431,13 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
         cmd::ExportRangeSnapshot => RangeSnapshot(dec_blob(input)?),
         cmd::ExportRangeSnapshotPage => {
             let Blob(snap) = decode_prefix(&mut input, SPLIT_WIRE_CONFIG)?;
-            RangeSnapshotPage((
-                snap.into_owned(),
-                owned_opt_blob(decode_exact(input, CURSOR_WIRE_CONFIG)?),
-            ))
+            let next = owned_opt_blob(decode_exact(input, CURSOR_WIRE_CONFIG)?);
+            RangeSnapshotPage((snap.into_owned(), next))
         }
         cmd::ImportRangeSnapshot => ImportedRows(dec(input)?),
         cmd::Gsi => Gsi(dec_json(input)?),
         cmd::SealSplitRange => SealedEpoch(dec(input)?),
-        cmd::PurgeFencedOutSplitRange => {
-            PurgedPage(decode_exact::<SplitPurgePage>(input, CURSOR_WIRE_CONFIG)?)
-        }
+        cmd::PurgeFencedOutSplitRange => PurgedPage(decode_exact(input, CURSOR_WIRE_CONFIG)?),
         CMD_ACK => {
             ensure_eof(input)?;
             Ack

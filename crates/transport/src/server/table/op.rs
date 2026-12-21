@@ -232,6 +232,17 @@ pub(super) fn exec_rpc_request(
                 .and_then(|d| d.is_platform_managed_table(id))
                 == Some(true)
     };
+    let ddl_write =
+        |f: &dyn Fn(&dyn contracts::table::TableDdlPort) -> Result<TableRpcResponse>| {
+            (
+                OpKind::Write,
+                require_ddl(services).and_then(|d| model::io::with_class(Class::Control, || f(d))),
+            )
+        };
+    let dir_read =
+        |f: &dyn Fn(&dyn contracts::table::PartitionDirectoryPort) -> Result<TableRpcResponse>| {
+            (OpKind::Read, require_directory(services).and_then(f))
+        };
     let (kind, resp) = if let Some((kind, resp)) = try_dispatch_unary(services, role, &req) {
         if matches!(resp, Err(Error::Unauthorized)) {
             return Err(Error::Unauthorized);
@@ -247,56 +258,37 @@ pub(super) fn exec_rpc_request(
                     &request,
                 )?));
             }
-            TableRpcRequest::GetTableSchema(id) => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.get_table_schema(id))
-                    .and_then(schema_resp),
-            ),
-            TableRpcRequest::GetTableSchemaByName(name) => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.get_table_schema_by_name(&name))
-                    .and_then(schema_resp),
-            ),
-            TableRpcRequest::GetDirectory(id) => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.get_directory(id))
-                    .map(TableRpcResponse::DirectorySnapshot),
-            ),
-            TableRpcRequest::RouteKey { table_id, pk_bytes } => (
-                OpKind::Read,
-                require_directory(services)
-                    .and_then(|d| d.route_key(table_id, &pk_bytes))
-                    .map(TableRpcResponse::PartitionRange),
-            ),
+            TableRpcRequest::GetTableSchema(id) => {
+                dir_read(&|d| d.get_table_schema(id).and_then(schema_resp))
+            }
+            TableRpcRequest::GetTableSchemaByName(name) => {
+                dir_read(&|d| d.get_table_schema_by_name(&name).and_then(schema_resp))
+            }
+            TableRpcRequest::GetDirectory(id) => {
+                dir_read(&|d| d.get_directory(id).map(TableRpcResponse::DirectorySnapshot))
+            }
+            TableRpcRequest::RouteKey { table_id, pk_bytes } => dir_read(&|d| {
+                d.route_key(table_id, &pk_bytes)
+                    .map(TableRpcResponse::PartitionRange)
+            }),
             TableRpcRequest::CreateTable(spec)
                 if !allow_platform
                     && (spec.is_platform_managed() || is_platform_table_name(&spec.name)) =>
             {
                 (OpKind::Write, Err(Error::Unauthorized))
             }
-            TableRpcRequest::CreateTable(spec) => (
-                OpKind::Write,
-                require_ddl(services)
-                    .and_then(|d| model::io::with_class(Class::Control, || d.create_table(&spec)))
-                    .map(|s| TableRpcResponse::TableSchema(Box::new(s))),
-            ),
+            TableRpcRequest::CreateTable(spec) => ddl_write(&|d| {
+                d.create_table(&spec)
+                    .map(|s| TableRpcResponse::TableSchema(Box::new(s)))
+            }),
             TableRpcRequest::UpdateTableSchema {
                 table_id,
                 expected_schema_version,
                 update,
-            } => (
-                OpKind::Write,
-                require_ddl(services)
-                    .and_then(|d| {
-                        model::io::with_class(Class::Control, || {
-                            d.update_table_schema(table_id, expected_schema_version, &update)
-                        })
-                    })
-                    .map(|s| TableRpcResponse::TableSchema(Box::new(s))),
-            ),
+            } => ddl_write(&|d| {
+                d.update_table_schema(table_id, expected_schema_version, &update)
+                    .map(|s| TableRpcResponse::TableSchema(Box::new(s)))
+            }),
             TableRpcRequest::ListTables => (
                 OpKind::Read,
                 require_ddl(services)
@@ -311,12 +303,9 @@ pub(super) fn exec_rpc_request(
             TableRpcRequest::DeleteTable(id) if is_plat(id) => {
                 (OpKind::Write, Err(Error::Unauthorized))
             }
-            TableRpcRequest::DeleteTable(id) => (
-                OpKind::Write,
-                require_ddl(services)
-                    .and_then(|d| model::io::with_class(Class::Control, || d.delete_table(id)))
-                    .map(|()| TableRpcResponse::Ack),
-            ),
+            TableRpcRequest::DeleteTable(id) => {
+                ddl_write(&|d| d.delete_table(id).map(|()| TableRpcResponse::Ack))
+            }
             TableRpcRequest::TransactWriteBefore(r, before) => (
                 OpKind::Write,
                 services

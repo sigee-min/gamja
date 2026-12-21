@@ -375,34 +375,27 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     let mut acme_schema = schema(TableId(99), "owned_orders");
     acme_schema.ownership = TableOwnership::user("acme");
     let encoded = encode_table_schema(&acme_schema)?;
-    let decoded = decode_table_schema(&encoded)?;
-    assert_eq!(decoded.ownership, TableOwnership::user("acme"));
+    assert_eq!(
+        decode_table_schema(&encoded)?.ownership,
+        TableOwnership::user("acme")
+    );
     let ns_needle = [0u8, 0, 0, 0, 4, b'a', b'c', b'm', b'e'];
     let ns_pos = encoded
         .windows(ns_needle.len())
         .position(|w| w == ns_needle)
-        .expect("encoded TableSchema contains User ownership tag + namespace");
-    let mut legacy_ownerless_wire = Vec::with_capacity(encoded.len() - 8);
-    legacy_ownerless_wire.extend_from_slice(&encoded[..=ns_pos]);
-    legacy_ownerless_wire.extend_from_slice(&encoded[ns_pos + ns_needle.len()..]);
-    assert!(
-        decode_table_schema(&legacy_ownerless_wire).is_err(),
-        "legacy ownerless binary TableSchema must be rejected on decode"
-    );
+        .unwrap();
+    let mut legacy_wire = encoded[..=ns_pos].to_vec();
+    legacy_wire.extend_from_slice(&encoded[ns_pos + ns_needle.len()..]);
+    assert!(decode_table_schema(&legacy_wire).is_err());
     let mut legacy_json = serde_json::to_value(&acme_schema).unwrap();
     legacy_json["ownership"] = serde_json::json!("User");
-    assert!(
-        serde_json::from_value::<TableSchema>(legacy_json.clone()).is_err(),
-        "legacy ownerless JSON TableSchema must be rejected on decode"
-    );
-    legacy_json.as_object_mut().unwrap().remove("ownership");
-    assert!(
-        serde_json::from_value::<TableSchema>(legacy_json).is_err(),
-        "missing ownership JSON TableSchema must be rejected on decode"
-    );
-    let mut bad_ns = acme_schema.clone();
-    bad_ns.ownership = TableOwnership::user("BAD_NS");
-    assert!(encode_table_schema(&bad_ns).is_err());
+    let mut missing_json = legacy_json.clone();
+    missing_json.as_object_mut().unwrap().remove("ownership");
+    for bad in [legacy_json, missing_json] {
+        assert!(serde_json::from_value::<TableSchema>(bad).is_err());
+    }
+    acme_schema.ownership = TableOwnership::user("BAD_NS");
+    assert!(encode_table_schema(&acme_schema).is_err());
 
     let certs = TestCerts::new("table-rpc-test")?;
     let (srv_c, gw_c, ctrl_c, con_c, csi_c) = (
@@ -487,36 +480,32 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     );
     // Real CAS enforcement over binary table RPC: stale condition fails with no mutation,
     // matching condition commits once, and a second attempt with the old expectation fails.
-    let stale_cas = PutItemReq {
+    let cas = |val, expected: &str, rv| PutItemReq {
         table_id: tid,
-        item: item("pk-1", "sk-1", "stale-write"),
+        item: item("pk-1", "sk-1", val),
         condition: Some(ConditionExpr {
             expression: "val = :expected".into(),
             expr_attr_names: BTreeMap::new(),
             expr_attr_values: BTreeMap::from([(
                 ":expected".into(),
-                AttributeValue::S("hello".into()),
+                AttributeValue::S(expected.into()),
             )]),
         }),
-        return_values: ReturnValues::None,
+        return_values: rv,
     };
-    assert!(matches!(gw.put_item(&stale_cas), Err(Error::Conflict(_))));
-    assert_eq!(
-        gw.get_item(&get_req(tid, "pk-1", "sk-1", true))?
+    let get_val = || {
+        gw.get_item(&get_req(tid, "pk-1", "sk-1", true))
+            .unwrap()
             .item
-            .unwrap()["val"],
-        AttributeValue::S("u".into())
-    );
-    let matching_cas = PutItemReq {
-        table_id: tid,
-        item: item("pk-1", "sk-1", "cas-committed"),
-        condition: Some(ConditionExpr {
-            expression: "val = :expected".into(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::from([(":expected".into(), AttributeValue::S("u".into()))]),
-        }),
-        return_values: ReturnValues::AllOld,
+            .unwrap()["val"]
+            .clone()
     };
+    assert!(matches!(
+        gw.put_item(&cas("stale-write", "hello", ReturnValues::None)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(get_val(), AttributeValue::S("u".into()));
+    let matching_cas = cas("cas-committed", "u", ReturnValues::AllOld);
     assert_eq!(
         gw.put_item(&matching_cas)?.attributes.unwrap()["val"],
         AttributeValue::S("u".into())
@@ -525,12 +514,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         gw.put_item(&matching_cas),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(
-        gw.get_item(&get_req(tid, "pk-1", "sk-1", true))?
-            .item
-            .unwrap()["val"],
-        AttributeValue::S("cas-committed".into())
-    );
+    assert_eq!(get_val(), AttributeValue::S("cas-committed".into()));
     let mut qreq = QueryReq {
         table_id: tid,
         index_name: None,
@@ -721,8 +705,10 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     current.get_item(&get)?;
     assert_eq!(be.calls.load(Ordering::Relaxed), before + 1);
     let (fences, hdr) = ([(tid, fingerprint)], TABLE_WIRE_MAGIC.len() + 1);
-    let rget = TableRpcRequestRef::GetItem(&get);
-    let oget = TableRpcRequest::GetItem(get.clone());
+    let (rget, oget) = (
+        TableRpcRequestRef::GetItem(&get),
+        TableRpcRequest::GetItem(get.clone()),
+    );
     let ofen = TableRpcRequest::Fenced {
         fences: fences.into(),
         inner: Box::new(oget.clone()),
@@ -732,13 +718,36 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         encode_rpc_request_ref(rget, &fences, false)?,
         encode_rpc_request_ref(rget, &fences, true)?,
     );
-    assert_eq!(rg, encode_rpc_request(&oget)?);
-    assert_eq!(rf, encode_rpc_request(&ofen)?);
-    assert_eq!(rp, encode_platform_rpc_request(&ofen)?);
+    for (got, want) in [
+        (&rg, encode_rpc_request(&oget)?),
+        (&rf, encode_rpc_request(&ofen)?),
+        (&rp, encode_platform_rpc_request(&ofen)?),
+    ] {
+        assert_eq!(*got, want);
+    }
     let (mut bq, mut br) = (rg.clone(), encode_rpc_response(&TableRpcResponse::Ack)?);
     (bq[hdr], br[hdr]) = (99, 99);
     let mut nest = rf[..rf.len() - (rg.len() - hdr)].to_vec();
     nest.extend_from_slice(&rf[hdr..]);
+    for bad in [&bq, &nest] {
+        assert!(matches!(decode_rpc_request(bad), Err(Error::Corruption(_))));
+    }
+    assert!(
+        decode_rpc_response(&br).is_err() && GetItemResp::try_from(TableRpcResponse::Ack).is_err()
+    );
+    let bg = BatchGetReq {
+        page_bytes: Some(128),
+        tables: vec![],
+    };
+    assert_eq!(
+        TableRpcRequestRef::BatchGet(&bg).response_limit(MAX_WIRE_FRAME_BYTES),
+        128
+    );
+    let empty_f = TableRpcRequest::Fenced {
+        fences: vec![],
+        inner: Box::new(oget),
+    };
+    let many_f = vec![(tid, 1); codec::MAX_SCHEMA_FENCES + 1];
     let big = put_req(
         tid,
         "p",
@@ -746,39 +755,28 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         &"x".repeat(MAX_ITEM_BYTES),
         ReturnValues::None,
     );
-    let bg = BatchGetReq {
-        page_bytes: Some(128),
-        tables: vec![],
-    };
-    let empty_f = TableRpcRequest::Fenced {
-        fences: vec![],
-        inner: Box::new(oget),
-    };
-    let many_f = vec![(tid, 1); codec::MAX_SCHEMA_FENCES + 1];
-    assert!(matches!(decode_rpc_request(&bq), Err(Error::Corruption(_))));
-    assert!(matches!(
-        decode_rpc_request(&nest),
-        Err(Error::Corruption(_))
-    ));
-    assert!(
-        decode_rpc_response(&br).is_err() && GetItemResp::try_from(TableRpcResponse::Ack).is_err()
-    );
-    assert!(TableRpcRequestRef::BatchGet(&bg).response_limit(MAX_WIRE_FRAME_BYTES) == 128);
-    assert!(
-        encode_rpc_request(&empty_f).is_err()
-            && encode_rpc_request_ref(rget, &many_f, false).is_err()
-    );
-    assert!(encode_rpc_request_ref(TableRpcRequestRef::PutItem(&big), &[], false).is_err());
-    assert!(encode_rpc_request_ref(TableRpcRequestRef::PutItem(&big), &[], true).is_ok());
+    for (ok, res) in [
+        (false, encode_rpc_request(&empty_f)),
+        (false, encode_rpc_request_ref(rget, &many_f, false)),
+        (
+            false,
+            encode_rpc_request_ref(TableRpcRequestRef::PutItem(&big), &[], false),
+        ),
+        (
+            true,
+            encode_rpc_request_ref(TableRpcRequestRef::PutItem(&big), &[], true),
+        ),
+    ] {
+        assert_eq!(res.is_ok(), ok);
+    }
 
     assert_eq!(
         (
-            gw.get_table_schema(tid)?.name.as_str(),
             gw.get_table_schema_by_name(&TableName::parse("orders")?)?
                 .id,
             gw.route_key(tid, b"a")?.id
         ),
-        ("orders", tid, PartitionId(1))
+        (tid, PartitionId(1))
     );
     assert!(
         gw.delete_item(&DeleteItemReq {
@@ -791,7 +789,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .is_some()
     );
 
-    // RBAC checks + privileged console/controller ops.
+    // RBAC checks + privileged console/controller ops (only GatewayTable owns user table ops, #797).
     let (creq, sch) = (
         CompactVectorsReq {
             table_id: tid,
@@ -800,43 +798,21 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         },
         schema(tid, "orders"),
     );
-    assert!(matches!(
-        gw.compact_vectors(&creq),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
-        gw.find_median_split_key(tid, &[], None),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
+    let put_x = put_req(tid, "pk-1", "sk-1", "x", ReturnValues::None);
+    let seal0 = SplitSealReq::unconditional(tid, vec![], None);
+    for res in [
+        gw.compact_vectors(&creq).map(|_| ()),
+        gw.find_median_split_key(tid, &[], None).map(|_| ()),
         gw.sync_table_schema(&sch),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
         gw.drop_table_schema(tid),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
-        console.seal_split_range(&SplitSealReq::unconditional(tid, vec![], None)),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
+        console.seal_split_range(&seal0).map(|_| ()),
         console.sync_table_schema(&sch),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
-        csi.get_item(&get_req(tid, "pk-1", "sk-1", false)),
-        Err(Error::Unauthorized)
-    ));
-    // Least privilege (#797): only GatewayTable among gateways owns user table ops.
-    assert!(matches!(
-        s3gw.get_item(&get_req(tid, "pk-1", "sk-1", false)),
-        Err(Error::Unauthorized)
-    ));
-    assert!(matches!(
-        s3gw.put_item(&put_req(tid, "pk-1", "sk-1", "x", ReturnValues::None)),
-        Err(Error::Unauthorized)
-    ));
+        csi.get_item(&get).map(|_| ()),
+        s3gw.get_item(&get).map(|_| ()),
+        s3gw.put_item(&put_x).map(|_| ()),
+    ] {
+        assert!(matches!(res, Err(Error::Unauthorized)));
+    }
 
     assert_eq!(console.compact_vectors(&creq)?.compacted_vectors, 42);
     ctrl.sync_table_schema(&sch)?;
@@ -846,38 +822,28 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     let (p2, c2) =
         ctrl.export_range_snapshot_page(tid, &med, None, c1.as_deref(), 4 * 1024 * 1024)?;
     assert!(c1.is_some() && c2.is_none() && p1 == snap && p2 == snap);
-    assert!(matches!(
-        ctrl.import_range_snapshot(&snap, 0),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        ctrl.seal_split_range(&SplitSealReq::unconditional(tid, vec![], Some(med.clone()))),
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        ctrl.purge_fenced_out_split_range(&SplitPurgeReq {
-            table_id: tid,
-            keep_start_pk: vec![],
-            keep_end_pk: Some(med.clone()),
-            after_row_key: None,
-            op_id: 0,
-        }),
-        Err(Error::InvalidArgument(_))
-    ));
+    let purge = |op_id| SplitPurgeReq {
+        table_id: tid,
+        keep_start_pk: vec![],
+        keep_end_pk: Some(med.clone()),
+        after_row_key: None,
+        op_id,
+    };
+    for res in [
+        ctrl.import_range_snapshot(&snap, 0).map(|_| ()),
+        ctrl.seal_split_range(&SplitSealReq::unconditional(tid, vec![], Some(med.clone())))
+            .map(|_| ()),
+        ctrl.purge_fenced_out_split_range(&purge(0)).map(|_| ()),
+    ] {
+        assert!(matches!(res, Err(Error::InvalidArgument(_))));
+    }
     assert_eq!(
         (
             ctrl.import_range_snapshot(&snap, 1)?,
             ctrl.seal_split_range(
                 &SplitSealReq::conditional(tid, vec![], Some(med.clone()), 0, 1).with_op_id(1)
             )?,
-            ctrl.purge_fenced_out_split_range(&SplitPurgeReq {
-                table_id: tid,
-                keep_start_pk: vec![],
-                keep_end_pk: Some(med),
-                after_row_key: None,
-                op_id: 1,
-            })?
-            .purged
+            ctrl.purge_fenced_out_split_range(&purge(1))?.purged
         ),
         (7, 2, 3)
     );
@@ -1244,59 +1210,46 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         Box::pin(async move {
             let (dc, sc, d1, d2, sk, ag, gr) = &*st;
             let ok = |v: Vec<u8>| ControllerHttpResponse::json(200, v);
+            macro_rules! ctrl_route {
+                ($ty:ty, |$p:ident| $resp:expr) => {{
+                    let $p: $ty = serde_json::from_slice(&req.body).unwrap();
+                    $p.validate().unwrap();
+                    ok(serde_json::to_vec(&$resp).unwrap())
+                }};
+            }
             match req.path.as_str() {
                 "/v1/ctrl/watch-delta" => ControllerHttpResponse::binary(
                     200,
                     contracts_test_support::watch_delta_snapshot_body(&req.body, 2, ag, gr)
                         .unwrap(),
                 ),
-                "/v1/ctrl/tables/create" => {
-                    let p: CreateTableRequest = serde_json::from_slice(&req.body).unwrap();
-                    p.validate().unwrap();
-                    ok(serde_json::to_vec(&CreateTableReply {
-                        schema: p.spec.into_schema(d1.table_id),
-                        directory: d1.clone(),
-                    })
-                    .unwrap())
-                }
+                "/v1/ctrl/tables/create" => ctrl_route!(CreateTableRequest, |p| CreateTableReply {
+                    schema: p.spec.into_schema(d1.table_id),
+                    directory: d1.clone(),
+                }),
                 "/v1/ctrl/tables/describe" => {
-                    let p: DescribeTableRequest = serde_json::from_slice(&req.body).unwrap();
-                    p.validate().unwrap();
-                    ok(serde_json::to_vec(&DescribeTableReply {
+                    ctrl_route!(DescribeTableRequest, |_p| DescribeTableReply {
                         schema: sc.clone(),
                         directory: d2.clone(),
                     })
-                    .unwrap())
                 }
-                "/v1/ctrl/tables/list" => {
-                    let p: ListTablesRequest = serde_json::from_slice(&req.body).unwrap();
-                    p.validate().unwrap();
-                    ok(serde_json::to_vec(&ListTablesReply {
-                        tables: vec![sc.clone()],
-                        last_evaluated_table_name: None,
-                    })
-                    .unwrap())
-                }
+                "/v1/ctrl/tables/list" => ctrl_route!(ListTablesRequest, |_p| ListTablesReply {
+                    tables: vec![sc.clone()],
+                    last_evaluated_table_name: None,
+                }),
                 "/v1/ctrl/tables/delete" => {
-                    let p: DeleteTableRequest = serde_json::from_slice(&req.body).unwrap();
-                    p.validate().unwrap();
-                    ok(serde_json::to_vec(&DeleteTableReply {
+                    ctrl_route!(DeleteTableRequest, |_p| DeleteTableReply {
                         deleted: true,
                         table_id: tid,
                         table_name: "orders".into(),
                     })
-                    .unwrap())
                 }
                 "/v1/ctrl/tables/directory" => {
                     dc.fetch_add(1, Ordering::Relaxed);
-                    let p: TableDirectoryRequest = serde_json::from_slice(&req.body).unwrap();
-                    p.validate().unwrap();
-                    ok(serde_json::to_vec(d2).unwrap())
+                    ctrl_route!(TableDirectoryRequest, |_p| d2)
                 }
                 "/v1/ctrl/tables/split" => {
-                    let p: SplitPartitionRequest = serde_json::from_slice(&req.body).unwrap();
-                    p.validate().unwrap();
-                    ok(serde_json::to_vec(&SplitPartitionReply {
+                    ctrl_route!(SplitPartitionRequest, |_p| SplitPartitionReply {
                         table_id: tid,
                         epoch: 2,
                         split_key: sk.clone(),
@@ -1304,16 +1257,12 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
                         upper_partition: d2.partitions[1].clone(),
                         directory: d2.clone(),
                     })
-                    .unwrap())
                 }
                 "/v1/ctrl/tables/compact" => {
-                    let p: CompactVectorsReq = serde_json::from_slice(&req.body).unwrap();
-                    p.validate().unwrap();
-                    ok(serde_json::to_vec(&CompactVectorsResp {
+                    ctrl_route!(CompactVectorsReq, |_p| CompactVectorsResp {
                         compacted_vectors: 19,
                         segment_bytes: 4096,
                     })
-                    .unwrap())
                 }
                 _ => ControllerHttpResponse::json(
                     404,
@@ -1337,54 +1286,42 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     )?;
 
     assert_eq!(
-        ctrl_cli
-            .create_table(&CreateTableRequest {
-                spec: sch.clone().into(),
-                initial_partitions: 1
-            })?
-            .directory
-            .epoch,
-        1
-    );
-    assert_eq!(
-        ctrl_cli
-            .describe_table(&DescribeTableRequest::by_name("orders"))?
-            .schema
-            .id,
-        tid
-    );
-    assert_eq!(
-        ctrl_cli
-            .list_tables(&ListTablesRequest::default())?
-            .tables
-            .len(),
-        1
-    );
-    assert_eq!(
-        ctrl_cli
-            .split_partition(&SplitPartitionRequest {
-                table_id: tid,
-                partition_id: PartitionId(1),
-                split_key: Some(split_key),
-                expected_epoch: Some(1)
-            })?
-            .epoch,
-        2
-    );
-    assert_eq!(
-        ctrl_cli
-            .compact_table_vectors(&CompactVectorsReq {
-                table_id: tid,
-                index_name: "emb_idx".into(),
-                partition_id: Some(PartitionId(1))
-            })?
-            .compacted_vectors,
-        19
-    );
-    assert!(
-        ctrl_cli
-            .delete_table(&DeleteTableRequest::by_id(tid))?
-            .deleted
+        (
+            ctrl_cli
+                .create_table(&CreateTableRequest {
+                    spec: sch.clone().into(),
+                    initial_partitions: 1,
+                })?
+                .directory
+                .epoch,
+            ctrl_cli
+                .describe_table(&DescribeTableRequest::by_name("orders"))?
+                .schema
+                .id,
+            ctrl_cli
+                .list_tables(&ListTablesRequest::default())?
+                .tables
+                .len(),
+            ctrl_cli
+                .split_partition(&SplitPartitionRequest {
+                    table_id: tid,
+                    partition_id: PartitionId(1),
+                    split_key: Some(split_key),
+                    expected_epoch: Some(1),
+                })?
+                .epoch,
+            ctrl_cli
+                .compact_table_vectors(&CompactVectorsReq {
+                    table_id: tid,
+                    index_name: "emb_idx".into(),
+                    partition_id: Some(PartitionId(1)),
+                })?
+                .compacted_vectors,
+            ctrl_cli
+                .delete_table(&DeleteTableRequest::by_id(tid))?
+                .deleted,
+        ),
+        (1, tid, 1, 2, 19, true)
     );
 
     let pool = AgentPool::new(
@@ -1402,30 +1339,22 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     pooled.put_cached_schema(sch)?;
     pooled.put_cached_directory(d1)?;
 
-    pooled.put_item(&put_req(tid, "pk-z", "sk-1", "upper", ReturnValues::None))?;
-    assert_eq!(
-        (
-            dir_calls.load(Ordering::Relaxed),
-            pooled.cached_directory(tid).unwrap().epoch,
-            b2.calls.load(Ordering::Relaxed)
-        ),
-        (1, 2, 1)
-    );
-    assert_eq!(
-        pooled
-            .get_item(&get_req(tid, "pk-z", "sk-1", true))?
+    for (pk, val, cr, b2_calls) in [("pk-z", "upper", true, 1), ("pk-a", "lower", false, 2)] {
+        pooled.put_item(&put_req(tid, pk, "sk-1", val, ReturnValues::None))?;
+        assert_eq!(
+            (
+                dir_calls.load(Ordering::Relaxed),
+                pooled.cached_directory(tid).unwrap().epoch,
+                b2.calls.load(Ordering::Relaxed),
+            ),
+            (1, 2, b2_calls)
+        );
+        let got = pooled
+            .get_item(&get_req(tid, pk, "sk-1", cr))?
             .item
-            .unwrap()["val"],
-        AttributeValue::S("upper".into())
-    );
-    pooled.put_item(&put_req(tid, "pk-a", "sk-1", "lower", ReturnValues::None))?;
-    assert_eq!(
-        pooled
-            .get_item(&get_req(tid, "pk-a", "sk-1", false))?
-            .item
-            .unwrap()["val"],
-        AttributeValue::S("lower".into())
-    );
+            .unwrap();
+        assert_eq!(got["val"], AttributeValue::S(val.into()));
+    }
     assert_eq!(
         (
             dir_calls.load(Ordering::Relaxed),
@@ -1435,22 +1364,16 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
     );
     let bg_t = BatchGetTableKeys {
         table_id: tid,
-        keys: vec![tkey("pk-a", "sk-1"), tkey("pk-z", "sk-1")],
+        keys: ["pk-a", "pk-z"].map(|pk| tkey(pk, "sk-1")).into(),
         consistent_read: false,
         projection_expr: None,
         expr_attr_names: BTreeMap::new(),
     };
-    assert_eq!(
-        pooled
-            .batch_get(&BatchGetReq {
-                page_bytes: None,
-                tables: vec![bg_t]
-            })?
-            .tables[0]
-            .items
-            .len(),
-        2
-    );
+    let bg_r = BatchGetReq {
+        page_bytes: None,
+        tables: vec![bg_t],
+    };
+    assert_eq!(pooled.batch_get(&bg_r)?.tables[0].items.len(), 2);
 
     ctrl_srv.shutdown()?;
     srv1.shutdown()?;

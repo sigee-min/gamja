@@ -75,22 +75,19 @@ impl TableClient {
         body: Vec<u8>,
         response_limit: usize,
     ) -> Result<T> {
-        let resp = if self.is_platform {
-            self.connection.call_raw_binary(
-                table_wire::PATH_PLATFORM_RPC,
-                body,
-                response_limit,
-                decode_platform_rpc_response,
-            )?
+        let path = if self.is_platform {
+            table_wire::PATH_PLATFORM_RPC
         } else {
-            self.connection.call_raw_binary(
-                table_wire::PATH_OP,
-                body,
-                response_limit,
-                decode_rpc_response,
-            )?
+            table_wire::PATH_OP
         };
-        resp.try_into()
+        let decode = if self.is_platform {
+            decode_platform_rpc_response
+        } else {
+            decode_rpc_response
+        };
+        self.connection
+            .call_raw_binary(path, body, response_limit, decode)?
+            .try_into()
     }
 
     fn call_op<T: TryFrom<TableRpcResponse, Error = Error>>(
@@ -227,11 +224,13 @@ impl DecisionPort for TableClient {
 
 impl PartitionDirectoryPort for TableClient {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        Ok(*self.call_op::<Box<TableSchema>>(TableRpcRequestRef::GetTableSchema(table_id))?)
+        self.call_op::<Box<_>>(TableRpcRequestRef::GetTableSchema(table_id))
+            .map(|s| *s)
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        Ok(*self.call_op::<Box<TableSchema>>(TableRpcRequestRef::GetTableSchemaByName(name))?)
+        self.call_op::<Box<_>>(TableRpcRequestRef::GetTableSchemaByName(name))
+            .map(|s| *s)
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
@@ -258,7 +257,7 @@ macro_rules! impl_table_split_client {
                     let req = table_wire::TableSplitRequest::$req_var {
                         $( $arg: impl_table_split_client!(@to_wire $mode, $arg), )*
                     };
-                    impl_table_split_client!(@from_resp self.call_split(&req)? $(, $resp_var, $resp_wire_ty $(=> $resp_port_ty)?)?)
+                    impl_table_split_client!(@from_resp self.call_split(&req)? $(, $resp_var $(=> $resp_port_ty)?)?)
                 }
             )*
         }
@@ -273,20 +272,11 @@ macro_rules! impl_table_split_client {
     (@to_wire opt_bytes, $a:ident) => { $a.map(<[u8]>::to_vec) };
     (@to_wire page_u32, $a:ident) => { u32::try_from($a.max(1)).unwrap_or(u32::MAX) };
     (@from_resp $res:expr) => {
-        match $res {
-            table_wire::TableSplitResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        match $res { table_wire::TableSplitResponse::Ack => Ok(()), _ => Err(unexpected_resp()) }
     };
-    (@from_resp $res:expr, $rv:ident, $_w:ty) => {
+    (@from_resp $res:expr, $rv:ident $(=> $p:ty)?) => {
         match $res {
-            table_wire::TableSplitResponse::$rv(v) => Ok(v),
-            _ => Err(unexpected_resp()),
-        }
-    };
-    (@from_resp $res:expr, $rv:ident, $_w:ty => $p:ty) => {
-        match $res {
-            table_wire::TableSplitResponse::$rv(v) => Ok(v as $p),
+            table_wire::TableSplitResponse::$rv(v) => Ok(v $(as $p)?),
             _ => Err(unexpected_resp()),
         }
     };

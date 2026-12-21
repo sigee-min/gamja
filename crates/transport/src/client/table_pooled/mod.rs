@@ -221,12 +221,7 @@ impl PooledTableClient {
 
     /// Resolve a [`TableClient`] for `group_id`, refreshing cluster topology on demand if needed.
     pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {
-        let ep = self.resolve_group_endpoint(group_id)?;
-        if self.is_platform {
-            self.pool.platform_table_client_at(ep.address)
-        } else {
-            self.pool.table_client_at(ep.address)
-        }
+        self.raw_client_at(self.resolve_group_endpoint(group_id)?.address)
     }
 
     /// Refresh ONLY `table_id`'s cached [`PartitionDirectorySnapshot`] on demand from the
@@ -314,7 +309,7 @@ impl PooledTableClient {
     }
 
     pub(super) fn partition_key_for_item(&self, table_id: TableId, item: &Item) -> Result<Vec<u8>> {
-        let schema = self.schema_for(table_id)?;
+        let schema = self.schema_by_id(table_id)?;
         let val = item
             .get(&schema.key_schema.partition_key.name)
             .ok_or(Error::InvalidArgument(ITEM_MISSING_PARTITION_KEY.into()))?;
@@ -343,13 +338,16 @@ impl PooledTableClient {
         Ok(self.primary_client_with_addr()?.1)
     }
 
-    fn client_at(&self, addr: SocketAddr) -> Result<Arc<TableClient>> {
-        let client = if self.is_platform {
-            self.pool.platform_table_client_at(addr)?
+    fn raw_client_at(&self, addr: SocketAddr) -> Result<TableClient> {
+        if self.is_platform {
+            self.pool.platform_table_client_at(addr)
         } else {
-            self.pool.table_client_at(addr)?
-        };
-        Ok(Arc::new(client))
+            self.pool.table_client_at(addr)
+        }
+    }
+
+    fn client_at(&self, addr: SocketAddr) -> Result<Arc<TableClient>> {
+        self.raw_client_at(addr).map(Arc::new)
     }
 
     fn client_for_range_with_addr(
@@ -362,16 +360,6 @@ impl PooledTableClient {
 
     pub(super) fn client_for_range(&self, range: &PartitionRange) -> Result<Arc<TableClient>> {
         Ok(self.client_for_range_with_addr(range)?.1)
-    }
-
-    fn resolve_key_client_with_addr(
-        &self,
-        table_id: TableId,
-        pk_bytes: &[u8],
-    ) -> Result<(SocketAddr, Arc<TableClient>)> {
-        let dir = self.directory_for(table_id)?;
-        let range = dir.locate(pk_bytes)?;
-        self.client_for_range_with_addr(range)
     }
 
     fn resolve_partition_client_in_dir(
@@ -520,7 +508,8 @@ impl PooledTableClient {
         pk_bytes: &[u8],
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        let initial = self.resolve_key_client_with_addr(table_id, pk_bytes)?;
+        let dir = self.directory_for(table_id)?;
+        let initial = self.client_for_range_with_addr(dir.locate(pk_bytes)?)?;
         self.execute_client_with_moved_retry(
             table_id,
             initial,
