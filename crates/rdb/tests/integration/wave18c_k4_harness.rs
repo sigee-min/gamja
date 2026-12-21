@@ -138,7 +138,8 @@ impl Fixture for RdbImages {
             platform,
             None,
             config.clone(),
-        );
+        )
+        .unwrap();
         Ok(RdbRunning {
             stores,
             cat_store,

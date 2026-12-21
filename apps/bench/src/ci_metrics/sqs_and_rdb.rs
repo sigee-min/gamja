@@ -139,7 +139,8 @@ pub(super) fn run_rdb() -> Result<u64> {
     let table_port: Arc<dyn TablePort> = table;
     let platform = PlatformTableClient::new(table_port, ensure);
     let router = Arc::new(SingleStoreRouter::new(store));
-    let engine = RdbEngine::open(router, slab, platform, None, RdbConfig::default());
+    let engine = RdbEngine::open(router, slab, platform, None, RdbConfig::default())
+        .map_err(model::Error::backend)?;
     let rt = build_current_thread_rt()?;
 
     rt.block_on(async {

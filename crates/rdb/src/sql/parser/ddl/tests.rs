@@ -503,7 +503,7 @@ fn validates_create_index_direction_and_with_options() {
     let tb = std::sync::Arc::new(table::engine::TableEngine::new(st.clone(), sl.clone()));
     let pl = contracts::table::PlatformTableClient::new(tb.clone(), tb);
     let rt = std::sync::Arc::new(crate::SingleStoreRouter::new(st));
-    let eng = crate::RdbEngine::open(rt, sl, pl, None, Default::default());
+    let eng = crate::RdbEngine::open(rt, sl, pl, None, Default::default()).unwrap();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let s = contracts::rdb::RdbSessionContext::default();
         let q = |x| contracts::rdb::RdbPort::execute_statement_capped(&*eng, &s, x, &[], None);

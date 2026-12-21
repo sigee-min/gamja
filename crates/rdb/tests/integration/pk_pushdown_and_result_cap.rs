@@ -97,7 +97,8 @@ impl FourShardFixture {
             new_platform_client(&cat_store, cat_slab),
             Some(Arc::clone(sqs) as Arc<dyn SqsPort>),
             config,
-        );
+        )
+        .unwrap();
         (stores, engine)
     }
 

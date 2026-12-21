@@ -78,7 +78,7 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
     let tbl = Arc::new(TableEngine::new(store.clone(), slab.clone()));
     let plat = PlatformTableClient::new(tbl.clone(), tbl);
     let rtr = Arc::new(SingleStoreRouter::new(store.clone()));
-    let eng = RdbEngine::open(rtr, slab.clone(), plat, None, RdbConfig::default());
+    let eng = RdbEngine::open(rtr, slab.clone(), plat, None, RdbConfig::default()).unwrap();
     let ddl = "CREATE TABLE vp (v vector(1) PRIMARY KEY)";
     eng.execute_statement(&s, ddl, &[]).await.unwrap();
     let ins = "INSERT INTO vp VALUES ('[-0.0]')";

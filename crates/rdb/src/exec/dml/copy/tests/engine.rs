@@ -23,7 +23,8 @@ async fn copy_rejects_malformed_delimiter_without_writing_or_emitting() {
         platform,
         None,
         crate::RdbConfig::default(),
-    );
+    )
+    .unwrap();
     let s = RdbSessionContext::default();
     let q = |sql, p| engine.execute_statement_capped(&s, sql, p, None);
 
