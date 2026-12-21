@@ -55,6 +55,15 @@ fn length_and_octet_length_semantics() {
         ("CAST(NULL AS bytea)", RdbValue::Null, RdbValue::Null),
         ("NULL::text", RdbValue::Null, RdbValue::Null),
         ("coalesce($2::text, 1 / 0)", i(1), i(1)),
+        ("trim($2)", i(1), i(1)),
+        ("btrim($2)", i(1), i(1)),
+        ("trim(' \t가\u{00a0} ')", i(3), i(6)),
+        ("btrim('\t가\u{00a0}')", i(3), i(6)),
+        ("trim('   ')", i(0), i(0)),
+        ("btrim(NULL)", RdbValue::Null, RdbValue::Null),
+        ("pg_catalog.trim('a b')", i(3), i(3)),
+        ("trim(123)", i(3), i(3)),
+        ("coalesce(btrim($2), 1 / 0)", i(1), i(1)),
     ] {
         for (f, w) in [("length", wl), ("octet_length", wo)] {
             let expr = crate::sql::parse_expr_str(&format!("{f}({arg})")).unwrap();
@@ -79,6 +88,19 @@ fn length_and_octet_length_semantics() {
         ("(CAST(NULL AS bytea)) IS NOT NULL", RdbValue::Bool(false)),
         ("$2::text", RdbValue::Text("x".into())),
         ("CAST($1 AS bytea)", RdbValue::Bytea(vec![0x00, 0x7f, 0xff])),
+        ("trim($2)", RdbValue::Text("x".into())),
+        ("btrim('  x  ')", RdbValue::Text("x".into())),
+        (
+            "trim('\t가\u{00a0}')",
+            RdbValue::Text("\t가\u{00a0}".into()),
+        ),
+        (
+            "btrim(' \tx\u{00a0} ')",
+            RdbValue::Text("\tx\u{00a0}".into()),
+        ),
+        ("trim(NULL)", RdbValue::Null),
+        ("(btrim($2)) IS NULL", RdbValue::Bool(false)),
+        ("trim(123)", RdbValue::Text("123".into())),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
@@ -87,9 +109,15 @@ fn length_and_octet_length_semantics() {
     let ce = crate::sql::parse_expr_str("octet_length(c::text::text)").unwrap();
     let got = eval_expr_with_agg(&ce, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
     assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
+    hits.set(0);
+    let te = crate::sql::parse_expr_str("octet_length(trim(btrim(c)))").unwrap();
+    let got = eval_expr_with_agg(&te, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
+    assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
     for (sql, msg) in [
         ("length()", "function requires 1 argument"),
         ("octet_length()", "octet_length requires 1 argument"),
+        ("trim()", "function requires 1 argument"),
+        ("btrim()", "function requires 1 argument"),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         let err = eval_expr(&expr, &row, &mut ctx).unwrap_err();
@@ -98,6 +126,8 @@ fn length_and_octet_length_semantics() {
     for (sql, want) in [
         ("lower(DISTINCT 'A')", "42601"),
         ("version(*)", "42601"),
+        ("btrim(DISTINCT 'a')", "42601"),
+        ("trim(*)", "42601"),
         ("now(1)", "42883"),
         ("clock_timestamp(1)", "42883"),
         ("statement_timestamp(1)", "42883"),
@@ -113,6 +143,8 @@ fn length_and_octet_length_semantics() {
         ("public.row(1, 2) = public.row(1, 2)", "42883"),
         ("aws_commons.create_sqs_queue_arn(DISTINCT 'q')", "42883"),
         ("bogus.lower('ABC')", "42883"),
+        ("bogus.trim('a')", "42883"),
+        ("bogus.btrim(1 / 0)", "42883"),
         ("bogus.now()", "42883"),
         ("aws_commons.lower('ABC')", "42883"),
         ("aws_sqs.now()", "42883"),

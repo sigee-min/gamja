@@ -339,10 +339,19 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                     "function"
                 };
                 let val = self.eval_unary_arg(args, who)?;
-                if matches!(name, "length" | "octet_length")
-                    && let RdbValue::Bytea(b) = &*val
-                {
-                    return Ok(Cow::Owned(RdbValue::Int4(b.len() as i32)));
+                match (name, &*val) {
+                    ("length" | "octet_length", RdbValue::Bytea(b)) => {
+                        return Ok(Cow::Owned(RdbValue::Int4(b.len() as i32)));
+                    }
+                    ("trim" | "btrim", RdbValue::Text(s)) => {
+                        let trimmed = s.trim_matches(' ');
+                        return Ok(if trimmed.len() == s.len() {
+                            val
+                        } else {
+                            Cow::Owned(RdbValue::Text(trimmed.to_owned()))
+                        });
+                    }
+                    _ => {}
                 }
                 val.to_pg_text_cow().map_or(RdbValue::Null, |s| match name {
                     "lower" => RdbValue::Text(s.to_lowercase()),
