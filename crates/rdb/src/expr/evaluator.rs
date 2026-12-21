@@ -72,19 +72,23 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 .lookup
                 .get(self.left, self.right, table.as_deref(), name)
                 .map(Cow::Borrowed),
-            other => self.eval_computed(other).map(Cow::Owned),
+            other => self.eval_computed(other),
         }
     }
 
     #[inline(never)]
-    fn eval_computed(&mut self, expr: &Expr) -> RdbResult<RdbValue> {
-        match expr {
+    fn eval_computed<'o>(&mut self, expr: &'o Expr) -> RdbResult<Cow<'o, RdbValue>>
+    where
+        'v: 'o,
+        'ctx: 'o,
+    {
+        Ok(Cow::Owned(match expr {
             Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => unreachable!(),
-            Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?),
-            Expr::IsNull { expr, negated } => Ok(RdbValue::Bool(
-                self.eval_operand(expr)?.is_null() != *negated,
-            )),
-            Expr::Cast { expr, target } => cast_value(&*self.eval_operand(expr)?, target),
+            Expr::Unary { op, expr } => eval_unary(*op, self.eval(expr)?)?,
+            Expr::IsNull { expr, negated } => {
+                RdbValue::Bool(self.eval_operand(expr)?.is_null() != *negated)
+            }
+            Expr::Cast { expr, target } => cast_value(&*self.eval_operand(expr)?, target)?,
             Expr::InList {
                 expr,
                 list,
@@ -92,7 +96,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
             } => {
                 let lhs = self.eval_operand(expr)?;
                 if lhs.is_null() {
-                    return Ok(RdbValue::Null);
+                    return Ok(Cow::Owned(RdbValue::Null));
                 }
                 let mut saw_null = false;
                 for item in list {
@@ -102,14 +106,14 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         continue;
                     }
                     if compare_values(&lhs, &rhs) == Ordering::Equal {
-                        return Ok(RdbValue::Bool(!*negated));
+                        return Ok(Cow::Owned(RdbValue::Bool(!*negated)));
                     }
                 }
-                Ok(if saw_null {
+                if saw_null {
                     RdbValue::Null
                 } else {
                     RdbValue::Bool(*negated)
-                })
+                }
             }
             Expr::Between {
                 expr,
@@ -124,11 +128,9 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                     .then(|| compare_values(&v, &lo) != Ordering::Less);
                 let le = (!v.is_null() && !hi.is_null())
                     .then(|| compare_values(&v, &hi) != Ordering::Greater);
-                Ok(
-                    eval_logic(BinaryOp::And, ge, le).map_or(RdbValue::Null, |inside| {
-                        RdbValue::Bool(if *negated { !inside } else { inside })
-                    }),
-                )
+                eval_logic(BinaryOp::And, ge, le).map_or(RdbValue::Null, |inside| {
+                    RdbValue::Bool(if *negated { !inside } else { inside })
+                })
             }
             Expr::Case {
                 operand,
@@ -150,22 +152,24 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         None => as_bool(&cv)? == Some(true),
                     };
                     if matched {
-                        return self.eval(result);
+                        return self.eval_operand(result);
                     }
                 }
                 else_expr
                     .as_deref()
-                    .map_or(Ok(RdbValue::Null), |e| self.eval(e))
+                    .map_or(Ok(RdbValue::Null), |e| self.eval(e))?
             }
-            Expr::Array(elems) => Ok(RdbValue::Array(self.eval_all(elems)?)),
-            Expr::Row(_) => Err(RdbError::feature_not_supported(
-                "row-value constructors are only supported in comparisons",
-            )),
-            Expr::Binary { left, op, right } => self.eval_binary(*op, left, right),
+            Expr::Array(elems) => RdbValue::Array(self.eval_all(elems)?),
+            Expr::Row(_) => {
+                return Err(RdbError::feature_not_supported(
+                    "row-value constructors are only supported in comparisons",
+                ));
+            }
+            Expr::Binary { left, op, right } => self.eval_binary(*op, left, right)?,
             Expr::Aggregate(call) => self.agg.as_deref_mut().map_or_else(
                 || Err(undefined_function(call.func().as_str())),
                 |hook| hook(call, self.ctx),
-            ),
+            )?,
             Expr::Function {
                 schema,
                 name,
@@ -182,9 +186,9 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         RdbError::syntax(format!("DISTINCT is not supported for {name}()"))
                     });
                 }
-                self.eval_function(schema.as_deref(), name, args)
+                return self.eval_function(schema.as_deref(), name, args);
             }
-        }
+        }))
     }
 
     fn eval_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> RdbResult<RdbValue> {
@@ -218,12 +222,16 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
         }
     }
 
-    fn eval_function(
+    fn eval_function<'o>(
         &mut self,
         schema: Option<&str>,
         name: &str,
-        args: &[Expr],
-    ) -> RdbResult<RdbValue> {
+        args: &'o [Expr],
+    ) -> RdbResult<Cow<'o, RdbValue>>
+    where
+        'v: 'o,
+        'ctx: 'o,
+    {
         // Sequence advancement is a write even when invoked from SELECT. Explicit
         // sequence calls remain unsupported for writable sessions.
         if self.ctx.session.read_only
@@ -250,11 +258,11 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         .and_then(RdbValue::to_pg_text)
                         .unwrap_or_else(|| "000000000000".to_owned());
                     // Explicit AWS Aurora SQL compatibility: the AWS wire ARN form.
-                    return Ok(RdbValue::Text(contracts::sqs::queue_aws_arn(
+                    return Ok(Cow::Owned(RdbValue::Text(contracts::sqs::queue_aws_arn(
                         &region,
                         &account,
                         &queue_name,
-                    )));
+                    ))));
                 }
                 "aws_sqs" if name == "send_message" && (2..=4).contains(&args.len()) => {
                     if self.ctx.session.read_only {
@@ -271,21 +279,21 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                         message_group_id: vals.get(2).and_then(RdbValue::to_pg_text),
                         message_deduplication_id: vals.get(3).and_then(RdbValue::to_pg_text),
                     });
-                    return Ok(RdbValue::Text("staged".into()));
+                    return Ok(Cow::Owned(RdbValue::Text("staged".into())));
                 }
                 _ => return Err(undefined_function(name)),
             }
         }
 
-        match name {
+        Ok(Cow::Owned(match name {
             "coalesce" => {
                 for a in args {
-                    let v = self.eval(a)?;
+                    let v = self.eval_operand(a)?;
                     if !v.is_null() {
                         return Ok(v);
                     }
                 }
-                Ok(RdbValue::Null)
+                RdbValue::Null
             }
             "nullif" => {
                 let [left, right] = args else {
@@ -293,30 +301,26 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 };
                 let (a, b) = (self.eval_operand(left)?, self.eval_operand(right)?);
                 if !a.is_null() && !b.is_null() && compare_values(&a, &b) == Ordering::Equal {
-                    Ok(RdbValue::Null)
+                    RdbValue::Null
                 } else {
-                    Ok(a.into_owned())
+                    return Ok(a);
                 }
             }
             "now" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp"
                 if args.is_empty() =>
             {
-                Ok(RdbValue::Timestamptz(
-                    (model::time::now_ms() as i64).saturating_mul(1000),
-                ))
+                RdbValue::Timestamptz((model::time::now_ms() as i64).saturating_mul(1000))
             }
             "current_database" if args.is_empty() => {
-                Ok(RdbValue::Text(self.ctx.session.database.clone()))
+                RdbValue::Text(self.ctx.session.database.clone())
             }
-            "current_schema" if args.is_empty() => {
-                Ok(RdbValue::Text(self.ctx.session.schema.clone()))
-            }
+            "current_schema" if args.is_empty() => RdbValue::Text(self.ctx.session.schema.clone()),
             "current_user" | "session_user" if args.is_empty() => {
-                Ok(RdbValue::Text(self.ctx.session.user.clone()))
+                RdbValue::Text(self.ctx.session.user.clone())
             }
-            "version" if args.is_empty() => Ok(RdbValue::Text(
+            "version" if args.is_empty() => RdbValue::Text(
                 "PostgreSQL 16.4 (Gamja Aurora-Compatible Distributed MVCC RDB)".into(),
-            )),
+            ),
             "lower" | "upper" | "char_length" | "character_length" | "length" | "octet_length"
             | "trim" | "btrim" => {
                 let who = if name == "octet_length" {
@@ -328,22 +332,22 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                 if matches!(name, "length" | "octet_length")
                     && let RdbValue::Bytea(b) = &*val
                 {
-                    return Ok(RdbValue::Int4(b.len() as i32));
+                    return Ok(Cow::Owned(RdbValue::Int4(b.len() as i32)));
                 }
-                Ok(val.to_pg_text_cow().map_or(RdbValue::Null, |s| match name {
+                val.to_pg_text_cow().map_or(RdbValue::Null, |s| match name {
                     "lower" => RdbValue::Text(s.to_lowercase()),
                     "upper" => RdbValue::Text(s.to_uppercase()),
                     "trim" | "btrim" => RdbValue::Text(s.trim_matches(' ').to_owned()),
                     "octet_length" => RdbValue::Int4(s.len() as i32),
                     _ => RdbValue::Int4(s.chars().count() as i32),
-                }))
+                })
             }
             "abs" => {
                 let val = self.eval_unary_arg(args, "abs")?;
-                eval_numeric_unary(val.into_owned(), NumericUnaryOp::Abs)
+                eval_numeric_unary(val.into_owned(), NumericUnaryOp::Abs)?
             }
-            _ => Err(undefined_function(name)),
-        }
+            _ => return Err(undefined_function(name)),
+        }))
     }
 
     fn eval_all(&mut self, exprs: &[Expr]) -> RdbResult<Vec<RdbValue>> {
