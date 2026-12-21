@@ -22,8 +22,26 @@ pub(crate) const REQUEST_MAGIC: &[u8; 8] = &model::binary::Magic::RpcRequest.as_
 pub(crate) const RESPONSE_MAGIC: &[u8; 8] = &model::binary::Magic::RpcResponse.as_8();
 pub(crate) const STREAM_MAGIC: &[u8; 8] = &model::binary::Magic::RpcStream.as_8();
 pub(crate) const VERSION: u16 = 1;
-pub(crate) const OBJECT_ACTIVATION_PATH: &str = "/v1/objects/activation";
-pub(crate) const OBJECT_CLONE_PATH: &str = "/v1/objects/clone";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectRoute {
+    Call,
+    Read,
+    Write,
+    Activation,
+    Clone,
+}
+
+impl ObjectRoute {
+    pub(crate) const fn path(self) -> &'static str {
+        match self {
+            Self::Call => "/v1/objects",
+            Self::Read => "/v1/objects/read",
+            Self::Write => "/v1/objects/write",
+            Self::Activation => "/v1/objects/activation",
+            Self::Clone => "/v1/objects/clone",
+        }
+    }
+}
 const RESPONSE_PREFIX_BYTES: usize = RESPONSE_MAGIC.len() + 2 + 1;
 pub(crate) const MAX_SLAB_HEADER_BYTES: usize = 4096;
 pub(crate) const MAX_SLAB_INLINE_STRIPE_BYTES: usize = 960 * 1024;

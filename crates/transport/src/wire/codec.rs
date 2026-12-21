@@ -1,8 +1,6 @@
 use super::{
     MAX_MESSAGE, MAX_STRING, REQUEST_MAGIC, RESPONSE_MAGIC, RESPONSE_PREFIX_BYTES, VERSION,
 };
-#[cfg(feature = "object")]
-use model::{ChunkId, DatasetId, ObjectCondition, ObjectVersion};
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -59,10 +57,6 @@ impl Encoder {
     pub fn u64(&mut self, n: u64) {
         self.bytes.extend_from_slice(&n.to_le_bytes())
     }
-    #[cfg(feature = "object")]
-    pub fn dataset(&mut self, id: DatasetId) {
-        self.u64(id.0)
-    }
     #[cfg(any(feature = "object", feature = "block"))]
     pub fn fixed<const N: usize>(&mut self, bytes: &[u8; N]) {
         self.bytes.extend_from_slice(bytes);
@@ -77,60 +71,6 @@ impl Encoder {
         self.u32(model::binary::checked_u32_len(s.len(), "RPC string")?);
         self.bytes.extend_from_slice(s.as_bytes());
         Ok(())
-    }
-    #[cfg(feature = "object")]
-    pub fn metadata(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() > super::MAX_METADATA {
-            return Err(Error::InvalidArgument(
-                "RPC object metadata exceeds 16 KiB".into(),
-            ));
-        }
-        self.u32(model::binary::checked_u32_len(
-            bytes.len(),
-            "RPC object metadata",
-        )?);
-        self.bytes.extend_from_slice(bytes);
-        Ok(())
-    }
-    #[cfg(feature = "object")]
-    pub fn optional_string(&mut self, s: Option<&str>) -> Result<()> {
-        self.u8(u8::from(s.is_some()));
-        if let Some(s) = s {
-            self.string(s)?
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "object")]
-    pub fn publication_request(&mut self, request: &model::PublicationRequest) -> Result<()> {
-        request.validate()?;
-        self.dataset(request.dataset_id);
-        self.string(&request.key)?;
-        self.bytes.extend(request.request_id.0);
-        self.bytes.extend(request.signature.0);
-        self.condition(request.condition);
-        self.metadata(&request.application_metadata)
-    }
-    #[cfg(feature = "object")]
-    pub fn publication_result(&mut self, object: &model::ObjectInfo) -> Result<()> {
-        let bytes = model::encode_publication_result(object)?;
-        self.u32(model::binary::checked_u32_len(
-            bytes.len(),
-            "RPC publication result",
-        )?);
-        self.bytes.extend(bytes);
-        Ok(())
-    }
-    #[cfg(feature = "object")]
-    pub fn condition(&mut self, condition: ObjectCondition) {
-        match condition {
-            ObjectCondition::Any => self.u8(0),
-            ObjectCondition::Missing => self.u8(1),
-            ObjectCondition::Version(version) => {
-                self.u8(2);
-                self.bytes.extend_from_slice(&version.0)
-            }
-        }
     }
     pub fn json_request<T: Serialize>(command: u8, payload: &T) -> Result<Self> {
         let json = serde_json::to_vec(payload)
@@ -240,10 +180,6 @@ impl<'a> Decoder<'a> {
     pub fn u64(&mut self) -> Result<u64> {
         model::binary::read_u64_le(self.take(8)?)
     }
-    #[cfg(feature = "object")]
-    pub fn dataset(&mut self) -> Result<DatasetId> {
-        Ok(DatasetId(self.u64()?))
-    }
     pub fn string(&mut self) -> Result<String> {
         let length = self.u32()? as usize;
         if length > MAX_STRING {
@@ -253,61 +189,6 @@ impl<'a> Decoder<'a> {
         let s = std::str::from_utf8(slice)
             .map_err(|_| Error::InvalidArgument("RPC string is not UTF-8".into()))?;
         Ok(s.to_owned())
-    }
-    #[cfg(feature = "object")]
-    pub fn metadata(&mut self) -> Result<Vec<u8>> {
-        let length = self.u32()? as usize;
-        if length > super::MAX_METADATA {
-            return Err(Error::InvalidArgument(
-                "RPC object metadata exceeds 16 KiB".into(),
-            ));
-        }
-        Ok(self.take(length)?.to_vec())
-    }
-    #[cfg(feature = "object")]
-    pub fn optional_string(&mut self) -> Result<Option<String>> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.string()?)),
-            _ => Err(Error::InvalidArgument("invalid optional string tag".into())),
-        }
-    }
-
-    #[cfg(feature = "object")]
-    pub fn publication_request(&mut self) -> Result<model::PublicationRequest> {
-        let request = model::PublicationRequest {
-            dataset_id: self.dataset()?,
-            key: self.string()?,
-            request_id: ChunkId(model::binary::read_bytes(self.take(32)?)?),
-            signature: ChunkId(model::binary::read_bytes(self.take(32)?)?),
-            condition: self.condition()?,
-            application_metadata: self.metadata()?,
-        };
-        request.validate()?;
-        Ok(request)
-    }
-    #[cfg(feature = "object")]
-    pub fn publication_result(&mut self) -> Result<model::ObjectInfo> {
-        let length = self.u32()? as usize;
-        if length > model::MAX_RESULT_BYTES {
-            return Err(Error::Corruption(
-                "remote publication result exceeds limit".into(),
-            ));
-        }
-        model::decode_publication_result(self.take(length)?)
-    }
-    #[cfg(feature = "object")]
-    pub fn condition(&mut self) -> Result<ObjectCondition> {
-        match self.u8()? {
-            0 => Ok(ObjectCondition::Any),
-            1 => Ok(ObjectCondition::Missing),
-            2 => Ok(ObjectCondition::Version(ObjectVersion(
-                model::binary::read_bytes(self.take(32)?)?,
-            ))),
-            _ => Err(Error::InvalidArgument(
-                "invalid RPC object condition".into(),
-            )),
-        }
     }
     pub fn json_request<T: DeserializeOwned>(&mut self) -> Result<T> {
         let len = self.u32()? as usize;

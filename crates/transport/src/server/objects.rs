@@ -3,7 +3,7 @@ use super::{
     response, work,
 };
 use crate::wire::{
-    self, Encoder,
+    self, Encoder, ObjectRoute,
     objects::{self, Op},
 };
 use contracts::{
@@ -110,46 +110,46 @@ fn with_ctx<T>(
     })
 }
 
-fn clone_svc(s: &dyn ObjectService) -> Result<&dyn contracts::ObjectCloning> {
-    s.cloning().ok_or(Error::InvalidArgument(
-        "owner has no object cloning capability".into(),
-    ))
-}
-fn pub_svc(s: &dyn ObjectService) -> Result<&dyn contracts::ObjectPublication> {
-    s.publication().ok_or(Error::InvalidArgument(
-        "owner has no durable publication capability".into(),
-    ))
+fn need<'a, T: ?Sized>(opt: Option<&'a T>, msg: &'static str) -> Result<&'a T> {
+    opt.ok_or_else(|| Error::InvalidArgument(msg.into()))
 }
 
 fn dispatch(
-    rt: u8,
+    rt: ObjectRoute,
     svc: &dyn ObjectService,
     bytes: &[u8],
     inp: Option<&mut dyn Read>,
 ) -> Result<Vec<u8>> {
     let mut res = Encoder::response();
+    let clone = || need(svc.cloning(), "owner has no object cloning capability");
+    let pub_s = || {
+        need(
+            svc.publication(),
+            "owner has no durable publication capability",
+        )
+    };
     let obj = match (objects::decode(rt, bytes)?, inp) {
-        (Op::Head(ds, k), _) => svc.head_object(ds, &k)?,
-        (Op::CloneObj(d, s, t, c, m), _) => clone_svc(svc)?.clone_object(d, &s, &t, c, &m)?,
-        (Op::Compose((d, s), t, c, m), _) => clone_svc(svc)?.compose_objects(d, &s, &t, c, &m)?,
-        (Op::ComposeOnce(r, (d, s)), _) => pub_svc(svc)?.put_composed_once(&r, d, &s)?,
-        (Op::Write(ds, k, c, m), Some(i)) => svc.put_object(ds, &k, i, c, &m)?.into_info(),
-        (Op::WriteOnce(r), Some(i)) => pub_svc(svc)?.put_object_once(&r, i)?.into_info(),
+        (Op::Head(ds, k), _) => svc.head_object(ds, k)?,
+        (Op::CloneObj(d, s, t, c, m), _) => clone()?.clone_object(d, &s, t, c, m)?,
+        (Op::Compose((d, s), t, c, m), _) => clone()?.compose_objects(d, &s, t, c, m)?,
+        (Op::ComposeOnce(r, (d, s)), _) => pub_s()?.put_composed_once(&r, d, &s)?,
+        (Op::Write(ds, k, c, m), Some(i)) => svc.put_object(ds, k, i, c, m)?.into_info(),
+        (Op::WriteOnce(r), Some(i)) => pub_s()?.put_object_once(&r, i)?.into_info(),
         (Op::Delete(ds, k, c), _) => {
-            svc.delete_object(ds, &k, c)?;
+            svc.delete_object(ds, k, c)?;
             return res.finish();
         }
         (Op::Rename(ds, a, b), _) => {
-            svc.rename_object(ds, &a, &b)?;
+            svc.rename_object(ds, a, b)?;
             return res.finish();
         }
         (Op::List(ds, p, a, l), _) => {
             let max = objects::check_list_limit(usize::from(l))?;
-            objects::encode_page(&mut res, svc.list_objects(ds, &p, a.as_deref(), max)?, max)?;
+            objects::encode_page(&mut res, svc.list_objects(ds, p, a, max)?, max)?;
             return res.finish();
         }
         (Op::Lookup(r), _) => {
-            let o = pub_svc(svc)?.lookup_publication(&r)?;
+            let o = pub_s()?.lookup_publication(&r)?;
             res.u8(u8::from(o.is_some()));
             let Some(o) = o else {
                 return res.finish();
@@ -167,35 +167,26 @@ fn dispatch(
         }
         _ => return Err(Error::InvalidArgument("invalid object command".into())),
     };
-    res.publication_result(&obj)?;
+    objects::encode_obj(&mut res, &obj)?;
     res.finish()
 }
 
 pub(super) async fn call(
+    route: ObjectRoute,
     req: RpcRequest,
     svc: Arc<dyn ObjectService>,
     state: &ServerState,
     owner: S3EventOwner,
 ) -> Response<ResponseBody> {
     let principal = super::or_reply!(super::extract_caller_principal(req.headers()));
-    let kind = super::or_reply!(pub_kind(req.headers()));
+    let kind = if route == ObjectRoute::Call {
+        super::or_reply!(pub_kind(req.headers()))
+    } else {
+        None
+    };
     work::message_class(req.into_body(), state, Class::S3, move |b| {
         with_ctx(principal.as_deref(), owner, kind, || {
-            dispatch(0, svc.as_ref(), b, None)
-        })
-    })
-    .await
-}
-pub(super) async fn clone_op(
-    req: RpcRequest,
-    svc: Arc<dyn ObjectService>,
-    state: &ServerState,
-    owner: S3EventOwner,
-) -> Response<ResponseBody> {
-    let principal = super::or_reply!(super::extract_caller_principal(req.headers()));
-    work::message_class(req.into_body(), state, Class::S3, move |b| {
-        with_ctx(principal.as_deref(), owner, None, || {
-            dispatch(1, svc.as_ref(), b, None)
+            dispatch(route, svc.as_ref(), b, None)
         })
     })
     .await
@@ -218,7 +209,7 @@ pub(super) async fn write(
             with_ctx(principal.as_deref(), owner, kind, || {
                 let hdr = objects::read_write_header(input)?;
                 let mut bounded = wire::input::BoundedInput::new(input, max_stream);
-                dispatch(2, svc.as_ref(), &hdr, Some(&mut bounded))
+                dispatch(ObjectRoute::Write, svc.as_ref(), &hdr, Some(&mut bounded))
             })
         },
     )
@@ -240,12 +231,13 @@ pub(super) async fn read(
         .await
     );
     let Op::Range(dataset, key, version, offset, length) =
-        super::or_reply!(objects::decode(3, &bytes))
+        super::or_reply!(objects::decode(ObjectRoute::Read, &bytes))
     else {
         return reply_error(Error::InvalidArgument(
             "invalid object range command".into(),
         ));
     };
+    let key = key.to_owned();
     if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
         return reply_error(Error::InvalidArgument("invalid object range".into()));
     }

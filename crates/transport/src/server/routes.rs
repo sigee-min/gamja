@@ -7,7 +7,7 @@
 
 use crate::{
     rpc::frame::{QosTier, opcode},
-    wire,
+    wire::ObjectRoute,
 };
 
 /// Declarative RBAC and scope-extraction policy enforced BEFORE reading request bodies.
@@ -29,15 +29,6 @@ pub(crate) enum RouteRbacPolicy {
     AgentAdmin,
     /// Evaluated against `PEER_POLICIES` (`peer:RpcInvoke` + `peer:ObjectScope`) via `x-gamja-object-scope`; produces `AuthorizedScope::Object`.
     ObjectScope,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ObjectRoute {
-    Call,
-    Read,
-    Write,
-    Activation,
-    Clone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,11 +124,11 @@ route_table! {
     "/v1/block", BLOCK, P1, Rpc, DispatchTarget::Block(BlockRoute::Call);
     "/v1/block/read", BLOCK_READ, P1, Rpc, DispatchTarget::Block(BlockRoute::Read);
     "/v1/block/admin", BLOCK_ADMIN, P1, BlockAdmin, DispatchTarget::Block(BlockRoute::Admin);
-    "/v1/objects", OBJECTS, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Call);
-    "/v1/objects/read", OBJECTS_READ, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Read);
-    "/v1/objects/write", OBJECTS_WRITE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Write);
-    wire::OBJECT_ACTIVATION_PATH, OBJECTS_ACTIVATION, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Activation);
-    wire::OBJECT_CLONE_PATH, OBJECTS_CLONE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Clone);
+    ObjectRoute::Call.path(), OBJECTS, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Call);
+    ObjectRoute::Read.path(), OBJECTS_READ, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Read);
+    ObjectRoute::Write.path(), OBJECTS_WRITE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Write);
+    ObjectRoute::Activation.path(), OBJECTS_ACTIVATION, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Activation);
+    ObjectRoute::Clone.path(), OBJECTS_CLONE, P1, ObjectScope, DispatchTarget::Objects(ObjectRoute::Clone);
     "/v1/files", FILES, P1, Files, DispatchTarget::Files(FilesRoute::Call);
     "/v1/files/read", FILES_READ, P1, Files, DispatchTarget::Files(FilesRoute::Read);
     "/v1/files/write", FILES_WRITE, P1, Files, DispatchTarget::Files(FilesRoute::Write);
