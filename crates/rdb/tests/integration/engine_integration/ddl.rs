@@ -247,14 +247,32 @@ async fn concurrently_index_ddl_is_rejected_before_catalog_mutation() {
 
     // 2. Ordinary CREATE UNIQUE INDEX succeeds using the unallocated name.
     h.exec(&s, "CREATE UNIQUE INDEX ix ON t (k)").await;
+    let ext_q = "SELECT extname FROM pg_extension ORDER BY extname";
+    h.exec(&s, "CREATE EXTENSION vector").await;
+    let exts_before = row_values(h.exec(&s, ext_q).await);
 
-    // 3. Rejected DROP INDEX CONCURRENTLY preserves the index and its uniqueness constraint.
+    // 3. Rejected DROP INDEX / EXTENSION options preserve catalog entries and uniqueness.
     for sql in [
         "DROP INDEX CONCURRENTLY ix",
         "DROP INDEX CONCURRENTLY IF EXISTS ix",
         "DROP INDEX concurrently ix",
+        "DROP INDEX ix CASCADE",
+        "DROP INDEX IF EXISTS ix CASCADE",
+        "DROP INDEX IF EXISTS missing_ix cascade",
+        "DROP INDEX missing_ix CASCADE",
+        "DROP EXTENSION vector CASCADE",
+        "DROP EXTENSION IF EXISTS vector CASCADE",
+        "DROP EXTENSION missing_ext CASCADE",
+        "DROP EXTENSION IF EXISTS missing_ext CASCADE",
     ] {
         h.assert_err_state(&s, sql, RdbErrorCode::FeatureNotSupported, "0A000")
+            .await;
+    }
+    for sql in [
+        "DROP INDEX ix CASCADE RESTRICT",
+        "DROP EXTENSION vector CASCADE RESTRICT",
+    ] {
+        h.assert_err_state(&s, sql, RdbErrorCode::SyntaxError, "42601")
             .await;
     }
     assert!(
@@ -264,7 +282,12 @@ async fn concurrently_index_ddl_is_rejected_before_catalog_mutation() {
             .unwrap()
             .iter()
             .any(|ix| ix.name == "ix"),
-        "rejected DROP INDEX CONCURRENTLY must keep catalog entry"
+        "rejected DROP INDEX must keep catalog entry"
+    );
+    assert_eq!(
+        row_values(h.exec(&s, ext_q).await),
+        exts_before,
+        "rejected DROP EXTENSION CASCADE must keep extension catalog unchanged"
     );
     h.assert_err_state(
         &s,
@@ -274,11 +297,13 @@ async fn concurrently_index_ddl_is_rejected_before_catalog_mutation() {
     )
     .await;
 
-    // 4. Ordinary DROP INDEX succeeds and releases uniqueness enforcement.
-    h.exec(&s, "DROP INDEX ix").await;
+    // 4. Ordinary / RESTRICT drops succeed and release uniqueness enforcement.
+    h.exec(&s, "DROP INDEX ix RESTRICT").await;
     h.exec(&s, "INSERT INTO t VALUES (2, 10)").await;
     h.exec(&s, "CREATE INDEX ix ON t (k)").await;
     h.exec(&s, "DROP INDEX ix").await;
+    h.exec(&s, "DROP EXTENSION vector RESTRICT").await;
+    assert!(row_values(h.exec(&s, ext_q).await).is_empty());
 }
 
 #[tokio::test]
