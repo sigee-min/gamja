@@ -19,7 +19,6 @@ pub(crate) struct PageCollector<'a> {
     items: Vec<Item>,
     scanned_count: usize,
     last_key: Option<TableKey>,
-    has_more: bool,
 }
 
 impl<'a> PageCollector<'a> {
@@ -35,7 +34,6 @@ impl<'a> PageCollector<'a> {
             items: Vec::with_capacity(limit.min(128)),
             scanned_count: 0,
             last_key: None,
-            has_more: false,
         }
     }
 
@@ -44,12 +42,8 @@ impl<'a> PageCollector<'a> {
     }
 
     #[inline]
-    pub(crate) fn has_budget(&mut self) -> bool {
-        if self.is_full() {
-            self.has_more = true;
-            return false;
-        }
-        true
+    pub(crate) fn has_budget(&self) -> bool {
+        !self.is_full()
     }
 
     // Only the final evaluated entry can become a continuation. Capture its
@@ -84,21 +78,27 @@ impl<'a> PageCollector<'a> {
         Ok(())
     }
 
+    fn into_page(self) -> (Vec<Item>, Option<TableKey>, usize) {
+        // A full evaluation budget yields the last evaluated position even at local EOF.
+        let last_evaluated_key = if self.is_full() { self.last_key } else { None };
+        (self.items, last_evaluated_key, self.scanned_count)
+    }
+
     pub(crate) fn into_query_resp(self) -> QueryResp {
+        let (items, last_evaluated_key, scanned_count) = self.into_page();
         QueryResp {
-            items: self.items,
-            last_evaluated_key: if self.has_more { self.last_key } else { None },
-            scanned_count: self.scanned_count,
+            items,
+            last_evaluated_key,
+            scanned_count,
         }
     }
 
     pub(crate) fn into_scan_resp(self) -> ScanResp {
-        // A full partition page can be followed by rows in a later partition.
-        let last_evaluated_key = if self.is_full() { self.last_key } else { None };
+        let (items, last_evaluated_key, scanned_count) = self.into_page();
         ScanResp {
-            items: self.items,
+            items,
             last_evaluated_key,
-            scanned_count: self.scanned_count,
+            scanned_count,
         }
     }
 }

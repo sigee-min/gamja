@@ -126,7 +126,6 @@ impl PooledTableClient {
         limit: usize,
         dir: &PartitionDirectorySnapshot,
         ordered: &[usize],
-        schema: Option<&TableSchema>,
         mut run: impl FnMut(
             &TableClient,
             &mut Req,
@@ -136,7 +135,7 @@ impl PooledTableClient {
     ) -> Result<(Vec<Item>, Option<TableKey>, usize)> {
         let (mut items, mut scanned_count, mut last_key) = (Vec::new(), 0usize, None);
         for (step, &part_idx) in ordered.iter().enumerate() {
-            let remaining = limit.saturating_sub(items.len());
+            let remaining = limit.saturating_sub(scanned_count);
             if remaining == 0 {
                 break;
             }
@@ -146,21 +145,21 @@ impl PooledTableClient {
                 remaining,
                 step > 0,
             )?;
+            if sub_scanned > remaining {
+                return Err(Error::corruption(
+                    "partition exceeded requested evaluation limit",
+                ));
+            }
             scanned_count = scanned_count.saturating_add(sub_scanned);
             items.extend(sub_items);
             if sub_last.is_some() {
                 last_key = sub_last;
                 break;
             }
-            if items.len() >= limit && step + 1 < ordered.len() {
-                let item = items.last().ok_or_else(|| {
-                    Error::corruption("missing boundary item for remaining partitions")
-                })?;
-                last_key = Some(match schema {
-                    Some(s) => TableKey::from_item(item, &s.key_schema)?,
-                    None => TableKey::from_item(item, &self.schema_for(dir.table_id)?.key_schema)?,
-                });
-                break;
+            if scanned_count >= limit && step + 1 < ordered.len() {
+                return Err(Error::corruption(
+                    "missing continuation key for exhausted partition budget",
+                ));
             }
         }
         Ok((items, last_key, scanned_count))
@@ -181,7 +180,6 @@ impl PooledTableClient {
                 req.limit,
                 dir,
                 &ordered,
-                None,
                 |c, r, rem, clear| {
                     r.limit = rem;
                     if clear {
@@ -219,7 +217,6 @@ impl PooledTableClient {
                 req.limit,
                 dir,
                 &ordered,
-                Some(&schema),
                 |c, r, rem, clear| {
                     r.limit = rem;
                     if clear {
