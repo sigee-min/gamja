@@ -89,12 +89,8 @@ impl<'a> Parsed<'a> {
         self.pos.ok_or_else(|| self.err("<arg>"))
     }
     fn val(&self, f: &str) -> Result<&'a OsString> {
-        self.verb
-            .opts
-            .iter()
-            .position(|o| o.0 == f)
-            .and_then(|i| self.vals[i])
-            .ok_or_else(|| self.err(f))
+        let i = self.verb.opts.iter().position(|o| o.0 == f);
+        i.and_then(|i| self.vals[i]).ok_or_else(|| self.err(f))
     }
     fn str(&self, f: &str) -> Result<&'a str> {
         text(self.val(f)?)
@@ -110,21 +106,11 @@ impl<'a> Parsed<'a> {
     }
 }
 
-fn chk_num<T: FromStr>(s: &str) -> Result<()>
+fn parse_num<T: FromStr>(s: &str, label: &'static str) -> Result<T>
 where
     T::Err: std::fmt::Display,
 {
-    s.parse::<T>()
-        .map(|_| ())
-        .map_err(|e| Error::invalid_input("invalid numeric argument", e))
-}
-
-fn push_opt(out: &mut String, o: &Opt) {
-    out.push_str(o.0);
-    if !o.1.is_empty() {
-        out.push(' ');
-        out.push_str(o.1);
-    }
+    s.parse().map_err(|e| Error::invalid_input(label, e))
 }
 
 impl LifecycleFamily {
@@ -135,26 +121,27 @@ impl LifecycleFamily {
             if let Some((l, false)) = v.pos {
                 let _ = write!(out, " {l}");
             }
+            let grp = |out: &mut String, g: u8, sep: &str| {
+                let mut first = true;
+                for &(f, a, _, _, _) in v.opts.iter().filter(|x| x.3 == g) {
+                    let sp = if a.is_empty() { "" } else { " " };
+                    let _ = write!(out, "{}{f}{sp}{a}", if first { sep } else { " " });
+                    first = false;
+                }
+                !first
+            };
             let mut alt = false;
-            for o in v.opts {
-                if o.3 <= 1 {
-                    out.push_str(if o.3 == 1 { " " } else { " [" });
-                    push_opt(&mut out, o);
-                    if o.3 == 0 {
-                        out.push(']');
-                    }
+            for &(f, a, _, m, _) in v.opts {
+                if m <= 1 {
+                    let (l, r) = if m == 1 { (" ", "") } else { (" [", "]") };
+                    let sp = if a.is_empty() { "" } else { " " };
+                    let _ = write!(out, "{l}{f}{sp}{a}{r}");
                 } else if !alt {
                     alt = true;
-                    for (g, sep) in [(2, " ("), (3, " | "), (4, " [")] {
-                        let mut first = true;
-                        for a in v.opts.iter().filter(|a| a.3 == g) {
-                            out.push_str(if first { sep } else { " " });
-                            first = false;
-                            push_opt(&mut out, a);
-                        }
-                        if g == 4 && !first {
-                            out.push(']');
-                        }
+                    grp(&mut out, 2, " (");
+                    grp(&mut out, 3, " | ");
+                    if grp(&mut out, 4, " [") {
+                        out.push(']');
                     }
                     out.push(')');
                 }
@@ -186,34 +173,29 @@ impl LifecycleFamily {
             return Err(self.usage_err());
         };
         let rest = &args[verb.path.len()..];
-        let (mut pos, flag_args) = match verb.pos {
-            Some((_, false)) => match rest {
-                [h, t @ ..] => (Some(text(h)?), t),
-                [] => return Err(self.usage_err()),
-            },
+        let (mut pos, flag_args) = match (verb.pos, rest) {
+            (Some((_, false)), [h, t @ ..]) => (Some(text(h)?), t),
+            (Some((_, false)), []) => return Err(self.usage_err()),
             _ => (None, rest),
         };
         let (mut vals, mut rules, mut cur) =
             ([None; MAX_OPTS], Vec::new(), ArgCursor::new(flag_args));
         while let Some(flag) = cur.next_flag()? {
             if let Some((i, o)) = verb.opts.iter().enumerate().find(|(_, o)| o.0 == flag) {
-                let val = if matches!(o.2, Kind::Bool) {
+                vals[i] = Some(if matches!(o.2, Kind::Bool) {
                     &args[0]
                 } else {
                     let raw = cur.next_os("").map_err(|_| {
                         Error::InvalidArgument(format!("{} requires {}", o.0, o.4).into())
                     })?;
                     match o.2 {
-                        Kind::Str => {
-                            text(raw)?;
-                        }
+                        Kind::Str => _ = text(raw)?,
                         Kind::Rule => rules.push(parse_ilm_rule_spec(text(raw)?)?),
                         Kind::Check(f) => f(text(raw)?)?,
                         Kind::Bool | Kind::Path => {}
                     }
                     raw
-                };
-                vals[i] = Some(val);
+                });
             } else if verb.pos.is_some_and(|(_, any)| any) && pos.is_none() {
                 pos = Some(flag);
             } else {
@@ -229,26 +211,26 @@ impl LifecycleFamily {
             vals,
             rules,
         };
-        if let Some((_, o)) = verb
+        let miss = verb
             .opts
             .iter()
             .enumerate()
             .find(|(i, o)| o.3 == 1 && p.vals[*i].is_none())
-        {
-            return Err(p.err(o.0));
-        }
-        if let Some((l, true)) = verb.pos
-            && p.pos.is_none()
-        {
-            return Err(p.err(l));
+            .map(|(_, o)| o.0)
+            .or_else(|| match verb.pos {
+                Some((l, true)) if p.pos.is_none() => Some(l),
+                _ => None,
+            });
+        if let Some(item) = miss {
+            return Err(p.err(item));
         }
         (verb.run)(&p)
     }
 }
 
-const C_U64: Kind = Kind::Check(chk_num::<u64>);
-const C_USZ: Kind = Kind::Check(chk_num::<usize>);
-const C_U8: Kind = Kind::Check(chk_num::<u8>);
+const C_U64: Kind = Kind::Check(|s| parse_num::<u64>(s, "invalid numeric argument").map(|_| ()));
+const C_USZ: Kind = Kind::Check(|s| parse_num::<usize>(s, "invalid numeric argument").map(|_| ()));
+const C_U8: Kind = Kind::Check(|s| parse_num::<u8>(s, "invalid numeric argument").map(|_| ()));
 const C_TIER: Kind = Kind::Check(|s| StorageTier::parse_str(s).map(|_| ()));
 const C_PROT: Kind = Kind::Check(|s| parse_protection(s).map(|_| ()));
 
@@ -270,7 +252,10 @@ fam!(BACKUP = "backup", "Run, verify, restore, or schedule backups", subs: &["ru
         ("--dataset-id", "<n>", C_U64, 0, "a u64"),
         ("--block-size", "<bytes>", C_USZ, 0, "bytes"),
     ] => cmd_backup_run,
-    &["verify"], Some(("<snapshot-id>", true)), false, &[("--backup-dir", "<dir>", Kind::Path, 1, "a path")] => cmd_backup_verify,
+    &["verify"], Some(("<snapshot-id>", true)), false, &[("--backup-dir", "<dir>", Kind::Path, 1, "a path")] => |p| {
+        let r = IncrementalBackupEngine::open(p.path("--backup-dir")?, DEFAULT_BACKUP_BLOCK_SIZE)?.verify_backup(p.pos()?)?;
+        p.out(&json!({ "snapshot_id": r.snapshot_id, "valid": true, "verified_snapshots": r.verified_snapshots, "verified_chunks": r.verified_chunks, "verified_bytes": r.verified_bytes }))
+    },
     &["restore"], None, false, &[
         ("--backup-dir", "<dir>", Kind::Path, 1, "a path"),
         ("--snapshot-id", "<id>", Kind::Str, 2, "an id"),
@@ -371,31 +356,25 @@ fn parse_protection(raw: &str) -> Result<StorageProtectionPolicy> {
 }
 
 fn cmd_backup_run(p: &Parsed<'_>) -> Result<()> {
-    let (backup_dir, snapshot_id, input_dir) = (
-        p.path("--backup-dir")?,
+    let ds = p.num("--dataset-id").unwrap_or(1);
+    let bs = p.num("--block-size").unwrap_or(DEFAULT_BACKUP_BLOCK_SIZE);
+    let eng = IncrementalBackupEngine::open(p.path("--backup-dir")?, bs)?;
+    let objs = collect_backup_entries(p.path("--input")?)?
+        .into_iter()
+        .map(|e| {
+            Ok(BackupObjectInput {
+                dataset_id: ds,
+                key: e.key,
+                generation: 1,
+                payload: BoundedFileReader::open(&e.path, MAX_BACKUP_OBJECT_BYTES)?,
+            })
+        });
+    p.out(&eng.create_backup(
         p.str("--snapshot-id")?,
-        p.path("--input")?,
-    );
-    let dataset_id = p.num("--dataset-id").unwrap_or(1);
-    let engine = IncrementalBackupEngine::open(
-        backup_dir,
-        p.num("--block-size").unwrap_or(DEFAULT_BACKUP_BLOCK_SIZE),
-    )?;
-    let objects = collect_backup_entries(input_dir)?.into_iter().map(|e| {
-        Ok(BackupObjectInput {
-            dataset_id,
-            key: e.key,
-            generation: 1,
-            payload: BoundedFileReader::open(&e.path, MAX_BACKUP_OBJECT_BYTES)?,
-        })
-    });
-    p.out(&engine.create_backup(snapshot_id, p.str("--base").ok(), now_ms(), objects)?)
-}
-
-fn cmd_backup_verify(p: &Parsed<'_>) -> Result<()> {
-    let r = IncrementalBackupEngine::open(p.path("--backup-dir")?, DEFAULT_BACKUP_BLOCK_SIZE)?
-        .verify_backup(p.pos()?)?;
-    p.out(&json!({ "snapshot_id": r.snapshot_id, "valid": true, "verified_snapshots": r.verified_snapshots, "verified_chunks": r.verified_chunks, "verified_bytes": r.verified_bytes }))
+        p.str("--base").ok(),
+        now_ms(),
+        objs,
+    )?)
 }
 
 fn cmd_backup_restore(p: &Parsed<'_>) -> Result<()> {
@@ -447,18 +426,17 @@ fn cmd_quota_set(p: &Parsed<'_>) -> Result<()> {
         p.num("--hard-bytes")?,
         p.num("--warn-at-pct").unwrap_or(80u8),
     );
-    let limits = QuotaRule {
-        soft_bytes: p
-            .num("--soft-bytes")
-            .unwrap_or((hard_bytes / 100) * u64::from(warn_at_pct)),
-        hard_bytes,
-        max_iops: p.num("--max-iops").unwrap_or(10_000),
-        max_bandwidth_bps: p.num("--max-bandwidth-bps").unwrap_or(512 * 1024 * 1024),
-        warn_at_pct,
-    };
     let quota = TenantQuota {
         tenant_id: p.pos()?.to_owned(),
-        limits,
+        limits: QuotaRule {
+            soft_bytes: p
+                .num("--soft-bytes")
+                .unwrap_or((hard_bytes / 100) * u64::from(warn_at_pct)),
+            hard_bytes,
+            max_iops: p.num("--max-iops").unwrap_or(10_000),
+            max_bandwidth_bps: p.num("--max-bandwidth-bps").unwrap_or(512 * 1024 * 1024),
+            warn_at_pct,
+        },
     };
     quota.validate()?;
     p.out(&p.ctrl()?.upsert_tenant_quota(&quota)?)
@@ -486,32 +464,31 @@ fn cmd_ilm_set(p: &Parsed<'_>) -> Result<()> {
 }
 
 fn cmd_profile_set(p: &Parsed<'_>) -> Result<()> {
-    let (profile_id, expected_revision): (_, u64) = (
+    let (id, exp) = (
         p.pos()?.to_owned(),
-        p.num("--expected-revision").unwrap_or(0),
+        p.num::<u64>("--expected-revision").unwrap_or(0),
     );
     let profile = if let Ok(path) = p.path("--file") {
         let mut loaded: StorageProfile = load_json(path, "invalid storage profile JSON")?;
-        loaded.profile_id = profile_id;
+        loaded.profile_id = id;
         loaded
     } else {
         let rf1_risk_ack = if p.val("--ack-rf1-risk").is_ok() {
             let msg = format!("--ack-rf1-risk requires --accepted-by: {COLD_RF1_RISK_STATEMENT}");
-            let accepted_by = p
+            let by = p
                 .str("--accepted-by")
-                .map_err(|_| Error::InvalidArgument(msg.into()))?
-                .to_owned();
+                .map_err(|_| Error::InvalidArgument(msg.into()))?;
             Some(ColdRf1RiskAcknowledgement {
                 acknowledged: true,
-                accepted_by,
+                accepted_by: by.into(),
                 accepted_at_ms: Some(now_ms()),
             })
         } else {
             None
         };
         StorageProfile {
-            profile_id,
-            revision: expected_revision.saturating_add(1),
+            profile_id: id,
+            revision: exp.saturating_add(1),
             disk_class: p.str("--class")?.to_owned(),
             required_tags: Default::default(),
             strict_tier: true,
@@ -528,7 +505,7 @@ fn cmd_profile_set(p: &Parsed<'_>) -> Result<()> {
         }
     };
     let req = StorageProfileUpsertRequest {
-        expected_revision,
+        expected_revision: exp,
         profile,
     };
     req.validate()?;
@@ -536,7 +513,7 @@ fn cmd_profile_set(p: &Parsed<'_>) -> Result<()> {
 }
 
 fn cmd_profile_bind(p: &Parsed<'_>) -> Result<()> {
-    let expected_binding_revision: u64 = p.num("--expected-binding-revision").unwrap_or(0);
+    let expected_binding_revision = p.num::<u64>("--expected-binding-revision").unwrap_or(0);
     let binding = BucketProfileBinding {
         bucket_name: p.str("--bucket")?.to_owned(),
         bucket_incarnation: p.str("--incarnation")?.to_owned(),
@@ -578,27 +555,20 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
                 .into(),
         ));
     };
-    let days = |raw: &str, err| raw.parse().map_err(|e| Error::invalid_input(err, e));
     let action = if let Some(rest) = act.strip_prefix("cold=") {
         let mut seg = rest.splitn(3, '@');
-        let after_days = days(seg.next().unwrap_or_default(), "invalid cold days")?;
-        let target_profile_id = seg.next().filter(|s| !s.is_empty()).map(str::to_owned);
-        let target_profile_revision = seg
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(|r| {
-                r.parse()
-                    .map_err(|e| Error::invalid_input("invalid profile revision", e))
-            })
-            .transpose()?;
         IlmAction::TransitionCold {
-            after_days,
-            target_profile_id,
-            target_profile_revision,
+            after_days: parse_num(seg.next().unwrap_or_default(), "invalid cold days")?,
+            target_profile_id: seg.next().filter(|s| !s.is_empty()).map(str::to_owned),
+            target_profile_revision: seg
+                .next()
+                .filter(|s| !s.is_empty())
+                .map(|r| parse_num(r, "invalid profile revision"))
+                .transpose()?,
         }
     } else if let Some(raw) = act.strip_prefix("expire=") {
         IlmAction::Expire {
-            after_days: days(raw, "invalid expire days")?,
+            after_days: parse_num(raw, "invalid expire days")?,
         }
     } else {
         return Err(Error::InvalidArgument(
@@ -606,8 +576,8 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
         ));
     };
     let rule = IlmRule {
-        id: id.to_owned(),
-        prefix: prefix.to_owned(),
+        id: id.into(),
+        prefix: prefix.into(),
         action,
         enabled: true,
     };

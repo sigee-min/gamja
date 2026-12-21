@@ -471,7 +471,7 @@ pub fn render_usage() -> String {
     for &category in CommandCategory::ALL {
         let _ = write!(out, "\n\n{}", category.heading());
         for spec in CLI_COMMANDS.iter().filter(|s| s.category == category) {
-            if matches!(spec.handler, CommandHandler::Lifecycle(_)) {
+            if spec.usage_lines.is_empty() {
                 let _ = write!(
                     out,
                     "\n  gamja {} <{}> ...",
