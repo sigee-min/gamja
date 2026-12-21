@@ -53,66 +53,62 @@ fn read_str_vec(r: &mut BinaryReader<'_>) -> Result<Vec<String>> {
     Ok(out)
 }
 
-pub(crate) fn write_col_type(w: &mut BinaryWriter, ty: &RdbColumnType, depth: u8) -> Result<()> {
-    if depth > 4 {
-        return Err(Error::InvalidArgument(
-            "nested array type depth exceeded".into(),
-        ));
-    }
-    match ty {
-        RdbColumnType::Bool => w.write_u8(1),
-        RdbColumnType::Int2 => w.write_u8(2),
-        RdbColumnType::Int4 => w.write_u8(3),
-        RdbColumnType::Int8 => w.write_u8(4),
-        RdbColumnType::Float4 => w.write_u8(5),
-        RdbColumnType::Float8 => w.write_u8(6),
-        RdbColumnType::Numeric => w.write_u8(7),
-        RdbColumnType::Text => w.write_u8(8),
-        RdbColumnType::Bytea => w.write_u8(9),
-        RdbColumnType::Jsonb => w.write_u8(10),
-        RdbColumnType::Uuid => w.write_u8(11),
-        RdbColumnType::Timestamp => w.write_u8(12),
-        RdbColumnType::Timestamptz => w.write_u8(13),
-        RdbColumnType::Vector(dim) => {
-            w.write_u8(14);
-            w.write_opt(*dim, |w, d| {
-                w.write_u32_be(d);
-                Ok(())
-            })?;
+macro_rules! scalar_col_type_tags {
+    ($($variant:ident => $tag:literal),* $(,)?) => {
+        fn write_col_type(w: &mut BinaryWriter, ty: &RdbColumnType, depth: u8) -> Result<()> {
+            if depth > 4 {
+                return Err(Error::InvalidArgument(
+                    "nested array type depth exceeded".into(),
+                ));
+            }
+            match ty {
+                $(RdbColumnType::$variant => w.write_u8($tag),)*
+                RdbColumnType::Vector(dim) => {
+                    w.write_u8(14);
+                    w.write_opt(*dim, |w, d| {
+                        w.write_u32_be(d);
+                        Ok(())
+                    })?;
+                }
+                RdbColumnType::Array(inner) => {
+                    w.write_u8(15);
+                    write_col_type(w, inner, depth + 1)?;
+                }
+            }
+            Ok(())
         }
-        RdbColumnType::Array(inner) => {
-            w.write_u8(15);
-            write_col_type(w, inner, depth + 1)?;
+
+        fn read_col_type(r: &mut BinaryReader<'_>, depth: u8) -> Result<RdbColumnType> {
+            if depth > 4 {
+                return Err(Error::corruption("nested array type depth exceeded"));
+            }
+            match r.read_u8()? {
+                $($tag => Ok(RdbColumnType::$variant),)*
+                14 => {
+                    let dim = r.read_opt("vector_dim", BinaryReader::read_u32_be)?;
+                    Ok(RdbColumnType::Vector(dim))
+                }
+                15 => Ok(RdbColumnType::Array(Box::new(read_col_type(r, depth + 1)?))),
+                _ => Err(Error::corruption("unknown RdbColumnType tag")),
+            }
         }
-    }
-    Ok(())
+    };
 }
 
-pub(crate) fn read_col_type(r: &mut BinaryReader<'_>, depth: u8) -> Result<RdbColumnType> {
-    if depth > 4 {
-        return Err(Error::corruption("nested array type depth exceeded"));
-    }
-    match r.read_u8()? {
-        1 => Ok(RdbColumnType::Bool),
-        2 => Ok(RdbColumnType::Int2),
-        3 => Ok(RdbColumnType::Int4),
-        4 => Ok(RdbColumnType::Int8),
-        5 => Ok(RdbColumnType::Float4),
-        6 => Ok(RdbColumnType::Float8),
-        7 => Ok(RdbColumnType::Numeric),
-        8 => Ok(RdbColumnType::Text),
-        9 => Ok(RdbColumnType::Bytea),
-        10 => Ok(RdbColumnType::Jsonb),
-        11 => Ok(RdbColumnType::Uuid),
-        12 => Ok(RdbColumnType::Timestamp),
-        13 => Ok(RdbColumnType::Timestamptz),
-        14 => {
-            let dim = r.read_opt("vector_dim", BinaryReader::read_u32_be)?;
-            Ok(RdbColumnType::Vector(dim))
-        }
-        15 => Ok(RdbColumnType::Array(Box::new(read_col_type(r, depth + 1)?))),
-        _ => Err(Error::corruption("unknown RdbColumnType tag")),
-    }
+scalar_col_type_tags! {
+    Bool => 1,
+    Int2 => 2,
+    Int4 => 3,
+    Int8 => 4,
+    Float4 => 5,
+    Float8 => 6,
+    Numeric => 7,
+    Text => 8,
+    Bytea => 9,
+    Jsonb => 10,
+    Uuid => 11,
+    Timestamp => 12,
+    Timestamptz => 13,
 }
 
 fn write_constraint(w: &mut BinaryWriter, c: &TableConstraint) -> Result<()> {
@@ -473,4 +469,61 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
     };
     r.finish()?;
     Ok(rec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RdbColumnType::*, *};
+
+    #[test]
+    fn col_type_wire_tags() {
+        let mut hdr = [0u8; 29];
+        (hdr[0], hdr[24]) = (4, 1);
+        let seal = |tag: &[u8]| {
+            let body = [&hdr[..], tag, &[0u8; 26]].concat();
+            let f = |w: &mut BinaryWriter| {
+                w.write_bytes(&body);
+                Ok(())
+            };
+            seal_versioned_frame(RDB_CATALOG_MAGIC, RDB_CATALOG_VERSION, Endian::Big, 64, f)
+                .unwrap()
+        };
+        let arr = |n| (0..n).fold(Int4, |t, _| Array(Box::new(t)));
+        let cases: &[(RdbColumnType, &[u8])] = &[
+            (Bool, &[1]),
+            (Int2, &[2]),
+            (Int4, &[3]),
+            (Int8, &[4]),
+            (Float4, &[5]),
+            (Float8, &[6]),
+            (Numeric, &[7]),
+            (Text, &[8]),
+            (Bytea, &[9]),
+            (Jsonb, &[10]),
+            (Uuid, &[11]),
+            (Timestamp, &[12]),
+            (Timestamptz, &[13]),
+            (Vector(None), &[14, 0]),
+            (Vector(Some(128)), &[14, 1, 0, 0, 0, 128]),
+            (arr(4), &[15, 15, 15, 15, 3]),
+        ];
+        for (ty, tag) in cases {
+            let f = seal(tag);
+            let r = decode_catalog_record(&f).unwrap();
+            assert!(matches!(&r, CatalogRecord::Table(t) if &t.columns[0].col_type == ty));
+            assert_eq!(encode_catalog_record(&r).unwrap(), f);
+        }
+        let Ok(CatalogRecord::Table(mut t)) = decode_catalog_record(&seal(&[3])) else {
+            unreachable!()
+        };
+        t.columns[0].col_type = arr(5);
+        let err = encode_catalog_record(&CatalogRecord::Table(t));
+        assert!(matches!(err, Err(Error::InvalidArgument(_))));
+        for bad in [&[15, 15, 15, 15, 15, 3][..], &[0], &[16], &[255]] {
+            assert!(matches!(
+                decode_catalog_record(&seal(bad)),
+                Err(Error::Corruption(_))
+            ));
+        }
+    }
 }
