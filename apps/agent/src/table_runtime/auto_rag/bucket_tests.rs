@@ -192,7 +192,8 @@ impl AutoRagObjectReader for InMemBucketReader {
         self.list_prefixes.write().insert(prefix.to_owned());
         self.list_buckets.write().push(bucket.to_owned());
         self.max_limit.fetch_max(limit, Ordering::Relaxed);
-        match self.list_fault.load(Ordering::Relaxed) {
+        let fault = self.list_fault.load(Ordering::Relaxed);
+        match fault {
             1 => return Err(Error::backend_message("list fault")),
             2 => return Ok((Vec::new(), Some(start_after.unwrap_or(prefix).into()))),
             _ => {}
@@ -207,8 +208,9 @@ impl AutoRagObjectReader for InMemBucketReader {
         let mut iter = guard
             .range((start, std::ops::Bound::Unbounded))
             .take_while(|((b, k), _)| b == bucket && k.starts_with(prefix));
-        let mut out = Vec::with_capacity(limit.min(256));
-        for ((_, k), (etag, body)) in iter.by_ref().take(limit) {
+        let take = if fault == 3 { limit.min(1) } else { limit };
+        let mut out = Vec::with_capacity(take.min(256));
+        for ((_, k), (etag, body)) in iter.by_ref().take(take) {
             out.push(AutoRagListedObject {
                 key: k.clone(),
                 etag: etag.clone(),
@@ -216,7 +218,9 @@ impl AutoRagObjectReader for InMemBucketReader {
                 content_type: Some("text/plain".into()),
             });
         }
-        let next = if iter.next().is_some() {
+        let next = if fault == 3 {
+            iter.last().map(|((_, k), _)| k.clone())
+        } else if iter.next().is_some() {
             out.last().map(|o| o.key.clone())
         } else {
             None
@@ -692,9 +696,11 @@ mod scale {
             check(&w, 0, &pol)?;
         }
         let set_fault = |v| r.list_fault.store(v, Ordering::Relaxed);
-        for f in [1, 2] {
+        for f in [1, 2, 3] {
             set_fault(f);
-            assert!(rt.reconcile_bucket_auto_index("docs").is_err());
+            let err = rt.reconcile_bucket_auto_index("docs").unwrap_err();
+            assert_eq!(matches!(err, Error::Corruption(_)), f > 1);
+            check(&w, 0, &pol)?;
         }
         set_fault(0);
         assert_eq!(w.get_bucket_job("docs")?.unwrap().last_reconciled_ms, rep);
@@ -719,12 +725,22 @@ mod scale {
             (Some(pol.include_prefixes.clone()), Some("local-8d".into()));
         rt.put_bucket_auto_index(&req)?;
         assert!(rt.step_bucket_jobs(2)? > 0);
+        let cur = || -> Result<Option<String>> {
+            Ok(w.get_bucket_job("docs")?
+                .unwrap()
+                .pending_generation
+                .unwrap()
+                .cursor_after_key)
+        };
+        assert_eq!(cur()?, Some("a/2.bin".into()));
         r.put("docs", "a/1.txt", "e-race", b"v2".to_vec());
         w.mark_generation_dirty("bucket.docs", 1, "a/1.txt")?;
-        for f in [1, 2] {
+        for f in [1, 2, 3] {
             set_fault(f);
-            assert!(rt.step_bucket_jobs(2).is_err());
+            let err = rt.step_bucket_jobs(2).unwrap_err();
+            assert_eq!(matches!(err, Error::Corruption(_)), f > 1);
             assert_eq!(rt.get_bucket_auto_index("docs")?.generation, 0);
+            assert_eq!(cur()?, Some("a/2.bin".into()));
         }
         set_fault(0);
         while rt.step_bucket_jobs(2)? > 0 {}
