@@ -845,6 +845,78 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         assert!(
             t1.contains(&b's') && t2.contains(&b'C') && d1[0][6..] == *b"1" && d2[0][6..] == *b"2"
         );
+        // 4c2. Suspended-page admission runs before emitting DataRow/PortalSuspended (#3825).
+        prod.query_ok("CREATE TABLE pb (id INT PRIMARY KEY, p TEXT NOT NULL)")
+            .await;
+        for (id, n) in [(1, 700_000), (2, 700_000), (3, 694_157), (4, 694_158)] {
+            let sql = format!("INSERT INTO pb VALUES ({id}, '{}')", "x".repeat(n));
+            prod.query_ok(&sql).await;
+        }
+        let ex_f = async |c: &mut PgTestClient<_>, t: u8, b: &[u8]| {
+            c.write_frame(t, b).await;
+            c.write_frame(b'S', &[]).await;
+            let (mut ts, mut ids, mut err) = (vec![], vec![], None);
+            loop {
+                let (ft, fb) = c.read_frame().await;
+                ts.push(ft);
+                match ft {
+                    b'D' => ids.push(fb[6]),
+                    b'E' => err = Some(parse_error_fields(&fb).0),
+                    b'Z' => break (ts, ids, err, fb[0]),
+                    _ => {}
+                }
+            }
+        };
+        let p_b = |p: &str, s: &str| format!("{p}\0{s}\0\0\0\0\0\0\0").into_bytes();
+        let e_b = |p: &str| [p.as_bytes(), b"\0\0\0\0\x01"].concat();
+        for (s, x, w) in [
+            ("b12", "", "(1, 2)"),
+            ("b13", "||CASE WHEN id=3 THEN 'xxx' ELSE '' END", "(1, 3)"),
+            ("b14", "", "(1, 4)"),
+        ] {
+            let q = format!(
+                "{s}\0SELECT id, p||p||p||p{x} AS p FROM pb WHERE id IN {w} ORDER BY id\0\0\0"
+            );
+            assert_eq!(ex_f(&mut prod, b'P', q.as_bytes()).await.2, None);
+        }
+        let ok_s = Some((vec![b'D', b's', b'Z'], vec![b'1'], None, b'T'));
+        let ok_c = |id| Some((vec![b'D', b'C', b'Z'], vec![id], None, b'T'));
+        let ok_x = Some((vec![b'E', b'Z'], vec![], Some("53200".into()), b'E'));
+        let ok_3 = Some((vec![b'3', b'Z'], vec![], None, b'T'));
+        for (end_cmd, ops) in [
+            (
+                "ROLLBACK",
+                vec![
+                    (b'B', p_b("q1", "b12"), None),
+                    (b'B', p_b("q2", "b12"), None),
+                    (b'B', p_b("q4", "b14"), None),
+                    (b'E', e_b("q1"), ok_s.clone()),
+                    (b'E', e_b("q2"), ok_s.clone()),
+                    (b'E', e_b("q4"), ok_x),
+                ],
+            ),
+            (
+                "COMMIT",
+                vec![
+                    (b'B', p_b("q3", "b13"), None),
+                    (b'E', e_b("q3"), ok_s.clone()),
+                    (b'E', e_b("q1"), ok_c(b'2')),
+                    (b'C', b"Pq2\0".to_vec(), ok_3),
+                    (b'B', p_b("q4", "b14"), None),
+                    (b'E', e_b("q4"), ok_s),
+                    (b'E', e_b("q4"), ok_c(b'4')),
+                    (b'C', b"Pq3\0".to_vec(), None),
+                ],
+            ),
+        ] {
+            prod.query_ok("BEGIN").await;
+            for (t, b, want) in ops {
+                let got = ex_f(&mut prod, t, &b).await;
+                assert_eq!(want.as_ref().map(|_| &got), want.as_ref());
+                assert!(want.is_some() || got.2.is_none());
+            }
+            assert_eq!(prod.query_ok(end_cmd).await.tx_status, b'I');
+        }
         // 4d. Bind result format count (#3788) and prepared param arity (#3810).
         let mk_p = |q: &str, oids: &[u32]| {
             let mut b = [b"\0", q.as_bytes(), b"\0"].concat();
