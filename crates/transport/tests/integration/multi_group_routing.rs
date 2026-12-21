@@ -7,6 +7,10 @@ mod recorders;
 
 use crate::common::TestCerts;
 use contracts::{
+    auto_rag::{
+        AutoRagDlqEntry as DE, AutoRagDlqPage,
+        rpc::{AutoRagDlqReplayReport as Rr, AutoRagRpcReq as AQ, AutoRagRpcResp as AR},
+    },
     controller::ReplicaGroupRecord,
     projection::DeleteProjectionReq,
     projection_rpc::{ProjectionRpcReq as PQ, ProjectionRpcResp as PR},
@@ -108,6 +112,7 @@ fn build_pool(
     assert!(!pool.is_multi_group());
     assert_eq!(pool.group_endpoint_for_key(b"any")?.address, ep_a.address);
     assert_eq!(pool.all_group_leader_endpoints()?.len(), 1);
+    assert!(pool.autorag_client()?.call(&AQ::QueueStats).is_ok());
 
     pool.replace_topology(1, vec![ep_a.clone(), ep_b.clone()], groups)?;
     assert!(pool.is_multi_group());
@@ -197,6 +202,40 @@ fn verify_sqs_list_coverage(
     la.sqs_queues.lock().clear();
     *lb.sqs_queues.lock() = want.iter().map(|u| (u.clone(), String::new())).collect();
     let (sqs, pcli) = (pool.sqs_client()?, proj_pool.projection_client()?);
+    let rcli = proj_pool.autorag_client()?;
+    let dlq = |p: &str, e: &str| DE {
+        entry_id: e.into(),
+        policy_id: p.into(),
+        event_type: String::new(),
+        bucket: String::new(),
+        object_key: String::new(),
+        error: String::new(),
+        retry_count: 1,
+        failed_at_ms: 1,
+    };
+    *la.autorag_dlq.lock() = vec![dlq("p1", "e1"), dlq("p2", "e3")];
+    *lb.autorag_dlq.lock() = vec![dlq("p1", "e2"), dlq("p3", "e4")];
+    let (na, nb) = (la.events.lock().len(), lb.events.lock().len());
+    let np = la.policies.lock().len() + lb.policies.lock().len();
+    let rkey = la.policies.lock().keys().next().unwrap().clone();
+    let ac = |s: &RecordingGroupState| {
+        s.autorag_calls
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+    };
+    let rops = [
+        AQ::ListPolicies,
+        AQ::ListAllDlq {
+            limit: Some(2),
+            after: None,
+        },
+        AQ::QueueStats,
+        AQ::DrainNow,
+        AQ::ReplayDlq {
+            policy_id: None,
+            entry_id: None,
+            limit: 10,
+        },
+    ];
     let pid = |s: &str| ProjectionId::parse(s).unwrap();
     let pv = la.projections.lock().values().next().unwrap().clone();
     let ph = lb.projections.lock().values().next().unwrap().clone();
@@ -269,9 +308,10 @@ fn verify_sqs_list_coverage(
                 ov.clone(),
             ),
             (13, ab.clone(), Some(vec![g(1, 1), subq(2)]), ov.clone()),
-            (14, ab.clone(), Some(vec![subq(1)]), ov),
-            (15, ab.clone(), Some(vec![g(1, 1), g(2, 2)]), ok.clone()),
-            (16, ab, Some(vec![g(1, 2), g(2, 2)]), ok),
+            (14, ab.clone(), Some(vec![subq(1)]), ov.clone()),
+            (15, ab.clone(), Some(vec![]), ov),
+            (16, ab.clone(), Some(vec![g(1, 1), g(2, 2)]), ok.clone()),
+            (17, ab.clone(), Some(vec![g(1, 2), g(2, 2)]), ok),
         ];
         for (rev, eps, grps, expect) in cases {
             for p in [pool, proj_pool] {
@@ -286,12 +326,20 @@ fn verify_sqs_list_coverage(
                 .map_err(|e| e.code);
             assert_eq!(got, expect, "rev={rev}");
             if expect.is_err() {
+                let _ = (ac(la), ac(lb));
                 for r in ops(idv) {
                     assert_eq!(err(&r), unav, "rev={rev} req={r:?}");
                 }
+                for q in &rops {
+                    assert_eq!(disc(&rcli.call(q).unwrap_err()), unav, "rev={rev} q={q:?}");
+                }
+                assert_eq!((ac(la), ac(lb)), (0, 0), "rev={rev}");
+                if rev == 13 {
+                    assert!(matches!(rcli.call(&AQ::GetStatus { policy_id: rkey.clone() }).unwrap(), AR::Status(_)) && (ac(la), ac(lb)) == (1, 0));
+                }
                 let lp = la.projections.lock();
                 assert!(lp.contains_key(idv) && !lp.contains_key(&new_id));
-            } else if rev == 15 {
+            } else if rev == 16 {
                 let p1 = list(&sqs, None, Some(2)).await.unwrap();
                 let p2 = list(&sqs, p1.next_token.clone(), Some(2)).await.unwrap();
                 assert!(p1.next_token.is_some());
@@ -323,9 +371,34 @@ fn verify_sqs_list_coverage(
                 }
                 la.projections.lock().remove(idh);
                 lb.branches.lock().remove(bid);
+                assert!(matches!(rcli.call(&AQ::ListPolicies).unwrap(), AR::Policies(v) if v.len() == np) && (ac(la), ac(lb)) == (1, 1));
+                let AR::Dlq(d1) = rcli.call(&rops[1]).unwrap() else { panic!("Dlq") };
+                assert_eq!(((ac(la), ac(lb)), d1.next_cursor.as_deref()), ((1, 1), Some("p1/e2")));
+                let AR::Dlq(d2) = rcli.call(&AQ::ListAllDlq { limit: Some(2), after: d1.next_cursor.clone() }).unwrap() else { panic!("Dlq") };
+                let cur = |p: &AutoRagDlqPage| p.entries.iter().map(DE::cursor).collect::<Vec<_>>();
+                assert_eq!((cur(&d1), cur(&d2), d2.next_cursor), (["p1/e1", "p1/e2"].map(Into::into).to_vec(), ["p2/e3", "p3/e4"].map(Into::into).to_vec(), None));
+                assert!(matches!((rcli.call(&AQ::QueueStats).unwrap(), rcli.call(&AQ::DrainNow).unwrap()), (AR::QueueStats(s), AR::Drained(n)) if s.enqueued_total as usize == na + nb && n == na + nb));
+                la.autorag_script.lock().push_back(Ok(AR::ReplayReport(Rr { attempted: 2, recovered: 1, still_failing: 1, replayed_ids: vec!["a1".into()] })));
+                lb.autorag_script.lock().push_back(Ok(AR::ReplayReport(Rr { attempted: 1, recovered: 1, still_failing: 0, replayed_ids: vec!["b1".into()] })));
+                let AR::ReplayReport(rp) = rcli.call(&rops[4]).unwrap() else { panic!("ReplayReport") };
+                assert!((rp.attempted, rp.recovered, rp.still_failing, rp.replayed_ids.len()) == (3, 2, 1, 2) && rp.replayed_ids.contains(&"a1".into()) && rp.replayed_ids.contains(&"b1".into()));
+                lb.policies.lock().insert(rkey.clone(), la.policies.lock()[&rkey].clone());
+                assert!(matches!(rcli.call(&AQ::ListPolicies).unwrap(), AR::Policies(v) if v.len() == np));
+                lb.policies.lock().get_mut(&rkey).unwrap().source_bucket = "bad".into();
+                assert_eq!(disc(&rcli.call(&AQ::ListPolicies).unwrap_err()), conf);
+                lb.policies.lock().remove(&rkey);
+                lb.autorag_script.lock().push_back(Err(E::InvalidArgument("boom".into())));
+                let _ = (ac(la), ac(lb));
+                assert!(matches!(rcli.call(&AQ::QueueStats), Err(E::InvalidArgument(_))) && (ac(la), ac(lb)) == (1, 1));
+                for q in &rops {
+                    lb.autorag_script.lock().push_back(Ok(AR::Unit));
+                    assert!(matches!(rcli.call(q), Err(E::Corruption(_))));
+                }
             } else {
-                let nb = lb.projections.lock().len();
-                assert!(matches!(call(&PQ::List).unwrap(), PR::List(v) if v.len() == nb));
+                let nb_p = lb.projections.lock().len();
+                assert!(matches!(call(&PQ::List).unwrap(), PR::List(v) if v.len() == nb_p));
+                let _ = (ac(la), ac(lb));
+                assert!(matches!(rcli.call(&AQ::QueueStats).unwrap(), AR::QueueStats(s) if s.enqueued_total as usize == nb) && (ac(la), ac(lb)) == (0, 1));
             }
         }
         let (d, u) = direct(PeerRole::GatewaySqs, "gw-sqs-direct").unwrap();
@@ -336,10 +409,15 @@ fn verify_sqs_list_coverage(
     });
     let (d, u) = direct(PeerRole::Console, "console-direct")?;
     let dp = d.projection_client(b.address, Duration::from_secs(5))?;
+    let dr = d.autorag_client(b.address, Duration::from_secs(5))?;
     for dc in [&pcli, &dp, &u.projection_client()?] {
         assert_eq!(dc.call(&PQ::Get(idh.clone()))?, ok_ph);
         assert_eq!(dc.call(&PQ::Get(miss.clone()))?, PR::Get(None));
     }
+    assert!(
+        matches!(dr.call(&AQ::QueueStats)?, AR::QueueStats(s) if s.enqueued_total as usize == nb)
+            && dr.call(&AQ::QueueStats)? == u.autorag_client()?.call(&AQ::QueueStats)?
+    );
     lb.projections.lock().clear();
     assert_eq!(pcli.call(&PQ::List)?, PR::List(vec![]));
     Ok(())

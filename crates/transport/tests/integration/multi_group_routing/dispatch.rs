@@ -2,7 +2,7 @@ use super::recorders::RecordingGroupState;
 use bytes::Bytes;
 use contracts::{
     auto_rag::{
-        AutoRagPolicy, AutoRagStatusReply,
+        AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply, DLQ_PAGE_SIZE,
         rpc::{
             AutoRagQueueStats, AutoRagRpcReq, AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
             decode_autorag_rpc_req, encode_autorag_rpc_resp,
@@ -278,6 +278,10 @@ fn register_autorag(router: &mut MultiplexRouter, state: Arc<RecordingGroupState
         router,
         [PATH_AUTORAG_READ, PATH_AUTORAG_EVENT, PATH_AUTORAG_ADMIN],
         move |body| {
+            state.autorag_calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(res) = state.autorag_script.lock().pop_front() {
+                return encode_autorag_rpc_resp(&res?);
+            }
             let req = decode_autorag_rpc_req(body)?;
             let mut policies = state.policies.lock();
             let read_status = |policies: &BTreeMap<String, AutoRagPolicy>, policy_id: &str| {
@@ -329,6 +333,20 @@ fn register_autorag(router: &mut MultiplexRouter, state: Arc<RecordingGroupState
                     enqueued_total: state.events.lock().len() as u64,
                     ..Default::default()
                 }),
+                AutoRagRpcReq::ListAllDlq { limit, after } => {
+                    let mut entries = state.autorag_dlq.lock().clone();
+                    entries.retain(|x| after.as_deref().is_none_or(|a| x.cursor().as_str() > a));
+                    entries.sort_by_key(|x| x.cursor());
+                    let lim = limit.unwrap_or(DLQ_PAGE_SIZE);
+                    let next_cursor =
+                        (entries.len() > lim && lim > 0).then(|| entries[lim - 1].cursor());
+                    entries.truncate(lim);
+                    AutoRagRpcResp::Dlq(AutoRagDlqPage {
+                        entries,
+                        next_cursor,
+                    })
+                }
+                AutoRagRpcReq::DrainNow => AutoRagRpcResp::Drained(state.events.lock().len()),
                 _ => AutoRagRpcResp::Unit,
             };
             drop(policies);

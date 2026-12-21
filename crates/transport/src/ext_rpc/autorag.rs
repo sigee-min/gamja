@@ -30,7 +30,8 @@ impl AutoRagClient {
         match req {
             AutoRagRpcReq::ListPolicies => {
                 let mut by_id = BTreeMap::new();
-                for items in fanout_pages!(self, req, AutoRagRpcResp::Policies, "Policies") {
+                for items in fanout_pages!(covered self, req, AutoRagRpcResp::Policies, "Policies")
+                {
                     for item in items? {
                         match by_id.entry(item.policy_id.clone()) {
                             Entry::Vacant(slot) => {
@@ -54,7 +55,7 @@ impl AutoRagClient {
                 let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
                 let mut by_cursor = BTreeMap::new();
                 let mut has_more = false;
-                for page in fanout_pages!(self, req, AutoRagRpcResp::Dlq, "Dlq") {
+                for page in fanout_pages!(covered self, req, AutoRagRpcResp::Dlq, "Dlq") {
                     let page = page?;
                     has_more |= page.next_cursor.is_some();
                     for item in page.entries {
@@ -77,7 +78,8 @@ impl AutoRagClient {
             }
             AutoRagRpcReq::QueueStats => {
                 let mut total = AutoRagQueueStats::default();
-                for s in fanout_pages!(self, req, AutoRagRpcResp::QueueStats, "QueueStats") {
+                for s in fanout_pages!(covered self, req, AutoRagRpcResp::QueueStats, "QueueStats")
+                {
                     let s = s?;
                     total.enqueued_total = total.enqueued_total.saturating_add(s.enqueued_total);
                     total.dropped_full_total = total
@@ -93,14 +95,18 @@ impl AutoRagClient {
                 }
                 Ok(AutoRagRpcResp::QueueStats(total))
             }
-            AutoRagRpcReq::DrainNow => fanout_pages!(self, req, AutoRagRpcResp::Drained, "Drained")
-                .try_fold(0usize, |acc, n| Ok(acc.saturating_add(n?)))
-                .map(AutoRagRpcResp::Drained),
+            AutoRagRpcReq::DrainNow => {
+                fanout_pages!(covered self, req, AutoRagRpcResp::Drained, "Drained")
+                    .try_fold(0usize, |acc, n| Ok(acc.saturating_add(n?)))
+                    .map(AutoRagRpcResp::Drained)
+            }
             AutoRagRpcReq::ReplayDlq {
                 policy_id: None, ..
             } => {
                 let mut report = AutoRagDlqReplayReport::default();
-                for r in fanout_pages!(self, req, AutoRagRpcResp::ReplayReport, "ReplayReport") {
+                for r in
+                    fanout_pages!(covered self, req, AutoRagRpcResp::ReplayReport, "ReplayReport")
+                {
                     let r = r?;
                     report.attempted = report.attempted.saturating_add(r.attempted);
                     report.recovered = report.recovered.saturating_add(r.recovered);

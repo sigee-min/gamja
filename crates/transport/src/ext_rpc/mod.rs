@@ -112,12 +112,20 @@ impl<S> ExtRpcClient<S> {
         self.target.shares_connection(&other.target)
     }
 
-    #[cfg(feature = "table")]
+    #[cfg(all(feature = "object", feature = "block"))]
     pub(super) fn fanout(&self, req: &S::Req) -> Result<Vec<S::Resp>>
     where
         S: ExtRpcBinding,
     {
         S::fanout(&self.target, req)
+    }
+
+    #[cfg(feature = "table")]
+    pub(super) fn fanout_covered(&self, req: &S::Req) -> Result<Vec<S::Resp>>
+    where
+        S: ExtRpcBinding,
+    {
+        S::fanout_covered(&self.target, req)
     }
 }
 
@@ -164,9 +172,20 @@ pub(super) trait ExtRpcBinding {
         )
     }
 
-    #[cfg(feature = "table")]
+    #[cfg(all(feature = "object", feature = "block"))]
     fn fanout(target: &Target, req: &Self::Req) -> Result<Vec<Self::Resp>> {
         target.fanout_binary(
+            Self::rpc_path(req),
+            req,
+            MAX_EXT_RPC_WIRE_BYTES,
+            Self::encode_req,
+            Self::decode_resp,
+        )
+    }
+
+    #[cfg(feature = "table")]
+    fn fanout_covered(target: &Target, req: &Self::Req) -> Result<Vec<Self::Resp>> {
+        target.fanout_covered_binary(
             Self::rpc_path(req),
             req,
             MAX_EXT_RPC_WIRE_BYTES,
@@ -179,7 +198,13 @@ pub(super) trait ExtRpcBinding {
 #[cfg(feature = "table")]
 macro_rules! fanout_pages {
     ($client:expr, $req:expr, $var:path, $label:literal) => {
-        $client.fanout($req)?.into_iter().map(|page| match page {
+        fanout_pages!(@map $client.fanout($req)?, $var, $label)
+    };
+    (covered $client:expr, $req:expr, $var:path, $label:literal) => {
+        fanout_pages!(@map $client.fanout_covered($req)?, $var, $label)
+    };
+    (@map $pages:expr, $var:path, $label:literal) => {
+        $pages.into_iter().map(|page| match page {
             $var(v) => Ok(v),
             _ => Err(unexpected_rpc_reply($label)),
         })

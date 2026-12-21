@@ -32,9 +32,9 @@ use hyper::{HeaderMap, header::HeaderValue};
 use model::{Error, Result};
 use pki::ClientTlsConfig;
 use serde::{Serialize, de::DeserializeOwned};
-use std::{io::Read, net::SocketAddr, time::Duration};
 #[cfg(feature = "object")]
 use std::io;
+use std::{io::Read, net::SocketAddr, time::Duration};
 
 #[cfg(feature = "table")]
 pub(crate) fn shard_key(parts: &[&[u8]]) -> Vec<u8> {
@@ -129,7 +129,7 @@ impl Target {
         }
     }
 
-    #[cfg(feature = "table")]
+    #[cfg(all(feature = "object", feature = "block"))]
     pub(crate) fn all_group_leaders(&self) -> Result<Vec<Connection>> {
         match self {
             Self::Direct(conn) => Ok(vec![conn.clone()]),
@@ -137,7 +137,7 @@ impl Target {
         }
     }
 
-    #[cfg(any(feature = "files", feature = "sqs"))]
+    #[cfg(feature = "table")]
     pub(crate) fn covered_group_leaders(&self) -> Result<Vec<Connection>> {
         match self {
             Self::Direct(conn) => Ok(vec![conn.clone()]),
@@ -200,7 +200,7 @@ impl Target {
             .call_raw_binary(path, body, limit, decode)
     }
 
-    #[cfg(feature = "table")]
+    #[cfg(all(feature = "object", feature = "block"))]
     pub(crate) fn fanout_binary<Req: ?Sized, Resp: Send + 'static>(
         &self,
         path: &'static str,
@@ -212,7 +212,7 @@ impl Target {
         Self::fanout_on(self.all_group_leaders()?, path, req, limit, encode, decode)
     }
 
-    #[cfg(feature = "files")]
+    #[cfg(feature = "table")]
     pub(crate) fn fanout_covered_binary<Req: ?Sized, Resp: Send + 'static>(
         &self,
         path: &'static str,
