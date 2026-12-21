@@ -252,8 +252,57 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
     );
     // 3b. Binary vector (16385), numeric (1700), and JSONB (3802) validation before binding.
     let (e22, sub) = (Err("22P02"), format!("[1.5,-0,{}]", f32::from_bits(1)));
-    let (v1, nj): (_, &[u8]) = (Ok(Some("[1]")), br#"{"a":[null,"x\n\"y\u0041"]}"#);
-    let (nu, mut bad): (&[u8], _) = (b"\x01{\"a\":null}", Vec::new());
+    let (nj, nu): (&[u8], &[u8]) = (br#"{"a":[null,"x\n\"y\u0041"]}"#, b"\x01{\"a\":null}");
+    let (mut bad, hx) = (Vec::new(), |s: &str| model::hex::decode_vec(s).unwrap());
+    let mut rt = async |sql: &str, oid: u32, pf: i16, ps: &[Option<&[u8]>], rf: &[i16]| {
+        let mut p = [
+            b"\0",
+            sql.as_bytes(),
+            b"\0",
+            &(ps.len() as i16).to_be_bytes()[..],
+        ]
+        .concat();
+        p.extend(oid.to_be_bytes().repeat(ps.len()));
+        let mut b = [
+            b"\0\0\0\x01\0".as_slice(),
+            &[pf as u8],
+            &(ps.len() as i16).to_be_bytes(),
+        ]
+        .concat();
+        for v in ps {
+            b.extend(v.map_or(-1, |x| x.len() as i32).to_be_bytes());
+            b.extend(v.unwrap_or(&[]));
+        }
+        b.extend((rf.len() as i16).to_be_bytes());
+        b.extend(rf.iter().flat_map(|x| x.to_be_bytes()));
+        for (t, d) in [
+            (b'P', &p[..]),
+            (b'B', &b),
+            (b'D', b"P\0"),
+            (b'E', b"\0\0\0\0\0"),
+            (b'C', b"S\0"),
+            (b'S', &[]),
+        ] {
+            prod.write_frame(t, d).await;
+        }
+        let (mut bound, mut err, mut row) = (false, None, Vec::new());
+        loop {
+            match prod.read_frame().await {
+                (b'2', _) => bound = true,
+                (b'E', d) => err = Some(parse_error_fields(&d).0),
+                (b'D', d) => {
+                    let mut pos = 2;
+                    for _ in 0..i16::from_be_bytes([d[0], d[1]]) {
+                        let l = i32::from_be_bytes(d[pos..pos + 4].try_into().unwrap());
+                        row.push((l >= 0).then(|| d[pos + 4..pos + 4 + l as usize].to_vec()));
+                        pos += 4 + l.max(0) as usize;
+                    }
+                }
+                (b'Z', z) => break (err.map_or_else(|| Ok(row), Err), bound, z),
+                _ => {}
+            }
+        }
+    };
     for (oid, fmt, raw, want) in [
         (16385, 1, Some(&[0, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 0, 0, 0][..]), e22),
@@ -261,7 +310,12 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         (16385, 1, Some(&[0, 1, 0, 1, 0x3f, 0x80, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 1, 1, 0, 0x3f, 0x80, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 1, 255, 255, 0x3f, 0x80, 0, 0][..]), e22),
-        (16385, 1, Some(&[0, 1, 0, 0, 0x3f, 0x80, 0, 0][..]), v1),
+        (
+            16385,
+            1,
+            Some(&[0, 1, 0, 0, 0x3f, 0x80, 0, 0][..]),
+            Ok(Some(b"[1]".as_slice())),
+        ),
         (16385, 1, Some(&[0, 1, 0, 0, 0x7f, 0xc0, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 1, 0, 0, 0x7f, 0x80, 0, 0][..]), e22),
         (16385, 1, Some(&[0, 1, 0, 0, 0xff, 0x80, 0, 0][..]), e22),
@@ -269,10 +323,10 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             16385,
             1,
             Some(&[0, 3, 0, 0, 0x3f, 0xc0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 1][..]),
-            Ok(Some(sub.as_str())),
+            Ok(Some(sub.as_bytes())),
         ),
         (16385, 1, None, Ok(None)),
-        (1700, 0, Some(&b"1e+"[..]), e22),
+        (1700, 0, Some(b"1e+"), e22),
         (
             1700,
             0,
@@ -283,56 +337,86 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             1700,
             0,
             Some(b"9007199254740993.1234567890"),
-            Ok(Some("9007199254740993.1234567890")),
+            Ok(Some(b"9007199254740993.1234567890")),
         ),
         (1700, 0, None, Ok(None)),
+        (1700, 1, None, Ok(None)),
         (3802, 0, Some(b"{"), e22),
         (
             3802,
             0,
             Some(nj),
-            Ok(Some(r#"{"a":[null,"x\n\"y\u0041"]}"#)),
+            Ok(Some(br#"{"a":[null,"x\n\"y\u0041"]}"#)),
         ),
-        (3802, 0, Some(b"null"), Ok(Some("null"))),
+        (3802, 0, Some(b"null"), Ok(Some(b"null"))),
         (3802, 0, None, Ok(None)),
         (3802, 1, Some(b"\x01{"), e22),
         (3802, 1, Some(b"\x02{}"), e22),
         (3802, 1, Some(b"\x01\xff"), e22),
-        (3802, 1, Some(nu), Ok(Some(r#"{"a":null}"#))),
-        (25, 0, Some(b"{"), Ok(Some("{"))),
-        (25, 0, Some(b"1e+"), Ok(Some("1e+"))),
+        (3802, 1, Some(nu), Ok(Some(br#"{"a":null}"#))),
+        (25, 0, Some(b"{"), Ok(Some(b"{"))),
+        (25, 0, Some(b"1e+"), Ok(Some(b"1e+"))),
     ] {
-        let p = [&b"\0SELECT $1\0\0\x01"[..], &u32::to_be_bytes(oid)].concat();
-        let l = raw.map_or(-1, |v| v.len() as i32).to_be_bytes();
-        let b = [&[0, 0, 0, 1, 0, fmt, 0, 1][..], &l, raw.unwrap_or(&[])];
-        let b = [b.concat().as_slice(), &[0, 1, 0, 0]].concat();
-        prod.write_frame(b'P', &p).await;
-        prod.write_frame(b'B', &b).await;
-        prod.write_frame(b'D', b"P\0").await;
-        prod.write_frame(b'E', b"\0\0\0\0\0").await;
-        prod.write_frame(b'C', b"S\0").await;
-        prod.write_frame(b'S', &[]).await;
-        let (mut bound, mut err, mut cell, mut ready) = (false, None, None, None);
-        while ready.is_none() {
-            match prod.read_frame().await {
-                (b'2', _) => bound = true,
-                (b'E', body) => err = Some(parse_error_fields(&body).0),
-                (b'D', body) if i32::from_be_bytes(body[2..6].try_into().unwrap()) >= 0 => {
-                    cell = Some(String::from_utf8_lossy(&body[6..]).into_owned());
-                }
-                (b'Z', body) => ready = Some(body),
-                _ => {}
-            }
-        }
-        let got = (
-            err.as_deref().map_or_else(|| Ok(cell.as_deref()), Err),
-            bound,
-            ready.as_deref(),
+        let exp = (
+            want.map(|c| vec![c.map(<[u8]>::to_vec)])
+                .map_err(str::to_owned),
+            want.is_ok(),
+            b"I".to_vec(),
         );
-        let exp = (want, want.is_ok(), Some(&b"I"[..]));
-        if got != exp {
-            bad.push(format!("oid={oid} {raw:?}: {got:?} != {exp:?}"));
+        if rt("SELECT $1", oid, fmt, &[raw], &[0]).await != exp {
+            bad.push(format!("oid={oid} {raw:?}"));
         }
+    }
+    let refs = [
+        ("0", "0000000000000000"),
+        ("1", "00010000000000000001"),
+        ("-12.345", "0002000040000003000c0d7a"),
+        ("1.20", "0002000000000002000107d0"),
+        ("0.00", "0000000000000002"),
+        (
+            "9007199254740993.1234567890",
+            "000700030000000a232f07c8156203e104d2162e2328",
+        ),
+    ]
+    .map(|(t, h)| (t, hx(h)));
+    let ok = |vs: &[Option<&[u8]>]| {
+        (
+            Ok(vs.iter().map(|c| c.map(<[u8]>::to_vec)).collect()),
+            true,
+            b"I".to_vec(),
+        )
+    };
+    for (t, w) in &refs {
+        assert_eq!(
+            rt("SELECT $1", 1700, 1, &[Some(w)], &[0]).await,
+            ok(&[Some(t.as_bytes())])
+        );
+        for (pf, r) in [(1, w.as_slice()), (0, t.as_bytes())] {
+            assert_eq!(
+                rt("SELECT $1", 1700, pf, &[Some(r)], &[1]).await,
+                ok(&[Some(w)])
+            );
+        }
+    }
+    for s in "000000 00000000000000000000 000100000000000000 ffff000000000000 1002000000000000 00010000000000002710 0001000000000000ffff 0000000000010000 00000000c0000000 00000000d0000000 00000000f0000000 0000000000004000 000000000000ffff 0001ffff000000001388 00011000000000000001".split(' ') {
+        let code = if s.starts_with("000110") { "22003" } else { "22P02" };
+        assert_eq!(rt("SELECT $1", 1700, 1, &[Some(&hx(s))], &[0]).await, (Err(code.into()), false, b"I".to_vec()));
+    }
+    assert_eq!(rt("SELECT $1", 1700, 1, &[None], &[1]).await, ok(&[None]));
+    assert_eq!(
+        rt("SELECT $1", 1700, 0, &[Some(b"1e16384")], &[1]).await,
+        (Err("22003".into()), true, b"I".to_vec())
+    );
+    let ((t1, w1), (t2, w2)) = (&refs[1], &refs[2]);
+    for (rf, w) in [
+        (&[1i16][..], [w1.as_slice(), w2]),
+        (&[0, 1], [t1.as_bytes(), w2]),
+        (&[1, 0], [w1, t2.as_bytes()]),
+    ] {
+        assert_eq!(
+            rt("SELECT $1, $2", 1700, 1, &[Some(w1), Some(w2)], rf).await,
+            ok(&w.map(Some))
+        );
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 
