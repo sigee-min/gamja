@@ -8,7 +8,7 @@ use super::{
     scan::{RawIndexEntry, RawOverlayValue, ScratchTracker},
 };
 use crate::{
-    catalog::{IndexMeta, IndexMethod, TableMeta},
+    catalog::IndexMethod,
     storage::keys::{RDB_NS_PREFIX, encode_key_with_values, encode_legacy_key_with_values},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,20 +23,6 @@ struct DerivedIndexKey {
     table_name: String,
     legacy_key: Vec<u8>,
     target_key: Vec<u8>,
-}
-
-fn resolve_index_cols(
-    tbl: &TableMeta,
-    ix: &IndexMeta,
-) -> Result<Option<Vec<usize>>, MaintenanceError> {
-    let mut out = Vec::with_capacity(ix.columns.len());
-    for cname in &ix.columns {
-        match tbl.column_index(cname) {
-            Some(idx) => out.push(idx),
-            None => return Ok(None),
-        }
-    }
-    Ok(Some(out))
 }
 
 /// Single canonical owner for deriving `(legacy_key, target_key)` B-tree index entries
@@ -61,7 +47,12 @@ fn derive_row_index_entries(
         if ix.method != IndexMethod::BTree {
             continue;
         }
-        let Some(col_indices) = resolve_index_cols(tbl, ix)? else {
+        let Some(col_indices) = ix
+            .columns
+            .iter()
+            .map(|cname| tbl.column_index(cname))
+            .collect::<Option<Vec<_>>>()
+        else {
             if require_table {
                 return Err(MaintenanceError::new(
                     ExitCode::SourceUnsafe,
@@ -101,20 +92,35 @@ fn derive_row_index_entries(
 
 type ScopeLiveIndexMap = BTreeMap<ScopeKind, BTreeMap<Vec<u8>, (Vec<u8>, Vec<u8>)>>;
 
-#[derive(Default)]
-struct IndexPlanState {
+struct IndexPlanState<'a> {
+    mode: InspectionMode,
+    counts: &'a mut ObjectCounts,
     saw_legacy: bool,
     saw_target: bool,
     entries: Vec<PlannedIndexEntry>,
+}
+
+impl IndexPlanState<'_> {
+    fn record(&mut self, encoding_differs: bool, entry: PlannedIndexEntry) {
+        if encoding_differs {
+            match self.mode {
+                InspectionMode::SourceLegacy => {
+                    self.saw_legacy = true;
+                    self.counts.index_entries_to_rewrite =
+                        self.counts.index_entries_to_rewrite.saturating_add(1);
+                }
+                InspectionMode::CertifiedTarget => self.saw_target = true,
+            }
+        }
+        self.entries.push(entry);
+    }
 }
 
 fn check_main_indexes(
     rows: &[PlannedRow],
     main_raw_idx: Option<&BTreeMap<Vec<u8>, RawIndexEntry>>,
     catalog_pin: &CatalogPin,
-    mode: InspectionMode,
-    counts: &mut ObjectCounts,
-    state: &mut IndexPlanState,
+    state: &mut IndexPlanState<'_>,
 ) -> Result<(), MaintenanceError> {
     let mut matched_main_idx_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut seen_main_target_idx_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
@@ -130,7 +136,7 @@ fn check_main_indexes(
                     ),
                 ));
             }
-            let (expected_source_key, alt_key, expected_stored_pk) = match mode {
+            let (expected_source_key, alt_key, expected_stored_pk) = match state.mode {
                 InspectionMode::SourceLegacy => (&d.legacy_key, &d.target_key, &r.old_pk),
                 InspectionMode::CertifiedTarget => (&d.target_key, &d.legacy_key, &r.target_pk),
             };
@@ -168,23 +174,16 @@ fn check_main_indexes(
                 ));
             }
             matched_main_idx_keys.insert(expected_source_key.clone());
-            if d.legacy_key != d.target_key {
-                match mode {
-                    InspectionMode::SourceLegacy => {
-                        state.saw_legacy = true;
-                        counts.index_entries_to_rewrite =
-                            counts.index_entries_to_rewrite.saturating_add(1);
-                    }
-                    InspectionMode::CertifiedTarget => state.saw_target = true,
-                }
-            }
-            state.entries.push(PlannedIndexEntry {
-                scope: ScopeKind::Main,
-                old_key: expected_source_key.clone(),
-                target_key: d.target_key,
-                target_pk: r.target_pk.clone(),
-                kind: IndexEntryKind::Live,
-            });
+            state.record(
+                d.legacy_key != d.target_key,
+                PlannedIndexEntry {
+                    scope: ScopeKind::Main,
+                    old_key: expected_source_key.clone(),
+                    target_key: d.target_key,
+                    target_pk: r.target_pk.clone(),
+                    kind: IndexEntryKind::Live,
+                },
+            );
         }
     }
     if let Some(m) = main_raw_idx {
@@ -266,13 +265,17 @@ pub(super) fn verify_and_plan_indexes(
             .insert(entry.full_user_key.clone(), entry);
     }
 
-    let mut state = IndexPlanState::default();
+    let mut state = IndexPlanState {
+        mode,
+        counts,
+        saw_legacy: false,
+        saw_target: false,
+        entries: Vec::new(),
+    };
     check_main_indexes(
         rows,
         raw_idx_by_scope.get(&ScopeKind::Main),
         catalog_pin,
-        mode,
-        counts,
         &mut state,
     )?;
 
@@ -348,23 +351,16 @@ pub(super) fn verify_and_plan_indexes(
                     Vec::new(),
                 ),
             };
-            if old_key != target_key {
-                match mode {
-                    InspectionMode::SourceLegacy => {
-                        state.saw_legacy = true;
-                        counts.index_entries_to_rewrite =
-                            counts.index_entries_to_rewrite.saturating_add(1);
-                    }
-                    InspectionMode::CertifiedTarget => state.saw_target = true,
-                }
-            }
-            state.entries.push(PlannedIndexEntry {
-                scope: scope.clone(),
-                old_key,
-                target_key,
-                target_pk,
-                kind,
-            });
+            state.record(
+                old_key != target_key,
+                PlannedIndexEntry {
+                    scope: scope.clone(),
+                    old_key,
+                    target_key,
+                    target_pk,
+                    kind,
+                },
+            );
         }
     }
 
