@@ -48,6 +48,13 @@ fn length_and_octet_length_semantics() {
             i(4),
         ),
         ("CASE WHEN FALSE THEN 1/0 ELSE lower('AB') END", i(2), i(2)),
+        ("$2::text", i(1), i(1)),
+        ("CAST($1 AS bytea)", i(3), i(3)),
+        ("CAST($1 AS bytea)::bytea", i(3), i(3)),
+        ("c::text::text", i(2), i(4)),
+        ("CAST(NULL AS bytea)", RdbValue::Null, RdbValue::Null),
+        ("NULL::text", RdbValue::Null, RdbValue::Null),
+        ("coalesce($2::text, 1 / 0)", i(1), i(1)),
     ] {
         for (f, w) in [("length", wl), ("octet_length", wo)] {
             let expr = crate::sql::parse_expr_str(&format!("{f}({arg})")).unwrap();
@@ -64,6 +71,21 @@ fn length_and_octet_length_semantics() {
     let be =
         crate::sql::parse_expr_str("octet_length(CASE WHEN FALSE THEN 1/0 ELSE c END)").unwrap();
     let got = eval_expr_with_agg(&be, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
+    assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
+    for (sql, want) in [
+        ("($2::text) IS NULL", RdbValue::Bool(false)),
+        ("(CAST($1 AS bytea)) IS NOT NULL", RdbValue::Bool(true)),
+        ("(NULL::text) IS NULL", RdbValue::Bool(true)),
+        ("(CAST(NULL AS bytea)) IS NOT NULL", RdbValue::Bool(false)),
+        ("$2::text", RdbValue::Text("x".into())),
+        ("CAST($1 AS bytea)", RdbValue::Bytea(vec![0x00, 0x7f, 0xff])),
+    ] {
+        let expr = crate::sql::parse_expr_str(sql).unwrap();
+        assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
+    }
+    hits.set(0);
+    let ce = crate::sql::parse_expr_str("octet_length(c::text::text)").unwrap();
+    let got = eval_expr_with_agg(&ce, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
     assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
     for (sql, msg) in [
         ("length()", "function requires 1 argument"),
@@ -132,6 +154,11 @@ fn length_and_octet_length_semantics() {
         ("1 / 0", "22012"),
         ("1 % 0", "22012"),
         ("CAST('abc' AS int8)", "22P02"),
+        ("CAST('\\xzz' AS bytea)", "22P02"),
+        ("CAST(1 AS bytea)", "42804"),
+        ("CAST($1 AS vector(2))", "42804"),
+        ("'[1,2]'::vector(3)", "22P02"),
+        ("'not-json'::jsonb", "22P02"),
         ("+CAST('NaN' AS numeric)", "22P02"),
         ("CAST('NaN' AS float8)::bigint", "22003"),
         ("CAST('Infinity' AS float4)::int4", "22003"),
