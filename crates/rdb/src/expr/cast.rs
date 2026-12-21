@@ -27,13 +27,28 @@ pub fn cast_value(val: &RdbValue, target: &RdbColumnType) -> RdbResult<RdbValue>
     match target {
         RdbColumnType::Bool => match val {
             RdbValue::Bool(b) => Ok(RdbValue::Bool(*b)),
-            RdbValue::Text(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "1" | "yes" | "y" | "on" => Ok(RdbValue::Bool(true)),
-                "false" | "f" | "0" | "no" | "n" | "off" => Ok(RdbValue::Bool(false)),
-                _ => Err(RdbError::invalid_text_rep(format!(
-                    "invalid input syntax for type boolean: \"{s}\""
-                ))),
-            },
+            RdbValue::Text(s) => {
+                let t = s.trim();
+                let b = match t.len() {
+                    1 => match t.as_bytes()[0].to_ascii_lowercase() {
+                        b't' | b'1' | b'y' => Some(true),
+                        b'f' | b'0' | b'n' => Some(false),
+                        _ => None,
+                    },
+                    2 if t.eq_ignore_ascii_case("on") => Some(true),
+                    2 if t.eq_ignore_ascii_case("no") => Some(false),
+                    3 if t.eq_ignore_ascii_case("yes") => Some(true),
+                    3 if t.eq_ignore_ascii_case("off") => Some(false),
+                    4 if t.eq_ignore_ascii_case("true") => Some(true),
+                    5 if t.eq_ignore_ascii_case("false") => Some(false),
+                    _ => None,
+                };
+                b.map(RdbValue::Bool).ok_or_else(|| {
+                    RdbError::invalid_text_rep(format!(
+                        "invalid input syntax for type boolean: \"{s}\""
+                    ))
+                })
+            }
             v => as_int_i64(v)
                 .map(|n| RdbValue::Bool(n != 0))
                 .ok_or_else(|| RdbError::datatype_mismatch("cannot cast value to boolean")),
@@ -177,4 +192,37 @@ pub(super) fn like_match_values(
         &right.to_pg_text_cow().unwrap_or_default(),
         case_insensitive,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cast_bool_text_and_diagnostics() {
+        let cast = |s: &str| cast_value(&RdbValue::Text(s.into()), &RdbColumnType::Bool);
+        for s in "true TrUe t T 1 yes YeS y Y on oN".split(' ') {
+            assert_eq!(cast(s), Ok(RdbValue::Bool(true)), "{s:?}");
+        }
+        for s in "false fAlSe f F 0 no No n N off OFF".split(' ') {
+            assert_eq!(cast(s), Ok(RdbValue::Bool(false)), "{s:?}");
+        }
+        assert_eq!(cast("\u{00A0}true\u{3000}"), Ok(RdbValue::Bool(true)));
+        assert_eq!(cast("\tFalse\n"), Ok(RdbValue::Bool(false)));
+        assert_eq!(cast(" 1\r\n"), Ok(RdbValue::Bool(true)));
+        assert_eq!(cast("\u{2003}n\u{00A0}"), Ok(RdbValue::Bool(false)));
+        for s in ["", "   ", "2", "  Yes!  ", "\u{00A0}TRÜE", "fal", "truee"] {
+            let e = cast(s).unwrap_err();
+            let want = format!("invalid input syntax for type boolean: \"{s}\"");
+            assert_eq!((e.sqlstate(), e.message), ("22P02", want), "{s:?}");
+        }
+        for (v, w) in [
+            (RdbValue::Null, RdbValue::Null),
+            (RdbValue::Bool(false), RdbValue::Bool(false)),
+            (RdbValue::Int4(0), RdbValue::Bool(false)),
+            (RdbValue::Int8(-7), RdbValue::Bool(true)),
+        ] {
+            assert_eq!(cast_value(&v, &RdbColumnType::Bool), Ok(w));
+        }
+    }
 }
