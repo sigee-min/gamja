@@ -8,7 +8,7 @@ use contracts::sqs::{
     parse_queue_arn, parse_queue_url_parts,
 };
 use model::Result;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 const MAX_LIST_QUEUES_RESULTS: u32 = 1000;
 
@@ -144,7 +144,6 @@ struct LeaderCursor {
     conn: Connection,
     pending: VecDeque<String>,
     next_token: Option<String>,
-    seen_tokens: BTreeSet<String>,
     exhausted: bool,
 }
 
@@ -179,7 +178,6 @@ async fn merge_list_queues(
             conn,
             pending: VecDeque::new(),
             next_token: None,
-            seen_tokens: BTreeSet::new(),
             exhausted: false,
         })
         .collect();
@@ -218,8 +216,7 @@ async fn merge_list_queues(
                 None => None,
                 Some(tok)
                     if tok.is_empty()
-                        || sent.as_deref() == Some(tok.as_str())
-                        || !leader.seen_tokens.insert(tok.clone()) =>
+                        || sent.as_deref().is_some_and(|prev| tok.as_str() <= prev) =>
                 {
                     return Err(SqsError::internal("sqs list_queues cursor did not advance"));
                 }
@@ -234,7 +231,6 @@ async fn merge_list_queues(
                     == Some(tok)
                 && page.queue_urls.iter().all(|u| u.starts_with(after_pfx))
                 && tok < after_name.as_str()
-                && leader.seen_tokens.insert(after_name.clone())
             {
                 next = Some(after_name.clone());
             }
