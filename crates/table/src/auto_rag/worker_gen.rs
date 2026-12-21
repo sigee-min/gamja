@@ -350,19 +350,96 @@ impl AutoRagWorker {
         })
     }
 
-    /// Delete all `\x82rag_idx/` manifests (releasing any spilled slab extents) and `\x82rag_doc/`
-    /// entries belonging specifically to `(policy_id, generation)` in bounded KV batches.
-    pub fn delete_generation_manifests(&self, policy_id: &str, generation: u64) -> Result<usize> {
-        let _guard = self.worker_lock.lock();
-        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
-        self.engine
-            .commit_auto_rag_tx(|tx| publication::require_idle(tx, policy_id))?;
+    /// Delete all `\x82rag_idx/` manifests (releasing any spilled slab extents), `\x82rag_doc/`
+    /// and dirty entries belonging specifically to `(expected.policy_id, generation)` to EOF,
+    /// rechecking publication idleness and retiring generation identity on every commit.
+    pub fn delete_generation_manifests(
+        &self,
+        expected: &BucketAutoIndexJobRecord,
+        generation: u64,
+        table_id: TableId,
+    ) -> Result<usize> {
+        self.clean_generation_manifests(
+            expected,
+            generation,
+            table_id,
+            cleanup::CleanupBudget::UNBOUNDED,
+            None,
+        )
+        .map(|p| p.deleted_rows)
+    }
+
+    /// Execute one bounded retiring-generation cleanup step under `CleanupBudget::BACKGROUND`.
+    /// Returns `(complete, deleted_rows)`. `cursor` is an opaque volatile scan hint.
+    pub fn step_generation_manifest_cleanup(
+        &self,
+        expected: &BucketAutoIndexJobRecord,
+        generation: u64,
+        table_id: TableId,
+        cursor: &mut Option<Vec<u8>>,
+    ) -> Result<(bool, usize)> {
+        let initial = cursor.as_deref().and_then(cleanup::CleanupCursor::decode);
+        let progress = self.clean_generation_manifests(
+            expected,
+            generation,
+            table_id,
+            cleanup::CleanupBudget::BACKGROUND,
+            initial,
+        )?;
+        *cursor = progress
+            .next_cursor
+            .as_ref()
+            .map(cleanup::CleanupCursor::encode);
+        Ok((progress.complete, progress.deleted_rows))
+    }
+
+    fn clean_generation_manifests(
+        &self,
+        expected: &BucketAutoIndexJobRecord,
+        generation: u64,
+        table_id: TableId,
+        budget: cleanup::CleanupBudget,
+        cursor: Option<cleanup::CleanupCursor>,
+    ) -> Result<cleanup::CleanupProgress> {
+        let job_key = store::job_key(&expected.bucket);
+        let policy_id = expected.policy_id.as_str();
         cleanup::delete_bounded(
             &self.engine,
             policy_id,
             Some(generation),
+            budget,
+            cursor,
+            |tx| {
+                publication::require_idle(tx, policy_id)?;
+                let raw = tx
+                    .get(&job_key)?
+                    .ok_or_else(|| Error::conflict("bucket auto-index job missing"))?;
+                let current = decode_bucket_job(&raw)?;
+                if !current.owned
+                    || current.policy_id != expected.policy_id
+                    || current.bucket != expected.bucket
+                    || current.target_table != expected.target_table
+                    || current.active_generation == generation
+                    || current.active_table_id == table_id
+                    || current
+                        .pending_generation
+                        .as_ref()
+                        .is_some_and(|p| p.generation == generation || p.table_id == table_id)
+                    || !current.retiring_generations.iter().any(|r| {
+                        r.owned
+                            && r.generation == generation
+                            && r.table_id == table_id
+                            && r.state == contracts::auto_rag::GenerationRetirement::Retiring
+                    })
+                {
+                    return Err(Error::conflict(
+                        "retiring auto-index generation identity changed",
+                    ));
+                }
+                tx.guard_key(&job_key, None)
+            },
             |_| Ok(()),
-            |_| Ok(()),
+            Some(policy_rmw_shard(policy_id)),
         )
     }
 
@@ -533,6 +610,8 @@ impl AutoRagWorker {
             &self.engine,
             policy_id,
             None,
+            cleanup::CleanupBudget::UNBOUNDED,
+            None,
             |tx| {
                 if let Some((_, attempt)) = stage {
                     publication::guard_attempt(tx, policy_id, attempt)?;
@@ -550,6 +629,7 @@ impl AutoRagWorker {
                 tx.delete_auto_rag_kv(&store::stats_key(policy_id))?;
                 cleanup::delete_if_present(tx, &store::disabled_reservation_key(policy_id))
             },
+            None,
         )
         .map(|_| ())
     }

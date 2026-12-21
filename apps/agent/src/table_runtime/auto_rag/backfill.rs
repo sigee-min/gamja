@@ -190,7 +190,11 @@ impl AutoRagRuntime {
             }
         }
 
-        work += self.drain_retired_generations(&mut job, now)?;
+        let retire = self.step_retired_generations(&mut job, now)?;
+        work = work.saturating_add(retire.work);
+        if retire.yielded {
+            return Ok(work.max(1));
+        }
 
         if !policy.enabled {
             self.drop_reconcile_state(&job.bucket);
