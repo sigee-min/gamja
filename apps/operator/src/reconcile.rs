@@ -1064,7 +1064,9 @@ enum DisposalItem {
         cur_crs: Option<BTreeSet<String>>,
     },
     LiveNamespaces(BTreeMap<String, LiveNs>),
+    DiscardLiveNamespaces(BTreeMap<String, LiveNs>),
     RetireUids(BTreeMap<CrKey, (String, u64)>),
+    DiscardRetireUids(BTreeMap<CrKey, (String, u64)>),
     Changed(BTreeMap<CrKey, DynamicObject>),
     Names(BTreeSet<String>),
     EdgeUpdate(EdgeUpdate),
@@ -2628,7 +2630,7 @@ impl<C: WatchedController, S> PrimaryWatchStream<C, S> {
         }
         if !staged.retire_uids.is_empty() {
             self.disposal
-                .push_back(DisposalItem::RetireUids(staged.retire_uids));
+                .push_back(DisposalItem::DiscardRetireUids(staged.retire_uids));
         }
         if !staged.committed.is_empty() {
             self.disposal.push_back(DisposalItem::Committed {
@@ -2645,7 +2647,7 @@ impl<C: WatchedController, S> PrimaryWatchStream<C, S> {
         }
         if !staged.live_namespaces.is_empty() {
             self.disposal
-                .push_back(DisposalItem::LiveNamespaces(staged.live_namespaces));
+                .push_back(DisposalItem::DiscardLiveNamespaces(staged.live_namespaces));
         }
     }
 
@@ -2759,10 +2761,26 @@ impl<C: WatchedController, S> PrimaryWatchStream<C, S> {
                         true
                     }
                 }
+                DisposalItem::DiscardLiveNamespaces(map) => {
+                    if map.pop_first().is_some() {
+                        budget.units -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
                 DisposalItem::RetireUids(map) => {
                     if let Some((_, pair)) = map.pop_first() {
                         budget.units -= 1;
                         delay_check.get_or_insert_with(Vec::new).push(pair);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                DisposalItem::DiscardRetireUids(map) => {
+                    if map.pop_first().is_some() {
+                        budget.units -= 1;
                         false
                     } else {
                         true

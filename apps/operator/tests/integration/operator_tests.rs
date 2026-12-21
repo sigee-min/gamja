@@ -2733,11 +2733,10 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             }
         }
         gap_secs.lock().remove(cm);
-        // Primary relist matrix: unchanged, overlapping, stream-error, disjoint at 1/100/10,000.
+        let r_ms = Duration::from_millis;
         let p_of = |t: &str, a: usize, b, s| {
-            (a..b)
-                .map(|i| make_cr("tenant-a", &format!("{t}-{i:05}"), &format!("{t}{i}"), s))
-                .collect::<Vec<_>>()
+            let f = |i| make_cr("tenant-a", &format!("{t}-{i:05}"), &format!("{t}{i}"), s);
+            (a..b).map(f).collect::<Vec<_>>()
         };
         let [kp, rp] = ["shop-keep", "shop-rep"].map(|n| format!("{cr_prefix}{n}"));
         let wait_a = async |w| {
@@ -2747,9 +2746,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         };
         let dr = async |rx: &mut mpsc::UnboundedReceiver<String>, t: &str, a, b, ex: bool| {
             let mut w: BTreeSet<_> = (a..b).map(|i| format!("{cr_prefix}{t}-{i:05}")).collect();
-            if ex {
-                w.extend([kp.clone(), rp.clone()]);
-            }
+            ex.then(|| w.extend([kp.clone(), rp.clone()]));
             let mut g = BTreeSet::new();
             while g.len() < w.len() {
                 g.insert(next(rx, 10_000, "dr").await);
@@ -2808,17 +2805,20 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             tokio::time::advance(Duration::from_millis(1100)).await;
             assert!(next(&mut rec_rx, 500, "r2").await == rp && rec_rx.try_recv().is_err());
             err_next.store(1, Ordering::SeqCst);
-            pg(rv + 3, vec![make_cr("tenant-bad", "rogue", "bx", "hot")]);
+            let bad = make_cr("tenant-bad", "rogue", "bx", "hot");
+            let rep = make_cr("tenant-a", "shop-rep", "r3", "hot");
+            pg(rv + 3, vec![bad, rep]);
             prim_tx.send(expired()).expect("err");
             wait_ev("p2-err").await;
             wait_ev("prim").await;
-            assert!(!starts.lock().keys().any(|p| p.contains("tenant-bad")));
             let mut sr = std::iter::from_fn(|| rec_rx.try_recv().ok()).any(|p| p == rp);
             sec_ev("MODIFIED", "ks2", "93", false);
             while next(&mut rec_rx, 500, "post-err").await != kp {
                 sr = true;
             }
             assert!(sr || next(&mut rec_rx, 2500, "r2+2s").await == rp);
+            let t = tokio::time::timeout(r_ms(1500), rec_rx.recv()).await;
+            assert!(t.is_err() && !starts.lock().keys().any(|p| p.contains("tenant-bad")));
             rel(rv + 4, p_of("dm", 0, n, "ds"));
             wait_ev("prim").await;
             dr(&mut rec_rx, "dm", 0, n, false).await;
