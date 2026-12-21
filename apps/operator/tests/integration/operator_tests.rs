@@ -2833,6 +2833,16 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         rel(99, vec![]);
         wait_ev("prim").await;
         wait_a((0, 0)).await;
+        // Queued cancellation after same-name recreation leaves no active watches or stale starts.
+        send_cr("ADDED", "shop-q", "uq1", "source", None);
+        wait_ev("prim").await;
+        wait_a((1, 1)).await;
+        send_cr("DELETED", "shop-q", "uq1", "source", None);
+        wait_ev("prim").await;
+        send_cr("ADDED", "shop-q", "uq2", "source", None);
+        wait_ev("prim").await;
+        wait_a((1, 1)).await;
+        sec_ev("MODIFIED", "source", "99", false);
         // Shutdown during staging + overflow discards tenant-c and shut-* without starting watchers.
         hold_next.store(1, Ordering::SeqCst);
         *once_list.lock() = Some(

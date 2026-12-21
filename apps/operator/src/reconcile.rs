@@ -37,7 +37,7 @@ use std::{
     ops::Bound,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
@@ -2176,6 +2176,7 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
 struct ReadyQueueState {
     ready: VecDeque<Arc<PairWake>>,
     waker: Option<Waker>,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -2210,17 +2211,23 @@ struct PairWake {
     ns: String,
     epoch: u64,
     queued: AtomicBool,
-    queue: Arc<ReadyQueue>,
+    queue: Weak<ReadyQueue>,
 }
 
 impl PairWake {
     fn enqueue(self: Arc<Self>) {
         if !self.queued.swap(true, Ordering::SeqCst) {
-            let queue = Arc::clone(&self.queue);
+            let Some(queue) = self.queue.upgrade() else {
+                return;
+            };
             let waker = {
                 let mut state = queue.state.lock();
-                state.ready.push_back(self);
-                state.waker.take()
+                if state.closed {
+                    None
+                } else {
+                    state.ready.push_back(self);
+                    state.waker.take()
+                }
             };
             if let Some(waker) = waker {
                 waker.wake();
@@ -2355,7 +2362,7 @@ impl NamespaceWatchScheduler {
                 ns: ns.to_owned(),
                 epoch,
                 queued: AtomicBool::new(false),
-                queue: Arc::clone(&self.ready),
+                queue: Arc::downgrade(&self.ready),
             }),
             secret: TrackedWatcher {
                 tracker: make_tracker(true, self.watch_owned_secrets, INIT_SECRET),
@@ -2593,6 +2600,17 @@ impl Stream for NamespaceWatchScheduler {
             }
             Poll::Pending
         }
+    }
+}
+
+impl Drop for NamespaceWatchScheduler {
+    fn drop(&mut self) {
+        let (ready, waker) = {
+            let mut state = self.ready.state.lock();
+            state.closed = true;
+            (std::mem::take(&mut state.ready), state.waker.take())
+        };
+        drop((ready, waker));
     }
 }
 
@@ -3257,4 +3275,95 @@ async fn run_controller_watch<C: WatchedController>(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn namespace_watch_scheduler_releases_ready_queue_and_parent_waker_on_drop() {
+    struct Sentinel(std::sync::atomic::AtomicUsize);
+    impl Wake for Sentinel {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (inventory, _) = WatchInventory::new();
+    let (svc, _h) =
+        tower_test::mock::pair::<Request<kube::client::Body>, http::Response<kube::client::Body>>();
+    let ready = Arc::new(ReadyQueue::default());
+    let parent = Arc::new(Sentinel(0.into()));
+    let pw = Waker::from(Arc::clone(&parent));
+    ready.register_waker(&pw);
+    let mut sched = NamespaceWatchScheduler {
+        client: kube::Client::new(svc, "default"),
+        kind: "GamjaStack",
+        api_version: format!("{GROUP}/{VERSION}"),
+        gvk: api_resource("GamjaStack"),
+        inventory,
+        watch_owned_secrets: true,
+        wakeup: stream::pending().boxed(),
+        need_sync: false,
+        sync: NamespaceSyncState::default(),
+        pending: BTreeMap::new(),
+        starting: BTreeMap::new(),
+        active: BTreeMap::new(),
+        ready,
+        start_cursor: None,
+        starting_cursor: None,
+        poll_active_first: false,
+    };
+    let pair = |s: &NamespaceWatchScheduler, ns: &str, epoch, refs| {
+        let live = LiveNs {
+            epoch,
+            init: Arc::new(AtomicU8::new(INIT_SECRET | INIT_CM)),
+        };
+        s.inventory
+            .inner
+            .write()
+            .live_namespaces
+            .insert(ns.into(), live);
+        let mut p = s.make_pair(ns, epoch);
+        p.pending_refs = (0..refs)
+            .map(|i| ObjectRef::new_with(&format!("s{i}"), s.gvk.clone()).within(ns))
+            .collect();
+        p
+    };
+    fn one<T: Send + 'static>(
+        e: WatchEvent<T>,
+    ) -> Pin<Box<dyn Stream<Item = Result<WatchEvent<T>, watcher::Error>> + Send>> {
+        stream::iter([Ok(e)]).chain(stream::pending()).boxed()
+    }
+    let (mut b, mut b1) = (PollBudget::new(), PollBudget { units: 1, refs: 1 });
+    let mut promo = pair(&sched, "promo", 1, 0);
+    promo.secret.stream = one(WatchEvent::InitDone);
+    promo.config_map.stream = one(WatchEvent::InitDone);
+    let promo_wake = Waker::from(Arc::clone(&promo.wake));
+    let mut weaks = vec![Arc::downgrade(&promo.wake)];
+    sched.starting.insert("promo".into(), promo);
+    let mut cx = Context::from_waker(&pw);
+    assert!(sched.poll_starting(&mut cx, &mut b).is_none());
+    let (hot, mut exh) = (pair(&sched, "hot", 1, 1), pair(&sched, "exh", 1, 0));
+    exh.secret.stream = one(WatchEvent::Apply(PartialObjectMeta::default()));
+    for p in [hot, exh] {
+        weaks.push(Arc::downgrade(&p.wake));
+        sched.ready.push_ready_no_wake(Arc::clone(&p.wake));
+        sched.active.insert(p.wake.ns.clone(), p);
+    }
+    assert!(sched.poll_active(&mut PollBudget::new()).is_some());
+    assert!(sched.poll_active(&mut b1).is_none());
+    let stale_wake = Waker::from(Arc::clone(&pair(&sched, "re", 1, 1).wake));
+    let live = pair(&sched, "re", 2, 1);
+    weaks.push(Arc::downgrade(&live.wake));
+    stale_wake.wake_by_ref();
+    sched.ready.push_ready_no_wake(Arc::clone(&live.wake));
+    sched.active.insert("re".into(), live);
+    assert!(sched.poll_active(&mut b).is_some() && sched.ready.has_ready());
+    let weak_q = Arc::downgrade(&sched.ready);
+    sched.ready.register_waker(&pw);
+    let t = std::thread::spawn(move || (0..16).for_each(|_| stale_wake.wake_by_ref()));
+    drop((pw, sched));
+    t.join().expect("waker thread");
+    promo_wake.wake_by_ref();
+    assert_eq!((weak_q.strong_count(), Arc::strong_count(&parent)), (0, 1));
+    drop(promo_wake);
+    assert!(weaks.iter().all(|w| w.strong_count() == 0));
 }
