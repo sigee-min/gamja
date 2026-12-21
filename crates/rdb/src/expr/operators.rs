@@ -169,7 +169,7 @@ pub(super) fn eval_scalar_binary<'o>(
                 (RdbValue::Text(l), RdbValue::Text(_)) if l.is_empty() => return Ok(rv),
                 _ => {}
             }
-            let (Some(l), Some(r)) = (lv.to_pg_text_cow(), rv.to_pg_text_cow()) else {
+            let (Some(l), Some(r)) = (into_pg_text_cow(lv), into_pg_text_cow(rv)) else {
                 return Ok(Cow::Owned(RdbValue::Null));
             };
             if r.is_empty() {
@@ -178,14 +178,18 @@ pub(super) fn eval_scalar_binary<'o>(
                 RdbValue::Text(r.into_owned())
             } else {
                 RdbValue::Text(match (l, r) {
-                    (Cow::Owned(mut s), r) => {
-                        s.reserve_exact(r.len());
-                        s.push_str(&r);
-                        s
+                    (Cow::Owned(mut l), r) if l.capacity() - l.len() >= r.len() => {
+                        l.push_str(&r);
+                        l
                     }
-                    (Cow::Borrowed(l), Cow::Owned(mut r)) if r.capacity() - r.len() >= l.len() => {
-                        r.insert_str(0, l);
+                    (l, Cow::Owned(mut r)) if r.capacity() - r.len() >= l.len() => {
+                        r.insert_str(0, &l);
                         r
+                    }
+                    (Cow::Owned(mut l), r) => {
+                        l.reserve_exact(r.len());
+                        l.push_str(&r);
+                        l
                     }
                     (l, r) => {
                         let mut buf = String::with_capacity(l.len() + r.len());
@@ -221,6 +225,17 @@ pub(super) fn eval_scalar_binary<'o>(
         }
         _ => unreachable!(),
     }))
+}
+
+fn into_pg_text_cow(v: Cow<'_, RdbValue>) -> Option<Cow<'_, str>> {
+    match v {
+        Cow::Borrowed(v) => v.to_pg_text_cow(),
+        Cow::Owned(RdbValue::Bool(b)) => Some(Cow::Borrowed(if b { "t" } else { "f" })),
+        Cow::Owned(RdbValue::Text(s) | RdbValue::Numeric(s) | RdbValue::Jsonb(s)) => {
+            Some(Cow::Owned(s))
+        }
+        Cow::Owned(v) => v.to_pg_text_cow().map(|s| Cow::Owned(s.into_owned())),
+    }
 }
 
 fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
