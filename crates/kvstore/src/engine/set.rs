@@ -131,9 +131,10 @@ pub(super) fn cmd_smembers(
             Err(e) => return e,
         };
         for mut item in resp.items {
-            if let Some(AttributeValue::B(member)) = item.remove(ATTR_MEMBER)
-                && let Err(e) = budget.push(&mut out, RespValue::BulkString(Bytes::from(member)))
-            {
+            let Some(AttributeValue::B(member)) = item.remove(ATTR_MEMBER) else {
+                return RespValue::error("ERR corrupt set member");
+            };
+            if let Err(e) = budget.push(&mut out, RespValue::BulkString(Bytes::from(member))) {
                 return e;
             }
         }

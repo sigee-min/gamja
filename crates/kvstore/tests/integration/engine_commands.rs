@@ -607,6 +607,97 @@ fn hash_list_set_and_zset_end_to_end_with_zero_residual() {
 }
 
 #[test]
+fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
+    use contracts::table::{PutItemReq, ReturnValues::None as NoRet, TablePort};
+    use kvstore::engine::schema::{ATTR_MEMBER as M, ATTR_SCORE as S, META_SK};
+    let (engine, table, clock) = make_engine(1_000, None);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+    let ks = sess.keyspace();
+    let put = |item| {
+        let req = PutItemReq {
+            table_id: TableId(7),
+            item,
+            condition: None,
+            return_values: NoRet,
+        };
+        table.put_item(&req).expect("put");
+    };
+    let load = |k: &[u8], pfx: &str| {
+        let pk = data_pk(&ks, k).expect("pk");
+        let meta = table.get_raw_row(&pk, META_SK).expect("meta");
+        let rows: Vec<_> = table
+            .rows_for_pk(&pk)
+            .into_iter()
+            .filter(|(sk, _)| sk.starts_with(pfx))
+            .collect();
+        (pk, meta, rows)
+    };
+    let patch = |row: &BTreeMap<String, AttributeValue>, a: &str, v: Option<AttributeValue>| {
+        let mut item = row.clone();
+        if let Some(x) = v {
+            item.insert(a.into(), x);
+        } else {
+            item.remove(a);
+        }
+        put(item);
+    };
+    exec(&engine, &mut sess, &["SADD", "ms", "", "a"]);
+    let (spk, smeta, srows) = load(b"ms", "E:");
+    let mems = exec(&engine, &mut sess, &["SMEMBERS", "ms"]);
+    assert!(matches!(mems, RespValue::Set(v) if v.len() == 2 && v.contains(&RespValue::bulk(""))));
+    for bad in [None, Some(AttributeValue::S("x".into()))] {
+        patch(&srows[1].1, M, bad);
+        assert_eq!(table.get_raw_row(&spk, META_SK).as_ref(), Some(&smeta));
+        let got = exec(&engine, &mut sess, &["SMEMBERS", "ms"]);
+        assert_eq!(got, RespValue::error("ERR corrupt set member"));
+    }
+    let zadd = ["ZADD", "mz", "1", "", "2", "b", "3", "c", "4", "d"];
+    exec(&engine, &mut sess, &zadd);
+    let (zpk, zmeta, zrows) = load(b"mz", "ZS:");
+    let (q0, b0) = (
+        table.query_calls.load(SeqCst),
+        table.batch_get_calls.load(SeqCst),
+    );
+    let want = RespValue::Array(["", "b", "c", "d"].map(RespValue::bulk).into());
+    assert_eq!(exec(&engine, &mut sess, &["ZRANGE", "mz", "0", "-1"]), want);
+    assert_eq!(table.query_calls.load(SeqCst) - q0, 1);
+    assert_eq!(table.batch_get_calls.load(SeqCst) - b0, 0);
+    let empty = exec(&engine, &mut sess, &["ZRANGE", "mz", "2", "1"]);
+    assert_eq!(empty, RespValue::Array(vec![]));
+    let em = "ERR corrupt sorted set member";
+    let es = "ERR corrupt sorted set score";
+    let bads = [
+        (M, None, em),
+        (M, Some(AttributeValue::S("x".into())), em),
+        (S, None, es),
+        (S, Some(AttributeValue::S("1".into())), es),
+        (S, Some(AttributeValue::B(vec![0; 7])), es),
+    ];
+    for (i, lo, hi) in [(0, "1", "1"), (1, "0", "1"), (3, "2", "2"), (2, "2", "3")] {
+        for (a, v, e) in &bads {
+            patch(&zrows[i].1, a, v.clone());
+            assert_eq!(table.get_raw_row(&zpk, META_SK).as_ref(), Some(&zmeta));
+            for cmd in [
+                &["ZRANGE", "mz", lo, hi][..],
+                &["ZRANGE", "mz", lo, hi, "WITHSCORES"][..],
+            ] {
+                let got = exec(&engine, &mut sess, cmd);
+                assert_eq!(got, RespValue::error(*e), "{cmd:?} {i} {a}");
+            }
+            put(zrows[i].1.clone());
+        }
+    }
+    let (tf, cf) = (table.clone(), clock);
+    table.set_before_query_hook(Box::new(move || {
+        let mut s = SessionState::new(2, "ns", "cl", false);
+        let e = KvEngine::new(TableId(7), tf.clone(), cf.clone(), None);
+        exec(&e, &mut s, &["ZADD", "mz", "5", "e"]);
+    }));
+    let err = RespValue::error("ERR concurrent modification conflict; retry command");
+    assert_eq!(exec(&engine, &mut sess, &["ZRANGE", "mz", "0", "1"]), err);
+}
+
+#[test]
 fn striped_scan_pagination_match_and_expiry_filtering() {
     let (engine, _table, clock) = make_engine(1_000, None);
     let mut sess = SessionState::new(1, "ns", "cl", false);
