@@ -74,7 +74,7 @@ macro_rules! f {
     (d $d:expr, b16) => { read_bytes($d.take(16)?)? };
     (d $d:expr, b32) => { read_bytes($d.take(32)?)? };
     (d $d:expr, cond) => { decode_cond($d)? };
-    (d $d:expr, meta) => { decode_bytes($d, super::MAX_METADATA, bad_arg("RPC object metadata exceeds 16 KiB"))? };
+    (d $d:expr, meta) => { decode_bytes($d, super::MAX_METADATA, || bad_arg("RPC object metadata exceeds 16 KiB"))? };
     (d $d:expr, obj) => { decode_obj($d)? };
     (d $d:expr, sources) => { decode_sources($d)? };
     (d $d:expr, pub_req) => { decode_pub_req($d)? };
@@ -153,15 +153,19 @@ fn encode_bytes(e: &mut Encoder, b: &[u8], label: &'static str) -> Result<()> {
     e.raw_slice(b);
     Ok(())
 }
-fn decode_bytes<'a>(d: &mut Decoder<'a>, max: usize, err: Error) -> Result<&'a [u8]> {
+fn decode_bytes<'a>(
+    d: &mut Decoder<'a>,
+    max: usize,
+    err: impl FnOnce() -> Error,
+) -> Result<&'a [u8]> {
     let n = d.u32()? as usize;
     if n > max {
-        return Err(err);
+        return Err(err());
     }
     d.take(n)
 }
 fn decode_str<'a>(d: &mut Decoder<'a>) -> Result<&'a str> {
-    let b = decode_bytes(d, MAX_STRING, bad_arg("RPC string exceeds limit"))?;
+    let b = decode_bytes(d, MAX_STRING, || bad_arg("RPC string exceeds limit"))?;
     std::str::from_utf8(b).map_err(|_| bad_arg("RPC string is not UTF-8"))
 }
 fn encode_cond(e: &mut Encoder, c: ObjectCondition) {
@@ -198,11 +202,9 @@ pub(crate) fn encode_obj(e: &mut Encoder, o: &ObjectInfo) -> Result<()> {
     )
 }
 pub(crate) fn decode_obj(d: &mut Decoder<'_>) -> Result<ObjectInfo> {
-    model::decode_publication_result(decode_bytes(
-        d,
-        model::MAX_RESULT_BYTES,
-        corrupt("remote publication result exceeds limit"),
-    )?)
+    model::decode_publication_result(decode_bytes(d, model::MAX_RESULT_BYTES, || {
+        corrupt("remote publication result exceeds limit")
+    })?)
 }
 fn encode_opt_str(e: &mut Encoder, s: Option<&str>) -> Result<()> {
     e.u8(u8::from(s.is_some()));

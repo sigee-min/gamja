@@ -5,6 +5,7 @@ pub(crate) struct BoundedInput<'a> {
     input: &'a mut dyn Read,
     pub remaining: u64,
     pub exceeded: bool,
+    pub hash: Option<&'a mut blake3::Hasher>,
 }
 
 impl<'a> BoundedInput<'a> {
@@ -13,6 +14,7 @@ impl<'a> BoundedInput<'a> {
             input,
             remaining: limit,
             exceeded: false,
+            hash: None,
         }
     }
 }
@@ -37,6 +39,9 @@ impl Read for BoundedInput<'_> {
             .min(self.remaining.min(usize::MAX as u64) as usize);
         let count = self.input.read(&mut buffer[..maximum])?;
         self.remaining -= count as u64;
+        if let Some(hash) = self.hash.as_deref_mut() {
+            hash.update(&buffer[..count]);
+        }
         Ok(count)
     }
 }
