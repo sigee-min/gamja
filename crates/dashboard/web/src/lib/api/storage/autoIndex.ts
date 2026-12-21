@@ -60,7 +60,14 @@ export interface SafeEmbeddingProvider {
 
 const BASE = '/console/api/user/autorag/bucket';
 const asRec = (v: unknown): Record<string, unknown> | null =>
-  v && typeof v === 'object' ? (v as Record<string, unknown>) : null;
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+
+export class ProviderListFormatError extends Error {
+  constructor() {
+    super('Invalid embedding provider list response');
+    this.name = 'ProviderListFormatError';
+  }
+}
 
 /** Project an embedding provider wire record down to safe display fields only. */
 export function toSafeEmbeddingProvider(raw: unknown): SafeEmbeddingProvider | null {
@@ -72,7 +79,11 @@ export function toSafeEmbeddingProvider(raw: unknown): SafeEmbeddingProvider | n
     typeof r.provider_id !== 'string' ||
     !r.provider_id.trim() ||
     typeof r.dims !== 'number' ||
-    typeof r.max_input_tokens !== 'number'
+    !Number.isFinite(r.dims) ||
+    r.dims <= 0 ||
+    typeof r.max_input_tokens !== 'number' ||
+    !Number.isFinite(r.max_input_tokens) ||
+    r.max_input_tokens <= 0
   ) {
     return null;
   }
@@ -124,6 +135,14 @@ export async function listSafeEmbeddingProviders(
     csrf,
     options,
   );
-  if (!Array.isArray(rows)) throw new Error('Invalid embedding provider list response');
-  return rows.map(toSafeEmbeddingProvider).filter((p): p is SafeEmbeddingProvider => p !== null);
+  if (!Array.isArray(rows)) throw new ProviderListFormatError();
+  const seen = new Set<string>();
+  const providers: SafeEmbeddingProvider[] = [];
+  for (const row of rows) {
+    const safe = toSafeEmbeddingProvider(row);
+    if (!safe || seen.has(safe.provider_id)) throw new ProviderListFormatError();
+    seen.add(safe.provider_id);
+    providers.push(safe);
+  }
+  return providers;
 }

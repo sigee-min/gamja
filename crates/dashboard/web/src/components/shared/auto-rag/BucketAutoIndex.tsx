@@ -18,6 +18,7 @@ import {
   getBucketAutoIndex,
   isAutoIndexUnsupportedError,
   listSafeEmbeddingProviders,
+  ProviderListFormatError,
   putBucketAutoIndex,
   reconcileBucketAutoIndex,
   type BucketAutoIndexPhase,
@@ -29,7 +30,23 @@ import {
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 
-const KEEP_PROVIDER = '__keep__';
+type ProviderSelection = { kind: 'keep' } | { kind: 'provider'; providerId: string };
+type ProviderCatalogState =
+  | { kind: 'loading' }
+  | { kind: 'ready'; providers: SafeEmbeddingProvider[] }
+  | { kind: 'failed' }
+  | { kind: 'invalid' };
+
+const KEEP_OPTION_VALUE = 'keep';
+const PROVIDER_VALUE_PREFIX = 'id:';
+const encodeProviderSelection = (selection: ProviderSelection) =>
+  selection.kind === 'keep'
+    ? KEEP_OPTION_VALUE
+    : `${PROVIDER_VALUE_PREFIX}${selection.providerId}`;
+const decodeProviderSelection = (value: string): ProviderSelection =>
+  value.startsWith(PROVIDER_VALUE_PREFIX)
+    ? { kind: 'provider', providerId: value.slice(PROVIDER_VALUE_PREFIX.length) }
+    : { kind: 'keep' };
 const MAX_FILTER_RULES = 64;
 
 interface FilterRule {
@@ -70,7 +87,9 @@ export function BucketAutoIndex({
 }: BucketAutoIndexProps) {
   const { toast } = useToast();
   const [status, setStatus] = React.useState<BucketAutoIndexStatus | null>(null);
-  const [providers, setProviders] = React.useState<SafeEmbeddingProvider[]>([]);
+  const [providerCatalog, setProviderCatalog] = React.useState<ProviderCatalogState>({
+    kind: 'loading',
+  });
   const [report, setReport] = React.useState<ReconcileBucketAutoIndexResp | null>(null);
   const [pending, setPending] = React.useState<{ op: PendingOp; bucket: string } | null>({
     op: 'loading',
@@ -78,13 +97,17 @@ export function BucketAutoIndex({
   });
   const [error, setError] = React.useState<string | null>(null);
   const [unsupported, setUnsupported] = React.useState(false);
-  const [providerChoice, setProviderChoice] = React.useState(KEEP_PROVIDER);
+  const [providerSelection, setProviderSelection] = React.useState<ProviderSelection>({
+    kind: 'keep',
+  });
   const [prefixes, setPrefixes] = React.useState<FilterRule[]>([]);
   const [suffixes, setSuffixes] = React.useState<FilterRule[]>([]);
 
   const activeBucketRef = React.useRef(bucket);
   const reqSeqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
+  const providerSeqRef = React.useRef(0);
+  const providerAbortRef = React.useRef<AbortController | null>(null);
   const nextRuleIdRef = React.useRef(1);
 
   const toRules = React.useCallback(
@@ -100,7 +123,9 @@ export function BucketAutoIndex({
     (next: BucketAutoIndexStatus) => {
       setStatus(next);
       onStatusChange?.(next);
-      setProviderChoice(next.provider_id ?? KEEP_PROVIDER);
+      setProviderSelection(
+        next.provider_id ? { kind: 'provider', providerId: next.provider_id } : { kind: 'keep' },
+      );
       setPrefixes(toRules(next.include_prefixes));
       setSuffixes(toRules(next.include_suffixes));
     },
@@ -151,32 +176,68 @@ export function BucketAutoIndex({
     [bucket, locale],
   );
 
+  const fetchProviders = React.useCallback(
+    async (target: string, parentSignal?: AbortSignal) => {
+      providerAbortRef.current?.abort();
+      const controller = new AbortController();
+      providerAbortRef.current = controller;
+      const onParentAbort = () => controller.abort();
+      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+      const seq = ++providerSeqRef.current;
+      const isCurrent = () =>
+        activeBucketRef.current === target &&
+        providerSeqRef.current === seq &&
+        !controller.signal.aborted;
+
+      setProviderCatalog({ kind: 'loading' });
+      try {
+        const list = await listSafeEmbeddingProviders(csrfToken, { signal: controller.signal });
+        if (!isCurrent()) return;
+        setProviderCatalog({ kind: 'ready', providers: list });
+      } catch (err) {
+        if (!isCurrent()) return;
+        setProviderCatalog({
+          kind: err instanceof ProviderListFormatError ? 'invalid' : 'failed',
+        });
+      } finally {
+        parentSignal?.removeEventListener('abort', onParentAbort);
+      }
+    },
+    [csrfToken],
+  );
+
   const loadBucket = React.useCallback(
     () =>
       runOp('loading', 'bucket_auto_index.load_failed', async (signal, isCurrent) => {
-        const [next, list] = await Promise.all([
-          getBucketAutoIndex(bucket, csrfToken, { signal }),
-          listSafeEmbeddingProviders(csrfToken, { signal }).catch(() => []),
+        const [next] = await Promise.all([
+          getBucketAutoIndex(bucket, csrfToken, { signal }).catch((err) => {
+            providerAbortRef.current?.abort();
+            throw err;
+          }),
+          fetchProviders(bucket, signal),
         ]);
         if (!isCurrent()) return;
         applyStatus(next);
-        setProviders(list);
       }),
-    [applyStatus, bucket, csrfToken, runOp],
+    [applyStatus, bucket, csrfToken, fetchProviders, runOp],
   );
 
   React.useEffect(() => {
     activeBucketRef.current = bucket;
     setStatus(null);
     onStatusChange?.(null);
+    setProviderCatalog({ kind: 'loading' });
     setReport(null);
     setError(null);
     setUnsupported(false);
-    setProviderChoice(KEEP_PROVIDER);
+    setProviderSelection({ kind: 'keep' });
     setPrefixes([]);
     setSuffixes([]);
     void loadBucket();
-    return () => abortRef.current?.abort();
+    return () => {
+      abortRef.current?.abort();
+      providerAbortRef.current?.abort();
+    };
   }, [bucket, loadBucket, onStatusChange]);
 
   const refreshNonceRef = React.useRef(refreshNonce);
@@ -192,7 +253,8 @@ export function BucketAutoIndex({
     if (includeEdits && hasEmptySuffix) return;
     const req: PutBucketAutoIndexReq = { bucket, enabled };
     if (includeEdits) {
-      const nextProvider = providerChoice === KEEP_PROVIDER ? undefined : providerChoice;
+      const nextProvider =
+        providerSelection.kind === 'provider' ? providerSelection.providerId : undefined;
       if (nextProvider !== undefined && nextProvider !== (status?.provider_id ?? undefined)) {
         req.provider_id = nextProvider;
       }
@@ -224,15 +286,17 @@ export function BucketAutoIndex({
 
   const isBusy = pending !== null && pending.bucket === bucket;
   const formDisabled = isBusy || unsupported || !status;
+  const discoveredProviders =
+    providerCatalog.kind === 'ready' ? providerCatalog.providers : [];
   const providerChoices = React.useMemo(
     () =>
-      status?.provider_id && !providers.some((p) => p.provider_id === status.provider_id)
+      status?.provider_id && !discoveredProviders.some((p) => p.provider_id === status.provider_id)
         ? [
             { provider_id: status.provider_id, kind: 'deterministic' as const, dims: 0, max_input_tokens: 0 },
-            ...providers,
+            ...discoveredProviders,
           ]
-        : providers,
-    [providers, status?.provider_id],
+        : discoveredProviders,
+    [discoveredProviders, status?.provider_id],
   );
 
   const stats = status
@@ -352,10 +416,14 @@ export function BucketAutoIndex({
             if (!formDisabled && status && !hasEmptySuffix) void submitUpdate(status.enabled, true);
           }}
         >
-          <div className="max-w-md">
+          <div className="max-w-md space-y-2">
             <FormField label={t('bucket_auto_index.provider', undefined, locale)}>
               {(control) => (
-                <Select value={providerChoice} onValueChange={setProviderChoice} disabled={formDisabled}>
+                <Select
+                  value={encodeProviderSelection(providerSelection)}
+                  onValueChange={(value) => setProviderSelection(decodeProviderSelection(value))}
+                  disabled={formDisabled}
+                >
                   <SelectTrigger
                     id={control.id}
                     aria-labelledby={control['aria-labelledby']}
@@ -364,18 +432,63 @@ export function BucketAutoIndex({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value={KEEP_PROVIDER}>
+                    <SelectItem value={KEEP_OPTION_VALUE}>
                       {t('bucket_auto_index.provider_keep', undefined, locale)}
                     </SelectItem>
-                    {providerChoices.map((p) => (
-                      <SelectItem key={p.provider_id} value={p.provider_id}>
-                        {formatProvider(p)}
-                      </SelectItem>
-                    ))}
+                    {providerChoices.map((p) => {
+                      const optionValue = encodeProviderSelection({
+                        kind: 'provider',
+                        providerId: p.provider_id,
+                      });
+                      return (
+                        <SelectItem key={optionValue} value={optionValue}>
+                          {formatProvider(p)}
+                        </SelectItem>
+                      );
+                    })}
                   </SelectContent>
                 </Select>
               )}
             </FormField>
+            {status && !unsupported && providerCatalog.kind === 'loading' && (
+              <p role="status" className="text-xs text-muted">
+                {t('bucket_auto_index.providers_loading', undefined, locale)}
+              </p>
+            )}
+            {status &&
+              !unsupported &&
+              providerCatalog.kind === 'ready' &&
+              providerCatalog.providers.length === 0 && (
+                <p className="text-xs text-muted">
+                  {t('bucket_auto_index.providers_empty', undefined, locale)}
+                </p>
+              )}
+            {status &&
+              !unsupported &&
+              (providerCatalog.kind === 'failed' || providerCatalog.kind === 'invalid') && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong"
+                >
+                  <span>
+                    {t(
+                      providerCatalog.kind === 'invalid'
+                        ? 'bucket_auto_index.providers_invalid'
+                        : 'bucket_auto_index.providers_failed',
+                      undefined,
+                      locale,
+                    )}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void fetchProviders(bucket)}
+                  >
+                    {t('state.retry', undefined, locale)}
+                  </Button>
+                </div>
+              )}
           </div>
 
           <div className="space-y-2">
