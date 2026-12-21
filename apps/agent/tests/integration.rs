@@ -152,6 +152,89 @@ fn storage_iops_config_contract() {
     ] {
         assert!(load(k, v).unwrap_err().to_string().contains(msg));
     }
+    let base = "devices=[\"/tmp/dev0.img\"]\ntls_dir=\"/tmp/pki\"\n";
+    let root = format!(
+        "{base}[nfs_root]\ndataset=42\ncreate=false\nread_only=true\nroot_mode=493\nroot_uid=1000\nroot_gid=1001\n"
+    );
+    let nfs = |toml: &str, k: &str, v: &str| {
+        let mut c: AgentConfig = toml::from_str(toml).unwrap();
+        c.apply_env_with(|ek| (ek == k).then(|| v.into()))?;
+        c.validate()?;
+        Ok::<_, Error>(c.nfs_root.map(|n| {
+            (
+                n.dataset,
+                n.create,
+                n.read_only,
+                n.root_mode,
+                n.root_uid,
+                n.root_gid,
+            )
+        }))
+    };
+    let (r, orig) = (
+        root.as_str(),
+        (42, false, true, Some(0o755), Some(1000), Some(1001)),
+    );
+    let fresh = |ds| Some((ds, true, false, None, None, None));
+    for (t, k, v, exp) in [
+        (
+            r,
+            "GAMJA_NFS_ROOT_MODE",
+            "0o750",
+            Some((42, false, true, Some(0o750), Some(1000), Some(1001))),
+        ),
+        (
+            r,
+            "GAMJA_NFS_ROOT_UID",
+            "2000",
+            Some((42, false, true, Some(0o755), Some(2000), Some(1001))),
+        ),
+        (
+            r,
+            "GAMJA_NFS_ROOT_GID",
+            "2001",
+            Some((42, false, true, Some(0o755), Some(1000), Some(2001))),
+        ),
+        (
+            r,
+            "GAMJA_NFS_READ_ONLY",
+            "false",
+            Some((42, false, false, Some(0o755), Some(1000), Some(1001))),
+        ),
+        (r, "GAMJA_NFS_DATASET", "42", Some(orig)),
+        (r, "GAMJA_NFS_DATASET", "99", fresh(99)),
+        (base, "GAMJA_NFS_ROOT_MODE", "0o750", None),
+    ] {
+        assert_eq!(nfs(t, k, v).unwrap(), exp, "{k}={v}");
+    }
+    let env_only = env_cfg(&[
+        ("GAMJA_DEVICES", "/tmp/dev0.img"),
+        ("GAMJA_TLS_DIR", "/tmp/pki"),
+        ("GAMJA_NFS_DATASET", "42"),
+    ])
+    .unwrap();
+    assert_eq!(
+        env_only.nfs_root.map(|n| (
+            n.dataset,
+            n.create,
+            n.read_only,
+            n.root_mode,
+            n.root_uid,
+            n.root_gid
+        )),
+        fresh(42)
+    );
+    for (t, k, v) in [
+        (r, "GAMJA_NFS_ROOT_MODE", "0o999"),
+        (r, "GAMJA_NFS_ROOT_MODE", "0o10000"),
+        (r, "GAMJA_NFS_ROOT_UID", "bad"),
+        (r, "GAMJA_NFS_ROOT_GID", "-1"),
+        (r, "GAMJA_NFS_READ_ONLY", "maybe"),
+        (base, "GAMJA_NFS_ROOT_MODE", "0o999"),
+        (base, "GAMJA_NFS_CREATE", "maybe"),
+    ] {
+        assert!(nfs(t, k, v).is_err(), "{k}={v}");
+    }
 }
 
 pub(crate) fn make_target(i: u8, rmod: u8) -> ReplicaTarget {
