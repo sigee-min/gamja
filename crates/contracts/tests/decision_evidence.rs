@@ -574,13 +574,37 @@ fn bounded_binary_payload_regressions() -> Result<()> {
     let (rb, lim) = (|| Operation::Read(b.clone()), t::MAX_WIRE_FRAME_BYTES);
     let txr = Some(R::TransactWrite(&tx));
     let txo = Some(O::TransactWrite(tx.clone()));
+    let (g_body, g_owned) = (Some(R::GetItem(&g)), Some(O::GetItem(g.clone())));
+    let json = |op: &Operation| serde_json::to_vec(op).unwrap();
+    let mk = |read: bool, u: &str, n: usize| {
+        let mut x = b.clone();
+        x.selector.owner.clear();
+        let wrap = |x: Binding| {
+            if read {
+                Operation::Read(x)
+            } else {
+                Operation::Bind(x.selector)
+            }
+        };
+        let (rem, ulen) = (
+            n - json(&wrap(x.clone())).len(),
+            serde_json::to_string(u).unwrap().len() - 2,
+        );
+        x.selector.owner = format!("{}{}", u.repeat(rem / ulen), "x".repeat(rem % ulen));
+        let op = wrap(x);
+        assert_eq!(json(&op).len(), n);
+        op
+    };
     for (op, body, owned) in [
         (Operation::Bind(b.selector.clone()), None, None),
         (rb(), None, None),
-        (rb(), Some(R::GetItem(&g)), Some(O::GetItem(g.clone()))),
+        (rb(), g_body, g_owned.clone()),
         (rb(), Some(R::BatchGet(&bg)), Some(O::BatchGet(bg.clone()))),
         (rb(), Some(R::Query(&q)), Some(O::Query(q.clone()))),
         (Operation::Transact(b.clone()), txr, txo),
+        (mk(false, "x", 8192), None, None),
+        (mk(false, "\n", 8192), None, None),
+        (mk(true, "é", 8192), g_body, g_owned),
     ] {
         let f = op.encode(body)?;
         let (dop, dbody) = Operation::decode(&f)?;
@@ -589,6 +613,7 @@ fn bounded_binary_payload_regressions() -> Result<()> {
         assert!(f.ends_with(tail.as_deref().unwrap_or(b"\n")));
         assert!(!matches!(dop, Operation::Read(_)) || Read::from_body(dbody).is_ok());
     }
+    assert!(mk(true, "é", 8192).encode(g_body)?.len() > 8192);
     let mut a = vec![put(tid, vec![7; 335_000]); 25];
     let pad = lim - encode_rpc_request(&O::TransactWrite(u(a.clone())))?.len();
     a[24] = put(tid, vec![7; 335_000 + pad]);
@@ -602,6 +627,27 @@ fn bounded_binary_payload_regressions() -> Result<()> {
         assert!(enc.is_ok() == ok && out.len() == if ok { 4 + lim } else { 4 });
         out.truncate(4);
     }
+    for (op, body) in [
+        (mk(false, "x", 8193), None),
+        (mk(false, "\n", 8193), None),
+        (mk(true, "é", 8193), g_body),
+    ] {
+        assert!(matches!(op.encode(body), Err(Error::InvalidArgument(_))));
+        let mut raw = [PREFIX, &json(&op), b"\n"].concat();
+        if let Some(body) = body {
+            body.encode_into(&[], false, &mut raw)?;
+        }
+        assert!(matches!(Operation::decode(&raw), Err(Error::Unauthorized)));
+    }
+    let bad_err = R::TransactWrite(&bad)
+        .encode_into(&[], false, &mut Vec::new())
+        .unwrap_err();
+    let hdr_err = mk(true, "é", 8193)
+        .encode(Some(R::TransactWrite(&bad)))
+        .unwrap_err();
+    assert!(
+        matches!(hdr_err, Error::InvalidArgument(_)) && hdr_err.to_string() != bad_err.to_string()
+    );
     let mut sel = b.selector;
     sel.owner = "x".repeat(t::MAX_PLATFORM_WIRE_FRAME_BYTES);
     assert!(Operation::Bind(sel).encode(None).is_err());

@@ -37,6 +37,7 @@ pub trait KvBranchPort: Send + Sync {
 }
 
 pub const PREFIX: &[u8] = model::binary::Magic::KvBranchRpcWire.as_bytes();
+pub const MAX_HEADER_BYTES: usize = 8192;
 #[derive(Serialize, Deserialize)]
 pub enum Operation {
     Bind(Selector),
@@ -49,6 +50,9 @@ impl Operation {
     pub fn encode(&self, body: Option<TableRpcRequestRef<'_>>) -> Result<Vec<u8>> {
         let mut out = PREFIX.to_vec();
         serde_json::to_writer(&mut out, self).map_err(Error::backend)?;
+        if out.len() - PREFIX.len() > MAX_HEADER_BYTES {
+            return Err(Error::InvalidArgument("KV branch header too large".into()));
+        }
         out.push(b'\n');
         if let Some(body) = body {
             body.encode_into(&[], false, &mut out)?;
@@ -64,7 +68,7 @@ impl Operation {
         let end = bytes
             .iter()
             .position(|b| *b == b'\n')
-            .filter(|len| *len <= 8192)
+            .filter(|len| *len <= MAX_HEADER_BYTES)
             .ok_or(Error::Unauthorized)?;
         let op = serde_json::from_slice(&bytes[..end]).map_err(|_| Error::Unauthorized)?;
         let raw = &bytes[end + 1..];
