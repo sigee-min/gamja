@@ -60,7 +60,7 @@ impl Tx2pcResolver for PooledTableClient {
         let mut out = Vec::with_capacity(req.items.len());
         for (index, action) in req.items.iter().enumerate() {
             let table_id = action.table_id();
-            let schema = self.schema_for(table_id).map_err(Tx2pcError::Request)?;
+            let schema = self.schema_by_id(table_id).map_err(Tx2pcError::Request)?;
             let key = extract_transact_action_key(action, &schema)
                 .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
             let composite = key
@@ -202,6 +202,20 @@ impl PooledTableClient {
     }
 }
 
+macro_rules! pooled_validated {
+    ($($fn:ident($req:ty) -> $resp:ty => $exec:ident;)+) => {
+        $(fn $fn(&self, r: &$req) -> Result<$resp> { r.validate()?; self.$exec(r) })+
+    };
+}
+
+macro_rules! pooled_split_key {
+    ($($fn:ident($id:expr, $pk:expr; $($arg:ident: $ty:ty),*) -> $ret:ty;)+) => {
+        $(fn $fn(&self, $($arg: $ty),*) -> Result<$ret> {
+            self.execute_for_key($id, $pk, |c| c.$fn($($arg),*))
+        })+
+    };
+}
+
 macro_rules! pooled_point {
     (table, PutItem, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@item $m, PutItem, $rt, $pt); };
     (table, GetItem, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@key $m, GetItem, $rt, $pt); };
@@ -230,9 +244,9 @@ macro_rules! impl_pooled_ordinary_ports {
         impl TablePort for PooledTableClient {
             $( pooled_point!(table, $req_var, $method, $req_ty, pooled_point!(@ret $($($resp_ty)?)?)); )*
 
-            fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-                req.validate()?;
-                self.execute_query(req)
+            pooled_validated! {
+                query(QueryReq) -> QueryResp => execute_query;
+                batch_get(BatchGetReq) -> BatchGetResp => execute_batch_get;
             }
 
             fn batch_get_snapshot(
@@ -250,11 +264,6 @@ macro_rules! impl_pooled_ordinary_ports {
                     }
                 }
                 self.client_for_range(range)?.batch_get(&req)
-            }
-
-            fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-                req.validate()?;
-                self.execute_batch_get(req)
             }
 
             fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
@@ -288,7 +297,7 @@ macro_rules! impl_pooled_ordinary_ports {
                         model::Error::invalid_input("items", "empty transaction")
                     })?;
                     let id = first.table_id();
-                    let schema = self.schema_for(id)?;
+                    let schema = self.schema_by_id(id)?;
                     let key = extract_transact_action_key(first, &schema)?;
                     self.execute_for_key(id, &key.encode_partition_key()?, send)
                 })
@@ -321,17 +330,14 @@ macro_rules! impl_pooled_ordinary_ports {
 contracts::for_each_table_op!(impl_pooled_ordinary_ports);
 
 impl TableScanPort for PooledTableClient {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        req.validate()?;
-        self.execute_scan(req)
-    }
+    pooled_validated!(scan(ScanReq) -> ScanResp => execute_scan;);
 }
 
 impl VectorSearchPort for PooledTableClient {
     fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
         req.validate()?;
         if let Some(pk) = &req.partition_key
-            && let Ok(schema) = self.schema_for(req.table_id)
+            && let Ok(schema) = self.schema_by_id(req.table_id)
             && let Ok(scalar) = pk.as_key_scalar(schema.key_schema.partition_key.kind)
             && let Ok(pk_bytes) = scalar.encode_order_key()
         {
@@ -348,14 +354,9 @@ impl VectorSearchPort for PooledTableClient {
         }
     }
 
-    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        req.validate()?;
-        self.execute_hybrid_query(req)
-    }
-
-    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        req.validate()?;
-        self.execute_multi_vector_query(req)
+    pooled_validated! {
+        hybrid_query(HybridQueryReq) -> HybridQueryResp => execute_hybrid_query;
+        multi_vector_query(MultiVectorQueryReq) -> MultiVectorQueryResp => execute_multi_vector_query;
     }
 }
 
@@ -375,51 +376,15 @@ impl PartitionDirectoryPort for PooledTableClient {
 }
 
 impl TableSplitPort for PooledTableClient {
-    fn find_median_split_key(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<Option<Vec<u8>>> {
-        self.execute_for_key(table_id, start_pk, |c| {
-            c.find_median_split_key(table_id, start_pk, end_pk)
-        })
-    }
-    fn export_range_snapshot(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-    ) -> Result<Vec<u8>> {
-        self.execute_for_key(table_id, start_pk, |c| {
-            c.export_range_snapshot(table_id, start_pk, end_pk)
-        })
-    }
-    fn export_range_snapshot_page(
-        &self,
-        table_id: TableId,
-        start_pk: &[u8],
-        end_pk: Option<&[u8]>,
-        after_key: Option<&[u8]>,
-        max_page_bytes: usize,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        self.execute_for_key(table_id, start_pk, |c| {
-            c.export_range_snapshot_page(table_id, start_pk, end_pk, after_key, max_page_bytes)
-        })
+    pooled_split_key! {
+        find_median_split_key(table_id, start_pk; table_id: TableId, start_pk: &[u8], end_pk: Option<&[u8]>) -> Option<Vec<u8>>;
+        export_range_snapshot(table_id, start_pk; table_id: TableId, start_pk: &[u8], end_pk: Option<&[u8]>) -> Vec<u8>;
+        export_range_snapshot_page(table_id, start_pk; table_id: TableId, start_pk: &[u8], end_pk: Option<&[u8]>, after_key: Option<&[u8]>, max_page_bytes: usize) -> (Vec<u8>, Option<Vec<u8>>);
+        seal_split_range(req.table_id, &req.start_pk; req: &contracts::table::SplitSealReq) -> u64;
+        purge_fenced_out_split_range(req.table_id, &req.keep_start_pk; req: &contracts::table::SplitPurgeReq) -> contracts::table::SplitPurgePage;
     }
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         self.primary_client()?.import_range_snapshot(bytes, op_id)
-    }
-    fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
-        self.execute_for_key(req.table_id, &req.start_pk, |c| c.seal_split_range(req))
-    }
-    fn purge_fenced_out_split_range(
-        &self,
-        req: &contracts::table::SplitPurgeReq,
-    ) -> Result<contracts::table::SplitPurgePage> {
-        self.execute_for_key(req.table_id, &req.keep_start_pk, |c| {
-            c.purge_fenced_out_split_range(req)
-        })
     }
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         self.primary_client()?.sync_table_schema(schema)

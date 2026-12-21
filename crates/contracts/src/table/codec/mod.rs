@@ -154,10 +154,7 @@ macro_rules! table_rpc_contract {
             pub fn targets(&self) -> Vec<(TableId, bool)> {
                 match self {
                     $( Self::$creq_var(v) => table_rpc_contract!(@target $ctgt, $ckind, v), )*
-                    $( Self::$sreq_var $(($sval $(, $spfx)?))? $({ $($sf),+ })? => {
-                        $( $( let _ = $spfx; )? )?
-                        $stgt
-                    } )*
+                    $( Self::$sreq_var $(($sval $(, $spfx)?))? $({ $($sf),+ })? => $stgt, )*
                     Self::Fenced { inner, .. } => inner.targets(),
                 }
             }
@@ -169,18 +166,6 @@ macro_rules! table_rpc_contract {
                     Self::Fenced { inner, .. } => inner.as_ref(),
                     other => other,
                 }
-            }
-
-            fn as_ref_op(&self) -> Option<TableRpcRequestRef<'_>> {
-                Some(match self {
-                    $( Self::$creq_var(v) => TableRpcRequestRef::$creq_var(v), )*
-                    $( Self::$sreq_var $(($sval $(, $spfx)?))? $({ $($sf),+ })? => {
-                        TableRpcRequestRef::$sreq_var
-                            $( (table_rpc_contract!(@as_ref $skind, $sval) $(, *$spfx)?) )?
-                            $({ $($sf: table_rpc_contract!(@as_ref $sfkind, $sf)),+ })?
-                    } )*
-                    Self::Fenced { .. } => return None,
-                })
             }
         }
 
@@ -214,22 +199,25 @@ macro_rules! table_rpc_contract {
 
         impl WireCodec for TableRpcRequest {
             fn wire_encode<B: batch::WireSink>(&self, $w: &mut Writer<'_, B>) -> Result<()> {
-                match self.as_ref_op() {
-                    Some(op) => op.encode_wire($w),
-                    None => match self {
-                        Self::Fenced { fences, inner } => {
-                            if matches!(inner.as_ref(), Self::Fenced { .. }) {
-                                return Err(Error::InvalidArgument(
-                                    "nested schema incarnation fences are not allowed".into(),
-                                ));
-                            }
-                            $w.u8(FENCED_TAG);
-                            write_fences($w, fences)?;
-                            inner.wire_encode($w)
+                let op = match self {
+                    $( Self::$creq_var(v) => TableRpcRequestRef::$creq_var(v), )*
+                    $( Self::$sreq_var $(($sval $(, $spfx)?))? $({ $($sf),+ })? => {
+                        TableRpcRequestRef::$sreq_var
+                            $( (table_rpc_contract!(@as_ref $skind, $sval) $(, *$spfx)?) )?
+                            $({ $($sf: table_rpc_contract!(@as_ref $sfkind, $sf)),+ })?
+                    } )*
+                    Self::Fenced { fences, inner } => {
+                        if matches!(inner.as_ref(), Self::Fenced { .. }) {
+                            return Err(Error::InvalidArgument(
+                                "nested schema incarnation fences are not allowed".into(),
+                            ));
                         }
-                        _ => unreachable!(),
-                    },
-                }
+                        $w.u8(FENCED_TAG);
+                        write_fences($w, fences)?;
+                        return inner.wire_encode($w);
+                    }
+                };
+                op.encode_wire($w)
             }
 
             fn wire_decode($r: &mut Reader<'_>) -> Result<Self> {
@@ -307,30 +295,34 @@ macro_rules! table_rpc_contract {
     (@is_write write) => { true };
     (@is_write write_gsi) => { true };
     (@is_write $other:ident) => { false };
-    (@target table_id, $kind:ident, $v:ident) => { vec![($v.table_id, table_rpc_contract!(@is_write $kind))] };
-    (@target self_id, $kind:ident, $v:ident) => { vec![(*$v, table_rpc_contract!(@is_write $kind))] };
-    (@target tables, $kind:ident, $v:ident) => {
-        $v.tables.iter().map(|t| (t.table_id, table_rpc_contract!(@is_write $kind))).collect()
-    };
-    (@target action, $kind:ident, $v:ident) => {
-        vec![($v.action.table_id(), table_rpc_contract!(@is_write $kind))]
-    };
-    (@target transact, $kind:ident, $v:ident) => {
-        $v.items
-            .iter()
-            .map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. })))
-            .collect()
-    };
+    (@target table_id, $k:ident, $v:ident) => { vec![($v.table_id, table_rpc_contract!(@is_write $k))] };
+    (@target self_id, $k:ident, $v:ident) => { vec![(*$v, table_rpc_contract!(@is_write $k))] };
+    (@target tables, $k:ident, $v:ident) => { $v.tables.iter().map(|t| (t.table_id, table_rpc_contract!(@is_write $k))).collect() };
+    (@target action, $k:ident, $v:ident) => { vec![($v.action.table_id(), table_rpc_contract!(@is_write $k))] };
+    (@target transact, $k:ident, $v:ident) => { transact_targets($v) };
     (@bind $_ty:ty, $v:ident) => { $v };
     (@enc_common $w:ident, $_ty:ty, $v:ident) => { $v.wire_encode($w)?; };
     (@ret_val $_ty:ty, $v:ident) => { $v };
     (@ret_val) => { () };
-    (@enc $w:ident, $v:ident) => { $v.wire_encode($w)?; };
-    (@enc $w:ident, $v:ident, $enc:expr) => { $enc?; };
+    (@enc $w:ident, $v:ident $(, $enc:expr)?) => { table_rpc_contract!(@enc_opt $w, $v $(, $enc)?); };
+    (@enc_opt $w:ident, $v:ident) => { $v.wire_encode($w)?; };
+    (@enc_opt $w:ident, $v:ident, $enc:expr) => { $enc?; };
     (@dec $r:ident, $ty:ty) => { <$ty>::wire_decode($r)? };
     (@dec $r:ident, $ty:ty, $dec:expr) => { $dec? };
     (@payload $ty:ty) => { $ty };
     (@payload) => { () };
+}
+
+fn transact_targets(v: &TransactWriteReq) -> Vec<(TableId, bool)> {
+    v.items
+        .iter()
+        .map(|a| {
+            (
+                a.table_id(),
+                !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. }),
+            )
+        })
+        .collect()
 }
 
 fn write_schema_update<B: batch::WireSink>(
@@ -398,7 +390,7 @@ for_each_table_op!(table_rpc_contract,
             | targets: Vec::new()
             => resp 26 => Decision(v: DecisionReply = DecisionReply::wire_decode(r), v.encode_checked(w));
         34 => TransactWriteBefore(v: TransactWriteReq => ref &'a TransactWriteReq, before: u64)
-            | targets: v.items.iter().map(|a| (a.table_id(), !matches!(a.as_ref(), TransactWriteAction::ConditionCheck { .. }))).collect();
+            | targets: transact_targets(v);
         13 => CompactVectors(v: CompactVectorsReq => ref &'a CompactVectorsReq)
             | targets: vec![(v.table_id, true)]
             => resp 12 => CompactVectors(v: CompactVectorsResp);
@@ -446,16 +438,13 @@ pub fn encode_rpc_request_ref(
     fences: &[(TableId, u64)],
     platform: bool,
 ) -> Result<Vec<u8>> {
-    let (max_frame, max_item) = rpc_limits(platform);
-    let mut buf = Vec::with_capacity(if platform { 256 } else { 128 });
-    encode_framed_into_with_limits(FrameKind::RpcRequest, &mut buf, max_frame, max_item, |w| {
+    encode_with_limits(FrameKind::RpcRequest, platform, |w| {
         if !fences.is_empty() {
             w.u8(FENCED_TAG);
             write_fences(w, fences)?;
         }
         req.encode_wire(w)
-    })?;
-    Ok(buf)
+    })
 }
 
 // -- Framed encode/decode entrypoints ----------------------------------------
@@ -619,82 +608,40 @@ pub fn hash_transact_write_req_with_limit(
     Ok(sink.finalize_bytes())
 }
 
-macro_rules! framed_codec_pair {
-    ($enc:ident, $dec:ident, $ty:ty, $kind:expr $(, $plat:ident)?) => {
-        pub fn $enc(v: &$ty) -> Result<Vec<u8>> {
-            let platform = framed_codec_pair!(@plat $($plat)?);
-            let (max_frame, max_item) = rpc_limits(platform);
-            let mut buf = Vec::with_capacity(if platform { 256 } else { 128 });
-            encode_framed_into_with_limits($kind, &mut buf, max_frame, max_item, |w| {
-                v.wire_encode(w)
-            })?;
-            Ok(buf)
-        }
-        pub fn $dec(bytes: &[u8]) -> Result<$ty> {
-            let (max_frame, max_item) = rpc_limits(framed_codec_pair!(@plat $($plat)?));
-            decode_framed_with_limits(bytes, $kind, max_frame, max_item, <$ty>::wire_decode)
-        }
-    };
-    (@plat platform) => { true };
-    (@plat) => { false };
+fn encode_with_limits(
+    kind: FrameKind,
+    platform: bool,
+    f: impl FnOnce(&mut Writer<'_>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let (max_frame, max_item) = rpc_limits(platform);
+    let mut buf = Vec::with_capacity(if platform { 256 } else { 128 });
+    encode_framed_into_with_limits(kind, &mut buf, max_frame, max_item, f)?;
+    Ok(buf)
 }
 
-framed_codec_pair!(
-    encode_table_schema,
-    decode_table_schema,
-    TableSchema,
-    FrameKind::TableSchema
-);
-framed_codec_pair!(
-    encode_partition_range,
-    decode_partition_range,
-    PartitionRange,
-    FrameKind::PartitionRange
-);
-framed_codec_pair!(
-    encode_partition_directory,
-    decode_partition_directory,
-    PartitionDirectorySnapshot,
-    FrameKind::PartitionDirectory
-);
-framed_codec_pair!(
-    encode_rpc_request,
-    decode_rpc_request,
-    TableRpcRequest,
-    FrameKind::RpcRequest
-);
-framed_codec_pair!(
-    encode_rpc_response,
-    decode_rpc_response,
-    TableRpcResponse,
-    FrameKind::RpcResponse
-);
-framed_codec_pair!(
-    encode_platform_rpc_request,
-    decode_platform_rpc_request,
-    TableRpcRequest,
-    FrameKind::RpcRequest,
-    platform
-);
-framed_codec_pair!(
-    encode_platform_rpc_response,
-    decode_platform_rpc_response,
-    TableRpcResponse,
-    FrameKind::RpcResponse,
-    platform
-);
-framed_codec_pair!(
-    encode_ensure_platform_tables_request,
-    decode_ensure_platform_tables_request,
-    EnsurePlatformTablesRequest,
-    FrameKind::EnsurePlatformReq
-);
-framed_codec_pair!(
-    encode_ensure_platform_tables_reply,
-    decode_ensure_platform_tables_reply,
-    EnsurePlatformTablesReply,
-    FrameKind::EnsurePlatformReply
-);
+macro_rules! framed_codec_pairs {
+    ($( $enc:ident, $dec:ident, $ty:ty, $kind:expr, $plat:expr; )+) => { $(
+        pub fn $enc(v: &$ty) -> Result<Vec<u8>> {
+            encode_with_limits($kind, $plat, |w| v.wire_encode(w))
+        }
+        pub fn $dec(bytes: &[u8]) -> Result<$ty> {
+            let (max_frame, max_item) = rpc_limits($plat);
+            decode_framed_with_limits(bytes, $kind, max_frame, max_item, <$ty>::wire_decode)
+        }
+    )+ };
+}
+
+framed_codec_pairs! {
+    encode_table_schema, decode_table_schema, TableSchema, FrameKind::TableSchema, false;
+    encode_partition_range, decode_partition_range, PartitionRange, FrameKind::PartitionRange, false;
+    encode_partition_directory, decode_partition_directory, PartitionDirectorySnapshot, FrameKind::PartitionDirectory, false;
+    encode_rpc_request, decode_rpc_request, TableRpcRequest, FrameKind::RpcRequest, false;
+    encode_rpc_response, decode_rpc_response, TableRpcResponse, FrameKind::RpcResponse, false;
+    encode_platform_rpc_request, decode_platform_rpc_request, TableRpcRequest, FrameKind::RpcRequest, true;
+    encode_platform_rpc_response, decode_platform_rpc_response, TableRpcResponse, FrameKind::RpcResponse, true;
+    encode_ensure_platform_tables_request, decode_ensure_platform_tables_request, EnsurePlatformTablesRequest, FrameKind::EnsurePlatformReq, false;
+    encode_ensure_platform_tables_reply, decode_ensure_platform_tables_reply, EnsurePlatformTablesReply, FrameKind::EnsurePlatformReply, false;
+}
 
 /// Maximum encoded frame size for the selected logical item limit.
 pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {

@@ -56,10 +56,16 @@ fn check_opt_item(item: &Option<Item>, limit: usize) -> Result<()> {
         .map_or(Ok(()), |i| validate_item_with_limit(i, limit))
 }
 
-fn check_items(items: &[Item], max: usize, limit: usize) -> Result<()> {
-    if items.len() > max {
-        return Err(Error::corruption("response items exceed bound"));
+fn check_len(len: usize, max: usize, msg: &'static str) -> Result<()> {
+    if len > max {
+        Err(Error::corruption(msg))
+    } else {
+        Ok(())
     }
+}
+
+fn check_items(items: &[Item], max: usize, limit: usize) -> Result<()> {
+    check_len(items.len(), max, "response items exceed bound")?;
     items
         .iter()
         .try_for_each(|i| validate_item_with_limit(i, limit))
@@ -70,9 +76,11 @@ fn check_scored<'a>(
     plan: &Option<QueryPlanInfo>,
     lim: usize,
 ) -> Result<()> {
-    if items.len() > MAX_VECTOR_TOP_K {
-        return Err(Error::corruption("vector response items exceed bound"));
-    }
+    check_len(
+        items.len(),
+        MAX_VECTOR_TOP_K,
+        "vector response items exceed bound",
+    )?;
     for (k, item) in items {
         k.validate()?;
         check_opt_item(item, lim)?;
@@ -137,35 +145,26 @@ serde_resp_codec!(
         v.last_evaluated_key.as_ref().map_or(Ok(()), TableKey::validate)
     },
     BatchGetResp => |v, lim| {
-        if v.tables.len() > MAX_BATCH_GET_ITEMS {
-            return Err(Error::corruption("batch get response tables exceed bound"));
-        }
+        check_len(v.tables.len(), MAX_BATCH_GET_ITEMS, "batch get response tables exceed bound")?;
         for t in &v.tables {
             check_items(&t.items, MAX_BATCH_GET_ITEMS, lim)?;
-            if t.unprocessed_keys.len() > MAX_BATCH_GET_ITEMS {
-                return Err(Error::corruption("batch get unprocessed keys exceed bound"));
-            }
+            check_len(t.unprocessed_keys.len(), MAX_BATCH_GET_ITEMS, "batch get unprocessed keys exceed bound")?;
             t.unprocessed_keys.iter().try_for_each(TableKey::validate)?;
         }
         Ok(())
     },
     BatchWriteResp => |v, lim| {
-        if v.unprocessed.len() > MAX_BATCH_WRITE_ITEMS {
-            return Err(Error::corruption("batch write response tables exceed bound"));
-        }
+        check_len(v.unprocessed.len(), MAX_BATCH_WRITE_ITEMS, "batch write response tables exceed bound")?;
         for t in &v.unprocessed {
-            if t.ops.len() > MAX_BATCH_WRITE_ITEMS {
-                return Err(Error::corruption("batch write response ops exceed bound"));
-            }
+            check_len(t.ops.len(), MAX_BATCH_WRITE_ITEMS, "batch write response ops exceed bound")?;
             t.ops.iter().try_for_each(|op| op.validate_with_limit(lim))?;
         }
         Ok(())
     },
     VectorQueryResp => |v, lim| check_scored(v.hits.iter().map(|h| (&h.key, &h.item)), &None, lim),
     PollCdcResp => |v, lim| {
-        if v.records.len() > MAX_CDC_POLL_LIMIT || v.stream_generations.len() > MAX_STREAM_GENERATIONS {
-            return Err(Error::corruption("poll cdc response exceeds bound"));
-        }
+        check_len(v.records.len(), MAX_CDC_POLL_LIMIT, "poll cdc response exceeds bound")?;
+        check_len(v.stream_generations.len(), MAX_STREAM_GENERATIONS, "poll cdc response exceeds bound")?;
         for rec in &v.records {
             rec.key.validate()?;
             check_opt_item(&rec.old_image, lim)?;
