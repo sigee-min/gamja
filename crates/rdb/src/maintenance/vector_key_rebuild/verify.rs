@@ -26,12 +26,19 @@ use super::{
     write_exclusive_durable,
 };
 use crate::{
-    storage::{keys::table_row_key, tuple::toast},
+    storage::{
+        keys::{RDB_NS_PREFIX, parse_sequence_key_tail, table_row_key},
+        tuple::toast,
+    },
     vector_idx::verify_persisted_vector_index,
 };
-use contracts::slab::{
-    SlabPort,
-    acquisition::{self, AcquisitionState, Receipt},
+use branch::{decode_ref, keys as bkeys};
+use contracts::{
+    branch::BranchStatus,
+    slab::{
+        SlabPort,
+        acquisition::{self, AcquisitionState, Receipt},
+    },
 };
 use model::ChunkId;
 use std::{
@@ -210,6 +217,71 @@ fn verify_bound_toast_receipts(
     Ok(())
 }
 
+fn root_db_id_from_rdb_user_key(key: &[u8]) -> Option<u32> {
+    let rest = key.strip_prefix(RDB_NS_PREFIX)?;
+    let (&tag, tail) = rest.split_first()?;
+    match tag {
+        b'r' | b'i' => tail.first_chunk::<4>().copied().map(u32::from_be_bytes),
+        b'q' => parse_sequence_key_tail(tail).map(|(root, _, _)| root),
+        _ => None,
+    }
+}
+
+fn proven_store_root_db_ids(
+    plan: &InspectionPlan,
+    catalog_pin: &CatalogPin,
+) -> Result<BTreeSet<u32>, MaintenanceError> {
+    let mut roots = BTreeSet::new();
+    roots.extend(plan.rows.iter().map(|r| r.root_db_id));
+    roots.extend(plan.row_markers.iter().map(|m| m.root_db_id));
+    roots.extend(
+        plan.index_entries
+            .iter()
+            .filter_map(|e| root_db_id_from_rdb_user_key(&e.target_key)),
+    );
+    roots.extend(
+        plan.sequences
+            .iter()
+            .filter_map(|(k, _)| root_db_id_from_rdb_user_key(k)),
+    );
+    roots.extend(
+        plan.hist_gen_kinds
+            .keys()
+            .filter_map(|(_, uk)| root_db_id_from_rdb_user_key(uk)),
+    );
+    for &(db_id, index_oid) in &plan.vector_index_keys {
+        let root = catalog_pin.root_of(db_id).ok_or_else(|| {
+            fail(format!(
+                "vector index ({db_id}, {index_oid}) references missing database {db_id} in catalog pin"
+            ))
+        })?;
+        roots.insert(root);
+    }
+    for (k, v) in &plan.passthrough_kv {
+        if k.starts_with(bkeys::META) {
+            let meta = decode_ref(v).map_err(|e| fail(format!("decode branch meta: {e}")))?;
+            if meta.status == BranchStatus::Active
+                && let Some(db) = catalog_pin.database_for_branch(meta.branch_id.as_str())
+            {
+                roots.insert(db.parent_db_id.unwrap_or(db.db_id));
+            }
+        } else if k.starts_with(bkeys::OVERLAY) {
+            let (_, uk) = bkeys::decode_branch_overlay_key(k)
+                .map_err(|e| fail(format!("decode branch overlay key: {e}")))?;
+            roots.extend(root_db_id_from_rdb_user_key(uk));
+        } else if k.starts_with(bkeys::HIST) {
+            let (uk, _) = bkeys::decode_branch_hist_key(k)
+                .map_err(|e| fail(format!("decode branch hist key: {e}")))?;
+            roots.extend(root_db_id_from_rdb_user_key(&uk));
+        } else if k.starts_with(bkeys::OHIST) {
+            let (_, uk, _) = bkeys::decode_branch_ohist_key(k)
+                .map_err(|e| fail(format!("decode branch ohist key: {e}")))?;
+            roots.extend(root_db_id_from_rdb_user_key(&uk));
+        }
+    }
+    Ok(roots)
+}
+
 fn verify_vector_indexes(
     dst_snap: &Snapshot,
     dest_store: &Store,
@@ -237,10 +309,15 @@ fn verify_vector_indexes(
             },
         )?;
         verify_persisted_vector_index((db_id, index_oid), dest_store, slab, &expected_pks)
-            .map_err(|e| fail(format!("verify rebuilt vector index \"{}\": {e}", ix.name)))?
+            .map_err(|e| {
+                fail(format!(
+                    "verify rebuilt vector index \"{}\" ({db_id}, {index_oid}): {e}",
+                    ix.name
+                ))
+            })?
             .ok_or_else(|| {
                 fail(format!(
-                    "rebuilt vector index \"{}\" missing manifest",
+                    "rebuilt vector index \"{}\" ({db_id}, {index_oid}) missing manifest",
                     ix.name
                 ))
             })?;
@@ -383,7 +460,10 @@ pub fn verify_store(
         ));
     }
     verify_bound_toast_receipts(&snap, &plan, slab)?;
-    verify_vector_indexes(&snap, &store, &plan.vector_index_keys, catalog_pin, slab)?;
+    let store_roots = proven_store_root_db_ids(&plan, catalog_pin)?;
+    let mut expected_vector_indexes = catalog_pin.expected_vector_indexes(&store_roots)?;
+    expected_vector_indexes.extend(plan.vector_index_keys.iter().copied());
+    verify_vector_indexes(&snap, &store, &expected_vector_indexes, catalog_pin, slab)?;
     Ok(super::plan_to_inventory_report(
         plan,
         InspectionMode::CertifiedTarget,

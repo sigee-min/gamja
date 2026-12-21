@@ -46,6 +46,7 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
         let res = Command::new(bin).args(&args).output().unwrap();
         let err = String::from_utf8_lossy(&res.stderr);
         assert_eq!(res.status.code(), Some(code), "{spec} stderr={err}");
+        assert!(code == 0 || res.stdout.is_empty(), "{spec}");
         assert!(needles.split(',').all(|n| err.contains(n)), "{spec} {err}");
     };
     for (spec, code, needles) in [
@@ -72,13 +73,16 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
     assert!(dir(&out).is_empty());
     run("--help", 0, "");
     let s = RdbSessionContext::default();
-    let grp = Group::create_image(&p[0], 32 << 20).unwrap();
-    let store = Arc::new(Store::new(grp, Limits::default()).unwrap());
     let slab = Arc::new(MemSlab::default());
-    let tbl = Arc::new(TableEngine::new(store.clone(), slab.clone()));
-    let plat = PlatformTableClient::new(tbl.clone(), tbl);
-    let rtr = Arc::new(SingleStoreRouter::new(store.clone()));
-    let eng = RdbEngine::open(rtr, slab.clone(), plat, None, RdbConfig::default()).unwrap();
+    let open = |g| {
+        let s = Arc::new(Store::new(g, Limits::default()).unwrap());
+        let t = Arc::new(TableEngine::new(s.clone(), slab.clone()));
+        let l = PlatformTableClient::new(t.clone(), t);
+        let r = Arc::new(SingleStoreRouter::new(s.clone()));
+        let e = RdbEngine::open(r, slab.clone(), l, None, RdbConfig::default()).unwrap();
+        (s, e)
+    };
+    let (store, eng) = open(Group::create_image(&p[0], 32 << 20).unwrap());
     let ddl = "CREATE TABLE vp (v vector(1) PRIMARY KEY)";
     eng.execute_statement(&s, ddl, &[]).await.unwrap();
     let ins = "INSERT INTO vp VALUES ('[-0.0]')";
@@ -100,4 +104,14 @@ async fn vector_rebuild_cli_rejects_malformed_args_and_runs_valid_lifecycle() {
     run("C2 --mod certified --report K", 3, "--mod");
     run("verify --dest D --catalog P --report M", 3, "--report");
     assert!(hash(&p[6]) == h_cert && !p[2].exists() && hash(&p[0]) == pre.0);
+    let h_d = hash(&p[4]);
+    let (st, e) = open(Group::open(&[p[0].clone()]).unwrap());
+    let q = "CREATE INDEX i ON vp USING hnsw(v vector_l2_ops)";
+    e.execute_statement(&s, q, &[]).await.unwrap();
+    let bad = CatalogPin::capture(e.catalog(), &s.cluster).unwrap();
+    bad.write_to_file(&p[2]).unwrap();
+    drop((e, st));
+    let w = format!("({}, {})", pin.databases[0].db_id, bad.indexes[0].index_oid);
+    run("verify --dest D --catalog M", 10, &w);
+    assert_eq!(hash(&p[4]), h_d);
 }

@@ -375,6 +375,48 @@ impl CatalogPin {
             .collect()
     }
 
+    /// Resolve required persisted HNSW/SPFresh `(db_id, index_oid)` pairs for a store owning
+    /// `store_roots`, excluding branch entries cloned from an existing root index.
+    pub(super) fn expected_vector_indexes(
+        &self,
+        store_roots: &BTreeSet<u32>,
+    ) -> Result<BTreeSet<(u32, u32)>, MaintenanceError> {
+        let vec_catalog = self.vector_index_map();
+        if vec_catalog.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        if store_roots.is_empty() {
+            return Err(MaintenanceError::new(
+                ExitCode::VerificationFailed,
+                format!(
+                    "cannot establish store database scope: no RDB keys observed while catalog pin contains {} vector index(es); an independent store-scoped inventory is required",
+                    vec_catalog.len()
+                ),
+            ));
+        }
+        let db_by_id: BTreeMap<u32, &DatabaseMeta> =
+            self.databases.iter().map(|d| (d.db_id, d)).collect();
+        let mut expected = BTreeSet::new();
+        for &(db_id, index_oid) in vec_catalog.keys() {
+            let Some(db) = db_by_id.get(&db_id) else {
+                return Err(MaintenanceError::new(
+                    ExitCode::VerificationFailed,
+                    format!(
+                        "vector index ({db_id}, {index_oid}) references missing database {db_id} in catalog pin"
+                    ),
+                ));
+            };
+            let root = db.parent_db_id.unwrap_or(db.db_id);
+            if !store_roots.contains(&root) {
+                continue;
+            }
+            if db.parent_db_id.is_none() || !vec_catalog.contains_key(&(root, index_oid)) {
+                expected.insert((db_id, index_oid));
+            }
+        }
+        Ok(expected)
+    }
+
     /// Root database id for a logical `db_id`.
     pub fn root_of(&self, db_id: u32) -> Option<u32> {
         self.databases

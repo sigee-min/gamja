@@ -1719,6 +1719,72 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             .code,
         ExitCode::VerificationFailed
     );
+    // Complete/manifest loss, branch/unrelated DB, extras, empty HNSW+SPFresh siblings, scope.
+    let ic = &independent_cat;
+    let vp = |d: u32, o: u32| [RDB_VECTOR_PREFIX, &d.to_be_bytes(), &o.to_be_bytes()].concat();
+    let (spb, dh) = (vp(db, sp_oid), hash_file(&dst_path));
+    let (spm, spp) = ([spb.as_slice(), b"m"].concat(), format!("({db}, {sp_oid})"));
+    let ix0 = ic.indexes.iter().find(|i| i.index_oid == sp_oid).unwrap();
+    let mut ix = ix0.clone();
+    let mut odb = ic.databases.iter().find(|d| d.db_id == db).unwrap().clone();
+    (odb.db_id, odb.parent_db_id, odb.branch_id, odb.name) = (99_001, None, None, "o".into());
+    let bid = ic.database_for_branch("rdb/b_del").unwrap().db_id;
+    let (mut co, mut cb) = (ic.clone(), ic.clone());
+    (ix.db_id, ix.index_oid, ix.method) = (99_001, 99_002, rdb::catalog::IndexMethod::Hnsw);
+    co.databases.push(odb);
+    co.indexes.push(ix.clone());
+    (ix.db_id, ix.index_oid, ix.name) = (bid, 99_003, "ib".into());
+    cb.indexes.push(ix);
+    let ek = [vp(bid, sp_oid).as_slice(), b"k", &1u64.to_be_bytes()].concat();
+    let eh = RdbHarness::new();
+    let q = "CREATE TABLE vt(id INT PRIMARY KEY,v vector(1));CREATE INDEX ih ON vt USING hnsw(v vector_l2_ops);CREATE INDEX isp ON vt USING spfresh(v vector_l2_ops);CREATE TABLE kt(id INT PRIMARY KEY);INSERT INTO kt VALUES(1)";
+    eh.exec_all(&s, &q.split(';').collect::<Vec<_>>()).await;
+    let ecat = CatalogPin::capture(eh.engine.catalog(), &s.cluster).unwrap();
+    let ed = ecat.databases[0].db_id;
+    let (i0, i1) = (ecat.indexes[0].index_oid, ecat.indexes[1].index_oid);
+    let (esrc, esl) = (eh._dir.path().join("rdb-test.img"), Arc::clone(&eh.slab));
+    let (ep0, ep1, sc) = (vp(ed, i0), vp(ed, i1), [RDB_VECTOR_PREFIX, b"\x83rdb/r"]);
+    let (bp, xp) = (format!("({bid}, 99003)"), format!("({bid}, {sp_oid})"));
+    let (p0, p1) = (format!("({ed}, {i0})"), format!("({ed}, {i1})"));
+    drop((eh.engine, eh.store));
+    let (cats, to) = ([ic, &co, &cb, &ecat], volume::DEFAULT_KV_COMMIT_TIMEOUT);
+    let s0 = slab.as_ref() as &dyn SlabPort;
+    let (fxs, vf) = (
+        [(&dst_path, s0), (&esrc, esl.as_ref())],
+        ExitCode::VerificationFailed,
+    );
+    for (t, ci, ws, put, w) in [
+        ("full", 0, &[&spb[..]][..], &[][..], spp.as_str()),
+        ("man", 0, &[&spm[..]][..], &[][..], spp.as_str()),
+        ("other", 1, &[][..], &[][..], ""),
+        ("branch", 2, &[][..], &[][..], &bp),
+        ("extra", 0, &[][..], &ek[..], &xp),
+        ("eok", 3, &[][..], &[][..], ""),
+        ("e0", 3, &[&ep0[..]][..], &[][..], &p0),
+        ("e1", 3, &[&ep1[..]][..], &[][..], &p1),
+        ("scope", 3, &sc[..], &[][..], "scope"),
+    ] {
+        let (src, sl) = fxs[usize::from(ci == 3)];
+        let p = _dir.path().join(format!("v_{t}.img"));
+        fs::copy(src, &p).unwrap();
+        if !ws.is_empty() || !put.is_empty() {
+            let (st, mut ks) = (open_store(&p, 32 << 20, false), Vec::new());
+            for f in ws {
+                ks.extend(st.scan_prefix(f, None, 64).unwrap().entries.clone());
+            }
+            let mut ops: Vec<_> = ks.iter().map(|(k, _)| volume::KvOp::Delete(k)).collect();
+            ops.extend((!put.is_empty()).then_some(volume::KvOp::Put(put, &[0; 18])));
+            st.commit_kv_ops(&ops, to).unwrap();
+        }
+        let h0 = hash_file(&p);
+        let r = verify_store(&p, cats[ci], sl, 1024);
+        let ok = match &r {
+            Ok(v) => w.is_empty() && v.is_clean_target(),
+            Err(q) => !w.is_empty() && q.code == vf && q.message.contains(w),
+        };
+        assert!(ok && hash_file(&p) == h0, "{t}: {r:?} want {w}");
+    }
+    assert_eq!(hash_file(&dst_path), dh);
     // Unrebuilt legacy store: verify_store blocks with MixedState; vu holds only -0.0 and NULL,
     // so re-inserting -0.0 on a new id misses the legacy +0.0-encoded key and duplicates -0.0.
     let unrebuilt_path = _dir.path().join("unrebuilt.img");
