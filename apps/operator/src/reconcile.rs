@@ -975,6 +975,17 @@ fn namespace_empty(committed: &BTreeMap<CrKey, CrEntry>, ns: &str) -> bool {
         .is_none_or(|(k, _)| k.namespace != ns)
 }
 
+const INIT_SECRET: u8 = 1;
+const INIT_CM: u8 = 2;
+const INIT_BOTH: u8 = INIT_SECRET | INIT_CM;
+
+struct NamespaceInitState {
+    epoch: u64,
+    done: u8,
+    secret_catchup: BTreeMap<String, String>,
+    cm_catchup: BTreeMap<String, String>,
+}
+
 #[derive(Default)]
 struct InventoryInner {
     generation: u64,
@@ -982,6 +993,7 @@ struct InventoryInner {
     committed: BTreeMap<CrKey, CrEntry>,
     secret_refs: SecretRefs,
     live_namespaces: BTreeMap<String, u64>,
+    ns_init: BTreeMap<String, NamespaceInitState>,
     dirty_namespaces: BTreeSet<String>,
     dirty_overflow: bool,
     delays: BTreeMap<String, u64>,
@@ -1010,8 +1022,17 @@ impl InventoryInner {
             return false;
         }
         self.next_ns_epoch = self.next_ns_epoch.wrapping_add(1);
-        self.live_namespaces
-            .insert(ns.to_owned(), self.next_ns_epoch);
+        let epoch = self.next_ns_epoch;
+        self.live_namespaces.insert(ns.to_owned(), epoch);
+        self.ns_init.insert(
+            ns.to_owned(),
+            NamespaceInitState {
+                epoch,
+                done: 0,
+                secret_catchup: BTreeMap::new(),
+                cm_catchup: BTreeMap::new(),
+            },
+        );
         self.mark_dirty(ns);
         true
     }
@@ -1073,6 +1094,7 @@ impl InventoryInner {
         let removed = namespace_empty(&self.committed, &owned_key.namespace)
             && self.live_namespaces.remove(&owned_key.namespace).is_some();
         if removed {
+            self.ns_init.remove(&owned_key.namespace);
             self.mark_dirty(&owned_key.namespace);
         }
         removed
@@ -1209,6 +1231,7 @@ impl WatchInventory {
                 let mut ns_changed = false;
                 for ns in drop_ns {
                     if inner.live_namespaces.remove(&ns).is_some() {
+                        inner.ns_init.remove(&ns);
                         inner.mark_dirty(&ns);
                         ns_changed = true;
                     }
@@ -1257,8 +1280,112 @@ impl WatchInventory {
             .is_some_and(|cur| cur.uid == uid)
     }
 
-    fn is_live(&self, key: &CrKey, uid: &str) -> bool {
-        self.should_apply_delete(key, uid)
+    fn begin_reconcile(&self, key: &CrKey, uid: &str) -> Option<(u64, u8)> {
+        let inner = self.inner.read();
+        if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
+            return None;
+        }
+        let epoch = *inner.live_namespaces.get(&key.namespace)?;
+        let done = inner
+            .ns_init
+            .get(&key.namespace)
+            .filter(|s| s.epoch == epoch)
+            .map_or(INIT_BOTH, |s| s.done);
+        Some((epoch, done))
+    }
+
+    fn finish_reconcile_ok(
+        &self,
+        key: &CrKey,
+        uid: &str,
+        (epoch, start_done): (u64, u8),
+        watch_owned_secrets: bool,
+    ) -> Option<bool> {
+        let mut inner = self.inner.write();
+        inner.delays.remove(uid);
+        let has_secret_refs = !inner
+            .committed
+            .get(key)
+            .filter(|cur| cur.uid == uid)?
+            .secrets
+            .is_empty();
+        if start_done == INIT_BOTH || inner.live_namespaces.get(&key.namespace) != Some(&epoch) {
+            return Some(false);
+        }
+        let relevant = INIT_CM
+            | if watch_owned_secrets || has_secret_refs {
+                INIT_SECRET
+            } else {
+                0
+            };
+        let missed = relevant & !start_done;
+        if missed == 0 {
+            return Some(false);
+        }
+        let Some(state) = inner
+            .ns_init
+            .get_mut(&key.namespace)
+            .filter(|s| s.epoch == epoch)
+        else {
+            return Some(true);
+        };
+        let already_finished = missed & state.done;
+        let still_pending = missed & !state.done;
+        if still_pending & INIT_SECRET != 0 {
+            state
+                .secret_catchup
+                .insert(key.name.clone(), uid.to_owned());
+        }
+        if still_pending & INIT_CM != 0 {
+            state.cm_catchup.insert(key.name.clone(), uid.to_owned());
+        }
+        Some(already_finished != 0)
+    }
+
+    fn take_init_catchup(
+        &self,
+        ns: &str,
+        epoch: u64,
+        bit: u8,
+        kind: &'static str,
+        out: &mut BTreeSet<String>,
+    ) -> bool {
+        let mut inner = self.inner.write();
+        if inner.live_namespaces.get(ns) != Some(&epoch) {
+            return false;
+        }
+        let Some(state) = inner.ns_init.get_mut(ns).filter(|s| s.epoch == epoch) else {
+            return false;
+        };
+        state.done |= bit;
+        let q = if bit == INIT_SECRET {
+            &mut state.secret_catchup
+        } else {
+            &mut state.cm_catchup
+        };
+        let mut batch = Vec::with_capacity(q.len().min(MAX_DIRTY_NAMESPACES));
+        for _ in 0..MAX_DIRTY_NAMESPACES {
+            let Some(entry) = q.pop_first() else {
+                break;
+            };
+            batch.push(entry);
+        }
+        let has_more = !q.is_empty();
+        if state.done == INIT_BOTH && state.secret_catchup.is_empty() && state.cm_catchup.is_empty()
+        {
+            inner.ns_init.remove(ns);
+        }
+        for (name, uid) in batch {
+            let key = CrKey {
+                namespace: ns.to_owned(),
+                kind,
+                name,
+            };
+            if inner.committed.get(&key).is_some_and(|c| c.uid == uid) {
+                out.insert(key.name);
+            }
+        }
+        has_more
     }
 
     fn is_live_namespace(&self, ns: &str, epoch: u64) -> bool {
@@ -1365,10 +1492,6 @@ impl WatchInventory {
         }
     }
 
-    fn clear_delay(&self, uid: &str) {
-        self.inner.write().delays.remove(uid);
-    }
-
     fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
         let mut inner = self.inner.write();
         if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
@@ -1396,6 +1519,7 @@ impl WatchInventory {
             inner.generation = inner.generation.wrapping_add(1);
             let had_live = !inner.live_namespaces.is_empty();
             inner.live_namespaces.clear();
+            inner.ns_init.clear();
             inner.mark_dirty_all();
             had_live
         };
@@ -1469,6 +1593,8 @@ struct RelatedWatchTracker {
     committed: BTreeMap<String, RelatedMeta>,
     staging: Option<BTreeMap<String, RelatedMeta>>,
     initialized: bool,
+    init_bit: u8,
+    catchup_more: bool,
 }
 
 impl RelatedWatchTracker {
@@ -1533,6 +1659,13 @@ impl RelatedWatchTracker {
                     }
                 } else {
                     self.initialized = true;
+                    self.catchup_more = self.inventory.take_init_catchup(
+                        &self.namespace,
+                        self.epoch,
+                        self.init_bit,
+                        self.kind,
+                        &mut names,
+                    );
                 }
                 self.committed = next;
             }
@@ -1578,6 +1711,32 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
         gvk: &ApiResource,
         pending_refs: &mut VecDeque<ObjectRef<DynamicObject>>,
     ) -> PollOutcome {
+        if self.tracker.catchup_more {
+            if !self.tracker.is_live_namespace() {
+                self.tracker.catchup_more = false;
+                pending_refs.clear();
+                return PollOutcome::Fenced;
+            }
+            let mut names = BTreeSet::new();
+            self.tracker.catchup_more = self.tracker.inventory.take_init_catchup(
+                &self.tracker.namespace,
+                self.tracker.epoch,
+                self.tracker.init_bit,
+                self.tracker.kind,
+                &mut names,
+            );
+            if !names.is_empty() {
+                if !self.tracker.is_live_namespace() {
+                    self.tracker.catchup_more = false;
+                    pending_refs.clear();
+                    return PollOutcome::Fenced;
+                }
+                pending_refs.extend(names.into_iter().map(|name| {
+                    ObjectRef::new_with(&name, gvk.clone()).within(&self.tracker.namespace)
+                }));
+                return PollOutcome::Ready;
+            }
+        }
         // Bound synchronous draining so a noisy unrelated watcher cannot starve siblings.
         for _ in 0..64 {
             match self.stream.as_mut().poll_next(cx) {
@@ -1701,7 +1860,7 @@ struct NamespaceWatchScheduler {
 
 impl NamespaceWatchScheduler {
     fn make_pair(&self, ns: &str, epoch: u64) -> NamespaceWatchPair {
-        let make_tracker = |match_secret_refs, match_owner| RelatedWatchTracker {
+        let make_tracker = |match_secret_refs, match_owner, init_bit| RelatedWatchTracker {
             inventory: self.inventory.clone(),
             namespace: ns.to_owned(),
             epoch,
@@ -1712,11 +1871,13 @@ impl NamespaceWatchScheduler {
             committed: BTreeMap::new(),
             staging: None,
             initialized: false,
+            init_bit,
+            catchup_more: false,
         };
         NamespaceWatchPair {
             epoch,
             secret: TrackedWatcher {
-                tracker: make_tracker(true, self.watch_owned_secrets),
+                tracker: make_tracker(true, self.watch_owned_secrets, INIT_SECRET),
                 stream: watcher::watcher(
                     Api::<PartialObjectMeta<Secret>>::namespaced(self.client.clone(), ns),
                     Default::default(),
@@ -1726,7 +1887,7 @@ impl NamespaceWatchScheduler {
                 starting: true,
             },
             config_map: TrackedWatcher {
-                tracker: make_tracker(false, true),
+                tracker: make_tracker(false, true, INIT_CM),
                 stream: watcher::watcher(
                     Api::<PartialObjectMeta<ConfigMap>>::namespaced(self.client.clone(), ns),
                     Default::default(),
@@ -2109,26 +2270,30 @@ async fn run_controller_watch<C: WatchedController>(
                     kind: C::KIND,
                     name: name.clone(),
                 };
-                if !state.inventory.is_live(&key, &uid) {
+                let Some(start_init) = state.inventory.begin_reconcile(&key, &uid) else {
                     return Ok(Action::await_change());
-                }
+                };
                 let action = match state
                     .controller
                     .reconcile_watched(state.ctx.clone(), ns, name, Some(&uid))
                     .await
                 {
-                    Ok(hint) => {
-                        state.inventory.clear_delay(&uid);
-                        if state.inventory.is_live(&key, &uid) {
+                    Ok(hint) => match state.inventory.finish_reconcile_ok(
+                        &key,
+                        &uid,
+                        start_init,
+                        C::WATCH_OWNED_SECRETS,
+                    ) {
+                        Some(true) => Action::requeue(Duration::ZERO),
+                        Some(false) => {
                             let resync = state
                                 .ctx
                                 .config
                                 .jittered_resync_interval(getrandom::u64().unwrap_or_default());
                             Action::requeue(hint.map_or(resync, |h| h.min(resync)))
-                        } else {
-                            Action::await_change()
                         }
-                    }
+                        None => Action::await_change(),
+                    },
                     Err(()) => match state.inventory.record_failure(&key, &uid) {
                         Some(delay) => Action::requeue(delay),
                         None => Action::await_change(),

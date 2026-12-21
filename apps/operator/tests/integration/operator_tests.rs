@@ -1969,7 +1969,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         preview_controller::PreviewController, stack_controller::StackController,
     };
     use serde_json::Value;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct WatchGuard(Arc<Mutex<BTreeMap<String, usize>>>, String);
@@ -2047,34 +2047,30 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         let hold_next = Arc::new(AtomicUsize::new(0));
         let p2_gate = Arc::new(tokio::sync::Notify::new());
         let (list_hold_tx, list_hold_rx) = watch::channel(false);
+        let (gap_cm_tx, gap_cm_rx) = watch::channel(true);
+        let gap_secs = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
         let lm = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
         let starts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
         let active = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
-        let (st, ac, cl, ol, sl, ef, hf, pg, lmt) = (
+        let (st, ac, cl, ol, sl) = (
             starts.clone(),
             active.clone(),
             cur_list.clone(),
             once_list.clone(),
             sec_list.clone(),
+        );
+        let (ef, hf, pg, lmt, gs) = (
             err_next.clone(),
             hold_next.clone(),
             p2_gate.clone(),
             lm.clone(),
+            gap_secs.clone(),
         );
         let cp = cr_prefix.clone();
         let service = tower::service_fn(move |req: Request<KubeBody>| {
-            let (st, ac, cl, ol, sl, ef, hf, pg, lm, mut lhr) = (
-                st.clone(),
-                ac.clone(),
-                cl.clone(),
-                ol.clone(),
-                sl.clone(),
-                ef.clone(),
-                hf.clone(),
-                pg.clone(),
-                lm.clone(),
-                list_hold_rx.clone(),
-            );
+            let (st, ac, cl, ol, sl) = (st.clone(), ac.clone(), cl.clone(), ol.clone(), sl.clone());
+            let (gs, ef, hf, pg, lm) = (gs.clone(), ef.clone(), hf.clone(), pg.clone(), lm.clone());
+            let (mut lhr, mut gcr) = (list_hold_rx.clone(), gap_cm_rx.clone());
             let (prx, srx, crx, rtx, etx) = (
                 prim_rx.clone(),
                 sec_rx.clone(),
@@ -2151,11 +2147,15 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                     }
                     if path.contains("/hold-") {
                         let _ = lhr.wait_for(|h| !*h).await;
+                    } else if path.contains("/gap-") && path.ends_with("/configmaps") {
+                        let _ = gcr.wait_for(|h| !*h).await;
                     }
                     g.1 = true;
                     let body = if path == sp {
                         let _ = etx.send("sec-list");
                         sl.lock().clone()
+                    } else if let Some(v) = gs.lock().get(&path).cloned() {
+                        v
                     } else {
                         if path == cm {
                             let _ = etx.send("cm-list");
@@ -2164,13 +2164,15 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                     };
                     return Ok(json_response(StatusCode::OK, &body));
                 }
-                if req.method() == Method::GET && path.starts_with(&cp) {
+                let gap = path.contains("/namespaces/gap-");
+                if req.method() == Method::GET && (path.starts_with(&cp) || gap) {
                     let _ = rtx.send(path);
-                    return Ok(k8s_status(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "InternalError",
-                        "transient",
-                    ));
+                    let (st, r) = if gap {
+                        (StatusCode::NOT_FOUND, "NotFound")
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")
+                    };
+                    return Ok(k8s_status(st, r, "test"));
                 }
                 Ok(k8s_status(StatusCode::NOT_FOUND, "NotFound", &path))
             }
@@ -2463,6 +2465,37 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         assert!(peak > 0 && peak <= 16, "{kind} peak={peak}");
         sec_ev("MODIFIED", "source-3", "20", false);
         assert_eq!(next(&mut rec_rx, 500, "active").await, cr_path);
+        let gs_path = |ns: &str| format!("/api/v1/namespaces/{ns}/secrets");
+        let set_gap = |ns: &str, name: &str, rv: &str, own: bool| {
+            let mut m = json!({"name":name,"namespace":ns,"resourceVersion":rv});
+            if own {
+                m["ownerReferences"] = json!([{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"app","uid":"g0","controller":true}]);
+            }
+            let it = if name.is_empty() {
+                json!([])
+            } else {
+                json!([{"apiVersion":"v1","kind":"Secret","metadata":m}])
+            };
+            gap_secs.lock().insert(gs_path(ns), json!({"apiVersion":"v1","kind":"SecretList","metadata":{"resourceVersion":rv},"items":it}));
+        };
+        let l0 = lmt[3].load(Ordering::SeqCst);
+        for (ns, s, n, o) in [
+            ("gap-rot", "src", "src", false),
+            ("gap-del", "src", "src", false),
+            ("gap-none", "", "app-gamja", true),
+        ] {
+            set_gap(ns, n, "1", o);
+            let o = json!({"type":"ADDED","object":make_cr(ns,"app","g0",s)});
+            prim_tx.send(watch_line(o)).unwrap();
+            wait_ev("prim").await;
+        }
+        for _ in 0..3 {
+            next(&mut rec_rx, 1000, "gap init").await;
+        }
+        assert_eq!(lmt[3].load(Ordering::SeqCst), l0, "{kind} gap early");
+        set_gap("gap-rot", "src", "2", false);
+        set_gap("gap-del", "", "2", false);
+        assert!(rec_rx.try_recv().is_err(), "{kind} gap woke while held");
         send_ns("DELETED", "hold-00", "h0");
         wait_ev("prim").await;
         for _ in 0..32 {
@@ -2471,7 +2504,7 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         assert!(lmt[2].load(Ordering::SeqCst) >= 2, "{kind} cancel");
         list_hold_tx.send(false).expect("release");
         let wait_ns = async |ns: &str| {
-            let w = format!("/api/v1/namespaces/{ns}/secrets");
+            let w = gs_path(ns);
             for _ in 0..4096 {
                 if starts.lock().contains_key(&w) {
                     return;
@@ -2483,107 +2516,94 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         for i in 1..12 {
             wait_ns(&format!("hold-{i:02}")).await;
         }
+        for ns in ["gap-rot", "gap-del", "gap-none"] {
+            wait_ns(ns).await;
+        }
+        let gp = |ns: &str| format!("/apis/stack.gamja.io/v1alpha1/namespaces/{ns}/{plural}/app");
+        let mut want = BTreeSet::from([gp("gap-rot"), gp("gap-del")]);
+        if is_preview {
+            want.insert(gp("gap-none"));
+        }
+        let mut got = BTreeSet::new();
+        while let Ok(Some(p)) =
+            tokio::time::timeout(Duration::from_millis(500), rec_rx.recv()).await
+        {
+            got.insert(p);
+            if got.len() == want.len() {
+                break;
+            }
+        }
+        assert_eq!(got, want, "{kind} gap");
+        gap_cm_tx.send(false).expect("gap cm");
+        for ns in ["gap-rot", "gap-del", "gap-none"] {
+            send_ns("DELETED", ns, "g0");
+            wait_ev("prim").await;
+        }
+        while rec_rx.try_recv().is_ok() {}
         let bad = |p: &String| p.contains("churn-00") || p.contains("hold-00");
         assert!(!starts.lock().keys().any(bad), "{kind} stale");
-        let send_batch = |lines: String| {
-            let _ = prim_tx.send(
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(KubeBody::from(lines.into_bytes()))
-                    .expect("batch"),
-            );
+        let send_b = |b: String| {
+            prim_tx
+                .send(Response::new(KubeBody::from(b.into_bytes())))
+                .unwrap()
         };
-        let push_ns = |buf: &mut String, ev: &str, ns: &str, u: &str| {
+        let push = |s: &mut String, ev: &str, ns: &str, u: &str| {
             use std::fmt::Write as _;
             let o = make_cr(ns, "app", u, "");
-            let _ = writeln!(buf, "{{\"type\":\"{ev}\",\"object\":{o}}}");
+            let _ = writeln!(s, "{{\"type\":\"{ev}\",\"object\":{o}}}");
+        };
+        let wait_n = async |pfx: &str, want: usize, t: std::time::Instant| {
+            let live = || {
+                active
+                    .lock()
+                    .iter()
+                    .filter(|(k, v)| k.starts_with(pfx) && **v > 0)
+                    .count()
+            };
+            while live() != want {
+                assert!(t.elapsed() < Duration::from_secs(60), "{kind} {pfx}");
+                tokio::task::yield_now().await;
+            }
         };
         for n in [64usize, 65, 1000, 10_000] {
             lmt[1].store(0, Ordering::SeqCst);
-            let before = lmt[3].load(Ordering::SeqCst);
-            let t0 = std::time::Instant::now();
+            let (before, t0) = (lmt[3].load(Ordering::SeqCst), std::time::Instant::now());
             let (ns0, ns1) = (format!("s{n}-00000"), format!("s{n}-00001"));
-            let (u0, u1, r0) = (format!("u{n}-0"), format!("u{n}-1"), format!("r{n}-0"));
-            let mut batch = String::with_capacity(n * 320);
+            let r0 = format!("r{n}-0");
+            let mut b = String::with_capacity(n * 320);
             for i in 0..n {
                 let (ns, u) = (format!("s{n}-{i:05}"), format!("u{n}-{i}"));
-                push_ns(&mut batch, "ADDED", &ns, &u);
+                push(&mut b, "ADDED", &ns, &u);
             }
-            push_ns(&mut batch, "ADDED", &ns0, &r0);
-            push_ns(&mut batch, "DELETED", &ns0, &u0);
-            push_ns(&mut batch, "DELETED", &ns1, &u1);
-            send_batch(batch);
+            push(&mut b, "ADDED", &ns0, &r0);
+            push(&mut b, "DELETED", &ns0, &format!("u{n}-0"));
+            push(&mut b, "DELETED", &ns1, &format!("u{n}-1"));
+            send_b(b);
             wait_ev("prim").await;
             let tp = std::time::Instant::now();
-            let sev =
-                json!({"type":"MODIFIED","object":sec_obj("source-3",&format!("p{n}"),false)});
-            let _ = sec_tx.send(watch_line(sev));
+            let ev = json!({"type":"MODIFIED","object":sec_obj("source-3",&format!("p{n}"),false)});
+            let _ = sec_tx.send(watch_line(ev));
             assert_eq!(next(&mut rec_rx, 5000, "concurrent primary").await, cr_path);
-            let prim_us = tp.elapsed().as_micros();
-            let prefix = format!("/api/v1/namespaces/s{n}-");
-            let mut first_ms = None;
-            loop {
-                let n_live = active
-                    .lock()
-                    .iter()
-                    .filter(|(k, v)| k.starts_with(&prefix) && **v > 0)
-                    .count();
-                if first_ms.is_none() && n_live > 0 {
-                    first_ms = Some(t0.elapsed().as_secs_f64() * 1e3);
-                }
-                if n_live == (n - 1) * 2 {
-                    break;
-                }
-                assert!(
-                    t0.elapsed() < Duration::from_secs(60),
-                    "{kind} n={n} {n_live}"
-                );
-                tokio::task::yield_now().await;
-            }
-            let last_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let pfx = format!("/api/v1/namespaces/s{n}-");
+            wait_n(&pfx, (n - 1) * 2, t0).await;
             let p = lmt[1].load(Ordering::SeqCst);
             assert!(p <= 16, "{kind} n={n} peak={p}");
-            let ls = lmt[3].load(Ordering::SeqCst) - before;
-            let (dk, rk) = (
-                format!("/api/v1/namespaces/{ns1}/secrets"),
-                format!("/api/v1/namespaces/{ns0}/secrets"),
+            let cnt = |ns: &str| active.lock().get(&gs_path(ns)).copied().unwrap_or(0);
+            assert_eq!((cnt(&ns1), cnt(&ns0)), (0, 1), "{kind} n={n}");
+            let (ms, pu, ls) = (
+                t0.elapsed().as_secs_f64() * 1e3,
+                tp.elapsed().as_micros(),
+                lmt[3].load(Ordering::SeqCst) - before,
             );
-            {
-                let a = active.lock();
-                assert_eq!(a.get(&dk).copied().unwrap_or(0), 0, "{kind} n={n} del live");
-                assert_eq!(a.get(&rk).copied().unwrap_or(0), 1, "{kind} n={n} rep dead");
-            }
-            println!(
-                "{kind} n={n} p={p} l={ls} first_ms={:.1} last_ms={last_ms:.1} prim_us={prim_us}",
-                first_ms.unwrap_or(0.0)
-            );
-            let mut del = String::with_capacity(n * 320);
+            println!("{kind} n={n} p={p} l={ls} ms={ms:.1} prim_us={pu}");
+            let mut d = String::with_capacity(n * 320);
             for i in 0..n {
-                let (ns, u) = (
-                    format!("s{n}-{i:05}"),
-                    if i == 0 {
-                        r0.clone()
-                    } else {
-                        format!("u{n}-{i}")
-                    },
-                );
-                push_ns(&mut del, "DELETED", &ns, &u);
+                let (ns, ui) = (format!("s{n}-{i:05}"), format!("u{n}-{i}"));
+                push(&mut d, "DELETED", &ns, if i == 0 { &r0 } else { &ui });
             }
-            send_batch(del);
+            send_b(d);
             wait_ev("prim").await;
-            let td = std::time::Instant::now();
-            while active
-                .lock()
-                .iter()
-                .any(|(k, v)| k.starts_with(&prefix) && *v > 0)
-            {
-                assert!(
-                    td.elapsed() < Duration::from_secs(60),
-                    "{kind} n={n} del leak"
-                );
-                tokio::task::yield_now().await;
-            }
+            wait_n(&pfx, 0, std::time::Instant::now()).await;
         }
         // 8. Last live delete stops watches; zero-secret CR keeps owner CM watch & catches missed delete.
         let (s2, c2) = counts(&starts);
@@ -2618,28 +2638,18 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
         );
         prim_tx.send(expired()).expect("staged shutdown");
         wait_ev("p2-hold").await;
-        let mut shut_batch = String::new();
+        let mut sb = String::new();
         for i in 0..100 {
-            push_ns(
-                &mut shut_batch,
-                "ADDED",
-                &format!("shut-{i:03}"),
-                &format!("sh{i}"),
-            );
+            push(&mut sb, "ADDED", &format!("shut-{i:03}"), &format!("sh{i}"));
         }
-        send_batch(shut_batch);
+        send_b(sb);
         stop_tx.send(true).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(1), run_task)
             .await
             .expect("exit")
             .expect("join")?;
-        assert!(
-            !starts
-                .lock()
-                .keys()
-                .any(|p| p.contains("tenant-c") || p.contains("shut-")),
-            "{kind} staged tenant-c or shut-* watcher started on shutdown"
-        );
+        let bad_s = |p: &String| p.contains("tenant-c") || p.contains("shut-");
+        assert!(!starts.lock().keys().any(bad_s), "{kind} shut leaked");
         assert!(
             active.lock().values().all(|&n| n == 0),
             "{kind} active watches after shutdown"
