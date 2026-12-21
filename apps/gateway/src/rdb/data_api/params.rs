@@ -44,7 +44,6 @@ pub fn rewrite_named_sql(sql: &str) -> Result<(String, Vec<String>), DataApiErro
                 }
                 has_positional = true;
             }
-            Marker::Semicolon => {}
         }
     }
     out.push_str(&sql[copied..]);

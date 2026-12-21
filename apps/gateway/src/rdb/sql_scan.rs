@@ -1,85 +1,47 @@
 //! Executable SQL markers shared by both gateway protocols.
 
+use contracts::rdb::sql_token::{SqlCursor, SqlToken};
+
 pub(crate) enum Marker<'a> {
     Named(&'a str),
     Positional(&'a str),
-    Semicolon,
 }
 
-/// Stream byte offsets and borrowed parameters. All delimiters are ASCII,
-/// so slices start and end on UTF-8 boundaries even when stepping by byte.
+/// Stream byte offsets and borrowed parameters using [`SqlCursor`] lexical rules.
+/// Stops on EOF or lexer errors so preflight callers defer syntax diagnostics to the
+/// transaction gate or engine, matching `split_sql_statements`.
 pub(crate) fn markers(sql: &str) -> impl Iterator<Item = (usize, Marker<'_>)> {
-    let bytes = sql.as_bytes();
-    let mut i = 0;
+    let mut cursor = SqlCursor::new(sql);
     std::iter::from_fn(move || {
-        while i < bytes.len() {
-            let start = i;
-            i += 1;
-            match bytes[start] {
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
-                    while bytes
-                        .get(i)
-                        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
-                    {
-                        i += 1;
-                    }
+        loop {
+            match cursor.next_token() {
+                Ok(None) | Err(_) => return None,
+                Ok(Some(SqlToken::Param(raw))) => {
+                    return Some((cursor.pos() - 1 - raw.len(), Marker::Positional(raw)));
                 }
-                b';' => return Some((start, Marker::Semicolon)),
-                // Doubled quotes close and immediately reopen protected spans.
-                quote @ (b'\'' | b'"') => {
-                    i = sql[i..]
-                        .find(char::from(quote))
-                        .map_or(bytes.len(), |n| i + n + 1);
-                }
-                b'-' if bytes.get(i) == Some(&b'-') => {
-                    i += sql[i..].find('\n').unwrap_or(bytes.len() - i);
-                }
-                b'/' if bytes.get(i) == Some(&b'*') => {
-                    i += 1;
-                    let mut depth = 1usize;
-                    while depth > 0 && i < bytes.len() {
-                        match &bytes[i..] {
-                            [b'/', b'*', ..] => {
-                                depth += 1;
-                                i += 2;
-                            }
-                            [b'*', b'/', ..] => {
-                                depth -= 1;
-                                i += 2;
-                            }
-                            _ => i += 1,
+                Ok(Some(SqlToken::Other(":"))) => {
+                    let offset = cursor.pos() - 1;
+                    let rest = cursor.rest();
+                    match cursor.peek_byte() {
+                        Some(b':' | b'=') => cursor.advance(1),
+                        Some(b) if b.is_ascii_digit() => {
+                            let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+                            cursor.advance(n);
                         }
-                    }
-                }
-                b':' if matches!(bytes.get(i), Some(b':' | b'=')) => i += 1,
-                b':' | b'$' if bytes.get(i).is_some_and(u8::is_ascii_digit) => {
-                    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                        i += 1;
-                    }
-                    if bytes[start] == b'$' {
-                        return Some((start, Marker::Positional(&sql[start + 1..i])));
-                    }
-                }
-                b':' | b'$' => {
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                    {
-                        i += 1;
-                    }
-                    if bytes[start] == b':' {
-                        if i > start + 1 {
-                            return Some((start, Marker::Named(&sql[start + 1..i])));
+                        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
+                            let n = rest
+                                .bytes()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                                .count();
+                            cursor.advance(n);
+                            return Some((offset, Marker::Named(&rest[..n])));
                         }
-                    } else if bytes.get(i) == Some(&b'$') {
-                        i += 1;
-                        let tag = &sql[start..i];
-                        i = sql[i..]
-                            .find(tag)
-                            .map_or(bytes.len(), |n| i + n + tag.len());
+                        _ => {}
                     }
                 }
-                _ => {}
+                Ok(Some(_)) => {}
             }
         }
-        None
     })
+    .fuse()
 }
