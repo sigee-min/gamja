@@ -215,3 +215,53 @@ fn table_merge_checkpoint_and_cdc_and_bucket_receipts_survive_primary_loss_and_f
     drop((rt, tables, stores));
     restarted.shutdown()
 }
+
+#[test]
+fn branch_table_rpc_isolation_and_routing() -> Result<()> {
+    use contracts::{
+        branch::BranchScope,
+        branch_rpc::BranchRpcReq,
+        table::{BranchTableRpcReqRef as Q, BranchTableRpcResp as R, *},
+    };
+    let k4 = crate::k4_harness::K4AgentNode::start("rpc-min")?;
+    let node = k4.node();
+    let spec = TableSpec::from(fixtures::table_schema_with_gsi_and_vec(1, "rpc_min"));
+    let router = node.table_router().expect("router");
+    let tid = router.create_table(&spec)?.id;
+    let (ca, cert, key) = crate::test_pki().table_gateway_tls();
+    let pool = transport::DirectPeerPool::new_mtls(ca, cert, key)?;
+    let t = std::time::Duration::from_secs(5);
+    let btc = pool.branch_table_client(node.rpc_addr(), t)?;
+    let bid = BranchId::parse("feat/rpc")?;
+    let ctx = fixtures::branch_context(&bid);
+    let miss = fixtures::branch_context(&BranchId::parse("feat/miss")?);
+    let br = fixtures::branch_req(&bid, None, BranchScope::Table("rpc_min".into()));
+    pool.branch_client(node.rpc_addr(), t)?
+        .call(&BranchRpcReq::CreateBranch(br))?;
+    let put = fixtures::test_put(tid, "b1", "v");
+    let get: GetItemReq = j(&format!(
+        r#"{{"table_id":{},"key":{{"pk":{{"String":"b1"}},"sk":{{"Number":"1"}}}},"consistent_read":true,"expr_attr_names":{{}}}}"#,
+        tid.0
+    ));
+    let vq: VectorQueryReq = j(&format!(
+        r#"{{"table_id":{},"index_name":"vec_idx","vector":[1.0,0.0,0.0,0.0],"top_k":2,"nprobe":null,"oversample":null,"partition_key":null,"filter":null,"consistent_read":true,"include_vector":false,"include_item":false}}"#,
+        tid.0
+    ));
+    let (req, c) = (&put, &ctx);
+    assert!(matches!(
+        btc.call(Q::PutItem { req, ctx: c })?,
+        R::PutItem(_)
+    ));
+    assert!(
+        matches!(btc.call(Q::GetItem { req: &get, ctx: c })?, R::GetItem(r) if r.item.is_some())
+    );
+    assert!(
+        matches!(btc.call(Q::GetItem { req: &get, ctx: &miss })?, R::Err(e) if e.kind == "not_found")
+    );
+    assert!(
+        matches!(btc.call(Q::VectorQuery { req: &vq, ctx: c })?, R::VectorQuery(r) if r.hits.len() == 1 && r.hits[0].key.pk == KeyScalar::String("b1".into()))
+    );
+    let eng = router.engine_for_table(tid)?;
+    assert!(eng.get_item(&get)?.item.is_none() && eng.vector_query(&vq)?.hits.is_empty());
+    k4.shutdown()
+}

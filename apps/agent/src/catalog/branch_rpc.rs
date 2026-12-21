@@ -34,6 +34,49 @@ pub struct AgentBranchRpc {
     stack_service: Arc<StackBranchService>,
 }
 
+macro_rules! dispatch_branch_table {
+    ($self:ident, $req:expr; $(($var:ident, $method:ident, $req_ty:ty, $resp_ty:ty, $mode:ident),)+) => {
+        match $req {
+            BranchTableRpcReq::Fork(req) => {
+                $self.owner_fork(&req)?;
+                BranchTableRpcResp::Fork
+            }
+            BranchTableRpcReq::Gsi(req) => BranchTableRpcResp::Gsi(
+                $self.table_runtime_for(req.table)?
+                    .timed_read(|e| e.branch_gsi_owner(&req))?,
+            ),
+            BranchTableRpcReq::DescribeTable { ctx, table_name } => {
+                match $self.describe_auto_index_generation(&ctx, &table_name)? {
+                    Some(schema) => BranchTableRpcResp::TableSchema(Box::new(schema)),
+                    None => $self.branch_router.describe_table(&ctx, &table_name),
+                }
+            }
+            $(BranchTableRpcReq::$var { req, ctx } => BranchTableRpcResp::$var(
+                dispatch_branch_table!(@exec $self, $mode, $method, req, ctx),
+            ),)+
+        }
+    };
+    (@exec $self:ident, write, $method:ident, $req:ident, $ctx:ident) => {
+        $self
+            .table_runtime_for($req.table_id)?
+            .timed_write(|e| e.$method(&$req, Some(&$ctx)))?
+    };
+    (@exec $self:ident, read, $method:ident, $req:ident, $ctx:ident) => {{
+        let mut $req = $req;
+        $self.branch_read_target(&$ctx, $req.table_id, |rt, id, c| {
+            $req.table_id = id;
+            rt.timed_read(|e| e.$method(&$req, Some(c)))
+        })?
+    }};
+    (@exec $self:ident, vector, $method:ident, $req:ident, $ctx:ident) => {{
+        let mut $req = $req;
+        $self.branch_read_target(&$ctx, $req.table_id, |rt, id, c| {
+            $req.table_id = id;
+            rt.engine().$method(&$req, Some(c))
+        })?
+    }};
+}
+
 impl AgentBranchRpc {
     pub fn new(
         branch_router: Arc<MicroStoreBranchRouter>,
@@ -201,75 +244,11 @@ impl AgentBranchRpc {
         }
     }
     fn dispatch_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
-        Ok(match req {
-            BranchTableRpcReq::Fork(req) => {
-                self.owner_fork(&req)?;
-                BranchTableRpcResp::Fork
-            }
-            BranchTableRpcReq::Gsi(req) => BranchTableRpcResp::Gsi(
-                self.table_runtime_for(req.table)?
-                    .timed_read(|e| e.branch_gsi_owner(&req))?,
-            ),
-            BranchTableRpcReq::PutItem { req, ctx } => BranchTableRpcResp::PutItem(
-                self.table_runtime_for(req.table_id)?
-                    .timed_write(|e| e.put_item_branch(&req, Some(&ctx)))?,
-            ),
-            BranchTableRpcReq::GetItem { mut req, ctx } => BranchTableRpcResp::GetItem(
-                self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
-                    req.table_id = table_id;
-                    rt.timed_read(|e| e.get_item_branch(&req, Some(target_ctx)))
-                })?,
-            ),
-            BranchTableRpcReq::UpdateItem { req, ctx } => BranchTableRpcResp::UpdateItem(
-                self.table_runtime_for(req.table_id)?
-                    .timed_write(|e| e.update_item_branch(&req, Some(&ctx)))?,
-            ),
-            BranchTableRpcReq::DeleteItem { req, ctx } => BranchTableRpcResp::DeleteItem(
-                self.table_runtime_for(req.table_id)?
-                    .timed_write(|e| e.delete_item_branch(&req, Some(&ctx)))?,
-            ),
-            BranchTableRpcReq::Query { mut req, ctx } => BranchTableRpcResp::Query(
-                self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
-                    req.table_id = table_id;
-                    rt.timed_read(|e| e.query_branch(&req, Some(target_ctx)))
-                })?,
-            ),
-            BranchTableRpcReq::Scan { mut req, ctx } => BranchTableRpcResp::Scan(
-                self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
-                    req.table_id = table_id;
-                    rt.timed_read(|e| e.scan_branch(&req, Some(target_ctx)))
-                })?,
-            ),
-            BranchTableRpcReq::VectorQuery { mut req, ctx } => BranchTableRpcResp::VectorQuery(
-                self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
-                    req.table_id = table_id;
-                    rt.engine().vector_query_branch(&req, Some(target_ctx))
-                })?,
-            ),
-            BranchTableRpcReq::HybridQuery { mut req, ctx } => BranchTableRpcResp::HybridQuery(
-                self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
-                    req.table_id = table_id;
-                    rt.engine().hybrid_query_branch(&req, Some(target_ctx))
-                })?,
-            ),
-            BranchTableRpcReq::MultiVectorQuery { mut req, ctx } => {
-                BranchTableRpcResp::MultiVectorQuery(self.branch_read_target(
-                    &ctx,
-                    req.table_id,
-                    |rt, table_id, target_ctx| {
-                        req.table_id = table_id;
-                        rt.engine()
-                            .multi_vector_query_branch(&req, Some(target_ctx))
-                    },
-                )?)
-            }
-            BranchTableRpcReq::DescribeTable { ctx, table_name } => {
-                match self.describe_auto_index_generation(&ctx, &table_name)? {
-                    Some(schema) => BranchTableRpcResp::TableSchema(Box::new(schema)),
-                    None => self.branch_router.describe_table(&ctx, &table_name),
-                }
-            }
-        })
+        Ok(contracts::for_each_branch_table_op!(
+            dispatch_branch_table,
+            self,
+            req
+        ))
     }
 }
 

@@ -95,6 +95,7 @@ struct RecordingBackend {
     seeded_item: Item,
     recorded: Mutex<RecordedReads>,
     multi_part: Mutex<Option<MultiPartStub>>,
+    branch_state: Mutex<(bool, u64, u32)>,
 }
 
 impl RecordingBackend {
@@ -292,13 +293,14 @@ impl VectorSearchPort for RecordingBackend {
 
 impl BranchRpcHandler for RecordingBackend {
     fn handle_branch(&self, req: BranchRpcReq) -> model::Result<BranchRpcResp> {
+        let base_generation = self.branch_state.lock().1;
         match req {
             BranchRpcReq::GetBranch(id) if id.as_str() == BRANCH => {
                 Ok(BranchRpcResp::Branch(Some(BranchRef {
                     branch_id: BranchId::parse(BRANCH)?,
                     parent_branch: Some(BranchId::main()),
                     scope: BranchScope::Table(TABLE.into()),
-                    base_generation: 1,
+                    base_generation,
                     base_timestamp_ms: 1_700_000_000_000,
                     created_at_ms: 1_700_000_000_000,
                     overlay_key_count: 0,
@@ -313,10 +315,16 @@ impl BranchRpcHandler for RecordingBackend {
         }
     }
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> model::Result<BranchTableRpcResp> {
+        if self.branch_state.lock().0 {
+            return Ok(BranchTableRpcResp::Fork);
+        }
         match req {
-            BranchTableRpcReq::DescribeTable { table_name, .. } if table_name == TABLE => Ok(
-                BranchTableRpcResp::TableSchema(Box::new(self.schema.clone())),
-            ),
+            BranchTableRpcReq::DescribeTable { table_name, .. } if table_name == TABLE => {
+                self.branch_state.lock().2 += 1;
+                Ok(BranchTableRpcResp::TableSchema(Box::new(
+                    self.schema.clone(),
+                )))
+            }
             BranchTableRpcReq::Scan { req, .. } => {
                 self.recorded.lock().branch_scans.push(req.clone());
                 Ok(BranchTableRpcResp::Scan(self.mem.scan(&req)?))
@@ -535,6 +543,7 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
         seeded_item,
         recorded: Mutex::new(RecordedReads::default()),
         multi_part: Mutex::new(None),
+        branch_state: Mutex::new((false, 1, 0)),
     });
     let pki = ClusterTestPki::new();
     let (agent_cert, agent_key) = pki.leaf_bytes(PeerRole::Agent, "table-read-opt-agent");
@@ -675,6 +684,32 @@ async fn signed_gateway_rejects_malformed_read_options_and_preserves_valid_reads
             .await;
         assert_eq!(other["Count"], 0);
     }
+    let scan_b = json!({"TableName": TABLE, "BranchName": BRANCH});
+    let desc = backend.branch_state.lock().2;
+    backend.branch_state.lock().0 = true;
+    assert!(
+        client
+            .call(DDB, "DynamoDB_20120810.Scan", scan_b.clone())
+            .await
+            .0
+            .is_server_error()
+    );
+    *backend.branch_state.lock() = (false, 2, desc);
+    assert_eq!(
+        client
+            .call_ok(DDB, "DynamoDB_20120810.Scan", scan_b, "fork-reuse")
+            .await["Count"],
+        1
+    );
+    assert_eq!(backend.branch_state.lock().2, desc + 1);
+    let (st, p) = client
+        .call(
+            DDB,
+            "DynamoDB_20120810.Scan",
+            json!({"TableName": auth_sessions_spec().name, "BranchName": BRANCH}),
+        )
+        .await;
+    assert!(st.is_client_error() && p["__type"].as_str().unwrap_or("").contains("AccessDenied"));
 
     // 2. GetItem, Query, BatchGetItem
     let key = key_json("p1");
@@ -1243,6 +1278,7 @@ async fn signed_gateway_hybrid_search_preserves_dense_order_across_partitions() 
         seeded_item,
         recorded: Mutex::new(RecordedReads::default()),
         multi_part: Mutex::new(None),
+        branch_state: Mutex::new((false, 1, 0)),
     });
     let pki = ClusterTestPki::new();
     let (agent_cert, agent_key) = pki.leaf_bytes(PeerRole::Agent, "gw-dense-merge-agent");
