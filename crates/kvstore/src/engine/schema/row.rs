@@ -148,7 +148,8 @@ pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
     let len = match kind {
         KeyType::String | KeyType::Deleted => 0,
         KeyType::List | KeyType::Hash | KeyType::Set | KeyType::ZSet => {
-            req_u64(&item, ATTR_LEN, "missing length")?
+            super::check_collection_len(req_u64(&item, ATTR_LEN, "missing length")?)
+                .map_err(|_| meta_err("invalid length"))?
         }
     };
     if kind == KeyType::List && i128::from(tail) - i128::from(head) != i128::from(len) {

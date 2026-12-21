@@ -175,6 +175,13 @@ pub(super) fn check_field_len(raw: &[u8]) -> Result<(), RespValue> {
     check_len(raw, MAX_FIELD_BYTES, "field/member")
 }
 
+/// Enforce the single signed-RESP collection length bound (`0..=i64::MAX`).
+pub(super) fn check_collection_len(len: u64) -> Result<u64, RespValue> {
+    i64::try_from(len)
+        .map(|_| len)
+        .map_err(|_| RespValue::error("ERR collection length overflow"))
+}
+
 fn field_sk(prefix: &str, version: u64, raw: &[u8]) -> Result<String, RespValue> {
     check_field_len(raw)?;
     check_sk(format!("{prefix}{version:016x}:{}", encode_key_bytes(raw)))
@@ -339,6 +346,31 @@ fn metadata_requires_writer_fields_even_when_zero() {
             ] {
                 bad.insert(field.into(), value);
                 assert!(parse_meta(bad.clone()).is_err(), "{kind:?} {field}");
+            }
+        }
+        if matches!(kind, KeyType::String | KeyType::Deleted) {
+            continue;
+        }
+        for (head, tail, len, valid) in [
+            (0, 0, 0, true),
+            (0, i64::MAX, i64::MAX as u64, true),
+            (i64::MIN, 0, i64::MAX as u64 + 1, false),
+            (i64::MIN, i64::MAX, u64::MAX, false),
+        ] {
+            let mut ranged = KeyMeta::fresh(kind, 0, None);
+            (ranged.rev, ranged.len) = (0, len);
+            if kind == KeyType::List {
+                (ranged.head, ranged.tail) = (head, tail);
+            }
+            let parsed = parse_meta(meta_item("pk".into(), &mut ranged));
+            if valid {
+                assert_eq!(parsed, Ok(ranged), "{kind:?} len={len}");
+            } else {
+                assert_eq!(
+                    parsed,
+                    Err(RespValue::error("ERR corrupt key metadata: invalid length")),
+                    "{kind:?} len={len}"
+                );
             }
         }
     }
