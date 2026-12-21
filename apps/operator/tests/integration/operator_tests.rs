@@ -2524,12 +2524,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             let prefix = format!("/api/v1/namespaces/s{n}-");
             let mut first_ms = None;
             loop {
-                let a = active.lock();
-                let n_live = a
+                let n_live = active
+                    .lock()
                     .iter()
                     .filter(|(k, v)| k.starts_with(&prefix) && **v > 0)
                     .count();
-                drop(a);
                 if first_ms.is_none() && n_live > 0 {
                     first_ms = Some(t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -2550,10 +2549,11 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
                 format!("/api/v1/namespaces/{ns1}/secrets"),
                 format!("/api/v1/namespaces/{ns0}/secrets"),
             );
-            let a = active.lock();
-            assert_eq!(a.get(&dk).copied().unwrap_or(0), 0, "{kind} n={n} del live");
-            assert_eq!(a.get(&rk).copied().unwrap_or(0), 1, "{kind} n={n} rep dead");
-            drop(a);
+            {
+                let a = active.lock();
+                assert_eq!(a.get(&dk).copied().unwrap_or(0), 0, "{kind} n={n} del live");
+                assert_eq!(a.get(&rk).copied().unwrap_or(0), 1, "{kind} n={n} rep dead");
+            }
             println!(
                 "{kind} n={n} p={p} l={ls} first_ms={:.1} last_ms={last_ms:.1} prim_us={prim_us}",
                 first_ms.unwrap_or(0.0)
