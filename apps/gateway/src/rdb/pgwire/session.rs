@@ -666,13 +666,15 @@ async fn emit_query_result<S: AsyncWrite + Unpin>(
             FormatCodes::Broadcast(fmt) => row
                 .values
                 .iter()
-                .map(|val| encode_pg_value(val, fmt))
+                .zip(&res.columns)
+                .map(|(val, col)| encode_pg_value(val, col, fmt))
                 .collect::<RdbResult<_>>()?,
             FormatCodes::PerItem(many) => row
                 .values
                 .iter()
+                .zip(&res.columns)
                 .zip(many)
-                .map(|(val, &fmt)| encode_pg_value(val, fmt))
+                .map(|((val, col), &fmt)| encode_pg_value(val, col, fmt))
                 .collect::<RdbResult<_>>()?,
         };
         out.data_row(&cells);

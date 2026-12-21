@@ -1,11 +1,12 @@
 //! PostgreSQL v3 text/binary value encoding & decoding backed by canonical `RdbColumnType` metadata.
 
+mod array;
 mod numeric;
 
 use contracts::rdb::{
-    RdbColumnType, RdbError, RdbResult, RdbValue, parse_float4_text, parse_float8_text,
-    parse_int2_text, parse_int4_text, parse_int8_text, parse_jsonb_binary, parse_numeric_text,
-    parse_timestamp_text, parse_uuid, parse_vector_text, validate_jsonb,
+    RdbColumnMeta, RdbColumnType, RdbError, RdbResult, RdbValue, parse_float4_text,
+    parse_float8_text, parse_int2_text, parse_int4_text, parse_int8_text, parse_jsonb_binary,
+    parse_numeric_text, parse_timestamp_text, parse_uuid, parse_vector_text, validate_jsonb,
 };
 use model::hex;
 
@@ -18,15 +19,41 @@ pub fn pg_type_size(oid: u32) -> i16 {
 }
 
 /// Encode an [`RdbValue`] into a PostgreSQL `DataRow` cell in text (`format == 0`) or binary (`format == 1`).
-pub fn encode_pg_value(val: &RdbValue, format: i16) -> RdbResult<Option<Vec<u8>>> {
+pub fn encode_pg_value(
+    val: &RdbValue,
+    col: &RdbColumnMeta,
+    format: i16,
+) -> RdbResult<Option<Vec<u8>>> {
     if matches!(val, RdbValue::Null) {
         return Ok(None);
     }
-    if format == 0 {
-        return Ok(val.to_pg_text().map(String::into_bytes));
+    if let RdbValue::Array(elems) = val {
+        return array::encode_array(elems, col, format).map(Some);
     }
-    Ok(Some(match val {
-        RdbValue::Null => unreachable!(),
+    if matches!(col.col_type, RdbColumnType::Array(_)) {
+        return Err(RdbError::internal(
+            "non-array value does not match declared array column type",
+        ));
+    }
+    if format == 0 {
+        return Ok(Some(encode_scalar_text(val)?.into_bytes()));
+    }
+    encode_scalar_binary(val).map(Some)
+}
+
+fn encode_scalar_text(val: &RdbValue) -> RdbResult<String> {
+    if matches!(val, RdbValue::Null | RdbValue::Array(_)) {
+        return Err(RdbError::internal("expected scalar pgwire value"));
+    }
+    val.to_pg_text()
+        .ok_or_else(|| RdbError::internal("missing scalar pgwire text representation"))
+}
+
+fn encode_scalar_binary(val: &RdbValue) -> RdbResult<Vec<u8>> {
+    Ok(match val {
+        RdbValue::Null | RdbValue::Array(_) => {
+            return Err(RdbError::internal("expected scalar pgwire value"));
+        }
         RdbValue::Bool(b) => vec![u8::from(*b)],
         RdbValue::Int2(v) => v.to_be_bytes().to_vec(),
         RdbValue::Int4(v) => v.to_be_bytes().to_vec(),
@@ -55,8 +82,7 @@ pub fn encode_pg_value(val: &RdbValue, format: i16) -> RdbResult<Option<Vec<u8>>
         }
         RdbValue::Numeric(s) => numeric::encode_binary_numeric(s)?,
         RdbValue::Text(s) => s.as_bytes().to_vec(),
-        RdbValue::Array(_) => val.to_pg_text().unwrap_or_default().into_bytes(),
-    }))
+    })
 }
 
 /// Decode an incoming PostgreSQL Bind parameter into [`RdbValue`].
