@@ -23,7 +23,7 @@ pub(super) use keys::collect_unique_btree_keys;
 
 use super::DmlTableCtx;
 use crate::{
-    catalog::{IndexMethod, TableConstraint},
+    catalog::{IndexMeta, IndexMethod, TableConstraint},
     exec::{RdbEngine, table_eval_columns, transaction::StatementSession},
     expr::{EvalContext, EvalRow, as_bool, eval_expr},
     mvcc::{ReservationMode, UniqueConflictPolicy},
@@ -80,6 +80,16 @@ pub(super) struct ExistingRow<'a> {
 impl RdbEngine {
     fn read_row_kv(&self, dctx: &DmlTableCtx<'_>, key: &[u8]) -> RdbResult<Option<Vec<u8>>> {
         self.read_kv_in_tx(Some(dctx.tx_id), dctx.db, dctx.root_db_id, key, None)
+    }
+
+    fn ensure_unique(&self, dctx: &DmlTableCtx<'_>, key: &[u8], ix: &IndexMeta) -> RdbResult<()> {
+        if self.read_row_kv(dctx, key)?.is_some() {
+            return Err(RdbError::unique_violation(format!(
+                "duplicate key value violates unique index \"{}\"",
+                ix.name
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn compute_pk_bytes(
@@ -377,11 +387,8 @@ impl RdbEngine {
             else {
                 continue;
             };
-            if insert && ix.unique && self.read_row_kv(dctx, &ik)?.is_some() {
-                return Err(RdbError::unique_violation(format!(
-                    "duplicate key value violates unique index \"{}\"",
-                    ix.name
-                )));
+            if insert && ix.unique {
+                self.ensure_unique(dctx, &ik, ix)?;
             }
             self.tx_manager.with_tx_mut(dctx.tx_id, |tx| {
                 if insert {
