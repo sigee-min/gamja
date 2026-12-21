@@ -56,19 +56,23 @@ pub fn cmd_hset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     let mut order: Vec<&[u8]> = Vec::with_capacity(pair_count);
     let mut dedup: HashMap<&[u8], &[u8]> = HashMap::with_capacity(pair_count);
     for pair in args[1..].as_chunks::<2>().0 {
-        let sk = match schema::hash_sk(0, &pair[0]) {
-            Ok(sk) => sk,
-            Err(e) => return e,
-        };
-        if let Some(previous) = dedup.insert(pair[0].as_ref(), pair[1].as_ref()) {
+        let field = pair[0].as_ref();
+        if let Err(e) = schema::check_field_len(field) {
+            return e;
+        }
+        if let Some(previous) = dedup.insert(field, pair[1].as_ref()) {
             // Overwritten values never reach transaction preflight. The generation
             // in the sort key has fixed width, so its value cannot affect size.
+            let sk = match schema::hash_sk(0, field) {
+                Ok(sk) => sk,
+                Err(e) => return e,
+            };
             let item = schema::binary_item(&pk, sk, previous.to_vec());
             if let Err(e) = super::storage::preflight_item(&item) {
                 return e;
             }
         } else {
-            order.push(pair[0].as_ref());
+            order.push(field);
         }
     }
     // Every distinct field requires a put plus one shared root. Bound value
