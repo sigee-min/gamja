@@ -3,7 +3,7 @@
 
 use contracts::{
     ops::table_telemetry::TableScalarId as Id,
-    table::{TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary, platform_specs},
+    table::{TableMetricsSnapshot, TableTelemetrySummary, platform_specs},
 };
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,21 +11,17 @@ use table::{
     engine::{TableEngine, codec::VecIndexManifest},
     keys,
 };
-use volume::Snapshot;
 
 const MAX_METRICS_TABLES: usize = 64;
 
-/// Table read/write/error/latency, inventory, split, CDC, TTL, and GSI counters.
+/// Table read/write/error/latency, split, CDC, TTL, and GSI live operation counters.
 #[derive(Default)]
 pub struct TableOpsCounters {
     pub read_ops_total: AtomicU64,
     pub write_ops_total: AtomicU64,
     pub errors_total: AtomicU64,
     pub latency_ns_total: AtomicU64,
-    pub items_total: AtomicU64,
-    pub total_bytes: AtomicU64,
     pub partition_splits_total: AtomicU64,
-    pub cdc_events_pending: AtomicU64,
     pub ttl_reaped_total: AtomicU64,
     pub gsi_applied_total: AtomicU64,
 }
@@ -38,19 +34,16 @@ pub struct VectorQueryCounters {
     pub nprobe_sum: AtomicU64,
 }
 
-#[derive(Default)]
-struct VectorInventory {
+/// Per-shard table rows and aggregate inventory gauges captured from one snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableInventory {
     scan: u64,
-    totals: (u64, u64),
-}
-
-impl VectorInventory {
-    fn publish(&mut self, scan: u64, totals: (u64, u64)) {
-        if scan > self.scan {
-            self.scan = scan;
-            self.totals = totals;
-        }
-    }
+    pub tables: Vec<TableMetricsSnapshot>,
+    pub items_total: u64,
+    pub total_bytes: u64,
+    pub cdc_events_pending: u64,
+    pub vector_segments: u64,
+    pub vector_segment_bytes: u64,
 }
 
 /// Counters and persisted inventory updated by Table/Vector operations and background sweeps.
@@ -60,7 +53,7 @@ pub struct TableRuntimeMetrics {
     pub vector_query: VectorQueryCounters,
     bg_compacted_total: AtomicU64,
     inventory_capture: Mutex<u64>,
-    vector_inventory: Mutex<VectorInventory>,
+    inventory: Mutex<TableInventory>,
 }
 
 impl TableRuntimeMetrics {
@@ -149,73 +142,83 @@ impl TableRuntimeMetrics {
     }
 
     /// Recomputes persisted item, byte, CDC backlog, and sealed vector segment totals
-    /// from an immutable `volume::Snapshot` without acquiring the writer mutex.
+    /// from one immutable `volume::Snapshot` without acquiring the writer mutex.
     pub fn collect_inventory(&self, engine: &TableEngine) -> Vec<TableMetricsSnapshot> {
-        let (schemas, snap, scan) = {
-            // Order the schema and snapshot capture, even when overlay writes share a generation.
-            let mut scan = self.inventory_capture.lock();
-            let Ok(schemas) = engine.list_tables() else {
-                return Vec::new();
-            };
-            let Ok(snap) = engine.store().snapshot() else {
-                return Vec::new();
-            };
-            *scan += 1;
-            (schemas, snap, *scan)
-        };
-        let (mut items, mut bytes, mut cdc_pending) = (0u64, 0u64, 0u64);
-        let mut per_table = Vec::with_capacity(schemas.len().min(MAX_METRICS_TABLES));
-
-        for schema in &schemas {
-            if let Ok(tm) = engine.table_metrics(schema.id) {
-                // Retained 2PC decision records are replay evidence; keep per-table rows without inflating live counts.
-                if schema.name != platform_specs::TX_DECISIONS_TABLE {
-                    items = items.saturating_add(tm.item_count);
-                }
-                bytes = bytes.saturating_add(tm.total_bytes);
-                cdc_pending = cdc_pending.saturating_add(tm.cdc_events_pending);
-                if per_table.len() < MAX_METRICS_TABLES {
-                    per_table.push(tm);
-                }
-            }
-        }
-        self.ops.items_total.store(items, Ordering::Relaxed);
-        self.ops.total_bytes.store(bytes, Ordering::Relaxed);
-        self.ops
-            .cdc_events_pending
-            .store(cdc_pending, Ordering::Relaxed);
-        if let Ok(totals) = Self::scan_vector_inventory(&snap, &schemas) {
-            self.vector_inventory.lock().publish(scan, totals);
-        }
-        per_table
+        self.publish_inventory(self.capture_inventory(engine))
+            .tables
     }
 
-    fn scan_vector_inventory(
-        snap: &Snapshot,
-        schemas: &[TableSchema],
-    ) -> model::Result<(u64, u64)> {
-        let (mut segments, mut segment_bytes) = (0u64, 0u64);
-        for schema in schemas {
+    /// Captures visible table rows and aggregate inventory gauges from one immutable snapshot.
+    pub fn capture_inventory(&self, engine: &TableEngine) -> model::Result<TableInventory> {
+        let (scan, snap) = {
+            // Order snapshot capture even when overlay writes share a tree generation.
+            let mut seq = self.inventory_capture.lock();
+            let snap = engine.store().snapshot()?;
+            *seq += 1;
+            (*seq, snap)
+        };
+        let schemas = engine.list_tables_from_snap(&snap)?;
+        let mut inv = TableInventory {
+            scan,
+            tables: Vec::with_capacity(schemas.len().min(MAX_METRICS_TABLES)),
+            ..TableInventory::default()
+        };
+        for schema in &schemas {
+            let tm = engine.table_metrics_from_snap(&snap, schema.id)?;
+            // Retained 2PC decision records are replay evidence; keep per-table rows without inflating live counts.
+            if schema.name != platform_specs::TX_DECISIONS_TABLE {
+                inv.items_total = inv.items_total.saturating_add(tm.item_count);
+            }
+            inv.total_bytes = inv.total_bytes.saturating_add(tm.total_bytes);
+            inv.cdc_events_pending = inv.cdc_events_pending.saturating_add(tm.cdc_events_pending);
+            if inv.tables.len() < MAX_METRICS_TABLES {
+                inv.tables.push(tm);
+            }
             for index in &schema.vector_indexes {
                 let index_id = keys::deterministic_index_id(&index.name);
                 let key = VecIndexManifest::meta_key(schema.id, index_id)?;
                 if let Some(manifest) = snap.get_with(&key, VecIndexManifest::decode)?
                     && manifest.list_count > 0
                 {
-                    segments = segments.saturating_add(1);
-                    segment_bytes = segment_bytes.saturating_add(manifest.total_bytes);
+                    inv.vector_segments = inv.vector_segments.saturating_add(1);
+                    inv.vector_segment_bytes = inv
+                        .vector_segment_bytes
+                        .saturating_add(manifest.total_bytes);
                 }
             }
         }
-        Ok((segments, segment_bytes))
+        Ok(inv)
+    }
+
+    /// Publishes a captured inventory in capture order, returning the current coherent view.
+    /// Failed scans emit a warning and preserve the last good published inventory.
+    pub fn publish_inventory(&self, inv: model::Result<TableInventory>) -> TableInventory {
+        match inv {
+            Ok(inv) => {
+                let mut published = self.inventory.lock();
+                if inv.scan > published.scan {
+                    *published = inv;
+                }
+                published.clone()
+            }
+            Err(err) => {
+                model::log::warn(
+                    "gamja-agent",
+                    "table inventory scan failed; preserving last good snapshot",
+                    &[model::log::Field::display("error", &err)],
+                );
+                self.inventory.lock().clone()
+            }
+        }
     }
 
     pub(crate) fn vector_inventory_totals(&self) -> (u64, u64) {
-        self.vector_inventory.lock().totals
+        let inv = self.inventory.lock();
+        (inv.vector_segments, inv.vector_segment_bytes)
     }
 
     pub fn refresh_inventory(&self, engine: &TableEngine) {
-        let _ = self.collect_inventory(engine);
+        let _ = self.publish_inventory(self.capture_inventory(engine));
     }
 
     /// Merges `:7000` RPC table counters with snapshot inventory and background worker stats.
@@ -224,9 +227,8 @@ impl TableRuntimeMetrics {
         engine: &TableEngine,
         mut rpc_table: TableTelemetrySummary,
     ) -> TableTelemetrySummary {
-        let tables = self.collect_inventory(engine);
+        let inv = self.publish_inventory(self.capture_inventory(engine));
         let (o, q, p) = (&self.ops, &self.vector_query, engine.vector_perf_metrics());
-        let (segs, seg_bytes) = self.vector_inventory_totals();
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let r = &mut rpc_table;
         for (id, v) in [
@@ -234,11 +236,11 @@ impl TableRuntimeMetrics {
             (Id::WriteOpsTotal, ld(&o.write_ops_total)),
             (Id::VectorQueriesTotal, ld(&q.queries_total)),
             (Id::PartitionSplitsTotal, ld(&o.partition_splits_total)),
-            (Id::ItemsTotal, ld(&o.items_total)),
-            (Id::TotalBytes, ld(&o.total_bytes)),
-            (Id::CdcEventsPending, ld(&o.cdc_events_pending)),
-            (Id::VectorSegments, segs),
-            (Id::VectorSegmentBytes, seg_bytes),
+            (Id::ItemsTotal, inv.items_total),
+            (Id::TotalBytes, inv.total_bytes),
+            (Id::CdcEventsPending, inv.cdc_events_pending),
+            (Id::VectorSegments, inv.vector_segments),
+            (Id::VectorSegmentBytes, inv.vector_segment_bytes),
             (Id::VectorCompactedDeltaTotal, ld(&self.bg_compacted_total)),
             (Id::VectorHotExtentBytes, p.hot_extent_bytes),
             (
@@ -257,7 +259,7 @@ impl TableRuntimeMetrics {
         ] {
             r.overlay_scalar(id, v);
         }
-        rpc_table.tables = tables;
+        rpc_table.tables = inv.tables;
         rpc_table
     }
 }

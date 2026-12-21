@@ -57,8 +57,17 @@ impl TableEngine {
 
     pub(super) fn table_metrics_impl(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         table_id.validate()?;
-        let snap = self.store.snapshot()?;
-        self.point_read_schema(&snap, table_id)?;
+        self.table_metrics_from_snap(&self.store.snapshot()?, table_id)
+    }
+
+    /// Reads persisted counters and live op counters for `table_id` from an existing snapshot.
+    pub fn table_metrics_from_snap(
+        &self,
+        snap: &volume::Snapshot,
+        table_id: TableId,
+    ) -> Result<TableMetricsSnapshot> {
+        table_id.validate()?;
+        self.point_read_schema(snap, table_id)?;
         let counters = snap
             .get_with(
                 &keys::meta_key(table_id, b"counters")?,
