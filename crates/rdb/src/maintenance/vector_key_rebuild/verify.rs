@@ -11,11 +11,13 @@
 //! - Counts, stable BLAKE3 checksums, and zero pending rewrites on recheck
 //! - Durable BLAKE3-sealed report separating verified staging evidence from publication status
 
+mod views;
+
 use super::{
     CatalogPin, ExitCode, InspectionMode, MaintenanceError, SourcePin, TOOL_REVISION, hex_bytes,
     inspect::{
         InspectionPlan, PlannedRow, ScopeKind, hash_values_bit_exact, inspect_snapshot_with_mode,
-        parse_branch_id, scoped_toast_owner_key,
+        scoped_toast_owner_key,
     },
     open_store_readonly,
     rebuild::{CrashPoint, RebuildConfig},
@@ -25,15 +27,13 @@ use crate::{
     catalog::IndexMethod,
     expr::prepare_missing_defaults,
     storage::{
-        branch_io::{read_key, scan_prefix_all},
+        branch_io::scan_prefix_all,
         keys::{encode_target_order_key, table_row_key, table_row_prefix},
         tuple::{decode_tuple, toast},
     },
     vector_idx::verify_persisted_vector_index,
 };
-use branch::keys as bkeys;
 use contracts::{
-    branch::AsOfPoint,
     rdb::RdbValue,
     slab::{
         SlabPort,
@@ -45,6 +45,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+use views::{verify_as_of_views, verify_branch_views};
 use volume::{Snapshot, Store};
 
 /// Separates verified staging evidence from durable post-publication certification.
@@ -131,6 +132,10 @@ impl VerifyReport {
     }
 }
 
+fn fail(msg: impl Into<String>) -> MaintenanceError {
+    MaintenanceError::new(ExitCode::VerificationFailed, msg)
+}
+
 fn row_bijection_multiset(
     rows: &[PlannedRow],
 ) -> BTreeMap<(ScopeKind, u32, u32, Vec<u8>), [u8; 32]> {
@@ -184,13 +189,10 @@ fn verify_bound_toast_receipts(
             continue;
         };
         if inc.owner != ChunkId::from_bytes(&owner_key) {
-            return Err(MaintenanceError::new(
-                ExitCode::VerificationFailed,
-                format!(
-                    "BOUND TOAST owner mismatch on {:?} (db={}, table={})",
-                    r.scope, r.root_db_id, r.table_oid
-                ),
-            ));
+            return Err(fail(format!(
+                "BOUND TOAST owner mismatch on {:?} (db={}, table={})",
+                r.scope, r.root_db_id, r.table_oid
+            )));
         }
         if !require_receipts {
             continue;
@@ -199,24 +201,16 @@ fn verify_bound_toast_receipts(
             let key = acquisition::key(extent.id);
             let receipt = dst_snap
                 .get_with(&key, |raw| Receipt::decode(&key, raw))
-                .map_err(|e| {
-                    MaintenanceError::new(
-                        ExitCode::VerificationFailed,
-                        format!("read receipt: {e}"),
-                    )
-                })?;
+                .map_err(|e| fail(format!("read receipt: {e}")))?;
             if !matches!(
                 receipt,
                 Some(Receipt(id, AcquisitionState::Committed(ptr, _)))
                     if id == extent.id && ptr == extent.ptr
             ) {
-                return Err(MaintenanceError::new(
-                    ExitCode::VerificationFailed,
-                    format!(
-                        "BOUND TOAST missing Committed acquisition receipt on {:?} (db={}, table={})",
-                        r.scope, r.root_db_id, r.table_oid
-                    ),
-                ));
+                return Err(fail(format!(
+                    "BOUND TOAST missing Committed acquisition receipt on {:?} (db={}, table={})",
+                    r.scope, r.root_db_id, r.table_oid
+                )));
             }
         }
     }
@@ -234,10 +228,9 @@ fn verify_vector_indexes(
     let mut verified = 0u64;
     for &(db_id, index_oid) in vector_index_keys {
         let Some(ix) = vec_catalog.get(&(db_id, index_oid)) else {
-            return Err(MaintenanceError::new(
-                ExitCode::VerificationFailed,
-                format!("vector index ({db_id}, {index_oid}) missing from catalog"),
-            ));
+            return Err(fail(format!(
+                "vector index ({db_id}, {index_oid}) missing from catalog"
+            )));
         };
         let branch_id = catalog_pin
             .databases
@@ -246,17 +239,12 @@ fn verify_vector_indexes(
             .and_then(|d| d.branch_id.as_deref());
         let expected_pks = logical_non_null_vector_pks(dst_snap, catalog_pin, ix, branch_id, slab)?;
         verify_persisted_vector_index((db_id, index_oid), dest_store, slab, &expected_pks)
-            .map_err(|e| {
-                MaintenanceError::new(
-                    ExitCode::VerificationFailed,
-                    format!("verify rebuilt vector index \"{}\": {e}", ix.name),
-                )
-            })?
+            .map_err(|e| fail(format!("verify rebuilt vector index \"{}\": {e}", ix.name)))?
             .ok_or_else(|| {
-                MaintenanceError::new(
-                    ExitCode::VerificationFailed,
-                    format!("rebuilt vector index \"{}\" missing manifest", ix.name),
-                )
+                fail(format!(
+                    "rebuilt vector index \"{}\" missing manifest",
+                    ix.name
+                ))
             })?;
         verified = verified.saturating_add(1);
     }
@@ -275,9 +263,9 @@ pub(super) fn verify_candidate_store(
 ) -> Result<VerifyReport, MaintenanceError> {
     let started = std::time::Instant::now();
     let dest_id = config.dest_path.display().to_string();
-    let dst_snap = dest_store.snapshot().map_err(|e| {
-        MaintenanceError::new(ExitCode::VerificationFailed, format!("dest snapshot: {e}"))
-    })?;
+    let dst_snap = dest_store
+        .snapshot()
+        .map_err(|e| fail(format!("dest snapshot: {e}")))?;
     let dst_plan = inspect_snapshot_with_mode(
         &dest_id,
         dest_store.id(),
@@ -291,29 +279,20 @@ pub(super) fn verify_candidate_store(
         || dst_plan.pending_index_rewrites != 0
         || dst_plan.pending_vector_rebuilds != 0
     {
-        return Err(MaintenanceError::new(
-            ExitCode::VerificationFailed,
-            "certified destination still reports pending rewrites",
-        ));
+        return Err(fail("certified destination still reports pending rewrites"));
     }
 
     let src_rows = row_bijection_multiset(&src_plan.rows);
     let dst_rows = row_bijection_multiset(&dst_plan.rows);
     if src_rows != dst_rows {
-        return Err(MaintenanceError::new(
-            ExitCode::VerificationFailed,
-            format!(
-                "row bijection mismatch (source rows={}, dest rows={})",
-                src_rows.len(),
-                dst_rows.len()
-            ),
-        ));
+        return Err(fail(format!(
+            "row bijection mismatch (source rows={}, dest rows={})",
+            src_rows.len(),
+            dst_rows.len()
+        )));
     }
     if marker_set(src_plan) != marker_set(&dst_plan) {
-        return Err(MaintenanceError::new(
-            ExitCode::VerificationFailed,
-            "branch/history tombstone or absent marker mismatch",
-        ));
+        return Err(fail("branch/history tombstone or absent marker mismatch"));
     }
 
     let mut src_seqs = src_plan.sequences.clone();
@@ -321,18 +300,12 @@ pub(super) fn verify_candidate_store(
     src_seqs.sort();
     dst_seqs.sort();
     if src_seqs != dst_seqs {
-        return Err(MaintenanceError::new(
-            ExitCode::VerificationFailed,
-            "sequence state mismatch after rebuild",
-        ));
+        return Err(fail("sequence state mismatch after rebuild"));
     }
     if src_plan.pin.commit_seq != dst_plan.pin.commit_seq
         || src_plan.pin.main_last_gen != dst_plan.pin.main_last_gen
     {
-        return Err(MaintenanceError::new(
-            ExitCode::VerificationFailed,
-            "commit_seq or main_last_gen mismatch after rebuild",
-        ));
+        return Err(fail("commit_seq or main_last_gen mismatch after rebuild"));
     }
 
     config.trigger_crash(CrashPoint::DuringVerification)?;
@@ -391,9 +364,9 @@ pub fn verify_store(
     let store = open_store_readonly(dest_path)?;
     let dest_id = dest_path.display().to_string();
     let started = std::time::Instant::now();
-    let snap = store.snapshot().map_err(|e| {
-        MaintenanceError::new(ExitCode::VerificationFailed, format!("dest snapshot: {e}"))
-    })?;
+    let snap = store
+        .snapshot()
+        .map_err(|e| fail(format!("dest snapshot: {e}")))?;
     let plan = inspect_snapshot_with_mode(
         &dest_id,
         store.id(),
@@ -407,8 +380,7 @@ pub fn verify_store(
         || plan.pending_index_rewrites != 0
         || plan.pending_vector_rebuilds != 0
     {
-        return Err(MaintenanceError::new(
-            ExitCode::VerificationFailed,
+        return Err(fail(
             "destination is not clean under the target signed-zero encoding",
         ));
     }
@@ -434,30 +406,21 @@ fn logical_non_null_vector_pks(
     let root_db_id = catalog_pin.root_of(ix.db_id).unwrap_or(ix.db_id);
     let tbl = catalog_pin
         .resolve_table(root_db_id, ix.table_oid, branch_id)
-        .ok_or_else(|| {
-            MaintenanceError::new(
-                ExitCode::VerificationFailed,
-                "missing table for vector index",
-            )
-        })?;
+        .ok_or_else(|| fail("missing table for vector index"))?;
     let col_idx = ix
         .columns
         .first()
         .and_then(|c| tbl.column_index(c))
-        .ok_or_else(|| {
-            MaintenanceError::new(ExitCode::VerificationFailed, "vector index missing column")
-        })?;
+        .ok_or_else(|| fail("vector index missing column"))?;
     let col_types = tbl.column_types();
     let missing = prepare_missing_defaults(tbl);
     let prefix = table_row_prefix(root_db_id, ix.table_oid);
-    let entries = scan_prefix_all(snap, branch_id, None, &prefix).map_err(|e| {
-        MaintenanceError::new(ExitCode::VerificationFailed, format!("scan vec table: {e}"))
-    })?;
+    let entries = scan_prefix_all(snap, branch_id, None, &prefix)
+        .map_err(|e| fail(format!("scan vec table: {e}")))?;
     let mut out = BTreeSet::new();
     for (k, v) in entries {
-        let vals = decode_tuple(&v, &col_types, &missing, slab).map_err(|e| {
-            MaintenanceError::new(ExitCode::VerificationFailed, format!("decode vec row: {e}"))
-        })?;
+        let vals = decode_tuple(&v, &col_types, &missing, slab)
+            .map_err(|e| fail(format!("decode vec row: {e}")))?;
         if !matches!(vals.get(col_idx), Some(RdbValue::Vector(_))) {
             continue;
         }
@@ -474,135 +437,4 @@ fn logical_non_null_vector_pks(
         out.insert(pk);
     }
     Ok(out)
-}
-
-fn logical_view_multiset(
-    snap: &Snapshot,
-    catalog_pin: &CatalogPin,
-    root_db_id: u32,
-    table_oid: u32,
-    branch_id: Option<&str>,
-    as_of: Option<AsOfPoint>,
-    slab: &dyn SlabPort,
-) -> Result<BTreeSet<[u8; 32]>, MaintenanceError> {
-    let tbl = catalog_pin
-        .resolve_table(root_db_id, table_oid, branch_id)
-        .ok_or_else(|| {
-            MaintenanceError::new(ExitCode::VerificationFailed, "missing table in view check")
-        })?;
-    let col_types = tbl.column_types();
-    let missing = prepare_missing_defaults(tbl);
-    let prefix = table_row_prefix(root_db_id, table_oid);
-    let entries = scan_prefix_all(snap, branch_id, as_of, &prefix).map_err(|e| {
-        MaintenanceError::new(ExitCode::VerificationFailed, format!("scan view: {e}"))
-    })?;
-    let mut set = BTreeSet::new();
-    for (_, v) in entries {
-        let vals = decode_tuple(&v, &col_types, &missing, slab).map_err(|e| {
-            MaintenanceError::new(
-                ExitCode::VerificationFailed,
-                format!("decode view row: {e}"),
-            )
-        })?;
-        let mut h = blake3::Hasher::new();
-        hash_values_bit_exact(&vals, &mut h);
-        set.insert(*h.finalize().as_bytes());
-    }
-    Ok(set)
-}
-
-fn verify_branch_views(
-    src_snap: &Snapshot,
-    dst_snap: &Snapshot,
-    src_plan: &InspectionPlan,
-    catalog_pin: &CatalogPin,
-    slab: &dyn SlabPort,
-) -> Result<u64, MaintenanceError> {
-    let mut verified = 0u64;
-    for bid in &src_plan.branches {
-        let _ = parse_branch_id(bid)?;
-        let Some(db) = catalog_pin.database_for_branch(bid) else {
-            continue;
-        };
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let table_oids: BTreeSet<u32> = src_plan
-            .rows
-            .iter()
-            .filter(|r| r.root_db_id == root_db_id)
-            .map(|r| r.table_oid)
-            .collect();
-        for oid in table_oids {
-            let src_set = logical_view_multiset(
-                src_snap,
-                catalog_pin,
-                root_db_id,
-                oid,
-                Some(bid),
-                None,
-                slab,
-            )?;
-            let dst_set = logical_view_multiset(
-                dst_snap,
-                catalog_pin,
-                root_db_id,
-                oid,
-                Some(bid),
-                None,
-                slab,
-            )?;
-            if src_set != dst_set {
-                return Err(MaintenanceError::new(
-                    ExitCode::VerificationFailed,
-                    format!("branch view mismatch on branch \"{bid}\" table_oid={oid}"),
-                ));
-            }
-        }
-        verified = verified.saturating_add(1);
-    }
-    Ok(verified)
-}
-
-fn verify_as_of_views(
-    src_snap: &Snapshot,
-    dst_snap: &Snapshot,
-    src_plan: &InspectionPlan,
-    catalog_pin: &CatalogPin,
-    slab: &dyn SlabPort,
-) -> Result<u64, MaintenanceError> {
-    let mut cuts: BTreeSet<u64> = BTreeSet::new();
-    for s in &catalog_pin.snapshots {
-        cuts.insert(s.snapshot_seq);
-    }
-    for r in &src_plan.rows {
-        if let ScopeKind::MainHist(g) = r.scope {
-            if g > 0 {
-                cuts.insert(g.saturating_sub(1));
-            }
-            cuts.insert(g);
-        }
-    }
-    let _ = read_key(dst_snap, None, None, bkeys::MAIN_LAST_GEN).ok();
-    let mut verified = 0u64;
-    let tables: BTreeSet<(u32, u32)> = src_plan
-        .rows
-        .iter()
-        .map(|r| (r.root_db_id, r.table_oid))
-        .collect();
-    for cut in cuts {
-        let as_of = Some(AsOfPoint::Generation(cut));
-        for &(root_db_id, oid) in &tables {
-            let src_set =
-                logical_view_multiset(src_snap, catalog_pin, root_db_id, oid, None, as_of, slab)?;
-            let dst_set =
-                logical_view_multiset(dst_snap, catalog_pin, root_db_id, oid, None, as_of, slab)?;
-            if src_set != dst_set {
-                return Err(MaintenanceError::new(
-                    ExitCode::VerificationFailed,
-                    format!("AS OF generation {cut} view mismatch on (db={root_db_id}, oid={oid})"),
-                ));
-            }
-        }
-        verified = verified.saturating_add(1);
-    }
-    Ok(verified)
 }
