@@ -533,41 +533,118 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
         bkp.to_str().unwrap(),
         rst.to_str().unwrap(),
     );
-    cli(
-        &format!("backup run --backup-dir {ks} --snapshot-id s1 --input {ss}"),
-        env,
-    );
+    let rvr = |id: &str, base: &str, inp: &str, out: &Path| {
+        let j = clij(
+            &format!(
+                "--output json backup run --backup-dir {ks} --snapshot-id {id}{base} --input {inp}"
+            ),
+            env,
+        );
+        assert_eq!(
+            clij(
+                &format!("--output json backup verify --backup-dir {ks} {id}"),
+                env
+            )["valid"],
+            true
+        );
+        cli(
+            &format!(
+                "backup restore --backup-dir {ks} --snapshot-id {id} --out {}",
+                out.display()
+            ),
+            env,
+        );
+        j
+    };
+    #[cfg(unix)]
+    {
+        let (bs_src, bs_rst) = (dir.path().join("bs-src"), dir.path().join("bs-rst"));
+        std::fs::create_dir_all(&bs_src).unwrap();
+        std::fs::write(bs_src.join(r"logs\file"), b"bs-only").unwrap();
+        rvr("bs1", "", bs_src.to_str().unwrap(), &bs_rst);
+        assert_eq!(
+            std::fs::read(bs_rst.join(r"logs\file")).unwrap(),
+            b"bs-only"
+        );
+        assert!(!bs_rst.join("logs/file").exists());
+        for d in ["logs", "nested"] {
+            std::fs::create_dir_all(src.join(d)).unwrap();
+        }
+        for (rel, body) in [
+            (r"logs\file", &b"bs"[..]),
+            ("logs/file", b"nested"),
+            ("nested/café-데이터.txt", b"uni"),
+        ] {
+            std::fs::write(src.join(rel), body).unwrap();
+        }
+    }
+    rvr("s1", "", ss, &rst);
     assert_eq!(
-        clij(
-            &format!("--output json backup verify --backup-dir {ks} s1"),
-            env
-        )["valid"],
-        true
+        std::fs::read(rst.join("data.txt")).unwrap(),
+        b"chaos-backup-data"
     );
-    cli(
-        &format!("backup restore --backup-dir {ks} --snapshot-id s1 --out {rs}"),
-        env,
-    );
-    let restored = std::fs::read(rst.join("data.txt")).unwrap();
-    assert_eq!(restored, b"chaos-backup-data");
+    #[cfg(unix)]
+    {
+        let check = |out: &Path, bs_want: &[u8]| {
+            for (rel, want) in [
+                (r"logs\file", bs_want),
+                ("logs/file", b"nested"),
+                ("nested/café-데이터.txt", b"uni"),
+            ] {
+                assert_eq!(std::fs::read(out.join(rel)).unwrap(), want, "{rel}");
+            }
+        };
+        check(&rst, b"bs");
+        std::fs::write(src.join(r"logs\file"), b"bs-v2").unwrap();
+        let rst2 = dir.path().join("rst2");
+        assert!(
+            rvr("s2", " --base s1", ss, &rst2)["inherited_chunk_count"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        check(&rst2, b"bs-v2");
+        use std::os::unix::ffi::OsStrExt;
+        let bad = src.join(std::ffi::OsStr::from_bytes(b"bad-\xff.txt"));
+        if std::fs::write(&bad, b"x").is_ok() {
+            let err = cli_err(&format!(
+                "backup run --backup-dir {ks} --snapshot-id bad1 --input {ss}"
+            ));
+            assert!(err.contains("UTF-8") && !bkp.join("snapshots/bad1").exists());
+            std::fs::remove_file(&bad).unwrap();
+            assert_eq!(
+                clij(
+                    &format!("--output json backup verify --backup-dir {ks} s1"),
+                    env
+                )["valid"],
+                true
+            );
+        }
+    }
     let h = cli("--help", env);
     assert!(h.contains("gamja backup <run|verify|restore|schedule> ..."));
     assert!(h.contains("gamja storage-profile <list|get|set|delete|bind|bindings> ..."));
     assert!(cli_err("backup").contains("[--interval-secs <n>] [--keep-last <n>]"));
-    let e = [Ok(pool::BackupObjectInput {
-        dataset_id: 1,
-        key: "../escape.txt".into(),
-        generation: 1,
-        payload: &b"x"[..],
-    })];
-    pool::IncrementalBackupEngine::open(&bkp, 4096)
-        .unwrap()
-        .create_backup("t1", None, 1, e)
-        .unwrap();
-    let err = cli_err(&format!(
-        "backup restore --backup-dir {ks} --snapshot-id t1 --out {rs}"
-    ));
-    assert!(err.contains("unsafe path") && !dir.path().join("escape.txt").exists());
+    let eng = pool::IncrementalBackupEngine::open(&bkp, 4096).unwrap();
+    let dup = ["a", "a"].map(|k| Ok(pool::BackupObjectInput::from_bytes(1, k, 1, b"x".to_vec())));
+    assert!(eng.create_backup("dup1", None, 1, dup).is_err());
+    for (id, key) in [
+        ("t1", "../escape.txt"),
+        ("t2", "./data.txt"),
+        ("t3", "a//b"),
+    ] {
+        let e = [Ok(pool::BackupObjectInput::from_bytes(
+            1,
+            key,
+            1,
+            b"x".to_vec(),
+        ))];
+        eng.create_backup(id, None, 1, e).unwrap();
+        let err = cli_err(&format!(
+            "backup restore --backup-dir {ks} --snapshot-id {id} --out {rs}"
+        ));
+        assert!(err.contains("unsafe path") && !dir.path().join("escape.txt").exists());
+    }
 
     // `gamja ask` strictly over :8082 HTTPS mTLS (PeerRole::CliAdmin).
     let (ap_addr, ap_srv) = mock_mtls_http(2, ap_cert, ap_key, pki.ca_pem.clone(), |req, _| {
