@@ -489,17 +489,10 @@ impl AutoRagWorker {
             ));
         }
         io::with_class(io::Class::Background, || {
-            let _guard = self.worker_lock.lock();
             let mut report = ReplayDlqReport::default();
             if let (Some(policy), Some(entry)) = (policy_id, entry_id) {
                 let key = dlq_key(policy, entry);
-                let raw = self
-                    .engine
-                    .store()
-                    .snapshot()?
-                    .get(&key)?
-                    .ok_or(Error::NotFound)?;
-                self.replay_record(&key, &raw, &mut report, expected)?;
+                self.replay_record(&key, &mut report, expected, true)?;
                 return Ok(report);
             }
             let prefix = dlq_prefix(policy_id);
@@ -511,13 +504,15 @@ impl AutoRagWorker {
                     after.as_deref(),
                     count,
                 )?;
-                for (key, raw) in &page.entries {
-                    self.replay_record(key, raw, &mut report, expected)?;
+                let keys: Vec<Vec<u8>> = page.entries.iter().map(|(key, _)| key.clone()).collect();
+                after = page.next_cursor.clone();
+                drop(page);
+                for key in keys {
+                    self.replay_record(&key, &mut report, expected, false)?;
                     if report.attempted == limit {
                         break;
                     }
                 }
-                after = page.next_cursor.clone();
                 if after.is_none() {
                     break;
                 }
@@ -529,22 +524,45 @@ impl AutoRagWorker {
     fn replay_record(
         &self,
         key: &[u8],
-        raw: &[u8],
         report: &mut ReplayDlqReport,
         expected: Option<&contracts::auto_rag::PolicyBinding>,
+        exact: bool,
     ) -> Result<()> {
+        let guard = self.worker_lock.lock();
+        let result = self.replay_record_locked(key, report, expected, exact);
+        parking_lot::MutexGuard::unlock_fair(guard);
+        result
+    }
+
+    fn replay_record_locked(
+        &self,
+        key: &[u8],
+        report: &mut ReplayDlqReport,
+        expected: Option<&contracts::auto_rag::PolicyBinding>,
+        exact: bool,
+    ) -> Result<()> {
+        let snap = self.engine.store().snapshot()?;
+        let Some(raw) = snap.get(key)? else {
+            return if exact { Err(Error::NotFound) } else { Ok(()) };
+        };
         let (policy_id, entry_id) = dlq_identity(key)?;
         report.attempted += 1;
-        let Some(policy) = self.get_policy(policy_id)? else {
+        let Some(policy) = load_policy_snap(&snap, policy_id)? else {
             report.still_failing += 1;
             return Ok(());
         };
         if let Some(binding) = expected {
             binding.check(&policy)?;
         }
-        let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), raw)?;
+        let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), &raw)?;
         validate_dlq_entry_key(key, &rec.entry)?;
         let bucket = is_bucket_auto_index_policy_id(policy_id);
+        let job = if bucket {
+            super::store::load_job_snap(&snap, &policy.source_bucket)?
+        } else {
+            None
+        };
+        drop(snap);
         let dataset = match rec.source {
             DlqSource::Catalog { dataset, revision }
                 if self.has_source()
@@ -566,7 +584,7 @@ impl AutoRagWorker {
             return Ok(());
         }
         let (target, generation) = if bucket {
-            let Some(job) = self.get_bucket_job(&policy.source_bucket)?.filter(|j| {
+            let Some(job) = job.filter(|j| {
                 j.policy_id == policy_id
                     && j.active_provider_fingerprint == policy.provider_fingerprint()
             }) else {
@@ -578,10 +596,11 @@ impl AutoRagWorker {
             (None, 0)
         };
         let worker = self.clone().with_dataset(dataset);
+        let expected_hash = *blake3::hash(&raw).as_bytes();
         for pass in 0..2 {
             let completion = Completion::Replay {
                 entry_id: entry_id.to_owned(),
-                expected: *blake3::hash(raw).as_bytes(),
+                expected: expected_hash,
             };
             // Reobserve once if the source moved on either side of the CAS.
             // Propagate finish errors without rewriting the reserved DLQ row.
@@ -610,7 +629,7 @@ impl AutoRagWorker {
                             Arc::ptr_eq(target.store(), self.engine.store())
                         }) =>
                 {
-                    self.clear_absent_delete(&policy, &rec.event, key, raw)?;
+                    self.clear_absent_delete(&policy, &rec.event, key, &raw)?;
                     report.recovered += 1;
                     report.replayed_ids.push(entry_id.to_owned());
                 }
@@ -619,7 +638,7 @@ impl AutoRagWorker {
                     rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
                     rec.entry.error = bound_dlq_error(&err.to_string());
                     rec.entry.failed_at_ms = now_ms();
-                    self.commit_dlq_failure(&policy, &rec, Some(raw))?;
+                    self.commit_dlq_failure(&policy, &rec, Some(&raw))?;
                     report.still_failing += 1;
                 }
             }
