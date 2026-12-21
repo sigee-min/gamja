@@ -199,12 +199,8 @@ pub(super) fn cmd_zrange(
     if args.len() < 3 || args.len() > 4 {
         return arity_err("ZRANGE");
     }
-    let start = match schema::parse_i64_arg(&args[1]) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let stop = match schema::parse_i64_arg(&args[2]) {
-        Ok(v) => v,
+    let (start, stop) = match schema::parse_range_args(&args[1], &args[2]) {
+        Ok(bounds) => bounds,
         Err(e) => return e,
     };
     let with_scores = if args.len() == 4 {

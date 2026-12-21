@@ -258,12 +258,8 @@ pub(super) fn cmd_lrange(
     if args.len() != 3 {
         return arity_err("LRANGE");
     }
-    let start = match schema::parse_i64_arg(&args[1]) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let stop = match schema::parse_i64_arg(&args[2]) {
-        Ok(v) => v,
+    let (start, stop) = match schema::parse_range_args(&args[1], &args[2]) {
+        Ok(bounds) => bounds,
         Err(e) => return e,
     };
     let (pk, meta) = match engine.read_collection_meta(ks, &args[0], KeyType::List) {

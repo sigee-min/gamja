@@ -282,6 +282,11 @@ pub fn parse_i64_arg(raw: &[u8]) -> Result<i64, RespValue> {
         .ok_or_else(|| RespValue::error("ERR value is not an integer or out of range"))
 }
 
+/// Parse ordered signed `[start, stop]` command arguments.
+pub(super) fn parse_range_args(start: &[u8], stop: &[u8]) -> Result<(i64, i64), RespValue> {
+    Ok((parse_i64_arg(start)?, parse_i64_arg(stop)?))
+}
+
 /// Parse an ASCII `f64` command argument, rejecting `NaN` fail-closed and normalizing `-0.0`.
 pub fn parse_f64_arg(raw: &[u8]) -> Result<f64, RespValue> {
     let err = || RespValue::error("ERR value is not a valid float");
