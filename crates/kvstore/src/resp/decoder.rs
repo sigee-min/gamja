@@ -264,8 +264,24 @@ impl RespDecoder {
         root.materialize(&frame)
     }
 
-    fn reserve_nodes(&mut self, extra: usize) -> Result<(), RespDecodeError> {
-        let Some(total) = self.nodes_reserved.checked_add(extra) else {
+    fn admit_container(
+        &mut self,
+        count: usize,
+        child_nodes: usize,
+        next_pos: usize,
+    ) -> Result<(), RespDecodeError> {
+        if count > MAX_ARRAY_LEN {
+            return Err(RespDecodeError::ArrayTooLarge {
+                len: count,
+                max: MAX_ARRAY_LEN,
+            });
+        }
+        if self.stack.len() + 1 > MAX_NESTING_DEPTH {
+            return Err(RespDecodeError::NestingTooDeep {
+                max: MAX_NESTING_DEPTH,
+            });
+        }
+        let Some(total) = self.nodes_reserved.checked_add(child_nodes) else {
             return Err(RespDecodeError::TooManyNodes {
                 count: usize::MAX,
                 max: self.max_nodes,
@@ -278,6 +294,7 @@ impl RespDecoder {
             });
         }
         self.nodes_reserved = total;
+        self.pos = next_pos;
         Ok(())
     }
 
@@ -334,19 +351,7 @@ impl RespDecoder {
             self.pos = next_pos;
             return Ok(Some(ParsedSpan::NullArray));
         };
-        if count > MAX_ARRAY_LEN {
-            return Err(RespDecodeError::ArrayTooLarge {
-                len: count,
-                max: MAX_ARRAY_LEN,
-            });
-        }
-        if self.stack.len() + 1 > MAX_NESTING_DEPTH {
-            return Err(RespDecodeError::NestingTooDeep {
-                max: MAX_NESTING_DEPTH,
-            });
-        }
-        self.reserve_nodes(count)?;
-        self.pos = next_pos;
+        self.admit_container(count, count, next_pos)?;
         if count == 0 {
             let span = match kind {
                 AggregateKind::Array => ParsedSpan::Array(Vec::new()),
@@ -371,20 +376,7 @@ impl RespDecoder {
         let Some(count) = parse_len_header(header, false)? else {
             return Err(RespDecodeError::InvalidLength("-1".to_owned()));
         };
-        if count > MAX_ARRAY_LEN {
-            return Err(RespDecodeError::ArrayTooLarge {
-                len: count,
-                max: MAX_ARRAY_LEN,
-            });
-        }
-        if self.stack.len() + 1 > MAX_NESTING_DEPTH {
-            return Err(RespDecodeError::NestingTooDeep {
-                max: MAX_NESTING_DEPTH,
-            });
-        }
-        let child_nodes = count.saturating_mul(2);
-        self.reserve_nodes(child_nodes)?;
-        self.pos = next_pos;
+        self.admit_container(count, count.saturating_mul(2), next_pos)?;
         if count == 0 {
             return Ok(Some(ParsedSpan::Map(Vec::new())));
         }
@@ -461,4 +453,43 @@ fn check_incomplete_frame_bound(buf_len: usize) -> Result<(), RespDecodeError> {
         });
     }
     Ok(())
+}
+
+#[test]
+fn container_admission_enforces_limits_order_and_recovery() {
+    use {RespDecodeError as E, RespValue as V};
+    let (max, depth, mut dec) = (MAX_ARRAY_LEN, MAX_NESTING_DEPTH, RespDecoder::new());
+    let mut buf = BytesMut::from("*-1\r\n%0\r\n~0\r\n>0\r\n");
+    for e in [
+        V::NullArray,
+        V::Map(vec![]),
+        V::Set(vec![]),
+        V::Push(vec![]),
+    ] {
+        assert_eq!(dec.decode(&mut buf), Ok(Some(e)));
+    }
+    assert!(buf.is_empty());
+    let (d, len) = ("*1\r\n".repeat(depth), max + 1);
+    let chk = |dec: &mut RespDecoder, s: String, want| {
+        let mut b = BytesMut::from(s.as_str());
+        assert_eq!(dec.decode(&mut b), want);
+        assert_eq!(b.is_empty(), want.is_ok());
+    };
+    let (a, n) = (format!("{d}*{len}\r\n"), format!("{d}%0\r\n"));
+    chk(&mut dec, a, Err(E::ArrayTooLarge { len, max }));
+    chk(&mut dec, n, Err(E::NestingTooDeep { max: depth }));
+    chk(
+        &mut dec,
+        "%-1\r\n".into(),
+        Err(E::InvalidLength("-1".into())),
+    );
+    dec.set_max_frame_nodes(5);
+    let mut ok = BytesMut::from("%2\r\n:1\r\n:2\r\n:3\r\n:4\r\n");
+    assert!(matches!(dec.decode(&mut ok), Ok(Some(V::Map(p))) if p.len() == 2));
+    chk(
+        &mut dec,
+        "%3\r\n".into(),
+        Err(E::TooManyNodes { count: 7, max: 5 }),
+    );
+    chk(&mut dec, "*0\r\n".into(), Ok(Some(V::Array(vec![]))));
 }
