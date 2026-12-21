@@ -1,5 +1,5 @@
 //! Two admitted sector requests can share the worker that was already scheduled.
-use super::{Encoder, Operation, ResponseBody, reply_error, work};
+use super::{Encoder, Operation, ResponseBody, notify_checkpoint, reply_error, work};
 use bytes::Bytes;
 use contracts::block::{Access, BlockOwner, BufferedSectorWrite, SECTOR_BYTES};
 use hyper::Response;
@@ -93,11 +93,7 @@ impl ReadyLane {
                 let result =
                     work.execute(|| owner.write_and_flush(write.access, write.offset, &write.body));
                 drop(work);
-                if let Some(checkpoint) = checkpoint
-                    && owner.background_checkpoint_due()
-                {
-                    checkpoint.notify_one();
-                }
+                notify_checkpoint(checkpoint, &*owner);
                 let _ = reply.send(result);
             });
         } else {
@@ -167,11 +163,7 @@ fn run_writer_offer(
             }),
         )
     });
-    if let Some(checkpoint) = checkpoint
-        && owner.background_checkpoint_due()
-    {
-        checkpoint.notify_one();
-    }
+    notify_checkpoint(checkpoint, &*owner);
     if let Some((reply, result)) = follower {
         let _ = reply.send(result);
     }

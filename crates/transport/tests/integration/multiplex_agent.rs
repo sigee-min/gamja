@@ -313,18 +313,83 @@ fn mtls_block_and_block_admin_spiffe_rbac() -> Result<()> {
     assert_eq!(got, sec);
     assert!(matches!(gw_s3.blk(a), Err(Error::Unauthorized)));
 
-    let vol2 = VolumeId(id16(6));
-    csi_ctrl.blk_admin(a, fx.sid, fx.bo.pool_id())?.create(
-        vol2,
-        fx.ep,
+    let (adm, vol2, cap) = (
+        csi_ctrl.blk_admin(a, fx.sid, fx.bo.pool_id())?,
+        VolumeId(id16(6)),
         (SECTOR_BYTES * 4) as u64,
-    )?;
+    );
+    adm.create(vol2, fx.ep, cap)?;
+    let att2 = Attachment {
+        generation: 2,
+        ..att
+    };
+    adm.grant(vol2, fx.ep, att2)?;
+    let a2 = Access {
+        volume: vol2,
+        attachment: att2,
+        ..access
+    };
+    blk.write(a2, 0, &sec)?;
+    blk.flush(a2)?;
+    blk.discard(a2, 0, SECTOR_BYTES)?;
+    blk.read(a2, 0, &mut got)?;
+    assert_eq!(got, vec![0u8; SECTOR_BYTES]);
+    let bad_wr = Access {
+        attachment: Attachment {
+            writer: [9; 16],
+            ..att2
+        },
+        ..a2
+    };
+    let bad_ep = Access {
+        owner_epoch: OwnerEpoch(0),
+        ..a2
+    };
+    assert!(matches!(
+        (
+            blk.read(bad_ep, 0, &mut got),
+            blk.read(a2, 1, &mut got),
+            blk.read(a2, 0, &mut [])
+        ),
+        (
+            Err(Error::InvalidArgument(_)),
+            Err(Error::InvalidArgument(_)),
+            Err(Error::InvalidArgument(_))
+        )
+    ));
+    assert!(matches!(
+        blk.write(bad_wr, 0, &sec),
+        Err(Error::Unauthorized)
+    ));
     assert!(matches!(
         csi_node
             .blk_admin(a, fx.sid, fx.bo.pool_id())?
             .delete(vol2, fx.ep),
         Err(Error::Unauthorized)
     ));
+    let proof = contracts::block::Relocation {
+        source_pool: [2; 16],
+        bytes: cap,
+        writer_generation: 99,
+    };
+    let wrong_shard = contracts::block::RelocationRequest {
+        id: id16(3),
+        source: Access {
+            shard: ShardId(99),
+            ..a2
+        },
+        target_pool: [2; 16],
+    };
+    assert!(matches!(
+        adm.activate_relocation(vol2, fx.ep, proof, att2),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        adm.relocate(wrong_shard, contracts::block::RelocationAction::Status),
+        Err(Error::InvalidArgument(_))
+    ));
+    adm.revoke(vol2, fx.ep, att2)?;
+    adm.delete(vol2, fx.ep)?;
     fx.shutdown()?;
     Ok(())
 }
