@@ -10,10 +10,10 @@ use contracts::table::{
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_PLATFORM_WIRE_FRAME_BYTES,
     MAX_WIRE_FRAME_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
     PlatformTableEnsurePort, StreamConsumerPort, TableDdlPort, TableId, TableName, TablePort,
-    TableRpcRequest, TableRpcRequestRef, TableRpcResponse, TableScanPort, TableSchema,
-    TableSchemaUpdate, TableSpec, TransactWriteReq, VectorSearchPort,
-    decode_ensure_platform_tables_reply, decode_platform_rpc_response, decode_rpc_response,
-    encode_ensure_platform_tables_request, encode_rpc_request_ref,
+    TableRpcRequestRef, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate, TableSpec,
+    TransactWriteReq, VectorSearchPort, decode_ensure_platform_tables_reply,
+    decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
+    encode_rpc_request_ref,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -128,7 +128,11 @@ impl TableClient {
         )
     }
 
-    fn kv_call(&self, operation: Operation, body: Option<TableRpcRequest>) -> Result<Vec<u8>> {
+    fn kv_call(
+        &self,
+        operation: Operation,
+        body: Option<TableRpcRequestRef<'_>>,
+    ) -> Result<Vec<u8>> {
         if !self.is_platform {
             return Err(Error::Unauthorized);
         }
@@ -342,15 +346,19 @@ impl KvBranchPort for TableClient {
             .map_err(Error::backend)
     }
     fn read(&self, binding: &Binding, read: Read) -> Result<TableRpcResponse> {
-        decode_platform_rpc_response(
-            &self.kv_call(Operation::Read(binding.clone()), read.into_body())?,
-        )
+        let body = match &read {
+            Read::Check => None,
+            Read::Get(r) => Some(TableRpcRequestRef::GetItem(r)),
+            Read::Batch(r) => Some(TableRpcRequestRef::BatchGet(r)),
+            Read::Query(r) => Some(TableRpcRequestRef::Query(r)),
+        };
+        decode_platform_rpc_response(&self.kv_call(Operation::Read(binding.clone()), body)?)
     }
     fn transact(&self, binding: &Binding, req: &TransactWriteReq) -> Result<()> {
-        let body = TableRpcRequest::TransactWrite(req.clone());
-        match decode_platform_rpc_response(
-            &self.kv_call(Operation::Transact(binding.clone()), Some(body))?,
-        )? {
+        match decode_platform_rpc_response(&self.kv_call(
+            Operation::Transact(binding.clone()),
+            Some(TableRpcRequestRef::TransactWrite(req)),
+        )?)? {
             TableRpcResponse::Ack => Ok(()),
             _ => Err(Error::corruption("unexpected KV branch commit reply")),
         }

@@ -561,3 +561,72 @@ fn bounded_binary_payload_regressions() -> Result<()> {
     assert!(assert_json_rt(&probe)?.get("Probe").is_some());
     Ok(())
 }
+
+#[test]
+fn kv_branch_wire_limits_and_rollback() -> Result<()> {
+    use t::kv_branch::{Binding, Operation as Op, Read, Selector};
+    use t::{AttributeValue::*, TransactWriteAction::Put, TransactWriteReq as Tx};
+    use {TableRpcRequest as O, TableRpcRequestRef as R, contracts::table as t};
+    let b: Binding = serde_json::from_str(r#"{"selector":{"owner":"o","namespace":"n","region":"r","cluster":"c","stack":"s"},"incarnation":"i1"}"#).unwrap();
+    let g: t::GetItemReq = serde_json::from_str(r#"{"table_id":7,"key":{"pk":{"String":"p"},"sk":{"String":"s"}},"consistent_read":true,"projection_expr":null,"expr_attr_names":{}}"#).unwrap();
+    let bg: t::BatchGetReq = serde_json::from_str(r#"{"page_bytes":null,"tables":[{"table_id":7,"keys":[{"pk":{"String":"p"},"sk":{"String":"s"}}],"consistent_read":true,"projection_expr":null,"expr_attr_names":{}}]}"#).unwrap();
+    let q: t::QueryReq = serde_json::from_str(r#"{"table_id":7,"index_name":null,"key_condition":{"expression":"pk = :pk","expr_attr_names":{},"expr_attr_values":{":pk":{"S":"p"}}},"filter":null,"projection_expr":null,"expr_attr_names":{},"consistent_read":true,"scan_index_forward":true,"limit":10,"exclusive_start_key":null}"#).unwrap();
+    let put = |id, v| {
+        let item = [("pk".into(), S("p".into())), ("v".into(), B(v))].into();
+        Put {
+            table_id: id,
+            item,
+            condition: None,
+        }
+    };
+    let (tx, lim) = (
+        Tx::untokenized(vec![put(TableId(7), vec![0, 255, 127])]),
+        t::MAX_WIRE_FRAME_BYTES,
+    );
+    let (rb, tb) = (|| Op::Read(b.clone()), Op::Transact(b.clone()));
+    for (op, body, owned) in [
+        (Op::Bind(b.selector.clone()), None, None),
+        (rb(), None, None),
+        (rb(), Some(R::GetItem(&g)), Some(O::GetItem(g.clone()))),
+        (rb(), Some(R::BatchGet(&bg)), Some(O::BatchGet(bg.clone()))),
+        (rb(), Some(R::Query(&q)), Some(O::Query(q.clone()))),
+        (
+            tb,
+            Some(R::TransactWrite(&tx)),
+            Some(O::TransactWrite(tx.clone())),
+        ),
+    ] {
+        let f = op.encode(body)?;
+        let (dop, dbody) = Op::decode(&f)?;
+        assert_eq!(dbody, owned);
+        let tail = owned.as_ref().map(encode_rpc_request).transpose()?;
+        assert!(f.ends_with(tail.as_deref().unwrap_or(b"\n")));
+        assert!(!matches!(dop, Op::Read(_)) || Read::from_body(dbody).is_ok());
+    }
+    let mut a: Vec<_> = (0..25).map(|_| put(TableId(7), vec![7; 335_000])).collect();
+    let pad = lim - encode_rpc_request(&O::TransactWrite(Tx::untokenized(a.clone())))?.len();
+    a[24] = put(TableId(7), vec![7; 335_000 + pad]);
+    let (exact, bad) = (
+        Tx::untokenized(a.clone()),
+        Tx::untokenized(vec![put(TableId(0), vec![1])]),
+    );
+    a[24] = put(TableId(7), vec![7; 335_000 + pad + 1]);
+    let (over, mut out) = (Tx::untokenized(a), b"hdr:".to_vec());
+    for (req, ok) in [(&bad, false), (&exact, true), (&over, false)] {
+        let (res, alloc) = measured(|| R::TransactWrite(req).validate(false));
+        assert!(res.is_ok() == ok && alloc <= if ok { 0 } else { 256 });
+        let enc = R::TransactWrite(req).encode_into(&[], false, &mut out);
+        assert!(enc.is_ok() == ok && out.len() == if ok { 4 + lim } else { 4 });
+        out.truncate(4);
+    }
+    let owner = "x".repeat(t::MAX_PLATFORM_WIRE_FRAME_BYTES);
+    assert!(
+        Op::Bind(Selector {
+            owner,
+            ..b.selector
+        })
+        .encode(None)
+        .is_err()
+    );
+    Ok(())
+}

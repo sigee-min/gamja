@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, GetItemReq, Item, KeyCondition,
-    MAX_BATCH_GET_ITEMS, MAX_TRANSACT_WRITE_ITEMS, QueryReq, QueryResp, TableKey, TableRpcRequest,
-    TableRpcResponse, TransactWriteAction, TransactWriteReq, encode_rpc_request, kv_branch::Read,
+    MAX_BATCH_GET_ITEMS, MAX_TRANSACT_WRITE_ITEMS, QueryReq, QueryResp, TableKey,
+    TableRpcRequestRef, TableRpcResponse, TransactWriteAction, TransactWriteReq, kv_branch::Read,
     validate_item,
 };
 use model::ErrorKind;
@@ -250,14 +250,17 @@ impl KvEngine {
                 preflight_item(item).map_err(WriteErr::Fatal)?;
             }
         }
-        let rpc = TableRpcRequest::TransactWrite(TransactWriteReq::untokenized(actions));
-        preflight_rpc(&rpc).map_err(WriteErr::Fatal)?;
-        let TableRpcRequest::TransactWrite(req) = &rpc else {
-            unreachable!()
-        };
+        let req = TransactWriteReq::untokenized(actions);
+        TableRpcRequestRef::TransactWrite(&req)
+            .validate(false)
+            .map_err(|e| {
+                WriteErr::Fatal(RespValue::error(format!(
+                    "ERR request exceeds TablePort frame budget: {e}"
+                )))
+            })?;
         match &self.table {
-            Storage::Main(table) => table.transact_write(req).map(|_| ()),
-            Storage::Branch(port, b) => port.transact(b, req),
+            Storage::Main(table) => table.transact_write(&req).map(|_| ()),
+            Storage::Branch(port, b) => port.transact(b, &req),
         }
         .map_err(map_write_err)
     }
@@ -336,12 +339,6 @@ impl KvEngine {
 pub(crate) fn preflight_item(item: &Item) -> Result<(), RespValue> {
     validate_item(item)
         .map_err(|e| RespValue::error(format!("ERR value exceeds storage limit: {e}")))
-}
-
-fn preflight_rpc(req: &TableRpcRequest) -> Result<(), RespValue> {
-    encode_rpc_request(req)
-        .map(|_| ())
-        .map_err(|e| RespValue::error(format!("ERR request exceeds TablePort frame budget: {e}")))
 }
 
 fn corrupt_count_err(kind: KeyType) -> RespValue {

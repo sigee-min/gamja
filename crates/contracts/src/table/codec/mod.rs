@@ -438,13 +438,36 @@ pub fn encode_rpc_request_ref(
     fences: &[(TableId, u64)],
     platform: bool,
 ) -> Result<Vec<u8>> {
-    encode_with_limits(FrameKind::RpcRequest, platform, |w| {
-        if !fences.is_empty() {
-            w.u8(FENCED_TAG);
-            write_fences(w, fences)?;
-        }
-        req.encode_wire(w)
-    })
+    let mut out = Vec::with_capacity(if platform { 256 } else { 128 });
+    req.encode_into(fences, platform, &mut out)?;
+    Ok(out)
+}
+
+impl TableRpcRequestRef<'_> {
+    /// Appends this borrowed request and optional fences onto `out`, rolling back on error.
+    pub fn encode_into(
+        &self,
+        fences: &[(TableId, u64)],
+        platform: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let (max_frame, max_item) = rpc_limits(platform);
+        encode_framed_into_with_limits(FrameKind::RpcRequest, out, max_frame, max_item, |w| {
+            if !fences.is_empty() {
+                w.u8(FENCED_TAG);
+                write_fences(w, fences)?;
+            }
+            self.encode_wire(w)
+        })
+    }
+
+    /// Validates this borrowed request against item and frame limits without allocating a buffer.
+    pub fn validate(&self, platform: bool) -> Result<()> {
+        let (max_frame, max_item) = rpc_limits(platform);
+        let mut len = TABLE_WIRE_MAGIC.len() + 1;
+        self.encode_wire(&mut Writer::into_sink(&mut len, max_item))?;
+        frame::check_frame_limit(len, max_frame)
+    }
 }
 
 // -- Framed encode/decode entrypoints ----------------------------------------

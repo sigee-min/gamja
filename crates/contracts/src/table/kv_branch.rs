@@ -1,7 +1,7 @@
 //! KV gateway operations on one stack member. Only the Agent resolves the physical branch.
 use super::{
     BatchGetReq, GetItemReq, MAX_PLATFORM_WIRE_FRAME_BYTES, QueryReq, TableRpcRequest,
-    TableRpcResponse, TransactWriteReq, decode_rpc_request, encode_rpc_request,
+    TableRpcRequestRef, TableRpcResponse, TransactWriteReq, decode_rpc_request,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -46,12 +46,12 @@ pub enum Operation {
 
 // Keep binary row values and the KV engine's normal item and transaction limits.
 impl Operation {
-    pub fn encode(&self, body: Option<TableRpcRequest>) -> Result<Vec<u8>> {
+    pub fn encode(&self, body: Option<TableRpcRequestRef<'_>>) -> Result<Vec<u8>> {
         let mut out = PREFIX.to_vec();
         serde_json::to_writer(&mut out, self).map_err(Error::backend)?;
         out.push(b'\n');
         if let Some(body) = body {
-            out.extend(encode_rpc_request(&body)?);
+            body.encode_into(&[], false, &mut out)?;
         }
         if out.len() > MAX_PLATFORM_WIRE_FRAME_BYTES {
             return Err(Error::InvalidArgument("KV branch frame too large".into()));
@@ -78,14 +78,6 @@ impl Operation {
 }
 
 impl Read {
-    pub fn into_body(self) -> Option<TableRpcRequest> {
-        Some(match self {
-            Self::Check => return None,
-            Self::Get(r) => TableRpcRequest::GetItem(r),
-            Self::Batch(r) => TableRpcRequest::BatchGet(r),
-            Self::Query(r) => TableRpcRequest::Query(r),
-        })
-    }
     pub fn from_body(body: Option<TableRpcRequest>) -> Result<Self> {
         Ok(match body {
             None => Self::Check,
