@@ -143,7 +143,8 @@ pub(super) fn cmd_smembers(
             None => break,
         }
     }
-    engine.finish_collection(&pk, &meta, RespValue::Set(out))
+    let count = out.len();
+    engine.finish_collection_count(&pk, &meta, RespValue::Set(out), count, meta.len)
 }
 
 /// `SISMEMBER key member`

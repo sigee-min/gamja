@@ -305,7 +305,9 @@ pub(super) fn cmd_lrange(
             None => break,
         }
     }
-    engine.finish_collection(&pk, &meta, RespValue::Array(out))
+    let expected = (hi_idx - lo_idx) as u64 + 1;
+    let count = out.len();
+    engine.finish_collection_count(&pk, &meta, RespValue::Array(out), count, expected)
 }
 
 pub(super) fn append_list_page(

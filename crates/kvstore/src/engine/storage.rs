@@ -11,7 +11,7 @@ use contracts::table::{
 };
 use model::ErrorKind;
 
-use super::schema::{self, ATTR_SK, KeyMeta};
+use super::schema::{self, ATTR_SK, KeyMeta, KeyType};
 use super::{KvEngine, QuerySkFilter, Storage};
 use crate::resp::RespValue;
 
@@ -137,6 +137,30 @@ impl KvEngine {
             Ok(_) => conflict_err(),
             Err(e) => e,
         }
+    }
+
+    /// Confirm the live root fence before reporting a logical scan count
+    /// mismatch so concurrent edits and expiry retain conflict behavior.
+    pub(super) fn finish_collection_count(
+        &self,
+        pk: &str,
+        meta: &KeyMeta,
+        reply: RespValue,
+        actual: usize,
+        expected: u64,
+    ) -> RespValue {
+        let checked = self.finish_collection(pk, meta, reply);
+        if matches!(checked, RespValue::SimpleError(_)) || actual as u64 == expected {
+            return checked;
+        }
+        let kind = match meta.kind {
+            KeyType::Set => "set",
+            KeyType::Hash => "hash",
+            KeyType::List => "list",
+            KeyType::ZSet => "sorted set",
+            KeyType::String | KeyType::Deleted => "collection",
+        };
+        RespValue::error(format!("ERR corrupt {kind} count"))
     }
 
     pub(super) fn batch_get_field_keys(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
