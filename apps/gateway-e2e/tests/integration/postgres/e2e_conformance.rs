@@ -845,9 +845,17 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         assert!(
             t1.contains(&b's') && t2.contains(&b'C') && d1[0][6..] == *b"1" && d2[0][6..] == *b"2"
         );
-        // 4d. Bind result format count must be 0, 1, or output column count (#3788).
-        let mk_b = |p: &str, rf: &[i16]| {
-            let mut b = [p.as_bytes(), b"\0\0\0\0\0\0"].concat();
+        // 4d. Bind result format count (#3788) and prepared param arity (#3810).
+        let mk_p = |q: &str, oids: &[u32]| {
+            let mut b = [b"\0", q.as_bytes(), b"\0"].concat();
+            b.extend((oids.len() as i16).to_be_bytes());
+            oids.iter().for_each(|o| b.extend(o.to_be_bytes()));
+            b
+        };
+        let mk_b = |p: &str, n: usize, rf: &[i16]| {
+            let mut b = [p.as_bytes(), b"\0\0\0\0"].concat();
+            b.extend((n as i16).to_be_bytes());
+            b.resize(b.len() + n * 4, 0xff);
             b.extend((rf.len() as i16).to_be_bytes());
             rf.iter().for_each(|c| b.extend(c.to_be_bytes()));
             b
@@ -856,16 +864,33 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             format!("SELECT aws_sqs.send_message('{dq}','rf')"),
             "INSERT INTO items(id,label) VALUES(77,'rf')",
         );
-        let base_b = mk_b("", &[]);
-        xf(&mut prod, &[(b'P', b"\0SELECT 9\0\0\0"), (b'B', &base_b)]).await;
-        for (p, q, rf) in [
-            ("rp", "SELECT 1, 2, 3", &[1i16, 1][..]),
-            ("rp", "SELECT 1", &[0, 1]),
-            ("", side.as_str(), &[0, 1]),
-            ("rp", ins, &[0, 1]),
+        let base_b = mk_b("", 0, &[]);
+        xf(
+            &mut prod,
+            &[
+                (b'P', b"\0SELECT id FROM items ORDER BY id\0\0\0"),
+                (b'B', &base_b),
+                (b'E', b"\0\0\0\0\x01"),
+            ],
+        )
+        .await;
+        for (p, q, oids, n, rf) in [
+            ("rp", "SELECT 1, 2, 3", &[][..], 0, &[1i16, 1][..]),
+            ("rp", "SELECT 1", &[], 0, &[0, 1]),
+            ("", side.as_str(), &[], 0, &[0, 1]),
+            ("rp", ins, &[], 0, &[0, 1]),
+            ("rp", "SELECT $1", &[], 0, &[]),
+            ("rp", "SELECT $1", &[], 2, &[]),
+            ("rp", "SELECT 1", &[], 1, &[]),
+            ("rp", "SELECT $1", &[23], 0, &[0]),
+            ("rp", "SELECT $1", &[23], 2, &[0, 1]),
+            ("rp", "SELECT 1", &[23], 0, &[0, 1]),
+            ("rp", "SELECT $1,$1", &[], 0, &[0]),
+            ("rp", "SELECT $1,$1", &[], 2, &[0, 1]),
+            ("", ins, &[], 1, &[0, 1]),
         ] {
-            let pf = [b"\0", q.as_bytes(), b"\0\0\0"].concat();
-            let bf = mk_b(p, rf);
+            let pf = mk_p(q, oids);
+            let bf = mk_b(p, n, rf);
             let df = [b"P", p.as_bytes(), b"\0"].concat();
             let ef = [p.as_bytes(), b"\0\0\0\0\0"].concat();
             for (t, b) in [(b'P', &pf), (b'B', &bf), (b'D', &df), (b'E', &ef)] {
@@ -875,7 +900,11 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             let mut got = Vec::new();
             loop {
                 let (t, b) = prod.read_frame().await;
-                let s = (t == b'E').then(|| parse_error_fields(&b).0);
+                let s = (t == b'E').then(|| {
+                    let (c, m) = parse_error_fields(&b);
+                    assert!(!m.contains("SELECT") && !m.contains("rf"), "{m}");
+                    c
+                });
                 got.push((
                     t,
                     s.or((t == b'Z').then(|| String::from_utf8_lossy(&b).into())),
@@ -889,11 +918,8 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                 (b'E', Some("08P01".into())),
                 (b'Z', Some("I".into())),
             ];
-            assert_eq!(got, want, "{q} {rf:?}");
-            if p.is_empty() {
-                let (tg, _, ds, _) = xf(&mut prod, &[(b'E', b"\0\0\0\0\0")]).await;
-                assert!(!tg.contains(&b'E') && ds[0][6..] == *b"9");
-            } else {
+            assert_eq!(got, want, "{q} {oids:?} {n} {rf:?}");
+            if !p.is_empty() {
                 prod.write_frame(b'D', b"Prp\0").await;
                 prod.write_frame(b'S', &[]).await;
                 let ((t1, b1), (t2, _)) = (prod.read_frame().await, prod.read_frame().await);
@@ -903,6 +929,8 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                 );
             }
         }
+        let (tg, _, ds, _) = xf(&mut prod, &[(b'E', b"\0\0\0\0\0")]).await;
+        assert!(!tg.contains(&b'E') && ds[0][6..] == *b"2");
         assert!(sqs.receive_message(&dr).await.unwrap().messages.is_empty());
         assert!(
             prod.query_ok("SELECT id FROM items WHERE id=77")
@@ -910,15 +938,19 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
                 .rows
                 .is_empty()
         );
-        for (q, rf, wf, wb) in [
+        for (q, oids, n, rf, wf, wb) in [
             (
                 "SELECT 1::int4,'ok'",
+                &[][..],
+                0,
                 &[1i16, 0][..],
                 &[1i16, 0][..],
                 &b"\0\x02\0\0\0\x04\0\0\0\x01\0\0\0\x02ok"[..],
             ),
             (
                 "SELECT 1::int4,2::int4",
+                &[],
+                0,
                 &[1],
                 &[1, 1],
                 b"\0\x02\0\0\0\x04\0\0\0\x01\0\0\0\x04\0\0\0\x02",
@@ -926,12 +958,24 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             (
                 "SELECT 1::int4,2::int4",
                 &[],
+                0,
+                &[],
                 &[0, 0],
                 b"\0\x02\0\0\0\x011\0\0\0\x012",
             ),
+            ("SELECT $1", &[], 1, &[], &[0], b"\0\x01\xff\xff\xff\xff"),
+            ("SELECT $1", &[23], 1, &[0], &[0], b"\0\x01\xff\xff\xff\xff"),
+            (
+                "SELECT $1,$1",
+                &[],
+                1,
+                &[0],
+                &[0, 0],
+                b"\0\x02\xff\xff\xff\xff\xff\xff\xff\xff",
+            ),
         ] {
-            let pf = [b"\0", q.as_bytes(), b"\0\0\0"].concat();
-            let bf = mk_b("rv", rf);
+            let pf = mk_p(q, oids);
+            let bf = mk_b("rv", n, rf);
             let fs = [
                 (b'P', pf.as_slice()),
                 (b'B', &bf),
@@ -940,8 +984,23 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
             ];
             let (tg, ts, ds, _) = xf(&mut prod, &fs).await;
             assert!(!tg.contains(&b'E') && ts[0].iter().map(|c| c.2).eq(wf.iter().copied()));
-            assert_eq!(ds, [wb], "{q} {rf:?}");
+            assert_eq!(ds, [wb], "{q} {oids:?} {n} {rf:?}");
         }
+        prod.query_ok("BEGIN").await;
+        let (pf, bf) = (mk_p("SELECT $1", &[23]), mk_b("rp", 0, &[]));
+        for (t, b) in [(b'P', &pf[..]), (b'B', &bf[..]), (b'S', &[])] {
+            prod.write_frame(t, b).await;
+        }
+        let (f1, f2, f3) = (
+            prod.read_frame().await,
+            prod.read_frame().await,
+            prod.read_frame().await,
+        );
+        assert_eq!(
+            (f1.0, f2.0, parse_error_fields(&f2.1).0.as_str(), f3),
+            (b'1', b'E', "08P01", (b'Z', b"E".to_vec()))
+        );
+        assert_eq!(prod.query_ok("ROLLBACK").await.tx_status, b'I');
     }
 
     // 5. pgvector `<->` (L2) and `<=>` (cosine) nearest-neighbor ordering.
