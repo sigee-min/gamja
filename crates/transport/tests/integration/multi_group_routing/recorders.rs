@@ -304,9 +304,9 @@ impl RdbPort for RecordingRdb {
         &'a self,
         _: &'a RdbSessionContext,
         _: &'a str,
-        param_oids: &'a [u32],
+        p: &'a [u32],
     ) -> RdbFuture<'a, RdbDescribeResp> {
-        let param_oids = param_oids.to_vec();
+        let param_oids = p.to_vec();
         Box::pin(async move {
             Ok(RdbDescribeResp {
                 param_oids,
@@ -314,7 +314,6 @@ impl RdbPort for RecordingRdb {
             })
         })
     }
-
     fn execute_statement_typed<'a>(
         &'a self,
         session: &'a RdbSessionContext,
@@ -344,7 +343,6 @@ impl RdbPort for RecordingRdb {
             })
         })
     }
-
     fn batch_execute<'a>(
         &'a self,
         _: &'a RdbSessionContext,
@@ -353,7 +351,6 @@ impl RdbPort for RecordingRdb {
     ) -> RdbFuture<'a, RdbBatchExecuteResp> {
         Box::pin(async { Ok(RdbBatchExecuteResp { results: vec![] }) })
     }
-
     fn begin_tx<'a>(
         &'a self,
         _: &'a RdbSessionContext,
@@ -366,15 +363,12 @@ impl RdbPort for RecordingRdb {
             Ok(RdbBeginTxResp { tx_id })
         })
     }
-
     fn commit_tx<'a>(&'a self, _: &'a RdbSessionContext, tx_id: RdbTxId) -> RdbFuture<'a, ()> {
         self.finish_tx("commit", tx_id)
     }
-
     fn rollback_tx<'a>(&'a self, _: &'a RdbSessionContext, tx_id: RdbTxId) -> RdbFuture<'a, ()> {
         self.finish_tx("rollback", tx_id)
     }
-
     fn copy_in<'a>(
         &'a self,
         _: &'a RdbSessionContext,
@@ -383,7 +377,6 @@ impl RdbPort for RecordingRdb {
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async { Ok(RdbQueryResult::empty(RdbCommandTag::Copy(0), None)) })
     }
-
     fn copy_out<'a>(
         &'a self,
         _: &'a RdbSessionContext,
@@ -396,7 +389,6 @@ impl RdbPort for RecordingRdb {
             })
         })
     }
-
     fn get_role_auth_info<'a>(
         &'a self,
         _: &'a str,

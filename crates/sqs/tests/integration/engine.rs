@@ -30,7 +30,7 @@ use volume::{Limits, Store};
 fn open_harness(
     dir: &tempfile::TempDir,
     slab: Arc<ContentSlab>,
-    purge_cooldown_secs: u64,
+    cfg: SqsConfig,
 ) -> (Arc<Store>, Arc<SqsEngine>) {
     let store = open_store(
         &dir.path().join("sqs-test.img"),
@@ -38,10 +38,6 @@ fn open_harness(
         Limits::default(),
     );
     let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
-    let cfg = SqsConfig {
-        purge_cooldown_secs,
-        ..SqsConfig::default()
-    };
     (Arc::clone(&store), open_engine(store, slab, table, cfg))
 }
 
@@ -53,10 +49,22 @@ fn str_attr(v: &str) -> SqsMessageAttributeValue {
     }
 }
 
+fn batch_entry(id: &str, body: impl Into<String>) -> SendMessageBatchEntry {
+    SendMessageBatchEntry {
+        id: id.into(),
+        message_body: body.into(),
+        ..Default::default()
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, engine) = open_harness(&dir, Arc::new(ContentSlab::default()), 60);
+    let cfg = SqsConfig {
+        purge_cooldown_secs: 60,
+        ..Default::default()
+    };
+    let (_store, engine) = open_harness(&dir, Arc::new(ContentSlab::default()), cfg);
 
     let created = engine
         .create_queue(&CreateQueueReq {
@@ -68,35 +76,18 @@ async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
         .unwrap();
     assert_eq!(created.queue_arn, "arn:gamja:sqs:us-east-1:root:orders-q");
     let url = &created.queue_url;
-
-    assert_eq!(
-        engine
-            .get_queue_url(&GetQueueUrlReq {
-                queue_name: "orders-q".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .queue_url,
-        *url
-    );
-    assert_eq!(
-        engine
-            .list_queues(&ListQueuesReq {
-                queue_name_prefix: Some("orders".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .queue_urls,
-        vec![url.clone()]
-    );
+    let q_req = GetQueueUrlReq {
+        queue_name: "orders-q".into(),
+        ..Default::default()
+    };
+    assert_eq!(engine.get_queue_url(&q_req).await.unwrap().queue_url, *url);
 
     // Tagging + Permissions
+    let tags = BTreeMap::from([("team".into(), "core".into())]);
     engine
         .tag_queue(&TagQueueReq {
             queue_url: url.clone(),
-            tags: BTreeMap::from([("team".into(), "core".into())]),
+            tags: tags.clone(),
         })
         .await
         .unwrap();
@@ -115,7 +106,7 @@ async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
             .await
             .unwrap()
             .tags,
-        BTreeMap::from([("team".into(), "core".into())])
+        tags
     );
 
     engine
@@ -169,18 +160,7 @@ async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
     let batch = engine
         .send_message_batch(&SendMessageBatchReq {
             queue_url: url.clone(),
-            entries: vec![
-                SendMessageBatchEntry {
-                    id: "m1".into(),
-                    message_body: "one".into(),
-                    ..Default::default()
-                },
-                SendMessageBatchEntry {
-                    id: "m2".into(),
-                    message_body: "two".into(),
-                    ..Default::default()
-                },
-            ],
+            entries: vec![batch_entry("m1", "one"), batch_entry("m2", "two")],
         })
         .await
         .unwrap();
@@ -209,12 +189,11 @@ async fn slab_spill_over_4kib_extended_pointer_and_store_reopen_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let slab = Arc::new(ContentSlab::default());
     let url = {
-        let (_store, engine) = open_harness(&dir, slab.clone(), 0);
+        let (_store, engine) = open_harness(&dir, slab.clone(), SqsConfig::default());
         let q = create_q(&engine, "spill-q", BTreeMap::new()).await;
         send_msg(&engine, &q.queue_url, "X".repeat(16 * 1024)).await;
         let (puts, _, _, live) = slab.stats();
         assert_eq!((puts, live), (1, 1));
-
         let ptr = PayloadS3Pointer::new("s3-ext-bucket", "large/payload.json")
             .to_message_body()
             .unwrap();
@@ -223,7 +202,7 @@ async fn slab_spill_over_4kib_extended_pointer_and_store_reopen_recovery() {
         q.queue_url
     };
 
-    let (_store2, engine2) = open_harness(&dir, slab.clone(), 0);
+    let (_store2, engine2) = open_harness(&dir, slab.clone(), SqsConfig::default());
     let rec = recv_msgs(&engine2, &url, 10, None, None).await;
     assert_eq!(rec.len(), 2);
     assert!(rec.iter().any(|m| m.body.len() == 16 * 1024));
@@ -242,7 +221,8 @@ async fn slab_spill_over_4kib_extended_pointer_and_store_reopen_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fifo_per_group_parallel_ordered_lanes_and_5m_dedup() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, engine) = open_harness(&dir, Arc::new(ContentSlab::default()), 0);
+    let (_store, engine) =
+        open_harness(&dir, Arc::new(ContentSlab::default()), SqsConfig::default());
     let url = create_q(
         &engine,
         "orders.fifo",
@@ -280,23 +260,23 @@ async fn fifo_per_group_parallel_ordered_lanes_and_5m_dedup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dlq_redrive_and_start_message_move_task_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, engine) = open_harness(&dir, Arc::new(ContentSlab::default()), 0);
+    let (_store, engine) =
+        open_harness(&dir, Arc::new(ContentSlab::default()), SqsConfig::default());
 
     let dlq = create_q(&engine, "work-dlq", BTreeMap::new()).await;
     let src = create_q(&engine, "work-src", redrive_attrs(&dlq.queue_arn, 1, false)).await;
-
+    let dlq_req = ListDeadLetterSourceQueuesReq {
+        queue_url: dlq.queue_url.clone(),
+        ..Default::default()
+    };
     assert_eq!(
         engine
-            .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
-                queue_url: dlq.queue_url.clone(),
-                ..Default::default()
-            })
+            .list_dead_letter_source_queues(&dlq_req)
             .await
             .unwrap()
             .queue_urls,
         vec![src.queue_url.clone()]
     );
-
     send_msg(&engine, &src.queue_url, "poison-payload").await;
     assert_eq!(
         recv_msgs(&engine, &src.queue_url, 1, Some(1), None)
@@ -304,29 +284,23 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
             .len(),
         1
     );
-
-    let dlq_msg = engine
-        .receive_message(&ReceiveMessageReq {
-            queue_url: dlq.queue_url.clone(),
-            wait_time_seconds: Some(3),
-            visibility_timeout: Some(0),
-            attribute_names: vec!["All".into()],
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .messages;
+    let recv_dlq = ReceiveMessageReq {
+        queue_url: dlq.queue_url.clone(),
+        wait_time_seconds: Some(3),
+        visibility_timeout: Some(0),
+        attribute_names: vec!["All".into()],
+        ..Default::default()
+    };
+    let dlq_msg = engine.receive_message(&recv_dlq).await.unwrap().messages;
     assert_eq!(
         (dlq_msg.len(), dlq_msg[0].body.as_str()),
         (1, "poison-payload")
     );
-    assert_eq!(
-        dlq_msg[0]
-            .attributes
-            .get("DeadLetterSourceArn")
-            .map(String::as_str),
-        Some("arn:aws:sqs:us-east-1:000000000000:work-src")
-    );
+    let src_arn = dlq_msg[0]
+        .attributes
+        .get("DeadLetterSourceArn")
+        .map(String::as_str);
+    assert_eq!(src_arn, Some("arn:aws:sqs:us-east-1:000000000000:work-src"));
 
     let mv = engine
         .start_message_move_task(&StartMessageMoveTaskReq {
@@ -412,94 +386,73 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
         .unwrap()
     };
 
+    let drain = |rt: &QueueRuntime, q: &sqs::catalog::QueueRecord, max: u32| {
+        let mut out = Vec::new();
+        loop {
+            let req = ReceiveMessageReq {
+                queue_url: q.queue_url.clone(),
+                max_number_of_messages: Some(max),
+                visibility_timeout: Some(30),
+                ..Default::default()
+            };
+            let batch = rt.try_receive(q, &req).unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            for m in batch {
+                out.push(m.body);
+                rt.delete_message(q, &m.receipt_handle).unwrap();
+            }
+        }
+    };
+    let send =
+        |rt: &QueueRuntime, q: &sqs::catalog::QueueRecord, body: String, gid: Option<&str>| {
+            let req = SendMessageReq {
+                queue_url: q.queue_url.clone(),
+                message_body: body,
+                message_group_id: gid.map(Into::into),
+                ..Default::default()
+            };
+            rt.send_message(q, &req).unwrap();
+        };
+
     // 1. Standard queue: 120 messages under cap = 2/cell.
     let std_q = make_queue("bounded-std", false, 345_600, clock.now_ms());
     let rt = open_capped(&std_q);
     for i in 0..120 {
-        rt.send_message(
-            &std_q,
-            &SendMessageReq {
-                queue_url: std_q.queue_url.clone(),
-                message_body: format!("msg-{i}"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        send(&rt, &std_q, format!("msg-{i}"), None);
     }
     assert!(rt.resident_message_count() <= NUM_CELLS * 2);
     assert_eq!(wheel.lock().active_count(), 0);
     drop(rt);
-
     let rt2 = open_capped(&std_q);
     assert!(rt2.resident_message_count() <= NUM_CELLS * 2);
     assert_eq!(rt2.approximate_counts().0, 120);
-    let mut drained = HashSet::new();
-    loop {
-        let batch = rt2
-            .try_receive(
-                &std_q,
-                &ReceiveMessageReq {
-                    queue_url: std_q.queue_url.clone(),
-                    max_number_of_messages: Some(10),
-                    visibility_timeout: Some(30),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        if batch.is_empty() {
-            break;
-        }
-        for m in batch {
-            drained.insert(m.body);
-            rt2.delete_message(&std_q, &m.receipt_handle).unwrap();
-        }
-    }
-    assert_eq!(drained.len(), 120);
+    assert_eq!(
+        drain(&rt2, &std_q, 10)
+            .into_iter()
+            .collect::<HashSet<_>>()
+            .len(),
+        120
+    );
 
     // 2. FIFO queue: 40 messages in one group under cap = 2 preserves exact FIFO order.
     let fifo_q = make_queue("bounded.fifo", true, 345_600, clock.now_ms());
     let fifo_rt = open_capped(&fifo_q);
     for i in 0..40 {
-        fifo_rt
-            .send_message(
-                &fifo_q,
-                &SendMessageReq {
-                    queue_url: fifo_q.queue_url.clone(),
-                    message_body: format!("fifo-{i:03}"),
-                    message_group_id: Some("group-alpha".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+        send(
+            &fifo_rt,
+            &fifo_q,
+            format!("fifo-{i:03}"),
+            Some("group-alpha"),
+        );
     }
     assert!(fifo_rt.resident_message_count() <= 2);
     drop(fifo_rt);
-
     let fifo_rt2 = open_capped(&fifo_q);
     assert!(fifo_rt2.resident_message_count() <= 2);
-    let mut got = Vec::new();
-    loop {
-        let batch = fifo_rt2
-            .try_receive(
-                &fifo_q,
-                &ReceiveMessageReq {
-                    queue_url: fifo_q.queue_url.clone(),
-                    max_number_of_messages: Some(1),
-                    visibility_timeout: Some(30),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        if batch.is_empty() {
-            break;
-        }
-        got.push(batch[0].body.clone());
-        fifo_rt2
-            .delete_message(&fifo_q, &batch[0].receipt_handle)
-            .unwrap();
-    }
     assert_eq!(
-        got,
+        drain(&fifo_rt2, &fifo_q, 1),
         (0..40).map(|i| format!("fifo-{i:03}")).collect::<Vec<_>>()
     );
 }
@@ -507,7 +460,11 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_and_fifo_dedup() {
     let dir = tempfile::tempdir().unwrap();
-    let (_store, eng) = open_harness(&dir, Arc::new(ContentSlab::default()), 60);
+    let cfg = SqsConfig {
+        purge_cooldown_secs: 60,
+        ..Default::default()
+    };
+    let (_store, eng) = open_harness(&dir, Arc::new(ContentSlab::default()), cfg);
 
     let std_url = create_q(&eng, "batch-zero-clone-std", BTreeMap::new())
         .await
@@ -521,24 +478,16 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
             queue_url: std_url.clone(),
             entries: vec![
                 SendMessageBatchEntry {
-                    id: "ok-large".into(),
-                    message_body: large_body.clone(),
                     delay_seconds: Some(0),
                     message_attributes: attrs.clone(),
                     message_system_attributes: sys_attrs,
-                    ..Default::default()
+                    ..batch_entry("ok-large", large_body.clone())
                 },
                 SendMessageBatchEntry {
-                    id: "bad-delay".into(),
-                    message_body: "invalid".into(),
                     delay_seconds: Some(901),
-                    ..Default::default()
+                    ..batch_entry("bad-delay", "invalid")
                 },
-                SendMessageBatchEntry {
-                    id: "ok-small".into(),
-                    message_body: "small-payload".into(),
-                    ..Default::default()
-                },
+                batch_entry("ok-small", "small-payload"),
             ],
         })
         .await
@@ -568,25 +517,14 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
         (&large_body, &attrs)
     );
 
-    let dup_err = eng
-        .send_message_batch(&SendMessageBatchReq {
-            queue_url: std_url,
-            entries: vec![
-                SendMessageBatchEntry {
-                    id: "dup".into(),
-                    message_body: "a".into(),
-                    ..Default::default()
-                },
-                SendMessageBatchEntry {
-                    id: "dup".into(),
-                    message_body: "b".into(),
-                    ..Default::default()
-                },
-            ],
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(dup_err.code, SqsErrorCode::BatchEntryIdsNotDistinct);
+    let dup_req = SendMessageBatchReq {
+        queue_url: std_url,
+        entries: vec![batch_entry("dup", "a"), batch_entry("dup", "b")],
+    };
+    assert_eq!(
+        eng.send_message_batch(&dup_req).await.unwrap_err().code,
+        SqsErrorCode::BatchEntryIdsNotDistinct
+    );
 
     let fifo_url = create_q(
         &eng,
@@ -595,30 +533,18 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
     )
     .await
     .queue_url;
+    let f_ent = |id: &str, body: &str, g: Option<&str>| SendMessageBatchEntry {
+        message_group_id: g.map(Into::into),
+        message_deduplication_id: Some(if g.is_some() { "dedup-1" } else { "dedup-3" }.into()),
+        ..batch_entry(id, body)
+    };
     let fifo_resp = eng
         .send_message_batch(&SendMessageBatchReq {
             queue_url: fifo_url,
             entries: vec![
-                SendMessageBatchEntry {
-                    id: "f1".into(),
-                    message_body: "first".into(),
-                    message_group_id: Some("grp-1".into()),
-                    message_deduplication_id: Some("dedup-1".into()),
-                    ..Default::default()
-                },
-                SendMessageBatchEntry {
-                    id: "f2-dup".into(),
-                    message_body: "first-duplicate".into(),
-                    message_group_id: Some("grp-1".into()),
-                    message_deduplication_id: Some("dedup-1".into()),
-                    ..Default::default()
-                },
-                SendMessageBatchEntry {
-                    id: "f3-missing-group".into(),
-                    message_body: "no-group".into(),
-                    message_deduplication_id: Some("dedup-3".into()),
-                    ..Default::default()
-                },
+                f_ent("f1", "first", Some("grp-1")),
+                f_ent("f2-dup", "first-duplicate", Some("grp-1")),
+                f_ent("f3-missing-group", "no-group", None),
             ],
         })
         .await
@@ -638,18 +564,9 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_message_batch_preflights_aggregate_body_size_before_any_send() {
     let cap = contracts::sqs::DEFAULT_MAX_MESSAGE_SIZE;
-    let open_capped = |dir: &tempfile::TempDir, slab: Arc<ContentSlab>| {
-        let store = open_store(
-            &dir.path().join("sqs-test.img"),
-            64 << 20,
-            Limits::default(),
-        );
-        let table = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
-        let cfg = SqsConfig {
-            max_message_size_cap: cap,
-            ..SqsConfig::default()
-        };
-        open_engine(store, slab, table, cfg)
+    let cfg = SqsConfig {
+        max_message_size_cap: cap,
+        ..Default::default()
     };
     async fn assert_empty(eng: &SqsEngine, url: &str) {
         let attrs = q_attrs(eng, url).await;
@@ -662,72 +579,73 @@ async fn send_message_batch_preflights_aggregate_body_size_before_any_send() {
         }
         assert!(recv_msgs(eng, url, 10, None, None).await.is_empty());
     }
-
-    let cases = [
+    use SqsErrorCode as E;
+    let (k2, k1) = (200 * 1024, 100 * 1024);
+    for (name, specs, expected) in [
         (
             "200k-then-100k",
-            vec![("e1", 200 * 1024, None), ("e2", 100 * 1024, None)],
-            Err(SqsErrorCode::BatchRequestTooLong),
+            [("e1", k2, None), ("e2", k1, None)],
+            Err(E::BatchRequestTooLong),
         ),
         (
             "100k-then-200k",
-            vec![("e1", 100 * 1024, None), ("e2", 200 * 1024, None)],
-            Err(SqsErrorCode::BatchRequestTooLong),
+            [("e1", k1, None), ("e2", k2, None)],
+            Err(E::BatchRequestTooLong),
         ),
         (
             "one-byte-over",
-            vec![("e1", 200 * 1024, None), ("e2", cap - 200 * 1024 + 1, None)],
-            Err(SqsErrorCode::BatchRequestTooLong),
+            [("e1", k2, None), ("e2", cap - k2 + 1, None)],
+            Err(E::BatchRequestTooLong),
         ),
         (
             "dup-id-precedence",
-            vec![("dup", 200 * 1024, None), ("dup", 100 * 1024, None)],
-            Err(SqsErrorCode::BatchEntryIdsNotDistinct),
+            [("dup", k2, None), ("dup", k1, None)],
+            Err(E::BatchEntryIdsNotDistinct),
         ),
         (
             "exact-cap",
-            vec![("e1", 200 * 1024, None), ("e2", cap - 200 * 1024, None)],
+            [("e1", k2, None), ("e2", cap - k2, None)],
             Ok((2usize, 0usize)),
         ),
         (
             "valid-size-one-invalid-entry",
-            vec![("ok", 1024, None), ("bad-delay", 1024, Some(901))],
+            [("ok", 1024, None), ("bad-delay", 1024, Some(901))],
             Ok((1usize, 1usize)),
         ),
-    ];
-
-    for (name, specs, expected) in cases {
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let slab = Arc::new(ContentSlab::default());
-        let eng = open_capped(&dir, slab.clone());
+        let (_store, eng) = open_harness(&dir, slab.clone(), cfg.clone());
         let url = create_q(&eng, &format!("preflight-{name}"), BTreeMap::new())
             .await
             .queue_url;
         let entries = specs
             .into_iter()
             .map(|(id, len, delay_seconds)| SendMessageBatchEntry {
-                id: id.into(),
-                message_body: "x".repeat(len),
                 delay_seconds,
-                ..Default::default()
+                ..batch_entry(id, "x".repeat(len))
             })
             .collect();
-
         let res = eng
             .send_message_batch(&SendMessageBatchReq {
                 queue_url: url.clone(),
                 entries,
             })
             .await;
-
         match expected {
             Err(code) => {
                 let err = res.expect_err(name);
-                assert_eq!(err.code, code, "{name}");
-                assert_eq!(err.code.http_status(), 400, "{name}");
-                assert_eq!(err.code.fault_type(), "Sender", "{name}");
-                assert!(err.code.is_sender_fault(), "{name}");
-                if code == SqsErrorCode::BatchRequestTooLong {
+                assert_eq!(
+                    (
+                        err.code,
+                        err.code.http_status(),
+                        err.code.fault_type(),
+                        err.code.is_sender_fault()
+                    ),
+                    (code, 400, "Sender", true),
+                    "{name}"
+                );
+                if code == E::BatchRequestTooLong {
                     assert_eq!(
                         err.code.aws_code(),
                         "AWS.SimpleQueueService.BatchRequestTooLong",
@@ -737,8 +655,8 @@ async fn send_message_batch_preflights_aggregate_body_size_before_any_send() {
                 assert_eq!(slab.stats().0, 0, "{name}: slab puts");
                 assert_empty(&eng, &url).await;
                 eng.shutdown().await;
-                drop(eng);
-                let reopened = open_capped(&dir, slab);
+                drop((_store, eng));
+                let (_store2, reopened) = open_harness(&dir, slab, cfg.clone());
                 assert_empty(&reopened, &url).await;
                 reopened.shutdown().await;
             }
@@ -750,8 +668,11 @@ async fn send_message_batch_preflights_aggregate_body_size_before_any_send() {
                     "{name}"
                 );
                 if err_len == 1 {
-                    assert_eq!(resp.failed[0].id, "bad-delay", "{name}");
-                    assert!(resp.failed[0].sender_fault, "{name}");
+                    assert_eq!(
+                        (resp.failed[0].id.as_str(), resp.failed[0].sender_fault),
+                        ("bad-delay", true),
+                        "{name}"
+                    );
                 }
                 assert_eq!(
                     recv_msgs(&eng, &url, 10, None, None).await.len(),
@@ -814,115 +735,105 @@ async fn list_limits_and_continuation_gating() {
     let slab = Arc::new(ContentSlab::default());
     let raw = Arc::new(TableEngine::new(Arc::clone(&store), slab.clone()));
     let table = Arc::new(PageTable(raw.clone(), Mutex::new(Hook::default())));
-    let eng = SqsEngine::open_with_clock(
-        store,
-        slab,
-        table.clone(),
-        raw,
-        SqsConfig::default(),
-        Arc::new(model::time::SystemClock),
-    );
+    let clock = Arc::new(model::time::SystemClock);
+    let eng =
+        SqsEngine::open_with_clock(store, slab, table.clone(), raw, SqsConfig::default(), clock);
     let dlq = create_q(&eng, "lim-dlq", BTreeMap::new()).await;
     let src = create_q(&eng, "lim-src", redrive_attrs(&dlq.queue_arn, 1, false)).await;
+    let (dlq_u, src_u) = (dlq.queue_url.clone(), src.queue_url.clone());
 
     for (pfx, want) in [
-        (Some("lim-d"), vec![dlq.queue_url.clone()]),
-        (Some(""), vec![dlq.queue_url.clone(), src.queue_url.clone()]),
-        (Some("none-"), vec![]),
+        ("lim-d", vec![dlq_u.clone()]),
+        ("", vec![dlq_u.clone(), src_u.clone()]),
+        ("none-", vec![]),
     ] {
-        let got = eng
-            .list_queues(&ListQueuesReq {
-                queue_name_prefix: pfx.map(str::to_owned),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(got.queue_urls, want, "prefix={pfx:?}");
+        let r = ListQueuesReq {
+            queue_name_prefix: Some(pfx.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            eng.list_queues(&r).await.unwrap().queue_urls,
+            want,
+            "prefix={pfx}"
+        );
     }
 
-    let pos = vec![1, 2, 3];
+    use SqsErrorCode as E;
+    let (pos, qk, bk) = (
+        vec![1, 2, 3],
+        KeyScalar::String("lim-dlq".into()),
+        KeyScalar::Binary(vec![1, 2, 3]),
+    );
+    let hex = model::hex::encode(&pos);
     for (dlq_op, pk, sk, want_t, bad_sk) in [
-        (
-            false,
-            "root",
-            KeyScalar::String("lim-dlq".into()),
-            "lim-dlq".into(),
-            KeyScalar::Binary(pos.clone()),
-        ),
-        (
-            true,
-            dlq.queue_arn.as_str(),
-            KeyScalar::Binary(pos.clone()),
-            model::hex::encode(&pos),
-            KeyScalar::String("lim-dlq".into()),
-        ),
+        (false, "root", qk.clone(), "lim-dlq", bk.clone()),
+        (true, dlq.queue_arn.as_str(), bk, hex.as_str(), qk),
     ] {
-        let list = |max: Option<u32>, next_token: Option<String>| {
-            let (eng, queue_url) = (Arc::clone(&eng), dlq.queue_url.clone());
+        let list = |max_results, next_token| {
+            let (eng, queue_url) = (Arc::clone(&eng), dlq_u.clone());
             async move {
                 if dlq_op {
-                    eng.list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+                    let r = ListDeadLetterSourceQueuesReq {
                         queue_url,
                         next_token,
-                        max_results: max,
-                    })
-                    .await
-                    .map(|r| (r.queue_urls, r.next_token))
+                        max_results,
+                    };
+                    eng.list_dead_letter_source_queues(&r)
+                        .await
+                        .map(|r| (r.queue_urls, r.next_token))
                 } else {
-                    eng.list_queues(&ListQueuesReq {
+                    let r = ListQueuesReq {
                         next_token,
-                        max_results: max,
+                        max_results,
                         ..Default::default()
-                    })
-                    .await
-                    .map(|r| (r.queue_urls, r.next_token))
+                    };
+                    eng.list_queues(&r)
+                        .await
+                        .map(|r| (r.queue_urls, r.next_token))
                 }
             }
         };
-        table.1.lock().forced_key = Some(TableKey {
-            pk: KeyScalar::String(pk.into()),
-            sk: Some(sk),
-        });
-        for (max, wt) in [(None, None), (Some(1000), Some(want_t.as_str()))] {
+        let key = |sk| {
+            Some(TableKey {
+                pk: KeyScalar::String(pk.into()),
+                sk: Some(sk),
+            })
+        };
+        table.1.lock().forced_key = key(sk);
+        for (max, wt) in [(None, None), (Some(1000), Some(want_t))] {
             let (_, nt) = list(max, None).await.unwrap();
             assert_eq!((table.1.lock().limit, nt.as_deref()), (1000, wt));
         }
-        table.1.lock().forced_key = Some(TableKey {
-            pk: KeyScalar::String(pk.into()),
-            sk: Some(bad_sk),
-        });
+        table.1.lock().mark_deleting = true;
+        assert_eq!(
+            list(Some(1), None).await.unwrap(),
+            (vec![], Some(want_t.into()))
+        );
+        table.1.lock().mark_deleting = false;
+        table.1.lock().forced_key = key(bad_sk);
         let mismatch = list(Some(1000), None).await;
         if dlq_op {
-            assert_eq!(mismatch.unwrap_err().code, SqsErrorCode::InternalError);
+            assert_eq!(mismatch.unwrap_err().code, E::InternalError);
         } else {
             assert_eq!(mismatch.unwrap().1, None);
         }
         table.1.lock().forced_key = None;
         table.1.lock().mark_deleting = true;
         assert!(list(None, None).await.unwrap().0.is_empty());
-        if !dlq_op {
-            table.1.lock().forced_key = Some(TableKey {
-                pk: KeyScalar::String("root".into()),
-                sk: Some(KeyScalar::String("lim-dlq".into())),
-            });
-            let (empty, cont) = list(Some(1), None).await.unwrap();
-            assert_eq!((empty.len(), cont.as_deref()), (0, Some("lim-dlq")));
-            table.1.lock().forced_key = None;
-        }
         table.1.lock().mark_deleting = false;
         let calls = table.1.lock().calls;
         for bad in [0, 1001] {
             assert_eq!(
                 list(Some(bad), None).await.unwrap_err().code,
-                SqsErrorCode::InvalidParameterValue
+                E::InvalidParameterValue
             );
         }
         if dlq_op {
-            let overlong = "00".repeat(contracts::table::item::MAX_INDEX_POSITION_BYTES + 1);
-            for tok in [String::new(), "zz".into(), overlong] {
+            let over = "00".repeat(contracts::table::item::MAX_INDEX_POSITION_BYTES + 1);
+            for tok in [String::new(), "zz".into(), over] {
                 assert_eq!(
                     list(None, Some(tok)).await.unwrap_err().code,
-                    SqsErrorCode::InvalidParameterValue
+                    E::InvalidParameterValue
                 );
             }
         }
@@ -938,7 +849,7 @@ async fn list_limits_and_continuation_gating() {
             let err = list(None, tok).await.unwrap_err();
             assert_eq!(
                 (err.code, err.message.as_str()),
-                (SqsErrorCode::InvalidParameterValue, want_msg)
+                (E::InvalidParameterValue, want_msg)
             );
         }
         table.1.lock().fail_invalid = false;
