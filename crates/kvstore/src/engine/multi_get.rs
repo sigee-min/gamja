@@ -49,7 +49,8 @@ impl RootView {
                 && meta.is_live(now)
                 && meta.kind == schema::KeyType::String
             {
-                values.push((pk.clone(), Bytes::from(payload.unwrap_or_default())));
+                let val = super::string::string_payload(payload)?;
+                values.push((pk.clone(), Bytes::from(val)));
             }
             self.roots.insert(pk, meta);
         }

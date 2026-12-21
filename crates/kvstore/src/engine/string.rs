@@ -13,6 +13,11 @@ use crate::resp::RespValue;
 /// Maximum unique keys accepted by atomic `MSET` (`3` actions per key: watermark, root, index).
 pub const MAX_MSET_KEYS: usize = MAX_TRANSACT_WRITE_ITEMS / 3;
 
+/// Require a present binary payload when consuming an existing live string.
+pub(super) fn string_payload(val: Option<Vec<u8>>) -> Result<Vec<u8>, RespValue> {
+    val.ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing value"))
+}
+
 /// `GET key`
 pub fn cmd_get(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if args.len() != 1 {
@@ -31,7 +36,10 @@ pub fn cmd_get(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     if meta.kind != KeyType::String {
         return RespValue::error(ERR_WRONGTYPE);
     }
-    RespValue::BulkString(Bytes::from(meta.val.unwrap_or_default()))
+    match string_payload(meta.val) {
+        Ok(val) => RespValue::BulkString(Bytes::from(val)),
+        Err(e) => e,
+    }
 }
 
 /// `SET key value [EX seconds | PX milliseconds] [NX | XX]`
@@ -296,7 +304,7 @@ pub fn cmd_incr_by(
         let current = if need_index {
             0
         } else {
-            match schema::parse_i64_arg(payload.as_deref().unwrap_or_default()) {
+            match string_payload(payload).and_then(|bytes| schema::parse_i64_arg(&bytes)) {
                 Ok(v) => v,
                 Err(e) => return e,
             }
