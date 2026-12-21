@@ -8,9 +8,12 @@ mod recorders;
 use crate::common::TestCerts;
 use contracts::{
     controller::ReplicaGroupRecord,
+    projection::DeleteProjectionReq,
+    projection_rpc::{ProjectionRpcReq as PQ, ProjectionRpcResp as PR},
     rdb::RdbPort,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     sqs::{ListQueuesReq, SqsErrorCode, SqsPort},
+    unified_view::{CreateProjectionReq, MountProjectionSpec, ProjectionId},
 };
 use dispatch::GroupMockExtension;
 use model::Result;
@@ -166,6 +169,7 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         &leader_a.state,
         &leader_b.state,
     )?;
+    verify_projection_coverage(&certs, &console_pool, &leader_a, &leader_b)?;
 
     leader_a.server.shutdown()?;
     leader_b.server.shutdown()?;
@@ -261,5 +265,120 @@ fn verify_sqs_list_coverage(
             assert_eq!(list(&cli, None, None).await.unwrap().queue_urls, want);
         }
     });
+    Ok(())
+}
+
+fn verify_projection_coverage(
+    c: &TestCerts,
+    pool: &AgentPool,
+    la: &LeaderNode,
+    lb: &LeaderNode,
+) -> Result<()> {
+    use {model::Error as E, std::mem::discriminant as d};
+    let (a, b, g, cli) = (
+        la.endpoint.clone(),
+        lb.endpoint.clone(),
+        group_record,
+        pool.projection_client()?,
+    );
+    let (ab, mut off) = (vec![a.clone(), b.clone()], b.clone());
+    off.ready = false;
+    let sq = |i| ReplicaGroupRecord {
+        sub_quorum_fail_closed: true,
+        ..g(i, 2)
+    };
+    let pid = |s: &str| ProjectionId::parse(s).unwrap();
+    let pv = la.state.projections.lock().values().next().unwrap().clone();
+    let ph = lb.state.projections.lock().values().next().unwrap().clone();
+    let br = la.state.branches.lock().values().next().unwrap().clone();
+    let (idv, idh, bid) = (&pv.projection_id, &ph.projection_id, &br.branch_id);
+    let (miss, new_id, dup_id) = (pid("cov-miss"), pid("cov-new"), pid("cov-dup"));
+    let ov = |id: &ProjectionId| {
+        let s = MountProjectionSpec {
+            projection_id: id.clone(),
+            export_path: format!("/mnt/{id}"),
+            source: pv.source.clone(),
+            mode: pv.mode.clone(),
+            rbac: pv.rbac.clone(),
+            entries: vec![],
+        };
+        Box::new(CreateProjectionReq::new(s))
+    };
+    let del = |id: &ProjectionId| DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    let call = |r: &PQ| cli.call(r);
+    let err = |r: &PQ| d(&call(r).unwrap_err());
+    let (unav, conf) = (d(&E::ResourceExhausted("".into())), d(&E::conflict("")));
+    let org = match call(&PQ::Origin(bid.clone()))? {
+        PR::Origin(Some(o)) => o,
+        _ => panic!(),
+    };
+    let ops = |id: &ProjectionId, o: &ProjectionId| {
+        [
+            PQ::List,
+            PQ::Get(idh.clone()),
+            PQ::Get(id.clone()),
+            PQ::Origin(bid.clone()),
+            PQ::Inspect(id.clone()),
+            PQ::CreateOverlay(ov(o), org.clone()),
+            PQ::DeleteBound(del(id), 1),
+        ]
+    };
+    for (rev, eps, grps) in [
+        (10, vec![a.clone()], None),
+        (11, vec![a.clone(), off], None),
+        (12, ab.clone(), Some(vec![g(1, 1), g(2, 2), sq(3)])),
+        (13, ab.clone(), Some(vec![g(1, 1), sq(2)])),
+        (14, ab.clone(), Some(vec![sq(1)])),
+    ] {
+        match grps {
+            Some(gs) => pool.replace_topology(rev, eps, &gs)?,
+            None => pool.replace_endpoints(rev, eps)?,
+        }
+        for r in ops(idv, &new_id) {
+            assert_eq!(err(&r), unav, "rev={rev}");
+        }
+        assert!(
+            la.state.projections.lock().contains_key(idv)
+                && !la.state.projections.lock().contains_key(&new_id)
+        );
+    }
+    pool.replace_topology(15, ab.clone(), &[g(1, 1), g(2, 2)])?;
+    let n = la.state.projections.lock().len() + lb.state.projections.lock().len();
+    assert!(matches!(call(&PQ::List)?, PR::List(v) if v.len() == n));
+    assert_eq!(
+        (call(&PQ::Get(idh.clone()))?, call(&PQ::Get(miss.clone()))?),
+        (PR::Get(Some(ph.clone())), PR::Get(None))
+    );
+    assert_eq!(err(&PQ::Get(pid("err-not-found"))), d(&E::NotFound));
+    let mut stale = org.clone();
+    stale.incarnation = 9;
+    assert_eq!(err(&PQ::CreateOverlay(ov(&new_id), stale)), conf);
+    assert!(matches!(
+        call(&PQ::CreateOverlay(ov(&new_id), org.clone()))?,
+        PR::Create(_)
+    ));
+    assert_eq!(call(&PQ::DeleteBound(del(idv), 1))?, PR::Unit);
+    la.state.projections.lock().insert(idh.clone(), ph.clone());
+    lb.state.branches.lock().insert(bid.clone(), br.clone());
+    for r in ops(idh, &dup_id) {
+        assert_eq!(err(&r), conf);
+    }
+    la.state.projections.lock().remove(idh);
+    lb.state.branches.lock().remove(bid);
+    pool.replace_topology(16, ab, &[g(1, 2), g(2, 2)])?;
+    let nb = lb.state.projections.lock().len();
+    assert!(matches!(call(&PQ::List)?, PR::List(v) if v.len() == nb));
+    let cert = c.issue(PeerRole::Console, "console-direct")?;
+    let cfg = AgentPoolConfig::mtls(&cert.ca_pem, &cert.cert_pem, &cert.key_pem)?;
+    let dp = DirectPeerPool::new_mtls(&cert.ca_pem, &cert.cert_pem, &cert.key_pem)?
+        .projection_client(b.address, Duration::from_secs(5))?;
+    for dc in [cli, dp, AgentPool::direct(b, cfg)?.projection_client()?] {
+        assert_eq!(dc.call(&PQ::Get(idh.clone()))?, PR::Get(Some(ph.clone())));
+        assert_eq!(dc.call(&PQ::Get(miss.clone()))?, PR::Get(None));
+    }
+    lb.state.projections.lock().clear();
+    assert_eq!(pool.projection_client()?.call(&PQ::List)?, PR::List(vec![]));
     Ok(())
 }

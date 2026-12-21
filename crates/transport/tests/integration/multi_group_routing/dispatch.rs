@@ -14,14 +14,16 @@ use contracts::{
         encode_branch_rpc_resp,
     },
     projection_rpc::{
-        MountedProjection, PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq,
-        ProjectionRpcResp, decode_projection_rpc_req, encode_projection_rpc_resp,
+        MountedProjection, PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionOrigin,
+        ProjectionRpcReq, ProjectionRpcResp, decode_projection_rpc_req, encode_projection_rpc_resp,
     },
+    replication::{AuthorityTerm, ReplicaGroupId},
     sqs::{
         CreateQueueResp, GetQueueAttributesResp, GetQueueUrlResp, ListQueuesResp, QueueAuthzInfo,
         SendMessageResp, SqsError, SqsOperation as O, SqsRpcRequest as Q, SqsRpcResponse as R,
         decode_rpc_request, encode_rpc_response,
     },
+    table::decision::{BranchPlacement, DecisionAuthority},
     unified_view::ProjectionRef,
 };
 use model::{Error, Result};
@@ -209,8 +211,26 @@ fn register_projection(
             let req = decode_projection_rpc_req(body)?;
             let mut projections = state.projections.lock();
             let resp = match req {
-                ProjectionRpcReq::Origin(_) | ProjectionRpcReq::CreateOverlay(..) => {
-                    return Err(Error::Unauthorized);
+                ProjectionRpcReq::Origin(id) => {
+                    let g = ReplicaGroupId([1; 16]);
+                    let participant = DecisionAuthority {
+                        group: g,
+                        term: AuthorityTerm(1),
+                    };
+                    let placement = BranchPlacement {
+                        participant,
+                        shard: 0,
+                        epoch: 1,
+                        revision: 1,
+                    };
+                    let o = state.branches.lock().get(&id).cloned().map(|branch| {
+                        Box::new(ProjectionOrigin {
+                            branch,
+                            incarnation: 1,
+                            placement,
+                        })
+                    });
+                    ProjectionRpcResp::Origin(o)
                 }
                 ProjectionRpcReq::Inspect(id) => {
                     ProjectionRpcResp::Inspect(projections.get(&id).cloned().map(|projection| {
@@ -229,7 +249,7 @@ fn register_projection(
                 ProjectionRpcReq::Delete(_) | ProjectionRpcReq::DeleteBound(..) => {
                     return Err(Error::conflict("stale incarnation"));
                 }
-                ProjectionRpcReq::Create(r) => {
+                ProjectionRpcReq::Create(r) | ProjectionRpcReq::CreateOverlay(r, _) => {
                     let pref = ProjectionRef {
                         projection_id: r.spec.projection_id.clone(),
                         export_path: r.spec.export_path,
@@ -244,6 +264,9 @@ fn register_projection(
                     };
                     projections.insert(r.spec.projection_id, pref.clone());
                     ProjectionRpcResp::Create(pref)
+                }
+                ProjectionRpcReq::Get(id) if id.as_str() == "err-not-found" => {
+                    return Err(Error::NotFound);
                 }
                 ProjectionRpcReq::Get(id) => ProjectionRpcResp::Get(projections.get(&id).cloned()),
                 ProjectionRpcReq::List => {

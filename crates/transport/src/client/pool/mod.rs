@@ -454,7 +454,7 @@ impl AgentPool {
     /// Return keep-alive connections covering every known replica group from one topology
     /// snapshot, deduplicating shared leader endpoints only after verifying complete coverage.
     /// Fails closed when any known group is sub-quorum or lacks a ready leader endpoint.
-    #[cfg(feature = "sqs")]
+    #[cfg(any(feature = "files", feature = "sqs"))]
     pub(crate) fn covered_group_leader_connections(&self) -> Result<Vec<super::Connection>> {
         let state = self.inner.state.load();
         collect_covered_group_leader_addrs(&state)?
@@ -559,7 +559,7 @@ fn collect_group_leader_endpoints(state: &PoolState) -> Vec<AgentEndpoint> {
     out
 }
 
-#[cfg(feature = "sqs")]
+#[cfg(any(feature = "files", feature = "sqs"))]
 fn collect_covered_group_leader_addrs(state: &PoolState) -> Result<Vec<SocketAddr>> {
     if !state.group_topology_active {
         return Ok(vec![select_primary(&state.endpoints)?.address]);
