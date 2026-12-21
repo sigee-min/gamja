@@ -123,6 +123,8 @@ fn length_and_octet_length_semantics() {
         ("'{}'::jsonb || ''", RdbValue::Text("{}".into())),
         ("($2 || '') IS NULL", RdbValue::Bool(false)),
         ("('' || $2) IS NULL", RdbValue::Bool(false)),
+        ("coalesce($2)", RdbValue::Text("x".into())),
+        ("coalesce(NULL)", RdbValue::Null),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
@@ -178,6 +180,10 @@ fn length_and_octet_length_semantics() {
         ("bogus.coalesce('a')", "42883"),
         ("coalesce(DISTINCT 'a')", "42601"),
         ("coalesce(*)", "42601"),
+        ("coalesce()", "42601"),
+        ("COALESCE()", "42601"),
+        ("CASE WHEN TRUE THEN 1 ELSE COALESCE() END", "42601"),
+        (r#""COALESCE"()"#, "42883"),
         ("coalesce(NULL, 1 / 0)", "22012"),
         ("coalesce(1 / 0, 'a')", "22012"),
         ("pg_catalog.coalesce(DISTINCT 'a')", "42883"),
@@ -233,6 +239,17 @@ fn length_and_octet_length_semantics() {
             res.as_ref().map_err(|e| e.sqlstate()),
             Err(want),
             "{sql}: {res:?}"
+        );
+    }
+    for sql in [
+        "coalesce()",
+        "COALESCE()",
+        "CASE WHEN TRUE THEN 1 ELSE COALESCE() END",
+    ] {
+        assert_eq!(
+            crate::sql::parse_expr_str(sql).unwrap_err().sqlstate(),
+            "42601",
+            "{sql}"
         );
     }
     assert!(ctx.outbox.is_empty());
@@ -328,7 +345,7 @@ fn length_and_octet_length_semantics() {
         crate::sql::parse_expr_str("COUNT(DISTINCT x)"),
         Ok(Expr::Aggregate(AggCall::Expr { distinct: true, .. }))
     ));
-    for sql in ["row(1, 2)", "RoW(1, 2)"] {
+    for sql in ["row()", "row(1, 2)", "RoW(1, 2)"] {
         assert!(
             matches!(crate::sql::parse_expr_str(sql), Ok(Expr::Row(_))),
             "{sql}"
@@ -338,6 +355,8 @@ fn length_and_octet_length_semantics() {
         (r#""ROW"(1, 2)"#, None, "ROW"),
         (r#""row"(1, 2)"#, None, "row"),
         ("public.row(1, 2)", Some("public"), "row"),
+        (r#""coalesce"()"#, None, "coalesce"),
+        ("pg_catalog.coalesce()", Some("pg_catalog"), "coalesce"),
     ] {
         assert!(
             matches!(
