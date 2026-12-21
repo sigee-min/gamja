@@ -2733,6 +2733,106 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             }
         }
         gap_secs.lock().remove(cm);
+        // Primary relist matrix: unchanged, overlapping, stream-error, disjoint at 1/100/10,000.
+        let p_of = |t: &str, a: usize, b, s| {
+            (a..b)
+                .map(|i| make_cr("tenant-a", &format!("{t}-{i:05}"), &format!("{t}{i}"), s))
+                .collect::<Vec<_>>()
+        };
+        let [kp, rp] = ["shop-keep", "shop-rep"].map(|n| format!("{cr_prefix}{n}"));
+        let wait_a = async |w| {
+            while counts(&active) != w {
+                tokio::task::yield_now().await;
+            }
+        };
+        let dr = async |rx: &mut mpsc::UnboundedReceiver<String>, t: &str, a, b, ex: bool| {
+            let mut w: BTreeSet<_> = (a..b).map(|i| format!("{cr_prefix}{t}-{i:05}")).collect();
+            if ex {
+                w.extend([kp.clone(), rp.clone()]);
+            }
+            let mut g = BTreeSet::new();
+            while g.len() < w.len() {
+                g.insert(next(rx, 10_000, "dr").await);
+            }
+            assert_eq!(g, w, "{kind} {t} {}", b - a);
+        };
+        let rel = |rv: u32, it: Vec<Value>| {
+            *cur_list.lock() = list_json(&rv.to_string(), it);
+            prim_tx.send(expired()).expect("rel");
+        };
+        let pg = |r: u32, it| {
+            *once_list.lock() = Some(list_json(&r.to_string(), it));
+            once_list.lock().as_mut().unwrap()["metadata"]["continue"] = json!("p2");
+        };
+        for (rv, n) in [(20u32, 1usize), (30, 100), (40, 10_000)] {
+            let mut base = p_of("pm", 0, n, "hot");
+            base.push(make_cr("tenant-a", "shop-keep", "k1", "ks1"));
+            base.push(make_cr("tenant-a", "shop-rep", "r1", "hot"));
+            rel(rv, base.clone());
+            wait_ev("prim").await;
+            dr(&mut rec_rx, "pm", 0, n, true).await;
+            wait_a((1, 1)).await;
+            yield_n(32).await;
+            while rec_rx.try_recv().is_ok() {}
+            tokio::time::advance(Duration::from_millis(1100)).await;
+            dr(&mut rec_rx, "", 0, 0, true).await;
+            let sc = counts(&starts);
+            rel(rv + 1, base);
+            wait_ev("prim").await;
+            tokio::time::advance(Duration::from_millis(1000)).await;
+            assert!(rec_rx.try_recv().is_err() && counts(&starts) == sc);
+            tokio::time::advance(Duration::from_millis(1200)).await;
+            dr(&mut rec_rx, "", 0, 0, true).await;
+            let mut ov = p_of("pm", 0, n / 2, "hot");
+            ov.extend(p_of("qm", n / 2, n, "hot"));
+            ov.push(make_cr("tenant-a", "shop-keep", "k1", "ks2"));
+            ov.push(make_cr("tenant-a", "shop-rep", "r2", "hot"));
+            if n == 10_000 {
+                hold_next.store(1, Ordering::SeqCst);
+                pg(rv + 2, p_of("pm", 0, 1, "hot"));
+                rel(rv + 2, ov);
+                wait_ev("p2-hold").await;
+                sec_ev("MODIFIED", "ks1", "90", false);
+                assert_eq!(next(&mut rec_rx, 500, "sib").await, kp);
+                p2_gate.notify_one();
+            } else {
+                rel(rv + 2, ov);
+            }
+            wait_ev("prim").await;
+            dr(&mut rec_rx, "qm", n / 2, n, true).await;
+            sec_ev("MODIFIED", "ks1", "91", false);
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(rec_rx.try_recv().is_err());
+            sec_ev("MODIFIED", "ks2", "92", false);
+            assert_eq!(next(&mut rec_rx, 500, "new").await, kp);
+            tokio::time::advance(Duration::from_millis(1100)).await;
+            assert!(next(&mut rec_rx, 500, "r2").await == rp && rec_rx.try_recv().is_err());
+            err_next.store(1, Ordering::SeqCst);
+            pg(rv + 3, vec![make_cr("tenant-bad", "rogue", "bx", "hot")]);
+            prim_tx.send(expired()).expect("err");
+            wait_ev("p2-err").await;
+            wait_ev("prim").await;
+            assert!(!starts.lock().keys().any(|p| p.contains("tenant-bad")));
+            let mut sr = std::iter::from_fn(|| rec_rx.try_recv().ok()).any(|p| p == rp);
+            sec_ev("MODIFIED", "ks2", "93", false);
+            while next(&mut rec_rx, 500, "post-err").await != kp {
+                sr = true;
+            }
+            assert!(sr || next(&mut rec_rx, 2500, "r2+2s").await == rp);
+            rel(rv + 4, p_of("dm", 0, n, "ds"));
+            wait_ev("prim").await;
+            dr(&mut rec_rx, "dm", 0, n, false).await;
+            sec_ev("MODIFIED", "ks2", "94", false);
+            sec_ev("MODIFIED", "hot", "95", false);
+            yield_n(64).await;
+            let si = counts(&starts);
+            yield_n(64).await;
+            tokio::time::advance(Duration::from_millis(50)).await;
+            assert!(rec_rx.try_recv().is_err() && counts(&starts) == si);
+        }
+        rel(99, vec![]);
+        wait_ev("prim").await;
+        wait_a((0, 0)).await;
         // Shutdown during staging + overflow discards tenant-c and shut-* without starting watchers.
         hold_next.store(1, Ordering::SeqCst);
         *once_list.lock() = Some(
