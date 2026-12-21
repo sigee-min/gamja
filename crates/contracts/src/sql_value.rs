@@ -344,6 +344,11 @@ impl RdbValue {
     }
 }
 
+#[cfg(feature = "rdb")]
+fn invalid_syntax(ty: &str, raw: &str) -> crate::rdb::RdbError {
+    crate::rdb::RdbError::invalid_text_rep(format!("invalid input syntax for type {ty}: \"{raw}\""))
+}
+
 /// Parse a SQL timestamp text literal (integer Unix microseconds or RFC 3339 UTC timestamp)
 /// into signed Unix microseconds.
 #[cfg(feature = "rdb")]
@@ -352,11 +357,28 @@ pub fn parse_timestamp_text(raw: &str) -> crate::rdb::RdbResult<i64> {
     if let Ok(us) = trimmed.parse::<i64>() {
         return Ok(us);
     }
-    model::time::parse_rfc3339_utc_us(trimmed).map_err(|_| {
-        crate::rdb::RdbError::invalid_text_rep(format!(
-            "invalid input syntax for type timestamp: \"{raw}\""
-        ))
-    })
+    model::time::parse_rfc3339_utc_us(trimmed).map_err(|_| invalid_syntax("timestamp", raw))
+}
+
+/// Parse a SQL UUID text literal (outer whitespace, paired braces, 4-digit hyphen boundaries).
+#[cfg(feature = "rdb")]
+pub fn parse_uuid(raw: &str) -> crate::rdb::RdbResult<[u8; 16]> {
+    let err = || invalid_syntax("uuid", raw);
+    let trimmed = raw.trim();
+    let body = match trimmed.strip_prefix('{') {
+        Some(rest) => rest.strip_suffix('}').ok_or_else(err)?,
+        None => trimmed,
+    };
+    let (mut bytes, mut out) = (body.bytes(), [0u8; 16]);
+    for pos in 0..32usize {
+        let mut b = bytes.next().ok_or_else(err)?;
+        if b == b'-' && pos != 0 && pos.is_multiple_of(4) {
+            b = bytes.next().ok_or_else(err)?;
+        }
+        let d = model::hex::nibble(b).ok_or_else(err)?;
+        out[pos / 2] |= d << if pos.is_multiple_of(2) { 4 } else { 0 };
+    }
+    bytes.next().map_or(Ok(out), |_| Err(err()))
 }
 
 /// Format a 16-byte UUID in canonical lowercase hyphenated form.

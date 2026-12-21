@@ -7,3 +7,34 @@ mod rdb {
     mod pgwire_handshake_bounds;
     mod pgwire_tls_admission;
 }
+
+#[test]
+fn pgwire_uuid_param_matches_sql_grammar() {
+    use contracts::rdb::RdbValue::{Null, Uuid};
+    use gamja_gateway::rdb::pgwire::types::decode_pg_param as dec;
+    let want = 0xa0eebc99_9c0b_4ef8_bb6d_6bb9bd380a11_u128.to_be_bytes();
+    for (raw, ok) in [
+        ("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", true),
+        ("  {a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}  ", true),
+        ("{a0ee-bc99-9c0b4ef8-bb6d6bb9-bd380a11}", true),
+        ("-a0eebc999c0b4ef8bb6d6bb9bd380a11", false),
+        ("a0eebc99--9c0b-4ef8-bb6d-6bb9bd380a11", false),
+        ("a0eebc-999c0b4ef8bb6d6bb9bd380a11", false),
+        ("{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", false),
+    ] {
+        let got = dec(Some(raw.as_bytes()), 2950, 0);
+        if ok {
+            assert_eq!(got.ok(), Some(Uuid(want)), "{raw}");
+        } else {
+            let err = got.err().map(|e| (e.sqlstate(), e.message));
+            assert_eq!(err, Some(("22P02", format!("invalid uuid: {raw}"))));
+        }
+    }
+    assert_eq!(dec(Some(&want), 2950, 1).ok(), Some(Uuid(want)));
+    assert_eq!(
+        dec(Some(&want[..15]), 2950, 1).err().map(|e| e.sqlstate()),
+        Some("22P02")
+    );
+    assert_eq!(dec(None, 2950, 0).ok(), Some(Null));
+    assert_eq!(dec(None, 2950, 1).ok(), Some(Null));
+}

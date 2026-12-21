@@ -14,6 +14,7 @@ pub mod sql_token;
 pub mod types;
 pub mod vector_text;
 
+pub use crate::sql_value::parse_uuid;
 pub use codec::{
     MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, apply_rdb_result_cap, decode_rdb_request,
     decode_rdb_response, encode_rdb_request, encode_rdb_response, rdb_query_result_envelope_bytes,
