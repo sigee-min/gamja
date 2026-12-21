@@ -1285,6 +1285,69 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     h.exec(&s, "INSERT INTO vf VALUES (2, 1.25)").await;
     let h = h.reopen();
     let cat_pin = CatalogPin::capture(h.engine.catalog(), &s.cluster).unwrap();
+    {
+        use contracts::table::{self as tbl, AttributeValue as Av, ReturnValues as Rv};
+        let (pt, cat) = (new_platform_client(&h.store, &h.slab), h.engine.catalog());
+        let tid = pt
+            .ensure_tables(&tbl::platform_specs::rdb_platform_table_specs())
+            .unwrap()[0];
+        let key = tbl::TableKey {
+            pk: tbl::KeyScalar::String(s.cluster.clone()),
+            sk: None,
+        };
+        let (t, get_req) = (
+            pt.tables(),
+            tbl::GetItemReq {
+                table_id: tid,
+                key: key.clone(),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            },
+        );
+        let orig = t.get_item(&get_req).unwrap().item.unwrap();
+        let put = |item| {
+            t.put_item(&tbl::PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: Rv::None,
+            })
+            .unwrap()
+        };
+        assert!(cat.get_table(db, "public", "vp").unwrap().is_some());
+        for bad in [
+            None,
+            Some(None),
+            Some(Some(Av::S("7".into()))),
+            Some(Some(Av::N("18446744073709551616".into()))),
+        ] {
+            if let Some(attr) = bad {
+                let mut item = orig.clone();
+                item.remove("schema_epoch");
+                if let Some(v) = attr {
+                    item.insert("schema_epoch".into(), v);
+                }
+                put(item);
+            } else {
+                t.delete_item(&tbl::DeleteItemReq {
+                    table_id: tid,
+                    key: key.clone(),
+                    condition: None,
+                    return_values: Rv::None,
+                })
+                .unwrap();
+            }
+            let code = CatalogPin::capture(cat, &s.cluster).unwrap_err().code;
+            assert_eq!(code, ExitCode::SourceUnsafe);
+            assert!(cat.get_table(db, "public", "vp").is_err());
+            assert_eq!(cat.schema_epoch(), cat_pin.schema_epoch);
+        }
+        put(orig);
+        let pin = CatalogPin::capture(cat, &s.cluster).unwrap();
+        assert_eq!(pin.schema_epoch, cat_pin.schema_epoch);
+        assert!(cat.get_table(db, "public", "vp").unwrap().is_some());
+    }
     rekey_store_to_legacy(&h.store, &cat_pin, h.slab.as_ref());
     assert!(
         h.store

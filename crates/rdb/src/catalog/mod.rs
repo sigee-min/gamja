@@ -97,14 +97,23 @@ impl RdbCatalog {
                 expr_attr_names: BTreeMap::new(),
             })
             .map_err(RdbError::from_model_error)?;
-        if let Some(item) = resp.item
-            && let Some(AttributeValue::N(raw)) = item.get("schema_epoch")
-            && let Ok(ep) = raw.parse::<u64>()
-        {
-            self.schema_epoch.store(ep, Ordering::Release);
-            return Ok(ep);
-        }
-        Ok(self.schema_epoch.load(Ordering::Acquire))
+        let Some(item) = resp.item else {
+            return Err(RdbError::internal(format!(
+                "missing cluster catalog record for \"{cid}\""
+            )));
+        };
+        let ep = match item.get("schema_epoch") {
+            Some(AttributeValue::N(raw)) => raw.parse::<u64>().map_err(|_| {
+                RdbError::internal(format!("invalid schema_epoch for cluster \"{cid}\""))
+            })?,
+            _ => {
+                return Err(RdbError::internal(format!(
+                    "missing numeric schema_epoch for cluster \"{cid}\""
+                )));
+            }
+        };
+        self.schema_epoch.store(ep, Ordering::Release);
+        Ok(ep)
     }
 
     pub(super) fn live_epoch_for_db(&self, db_id: u32) -> RdbResult<u64> {
