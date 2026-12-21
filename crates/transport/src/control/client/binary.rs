@@ -1,13 +1,10 @@
 //! Compact binary (`application/vnd.gamja.ctrl+bin`) RPC helpers for `:7443` hot-path sync routes.
 
-use super::{
-    ControllerClient, MAX_CTRL_REPLY_BYTES,
-    delivery::{SeedEvent, deliver_with_content_type},
-};
+use super::ControllerClient;
 use crate::control::RouteTarget;
 use contracts::controller::{
     CTRL_BINARY_CONTENT_TYPE, HeartbeatBatchRequest, HeartbeatItem, HeartbeatRequest,
-    NodeDescriptor, maintenance_kinds_to_mask,
+    NodeDescriptor, WATCH_BINARY_CONTENT_TYPE, maintenance_kinds_to_mask,
 };
 use model::Result;
 use std::time::Duration;
@@ -21,27 +18,17 @@ impl ControllerClient {
         timeout_override: Option<Duration>,
         decode: fn(&[u8]) -> Result<Resp>,
     ) -> Result<Resp> {
-        let (http, order, base_timeout) = self.ordered_seeds_and_http();
-        let timeout = timeout_override.unwrap_or(base_timeout);
-        let body = deliver_with_content_type(
-            order,
-            route.replay,
+        let content_type = if route.path == "/v1/ctrl/watch-delta" {
+            WATCH_BINARY_CONTENT_TYPE
+        } else {
+            CTRL_BINARY_CONTENT_TYPE
+        };
+        let body = self.deliver_route(
+            route,
+            content_type,
             Some(CTRL_BINARY_CONTENT_TYPE),
-            |origin| {
-                http.post_binary(
-                    origin,
-                    route.path,
-                    payload.clone(),
-                    MAX_CTRL_REPLY_BYTES,
-                    timeout,
-                )
-            },
-            |event| match event {
-                SeedEvent::Answered(origin) | SeedEvent::Redirected(origin) => {
-                    self.set_preferred(origin.to_owned())
-                }
-                SeedEvent::Failed(origin) => self.clear_preferred_if(origin),
-            },
+            payload.into(),
+            timeout_override,
         )?;
         decode(&body)
     }
