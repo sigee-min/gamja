@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 struct Traffic {
     buckets: Mutex<BTreeMap<String, (String, String)>>,
+    branches: Mutex<BTreeMap<String, Value>>,
     writes: AtomicUsize,
     puts: AtomicUsize,
     interrupt: AtomicBool,
@@ -33,6 +34,27 @@ struct Traffic {
 }
 
 impl Traffic {
+    fn branch(&self, body: &[u8]) -> Response<Full<Bytes>> {
+        use contracts::branch_stack::BranchRequest as B;
+        let mut bs = self.branches.lock();
+        let reply = match serde_json::from_slice::<B>(body).unwrap() {
+            B::GetBranch(n) => bs.get(&n).cloned(),
+            B::CreateBranch(r) => {
+                self.writes.fetch_add(1, SeqCst);
+                let members: Vec<_> = r.members.iter().enumerate().map(|(i, m)| json!({"service": m.service, "resource": m.resource, "shard_id": 0, "resource_id": format!("r-{i}"), "branch_id": format!("stk/sb-1/{}/{i:02}", m.service), "base_timestamp_ms": 1, "base_generation": 1})).collect();
+                let v = json!({"stack_id": "sb-1", "name": r.name, "account": "root", "region": "us-east-1", "arn": "arn:gamja:branch:us-east-1:root:stack/sb-1", "as_of_ms": 1, "state": "Ready", "step": 0, "members": members, "created_at_ms": 1, "updated_at_ms": 1, "owner_principal": "cli"});
+                bs.insert(r.name, v.clone());
+                Some(v)
+            }
+            other => panic!("unexpected branch request: {other:?}"),
+        };
+        let (st, b) = reply.map_or((404, vec![]), |v| (200, serde_json::to_vec(&v).unwrap()));
+        Response::builder()
+            .status(st)
+            .body(Full::new(b.into()))
+            .unwrap()
+    }
+
     fn bucket(&self, parts: http::request::Parts, body: Bytes) -> Response<Full<Bytes>> {
         let name = parts.uri.path().trim_start_matches('/');
         let mut buckets = self.buckets.lock();
@@ -94,13 +116,19 @@ async fn forward(
     let (parts, body) = request.into_parts();
     let body = body.collect().await.unwrap().to_bytes();
     let registry = contracts::public_api::is_stack_path(parts.uri.path());
+    let branch = contracts::public_api::is_branch_path(parts.uri.path());
     let signature = parts.headers["authorization"].to_str().unwrap();
     assert!(signature.starts_with("AWS4-HMAC-SHA256 "));
     assert!(signature.contains(if registry {
         "/stack/aws4_request"
+    } else if branch {
+        "/branch/aws4_request"
     } else {
         "/s3/aws4_request"
     }));
+    if branch {
+        return Ok(traffic.branch(&body));
+    }
     if !registry {
         return Ok(traffic.bucket(parts, body));
     }
@@ -253,13 +281,19 @@ pub(super) async fn lifecycle(
     let writes = traffic.writes.load(SeqCst);
     let initial = run("stack plan --format json --out plan.json", 2).await;
     assert_eq!(traffic.writes.load(SeqCst), writes);
-    assert_eq!(
-        initial,
-        fs::read_to_string(dir.path().join("plan.json")).unwrap()
-    );
+    let plan_path = dir.path().join("plan.json");
+    assert_eq!(initial, fs::read_to_string(&plan_path).unwrap());
     let schema: Value = serde_json::from_str(include_str!("stack-plan.schema.json")).unwrap();
     let plan: Value = serde_json::from_str(&initial).unwrap();
     jsonschema::validate(&schema, &plan).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&plan_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     run("stack apply --yes --plan plan.json", 0).await;
     let writes = traffic.writes.load(SeqCst);
     assert!(
@@ -361,6 +395,48 @@ pub(super) async fn lifecycle(
     run("stack drift", 0).await;
     run("deploy --yes", 0).await;
     assert_eq!(traffic.puts.load(SeqCst), 3);
+    // Main and existing CoW branch: reject tampered plans (zero writes), accept reformatted replay.
+    run("deploy --branch pr-1 --yes", 0).await;
+    let extra = format!("{SPEC}[buckets.stack-extra]\ndeletionPolicy = \"delete\"\n");
+    fs::write(&file, extra).unwrap();
+    let (t, wp) = (dir.path().join("t.json"), || {
+        (traffic.writes.load(SeqCst), traffic.puts.load(SeqCst))
+    });
+    for (p_cmd, a_cmd) in [
+        (
+            "stack plan --target branch/pr-1 --format json --out t.json",
+            "stack apply --target branch/pr-1 --yes --plan t.json",
+        ),
+        (
+            "stack plan --format json --out t.json",
+            "stack apply --yes --plan t.json",
+        ),
+    ] {
+        let base: Value = serde_json::from_str(&run(p_cmd, 2).await).unwrap();
+        jsonschema::validate(&schema, &base).unwrap();
+        let (w0, next_gen) = (wp(), base["baseGeneration"].as_u64().unwrap() + 1);
+        let ret = json!([{"addr":{"kind":"bucket","logical":"x"},"old":{"id":"1","digest":"0".repeat(64),"physical":"p","deletion":"delete","deps":[],"bindings":[]}}]);
+        let flds =
+            json!([{"path":"/x","before":"[redacted]","after":"[redacted]","immutable":false}]);
+        for (ptr, val) in [
+            ("/changes", json!([])),
+            ("/baseGeneration", json!(next_gen)),
+            ("/detach", json!([[{"kind": "bucket", "logical": "x"}]])),
+            ("/recoveryEntries", json!(1)),
+            ("/retire", ret),
+            ("/changes/0/action", json!("noOp")),
+            ("/changes/0/fields", flds),
+        ] {
+            let mut v = base.clone();
+            *v.pointer_mut(ptr).unwrap() = val;
+            assert_eq!(v["planDigest"], base["planDigest"]);
+            fs::write(&t, serde_json::to_vec(&v).unwrap()).unwrap();
+            assert!(run(a_cmd, 1).await.contains("PlanStale"), "{a_cmd} {ptr}");
+            assert_eq!(wp(), w0);
+        }
+        fs::write(&t, serde_json::to_vec(&base).unwrap()).unwrap();
+        run(a_cmd, 0).await;
+    }
     // Local edits must not change committed deletion policy.
     fs::write(&file, SPEC.replace("retain", "delete")).unwrap();
     run("stack destroy --yes", 0).await;

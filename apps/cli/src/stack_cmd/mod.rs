@@ -340,32 +340,32 @@ async fn print_status(api: Arc<PublicClient>, target: &StackTarget) -> Result<Ex
     Ok(ExitCode::SUCCESS)
 }
 
-fn load_reviewed_digest(reviewed: Option<&Path>) -> Result<Option<engine::Digest>> {
+fn load_reviewed_plan(reviewed: Option<&Path>) -> Result<Option<Plan>> {
     let Some(path) = reviewed else {
         return Ok(None);
     };
     let bytes = fs::read_bounded(path, 64 << 20)?;
-    let saved: engine::Plan =
-        serde_json::from_slice(&bytes).map_err(|_| invalid("invalid plan"))?;
+    let saved: Plan = serde_json::from_slice(&bytes).map_err(|_| invalid("invalid plan"))?;
     if saved.format != PLAN_FORMAT_V1 || saved.has_errors() {
         return Err(invalid("invalid reviewed plan"));
     }
-    Ok(Some(saved.plan_digest))
+    Ok(Some(saved))
 }
 
 fn check_and_confirm_plan(
     args: &Args,
     opts: &mut ApplyOptions,
+    reviewed: Option<&Plan>,
     plan: &Plan,
     account: &str,
     stack_name: &str,
     target_label: &str,
-    destroying: bool,
 ) -> Result<()> {
     if opts
         .expected_plan_digest
         .as_ref()
         .is_some_and(|digest| *digest != plan.plan_digest)
+        || reviewed.is_some_and(|saved| *saved != plan.redacted_review())
     {
         return Err(invalid("PlanStale"));
     }
@@ -374,7 +374,7 @@ fn check_and_confirm_plan(
         if plan.has_errors() {
             return Err(invalid("plan contains errors"));
         }
-        let verb = if destroying {
+        let verb = if args.action == Action::Destroy {
             "Destroy"
         } else if args.takeover {
             "Take over and apply"
@@ -403,12 +403,12 @@ async fn maybe_package_code(
     Ok(false)
 }
 
-fn new_apply_opts(reviewed: Option<&Path>) -> Result<ApplyOptions> {
+fn new_apply_opts(reviewed: Option<&Plan>) -> Result<ApplyOptions> {
     Ok(ApplyOptions {
         holder: contracts::request_id::Ulid::try_new()
             .map_err(Error::backend)?
             .to_string(),
-        expected_plan_digest: load_reviewed_digest(reviewed)?,
+        expected_plan_digest: reviewed.map(|plan| plan.plan_digest.clone()),
         ..Default::default()
     })
 }
@@ -478,8 +478,9 @@ async fn execute_branch(
         return present(plan, &args);
     }
 
-    apply_opts.expected_plan_digest = load_reviewed_digest(args.reviewed.as_deref())?;
-    if !args.yes || args.reviewed.is_some() {
+    let reviewed = load_reviewed_plan(args.reviewed.as_deref())?;
+    apply_opts.expected_plan_digest = reviewed.as_ref().map(|plan| plan.plan_digest.clone());
+    if !args.yes || reviewed.is_some() {
         let preview_client = StackDeployClient::public(api.clone());
         let plan = plan_branch(&preview_client, &validated, &branch, "cli", &resolver_opts)
             .await
@@ -487,11 +488,11 @@ async fn execute_branch(
         check_and_confirm_plan(
             &args,
             &mut apply_opts,
+            reviewed.as_ref(),
             &plan,
             &account,
             &stack_name,
             &target.target,
-            false,
         )?;
     }
 
@@ -572,19 +573,20 @@ async fn execute(
         let plan = observe().await?;
         return present(plan, &args);
     }
-    let mut opts = new_apply_opts(args.reviewed.as_deref())?;
+    let reviewed = load_reviewed_plan(args.reviewed.as_deref())?;
+    let mut opts = new_apply_opts(reviewed.as_ref())?;
     // A stale review must fail even before acquiring a lease. Apply checks again
     // under the fence to cover concurrent changes after this observation.
-    if !args.yes || args.reviewed.is_some() {
+    if !args.yes || reviewed.is_some() {
         let plan = observe().await?;
         check_and_confirm_plan(
             &args,
             &mut opts,
+            reviewed.as_ref(),
             &plan,
             account,
             &input.name,
             "main",
-            destroying,
         )?;
     }
     let report = Box::pin(engine::apply(&target, &graph, &state, &drivers, &opts))
@@ -626,19 +628,12 @@ fn show(plan: &Plan) {
     );
 }
 
-fn present(mut plan: Plan, args: &Args) -> Result<ExitCode> {
+fn present(plan: Plan, args: &Args) -> Result<ExitCode> {
     if !args.json {
         show(&plan);
     }
     if args.json || args.out.is_some() {
-        // Keep paths and the engine digest, never persist arbitrary live or desired payloads.
-        for change in &mut plan.changes {
-            for field in Arc::make_mut(&mut change.fields) {
-                field.before = json!("[redacted]");
-                field.after = json!("[redacted]");
-            }
-        }
-        let bytes = serde_json::to_vec_pretty(&plan).map_err(Error::backend)?;
+        let bytes = serde_json::to_vec_pretty(&plan.redacted_review()).map_err(Error::backend)?;
         if let Some(path) = &args.out {
             fs::atomic_write(path, &bytes, Some(0o600))?;
         }

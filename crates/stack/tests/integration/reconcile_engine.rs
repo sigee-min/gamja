@@ -515,6 +515,28 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
         p.detach,
         vec![vec![leaf.addr.clone()], vec![mid.addr.clone()]]
     );
+    let proj = p.redacted_review();
+    let raw = serde_json::to_value(&proj).unwrap();
+    let i = raw["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| !c["fields"].as_array().unwrap().is_empty())
+        .unwrap();
+    let red = &raw["changes"][i]["fields"][0];
+    assert_eq!(
+        (&proj.plan_digest, &red["before"], &red["after"]),
+        (&p.plan_digest, &json!("[redacted]"), &json!("[redacted]"))
+    );
+    assert_eq!(serde_json::from_value::<Plan>(raw.clone()).unwrap(), proj);
+    let mut bad = raw.clone();
+    bad["changes"][i]["fields"][0]["before"] = json!(false);
+    let mut det = raw;
+    det["detach"] = json!([]);
+    for b in [bad, det] {
+        assert_eq!(b["planDigest"], json!(p.plan_digest));
+        assert_ne!(serde_json::from_value::<Plan>(b).unwrap(), proj);
+    }
     f.cluster.clear_events();
     f.apply_pinned(&g2).await;
     let events = f.cluster.events();
