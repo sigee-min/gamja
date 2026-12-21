@@ -7,6 +7,7 @@ pub mod key_scan;
 pub mod list;
 mod multi_get;
 mod removal;
+mod reply_budget;
 pub mod schema;
 pub mod set;
 pub(crate) mod storage;
@@ -30,112 +31,7 @@ use crate::resp::{
     MAX_FRAME_BYTES, RespValue, RespVersion, encoded_len,
     encoder::{aggregate_header_len, map_header_len},
 };
-
-/// Bytes still available after the elements, excluding the variable-width
-/// outer header. Recheck that header at each append, including digit changes.
-#[derive(Clone, Copy)]
-struct ReplyBudget {
-    remaining: usize,
-    version: RespVersion,
-}
-
-impl ReplyBudget {
-    fn new(limit: usize, version: RespVersion) -> Self {
-        Self {
-            remaining: limit,
-            version,
-        }
-    }
-
-    fn exceeded() -> RespValue {
-        RespValue::error("ERR collection exceeds response frame limit")
-    }
-
-    fn page_limit(&self, max: usize) -> usize {
-        // TablePort limits rows, not bytes. One row is the smallest probe.
-        (self.remaining / contracts::table::MAX_ITEM_BYTES).clamp(1, max)
-    }
-
-    fn next_batch<'a, T>(&self, rest: &mut &'a [T]) -> Option<&'a [T]> {
-        if rest.is_empty() {
-            return None;
-        }
-        let count = rest
-            .len()
-            .min(self.page_limit(contracts::table::MAX_BATCH_GET_ITEMS));
-        rest.split_off(..count)
-    }
-
-    fn charge(&mut self, header: usize, values: &[RespValue]) -> Result<(), RespValue> {
-        self.remaining = values
-            .iter()
-            .try_fold(self.remaining, |left, value| {
-                left.checked_sub(encoded_len(value, self.version))
-            })
-            .filter(|left| *left >= header)
-            .ok_or_else(Self::exceeded)?;
-        Ok(())
-    }
-
-    fn reserve_scan_frame(&mut self, cursor: &RespValue) -> Result<(), RespValue> {
-        let outer = aggregate_header_len(2);
-        self.charge(
-            outer + aggregate_header_len(0),
-            std::slice::from_ref(cursor),
-        )?;
-        self.remaining -= outer;
-        Ok(())
-    }
-
-    fn replace_scan_cursor(
-        &mut self,
-        reserved: &RespValue,
-        cursor: &RespValue,
-        count: usize,
-    ) -> Result<(), RespValue> {
-        self.remaining += encoded_len(reserved, self.version);
-        self.charge(aggregate_header_len(count), std::slice::from_ref(cursor))
-    }
-
-    fn push_scored(
-        &mut self,
-        out: &mut Vec<RespValue>,
-        pair: [RespValue; 2],
-    ) -> Result<(), RespValue> {
-        match self.version {
-            RespVersion::Resp2 => {
-                self.charge(aggregate_header_len(out.len() + pair.len()), &pair)?;
-                out.extend(pair);
-            }
-            RespVersion::Resp3 => {
-                self.remaining = self
-                    .remaining
-                    .checked_sub(aggregate_header_len(pair.len()))
-                    .ok_or_else(Self::exceeded)?;
-                self.charge(aggregate_header_len(out.len() + 1), &pair)?;
-                out.push(RespValue::Array(Vec::from(pair)));
-            }
-        }
-        Ok(())
-    }
-
-    fn push(&mut self, out: &mut Vec<RespValue>, value: RespValue) -> Result<(), RespValue> {
-        self.charge(
-            aggregate_header_len(out.len() + 1),
-            std::slice::from_ref(&value),
-        )?;
-        out.push(value);
-        Ok(())
-    }
-
-    fn empty(self, value: RespValue) -> RespValue {
-        if encoded_len(&value, self.version) <= self.remaining {
-            value
-        } else {
-            Self::exceeded()
-        }
-    }
-}
+use reply_budget::ReplyBudget;
 
 pub use schema::{
     ERR_NOAUTH, ERR_WRONGTYPE, KEYSPACE_STRIPES, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
