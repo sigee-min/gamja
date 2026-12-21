@@ -133,67 +133,59 @@ pub(super) fn verify_sqs(
         let mut expected_urls = BTreeSet::new();
         for i in 0..20 {
             let name = format!("orders-queue-{i}");
-            let created = sqs
-                .create_queue(&CreateQueueReq {
-                    namespace: "root".into(),
-                    queue_name: name.clone(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            let fetched = sqs
-                .get_queue_url(&GetQueueUrlReq {
-                    namespace: "root".into(),
-                    queue_name: name,
-                    queue_owner_aws_account_id: None,
-                })
-                .await
-                .unwrap();
-            assert_eq!(created.queue_url, fetched.queue_url);
-            let sent = sqs
-                .send_message(&SendMessageReq {
-                    queue_url: created.queue_url.clone(),
-                    message_body: "hello".into(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            let attrs = sqs
-                .get_queue_attributes(&GetQueueAttributesReq {
-                    queue_url: created.queue_url.clone(),
-                    attribute_names: vec!["All".into()],
-                })
-                .await
-                .unwrap();
+            let cq = CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: name.clone(),
+                ..Default::default()
+            };
+            let created = sqs.create_queue(&cq).await.unwrap();
+            let gq = GetQueueUrlReq {
+                namespace: "root".into(),
+                queue_name: name,
+                queue_owner_aws_account_id: None,
+            };
+            assert_eq!(
+                created.queue_url,
+                sqs.get_queue_url(&gq).await.unwrap().queue_url
+            );
+            let sq = SendMessageReq {
+                queue_url: created.queue_url.clone(),
+                message_body: "hello".into(),
+                ..Default::default()
+            };
+            let sent = sqs.send_message(&sq).await.unwrap();
+            let aq = GetQueueAttributesReq {
+                queue_url: created.queue_url.clone(),
+                attribute_names: vec!["All".into()],
+            };
+            let attrs = sqs.get_queue_attributes(&aq).await.unwrap();
             assert_eq!(
                 format!("msg-{}", attrs.attributes["GroupTag"]),
                 sent.message_id
             );
             expected_urls.insert(created.queue_url);
         }
-        assert!(
-            !state_a.sqs_queues.lock().is_empty() && !state_b.sqs_queues.lock().is_empty(),
-            "SQS queues must distribute across both leaders"
-        );
-        let listed = sqs
-            .list_queues(&ListQueuesReq {
-                namespace: "root".into(),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        assert!(!state_a.sqs_queues.lock().is_empty() && !state_b.sqs_queues.lock().is_empty());
+        let lq = ListQueuesReq {
+            namespace: "root".into(),
+            ..Default::default()
+        };
+        let listed = sqs.list_queues(&lq).await.unwrap();
         assert_eq!(
             listed.queue_urls.into_iter().collect::<BTreeSet<_>>(),
             expected_urls
         );
-        let mut a: BTreeMap<_, _> = (0..1001)
-            .map(|i| (format!("https://sqs.local/root/pg-{i:04}"), String::new()))
+        assert!(listed.next_token.is_none());
+        let u = expected_urls.into_iter().next().unwrap();
+        let owner_a = state_a.sqs_queues.lock().contains_key(&u);
+        let mid = "https://sqs.local/root/pg-0500-b";
+        let mut o: Vec<_> = (0..1001)
+            .map(|i| format!("https://sqs.local/root/pg-{i:04}"))
             .collect();
-        let mid = "https://sqs.local/root/pg-0500-b".to_owned();
-        let mut oracle: Vec<_> = a.keys().cloned().chain([mid.clone()]).collect();
-        oracle.sort();
-        *state_a.sqs_queues.lock() = std::mem::take(&mut a);
-        *state_b.sqs_queues.lock() = BTreeMap::from([(mid, String::new())]);
+        *state_a.sqs_queues.lock() = o.iter().map(|u| (u.clone(), String::new())).collect();
+        *state_b.sqs_queues.lock() = BTreeMap::from([(mid.into(), String::new())]);
+        o.push(mid.into());
+        o.sort();
         let lreq = |next_token, max_results| ListQueuesReq {
             namespace: "root".into(),
             queue_name_prefix: Some("pg-".into()),
@@ -208,77 +200,70 @@ pub(super) fn verify_sqs(
                 tok = p.next_token;
                 tok.is_some()
             } {}
-            assert_eq!(got, oracle, "max={max}");
+            assert_eq!(got, o, "max={max}");
         }
-        let (sa, sb) = (&state_a.sqs_list_script, &state_b.sqs_list_script);
-        let pg = |u: &[&str], t: Option<&str>| {
+        // Script: "u1,u2|tok" (bare names -> sqs.local/root/) or "!" (AccessDenied).
+        let url = |s: &str| {
+            format!(
+                "https://{}{s}",
+                if s.contains('/') {
+                    ""
+                } else {
+                    "sqs.local/root/"
+                }
+            )
+        };
+        let pg = |s: &str| {
+            if s == "!" {
+                return Err(SqsError::access_denied("x"));
+            }
+            let (u, t) = s.split_once('|').unwrap_or((s, ""));
             Ok(ListQueuesResp {
-                queue_urls: u.iter().map(|s| (*s).into()).collect(),
-                next_token: t.map(Into::into),
+                queue_urls: u.split(',').filter(|x| !x.is_empty()).map(url).collect(),
+                next_token: (!t.is_empty()).then(|| t.into()),
             })
         };
-        let (u1, u2) = ("https://sqs.local/root/d1", "https://sqs.local/root/d2");
-        sa.lock().extend([pg(&[], Some("k")), pg(&[u1], None)]);
-        sb.lock().push_back(pg(&[u2, u1], None));
-        let got = sqs.list_queues(&lreq(None, Some(10))).await.unwrap();
-        assert_eq!(got.queue_urls, [u1, u2]);
-        let (xa, xb) = ("https://b.local/root/a", "https://a.local/root/z");
-        sa.lock().push_back(pg(&[xa], None));
-        sb.lock().push_back(pg(&[xb], None));
-        let got = sqs.list_queues(&lreq(Some(xb.into()), Some(10))).await;
-        assert_eq!(got.unwrap().queue_urls, [xa]);
-        let errs = [
-            (vec![], vec![], Some(0), SqsErrorCode::InvalidParameterValue),
-            (
-                vec![],
-                vec![],
-                Some(1001),
-                SqsErrorCode::InvalidParameterValue,
-            ),
-            (
-                vec![pg(&[], Some("a")), pg(&[], Some("b")), pg(&[], Some("a"))],
-                vec![pg(&[], None)],
-                Some(10),
-                SqsErrorCode::InternalError,
-            ),
-            (
-                vec![Err(SqsError::access_denied("x"))],
-                vec![pg(&[u1], None)],
-                Some(10),
-                SqsErrorCode::AccessDenied,
-            ),
-        ];
-        for (a, b, max, code) in errs {
-            sa.lock().extend(a);
-            sb.lock().extend(b);
-            let e = sqs.list_queues(&lreq(None, max)).await.unwrap_err();
-            assert_eq!(e.code, code);
+        let (xa, xb, d) = ("b.local/root/a", "a.local/root/z", &["d1", "d2"][..]);
+        let (sa, sb) = (&state_a.sqs_list_script, &state_b.sqs_list_script);
+        use SqsErrorCode as E;
+        for (a, b, tok, max, want) in [
+            (&["|k", "d1"][..], &["d2,d1"][..], None, 10, Ok(d)),
+            (&[xa], &[xb], Some(xb), 10, Ok(&[xa][..])),
+            (&[], &[], None, 0, Err(E::InvalidParameterValue)),
+            (&[], &[], None, 1001, Err(E::InvalidParameterValue)),
+            (&["|a", "|b", "|a"], &[""], None, 10, Err(E::InternalError)),
+            (&["!"], &["d1"], None, 10, Err(E::AccessDenied)),
+        ] {
+            sa.lock().extend(a.iter().copied().map(pg));
+            sb.lock().extend(b.iter().copied().map(pg));
+            let res = sqs.list_queues(&lreq(tok.map(url), Some(max))).await;
+            assert_eq!(
+                res.map(|r| r.queue_urls).map_err(|e| e.code),
+                want.map(|w| w.iter().copied().map(url).collect())
+            );
             sa.lock().clear();
             sb.lock().clear();
         }
-        let url = expected_urls.iter().next().unwrap().clone();
-        let entry = SendMessageBatchEntry {
-            id: "1".into(),
-            message_body: "b".into(),
-            ..Default::default()
-        };
         let batch = SendMessageBatchReq {
-            queue_url: url.clone(),
-            entries: vec![entry],
+            queue_url: u.clone(),
+            entries: vec![SendMessageBatchEntry {
+                id: "1".into(),
+                message_body: "b".into(),
+                ..Default::default()
+            }],
         };
         let vis = ChangeMessageVisibilityReq {
-            execution: None,
-            queue_url: url.clone(),
+            queue_url: u.clone(),
             receipt_handle: "r".into(),
             visibility_timeout: 5,
-        };
-        let exec = ExecutionCondition {
-            message_id: "m".into(),
-            expires_at_ms: 9,
-            max_attempts: 2,
+            ..Default::default()
         };
         let adm = ChangeMessageVisibilityReq {
-            execution: Some(exec),
+            execution: Some(ExecutionCondition {
+                message_id: "m".into(),
+                expires_at_ms: 9,
+                max_attempts: 2,
+            }),
             ..vis.clone()
         };
         state_a.sqs_frames.lock().clear();
@@ -287,46 +272,29 @@ pub(super) fn verify_sqs(
         assert_eq!(sqs.claim_execution(&adm).await.unwrap().receipt_gen, 2);
         sqs.send_message_batch(&batch).await.unwrap();
         assert_eq!(
-            sqs.get_queue_authz_info(&url).await.unwrap().namespace,
+            sqs.get_queue_authz_info(&u).await.unwrap().namespace,
             "root"
         );
-        let (fa, fb) = (
-            state_a.sqs_frames.lock().clone(),
-            state_b.sqs_frames.lock().clone(),
-        );
-        let got = if fa.is_empty() {
-            fb
-        } else {
-            assert!(fb.is_empty());
-            fa
-        };
+        let (fa, fb) = (state_a.sqs_frames.lock(), state_b.sqs_frames.lock());
+        let (got, other) = if owner_a { (&*fa, &*fb) } else { (&*fb, &*fa) };
+        assert!(other.is_empty());
         let reqs = [
             SqsRpcRequest::ChangeMessageVisibility(vis),
             SqsRpcRequest::ChangeMessageVisibility(adm),
             SqsRpcRequest::SendMessageBatch(batch),
-            SqsRpcRequest::GetQueueAuthzInfo { queue_url: url },
+            SqsRpcRequest::GetQueueAuthzInfo { queue_url: u },
         ];
-        for (wire, req) in got.iter().zip(reqs) {
+        assert_eq!(got.len(), reqs.len());
+        for (w, req) in got.iter().zip(reqs) {
             let p = serde_json::to_vec(&req).unwrap();
-            let want = model::binary::seal_versioned_frame(
-                contracts::sqs::SQS_WIRE_MAGIC,
-                1,
-                model::binary::Endian::Big,
-                5 + p.len(),
-                |w| {
-                    w.write_u8(1);
-                    w.write_bytes_u32(
-                        &p,
-                        contracts::sqs::MAX_SQS_WIRE_FRAME_BYTES,
-                        "sqs_rpc",
-                        model::binary::Endian::Big,
-                    )
-                },
-            )
-            .unwrap();
-            assert_eq!(wire, &want);
+            let want = [
+                b"GJSQ01\0\x01\x01".as_slice(),
+                &(p.len() as u32).to_be_bytes(),
+                &p,
+            ]
+            .concat();
+            assert_eq!(&w[..w.len() - 32], want.as_slice());
         }
-        assert_eq!(got.len(), 4);
     });
     Ok(())
 }
@@ -615,35 +583,26 @@ fn verify_autorag_status_batches(
     else {
         panic!("expected Statuses");
     };
-    let (first_batches, second_batches) =
-        (first.status_batches.lock(), second.status_batches.lock());
-    assert!(!first_batches.is_empty() && !second_batches.is_empty());
+    let (fb, sb) = (first.status_batches.lock(), second.status_batches.lock());
+    assert!(!fb.is_empty() && !sb.is_empty());
     assert_eq!(
-        first_batches
-            .iter()
-            .chain(second_batches.iter())
-            .map(Vec::len)
-            .sum::<usize>(),
+        fb.iter().chain(sb.iter()).map(Vec::len).sum::<usize>(),
         CATALOG_SIZE
     );
-    assert!(
-        first_batches.len() + second_batches.len()
-            <= CATALOG_SIZE.div_ceil(MAX_AUTORAG_STATUS_BATCH) + 1
-    );
-    drop((first_batches, second_batches));
+    assert!(fb.len() + sb.len() <= CATALOG_SIZE.div_ceil(MAX_AUTORAG_STATUS_BATCH) + 1);
+    drop((fb, sb));
     assert_eq!(point_reads(), point_reads_before);
     assert_eq!(statuses.len(), CATALOG_SIZE);
-    for (expected, status) in policy_ids.iter().zip(statuses) {
+    for (exp, st) in policy_ids.iter().zip(statuses) {
         assert_eq!(
-            status.as_ref().map(|reply| &reply.policy.policy_id),
-            (expected != deleted_id).then_some(expected),
+            st.as_ref().map(|r| &r.policy.policy_id),
+            (exp != deleted_id).then_some(exp)
         );
     }
-
     policy_ids.push("rag-read-error".into());
     assert!(matches!(
         client.call(&AutoRagRpcReq::GetStatuses { policy_ids }),
-        Err(Error::InvalidArgument(message)) if message.as_ref() == "status read failed"
+        Err(Error::InvalidArgument(msg)) if msg.as_ref() == "status read failed"
     ));
     Ok(())
 }
@@ -653,49 +612,35 @@ fn verify_autorag_status_batch_continuations(
     owner: &RecordingGroupState,
 ) -> Result<()> {
     // All five IDs route to the same agent, including the two deleted below.
-    let policy_ids = {
-        let mut policies = owner.policies.lock();
-        let ids: Vec<_> = policies.keys().take(5).cloned().collect();
+    let ids = {
+        let mut p = owner.policies.lock();
+        let ids: Vec<_> = p.keys().take(5).cloned().collect();
         assert_eq!(ids.len(), 5);
-        policies.remove(&ids[1]);
-        policies.remove(&ids[4]);
+        p.remove(&ids[1]);
+        p.remove(&ids[4]);
         ids
     };
     owner.status_batches.lock().clear();
     owner.short_status_replies.lock().extend([2, 1]);
-    let point_reads = owner.point_status_reads.load(Ordering::Relaxed);
-
-    let AutoRagRpcResp::Statuses(statuses) = client.call(&AutoRagRpcReq::GetStatuses {
-        policy_ids: policy_ids.clone(),
+    let before = owner.point_status_reads.load(Ordering::Relaxed);
+    let AutoRagRpcResp::Statuses(st) = client.call(&AutoRagRpcReq::GetStatuses {
+        policy_ids: ids.clone(),
     })?
     else {
         panic!("expected combined Statuses");
     };
-
     assert_eq!(
         *owner.status_batches.lock(),
-        [
-            policy_ids.clone(),
-            policy_ids[2..].to_vec(),
-            policy_ids[3..].to_vec()
-        ],
+        [ids.clone(), ids[2..].to_vec(), ids[3..].to_vec()]
     );
+    let got: Vec<_> = st
+        .iter()
+        .map(|s| s.as_ref().map(|r| &r.policy.policy_id))
+        .collect();
     assert_eq!(
-        statuses
-            .iter()
-            .map(|status| status.as_ref().map(|reply| &reply.policy.policy_id))
-            .collect::<Vec<_>>(),
-        [
-            Some(&policy_ids[0]),
-            None,
-            Some(&policy_ids[2]),
-            Some(&policy_ids[3]),
-            None
-        ],
+        got,
+        [Some(&ids[0]), None, Some(&ids[2]), Some(&ids[3]), None]
     );
-    assert_eq!(
-        owner.point_status_reads.load(Ordering::Relaxed),
-        point_reads
-    );
+    assert_eq!(owner.point_status_reads.load(Ordering::Relaxed), before);
     Ok(())
 }

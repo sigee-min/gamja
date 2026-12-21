@@ -18,9 +18,9 @@ use contracts::{
         ProjectionRpcResp, decode_projection_rpc_req, encode_projection_rpc_resp,
     },
     sqs::{
-        CreateQueueResp, ExecutionAdmission, GetQueueAttributesResp, GetQueueUrlResp,
-        ListQueuesResp, QueueAuthzInfo, SendMessageResp, SqsError, SqsOperation, SqsRpcRequest,
-        SqsRpcResponse, decode_rpc_request, encode_rpc_response,
+        CreateQueueResp, GetQueueAttributesResp, GetQueueUrlResp, ListQueuesResp, QueueAuthzInfo,
+        SendMessageResp, SqsError, SqsOperation as O, SqsRpcRequest as Q, SqsRpcResponse as R,
+        decode_rpc_request, encode_rpc_response,
     },
     unified_view::ProjectionRef,
 };
@@ -69,43 +69,45 @@ fn register_sqs(
     state: Arc<RecordingGroupState>,
 ) -> Result<()> {
     let paths = [
-        SqsOperation::CreateQueue,
-        SqsOperation::GetQueueUrl,
-        SqsOperation::GetQueueAttributes,
-        SqsOperation::ListQueues,
-        SqsOperation::SendMessage,
-        SqsOperation::SendMessageBatch,
-        SqsOperation::ChangeMessageVisibility,
-        SqsOperation::GetQueueAuthzInfo,
+        O::CreateQueue,
+        O::GetQueueUrl,
+        O::GetQueueAttributes,
+        O::ListQueues,
+        O::SendMessage,
+        O::SendMessageBatch,
+        O::ChangeMessageVisibility,
+        O::GetQueueAuthzInfo,
     ]
-    .map(SqsOperation::rpc_path);
+    .map(O::rpc_path);
     register_routes(router, paths, move |body| {
-        state.sqs_frames.lock().push(body.to_vec());
         let req = decode_rpc_request(body)?;
+        if !matches!(req, Q::ListQueues(_)) {
+            state.sqs_frames.lock().push(body.to_vec());
+        }
         let mut queues = state.sqs_queues.lock();
-        let missing = || SqsRpcResponse::SqsErr(SqsError::non_existent_queue());
+        let missing = || R::SqsErr(SqsError::non_existent_queue());
         let url_for = |ns: &str, name: &str| format!("https://sqs.local/{ns}/{name}");
         let resp = match req {
-            SqsRpcRequest::CreateQueue(r) => {
+            Q::CreateQueue(r) => {
                 let url = url_for(&r.namespace, &r.queue_name);
                 let arn = format!("arn:aws:sqs:us-east-1:{}:{}", r.namespace, r.queue_name);
                 queues.insert(url.clone(), arn.clone());
-                SqsRpcResponse::CreateQueue(CreateQueueResp {
+                R::CreateQueue(CreateQueueResp {
                     queue_url: url,
                     queue_arn: arn,
                 })
             }
-            SqsRpcRequest::GetQueueUrl(r) => {
+            Q::GetQueueUrl(r) => {
                 let url = url_for(&r.namespace, &r.queue_name);
                 if queues.contains_key(&url) {
-                    SqsRpcResponse::GetQueueUrl(GetQueueUrlResp { queue_url: url })
+                    R::GetQueueUrl(GetQueueUrlResp { queue_url: url })
                 } else {
                     missing()
                 }
             }
-            SqsRpcRequest::GetQueueAttributes(r) => {
+            Q::GetQueueAttributes(r) => {
                 if queues.contains_key(&r.queue_url) {
-                    SqsRpcResponse::GetQueueAttributes(GetQueueAttributesResp {
+                    R::GetQueueAttributes(GetQueueAttributesResp {
                         generation: 1,
                         revision: 1,
                         attributes: BTreeMap::from([("GroupTag".into(), tag.into())]),
@@ -114,9 +116,9 @@ fn register_sqs(
                     missing()
                 }
             }
-            SqsRpcRequest::SendMessage(r) => {
+            Q::SendMessage(r) => {
                 if queues.contains_key(&r.queue_url) {
-                    SqsRpcResponse::SendMessage(SendMessageResp {
+                    R::SendMessage(SendMessageResp {
                         message_id: format!("msg-{tag}"),
                         md5_of_message_body: "0".repeat(32),
                         ..Default::default()
@@ -125,53 +127,40 @@ fn register_sqs(
                     missing()
                 }
             }
-            SqsRpcRequest::SendMessageBatch(_) => {
-                SqsRpcResponse::SendMessageBatch(Default::default())
+            Q::SendMessageBatch(_) => R::SendMessageBatch(Default::default()),
+            Q::ChangeMessageVisibility(r) if r.execution.is_some() => {
+                R::ExecutionAdmitted(r.execution.unwrap().admit(None, 2, 1).unwrap())
             }
-            SqsRpcRequest::ChangeMessageVisibility(r) if r.execution.is_some() => {
-                SqsRpcResponse::ExecutionAdmitted(ExecutionAdmission {
-                    ordinal: 1,
-                    first_ms: 1,
-                    last_ms: 1,
-                    receipt_gen: 2,
-                })
-            }
-            SqsRpcRequest::GetQueueAuthzInfo { queue_url } => {
-                SqsRpcResponse::GetQueueAuthzInfo(QueueAuthzInfo {
-                    queue_arn: queues.get(&queue_url).cloned().unwrap_or_default(),
-                    namespace: "root".into(),
-                    policy_json: None,
-                })
-            }
-            SqsRpcRequest::ListQueues(r) => state.sqs_list_script.lock().pop_front().map_or_else(
+            Q::GetQueueAuthzInfo { queue_url } => R::GetQueueAuthzInfo(QueueAuthzInfo {
+                queue_arn: queues.get(&queue_url).cloned().unwrap_or_default(),
+                namespace: "root".into(),
+                policy_json: None,
+            }),
+            Q::ListQueues(r) => state.sqs_list_script.lock().pop_front().map_or_else(
                 || {
-                    let (lim, ns) = (
-                        r.max_results.unwrap_or(1000) as usize,
-                        format!("https://sqs.local/{}/", r.namespace),
-                    );
+                    let ns = format!("https://sqs.local/{}/", r.namespace);
+                    let lim = r.max_results.unwrap_or(1000) as usize;
                     let pfx = r.queue_name_prefix.as_deref().unwrap_or("");
-                    let mut urls: Vec<_> = queues
+                    let mut u: Vec<_> = queues
                         .keys()
-                        .filter(|u| {
-                            u.strip_prefix(&ns).is_some_and(|n| {
+                        .filter(|k| {
+                            k.strip_prefix(&ns).is_some_and(|n| {
                                 n.starts_with(pfx) && r.next_token.as_deref().is_none_or(|a| n > a)
                             })
                         })
                         .cloned()
                         .collect();
-                    let more = urls.len() > lim;
-                    urls.truncate(lim);
-                    let next_token = (r.max_results.is_some() && more)
-                        .then(|| urls.last()?.strip_prefix(&ns).map(str::to_owned))
-                        .flatten();
-                    SqsRpcResponse::ListQueues(ListQueuesResp {
-                        queue_urls: urls,
-                        next_token,
+                    let nt = (r.max_results.is_some() && u.len() > lim && lim > 0)
+                        .then(|| u[lim - 1][ns.len()..].to_owned());
+                    u.truncate(lim);
+                    R::ListQueues(ListQueuesResp {
+                        queue_urls: u,
+                        next_token: nt,
                     })
                 },
-                |s| s.map_or_else(SqsRpcResponse::SqsErr, SqsRpcResponse::ListQueues),
+                |s| s.map_or_else(R::SqsErr, R::ListQueues),
             ),
-            _ => SqsRpcResponse::Ack,
+            _ => R::Ack,
         };
         drop(queues);
         encode_rpc_response(&resp)
