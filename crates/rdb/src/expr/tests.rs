@@ -64,6 +64,17 @@ fn length_and_octet_length_semantics() {
         ("pg_catalog.trim('a b')", i(3), i(3)),
         ("trim(123)", i(3), i(3)),
         ("coalesce(btrim($2), 1 / 0)", i(1), i(1)),
+        ("$2 || ''", i(1), i(1)),
+        ("'' || $2", i(1), i(1)),
+        ("c || ''", i(2), i(4)),
+        ("'' || c", i(2), i(4)),
+        ("'' || ''", i(0), i(0)),
+        ("NULL || ''", RdbValue::Null, RdbValue::Null),
+        ("'' || NULL", RdbValue::Null, RdbValue::Null),
+        ("123 || ''", i(3), i(3)),
+        ("'' || 123", i(3), i(3)),
+        ("($2 || 'a') || ''", i(2), i(2)),
+        ("'' || ($2 || 'a')", i(2), i(2)),
     ] {
         for (f, w) in [("length", wl), ("octet_length", wo)] {
             let expr = crate::sql::parse_expr_str(&format!("{f}({arg})")).unwrap();
@@ -101,18 +112,32 @@ fn length_and_octet_length_semantics() {
         ("trim(NULL)", RdbValue::Null),
         ("(btrim($2)) IS NULL", RdbValue::Bool(false)),
         ("trim(123)", RdbValue::Text("123".into())),
+        ("$2 || ''", RdbValue::Text("x".into())),
+        ("'' || $2", RdbValue::Text("x".into())),
+        ("c || ''", RdbValue::Text("가a".into())),
+        ("'' || c", RdbValue::Text("가a".into())),
+        ("'' || ''", RdbValue::Text("".into())),
+        ("$2 || NULL", RdbValue::Null),
+        ("123 || ''", RdbValue::Text("123".into())),
+        ("'1.50'::numeric || ''", RdbValue::Text("1.50".into())),
+        ("'{}'::jsonb || ''", RdbValue::Text("{}".into())),
+        ("($2 || '') IS NULL", RdbValue::Bool(false)),
+        ("('' || $2) IS NULL", RdbValue::Bool(false)),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), want, "{sql}");
     }
-    hits.set(0);
-    let ce = crate::sql::parse_expr_str("octet_length(c::text::text)").unwrap();
-    let got = eval_expr_with_agg(&ce, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
-    assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
-    hits.set(0);
-    let te = crate::sql::parse_expr_str("octet_length(trim(btrim(c)))").unwrap();
-    let got = eval_expr_with_agg(&te, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
-    assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
+    for sql in [
+        "octet_length(c::text::text)",
+        "octet_length(trim(btrim(c)))",
+        "octet_length(c || '')",
+        "octet_length('' || c)",
+    ] {
+        hits.set(0);
+        let ce = crate::sql::parse_expr_str(sql).unwrap();
+        let got = eval_expr_with_agg(&ce, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
+        assert_eq!((got.unwrap(), hits.get()), (i(5), 1), "{sql}");
+    }
     for (sql, msg) in [
         ("length()", "function requires 1 argument"),
         ("octet_length()", "octet_length requires 1 argument"),
@@ -199,6 +224,9 @@ fn length_and_octet_length_semantics() {
         ("ARRAY[] <-> ARRAY[]", "22P02"),
         ("ARRAY[1e100] <-> '[1]'", "22003"),
         ("ARRAY[1] <-> ARRAY[CAST('NaN' AS float4)]", "22P02"),
+        ("'' || (1 / 0)", "22012"),
+        ("(1 / 0) || ''", "22012"),
+        ("(1 / 0) || aws_sqs.send_message('q','b')", "22012"),
     ] {
         let res = crate::sql::parse_expr_str(sql).and_then(|e| eval_expr(&e, &row, &mut ctx));
         assert_eq!(
@@ -208,14 +236,20 @@ fn length_and_octet_length_semantics() {
         );
     }
     assert!(ctx.outbox.is_empty());
-    assert_eq!(
-        crate::sql::parse_expr_str("+aws_sqs.send_message('q','b')")
-            .and_then(|e| eval_expr(&e, &row, &mut ctx))
-            .unwrap_err()
-            .sqlstate(),
-        "42804"
-    );
-    assert_eq!(ctx.outbox.drain(..).count(), 1);
+    for (sql, want) in [
+        ("+aws_sqs.send_message('q','b')", "42804"),
+        ("aws_sqs.send_message('q','b') || (1 / 0)", "22012"),
+    ] {
+        assert_eq!(
+            crate::sql::parse_expr_str(sql)
+                .and_then(|e| eval_expr(&e, &row, &mut ctx))
+                .unwrap_err()
+                .sqlstate(),
+            want,
+            "{sql}"
+        );
+        assert_eq!(ctx.outbox.drain(..).count(), 1, "{sql}");
+    }
     for (sql, want) in [
         ("CASE WHEN NULL THEN 1 WHEN TRUE THEN 2 ELSE 3 END", 2),
         ("CASE 1 WHEN 1 THEN 7 END", 7),
@@ -252,6 +286,8 @@ fn length_and_octet_length_semantics() {
             "CASE WHEN FALSE THEN 1 / 0 ELSE aws_sqs.send_message('q','b') END",
             "staged",
         ),
+        ("aws_sqs.send_message('q','b') || ''", "staged"),
+        ("'' || aws_sqs.send_message('q','b')", "staged"),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         assert_eq!(
@@ -260,10 +296,12 @@ fn length_and_octet_length_semantics() {
             "{sql}"
         );
     }
-    assert_eq!(ctx.outbox.len(), 4);
+    assert_eq!(ctx.outbox.len(), 6);
     for (m, (g, d)) in ctx.outbox.drain(..).zip([
         (None, None),
         (Some("g"), Some("d")),
+        (None, None),
+        (None, None),
         (None, None),
         (None, None),
     ]) {

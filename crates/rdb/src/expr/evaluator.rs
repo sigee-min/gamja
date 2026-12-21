@@ -175,7 +175,7 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
                     "row-value constructors are only supported in comparisons",
                 ));
             }
-            Expr::Binary { left, op, right } => self.eval_binary(*op, left, right)?,
+            Expr::Binary { left, op, right } => return self.eval_binary(*op, left, right),
             Expr::Aggregate(call) => self.agg.as_deref_mut().map_or_else(
                 || Err(undefined_function(call.func().as_str())),
                 |hook| hook(call, self.ctx),
@@ -201,13 +201,23 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
         }))
     }
 
-    fn eval_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> RdbResult<RdbValue> {
+    fn eval_binary<'o>(
+        &mut self,
+        op: BinaryOp,
+        left: &'o Expr,
+        right: &'o Expr,
+    ) -> RdbResult<Cow<'o, RdbValue>>
+    where
+        'v: 'o,
+        'ctx: 'o,
+    {
         if let (Expr::Row(l_elems), Expr::Row(r_elems)) = (left, right) {
             return eval_row_comparison(op, l_elems, r_elems, |l, r| {
                 let lv = self.eval_operand(l)?;
                 let rv = self.eval_operand(r)?;
                 Ok((!lv.is_null() && !rv.is_null()).then(|| compare_values(&lv, &rv)))
-            });
+            })
+            .map(Cow::Owned);
         }
         if matches!((left, right), (Expr::Row(_), _) | (_, Expr::Row(_))) {
             return Err(RdbError::datatype_mismatch(
@@ -216,20 +226,19 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
         }
         let lv = self.eval_operand(left)?;
         let rv = self.eval_operand(right)?;
-        match op {
+        Ok(Cow::Owned(match op {
             BinaryOp::And | BinaryOp::Or => {
-                Ok(eval_logic(op, as_bool(&lv)?, as_bool(&rv)?)
-                    .map_or(RdbValue::Null, RdbValue::Bool))
+                eval_logic(op, as_bool(&lv)?, as_bool(&rv)?).map_or(RdbValue::Null, RdbValue::Bool)
             }
-            _ if lv.is_null() || rv.is_null() => Ok(RdbValue::Null),
+            _ if lv.is_null() || rv.is_null() => RdbValue::Null,
             BinaryOp::Like | BinaryOp::ILike => {
-                like_match_values(&lv, &rv, op == BinaryOp::ILike).map(RdbValue::Bool)
+                like_match_values(&lv, &rv, op == BinaryOp::ILike).map(RdbValue::Bool)?
             }
             BinaryOp::JsonArrow | BinaryOp::JsonArrowText => {
-                eval_jsonb_arrow(&lv, &rv, op == BinaryOp::JsonArrowText)
+                eval_jsonb_arrow(&lv, &rv, op == BinaryOp::JsonArrowText)?
             }
-            _ => eval_scalar_binary(op, &lv, &rv),
-        }
+            _ => return eval_scalar_binary(op, lv, rv),
+        }))
     }
 
     fn eval_function<'o>(

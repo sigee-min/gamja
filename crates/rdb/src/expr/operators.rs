@@ -141,49 +141,53 @@ pub(super) fn eval_numeric_unary(v: RdbValue, op: NumericUnaryOp) -> RdbResult<R
     }
 }
 
-pub(super) fn eval_scalar_binary(
+pub(super) fn eval_scalar_binary<'o>(
     op: BinaryOp,
-    lv: &RdbValue,
-    rv: &RdbValue,
-) -> RdbResult<RdbValue> {
-    if let Some(matched) = eval_cmp(op, || compare_values(lv, rv)) {
-        return Ok(RdbValue::Bool(matched));
+    lv: Cow<'o, RdbValue>,
+    rv: Cow<'o, RdbValue>,
+) -> RdbResult<Cow<'o, RdbValue>> {
+    if let Some(matched) = eval_cmp(op, || compare_values(&lv, &rv)) {
+        return Ok(Cow::Owned(RdbValue::Bool(matched)));
     }
-    match op {
+    Ok(Cow::Owned(match op {
         BinaryOp::Concat => {
+            match (&*lv, &*rv) {
+                (RdbValue::Text(_), RdbValue::Text(r)) if r.is_empty() => return Ok(lv),
+                (RdbValue::Text(l), RdbValue::Text(_)) if l.is_empty() => return Ok(rv),
+                _ => {}
+            }
             let (Some(l), Some(r)) = (lv.to_pg_text_cow(), rv.to_pg_text_cow()) else {
-                return Ok(RdbValue::Null);
+                return Ok(Cow::Owned(RdbValue::Null));
             };
             if r.is_empty() {
-                return Ok(RdbValue::Text(l.into_owned()));
+                RdbValue::Text(l.into_owned())
+            } else if l.is_empty() {
+                RdbValue::Text(r.into_owned())
+            } else {
+                RdbValue::Text(match (l, r) {
+                    (Cow::Owned(mut s), r) => {
+                        s.reserve_exact(r.len());
+                        s.push_str(&r);
+                        s
+                    }
+                    (Cow::Borrowed(l), Cow::Owned(mut r)) if r.capacity() - r.len() >= l.len() => {
+                        r.insert_str(0, l);
+                        r
+                    }
+                    (l, r) => {
+                        let mut buf = String::with_capacity(l.len() + r.len());
+                        buf.push_str(&l);
+                        buf.push_str(&r);
+                        buf
+                    }
+                })
             }
-            if l.is_empty() {
-                return Ok(RdbValue::Text(r.into_owned()));
-            }
-            let out = match (l, r) {
-                (Cow::Owned(mut s), r) => {
-                    s.reserve_exact(r.len());
-                    s.push_str(&r);
-                    s
-                }
-                (Cow::Borrowed(l), Cow::Owned(mut r)) if r.capacity() - r.len() >= l.len() => {
-                    r.insert_str(0, l);
-                    r
-                }
-                (l, r) => {
-                    let mut buf = String::with_capacity(l.len() + r.len());
-                    buf.push_str(&l);
-                    buf.push_str(&r);
-                    buf
-                }
-            };
-            Ok(RdbValue::Text(out))
         }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-            eval_arithmetic(op, lv, rv)
+            eval_arithmetic(op, &lv, &rv)?
         }
         BinaryOp::VecL2 | BinaryOp::VecCosine | BinaryOp::VecInner => {
-            let (a, b) = (to_vector_cow(lv)?, to_vector_cow(rv)?);
+            let (a, b) = (to_vector_cow(&lv)?, to_vector_cow(&rv)?);
             if a.len() != b.len() {
                 return Err(RdbError::invalid_text_rep(format!(
                     "different vector dimensions {} and {}",
@@ -200,10 +204,10 @@ pub(super) fn eval_scalar_binary(
                 BinaryOp::VecInner => -vector::simd::dot_f32(&a, &b),
                 _ => unreachable!(),
             };
-            Ok(RdbValue::Float8(dist as f64))
+            RdbValue::Float8(dist as f64)
         }
         _ => unreachable!(),
-    }
+    }))
 }
 
 fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {
