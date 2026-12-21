@@ -1,16 +1,18 @@
 //! AWS ElastiCache Query XML & `X-Amz-Target` JSON wire parser and response encoder.
 
-use super::build_response;
+use super::{ControlOp, ControlOutput, build_response};
 use bytes::Bytes;
 use contracts::authz::Arn;
 use http::{HeaderMap, Response, StatusCode, header};
 use http_body_util::Full;
 use kvstore::{
-    ClusterPage, KvstoreClusterRecord, MAX_CLUSTER_TAGS, validate_tag_keys, validate_tags,
+    KvstoreClusterRecord, MAX_CLUSTER_TAGS,
+    control::{CreateClusterPayload, PatchClusterPayload},
+    validate_tag_keys, validate_tags,
 };
-use model::encoding::xml_escape;
+use model::encoding::write_xml_escaped;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{collections::BTreeMap, io::Write as _};
 
 const XML_NS: &str = "http://elasticache.amazonaws.com/doc/2015-02-02/";
 
@@ -20,44 +22,23 @@ pub(crate) enum WireFormat {
     AwsJson,
 }
 
+pub(crate) enum TagOp {
+    Add(BTreeMap<String, String>),
+    Remove(Vec<String>),
+    List,
+}
+
 pub(crate) enum ElastiCacheOp {
-    CreateCacheCluster {
-        cluster_id: String,
-        engine: Option<String>,
-        port: Option<u16>,
-        tls_enabled: Option<bool>,
-        tags: BTreeMap<String, String>,
-    },
-    DescribeCacheClusters {
+    Ready(ControlOp),
+    Describe {
         cluster_id: Option<String>,
         max_records: Option<usize>,
         marker: Option<String>,
     },
-    DeleteCacheCluster {
-        cluster_id: String,
+    Tag {
+        resource: String,
+        kind: TagOp,
     },
-    ModifyCacheCluster {
-        cluster_id: String,
-        port: Option<u16>,
-        tls_enabled: Option<bool>,
-    },
-    AddTagsToResource {
-        resource_name: String,
-        tags: BTreeMap<String, String>,
-    },
-    RemoveTagsFromResource {
-        resource_name: String,
-        tag_keys: Vec<String>,
-    },
-    ListTagsForResource {
-        resource_name: String,
-    },
-}
-
-pub(crate) enum OpResult {
-    SingleCluster(KvstoreClusterRecord),
-    ClusterList(ClusterPage),
-    TagList(BTreeMap<String, String>),
 }
 
 #[derive(Debug)]
@@ -87,13 +68,6 @@ impl ElastiCacheErr {
     }
     pub(crate) fn not_found(msg: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "CacheClusterNotFoundFault", msg)
-    }
-    pub(crate) fn already_exists(msg: impl Into<String>) -> Self {
-        Self::new(
-            StatusCode::BAD_REQUEST,
-            "CacheClusterAlreadyExistsFault",
-            msg,
-        )
     }
 }
 
@@ -188,10 +162,12 @@ impl WireInput {
         &self,
         required: bool,
     ) -> std::result::Result<BTreeMap<String, String>, ElastiCacheErr> {
-        match self {
-            Self::Json(val) => parse_json_tags(val.get("Tags"), required),
-            Self::Query(params) => parse_query_tags(params, required),
-        }
+        let tags = match self {
+            Self::Json(val) => parse_json_tags(val.get("Tags"), required)?,
+            Self::Query(params) => parse_query_tags(params, required)?,
+        };
+        validate_tags(&tags).map_err(|e| ElastiCacheErr::invalid_param(e.to_string()))?;
+        Ok(tags)
     }
 
     fn tag_keys(&self) -> std::result::Result<Vec<String>, ElastiCacheErr> {
@@ -240,7 +216,7 @@ pub(crate) fn parse_request(
     headers: &HeaderMap,
     query: &str,
     body: &[u8],
-) -> std::result::Result<ElastiCacheOp, ElastiCacheErr> {
+) -> std::result::Result<(&'static str, ElastiCacheOp), ElastiCacheErr> {
     let (action, input) = match fmt {
         WireFormat::AwsJson => {
             let target = headers
@@ -274,37 +250,62 @@ pub(crate) fn parse_request(
         }
     };
     match action.as_str() {
-        "CreateCacheCluster" => Ok(ElastiCacheOp::CreateCacheCluster {
-            cluster_id: input.req_str("CacheClusterId")?,
-            engine: input.opt_str("Engine")?,
-            port: input.opt_port("Port")?,
-            tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
-            tags: input.tags(false)?,
-        }),
-        "DescribeCacheClusters" => Ok(ElastiCacheOp::DescribeCacheClusters {
-            cluster_id: input.opt_str("CacheClusterId")?,
-            max_records: input.opt_limit("MaxRecords")?,
-            marker: input.opt_str("Marker")?,
-        }),
-        "DeleteCacheCluster" => Ok(ElastiCacheOp::DeleteCacheCluster {
-            cluster_id: input.req_str("CacheClusterId")?,
-        }),
-        "ModifyCacheCluster" => Ok(ElastiCacheOp::ModifyCacheCluster {
-            cluster_id: input.req_str("CacheClusterId")?,
-            port: input.opt_port("Port")?,
-            tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
-        }),
-        "AddTagsToResource" => Ok(ElastiCacheOp::AddTagsToResource {
-            resource_name: input.req_str("ResourceName")?,
-            tags: input.tags(true)?,
-        }),
-        "RemoveTagsFromResource" => Ok(ElastiCacheOp::RemoveTagsFromResource {
-            tag_keys: input.tag_keys()?,
-            resource_name: input.req_str("ResourceName")?,
-        }),
-        "ListTagsForResource" => Ok(ElastiCacheOp::ListTagsForResource {
-            resource_name: input.req_str("ResourceName")?,
-        }),
+        "CreateCacheCluster" => Ok((
+            "CreateCacheCluster",
+            ElastiCacheOp::Ready(ControlOp::Create(
+                CreateClusterPayload {
+                    cluster_id: input.req_str("CacheClusterId")?,
+                    engine: input.opt_str("Engine")?,
+                    tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
+                    tags: input.tags(false)?,
+                },
+                input.opt_port("Port")?,
+            )),
+        )),
+        "DescribeCacheClusters" => Ok((
+            "DescribeCacheClusters",
+            ElastiCacheOp::Describe {
+                cluster_id: input.opt_str("CacheClusterId")?,
+                max_records: input.opt_limit("MaxRecords")?,
+                marker: input.opt_str("Marker")?,
+            },
+        )),
+        "DeleteCacheCluster" => Ok((
+            "DeleteCacheCluster",
+            ElastiCacheOp::Ready(ControlOp::Delete(input.req_str("CacheClusterId")?)),
+        )),
+        "ModifyCacheCluster" => Ok((
+            "ModifyCacheCluster",
+            ElastiCacheOp::Ready(ControlOp::Modify(
+                input.req_str("CacheClusterId")?,
+                PatchClusterPayload {
+                    tls_enabled: input.opt_bool("TransitEncryptionEnabled")?,
+                    tags: None,
+                },
+                input.opt_port("Port")?,
+            )),
+        )),
+        "AddTagsToResource" => Ok((
+            "AddTagsToResource",
+            ElastiCacheOp::Tag {
+                resource: input.req_str("ResourceName")?,
+                kind: TagOp::Add(input.tags(true)?),
+            },
+        )),
+        "RemoveTagsFromResource" => Ok((
+            "RemoveTagsFromResource",
+            ElastiCacheOp::Tag {
+                kind: TagOp::Remove(input.tag_keys()?),
+                resource: input.req_str("ResourceName")?,
+            },
+        )),
+        "ListTagsForResource" => Ok((
+            "ListTagsForResource",
+            ElastiCacheOp::Tag {
+                resource: input.req_str("ResourceName")?,
+                kind: TagOp::List,
+            },
+        )),
         other => Err(unsupported_or_invalid_action(other)),
     }
 }
@@ -358,7 +359,6 @@ fn parse_json_tags(
         };
         insert_tag(&mut tags, key, value)?;
     }
-    validate_tags(&tags).map_err(|e| ElastiCacheErr::invalid_param(e.to_string()))?;
     Ok(tags)
 }
 
@@ -439,7 +439,6 @@ fn parse_query_tags(
             .ok_or_else(|| ElastiCacheErr::invalid_param("tag entry missing Key"))?;
         insert_tag(&mut tags, key, entry.get("Value").copied().unwrap_or(""))?;
     }
-    validate_tags(&tags).map_err(|e| ElastiCacheErr::invalid_param(e.to_string()))?;
     Ok(tags)
 }
 
@@ -466,114 +465,179 @@ fn unsupported_or_invalid_action(action: &str) -> ElastiCacheErr {
     }
 }
 
-fn cluster_to_json(region: &str, rec: &KvstoreClusterRecord) -> Value {
-    let aws_arn = Arn::kvstore_cluster(region, &rec.namespace, &rec.cluster_id).to_aws_arn();
-    json!({
-        "ARN": aws_arn,
-        "CacheClusterId": rec.cluster_id,
-        "CacheClusterStatus": rec.status,
-        "Engine": rec.aws_wire_engine(),
-        "CacheNodeType": "cache.gamja.serverless",
-        "NumCacheNodes": 1,
-        "TransitEncryptionEnabled": rec.tls_enabled,
-        "CacheClusterCreateTime": rec.created_at_secs,
-        "ConfigurationEndpoint": { "Address": rec.endpoint_host, "Port": rec.endpoint_port },
-        "CacheNodes": [{
-            "CacheNodeId": "0001",
-            "CacheNodeStatus": rec.status,
-            "Endpoint": { "Address": rec.endpoint_host, "Port": rec.endpoint_port }
-        }]
-    })
+const JSON_ORDER: [u8; 10] = [0, 7, 1, 2, 4, 9, 8, 3, 5, 6];
+const XML_ORDER: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+struct WireSink<'a> {
+    out: &'a mut Vec<u8>,
+    json: bool,
+    first: bool,
 }
 
-fn write_cluster_xml(out: &mut String, region: &str, rec: &KvstoreClusterRecord) {
-    let aws_arn = Arn::kvstore_cluster(region, &rec.namespace, &rec.cluster_id).to_aws_arn();
-    let _ = write!(
-        out,
-        "<CacheCluster><ARN>{arn}</ARN><CacheClusterId>{id}</CacheClusterId>\
-         <CacheClusterStatus>{status}</CacheClusterStatus><Engine>{engine}</Engine>\
-         <CacheNodeType>cache.gamja.serverless</CacheNodeType><NumCacheNodes>1</NumCacheNodes>\
-         <TransitEncryptionEnabled>{tls}</TransitEncryptionEnabled>\
-         <CacheClusterCreateTime>{created}</CacheClusterCreateTime>\
-         <ConfigurationEndpoint><Address>{host}</Address><Port>{port}</Port></ConfigurationEndpoint>\
-         <CacheNodes><CacheNode><CacheNodeId>0001</CacheNodeId><CacheNodeStatus>{status}</CacheNodeStatus>\
-         <Endpoint><Address>{host}</Address><Port>{port}</Port></Endpoint></CacheNode></CacheNodes>\
-         </CacheCluster>",
-        arn = xml_escape(&aws_arn),
-        id = xml_escape(&rec.cluster_id),
-        status = xml_escape(&rec.status),
-        engine = xml_escape(rec.aws_wire_engine()),
-        tls = rec.tls_enabled,
-        created = rec.created_at_secs,
-        host = xml_escape(&rec.endpoint_host),
-        port = rec.endpoint_port,
-    );
+impl WireSink<'_> {
+    fn key(&mut self, name: &str) {
+        if self.json {
+            if !std::mem::replace(&mut self.first, false) {
+                self.out.push(b',');
+            }
+            let _ = write!(self.out, "\"{name}\":");
+        }
+    }
+    fn open(&mut self, name: &str, ch: u8) {
+        if self.json {
+            self.out.push(ch);
+            self.first = true;
+        } else {
+            let _ = write!(self.out, "<{name}>");
+        }
+    }
+    fn close(&mut self, name: &str, ch: u8) {
+        if self.json {
+            self.out.push(ch);
+            self.first = false;
+        } else {
+            let _ = write!(self.out, "</{name}>");
+        }
+    }
+    fn sep(&mut self, i: usize) {
+        if self.json && i > 0 {
+            self.out.push(b',');
+        }
+    }
+    fn str(&mut self, name: &str, val: &str) {
+        self.key(name);
+        if self.json {
+            let _ = serde_json::to_writer(&mut *self.out, val);
+        } else {
+            let _ = write!(self.out, "<{name}>");
+            let _ = write_xml_escaped(self.out, val);
+            let _ = write!(self.out, "</{name}>");
+        }
+    }
+    fn scalar(&mut self, name: &str, val: impl std::fmt::Display) {
+        self.key(name);
+        if self.json {
+            let _ = write!(self.out, "{val}");
+        } else {
+            let _ = write!(self.out, "<{name}>{val}</{name}>");
+        }
+    }
+    fn endpoint(&mut self, name: &str, host: &str, port: u16) {
+        self.key(name);
+        self.open(name, b'{');
+        self.str("Address", host);
+        self.scalar("Port", port);
+        self.close(name, b'}');
+    }
+    fn cluster(&mut self, region: &str, rec: &KvstoreClusterRecord) {
+        let arn = Arn::kvstore_cluster(region, &rec.namespace, &rec.cluster_id).to_aws_arn();
+        let order = if self.json { JSON_ORDER } else { XML_ORDER };
+        self.open("CacheCluster", b'{');
+        for idx in order {
+            match idx {
+                0 => self.str("ARN", &arn),
+                1 => self.str("CacheClusterId", &rec.cluster_id),
+                2 => self.str("CacheClusterStatus", &rec.status),
+                3 => self.str("Engine", rec.aws_wire_engine()),
+                4 => self.str("CacheNodeType", "cache.gamja.serverless"),
+                5 => self.scalar("NumCacheNodes", 1),
+                6 => self.scalar("TransitEncryptionEnabled", rec.tls_enabled),
+                7 => self.scalar("CacheClusterCreateTime", rec.created_at_secs),
+                8 => self.endpoint(
+                    "ConfigurationEndpoint",
+                    &rec.endpoint_host,
+                    rec.endpoint_port,
+                ),
+                _ => {
+                    self.key("CacheNodes");
+                    self.open("CacheNodes", b'[');
+                    self.open("CacheNode", b'{');
+                    self.str("CacheNodeId", "0001");
+                    self.str("CacheNodeStatus", &rec.status);
+                    self.endpoint("Endpoint", &rec.endpoint_host, rec.endpoint_port);
+                    self.close("CacheNode", b'}');
+                    self.close("CacheNodes", b']');
+                }
+            }
+        }
+        self.close("CacheCluster", b'}');
+    }
+    fn clusters(&mut self, region: &str, records: &[KvstoreClusterRecord]) {
+        self.key("CacheClusters");
+        self.open("CacheClusters", b'[');
+        for (i, rec) in records.iter().enumerate() {
+            self.sep(i);
+            self.cluster(region, rec);
+        }
+        self.close("CacheClusters", b']');
+    }
 }
 
 pub(crate) fn ok_response(
     fmt: WireFormat,
     action: &str,
-    result: OpResult,
+    result: &ControlOutput,
     region: &str,
     req_id: &str,
 ) -> Response<Full<Bytes>> {
-    match fmt {
-        WireFormat::AwsJson => {
-            let payload = match result {
-                OpResult::SingleCluster(rec) => {
-                    json!({ "CacheCluster": cluster_to_json(region, &rec) })
-                }
-                OpResult::ClusterList(page) => {
-                    let mut payload = json!({
-                        "CacheClusters": page.records.iter().map(|r| cluster_to_json(region, r)).collect::<Vec<_>>()
-                    });
-                    if let Some(marker) = page.next_token {
-                        payload["Marker"] = json!(marker);
-                    }
-                    payload
-                }
-                OpResult::TagList(tags) => json!({
-                    "TagList": tags.into_iter().map(|(k, v)| json!({"Key": k, "Value": v})).collect::<Vec<_>>()
-                }),
-            };
-            let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            build_response(StatusCode::OK, "application/x-amz-json-1.1", body, req_id)
-        }
-        WireFormat::QueryXml => {
-            let mut xml = format!("<{action}Response xmlns=\"{XML_NS}\"><{action}Result>");
-            match result {
-                OpResult::SingleCluster(rec) => write_cluster_xml(&mut xml, region, &rec),
-                OpResult::ClusterList(page) => {
-                    if let Some(marker) = page.next_token {
-                        let _ = write!(xml, "<Marker>{}</Marker>", xml_escape(&marker));
-                    }
-                    xml.push_str("<CacheClusters>");
-                    for rec in &page.records {
-                        write_cluster_xml(&mut xml, region, rec);
-                    }
-                    xml.push_str("</CacheClusters>");
-                }
-                OpResult::TagList(tags) => {
-                    xml.push_str("<TagList>");
-                    for (k, v) in tags {
-                        let _ = write!(
-                            xml,
-                            "<Tag><Key>{}</Key><Value>{}</Value></Tag>",
-                            xml_escape(&k),
-                            xml_escape(&v)
-                        );
-                    }
-                    xml.push_str("</TagList>");
-                }
-            }
-            let _ = write!(
-                xml,
-                "</{action}Result><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></{action}Response>",
-                xml_escape(req_id)
-            );
-            build_response(StatusCode::OK, "text/xml", xml.into_bytes(), req_id)
-        }
+    let cap = match result {
+        ControlOutput::Page(page) => page.records.len().saturating_mul(384) + 128,
+        ControlOutput::Tags(tags) => tags.len().saturating_mul(64) + 128,
+        _ => 512,
+    };
+    let mut out = Vec::with_capacity(cap);
+    let json = fmt == WireFormat::AwsJson;
+    if json {
+        out.push(b'{');
+    } else {
+        let _ = write!(out, "<{action}Response xmlns=\"{XML_NS}\"><{action}Result>");
     }
+    let mut sink = WireSink {
+        out: &mut out,
+        json,
+        first: true,
+    };
+    match result {
+        ControlOutput::Cluster(rec) => {
+            sink.key("CacheCluster");
+            sink.cluster(region, rec);
+        }
+        ControlOutput::OptionalCluster(Some(rec)) => {
+            sink.clusters(region, std::slice::from_ref(rec));
+        }
+        ControlOutput::Page(page) => {
+            if !json && let Some(marker) = &page.next_token {
+                sink.str("Marker", marker);
+            }
+            sink.clusters(region, &page.records);
+            if json && let Some(marker) = &page.next_token {
+                sink.str("Marker", marker);
+            }
+        }
+        ControlOutput::Tags(tags) => {
+            sink.key("TagList");
+            sink.open("TagList", b'[');
+            for (i, (k, v)) in tags.iter().enumerate() {
+                sink.sep(i);
+                sink.open("Tag", b'{');
+                sink.str("Key", k);
+                sink.str("Value", v);
+                sink.close("Tag", b'}');
+            }
+            sink.close("TagList", b']');
+        }
+        ControlOutput::OptionalCluster(None) | ControlOutput::Snapshot(_) => {}
+    }
+    let content_type = if json {
+        out.push(b'}');
+        "application/x-amz-json-1.1"
+    } else {
+        let _ = write!(out, "</{action}Result><ResponseMetadata><RequestId>");
+        let _ = write_xml_escaped(&mut out, req_id);
+        let _ = write!(out, "</RequestId></ResponseMetadata></{action}Response>");
+        "text/xml"
+    };
+    build_response(StatusCode::OK, content_type, out, req_id)
 }
 
 pub(crate) fn error_response(
@@ -581,21 +645,31 @@ pub(crate) fn error_response(
     err: &ElastiCacheErr,
     req_id: &str,
 ) -> Response<Full<Bytes>> {
-    match fmt {
-        WireFormat::AwsJson => {
-            let body = json!({ "__type": err.code, "message": err.message, "RequestId": req_id })
-                .to_string()
-                .into_bytes();
-            build_response(err.status, "application/x-amz-json-1.1", body, req_id)
-        }
-        WireFormat::QueryXml => {
-            let xml = format!(
-                "<ErrorResponse xmlns=\"{XML_NS}\"><Error><Type>Sender</Type><Code>{}</Code><Message>{}</Message></Error><RequestId>{}</RequestId></ErrorResponse>",
-                xml_escape(err.code),
-                xml_escape(&err.message),
-                xml_escape(req_id)
-            );
-            build_response(err.status, "text/xml", xml.into_bytes(), req_id)
-        }
-    }
+    let mut out = Vec::with_capacity(192 + err.message.len());
+    let content_type = if fmt == WireFormat::AwsJson {
+        let mut sink = WireSink {
+            out: &mut out,
+            json: true,
+            first: true,
+        };
+        sink.out.push(b'{');
+        sink.str("RequestId", req_id);
+        sink.str("__type", err.code);
+        sink.str("message", &err.message);
+        sink.out.push(b'}');
+        "application/x-amz-json-1.1"
+    } else {
+        let _ = write!(
+            out,
+            "<ErrorResponse xmlns=\"{XML_NS}\"><Error><Type>Sender</Type><Code>"
+        );
+        let _ = write_xml_escaped(&mut out, err.code);
+        out.extend_from_slice(b"</Code><Message>");
+        let _ = write_xml_escaped(&mut out, &err.message);
+        out.extend_from_slice(b"</Message></Error><RequestId>");
+        let _ = write_xml_escaped(&mut out, req_id);
+        out.extend_from_slice(b"</RequestId></ErrorResponse>");
+        "text/xml"
+    };
+    build_response(err.status, content_type, out, req_id)
 }

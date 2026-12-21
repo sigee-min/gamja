@@ -4,19 +4,16 @@
 //! until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452).
 
 use super::{
-    ControlApiApp, ControlAuthError, ControlCaller, ControlHttpRequest, ControlOpError,
-    build_response, freshness_for_mutation,
+    ControlApiApp, ControlAuthError, ControlCaller, ControlHttpRequest, ControlOp, ControlOpError,
+    ControlOutput, build_response, freshness_for_mutation,
 };
 use bytes::Bytes;
 use contracts::{authz::Arn, iam_actions::kvstore as kvstore_actions};
-use gateway_kit::{
-    plane::{PlaneClass, PlanePermit, PreAuthPermit},
-    sigv4::VerificationFreshness,
-};
+use gateway_kit::plane::{PlaneClass, PlanePermit, PreAuthPermit};
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
 use kvstore::{
-    ClusterPage, CreateClusterInput, KvstoreClusterRecord, ModifyClusterInput, validate_cluster_id,
+    ClusterPage, KvstoreClusterRecord, control::CreateClusterPayload, validate_cluster_id,
 };
 use model::ErrorKind;
 use serde::Serialize;
@@ -25,8 +22,6 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const COLLECTION_PATH: &str = "/v1/kvstore/clusters";
 const ITEM_PREFIX: &str = "/v1/kvstore/clusters/";
-
-use kvstore::control::{CreateClusterPayload, PatchClusterPayload};
 
 #[derive(Serialize)]
 struct NativeClusterView {
@@ -163,16 +158,18 @@ pub(crate) async fn handle_native(
     req: &ControlHttpRequest<'_>,
     preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    if req.path == COLLECTION_PATH {
+    let route = if req.path == COLLECTION_PATH {
         match *req.method {
-            Method::POST => handle_create(app, req, preauth).await,
-            Method::GET => handle_list(app, req, preauth).await,
-            _ => json_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "MethodNotAllowed",
-                "expected GET or POST on /v1/kvstore/clusters",
-                req.req_id,
-            ),
+            Method::POST => (true, None),
+            Method::GET => (false, None),
+            _ => {
+                return json_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "MethodNotAllowed",
+                    "expected GET or POST on /v1/kvstore/clusters",
+                    req.req_id,
+                );
+            }
         }
     } else if let Some(cluster_id) = req.path.strip_prefix(ITEM_PREFIX) {
         if cluster_id.is_empty() || cluster_id.contains('/') {
@@ -184,23 +181,72 @@ pub(crate) async fn handle_native(
             );
         }
         match *req.method {
-            Method::GET => handle_get(app, req, cluster_id, preauth).await,
-            Method::PATCH => handle_patch(app, req, cluster_id, preauth).await,
-            Method::DELETE => handle_delete(app, req, cluster_id, preauth).await,
-            _ => json_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "MethodNotAllowed",
-                "expected GET, PATCH, or DELETE on /v1/kvstore/clusters/{id}",
-                req.req_id,
-            ),
+            Method::GET => (false, Some(cluster_id)),
+            Method::PATCH | Method::DELETE => (true, Some(cluster_id)),
+            _ => {
+                return json_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "MethodNotAllowed",
+                    "expected GET, PATCH, or DELETE on /v1/kvstore/clusters/{id}",
+                    req.req_id,
+                );
+            }
         }
     } else {
-        json_error(
+        return json_error(
             StatusCode::NOT_FOUND,
             "NotFound",
             "unknown native kvstore route",
             req.req_id,
-        )
+        );
+    };
+
+    let (caller, cp_permit) = match auth_and_handoff(&app, req, route.0, preauth).await {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
+    };
+    let op = match decode_native(req, route.1) {
+        Ok(op) => op,
+        Err(resp) => return *resp,
+    };
+    match app
+        .authorize_and_run(caller, op, req.transport, cp_permit)
+        .await
+    {
+        Ok(ControlOutput::Cluster(rec)) => {
+            let status = if *req.method == Method::POST {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            json_ok(
+                status,
+                &NativeClusterView::from_record(&app.region, rec),
+                req.req_id,
+            )
+        }
+        Ok(ControlOutput::Page(page)) => list_response(&app.region, page, req.req_id),
+        Ok(ControlOutput::Snapshot(Some((rec, identity)))) => json_ok(
+            StatusCode::OK,
+            &NativeClusterView {
+                identity,
+                ..NativeClusterView::from_record(&app.region, rec)
+            },
+            req.req_id,
+        ),
+        Ok(ControlOutput::Snapshot(None) | ControlOutput::OptionalCluster(None)) => json_error(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            "KVStore cluster not found",
+            req.req_id,
+        ),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "unexpected native control result",
+            req.req_id,
+        ),
+        Err(e) => op_error_response(e, req.req_id),
     }
 }
 
@@ -209,10 +255,7 @@ async fn auth_and_handoff(
     req: &ControlHttpRequest<'_>,
     is_write: bool,
     preauth: PreAuthPermit,
-) -> std::result::Result<
-    (ControlCaller, PlanePermit, VerificationFreshness),
-    Box<Response<Full<Bytes>>>,
-> {
+) -> std::result::Result<(ControlCaller, PlanePermit), Box<Response<Full<Bytes>>>> {
     let freshness = freshness_for_mutation(is_write);
     let (caller, preauth) = app
         .authenticate(req, is_write, true, freshness, preauth)
@@ -223,7 +266,39 @@ async fn auth_and_handoff(
             rej, req.req_id,
         ))
     })?;
-    Ok((caller, cp_permit, freshness))
+    Ok((caller, cp_permit))
+}
+
+fn decode_native(
+    req: &ControlHttpRequest<'_>,
+    cluster_id: Option<&str>,
+) -> std::result::Result<ControlOp, Box<Response<Full<Bytes>>>> {
+    let store_err = |e| Box::new(store_error_response(e, req.req_id));
+    match (req.method, cluster_id) {
+        (&Method::POST, None) => {
+            let payload: CreateClusterPayload = parse_json_body(req)?;
+            validate_cluster_id(&payload.cluster_id).map_err(store_err)?;
+            Ok(ControlOp::Create(payload, None))
+        }
+        (&Method::GET, None) => {
+            let (limit, next_token) = list_params(req.query).map_err(store_err)?;
+            Ok(ControlOp::List(
+                kvstore_actions::LIST_CLUSTERS,
+                limit,
+                next_token,
+            ))
+        }
+        (_, Some(id)) => {
+            validate_cluster_id(id).map_err(store_err)?;
+            let cluster_id = id.to_owned();
+            match *req.method {
+                Method::GET => Ok(ControlOp::Snapshot(cluster_id)),
+                Method::PATCH => Ok(ControlOp::Modify(cluster_id, parse_json_body(req)?, None)),
+                _ => Ok(ControlOp::Delete(cluster_id)),
+            }
+        }
+        _ => unreachable!("method/route validated before decode_native"),
+    }
 }
 
 fn parse_json_body<T: serde::de::DeserializeOwned>(
@@ -237,59 +312,6 @@ fn parse_json_body<T: serde::de::DeserializeOwned>(
             req.req_id,
         ))
     })
-}
-
-fn cluster_record_response(
-    status: StatusCode,
-    region: &str,
-    result: Result<KvstoreClusterRecord, ControlOpError>,
-    req_id: &str,
-) -> Response<Full<Bytes>> {
-    match result {
-        Ok(rec) => json_ok(status, &NativeClusterView::from_record(region, rec), req_id),
-        Err(e) => op_error_response(e, req_id),
-    }
-}
-
-async fn handle_create(
-    app: Arc<ControlApiApp>,
-    req: &ControlHttpRequest<'_>,
-    preauth: PreAuthPermit,
-) -> Response<Full<Bytes>> {
-    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
-        Ok(ok) => ok,
-        Err(resp) => return *resp,
-    };
-    let payload: CreateClusterPayload = match parse_json_body(req) {
-        Ok(p) => p,
-        Err(resp) => return *resp,
-    };
-    if let Err(e) = validate_cluster_id(&payload.cluster_id) {
-        return store_error_response(e, req.req_id);
-    }
-    let tls_enabled = payload.tls_enabled.unwrap_or(app.default_tls_enabled);
-    let cluster_id = payload.cluster_id;
-    let (engine, tags) = (payload.engine, payload.tags);
-    let res = app
-        .authorize_and_run(
-            caller,
-            kvstore_actions::CREATE_CLUSTER,
-            &cluster_id.clone(),
-            req.transport,
-            freshness,
-            cp_permit,
-            move |store, namespace| {
-                store.create_cluster(CreateClusterInput {
-                    namespace,
-                    cluster_id,
-                    engine,
-                    tls_enabled,
-                    tags,
-                })
-            },
-        )
-        .await;
-    cluster_record_response(StatusCode::CREATED, &app.region, res, req.req_id)
 }
 
 /// Encode a native list page directly from the store records, moving each tag map.
@@ -308,36 +330,6 @@ pub fn list_response(region: &str, page: ClusterPage, req_id: &str) -> Response<
         next_token: page.next_token,
     };
     json_ok(StatusCode::OK, &view, req_id)
-}
-
-async fn handle_list(
-    app: Arc<ControlApiApp>,
-    req: &ControlHttpRequest<'_>,
-    preauth: PreAuthPermit,
-) -> Response<Full<Bytes>> {
-    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
-        Ok(ok) => ok,
-        Err(resp) => return *resp,
-    };
-    let (limit, next_token) = match list_params(req.query) {
-        Ok(params) => params,
-        Err(err) => return store_error_response(err, req.req_id),
-    };
-    match app
-        .authorize_and_run(
-            caller,
-            kvstore_actions::LIST_CLUSTERS,
-            "*",
-            req.transport,
-            freshness,
-            cp_permit,
-            move |store, ns| store.list_clusters(&ns, limit, next_token.as_deref()),
-        )
-        .await
-    {
-        Ok(page) => list_response(&app.region, page, req.req_id),
-        Err(e) => op_error_response(e, req.req_id),
-    }
 }
 
 fn list_params(query: &str) -> model::Result<(Option<usize>, Option<String>)> {
@@ -363,128 +355,9 @@ fn list_params(query: &str) -> model::Result<(Option<usize>, Option<String>)> {
     Ok((limit, next_token))
 }
 
-async fn handle_get(
-    app: Arc<ControlApiApp>,
-    req: &ControlHttpRequest<'_>,
-    cluster_id: &str,
-    preauth: PreAuthPermit,
-) -> Response<Full<Bytes>> {
-    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
-        Ok(ok) => ok,
-        Err(resp) => return *resp,
-    };
-    if let Err(e) = validate_cluster_id(cluster_id) {
-        return store_error_response(e, req.req_id);
-    }
-    let id = cluster_id.to_owned();
-    match app
-        .authorize_and_run(
-            caller,
-            kvstore_actions::DESCRIBE_CLUSTERS,
-            cluster_id,
-            req.transport,
-            freshness,
-            cp_permit,
-            move |store, ns| store.cluster_snapshot(&ns, &id),
-        )
-        .await
-    {
-        Ok(Some((rec, identity))) => json_ok(
-            StatusCode::OK,
-            &NativeClusterView {
-                identity,
-                ..NativeClusterView::from_record(&app.region, rec)
-            },
-            req.req_id,
-        ),
-        Ok(None) => json_error(
-            StatusCode::NOT_FOUND,
-            "NotFound",
-            "KVStore cluster not found",
-            req.req_id,
-        ),
-        Err(e) => op_error_response(e, req.req_id),
-    }
-}
-
-async fn handle_patch(
-    app: Arc<ControlApiApp>,
-    req: &ControlHttpRequest<'_>,
-    cluster_id: &str,
-    preauth: PreAuthPermit,
-) -> Response<Full<Bytes>> {
-    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
-        Ok(ok) => ok,
-        Err(resp) => return *resp,
-    };
-    if let Err(e) = validate_cluster_id(cluster_id) {
-        return store_error_response(e, req.req_id);
-    }
-    let payload: PatchClusterPayload = match parse_json_body(req) {
-        Ok(p) => p,
-        Err(resp) => return *resp,
-    };
-    let id = cluster_id.to_owned();
-    let res = app
-        .authorize_and_run(
-            caller,
-            kvstore_actions::MODIFY_CLUSTER,
-            cluster_id,
-            req.transport,
-            freshness,
-            cp_permit,
-            move |store, namespace| {
-                store.modify_cluster(ModifyClusterInput {
-                    namespace,
-                    cluster_id: id,
-                    tls_enabled: payload.tls_enabled,
-                    tags: payload.tags,
-                })
-            },
-        )
-        .await;
-    cluster_record_response(StatusCode::OK, &app.region, res, req.req_id)
-}
-
-async fn handle_delete(
-    app: Arc<ControlApiApp>,
-    req: &ControlHttpRequest<'_>,
-    cluster_id: &str,
-    preauth: PreAuthPermit,
-) -> Response<Full<Bytes>> {
-    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
-        Ok(ok) => ok,
-        Err(resp) => return *resp,
-    };
-    if let Err(e) = validate_cluster_id(cluster_id) {
-        return store_error_response(e, req.req_id);
-    }
-    let id = cluster_id.to_owned();
-    let res = app
-        .authorize_and_run(
-            caller,
-            kvstore_actions::DELETE_CLUSTER,
-            cluster_id,
-            req.transport,
-            freshness,
-            cp_permit,
-            move |store, ns| store.delete_cluster(&ns, &id),
-        )
-        .await;
-    cluster_record_response(StatusCode::OK, &app.region, res, req.req_id)
-}
-
 fn op_error_response(err: ControlOpError, req_id: &str) -> Response<Full<Bytes>> {
-    match err {
-        ControlOpError::Auth(e) => auth_error_response(e, req_id),
-        ControlOpError::Store(e) => store_error_response(e, req_id),
-        ControlOpError::WorkerFailed => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalError",
-            "control store worker failed",
-            req_id,
-        ),
-    }
+    let (status, code, msg) = err.into_parts(false);
+    json_error(status, code, &msg, req_id)
 }
 
 fn json_ok<T: Serialize>(status: StatusCode, value: &T, req_id: &str) -> Response<Full<Bytes>> {
@@ -507,66 +380,9 @@ pub(crate) fn json_error(
 }
 
 fn auth_error_response(err: ControlAuthError, req_id: &str) -> Response<Full<Bytes>> {
-    match err {
-        ControlAuthError::Unauthenticated(msg) => {
-            json_error(StatusCode::UNAUTHORIZED, "Unauthorized", &msg, req_id)
-        }
-        ControlAuthError::AccessDenied(msg) => {
-            json_error(StatusCode::FORBIDDEN, "AccessDenied", &msg, req_id)
-        }
-        ControlAuthError::Unavailable(msg) => json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ServiceUnavailable",
-            &msg,
-            req_id,
-        ),
-        ControlAuthError::Backend(msg) => {
-            model::log::error(
-                "gw-kvstore",
-                "authorization backend failure",
-                &[model::log::Field::str("error", &msg)],
-            );
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InternalError",
-                super::AUTHZ_BACKEND_ERROR_MSG,
-                req_id,
-            )
-        }
-    }
+    op_error_response(ControlOpError::Auth(err), req_id)
 }
 
 fn store_error_response(err: model::Error, req_id: &str) -> Response<Full<Bytes>> {
-    match err.kind() {
-        ErrorKind::InvalidArgument => json_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidArgument",
-            &err.to_string(),
-            req_id,
-        ),
-        ErrorKind::Conflict => json_error(
-            StatusCode::CONFLICT,
-            "AlreadyExists",
-            "KVStore cluster already exists",
-            req_id,
-        ),
-        ErrorKind::ResourceExhausted => json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Throttling",
-            &err.to_string(),
-            req_id,
-        ),
-        ErrorKind::NotFound => json_error(
-            StatusCode::NOT_FOUND,
-            "NotFound",
-            "KVStore cluster not found",
-            req_id,
-        ),
-        _ => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalError",
-            &err.to_string(),
-            req_id,
-        ),
-    }
+    op_error_response(ControlOpError::Store(err), req_id)
 }

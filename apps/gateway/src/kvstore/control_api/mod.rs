@@ -37,8 +37,12 @@ use gateway_kit::{
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use kvstore::KvstoreControlStore;
+use kvstore::{
+    ClusterPage, CreateClusterInput, KvstoreClusterRecord, KvstoreControlStore, ModifyClusterInput,
+    control::{ClusterIdentity, CreateClusterPayload, PatchClusterPayload},
+};
 use model::{Result, time::now_ms};
+use std::collections::BTreeMap;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 
@@ -103,11 +107,208 @@ pub(crate) enum ControlAuthError {
     Backend(String),
 }
 
+/// Typed control-plane operation shared by native JSON and ElastiCache wire adapters.
+pub(crate) enum ControlOp {
+    Create(CreateClusterPayload, Option<u16>),
+    List(&'static str, Option<usize>, Option<String>),
+    Get(String),
+    Snapshot(String),
+    Modify(String, PatchClusterPayload, Option<u16>),
+    Delete(String),
+    AddTags(String, BTreeMap<String, String>),
+    RemoveTags(String, Vec<String>),
+    ListTags(String),
+}
+
+/// Typed result returned by [`ControlApiApp::authorize_and_run`].
+pub(crate) enum ControlOutput {
+    Cluster(KvstoreClusterRecord),
+    OptionalCluster(Option<KvstoreClusterRecord>),
+    Snapshot(Option<(KvstoreClusterRecord, Option<ClusterIdentity>)>),
+    Page(ClusterPage),
+    Tags(BTreeMap<String, String>),
+}
+
+impl ControlOp {
+    pub(crate) const fn is_write(&self) -> bool {
+        !matches!(
+            self,
+            Self::List(..) | Self::Get(_) | Self::Snapshot(_) | Self::ListTags(_)
+        )
+    }
+
+    pub(crate) fn authz_target(&self) -> (&'static str, &str) {
+        use contracts::iam_actions::kvstore as a;
+        match self {
+            Self::Create(p, _) => (a::CREATE_CLUSTER, &p.cluster_id),
+            Self::List(action, ..) => (action, "*"),
+            Self::Get(id) | Self::Snapshot(id) => (a::DESCRIBE_CLUSTERS, id),
+            Self::Modify(id, ..) => (a::MODIFY_CLUSTER, id),
+            Self::Delete(id) => (a::DELETE_CLUSTER, id),
+            Self::AddTags(id, _) => (a::TAG_RESOURCE, id),
+            Self::RemoveTags(id, _) => (a::UNTAG_RESOURCE, id),
+            Self::ListTags(id) => (a::LIST_TAGS, id),
+        }
+    }
+
+    fn run(
+        self,
+        store: &KvstoreControlStore,
+        namespace: String,
+        default_tls: bool,
+    ) -> model::Result<ControlOutput> {
+        let check_port = |port: Option<u16>| {
+            if port.is_some_and(|p| p != store.endpoint_port()) {
+                Err(model::Error::InvalidArgument(
+                    "Port must match the configured shared RESP endpoint".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            Self::Create(p, port) => {
+                check_port(port)?;
+                store
+                    .create_cluster(CreateClusterInput {
+                        namespace,
+                        cluster_id: p.cluster_id,
+                        engine: p.engine,
+                        tls_enabled: p.tls_enabled.unwrap_or(default_tls),
+                        tags: p.tags,
+                    })
+                    .map(ControlOutput::Cluster)
+            }
+            Self::List(_, limit, next_token) => store
+                .list_clusters(&namespace, limit, next_token.as_deref())
+                .map(ControlOutput::Page),
+            Self::Get(id) => store
+                .get_cluster(&namespace, &id)
+                .map(ControlOutput::OptionalCluster),
+            Self::Snapshot(id) => store
+                .cluster_snapshot(&namespace, &id)
+                .map(ControlOutput::Snapshot),
+            Self::Modify(cluster_id, p, port) => {
+                check_port(port)?;
+                store
+                    .modify_cluster(ModifyClusterInput {
+                        namespace,
+                        cluster_id,
+                        tls_enabled: p.tls_enabled,
+                        tags: p.tags,
+                    })
+                    .map(ControlOutput::Cluster)
+            }
+            Self::Delete(id) => store
+                .delete_cluster(&namespace, &id)
+                .map(ControlOutput::Cluster),
+            Self::AddTags(id, tags) => store
+                .add_tags(&namespace, &id, tags)
+                .map(ControlOutput::Tags),
+            Self::RemoveTags(id, keys) => store
+                .remove_tags(&namespace, &id, &keys)
+                .map(ControlOutput::Tags),
+            Self::ListTags(id) => store.list_tags(&namespace, &id).map(ControlOutput::Tags),
+        }
+    }
+}
+
 /// Unified control-plane operation error across native JSON and ElastiCache wire adapters.
 pub(crate) enum ControlOpError {
     Auth(ControlAuthError),
     Store(model::Error),
     WorkerFailed,
+}
+
+impl ControlOpError {
+    pub(crate) fn into_parts(self, aws: bool) -> (StatusCode, &'static str, String) {
+        let internal = if aws {
+            "InternalFailure"
+        } else {
+            "InternalError"
+        };
+        match self {
+            Self::WorkerFailed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                internal,
+                "control store worker failed".into(),
+            ),
+            Self::Auth(ControlAuthError::Unauthenticated(msg)) if !aws => {
+                (StatusCode::UNAUTHORIZED, "Unauthorized", msg)
+            }
+            Self::Auth(
+                ControlAuthError::Unauthenticated(msg) | ControlAuthError::AccessDenied(msg),
+            ) => (
+                StatusCode::FORBIDDEN,
+                if aws {
+                    "AccessDeniedException"
+                } else {
+                    "AccessDenied"
+                },
+                msg,
+            ),
+            Self::Auth(ControlAuthError::Unavailable(msg)) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", msg)
+            }
+            Self::Auth(ControlAuthError::Backend(msg)) => {
+                model::log::error(
+                    "gw-kvstore",
+                    "authorization backend failure",
+                    &[model::log::Field::str("error", &msg)],
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    internal,
+                    AUTHZ_BACKEND_ERROR_MSG.into(),
+                )
+            }
+            Self::Store(err) => match err.kind() {
+                model::ErrorKind::InvalidArgument => (
+                    StatusCode::BAD_REQUEST,
+                    if aws {
+                        "InvalidParameterValueException"
+                    } else {
+                        "InvalidArgument"
+                    },
+                    err.to_string(),
+                ),
+                model::ErrorKind::Conflict if aws => (
+                    StatusCode::BAD_REQUEST,
+                    "CacheClusterAlreadyExistsFault",
+                    "CacheCluster already exists".into(),
+                ),
+                model::ErrorKind::Conflict => (
+                    StatusCode::CONFLICT,
+                    "AlreadyExists",
+                    "KVStore cluster already exists".into(),
+                ),
+                model::ErrorKind::NotFound => (
+                    StatusCode::NOT_FOUND,
+                    if aws {
+                        "CacheClusterNotFoundFault"
+                    } else {
+                        "NotFound"
+                    },
+                    if aws {
+                        "CacheCluster not found"
+                    } else {
+                        "KVStore cluster not found"
+                    }
+                    .into(),
+                ),
+                model::ErrorKind::ResourceExhausted => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    if aws {
+                        "ThrottlingException"
+                    } else {
+                        "Throttling"
+                    },
+                    err.to_string(),
+                ),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, internal, err.to_string()),
+            },
+        }
+    }
 }
 
 /// Shared stateless HTTP/2 + mTLS control-plane application.
@@ -439,33 +640,28 @@ impl ControlApiApp {
         }
     }
 
-    /// Authorize `action` on `arn:gamja:kvstore:<region>:<ns>:cluster:<cluster_id>` and execute
-    /// `op` against the control store under `cp_permit`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn authorize_and_run<T, F>(
+    /// Authorize `op` on `arn:gamja:kvstore:<region>:<ns>:cluster:<resource>` and execute it
+    /// against the control store under `cp_permit`.
+    pub(crate) async fn authorize_and_run(
         self: &Arc<Self>,
         caller: ControlCaller,
-        action: &str,
-        cluster_id: &str,
+        op: ControlOp,
         transport: FrontDoorTransport,
-        freshness: VerificationFreshness,
         cp_permit: PlanePermit,
-        op: F,
-    ) -> std::result::Result<T, ControlOpError>
-    where
-        T: Send + 'static,
-        F: FnOnce(Arc<KvstoreControlStore>, String) -> model::Result<T> + Send + 'static,
-    {
+    ) -> std::result::Result<ControlOutput, ControlOpError> {
         let ns = caller.namespace().to_owned();
+        let (action, resource) = op.authz_target();
         let arn =
-            contracts::authz::Arn::kvstore_cluster(&self.region, &ns, cluster_id).to_gamja_arn();
+            contracts::authz::Arn::kvstore_cluster(&self.region, &ns, resource).to_gamja_arn();
+        let freshness = freshness_for_mutation(op.is_write());
         let cp_permit = self
             .authorize(caller, action, arn, transport, freshness, cp_permit)
             .await
             .map_err(ControlOpError::Auth)?;
         let store = Arc::clone(&self.store);
+        let default_tls = self.default_tls_enabled;
         let (res, _cp_permit) = self
-            .run_control_store(cp_permit, move || op(store, ns))
+            .run_control_store(cp_permit, move || op.run(&store, ns, default_tls))
             .await
             .map_err(|_| ControlOpError::WorkerFailed)?;
         res.map_err(ControlOpError::Store)

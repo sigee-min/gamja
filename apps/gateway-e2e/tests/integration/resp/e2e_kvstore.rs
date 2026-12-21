@@ -462,6 +462,102 @@ async fn e2e_auth_sigv4_oidc_noauth_isolation_and_pipelined_data_types() {
         (0, 0)
     );
 
+    // 8. Control API wire parity (native, AWS JSON, Query XML), escaping, paging & denial guards.
+    let edge = gateway_kit::http::ClusterTlsReloader::new()
+        .install_material(&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem)
+        .unwrap();
+    let rw_pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:*","Resource":"*"}]}"#;
+    let (cw_ak, cw_sk) = mint_akia_key_in_ns(&authority, "tenant-a", "kv-cw", rw_pol).await;
+    stack.sync_all_pods_authz();
+    let s = async |ok: bool, spec: &str, body: &str| {
+        use gateway_kit::http::test_support as ts;
+        let (k, sk) = if ok { (&cw_ak, &cw_sk) } else { (&ak_a, &sk_a) };
+        let (svc, m, p, t, ct) = match spec.split_once(' ') {
+            Some((v, path)) => ("kvstore", v, path, "".into(), "application/json"),
+            None if spec.is_empty() => (
+                "elasticache",
+                "POST",
+                "/",
+                "".into(),
+                "application/x-www-form-urlencoded",
+            ),
+            None => (
+                "elasticache",
+                "POST",
+                "/",
+                format!("AmazonElastiCache.{spec}"),
+                "application/x-amz-json-1.1",
+            ),
+        };
+        let mut h = vec![("content-type", ct)];
+        if !t.is_empty() {
+            h.push(("x-amz-target", t.as_str()));
+        }
+        let sc = ts::SignedCall {
+            method: m.parse().unwrap(),
+            path: p,
+            service: svc,
+            region: "us-east-1",
+            headers: &h,
+            body: body.as_bytes(),
+        };
+        let addr = stack.pod_a.api_addr();
+        let mut req = ts::signed_h2_request(addr.port(), k, sk, &sc);
+        let rid = ts::attach_edge_request_id(&mut req);
+        let r = ts::h2_send(&edge, addr, req).await;
+        assert_eq!(r.headers()["x-amzn-requestid"], rid.as_str());
+        (
+            rid,
+            r.status().as_u16(),
+            String::from_utf8(r.body().to_vec()).unwrap(),
+        )
+    };
+    let (cat, cl) = (stack.catalog(), "POST /v1/kvstore/clusters");
+    assert_eq!(s(false, cl, r#"{"cluster_id":"d"}"#).await.1, 403);
+    assert!(cat.get_cluster("tenant-a", "d").unwrap().is_none());
+    let b1 = r#"{"cluster_id":"c1","tls_enabled":true}"#;
+    let (_, st, b) = s(true, cl, b1).await;
+    let c1: serde_json::Value = serde_json::from_str(&b).unwrap();
+    let (h, p) = (
+        c1["endpoint_host"].as_str().unwrap(),
+        c1["endpoint_port"].as_u64().unwrap(),
+    );
+    let t = c1["created_at_secs"].as_u64().unwrap();
+    assert_eq!(st, 201);
+    assert_eq!(s(true, cl, r#"{"cluster_id":"c1"}"#).await.1, 409);
+    let patch = "PATCH /v1/kvstore/clusters/c1";
+    assert_eq!(s(true, patch, r#"{"tls_enabled":false}"#).await.1, 200);
+    assert_eq!(s(true, cl, r#"{"cluster_id":"c2"}"#).await.1, 201);
+    let j = format!(
+        r#"{{"CacheClusters":[{{"ARN":"arn:aws:elasticache:us-east-1:tenant-a:cluster:c1","CacheClusterCreateTime":{t},"CacheClusterId":"c1","CacheClusterStatus":"available","CacheNodeType":"cache.gamja.serverless","CacheNodes":[{{"CacheNodeId":"0001","CacheNodeStatus":"available","Endpoint":{{"Address":"{h}","Port":{p}}}}}],"ConfigurationEndpoint":{{"Address":"{h}","Port":{p}}},"Engine":"valkey","NumCacheNodes":1,"TransitEncryptionEnabled":false}}],"Marker":"c1"}}"#
+    );
+    let d_op = "DescribeCacheClusters";
+    assert_eq!(s(true, d_op, r#"{"MaxRecords":1}"#).await.2, j);
+    let q = "Action=DescribeCacheClusters&Version=2015-02-02&MaxRecords=1";
+    let (rid, st, body) = s(true, "", q).await;
+    let x = format!(
+        r#"<DescribeCacheClustersResponse xmlns="http://elasticache.amazonaws.com/doc/2015-02-02/"><DescribeCacheClustersResult><Marker>c1</Marker><CacheClusters><CacheCluster><ARN>arn:aws:elasticache:us-east-1:tenant-a:cluster:c1</ARN><CacheClusterId>c1</CacheClusterId><CacheClusterStatus>available</CacheClusterStatus><Engine>valkey</Engine><CacheNodeType>cache.gamja.serverless</CacheNodeType><NumCacheNodes>1</NumCacheNodes><TransitEncryptionEnabled>false</TransitEncryptionEnabled><CacheClusterCreateTime>{t}</CacheClusterCreateTime><ConfigurationEndpoint><Address>{h}</Address><Port>{p}</Port></ConfigurationEndpoint><CacheNodes><CacheNode><CacheNodeId>0001</CacheNodeId><CacheNodeStatus>available</CacheNodeStatus><Endpoint><Address>{h}</Address><Port>{p}</Port></Endpoint></CacheNode></CacheNodes></CacheCluster></CacheClusters></DescribeCacheClustersResult><ResponseMetadata><RequestId>{rid}</RequestId></ResponseMetadata></DescribeCacheClustersResponse>"#
+    );
+    assert_eq!((st, body), (200, x));
+    let tb = r#"{"ResourceName":"arn:aws:elasticache:us-east-1:tenant-a:cluster:c1","Tags":[{"Key":"k&<>\"","Value":"v'\"\\&<>"}]}"#;
+    let wt = r#"{"TagList":[{"Key":"k&<>\"","Value":"v'\"\\&<>"}]}"#;
+    assert_eq!(s(true, "AddTagsToResource", tb).await.2, wt);
+    let qt = "Action=ListTagsForResource&ResourceName=arn%3Aaws%3Aelasticache%3Aus-east-1%3Atenant-a%3Acluster%3Ac1";
+    let (rid, st, body) = s(true, "", qt).await;
+    let xt = format!(
+        r#"<ListTagsForResourceResponse xmlns="http://elasticache.amazonaws.com/doc/2015-02-02/"><ListTagsForResourceResult><TagList><Tag><Key>k&amp;&lt;&gt;&quot;</Key><Value>v&apos;&quot;\&amp;&lt;&gt;</Value></Tag></TagList></ListTagsForResourceResult><ResponseMetadata><RequestId>{rid}</RequestId></ResponseMetadata></ListTagsForResourceResponse>"#
+    );
+    assert_eq!((st, body), (200, xt));
+    let (m_op, del_op) = ("ModifyCacheCluster", "DeleteCacheCluster");
+    let mb = r#"{"CacheClusterId":"c1","Port":1}"#;
+    assert_eq!(s(true, m_op, mb).await.1, 400);
+    let xb = r#"{"CacheClusterId":"c1","Marker":"x"}"#;
+    assert_eq!(s(true, d_op, xb).await.1, 400);
+    let nb = r#"{"CacheClusterId":"missing"}"#;
+    assert_eq!(s(true, d_op, nb).await.1, 404);
+    let db = r#"{"CacheClusterId":"c1"}"#;
+    assert_eq!(s(false, del_op, db).await.1, 403);
+    assert!(cat.get_cluster("tenant-a", "c1").unwrap().is_some());
     stack.shutdown().await;
 }
 
