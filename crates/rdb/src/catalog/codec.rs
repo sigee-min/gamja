@@ -180,6 +180,17 @@ fn read_constraint(r: &mut BinaryReader<'_>) -> Result<TableConstraint> {
     }
 }
 
+fn check_pk_col(idx: usize, col_count: usize) -> std::result::Result<u32, String> {
+    if idx < col_count
+        && let Ok(slot) = u32::try_from(idx)
+    {
+        return Ok(slot);
+    }
+    Err(format!(
+        "primary key column {idx} out of range for {col_count} columns"
+    ))
+}
+
 /// Encode a [`CatalogRecord`] into a BLAKE3-sealed `GJRDC1` binary frame.
 pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
     let frame = seal_versioned_frame(
@@ -258,10 +269,10 @@ pub fn encode_catalog_record(rec: &CatalogRecord) -> Result<Vec<u8>> {
                     }
                     w.write_len_u32(t.primary_key_cols.len(), MAX_ITEMS, "pk_cols", Endian::Big)?;
                     for &idx in &t.primary_key_cols {
-                        let idx = u32::try_from(idx).map_err(|_| {
-                            Error::invalid_input("pk_cols", format!("index {idx} exceeds u32::MAX"))
-                        })?;
-                        w.write_u32_be(idx);
+                        w.write_u32_be(
+                            check_pk_col(idx, t.columns.len())
+                                .map_err(|msg| Error::invalid_input("pk_cols", msg))?,
+                        );
                     }
                     w.write_u64_be(t.schema_version);
                     w.write_u64_be(t.created_at_ms);
@@ -419,7 +430,9 @@ pub fn decode_catalog_record(bytes: &[u8]) -> Result<CatalogRecord> {
             let pk_len = r.read_len_u32(MAX_ITEMS, "pk_cols", Endian::Big)?;
             let mut primary_key_cols = Vec::with_capacity(pk_len);
             for _ in 0..pk_len {
-                primary_key_cols.push(r.read_u32_be()? as usize);
+                let idx = r.read_u32_be()? as usize;
+                check_pk_col(idx, columns.len()).map_err(Error::corruption)?;
+                primary_key_cols.push(idx);
             }
             let schema_version = r.read_u64_be()?;
             let created_at_ms = r.read_u64_be()?;
@@ -624,7 +637,48 @@ mod tests {
         rt(&CatalogRecord::Table(t.clone()));
         t.columns.push(col);
         bad(CatalogRecord::Table(t.clone()));
+        t.columns.truncate(1);
+        t.primary_key_cols = vec![0];
+        rt(&CatalogRecord::Table(t.clone()));
+        t.primary_key_cols.clear();
+        rt(&CatalogRecord::Table(t.clone()));
+        t.primary_key_cols = vec![1];
+        bad(CatalogRecord::Table(t.clone()));
+        let seal_pk = |col_len: u8, pk_slot: u32| {
+            let mut b = [0u8; 60];
+            (b[0], b[24], b[29], b[39]) = (4, col_len, 3, 1);
+            b[40..44].copy_from_slice(&pk_slot.to_be_bytes());
+            let b = if col_len == 0 {
+                [&b[..25], &b[32..]].concat()
+            } else {
+                b.to_vec()
+            };
+            seal_versioned_frame(
+                RDB_CATALOG_MAGIC,
+                RDB_CATALOG_VERSION,
+                Endian::Big,
+                64,
+                |w| {
+                    w.write_bytes(&b);
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            decode_catalog_record(&seal_pk(1, 0)),
+            Ok(CatalogRecord::Table(ref m)) if m.primary_key_cols == [0]
+        ));
+        for (cols, slot) in [(1, 1), (1, u32::MAX), (0, 0)] {
+            assert!(matches!(
+                decode_catalog_record(&seal_pk(cols, slot)),
+                Err(Error::Corruption(_))
+            ));
+        }
         t.columns.clear();
+        t.primary_key_cols = vec![0];
+        bad(CatalogRecord::Table(t.clone()));
+        t.primary_key_cols.clear();
         t.constraints = vec![
             TableConstraint::Check {
                 name: String::new(),
