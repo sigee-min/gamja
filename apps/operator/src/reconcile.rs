@@ -1711,6 +1711,7 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
         gvk: &ApiResource,
         pending_refs: &mut VecDeque<ObjectRef<DynamicObject>>,
     ) -> PollOutcome {
+        let mut wake = false;
         if self.tracker.catchup_more {
             if !self.tracker.is_live_namespace() {
                 self.tracker.catchup_more = false;
@@ -1737,37 +1738,51 @@ impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
                 return PollOutcome::Ready;
             }
         }
-        // Bound synchronous draining so a noisy unrelated watcher cannot starve siblings.
-        for _ in 0..64 {
-            match self.stream.as_mut().poll_next(cx) {
-                Poll::Pending => return PollOutcome::Pending,
-                Poll::Ready(None) => {
-                    self.starting = false;
-                    return PollOutcome::Ended;
-                }
-                Poll::Ready(Some(event)) => {
-                    if !self.tracker.is_live_namespace() {
-                        pending_refs.clear();
-                        return PollOutcome::Fenced;
+        if !self.tracker.catchup_more {
+            // Bound synchronous draining so a noisy unrelated watcher cannot starve siblings.
+            wake = true;
+            for _ in 0..64 {
+                match self.stream.as_mut().poll_next(cx) {
+                    Poll::Pending => {
+                        wake = false;
+                        break;
                     }
-                    if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
+                    Poll::Ready(None) => {
                         self.starting = false;
+                        return PollOutcome::Ended;
                     }
-                    let names = self.tracker.handle_event(event);
-                    if !names.is_empty() {
+                    Poll::Ready(Some(event)) => {
                         if !self.tracker.is_live_namespace() {
+                            self.tracker.catchup_more = false;
                             pending_refs.clear();
                             return PollOutcome::Fenced;
                         }
-                        pending_refs.extend(names.into_iter().map(|name| {
-                            ObjectRef::new_with(&name, gvk.clone()).within(&self.tracker.namespace)
-                        }));
-                        return PollOutcome::Ready;
+                        if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
+                            self.starting = false;
+                        }
+                        let names = self.tracker.handle_event(event);
+                        if !names.is_empty() {
+                            if !self.tracker.is_live_namespace() {
+                                self.tracker.catchup_more = false;
+                                pending_refs.clear();
+                                return PollOutcome::Fenced;
+                            }
+                            pending_refs.extend(names.into_iter().map(|name| {
+                                ObjectRef::new_with(&name, gvk.clone())
+                                    .within(&self.tracker.namespace)
+                            }));
+                            return PollOutcome::Ready;
+                        }
+                        if self.tracker.catchup_more {
+                            break;
+                        }
                     }
                 }
             }
         }
-        cx.waker().wake_by_ref();
+        if wake || self.tracker.catchup_more {
+            cx.waker().wake_by_ref();
+        }
         PollOutcome::Pending
     }
 }
