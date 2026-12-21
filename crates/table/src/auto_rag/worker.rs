@@ -103,6 +103,7 @@ pub struct ReplayDlqReport {
     pub attempted: usize,
     pub recovered: usize,
     pub still_failing: usize,
+    pub replayed_ids: Vec<String>,
 }
 
 /// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
@@ -445,6 +446,11 @@ impl AutoRagWorker {
                 "replay_dlq limit must be >= 1".into(),
             ));
         }
+        if entry_id.is_some() && policy_id.is_none() {
+            return Err(Error::InvalidArgument(
+                "replay_dlq entry_id requires policy_id".into(),
+            ));
+        }
         io::with_class(io::Class::Background, || {
             let _guard = self.worker_lock.lock();
             let mut report = ReplayDlqReport::default();
@@ -462,31 +468,22 @@ impl AutoRagWorker {
             let prefix = dlq_prefix(policy_id);
             let mut after = None;
             while report.attempted < limit {
-                let count = if entry_id.is_some() {
-                    DLQ_PAGE_SIZE
-                } else {
-                    DLQ_PAGE_SIZE.min(limit - report.attempted)
-                };
+                let count = DLQ_PAGE_SIZE.min(limit - report.attempted);
                 let page = self.engine.store().snapshot()?.scan_prefix(
                     &prefix,
                     after.as_deref(),
                     count,
                 )?;
                 for (key, raw) in &page.entries {
-                    if entry_id.is_none() || entry_id == Some(dlq_identity(key)?.1) {
-                        self.replay_record(key, raw, &mut report, expected)?;
-                        if report.attempted == limit {
-                            break;
-                        }
+                    self.replay_record(key, raw, &mut report, expected)?;
+                    if report.attempted == limit {
+                        break;
                     }
                 }
                 after = page.next_cursor.clone();
                 if after.is_none() {
                     break;
                 }
-            }
-            if entry_id.is_some() && report.attempted == 0 {
-                return Err(Error::NotFound);
             }
             Ok(report)
         })
@@ -557,6 +554,7 @@ impl AutoRagWorker {
                 Ok(success) => {
                     if worker.finish_publication(&success.intent)? {
                         report.recovered += 1;
+                        report.replayed_ids.push(entry_id.to_owned());
                     } else if pass == 0 {
                         continue;
                     } else {
@@ -577,6 +575,7 @@ impl AutoRagWorker {
                 {
                     self.clear_absent_delete(&policy, &rec.event, key, raw)?;
                     report.recovered += 1;
+                    report.replayed_ids.push(entry_id.to_owned());
                 }
                 Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
                 Err(err) => {

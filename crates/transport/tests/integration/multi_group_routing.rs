@@ -378,10 +378,34 @@ fn verify_sqs_list_coverage(
                 let cur = |p: &AutoRagDlqPage| p.entries.iter().map(DE::cursor).collect::<Vec<_>>();
                 assert_eq!((cur(&d1), cur(&d2), d2.next_cursor), (["p1/e1", "p1/e2"].map(Into::into).to_vec(), ["p2/e3", "p3/e4"].map(Into::into).to_vec(), None));
                 assert!(matches!((rcli.call(&AQ::QueueStats).unwrap(), rcli.call(&AQ::DrainNow).unwrap()), (AR::QueueStats(s), AR::Drained(n)) if s.enqueued_total as usize == na + nb && n == na + nb));
-                la.autorag_script.lock().push_back(Ok(AR::ReplayReport(Rr { attempted: 2, recovered: 1, still_failing: 1, replayed_ids: vec!["a1".into()] })));
-                lb.autorag_script.lock().push_back(Ok(AR::ReplayReport(Rr { attempted: 1, recovered: 1, still_failing: 0, replayed_ids: vec!["b1".into()] })));
-                let AR::ReplayReport(rp) = rcli.call(&rops[4]).unwrap() else { panic!("ReplayReport") };
-                assert!((rp.attempted, rp.recovered, rp.still_failing, rp.replayed_ids.len()) == (3, 2, 1, 2) && rp.replayed_ids.contains(&"a1".into()) && rp.replayed_ids.contains(&"b1".into()));
+                let _ = (ac(la), ac(lb));
+                let (f, s, fi, si) = if a.address < b.address { (la, lb, 0, 1) } else { (lb, la, 1, 0) };
+                let rq = |p: Option<&str>, e: Option<&str>, limit| AQ::ReplayDlq { policy_id: p.map(Into::into), entry_id: e.map(Into::into), limit };
+                for bad in [rq(None, Some("e1"), 1), rq(None, None, 0), rq(Some("p1"), None, 0)] {
+                    assert!(matches!(rcli.call(&bad), Err(E::InvalidArgument(_))));
+                }
+                let rl = || [fi, si].map(|i| dispatch::REPLAY_LIMITS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+                assert_eq!(((ac(la), ac(lb)), rl()), ((0, 0), [0, 0]));
+                let rr = |at, rc, sf, ids: &[&str]| Ok(AR::ReplayReport(Rr { attempted: at, recovered: rc, still_failing: sf, replayed_ids: ids.iter().map(|x| (*x).into()).collect() }));
+                let (co, ia) = (disc(&E::corruption("")), disc(&E::InvalidArgument("".into())));
+                for (lim, r1, r2, wl, want) in [
+                    (1, rr(1, 1, 0, &["a1"]), rr(1, 1, 0, &["b1"]), [1, 0], Ok((1, 1, 0, &["a1"][..]))),
+                    (3, rr(2, 1, 1, &["a1"]), rr(1, 1, 0, &["b1"]), [3, 1], Ok((3, 2, 1, &["a1", "b1"]))),
+                    (2, rr(0, 0, 0, &[]), rr(1, 1, 0, &["b1"]), [2, 2], Ok((1, 1, 0, &["b1"]))),
+                    (1, rr(2, 2, 0, &["a1", "a2"]), rr(0, 0, 0, &[]), [1, 0], Err(co)),
+                    (2, rr(1, 1, 0, &[]), rr(0, 0, 0, &[]), [2, 0], Err(co)),
+                    (2, Err(E::InvalidArgument("x".into())), rr(0, 0, 0, &[]), [2, 0], Err(ia)),
+                ] {
+                    f.autorag_script.lock().clear(); s.autorag_script.lock().clear();
+                    f.autorag_script.lock().push_back(r1); s.autorag_script.lock().push_back(r2);
+                    let got = rcli.call(&rq(None, None, lim));
+                    assert_eq!(rl(), wl, "lim={lim}");
+                    match want {
+                        Ok((at, rc, sf, ids)) => assert!(matches!(got, Ok(AR::ReplayReport(rp)) if (rp.attempted, rp.recovered, rp.still_failing) == (at, rc, sf) && rp.replayed_ids == ids), "lim={lim}"),
+                        Err(k) => assert_eq!(disc(&got.unwrap_err()), k, "lim={lim}"),
+                    }
+                }
+                f.autorag_script.lock().clear(); s.autorag_script.lock().clear();
                 lb.policies.lock().insert(rkey.clone(), la.policies.lock()[&rkey].clone());
                 assert!(matches!(rcli.call(&AQ::ListPolicies).unwrap(), AR::Policies(v) if v.len() == np));
                 lb.policies.lock().get_mut(&rkey).unwrap().source_bucket = "bad".into();
@@ -391,9 +415,11 @@ fn verify_sqs_list_coverage(
                 let _ = (ac(la), ac(lb));
                 assert!(matches!(rcli.call(&AQ::QueueStats), Err(E::InvalidArgument(_))) && (ac(la), ac(lb)) == (1, 1));
                 for q in &rops {
+                    la.autorag_script.lock().push_back(Ok(AR::Unit));
                     lb.autorag_script.lock().push_back(Ok(AR::Unit));
                     assert!(matches!(rcli.call(q), Err(E::Corruption(_))));
                 }
+                la.autorag_script.lock().clear(); lb.autorag_script.lock().clear();
             } else {
                 let nb_p = lb.projections.lock().len();
                 assert!(matches!(call(&PQ::List).unwrap(), PR::List(v) if v.len() == nb_p));

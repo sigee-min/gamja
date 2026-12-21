@@ -55,6 +55,12 @@ impl AgentAutoRagRpc {
 
     pub(super) fn mutate(&self, id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp> {
         validate_free_form_policy_id(id)?;
+        if let PolicyMutation::Replay {
+            entry_id, limit, ..
+        } = &change
+        {
+            validate_replay_args(Some(id), entry_id.as_deref(), *limit)?;
+        }
         let authority = self.authority_engine()?;
         let rt = authority.auto_rag();
         let status = |binding: &PolicyBinding| {
@@ -88,17 +94,9 @@ impl AgentAutoRagRpc {
                 entry_id,
                 limit,
             } => {
-                if let Some(entry) = entry_id.as_deref() {
-                    validate_policy_id(entry)?;
-                }
                 let part = rt.replay_checked(id, entry_id.as_deref(), limit, Some(&expected))?;
                 return Ok(AutoRagRpcResp::Replayed(
-                    AutoRagDlqReplayReport {
-                        attempted: part.attempted,
-                        recovered: part.recovered,
-                        still_failing: part.still_failing,
-                        replayed_ids: Vec::new(),
-                    },
+                    replay_report(part),
                     status(&expected)?,
                 ));
             }

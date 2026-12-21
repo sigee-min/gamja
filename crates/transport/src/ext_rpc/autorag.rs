@@ -101,22 +101,63 @@ impl AutoRagClient {
                     .map(AutoRagRpcResp::Drained)
             }
             AutoRagRpcReq::ReplayDlq {
-                policy_id: None, ..
+                policy_id,
+                entry_id,
+                limit,
             } => {
-                let mut report = AutoRagDlqReplayReport::default();
-                for r in
-                    fanout_pages!(covered self, req, AutoRagRpcResp::ReplayReport, "ReplayReport")
-                {
-                    let r = r?;
-                    report.attempted = report.attempted.saturating_add(r.attempted);
-                    report.recovered = report.recovered.saturating_add(r.recovered);
-                    report.still_failing = report.still_failing.saturating_add(r.still_failing);
-                    report.replayed_ids.extend(r.replayed_ids);
+                if *limit == 0 {
+                    return Err(Error::InvalidArgument(
+                        "replay_dlq limit must be >= 1".into(),
+                    ));
                 }
-                Ok(AutoRagRpcResp::ReplayReport(report))
+                if let Some(pid) = policy_id.as_deref() {
+                    validate_policy_id(pid)?;
+                }
+                if let Some(eid) = entry_id.as_deref() {
+                    if policy_id.is_none() {
+                        return Err(Error::InvalidArgument(
+                            "replay_dlq entry_id requires policy_id".into(),
+                        ));
+                    }
+                    validate_policy_id(eid)?;
+                }
+                match policy_id {
+                    Some(_) => AutoRagService::call_keyed(&self.target, &autorag_shard_key(req), req),
+                    None => self.replay_all_dlq(*limit),
+                }
             }
             other => AutoRagService::call_keyed(&self.target, &autorag_shard_key(other), req),
         }
+    }
+
+    fn replay_all_dlq(&self, limit: usize) -> Result<AutoRagRpcResp> {
+        let mut report = AutoRagDlqReplayReport::default();
+        for conn in self.target.covered_group_leaders()? {
+            let remaining = limit - report.attempted;
+            if remaining == 0 {
+                break;
+            }
+            let req = AutoRagRpcReq::ReplayDlq {
+                policy_id: None,
+                entry_id: None,
+                limit: remaining,
+            };
+            let AutoRagRpcResp::ReplayReport(part) = AutoRagService::call_on(&conn, &req)? else {
+                return Err(unexpected_rpc_reply("ReplayReport"));
+            };
+            if part.attempted > remaining
+                || part.recovered.checked_add(part.still_failing) != Some(part.attempted)
+                || part.replayed_ids.len() != part.recovered
+                || part.replayed_ids.iter().any(String::is_empty)
+            {
+                return Err(Error::corruption("inconsistent Auto-RAG DLQ replay report"));
+            }
+            report.attempted += part.attempted;
+            report.recovered += part.recovered;
+            report.still_failing += part.still_failing;
+            report.replayed_ids.extend(part.replayed_ids);
+        }
+        Ok(AutoRagRpcResp::ReplayReport(report))
     }
 
     fn get_statuses(&self, policy_ids: &[String]) -> Result<Vec<Option<Box<AutoRagStatusReply>>>> {
