@@ -1,5 +1,7 @@
 //! PostgreSQL v3 text/binary value encoding & decoding backed by canonical `RdbColumnType` metadata.
 
+mod numeric;
+
 use contracts::rdb::{
     RdbColumnType, RdbError, RdbResult, RdbValue, parse_float4_text, parse_float8_text,
     parse_int2_text, parse_int4_text, parse_int8_text, parse_jsonb_binary, parse_numeric_text,
@@ -16,14 +18,14 @@ pub fn pg_type_size(oid: u32) -> i16 {
 }
 
 /// Encode an [`RdbValue`] into a PostgreSQL `DataRow` cell in text (`format == 0`) or binary (`format == 1`).
-pub fn encode_pg_value(val: &RdbValue, format: i16) -> Option<Vec<u8>> {
+pub fn encode_pg_value(val: &RdbValue, format: i16) -> RdbResult<Option<Vec<u8>>> {
     if matches!(val, RdbValue::Null) {
-        return None;
+        return Ok(None);
     }
     if format == 0 {
-        return val.to_pg_text().map(String::into_bytes);
+        return Ok(val.to_pg_text().map(String::into_bytes));
     }
-    Some(match val {
+    Ok(Some(match val {
         RdbValue::Null => unreachable!(),
         RdbValue::Bool(b) => vec![u8::from(*b)],
         RdbValue::Int2(v) => v.to_be_bytes().to_vec(),
@@ -51,9 +53,10 @@ pub fn encode_pg_value(val: &RdbValue, format: i16) -> Option<Vec<u8>> {
             }
             out
         }
-        RdbValue::Text(s) | RdbValue::Numeric(s) => s.as_bytes().to_vec(),
+        RdbValue::Numeric(s) => numeric::encode_binary_numeric(s)?,
+        RdbValue::Text(s) => s.as_bytes().to_vec(),
         RdbValue::Array(_) => val.to_pg_text().unwrap_or_default().into_bytes(),
-    })
+    }))
 }
 
 /// Decode an incoming PostgreSQL Bind parameter into [`RdbValue`].
@@ -133,6 +136,7 @@ fn decode_binary_param(bytes: &[u8], oid: u32) -> RdbResult<RdbValue> {
             .try_into()
             .map(|b| RdbValue::Float8(f64::from_bits(u64::from_be_bytes(b))))
             .map_err(|_| RdbError::invalid_text_rep("invalid binary float8 length")),
+        1700 => numeric::decode_binary_numeric(bytes).map(RdbValue::Numeric),
         17 => Ok(RdbValue::Bytea(bytes.to_vec())),
         2950 => bytes
             .try_into()

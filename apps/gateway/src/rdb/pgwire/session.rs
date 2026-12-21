@@ -667,13 +667,13 @@ async fn emit_query_result<S: AsyncWrite + Unpin>(
                 .values
                 .iter()
                 .map(|val| encode_pg_value(val, fmt))
-                .collect(),
+                .collect::<RdbResult<_>>()?,
             FormatCodes::PerItem(many) => row
                 .values
                 .iter()
                 .zip(many)
                 .map(|(val, &fmt)| encode_pg_value(val, fmt))
-                .collect(),
+                .collect::<RdbResult<_>>()?,
         };
         out.data_row(&cells);
         out.check_overflow()?;
