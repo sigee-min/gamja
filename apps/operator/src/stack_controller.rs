@@ -45,8 +45,9 @@ impl WatchedController for StackController {
         ctx: ControllerContext,
         ns: String,
         name: String,
+        expected_uid: Option<&str>,
     ) -> std::result::Result<Option<std::time::Duration>, ()> {
-        self.reconcile(&ctx, &ns, &name)
+        self.reconcile_for_uid(&ctx, &ns, &name, expected_uid)
             .await
             .map(|()| None)
             .map_err(|_| ())
@@ -56,20 +57,25 @@ impl WatchedController for StackController {
 impl StackController {
     /// Always reload before reconciling a watch notification or scheduled retry.
     pub async fn reconcile(&self, ctx: &ControllerContext, ns: &str, name: &str) -> Result<()> {
-        let Some(mut cr) = CrRun::load(ctx, ns, name, &self.cluster_uid, KIND).await? else {
+        self.reconcile_for_uid(ctx, ns, name, None).await
+    }
+
+    async fn reconcile_for_uid(
+        &self,
+        ctx: &ControllerContext,
+        ns: &str,
+        name: &str,
+        expected_uid: Option<&str>,
+    ) -> Result<()> {
+        let Some(mut cr) =
+            CrRun::load(ctx, ns, name, &self.cluster_uid, KIND, expected_uid).await?
+        else {
             return Ok(());
         };
         let started = std::time::Instant::now();
         let result = execute(&mut cr).await;
-        let reason = result.err().unwrap_or(READY);
-        ctx.metrics
-            .record_reconcile(KIND, reason, started.elapsed());
-        if let Err(reason) = result
-            && !cr.superseded
-        {
-            cr.set_outcome_condition(reason, reason).await?;
-            cr.emit_event(reason, reason, true).await;
-        }
+        cr.finish_outcome(started, result.err().map(|r| (r, r)))
+            .await?;
         result
     }
 }
@@ -231,6 +237,7 @@ async fn execute(cr: &mut CrRun<'_>) -> Result<()> {
         .await
     } else {
         cr.retire_outputs(&client, journal, false).await?;
+        cr.ensure_unchanged().await?;
         state.delete(&target).await.map_err(|_| APPLY)?;
         cr.ensure_unchanged().await?;
         cr.emit_event("Destroyed", "Destroyed", false).await;

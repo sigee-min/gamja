@@ -398,7 +398,7 @@ impl QueryReq {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryResp {
     pub items: Vec<Item>,
-    /// Exclusive resume key. A full evaluation budget yields a key even at a partition boundary.
+    /// Exclusive resume key when more evaluable entries remain after this page.
     pub last_evaluated_key: Option<TableKey>,
     #[serde(with = "crate::binary_serde::usize_u32")]
     pub scanned_count: usize,
@@ -465,7 +465,7 @@ fn validate_read_common(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScanResp {
     pub items: Vec<Item>,
-    /// Exclusive resume key. A full evaluation budget yields a key even at a partition boundary.
+    /// Exclusive resume key. A full partition page yields a key because later partitions may hold rows.
     pub last_evaluated_key: Option<TableKey>,
     #[serde(with = "crate::binary_serde::usize_u32")]
     pub scanned_count: usize,

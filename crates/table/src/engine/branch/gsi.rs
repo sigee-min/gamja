@@ -409,13 +409,13 @@ pub(in crate::engine) fn scan(
         }
         let rows = merge.rows(&batch)?;
         for (candidate, row) in batch.into_iter().zip(rows) {
-            if !page.has_budget() {
-                return merge.verify();
-            }
             if let Some(row) = row
                 && let Some(item) =
                     current_gsi_projection(&plan.schema, index, &candidate, row, now_secs)?
             {
+                if !page.has_budget() {
+                    return merge.verify();
+                }
                 page.accept_secondary(candidate.index.pk, item, |pk| {
                     let key = keys::gsi_key(
                         req.table_id,

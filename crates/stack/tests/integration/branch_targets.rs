@@ -22,9 +22,12 @@ use stack::{
     },
     engine::{
         self, ApplyOptions, ApplyReport, DEFAULT_LEASE_TTL, DeletionPolicy, DeploymentRecord,
-        DriverRegistry, EngineError, JournalEntry, Lease, LeaseIntent, PhysicalId, PhysicalName,
-        Plan, PlanError, PlanOptions, ResourceAddr, ResourceGraph, ResourceKind,
+        Digest, DriverRegistry, EngineError, JournalEntry, Lease, LeaseIntent, PhysicalId,
+        PhysicalName, Plan, PlanError, PlanOptions, ResourceAddr, ResourceGraph, ResourceKind,
         StackBranchBinding, StackStatePort, StackTarget, StateError,
+        apply::{BranchApplyContext, OwnedBranchTransition, apply_with_branch},
+        canonical_json_digest as cjd,
+        plan::BranchPlanContext,
     },
     lower::{MainTarget, TargetResolver, lower},
     outputs::{Outputs, PREVIEW_WEB_IDENTITY_TOKEN_FILE},
@@ -455,6 +458,7 @@ struct Faults {
     fail_journal_cleared: bool,
     fail_delete_deployment: bool,
     fail_delete_id: Option<PhysicalId>,
+    on_release: Option<(StackTarget, bool)>,
 }
 
 #[derive(Clone)]
@@ -475,6 +479,7 @@ struct InMemoryDeployClient {
     branch_creates: Arc<AtomicUsize>,
     next_id: Arc<AtomicUsize>,
     faults: Arc<Mutex<Faults>>,
+    expected_digest: Option<Digest>,
 }
 
 impl InMemoryDeployClient {
@@ -492,6 +497,7 @@ impl InMemoryDeployClient {
             branch_creates: Arc::default(),
             next_id: Arc::new(AtomicUsize::new(1)),
             faults: Arc::default(),
+            expected_digest: None,
         }
     }
 
@@ -603,13 +609,27 @@ impl BranchDeployClient for InMemoryDeployClient {
             .await
     }
 
-    async fn release_deployment_lease(
-        &self,
-        target: &StackTarget,
-        lease: &Lease,
-    ) -> Result<(), StateError> {
+    async fn release_deployment_lease(&self, t: &StackTarget, l: &Lease) -> Result<(), StateError> {
         self.calls.fetch_add(1, SeqCst);
-        self.state.release_lease(target, lease).await
+        self.state.release_lease(t, l).await?;
+        let hook = self.faults.lock().on_release.take();
+        if let Some((tgt, swap)) = hook {
+            let (s, i, ttl) = (&self.state, LeaseIntent::Apply, DEFAULT_LEASE_TTL);
+            let l = s.acquire_lease(&tgt, "d", i, ttl).await?;
+            if swap {
+                let name = format!("{}--{}", tgt.stack, &tgt.target[7..]);
+                let stack_id = "01JSW1".into();
+                s.journal(&tgt, &l, JournalEntry::StackBranchCleared)
+                    .await?;
+                s.journal(&tgt, &l, JournalEntry::StackBranchOwned { name, stack_id })
+                    .await?;
+            } else {
+                let g = s.load(&tgt).await?.generation + 1;
+                s.commit(&tgt, &l, g, &Digest::default()).await?;
+            }
+            s.release_lease(&tgt, &l).await?;
+        }
+        Ok(())
     }
 
     async fn journal_deployment(
@@ -753,49 +773,44 @@ impl BranchDeployClient for InMemoryDeployClient {
         Ok(())
     }
 
+    fn expected_plan_digest(&self) -> Option<&Digest> {
+        self.expected_digest.as_ref()
+    }
     async fn plan_target(
         &self,
-        target: &StackTarget,
-        graph: &ResourceGraph,
+        t: &StackTarget,
+        g: &ResourceGraph,
         _m: &str,
         _d: bool,
+        b: Option<&BranchPlanContext>,
     ) -> Result<Plan, EngineError> {
         self.calls.fetch_add(1, SeqCst);
-        engine::plan(
-            target,
-            graph,
-            &self.state,
-            &self.drivers,
-            &PlanOptions::default(),
-        )
-        .await
+        engine::plan::plan_with_branch(t, g, &self.state, &self.drivers, &PlanOptions::default(), b)
+            .await
     }
-
     async fn apply_target(
         &self,
-        target: &StackTarget,
-        graph: &ResourceGraph,
+        t: &StackTarget,
+        g: &ResourceGraph,
         _s: Option<&ValidatedStack>,
         _m: &str,
-        destroy: bool,
+        d: bool,
+        b: Option<&BranchApplyContext>,
     ) -> Result<ApplyReport, EngineError> {
         self.calls.fetch_add(1, SeqCst);
-        if !destroy && std::mem::take(&mut self.faults.lock().fail_apply) {
+        if !d && std::mem::take(&mut self.faults.lock().fail_apply) {
             return Err(EngineError::State(StateError::Storage(
                 "crash before apply".into(),
             )));
         }
-        if destroy && let Some(id) = self.faults.lock().fail_delete_id.take() {
+        if d && let Some(id) = self.faults.lock().fail_delete_id.take() {
             self.cluster.fail_next_delete(id);
         }
-        engine::apply(
-            target,
-            graph,
-            &self.state,
-            &self.drivers,
-            &ApplyOptions::default(),
-        )
-        .await
+        let opts = ApplyOptions {
+            expected_plan_digest: self.expected_digest.clone(),
+            ..ApplyOptions::default()
+        };
+        engine::apply::apply_with_branch(t, g, &self.state, &self.drivers, &opts, b).await
     }
 
     async fn delete_deployment(&self, target: &StackTarget) -> Result<(), StateError> {
@@ -1423,7 +1438,7 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
 
     // deploy_branch refuses unsupported action before creating any stack branch.
     let client = InMemoryDeployClient::new();
-    client.deploy_main(&main_stack).await;
+    let main_rec = client.deploy_main(&main_stack).await;
     let unsupported = validated(&FIXTURE_SPEC.replace(
         r#"Action = ["s3:GetObject", "dynamodb:GetItem"]"#,
         r#"Action = ["s3:DeleteBucket", "dynamodb:GetItem"]"#,
@@ -1441,4 +1456,121 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
         DeployError::Engine(EngineError::PlanErrors(_))
     ));
     assert_eq!(client.branch_creates.load(SeqCst), 0);
+
+    let (o, m, s) = (&ResolverOptions::default(), &members, &main_stack);
+    let c = || client.branch_creates.load(SeqCst);
+    let pl = |sp, b| plan_branch(&client, sp, b, "cli", o);
+    let dp = |p: &Plan, sp, b| {
+        let mut rc = client.clone();
+        rc.expected_digest = Some(p.plan_digest.clone());
+        async move { deploy_branch(&rc, sp, b, "cli", o).await }
+    };
+    let [bi, bm, bb, b2, b3, b4, b5] =
+        ["r-iam", "r-mix", "r-bad", "r2", "r3", "r4", "r5"].map(|n| BranchName::parse(n).unwrap());
+    let (pi, c0) = (pl(s, &bi).await.unwrap(), c());
+    let ri = dp(&pi, s, &bi).await.unwrap();
+    let id = ri.stack_branch.unwrap().members[0].branch_id.clone();
+    let k = PhysicalId("iamPolicy:reader--r-iam".into());
+    let doc = client.cluster.live_resources()[&k].observed.to_string();
+    assert!(c() == c0 + 1 && ri.hints.len() == 3 && ri.apply.applied.len() == 4);
+    assert!(!doc.contains("pending-branch-id") && doc.contains(id.as_str()));
+    let pik = pl(s, &bi).await.unwrap();
+    assert!(!pik.has_changes() && dp(&pik, s, &bi).await.unwrap().apply.applied.is_empty());
+    let extra = r#"{ Effect = "Allow", Action = "sqs:SendMessage", Resource = "*" }"#;
+    let mixed = validated(&FIXTURE_SPEC.replace(
+        r#"Resource = ["ref:bucket.assets/*", "ref:table.orders"] }]"#,
+        &format!(r#"Resource = ["ref:bucket.assets/*", "ref:table.orders"] }}, {extra}]"#),
+    ));
+    let pm = pl(&mixed, &bm).await.unwrap();
+    let rm = dp(&pm, &mixed, &bm).await.unwrap();
+    let ms = rm.stack_branch.unwrap();
+    let km = PhysicalId("iamPolicy:reader--r-mix".into());
+    assert_eq!(
+        client.cluster.live_resources()[&km].observed,
+        json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                { "Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:gamja:s3:::assets/*", "Condition": { "StringEquals": { CONDITION_KEY_BRANCH_ID: ms.members[0].branch_id } } },
+                { "Effect": "Allow", "Action": ["dynamodb:GetItem"], "Resource": "arn:gamja:table:us-east-1:acme:table/orders", "Condition": { "StringEquals": { CONDITION_KEY_BRANCH_ID: ms.members[1].branch_id } } },
+                { "Effect": "Allow", "Action": "sqs:SendMessage", "Resource": "*" }
+            ]
+        })
+    );
+    let pmk = pl(&mixed, &bm).await.unwrap();
+    let rmk = dp(&pmk, &mixed, &bm).await.unwrap();
+    assert!(!pmk.has_changes() && rmk.apply.applied.is_empty());
+    // Reject swapped, foreign, drifted, and missing BranchId substitutions.
+    let tb = StackTarget::new(ACCOUNT, "shop", bb.registry_target());
+    let pb = pl(s, &bb).await.unwrap();
+    let (n, sid) = ("shop--r-bad", "01JBAD");
+    let e = JournalEntry::StackBranchOwned {
+        name: n.into(),
+        stack_id: sid.into(),
+    };
+    client.journal_entry(&tb, e).await;
+    let sbb = fake_stack_ref_with_id(n, sid, m);
+    let rb = BranchTarget::resolve(s, &main_rec, &sbb).unwrap();
+    let gb = lower(s, &rb).unwrap();
+    let pol0 = client.live_ids(ResourceKind::IamPolicy).len();
+    let tr = OwnedBranchTransition::new(None, n.into(), sid.into()).unwrap();
+    let transition = tr.with_receipt(&sbb, REGION, rb.branch_members().to_vec());
+    let plan = BranchPlanContext {
+        target: tb.clone(),
+        main_generation: main_rec.generation,
+        members: m.clone(),
+    };
+    let bc = BranchApplyContext { plan, transition };
+    let ba = addr(ResourceKind::IamPolicy, "reader");
+    let opts = ApplyOptions::with_expected_plan(&pb);
+    let ptr = "/Condition/StringEquals/gamja:BranchId";
+    let (st, dr) = (&client.state, &client.drivers);
+    for (p, v) in [
+        (ptr, Some(json!(sbb.members[1].branch_id))),
+        (ptr, Some(json!("stk/01JFOREIGN000000000000000/s3/00"))),
+        ("/Action", Some(json!(["s3:PutObject"]))),
+        ("Condition", None),
+    ] {
+        let mut nodes: Vec<_> = gb.nodes().values().cloned().collect();
+        let n = nodes.iter_mut().find(|n| n.addr == ba).unwrap();
+        let s0 = &mut n.desired["Statement"][0];
+        if let Some(v) = v {
+            *s0.pointer_mut(p).unwrap() = v;
+        } else {
+            s0.as_object_mut().unwrap().remove(p);
+        }
+        n.desired_digest = cjd(&n.desired).unwrap();
+        let g = ResourceGraph::new(nodes).unwrap();
+        let r = apply_with_branch(&tb, &g, st, dr, &opts, Some(&bc)).await;
+        assert!(matches!(r, Err(EngineError::PlanStale { .. })));
+    }
+    assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), pol0);
+    // No-member branch, PendingCreate replay, foreign branch, and stale matrix.
+    let (nm, c1) = (validated(&stack_toml("shop", "[queues.jobs]\n")), c());
+    assert!(dp(&pl(&nm, &b2).await.unwrap(), &nm, &b2).await.is_ok() && c() == c1);
+    let p3 = pl(s, &b3).await.unwrap();
+    client.faults.lock().fail_journal_owned = true;
+    assert!(dp(&p3, s, &b3).await.is_err());
+    let id3 = client.branch_id("shop--r3");
+    let r3 = dp(&pl(s, &b3).await.unwrap(), s, &b3).await.unwrap();
+    assert_eq!((c(), r3.stack_branch.unwrap().stack_id), (c1 + 1, id3));
+    let (c2, q0) = (c(), client.live_ids(ResourceKind::IamPolicy).len());
+    client.insert_branch("shop--r4", "01JF", m, None, AsOfPoint::Latest);
+    let e4 = dp(&p3, s, &b4).await.unwrap_err();
+    assert!(matches!(e4, DeployError::StackBranchOwnership { .. }) && c() == c2);
+    client.branches.lock().remove("shop--r4");
+    let [t4, mt] =
+        [b4.registry_target(), "main".into()].map(|t| StackTarget::new(ACCOUNT, "shop", t));
+    let (p4, p5) = (pl(s, &b4).await.unwrap(), pl(s, &b5).await.unwrap());
+    for (p, b, h) in [
+        (&pi, &bi, None),
+        (&pik, &b2, None),
+        (&p4, &b4, Some((t4, true))),
+        (&p5, &b5, Some((mt, false))),
+    ] {
+        client.faults.lock().on_release = h;
+        let err = dp(p, s, b).await.unwrap_err();
+        let stale = matches!(err, DeployError::Engine(EngineError::PlanStale { .. }));
+        assert!(stale);
+    }
+    assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), q0);
 }

@@ -1968,148 +1968,168 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
     use gamja_operator::{
         preview_controller::PreviewController, stack_controller::StackController,
     };
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WatchGuard(Arc<Mutex<BTreeMap<String, usize>>>, String);
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            *self.0.lock().entry(self.1.clone()).or_default() -= 1;
+        }
+    }
+    let watch_line = |v: Value| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(KubeBody::from(format!("{v}\n").into_bytes()))
+            .expect("watch line")
+    };
+    let expired = || {
+        watch_line(
+            json!({"type":"ERROR","object":{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Expired","code":410}}),
+        )
+    };
 
     for (is_preview, plural, kind) in [
         (false, "gamjastacks", "GamjaStack"),
         (true, "gamjapreviews", "GamjaPreview"),
     ] {
-        let stack_spec = json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "name": "shop",
-            "outputs": {
-                "exportSecrets": {
-                    "TOKEN": {"secretKeyRef": {"name": "source", "key": "token"}}
-                }
-            }
-        });
-        let cr = json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "kind": kind,
-            "metadata": {
-                "uid": format!("{plural}-uid"),
-                "resourceVersion": "1",
-                "name": "shop",
-                "namespace": "tenant-a",
-                "generation": 1
-            },
-            "spec": if is_preview {
-                json!({"stack": stack_spec, "appServiceAccount": "preview-app"})
+        let make_cr = |ns: &str, name: &str, uid: &str, sec: &str| {
+            let stack = json!({"apiVersion":"stack.gamja.io/v1alpha1","name":name,"outputs":{"exportSecrets":{"TOKEN":{"secretKeyRef":{"name":sec,"key":"token"}}}}});
+            let spec = if is_preview {
+                json!({"stack":stack,"appServiceAccount":"preview-app"})
             } else {
-                stack_spec
-            }
-        });
-        let owned_secret = json!({
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": {
-                "name": "shop-gamja",
-                "namespace": "tenant-a",
-                "resourceVersion": "2",
-                "ownerReferences": [{
-                    "apiVersion": "stack.gamja.io/v1alpha1",
-                    "kind": kind,
-                    "name": "shop",
-                    "uid": format!("{plural}-uid"),
-                    "controller": true
-                }]
-            }
-        });
-        let source_secret = |rv: &str| {
-            json!({
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {"name": "source", "namespace": "tenant-a", "resourceVersion": rv}
-            })
+                stack
+            };
+            json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"metadata":{"uid":uid,"resourceVersion":"1","name":name,"namespace":ns,"generation":1},"spec":spec})
         };
-
-        let expected_cr_path =
-            format!("/apis/stack.gamja.io/v1alpha1/namespaces/tenant-a/{plural}/shop");
-        let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
-        let (reconcile_tx, mut reconcile_rx) = mpsc::unbounded_channel::<String>();
-        let watch_paths = Arc::new(Mutex::new(Vec::<String>::new()));
-        let recorded_paths = watch_paths.clone();
-        let (secret_evt_tx, secret_evt_rx) = mpsc::unbounded_channel::<String>();
-        let secret_evt_rx = Arc::new(tokio::sync::Mutex::new(secret_evt_rx));
-        let cr_path_for_api = expected_cr_path.clone();
-
-        let api_task = tokio::spawn(async move {
-            let mut parked = Vec::new();
-            while let Some((req, send)) = handle.next_request().await {
-                let (method, path, _) = read_mock_request(req).await;
-                // `kube_runtime::watcher` sends a list request first, then `watch=true` requests.
-                // Re-check via path + whether we've already served the initial list.
-                let is_primary = path == format!("/apis/stack.gamja.io/v1alpha1/{plural}");
-                let is_secrets = path == "/api/v1/namespaces/tenant-a/secrets";
-                let is_cms = path == "/api/v1/namespaces/tenant-a/configmaps";
-                let first_list = !recorded_paths
-                    .lock()
-                    .iter()
-                    .any(|p| p == &format!("list:{path}"));
-
-                if method == Method::GET && (is_primary || is_secrets || is_cms) {
-                    if first_list {
-                        recorded_paths.lock().push(format!("list:{path}"));
-                        let (list_api, list_kind, items) = if is_primary {
-                            (
-                                "stack.gamja.io/v1alpha1",
-                                format!("{kind}List"),
-                                vec![cr.clone()],
-                            )
-                        } else if is_secrets {
-                            ("v1", "SecretList".into(), vec![])
-                        } else {
-                            ("v1", "ConfigMapList".into(), vec![])
-                        };
-                        send.send_response(json_response(
-                            StatusCode::OK,
-                            &json!({
-                                "apiVersion": list_api,
-                                "kind": list_kind,
-                                "metadata": {"resourceVersion": "1"},
-                                "items": items
+        let list_json = |rv: &str, items: Vec<Value>| json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":rv},"items":items});
+        let sec_obj = |name: &str, rv: &str, own: bool| {
+            let mut m = json!({"name":name,"namespace":"tenant-a","resourceVersion":rv});
+            if own {
+                m["ownerReferences"] = json!([{"apiVersion":"stack.gamja.io/v1alpha1","kind":kind,"name":"shop","uid":"u1","controller":true}]);
+            }
+            json!({"apiVersion":"v1","kind":"Secret","metadata":m})
+        };
+        let cr_path = format!("/apis/stack.gamja.io/v1alpha1/namespaces/tenant-a/{plural}/shop");
+        let (pp, sp, cm) = (
+            format!("/apis/stack.gamja.io/v1alpha1/{plural}"),
+            "/api/v1/namespaces/tenant-a/secrets",
+            "/api/v1/namespaces/tenant-a/configmaps",
+        );
+        let (rec_tx, mut rec_rx) = mpsc::unbounded_channel::<String>();
+        let (prim_tx, prim_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
+        let (sec_tx, sec_rx) = mpsc::unbounded_channel::<Response<KubeBody>>();
+        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (prim_rx, sec_rx) = (
+            Arc::new(tokio::sync::Mutex::new(prim_rx)),
+            Arc::new(tokio::sync::Mutex::new(sec_rx)),
+        );
+        let cur_list = Arc::new(Mutex::new(list_json(
+            "1",
+            vec![make_cr("tenant-a", "shop", "u1", "source")],
+        )));
+        let once_list = Arc::new(Mutex::new(None::<Value>));
+        let sec_list = Arc::new(Mutex::new(
+            json!({"apiVersion":"v1","kind":"SecretList","metadata":{"resourceVersion":"1"},"items":[]}),
+        ));
+        let err_next = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+        let active = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+        let (st, ac, cl, ol, sl, ef) = (
+            starts.clone(),
+            active.clone(),
+            cur_list.clone(),
+            once_list.clone(),
+            sec_list.clone(),
+            err_next.clone(),
+        );
+        let cp = cr_path.clone();
+        let service = tower::service_fn(move |req: Request<KubeBody>| {
+            let (st, ac, cl, ol, sl, ef) = (
+                st.clone(),
+                ac.clone(),
+                cl.clone(),
+                ol.clone(),
+                sl.clone(),
+                ef.clone(),
+            );
+            let (prx, srx, rtx, etx) = (
+                prim_rx.clone(),
+                sec_rx.clone(),
+                rec_tx.clone(),
+                evt_tx.clone(),
+            );
+            let (pp, cp) = (pp.clone(), cp.clone());
+            async move {
+                let path = req.uri().path().to_owned();
+                let query = req.uri().query().unwrap_or_default();
+                let watch = query.contains("watch=true");
+                if req.method() == Method::GET && path == pp {
+                    if watch {
+                        *st.lock().entry(path.clone()).or_default() += 1;
+                        *ac.lock().entry(path.clone()).or_default() += 1;
+                        let _g = WatchGuard(ac, path);
+                        let _ = etx.send("prim");
+                        return Ok::<_, std::convert::Infallible>(
+                            prx.lock().await.recv().await.unwrap_or_else(|| {
+                                k8s_status(StatusCode::GONE, "Expired", "closed")
                             }),
-                        ));
-                    } else {
-                        recorded_paths.lock().push(format!("watch:{path}"));
-                        if is_secrets {
-                            let rx = secret_evt_rx.clone();
-                            tokio::spawn(async move {
-                                if let Some(line) = rx.lock().await.recv().await {
-                                    send.send_response(
-                                        Response::builder()
-                                            .status(StatusCode::OK)
-                                            .header(header::CONTENT_TYPE, "application/json")
-                                            .body(KubeBody::from(line.into_bytes()))
-                                            .expect("watch line"),
-                                    );
-                                }
-                            });
-                        } else {
-                            parked.push(send);
-                        }
+                        );
                     }
-                    continue;
+                    if query.contains("continue=p2") && ef.swap(0, Ordering::SeqCst) > 0 {
+                        let _ = etx.send("p2-err");
+                        return Ok(k8s_status(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "InternalError",
+                            "interrupted",
+                        ));
+                    }
+                    let body = ol.lock().take().unwrap_or_else(|| cl.lock().clone());
+                    return Ok(json_response(StatusCode::OK, &body));
                 }
-                if method == Method::GET && path == cr_path_for_api {
-                    let _ = reconcile_tx.send(path);
-                    send.send_response(k8s_status(
+                if req.method() == Method::GET
+                    && (path == sp
+                        || path == cm
+                        || path.starts_with("/api/v1/namespaces/tenant-b/"))
+                {
+                    if watch {
+                        *st.lock().entry(path.clone()).or_default() += 1;
+                        *ac.lock().entry(path.clone()).or_default() += 1;
+                        let _g = WatchGuard(ac, path.clone());
+                        if path == sp {
+                            return Ok(srx.lock().await.recv().await.unwrap_or_else(|| {
+                                k8s_status(StatusCode::GONE, "Expired", "closed")
+                            }));
+                        }
+                        pending::<()>().await;
+                    }
+                    let body = if path == sp {
+                        let _ = etx.send("sec-list");
+                        sl.lock().clone()
+                    } else {
+                        json!({"apiVersion":"v1","kind":if path.ends_with("/secrets"){"SecretList"}else{"ConfigMapList"},"metadata":{"resourceVersion":"1"},"items":[]})
+                    };
+                    return Ok(json_response(StatusCode::OK, &body));
+                }
+                if req.method() == Method::GET && path == cp {
+                    let _ = rtx.send(path);
+                    return Ok(k8s_status(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "InternalError",
                         "transient",
                     ));
-                    continue;
                 }
-                send.send_response(k8s_status(StatusCode::NOT_FOUND, "NotFound", &path));
+                Ok(k8s_status(StatusCode::NOT_FOUND, "NotFound", &path))
             }
         });
-
-        let client = Client::new(mock_service, "gamja-system");
-        let config = Arc::new(OperatorConfig::from_toml_str(
-            "gamja_endpoint = \"https://sts.gamja.example.com\"",
-        )?);
+        let client = Client::new(service, "gamja-system");
         let ctx = ControllerContext {
             client: client.clone(),
-            config,
+            config: Arc::new(OperatorConfig::from_toml_str(
+                "gamja_endpoint = \"https://sts.gamja.example.com\"",
+            )?),
             credentials: Arc::new(NamespaceCredentials::new(
                 client,
                 HttpClient::new(HttpClientConfig::default())?,
@@ -2127,109 +2147,174 @@ async fn controller_watch_pipeline_subscribes_requeues_and_cancels_cleanly() -> 
             })
         };
         let run_task = tokio::spawn(async move { controller.run(ctx, stop_rx).await });
-
-        // 1. Initial CR reconcile + failure backoff requeue at +1s.
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), reconcile_rx.recv())
-                .await
-                .expect("initial reconcile"),
-            Some(expected_cr_path.clone()),
-            "{kind} initial reconcile must yield Some(cr_path)"
-        );
-        assert!(
-            matches!(
-                reconcile_rx.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-            ),
-            "{kind} unexpected reconcile queued before backoff delay"
-        );
-        tokio::time::advance(Duration::from_millis(1100)).await;
-        assert_eq!(
-            tokio::time::timeout(Duration::from_millis(500), reconcile_rx.recv())
-                .await
-                .expect("backoff requeue"),
-            Some(expected_cr_path.clone()),
-            "{kind} backoff requeue must yield Some(cr_path)"
-        );
-
-        // 2. Per-namespace watches subscribed (never cluster-wide /api/v1/secrets or /configmaps).
-        let paths = watch_paths.lock().clone();
-        assert!(
-            paths
-                .iter()
-                .any(|p| p == "watch:/api/v1/namespaces/tenant-a/secrets")
-        );
-        assert!(
-            paths
-                .iter()
-                .any(|p| p == "watch:/api/v1/namespaces/tenant-a/configmaps")
-        );
-        assert!(!paths.iter().any(|p| p == "watch:/api/v1/secrets"));
-        assert!(!paths.iter().any(|p| p == "watch:/api/v1/configmaps"));
-
-        // 3. Secret add/change/remove on referenced `source` triggers reconciles for both controllers.
-        for (evt_type, rv) in [("ADDED", "2"), ("MODIFIED", "3"), ("DELETED", "4")] {
-            assert!(
-                matches!(
-                    reconcile_rx.try_recv(),
-                    Err(mpsc::error::TryRecvError::Empty)
-                ),
-                "{kind} unexpected queued reconcile before secret {evt_type}"
-            );
-            secret_evt_tx
-                .send(format!(
-                    "{}\n",
-                    json!({"type": evt_type, "object": source_secret(rv)})
-                ))
-                .expect("send secret event");
+        let mut wait_ev = async |want: &str| {
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_secs(3), evt_rx.recv()).await
+            {
+                if ev == want {
+                    return;
+                }
+            }
+            panic!("{kind} timed out waiting for {want}");
+        };
+        let expect_rec = async |rx: &mut mpsc::UnboundedReceiver<String>, ms: u64, msg: &str| {
             assert_eq!(
-                tokio::time::timeout(Duration::from_millis(500), reconcile_rx.recv())
+                tokio::time::timeout(Duration::from_millis(ms), rx.recv())
                     .await
-                    .unwrap_or_else(|_| panic!("{kind} must reconcile on secret {evt_type}")),
-                Some(expected_cr_path.clone()),
-                "{kind} secret {evt_type} reconcile must yield Some(cr_path)"
+                    .expect(msg),
+                Some(cr_path.clone()),
+                "{kind} {msg}"
             );
+        };
+        let check_counts =
+            |map: &Arc<Mutex<BTreeMap<String, usize>>>, s: usize, c: usize, msg: &str| {
+                let m = map.lock();
+                assert_eq!(
+                    (
+                        m.get(sp).copied().unwrap_or(0),
+                        m.get(cm).copied().unwrap_or(0)
+                    ),
+                    (s, c),
+                    "{kind} {msg}"
+                );
+            };
+
+        // 1. Initial list, escalated backoff (+1s/+2s/+4s -> next +8s), namespaced watches only.
+        wait_ev("prim").await;
+        expect_rec(&mut rec_rx, 5000, "initial").await;
+        for ms in [1100, 2100, 4100] {
+            assert!(rec_rx.try_recv().is_err());
+            tokio::time::advance(Duration::from_millis(ms)).await;
+            expect_rec(&mut rec_rx, 500, "backoff").await;
+        }
+        check_counts(&starts, 1, 1, "initial starts");
+        check_counts(&active, 1, 1, "initial active");
+        assert!(
+            !starts
+                .lock()
+                .keys()
+                .any(|p| p == "/api/v1/secrets" || p == "/api/v1/configmaps")
+        );
+
+        // 2. Repeated unchanged relists keep watches alive with zero restarts or reconciles.
+        for _ in 0..2 {
+            prim_tx.send(expired()).expect("relist");
+            wait_ev("prim").await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert!(
+                rec_rx.try_recv().is_err(),
+                "{kind} unchanged relist reconciled"
+            );
+            check_counts(&starts, 1, 1, "watch restarted on relist");
         }
 
-        // 4. Owned Secret event triggers reconcile ONLY for GamjaPreview (watch_owned_secrets=true).
-        assert!(
-            matches!(
-                reconcile_rx.try_recv(),
-                Err(mpsc::error::TryRecvError::Empty)
-            ),
-            "{kind} unexpected queued reconcile before owned secret event"
+        // 3. Interrupted relist discards staged tenant-b and keeps tenant-a alive for Secret events.
+        err_next.store(1, Ordering::SeqCst);
+        *once_list.lock() = Some(
+            json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":format!("{kind}List"),"metadata":{"resourceVersion":"3","continue":"p2"},"items":[make_cr("tenant-b","rogue","ux","source")]}),
         );
-        secret_evt_tx
-            .send(format!(
-                "{}\n",
-                json!({"type": "MODIFIED", "object": owned_secret})
+        prim_tx.send(expired()).expect("interrupted relist");
+        wait_ev("p2-err").await;
+        assert!(
+            !starts.lock().keys().any(|p| p.contains("tenant-b")),
+            "{kind} rogue tenant watch"
+        );
+        check_counts(&active, 1, 1, "dropped on interrupted relist");
+        wait_ev("prim").await;
+        check_counts(&starts, 1, 1, "restarted after interrupted relist");
+        for (ev, rv) in [("ADDED", "2"), ("MODIFIED", "3")] {
+            sec_tx
+                .send(watch_line(
+                    json!({"type":ev,"object":sec_obj("source", rv, false)}),
+                ))
+                .expect("sec");
+            expect_rec(&mut rec_rx, 500, "secret wake").await;
+        }
+        sec_tx
+            .send(watch_line(
+                json!({"type":"MODIFIED","object":sec_obj("shop-gamja", "4", true)}),
             ))
-            .expect("send owned secret event");
-        if is_preview {
-            assert_eq!(
-                tokio::time::timeout(Duration::from_millis(200), reconcile_rx.recv())
-                    .await
-                    .expect("GamjaPreview must reconcile on owned secret"),
-                Some(expected_cr_path.clone()),
-                "GamjaPreview owned-secret reconcile must yield Some(cr_path)"
-            );
-        } else {
-            match tokio::time::timeout(Duration::from_millis(200), reconcile_rx.recv()).await {
-                Err(_) => {}
-                Ok(Some(path)) => {
-                    panic!("{kind} must not reconcile on owned secret, got reconcile for {path}")
-                }
-                Ok(None) => panic!("{kind} reconcile channel closed unexpectedly"),
+            .expect("owned");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), rec_rx.recv())
+                .await
+                .is_ok(),
+            is_preview,
+            "{kind} owned secret policy"
+        );
+
+        // 4. Changed refs during relist (same generation) forces fresh read and rewires edges.
+        let cm_before = starts.lock().get(cm).copied().unwrap_or(0);
+        *cur_list.lock() = list_json("4", vec![make_cr("tenant-a", "shop", "u1", "source-2")]);
+        prim_tx.send(expired()).expect("changed refs");
+        wait_ev("prim").await;
+        expect_rec(&mut rec_rx, 500, "changed refs wake").await;
+        assert_eq!(
+            starts.lock().get(cm).copied().unwrap_or(0),
+            cm_before,
+            "{kind} cm restarted on ref change"
+        );
+        sec_tx
+            .send(watch_line(
+                json!({"type":"MODIFIED","object":sec_obj("source", "5", false)}),
+            ))
+            .expect("old sec");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), rec_rx.recv())
+                .await
+                .is_err(),
+            "{kind} old secret still triggers"
+        );
+        sec_tx
+            .send(watch_line(
+                json!({"type":"ADDED","object":sec_obj("source-2", "6", false)}),
+            ))
+            .expect("new sec");
+        expect_rec(&mut rec_rx, 500, "new secret wake").await;
+
+        // 5. Missed delete on Secret watch relist wakes shop.
+        *sec_list.lock() = json!({"apiVersion":"v1","kind":"SecretList","metadata":{"resourceVersion":"7"},"items":[]});
+        sec_tx.send(expired()).expect("sec relist");
+        wait_ev("sec-list").await;
+        expect_rec(&mut rec_rx, 3000, "missed secret delete").await;
+
+        // 6. Same-name new UID retires u1 backoff (+1s fresh); obsolete DELETE(u1) is ignored.
+        for (ev, uid) in [("ADDED", "u2"), ("DELETED", "u1")] {
+            prim_tx
+                .send(watch_line(
+                    json!({"type":ev,"object":make_cr("tenant-a","shop",uid,"source-2")}),
+                ))
+                .expect(ev);
+            wait_ev("prim").await;
+            if ev == "ADDED" {
+                expect_rec(&mut rec_rx, 500, "u2 wake").await;
             }
         }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        check_counts(&active, 1, 1, "obsolete delete stopped watch");
+        tokio::time::advance(Duration::from_millis(1000)).await;
+        expect_rec(&mut rec_rx, 500, "u2 fresh +1s backoff").await;
 
-        // 5. Shutdown cancels cleanly.
+        // 7. Missed CR delete during relist stops watches and retires retry entries; shutdown leaves zero.
+        *cur_list.lock() = list_json("8", vec![]);
+        prim_tx.send(expired()).expect("empty relist");
+        wait_ev("prim").await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        check_counts(&active, 0, 0, "watch leaked after last removal");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(
+            rec_rx.try_recv().is_err(),
+            "{kind} leaked retry after missed delete"
+        );
         stop_tx.send(true).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(1), run_task)
             .await
-            .expect("watch loop exits on shutdown")
-            .expect("task join")?;
-        api_task.abort();
+            .expect("exit")
+            .expect("join")?;
+        assert!(
+            active.lock().values().all(|&n| n == 0),
+            "{kind} active watches after shutdown"
+        );
     }
     Ok(())
 }

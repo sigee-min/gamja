@@ -41,8 +41,9 @@ impl Traffic {
             B::GetBranch(n) => bs.get(&n).cloned(),
             B::CreateBranch(r) => {
                 self.writes.fetch_add(1, SeqCst);
-                let members: Vec<_> = r.members.iter().enumerate().map(|(i, m)| json!({"service": m.service, "resource": m.resource, "shard_id": 0, "resource_id": format!("r-{i}"), "branch_id": format!("stk/sb-1/{}/{i:02}", m.service), "base_timestamp_ms": 1, "base_generation": 1})).collect();
-                let v = json!({"stack_id": "sb-1", "name": r.name, "account": "root", "region": "us-east-1", "arn": "arn:gamja:branch:us-east-1:root:stack/sb-1", "as_of_ms": 1, "state": "Ready", "step": 0, "members": members, "created_at_ms": 1, "updated_at_ms": 1, "owner_principal": "cli"});
+                let id = format!("sb-{}", bs.len() + 1);
+                let members: Vec<_> = r.members.iter().enumerate().map(|(i, m)| json!({"service": m.service, "resource": m.resource, "shard_id": 0, "resource_id": format!("r-{i}"), "branch_id": format!("stk/{id}/{}/{i:02}", m.service), "base_timestamp_ms": 1, "base_generation": 1})).collect();
+                let v = json!({"stack_id": id, "name": r.name, "account": "root", "region": "us-east-1", "arn": format!("arn:gamja:branch:us-east-1:root:stack/{id}"), "as_of_ms": 1, "state": "Ready", "step": 0, "members": members, "created_at_ms": 1, "updated_at_ms": 1, "owner_principal": "cli"});
                 bs.insert(r.name, v.clone());
                 Some(v)
             }
@@ -395,13 +396,28 @@ pub(super) async fn lifecycle(
     run("stack drift", 0).await;
     run("deploy --yes", 0).await;
     assert_eq!(traffic.puts.load(SeqCst), 3);
+    // Brand-new CoW branch: read-only plan (0 writes), reviewed first apply, interactive confirm.
+    let (wp, py) = (
+        || (traffic.writes.load(SeqCst), traffic.puts.load(SeqCst)),
+        "import pty,os,sys\np,f=pty.fork()\nif p==0:os.execvpe(sys.argv[1],sys.argv[1:],os.environ)\nos.write(f,b'yes\\n')\nwhile True:\n try:\n  if not os.read(f,4096):break\n except OSError:break\nsys.exit(os.waitstatus_to_exitcode(os.waitpid(p,0)[1]))",
+    );
+    let w0 = wp();
+    run("stack plan --target branch/pr-1 --format json --out p", 0).await;
+    assert_eq!(wp(), w0);
+    run("stack apply --target branch/pr-1 --yes --plan p", 0).await;
+    run("stack plan --target branch/pr-1 --format json", 0).await;
+    let mut p = tokio::process::Command::new("python3");
+    p.args(["-c", py, env!("CARGO_BIN_EXE_gamja")])
+        .args(command("stack apply --target branch/pr-2").get_args())
+        .current_dir(dir.path())
+        .env_clear()
+        .env("GAMJA_ENDPOINT", format!("http://{addr}"))
+        .env("GAMJA_CONTEXTS_FILE", &profiles);
+    assert!(p.status().await.unwrap().success() && traffic.branches.lock().len() == 2);
     // Main and existing CoW branch: reject tampered plans (zero writes), accept reformatted replay.
-    run("deploy --branch pr-1 --yes", 0).await;
     let extra = format!("{SPEC}[buckets.stack-extra]\ndeletionPolicy = \"delete\"\n");
     fs::write(&file, extra).unwrap();
-    let (t, wp) = (dir.path().join("t.json"), || {
-        (traffic.writes.load(SeqCst), traffic.puts.load(SeqCst))
-    });
+    let t = dir.path().join("t.json");
     for (p_cmd, a_cmd) in [
         (
             "stack plan --target branch/pr-1 --format json --out t.json",
