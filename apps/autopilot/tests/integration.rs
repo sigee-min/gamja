@@ -836,10 +836,32 @@ async fn config_probes_auth_and_native_fallback() -> Result<()> {
         model::env::METRICS_BIND => Some("off".into()),
         model::env::CONTROLLER => Some("https://127.0.0.1:7443".into()),
         model::env::PKI_DIR => Some("/run/gamja/pki".into()),
+        "GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS" => Some("750".into()),
+        "GAMJA_AUTOPILOT_LEASE_TTL_MS" => Some("1500".into()),
         "GAMJA_AI_PROVIDER" => Some("openai_compat".into()),
         "GAMJA_AI_BASE_URL" => Some("http://127.0.0.1:11434/v1".into()),
+        "GAMJA_AI_FAST_MODEL" => Some("m-fast".into()),
+        "GAMJA_AI_API_KEY" => Some("sk-ap-redact-test".into()),
+        "GAMJA_AI_ALLOW_KEYLESS_LOCAL" => Some("false".into()),
+        "GAMJA_AI_MAX_STEPS" => Some("6".into()),
         _ => None,
     })?;
+    assert!(
+        env_cfg.event_poll_interval_ms == 750
+            && env_cfg.replica_lease_ttl_ms == 1500
+            && env_cfg.ai.fast_model == "m-fast"
+            && !env_cfg.ai.allow_keyless_local
+            && env_cfg.ai.max_steps == 6
+            && !format!("{env_cfg:?}").contains("sk-ap-redact-test")
+    );
+    assert!(
+        AutopilotAppConfig::from_env_with(|k| match k {
+            model::env::CONTROLLER => Some("https://127.0.0.1:7443".into()),
+            "GAMJA_AI_PROVIDER" => Some("bogus".into()),
+            _ => None,
+        })
+        .is_err()
+    );
     assert!(
         AutopilotAppConfig::from_env_with(|k| match k {
             "GAMJA_AUTOPILOT_LISTEN_ADDR" => Some("127.0.0.1:18083".into()),

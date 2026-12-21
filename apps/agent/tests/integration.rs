@@ -118,6 +118,40 @@ fn storage_iops_config_contract() {
     assert_eq!(scrub.storage.scrub_iops_cap, Some(444));
     assert!(load("GAMJA_SCRUB_IOPS_CAP", "0").is_err());
     assert!(load("GAMJA_SCRUB_IOPS_CAP", "invalid").is_err());
+    let bound = env_cfg(&[
+        ("GAMJA_DEVICES", "/tmp/dev0.img"),
+        ("GAMJA_TLS_DIR", "/tmp/pki"),
+        ("GAMJA_MEDIA_CLASS", "NVMe"),
+        ("GAMJA_TIER_ROLE", "Hot"),
+        ("GAMJA_GC_INTERVAL_SECS", "0"),
+        ("GAMJA_BLOCK_SHARD", "7"),
+        ("GAMJA_NFS_DATASET", "42"),
+        ("GAMJA_NFS_ROOT_MODE", "0o750"),
+        ("GAMJA_NFS_CREATE", "false"),
+    ])
+    .unwrap();
+    assert_eq!(
+        (
+            bound.storage.media_class,
+            bound.storage.tier_role,
+            bound.gc.interval_secs,
+            bound.block.unwrap().shard,
+            bound.nfs_root.map(|n| (n.dataset, n.root_mode, n.create))
+        ),
+        (
+            MediaClass::Nvme,
+            Some(TierRole::Hot),
+            0,
+            7,
+            Some((42, Some(0o750), false))
+        )
+    );
+    for (k, v, msg) in [
+        ("GAMJA_MEDIA_CLASS", "tape", "invalid GAMJA_MEDIA_CLASS"),
+        ("GAMJA_TIER_ROLE", "warm", "invalid GAMJA_TIER_ROLE"),
+    ] {
+        assert!(load(k, v).unwrap_err().to_string().contains(msg));
+    }
 }
 
 pub(crate) fn make_target(i: u8, rmod: u8) -> ReplicaTarget {

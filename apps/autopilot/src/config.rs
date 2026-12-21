@@ -99,23 +99,72 @@ impl AutopilotAppConfig {
     pub fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base.apply_env(&env, &BaseSpec::AUTOPILOT)?;
-        // Preserve node_id override when controller seeds came from TOML instead of GAMJA_CONTROLLER.
-        if let Some(boot) = &mut self.base.bootstrap
-            && let Some(node_id) = env.get(env::NODE_ID).or_else(|| env.get("HOSTNAME"))
-        {
-            boot.node_id = Some(node_id);
-        }
-        env.set_parsed(
-            "GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS",
-            &mut self.event_poll_interval_ms,
-            "invalid GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS",
-        )?;
-        env.set_parsed(
-            "GAMJA_AUTOPILOT_LEASE_TTL_MS",
-            &mut self.replica_lease_ttl_ms,
-            "invalid GAMJA_AUTOPILOT_LEASE_TTL_MS",
-        )?;
-        apply_ai_env(&mut self.ai, &env)
+        gateway_kit::bind_env!(self, &env;
+            // Preserve node_id override when controller seeds came from TOML instead of GAMJA_CONTROLLER.
+            |c, e| {
+                if let Some(boot) = &mut c.base.bootstrap
+                    && let Some(node_id) = e.get_any(&[env::NODE_ID, "HOSTNAME"])
+                {
+                    boot.node_id = Some(node_id);
+                }
+            },
+            parse "GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS" => event_poll_interval_ms,
+            parse "GAMJA_AUTOPILOT_LEASE_TTL_MS" => replica_lease_ttl_ms,
+            |c, e| {
+                let mut provider_changed = false;
+                if let Some(raw) = e.get("GAMJA_AI_PROVIDER") {
+                    let parsed = match raw.to_ascii_lowercase().as_str() {
+                        "openrouter" => LlmProvider::OpenRouter,
+                        "openai_compat" | "openai-compat" | "openai" | "ollama" | "vllm" => {
+                            LlmProvider::OpenAiCompat
+                        }
+                        _ => return Err(Error::InvalidArgument("unsupported GAMJA_AI_PROVIDER".into())),
+                    };
+                    provider_changed = c.ai.provider != parsed;
+                    c.ai.provider = parsed;
+                }
+                if let Some(url) = e.get("GAMJA_AI_BASE_URL") {
+                    c.ai.base_url = url;
+                } else if provider_changed {
+                    c.ai.base_url = match c.ai.provider {
+                        LlmProvider::OpenAiCompat => DEFAULT_OPENAI_COMPAT_BASE_URL.to_owned(),
+                        LlmProvider::OpenRouter => DEFAULT_OPENROUTER_BASE_URL.to_owned(),
+                    };
+                }
+                for (key, target, default) in [
+                    ("GAMJA_AI_FAST_MODEL", &mut c.ai.fast_model, DEFAULT_FAST_MODEL),
+                    ("GAMJA_AI_DEEP_MODEL", &mut c.ai.deep_model, DEFAULT_DEEP_MODEL),
+                ] {
+                    if let Some(v) = e.get(key) {
+                        *target = v;
+                    } else if target.trim().is_empty() {
+                        *target = default.to_owned();
+                    }
+                }
+                if let Some(key) = e.get("GAMJA_AI_API_KEY") {
+                    c.ai.api_key = Some(SecretString::new(key));
+                }
+                if let Some(local) = e.get("GAMJA_AI_ALLOW_KEYLESS_LOCAL") {
+                    c.ai.allow_keyless_local = parse_bool_env(&local).map_err(|_| {
+                        Error::InvalidArgument("invalid GAMJA_AI_ALLOW_KEYLESS_LOCAL".into())
+                    })?;
+                } else if c.ai.provider == LlmProvider::OpenAiCompat
+                    && c.ai.api_key.is_none()
+                    && is_explicit_local_url(&c.ai.base_url)
+                {
+                    c.ai.allow_keyless_local = true;
+                }
+            },
+            parse "GAMJA_AI_MAX_STEPS" => ai.max_steps,
+            parse "GAMJA_AI_COALESCE_WINDOW_SECS" => ai.coalesce_window_secs,
+            parse "GAMJA_AI_REQUEST_TIMEOUT_SECS" => ai.request_timeout_secs,
+            |c, e| {
+                c.ai.apply_decision_ai_env(e.getter()).map_err(|_| {
+                    Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration".into())
+                })?;
+            },
+        );
+        Ok(())
     }
 
     /// Validate all configuration invariants before starting listeners or background tasks.
@@ -213,95 +262,4 @@ impl AutopilotAppConfig {
         self.base.bootstrap = Some(bootstrap);
         self
     }
-}
-
-fn apply_ai_env<F: Fn(&str) -> Option<String>>(
-    cfg: &mut AutopilotConfig,
-    env: &EnvReader<F>,
-) -> Result<()> {
-    apply_ai_provider_and_models(cfg, env)?;
-    apply_ai_auth_and_limits(cfg, env)?;
-    cfg.apply_decision_ai_env(env.getter())
-        .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration".into()))?;
-    Ok(())
-}
-
-fn apply_ai_provider_and_models<F: Fn(&str) -> Option<String>>(
-    cfg: &mut AutopilotConfig,
-    env: &EnvReader<F>,
-) -> Result<()> {
-    let mut provider_changed = false;
-    if let Some(raw_provider) = env.get("GAMJA_AI_PROVIDER") {
-        let parsed = match raw_provider.to_ascii_lowercase().as_str() {
-            "openrouter" => LlmProvider::OpenRouter,
-            "openai_compat" | "openai-compat" | "openai" | "ollama" | "vllm" => {
-                LlmProvider::OpenAiCompat
-            }
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "unsupported GAMJA_AI_PROVIDER".into(),
-                ));
-            }
-        };
-        provider_changed = cfg.provider != parsed;
-        cfg.provider = parsed;
-    }
-
-    if let Some(base_url) = env.get("GAMJA_AI_BASE_URL") {
-        cfg.base_url = base_url;
-    } else if provider_changed {
-        cfg.base_url = match cfg.provider {
-            LlmProvider::OpenAiCompat => DEFAULT_OPENAI_COMPAT_BASE_URL.to_owned(),
-            LlmProvider::OpenRouter => DEFAULT_OPENROUTER_BASE_URL.to_owned(),
-        };
-    }
-
-    if let Some(fast) = env.get("GAMJA_AI_FAST_MODEL") {
-        cfg.fast_model = fast;
-    } else if cfg.fast_model.trim().is_empty() {
-        cfg.fast_model = DEFAULT_FAST_MODEL.to_owned();
-    }
-
-    if let Some(deep) = env.get("GAMJA_AI_DEEP_MODEL") {
-        cfg.deep_model = deep;
-    } else if cfg.deep_model.trim().is_empty() {
-        cfg.deep_model = DEFAULT_DEEP_MODEL.to_owned();
-    }
-    Ok(())
-}
-
-fn apply_ai_auth_and_limits<F: Fn(&str) -> Option<String>>(
-    cfg: &mut AutopilotConfig,
-    env: &EnvReader<F>,
-) -> Result<()> {
-    if let Some(key) = env.get("GAMJA_AI_API_KEY") {
-        cfg.api_key = Some(SecretString::new(key));
-    }
-
-    if let Some(local) = env.get("GAMJA_AI_ALLOW_KEYLESS_LOCAL") {
-        cfg.allow_keyless_local = parse_bool_env(&local)
-            .map_err(|_| Error::InvalidArgument("invalid GAMJA_AI_ALLOW_KEYLESS_LOCAL".into()))?;
-    } else if cfg.provider == LlmProvider::OpenAiCompat
-        && cfg.api_key.is_none()
-        && is_explicit_local_url(&cfg.base_url)
-    {
-        cfg.allow_keyless_local = true;
-    }
-
-    env.set_parsed(
-        "GAMJA_AI_MAX_STEPS",
-        &mut cfg.max_steps,
-        "invalid GAMJA_AI_MAX_STEPS",
-    )?;
-    env.set_parsed(
-        "GAMJA_AI_COALESCE_WINDOW_SECS",
-        &mut cfg.coalesce_window_secs,
-        "invalid GAMJA_AI_COALESCE_WINDOW_SECS",
-    )?;
-    env.set_parsed(
-        "GAMJA_AI_REQUEST_TIMEOUT_SECS",
-        &mut cfg.request_timeout_secs,
-        "invalid GAMJA_AI_REQUEST_TIMEOUT_SECS",
-    )?;
-    Ok(())
 }
