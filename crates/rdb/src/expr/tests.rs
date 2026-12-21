@@ -60,6 +60,8 @@ fn length_and_octet_length_semantics() {
         ("trim(' \t가\u{00a0} ')", i(3), i(6)),
         ("btrim('\t가\u{00a0}')", i(3), i(6)),
         ("trim('   ')", i(0), i(0)),
+        ("btrim(lower('   '))", i(0), i(0)),
+        ("btrim(lower(' \t가A\u{00a0} '))", i(4), i(7)),
         ("btrim(NULL)", RdbValue::Null, RdbValue::Null),
         ("pg_catalog.trim('a b')", i(3), i(3)),
         ("trim(123)", i(3), i(3)),
@@ -101,6 +103,19 @@ fn length_and_octet_length_semantics() {
         ("CAST($1 AS bytea)", RdbValue::Bytea(vec![0x00, 0x7f, 0xff])),
         ("trim($2)", RdbValue::Text("x".into())),
         ("btrim('  x  ')", RdbValue::Text("x".into())),
+        ("trim('  x')", RdbValue::Text("x".into())),
+        ("btrim('x  ')", RdbValue::Text("x".into())),
+        ("btrim(lower('  AB  '))", RdbValue::Text("ab".into())),
+        ("trim(lower('  AB'))", RdbValue::Text("ab".into())),
+        ("btrim(lower('AB  '))", RdbValue::Text("ab".into())),
+        ("trim(upper('  a가  '))", RdbValue::Text("A가".into())),
+        ("btrim(lower('AB'))", RdbValue::Text("ab".into())),
+        ("btrim(lower('   '))", RdbValue::Text("".into())),
+        ("trim(lower(''))", RdbValue::Text("".into())),
+        (
+            "btrim(lower(' \t가A\u{00a0} '))",
+            RdbValue::Text("\t가a\u{00a0}".into()),
+        ),
         (
             "trim('\t가\u{00a0}')",
             RdbValue::Text("\t가\u{00a0}".into()),
@@ -132,6 +147,7 @@ fn length_and_octet_length_semantics() {
     for sql in [
         "octet_length(c::text::text)",
         "octet_length(trim(btrim(c)))",
+        "octet_length(btrim(lower(c)))",
         "octet_length(c || '')",
         "octet_length('' || c)",
     ] {
@@ -140,6 +156,19 @@ fn length_and_octet_length_semantics() {
         let got = eval_expr_with_agg(&ce, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
         assert_eq!((got.unwrap(), hits.get()), (i(5), 1), "{sql}");
     }
+    hits.set(0);
+    let pe = crate::sql::parse_expr_str("btrim(lower(c))").unwrap();
+    let ph = |e: &Expr| {
+        matches!(e, Expr::Column { name, .. } if name == "c").then(|| {
+            hits.set(hits.get() + 1);
+            RdbValue::Text(" \t가A\u{00a0} ".into())
+        })
+    };
+    let got = eval_expr_with_agg(&pe, &row, &mut ctx, Some(&ph), &mut |_, _| unreachable!());
+    assert_eq!(
+        (got.unwrap(), hits.get()),
+        (RdbValue::Text("\t가a\u{00a0}".into()), 1)
+    );
     for (sql, msg) in [
         ("length()", "function requires 1 argument"),
         ("octet_length()", "octet_length requires 1 argument"),
@@ -155,6 +184,8 @@ fn length_and_octet_length_semantics() {
         ("version(*)", "42601"),
         ("btrim(DISTINCT 'a')", "42601"),
         ("trim(*)", "42601"),
+        ("trim(1 / 0)", "22012"),
+        ("btrim(1 / 0)", "22012"),
         ("now(1)", "42883"),
         ("clock_timestamp(1)", "42883"),
         ("statement_timestamp(1)", "42883"),
