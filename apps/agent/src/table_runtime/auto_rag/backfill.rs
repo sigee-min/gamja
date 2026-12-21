@@ -181,10 +181,9 @@ impl AutoRagRuntime {
 
         // 3. Initial resumable backfill into active generation `0`.
         if !job.backfill_done {
-            let page_sz = page_limit.clamp(1, MAX_OBJECT_BATCH);
             let mut cursor =
                 PolicyObjectCursor::new(&policy, job.backfill_cursor_after_key.as_deref());
-            let page = cursor.next_page(reader.as_ref(), page_sz)?;
+            let page = cursor.next_page(reader.as_ref(), page_limit)?;
             let worker = Arc::new(self.worker_for_policy(&policy, expected_epoch)?);
             let has_objects = !page.objects.is_empty();
             let (ok_count, fail_count) = self.index_backfill_page(

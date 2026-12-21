@@ -6,7 +6,7 @@ use super::{
 use crate::table_runtime::{TableRuntime, TableRuntimeConfig};
 use contracts::{
     agent::OnlineGcRequest,
-    auto_rag::{BucketAutoIndexPhase, PutBucketAutoIndexReq},
+    auto_rag::{AutoRagPolicy, BucketAutoIndexPhase, PutBucketAutoIndexReq},
     replication::ReplicaGroupId,
     table::{
         AttributeValue, KeyCondition, PartitionId, PutItemReq, QueryReq, TableId, TableName,
@@ -17,14 +17,14 @@ use model::{DatasetId, Error, Result};
 use parking_lot::RwLock;
 use pool::gc::{OnlineGcConfig, OnlineGcEngine};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
-use table::auto_rag::object_partition_key;
+use table::auto_rag::{AutoRagWorker, object_partition_key};
 use volume::Limits;
 
 type ObjectMap = BTreeMap<(String, String), (String, Vec<u8>)>;
@@ -38,7 +38,7 @@ struct InMemBucketReader {
     objects: RwLock<ObjectMap>,
     read_faults: RwLock<BTreeMap<(String, String), ReadFault>>,
     list_fault: std::sync::atomic::AtomicU8,
-    list_prefixes: RwLock<Vec<String>>,
+    list_prefixes: RwLock<BTreeSet<String>>,
     max_limit: AtomicUsize,
     authority_dataset: Option<DatasetId>,
 }
@@ -49,7 +49,7 @@ impl InMemBucketReader {
             objects: RwLock::new(BTreeMap::new()),
             read_faults: RwLock::new(BTreeMap::new()),
             list_fault: Default::default(),
-            list_prefixes: RwLock::new(Vec::new()),
+            list_prefixes: RwLock::new(BTreeSet::new()),
             max_limit: AtomicUsize::new(0),
             authority_dataset: None,
         }
@@ -182,7 +182,7 @@ impl AutoRagObjectReader for InMemBucketReader {
         start_after: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<AutoRagListedObject>, Option<String>)> {
-        self.list_prefixes.write().push(prefix.to_owned());
+        self.list_prefixes.write().insert(prefix.to_owned());
         self.max_limit.fetch_max(limit, Ordering::Relaxed);
         match self.list_fault.load(Ordering::Relaxed) {
             1 => return Err(Error::backend_message("list fault")),
@@ -256,6 +256,19 @@ impl SingleNodeFixture {
         })?;
         Ok(())
     }
+
+    fn runtime(&self, reader: Arc<InMemBucketReader>) -> AutoRagRuntime {
+        let rt = AutoRagRuntime::new(self.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+            .offline();
+        rt.attach_object_reader(reader);
+        rt.set_reconcile_interval_ms(0);
+        rt
+    }
+
+    fn table_id(&self, name: &str) -> Result<TableId> {
+        let tbl = TableName::parse(name)?;
+        Ok(self.tr.engine().get_table_schema_by_name(&tbl)?.id)
+    }
 }
 
 fn query_doc_chunks(
@@ -300,7 +313,7 @@ fn put_req(bucket: &str, enabled: bool) -> PutBucketAutoIndexReq {
         bucket: bucket.into(),
         enabled,
         target_table: None,
-        provider_id: None,
+        provider_id: Some("local-4d".into()),
         sparse_bm25: Some(true),
         include_prefixes: None,
         include_suffixes: None,
@@ -370,15 +383,10 @@ mod scale {
             let fx = SingleNodeFixture::create(&dir.path().join("reconcile.img"), 2 << 30)?;
             let engine = fx.tr.engine().clone();
             let reader = Arc::new(InMemBucketReader::new());
-            let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
-            rt.attach_object_reader(reader.clone());
-            rt.set_reconcile_interval_ms(0);
-            let mut req = put_req("docs", true);
-            req.provider_id = Some("local-4d".into());
+            let rt = fx.runtime(reader.clone());
+            let req = put_req("docs", true);
             let st = rt.put_bucket_auto_index(&req)?;
-            let tid = engine
-                .get_table_schema_by_name(&TableName::parse(&st.target_table)?)?
-                .id;
+            let tid = fx.table_id(&st.target_table)?;
             let worker = rt.zero_egress_worker();
 
             // Key listed then returns NotFound on read -> 0 work, no DLQ, no index record.
@@ -538,15 +546,10 @@ mod scale {
             let fx = SingleNodeFixture::create(&dir.path().join("reconcile-src.img"), 2 << 30)?;
             let engine = fx.tr.engine().clone();
             let reader = Arc::new(InMemBucketReader::with_authority(DatasetId(42)));
-            let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
-            rt.attach_object_reader(reader.clone());
-            rt.set_reconcile_interval_ms(0);
-            let mut req = put_req("docs", true);
-            req.provider_id = Some("local-4d".into());
+            let rt = fx.runtime(reader.clone());
+            let req = put_req("docs", true);
             let st = rt.put_bucket_auto_index(&req)?;
-            let tid = engine
-                .get_table_schema_by_name(&TableName::parse(&st.target_table)?)?
-                .id;
+            let tid = fx.table_id(&st.target_table)?;
             let worker = rt.zero_egress_worker();
 
             reader.put("docs", "src-multi.txt", "same-etag", multi_body("beta"));
@@ -640,147 +643,91 @@ mod scale {
 
     #[test]
     fn ordered_policy_ranges_parity_faults_and_generation_race() -> Result<()> {
-        use contracts::{auto_rag::AutoRagPolicy, embedding::EmbeddingProviderSpec as Spec};
         let dir = tempfile::tempdir()?;
-        let img = dir.path().join("ranges.img");
-        let r = Arc::new(InMemBucketReader::new());
-        for (k, b) in [
-            ("a/1.txt", "a1"),
-            ("a/2.bin", "sk"),
-            ("a/3.bin", "sk"),
-            ("a/sub/4.txt", "a4"),
-            ("a/big.txt", "0123456789012345"),
-            ("docs/0.txt", "d0"),
-            ("docs/api/1.txt", "d1"),
-            ("docs/api/2.txt", "d2"),
-            ("logs/0.txt", "l0"),
-            ("z/1.txt", "z1"),
-            ("문서/1.txt", "u1"),
-        ] {
-            r.put("docs", k, &format!("e-{k}"), b.as_bytes().to_vec());
+        let (img, r) = (dir.path().join("r.img"), Arc::new(InMemBucketReader::new()));
+        for k in "a/1.txt a/2.bin a/3.bin a/sub/4.txt docs/0.txt docs/api/1.txt docs/api/2.txt logs/0.txt z/1.txt 문서/1.txt".split(' ') {
+            r.put("docs", k, &format!("e-{k}"), b"ok".to_vec());
         }
-        let open = |create| -> Result<_> {
-            let fx = if create {
-                SingleNodeFixture::create(&img, 1 << 30)?
-            } else {
-                SingleNodeFixture::open(&img)?
-            };
-            let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-                .offline();
-            rt.install_provider("local", Spec::deterministic("local-8d", 8, 99))?;
-            rt.attach_object_reader(r.clone());
-            rt.set_reconcile_interval_ms(0);
-            Ok((fx, rt))
+        r.put("docs", "a/big.txt", "e-big", vec![b'x'; 16]);
+        let check = |w: &AutoRagWorker, g, p: &AutoRagPolicy| -> Result<()> {
+            let mut exp = Vec::new();
+            for ((b, k), (_, v)) in r.objects.read().iter() {
+                if v.len() as u64 <= p.max_object_bytes && p.matches_object(b, k) {
+                    exp.push(k.clone());
+                }
+            }
+            let got = w.list_indexed_docs_page("bucket.docs", g, None, 128)?;
+            assert_eq!(got.into_iter().map(|x| x.0).collect::<Vec<_>>(), exp);
+            Ok(())
         };
-        let oracle = |p: &AutoRagPolicy| -> Vec<String> {
-            r.objects
-                .read()
-                .iter()
-                .filter(|((b, k), (_, v))| {
-                    b == "docs" && v.len() as u64 <= p.max_object_bytes && p.matches_object(b, k)
-                })
-                .map(|((_, k), _)| k.clone())
-                .collect()
-        };
-        let indexed = |w: &table::auto_rag::AutoRagWorker, g| -> Result<Vec<String>> {
-            Ok(w.list_indexed_docs_page("bucket.docs", g, None, 128)?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect())
-        };
-        let (fx, rt) = open(true)?;
+        let fx = SingleNodeFixture::create(&img, 1 << 30)?;
+        let rt = fx.runtime(r.clone());
         let mut req = put_req("docs", true);
-        (req.provider_id, req.include_suffixes, req.max_object_bytes) =
-            (Some("local-4d".into()), Some(vec![".txt".into()]), Some(8));
+        (req.include_suffixes, req.max_object_bytes) = (Some(vec![".txt".into()]), Some(8));
         rt.put_bucket_auto_index(&req)?;
         let w = rt.zero_egress_worker();
+        let (mut pol, mut rep) = (rt.get_policy("bucket.docs")?.unwrap(), None);
         for (m, inc, want) in [
-            ("", &[][..], &[""][..]),
-            ("docs/", &["other/"], &[]),
-            (
-                "",
-                &["z/", "a/", "a/sub/", "a/", "문서/"],
-                &["a/", "z/", "문서/"],
-            ),
-            ("docs/", &["do", "docs/api/", "other/"], &["docs/"]),
+            ("", "", &[""][..]),
+            ("docs/", "other/", &[]),
+            ("docs/", "do,docs/api/,other/", &["docs/"]),
+            ("", "z/,a/,a/sub/,a/,문서/", &["a/", "z/", "문서/"]),
         ] {
-            let prev = rt.get_policy("bucket.docs")?.unwrap();
-            let mut pol = prev.clone();
-            (pol.prefix_filter, pol.include_prefixes) =
-                (m.into(), inc.iter().map(|s| (*s).into()).collect());
+            let prev = pol.clone();
+            pol.prefix_filter = m.into();
+            let inc = inc.split(',').filter(|s| !s.is_empty());
+            pol.include_prefixes = inc.map(Into::into).collect();
             w.replace_policy(&pol, Some(&prev))?;
-            r.list_prefixes.write().clear();
-            let rep = rt.reconcile_bucket_auto_index("docs")?;
-            let mut seen = r.list_prefixes.read().clone();
-            seen.sort();
-            seen.dedup();
-            assert_eq!(seen, want);
-            assert_eq!(indexed(&w, 0)?, oracle(&pol));
-            if want == ["a/", "z/", "문서/"] {
-                for f in [1, 2] {
-                    r.list_fault.store(f, Ordering::Relaxed);
-                    assert!(rt.reconcile_bucket_auto_index("docs").is_err());
-                }
-                r.list_fault.store(0, Ordering::Relaxed);
-                assert_eq!(
-                    w.get_bucket_job("docs")?.unwrap().last_reconciled_ms,
-                    Some(rep.reconciled_at_ms)
-                );
-                r.put("docs", "a/1.txt", "e-stale", b"new".to_vec());
-                r.put("docs", "문서/1.txt", "e-big", b"0123456789".to_vec());
-                assert_eq!(
-                    (
-                        rt.reconcile_bucket_auto_index("docs")?.deleted_orphans,
-                        indexed(&w, 0)?
-                    ),
-                    (1, oracle(&pol))
-                );
-            }
+            rep = Some(rt.reconcile_bucket_auto_index("docs")?.reconciled_at_ms);
+            let seen = std::mem::take(&mut *r.list_prefixes.write());
+            assert!(seen.iter().map(String::as_str).eq(want.iter().copied()));
+            check(&w, 0, &pol)?;
         }
-        let prev = rt.get_policy("bucket.docs")?.unwrap();
-        let mut pol = prev.clone();
-        (pol.prefix_filter, pol.include_prefixes) = ("".into(), vec!["a/".into(), "docs/".into()]);
-        w.replace_policy(&pol, Some(&prev))?;
+        let set_fault = |v| r.list_fault.store(v, Ordering::Relaxed);
+        for f in [1, 2] {
+            set_fault(f);
+            assert!(rt.reconcile_bucket_auto_index("docs").is_err());
+        }
+        set_fault(0);
+        assert_eq!(w.get_bucket_job("docs")?.unwrap().last_reconciled_ms, rep);
+        r.put("docs", "a/1.txt", "e-stale", b"new".to_vec());
+        r.put("docs", "문서/1.txt", "e-big", vec![b'x'; 10]);
+        assert_eq!(rt.reconcile_bucket_auto_index("docs")?.deleted_orphans, 1);
+        check(&w, 0, &pol)?;
         let mut job = w.get_bucket_job("docs")?.unwrap();
         (job.backfill_done, job.backfill_cursor_after_key) = (false, None);
         w.put_bucket_job(&job)?;
         assert!(rt.step_bucket_jobs(2)? > 0);
         drop((w, rt, fx));
-        let (fx, rt) = open(false)?;
+        let fx = SingleNodeFixture::open(&img)?;
+        let rt = fx.runtime(r.clone());
+        let spec = contracts::embedding::EmbeddingProviderSpec::deterministic("local-8d", 8, 99);
+        rt.install_provider("local", spec)?;
         let w = rt.zero_egress_worker();
         while rt.step_bucket_jobs(500)? > 0 {}
-        assert_eq!(indexed(&w, 0)?, oracle(&pol));
+        check(&w, 0, &pol)?;
         assert!(r.max_limit.load(Ordering::Relaxed) <= contracts::MAX_OBJECT_BATCH);
         (req.include_prefixes, req.provider_id) =
             (Some(pol.include_prefixes.clone()), Some("local-8d".into()));
         rt.put_bucket_auto_index(&req)?;
-        r.list_prefixes.write().clear();
         assert!(rt.step_bucket_jobs(2)? > 0);
         r.put("docs", "a/1.txt", "e-race", b"v2".to_vec());
         w.mark_generation_dirty("bucket.docs", 1, "a/1.txt")?;
         for f in [1, 2] {
-            r.list_fault.store(f, Ordering::Relaxed);
+            set_fault(f);
             assert!(rt.step_bucket_jobs(2).is_err());
             assert_eq!(rt.get_bucket_auto_index("docs")?.generation, 0);
         }
-        r.list_fault.store(0, Ordering::Relaxed);
+        set_fault(0);
         while rt.step_bucket_jobs(2)? > 0 {}
         let done = rt.get_bucket_auto_index("docs")?;
-        assert_eq!(
-            (done.generation, done.state, indexed(&w, 1)?),
-            (1, BucketAutoIndexPhase::Ready, oracle(&pol))
-        );
-        assert!(r.list_prefixes.read().iter().all(|p| !p.is_empty()));
-        assert_eq!(
-            w.get_index_record_for_generation("bucket.docs", 1, "docs", "a/1.txt")?
-                .and_then(|x| x.source_etag),
-            Some("e-race".into())
-        );
-        let tid = fx
-            .tr
-            .engine()
-            .get_table_schema_by_name(&TableName::parse(&done.target_table)?)?
-            .id;
+        assert_eq!(done.generation, 1);
+        assert_eq!(done.state, BucketAutoIndexPhase::Ready);
+        check(&w, 1, &pol)?;
+        assert!(!r.list_prefixes.read().contains(""));
+        let rec = w.get_index_record_for_generation("bucket.docs", 1, "docs", "a/1.txt")?;
+        assert_eq!(rec.and_then(|x| x.source_etag), Some("e-race".into()));
+        let tid = fx.table_id(&done.target_table)?;
         assert_eq!(query_doc_chunks(fx.tr.engine(), tid, "docs", "a/1.txt")?, 1);
         Ok(())
     }
@@ -804,19 +751,15 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
 
     let embed_calls = Arc::new(AtomicUsize::new(0));
     let mut req = put_req("docs", true);
-    req.provider_id = Some("local-4d".into());
     req.sparse_bm25 = Some(false);
 
     // Phase 1: create store, enable toggle, backfill partway, then simulate crash/restart.
     let target_table_name;
     {
         let fx = SingleNodeFixture::create(&img, 16 << 30)?;
-        let rt =
-            AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
-        rt.attach_object_reader(reader.clone());
+        let rt = fx.runtime(reader.clone());
         rt.calls.store(Some(Arc::clone(&embed_calls)));
         rt.set_backfill_concurrency(4);
-        rt.set_reconcile_interval_ms(0);
 
         let st = rt.put_bucket_auto_index(&req)?;
         assert_eq!(st.state, BucketAutoIndexPhase::Backfilling);
@@ -843,11 +786,9 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
     // Phase 2: reopen from disk and resume without re-embedding the checkpointed prefix.
     let fx = SingleNodeFixture::open(&img)?;
     let engine = fx.tr.engine().clone();
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
-    rt.attach_object_reader(reader.clone());
+    let rt = fx.runtime(reader.clone());
     rt.calls.store(Some(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
-    rt.set_reconcile_interval_ms(0);
 
     let mut post_steps = 0usize;
     while rt.step_bucket_jobs(page)? > 0 {
@@ -865,9 +806,7 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
     let check = || check_embeddings(total, embed_calls.load(Ordering::Relaxed));
     assert_eq!(check(), Ok(()), "unexpected backfill embedding count");
 
-    let tid = engine
-        .get_table_schema_by_name(&TableName::parse(&target_table_name)?)?
-        .id;
+    let tid = fx.table_id(&target_table_name)?;
     for index in [0, interrupted - 1, interrupted, total - 1] {
         let key = format!("doc-{index:05}.txt");
         assert_eq!(query_doc_chunks(&engine, tid, "docs", &key)?, 1);

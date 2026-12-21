@@ -349,7 +349,6 @@ impl<'a> PolicyObjectCursor<'a> {
         let limit = page_limit.clamp(1, MAX_OBJECT_BATCH);
         let bucket = &self.policy.source_bucket;
         let mut objects = Vec::new();
-        let mut cursor_after_key = self.last_cursor.clone();
         let mut remaining = limit;
 
         while self.next_range < self.ranges.len() && remaining > 0 {
@@ -372,13 +371,11 @@ impl<'a> PolicyObjectCursor<'a> {
 
             if let Some(next_key) = range_next {
                 self.range_after = Some(next_key.clone());
-                self.last_cursor = Some(next_key.clone());
-                cursor_after_key = Some(next_key);
+                self.last_cursor = Some(next_key);
                 break;
             }
             if let Some(last) = last_raw {
-                self.last_cursor = Some(last.clone());
-                cursor_after_key = Some(last);
+                self.last_cursor = Some(last);
             }
             self.next_range += 1;
             self.range_after = None;
@@ -386,7 +383,7 @@ impl<'a> PolicyObjectCursor<'a> {
 
         Ok(PolicyObjectPage {
             objects,
-            cursor_after_key,
+            cursor_after_key: self.last_cursor.clone(),
             has_more: !self.is_done(),
         })
     }
