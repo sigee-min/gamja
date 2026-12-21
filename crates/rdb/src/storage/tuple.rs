@@ -285,6 +285,21 @@ fn read_maybe_toasted(
     }
 }
 
+fn check_vector_dim(
+    expected: Option<u32>,
+    actual: usize,
+    err: impl FnOnce(String) -> Error,
+) -> Result<()> {
+    if let Some(dim) = expected
+        && actual != dim as usize
+    {
+        return Err(err(format!(
+            "vector dimension mismatch: expected {dim}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
 fn write_typed_field(
     w: &mut BinaryWriter,
     ty: &RdbColumnType,
@@ -311,7 +326,8 @@ fn write_typed_field(
         | (RdbColumnType::Timestamptz, RdbValue::Timestamptz(us)) => {
             w.write_bytes(&us.to_be_bytes());
         }
-        (RdbColumnType::Vector(_), RdbValue::Vector(vec)) => {
+        (RdbColumnType::Vector(expected), RdbValue::Vector(vec)) => {
+            check_vector_dim(*expected, vec.len(), |m| Error::InvalidArgument(m.into()))?;
             let mut raw = Vec::with_capacity(4 + vec.len() * 4);
             raw.extend_from_slice(&(vec.len() as u32).to_be_bytes());
             for &x in vec {
@@ -378,7 +394,7 @@ fn read_typed_field(
         RdbColumnType::Timestamptz => Ok(RdbValue::Timestamptz(i64::from_be_bytes(
             r.read_bytes::<8>()?,
         ))),
-        RdbColumnType::Vector(_) => {
+        RdbColumnType::Vector(expected) => {
             let raw = read_maybe_toasted(r, toast_table, slab)?;
             if raw.len() < 4 {
                 return Err(Error::corruption("truncated vector field"));
@@ -387,6 +403,7 @@ fn read_typed_field(
             if raw.len() != 4 + dim.saturating_mul(4) {
                 return Err(Error::corruption("vector field byte length mismatch"));
             }
+            check_vector_dim(*expected, dim, Error::corruption)?;
             let mut vec = Vec::with_capacity(dim);
             for chunk in raw[4..].as_chunks::<4>().0 {
                 vec.push(f32::from_bits(u32::from_be_bytes(*chunk)));
