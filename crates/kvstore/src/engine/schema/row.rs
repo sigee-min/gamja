@@ -151,6 +151,9 @@ pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
             req_u64(&item, ATTR_LEN, "missing length")?
         }
     };
+    if kind == KeyType::List && i128::from(tail) - i128::from(head) != i128::from(len) {
+        return Err(meta_err("invalid list bounds"));
+    }
     Ok(KeyMeta {
         kind,
         version,

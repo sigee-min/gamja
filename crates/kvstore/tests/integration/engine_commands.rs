@@ -903,6 +903,25 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
         put(lrows[2].1.clone());
     }
     check_ok(&mut sess);
+    use kvstore::engine::schema::{ATTR_HEAD, ATTR_TAIL};
+    let bounds_err = "ERR corrupt key metadata: invalid list bounds";
+    for (attr, val) in [(ATTR_TAIL, "2"), (ATTR_HEAD, "4")] {
+        patch(&lmeta, attr, Some(AttributeValue::N(val.into())));
+        let before = table.rows_for_pk(&lpk);
+        check_err(&mut sess, &["RPUSH", "ml", "d"], bounds_err, false);
+        assert_eq!(table.rows_for_pk(&lpk), before);
+    }
+    put(lmeta.clone());
+    check_ok(&mut sess);
+    exec(&engine, &mut sess, &["LPUSH", "mx", "b", "a"]);
+    exec(&engine, &mut sess, &["RPUSH", "mx", "c"]);
+    let (_, mxmeta, _) = load(b"mx", "L:");
+    assert_eq!(mxmeta.get(ATTR_HEAD), Some(&AttributeValue::N("-2".into())));
+    assert_eq!(mxmeta.get(ATTR_TAIL), Some(&AttributeValue::N("1".into())));
+    assert_eq!(
+        exec(&engine, &mut sess, &["LRANGE", "mx", "0", "-1"]),
+        RespValue::Array(["a", "b", "c"].map(RespValue::bulk).into())
+    );
     for sk in [
         None,
         Some(AttributeValue::N("1".into())),
