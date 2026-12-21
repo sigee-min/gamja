@@ -431,6 +431,24 @@ pub struct DriftReport {
     pub has_drift: bool,
 }
 
+impl DriftReport {
+    /// Classifies a reconcile plan into drift status using the single canonical rule.
+    pub fn from_plan(plan: Plan) -> Self {
+        let drifted = plan
+            .changes
+            .iter()
+            .filter(|c| c.action != ChangeAction::NoOp)
+            .cloned()
+            .collect();
+        let has_drift = plan.has_changes() || plan.has_errors();
+        Self {
+            plan,
+            drifted,
+            has_drift,
+        }
+    }
+}
+
 /// Options controlling read-only [`crate::engine::plan`] and [`crate::engine::drift`] execution.
 #[derive(Debug, Clone)]
 pub struct PlanOptions {

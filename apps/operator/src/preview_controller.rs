@@ -14,7 +14,8 @@ use crate::{
     reconcile::{
         API, APPLYING, CrRun, EXPIRED, FOREIGN, INVALID, PLAN, READY, ReconcileError, SECRET,
         WatchedController, build_public_client, change_action_labels, deploy_error,
-        fetch_exported_secrets, manager_id, validate_role_arn,
+        engine_error_reason, fetch_exported_secrets, manager_id, plan_resource_counts,
+        validate_role_arn, verify_post_apply,
     },
 };
 use k8s_openapi::jiff::Timestamp;
@@ -22,8 +23,8 @@ use model::time::{Clock, SystemClock};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use stack::{
-    deploy::{deploy_branch, destroy_branch},
-    engine::{ApplyOptions, StackTarget},
+    deploy::{DeployError, branch_outputs, deploy_branch, destroy_branch, drift_branch},
+    engine::{ApplyOptions, EngineError, StackTarget},
     spec::{self, PreviewSpec, Trust},
     target::{BranchName, ResolverOptions},
 };
@@ -114,7 +115,9 @@ impl PreviewController {
         };
         ctx.metrics
             .record_reconcile(KIND, reason, started.elapsed());
-        if let Err(err) = &result {
+        if let Err(err) = &result
+            && !cr.superseded
+        {
             cr.set_outcome_condition(err.reason, &err.message).await?;
             cr.emit_event(err.reason, &err.message, true).await;
         }
@@ -309,7 +312,7 @@ impl PreviewController {
             base_stack: Some(validated.base.clone()),
         };
 
-        let report = deploy_branch(
+        let pre_drift = drift_branch(
             &deploy_client,
             &resolved,
             &validated.branch,
@@ -317,20 +320,93 @@ impl PreviewController {
             &resolver_opts,
         )
         .await
-        .map_err(deploy_error)?;
-
-        let mut counts = json!({"total": 0, "create": 0, "update": 0, "delete": 0, "orphan": 0});
-        for change in &report.apply.applied {
-            if let Some((count_key, event_reason)) = change_action_labels(change.action) {
-                counts[count_key] = json!(counts[count_key].as_u64().unwrap_or_default() + 1);
-                cr.emit_event(event_reason, event_reason, false).await;
-            }
+        .map_err(plan_deploy_error)?;
+        if pre_drift.plan.has_errors() {
+            return Err(plan_deploy_error(DeployError::Engine(
+                EngineError::PlanErrors(pre_drift.plan.errors),
+            )));
         }
-        let (_, branch_record, _) = registry.get(&branch_target).await.map_err(|_| PLAN)?;
-        counts["total"] = json!(branch_record.inventory().len());
+
+        let (outputs, counts) = if pre_drift.has_drift
+            || was_expired
+            || summary.manager.is_none()
+            || summary.spec_digest != pre_drift.plan.spec_digest.0
+        {
+            if !already_applied {
+                cr.set_outcome_condition(APPLYING, APPLYING).await?;
+            }
+            let report = deploy_branch(
+                &deploy_client,
+                &resolved,
+                &validated.branch,
+                &manager,
+                &resolver_opts,
+            )
+            .await
+            .map_err(deploy_error)?;
+            for change in &report.apply.applied {
+                if let Some((_, event_reason)) = change_action_labels(change.action) {
+                    cr.emit_event(event_reason, event_reason, false).await;
+                }
+            }
+            let post_drift = drift_branch(
+                &deploy_client,
+                &resolved,
+                &validated.branch,
+                &manager,
+                &resolver_opts,
+            )
+            .await
+            .map_err(plan_deploy_error)?;
+            if post_drift.has_drift && !post_drift.plan.has_errors() {
+                cr.ensure_unchanged().await?;
+                let (_, branch_record, _) = registry.get(&branch_target).await.map_err(|_| PLAN)?;
+                cr.save_status(json!({
+                    "resources": plan_resource_counts(
+                        &post_drift.plan,
+                        branch_record.inventory().len(),
+                    )
+                }))
+                .await?;
+                return Err(APPLYING.into());
+            }
+            let inventory_len = verify_post_apply(
+                &registry,
+                &branch_target,
+                &manager,
+                &post_drift.plan.spec_digest.0,
+                &post_drift,
+                APPLYING,
+            )
+            .await?;
+            (
+                report.outputs,
+                plan_resource_counts(&post_drift.plan, inventory_len),
+            )
+        } else {
+            let inventory_len = verify_post_apply(
+                &registry,
+                &branch_target,
+                &manager,
+                &pre_drift.plan.spec_digest.0,
+                &pre_drift,
+                APPLYING,
+            )
+            .await?;
+            let outputs =
+                branch_outputs(&deploy_client, &resolved, &validated.branch, &resolver_opts)
+                    .await
+                    .map_err(deploy_error)?;
+            (
+                outputs,
+                plan_resource_counts(&pre_drift.plan, inventory_len),
+            )
+        };
+
+        cr.ensure_unchanged().await?;
 
         // Outputs ConfigMap (non-secret values matching Outputs::for_target)
-        cr.sync_config_map(&output_name, report.outputs).await?;
+        cr.sync_config_map(&output_name, outputs).await?;
 
         // Optional Outputs Secret (ONLY when stack.outputs.exportSecrets is non-empty)
         let outputs_status = if resolved.as_spec().outputs.export_secrets.is_empty() {
@@ -358,6 +434,15 @@ impl PreviewController {
 
         let remaining_ms = expires_at_ms.saturating_sub(self.clock.now_ms());
         Ok(Some(Duration::from_millis(remaining_ms.max(1))))
+    }
+}
+
+fn plan_deploy_error(err: DeployError) -> ReconcileError {
+    match err {
+        DeployError::Engine(ref engine) if !matches!(engine, EngineError::PlanErrors(_)) => {
+            ReconcileError::new(engine_error_reason(engine, PLAN), engine.to_string())
+        }
+        other => deploy_error(other),
     }
 }
 

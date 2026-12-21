@@ -100,18 +100,7 @@ pub async fn drift<S: StackStatePort + Clone + 'static>(
     opts: &PlanOptions,
 ) -> Result<DriftReport, EngineError> {
     let plan = plan(target, graph, state, drivers, opts).await?;
-    let drifted = plan
-        .changes
-        .iter()
-        .filter(|c| c.action != ChangeAction::NoOp)
-        .cloned()
-        .collect();
-    let has_drift = plan.has_changes() || plan.has_errors();
-    Ok(DriftReport {
-        plan,
-        drifted,
-        has_drift,
-    })
+    Ok(DriftReport::from_plan(plan))
 }
 
 pub(crate) async fn plan_with_record(

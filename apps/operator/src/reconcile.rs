@@ -232,6 +232,45 @@ pub fn change_action_labels(action: ChangeAction) -> Option<(&'static str, &'sta
     }
 }
 
+pub fn plan_resource_counts(plan: &stack::engine::Plan, total: usize) -> Value {
+    let mut counts = json!({"total": total, "create": 0, "update": 0, "delete": 0, "orphan": 0});
+    for change in &plan.changes {
+        if let Some((key, _)) = change_action_labels(change.action) {
+            counts[key] = json!(counts[key].as_u64().unwrap_or_default() + 1);
+        }
+    }
+    counts
+}
+
+/// Verify a post-apply observation has no errors or pending changes and that
+/// target ownership and committed spec digest still match before publishing readiness.
+/// Returns the committed inventory size for status resource counts.
+pub async fn verify_post_apply(
+    registry: &stack_client::StackRegistryClient,
+    target: &stack::engine::StackTarget,
+    manager: &str,
+    expected_spec_digest: &str,
+    post_drift: &stack::engine::DriftReport,
+    pending_reason: &'static str,
+) -> Result<usize, ReconcileError> {
+    if post_drift.plan.has_errors() {
+        return Err(deploy_error(DeployError::Engine(EngineError::PlanErrors(
+            post_drift.plan.errors.clone(),
+        ))));
+    }
+    if post_drift.has_drift {
+        return Err(pending_reason.into());
+    }
+    let (summary, record, _) = registry.get(target).await.map_err(|_| PLAN)?;
+    if summary.manager.as_deref() != Some(manager) {
+        return Err(FOREIGN.into());
+    }
+    if summary.spec_digest != expected_spec_digest {
+        return Err(pending_reason.into());
+    }
+    Ok(record.inventory().len())
+}
+
 pub fn is_owned_by_controller(refs: &[OwnerReference], uid: &str) -> bool {
     refs.iter()
         .any(|r| r.uid == uid && r.controller == Some(true))
@@ -289,6 +328,7 @@ pub struct CrRun<'a> {
     pub uid: String,
     pub cluster: &'a str,
     pub deleting: bool,
+    pub superseded: bool,
 }
 
 impl<'a> CrRun<'a> {
@@ -316,7 +356,25 @@ impl<'a> CrRun<'a> {
             uid,
             cluster,
             deleting,
+            superseded: false,
         }))
+    }
+
+    /// Confirm the live CR still has the same UID, generation, and deletion state
+    /// before publishing status updates or fresh outputs.
+    pub async fn ensure_unchanged(&mut self) -> Result<(), &'static str> {
+        let Some(current) = self.api.get_opt(&self.name).await.map_err(|_| API)? else {
+            self.superseded = true;
+            return Err(APPLYING);
+        };
+        let unchanged = current.uid().as_deref() == Some(self.uid.as_str())
+            && current.metadata.generation == self.obj.metadata.generation
+            && current.metadata.deletion_timestamp.is_some() == self.deleting;
+        if !unchanged {
+            self.superseded = true;
+            return Err(APPLYING);
+        }
+        Ok(())
     }
 
     /// Ensure the cleanup finalizer is installed on active CRs and short-circuit deletes
