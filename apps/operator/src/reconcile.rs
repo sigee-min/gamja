@@ -1439,7 +1439,6 @@ async fn run_controller_watch<C: WatchedController>(
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
-                drop(active_sweep);
                 shutdown_inventory.stop_all();
                 return Ok(());
             }
@@ -1448,27 +1447,15 @@ async fn run_controller_watch<C: WatchedController>(
                     Some(tick) => { tick.tick().await; }
                     None => std::future::pending::<()>().await,
                 }
-            } => {
-                if active_sweep.is_none() {
-                    let ctx = loop_ctx.clone();
-                    let ctrl = loop_ctrl.clone();
-                    active_sweep = Some(Box::pin(async move {
-                        ctrl.sweep_tick(&ctx).await;
-                    }));
-                }
-            }
+            } => if active_sweep.is_none() {
+                let (ctx, ctrl) = (loop_ctx.clone(), loop_ctrl.clone());
+                active_sweep = Some(Box::pin(async move { ctrl.sweep_tick(&ctx).await }));
+            },
             () = async {
-                if let Some(fut) = active_sweep.as_mut() {
-                    fut.await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if active_sweep.is_some() => {
-                active_sweep = None;
-            }
+                if let Some(fut) = active_sweep.as_mut() { fut.await; }
+            }, if active_sweep.is_some() => active_sweep = None,
             event = events.next() => {
                 if event.is_none() {
-                    drop(active_sweep);
                     shutdown_inventory.stop_all();
                     return Err(model::Error::backend_message(format!("{} watcher stopped", C::KIND)));
                 }
