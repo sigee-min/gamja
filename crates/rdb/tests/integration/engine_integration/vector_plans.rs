@@ -1243,6 +1243,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             "CREATE INDEX idx_vs_sp ON vs USING spfresh (v vector_l2_ops)",
             "CREATE TABLE vf (id INT PRIMARY KEY, f FLOAT)",
             "INSERT INTO vf VALUES (1, -0.0)",
+            "CREATE TABLE rd (tag TEXT)",
+            "INSERT INTO rd VALUES ('dup'), ('dup'), ('uniq')",
         ],
     )
     .await;
@@ -1265,6 +1267,7 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         "UPDATE vp SET tag = 'neg_after' WHERE v = '[-0.0]'::vector",
     )
     .await;
+    h.exec(&s, "INSERT INTO rd VALUES ('dup')").await;
     let b_s = RdbSessionContext {
         database: "b_del".into(),
         ..s.clone()
@@ -1277,6 +1280,7 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
     h.exec(&b_s, "DELETE FROM fk_child WHERE id = 1").await;
     h.exec(&b_s, "DELETE FROM vp WHERE v = '[-0.0]'::vector")
         .await;
+    h.exec(&b_s, "INSERT INTO rd VALUES ('uniq')").await;
     // Replay acknowledged writes by reopening legacy store before capture/backup.
     h.exec(&s, "INSERT INTO vf VALUES (2, 1.25)").await;
     let h = h.reopen();
@@ -1782,6 +1786,8 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
         };
         let (st, eng) = open_eng(path);
         let as_of = format!("SELECT tag FROM vp AS OF SYSTEM TIME {snap_seq}");
+        let as_of_rd = format!("SELECT tag FROM rd AS OF SYSTEM TIME {snap_seq} ORDER BY tag");
+        let r = |xs: &[&str]| xs.iter().map(|s| vec![t(s)]).collect::<Vec<_>>();
         for (sess, sql, want) in [
             (
                 &s,
@@ -1793,8 +1799,19 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
                 "SELECT id FROM vf ORDER BY id",
                 vec![vec![I4(1)], vec![I4(2)]],
             ),
+            (
+                &s,
+                "SELECT tag FROM rd ORDER BY tag",
+                r(&["dup", "dup", "dup", "uniq"]),
+            ),
+            (
+                &b_s,
+                "SELECT tag FROM rd ORDER BY tag",
+                r(&["dup", "dup", "dup", "uniq", "uniq"]),
+            ),
             (&b_s, "SELECT tag FROM vp", vec![]),
             (&s, as_of.as_str(), vec![vec![t("neg")]]),
+            (&s, as_of_rd.as_str(), r(&["dup", "dup", "uniq"])),
         ] {
             assert_eq!(
                 row_values(eng.execute_statement(sess, sql, &[]).await.unwrap()),

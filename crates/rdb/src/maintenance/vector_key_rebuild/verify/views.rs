@@ -9,7 +9,7 @@ use crate::{
     storage::{branch_io::scan_prefix_all, keys::table_row_prefix, tuple::decode_tuple},
 };
 use contracts::{branch::AsOfPoint, slab::SlabPort};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use volume::Snapshot;
 
 #[derive(Clone, Copy)]
@@ -29,7 +29,7 @@ fn logical_view_multiset(
     table_oid: u32,
     scope: ViewScope<'_>,
     slab: &dyn SlabPort,
-) -> Result<BTreeSet<[u8; 32]>, MaintenanceError> {
+) -> Result<BTreeMap<[u8; 32], usize>, MaintenanceError> {
     let (branch_id, as_of) = match scope {
         ViewScope::Branch(bid) => (Some(bid), None),
         ViewScope::AsOf(cut) => (None, Some(AsOfPoint::Generation(cut))),
@@ -42,15 +42,15 @@ fn logical_view_multiset(
     let prefix = table_row_prefix(root_db_id, table_oid);
     let entries = scan_prefix_all(snap, branch_id, as_of, &prefix)
         .map_err(|e| fail(format!("scan view: {e}")))?;
-    let mut set = BTreeSet::new();
+    let mut counts = BTreeMap::new();
     for (_, v) in entries {
         let vals = decode_tuple(&v, &col_types, &missing, slab)
             .map_err(|e| fail(format!("decode view row: {e}")))?;
         let mut h = blake3::Hasher::new();
         hash_values_bit_exact(&vals, &mut h);
-        set.insert(*h.finalize().as_bytes());
+        *counts.entry(*h.finalize().as_bytes()).or_insert(0) += 1;
     }
-    Ok(set)
+    Ok(counts)
 }
 
 fn verify_pair(
@@ -62,9 +62,9 @@ fn verify_pair(
     oid: u32,
     scope: ViewScope<'_>,
 ) -> Result<(), MaintenanceError> {
-    let src_set = logical_view_multiset(src, cat, root, oid, scope, slab)?;
-    let dst_set = logical_view_multiset(dst, cat, root, oid, scope, slab)?;
-    if src_set == dst_set {
+    let src_counts = logical_view_multiset(src, cat, root, oid, scope, slab)?;
+    let dst_counts = logical_view_multiset(dst, cat, root, oid, scope, slab)?;
+    if src_counts == dst_counts {
         return Ok(());
     }
     Err(fail(match scope {
@@ -134,4 +134,125 @@ pub(super) fn verify_as_of_views(
         verified = verified.saturating_add(1);
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{ColumnDef, TableMeta};
+    use crate::storage::{branch_io::RDB_COMMIT_SEQ_KEY, keys::table_row_key, tuple::encode_tuple};
+    use volume::{DEFAULT_KV_COMMIT_TIMEOUT as T, KvOp::Put, Limits, Store, device::Group};
+    use {
+        branch::keys::*, contracts::branch::*, contracts::rdb::RdbColumnType::Text,
+        contracts::rdb::RdbValue,
+    };
+
+    #[test]
+    fn logical_view_preserves_duplicate_multiplicities() {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = contracts_test_support::MemSlab::default();
+        let cat = CatalogPin {
+            cluster_id: String::new(),
+            schema_epoch: 1,
+            databases: vec![],
+            schemas: vec![],
+            tables: vec![TableMeta {
+                table_oid: 1,
+                db_id: 1,
+                schema_name: "public".into(),
+                name: "rd".into(),
+                owner: String::new(),
+                columns: vec![ColumnDef {
+                    name: "t".into(),
+                    col_type: Text,
+                    nullable: true,
+                    default_sql: None,
+                    is_serial: false,
+                    is_identity: false,
+                    is_primary_key: false,
+                    is_unique: false,
+                }],
+                constraints: vec![],
+                primary_key_cols: vec![],
+                schema_version: 1,
+                created_at_ms: 0,
+            }],
+            indexes: vec![],
+            roles: vec![],
+            snapshots: vec![],
+        };
+        let bid = parse_branch_id("rdb/b").unwrap();
+        let meta = branch::encode_branch_ref(&BranchRef {
+            branch_id: bid.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("t".into()),
+            base_generation: 2,
+            base_timestamp_ms: 0,
+            created_at_ms: 0,
+            overlay_key_count: 0,
+            status: BranchStatus::Active,
+            owner: None,
+        })
+        .unwrap();
+        let make = |f: &str, rows: &[(u64, &str)]| {
+            let st = Store::new(
+                Group::create_image(dir.path().join(f), 16 << 20).unwrap(),
+                Limits::default(),
+            )
+            .unwrap();
+            let mut ops = vec![
+                (branch_meta_key(&bid), meta.clone()),
+                (RDB_COMMIT_SEQ_KEY.to_vec(), 2u64.to_be_bytes().to_vec()),
+            ];
+            for &(rid, s) in rows {
+                let uk = table_row_key(
+                    1,
+                    1,
+                    &[&[0x02][..], &(rid ^ (1 << 63)).to_be_bytes()].concat(),
+                );
+                let v = encode_live_value(
+                    &encode_tuple(1, &[Text], &[RdbValue::Text(s.into())], &slab)
+                        .unwrap()
+                        .bytes,
+                )
+                .unwrap();
+                ops.extend([
+                    (branch_overlay_key(&bid, &uk).unwrap(), v.clone()),
+                    (branch_hist_key(&uk, 2).unwrap(), v),
+                ]);
+            }
+            st.commit_kv_ops(&ops.iter().map(|(k, v)| Put(k, v)).collect::<Vec<_>>(), T)
+                .unwrap();
+            st.snapshot().unwrap()
+        };
+        let src = make("s", &[(1, "A"), (2, "A"), (3, "B")]);
+        let cases = [
+            (make("p", &[(10, "B"), (20, "A"), (30, "A")]), true),
+            (make("r", &[(1, "A"), (2, "B"), (3, "B")]), false),
+            (make("m", &[(1, "A"), (2, "B")]), false),
+        ];
+        for (sc, want) in [
+            (
+                ViewScope::Branch("rdb/b"),
+                "branch view mismatch on branch \"rdb/b\" table_oid=1",
+            ),
+            (
+                ViewScope::AsOf(1),
+                "AS OF generation 1 view mismatch on (db=1, oid=1)",
+            ),
+        ] {
+            for (dst, ok) in &cases {
+                let got =
+                    verify_pair(&src, dst, &cat, &slab, 1, 1, sc).map_err(|e| (e.code, e.message));
+                assert_eq!(
+                    got,
+                    if *ok {
+                        Ok(())
+                    } else {
+                        Err((ExitCode::VerificationFailed, want.into()))
+                    }
+                );
+            }
+        }
+    }
 }
