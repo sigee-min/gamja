@@ -12,41 +12,42 @@ pub enum KeyType {
 }
 
 impl KeyType {
+    const META: [(Self, &str, &str); 6] = [
+        (Self::String, "S", "string"),
+        (Self::Hash, "H", "hash"),
+        (Self::List, "L", "list"),
+        (Self::Set, "E", "set"),
+        (Self::ZSet, "Z", "zset"),
+        (Self::Deleted, "D", "none"),
+    ];
+
+    const fn entry(self) -> (&'static str, &'static str) {
+        let mut i = 0;
+        while i < Self::META.len() {
+            if Self::META[i].0 as u8 == self as u8 {
+                return (Self::META[i].1, Self::META[i].2);
+            }
+            i += 1;
+        }
+        unreachable!()
+    }
+
     /// Compact DDB attribute tag stored in `"t"`.
     pub const fn as_tag(self) -> &'static str {
-        match self {
-            Self::String => "S",
-            Self::Hash => "H",
-            Self::List => "L",
-            Self::Set => "E",
-            Self::ZSet => "Z",
-            Self::Deleted => "D",
-        }
+        self.entry().0
     }
 
     /// Parse from DDB `"t"` attribute tag.
     pub fn from_tag(tag: &str) -> Option<Self> {
-        match tag {
-            "S" => Some(Self::String),
-            "H" => Some(Self::Hash),
-            "L" => Some(Self::List),
-            "E" => Some(Self::Set),
-            "Z" => Some(Self::ZSet),
-            "D" => Some(Self::Deleted),
-            _ => None,
-        }
+        Self::META
+            .iter()
+            .find(|(_, t, _)| *t == tag)
+            .map(|(k, _, _)| *k)
     }
 
     /// Lowercase name returned by the `TYPE` command.
     pub const fn type_name(self) -> &'static str {
-        match self {
-            Self::String => "string",
-            Self::Hash => "hash",
-            Self::List => "list",
-            Self::Set => "set",
-            Self::ZSet => "zset",
-            Self::Deleted => "none",
-        }
+        self.entry().1
     }
 }
 
