@@ -875,6 +875,9 @@ const MAX_CONCURRENT_INIT_PAIRS: usize = 8;
 /// Maximum new namespace watch pairs admitted in a single scheduler poll turn
 /// so startup bursts yield promptly to primary watch and already-active streams.
 const MAX_STARTS_PER_TURN: usize = 4;
+/// Bound on coalesced namespace invalidation hints before falling back to a full diff
+/// against `live_namespaces`, keeping retained state O(live) independent of event history.
+const MAX_DIRTY_NAMESPACES: usize = 64;
 
 fn update_secret_edges(
     secret_refs: &mut SecretRefs,
@@ -979,10 +982,29 @@ struct InventoryInner {
     committed: BTreeMap<CrKey, CrEntry>,
     secret_refs: SecretRefs,
     live_namespaces: BTreeMap<String, u64>,
+    dirty_namespaces: BTreeSet<String>,
+    dirty_overflow: bool,
     delays: BTreeMap<String, u64>,
 }
 
 impl InventoryInner {
+    fn mark_dirty(&mut self, ns: &str) {
+        if self.dirty_overflow || self.dirty_namespaces.contains(ns) {
+            return;
+        }
+        if self.dirty_namespaces.len() >= MAX_DIRTY_NAMESPACES {
+            self.dirty_namespaces.clear();
+            self.dirty_overflow = true;
+            return;
+        }
+        self.dirty_namespaces.insert(ns.to_owned());
+    }
+
+    fn mark_dirty_all(&mut self) {
+        self.dirty_namespaces.clear();
+        self.dirty_overflow = true;
+    }
+
     fn activate_namespace(&mut self, ns: &str) -> bool {
         if self.live_namespaces.contains_key(ns) {
             return false;
@@ -990,6 +1012,7 @@ impl InventoryInner {
         self.next_ns_epoch = self.next_ns_epoch.wrapping_add(1);
         self.live_namespaces
             .insert(ns.to_owned(), self.next_ns_epoch);
+        self.mark_dirty(ns);
         true
     }
 
@@ -1047,8 +1070,12 @@ impl InventoryInner {
         }
         self.delays.remove(uid);
         self.generation = self.generation.wrapping_add(1);
-        namespace_empty(&self.committed, &owned_key.namespace)
-            && self.live_namespaces.remove(&owned_key.namespace).is_some()
+        let removed = namespace_empty(&self.committed, &owned_key.namespace)
+            && self.live_namespaces.remove(&owned_key.namespace).is_some();
+        if removed {
+            self.mark_dirty(&owned_key.namespace);
+        }
+        removed
     }
 }
 
@@ -1181,7 +1208,10 @@ impl WatchInventory {
                 let old_secret_refs = std::mem::replace(&mut inner.secret_refs, staged.secret_refs);
                 let mut ns_changed = false;
                 for ns in drop_ns {
-                    ns_changed |= inner.live_namespaces.remove(&ns).is_some();
+                    if inner.live_namespaces.remove(&ns).is_some() {
+                        inner.mark_dirty(&ns);
+                        ns_changed = true;
+                    }
                 }
                 for ns in add_ns {
                     ns_changed |= inner.activate_namespace(&ns);
@@ -1235,8 +1265,61 @@ impl WatchInventory {
         self.inner.read().live_namespaces.get(ns) == Some(&epoch)
     }
 
-    fn snapshot_namespaces(&self) -> BTreeMap<String, u64> {
-        self.inner.read().live_namespaces.clone()
+    fn take_namespace_delta(
+        &self,
+        active: &BTreeMap<String, NamespaceWatchPair>,
+        starting: &BTreeMap<String, NamespaceWatchPair>,
+        pending: &BTreeMap<String, u64>,
+    ) -> NamespaceDelta {
+        let mut inner = self.inner.write();
+        if !inner.dirty_overflow {
+            let dirty = std::mem::take(&mut inner.dirty_namespaces);
+            let updates = dirty
+                .into_iter()
+                .map(|ns| {
+                    let epoch = inner.live_namespaces.get(&ns).copied();
+                    (ns, epoch)
+                })
+                .collect();
+            return NamespaceDelta::Partial(updates);
+        }
+        inner.dirty_overflow = false;
+        inner.dirty_namespaces.clear();
+        let desired = &inner.live_namespaces;
+        let stale = |ns: &String, epoch: u64| desired.get(ns) != Some(&epoch);
+        let drop_active = active
+            .iter()
+            .filter(|(ns, pair)| stale(ns, pair.epoch))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        let drop_starting = starting
+            .iter()
+            .filter(|(ns, pair)| stale(ns, pair.epoch))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        let drop_pending = pending
+            .iter()
+            .filter(|(ns, epoch)| stale(ns, **epoch))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        let add_pending = desired
+            .iter()
+            .filter(|(ns, epoch)| {
+                let current = active
+                    .get(*ns)
+                    .map(|p| p.epoch)
+                    .or_else(|| starting.get(*ns).map(|p| p.epoch))
+                    .or_else(|| pending.get(*ns).copied());
+                current != Some(**epoch)
+            })
+            .map(|(ns, epoch)| (ns.clone(), *epoch))
+            .collect();
+        NamespaceDelta::Full {
+            drop_active,
+            drop_starting,
+            drop_pending,
+            add_pending,
+        }
     }
 
     fn clear_delay(&self, uid: &str) {
@@ -1270,6 +1353,7 @@ impl WatchInventory {
             inner.generation = inner.generation.wrapping_add(1);
             let had_live = !inner.live_namespaces.is_empty();
             inner.live_namespaces.clear();
+            inner.mark_dirty_all();
             had_live
         };
         if had_live {
@@ -1545,6 +1629,16 @@ impl NamespaceWatchPair {
     }
 }
 
+enum NamespaceDelta {
+    Partial(Vec<(String, Option<u64>)>),
+    Full {
+        drop_active: Vec<String>,
+        drop_starting: Vec<String>,
+        drop_pending: Vec<String>,
+        add_pending: Vec<(String, u64)>,
+    },
+}
+
 struct NamespaceWatchScheduler {
     client: kube::Client,
     kind: &'static str,
@@ -1607,22 +1701,46 @@ impl NamespaceWatchScheduler {
     }
 
     fn sync_desired(&mut self) {
-        let desired = self.inventory.snapshot_namespaces();
-        self.active
-            .retain(|ns, pair| desired.get(ns) == Some(&pair.epoch));
-        self.starting
-            .retain(|ns, pair| desired.get(ns) == Some(&pair.epoch));
-        self.pending
-            .retain(|ns, epoch| desired.get(ns) == Some(epoch));
-        for (ns, epoch) in desired {
-            let current = self
-                .active
-                .get(&ns)
-                .map(|p| p.epoch)
-                .or_else(|| self.starting.get(&ns).map(|p| p.epoch))
-                .or_else(|| self.pending.get(&ns).copied());
-            if current != Some(epoch) {
-                self.pending.insert(ns, epoch);
+        match self
+            .inventory
+            .take_namespace_delta(&self.active, &self.starting, &self.pending)
+        {
+            NamespaceDelta::Partial(updates) => {
+                for (ns, desired_epoch) in updates {
+                    let Some(epoch) = desired_epoch else {
+                        self.active.remove(&ns);
+                        self.starting.remove(&ns);
+                        self.pending.remove(&ns);
+                        continue;
+                    };
+                    if self.active.get(&ns).is_some_and(|p| p.epoch == epoch)
+                        || self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
+                    {
+                        continue;
+                    }
+                    self.active.remove(&ns);
+                    self.starting.remove(&ns);
+                    self.pending.insert(ns, epoch);
+                }
+            }
+            NamespaceDelta::Full {
+                drop_active,
+                drop_starting,
+                drop_pending,
+                add_pending,
+            } => {
+                for ns in drop_active {
+                    self.active.remove(&ns);
+                }
+                for ns in drop_starting {
+                    self.starting.remove(&ns);
+                }
+                for ns in drop_pending {
+                    self.pending.remove(&ns);
+                }
+                for (ns, epoch) in add_pending {
+                    self.pending.insert(ns, epoch);
+                }
             }
         }
     }
