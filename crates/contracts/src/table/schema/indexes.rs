@@ -79,10 +79,11 @@ impl FromStr for DistanceMetric {
     type Err = Error;
 
     fn from_str(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "cosine" => Ok(Self::Cosine),
-            "dot" => Ok(Self::Dot),
-            "l2" | "euclidean" => Ok(Self::L2),
+        let mut buf = [0u8; 16];
+        match upper_key(raw, &mut buf) {
+            b"COSINE" | b"MAXSIM_COSINE" => Ok(Self::Cosine),
+            b"DOT" | b"MAXSIM_DOT" => Ok(Self::Dot),
+            b"L2" | b"EUCLIDEAN" => Ok(Self::L2),
             _ => Err(Error::InvalidArgument(
                 format!("unsupported distance metric '{raw}'").into(),
             )),
@@ -119,11 +120,12 @@ impl FromStr for QuantizationKind {
     type Err = Error;
 
     fn from_str(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "float32" | "exactf32" | "f32" => Ok(Self::Float32),
-            "float16" | "f16" => Ok(Self::Float16),
-            "int8" | "int8scalar" | "int8_scalar" => Ok(Self::Int8Scalar),
-            "rabitq4" | "rabitq" => Ok(Self::RaBitQ4),
+        let mut buf = [0u8; 16];
+        match upper_key(raw, &mut buf) {
+            b"FLOAT32" | b"EXACTF32" | b"F32" => Ok(Self::Float32),
+            b"FLOAT16" | b"F16" => Ok(Self::Float16),
+            b"INT8" | b"INT8SCALAR" | b"INT8_SCALAR" => Ok(Self::Int8Scalar),
+            b"RABITQ4" | b"RABITQ" => Ok(Self::RaBitQ4),
             _ => Err(Error::InvalidArgument(
                 format!("unsupported vector quantization '{raw}'").into(),
             )),
@@ -141,11 +143,51 @@ pub enum SparseMetric {
     DotProduct,
 }
 
+impl SparseMetric {
+    pub fn bm25(k1_millis: Option<u16>, b_millis: Option<u16>) -> Self {
+        Self::Bm25 {
+            k1_millis: k1_millis.unwrap_or(1200),
+            b_millis: b_millis.unwrap_or(750),
+        }
+    }
+
+    pub fn parse_tag(raw: &str) -> Result<Self> {
+        let mut buf = [0u8; 16];
+        match upper_key(raw, &mut buf) {
+            b"BM25" => Ok(Self::bm25(None, None)),
+            b"DOT_PRODUCT" | b"DOTPRODUCT" | b"DOT" | b"SPLADE" => Ok(Self::DotProduct),
+            _ => Err(unsupported("SparseMetric", raw)),
+        }
+    }
+}
+
 /// Tokenization mode used when indexing sparse / text attributes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SparseTokenizerMode {
     UnicodeWordCjk2Gram,
     PreTokenizedSparse,
+}
+
+impl SparseTokenizerMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut buf = [0u8; 24];
+        match upper_key(raw, &mut buf) {
+            b"UNICODE_WORD_CJK_2GRAM"
+            | b"UNICODEWORDCJK2GRAM"
+            | b"CJK_2GRAM"
+            | b"UNICODE"
+            | b"CJK"
+            | b"TEXT"
+            | b"STANDARD" => Ok(Self::UnicodeWordCjk2Gram),
+            b"PRE_TOKENIZED_SPARSE"
+            | b"PRETOKENIZEDSPARSE"
+            | b"PRE_TOKENIZED"
+            | b"PRETOKENIZED"
+            | b"SPARSE"
+            | b"WHITESPACE" => Ok(Self::PreTokenizedSparse),
+            _ => Err(unsupported("SparseTokenizerMode", raw)),
+        }
+    }
 }
 
 /// Specification of a sparse (BM25 / SPLADE) inverted index bound to a table attribute.
@@ -158,6 +200,23 @@ pub struct SparseIndexSpec {
 }
 
 impl SparseIndexSpec {
+    pub fn build(
+        name: impl Into<String>,
+        attribute: impl Into<String>,
+        metric: SparseMetric,
+        tokenizer: Option<&str>,
+    ) -> Result<Self> {
+        Ok(Self {
+            tokenizer: tokenizer.map_or(
+                Ok(SparseTokenizerMode::UnicodeWordCjk2Gram),
+                SparseTokenizerMode::parse,
+            )?,
+            name: name.into(),
+            attribute: attribute.into(),
+            metric,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_index_name_and_attr(
             &self.name,
@@ -182,6 +241,19 @@ pub enum PayloadFieldType {
     TagSet,
 }
 
+impl PayloadFieldType {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut buf = [0u8; 16];
+        match upper_key(raw, &mut buf) {
+            b"KEYWORD" => Ok(Self::Keyword),
+            b"NUMERIC" | b"NUMBER" | b"INTEGER" | b"FLOAT" => Ok(Self::Numeric),
+            b"BOOL" | b"BOOLEAN" => Ok(Self::Bool),
+            b"TAG_SET" | b"TAGSET" | b"TAGS" => Ok(Self::TagSet),
+            _ => Err(unsupported("PayloadFieldType", raw)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PayloadIndexSpec {
     pub name: String,
@@ -190,6 +262,18 @@ pub struct PayloadIndexSpec {
 }
 
 impl PayloadIndexSpec {
+    pub fn build(
+        name: impl Into<String>,
+        attribute: impl Into<String>,
+        field_type: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            field_type: PayloadFieldType::parse(field_type)?,
+            name: name.into(),
+            attribute: attribute.into(),
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_index_name_and_attr(
             &self.name,
@@ -210,6 +294,24 @@ pub struct MultiVectorIndexSpec {
 }
 
 impl MultiVectorIndexSpec {
+    pub fn build(
+        name: impl Into<String>,
+        attribute: impl Into<String>,
+        dimensions: u16,
+        metric: Option<&str>,
+        default_metric: DistanceMetric,
+        compression: Option<&str>,
+        default_compression: QuantizationKind,
+    ) -> Result<Self> {
+        Ok(Self {
+            metric: metric.map_or(Ok(default_metric), str::parse)?,
+            compression: compression.map_or(Ok(default_compression), str::parse)?,
+            name: name.into(),
+            attribute: attribute.into(),
+            dimensions,
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_index_name_and_attr(
             &self.name,
@@ -235,6 +337,25 @@ pub struct VectorIndexSpec {
 }
 
 impl VectorIndexSpec {
+    pub fn build(
+        name: impl Into<String>,
+        vector_attr: impl Into<String>,
+        dimension: u16,
+        metric: Option<&str>,
+        quantization: Option<&str>,
+        default_quantization: QuantizationKind,
+        nlist: Option<u16>,
+    ) -> Result<Self> {
+        Ok(Self {
+            metric: metric.map_or(Ok(DistanceMetric::Cosine), str::parse)?,
+            quantization: quantization.map_or(Ok(default_quantization), str::parse)?,
+            name: name.into(),
+            vector_attr: vector_attr.into(),
+            dimension,
+            nlist: nlist.unwrap_or(16),
+        })
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_index_name_and_attr(
             &self.name,
@@ -251,6 +372,23 @@ impl VectorIndexSpec {
             "vector index nlist must be within 1..=16384",
         )
     }
+}
+
+fn upper_key<'a, const N: usize>(raw: &str, buf: &'a mut [u8; N]) -> &'a [u8] {
+    let t = raw.trim().as_bytes();
+    if t.len() > N {
+        return b"";
+    }
+    for (dst, &b) in buf.iter_mut().zip(t) {
+        *dst = b.to_ascii_uppercase();
+    }
+    &buf[..t.len()]
+}
+
+fn unsupported(kind: &str, raw: &str) -> Error {
+    Error::InvalidArgument(
+        format!("unsupported {kind} '{}'", raw.trim().to_ascii_uppercase()).into(),
+    )
 }
 
 fn validate_index_name_and_attr(

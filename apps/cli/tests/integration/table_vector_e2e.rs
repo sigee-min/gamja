@@ -256,6 +256,28 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
 
+        // 1b. Index dialect contract: CLI vs DynamoDB vs User API defaults, BM25, boundaries, errors, round-trip.
+        let cs = cli_tbl("vector create cli_idx_tbl --namespace root --dense d_idx:emb:16 --sparse s_idx:body:bm25:unicode:1500:700 --payload p_idx:tags:tagset --multivec mv_idx:tok:8 --dry-run", &co, &pki)["request"]["spec"].clone();
+        assert!(cs["vector_indexes"][0]["quantization"] == "Int8Scalar" && cs["vector_indexes"][0]["metric"] == "Cosine" && cs["vector_indexes"][0]["nlist"] == 16 && cs["sparse_indexes"][0]["metric"]["Bm25"] == json!({"k1_millis":1500,"b_millis":700}) && cs["sparse_indexes"][0]["tokenizer"] == "UnicodeWordCjk2Gram" && cs["payload_indexes"][0]["field_type"] == "TagSet" && cs["multi_vector_indexes"][0]["metric"] == "Dot" && cs["multi_vector_indexes"][0]["compression"] == "RaBitQ4");
+        for (extra, needle) in [("--dense bad:emb:16:cosine:bogus", "unsupported vector quantization"), ("--sparse bad:body:bm25:bogus", "invalid sparse tokenizer"), ("--payload bad:t:bogus", "invalid payload field type"), ("--dense bad:emb:0", "vector dimension must be within 1..=16384"), ("--dense dup:emb:16 --payload dup:t:keyword", "duplicate index name in table")] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_gamja")).args(format!("table vector create bad_tbl --namespace root {extra} --dry-run").split_whitespace()).output().unwrap();
+            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(needle), "{extra}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let desc = dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", &json!({"TableName":"ddb_idx_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"VectorIndexes":[{"IndexName":"d_idx","VectorAttribute":"emb","Dimension":16}],"SparseIndexes":[{"IndexName":"s_bm25","Attribute":"body"},{"IndexName":"s_dot","Attribute":"toks","Metric":{"DOT_PRODUCT":{}},"Tokenizer":"PRE_TOKENIZED_SPARSE"}],"PayloadIndexes":[{"IndexName":"p_kw","Attribute":"cat","FieldType":"KEYWORD"}],"MultiVectorIndexes":[{"IndexName":"mv_idx","Attribute":"mv","Dimensions":8}]})).await["TableDescription"].clone();
+        let d_rt = contracts::table::json_codec::decode_table_description(&desc, contracts::table::TableOwnership::user("root")).unwrap();
+        assert!(d_rt.vector_indexes[0].quantization == contracts::table::QuantizationKind::Float32 && d_rt.multi_vector_indexes[0].metric == contracts::table::DistanceMetric::Cosine && d_rt.multi_vector_indexes[0].compression == contracts::table::QuantizationKind::Float32 && d_rt.sparse_indexes[0].metric == contracts::table::SparseMetric::Bm25 { k1_millis: 1200, b_millis: 750 } && d_rt.sparse_indexes[1].metric == contracts::table::SparseMetric::DotProduct && cli_tbl("describe ddb_idx_tbl", &co, &pki)["schema"]["vector_indexes"][0]["quantization"] == "Float32");
+        let (st, eb) = dyn_raw(&http, gw, &ak, &sk, "DynamoDB_20120810.CreateTable", br#"{"TableName":"bad_bm25","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"SparseIndexes":[{"IndexName":"s_bad","Attribute":"body","BMillis":1001}]}"#).await;
+        assert!(st == 400 && eb["message"].as_str().unwrap_or("").contains("BM25 b_millis must be within 0..=1000"), "{st} {eb}");
+        let u_spec = contracts::table::json_codec::build_user_table_spec(serde_json::from_value(json!({"name":"usr_idx_tbl","partition_key":{"name":"pk","kind":"s"},"vector_indexes":[{"name":"d_idx","vector_attr":"emb","dimension":16,"metric":"cosine","quantization":"int8"}],"sparse_indexes":[{"name":"s_idx","attribute":"body","metric":"SPLADE","tokenizer":"cjk"}],"payload_indexes":[{"name":"p_idx","attribute":"tags","field_type":"tags"}],"multi_vector_indexes":[{"name":"mv_idx","attribute":"mv","dimensions":8,"metric":"MAXSIM_COSINE"}]})).unwrap(), 1, "root").unwrap();
+        assert!(u_spec.multi_vector_indexes[0].metric == contracts::table::DistanceMetric::Cosine && u_spec.multi_vector_indexes[0].compression == contracts::table::QuantizationKind::RaBitQ4 && u_spec.sparse_indexes[0].metric == contracts::table::SparseMetric::DotProduct);
+        for (req, needle) in [
+            (json!({"name":"usr_bad","partition_key":{"name":"pk","kind":"s"},"vector_indexes":[{"name":"d_idx","vector_attr":"emb","dimension":16,"metric":"cosine","quantization":"int8","nlist":0}]}), "vector index nlist must be within 1..=16384"),
+            (json!({"name":"usr_bad","partition_key":{"name":"pk","kind":"s"},"multi_vector_indexes":[{"name":"mv_idx","attribute":"mv","dimensions":4097,"metric":"dot"}]}), "multi-vector dimensions must be within 1..=4096"),
+            (json!({"name":"usr_bad","partition_key":{"name":"pk","kind":"s"},"multi_vector_indexes":[{"name":"mv_idx","attribute":"mv","dimensions":8,"metric":"BOGUS"}]}), "unsupported distance metric 'BOGUS'"),
+        ] {
+            assert!(contracts::table::json_codec::build_user_table_spec(serde_json::from_value(req).unwrap(), 1, "root").unwrap_err().to_string().contains(needle), "{needle}");
+        }
+
         // 2. Hybrid Filtered Vector Search (INT8 + RABITQ4) Recall@10 >= 0.90 + Prometheus metrics.
         let (vecs_a, queries) = build_vecs(0x5150_9D01, 32, 4, 80, 20);
         let (vecs_b, _) = build_vecs(0x9999_1234, 32, 4, 80, 1);

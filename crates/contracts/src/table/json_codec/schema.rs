@@ -13,66 +13,17 @@ use std::collections::BTreeMap;
 
 /// Parse a key attribute type string (`"S"`/`"STRING"`, `"N"`/`"NUMBER"`, `"B"`/`"BINARY"`).
 pub fn parse_attr_type(kind: &str) -> Result<AttributeType> {
-    match kind.trim().to_ascii_uppercase().as_str() {
-        "S" | "STRING" => Ok(AttributeType::String),
-        "N" | "NUMBER" => Ok(AttributeType::Number),
-        "B" | "BINARY" => Ok(AttributeType::Binary),
-        other => Err(Error::InvalidArgument(
-            format!("unsupported key AttributeType '{other}'").into(),
-        )),
-    }
-}
-
-/// Parse a sparse index metric tag (`"BM25"`, `"DOT_PRODUCT"`, `"DOT"`, `"SPLADE"`).
-pub fn parse_sparse_metric_tag(raw: &str) -> Result<SparseMetric> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "BM25" => Ok(SparseMetric::Bm25 {
-            k1_millis: 1200,
-            b_millis: 750,
-        }),
-        "DOT_PRODUCT" | "DOTPRODUCT" | "DOT" | "SPLADE" => Ok(SparseMetric::DotProduct),
-        other => Err(Error::InvalidArgument(
-            format!("unsupported SparseMetric '{other}'").into(),
-        )),
-    }
-}
-
-/// Parse a sparse tokenizer mode (`"UNICODE_WORD_CJK_2GRAM"`, `"STANDARD"`, `"PRE_TOKENIZED_SPARSE"`, `"WHITESPACE"`).
-pub fn parse_sparse_tokenizer(raw: &str) -> Result<SparseTokenizerMode> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "UNICODE_WORD_CJK_2GRAM" | "UNICODEWORDCJK2GRAM" | "CJK_2GRAM" | "TEXT" | "STANDARD" => {
-            Ok(SparseTokenizerMode::UnicodeWordCjk2Gram)
-        }
-        "PRE_TOKENIZED_SPARSE"
-        | "PRETOKENIZEDSPARSE"
-        | "PRE_TOKENIZED"
-        | "SPARSE"
-        | "WHITESPACE" => Ok(SparseTokenizerMode::PreTokenizedSparse),
-        other => Err(Error::InvalidArgument(
-            format!("unsupported SparseTokenizerMode '{other}'").into(),
-        )),
-    }
-}
-
-/// Parse a payload index field type (`"KEYWORD"`, `"NUMERIC"`/`"NUMBER"`/`"INTEGER"`/`"FLOAT"`, `"BOOL"`/`"BOOLEAN"`, `"TAG_SET"`/`"TAGS"`).
-pub fn parse_payload_field_type(raw: &str) -> Result<PayloadFieldType> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "KEYWORD" => Ok(PayloadFieldType::Keyword),
-        "NUMERIC" | "NUMBER" | "INTEGER" | "FLOAT" => Ok(PayloadFieldType::Numeric),
-        "BOOL" | "BOOLEAN" => Ok(PayloadFieldType::Bool),
-        "TAG_SET" | "TAGSET" | "TAGS" => Ok(PayloadFieldType::TagSet),
-        other => Err(Error::InvalidArgument(
-            format!("unsupported PayloadFieldType '{other}'").into(),
-        )),
-    }
-}
-
-/// Parse a multi-vector distance metric (`"MAXSIM_COSINE"`/`"COSINE"`, `"MAXSIM_DOT"`/`"DOT"`, or standard [`DistanceMetric`]).
-pub fn parse_multi_vector_metric(raw: &str) -> Result<DistanceMetric> {
-    match raw.trim().to_ascii_uppercase().as_str() {
-        "MAXSIM_COSINE" | "COSINE" => Ok(DistanceMetric::Cosine),
-        "MAXSIM_DOT" | "DOT" => Ok(DistanceMetric::Dot),
-        _ => raw.parse::<DistanceMetric>(),
+    let t = kind.trim();
+    if t.eq_ignore_ascii_case("S") || t.eq_ignore_ascii_case("STRING") {
+        Ok(AttributeType::String)
+    } else if t.eq_ignore_ascii_case("N") || t.eq_ignore_ascii_case("NUMBER") {
+        Ok(AttributeType::Number)
+    } else if t.eq_ignore_ascii_case("B") || t.eq_ignore_ascii_case("BINARY") {
+        Ok(AttributeType::Binary)
+    } else {
+        Err(Error::InvalidArgument(
+            format!("unsupported key AttributeType '{}'", t.to_ascii_uppercase()).into(),
+        ))
     }
 }
 
@@ -94,11 +45,6 @@ fn req_str<'a>(obj: &'a Map<String, Value>, keys: &[&str], ctx: &str) -> Result<
 fn first_u64(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
     keys.iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_u64))
-}
-
-fn u16_checked(val: u64, ctx: &str, field: &str) -> Result<u16> {
-    u16::try_from(val)
-        .map_err(|_| Error::InvalidArgument(format!("{ctx} {field} exceeds u16").into()))
 }
 
 fn opt_bool(obj: &Map<String, Value>, key: &str, field: &str, default: bool) -> Result<bool> {
@@ -425,88 +371,87 @@ fn decode_projection(val: Option<&Value>) -> Result<Projection> {
     }
 }
 
+fn opt_u16_any(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    ctx: &str,
+    field: &str,
+) -> Result<Option<u16>> {
+    first_u64(obj, keys)
+        .map(|val| {
+            u16::try_from(val)
+                .map_err(|_| Error::InvalidArgument(format!("{ctx} {field} exceeds u16").into()))
+        })
+        .transpose()
+}
+
+fn req_u16_any(obj: &Map<String, Value>, keys: &[&str], ctx: &str, field: &str) -> Result<u16> {
+    opt_u16_any(obj, keys, ctx, field)?
+        .ok_or_else(|| Error::InvalidArgument(format!("{ctx} requires {}", keys[0]).into()))
+}
+
 fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec> {
     let obj = req_obj(val, "VectorIndex")?;
-    let dim_u64 = first_u64(obj, &["Dimension"])
-        .ok_or_else(|| Error::InvalidArgument("VectorIndex requires Dimension".into()))?;
-    Ok(VectorIndexSpec {
-        name: req_str(obj, &["IndexName"], "VectorIndex")?.to_owned(),
-        vector_attr: req_str(obj, &["VectorAttribute"], "VectorIndex")?.to_owned(),
-        dimension: u16_checked(dim_u64, "VectorIndex", "Dimension")?,
-        metric: first_str(obj, &["DistanceMetric"])
-            .map(str::parse::<DistanceMetric>)
-            .transpose()?
-            .unwrap_or(DistanceMetric::Cosine),
-        quantization: first_str(obj, &["Quantization"])
-            .map(str::parse::<QuantizationKind>)
-            .transpose()?
-            .unwrap_or(QuantizationKind::Float32),
-        nlist: u16_checked(
-            first_u64(obj, &["Nlist"]).unwrap_or(16),
-            "VectorIndex",
-            "Nlist",
-        )?,
-    })
+    VectorIndexSpec::build(
+        req_str(obj, &["IndexName"], "VectorIndex")?,
+        req_str(obj, &["VectorAttribute"], "VectorIndex")?,
+        req_u16_any(obj, &["Dimension"], "VectorIndex", "Dimension")?,
+        first_str(obj, &["DistanceMetric"]),
+        first_str(obj, &["Quantization"]),
+        QuantizationKind::Float32,
+        opt_u16_any(obj, &["Nlist"], "VectorIndex", "Nlist")?,
+    )
 }
 
 fn decode_sparse_index(val: &Value) -> Result<SparseIndexSpec> {
     let obj = req_obj(val, "SparseIndex")?;
-    let metric = if let Some(m_obj) = obj.get("Metric").and_then(Value::as_object) {
-        if let Some(bm25) = m_obj
+    let metric = match obj.get("Metric").and_then(Value::as_object) {
+        Some(m) => match m
             .get("Bm25")
-            .or_else(|| m_obj.get("BM25"))
+            .or_else(|| m.get("BM25"))
             .and_then(Value::as_object)
         {
-            parse_bm25_params(bm25)?
-        } else if m_obj.contains_key("DotProduct") || m_obj.contains_key("DOT_PRODUCT") {
-            SparseMetric::DotProduct
-        } else {
-            return Err(Error::InvalidArgument(
-                "unsupported SparseIndex Metric object".into(),
-            ));
-        }
-    } else {
-        let tag = first_str(obj, &["Metric", "SparseMetric", "metric"]).unwrap_or("BM25");
-        match parse_sparse_metric_tag(tag)? {
-            SparseMetric::Bm25 { .. } => parse_bm25_params(obj)?,
-            SparseMetric::DotProduct => SparseMetric::DotProduct,
-        }
+            Some(bm25) => parse_bm25_params(bm25)?,
+            None if m.contains_key("DotProduct") || m.contains_key("DOT_PRODUCT") => {
+                SparseMetric::DotProduct
+            }
+            None => {
+                return Err(Error::InvalidArgument(
+                    "unsupported SparseIndex Metric object".into(),
+                ));
+            }
+        },
+        None => match first_str(obj, &["Metric", "SparseMetric", "metric"]) {
+            Some(tag) if matches!(SparseMetric::parse_tag(tag)?, SparseMetric::DotProduct) => {
+                SparseMetric::DotProduct
+            }
+            _ => parse_bm25_params(obj)?,
+        },
     };
-    let tok_raw = first_str(obj, &["Tokenizer", "TokenizerMode", "tokenizer"])
-        .unwrap_or("UNICODE_WORD_CJK_2GRAM");
-    Ok(SparseIndexSpec {
-        name: req_str(obj, &["IndexName", "index_name"], "SparseIndex")?.to_owned(),
-        attribute: req_str(
+    SparseIndexSpec::build(
+        req_str(obj, &["IndexName", "index_name"], "SparseIndex")?,
+        req_str(
             obj,
             &["Attribute", "SparseAttribute", "AttributeName", "attribute"],
             "SparseIndex",
-        )?
-        .to_owned(),
+        )?,
         metric,
-        tokenizer: parse_sparse_tokenizer(tok_raw)?,
-    })
+        first_str(obj, &["Tokenizer", "TokenizerMode", "tokenizer"]),
+    )
 }
 
 fn parse_bm25_params(obj: &Map<String, Value>) -> Result<SparseMetric> {
-    Ok(SparseMetric::Bm25 {
-        k1_millis: u16_checked(
-            first_u64(obj, &["K1Millis", "k1_millis"]).unwrap_or(1200),
-            "SparseIndex",
-            "K1Millis",
-        )?,
-        b_millis: u16_checked(
-            first_u64(obj, &["BMillis", "b_millis"]).unwrap_or(750),
-            "SparseIndex",
-            "BMillis",
-        )?,
-    })
+    Ok(SparseMetric::bm25(
+        opt_u16_any(obj, &["K1Millis", "k1_millis"], "SparseIndex", "K1Millis")?,
+        opt_u16_any(obj, &["BMillis", "b_millis"], "SparseIndex", "BMillis")?,
+    ))
 }
 
 fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec> {
     let obj = req_obj(val, "PayloadIndex")?;
-    Ok(PayloadIndexSpec {
-        name: req_str(obj, &["IndexName", "index_name"], "PayloadIndex")?.to_owned(),
-        attribute: req_str(
+    PayloadIndexSpec::build(
+        req_str(obj, &["IndexName", "index_name"], "PayloadIndex")?,
+        req_str(
             obj,
             &[
                 "Attribute",
@@ -515,23 +460,16 @@ fn decode_payload_index(val: &Value) -> Result<PayloadIndexSpec> {
                 "attribute",
             ],
             "PayloadIndex",
-        )?
-        .to_owned(),
-        field_type: parse_payload_field_type(req_str(
-            obj,
-            &["FieldType", "field_type"],
-            "PayloadIndex",
-        )?)?,
-    })
+        )?,
+        req_str(obj, &["FieldType", "field_type"], "PayloadIndex")?,
+    )
 }
 
 fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexSpec> {
     let obj = req_obj(val, "MultiVectorIndex")?;
-    let dim_u64 = first_u64(obj, &["Dimensions", "Dimension", "dimensions"])
-        .ok_or_else(|| Error::InvalidArgument("MultiVectorIndex requires Dimensions".into()))?;
-    Ok(MultiVectorIndexSpec {
-        name: req_str(obj, &["IndexName", "index_name"], "MultiVectorIndex")?.to_owned(),
-        attribute: req_str(
+    MultiVectorIndexSpec::build(
+        req_str(obj, &["IndexName", "index_name"], "MultiVectorIndex")?,
+        req_str(
             obj,
             &[
                 "Attribute",
@@ -541,18 +479,18 @@ fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexSpec> {
                 "attribute",
             ],
             "MultiVectorIndex",
-        )?
-        .to_owned(),
-        dimensions: u16_checked(dim_u64, "MultiVectorIndex", "Dimensions")?,
-        metric: first_str(obj, &["DistanceMetric", "metric"])
-            .map(parse_multi_vector_metric)
-            .transpose()?
-            .unwrap_or(DistanceMetric::Cosine),
-        compression: first_str(obj, &["Compression", "Quantization", "compression"])
-            .map(str::parse::<QuantizationKind>)
-            .transpose()?
-            .unwrap_or(QuantizationKind::Float32),
-    })
+        )?,
+        req_u16_any(
+            obj,
+            &["Dimensions", "Dimension", "dimensions"],
+            "MultiVectorIndex",
+            "Dimensions",
+        )?,
+        first_str(obj, &["DistanceMetric", "metric"]),
+        DistanceMetric::Cosine,
+        first_str(obj, &["Compression", "Quantization", "compression"]),
+        QuantizationKind::Float32,
+    )
 }
 
 // -- Encoders (`TableDescription` & `CreateTable`) ---------------------------

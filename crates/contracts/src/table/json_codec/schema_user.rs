@@ -1,14 +1,10 @@
 //! User Table creation request DTOs and id-less `TableSpec` builder (Dashboard Web wire format).
 
-use super::schema::{
-    parse_attr_type, parse_multi_vector_metric, parse_payload_field_type, parse_sparse_metric_tag,
-    parse_sparse_tokenizer,
-};
+use super::schema::parse_attr_type;
 use crate::table::{
-    DistanceMetric, KeyAttribute, KeySchema, MAX_MULTI_VECTOR_DIMENSION, MAX_VECTOR_DIMENSION,
-    MAX_VECTOR_NLIST, MultiVectorIndexSpec, PayloadIndexSpec, ProvisionedThroughput,
-    QuantizationKind, SparseIndexSpec, SparseTokenizerMode, TableName, TableOwnership, TableSpec,
-    VectorIndexSpec,
+    DistanceMetric, KeyAttribute, KeySchema, MultiVectorIndexSpec, PayloadIndexSpec,
+    ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric, TableName,
+    TableOwnership, TableSpec, VectorIndexSpec,
 };
 use model::{Error, Result};
 use serde::Deserialize;
@@ -117,72 +113,43 @@ pub fn build_user_table_spec(
             .vector_indexes
             .into_iter()
             .map(|v| {
-                let nlist = v.nlist.unwrap_or(16);
-                if v.dimension == 0 || v.dimension > MAX_VECTOR_DIMENSION {
-                    return Err(Error::InvalidArgument(
-                        "vector dimension must be within 1..=16384".into(),
-                    ));
-                }
-                if nlist == 0 || nlist > MAX_VECTOR_NLIST {
-                    return Err(Error::InvalidArgument(
-                        "vector nlist must be within 1..=16384".into(),
-                    ));
-                }
-                Ok(VectorIndexSpec {
-                    name: v.name,
-                    vector_attr: v.vector_attr,
-                    dimension: v.dimension,
-                    metric: v.metric.parse::<DistanceMetric>()?,
-                    quantization: v.quantization.parse::<QuantizationKind>()?,
-                    nlist,
-                })
+                VectorIndexSpec::build(
+                    v.name,
+                    v.vector_attr,
+                    v.dimension,
+                    Some(&v.metric),
+                    Some(&v.quantization),
+                    QuantizationKind::Float32,
+                    v.nlist,
+                )
             })
             .collect::<Result<_>>()?,
         sparse_indexes: req
             .sparse_indexes
             .into_iter()
             .map(|s| {
-                Ok(SparseIndexSpec {
-                    name: s.name,
-                    attribute: s.attribute,
-                    metric: parse_sparse_metric_tag(&s.metric)?,
-                    tokenizer: s.tokenizer.as_deref().map_or(
-                        Ok(SparseTokenizerMode::UnicodeWordCjk2Gram),
-                        parse_sparse_tokenizer,
-                    )?,
-                })
+                let metric = SparseMetric::parse_tag(&s.metric)?;
+                SparseIndexSpec::build(s.name, s.attribute, metric, s.tokenizer.as_deref())
             })
             .collect::<Result<_>>()?,
         payload_indexes: req
             .payload_indexes
             .into_iter()
-            .map(|p| {
-                Ok(PayloadIndexSpec {
-                    name: p.name,
-                    attribute: p.attribute,
-                    field_type: parse_payload_field_type(&p.field_type)?,
-                })
-            })
+            .map(|p| PayloadIndexSpec::build(p.name, p.attribute, &p.field_type))
             .collect::<Result<_>>()?,
         multi_vector_indexes: req
             .multi_vector_indexes
             .into_iter()
             .map(|mv| {
-                if mv.dimensions == 0 || mv.dimensions > MAX_MULTI_VECTOR_DIMENSION {
-                    return Err(Error::InvalidArgument(
-                        "multi-vector dimensions must be within 1..=4096".into(),
-                    ));
-                }
-                Ok(MultiVectorIndexSpec {
-                    name: mv.name,
-                    attribute: mv.attribute,
-                    dimensions: mv.dimensions,
-                    metric: parse_multi_vector_metric(&mv.metric)?,
-                    compression: mv.compression.as_deref().map_or(
-                        Ok(QuantizationKind::RaBitQ4),
-                        str::parse::<QuantizationKind>,
-                    )?,
-                })
+                MultiVectorIndexSpec::build(
+                    mv.name,
+                    mv.attribute,
+                    mv.dimensions,
+                    Some(&mv.metric),
+                    DistanceMetric::Cosine,
+                    mv.compression.as_deref(),
+                    QuantizationKind::RaBitQ4,
+                )
             })
             .collect::<Result<_>>()?,
         ttl: None,

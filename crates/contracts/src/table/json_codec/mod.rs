@@ -94,8 +94,7 @@ pub use dynamo::{
 };
 pub use schema::{
     decode_create_table, decode_stream_specification, decode_table_description,
-    encode_create_table, encode_table_description, parse_attr_type, parse_multi_vector_metric,
-    parse_payload_field_type, parse_sparse_metric_tag, parse_sparse_tokenizer,
+    encode_create_table, encode_table_description, parse_attr_type,
 };
 pub use schema_user::{
     CreateUserTableRequest, UserTableKeySpec, UserTableMultiVecSpec, UserTablePayloadSpec,
