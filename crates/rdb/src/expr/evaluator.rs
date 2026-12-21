@@ -1,5 +1,7 @@
 //! Recursive SQL expression evaluator backing the public entry points in `super`.
 
+mod text;
+
 use super::binding::RowLookup;
 use super::cast::{cast_value, compare_values, like_match_values};
 use super::jsonb::eval_jsonb_arrow;
@@ -12,6 +14,7 @@ use crate::sql::ast::{BinaryOp, Expr};
 use contracts::rdb::{RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use text::{TextOp, eval_text};
 
 pub(super) fn eval_with<const HAS_BOUND: bool>(
     expr: &Expr,
@@ -342,52 +345,15 @@ impl<'a, 'b, 'v, 'ctx, 'agg, 'bound, const HAS_BOUND: bool>
             ),
             "lower" | "upper" | "char_length" | "character_length" | "length" | "octet_length"
             | "trim" | "btrim" => {
-                let who = if name == "octet_length" {
-                    "octet_length"
-                } else {
-                    "function"
+                let (op, who) = match name {
+                    "lower" => (TextOp::Lower, "function"),
+                    "upper" => (TextOp::Upper, "function"),
+                    "trim" | "btrim" => (TextOp::Trim, "function"),
+                    "octet_length" => (TextOp::OctetLength, "octet_length"),
+                    "length" => (TextOp::Length, "function"),
+                    _ => (TextOp::CharLength, "function"),
                 };
-                let val = self.eval_unary_arg(args, who)?;
-                match (name, &*val) {
-                    ("length" | "octet_length", RdbValue::Bytea(b)) => {
-                        return Ok(Cow::Owned(RdbValue::Int4(b.len() as i32)));
-                    }
-                    ("trim" | "btrim", RdbValue::Text(s)) => {
-                        let (start, end) = trim_spaces_range(s);
-                        if start == 0 && end == s.len() {
-                            return Ok(val);
-                        }
-                        if matches!(val, Cow::Owned(_)) {
-                            let mut out = val.into_owned();
-                            if let RdbValue::Text(t) = &mut out {
-                                trim_spaces_in_place(t, start, end);
-                            }
-                            return Ok(Cow::Owned(out));
-                        }
-                        return Ok(Cow::Owned(RdbValue::Text(s[start..end].to_owned())));
-                    }
-                    ("lower" | "upper", RdbValue::Text(s)) => {
-                        let lower = name == "lower";
-                        let Some(pos) = ascii_case_change_offset(s.as_bytes(), lower) else {
-                            return Ok(val);
-                        };
-                        if matches!(val, Cow::Owned(_)) && s.as_bytes()[pos..].is_ascii() {
-                            let mut out = val.into_owned();
-                            if let RdbValue::Text(t) = &mut out {
-                                fold_ascii_case(&mut t[pos..], lower);
-                            }
-                            return Ok(Cow::Owned(out));
-                        }
-                        return Ok(Cow::Owned(RdbValue::Text(fold_changed_case(s, pos, lower))));
-                    }
-                    _ => {}
-                }
-                val.to_pg_text_cow().map_or(RdbValue::Null, |s| match name {
-                    "lower" | "upper" => RdbValue::Text(fold_case_cow(s, name == "lower")),
-                    "trim" | "btrim" => RdbValue::Text(trim_spaces_cow(s)),
-                    "octet_length" => RdbValue::Int4(s.len() as i32),
-                    _ => RdbValue::Int4(s.chars().count() as i32),
-                })
+                return Ok(eval_text(op, self.eval_unary_arg(args, who)?));
             }
             "abs" => {
                 let val = self.eval_unary_arg(args, "abs")?;
@@ -417,86 +383,4 @@ fn text_arg(vals: &[RdbValue], idx: usize, msg: &str) -> RdbResult<String> {
     vals.get(idx)
         .and_then(RdbValue::to_pg_text)
         .ok_or_else(|| RdbError::invalid_text_rep(msg))
-}
-
-fn ascii_case_change_offset(bytes: &[u8], lower: bool) -> Option<usize> {
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    let base = if lower { b'A' } else { b'a' };
-    // Per-byte adds stay <= 190 for ASCII (< 128), so lane carries only occur when HIGH is already set.
-    let lo_add = u64::from_ne_bytes([128 - base; 8]);
-    let hi_add = u64::from_ne_bytes([128 - (base + 26); 8]);
-    let (chunks, rem) = bytes.as_chunks::<64>();
-    for (i, chunk) in chunks.iter().enumerate() {
-        let (words, _) = chunk.as_chunks::<8>();
-        let mut hit = 0u64;
-        for &word in words {
-            let w = u64::from_ne_bytes(word);
-            hit |= w | (w.wrapping_add(lo_add) & !w.wrapping_add(hi_add));
-        }
-        if (hit & HIGH) != 0 {
-            return Some(i * 64);
-        }
-    }
-    rem.iter()
-        .any(|&b| !b.is_ascii() || b.wrapping_sub(base) < 26)
-        .then_some(chunks.len() * 64)
-}
-
-fn fold_case_cow(s: Cow<'_, str>, lower: bool) -> String {
-    let Some(pos) = ascii_case_change_offset(s.as_bytes(), lower) else {
-        return s.into_owned();
-    };
-    if matches!(s, Cow::Owned(_)) && s.as_bytes()[pos..].is_ascii() {
-        let mut out = s.into_owned();
-        fold_ascii_case(&mut out[pos..], lower);
-        return out;
-    }
-    fold_changed_case(&s, pos, lower)
-}
-
-fn fold_changed_case(s: &str, pos: usize, lower: bool) -> String {
-    if pos > 0 && pos >= s.len().div_ceil(2) && s.as_bytes()[pos..].is_ascii() {
-        let mut out = s.to_owned();
-        fold_ascii_case(&mut out[pos..], lower);
-        out
-    } else if lower {
-        s.to_lowercase()
-    } else {
-        s.to_uppercase()
-    }
-}
-
-fn trim_spaces_range(s: &str) -> (usize, usize) {
-    let bytes = s.as_bytes();
-    let end = bytes.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-    let start = bytes[..end].iter().position(|&b| b != b' ').unwrap_or(0);
-    (start, end)
-}
-
-fn trim_spaces_in_place(t: &mut String, start: usize, end: usize) {
-    if end < t.len() {
-        t.truncate(end);
-    }
-    if start > 0 {
-        t.drain(..start);
-    }
-}
-
-fn trim_spaces_cow(s: Cow<'_, str>) -> String {
-    let (start, end) = trim_spaces_range(&s);
-    match s {
-        Cow::Owned(mut t) => {
-            trim_spaces_in_place(&mut t, start, end);
-            t
-        }
-        Cow::Borrowed(b) => b[start..end].to_owned(),
-    }
-}
-
-fn fold_ascii_case(s: &mut str, lower: bool) {
-    if lower {
-        s.make_ascii_lowercase();
-    } else {
-        s.make_ascii_uppercase();
-    }
 }
