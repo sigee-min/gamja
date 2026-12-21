@@ -5,9 +5,9 @@ use model::time::{Clock, ManualClock};
 use serde_json::{Value, json};
 use stack::engine::{
     ApplyOptions, ApplyReport, ChangeAction, ChangeReason, DEFAULT_LEASE_TTL, DependencyBinding,
-    DeploymentRecord, DriverRegistry, EngineError, JournalEntry, LeaseIntent, PLAN_FORMAT_V1, Plan,
-    PlanError, PlanOptions, ResourceAddr, ResourceGraph, ResourceKind, ResourceNode,
-    StackStatePort, StackTarget, StateError, apply, drift, plan,
+    DeploymentRecord, DriftReport, DriverRegistry, EngineError, JournalEntry, LeaseIntent,
+    PLAN_FORMAT_V1, Plan, PlanError, PlanOptions, ResourceAddr, ResourceGraph, ResourceKind,
+    ResourceNode, StackStatePort, StackTarget, StateError, apply, drift, plan,
 };
 use stack::test_support::{
     self as support,
@@ -307,15 +307,12 @@ async fn plan_rules_drift_and_expected_plan_digest() {
             .action,
         ChangeAction::Update
     );
-    assert_eq!(
-        stack::engine::DriftReport::from_plan(drift_report.plan.clone()),
-        drift_report
-    );
-    let mut pending_plan = f.plan(&g_adopt).await;
-    pending_plan.changes.clear();
-    pending_plan.recovery_entries = 1;
-    let pending_drift = stack::engine::DriftReport::from_plan(pending_plan);
-    assert!(pending_drift.has_drift && pending_drift.drifted.is_empty());
+    let mut d = drift_report;
+    assert_eq!(DriftReport::from_plan(d.plan.clone()), d);
+    d.plan.changes.clear();
+    d.plan.recovery_entries = 1;
+    let pd = DriftReport::from_plan(d.plan);
+    assert!(pd.has_drift && pd.drifted.is_empty());
 }
 
 #[tokio::test]

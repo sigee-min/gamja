@@ -307,28 +307,7 @@ fn handle_namespaced_object(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadFault {
-    StaleAbsent,
-    Fail,
-}
-
-#[derive(Default)]
-struct SqsFault {
-    creates: usize,
-    writes: usize,
-    reads: usize,
-    read_fault: Option<ReadFault>,
-    on_read_after_write: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl SqsFault {
-    fn reset_counts(&mut self) {
-        self.creates = 0;
-        self.writes = 0;
-        self.reads = 0;
-    }
-}
+type SqsFault = (usize, usize, usize, u16, Option<Box<dyn FnOnce() + Send>>);
 
 struct PreviewHarness {
     agent: TestAgent,
@@ -920,59 +899,34 @@ async fn handle_sqs_http(
     fault: &Arc<Mutex<SqsFault>>,
     op: &str,
 ) -> Response<Full<Bytes>> {
-    let injected = {
+    let (s, h) = {
         let mut f = fault.lock();
-        match op {
-            "AmazonSQS.CreateQueue" => {
-                f.creates += 1;
-                f.writes += 1;
-                None
-            }
-            "AmazonSQS.SetQueueAttributes" | "AmazonSQS.DeleteQueue" => {
-                f.writes += 1;
-                None
-            }
-            "AmazonSQS.GetQueueUrl" => {
-                if matches!(f.read_fault, Some(ReadFault::StaleAbsent)) && f.creates > 0 {
-                    Some(ReadFault::StaleAbsent)
-                } else if matches!(f.read_fault, Some(ReadFault::Fail)) {
-                    Some(ReadFault::Fail)
-                } else {
-                    None
-                }
-            }
-            "AmazonSQS.GetQueueAttributes" => {
-                f.reads += 1;
-                let hook = if f.writes > 0 {
-                    f.on_read_after_write.take()
-                } else {
-                    None
-                };
-                let rf = f.read_fault;
-                drop(f);
-                if let Some(hook) = hook {
-                    hook();
-                }
-                rf
-            }
-            _ => None,
-        }
-    };
-    if let Some(rf) = injected {
-        return match rf {
-            ReadFault::StaleAbsent => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(
-                    br#"{"__type":"QueueDoesNotExist"}"#,
-                )))
-                .expect("400"),
-            ReadFault::Fail => Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Full::new(Bytes::from_static(
-                    br#"{"__type":"InternalError"}"#,
-                )))
-                .expect("500"),
+        f.0 += usize::from(op.ends_with("CreateQueue"));
+        f.1 += usize::from(!op.contains("Get"));
+        f.2 += usize::from(op.ends_with("GetQueueAttributes"));
+        let h = (op.ends_with("GetQueueAttributes") && f.1 > 0)
+            .then(|| f.4.take())
+            .flatten();
+        let s = if op.contains("GetQueue") && (f.3 == 500 || f.3 == 400 && f.0 > 0) {
+            f.3
+        } else {
+            0
         };
+        (s, h)
+    };
+    if let Some(h) = h {
+        h();
+    }
+    if s > 0 {
+        let b = if s == 400 {
+            &br#"{"__type":"QueueDoesNotExist"}"#[..]
+        } else {
+            b""
+        };
+        return Response::builder()
+            .status(s)
+            .body(Full::new(Bytes::from_static(b)))
+            .expect("err");
     }
     match execute_sqs_gateway_op(
         gateway,
@@ -1923,161 +1877,118 @@ async fn preview_shared_shard_deploy_and_cleanup_with_active_branched_user_table
 #[tokio::test]
 async fn controllers_verify_live_convergence_before_publishing_readiness() -> Result<()> {
     let h = PreviewHarness::start(&["shop", "preview-conv"]).await?;
-    let t0_ms = now_secs() * 1000;
-    let clock = ManualClock::arc(t0_ms);
-    let created_ts = k8s_openapi::jiff::Timestamp::from_millisecond(t0_ms as i64)
-        .expect("ts")
-        .to_string();
-
-    // Exercise both controllers across: stale post-write read -> failed read ->
-    // restart + convergence -> stable no-op -> report-only (stack) -> generation bump.
-    h.cluster.lock().stacks.insert(
-        ("shop".into(), "shop".into()),
-        json!({
-            "apiVersion": "stack.gamja.io/v1alpha1",
-            "kind": "GamjaStack",
-            "metadata": {"uid": "stack-conv-uid", "resourceVersion": "1", "name": "shop", "namespace": "shop", "generation": 1},
-            "spec": base_stack_spec_json(false),
-        }),
+    let spec = base_stack_spec_json(false);
+    h.cluster.lock().stacks.insert(("shop".into(), "shop".into()), json!({"apiVersion":"stack.gamja.io/v1alpha1","kind":"GamjaStack","spec":spec,"metadata":{"uid":"s-uid","resourceVersion":"1","name":"shop","namespace":"shop","generation":1}}));
+    h.insert_preview(
+        "preview-conv",
+        "pr-conv",
+        "p-uid",
+        json!({"stack":spec,"appServiceAccount":"preview-app","ttl":"24h"}),
+        None,
     );
-    for is_preview in [false, true] {
-        let (ns, name, cm_key) = if is_preview {
-            h.insert_preview(
-                "preview-conv",
-                "pr-conv",
-                "preview-conv-uid",
-                json!({"stack": base_stack_spec_json(false), "appServiceAccount": "preview-app", "ttl": "24h"}),
-                Some(&created_ts),
-            );
-            (
-                "preview-conv",
-                "pr-conv",
-                ("preview-conv".into(), "pr-conv-gamja".into()),
-            )
-        } else {
-            ("shop", "shop", ("shop".into(), "shop-gamja".into()))
-        };
-        let run = || {
-            let stack_ctrl = StackController {
-                cluster_uid: CLUSTER_UID.into(),
-            };
-            let preview_ctrl = PreviewController::new(CLUSTER_UID).with_clock(clock.clone());
-            let ctx = h.ctx.clone();
-            async move {
-                if is_preview {
-                    preview_ctrl
-                        .reconcile(&ctx, ns, name)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.reason)
-                } else {
-                    stack_ctrl.reconcile(&ctx, ns, name).await
-                }
-            }
-        };
-        let cr_status = || {
-            let c = h.cluster.lock();
-            if is_preview {
-                c.previews[&(ns.into(), name.into())]["status"].clone()
-            } else {
-                c.stacks[&(ns.into(), name.into())]["status"].clone()
-            }
-        };
-
-        // Acked write + stale read -> Applying (no false Ready, no digest, no ConfigMap, 1 create).
-        h.sqs_fault.lock().reset_counts();
-        h.sqs_fault.lock().read_fault = Some(ReadFault::StaleAbsent);
-        assert_eq!(run().await, Err("Applying"));
-        let st = cr_status();
-        assert_eq!(
-            (
-                st["conditions"][0]["status"].as_str(),
-                st["conditions"][2]["status"].as_str()
-            ),
-            (Some("False"), Some("False"))
-        );
-        assert!(st["lastAppliedDigest"].is_null());
-        assert!(!h.cluster.lock().configmaps.contains_key(&cm_key));
-        assert_eq!(h.sqs_fault.lock().creates, 1);
-
-        // Failed read -> PlanError (Degraded, still no Ready/digest/ConfigMap).
-        h.sqs_fault.lock().read_fault = Some(ReadFault::Fail);
-        assert_eq!(run().await, Err("PlanError"));
-        assert_eq!(cr_status()["conditions"][2]["status"], "True");
-
-        // Fresh controller (restart) + converged reads -> Ready with 1 total create.
-        h.sqs_fault.lock().read_fault = None;
-        run().await.expect("converge after restart");
-        assert_eq!(h.sqs_fault.lock().creates, 1);
-        assert_eq!(cr_status()["conditions"][0]["status"], "True");
-
-        // Stable no-op reuses single observation with zero writes.
-        h.sqs_fault.lock().reset_counts();
-        run().await.expect("stable noop");
-        let (noop_reads, noop_writes) = {
-            let f = h.sqs_fault.lock();
-            (f.reads, f.writes)
-        };
-        assert_eq!((noop_reads, noop_writes), (1, 0));
-
-        // Report-only drift (GamjaStack): zero writes, queue unchanged, then heals.
-        if !is_preview {
-            let sqs = h.sqs_pool.sqs_client()?;
-            sqs.set_queue_attributes(&contracts::sqs::SetQueueAttributesReq {
-                queue_url: "/acme/work".into(),
-                attributes: [("DelaySeconds".into(), "3".into())].into(),
-            })
-            .await
-            .expect("external drift");
-            h.cluster
-                .lock()
-                .stacks
-                .get_mut(&("shop".into(), "shop".into()))
-                .expect("s")["metadata"]["annotations"] =
-                json!({"stack.gamja.io/drift-policy": "report"});
-            h.sqs_fault.lock().reset_counts();
-            run().await.expect("report only");
-            assert_eq!(h.sqs_fault.lock().writes, 0);
-            assert_eq!(cr_status()["conditions"][1]["reason"], "Drifted");
-            h.cluster
-                .lock()
-                .stacks
-                .get_mut(&("shop".into(), "shop".into()))
-                .expect("s")["metadata"]["annotations"] = json!({});
-            run().await.expect("heal drift");
-        }
-
-        // Generation replacement during post-apply read blocks stale Ready/digest.
-        let prev_digest = cr_status()["lastAppliedDigest"].clone();
-        {
-            let mut c = h.cluster.lock();
-            if is_preview {
-                let cr = c.previews.get_mut(&(ns.into(), name.into())).expect("p");
-                cr["metadata"]["generation"] = json!(2);
-                cr["spec"]["stack"]["queues"]["work"]["attributes"]["DelaySeconds"] = json!("2");
-            } else {
-                let cr = c.stacks.get_mut(&(ns.into(), name.into())).expect("s");
-                cr["metadata"]["generation"] = json!(2);
-                cr["spec"]["queues"]["work"]["attributes"]["DelaySeconds"] = json!("2");
-            }
-        }
-        let cluster_hook = h.cluster.clone();
-        h.sqs_fault.lock().reset_counts();
-        h.sqs_fault.lock().on_read_after_write = Some(Box::new(move || {
-            let mut c = cluster_hook.lock();
-            if is_preview {
-                c.previews.get_mut(&(ns.into(), name.into())).expect("p")["metadata"]["generation"] =
-                    json!(3);
-            } else {
-                c.stacks.get_mut(&(ns.into(), name.into())).expect("s")["metadata"]["generation"] =
-                    json!(3);
-            }
-        }));
-        assert_eq!(run().await, Err("Applying"));
-        assert_eq!(cr_status()["observedGeneration"], 2);
-        assert_eq!(cr_status()["conditions"][0]["status"], "False");
-        assert_eq!(cr_status()["lastAppliedDigest"], prev_digest);
+    let rows = [
+        ("stale", 400, true, Err("Applying"), (false, false)),
+        ("fail", 500, false, Err("PlanError"), (false, true)),
+        ("ok", 0, false, Ok(()), (true, false)),
+        ("noop", 0, true, Ok(()), (true, false)),
+        ("report", 0, true, Ok(()), (false, false)),
+        ("heal", 0, true, Ok(()), (true, false)),
+        ("gen", 0, true, Err("Applying"), (false, false)),
+    ];
+    fn cr_of(c: &mut MockCluster, p: bool) -> &mut BTreeMap<(String, String), Value> {
+        if p { &mut c.previews } else { &mut c.stacks }
     }
-
+    for (p, ns, name) in [(false, "shop", "shop"), (true, "preview-conv", "pr-conv")] {
+        let key = (ns.to_owned(), name.to_owned());
+        let cm = (ns.to_owned(), format!("{name}-gamja"));
+        let mut prev = Value::Null;
+        for (step, fault, rst, want, flags) in rows {
+            if p && matches!(step, "report" | "heal") {
+                continue;
+            }
+            {
+                let mut f = h.sqs_fault.lock();
+                (f.0, f.1, f.2, f.3) = if rst {
+                    (0, 0, 0, fault)
+                } else {
+                    (f.0, f.1, f.2, fault)
+                };
+            }
+            match step {
+                "report" | "heal" => {
+                    let ann = if step == "report" {
+                        let r = contracts::sqs::SetQueueAttributesReq {
+                            queue_url: "/acme/work".into(),
+                            attributes: [("DelaySeconds".into(), "3".into())].into(),
+                        };
+                        h.sqs_pool
+                            .sqs_client()?
+                            .set_queue_attributes(&r)
+                            .await
+                            .unwrap();
+                        json!({"stack.gamja.io/drift-policy":"report"})
+                    } else {
+                        json!({})
+                    };
+                    h.cluster.lock().stacks.get_mut(&key).unwrap()["metadata"]["annotations"] = ann;
+                }
+                "gen" => {
+                    let (cl, k) = (h.cluster.clone(), key.clone());
+                    {
+                        let mut c = h.cluster.lock();
+                        let cr = cr_of(&mut c, p).get_mut(&key).unwrap();
+                        prev = cr["status"]["lastAppliedDigest"].clone();
+                        cr["metadata"]["generation"] = json!(2);
+                        let ptr = if p {
+                            "/stack/queues/work/attributes"
+                        } else {
+                            "/queues/work/attributes"
+                        };
+                        cr["spec"].pointer_mut(ptr).unwrap()["DelaySeconds"] = json!("2");
+                    }
+                    h.sqs_fault.lock().4 = Some(Box::new(move || {
+                        cr_of(&mut cl.lock(), p).get_mut(&k).unwrap()["metadata"]["generation"] =
+                            json!(3)
+                    }));
+                }
+                _ => {}
+            }
+            let got = if p {
+                PreviewController::new(CLUSTER_UID)
+                    .reconcile(&h.ctx, ns, name)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.reason)
+            } else {
+                StackController {
+                    cluster_uid: CLUSTER_UID.into(),
+                }
+                .reconcile(&h.ctx, ns, name)
+                .await
+            };
+            let (mut c, f) = (h.cluster.lock(), h.sqs_fault.lock());
+            let (has_cm, st) = (
+                c.configmaps.contains_key(&cm),
+                &cr_of(&mut c, p)[&key]["status"],
+            );
+            let cs = &st["conditions"];
+            assert_eq!(
+                (got, cs[0]["status"] == "True", cs[2]["status"] == "True"),
+                (want, flags.0, flags.1),
+                "{name}:{step}"
+            );
+            assert!(
+                match step {
+                    "stale" | "fail" => f.0 == 1 && st["lastAppliedDigest"].is_null() && !has_cm,
+                    "ok" => f.0 == 1 && !st["lastAppliedDigest"].is_null() && has_cm,
+                    "noop" => (f.2, f.1) == (1, 0),
+                    "report" => f.1 == 0 && cs[1]["reason"] == "Drifted",
+                    "gen" => st["observedGeneration"] == 2 && st["lastAppliedDigest"] == prev,
+                    _ => true,
+                },
+                "{name}:{step}"
+            );
+        }
+    }
     h.shutdown().await
 }
