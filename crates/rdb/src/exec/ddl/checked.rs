@@ -5,7 +5,7 @@ use super::super::{
     RdbEngine,
     dml::{
         BoundForeignKey, CheckConstraintCtx, FkDef, FkErrors, bind_check_constraint,
-        bind_foreign_key, eval_check_expr,
+        bind_foreign_key,
     },
     plan::ParentKeyLookup,
     table_eval_columns,
@@ -13,10 +13,7 @@ use super::super::{
 };
 use crate::{
     catalog::{ColumnDef, DatabaseMeta, IndexMeta, RdbCatalog, TableConstraint, TableMeta},
-    expr::{
-        EvalContext, EvalRow, as_bool, eval_expr, eval_immutable_default, prepare_missing_defaults,
-        validate_immutable_expr,
-    },
+    expr::{EvalRow, eval_immutable_default, prepare_missing_defaults, validate_immutable_expr},
     mvcc::SchemaFenceGuard,
     sql::{ast::Expr, parse_expr_str},
     storage::{
@@ -123,16 +120,9 @@ impl RdbEngine {
                         columns: &eval_cols,
                         values: std::slice::from_ref(&default_val),
                     };
-                    let mut outbox = Vec::new();
-                    let mut ctx = EvalContext {
-                        session,
-                        params: &[],
-                        region: &self.config.region,
-                        outbox: &mut outbox,
-                    };
-                    let val = eval_expr(&expr, &erow, &mut ctx)?;
-                    session.check_timeout()?;
-                    if as_bool(&val)? == Some(false) && failed_check.is_none() {
+                    if !CheckConstraintCtx::eval(session, &expr, &erow, &[], &self.config.region)?
+                        && failed_check.is_none()
+                    {
                         failed_check = Some(name.clone());
                     }
                 }
@@ -366,18 +356,22 @@ impl RdbEngine {
                                     columns: &eval_cols,
                                     values: &vals,
                                 };
-                                eval_check_expr(
+                                if CheckConstraintCtx::eval(
                                     session,
                                     expr,
                                     &erow,
                                     &[],
                                     &self.config.region,
-                                    CheckConstraintCtx {
+                                )? {
+                                    Ok(())
+                                } else {
+                                    Err(CheckConstraintCtx {
                                         table: &original.name,
                                         name,
                                         subject: "existing row",
-                                    },
-                                )
+                                    }
+                                    .violation())
+                                }
                             }
                             PendingConstraintCheck::ForeignKey(fk) => {
                                 let fk_vals: Vec<RdbValue> =
@@ -463,10 +457,12 @@ impl RdbEngine {
 
         if has_rows {
             if let Some(name) = &check.failed_check {
-                return Err(RdbError::check_violation(format!(
-                    "column default for relation \"{}\" violates check constraint \"{name}\"",
-                    updated.name
-                )));
+                return Err(CheckConstraintCtx {
+                    table: &updated.name,
+                    name,
+                    subject: "column default",
+                }
+                .violation());
             }
             if check.is_seq {
                 return Err(RdbError::feature_not_supported(
