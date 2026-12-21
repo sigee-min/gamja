@@ -331,6 +331,13 @@ pub(super) fn append_hash_page(
             .strip_prefix(prefix)
             .ok_or_else(|| RespValue::error("ERR corrupt hash key"))?;
         let raw_field = schema::decode_key_bytes(field_enc)?;
+        if schema::check_field_len(&raw_field).is_err()
+            || !field_enc
+                .bytes()
+                .all(|b| model::hex::nibble_lower(b).is_some())
+        {
+            return Err(RespValue::error("ERR corrupt hash key"));
+        }
         let val = schema::take_bytes(&mut item, ATTR_VAL, "ERR corrupt hash value")?;
         let pair = [
             RespValue::BulkString(Bytes::from(raw_field)),

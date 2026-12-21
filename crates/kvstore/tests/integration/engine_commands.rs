@@ -973,6 +973,45 @@ fn smembers_and_zrange_fail_on_malformed_rows_under_unchanged_metadata() {
     *table.query_page.lock() = None;
     let bs = bytes::Bytes::from_static;
     let bin = bs(&[0, 255]);
+    let hprefix = &hrows[0].0;
+    let max_f = bytes::Bytes::from(vec![b'a'; kvstore::engine::schema::MAX_FIELD_BYTES]);
+    let over_sk = format!("{hprefix}{}", "64".repeat(max_f.len() + 1));
+    assert!(table.delete_raw_row(&hpk, &hrows[2].0));
+    for (bad_sk, err) in [
+        (format!("{hprefix}6A"), "ERR corrupt hash key"),
+        (over_sk, "ERR corrupt hash key"),
+        (format!("{hprefix}6g"), "ERR corrupt key encoding"),
+    ] {
+        let mut bad = hrows[2].1.clone();
+        bad.insert(ATTR_SK.into(), AttributeValue::S(bad_sk.clone()));
+        put(bad);
+        let hsnap = table.rows_for_pk(&hpk);
+        assert_eq!(table.get_raw_row(&hpk, META_SK).as_ref(), Some(&hmeta));
+        check_err(&mut sess, &["HGETALL", "mh"], err, true);
+        assert_eq!(table.rows_for_pk(&hpk), hsnap);
+        assert!(table.delete_raw_row(&hpk, &bad_sk));
+    }
+    put(hrows[2].1.clone());
+    check_ok(&mut sess);
+    let mut want_hb = Vec::new();
+    for (f, v) in [
+        (bs(b""), bs(b"")),
+        (bin.clone(), bin.clone()),
+        (max_f, bs(b"vm")),
+    ] {
+        let set = [bs(b"HSET"), bs(b"hb"), f.clone(), v.clone()];
+        assert_eq!(engine.execute(&mut sess, &set), RespValue::integer(1));
+        let get = [bs(b"HGET"), bs(b"hb"), f.clone()];
+        assert_eq!(
+            engine.execute(&mut sess, &get),
+            RespValue::BulkString(v.clone())
+        );
+        want_hb.push((RespValue::BulkString(f), RespValue::BulkString(v)));
+    }
+    assert_eq!(
+        exec(&engine, &mut sess, &["HGETALL", "hb"]),
+        RespValue::Map(want_hb)
+    );
     exec(&engine, &mut sess, &["SET", "se", ""]);
     exec(&engine, &mut sess, &["MSET", "me", ""]);
     exec(&engine, &mut sess, &["SET", "sd", "7"]);
