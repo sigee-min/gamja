@@ -10,32 +10,32 @@ use crate::{
         tuple::decode_tuple,
     },
 };
-use contracts::{rdb::RdbValue, slab::SlabPort};
+use contracts::{
+    rdb::{RdbColumnType, RdbValue},
+    slab::SlabPort,
+};
 use volume::Snapshot;
 
 /// Phase-specific exit codes and diagnostic prefixes for [`for_each_vector_row`].
 #[derive(Clone, Copy)]
 pub(super) struct VectorRowErrors {
-    missing_table: (ExitCode, &'static str),
-    missing_column: (ExitCode, &'static str),
+    context: &'static str,
+    invalid: ExitCode,
     scan: (ExitCode, &'static str),
     decode: (ExitCode, &'static str),
 }
 
 impl VectorRowErrors {
     pub(super) const REBUILD: Self = Self {
-        missing_table: (ExitCode::SourceUnsafe, "missing table for vector rebuild"),
-        missing_column: (ExitCode::SourceUnsafe, "vector index column missing"),
+        context: "vector rebuild index",
+        invalid: ExitCode::SourceUnsafe,
         scan: (ExitCode::IoError, "scan target vec rows"),
         decode: (ExitCode::ToastError, "decode target vec row"),
     };
 
     pub(super) const VERIFY: Self = Self {
-        missing_table: (
-            ExitCode::VerificationFailed,
-            "missing table for vector index",
-        ),
-        missing_column: (ExitCode::VerificationFailed, "vector index missing column"),
+        context: "vector index",
+        invalid: ExitCode::VerificationFailed,
         scan: (ExitCode::VerificationFailed, "scan vec table"),
         decode: (ExitCode::VerificationFailed, "decode vec row"),
     };
@@ -43,6 +43,8 @@ impl VectorRowErrors {
 
 /// Scan non-null vector rows for `ix` on `snap`/`slab` and invoke `visit(target_pk, vector)`.
 ///
+/// Validates `ix` against the exact single-column non-unique vector contract before scanning
+/// (including empty tables) and rejects missing slots or non-vector, non-NULL values.
 /// Target PK bytes use the rowid suffix when the table has no primary key and canonical
 /// borrowed-value encoding (`ordered_vector_f32`) otherwise.
 pub(super) fn for_each_vector_row(
@@ -56,6 +58,12 @@ pub(super) fn for_each_vector_row(
     if !matches!(ix.method, IndexMethod::Hnsw | IndexMethod::Spfresh) {
         return Ok(());
     }
+    let ix_label = format!(
+        "{} \"{}\" ({}, {})",
+        errors.context, ix.name, ix.db_id, ix.index_oid
+    );
+    let invalid =
+        |reason: String| MaintenanceError::new(errors.invalid, format!("{ix_label}: {reason}"));
     let root_db_id = catalog_pin.root_of(ix.db_id).unwrap_or(ix.db_id);
     let branch_id = catalog_pin
         .databases
@@ -64,23 +72,54 @@ pub(super) fn for_each_vector_row(
         .and_then(|d| d.branch_id.as_deref());
     let tbl = catalog_pin
         .resolve_table(root_db_id, ix.table_oid, branch_id)
-        .ok_or_else(|| MaintenanceError::new(errors.missing_table.0, errors.missing_table.1))?;
-    let col_idx = ix
-        .columns
-        .first()
-        .and_then(|c| tbl.column_index(c))
-        .ok_or_else(|| MaintenanceError::new(errors.missing_column.0, errors.missing_column.1))?;
+        .ok_or_else(|| invalid(format!("missing table {}", ix.table_oid)))?;
+    if ix.unique {
+        return Err(invalid("must be non-unique".into()));
+    }
+    let [col_name] = ix.columns.as_slice() else {
+        return Err(invalid(format!(
+            "must cover exactly one column, got {}",
+            ix.columns.len()
+        )));
+    };
+    let col_idx = tbl.column_index_exact(col_name).ok_or_else(|| {
+        invalid(format!(
+            "column \"{col_name}\" does not exist (exact match required)"
+        ))
+    })?;
+    let col_type = &tbl.columns[col_idx].col_type;
+    if !matches!(col_type, RdbColumnType::Vector(_)) {
+        return Err(invalid(format!(
+            "column \"{col_name}\" must be vector type, got {col_type:?}"
+        )));
+    }
     let col_types = tbl.column_types();
     let missing = prepare_missing_defaults(tbl);
     let prefix = table_row_prefix(root_db_id, ix.table_oid);
-    let entries = scan_prefix_all(snap, branch_id, None, &prefix)
-        .map_err(|e| MaintenanceError::new(errors.scan.0, format!("{}: {e}", errors.scan.1)))?;
+    let entries = scan_prefix_all(snap, branch_id, None, &prefix).map_err(|e| {
+        MaintenanceError::new(errors.scan.0, format!("{ix_label} {}: {e}", errors.scan.1))
+    })?;
     for (k, v) in entries {
         let mut vals = decode_tuple(&v, &col_types, &missing, slab).map_err(|e| {
-            MaintenanceError::new(errors.decode.0, format!("{}: {e}", errors.decode.1))
+            MaintenanceError::new(
+                errors.decode.0,
+                format!("{ix_label} {}: {e}", errors.decode.1),
+            )
         })?;
-        if !matches!(vals.get(col_idx), Some(RdbValue::Vector(_))) {
-            continue;
+        match vals.get(col_idx) {
+            Some(RdbValue::Null) => continue,
+            Some(RdbValue::Vector(_)) => {}
+            Some(other) => {
+                return Err(invalid(format!(
+                    "expected vector or NULL in column \"{col_name}\", got {:?}",
+                    other.inferred_type()
+                )));
+            }
+            None => {
+                return Err(invalid(format!(
+                    "missing value slot {col_idx} for column \"{col_name}\""
+                )));
+            }
         }
         let pk = if tbl.primary_key_cols.is_empty() {
             k[prefix.len()..].to_vec()

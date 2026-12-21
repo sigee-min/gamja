@@ -1819,6 +1819,79 @@ async fn offline_vector_key_rebuild_contract_and_durability() {
             );
         }
     }
+    // Invalid vector index bindings across HNSW/SPFresh (empty + nullable non-empty).
+    let (eslr, eh0) = (esl.as_ref(), hash_file(&esrc));
+    let nsrc = _dir.path().join("v_null.img");
+    fs::copy(&esrc, &nsrc).unwrap();
+    let check_bad = |tag: &str, img: &std::path::Path, h0: blake3::Hash, kind: u8, want: &str| {
+        for idx in 0..2 {
+            let mut bad = ecat.clone();
+            let ix = &mut bad.indexes[idx];
+            match kind {
+                0 => ix.columns.push("id".into()),
+                1 => ix.columns = vec!["id".into()],
+                2 => ix.columns = vec!["V".into()],
+                _ => ix.unique = true,
+            }
+            let id_tok = [&p0, &p1][idx];
+            let ve = verify_store(img, &bad, eslr, 1024).unwrap_err();
+            assert!(
+                ve.code == vf && ve.message.contains(id_tok) && ve.message.contains(want),
+                "{tag}/{idx}: {ve:?}"
+            );
+            let pin = inventory_image(img, &bad, eslr, InspectionMode::SourceLegacy)
+                .unwrap()
+                .pin;
+            let (d, rp) = (
+                _dir.path().join(format!("vb_{tag}_{idx}.img")),
+                _dir.path().join(format!("vbr_{tag}_{idx}.txt")),
+            );
+            let mut rc = RebuildConfig::new(img.to_path_buf(), d.clone(), pin);
+            rc.report_path = Some(rp.clone());
+            let re = rebuild_store(&rc, &bad, eslr, None).unwrap_err();
+            let st_gone = !d.with_extension("img.staging").exists()
+                && !rp.with_extension("txt.staging").exists();
+            assert!(
+                re.code == ExitCode::SourceUnsafe
+                    && re.message.contains(id_tok)
+                    && re.message.contains(want)
+                    && !d.exists()
+                    && !rp.exists()
+                    && st_gone
+                    && hash_file(img) == h0,
+                "rebuild {tag}/{idx}: {re:?}"
+            );
+        }
+    };
+    for (tag, kind, want) in [
+        ("e_multi", 0, "exactly one"),
+        ("e_nonvec", 1, "vector type"),
+        ("e_case", 2, "exact match"),
+        ("e_uniq", 3, "non-unique"),
+    ] {
+        check_bad(tag, &esrc, eh0, kind, want);
+    }
+    // Mutating nsrc after empty checks avoids freeing esrc's directory extent from shared MemSlab.
+    {
+        let st = open_store(&nsrc, 32 << 20, false);
+        let eng = RdbEngine::open(
+            Arc::new(rdb::SingleStoreRouter::new(Arc::clone(&st))),
+            Arc::clone(&esl) as Arc<dyn SlabPort>,
+            new_platform_client(&st, &esl),
+            None,
+            rdb::RdbConfig::default(),
+        )
+        .unwrap();
+        eng.execute_statement(&s, "INSERT INTO vt VALUES (1, '[1.0]'), (2, NULL)", &[])
+            .await
+            .unwrap();
+    }
+    assert!(
+        verify_store(&nsrc, &ecat, eslr, 1024)
+            .unwrap()
+            .is_clean_target()
+    );
+    check_bad("n_multi", &nsrc, hash_file(&nsrc), 0, "exactly one");
     assert_eq!(hash_file(&dst_path), dh);
     // Unrebuilt legacy store: verify_store blocks with MixedState; vu holds only -0.0 and NULL,
     // so re-inserting -0.0 on a new id misses the legacy +0.0-encoded key and duplicates -0.0.
