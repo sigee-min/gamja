@@ -607,6 +607,11 @@ async fn emit_query_result<S: AsyncWrite + Unpin>(
     let formats = FormatCodes::resolve(result_formats, res.columns.len())
         .ok_or_else(|| RdbError::internal("result format count does not match column count"))?;
     for row in &res.rows[start_row..end] {
+        if row.values.len() != res.columns.len() {
+            return Err(RdbError::internal(
+                "result row width does not match column count",
+            ));
+        }
         let cells: Vec<Option<Vec<u8>>> = row
             .values
             .iter()
@@ -627,4 +632,65 @@ async fn emit_query_result<S: AsyncWrite + Unpin>(
     }
     out.check_overflow()?;
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn emit_query_result_rejects_mismatched_row_widths() {
+    use contracts::rdb::{RdbColumnMeta, RdbColumnType::Int4, RdbRow, RdbValue as V};
+
+    let (cols, s) = (
+        [
+            RdbColumnMeta::simple("a", Int4, true),
+            RdbColumnMeta::simple("b", Int4, true),
+        ],
+        Some,
+    );
+    let end_ok: &[u8] =
+        b"D\0\0\0\x12\0\x02\xff\xff\xff\xff\0\0\0\x04\0\0\0\x07C\0\0\0\x0dSELECT 2\0";
+    let pg_ok: &[u8] = b"D\0\0\0\x10\0\x02\0\0\0\x02-1\xff\xff\xff\xffs\0\0\0\x04";
+    for (rows, start, end, fmts, want) in [
+        (&[&[s(1)][..]][..], 0, 1, &[][..], None),
+        (&[&[s(1), s(2), s(3)][..]][..], 0, 1, &[], None),
+        (&[&[s(1), s(2)][..], &[s(3)][..]][..], 1, 2, &[], None),
+        (
+            &[&[s(1)][..], &[None, s(7)][..]][..],
+            1,
+            2,
+            &[0, 1],
+            Some(end_ok),
+        ),
+        (
+            &[&[s(-1), None][..], &[s(2), s(3)][..]][..],
+            0,
+            1,
+            &[0, 1],
+            Some(pg_ok),
+        ),
+    ] {
+        let rows = rows
+            .iter()
+            .map(|r| RdbRow {
+                values: r.iter().map(|v| v.map_or(V::Null, V::Int4)).collect(),
+            })
+            .collect();
+        let res = RdbQueryResult {
+            columns: cols.to_vec(),
+            rows,
+            command_tag: RdbCommandTag::Select(end as u64),
+            rows_affected: 0,
+            tx_id: None,
+            truncated: false,
+        };
+        let (mut out, mut sink) = (BackendBuf::new(), Vec::new());
+        let got = emit_query_result(&mut out, &mut sink, &res, fmts, start, end).await;
+        out.flush_to(&mut sink).await.unwrap();
+        match want {
+            None => assert_eq!(
+                (got.unwrap_err().code, sink.as_slice()),
+                (RdbErrorCode::InternalError, &[][..])
+            ),
+            Some(expected) => assert_eq!((got.is_ok(), sink.as_slice()), (true, expected)),
+        }
+    }
 }
