@@ -9,13 +9,14 @@
 //! - Listing pages one server page at a time (`StackRegistryClient::list`) round-robin across
 //!   accounts under [`SweepLimits`], keeping only unprocessed candidates from the active page.
 //! - Unavoidable retained state:
-//!   - `known_scopes` / `accounts`: O(active scopes/accounts), tenant credentials only (no
-//!     fallback to broader credentials); destroyed orphan scopes are removed.
-//!   - `first_missing`: O(missing preview targets) for grace timers; pruned only after a full
-//!     account listing pass completes cleanly without error.
+//!   - `known_scopes` / `accounts`: O(active scopes/accounts) with monotonic scope revisions,
+//!     tenant credentials only (never falls back to listing or broader credentials); destroyed
+//!     orphan scopes are removed only when the revision still matches.
+//!   - `first_missing`: per-account `BTreeMap` of missing preview targets for grace timers;
+//!     pruned only for an account whose full listing pass completed cleanly without error.
 //!   - `seen_cursors`: SHA-256 digests of continuation tokens capped at [`MAX_PAGES_PER_PASS`]
 //!     (4096 × 32 B = 128 KiB worst case per active discovery/account).
-//! - Locks are never held across `.await`; every async step revalidates captured epochs.
+//! - Locks are never held across `.await`; every async step revalidates captured epochs and scope.
 
 use super::{KIND, PreviewController};
 use crate::{
@@ -154,7 +155,8 @@ struct AccountSweep {
     seen_cursors: BTreeSet<[u8; 32]>,
     pending: VecDeque<OrphanCandidate>,
     client: Option<Arc<PublicClient>>,
-    attempted: BTreeSet<StackTarget>,
+    cleanup_cursor: Option<StackTarget>,
+    cleanup_done: bool,
 }
 
 impl AccountSweep {
@@ -168,7 +170,8 @@ impl AccountSweep {
             seen_cursors: BTreeSet::new(),
             pending: VecDeque::new(),
             client: None,
-            attempted: BTreeSet::new(),
+            cleanup_cursor: None,
+            cleanup_done: false,
         }
     }
 
@@ -179,21 +182,58 @@ impl AccountSweep {
         self.seen_cursors.clear();
         self.pending.clear();
         self.client = None;
-        self.attempted.clear();
+        self.cleanup_cursor = None;
+        self.cleanup_done = false;
     }
+}
 
-    fn is_eligible(
-        &self,
-        target: &StackTarget,
-        entry: &MissingEntry,
-        now_ms: u64,
-        grace_ms: u64,
-    ) -> bool {
-        self.status == AccountStatus::Complete
-            && entry.seen_epoch == self.epoch
-            && !self.attempted.contains(target)
-            && now_ms.saturating_sub(entry.first_seen_ms) >= grace_ms
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopeEntry {
+    scope: SweepScope,
+    rev: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelectedScope {
+    scope: SweepScope,
+    recorded_rev: Option<u64>,
+}
+
+/// Single scope decision owner used for candidate selection, registry verification, and cleanup.
+/// Never falls back to an account listing client or a different namespace's role.
+fn resolve_cleanup_scope(
+    known_scopes: &BTreeMap<String, ScopeEntry>,
+    target: &StackTarget,
+    cand: &OrphanCandidate,
+    acct_scopes: &[SweepScope],
+) -> Result<SelectedScope, &'static str> {
+    if let Some(entry) = known_scopes.get(&cand.manager) {
+        if entry.scope.account != target.account
+            || entry.scope.namespace != cand.cr_namespace
+            || validate_role_arn(Some(&entry.scope.role_arn), Some(&target.account)).is_err()
+        {
+            return Err("recorded scope disagrees with candidate");
+        }
+        return Ok(SelectedScope {
+            scope: entry.scope.clone(),
+            recorded_rev: Some(entry.rev),
+        });
     }
+    let mut matches = acct_scopes.iter().filter(|s| {
+        s.account == target.account
+            && s.namespace == cand.cr_namespace
+            && validate_role_arn(Some(&s.role_arn), Some(&target.account)).is_ok()
+    });
+    let Some(first) = matches.next() else {
+        return Err("no authorized scope for candidate namespace after restart");
+    };
+    if matches.next().is_some() {
+        return Err("ambiguous scopes for candidate namespace after restart");
+    }
+    Ok(SelectedScope {
+        scope: first.clone(),
+        recorded_rev: None,
+    })
 }
 
 struct MissingEntry {
@@ -207,8 +247,16 @@ struct CleanupTask {
     acct_epoch: u64,
     target: StackTarget,
     candidate: OrphanCandidate,
-    recorded_scope: Option<SweepScope>,
-    listing_client: Option<Arc<PublicClient>>,
+    selected: SelectedScope,
+}
+
+enum NextCleanup {
+    Task(Box<CleanupTask>),
+    Rejected {
+        target: StackTarget,
+        manager: String,
+        reason: &'static str,
+    },
 }
 
 enum SweepPhase {
@@ -230,16 +278,23 @@ impl Default for SweepPhase {
 pub(super) struct SweepState {
     epoch: u64,
     next_account_epoch: u64,
-    known_scopes: BTreeMap<String, SweepScope>,
-    first_missing: BTreeMap<StackTarget, MissingEntry>,
+    next_scope_rev: u64,
+    known_scopes: BTreeMap<String, ScopeEntry>,
+    first_missing: BTreeMap<String, BTreeMap<StackTarget, MissingEntry>>,
     phase: SweepPhase,
     peak_buffered_rows: usize,
+    peak_cleanup_visits: usize,
 }
 
 impl SweepState {
     fn alloc_account_epoch(&mut self) -> u64 {
         self.next_account_epoch = self.next_account_epoch.wrapping_add(1);
         self.next_account_epoch
+    }
+
+    fn alloc_scope_rev(&mut self) -> u64 {
+        self.next_scope_rev = self.next_scope_rev.wrapping_add(1);
+        self.next_scope_rev
     }
 
     fn account_if_current(
@@ -282,30 +337,78 @@ impl SweepState {
     }
 
     fn clear_missing(&mut self, epoch: u64, target: &StackTarget) {
-        if self.epoch == epoch {
-            self.first_missing.remove(target);
+        if self.epoch == epoch
+            && let Some(entries) = self.first_missing.get_mut(&target.account)
+        {
+            entries.remove(target);
+            if entries.is_empty() {
+                self.first_missing.remove(&target.account);
+            }
         }
     }
 
+    fn is_cleanup_current(&self, task: &CleanupTask, now_ms: u64, grace_ms: u64) -> bool {
+        let Some(acct) = self.account_if_current(task.epoch, &task.target.account, task.acct_epoch)
+        else {
+            return false;
+        };
+        if acct.status != AccountStatus::Complete {
+            return false;
+        }
+        let missing_ok = self
+            .first_missing
+            .get(&task.target.account)
+            .and_then(|m| m.get(&task.target))
+            .is_some_and(|e| {
+                e.seen_epoch == task.acct_epoch
+                    && e.candidate.manager == task.candidate.manager
+                    && now_ms.saturating_sub(e.first_seen_ms) >= grace_ms
+            });
+        missing_ok
+            && resolve_cleanup_scope(
+                &self.known_scopes,
+                &task.target,
+                &task.candidate,
+                &acct.scopes,
+            )
+            .is_ok_and(|fresh| fresh == task.selected)
+    }
+
     pub(super) fn register_scope(&mut self, key: String, scope: SweepScope) {
-        let prev = self.known_scopes.insert(key, scope.clone());
-        if prev.as_ref() == Some(&scope) {
+        if self
+            .known_scopes
+            .get(&key)
+            .is_some_and(|cur| cur.scope == scope)
+        {
             return;
         }
-        if matches!(self.phase, SweepPhase::Active { .. }) {
-            for target_account in prev
-                .map(|p| p.account)
-                .into_iter()
-                .chain([scope.account.clone()])
-            {
-                let needs_reset = matches!(
-                    &self.phase,
-                    SweepPhase::Active { accounts, .. }
-                        if accounts.get(&target_account).is_some_and(|a| !a.scopes.contains(&scope))
-                );
-                if needs_reset {
-                    self.fail_account(&target_account);
-                }
+        let rev = self.alloc_scope_rev();
+        let prev = self.known_scopes.insert(
+            key,
+            ScopeEntry {
+                scope: scope.clone(),
+                rev,
+            },
+        );
+        if !matches!(self.phase, SweepPhase::Active { .. }) {
+            return;
+        }
+        let prev_changed = prev.is_some();
+        let affected: Vec<String> = prev
+            .map(|p| p.scope.account)
+            .into_iter()
+            .chain([scope.account.clone()])
+            .collect();
+        for target_account in affected {
+            let needs_reset = matches!(
+                &self.phase,
+                SweepPhase::Active { accounts, .. }
+                    if accounts.get(&target_account).is_some_and(|a| {
+                        prev_changed || !a.scopes.contains(&scope)
+                    })
+            );
+            if needs_reset {
+                self.fail_account(&target_account);
             }
         }
     }
@@ -334,8 +437,18 @@ impl SweepState {
         };
         let pass_epoch = acct.epoch;
         acct.status = AccountStatus::Complete;
-        self.first_missing
-            .retain(|target, entry| target.account != account || entry.seen_epoch == pass_epoch);
+        acct.cleanup_cursor = None;
+        let empty = match self.first_missing.get_mut(account) {
+            Some(entries) => {
+                entries.retain(|_, entry| entry.seen_epoch == pass_epoch);
+                entries.is_empty()
+            }
+            None => true,
+        };
+        if empty {
+            self.first_missing.remove(account);
+        }
+        acct.cleanup_done = empty;
     }
 
     fn next_listing_account(&mut self, can_drain: bool, can_fetch: bool) -> Option<(String, bool)> {
@@ -355,7 +468,13 @@ impl SweepState {
         })
     }
 
-    fn next_cleanup_target(&mut self, now_ms: u64, grace_ms: u64) -> Option<CleanupTask> {
+    fn next_cleanup_target(
+        &mut self,
+        now_ms: u64,
+        grace_ms: u64,
+        remaining_visits: &mut usize,
+        turn_visits: &mut usize,
+    ) -> Option<NextCleanup> {
         let SweepPhase::Active {
             accounts,
             next_cleanup_account,
@@ -364,23 +483,58 @@ impl SweepState {
         else {
             return None;
         };
-        let (acct_name, (target, candidate)) =
-            pick_round_robin(accounts, next_cleanup_account, |name, acct| {
-                self.first_missing.iter().find_map(|(t, e)| {
-                    (t.account == name && acct.is_eligible(t, e, now_ms, grace_ms))
-                        .then(|| (t.clone(), e.candidate.clone()))
+        while *remaining_visits > 0 {
+            let Some((acct_name, ())) =
+                pick_round_robin(accounts, next_cleanup_account, |_, acct| {
+                    (acct.status == AccountStatus::Complete && !acct.cleanup_done).then_some(())
                 })
-            })?;
-        let acct = accounts.get_mut(&acct_name)?;
-        acct.attempted.insert(target.clone());
-        Some(CleanupTask {
-            epoch: self.epoch,
-            acct_epoch: acct.epoch,
-            target,
-            recorded_scope: self.known_scopes.get(&candidate.manager).cloned(),
-            candidate,
-            listing_client: acct.client.clone(),
-        })
+            else {
+                return None;
+            };
+            let acct = accounts.get_mut(&acct_name)?;
+            let start = match acct.cleanup_cursor.as_ref() {
+                Some(t) => Bound::Excluded(t),
+                None => Bound::Unbounded,
+            };
+            let entries = self.first_missing.get(&acct_name);
+            let Some((target, entry)) =
+                entries.and_then(|m| m.range((start, Bound::Unbounded)).next())
+            else {
+                acct.cleanup_done = true;
+                continue;
+            };
+            let target = target.clone();
+            let done_after = entries
+                .and_then(|m| m.range((Bound::Excluded(&target), Bound::Unbounded)).next())
+                .is_none();
+            acct.cleanup_cursor = Some(target.clone());
+            acct.cleanup_done = done_after;
+            *remaining_visits -= 1;
+            *turn_visits += 1;
+            if entry.seen_epoch != acct.epoch
+                || now_ms.saturating_sub(entry.first_seen_ms) < grace_ms
+            {
+                continue;
+            }
+            let cand = entry.candidate.clone();
+            return Some(
+                match resolve_cleanup_scope(&self.known_scopes, &target, &cand, &acct.scopes) {
+                    Ok(selected) => NextCleanup::Task(Box::new(CleanupTask {
+                        epoch: self.epoch,
+                        acct_epoch: acct.epoch,
+                        target,
+                        candidate: cand,
+                        selected,
+                    })),
+                    Err(reason) => NextCleanup::Rejected {
+                        target,
+                        manager: cand.manager,
+                        reason,
+                    },
+                },
+            );
+        }
+        None
     }
 
     fn commit_discovery(&mut self) {
@@ -388,11 +542,11 @@ impl SweepState {
             return;
         };
         let mut unique = disc.staging;
-        for scope in self.known_scopes.values() {
+        for entry in self.known_scopes.values() {
             unique
-                .entry(scope.account.clone())
+                .entry(entry.scope.account.clone())
                 .or_default()
-                .insert(scope.clone());
+                .insert(entry.scope.clone());
         }
         let accounts = unique
             .into_iter()
@@ -450,6 +604,11 @@ impl PreviewController {
         self.sweep.lock().peak_buffered_rows
     }
 
+    /// High-water mark of cleanup candidates examined in a single sweep turn.
+    pub fn peak_cleanup_visits(&self) -> usize {
+        self.sweep.lock().peak_cleanup_visits
+    }
+
     /// Execute one bounded orphan sweep tick, returning the number of destroyed branches.
     pub async fn sweep_once(&self, ctx: &ControllerContext) -> usize {
         let mut budget = self.sweep_limits.normalized();
@@ -460,20 +619,19 @@ impl PreviewController {
             return 0;
         }
         self.advance_listing(ctx, now_ms, &mut budget).await;
-        let destroyed = self
+        let (destroyed, visits) = self
             .advance_cleanup(ctx, now_ms, grace_ms, &mut budget)
             .await;
 
         let mut state = self.sweep.lock();
+        state.peak_cleanup_visits = state.peak_cleanup_visits.max(visits);
         let done = matches!(
             &state.phase,
             SweepPhase::Active { accounts, .. }
-                if accounts.values().all(|a| a.status != AccountStatus::Listing)
-                    && !state.first_missing.iter().any(|(t, e)| {
-                        accounts
-                            .get(&t.account)
-                            .is_some_and(|a| a.is_eligible(t, e, now_ms, grace_ms))
-                    })
+                if accounts.values().all(|a| {
+                    a.status == AccountStatus::Failed
+                        || (a.status == AccountStatus::Complete && a.cleanup_done)
+                })
         );
         if done {
             state.phase = SweepPhase::default();
@@ -631,20 +789,29 @@ impl PreviewController {
         };
         match lookup {
             Ok(Some(_)) => {
-                state.first_missing.remove(&target);
+                state.clear_missing(epoch, &target);
             }
             // Never destroy on a transient K8s API error, and keep recorded missing entries alive.
             Err(_) => {
-                if let Some(entry) = state.first_missing.get_mut(&target) {
+                if let Some(entry) = state
+                    .first_missing
+                    .get_mut(account)
+                    .and_then(|m| m.get_mut(&target))
+                {
                     entry.seen_epoch = acct_epoch;
                 }
             }
             Ok(None) => {
-                let entry = state.first_missing.entry(target).or_insert(MissingEntry {
-                    first_seen_ms: now_ms,
-                    seen_epoch: acct_epoch,
-                    candidate: cand.clone(),
-                });
+                let entry = state
+                    .first_missing
+                    .entry(account.to_owned())
+                    .or_default()
+                    .entry(target)
+                    .or_insert(MissingEntry {
+                        first_seen_ms: now_ms,
+                        seen_epoch: acct_epoch,
+                        candidate: cand.clone(),
+                    });
                 entry.seen_epoch = acct_epoch;
                 entry.candidate = cand;
             }
@@ -740,74 +907,107 @@ impl PreviewController {
         now_ms: u64,
         grace_ms: u64,
         budget: &mut SweepLimits,
-    ) -> usize {
+    ) -> (usize, usize) {
         let preview_res = api_resource(KIND);
         let mut destroyed = 0usize;
+        let mut visits = 0usize;
 
-        while budget.max_cleanups > 0 && budget.max_lookups >= 2 {
-            let Some(CleanupTask {
-                epoch,
-                acct_epoch,
-                target,
-                candidate: cand,
-                recorded_scope,
-                listing_client,
-            }) = self.sweep.lock().next_cleanup_target(now_ms, grace_ms)
-            else {
+        while budget.max_cleanups > 0 && budget.max_lookups >= 2 && budget.max_candidates > 0 {
+            let Some(next) = self.sweep.lock().next_cleanup_target(
+                now_ms,
+                grace_ms,
+                &mut budget.max_candidates,
+                &mut visits,
+            ) else {
                 break;
+            };
+            let task = match next {
+                NextCleanup::Task(task) => *task,
+                NextCleanup::Rejected {
+                    target,
+                    manager,
+                    reason,
+                } => {
+                    model::log::warn(
+                        "gamja-operator",
+                        "orphan preview cleanup skipped",
+                        &[
+                            model::log::Field::display("target", &target),
+                            model::log::Field::str("manager", &manager),
+                            model::log::Field::str("reason", reason),
+                        ],
+                    );
+                    continue;
+                }
             };
             budget.max_lookups -= 2;
 
             // Revalidate live CR absence immediately before destroy.
             let api = Api::<DynamicObject>::namespaced_with(
                 ctx.client.clone(),
-                &cand.cr_namespace,
+                &task.candidate.cr_namespace,
                 &preview_res,
             );
-            match api.get_opt(&cand.cr_name).await {
+            match api.get_opt(&task.candidate.cr_name).await {
                 Ok(None) => {}
                 Ok(Some(_)) => {
-                    self.sweep.lock().clear_missing(epoch, &target);
+                    self.sweep.lock().clear_missing(task.epoch, &task.target);
                     continue;
                 }
                 Err(_) => continue,
             }
 
-            let scope_client = match recorded_scope {
-                Some(scope) => build_public_client(ctx, &scope.namespace, &scope.role_arn)
-                    .await
-                    .ok(),
-                None => None,
-            };
-            let Some(destroy_client) = scope_client.or(listing_client) else {
-                continue;
+            let destroy_client = match build_public_client(
+                ctx,
+                &task.selected.scope.namespace,
+                &task.selected.scope.role_arn,
+            )
+            .await
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    model::log::warn(
+                        "gamja-operator",
+                        "orphan preview cleanup skipped: scope client failed",
+                        &[
+                            model::log::Field::display("target", &task.target),
+                            model::log::Field::str("manager", &task.candidate.manager),
+                            model::log::Field::str("namespace", &task.selected.scope.namespace),
+                            model::log::Field::str("role_arn", &task.selected.scope.role_arn),
+                            model::log::Field::str("error", err),
+                        ],
+                    );
+                    continue;
+                }
             };
 
-            // Revalidate authoritative registry ownership and target immediately before destroy.
-            let registry = StackRegistryClient::public(destroy_client.clone(), vec![]);
-            let Ok((summary, _, _)) = registry.get(&target).await else {
-                continue;
-            };
-            let key = format!("{}/{}", target.stack, target.target);
-            if !orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
-                .is_some_and(|fresh| fresh.manager == cand.manager)
+            if !self
+                .sweep
+                .lock()
+                .is_cleanup_current(&task, now_ms, grace_ms)
             {
-                self.sweep.lock().clear_missing(epoch, &target);
                 continue;
             }
 
-            // Re-check epoch, complete status, and grace fence after awaits before destroy.
-            let still_eligible = {
-                let state = self.sweep.lock();
-                state
-                    .account_if_current(epoch, &target.account, acct_epoch)
-                    .is_some_and(|a| a.status == AccountStatus::Complete)
-                    && state
-                        .first_missing
-                        .get(&target)
-                        .is_some_and(|e| now_ms.saturating_sub(e.first_seen_ms) >= grace_ms)
+            // Revalidate authoritative registry ownership and target immediately before destroy.
+            let registry = StackRegistryClient::public(destroy_client.clone(), vec![]);
+            let Ok((summary, _, _)) = registry.get(&task.target).await else {
+                continue;
             };
-            if !still_eligible {
+            let key = format!("{}/{}", task.target.stack, task.target.target);
+            if !orphan_candidate(&self.cluster_uid, &key, summary.manager.as_deref())
+                .is_some_and(|fresh| fresh.manager == task.candidate.manager)
+            {
+                self.sweep.lock().clear_missing(task.epoch, &task.target);
+                continue;
+            }
+
+            // Re-check leadership, account epoch, complete status, grace, and current scope right before destroy.
+            if !self
+                .sweep
+                .lock()
+                .is_cleanup_current(&task, now_ms, grace_ms)
+            {
                 continue;
             }
 
@@ -820,18 +1020,27 @@ impl PreviewController {
             let started = std::time::Instant::now();
             match destroy_branch(
                 &deploy_client,
-                &target.account,
-                &cand.stack,
-                &cand.branch,
-                &cand.manager,
+                &task.target.account,
+                &task.candidate.stack,
+                &task.candidate.branch,
+                &task.candidate.manager,
             )
             .await
             {
                 Ok(_) => {
                     let mut state = self.sweep.lock();
-                    if state.epoch == epoch {
-                        state.first_missing.remove(&target);
-                        state.known_scopes.remove(&cand.manager);
+                    if state.epoch == task.epoch {
+                        state.clear_missing(task.epoch, &task.target);
+                        if state
+                            .known_scopes
+                            .get(&task.candidate.manager)
+                            .is_some_and(|e| {
+                                Some(e.rev) == task.selected.recorded_rev
+                                    && e.scope == task.selected.scope
+                            })
+                        {
+                            state.known_scopes.remove(&task.candidate.manager);
+                        }
                     }
                     drop(state);
                     ctx.metrics.record_reconcile(
@@ -851,13 +1060,13 @@ impl PreviewController {
                         "gamja-operator",
                         "orphan preview sweep failed",
                         &[
-                            model::log::Field::display("target", &target),
+                            model::log::Field::display("target", &task.target),
                             model::log::Field::display("error", &err),
                         ],
                     );
                 }
             }
         }
-        destroyed
+        (destroyed, visits)
     }
 }
