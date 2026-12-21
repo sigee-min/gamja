@@ -14,7 +14,12 @@ fn length_and_octet_length_semantics() {
         region: "us-east-1",
         outbox: &mut outbox,
     };
-    let row = EvalRow::empty();
+    let (cols, vals) = ([(None, "c".into())], [RdbValue::Text("가a".into())]);
+    let row = EvalRow {
+        columns: &cols,
+        values: &vals,
+    };
+    let i = RdbValue::Int4;
     for (arg, wl, wo) in [
         ("CAST('abc' AS bytea)", RdbValue::Int4(3), RdbValue::Int4(3)),
         ("CAST('' AS bytea)", RdbValue::Int4(0), RdbValue::Int4(0)),
@@ -34,12 +39,32 @@ fn length_and_octet_length_semantics() {
             RdbValue::Int4(2),
             RdbValue::Int4(4),
         ),
+        ("CASE WHEN FALSE THEN 1 / 0 ELSE $1 END", i(3), i(3)),
+        ("CASE WHEN FALSE THEN 1 / 0 ELSE $2 END", i(1), i(1)),
+        ("CASE 1 WHEN 2 THEN 'x' END", RdbValue::Null, RdbValue::Null),
+        (
+            "CASE 1 WHEN 2 THEN aws_sqs.send_message('q','b') ELSE CASE WHEN FALSE THEN 1/0 ELSE c END END",
+            i(2),
+            i(4),
+        ),
+        ("CASE WHEN FALSE THEN 1/0 ELSE lower('AB') END", i(2), i(2)),
     ] {
         for (f, w) in [("length", wl), ("octet_length", wo)] {
             let expr = crate::sql::parse_expr_str(&format!("{f}({arg})")).unwrap();
             assert_eq!(eval_expr(&expr, &row, &mut ctx).unwrap(), w, "{f}({arg})");
         }
     }
+    let hits = std::cell::Cell::new(0);
+    let hook = |e: &Expr| {
+        matches!(e, Expr::Column { name, .. } if name == "c").then(|| {
+            hits.set(hits.get() + 1);
+            RdbValue::Text("bound".into())
+        })
+    };
+    let be =
+        crate::sql::parse_expr_str("octet_length(CASE WHEN FALSE THEN 1/0 ELSE c END)").unwrap();
+    let got = eval_expr_with_agg(&be, &row, &mut ctx, Some(&hook), &mut |_, _| unreachable!());
+    assert_eq!((got.unwrap(), hits.get()), (i(5), 1));
     for (sql, msg) in [
         ("length()", "function requires 1 argument"),
         ("octet_length()", "octet_length requires 1 argument"),
@@ -86,6 +111,8 @@ fn length_and_octet_length_semantics() {
         ("aws_sqs.send_message('q','b','g','d',1 / 0)", "42883"),
         ("CASE 1 ELSE 9 END", "42601"),
         ("CASE 1 END", "42601"),
+        ("CASE WHEN FALSE THEN 'a' ELSE 1 / 0 END", "22012"),
+        ("CASE WHEN 1 / 0 = 0 THEN 'a' ELSE $1 END", "22012"),
         ("CASE WHEN 1 THEN 7 ELSE 9 END", "42804"),
         (
             "CASE WHEN 1 THEN 7 ELSE aws_sqs.send_message('q','b') END",
@@ -162,6 +189,10 @@ fn length_and_octet_length_semantics() {
             "coalesce(NULL, aws_sqs.send_message('q','b'), 1 / 0)",
             "staged",
         ),
+        (
+            "CASE WHEN FALSE THEN 1 / 0 ELSE aws_sqs.send_message('q','b') END",
+            "staged",
+        ),
     ] {
         let expr = crate::sql::parse_expr_str(sql).unwrap();
         assert_eq!(
@@ -170,12 +201,13 @@ fn length_and_octet_length_semantics() {
             "{sql}"
         );
     }
-    assert_eq!(ctx.outbox.len(), 3);
-    for (m, (g, d)) in
-        ctx.outbox
-            .drain(..)
-            .zip([(None, None), (Some("g"), Some("d")), (None, None)])
-    {
+    assert_eq!(ctx.outbox.len(), 4);
+    for (m, (g, d)) in ctx.outbox.drain(..).zip([
+        (None, None),
+        (Some("g"), Some("d")),
+        (None, None),
+        (None, None),
+    ]) {
         assert_eq!((m.queue_url_or_arn.as_str(), m.body.as_str()), ("q", "b"));
         assert_eq!(m.message_group_id.as_deref(), g);
         assert_eq!(m.message_deduplication_id.as_deref(), d);
