@@ -50,6 +50,15 @@ pub(super) fn encode_framed(
     Ok(buf)
 }
 
+pub(super) fn check_frame_limit(len: usize, max_frame_bytes: usize) -> Result<()> {
+    if len <= max_frame_bytes {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(
+        format!("wire frame exceeds {max_frame_bytes} byte limit").into(),
+    ))
+}
+
 pub(super) fn encode_framed_into_with_limits(
     kind: FrameKind,
     out: &mut Vec<u8>,
@@ -61,15 +70,11 @@ pub(super) fn encode_framed_into_with_limits(
     out.reserve(8);
     out.extend_from_slice(TABLE_WIRE_MAGIC);
     out.push(kind as u8);
-    if let Err(err) = f(&mut Writer::into_sink(out, max_item_bytes)) {
+    if let Err(err) = f(&mut Writer::into_sink(out, max_item_bytes))
+        .and_then(|()| check_frame_limit(out.len() - start, max_frame_bytes))
+    {
         out.truncate(start);
         return Err(err);
-    }
-    if out.len() - start > max_frame_bytes {
-        out.truncate(start);
-        return Err(Error::InvalidArgument(
-            format!("wire frame exceeds {max_frame_bytes} byte limit").into(),
-        ));
     }
     Ok(())
 }

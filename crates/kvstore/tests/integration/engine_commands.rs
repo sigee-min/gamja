@@ -1503,3 +1503,56 @@ fn collection_args(cmd: &str, count: usize) -> Vec<String> {
     }
     args
 }
+
+#[test]
+fn branch_writes_isolation_stale_binding_and_preflight_zero_dispatch() {
+    use contracts::table::kv_branch::{Binding, KvBranchPort, Read, Selector};
+    use contracts::table::{TablePort as Tp, TableRpcResponse as R, TransactWriteReq as Tx};
+    struct Br(Arc<RealKvTable>);
+    impl KvBranchPort for Br {
+        fn bind(&self, _: &Selector) -> model::Result<String> {
+            Ok("s".into())
+        }
+        fn read(&self, b: &Binding, r: Read) -> model::Result<R> {
+            match (b.incarnation.as_str(), r) {
+                ("i1", Read::Get(x)) => self.0.get_item(&x).map(R::GetItem),
+                ("i1", Read::Batch(x)) => self.0.batch_get(&x).map(R::BatchGet),
+                ("i1", Read::Query(x)) => self.0.query(&x).map(R::Query),
+                ("i1", Read::Check) => Ok(R::Ack),
+                _ => Err(model::Error::Conflict("stale".into())),
+            }
+        }
+        fn transact(&self, b: &Binding, r: &Tx) -> model::Result<()> {
+            if b.incarnation == "i1" {
+                return Tp::transact_write(self.0.as_ref(), r).map(|_| ());
+            }
+            Err(model::Error::Conflict("stale".into()))
+        }
+    }
+    let ((main, mt, _), bt) = (make_engine(1_000, None), Arc::new(RealKvTable::new()));
+    let b: Binding = serde_json::from_str(r#"{"selector":{"owner":"o","namespace":"ns","region":"r","cluster":"cl","stack":"s"},"incarnation":"i1"}"#).unwrap();
+    let mut sb = b.clone();
+    sb.incarnation = "old".into();
+    let p: Arc<dyn KvBranchPort> = Arc::new(Br(bt.clone()));
+    let br = main.for_branch(p.clone(), b.clone());
+    let st = main.for_branch(p, sb.clone());
+    let mut ms = SessionState::new(1, "ns", "cl", false);
+    let mut bs = SessionState::new(2, "ns", "cl", false);
+    let mut ss = SessionState::new(3, "ns", "cl", false);
+    (bs.branch, ss.branch) = (Some(b), Some(sb));
+    let err = |e: &KvEngine, s: &mut _, c| matches!(exec(e, s, c), RespValue::SimpleError(_));
+    assert_eq!(exec(&main, &mut ms, &["SET", "k", "m"]), RespValue::ok());
+    assert_eq!(exec(&br, &mut bs, &["SET", "k", "b"]), RespValue::ok());
+    assert_eq!(exec(&main, &mut ms, &["GET", "k"]), RespValue::bulk("m"));
+    assert_eq!(exec(&br, &mut bs, &["GET", "k"]), RespValue::bulk("b"));
+    assert!(err(&st, &mut ss, &["SET", "k", "x"]));
+    assert_eq!(exec(&br, &mut bs, &["GET", "k"]), RespValue::bulk("b"));
+    let c = |t: &RealKvTable| t.transact_write_calls.load(SeqCst);
+    let before = (c(&mt), c(&bt));
+    let mut big = vec!["MSET".to_owned()];
+    (0..22).for_each(|i| big.extend([format!("p{i:02}"), "v".repeat(399_000)]));
+    let over = |r| matches!(r, RespValue::SimpleError(m) if m.starts_with(b"ERR request exceeds TablePort frame budget"));
+    assert!(over(run_args(&main, &mut ms, &big)) && over(run_args(&br, &mut bs, &big)));
+    assert!(err(&br, &mut ms, &["SET", "k", "no"]));
+    assert_eq!((c(&mt), c(&bt)), before);
+}

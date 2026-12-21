@@ -11,8 +11,8 @@ use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchWriteReq, BatchWriteResp,
     BatchWriteTableOps, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeyCondition,
     KeyScalar, MAX_QUERY_LIMIT, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
-    ScanReq, TableId, TableKey, TablePort, TableRpcRequest, TableScanPort, TransactWriteAction,
-    TransactWriteReq, TransactWriteResp, encode_rpc_request, platform_specs::kvstore_data_spec,
+    ScanReq, TableId, TableKey, TablePort, TableRpcRequestRef, TableScanPort, TransactWriteAction,
+    TransactWriteReq, TransactWriteResp, platform_specs::kvstore_data_spec,
 };
 use contracts_test_support::{MemSlab, TestTablePort, impl_table_port};
 use kvstore::{KvEngine, PubSubBroker, PubSubScope, RespValue, SessionState};
@@ -320,7 +320,7 @@ impl TestTablePort for RealKvTable {
         self.ensure_table(req.table_id)?;
         self.run_before_write_hook();
         self.put_calls.fetch_add(1, Ordering::SeqCst);
-        encode_rpc_request(&TableRpcRequest::PutItem(req.clone()))?;
+        TableRpcRequestRef::PutItem(req).validate(false)?;
         self.engine.put_item(req)
     }
 
@@ -412,7 +412,7 @@ impl TestTablePort for RealKvTable {
                 "injected failure on batch_write call #{call_no}"
             )));
         }
-        encode_rpc_request(&TableRpcRequest::BatchWrite(req.clone()))?;
+        TableRpcRequestRef::BatchWrite(req).validate(false)?;
         for t in &req.tables {
             self.ensure_table(t.table_id)?;
         }
@@ -454,7 +454,7 @@ impl TestTablePort for RealKvTable {
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         self.run_before_write_hook();
         self.transact_write_calls.fetch_add(1, Ordering::SeqCst);
-        encode_rpc_request(&TableRpcRequest::TransactWrite(req.clone()))?;
+        TableRpcRequestRef::TransactWrite(req).validate(false)?;
         for action in &req.items {
             let table_id = match action.as_ref() {
                 TransactWriteAction::Put { table_id, .. }
