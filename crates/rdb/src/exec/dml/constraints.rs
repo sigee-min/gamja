@@ -39,37 +39,40 @@ pub(crate) struct CheckConstraintCtx<'a> {
     pub(crate) subject: &'a str,
 }
 
+impl CheckConstraintCtx<'_> {
+    /// Evaluate a CHECK expression; returns `Ok(false)` on violation, `Ok(true)` for TRUE or UNKNOWN.
+    pub(crate) fn eval(
+        session: &StatementSession<'_>,
+        expr: &Expr,
+        erow: &EvalRow<'_>,
+        params: &[RdbValue],
+        region: &str,
+    ) -> RdbResult<bool> {
+        let mut outbox = Vec::new();
+        let mut ctx = EvalContext {
+            session,
+            params,
+            region,
+            outbox: &mut outbox,
+        };
+        let val = eval_expr(expr, erow, &mut ctx)?;
+        session.check_timeout()?;
+        Ok(as_bool(&val)? != Some(false))
+    }
+
+    pub(crate) fn violation(&self) -> RdbError {
+        RdbError::check_violation(format!(
+            "{} for relation \"{}\" violates check constraint \"{}\"",
+            self.subject, self.table, self.name
+        ))
+    }
+}
+
 pub(super) struct ExistingRow<'a> {
     pub(super) key: &'a [u8],
     pub(super) pk: &'a [u8],
     pub(super) bytes: &'a [u8],
     pub(super) vals: &'a [RdbValue],
-}
-
-pub(crate) fn eval_check_expr(
-    session: &StatementSession<'_>,
-    expr: &Expr,
-    erow: &EvalRow<'_>,
-    params: &[RdbValue],
-    region: &str,
-    target: CheckConstraintCtx<'_>,
-) -> RdbResult<()> {
-    let mut outbox = Vec::new();
-    let mut ctx = EvalContext {
-        session,
-        params,
-        region,
-        outbox: &mut outbox,
-    };
-    let val = eval_expr(expr, erow, &mut ctx)?;
-    session.check_timeout()?;
-    if as_bool(&val)? == Some(false) {
-        return Err(RdbError::check_violation(format!(
-            "{} for relation \"{}\" violates check constraint \"{}\"",
-            target.subject, target.table, target.name
-        )));
-    }
-    Ok(())
 }
 
 impl RdbEngine {
@@ -132,18 +135,14 @@ impl RdbEngine {
             if let TableConstraint::Check { name, expr_sql } = con {
                 session.check_timeout()?;
                 let expr = bind_check_constraint(&eval_cols, name, expr_sql)?;
-                eval_check_expr(
-                    session,
-                    &expr,
-                    &erow,
-                    params,
-                    &self.config.region,
-                    CheckConstraintCtx {
+                if !CheckConstraintCtx::eval(session, &expr, &erow, params, &self.config.region)? {
+                    return Err(CheckConstraintCtx {
                         table: &dctx.tbl.name,
                         name,
                         subject: "new row",
-                    },
-                )?;
+                    }
+                    .violation());
+                }
             }
         }
         Ok(())

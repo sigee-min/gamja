@@ -10,7 +10,7 @@ mod modify;
 use constraints::ExistingRow;
 pub(crate) use constraints::{
     BoundForeignKey, CheckConstraintCtx, FkDef, FkErrors, PendingInboundFkChecks,
-    bind_check_constraint, bind_foreign_key, eval_check_expr,
+    bind_check_constraint, bind_foreign_key,
 };
 pub(in crate::exec) use copy::CopyRequest;
 pub(crate) use merge::MergeRow;
