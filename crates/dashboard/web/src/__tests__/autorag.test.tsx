@@ -5,6 +5,7 @@ import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import * as autoIndexApi from '@/lib/api/storage/autoIndex';
 import type { AutoRagStatusReply } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { BucketTools } from '@/views/user/browser/BucketTools';
@@ -31,6 +32,17 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getUserUsage: vi.fn(),
     containerCommand: vi.fn(),
     getUserEndpoints: vi.fn(),
+  };
+});
+
+vi.mock('@/lib/api/storage/autoIndex', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api/storage/autoIndex')>();
+  return {
+    ...actual,
+    getBucketAutoIndex: vi.fn(),
+    putBucketAutoIndex: vi.fn(),
+    reconcileBucketAutoIndex: vi.fn(),
+    listSafeEmbeddingProviders: vi.fn(),
   };
 });
 
@@ -125,7 +137,7 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
   });
 
-  it('BucketTools: displays BM25/Hybrid badges, cache hits, creates policy, replays DLQ, deletes, zero Pilot DOM', async () => {
+  it('BucketTools: renders bucket-scoped Auto-Index control with safe providers, reconcile, disable-via-PUT, and no policy-id/DLQ editor', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getCatalog).mockResolvedValue({
       buckets: ['ml-data'],
@@ -133,85 +145,35 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
       objects: [{ key: 'readme.md', size: 256, modified_unix_seconds: 1_700_000_000, version: 'v1' }],
     });
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
-    vi.mocked(api.listUserAutoRag)
-      .mockResolvedValueOnce([BM25_STATUS, HYBRID_DLQ_STATUS])
-      .mockResolvedValueOnce([
-        BM25_STATUS,
-        {
-          ...HYBRID_DLQ_STATUS,
-          stats: { ...HYBRID_DLQ_STATUS.stats, dlq_count: 0 },
-          dlq_entries: [],
-        },
-      ])
-      .mockResolvedValueOnce([BM25_STATUS]);
-    vi.mocked(api.replayUserAutoRagDlq).mockResolvedValue({
-      policy_id: 'kb-hybrid',
-      attempted: 1,
-      recovered: 1,
-      still_failing: 0,
-      replayed_ids: ['dlq-1'],
-      status: {
-        ...HYBRID_DLQ_STATUS,
-        stats: { ...HYBRID_DLQ_STATUS.stats, dlq_count: 0 },
-        dlq_entries: [],
-      },
-    });
-    vi.mocked(api.deleteUserAutoRag).mockResolvedValue({
-      deleted: true,
-      policy_id: 'kb-hybrid',
-    });
+    const base: autoIndexApi.BucketAutoIndexStatus = { revision: 1, bucket: 'ml-data', policy_id: 'bucket.ml-data', enabled: false, target_table: 'rag.ml-data', max_object_bytes: 16_777_216, state: 'disabled', indexed: 0, pending: 0, failed: 0, generation: 0, provider_fingerprint: '' };
+    const enabled: autoIndexApi.BucketAutoIndexStatus = { ...base, revision: 2, enabled: true, provider_id: 'det-v1', include_prefixes: ['docs/'], include_suffixes: ['.md'], state: 'ready', indexed: 4, generation: 1 };
+    vi.mocked(autoIndexApi.getBucketAutoIndex).mockResolvedValueOnce(base).mockResolvedValueOnce({ ...enabled, last_reconciled_ms: 1_700_000_005_000 });
+    vi.mocked(autoIndexApi.listSafeEmbeddingProviders).mockResolvedValue([{ provider_id: 'det-v1', kind: 'deterministic', dims: 64, max_input_tokens: 8192, version: 'V1' }]);
+    vi.mocked(autoIndexApi.putBucketAutoIndex).mockResolvedValueOnce(enabled).mockResolvedValueOnce({ ...enabled, revision: 3, enabled: false, state: 'disabled' });
+    vi.mocked(autoIndexApi.reconcileBucketAutoIndex).mockResolvedValue({ bucket: 'ml-data', policy_id: 'bucket.ml-data', generation: 1, enqueued_missing_or_stale: 2, deleted_orphans: 1, reconciled_at_ms: 1_700_000_005_000 });
 
-    const { container } = wrap(
-      <BucketTools
-        csrfToken="csrf-user"
-        locale="en"
-        selectedBucket="ml-data"
-      />,
-    );
-
+    const { container } = wrap(<BucketTools csrfToken="csrf-user" locale="en" selectedBucket="ml-data" />);
     await user.click(await screen.findByRole('tab', { name: 'Auto-RAG' }));
-    expect(await screen.findByText('Auto-RAG Pipelines')).toBeInTheDocument();
-    expect(await screen.findByText('docs-bm25')).toBeInTheDocument();
-    expect(await screen.findByText('kb-hybrid')).toBeInTheDocument();
-    expect(screen.getByText('19 cached')).toBeInTheDocument();
-    expect(screen.getByText('8 obj / 42 chunks')).toBeInTheDocument();
+    expect(await screen.findByText('Bucket Auto-Index')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New Auto-RAG Policy' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Replay DLQ/)).not.toBeInTheDocument();
     expect(container.querySelector('[data-testid="pilot-widget"]')).toBeNull();
 
-    // Replay DLQ entry on kb-hybrid
-    await user.click(screen.getByRole('button', { name: 'Replay DLQ kb-hybrid' }));
-    await waitFor(() =>
-      expect(api.replayUserAutoRagDlq).toHaveBeenCalledWith('kb-hybrid', 'csrf-user'),
-    );
+    await user.click(screen.getByRole('combobox', { name: 'Embedding Provider' }));
+    await user.click(await screen.findByRole('option', { name: /det-v1 \(deterministic V1, 64d\)/ }));
+    await user.type(screen.getByRole('textbox', { name: 'Include Prefixes' }), 'docs/');
+    await user.type(screen.getByRole('textbox', { name: 'Include Suffixes' }), '.md');
+    await user.click(screen.getByRole('button', { name: 'Enable Auto-Index' }));
+    await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenCalledWith({ bucket: 'ml-data', enabled: true, provider_id: 'det-v1', include_prefixes: ['docs/'], include_suffixes: ['.md'] }, 'csrf-user', { signal: expect.any(AbortSignal) }));
+    expect(await screen.findByText('rag.ml-data')).toBeInTheDocument();
+    expect(screen.getByText('4')).toBeInTheDocument();
 
-    // Delete kb-hybrid
-    await user.click(screen.getByRole('button', { name: 'Delete kb-hybrid' }));
-    await waitFor(() =>
-      expect(api.deleteUserAutoRag).toHaveBeenCalledWith('kb-hybrid', 'csrf-user'),
-    );
-
-    // Create a new Zero-Egress BM25 policy via Sheet
-    vi.mocked(api.upsertUserAutoRag).mockResolvedValueOnce(BM25_STATUS);
-    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
-    const dialog = await screen.findByRole('dialog');
-    const idInput = within(dialog).getByPlaceholderText('docs-bm25');
-    await user.clear(idInput);
-    await user.type(idInput, 'new-rag');
-    const tableInput = within(dialog).getByPlaceholderText('rag_chunks');
-    await user.clear(tableInput);
-    await user.type(tableInput, 'team_a_docs');
-    await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
-
-    await waitFor(() =>
-      expect(api.upsertUserAutoRag).toHaveBeenCalledWith(
-        expect.objectContaining({
-          policy_id: 'new-rag',
-          source_bucket: 'ml-data',
-          target_table: 'team_a_docs',
-          sparse_bm25: true,
-        }),
-        'csrf-user',
-      ),
-    );
+    await user.click(screen.getByRole('button', { name: 'Reconcile' }));
+    expect(await screen.findByText('Reconciled gen 1: 2 enqueued, 1 orphans removed.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Disable Auto-Index' }));
+    await waitFor(() => expect(autoIndexApi.putBucketAutoIndex).toHaveBeenLastCalledWith({ bucket: 'ml-data', enabled: false }, 'csrf-user', { signal: expect.any(AbortSignal) }));
+    expect(screen.getByText('4')).toBeInTheDocument();
+    expect(api.deleteUserAutoRag).not.toHaveBeenCalled();
   });
 
   it('Admin DataView: renders Auto-RAG Pipelines section with Radix filter, Replay, and PaginationBar', async () => {
