@@ -217,14 +217,21 @@ pub(super) fn exec_rpc_request(
 ) -> Result<Vec<u8>> {
     let start = Instant::now();
     let table_metrics = metrics.table();
-    let schema_response = |schema: TableSchema| {
-        if !allow_platform && schema.is_platform_managed() {
+    let schema_resp = |s: TableSchema| {
+        if !allow_platform && s.is_platform_managed() {
             Err(Error::Unauthorized)
         } else {
-            Ok(TableRpcResponse::TableSchema(Box::new(schema)))
+            Ok(TableRpcResponse::TableSchema(Box::new(s)))
         }
     };
-
+    let is_plat = |id| {
+        !allow_platform
+            && services
+                .directory
+                .as_deref()
+                .and_then(|d| d.is_platform_managed_table(id))
+                == Some(true)
+    };
     let (kind, resp) = if let Some((kind, resp)) = try_dispatch_unary(services, role, &req) {
         if matches!(resp, Err(Error::Unauthorized)) {
             return Err(Error::Unauthorized);
@@ -244,13 +251,13 @@ pub(super) fn exec_rpc_request(
                 OpKind::Read,
                 require_directory(services)
                     .and_then(|d| d.get_table_schema(id))
-                    .and_then(schema_response),
+                    .and_then(schema_resp),
             ),
             TableRpcRequest::GetTableSchemaByName(name) => (
                 OpKind::Read,
                 require_directory(services)
                     .and_then(|d| d.get_table_schema_by_name(&name))
-                    .and_then(schema_response),
+                    .and_then(schema_resp),
             ),
             TableRpcRequest::GetDirectory(id) => (
                 OpKind::Read,
@@ -264,19 +271,17 @@ pub(super) fn exec_rpc_request(
                     .and_then(|d| d.route_key(table_id, &pk_bytes))
                     .map(TableRpcResponse::PartitionRange),
             ),
+            TableRpcRequest::CreateTable(spec)
+                if !allow_platform
+                    && (spec.is_platform_managed() || is_platform_table_name(&spec.name)) =>
+            {
+                (OpKind::Write, Err(Error::Unauthorized))
+            }
             TableRpcRequest::CreateTable(spec) => (
                 OpKind::Write,
-                if !allow_platform
-                    && (spec.is_platform_managed() || is_platform_table_name(&spec.name))
-                {
-                    Err(Error::Unauthorized)
-                } else {
-                    require_ddl(services)
-                        .and_then(|ddl| {
-                            model::io::with_class(Class::Control, || ddl.create_table(&spec))
-                        })
-                        .map(|schema| TableRpcResponse::TableSchema(Box::new(schema)))
-                },
+                require_ddl(services)
+                    .and_then(|d| model::io::with_class(Class::Control, || d.create_table(&spec)))
+                    .map(|s| TableRpcResponse::TableSchema(Box::new(s))),
             ),
             TableRpcRequest::UpdateTableSchema {
                 table_id,
@@ -285,41 +290,32 @@ pub(super) fn exec_rpc_request(
             } => (
                 OpKind::Write,
                 require_ddl(services)
-                    .and_then(|ddl| {
+                    .and_then(|d| {
                         model::io::with_class(Class::Control, || {
-                            ddl.update_table_schema(table_id, expected_schema_version, &update)
+                            d.update_table_schema(table_id, expected_schema_version, &update)
                         })
                     })
-                    .map(|schema| TableRpcResponse::TableSchema(Box::new(schema))),
+                    .map(|s| TableRpcResponse::TableSchema(Box::new(s))),
             ),
             TableRpcRequest::ListTables => (
                 OpKind::Read,
                 require_ddl(services)
-                    .and_then(|ddl| ddl.list_tables())
-                    .map(|mut tables| {
+                    .and_then(|d| d.list_tables())
+                    .map(|mut ts| {
                         if !allow_platform {
-                            tables.retain(|s| !s.is_platform_managed());
+                            ts.retain(|s| !s.is_platform_managed());
                         }
-                        TableRpcResponse::TableList(tables)
+                        TableRpcResponse::TableList(ts)
                     }),
             ),
-            TableRpcRequest::DeleteTable(table_id) => (
+            TableRpcRequest::DeleteTable(id) if is_plat(id) => {
+                (OpKind::Write, Err(Error::Unauthorized))
+            }
+            TableRpcRequest::DeleteTable(id) => (
                 OpKind::Write,
-                if !allow_platform
-                    && services
-                        .directory
-                        .as_deref()
-                        .and_then(|d| d.is_platform_managed_table(table_id))
-                        == Some(true)
-                {
-                    Err(Error::Unauthorized)
-                } else {
-                    require_ddl(services)
-                        .and_then(|ddl| {
-                            model::io::with_class(Class::Control, || ddl.delete_table(table_id))
-                        })
-                        .map(|()| TableRpcResponse::Ack)
-                },
+                require_ddl(services)
+                    .and_then(|d| model::io::with_class(Class::Control, || d.delete_table(id)))
+                    .map(|()| TableRpcResponse::Ack),
             ),
             TableRpcRequest::TransactWriteBefore(r, before) => (
                 OpKind::Write,
@@ -356,25 +352,25 @@ pub(super) fn exec_rpc_request(
                     fenced.table = table;
                     enforced_by_port = true;
                 }
-                if let Some(scan) = &services.scan
-                    && let Some(fenced_scan) = scan.with_schema_fences(&fences)
-                {
-                    fenced.scan = Some(fenced_scan);
-                    enforced_by_port = true;
-                }
-                if let Some(vector) = &services.vector
-                    && let Some(fenced_vector) = vector.with_schema_fences(&fences)
-                {
-                    fenced.vector = Some(fenced_vector);
-                    enforced_by_port = true;
-                }
-                if !enforced_by_port && !fences.is_empty() {
-                    let Some(dir) = services.directory.as_deref() else {
-                        return Err(Error::Conflict(
-                        "table RPC service does not support required schema incarnation fencing"
-                            .into(),
-                    ));
+                macro_rules! fence_opt {
+                    ($field:ident) => {
+                        if let Some(port) = &services.$field
+                            && let Some(fp) = port.with_schema_fences(&fences)
+                        {
+                            fenced.$field = Some(fp);
+                            enforced_by_port = true;
+                        }
                     };
+                }
+                fence_opt!(scan);
+                fence_opt!(vector);
+                if !enforced_by_port && !fences.is_empty() {
+                    let dir = services.directory.as_deref().ok_or_else(|| {
+                        Error::Conflict(
+                            "table RPC service does not support required schema incarnation fencing"
+                                .into(),
+                        )
+                    })?;
                     for (tid, expected) in &fences {
                         let schema = dir.get_table_schema(*tid)?;
                         let actual = schema.incarnation_fingerprint();

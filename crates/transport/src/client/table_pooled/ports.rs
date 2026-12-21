@@ -3,26 +3,32 @@
 
 use super::PooledTableClient;
 use crate::{
+    client::table::rpc_cap,
     server::TableSplitPort,
     table_2pc::{
         ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver,
         extract_transact_action_key,
     },
 };
-use contracts::table::decision::{DecisionPort, DecisionReply, DecisionRequest};
 use contracts::table::{
-    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
-    MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-    PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
-    PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId,
-    TableMetricsSnapshot, TableName, TablePort, TableScanPort, TableSchema, TransactWriteReq,
-    TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
-    VectorSearchPort,
+    BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, CompactVectorsReq,
+    CompactVectorsResp, HybridQueryReq, HybridQueryResp, Item, MultiVectorQueryReq,
+    MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+    PartitionRange, PlatformTableEnsurePort, QueryReq, QueryResp, ScanReq, ScanResp,
+    StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot, TableName, TablePort,
+    TableRpcRequestRef, TableRpcResponse, TableScanPort, TableSchema, TransactWriteReq,
+    TransactWriteResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    decision::{DecisionPort, DecisionReply, DecisionRequest},
+    encode_rpc_request_ref,
 };
 use model::Result;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{cell::Cell, collections::BTreeSet, sync::Arc};
+
+enum Point<'a> {
+    Item(&'a Item),
+    Key(&'a TableKey),
+    Partition(PartitionId),
+}
 
 impl DecisionPort for PooledTableClient {
     fn decision(&self, request: &DecisionRequest) -> model::Result<DecisionReply> {
@@ -70,11 +76,9 @@ impl Tx2pcResolver for PooledTableClient {
                 .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
             let dir = self.directory_for(table_id).map_err(Tx2pcError::Request)?;
             let range = dir.locate(&pk_bytes).map_err(Tx2pcError::Request)?;
-            let client = self.client_for_range(range).map_err(Tx2pcError::Request)?;
-            let port: Arc<dyn TablePort> = client;
-            // Platform peers may submit TransactWrite but cannot issue decision RPCs.
-            // Let the group's agent authorize the whole request and coordinate its
-            // local shards, even when the actions span multiple platform tables.
+            let port: Arc<dyn TablePort> =
+                self.client_for_range(range).map_err(Tx2pcError::Request)?;
+            // Platform peers submit TransactWrite without issuing decision RPCs; group by ReplicaGroupId.
             let participant_key = if self.is_platform() {
                 let group = u128::from_be_bytes(range.group_id.0);
                 ((group >> 64) as u64, group as u64)
@@ -98,11 +102,11 @@ impl Tx2pcResolver for PooledTableClient {
         p: contracts::table::decision::Participant,
         group: contracts::replication::ReplicaGroupId,
     ) -> Option<Arc<dyn TablePort>> {
-        let directory = self.directory_for(p.table).ok()?;
-        let range = directory.partitions.iter().find(|r| r.id == p.partition)?;
-        if range.group_id != group {
-            return None;
-        }
+        let dir = self.directory_for(p.table).ok()?;
+        let range = dir
+            .partitions
+            .iter()
+            .find(|r| r.id == p.partition && r.group_id == group)?;
         Some(self.client_for_range(range).ok()?)
     }
 
@@ -112,6 +116,40 @@ impl Tx2pcResolver for PooledTableClient {
 }
 
 impl PooledTableClient {
+    fn send_routed<T: TryFrom<TableRpcResponse, Error = model::Error>>(
+        &self,
+        req: TableRpcRequestRef<'_>,
+        route: impl FnOnce(&dyn Fn(&super::TableClient) -> Result<T>) -> Result<T>,
+    ) -> Result<T> {
+        let platform = self.is_platform();
+        let limit = req.response_limit(rpc_cap(platform));
+        let frame = Cell::new(Some(encode_rpc_request_ref(req, &[], platform)?));
+        route(&|client| {
+            let bytes = match frame.take() {
+                Some(b) => b,
+                None => encode_rpc_request_ref(req, &[], platform)?,
+            };
+            client.call_encoded(bytes, limit)
+        })
+    }
+
+    fn send_point<T: TryFrom<TableRpcResponse, Error = model::Error>>(
+        &self,
+        req: TableRpcRequestRef<'_>,
+        table_id: TableId,
+        point: Point<'_>,
+    ) -> Result<T> {
+        self.send_routed(req, |send| match point {
+            Point::Item(item) => match self.partition_key_for_item(table_id, item) {
+                Ok(pk) => self.execute_for_key(table_id, &pk, send),
+                Err(e) if self.is_platform() => Err(e),
+                Err(_) => self.execute_primary_with_retry(table_id, send),
+            },
+            Point::Key(key) => self.execute_for_key(table_id, &key.encode_partition_key()?, send),
+            Point::Partition(pid) => self.execute_for_partition(table_id, pid, send),
+        })
+    }
+
     /// Branch point mutations and reads enter on the base owner. A branch
     /// secondary query enters once on the inherited index owner.
     #[cfg(feature = "object")]
@@ -164,154 +202,123 @@ impl PooledTableClient {
     }
 }
 
-impl TablePort for PooledTableClient {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        req.validate_with_limit(self.max_item_bytes())?;
-        match self.partition_key_for_item(req.table_id, &req.item) {
-            Ok(pk_bytes) => self.execute_for_key(req.table_id, &pk_bytes, |c| c.put_item(req)),
-            Err(e) if self.is_platform() => Err(e),
-            Err(_) => self.execute_primary_with_retry(req.table_id, |c| c.put_item(req)),
-        }
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        req.validate()?;
-        self.execute_for_key(req.table_id, &req.key.encode_partition_key()?, |c| {
-            c.get_item(req)
-        })
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        req.validate_with_limit(self.max_item_bytes())?;
-        self.execute_for_key(req.table_id, &req.key.encode_partition_key()?, |c| {
-            c.update_item(req)
-        })
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        req.validate()?;
-        self.execute_for_key(req.table_id, &req.key.encode_partition_key()?, |c| {
-            c.delete_item(req)
-        })
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        req.validate()?;
-        self.execute_query(req)
-    }
-
-    fn batch_get_snapshot(
-        &self,
-        entry: &contracts::table::BatchGetTableKeys,
-    ) -> Result<BatchGetResp> {
-        let req = BatchGetReq {
-            tables: vec![entry.clone()],
-            page_bytes: None,
-        };
-        req.validate()?;
-        let dir = self.directory_for(entry.table_id)?;
-        let first = entry.keys.first().ok_or(model::Error::NotFound)?;
-        let range = dir.locate(&first.encode_partition_key()?)?;
-        for key in &entry.keys[1..] {
-            if dir.locate(&key.encode_partition_key()?)?.id != range.id {
-                return Err(model::Error::resource_exhausted(
-                    "snapshot spans table partitions",
-                ));
-            }
-        }
-        // The engine checks the split fence on its snapshot. A move or
-        // partial response cannot be repaired from another peer.
-        self.client_for_range(range)?.batch_get(&req)
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        req.validate()?;
-        self.execute_batch_get(req)
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        req.validate_with_limit(self.max_item_bytes())?;
-        self.execute_batch_write(req)
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let limit = self.max_item_bytes();
-        req.validate_with_limit(limit)?;
-        match Table2pcCoordinator::execute_with_limit(self, req, limit) {
-            Ok(resp) => Ok(resp),
-            Err(Tx2pcError::Request(model::Error::InvalidArgument(msg)))
-                if !self.is_platform()
-                    && msg.contains("partition directory service is not mounted") =>
-            {
-                self.primary_client()?.transact_write(req)
-            }
-            Err(err) => Err(err.into_model_error()),
-        }
-    }
-
-    fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        let limit = self.max_item_bytes();
-        if !self.is_platform() {
-            return Table2pcCoordinator::execute_before(self, req, limit, before_ms);
-        }
-        // Route only the first key. The receiving owner authorizes the
-        // complete request and resolves every participant before prepare.
-        req.validate_with_limit(limit)?;
-        let first = req
-            .items
-            .first()
-            .ok_or_else(|| model::Error::invalid_input("items", "empty transaction"))?;
-        let id = first.table_id();
-        let schema = self.schema_for(id)?;
-        let key = extract_transact_action_key(first, &schema)?;
-        self.execute_for_key(id, &key.encode_partition_key()?, |owner| {
-            owner.transact_write_before(req, before_ms)
-        })
-    }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        req.validate_with_limit(self.max_item_bytes())?;
-        self.execute_for_partition(req.action.table_id(), req.partition_id, |c| {
-            c.prepare_transact_item(req)
-        })
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        req.validate()?;
-        self.execute_for_partition(req.table_id, req.partition_id, |c| c.commit_transact(req))
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        req.validate()?;
-        self.execute_for_partition(req.table_id, req.partition_id, |c| c.abort_transact(req))
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        if !self.is_platform() {
-            return self.primary_client()?.table_metrics(table_id);
-        }
-        // A validated one-partition directory covers the entire keyspace.
-        // Counts from separate snapshots cannot establish a table total.
-        let before = self.refresh_directory(table_id)?;
-        let [owner] = before.partitions.as_slice() else {
-            return Err(model::Error::resource_exhausted(
-                "platform inventory spans partitions",
-            ));
-        };
-        let metrics = self.client_for_range(owner)?.table_metrics(table_id)?;
-        if metrics.table_id != table_id {
-            return Err(model::Error::corruption(
-                "platform inventory table mismatch",
-            ));
-        }
-        if self.refresh_directory(table_id)? != before {
-            return Err(model::Error::resource_exhausted(
-                "platform inventory placement changed",
-            ));
-        }
-        Ok(metrics)
-    }
+macro_rules! pooled_point {
+    (table, PutItem, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@item $m, PutItem, $rt, $pt); };
+    (table, GetItem, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@key $m, GetItem, $rt, $pt); };
+    (table, UpdateItem, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@key $m, UpdateItem, $rt, $pt); };
+    (table, DeleteItem, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@key $m, DeleteItem, $rt, $pt); };
+    (table, PrepareTransact, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@act $m, PrepareTransact, $rt, $pt); };
+    (table, CommitTransact, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@part $m, CommitTransact, $rt, $pt); };
+    (table, AbortTransact, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@part $m, AbortTransact, $rt, $pt); };
+    (stream, PollCdc, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@part $m, PollCdc, $rt, $pt); };
+    (stream, ApplyGsiBatch, $m:ident, $rt:ty, $pt:ty) => { pooled_point!(@part $m, ApplyGsiBatch, $rt, $pt); };
+    ($t:ident, $other:ident, $m:ident, $rt:ty, $pt:ty) => {};
+    (@item $m:ident, $v:ident, $rt:ty, $pt:ty) => { fn $m(&self, r: &$rt) -> Result<$pt> { self.send_point(TableRpcRequestRef::$v(r), r.table_id, Point::Item(&r.item)) } };
+    (@key $m:ident, $v:ident, $rt:ty, $pt:ty) => { fn $m(&self, r: &$rt) -> Result<$pt> { self.send_point(TableRpcRequestRef::$v(r), r.table_id, Point::Key(&r.key)) } };
+    (@part $m:ident, $v:ident, $rt:ty, $pt:ty) => { fn $m(&self, r: &$rt) -> Result<$pt> { self.send_point(TableRpcRequestRef::$v(r), r.table_id, Point::Partition(r.partition_id)) } };
+    (@act $m:ident, $v:ident, $rt:ty, $pt:ty) => { fn $m(&self, r: &$rt) -> Result<$pt> { self.send_point(TableRpcRequestRef::$v(r), r.action.table_id(), Point::Partition(r.partition_id)) } };
+    (@ret $ty:ty) => { $ty };
+    (@ret) => { () };
 }
+
+macro_rules! impl_pooled_ordinary_ports {
+    ($(
+        $req_tag:literal => $req_var:ident($req_ty:ty)
+        $( => resp $resp_tag:literal => $resp_var:ident $(($resp_ty:ty))? )?
+        | $tgt:ident, $port:ident::$method:ident($mode:ident), $kind:ident;
+    )*) => {
+        impl TablePort for PooledTableClient {
+            $( pooled_point!(table, $req_var, $method, $req_ty, pooled_point!(@ret $($($resp_ty)?)?)); )*
+
+            fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+                req.validate()?;
+                self.execute_query(req)
+            }
+
+            fn batch_get_snapshot(
+                &self,
+                entry: &contracts::table::BatchGetTableKeys,
+            ) -> Result<BatchGetResp> {
+                let req = BatchGetReq { tables: vec![entry.clone()], page_bytes: None };
+                req.validate()?;
+                let dir = self.directory_for(entry.table_id)?;
+                let first = entry.keys.first().ok_or(model::Error::NotFound)?;
+                let range = dir.locate(&first.encode_partition_key()?)?;
+                for key in &entry.keys[1..] {
+                    if dir.locate(&key.encode_partition_key()?)?.id != range.id {
+                        return Err(model::Error::resource_exhausted("snapshot spans table partitions"));
+                    }
+                }
+                self.client_for_range(range)?.batch_get(&req)
+            }
+
+            fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+                req.validate()?;
+                self.execute_batch_get(req)
+            }
+
+            fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+                req.validate_with_limit(self.max_item_bytes())?;
+                self.execute_batch_write(req)
+            }
+
+            fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+                let limit = self.max_item_bytes();
+                req.validate_with_limit(limit)?;
+                match Table2pcCoordinator::execute_with_limit(self, req, limit) {
+                    Ok(resp) => Ok(resp),
+                    Err(Tx2pcError::Request(model::Error::InvalidArgument(msg)))
+                        if !self.is_platform()
+                            && msg.contains("partition directory service is not mounted") =>
+                    {
+                        self.primary_client()?.transact_write(req)
+                    }
+                    Err(err) => Err(err.into_model_error()),
+                }
+            }
+
+            fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
+                let limit = self.max_item_bytes();
+                if !self.is_platform() {
+                    return Table2pcCoordinator::execute_before(self, req, limit, before_ms);
+                }
+                // Route only the first key; the owner authorizes and resolves every participant.
+                self.send_routed(TableRpcRequestRef::TransactWriteBefore(req, before_ms), |send| {
+                    let first = req.items.first().ok_or_else(|| {
+                        model::Error::invalid_input("items", "empty transaction")
+                    })?;
+                    let id = first.table_id();
+                    let schema = self.schema_for(id)?;
+                    let key = extract_transact_action_key(first, &schema)?;
+                    self.execute_for_key(id, &key.encode_partition_key()?, send)
+                })
+            }
+
+            fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+                if !self.is_platform() {
+                    return self.primary_client()?.table_metrics(table_id);
+                }
+                let before = self.refresh_directory(table_id)?;
+                let [owner] = before.partitions.as_slice() else {
+                    return Err(model::Error::resource_exhausted("platform inventory spans partitions"));
+                };
+                let metrics = self.client_for_range(owner)?.table_metrics(table_id)?;
+                if metrics.table_id != table_id {
+                    return Err(model::Error::corruption("platform inventory table mismatch"));
+                }
+                if self.refresh_directory(table_id)? != before {
+                    return Err(model::Error::resource_exhausted("platform inventory placement changed"));
+                }
+                Ok(metrics)
+            }
+        }
+
+        impl StreamConsumerPort for PooledTableClient {
+            $( pooled_point!(stream, $req_var, $method, $req_ty, pooled_point!(@ret $($($resp_ty)?)?)); )*
+        }
+    };
+}
+contracts::for_each_table_op!(impl_pooled_ordinary_ports);
 
 impl TableScanPort for PooledTableClient {
     fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
@@ -352,31 +359,16 @@ impl VectorSearchPort for PooledTableClient {
     }
 }
 
-impl StreamConsumerPort for PooledTableClient {
-    fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
-        req.validate()?;
-        self.execute_for_partition(req.table_id, req.partition_id, |c| c.poll_cdc(req))
-    }
-
-    fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
-        req.validate_with_limit(self.max_item_bytes())?;
-        self.execute_for_partition(req.table_id, req.partition_id, |c| c.apply_gsi_batch(req))
-    }
-}
-
 impl PartitionDirectoryPort for PooledTableClient {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         self.schema_by_id(table_id).map(|s| (*s).clone())
     }
-
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         self.schema_by_name(name).map(|s| (*s).clone())
     }
-
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
         self.refresh_directory(table_id).map(|d| (*d).clone())
     }
-
     fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
         self.directory_for(table_id)?.locate(pk_bytes).cloned()
     }
@@ -393,7 +385,6 @@ impl TableSplitPort for PooledTableClient {
             c.find_median_split_key(table_id, start_pk, end_pk)
         })
     }
-
     fn export_range_snapshot(
         &self,
         table_id: TableId,
@@ -404,7 +395,6 @@ impl TableSplitPort for PooledTableClient {
             c.export_range_snapshot(table_id, start_pk, end_pk)
         })
     }
-
     fn export_range_snapshot_page(
         &self,
         table_id: TableId,
@@ -417,15 +407,12 @@ impl TableSplitPort for PooledTableClient {
             c.export_range_snapshot_page(table_id, start_pk, end_pk, after_key, max_page_bytes)
         })
     }
-
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         self.primary_client()?.import_range_snapshot(bytes, op_id)
     }
-
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
         self.execute_for_key(req.table_id, &req.start_pk, |c| c.seal_split_range(req))
     }
-
     fn purge_fenced_out_split_range(
         &self,
         req: &contracts::table::SplitPurgeReq,
@@ -434,11 +421,9 @@ impl TableSplitPort for PooledTableClient {
             c.purge_fenced_out_split_range(req)
         })
     }
-
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         self.primary_client()?.sync_table_schema(schema)
     }
-
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
         self.invalidate_table(table_id);
         self.primary_client()?.drop_table_schema(table_id)

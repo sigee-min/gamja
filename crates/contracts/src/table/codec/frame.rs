@@ -68,11 +68,7 @@ pub(super) fn encode_framed_into_with_limits(
     if out.len() - start > max_frame_bytes {
         out.truncate(start);
         return Err(Error::InvalidArgument(
-            if max_frame_bytes == MAX_WIRE_FRAME_BYTES {
-                "wire frame exceeds 8 MiB limit".into()
-            } else {
-                format!("wire frame exceeds {max_frame_bytes} byte limit").into()
-            },
+            format!("wire frame exceeds {max_frame_bytes} byte limit").into(),
         ));
     }
     Ok(())
