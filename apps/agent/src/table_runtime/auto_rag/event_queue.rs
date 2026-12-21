@@ -228,7 +228,7 @@ impl AutoRagRuntime {
                     .zero_egress_worker()
                     .get_bucket_creation_intent(&policy.source_bucket)?
             {
-                self.finish_initial_create(&policy, &intent)?;
+                self.finish_initial_create_fenced(&policy, &intent, expected_epoch)?;
             }
             let mut bucket_job = self.bucket_job_for_policy(&policy)?;
             if let Some(job) = bucket_job.as_mut() {
