@@ -4,13 +4,19 @@ use crate::{Error, Result};
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Encode `bytes` as a lowercase hexadecimal string.
-pub fn encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+/// Append `bytes` as lowercase hexadecimal to `out`.
+pub fn encode_into(out: &mut String, bytes: &[u8]) {
+    out.reserve(bytes.len() * 2);
     for &byte in bytes {
         out.push(LOWER_HEX[(byte >> 4) as usize] as char);
         out.push(LOWER_HEX[(byte & 0x0f) as usize] as char);
     }
+}
+
+/// Encode `bytes` as a lowercase hexadecimal string.
+pub fn encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    encode_into(&mut out, bytes);
     out
 }
 
@@ -42,10 +48,7 @@ fn decode_slice_with(
     if raw.len() != out.len() * 2 {
         return Err(Error::InvalidArgument(err.into()));
     }
-    let (pairs, remainder) = raw.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err(Error::InvalidArgument(err.into()));
-    }
+    let (pairs, _) = raw.as_chunks::<2>();
     for (slot, &[hi_byte, lo_byte]) in out.iter_mut().zip(pairs) {
         let hi = parse_nibble(hi_byte).ok_or(Error::InvalidArgument(err.into()))?;
         let lo = parse_nibble(lo_byte).ok_or(Error::InvalidArgument(err.into()))?;

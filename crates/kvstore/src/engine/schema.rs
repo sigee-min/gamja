@@ -6,7 +6,7 @@ use contracts::table::order_key::{ordered_f64, ordered_i64};
 use contracts::table::{
     AttributeValue, Item, KeyScalar, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES, TableKey,
 };
-use model::hex::{decode_vec as hex_decode, encode as hex_encode};
+use model::hex::{decode_vec as hex_decode, encode as hex_encode, encode_into as hex_encode_into};
 use serde::{Deserialize, Serialize};
 
 use crate::resp::RespValue;
@@ -182,14 +182,24 @@ pub(super) fn check_collection_len(len: u64) -> Result<u64, RespValue> {
         .map_err(|_| RespValue::error("ERR collection length overflow"))
 }
 
-fn field_sk(prefix: &str, version: u64, raw: &[u8]) -> Result<String, RespValue> {
+fn sort_sk(prefix: &str, ver: u64, score: Option<u64>, raw: &[u8]) -> Result<String, RespValue> {
     check_field_len(raw)?;
-    check_sk(format!("{prefix}{version:016x}:{}", encode_key_bytes(raw)))
+    let extra = if score.is_some() { 34 } else { 17 };
+    let mut sk = String::with_capacity(prefix.len() + extra + raw.len() * 2);
+    sk.push_str(prefix);
+    hex_encode_into(&mut sk, &ver.to_be_bytes());
+    sk.push(':');
+    if let Some(ordered) = score {
+        hex_encode_into(&mut sk, &ordered.to_be_bytes());
+        sk.push(':');
+    }
+    hex_encode_into(&mut sk, raw);
+    check_sk(sk)
 }
 
 /// Hash sub-row sort key `H:{ver_hex16}:{field_hex}`.
 pub fn hash_sk(version: u64, field: &[u8]) -> Result<String, RespValue> {
-    field_sk(HASH, version, field)
+    sort_sk(HASH, version, None, field)
 }
 
 /// Hash version prefix `H:{ver_hex16}:`.
@@ -204,7 +214,7 @@ pub fn list_sk(version: u64, seq: i64) -> String {
 
 /// Set sub-row sort key `E:{ver_hex16}:{member_hex}`.
 pub fn set_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
-    field_sk(SET, version, member)
+    sort_sk(SET, version, None, member)
 }
 
 /// Set version prefix `E:{ver_hex16}:`.
@@ -214,19 +224,14 @@ pub fn set_prefix(version: u64) -> String {
 
 /// ZSet member sub-row sort key `ZM:{ver_hex16}:{member_hex}`.
 pub fn zset_member_sk(version: u64, member: &[u8]) -> Result<String, RespValue> {
-    field_sk(ZM, version, member)
+    sort_sk(ZM, version, None, member)
 }
 
 /// ZSet score-order sub-row sort key `ZS:{ver_hex16}:{ordered_f64_hex16}:{member_hex}`.
 ///
 /// Lowercase hex preserves exact raw-byte lexicographical tie-break order.
 pub fn zset_score_sk(version: u64, score: f64, member: &[u8]) -> Result<String, RespValue> {
-    check_field_len(member)?;
-    check_sk(format!(
-        "{ZS}{version:016x}:{:016x}:{}",
-        ordered_f64(score),
-        encode_key_bytes(member)
-    ))
+    sort_sk(ZS, version, Some(ordered_f64(score)), member)
 }
 
 /// ZSet score-order prefix `ZS:{ver_hex16}:`.
