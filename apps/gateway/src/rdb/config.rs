@@ -1,8 +1,14 @@
 //! Configuration for stateless `gamja-gw-rdb` (`:5432` PostgreSQL v3 + `:8086` RDS Data API + `:9090` probes).
 
 use gateway_kit::{
-    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits, check_distinct_port, default_connections,
-    default_timeout_secs, loopback_addr,
+    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits, check_distinct_port,
+    config::{
+        DEFAULT_CLOCK_SKEW_SECS, DEFAULT_CLUSTER, DEFAULT_MAX_BLOCKING_WORKERS_CAP,
+        DEFAULT_MAX_CONNECTIONS_CAP, DEFAULT_REGION, effective_body_read_timeout,
+        effective_inflight_body_bytes, validate_body_limits, validate_cluster_name,
+        validate_conn_active, validate_region,
+    },
+    default_connections, default_timeout_secs, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -15,9 +21,6 @@ pub type AuthSettings = auth::OriginAuthFileSettings;
 
 const DEFAULT_PORT: u16 = 5432;
 const DEFAULT_DATA_API_PORT: u16 = 8086;
-const DEFAULT_MAX_INFLIGHT_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_INFLIGHT_BODY_BYTES_CEILING: usize = 256 * 1024 * 1024;
-const DEFAULT_BODY_READ_TIMEOUT_SECS: u64 = 10;
 
 /// Optional declarative authz bootstrap & staleness settings for `gamja-gw-rdb`.
 pub type AuthzSettings = gateway_kit::AuthzSettings;
@@ -92,8 +95,8 @@ impl Default for RdbGatewayConfig {
         Self {
             base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             data_api_bind: loopback_addr(DEFAULT_DATA_API_PORT),
-            region: "us-east-1".to_owned(),
-            cluster: "default".to_owned(),
+            region: DEFAULT_REGION.to_owned(),
+            cluster: DEFAULT_CLUSTER.to_owned(),
             id_vault_url: None,
             pg_tls: PgTlsSettings::default(),
             auth: AuthSettings::default(),
@@ -106,53 +109,23 @@ impl Default for RdbGatewayConfig {
             max_inflight_body_bytes: None,
             body_read_timeout_seconds: None,
             request_timeout_seconds: default_timeout_secs(),
-            max_clock_skew_seconds: 300,
+            max_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECS,
         }
     }
 }
 
 impl RdbGatewayConfig {
-    pub const fn runtime_limits(&self) -> RuntimeLimits {
-        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
     pub const fn effective_max_inflight_body_bytes(&self) -> usize {
-        match self.max_inflight_body_bytes {
-            Some(v) => v,
-            None => {
-                if self.max_body_bytes > DEFAULT_MAX_INFLIGHT_BODY_BYTES {
-                    self.max_body_bytes
-                } else {
-                    DEFAULT_MAX_INFLIGHT_BODY_BYTES
-                }
-            }
-        }
+        effective_inflight_body_bytes(self.max_inflight_body_bytes, self.max_body_bytes)
     }
 
     pub const fn effective_body_read_timeout_seconds(&self) -> u64 {
-        match self.body_read_timeout_seconds {
-            Some(v) => v,
-            None => {
-                if self.request_timeout_seconds < DEFAULT_BODY_READ_TIMEOUT_SECS {
-                    self.request_timeout_seconds
-                } else {
-                    DEFAULT_BODY_READ_TIMEOUT_SECS
-                }
-            }
-        }
+        effective_body_read_timeout(self.body_read_timeout_seconds, self.request_timeout_seconds)
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.region.is_empty() || self.region.len() > 64 {
-            return Err(Error::InvalidArgument("invalid AWS region".into()));
-        }
-        if self.cluster.is_empty()
-            || self.cluster.len() > 128
-            || self.cluster.contains('/')
-            || self.cluster.contains(':')
-        {
-            return Err(Error::InvalidArgument("invalid RDB cluster name".into()));
-        }
+        validate_region(&self.region)?;
+        validate_cluster_name(&self.cluster, "invalid RDB cluster name")?;
         if let Some(ref url) = self.id_vault_url {
             transport::http_client::parse_http_url(url)?;
         }
@@ -163,21 +136,20 @@ impl RdbGatewayConfig {
         }
         self.authz.validate()?;
         self.auth.to_auth_config()?;
-        if self.max_connections == 0
-            || self.max_connections > 512
-            || self.max_active_requests == 0
-            || self.max_active_requests > 512
-            || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
-            || self.request_timeout_seconds == 0
-            || self.effective_max_inflight_body_bytes() < self.max_body_bytes
-            || self.effective_max_inflight_body_bytes() > MAX_INFLIGHT_BODY_BYTES_CEILING
-            || self.effective_body_read_timeout_seconds() == 0
-            || self.effective_body_read_timeout_seconds() > self.request_timeout_seconds
-        {
-            return Err(Error::InvalidArgument(
-                BaseSpec::RDB.invalid_limits_err.into(),
-            ));
-        }
+        let err = BaseSpec::RDB.invalid_limits_err;
+        validate_conn_active(
+            self.max_connections,
+            self.max_active_requests,
+            DEFAULT_MAX_CONNECTIONS_CAP,
+            err,
+        )?;
+        validate_body_limits(
+            self.max_body_bytes,
+            self.effective_max_inflight_body_bytes(),
+            self.effective_body_read_timeout_seconds(),
+            self.request_timeout_seconds,
+            err,
+        )?;
         check_distinct_port(
             self.base.bind,
             Some(self.data_api_bind),
@@ -188,8 +160,8 @@ impl RdbGatewayConfig {
             self.base.metrics_bind,
             "RDB data_api_bind and metrics_bind cannot share a port",
         )?;
-        self.runtime_limits()
-            .validate(128, BaseSpec::RDB.invalid_limits_err)?;
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+            .validate(DEFAULT_MAX_BLOCKING_WORKERS_CAP, err)?;
         self.base
             .validate_with_max_active(&BaseSpec::RDB, self.max_active_requests)
     }
@@ -208,7 +180,6 @@ gateway_kit::impl_gateway_config_spec!(
         parse gamja_env::RDB_TLS_MODE => pg_tls.mode: "invalid GAMJA_RDB_TLS_MODE (expected \"direct\" or \"edge_mtls\")",
         authz,
         origin_auth,
-        parse "GAMJA_RDB_MAX_CONNECTIONS" => max_connections,
-        parse "GAMJA_RDB_MAX_BLOCKING_WORKERS" => max_blocking_workers,
+        pool "GAMJA_RDB",
     ],
 );

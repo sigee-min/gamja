@@ -2,7 +2,8 @@
 
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, OriginSecurity, OriginSecurityView,
-    OriginSecurityViewMut, RuntimeLimits, default_nfs_host, default_nfs_port, loopback_addr,
+    OriginSecurityViewMut, RuntimeLimits, config::MAX_IO_WORKER_THREADS, default_nfs_host,
+    default_nfs_port, loopback_addr,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -69,11 +70,6 @@ impl Default for WebdavGatewayConfig {
 }
 
 impl WebdavGatewayConfig {
-    /// Return the shared async runtime worker limits.
-    pub const fn runtime_limits(&self) -> RuntimeLimits {
-        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
     /// Borrow the shared origin/TLS fields (proxy IPs/CIDRs are reject-only).
     pub fn origin_view(&self) -> OriginSecurityView<'_> {
         OriginSecurityView {
@@ -81,15 +77,6 @@ impl WebdavGatewayConfig {
             allow_insecure_loopback: self.allow_insecure_loopback,
             trusted_proxy_ips: &self.trusted_proxy_ips,
             trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
-        }
-    }
-
-    fn origin_view_mut(&mut self) -> OriginSecurityViewMut<'_> {
-        OriginSecurityViewMut {
-            public_origin: &mut self.public_origin,
-            allow_insecure_loopback: &mut self.allow_insecure_loopback,
-            trusted_proxy_ips: &mut self.trusted_proxy_ips,
-            trusted_proxy_cidrs: &mut self.trusted_proxy_cidrs,
         }
     }
 
@@ -116,8 +103,8 @@ impl WebdavGatewayConfig {
                 BaseSpec::WEBDAV.invalid_limits_err.into(),
             ));
         }
-        self.runtime_limits()
-            .validate(64, BaseSpec::WEBDAV.invalid_limits_err)?;
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+            .validate(MAX_IO_WORKER_THREADS, BaseSpec::WEBDAV.invalid_limits_err)?;
         self.base.validate(&BaseSpec::WEBDAV)
     }
 }
@@ -127,8 +114,13 @@ gateway_kit::impl_gateway_config_spec!(
     BaseSpec::WEBDAV,
     env: [
         custom |cfg, env| {
-            cfg.origin_view_mut()
-                .apply_env(env, &[gamja_env::PUBLIC_ORIGIN])?;
+            OriginSecurityViewMut {
+                public_origin: &mut cfg.public_origin,
+                allow_insecure_loopback: &mut cfg.allow_insecure_loopback,
+                trusted_proxy_ips: &mut cfg.trusted_proxy_ips,
+                trusted_proxy_cidrs: &mut cfg.trusted_proxy_cidrs,
+            }
+            .apply_env(env, &[gamja_env::PUBLIC_ORIGIN])?;
         },
         bool "GAMJA_WEBDAV_READ_ONLY" => read_only,
         str gamja_env::ID_VAULT_URL => id_vault_url,

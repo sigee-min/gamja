@@ -12,7 +12,12 @@ use crate::kvstore::resp_server::{
 };
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, PlaneIsolationLimits, RoleClaimAuthzSettings,
-    RuntimeLimits, loopback_addr, resolve_relative_path,
+    RuntimeLimits,
+    config::{
+        DEFAULT_CLOCK_SKEW_SECS, DEFAULT_CLUSTER, DEFAULT_MAX_BLOCKING_WORKERS_CAP, DEFAULT_REGION,
+        validate_cluster_name, validate_conn_active, validate_region,
+    },
+    loopback_addr, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -30,13 +35,11 @@ pub type AuthzSettings = RoleClaimAuthzSettings;
 
 const DEFAULT_API_PORT: u16 = 8088;
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
-const HARD_MAX_CONNECTIONS: usize = 512;
 const DEFAULT_BLOCKING_WORKERS: usize = 32;
 const MAX_PREAUTH_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIPELINE_BYTES_CEILING: usize = 4 * 1024 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
-const DEFAULT_CLOCK_SKEW_SECS: u64 = 300;
 const DEFAULT_PUBSUB_POLL_INTERVAL_MS: u64 =
     kvstore::pubsub::DEFAULT_POLL_INTERVAL.as_millis() as u64;
 const MIN_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MIN_POLL_INTERVAL.as_millis() as u64;
@@ -130,21 +133,20 @@ pub struct KvGatewayConfig {
 
 impl Default for KvGatewayConfig {
     fn default() -> Self {
-        let runtime = RuntimeLimits::with_blocking_workers(DEFAULT_BLOCKING_WORKERS);
         Self {
             base: BaseConfig::with_bind(loopback_addr(kvstore::DEFAULT_KVSTORE_PORT)),
             api_bind: loopback_addr(DEFAULT_API_PORT),
             public_endpoint_host: String::new(),
             public_endpoint_port: 0,
-            region: "us-east-1".to_owned(),
-            cluster: "default".to_owned(),
+            region: DEFAULT_REGION.to_owned(),
+            cluster: DEFAULT_CLUSTER.to_owned(),
             pod_id: None,
             tls: KvTlsSettings::default(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
             max_connections: DEFAULT_MAX_CONNECTIONS,
-            max_blocking_workers: runtime.max_blocking_workers,
-            io_worker_threads: runtime.io_worker_threads,
+            max_blocking_workers: DEFAULT_BLOCKING_WORKERS,
+            io_worker_threads: None,
             preauth_memory_budget_bytes: DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
             max_pipeline_commands: DEFAULT_MAX_PIPELINE_COMMANDS,
             max_pipeline_bytes: DEFAULT_MAX_PIPELINE_BYTES,
@@ -157,10 +159,6 @@ impl Default for KvGatewayConfig {
 }
 
 impl KvGatewayConfig {
-    pub const fn runtime_limits(&self) -> RuntimeLimits {
-        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
     pub fn public_endpoint(&self) -> Result<kvstore::ClusterEndpoint> {
         kvstore::ClusterEndpoint::new(&self.public_endpoint_host, self.public_endpoint_port)
     }
@@ -177,18 +175,8 @@ impl KvGatewayConfig {
     pub(crate) fn validate_with_origin(&self) -> Result<Option<kvstore::pubsub::PubSubOrigin>> {
         let origin = self.pod_id.as_deref().map(str::parse).transpose()?;
         self.public_endpoint()?;
-        if self.region.is_empty() || self.region.len() > 64 {
-            return Err(Error::InvalidArgument("invalid AWS region".into()));
-        }
-        if self.cluster.is_empty()
-            || self.cluster.len() > 128
-            || self.cluster.contains('/')
-            || self.cluster.contains(':')
-        {
-            return Err(Error::InvalidArgument(
-                "invalid KVStore cluster name".into(),
-            ));
-        }
+        validate_region(&self.region)?;
+        validate_cluster_name(&self.cluster, "invalid KVStore cluster name")?;
         match self.tls.mode {
             KvTlsMode::Direct => {
                 if !self.base.bind.ip().is_loopback() {
@@ -209,10 +197,9 @@ impl KvGatewayConfig {
         }
         self.authz.validate("invalid KVStore authz role_claim")?;
         self.auth.to_auth_config()?;
-        if self.max_connections == 0
-            || self.max_connections > HARD_MAX_CONNECTIONS
-            || self.preauth_memory_budget_bytes
-                < crate::kvstore::resp_server::PREAUTH_MIN_CONN_CHARGE
+        let err = BaseSpec::KVSTORE.invalid_limits_err;
+        validate_conn_active(self.max_connections, 1, 1, err)?;
+        if self.preauth_memory_budget_bytes < crate::kvstore::resp_server::PREAUTH_MIN_CONN_CHARGE
             || self.preauth_memory_budget_bytes > MAX_PREAUTH_BUDGET_BYTES
             || self.max_pipeline_commands == 0
             || self.max_pipeline_commands > DEFAULT_MAX_PIPELINE_COMMANDS
@@ -222,14 +209,11 @@ impl KvGatewayConfig {
             || !(MIN_PUBSUB_POLL_INTERVAL_MS..=MAX_PUBSUB_POLL_INTERVAL_MS)
                 .contains(&self.pubsub_poll_interval_ms)
         {
-            return Err(Error::InvalidArgument(
-                BaseSpec::KVSTORE.invalid_limits_err.into(),
-            ));
+            return Err(Error::InvalidArgument(err.into()));
         }
-        self.runtime_limits()
-            .validate(128, BaseSpec::KVSTORE.invalid_limits_err)?;
-        self.effective_plane_isolation()
-            .validate(BaseSpec::KVSTORE.invalid_limits_err)?;
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+            .validate(DEFAULT_MAX_BLOCKING_WORKERS_CAP, err)?;
+        self.effective_plane_isolation().validate(err)?;
         self.base.validate(&BaseSpec::KVSTORE)?;
         Ok(origin)
     }
@@ -272,7 +256,6 @@ gateway_kit::impl_gateway_config_spec!(
         },
         authz "GAMJA_KVSTORE_ROLE_CLAIM",
         origin_auth,
-        parse "GAMJA_KVSTORE_MAX_CONNECTIONS" => max_connections,
-        parse "GAMJA_KVSTORE_MAX_BLOCKING_WORKERS" => max_blocking_workers,
+        pool "GAMJA_KVSTORE",
     ],
 );

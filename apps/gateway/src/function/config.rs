@@ -5,7 +5,14 @@ use function::{
     ports::RuntimePolicyConfig,
     runtime::{SANDBOX_RSS_OVERHEAD_MIB, parse_internal_endpoint},
 };
-use gateway_kit::{BaseConfig, BaseConfigWire, BaseSpec, default_connections};
+use gateway_kit::{
+    BaseConfig, BaseConfigWire, BaseSpec, RuntimeLimits,
+    config::{
+        DEFAULT_MAX_BLOCKING_WORKERS_CAP, DEFAULT_MAX_CONNECTIONS_CAP, DEFAULT_REGION,
+        validate_conn_active, validate_region,
+    },
+    default_connections,
+};
 use model::{Error, Result, env};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
@@ -145,7 +152,7 @@ impl Default for FunctionGatewayConfig {
         let policy = RuntimePolicyConfig::default();
         Self {
             base,
-            region: "us-east-1".into(),
+            region: DEFAULT_REGION.into(),
             max_connections: default_connections(),
             max_active_requests: 32,
             max_blocking_workers: 16,
@@ -226,22 +233,24 @@ impl FunctionGatewayConfig {
                 "runtime.max_async_workers must be between 1 and 256".into(),
             ));
         }
-        if self.region.is_empty() || self.region.len() > 64 {
-            return Err(Error::InvalidArgument("invalid AWS region".into()));
-        }
-        if !(1..=512).contains(&self.max_connections)
-            || !(1..=512).contains(&self.max_active_requests)
-            || !(1..=128).contains(&self.max_blocking_workers)
-            || self.max_payload_bytes > self.max_body_bytes
+        validate_region(&self.region)?;
+        let err = BaseSpec::FUNCTION.invalid_limits_err;
+        validate_conn_active(
+            self.max_connections,
+            self.max_active_requests,
+            DEFAULT_MAX_CONNECTIONS_CAP,
+            err,
+        )?;
+        RuntimeLimits::with_blocking_workers(self.max_blocking_workers)
+            .validate(DEFAULT_MAX_BLOCKING_WORKERS_CAP, err)?;
+        if self.max_payload_bytes > self.max_body_bytes
             || !(self.runtime.max_timeout_seconds..=598).contains(&self.request_timeout_seconds)
             || self.base.drain_timeout_seconds < self.request_timeout_seconds + 2
             || !(1..=60).contains(&self.egress.connect_timeout_seconds)
             || !(1..=598).contains(&self.egress.request_timeout_seconds)
             || !(1024..=67_108_864).contains(&self.egress.max_response_bytes)
         {
-            return Err(Error::InvalidArgument(
-                BaseSpec::FUNCTION.invalid_limits_err.into(),
-            ));
+            return Err(Error::InvalidArgument(err.into()));
         }
         self.internal_gateways.validate(None)?;
         if let Some(url) = &self.id_vault_url {
