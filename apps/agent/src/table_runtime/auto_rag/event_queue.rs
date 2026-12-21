@@ -332,16 +332,19 @@ impl AutoRagRuntime {
                 Some(snap) => snap,
                 None => traversal.snap.insert(worker.policy_snapshot()?),
             };
-            // Drop snapshot on scan error so retries observe repaired rows without
-            // replaying pages completed before `cursor`.
+            // Stage matches locally and commit them with cursor/EOF only after a
+            // clean visit; drop snapshot on scan error so retries observe
+            // repaired rows without replaying pages completed before `cursor`.
+            let mut selected = VecDeque::new();
             let (_, next_after) = snap
                 .visit_page(cursor.as_deref(), rows_left, |policy| {
                     if policy.matches_object(&event.bucket, &event.object_key) {
-                        page_ids.push_back(policy.policy_id);
+                        selected.push_back(policy.policy_id);
                     }
                     Ok(())
                 })
                 .inspect_err(|_| traversal.snap = None)?;
+            *page_ids = selected;
             match next_after {
                 Some(next) => *cursor = Some(next),
                 None => *eof = true,
