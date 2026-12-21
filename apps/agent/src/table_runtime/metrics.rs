@@ -11,7 +11,6 @@ use table::{
     engine::{TableEngine, codec::VecIndexManifest},
     keys,
 };
-use volume::Snapshot;
 
 const MAX_METRICS_TABLES: usize = 64;
 
@@ -35,29 +34,16 @@ pub struct VectorQueryCounters {
     pub nprobe_sum: AtomicU64,
 }
 
-#[derive(Clone, Default)]
-struct TableInventory {
-    tables: Vec<TableMetricsSnapshot>,
-    items_total: u64,
-    total_bytes: u64,
-    cdc_events_pending: u64,
-    vector_segments: u64,
-    vector_segment_bytes: u64,
-}
-
-#[derive(Default)]
-struct PublishedInventory {
+/// Per-shard table rows and aggregate inventory gauges captured from one snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableInventory {
     scan: u64,
-    snapshot: TableInventory,
-}
-
-impl PublishedInventory {
-    fn publish(&mut self, scan: u64, snapshot: &TableInventory) {
-        if scan > self.scan {
-            self.scan = scan;
-            self.snapshot = snapshot.clone();
-        }
-    }
+    pub tables: Vec<TableMetricsSnapshot>,
+    pub items_total: u64,
+    pub total_bytes: u64,
+    pub cdc_events_pending: u64,
+    pub vector_segments: u64,
+    pub vector_segment_bytes: u64,
 }
 
 /// Counters and persisted inventory updated by Table/Vector operations and background sweeps.
@@ -67,7 +53,7 @@ pub struct TableRuntimeMetrics {
     pub vector_query: VectorQueryCounters,
     bg_compacted_total: AtomicU64,
     inventory_capture: Mutex<u64>,
-    inventory: Mutex<PublishedInventory>,
+    inventory: Mutex<TableInventory>,
 }
 
 impl TableRuntimeMetrics {
@@ -158,44 +144,27 @@ impl TableRuntimeMetrics {
     /// Recomputes persisted item, byte, CDC backlog, and sealed vector segment totals
     /// from one immutable `volume::Snapshot` without acquiring the writer mutex.
     pub fn collect_inventory(&self, engine: &TableEngine) -> Vec<TableMetricsSnapshot> {
-        self.scan_and_publish(engine).tables
+        self.publish_inventory(self.capture_inventory(engine))
+            .tables
     }
 
-    fn scan_and_publish(&self, engine: &TableEngine) -> TableInventory {
-        let captured = {
+    /// Captures visible table rows and aggregate inventory gauges from one immutable snapshot.
+    pub fn capture_inventory(&self, engine: &TableEngine) -> model::Result<TableInventory> {
+        let (scan, snap) = {
             // Order snapshot capture even when overlay writes share a tree generation.
             let mut seq = self.inventory_capture.lock();
-            engine.store().snapshot().map(|snap| {
-                *seq += 1;
-                (*seq, snap)
-            })
+            let snap = engine.store().snapshot()?;
+            *seq += 1;
+            (*seq, snap)
         };
-        let result = captured
-            .and_then(|(scan, snap)| Self::scan_from_snap(engine, &snap).map(|inv| (scan, inv)));
-        match result {
-            Ok((scan, inv)) => {
-                self.inventory.lock().publish(scan, &inv);
-                inv
-            }
-            Err(err) => {
-                model::log::warn(
-                    "gamja-agent",
-                    "table inventory scan failed; preserving last good snapshot",
-                    &[model::log::Field::display("error", &err)],
-                );
-                self.inventory.lock().snapshot.clone()
-            }
-        }
-    }
-
-    fn scan_from_snap(engine: &TableEngine, snap: &Snapshot) -> model::Result<TableInventory> {
-        let schemas = engine.list_tables_from_snap(snap)?;
+        let schemas = engine.list_tables_from_snap(&snap)?;
         let mut inv = TableInventory {
+            scan,
             tables: Vec::with_capacity(schemas.len().min(MAX_METRICS_TABLES)),
             ..TableInventory::default()
         };
         for schema in &schemas {
-            let tm = engine.table_metrics_from_snap(snap, schema.id)?;
+            let tm = engine.table_metrics_from_snap(&snap, schema.id)?;
             // Retained 2PC decision records are replay evidence; keep per-table rows without inflating live counts.
             if schema.name != platform_specs::TX_DECISIONS_TABLE {
                 inv.items_total = inv.items_total.saturating_add(tm.item_count);
@@ -221,16 +190,35 @@ impl TableRuntimeMetrics {
         Ok(inv)
     }
 
+    /// Publishes a captured inventory in capture order, returning the current coherent view.
+    /// Failed scans emit a warning and preserve the last good published inventory.
+    pub fn publish_inventory(&self, inv: model::Result<TableInventory>) -> TableInventory {
+        match inv {
+            Ok(inv) => {
+                let mut published = self.inventory.lock();
+                if inv.scan > published.scan {
+                    *published = inv;
+                }
+                published.clone()
+            }
+            Err(err) => {
+                model::log::warn(
+                    "gamja-agent",
+                    "table inventory scan failed; preserving last good snapshot",
+                    &[model::log::Field::display("error", &err)],
+                );
+                self.inventory.lock().clone()
+            }
+        }
+    }
+
     pub(crate) fn vector_inventory_totals(&self) -> (u64, u64) {
         let inv = self.inventory.lock();
-        (
-            inv.snapshot.vector_segments,
-            inv.snapshot.vector_segment_bytes,
-        )
+        (inv.vector_segments, inv.vector_segment_bytes)
     }
 
     pub fn refresh_inventory(&self, engine: &TableEngine) {
-        let _ = self.scan_and_publish(engine);
+        let _ = self.publish_inventory(self.capture_inventory(engine));
     }
 
     /// Merges `:7000` RPC table counters with snapshot inventory and background worker stats.
@@ -239,7 +227,7 @@ impl TableRuntimeMetrics {
         engine: &TableEngine,
         mut rpc_table: TableTelemetrySummary,
     ) -> TableTelemetrySummary {
-        let inv = self.scan_and_publish(engine);
+        let inv = self.publish_inventory(self.capture_inventory(engine));
         let (o, q, p) = (&self.ops, &self.vector_query, engine.vector_perf_metrics());
         let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let r = &mut rpc_table;

@@ -162,10 +162,8 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         let (router, table_router, rag_rpc) = open_k4_router(dir.path())?;
         // Attach reader only to the primary authority engine (non-primary shards are not even spawned yet!).
         let auth_rt = table_router.metadata_authority_engine()?;
-        assert_eq!(
-            auth_rt.telemetry_snapshot(Default::default()),
-            Default::default()
-        );
+        let empty = auth_rt.telemetry_snapshot(Default::default());
+        assert_eq!(empty, Default::default());
         auth_rt
             .auto_rag()
             .attach_object_reader(Arc::clone(&reader) as Arc<dyn AutoRagObjectReader>);
@@ -370,17 +368,14 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
             std::array::from_fn(|i| c[i].load(Relaxed) - s0[i]),
             [4, 1, 3, 2, 7, 6]
         );
-        // Consistent per-shard inventory (#4110): snapshot match, failures, recovery, overlap.
-        use contracts::table::TableTelemetrySummary as Ts;
+        // Consistent per-shard inventory (#4110): out-of-order publish, failures, recovery, overlap.
+        use contracts::table::TableMetricsSnapshot as Tm;
         use table::{engine::codec::VecIndexManifest as Vm, keys};
-        let mut vp = policy_v1.clone();
+        let (vid, mut vp, eng, met) = (TableId(9000), policy_v1.clone(), rt.engine(), rt.metrics());
         vp.target_table = "kb_vec_inv".into();
-        vp.provider_id = Some("p".into());
-        vp.provider_dims = Some(4);
-        let vid = TableId(9000);
-        rt.engine()
-            .create_table(&default_rag_table_schema(vid, &vp, "root")?)?;
-        let st = rt.engine().store();
+        (vp.provider_id, vp.provider_dims) = (Some("p".into()), Some(4));
+        eng.create_table(&default_rag_table_schema(vid, &vp, "root")?)?;
+        let st = eng.store();
         let raw = |k: &[u8], v: Option<&[u8]>| -> Result<()> {
             let mut tx = st.begin_write()?;
             match v {
@@ -389,83 +384,79 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
             }
             tx.commit().map(|_| ())
         };
-        let mk = Vm::meta_key(
-            vid,
-            keys::deterministic_index_id(vp.effective_vector_index_name()),
-        )?;
-        let mut mv = Vm::default();
-        (mv.list_count, mv.total_bytes) = (1, 128);
-        let mv = mv.encode();
-        raw(&mk, Some(&mv))?;
-        let snap = st.snapshot()?;
-        let listed = rt.engine().list_tables_from_snap(&snap)?;
-        let chk = || {
-            let s = rt.telemetry_snapshot(Ts::default());
-            assert_eq!((s.vector_segments, s.vector_segment_bytes), (1, 128));
-            let mut a = [s.tables.len() as u64, 0, 0, 0];
-            for x in &s.tables {
-                a[1] += x.item_count;
-                a[2] += x.total_bytes;
-                a[3] += x.cdc_events_pending;
+        let sum = |ts: &[Tm]| {
+            let (mut i, mut b, mut c) = (0, 0, 0);
+            for x in ts {
+                i += x.item_count;
+                b += x.total_bytes;
+                c += x.cdc_events_pending;
             }
-            assert_eq!(
-                a,
-                [a[0], s.items_total, s.total_bytes, s.cdc_events_pending]
-            );
-            a
+            [i, b, c]
         };
-        let good = chk();
-        let mut exp = [listed.len() as u64, 0, 0, 0];
-        for s in &listed {
-            let m = rt.engine().table_metrics_from_snap(&snap, s.id)?;
-            exp[1] += m.item_count;
-            exp[2] += m.total_bytes;
-            exp[3] += m.cdc_events_pending;
-        }
-        assert_eq!(good, exp);
+        let put = |i: u32| {
+            j(format!(
+                r#"{{"table_id":{vid},"item":{{"pk":{{"S":"k{i}"}},"sk":{{"S":"0"}},"body":{{"S":"v{i}"}}}},"return_values":"None"}}"#
+            ))
+        };
+        let idx = keys::deterministic_index_id(vp.effective_vector_index_name());
+        let mut m = Vm::default();
+        (m.list_count, m.total_bytes) = (1, 128);
+        let (mk, mv) = (Vm::meta_key(vid, idx)?, m.encode());
+        raw(&mk, Some(&mv))?;
         let ck = keys::meta_key(target_tid, b"counters")?;
         let pk = keys::global_meta_key(b"ddl/pending/p")?;
         let cv = st.get(&ck)?.unwrap();
-        let put = |i: u32| {
-            j(format!(
-                r#"{{"table_id":{},"item":{{"pk":{{"S":"k{i}"}},"sk":{{"S":"0"}},"body":{{"S":"v{i}"}}}},"return_values":"None"}}"#,
-                vid.get()
-            ))
+        let inv_a = met.capture_inventory(eng)?;
+        let a_items = inv_a.items_total;
+        eng.put_item(&put(0))?;
+        let inv_b = met.capture_inventory(eng)?;
+        let sb = st.snapshot()?;
+        let pb = met.publish_inventory(Ok(inv_b));
+        let pa = met.publish_inventory(Ok(inv_a));
+        assert_eq!(pa, pb);
+        let schemas = eng.list_tables_from_snap(&sb)?;
+        assert_eq!(pa.tables.len(), schemas.len());
+        for (g, sc) in pa.tables.iter().zip(&schemas) {
+            let (mut g, mut m) = (*g, eng.table_metrics_from_snap(&sb, sc.id)?);
+            (g.captured_at_ms, m.captured_at_ms) = (0, 0);
+            assert_eq!(g, m);
+        }
+        let bs = sum(&pa.tables);
+        assert_eq!(bs[0], a_items + 1);
+        assert_eq!([pa.items_total, pa.total_bytes, pa.cdc_events_pending], bs);
+        assert_eq!((pa.vector_segments, pa.vector_segment_bytes), (1, 128));
+        let chk = || {
+            let s = rt.telemetry_snapshot(Default::default());
+            assert_eq!((s.vector_segments, s.vector_segment_bytes), (1, 128));
+            let t = sum(&s.tables);
+            assert_eq!(t, [s.items_total, s.total_bytes, s.cdc_events_pending]);
+            t
         };
         raw(&ck, None)?;
-        assert_eq!(chk(), good);
+        assert_eq!(chk(), bs);
         raw(&ck, Some(&cv))?;
-        rt.engine().put_item(&put(0))?;
+        eng.put_item(&put(1))?;
         raw(&mk, Some(b"bad"))?;
-        assert_eq!(chk(), good);
+        assert_eq!(chk(), bs);
         raw(&mk, Some(&mv))?;
         let rec = chk();
-        assert_eq!(rec[1], good[1] + 1);
+        assert_eq!(rec[0], bs[0] + 1);
         raw(&pk, Some(b"1"))?;
         assert_eq!(chk(), rec);
         raw(&pk, None)?;
         let bar = std::sync::Barrier::new(3);
-        std::thread::scope(|sc| {
-            sc.spawn(|| {
-                bar.wait();
-                for i in 1..25 {
-                    _ = rt.engine().put_item(&put(i)).unwrap();
+        let run = |t: u8| {
+            bar.wait();
+            for i in 2..26 {
+                match t {
+                    0 => drop(eng.put_item(&put(i)).unwrap()),
+                    1 => met.refresh_inventory(eng),
+                    _ => drop(chk()),
                 }
-            });
-            sc.spawn(|| {
-                bar.wait();
-                for _ in 0..40 {
-                    rt.metrics().refresh_inventory(rt.engine());
-                }
-            });
-            sc.spawn(|| {
-                bar.wait();
-                for _ in 0..40 {
-                    chk();
-                }
-            });
-        });
-        rt.engine().delete_table(vid)?;
+            }
+        };
+        std::thread::scope(|s| (0..3).for_each(|t| _ = s.spawn(move || run(t))));
+        eng.delete_table(vid)?;
         table_router.shutdown();
     }
 
