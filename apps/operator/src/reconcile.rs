@@ -32,14 +32,15 @@ use stack::{
     spec::SecretRef,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
+    ops::Bound,
     pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::{mpsc, watch};
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::watch;
 use transport::public_client::{PublicApiError, PublicClient, ServiceId};
 
 pub const GROUP: &str = "stack.gamja.io";
@@ -866,8 +867,17 @@ struct CrEntry {
     trigger_hash: Option<u64>,
 }
 
-type SubTx = mpsc::UnboundedSender<(String, watch::Receiver<()>)>;
 type SecretRefs = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+
+/// Maximum namespace watch pairs concurrently performing their initial LIST/snapshot.
+/// Long-lived active streams never hold an admission slot.
+const MAX_CONCURRENT_INIT_PAIRS: usize = 8;
+/// Maximum new namespace watch pairs admitted in a single scheduler poll turn
+/// so startup bursts yield promptly to primary watch and already-active streams.
+const MAX_STARTS_PER_TURN: usize = 4;
+/// Bound on coalesced namespace invalidation hints before falling back to a full diff
+/// against `live_namespaces`, keeping retained state O(live) independent of event history.
+const MAX_DIRTY_NAMESPACES: usize = 64;
 
 fn update_secret_edges(
     secret_refs: &mut SecretRefs,
@@ -968,21 +978,48 @@ fn namespace_empty(committed: &BTreeMap<CrKey, CrEntry>, ns: &str) -> bool {
 #[derive(Default)]
 struct InventoryInner {
     generation: u64,
+    next_ns_epoch: u64,
     committed: BTreeMap<CrKey, CrEntry>,
     secret_refs: SecretRefs,
-    subscriptions: BTreeMap<String, watch::Sender<()>>,
+    live_namespaces: BTreeMap<String, u64>,
+    dirty_namespaces: BTreeSet<String>,
+    dirty_overflow: bool,
     delays: BTreeMap<String, u64>,
 }
 
 impl InventoryInner {
-    fn apply_live(
-        &mut self,
-        key: CrKey,
-        entry: CrEntry,
-    ) -> (bool, Option<(String, watch::Receiver<()>)>) {
+    fn mark_dirty(&mut self, ns: &str) {
+        if self.dirty_overflow || self.dirty_namespaces.contains(ns) {
+            return;
+        }
+        if self.dirty_namespaces.len() >= MAX_DIRTY_NAMESPACES {
+            self.dirty_namespaces.clear();
+            self.dirty_overflow = true;
+            return;
+        }
+        self.dirty_namespaces.insert(ns.to_owned());
+    }
+
+    fn mark_dirty_all(&mut self) {
+        self.dirty_namespaces.clear();
+        self.dirty_overflow = true;
+    }
+
+    fn activate_namespace(&mut self, ns: &str) -> bool {
+        if self.live_namespaces.contains_key(ns) {
+            return false;
+        }
+        self.next_ns_epoch = self.next_ns_epoch.wrapping_add(1);
+        self.live_namespaces
+            .insert(ns.to_owned(), self.next_ns_epoch);
+        self.mark_dirty(ns);
+        true
+    }
+
+    fn apply_live(&mut self, key: CrKey, entry: CrEntry) -> (bool, bool) {
         if let Some(cur) = self.committed.get_mut(&key) {
             if cur == &entry {
-                return (false, None);
+                return (false, false);
             }
             if cur.uid != entry.uid {
                 self.delays.remove(&cur.uid);
@@ -996,7 +1033,7 @@ impl InventoryInner {
             );
             *cur = entry;
             self.generation = self.generation.wrapping_add(1);
-            return (true, None);
+            return (true, false);
         }
         if !entry.secrets.is_empty() {
             let empty = BTreeSet::new();
@@ -1008,23 +1045,19 @@ impl InventoryInner {
                 &entry.secrets,
             );
         }
-        let sub = if !self.subscriptions.contains_key(&key.namespace) {
-            let (stop, done) = watch::channel(());
-            self.subscriptions.insert(key.namespace.clone(), stop);
-            Some((key.namespace.clone(), done))
-        } else {
-            None
-        };
+        let ns_changed = self.activate_namespace(&key.namespace);
         self.committed.insert(key, entry);
         self.generation = self.generation.wrapping_add(1);
-        (true, sub)
+        (true, ns_changed)
     }
 
-    fn delete_live(&mut self, key: &CrKey, uid: &str) -> Option<watch::Sender<()>> {
+    fn delete_live(&mut self, key: &CrKey, uid: &str) -> bool {
         if self.committed.get(key).is_none_or(|cur| cur.uid != uid) {
-            return None;
+            return false;
         }
-        let (owned_key, old) = self.committed.remove_entry(key)?;
+        let Some((owned_key, old)) = self.committed.remove_entry(key) else {
+            return false;
+        };
         if !old.secrets.is_empty() {
             let empty = BTreeSet::new();
             update_secret_edges(
@@ -1037,23 +1070,42 @@ impl InventoryInner {
         }
         self.delays.remove(uid);
         self.generation = self.generation.wrapping_add(1);
-        if namespace_empty(&self.committed, &owned_key.namespace) {
-            self.subscriptions.remove(&owned_key.namespace)
-        } else {
-            None
+        let removed = namespace_empty(&self.committed, &owned_key.namespace)
+            && self.live_namespaces.remove(&owned_key.namespace).is_some();
+        if removed {
+            self.mark_dirty(&owned_key.namespace);
         }
+        removed
     }
 }
 
 /// Shared watch ownership inventory tracking committed CR identities, Secret reference edges,
-/// per-namespace related watch subscriptions, staged relists, and UID-scoped retry backoff.
-#[derive(Clone, Default)]
-struct WatchInventory(Arc<parking_lot::RwLock<InventoryInner>>);
+/// live namespace membership epochs, staged relists, and UID-scoped retry backoff.
+#[derive(Clone)]
+struct WatchInventory {
+    inner: Arc<parking_lot::RwLock<InventoryInner>>,
+    wakeup: watch::Sender<u64>,
+}
 
 impl WatchInventory {
+    fn new() -> (Self, watch::Receiver<u64>) {
+        let (wakeup, rx) = watch::channel(0u64);
+        (
+            Self {
+                inner: Arc::new(parking_lot::RwLock::new(InventoryInner::default())),
+                wakeup,
+            },
+            rx,
+        )
+    }
+
+    fn notify_membership(&self) {
+        self.wakeup.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     fn begin_relist(&self) -> StagedRelist {
         StagedRelist {
-            base_gen: self.0.read().generation,
+            base_gen: self.inner.read().generation,
             committed: BTreeMap::new(),
             secret_refs: SecretRefs::new(),
             changed: BTreeMap::new(),
@@ -1084,13 +1136,13 @@ impl WatchInventory {
             );
         }
         let (stale, changed, add_ns, is_new_match, replaced_uid) = {
-            let inner = self.0.read();
+            let inner = self.inner.read();
             if inner.generation != staged.base_gen {
                 (true, false, false, false, None)
             } else {
                 let prev_committed = inner.committed.get(&key);
                 let changed = prev_committed.is_none_or(|prev| prev != &entry);
-                let add_ns = !inner.subscriptions.contains_key(&key.namespace);
+                let add_ns = !inner.live_namespaces.contains_key(&key.namespace);
                 let is_new_match = !had_staged && prev_committed.is_some();
                 let replaced_uid = prev_committed
                     .filter(|prev| prev.uid != entry.uid)
@@ -1119,9 +1171,9 @@ impl WatchInventory {
         true
     }
 
-    fn publish_relist(&self, staged: StagedRelist, tx: &SubTx) -> TriggerOutput {
-        let (retire_uids, drop_ns, new_subs) = {
-            let inner = self.0.read();
+    fn publish_relist(&self, staged: StagedRelist) -> TriggerOutput {
+        let (retire_uids, drop_ns, add_ns) = {
+            let inner = self.inner.read();
             if inner.generation != staged.base_gen {
                 return TriggerOutput::Empty;
             }
@@ -1134,47 +1186,42 @@ impl WatchInventory {
                 }
             }
             let mut drop_ns = Vec::new();
-            for ns in inner.subscriptions.keys() {
+            for ns in inner.live_namespaces.keys() {
                 if namespace_empty(&staged.committed, ns) {
                     drop_ns.push(ns.clone());
                 }
             }
-            let mut new_subs = Vec::with_capacity(staged.add_ns.len());
-            for ns in staged.add_ns {
-                if !inner.subscriptions.contains_key(&ns) {
-                    let (stop, done) = watch::channel(());
-                    new_subs.push((ns, stop, done));
-                }
-            }
-            (retire_uids, drop_ns, new_subs)
+            let add_ns: Vec<String> = staged
+                .add_ns
+                .into_iter()
+                .filter(|ns| !inner.live_namespaces.contains_key(ns))
+                .collect();
+            (retire_uids, drop_ns, add_ns)
         };
-        let Some((old_committed, old_secret_refs, stopped, to_send)) = ({
-            let mut inner = self.0.write();
+        let Some((old_committed, old_secret_refs, ns_changed)) = ({
+            let mut inner = self.inner.write();
             if inner.generation != staged.base_gen {
                 None
             } else {
                 inner.generation = staged.base_gen.wrapping_add(1);
                 let old_committed = std::mem::replace(&mut inner.committed, staged.committed);
                 let old_secret_refs = std::mem::replace(&mut inner.secret_refs, staged.secret_refs);
-                let mut stopped = Vec::with_capacity(drop_ns.len());
+                let mut ns_changed = false;
                 for ns in drop_ns {
-                    if let Some(stop) = inner.subscriptions.remove(&ns) {
-                        stopped.push(stop);
+                    if inner.live_namespaces.remove(&ns).is_some() {
+                        inner.mark_dirty(&ns);
+                        ns_changed = true;
                     }
                 }
-                let mut to_send = Vec::with_capacity(new_subs.len());
-                for (ns, stop, done) in new_subs {
-                    if !inner.subscriptions.contains_key(&ns) {
-                        inner.subscriptions.insert(ns.clone(), stop);
-                        to_send.push((ns, done));
-                    }
+                for ns in add_ns {
+                    ns_changed |= inner.activate_namespace(&ns);
                 }
                 if !retire_uids.is_empty() && !inner.delays.is_empty() {
                     for uid in &retire_uids {
                         inner.delays.remove(uid);
                     }
                 }
-                Some((old_committed, old_secret_refs, stopped, to_send))
+                Some((old_committed, old_secret_refs, ns_changed))
             }
         }) else {
             return TriggerOutput::Empty;
@@ -1182,31 +1229,28 @@ impl WatchInventory {
         drop(old_committed);
         drop(old_secret_refs);
         drop(retire_uids);
-        for stop in stopped {
-            let _ = stop.send(());
-        }
-        for item in to_send {
-            let _ = tx.send(item);
+        if ns_changed {
+            self.notify_membership();
         }
         TriggerOutput::Many(staged.changed.into_values())
     }
 
-    fn apply_live(&self, key: CrKey, entry: CrEntry, tx: &SubTx) -> bool {
-        let (wake, sub) = self.0.write().apply_live(key, entry);
-        if let Some(item) = sub {
-            let _ = tx.send(item);
+    fn apply_live(&self, key: CrKey, entry: CrEntry) -> bool {
+        let (wake, ns_changed) = self.inner.write().apply_live(key, entry);
+        if ns_changed {
+            self.notify_membership();
         }
         wake
     }
 
     fn delete_live(&self, key: &CrKey, uid: &str) {
-        if let Some(stop) = self.0.write().delete_live(key, uid) {
-            let _ = stop.send(());
+        if self.inner.write().delete_live(key, uid) {
+            self.notify_membership();
         }
     }
 
     fn should_apply_delete(&self, key: &CrKey, uid: &str) -> bool {
-        self.0
+        self.inner
             .read()
             .committed
             .get(key)
@@ -1217,12 +1261,73 @@ impl WatchInventory {
         self.should_apply_delete(key, uid)
     }
 
+    fn is_live_namespace(&self, ns: &str, epoch: u64) -> bool {
+        self.inner.read().live_namespaces.get(ns) == Some(&epoch)
+    }
+
+    fn take_namespace_delta(
+        &self,
+        active: &BTreeMap<String, NamespaceWatchPair>,
+        starting: &BTreeMap<String, NamespaceWatchPair>,
+        pending: &BTreeMap<String, u64>,
+    ) -> NamespaceDelta {
+        let mut inner = self.inner.write();
+        if !inner.dirty_overflow {
+            let dirty = std::mem::take(&mut inner.dirty_namespaces);
+            let updates = dirty
+                .into_iter()
+                .map(|ns| {
+                    let epoch = inner.live_namespaces.get(&ns).copied();
+                    (ns, epoch)
+                })
+                .collect();
+            return NamespaceDelta::Partial(updates);
+        }
+        inner.dirty_overflow = false;
+        inner.dirty_namespaces.clear();
+        let desired = &inner.live_namespaces;
+        let stale = |ns: &String, epoch: u64| desired.get(ns) != Some(&epoch);
+        let drop_active = active
+            .iter()
+            .filter(|(ns, pair)| stale(ns, pair.epoch))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        let drop_starting = starting
+            .iter()
+            .filter(|(ns, pair)| stale(ns, pair.epoch))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        let drop_pending = pending
+            .iter()
+            .filter(|(ns, epoch)| stale(ns, **epoch))
+            .map(|(ns, _)| ns.clone())
+            .collect();
+        let add_pending = desired
+            .iter()
+            .filter(|(ns, epoch)| {
+                let current = active
+                    .get(*ns)
+                    .map(|p| p.epoch)
+                    .or_else(|| starting.get(*ns).map(|p| p.epoch))
+                    .or_else(|| pending.get(*ns).copied());
+                current != Some(**epoch)
+            })
+            .map(|(ns, epoch)| (ns.clone(), *epoch))
+            .collect();
+        NamespaceDelta::Full {
+            drop_active,
+            drop_starting,
+            drop_pending,
+            add_pending,
+        }
+    }
+
     fn clear_delay(&self, uid: &str) {
-        self.0.write().delays.remove(uid);
+        self.inner.write().delays.remove(uid);
     }
 
     fn record_failure(&self, key: &CrKey, uid: &str) -> Option<Duration> {
-        let mut inner = self.0.write();
+        let mut inner = self.inner.write();
         if inner.committed.get(key).is_none_or(|cur| cur.uid != uid) {
             return None;
         }
@@ -1233,7 +1338,7 @@ impl WatchInventory {
     }
 
     fn secret_refs_for(&self, ns: &str, secret: &str) -> BTreeSet<String> {
-        self.0
+        self.inner
             .read()
             .secret_refs
             .get(ns)
@@ -1243,13 +1348,16 @@ impl WatchInventory {
     }
 
     fn stop_all(&self) {
-        let stopped = {
-            let mut inner = self.0.write();
+        let had_live = {
+            let mut inner = self.inner.write();
             inner.generation = inner.generation.wrapping_add(1);
-            std::mem::take(&mut inner.subscriptions)
+            let had_live = !inner.live_namespaces.is_empty();
+            inner.live_namespaces.clear();
+            inner.mark_dirty_all();
+            had_live
         };
-        for (_, stop) in stopped {
-            let _ = stop.send(());
+        if had_live {
+            self.notify_membership();
         }
     }
 }
@@ -1310,6 +1418,7 @@ type RelatedMeta = (Option<String>, Option<String>);
 struct RelatedWatchTracker {
     inventory: WatchInventory,
     namespace: String,
+    epoch: u64,
     kind: &'static str,
     api_version: String,
     match_secret_refs: bool,
@@ -1320,6 +1429,10 @@ struct RelatedWatchTracker {
 }
 
 impl RelatedWatchTracker {
+    fn is_live_namespace(&self) -> bool {
+        self.inventory
+            .is_live_namespace(&self.namespace, self.epoch)
+    }
     fn affected_crs(&self, name: &str, owner: Option<&str>, names: &mut BTreeSet<String>) {
         if self.match_secret_refs {
             names.extend(self.inventory.secret_refs_for(&self.namespace, name));
@@ -1399,84 +1512,414 @@ impl RelatedWatchTracker {
     }
 }
 
-/// Build the per-namespace metadata-only related watch stream for Secrets and ConfigMaps
-/// (never requesting cluster-wide Secret or ConfigMap access).
+enum PollOutcome {
+    Ready,
+    Pending,
+    Ended,
+    Fenced,
+}
+
+type MetaWatchStream<K> =
+    Pin<Box<dyn Stream<Item = Result<WatchEvent<PartialObjectMeta<K>>, watcher::Error>> + Send>>;
+
+struct TrackedWatcher<K: Resource + Clone + Send + 'static> {
+    tracker: RelatedWatchTracker,
+    stream: MetaWatchStream<K>,
+    starting: bool,
+}
+
+impl<K: Resource + Clone + Send + 'static> TrackedWatcher<K> {
+    fn poll_next_ref(
+        &mut self,
+        cx: &mut Context<'_>,
+        gvk: &ApiResource,
+        pending_refs: &mut VecDeque<ObjectRef<DynamicObject>>,
+    ) -> PollOutcome {
+        // Bound synchronous draining so a noisy unrelated watcher cannot starve siblings.
+        for _ in 0..64 {
+            match self.stream.as_mut().poll_next(cx) {
+                Poll::Pending => return PollOutcome::Pending,
+                Poll::Ready(None) => {
+                    self.starting = false;
+                    return PollOutcome::Ended;
+                }
+                Poll::Ready(Some(event)) => {
+                    if !self.tracker.is_live_namespace() {
+                        pending_refs.clear();
+                        return PollOutcome::Fenced;
+                    }
+                    if matches!(&event, Ok(WatchEvent::InitDone) | Err(_)) {
+                        self.starting = false;
+                    }
+                    let names = self.tracker.handle_event(event);
+                    if !names.is_empty() {
+                        if !self.tracker.is_live_namespace() {
+                            pending_refs.clear();
+                            return PollOutcome::Fenced;
+                        }
+                        pending_refs.extend(names.into_iter().map(|name| {
+                            ObjectRef::new_with(&name, gvk.clone()).within(&self.tracker.namespace)
+                        }));
+                        return PollOutcome::Ready;
+                    }
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        PollOutcome::Pending
+    }
+}
+
+struct NamespaceWatchPair {
+    epoch: u64,
+    secret: TrackedWatcher<Secret>,
+    config_map: TrackedWatcher<ConfigMap>,
+    pending_refs: VecDeque<ObjectRef<DynamicObject>>,
+    next_secret: bool,
+    secret_ended: bool,
+    cm_ended: bool,
+}
+
+impl NamespaceWatchPair {
+    fn is_starting(&self) -> bool {
+        self.secret.starting || self.config_map.starting
+    }
+
+    fn poll_next_ref(
+        &mut self,
+        cx: &mut Context<'_>,
+        gvk: &ApiResource,
+    ) -> (Option<ObjectRef<DynamicObject>>, bool) {
+        if let Some(item) = self.pending_refs.pop_front() {
+            if !self.secret.tracker.is_live_namespace() {
+                self.pending_refs.clear();
+                return (None, true);
+            }
+            return (Some(item), false);
+        }
+        let secret_first = self.next_secret;
+        self.next_secret = !self.next_secret;
+        for poll_secret in [secret_first, !secret_first] {
+            let outcome = if poll_secret {
+                if self.secret_ended {
+                    continue;
+                }
+                self.secret.poll_next_ref(cx, gvk, &mut self.pending_refs)
+            } else {
+                if self.cm_ended {
+                    continue;
+                }
+                self.config_map
+                    .poll_next_ref(cx, gvk, &mut self.pending_refs)
+            };
+            match outcome {
+                PollOutcome::Ready => return (self.pending_refs.pop_front(), false),
+                PollOutcome::Fenced => return (None, true),
+                PollOutcome::Ended => {
+                    if poll_secret {
+                        self.secret_ended = true;
+                    } else {
+                        self.cm_ended = true;
+                    }
+                }
+                PollOutcome::Pending => {}
+            }
+        }
+        (None, self.secret_ended && self.cm_ended)
+    }
+}
+
+enum NamespaceDelta {
+    Partial(Vec<(String, Option<u64>)>),
+    Full {
+        drop_active: Vec<String>,
+        drop_starting: Vec<String>,
+        drop_pending: Vec<String>,
+        add_pending: Vec<(String, u64)>,
+    },
+}
+
+struct NamespaceWatchScheduler {
+    client: kube::Client,
+    kind: &'static str,
+    api_version: String,
+    gvk: ApiResource,
+    inventory: WatchInventory,
+    watch_owned_secrets: bool,
+    wakeup: Pin<Box<dyn Stream<Item = ()> + Send>>,
+    need_sync: bool,
+    pending: BTreeMap<String, u64>,
+    starting: BTreeMap<String, NamespaceWatchPair>,
+    active: BTreeMap<String, NamespaceWatchPair>,
+    start_cursor: Option<String>,
+    starting_cursor: Option<String>,
+    active_cursor: Option<String>,
+    poll_active_first: bool,
+}
+
+impl NamespaceWatchScheduler {
+    fn make_pair(&self, ns: &str, epoch: u64) -> NamespaceWatchPair {
+        let make_tracker = |match_secret_refs, match_owner| RelatedWatchTracker {
+            inventory: self.inventory.clone(),
+            namespace: ns.to_owned(),
+            epoch,
+            kind: self.kind,
+            api_version: self.api_version.clone(),
+            match_secret_refs,
+            match_owner,
+            committed: BTreeMap::new(),
+            staging: None,
+            initialized: false,
+        };
+        NamespaceWatchPair {
+            epoch,
+            secret: TrackedWatcher {
+                tracker: make_tracker(true, self.watch_owned_secrets),
+                stream: watcher::watcher(
+                    Api::<PartialObjectMeta<Secret>>::namespaced(self.client.clone(), ns),
+                    Default::default(),
+                )
+                .default_backoff()
+                .boxed(),
+                starting: true,
+            },
+            config_map: TrackedWatcher {
+                tracker: make_tracker(false, true),
+                stream: watcher::watcher(
+                    Api::<PartialObjectMeta<ConfigMap>>::namespaced(self.client.clone(), ns),
+                    Default::default(),
+                )
+                .default_backoff()
+                .boxed(),
+                starting: true,
+            },
+            pending_refs: VecDeque::new(),
+            next_secret: true,
+            secret_ended: false,
+            cm_ended: false,
+        }
+    }
+
+    fn sync_desired(&mut self) {
+        match self
+            .inventory
+            .take_namespace_delta(&self.active, &self.starting, &self.pending)
+        {
+            NamespaceDelta::Partial(updates) => {
+                for (ns, desired_epoch) in updates {
+                    let Some(epoch) = desired_epoch else {
+                        self.active.remove(&ns);
+                        self.starting.remove(&ns);
+                        self.pending.remove(&ns);
+                        continue;
+                    };
+                    if self.active.get(&ns).is_some_and(|p| p.epoch == epoch)
+                        || self.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
+                    {
+                        continue;
+                    }
+                    self.active.remove(&ns);
+                    self.starting.remove(&ns);
+                    self.pending.insert(ns, epoch);
+                }
+            }
+            NamespaceDelta::Full {
+                drop_active,
+                drop_starting,
+                drop_pending,
+                add_pending,
+            } => {
+                for ns in drop_active {
+                    self.active.remove(&ns);
+                }
+                for ns in drop_starting {
+                    self.starting.remove(&ns);
+                }
+                for ns in drop_pending {
+                    self.pending.remove(&ns);
+                }
+                for (ns, epoch) in add_pending {
+                    self.pending.insert(ns, epoch);
+                }
+            }
+        }
+    }
+
+    fn pop_next_pending(&mut self) -> Option<(String, u64)> {
+        let next_key = match self.start_cursor.as_deref() {
+            Some(cursor) => self
+                .pending
+                .range::<str, _>((Bound::Excluded(cursor), Bound::Unbounded))
+                .next()
+                .or_else(|| self.pending.iter().next()),
+            None => self.pending.iter().next(),
+        }
+        .map(|(ns, _)| ns.clone())?;
+        let epoch = self.pending.remove(&next_key)?;
+        self.start_cursor = Some(next_key.clone());
+        Some((next_key, epoch))
+    }
+
+    fn poll_tier(
+        map: &mut BTreeMap<String, NamespaceWatchPair>,
+        cursor: &mut Option<String>,
+        gvk: &ApiResource,
+        cx: &mut Context<'_>,
+        promoted: Option<&mut Vec<(String, u64)>>,
+    ) -> (Option<ObjectRef<DynamicObject>>, Vec<(String, u64)>) {
+        let start = cursor.clone();
+        let mut hit = None;
+        let mut finished = Vec::new();
+        let mut promoted = promoted;
+        let mut step = |ns: &String, pair: &mut NamespaceWatchPair| {
+            let was_starting = promoted.is_some() && pair.is_starting();
+            let (item, dead) = pair.poll_next_ref(cx, gvk);
+            if dead {
+                finished.push((ns.clone(), pair.epoch));
+            } else if was_starting
+                && !pair.is_starting()
+                && let Some(out) = promoted.as_deref_mut()
+            {
+                out.push((ns.clone(), pair.epoch));
+            }
+            if item.is_some() {
+                *cursor = Some(ns.clone());
+            }
+            item
+        };
+        let iter1 = match start.as_deref() {
+            Some(k) => map.range_mut::<str, _>((Bound::Excluded(k), Bound::Unbounded)),
+            None => map.range_mut::<str, _>(..),
+        };
+        for (ns, pair) in iter1 {
+            if let Some(item) = step(ns, pair) {
+                hit = Some(item);
+                break;
+            }
+        }
+        if hit.is_none()
+            && let Some(k) = start.as_deref()
+        {
+            for (ns, pair) in map.range_mut::<str, _>((Bound::Unbounded, Bound::Included(k))) {
+                if let Some(item) = step(ns, pair) {
+                    hit = Some(item);
+                    break;
+                }
+            }
+        }
+        (hit, finished)
+    }
+
+    fn remove_matching(
+        map: &mut BTreeMap<String, NamespaceWatchPair>,
+        entries: Vec<(String, u64)>,
+    ) {
+        for (ns, epoch) in entries {
+            if map.get(&ns).is_some_and(|p| p.epoch == epoch) {
+                map.remove(&ns);
+            }
+        }
+    }
+}
+
+impl Stream for NamespaceWatchScheduler {
+    type Item = ObjectRef<DynamicObject>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        while let Poll::Ready(Some(())) = this.wakeup.as_mut().poll_next(cx) {
+            this.need_sync = true;
+        }
+        if this.need_sync {
+            this.need_sync = false;
+            this.sync_desired();
+        }
+        let mut started = 0;
+        while this.starting.len() < MAX_CONCURRENT_INIT_PAIRS && started < MAX_STARTS_PER_TURN {
+            let Some((ns, epoch)) = this.pop_next_pending() else {
+                break;
+            };
+            let pair = this.make_pair(&ns, epoch);
+            this.starting.insert(ns, pair);
+            started += 1;
+        }
+        let mut promoted = Vec::new();
+        let active_first = this.poll_active_first;
+        this.poll_active_first = !this.poll_active_first;
+        let mut item = None;
+        for is_active in [active_first, !active_first] {
+            if item.is_some() {
+                break;
+            }
+            if is_active {
+                let (hit, finished) = Self::poll_tier(
+                    &mut this.active,
+                    &mut this.active_cursor,
+                    &this.gvk,
+                    cx,
+                    None,
+                );
+                Self::remove_matching(&mut this.active, finished);
+                item = hit;
+            } else {
+                let (hit, finished) = Self::poll_tier(
+                    &mut this.starting,
+                    &mut this.starting_cursor,
+                    &this.gvk,
+                    cx,
+                    Some(&mut promoted),
+                );
+                Self::remove_matching(&mut this.starting, finished);
+                item = hit;
+            }
+        }
+        for (ns, epoch) in promoted {
+            if this.starting.get(&ns).is_some_and(|p| p.epoch == epoch)
+                && let Some(pair) = this.starting.remove(&ns)
+            {
+                this.active.insert(ns, pair);
+            }
+        }
+        if !this.pending.is_empty() && this.starting.len() < MAX_CONCURRENT_INIT_PAIRS {
+            cx.waker().wake_by_ref();
+        }
+        if let Some(item) = item {
+            Poll::Ready(Some(item))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Build the bounded, coalesced per-namespace metadata-only related watch stream for Secrets and
+/// ConfigMaps (never requesting cluster-wide Secret or ConfigMap access).
 fn related_watch_stream(
     client: kube::Client,
     kind: &'static str,
     inventory: WatchInventory,
-    rx: mpsc::UnboundedReceiver<(String, watch::Receiver<()>)>,
+    wakeup: watch::Receiver<u64>,
     watch_owned_secrets: bool,
 ) -> Pin<Box<dyn Stream<Item = ObjectRef<DynamicObject>> + Send>> {
-    let gvk = api_resource(kind);
-    let api_version = format!("{GROUP}/{VERSION}");
-    UnboundedReceiverStream::new(rx)
-        .flat_map_unordered(None, move |(ns, mut done)| {
-            let mut secret_tracker = RelatedWatchTracker {
-                inventory: inventory.clone(),
-                namespace: ns.clone(),
-                kind,
-                api_version: api_version.clone(),
-                match_secret_refs: true,
-                match_owner: watch_owned_secrets,
-                committed: BTreeMap::new(),
-                staging: None,
-                initialized: false,
-            };
-            let gvk_secret = gvk.clone();
-            let ns_secret = ns.clone();
-            let secrets = watcher::watcher(
-                Api::<PartialObjectMeta<Secret>>::namespaced(client.clone(), &ns),
-                Default::default(),
-            )
-            .default_backoff()
-            .flat_map(move |event| {
-                let names = secret_tracker.handle_event(event);
-                let ns = ns_secret.clone();
-                let gvk = gvk_secret.clone();
-                stream::iter(
-                    names
-                        .into_iter()
-                        .map(move |name| ObjectRef::new_with(&name, gvk.clone()).within(&ns)),
-                )
-            });
-
-            let mut cm_tracker = RelatedWatchTracker {
-                inventory: inventory.clone(),
-                namespace: ns.clone(),
-                kind,
-                api_version: api_version.clone(),
-                match_secret_refs: false,
-                match_owner: true,
-                committed: BTreeMap::new(),
-                staging: None,
-                initialized: false,
-            };
-            let gvk_cm = gvk.clone();
-            let ns_cm = ns.clone();
-            let outputs = watcher::watcher(
-                Api::<PartialObjectMeta<ConfigMap>>::namespaced(client.clone(), &ns),
-                Default::default(),
-            )
-            .default_backoff()
-            .flat_map(move |event| {
-                let names = cm_tracker.handle_event(event);
-                let ns = ns_cm.clone();
-                let gvk = gvk_cm.clone();
-                stream::iter(
-                    names
-                        .into_iter()
-                        .map(move |name| ObjectRef::new_with(&name, gvk.clone()).within(&ns)),
-                )
-            });
-
-            stream::select(secrets, outputs)
-                .take_until(async move {
-                    let _ = done.changed().await;
-                })
-                .boxed()
+    Box::pin(NamespaceWatchScheduler {
+        client,
+        kind,
+        api_version: format!("{GROUP}/{VERSION}"),
+        gvk: api_resource(kind),
+        inventory,
+        watch_owned_secrets,
+        wakeup: stream::unfold(wakeup, |mut rx| async move {
+            rx.changed().await.ok().map(|()| ((), rx))
         })
-        .boxed()
+        .boxed(),
+        need_sync: true,
+        pending: BTreeMap::new(),
+        starting: BTreeMap::new(),
+        active: BTreeMap::new(),
+        start_cursor: None,
+        starting_cursor: None,
+        active_cursor: None,
+        poll_active_first: false,
+    })
 }
 
 /// Resource-specific boundary for the shared operator watch pipeline.
@@ -1536,8 +1979,7 @@ async fn run_controller_watch<C: WatchedController>(
     let api = Api::<DynamicObject>::all_with(client.clone(), &res);
     let writer = Writer::new(res.clone());
     let reader = writer.as_reader();
-    let inventory = WatchInventory::default();
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (inventory, wakeup) = WatchInventory::new();
 
     // Drop obsolete deletes for reused names before they reach the reflector store.
     let del_guard = inventory.clone();
@@ -1574,12 +2016,12 @@ async fn run_controller_watch<C: WatchedController>(
             }
             Ok(WatchEvent::InitDone) => {
                 if let Some(staged) = staging.take() {
-                    out = inv_primary.publish_relist(staged, &tx);
+                    out = inv_primary.publish_relist(staged);
                 }
             }
             Ok(WatchEvent::Apply(obj)) => {
                 if let Some((key, entry)) = extract_cr::<C>(&obj)
-                    && inv_primary.apply_live(key, entry, &tx)
+                    && inv_primary.apply_live(key, entry)
                 {
                     out = TriggerOutput::One(Box::new(obj));
                 }
@@ -1597,7 +2039,7 @@ async fn run_controller_watch<C: WatchedController>(
         client,
         C::KIND,
         inventory.clone(),
-        rx,
+        wakeup,
         C::WATCH_OWNED_SECRETS,
     );
     let ctrl = Controller::for_stream_with(trigger, reader, res)
