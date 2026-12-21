@@ -188,11 +188,12 @@ fn sign_v4(
     if let Some(t) = target {
         headers.push((contracts::headers::amz::TARGET, t));
     }
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     auth::sigv4::sign_v4(
         credentials,
         method,
         path,
-        "",
+        query,
         &headers,
         amz_date,
         &payload_hash,
@@ -2373,6 +2374,76 @@ NoSuchOp|/|{}||400|{unk}";
                 "CreateQueue" if u.is_empty() => u = pick("QueueUrl"),
                 "ReceiveMessage" => h = pick("ReceiptHandle"),
                 "StartMessageMoveTask" => th = pick("TaskHandle"),
+                "PurgeQueue" if !j => {
+                    let pad = |r: std::ops::Range<usize>| {
+                        r.map(|i| format!("&A{i}=0")).collect::<String>()
+                    };
+                    let call = |p: &str, body: &str| {
+                        let req = signed_sqs_req(p, None, body.as_bytes(), &ak, &sk);
+                        let app = app.clone();
+                        async move {
+                            let (st, raw) = resp_bytes(app.handle_http_body(req).await).await;
+                            (st, String::from_utf8_lossy(&raw).into_owned())
+                        }
+                    };
+                    let e1 = "&SendMessageBatchRequestEntry.1.Id=e1&SendMessageBatchRequestEntry.1.MessageBody=m1";
+                    let e2 = "&SendMessageBatchRequestEntry.2.Id=e2&SendMessageBatchRequestEntry.2.MessageBody=m2";
+                    let b = format!("Action=SendMessageBatch&Version=2012-11-05{e1}");
+                    let q = format!("/root/{n}");
+                    let rx = "Action=ReceiveMessage&Version=2012-11-05&MaxNumberOfMessages=10";
+                    let cases = [
+                        (
+                            "over_cap",
+                            q.clone(),
+                            format!("{b}{}{e2}", pad(0..508)),
+                            false,
+                        ),
+                        (
+                            "split_overflow",
+                            format!("{q}?{b}{}", pad(0..254)),
+                            format!(
+                                "{}{}",
+                                pad(254..508),
+                                "&SendMessageBatchRequestEntry.2.Id=e2"
+                            )[1..]
+                                .into(),
+                            false,
+                        ),
+                        (
+                            "dup_overflow",
+                            q.clone(),
+                            format!("{b}{}", "&dup=1".repeat(509)),
+                            false,
+                        ),
+                        (
+                            "exact_512",
+                            format!("{q}?{}", b.replace("=m1", "=old")),
+                            format!("{}{e1}{e2}", pad(0..504))[1..].into(),
+                            true,
+                        ),
+                    ];
+                    let mut fails = Vec::new();
+                    for (name, p, body, ok) in cases {
+                        let (st, s) = call(&p, &body).await;
+                        let (_, rs) = call(&q, rx).await;
+                        let good = if ok {
+                            st == 200
+                                && s.contains("<Id>e1</Id>")
+                                && s.contains("<Id>e2</Id>")
+                                && rs.contains("<Body>m1</Body>")
+                                && rs.contains("<Body>m2</Body>")
+                                && !rs.contains("<Body>old</Body>")
+                        } else {
+                            st == 400
+                                && s.contains("InvalidParameterValue")
+                                && !rs.contains("<Message>")
+                        };
+                        if !good {
+                            fails.push(format!("{name}: {st} {s} | rx={rs}"));
+                        }
+                    }
+                    assert!(fails.is_empty(), "{}", fails.join("\n"));
+                }
                 _ => {}
             }
         }

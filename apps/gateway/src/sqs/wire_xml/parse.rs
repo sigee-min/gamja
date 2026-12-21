@@ -12,18 +12,19 @@ use std::{
 
 const MAX_SQS_FORM_PARAMS: usize = 512;
 
-fn parse_form_params(query: &str, body: &[u8]) -> HashMap<String, String> {
-    let mut map: HashMap<String, String> =
-        model::encoding::parse_urlencoded_map(query.as_bytes(), MAX_SQS_FORM_PARAMS)
-            .into_iter()
-            .collect();
-    for (k, v) in model::encoding::parse_urlencoded_map(body, MAX_SQS_FORM_PARAMS) {
-        if map.len() >= MAX_SQS_FORM_PARAMS && !map.contains_key(&k) {
-            break;
+fn parse_form_params(query: &str, body: &[u8]) -> SqsResult<HashMap<String, String>> {
+    let mut map = HashMap::new();
+    let pairs = model::encoding::parse_urlencoded_pairs(query.as_bytes())
+        .chain(model::encoding::parse_urlencoded_pairs(body));
+    for (count, (k, v)) in pairs.enumerate() {
+        if count >= MAX_SQS_FORM_PARAMS {
+            return Err(SqsError::invalid_param(format!(
+                "Too many SQS Query parameters (max {MAX_SQS_FORM_PARAMS})"
+            )));
         }
         map.insert(k, v);
     }
-    map
+    Ok(map)
 }
 
 struct QueryReader<'a> {
@@ -192,7 +193,7 @@ pub fn decode_query_request(
     query: &str,
     body: &[u8],
 ) -> SqsResult<(String, SqsRpcRequest)> {
-    let params = parse_form_params(query, body);
+    let params = parse_form_params(query, body)?;
     let reader = QueryReader {
         params: &params,
         path,
