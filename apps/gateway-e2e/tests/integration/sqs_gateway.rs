@@ -2324,6 +2324,11 @@ ReceiveMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MaxNumberOfMessages\":2}|&MaxNu
 ChangeMessageVisibilityBatch|/root/{n}|{\"QueueUrl\":\"{u}\",\"Entries\":[{\"Id\":\"ok\",\"ReceiptHandle\":\"{h}\",\"VisibilityTimeout\":10},{\"Id\":\"bad\",\"ReceiptHandle\":\"x\",\"VisibilityTimeout\":10}]}|&ChangeMessageVisibilityBatchRequestEntry.1.Id=ok&ChangeMessageVisibilityBatchRequestEntry.1.ReceiptHandle={hq}&ChangeMessageVisibilityBatchRequestEntry.1.VisibilityTimeout=10&ChangeMessageVisibilityBatchRequestEntry.2.Id=bad&ChangeMessageVisibilityBatchRequestEntry.2.ReceiptHandle=x&ChangeMessageVisibilityBatchRequestEntry.2.VisibilityTimeout=10|200|bad
 DeleteMessageBatch|/root/{n}|{\"QueueUrl\":\"{u}\",\"Entries\":[{\"Id\":\"ok\",\"ReceiptHandle\":\"{h}\"},{\"Id\":\"bad\",\"ReceiptHandle\":\"x\"}]}|&DeleteMessageBatchRequestEntry.1.Id=ok&DeleteMessageBatchRequestEntry.1.ReceiptHandle={hq}&DeleteMessageBatchRequestEntry.2.Id=bad&DeleteMessageBatchRequestEntry.2.ReceiptHandle=x|200|bad
 PurgeQueue|/root/{n}|{\"QueueUrl\":\"{u}\"}||200|
+ListQueues|/|{\"QueueNamePrefix\":\"none-\"}|&QueueNamePrefix=none-|200|{}~<ListQueuesResult></ListQueuesResult>
+ListDeadLetterSourceQueues|/root/{n}|{\"QueueUrl\":\"{u}\"}||200|{\"queueUrls\":[]}~<ListDeadLetterSourceQueuesResult></ListDeadLetterSourceQueuesResult>
+ReceiveMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MaxNumberOfMessages\":1,\"MessageAttributeNames\":[\"All\"]}|&MaxNumberOfMessages=1&MessageAttributeName.1=All|200|{\"Messages\":[]}~<ReceiveMessageResult></ReceiveMessageResult>
+SendMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MessageBody\":\"a<&>\\\"'b\",\"MessageAttributes\":{\"a\":{\"DataType\":\"String\",\"StringValue\":\"v<&>\",\"StringListValues\":[\"s1\"]},\"b\":{\"DataType\":\"Binary\",\"BinaryValue\":\"YWJj\",\"BinaryListValues\":[\"YQ==\"]}}}|&MessageBody=a%3C%26%3E%22%27b&MessageAttribute.1.Name=a&MessageAttribute.1.Value.DataType=String&MessageAttribute.1.Value.StringValue=v%3C%26%3E&MessageAttribute.2.Name=b&MessageAttribute.2.Value.DataType=Binary&MessageAttribute.2.Value.BinaryValue=YWJj|200|
+ReceiveMessage|/root/{n}|{\"QueueUrl\":\"{u}\",\"MaxNumberOfMessages\":1,\"MessageAttributeNames\":[\"All\"]}|&MaxNumberOfMessages=1&MessageAttributeName.1=All|200|\"BinaryListValues\":[\"YQ==\"]~<Body>a&lt;&amp;&gt;&quot;&apos;b</Body>
 CreateQueue|/|{\"QueueName\":\"d-{n}\"}|&QueueName=d-{n}|200|
 SetQueueAttributes|/root/{n}|{\"QueueUrl\":\"{u}\",\"Attributes\":{\"RedrivePolicy\":\"{\\\"deadLetterTargetArn\\\":\\\"arn:gamja:sqs:us-east-1:root:d-{n}\\\",\\\"maxReceiveCount\\\":2}\"}}|&Attribute.1.Name=RedrivePolicy&Attribute.1.Value=%7B%22deadLetterTargetArn%22%3A%22arn%3Agamja%3Asqs%3Aus-east-1%3Aroot%3Ad-{n}%22%2C%22maxReceiveCount%22%3A2%7D|200|
 ListDeadLetterSourceQueues|/root/d-{n}|{\"QueueUrl\":\"https://sqs.local/root/d-{n}\"}||200|
@@ -2349,12 +2354,25 @@ NoSuchOp|/|{}||400|{unk}";
                 format!("Action={}&Version=2012-11-05{}", f[0], sub(f[3]))
             };
             let req = signed_sqs_req(&sub(f[1]), j.then_some(f[0]), body.as_bytes(), &ak, &sk);
-            let (st, raw) = resp_bytes(app.clone().handle_http_body(req).await).await;
+            let resp = app.clone().handle_http_body(req).await;
+            let rid = resp
+                .headers()
+                .get("x-amzn-requestid")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let (st, raw) = resp_bytes(resp).await;
             let s = String::from_utf8_lossy(&raw);
+            if st == StatusCode::OK {
+                let rid = rid.as_deref().expect("x-amzn-requestid");
+                assert!(j || s.contains(&format!("<RequestId>{rid}</RequestId>")));
+            }
             let code: u16 = f[4].parse().unwrap();
+            let want = f[5]
+                .split_once('~')
+                .map_or(f[5], |(a, b)| if j { a } else { b });
             let ok = (code == 0
                 && (st == StatusCode::OK || s.contains("ResourceNotFoundException")))
-                || (st.as_u16() == code && s.contains(&sub(f[5])));
+                || (st.as_u16() == code && s.contains(&sub(want)));
             assert!(ok, "{} j={j}: {st} {s}", f[0]);
             let pick = |k: &str| {
                 let (o, c) = if j {
@@ -2372,7 +2390,19 @@ NoSuchOp|/|{}||400|{unk}";
             };
             match f[0] {
                 "CreateQueue" if u.is_empty() => u = pick("QueueUrl"),
-                "ReceiveMessage" => h = pick("ReceiptHandle"),
+                "GetQueueAttributes" => assert_eq!(
+                    (s.contains("GamjaGeneration"), s.contains("GamjaRevision")),
+                    (j, j)
+                ),
+                "ReceiveMessage" if f[5].starts_with('"') => assert_eq!(
+                    (
+                        s.contains(r#""StringListValues":["s1"]"#),
+                        s.contains("ListValues"),
+                    ),
+                    (j, j),
+                    "{s}"
+                ),
+                "ReceiveMessage" if !f[5].starts_with('{') => h = pick("ReceiptHandle"),
                 "StartMessageMoveTask" => th = pick("TaskHandle"),
                 "PurgeQueue" if !j => {
                     let pad = |r: std::ops::Range<usize>| {

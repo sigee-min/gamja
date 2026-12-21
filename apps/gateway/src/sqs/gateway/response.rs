@@ -1,8 +1,6 @@
 //! Wire response encoding and ReceiveMessage buffer accounting.
 
-use crate::sqs::{
-    error::SqsWireFormat, wire_json::encode_json_response, wire_xml::encode_xml_response,
-};
+use crate::sqs::{error::SqsWireFormat, write_sqs_response as write_response};
 use bytes::Bytes;
 use contracts::sqs::{
     SqsError, SqsResult, SqsRpcResponse, estimate_receive_response_decoded_bytes,
@@ -69,19 +67,6 @@ fn estimated_decoded_response_bytes(response: &SqsRpcResponse) -> usize {
     match response {
         SqsRpcResponse::ReceiveMessage(resp) => estimate_receive_response_decoded_bytes(resp),
         _ => 0,
-    }
-}
-
-fn write_response(
-    out: &mut impl Write,
-    response: &SqsRpcResponse,
-    fmt: SqsWireFormat,
-    op: &str,
-    req_id: &str,
-) -> io::Result<()> {
-    match fmt {
-        SqsWireFormat::Json10 => encode_json_response(out, response),
-        SqsWireFormat::QueryXml => encode_xml_response(out, op, response, req_id),
     }
 }
 

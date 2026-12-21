@@ -1,19 +1,12 @@
 //! `awsJson1_0` (`X-Amz-Target: AmazonSQS.<Op>`, `application/x-amz-json-1.0`) request
 //! decoding and response encoding for all 23 SQS operations.
 
-mod receive;
-
-use super::{MsgAttrs, SqsRequestReader, build_sqs_request};
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use super::{F, MsgAttrs, SqsRequestReader, V, attr_row, build_sqs_request};
+use base64::{Engine, display::Base64Display, engine::general_purpose::STANDARD as B64};
 use contracts::sqs::{
-    BatchResultErrorEntry, CancelMessageMoveTaskResp, ChangeMessageVisibilityBatchResp,
-    CreateQueueResp, DeleteMessageBatchResp, GetQueueAttributesResp, GetQueueUrlResp,
-    ListDeadLetterSourceQueuesResp, ListMessageMoveTasksResp, ListQueueTagsResp, ListQueuesResp,
-    ReceiveMessageResp, SendMessageBatchResp, SendMessageResp, SqsError, SqsErrorCode,
-    SqsMessageAttributeValue, SqsOperation, SqsResult, SqsRpcRequest, SqsRpcResponse,
-    StartMessageMoveTaskResp,
+    SqsError, SqsErrorCode, SqsMessageAttributeValue, SqsOperation, SqsResult, SqsRpcRequest,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::{collections::BTreeMap, io};
 
 struct JsonReader<'a>(&'a Map<String, Value>);
@@ -167,177 +160,75 @@ pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
     build_sqs_request(sqs_op, &JsonReader(obj))
 }
 
-fn encode_batch_errors(failed: &[BatchResultErrorEntry]) -> Value {
-    Value::Array(
-        failed
-            .iter()
-            .map(|f| {
-                json!({
-                    "Id": f.id,
-                    "SenderFault": f.sender_fault,
-                    "Code": f.code,
-                    "Message": f.message,
-                })
-            })
-            .collect(),
-    )
+pub(super) const INTERNAL_ERR: &str = "Internal SQS response has no AWS JSON representation";
+
+fn jstr(out: &mut impl io::Write, s: &str) -> io::Result<()> {
+    serde_json::to_writer(out, s).map_err(Into::into)
 }
 
-fn insert_opt<T: serde::Serialize>(m: &mut Map<String, Value>, key: &str, val: Option<&T>) {
-    if let Some(v) = val {
-        m.insert(key.into(), json!(v));
+pub(super) fn comma(out: &mut impl io::Write, i: usize) -> io::Result<()> {
+    if i > 0 { out.write_all(b",") } else { Ok(()) }
+}
+
+pub(super) fn jkey(out: &mut impl io::Write, k: &str) -> io::Result<()> {
+    out.write_all(b"\"")?;
+    out.write_all(k.as_bytes())?;
+    out.write_all(b"\":")
+}
+
+fn jseq<W: io::Write, T>(
+    out: &mut W,
+    open: &[u8],
+    close: &[u8],
+    items: impl IntoIterator<Item = T>,
+    mut f: impl FnMut(&mut W, T) -> io::Result<()>,
+) -> io::Result<()> {
+    out.write_all(open)?;
+    for (i, item) in items.into_iter().enumerate() {
+        comma(out, i)?;
+        f(out, item)?;
     }
+    out.write_all(close)
 }
 
-fn encode_send_fields(
-    id: Option<&str>,
-    message_id: &str,
-    md5_body: &str,
-    md5_attrs: Option<&String>,
-    md5_sys: Option<&String>,
-    seq: Option<&String>,
-) -> Value {
-    let mut m = Map::new();
-    insert_opt(&mut m, "Id", id.as_ref());
-    m.insert("MessageId".into(), json!(message_id));
-    m.insert("MD5OfMessageBody".into(), json!(md5_body));
-    insert_opt(&mut m, "MD5OfMessageAttributes", md5_attrs);
-    insert_opt(&mut m, "MD5OfMessageSystemAttributes", md5_sys);
-    insert_opt(&mut m, "SequenceNumber", seq);
-    Value::Object(m)
-}
-
-fn encode_batch_ids(
-    ids: impl Iterator<Item = impl serde::Serialize>,
-    failed: &[BatchResultErrorEntry],
-) -> Value {
-    let ok: Vec<Value> = ids.map(|id| json!({ "Id": id })).collect();
-    json!({ "Successful": ok, "Failed": encode_batch_errors(failed) })
-}
-
-/// Encode [`SqsRpcResponse`] into AWS SQS `awsJson1_0` PascalCase JSON payload bytes.
-pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> io::Result<()> {
-    let val = match resp {
-        SqsRpcResponse::Ack | SqsRpcResponse::SqsErr(_) => json!({}),
-        SqsRpcResponse::CreateQueue(CreateQueueResp { queue_url, .. })
-        | SqsRpcResponse::GetQueueUrl(GetQueueUrlResp { queue_url }) => {
-            json!({ "QueueUrl": queue_url })
+pub(super) fn write_obj(out: &mut impl io::Write, fields: &[F<'_>], sort: bool) -> io::Result<()> {
+    let mut order = [0usize; 9];
+    let mut n = 0;
+    for (i, f) in fields.iter().enumerate() {
+        if f.2.present() {
+            order[n] = i;
+            n += 1;
         }
-        SqsRpcResponse::GetQueueAttributes(GetQueueAttributesResp {
-            attributes,
-            generation,
-            revision,
-        }) => {
-            json!({ "Attributes": attributes, "GamjaGeneration": generation, "GamjaRevision": revision })
+    }
+    if sort && n > 1 {
+        order[..n].sort_unstable_by_key(|&i| fields[i].0);
+    }
+    out.write_all(b"{")?;
+    for (pos, &idx) in order[..n].iter().enumerate() {
+        comma(out, pos)?;
+        let (key, _, val) = fields[idx];
+        jkey(out, key)?;
+        match val {
+            V::S(s) | V::Os(Some(s)) => jstr(out, s)?,
+            V::U(v) | V::Ou(Some(v)) => write!(out, "{v}")?,
+            V::B(b) => out.write_all(if b { b"true" } else { b"false" })?,
+            V::B64(Some(b)) => write!(out, "\"{}\"", Base64Display::new(b, &B64))?,
+            V::Sl(items, _) => jseq(out, b"[", b"]", items, |o, s| jstr(o, s))?,
+            V::Bl(items) => jseq(out, b"[", b"]", items, |o, b| {
+                write!(o, "\"{}\"", Base64Display::new(b, &B64))
+            })?,
+            V::M(map, ..) => jseq(out, b"{", b"}", map, |o, (k, v)| {
+                jstr(o, k)?;
+                o.write_all(b":")?;
+                jstr(o, v)
+            })?,
+            V::A(attrs) => jseq(out, b"{", b"}", attrs, |o, (k, v)| {
+                jstr(o, k)?;
+                o.write_all(b":")?;
+                write_obj(o, &attr_row(v), false)
+            })?,
+            V::Os(None) | V::Ou(None) | V::B64(None) => {}
         }
-        SqsRpcResponse::ListQueues(ListQueuesResp {
-            queue_urls,
-            next_token,
-        }) => {
-            let mut m = Map::new();
-            if !queue_urls.is_empty() {
-                m.insert("QueueUrls".into(), json!(queue_urls));
-            }
-            insert_opt(&mut m, "NextToken", next_token.as_ref());
-            Value::Object(m)
-        }
-        SqsRpcResponse::SendMessage(SendMessageResp {
-            message_id,
-            md5_of_message_body,
-            md5_of_message_attributes,
-            md5_of_message_system_attributes,
-            sequence_number,
-        }) => encode_send_fields(
-            None,
-            message_id,
-            md5_of_message_body,
-            md5_of_message_attributes.as_ref(),
-            md5_of_message_system_attributes.as_ref(),
-            sequence_number.as_ref(),
-        ),
-        SqsRpcResponse::SendMessageBatch(SendMessageBatchResp { successful, failed }) => {
-            let ok: Vec<Value> = successful
-                .iter()
-                .map(|e| {
-                    encode_send_fields(
-                        Some(&e.id),
-                        &e.message_id,
-                        &e.md5_of_message_body,
-                        e.md5_of_message_attributes.as_ref(),
-                        e.md5_of_message_system_attributes.as_ref(),
-                        e.sequence_number.as_ref(),
-                    )
-                })
-                .collect();
-            json!({ "Successful": ok, "Failed": encode_batch_errors(failed) })
-        }
-        SqsRpcResponse::ReceiveMessage(ReceiveMessageResp { messages }) => {
-            return serde_json::to_writer(out, &receive::Messages { messages }).map_err(Into::into);
-        }
-        SqsRpcResponse::DeleteMessageBatch(DeleteMessageBatchResp { successful, failed }) => {
-            encode_batch_ids(successful.iter().map(|e| &e.id), failed)
-        }
-        SqsRpcResponse::ChangeMessageVisibilityBatch(ChangeMessageVisibilityBatchResp {
-            successful,
-            failed,
-        }) => encode_batch_ids(successful.iter().map(|e| &e.id), failed),
-        SqsRpcResponse::ListQueueTags(ListQueueTagsResp { tags }) => json!({ "Tags": tags }),
-        SqsRpcResponse::ListDeadLetterSourceQueues(ListDeadLetterSourceQueuesResp {
-            queue_urls,
-            next_token,
-        }) => {
-            let mut m = Map::new();
-            m.insert("queueUrls".into(), json!(queue_urls));
-            insert_opt(&mut m, "NextToken", next_token.as_ref());
-            Value::Object(m)
-        }
-        SqsRpcResponse::StartMessageMoveTask(StartMessageMoveTaskResp { task_handle }) => {
-            json!({ "TaskHandle": task_handle })
-        }
-        SqsRpcResponse::CancelMessageMoveTask(CancelMessageMoveTaskResp {
-            approximate_number_of_messages_moved,
-        }) => {
-            json!({ "ApproximateNumberOfMessagesMoved": approximate_number_of_messages_moved })
-        }
-        SqsRpcResponse::ListMessageMoveTasks(ListMessageMoveTasksResp { results }) => {
-            let arr: Vec<Value> = results
-                .iter()
-                .map(|r| {
-                    let mut m = Map::new();
-                    insert_opt(&mut m, "TaskHandle", r.task_handle.as_ref());
-                    m.insert("Status".into(), json!(r.status));
-                    m.insert("SourceArn".into(), json!(r.source_arn));
-                    insert_opt(&mut m, "DestinationArn", r.destination_arn.as_ref());
-                    insert_opt(
-                        &mut m,
-                        "MaxNumberOfMessagesPerSecond",
-                        r.max_number_of_messages_per_second.as_ref(),
-                    );
-                    m.insert(
-                        "ApproximateNumberOfMessagesMoved".into(),
-                        json!(r.approximate_number_of_messages_moved),
-                    );
-                    insert_opt(
-                        &mut m,
-                        "ApproximateNumberOfMessagesToMove",
-                        r.approximate_number_of_messages_to_move.as_ref(),
-                    );
-                    insert_opt(&mut m, "FailureReason", r.failure_reason.as_ref());
-                    m.insert("StartedTimestamp".into(), json!(r.started_timestamp));
-                    Value::Object(m)
-                })
-                .collect();
-            json!({ "Results": arr })
-        }
-        SqsRpcResponse::ExecutionAdmitted(_)
-        | SqsRpcResponse::PeekMessages(_)
-        | SqsRpcResponse::ClaimMessageByCursor(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Internal SQS response has no AWS JSON representation",
-            ));
-        }
-        SqsRpcResponse::GetQueueAuthzInfo(info) => json!(info),
-    };
-    serde_json::to_writer(out, &val).map_err(Into::into)
+    }
+    out.write_all(b"}")
 }
