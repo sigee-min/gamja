@@ -208,14 +208,17 @@ impl BackendBuf {
     }
 
     pub fn row_description(&mut self, columns: &[RdbColumnMeta], formats: &[i16]) -> RdbResult<()> {
-        let formats = FormatCodes::resolve(formats, columns.len())
+        let resolved = FormatCodes::resolve(formats, columns.len())
             .ok_or_else(|| RdbError::internal("result format count does not match column count"))?;
+        for &fmt in formats {
+            super::types::parse_format_code(fmt, "result")?;
+        }
         let len = columns.iter().try_fold(2usize, |acc, col| {
             acc.checked_add(col.name.len())?.checked_add(19)
         });
         self.write_frame(b'T', len, |b| {
             b.put_i16(columns.len() as i16);
-            for (col, fmt) in columns.iter().zip(formats) {
+            for (col, fmt) in columns.iter().zip(resolved) {
                 write_column_desc(b, col, fmt);
             }
         });

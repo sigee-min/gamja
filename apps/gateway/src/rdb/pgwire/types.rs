@@ -19,12 +19,12 @@ pub fn pg_type_size(oid: u32) -> i16 {
 }
 
 #[derive(Clone, Copy)]
-enum PgFormat {
+pub(super) enum PgFormat {
     Text,
     Binary,
 }
 
-fn parse_format_code(format: i16, kind: &str) -> RdbResult<PgFormat> {
+pub(super) fn parse_format_code(format: i16, kind: &str) -> RdbResult<PgFormat> {
     match format {
         0 => Ok(PgFormat::Text),
         1 => Ok(PgFormat::Binary),
@@ -350,8 +350,8 @@ fn binary_scalar_bounds_reject_lossy_narrowing() {
 }
 
 #[cfg(test)]
-#[test]
-fn text_array_and_scalar_encoding_preserves_wire_contract() {
+#[tokio::test]
+async fn text_array_and_scalar_encoding_preserves_wire_contract() {
     use RdbColumnType::{Array, Bool, Int4, Jsonb, Numeric, Text};
     use RdbValue as V;
     let meta = |col_type: RdbColumnType| RdbColumnMeta {
@@ -472,5 +472,64 @@ fn text_array_and_scalar_encoding_preserves_wire_contract() {
                 Some(("42601", format!("invalid {label} code")))
             );
         }
+        let (cols1, cols2) = ([meta(Int4)], [meta(Int4), meta(Text)]);
+        for (cols, fmts) in [
+            (&cols1[..], &[fmt][..]),
+            (&cols2[..], &[0, fmt][..]),
+            (&[][..], &[fmt][..]),
+        ] {
+            let mut out = super::backend_buf::BackendBuf::with_max_pending_bytes(8);
+            out.no_data();
+            let before = out.len();
+            assert_eq!(err_of(out.row_description(cols, fmts)), want_res);
+            assert_eq!(out.len(), before);
+            assert!(out.check_overflow().is_ok());
+            out.no_data();
+            assert_eq!(err_of(out.row_description(cols, fmts)), want_res);
+            assert_eq!(out.len(), before);
+            assert!(out.check_overflow().is_err());
+        }
+    }
+    let cols = [meta(Int4), meta(Text)];
+    let mut out = super::backend_buf::BackendBuf::new();
+    out.no_data();
+    let before = out.len();
+    assert_eq!(
+        err_of(out.row_description(&cols[..1], &[2, 3])),
+        Some((
+            "XX000",
+            "result format count does not match column count".into()
+        ))
+    );
+    assert_eq!(out.len(), before);
+    assert!(out.row_description(&cols, &[]).is_ok());
+    assert!(out.len() > before);
+    for (cs, fmts, want_fmts) in [
+        (&[][..], &[][..], &[][..]),
+        (&[][..], &[0][..], &[][..]),
+        (&[][..], &[1][..], &[][..]),
+        (&cols[..], &[][..], &[0, 0][..]),
+        (&cols[..], &[0][..], &[0, 0][..]),
+        (&cols[..], &[1][..], &[1, 1][..]),
+        (&cols[..], &[0, 1][..], &[0, 1][..]),
+        (&cols[..], &[1, 0][..], &[1, 0][..]),
+    ] {
+        let mut buf = super::backend_buf::BackendBuf::new();
+        assert!(buf.row_description(cs, fmts).is_ok());
+        let mut got = Vec::new();
+        buf.flush_to(&mut got).await.unwrap();
+        let mut want = vec![b'T', 0, 0, 0, 0, 0, cs.len() as u8];
+        for (c, &f) in cs.iter().zip(want_fmts) {
+            want.extend(c.name.bytes().chain([0]));
+            want.extend(c.table_oid.to_be_bytes());
+            want.extend(c.attr_num.to_be_bytes());
+            want.extend(c.type_oid.to_be_bytes());
+            want.extend(pg_type_size(c.type_oid).to_be_bytes());
+            want.extend((-1i32).to_be_bytes());
+            want.extend(i16::to_be_bytes(f));
+        }
+        let len = (want.len() - 1) as i32;
+        want[1..5].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(got, want, "{fmts:?}");
     }
 }
