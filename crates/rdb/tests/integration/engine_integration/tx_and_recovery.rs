@@ -304,9 +304,51 @@ async fn interactive_mvcc_savepoint_for_update_and_ssi_40001_conflicts() {
     let h = h.reopen();
     assert_eq!(h.slab.live_refcounts(), r0 + 1);
     let qv = "SELECT id,body FROM spx ORDER BY v<->'[0,1]'";
-    assert_eq!(h.rows(&base, qv).await, [[I4(1), b]]);
+    assert_eq!(h.rows(&base, qv).await, [[I4(1), b.clone()]]);
     let qa = "SELECT bal FROM accounts WHERE id=2";
     assert_eq!(h.rows(&base, qa).await, [[I4(101)]]);
+
+    // 5. Tuple codec enforces declared VECTOR(n) dimensions (inline, array, TOAST, no leaked extents).
+    use RdbValue::{Array as Ar, Null, Vector as V};
+    use contracts::{rdb::RdbColumnType as Ct, slab::SlabPort};
+    use model::ErrorKind as Ek;
+    use rdb::storage::tuple::{decode_tuple, encode_tuple};
+    let (v, a) = (Ct::Vector, |d| Ct::Array(Box::new(Ct::Vector(d))));
+    let (d1, d2, big) = (V(vec![1.0]), V(vec![1.0, 0.0]), V(vec![1.0; 1024]));
+    let (sl, r_live) = (h.slab.as_ref(), h.slab.live_refcounts());
+    let (corr, inv) = (Some(Ek::Corruption), Some(Ek::InvalidArgument));
+    for (p, et, dt, val, want) in [
+        (true, v(Some(2)), v(Some(2)), d2.clone(), None),
+        (false, v(None), v(None), d1.clone(), None),
+        (false, v(Some(2)), v(Some(2)), Null, None),
+        (false, a(Some(2)), a(Some(2)), Ar(vec![d2, Null]), None),
+        (true, v(Some(1)), v(Some(2)), d1.clone(), corr),
+        (false, a(Some(1)), a(Some(2)), Ar(vec![d1.clone()]), corr),
+        (false, v(Some(1024)), v(Some(2)), big.clone(), corr),
+        (true, v(Some(2)), v(Some(2)), d1.clone(), inv),
+        (false, v(Some(2)), v(Some(2)), big.clone(), inv),
+        (false, a(Some(1024)), a(Some(1024)), Ar(vec![big, d1]), inv),
+    ] {
+        let (mut ec, mut dc, mut row) = (vec![et], vec![dt], vec![val]);
+        if p {
+            ec.splice(0..0, [Ct::Int4, Ct::Text]);
+            dc.splice(0..0, [Ct::Int4, Ct::Text]);
+            row.splice(0..0, [I4(1), b.clone()]);
+        }
+        let enc = encode_tuple(1, &ec, &row, sl);
+        if want == inv {
+            assert_eq!(enc.unwrap_err().kind(), Ek::InvalidArgument);
+            continue;
+        }
+        let enc = enc.unwrap();
+        let dec = decode_tuple(&enc.bytes, &dc, &[], sl);
+        match want {
+            None => assert_eq!(dec.unwrap(), row),
+            Some(k) => assert_eq!(dec.unwrap_err().kind(), k),
+        }
+        sl.release_batch(&enc.allocated_toast_ptrs).unwrap();
+    }
+    assert_eq!(sl.live_refcounts(), r_live);
 }
 
 #[tokio::test]
