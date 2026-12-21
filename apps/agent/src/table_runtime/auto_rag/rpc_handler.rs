@@ -13,13 +13,7 @@ use contracts::{
     },
     events::CloudEvent,
     rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
-    table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
-    },
+    table::{TableId, TableName, TablePort, TableSchema},
 };
 use model::{Error, Result};
 use std::{
@@ -79,14 +73,6 @@ impl WeakRouterTableTarget {
     }
 }
 
-macro_rules! delegate_weak_table_port {
-    ($($method:ident($req:ty) -> $resp:ty);* $(;)?) => {
-        $(fn $method(&self, req: &$req) -> Result<$resp> {
-            self.router()?.$method(req)
-        })*
-    };
-}
-
 impl contracts::table::PlatformTableEnsurePort for WeakRouterTableTarget {
     fn ensure_platform_tables(
         &self,
@@ -95,24 +81,9 @@ impl contracts::table::PlatformTableEnsurePort for WeakRouterTableTarget {
         self.router()?.ensure_platform_tables(req)
     }
 }
-impl TablePort for WeakRouterTableTarget {
-    delegate_weak_table_port!(
-        put_item(PutItemReq) -> PutItemResp;
-        get_item(GetItemReq) -> GetItemResp;
-        update_item(UpdateItemReq) -> UpdateItemResp;
-        delete_item(DeleteItemReq) -> DeleteItemResp;
-        query(QueryReq) -> QueryResp;
-        batch_get(BatchGetReq) -> BatchGetResp;
-        batch_write(BatchWriteReq) -> BatchWriteResp;
-        transact_write(TransactWriteReq) -> TransactWriteResp;
-        prepare_transact_item(PrepareTransactReq) -> PrepareTransactResp;
-        commit_transact(CommitTransactReq) -> ();
-        abort_transact(AbortTransactReq) -> ();
-    );
 
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.router()?.table_metrics(table_id)
-    }
+impl TablePort for WeakRouterTableTarget {
+    contracts::for_each_table_port_op!(fwd, table, Self::router);
 }
 
 impl AutoRagTableTarget for WeakRouterTableTarget {

@@ -272,14 +272,17 @@ impl MicroStoreTableRouter {
         Ok(self.apply_fences(self.engine_for_table(table_id)?))
     }
 
-    fn routed_mut_op<T>(
+    fn routed_table_op<T>(
         &self,
         table_id: TableId,
+        notify: bool,
         op: impl FnOnce(&TableRuntime) -> Result<T>,
     ) -> Result<T> {
         self.platform_range(table_id, None)?;
         let resp = op(self.runtime_for_table(table_id)?.as_ref())?;
-        self.maybe_notify_s3_notifications(table_id);
+        if notify {
+            self.maybe_notify_s3_notifications(table_id);
+        }
         Ok(resp)
     }
 
@@ -479,45 +482,20 @@ impl MicroStoreTableRouter {
     }
 }
 
-macro_rules! delegate_routed_tid {
-    ($($method:ident($req:ty) -> $resp:ty);* $(;)?) => {
-        $(fn $method(&self, req: &$req) -> Result<$resp> {
-            self.runtime_for_table(req.table_id)?.$method(req)
-        })*
-    };
-}
-
 impl TablePort for MicroStoreTableRouter {
+    contracts::for_each_table_port_op!(routed, table, runtime_for_table, routed_table_op);
+
     fn kv_branches(&self) -> Option<Arc<dyn kv_branch::KvBranchPort>> {
         Some(self.kv_branches.get()?.upgrade()?)
     }
 
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.routed_mut_op(req.table_id, |rt| rt.put_item(req))
+    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.runtime_for_table(req.table_id)?.get_settled_item(req)
     }
 
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.platform_range(req.table_id, None)?;
-        self.runtime_for_table(req.table_id)?.get_item(req)
+    fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.runtime_for_table(req.table_id)?.query_settled(req)
     }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.routed_mut_op(req.table_id, |rt| rt.update_item(req))
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.routed_mut_op(req.table_id, |rt| rt.delete_item(req))
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.platform_range(req.table_id, None)?;
-        self.runtime_for_table(req.table_id)?.query(req)
-    }
-
-    delegate_routed_tid!(
-        get_settled_item(GetItemReq) -> GetItemResp;
-        query_settled(QueryReq) -> QueryResp;
-    );
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         for entry in &req.tables {
@@ -600,10 +578,6 @@ impl TablePort for MicroStoreTableRouter {
         self.runtime_for_table(req.table_id)?.abort_transact(req)
     }
 
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.runtime_for_table(table_id)?.table_metrics(table_id)
-    }
-
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
         Some(Arc::new(self.with_fences(fences)))
     }
@@ -621,12 +595,11 @@ impl TableScanPort for MicroStoreTableRouter {
 }
 
 impl VectorSearchPort for MicroStoreTableRouter {
-    delegate_routed_tid!(
-        vector_query(VectorQueryReq) -> VectorQueryResp;
-        compact_vectors(CompactVectorsReq) -> CompactVectorsResp;
-        hybrid_query(HybridQueryReq) -> HybridQueryResp;
-        multi_vector_query(MultiVectorQueryReq) -> MultiVectorQueryResp;
-    );
+    contracts::for_each_table_port_op!(routed, vector, runtime_for_table);
+
+    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        self.runtime_for_table(req.table_id)?.compact_vectors(req)
+    }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
         Some(Arc::new(self.with_fences(fences)))

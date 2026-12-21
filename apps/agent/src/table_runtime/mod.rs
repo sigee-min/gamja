@@ -31,13 +31,9 @@ use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
-        MultiVectorQueryResp, PartitionId, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-        PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
-        TableSchema, TableTelemetrySummary, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, PartitionId, PutItemReq,
+        QueryReq, QueryResp, TableId, TableName, TablePort, TableSchema, TableTelemetrySummary,
+        TransactWriteReq, VectorSearchPort,
     },
 };
 use model::Result;
@@ -345,25 +341,7 @@ impl TableRuntime {
 }
 
 impl TablePort for TableRuntime {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.timed_write(|e| e.put_item(req))
-    }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.timed_read(|e| e.get_item(req))
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.timed_write(|e| e.update_item(req))
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.timed_write(|e| e.delete_item(req))
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.timed_read(|e| e.query(req))
-    }
+    contracts::for_each_table_port_op!(timed, table, timed_read, timed_write);
 
     fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.timed_read(|e| e.get_settled_item(req))
@@ -371,18 +349,6 @@ impl TablePort for TableRuntime {
 
     fn query_settled(&self, req: &QueryReq) -> Result<QueryResp> {
         self.timed_read(|e| e.query_settled(req))
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.timed_read(|e| e.batch_get(req))
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.timed_write(|e| e.batch_write(req))
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.timed_write(|e| e.transact_write(req))
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
@@ -397,31 +363,13 @@ impl TablePort for TableRuntime {
         self.timed_write(|e| e.put_decision_before(req, deadline))
     }
 
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.timed_write(|e| e.prepare_transact_item(req))
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.timed_write(|e| e.commit_transact(req))
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.timed_write(|e| e.abort_transact(req))
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.timed_read(|e| e.table_metrics(table_id))
-    }
-
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
         Some(Arc::new(self.with_fences(fences)))
     }
 }
 
 impl VectorSearchPort for TableRuntime {
-    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
-        self.timed_vector_query(req.oversample, req.nprobe, |e| e.vector_query(req))
-    }
+    contracts::for_each_table_port_op!(timed, vector, timed_vector_query);
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
         let started = Instant::now();
@@ -437,14 +385,6 @@ impl VectorSearchPort for TableRuntime {
             self.metrics.refresh_inventory(&self.engine);
         }
         res
-    }
-
-    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        self.timed_vector_query(None, req.nprobe, |e| e.hybrid_query(req))
-    }
-
-    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        self.timed_vector_query(None, None, |e| e.multi_vector_query(req))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
