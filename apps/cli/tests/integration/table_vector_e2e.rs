@@ -294,6 +294,14 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         assert!(proms.iter().all(|b| !b.contains("GJVEC001") && !b.contains("BinaryRaBitQ") && !b.contains("IVF")));
         let sum = |k: &str| -> u64 { proms.iter().map(|b| prom_u64(b, k)).sum() };
         assert!(sum("gamja_vector_queries_total") >= 40 && sum("gamja_vector_rabitq4_fastscan_queries_total") >= 20 && sum("gamja_vector_segments") >= 2 && sum("gamja_vector_hot_extent_bytes") > 0 && sum("gamja_vector_compacted_delta_vectors_total") >= 152);
+        let pk = transport::bootstrap::load_committed_pki(&pki).unwrap().unwrap();
+        let (mut rb, mut hb) = (0, 0);
+        for ep in [a[2], a[4]] {
+            let c = transport::AgentClient::with_tls(transport::ClientConfig::mtls(ep), &pk.ca_pem, &pk.cert_pem, &pk.key_pem).unwrap();
+            let t = contracts::agent::AgentAdmin::telemetry(&c).unwrap().table.unwrap();
+            (rb, hb) = (rb + t.vector_rabitq4_fastscan_queries_total, hb + t.vector_hot_extent_bytes);
+        }
+        assert!(rb >= 20 && hb > 0);
 
         // 3. Online SplitPartition under live concurrent traffic with zero lost writes.
         let _a3 = spawn_agent(dir.path(), "agent-3", "rack-3", a[6], a[7], &co, &t3, &logs);

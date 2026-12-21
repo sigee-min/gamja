@@ -1,8 +1,9 @@
 //! Metrics for `TableRuntime` consumed by `:7000` `/v1/agent/telemetry`
 //! and `:9090` `MetricsSource`.
 
-use contracts::table::{
-    TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary, platform_specs,
+use contracts::{
+    ops::table_telemetry::TableScalarId as Id,
+    table::{TableMetricsSnapshot, TablePort, TableSchema, TableTelemetrySummary, platform_specs},
 };
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,67 +15,27 @@ use volume::Snapshot;
 
 const MAX_METRICS_TABLES: usize = 64;
 
-macro_rules! define_atomic_counters {
-    ($(
-        $(#[$meta:meta])*
-        pub struct $name:ident {
-            $($field:ident),* $(,)?
-        }
-    )*) => {
-        $(
-            $(#[$meta])*
-            #[derive(Default)]
-            pub struct $name {
-                $(pub $field: AtomicU64,)*
-            }
-        )*
-    };
+/// Table read/write/error/latency, inventory, split, CDC, TTL, and GSI counters.
+#[derive(Default)]
+pub struct TableOpsCounters {
+    pub read_ops_total: AtomicU64,
+    pub write_ops_total: AtomicU64,
+    pub errors_total: AtomicU64,
+    pub latency_ns_total: AtomicU64,
+    pub items_total: AtomicU64,
+    pub total_bytes: AtomicU64,
+    pub partition_splits_total: AtomicU64,
+    pub cdc_events_pending: AtomicU64,
+    pub ttl_reaped_total: AtomicU64,
+    pub gsi_applied_total: AtomicU64,
 }
 
-define_atomic_counters! {
-    /// Table read/write/error/latency, inventory, split, CDC, TTL, and GSI counters.
-    pub struct TableOpsCounters {
-        read_ops_total,
-        write_ops_total,
-        errors_total,
-        latency_ns_total,
-        items_total,
-        total_bytes,
-        partition_splits_total,
-        cdc_events_pending,
-        ttl_reaped_total,
-        gsi_applied_total,
-    }
-
-    /// Vector compaction, Cold Tier 2 LRC cache, and SPFresh structural counters.
-    pub struct VectorStorageCounters {
-        compactions_total,
-        compacted_vectors_total,
-        bg_compacted_total,
-        hot_extent_bytes,
-        cold_lrc_range_bytes_total,
-        cold_lrc_segment_bytes,
-        cold_cache_hits_total,
-        cold_cache_misses_total,
-        spfresh_splits_total,
-        spfresh_merges_total,
-    }
-
-    /// Vector query, RaBitQ4 fastscan, cascade screening/rerank, and micro-batch counters.
-    pub struct VectorQueryCounters {
-        queries_total,
-        oversample_sum,
-        nprobe_sum,
-        rabitq4_fastscan_queries_total,
-        cascade_stage1_screened_total,
-        cascade_stage1_kept_total,
-        cascade_stage2_scored_total,
-        cascade_rerank_evaluated_total,
-        cascade_rerank_early_stopped_total,
-        microbatch_fused_batches_total,
-        microbatch_fused_queries_total,
-        microbatch_bypassed_total,
-    }
+/// Vector query, oversample, and nprobe counters.
+#[derive(Default)]
+pub struct VectorQueryCounters {
+    pub queries_total: AtomicU64,
+    pub oversample_sum: AtomicU64,
+    pub nprobe_sum: AtomicU64,
 }
 
 #[derive(Default)]
@@ -96,8 +57,8 @@ impl VectorInventory {
 #[derive(Default)]
 pub struct TableRuntimeMetrics {
     pub ops: TableOpsCounters,
-    pub vector_storage: VectorStorageCounters,
     pub vector_query: VectorQueryCounters,
+    bg_compacted_total: AtomicU64,
     inventory_capture: Mutex<u64>,
     vector_inventory: Mutex<VectorInventory>,
 }
@@ -154,22 +115,13 @@ impl TableRuntimeMetrics {
         ok: bool,
         background: bool,
     ) {
-        self.vector_storage
-            .compactions_total
-            .fetch_add(1, Ordering::Relaxed);
         self.ops
             .latency_ns_total
             .fetch_add(elapsed_ns, Ordering::Relaxed);
-        if ok {
-            self.vector_storage
-                .compacted_vectors_total
+        if ok && background {
+            self.bg_compacted_total
                 .fetch_add(compacted_vectors, Ordering::Relaxed);
-            if background {
-                self.vector_storage
-                    .bg_compacted_total
-                    .fetch_add(compacted_vectors, Ordering::Relaxed);
-            }
-        } else {
+        } else if !ok {
             self.ops.errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -211,15 +163,12 @@ impl TableRuntimeMetrics {
             *scan += 1;
             (schemas, snap, *scan)
         };
-        let mut items = 0u64;
-        let mut bytes = 0u64;
-        let mut cdc_pending = 0u64;
+        let (mut items, mut bytes, mut cdc_pending) = (0u64, 0u64, 0u64);
         let mut per_table = Vec::with_capacity(schemas.len().min(MAX_METRICS_TABLES));
 
         for schema in &schemas {
             if let Ok(tm) = engine.table_metrics(schema.id) {
-                // A retained 2PC decision is replay evidence, even for a single-row
-                // write. Keep its per-table metrics without inflating live item counts.
+                // Retained 2PC decision records are replay evidence; keep per-table rows without inflating live counts.
                 if schema.name != platform_specs::TX_DECISIONS_TABLE {
                     items = items.saturating_add(tm.item_count);
                 }
@@ -238,7 +187,6 @@ impl TableRuntimeMetrics {
         if let Ok(totals) = Self::scan_vector_inventory(&snap, &schemas) {
             self.vector_inventory.lock().publish(scan, totals);
         }
-        self.sync_vector_perf(engine);
         per_table
     }
 
@@ -246,8 +194,7 @@ impl TableRuntimeMetrics {
         snap: &Snapshot,
         schemas: &[TableSchema],
     ) -> model::Result<(u64, u64)> {
-        let mut segments = 0u64;
-        let mut segment_bytes = 0u64;
+        let (mut segments, mut segment_bytes) = (0u64, 0u64);
         for schema in schemas {
             for index in &schema.vector_indexes {
                 let index_id = keys::deterministic_index_id(&index.name);
@@ -267,45 +214,6 @@ impl TableRuntimeMetrics {
         self.vector_inventory.lock().totals
     }
 
-    pub fn sync_vector_perf(&self, engine: &TableEngine) {
-        let perf = engine.vector_perf_metrics();
-        let vs = &self.vector_storage;
-        vs.hot_extent_bytes
-            .store(perf.hot_extent_bytes, Ordering::Relaxed);
-        vs.cold_lrc_range_bytes_total
-            .store(perf.cold_lrc_range_bytes_total, Ordering::Relaxed);
-        vs.cold_lrc_segment_bytes
-            .store(perf.cold_lrc_segment_bytes, Ordering::Relaxed);
-        vs.cold_cache_hits_total
-            .store(perf.cold_cache_hits_total, Ordering::Relaxed);
-        vs.cold_cache_misses_total
-            .store(perf.cold_cache_misses_total, Ordering::Relaxed);
-        vs.spfresh_splits_total
-            .store(perf.spfresh_splits_total, Ordering::Relaxed);
-        vs.spfresh_merges_total
-            .store(perf.spfresh_merges_total, Ordering::Relaxed);
-
-        let vq = &self.vector_query;
-        vq.rabitq4_fastscan_queries_total
-            .store(perf.rabitq4_fastscan_queries_total, Ordering::Relaxed);
-        vq.cascade_stage1_screened_total
-            .store(perf.cascade_stage1_screened_total, Ordering::Relaxed);
-        vq.cascade_stage1_kept_total
-            .store(perf.cascade_stage1_kept_total, Ordering::Relaxed);
-        vq.cascade_stage2_scored_total
-            .store(perf.cascade_stage2_scored_total, Ordering::Relaxed);
-        vq.cascade_rerank_evaluated_total
-            .store(perf.cascade_rerank_evaluated_total, Ordering::Relaxed);
-        vq.cascade_rerank_early_stopped_total
-            .store(perf.cascade_rerank_early_stopped_total, Ordering::Relaxed);
-        vq.microbatch_fused_batches_total
-            .store(perf.microbatch_fused_batches_total, Ordering::Relaxed);
-        vq.microbatch_fused_queries_total
-            .store(perf.microbatch_fused_queries_total, Ordering::Relaxed);
-        vq.microbatch_bypassed_total
-            .store(perf.microbatch_bypassed_total, Ordering::Relaxed);
-    }
-
     pub fn refresh_inventory(&self, engine: &TableEngine) {
         let _ = self.collect_inventory(engine);
     }
@@ -317,36 +225,38 @@ impl TableRuntimeMetrics {
         mut rpc_table: TableTelemetrySummary,
     ) -> TableTelemetrySummary {
         let tables = self.collect_inventory(engine);
-        let perf = engine.vector_perf_metrics();
-        let (ops, vs, vq) = (&self.ops, &self.vector_storage, &self.vector_query);
-        rpc_table.read_ops_total = rpc_table
-            .read_ops_total
-            .max(ops.read_ops_total.load(Ordering::Relaxed));
-        rpc_table.write_ops_total = rpc_table
-            .write_ops_total
-            .max(ops.write_ops_total.load(Ordering::Relaxed));
-        rpc_table.vector_queries_total = rpc_table
-            .vector_queries_total
-            .max(vq.queries_total.load(Ordering::Relaxed));
-        rpc_table.items_total = ops.items_total.load(Ordering::Relaxed);
-        rpc_table.total_bytes = ops.total_bytes.load(Ordering::Relaxed);
-        rpc_table.cdc_events_pending = ops.cdc_events_pending.load(Ordering::Relaxed);
-        (rpc_table.vector_segments, rpc_table.vector_segment_bytes) =
-            self.vector_inventory_totals();
-        rpc_table.vector_compacted_delta_total = rpc_table
-            .vector_compacted_delta_total
-            .saturating_add(vs.bg_compacted_total.load(Ordering::Relaxed));
-        rpc_table.partition_splits_total = rpc_table
-            .partition_splits_total
-            .max(ops.partition_splits_total.load(Ordering::Relaxed));
-        rpc_table.vector_hot_extent_bytes = perf.hot_extent_bytes;
-        rpc_table.vector_cold_lrc_range_bytes_total = perf.cold_lrc_range_bytes_total;
-        rpc_table.vector_cold_lrc_segment_bytes = perf.cold_lrc_segment_bytes;
-        rpc_table.vector_cold_cache_hits_total = perf.cold_cache_hits_total;
-        rpc_table.vector_cold_cache_misses_total = perf.cold_cache_misses_total;
-        rpc_table.vector_spfresh_splits_total = perf.spfresh_splits_total;
-        rpc_table.vector_spfresh_merges_total = perf.spfresh_merges_total;
-        rpc_table.vector_rabitq4_fastscan_queries_total = perf.rabitq4_fastscan_queries_total;
+        let (o, q, p) = (&self.ops, &self.vector_query, engine.vector_perf_metrics());
+        let (segs, seg_bytes) = self.vector_inventory_totals();
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let r = &mut rpc_table;
+        for (id, v) in [
+            (Id::ReadOpsTotal, ld(&o.read_ops_total)),
+            (Id::WriteOpsTotal, ld(&o.write_ops_total)),
+            (Id::VectorQueriesTotal, ld(&q.queries_total)),
+            (Id::PartitionSplitsTotal, ld(&o.partition_splits_total)),
+            (Id::ItemsTotal, ld(&o.items_total)),
+            (Id::TotalBytes, ld(&o.total_bytes)),
+            (Id::CdcEventsPending, ld(&o.cdc_events_pending)),
+            (Id::VectorSegments, segs),
+            (Id::VectorSegmentBytes, seg_bytes),
+            (Id::VectorCompactedDeltaTotal, ld(&self.bg_compacted_total)),
+            (Id::VectorHotExtentBytes, p.hot_extent_bytes),
+            (
+                Id::VectorColdLrcRangeBytesTotal,
+                p.cold_lrc_range_bytes_total,
+            ),
+            (Id::VectorColdLrcSegmentBytes, p.cold_lrc_segment_bytes),
+            (Id::VectorColdCacheHitsTotal, p.cold_cache_hits_total),
+            (Id::VectorColdCacheMissesTotal, p.cold_cache_misses_total),
+            (Id::VectorSpfreshSplitsTotal, p.spfresh_splits_total),
+            (Id::VectorSpfreshMergesTotal, p.spfresh_merges_total),
+            (
+                Id::VectorRabitq4FastscanQueriesTotal,
+                p.rabitq4_fastscan_queries_total,
+            ),
+        ] {
+            r.overlay_scalar(id, v);
+        }
         rpc_table.tables = tables;
         rpc_table
     }
