@@ -845,6 +845,103 @@ async fn pgwire_auth_extended_mvcc_pgvector_outbox_branch_and_copy() {
         assert!(
             t1.contains(&b's') && t2.contains(&b'C') && d1[0][6..] == *b"1" && d2[0][6..] == *b"2"
         );
+        // 4d. Bind result format count must be 0, 1, or output column count (#3788).
+        let mk_b = |p: &str, rf: &[i16]| {
+            let mut b = [p.as_bytes(), b"\0\0\0\0\0\0"].concat();
+            b.extend((rf.len() as i16).to_be_bytes());
+            rf.iter().for_each(|c| b.extend(c.to_be_bytes()));
+            b
+        };
+        let (side, ins) = (
+            format!("SELECT aws_sqs.send_message('{dq}','rf')"),
+            "INSERT INTO items(id,label) VALUES(77,'rf')",
+        );
+        let base_b = mk_b("", &[]);
+        xf(&mut prod, &[(b'P', b"\0SELECT 9\0\0\0"), (b'B', &base_b)]).await;
+        for (p, q, rf) in [
+            ("rp", "SELECT 1, 2, 3", &[1i16, 1][..]),
+            ("rp", "SELECT 1", &[0, 1]),
+            ("", side.as_str(), &[0, 1]),
+            ("rp", ins, &[0, 1]),
+        ] {
+            let pf = [b"\0", q.as_bytes(), b"\0\0\0"].concat();
+            let bf = mk_b(p, rf);
+            let df = [b"P", p.as_bytes(), b"\0"].concat();
+            let ef = [p.as_bytes(), b"\0\0\0\0\0"].concat();
+            for (t, b) in [(b'P', &pf), (b'B', &bf), (b'D', &df), (b'E', &ef)] {
+                prod.write_frame(t, b).await;
+            }
+            prod.write_frame(b'S', &[]).await;
+            let mut got = Vec::new();
+            loop {
+                let (t, b) = prod.read_frame().await;
+                let s = (t == b'E').then(|| parse_error_fields(&b).0);
+                got.push((
+                    t,
+                    s.or((t == b'Z').then(|| String::from_utf8_lossy(&b).into())),
+                ));
+                if t == b'Z' {
+                    break;
+                }
+            }
+            let want = [
+                (b'1', None),
+                (b'E', Some("08P01".into())),
+                (b'Z', Some("I".into())),
+            ];
+            assert_eq!(got, want, "{q} {rf:?}");
+            if p.is_empty() {
+                let (tg, _, ds, _) = xf(&mut prod, &[(b'E', b"\0\0\0\0\0")]).await;
+                assert!(!tg.contains(&b'E') && ds[0][6..] == *b"9");
+            } else {
+                prod.write_frame(b'D', b"Prp\0").await;
+                prod.write_frame(b'S', &[]).await;
+                let ((t1, b1), (t2, _)) = (prod.read_frame().await, prod.read_frame().await);
+                assert_eq!(
+                    (t1, parse_error_fields(&b1).0.as_str(), t2),
+                    (b'E', "42704", b'Z')
+                );
+            }
+        }
+        assert!(sqs.receive_message(&dr).await.unwrap().messages.is_empty());
+        assert!(
+            prod.query_ok("SELECT id FROM items WHERE id=77")
+                .await
+                .rows
+                .is_empty()
+        );
+        for (q, rf, wf, wb) in [
+            (
+                "SELECT 1::int4,'ok'",
+                &[1i16, 0][..],
+                &[1i16, 0][..],
+                &b"\0\x02\0\0\0\x04\0\0\0\x01\0\0\0\x02ok"[..],
+            ),
+            (
+                "SELECT 1::int4,2::int4",
+                &[1],
+                &[1, 1],
+                b"\0\x02\0\0\0\x04\0\0\0\x01\0\0\0\x04\0\0\0\x02",
+            ),
+            (
+                "SELECT 1::int4,2::int4",
+                &[],
+                &[0, 0],
+                b"\0\x02\0\0\0\x011\0\0\0\x012",
+            ),
+        ] {
+            let pf = [b"\0", q.as_bytes(), b"\0\0\0"].concat();
+            let bf = mk_b("rv", rf);
+            let fs = [
+                (b'P', pf.as_slice()),
+                (b'B', &bf),
+                (b'D', b"Prv\0"),
+                (b'E', b"rv\0\0\0\0\0"),
+            ];
+            let (tg, ts, ds, _) = xf(&mut prod, &fs).await;
+            assert!(!tg.contains(&b'E') && ts[0].iter().map(|c| c.2).eq(wf.iter().copied()));
+            assert_eq!(ds, [wb], "{q} {rf:?}");
+        }
     }
 
     // 5. pgvector `<->` (L2) and `<=>` (cosine) nearest-neighbor ordering.
