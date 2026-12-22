@@ -510,6 +510,8 @@ GET /console/api/admin/auth/config | 403
 PUT /console/api/admin/auth/config | 403 | {}
 POST /console/api/admin/auth/oidc/test | 403 | {"issuer_url":"http://x"}
 POST /console/api/admin/auth/scim/rotate | 403
+GET /console/api/admin/branches?kind=bucket&target=%20 | 403
+GET /console/api/ops/telemetry?window=1d | 403
 GET /console/api/user/tables | 403
 "#,
         )

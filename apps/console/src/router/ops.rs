@@ -60,11 +60,18 @@ impl AdminRouterState {
             AuthScimRotate => to_val(self.auth_ops.rotate_scim_token().await?),
             Telemetry => {
                 let params = parse_query(query)?;
-                let window = match params.get("window").map(String::as_str) {
-                    Some("5m") => RollupWindow::FiveMin,
-                    Some("1h") => RollupWindow::OneHour,
-                    _ => RollupWindow::OneMin,
-                };
+                let window = params
+                    .get("window")
+                    .map(|raw| {
+                        <RollupWindow as serde::Deserialize>::deserialize(
+                            serde::de::value::StrDeserializer::<serde::de::value::Error>::new(raw),
+                        )
+                        .map_err(|_| {
+                            Error::InvalidArgument("window must be one of 1m, 5m, or 1h".into())
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 to_val(run_controller(&self.ops, move |c| c.cluster_telemetry(window)).await?)
             }
             Doctor => to_val(run_controller(&self.ops, |c| c.doctor_report()).await?),

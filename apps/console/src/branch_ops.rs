@@ -102,7 +102,7 @@ impl BranchCatalogService {
 pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Option<BranchScope>> {
     let get = |k| params.get(k).map(|v| v.trim());
     Ok(Some(match (get("kind"), get("target")) {
-        (None, None) | (Some(""), _) | (_, Some("")) => return Ok(None),
+        (None, None) => return Ok(None),
         (Some("bucket"), Some(t)) => BranchScope::Bucket(t.to_owned()),
         (Some("table"), Some(t)) => BranchScope::Table(t.to_owned()),
         (Some("volume"), Some(t)) => BranchScope::Volume(t.to_owned()),

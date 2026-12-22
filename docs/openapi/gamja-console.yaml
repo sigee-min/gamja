@@ -427,16 +427,21 @@ components:
           type: string
     ResolveAsOfBody:
       type: object
+      description: 'Supply at most one of `as_of`, `ts_ms`, or `generation`; omit all fields (or send an empty body) for `latest`.'
+      additionalProperties: false
       properties:
         as_of:
           type: object
+          description: 'Tagged `AsOfPoint` (`{"kind":"latest"}`, `{"kind":"generation","value":N}`, or `{"kind":"timestamp_ms","value":N}`).'
           additionalProperties: true
         ts_ms:
           type: integer
           format: int64
+          minimum: 0
         generation:
           type: integer
           format: int64
+          minimum: 0
     StackAsOfPoint:
       description: 'Point-in-time anchor for a stack branch (`latest` or `timestamp_ms`; `generation` is rejected).'
       oneOf:
@@ -1651,6 +1656,7 @@ paths:
       parameters:
         - name: window
           in: query
+          description: 'Defaults to `1m` only when omitted; blank or unsupported values return `400`.'
           schema:
             type: string
             enum: [1m, 5m, 1h]
@@ -1658,6 +1664,8 @@ paths:
       responses:
         '200':
           description: Telemetry rollup series
+        '400':
+          description: Blank, malformed, duplicate, or unsupported `window` value
         '503':
           description: Cluster controller is unavailable or unconfigured
   /console/api/ops/doctor:
@@ -2221,9 +2229,25 @@ paths:
       summary: List COW branches (optionally filtered by scope)
       security:
         - SessionCookie: []
+      parameters:
+        - name: kind
+          in: query
+          description: 'Scope kind; omit both `kind` and `target` to list all scopes.'
+          schema:
+            type: string
+            enum: [bucket, table, volume, namespace]
+        - name: target
+          in: query
+          description: 'Nonblank trimmed scope target (1..=256 non-control UTF-8 bytes); required when `kind` is supplied.'
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
       responses:
         '200':
           description: 'Branch list (`{ "branches": [...] }`)'
+        '400':
+          description: Partial, blank, malformed, or unsupported scope query parameters
     post:
       tags: [Admin Data Management]
       summary: Create an `O(1)` COW branch
@@ -2323,17 +2347,23 @@ paths:
       parameters:
         - name: ts_ms
           in: query
+          description: 'Unix millisecond timestamp; mutually exclusive with `generation`. Omit both for `latest`.'
           schema:
             type: integer
             format: int64
+            minimum: 0
         - name: generation
           in: query
+          description: 'Store generation; mutually exclusive with `ts_ms`. Omit both for `latest`.'
           schema:
             type: integer
             format: int64
+            minimum: 0
       responses:
         '200':
           description: 'Resolved generation (`{ "generation": 123 }`)'
+        '400':
+          description: Blank, malformed, duplicate, or competing selector parameters
     post:
       tags: [Admin Data Management]
       summary: Resolve an `AsOfPoint` JSON payload to a store generation
@@ -2348,6 +2378,8 @@ paths:
       responses:
         '200':
           description: Resolved generation
+        '400':
+          description: Blank, malformed, unknown-field, or competing selector fields
   /console/api/admin/projections:
     get:
       tags: [Admin Data Management]
