@@ -430,3 +430,100 @@ appRole = "app"
         String::from_utf8_lossy(&bad_kind.stderr)
     );
 }
+
+#[test]
+fn package_golden_determinism_boundaries_and_read_failures() {
+    use stack::package::{pack, pack_readers};
+    use std::{io::ErrorKind as K, net::TcpListener};
+    let dir = tempfile::tempdir().unwrap();
+    let fdir = dir.path().join("fn");
+    let toml = "apiVersion=\"stack.gamja.io/v1alpha1\"\nname=\"app\"\ncodeBucket=\"b\"\n[functions.h]\nruntime=\"js\"\nhandler=\"i.h\"\ncode={path=\"fn\"}\n";
+    fs::write(dir.path().join("gamja.toml"), toml).unwrap();
+    let cli = |ep: String, line: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .current_dir(dir.path())
+            .env_clear()
+            .env("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE123456789")
+            .env("AWS_SECRET_ACCESS_KEY", SECRET)
+            .env("GAMJA_ENDPOINT", ep)
+            .args(line.split_whitespace())
+            .output()
+            .unwrap()
+    };
+    let put = |pkg: stack::package::Package| {
+        let key = format!("/b/gamja/functions/{}.zip", pkg.sha256);
+        let (exp, mut n) = (pkg.bytes, 0);
+        let (addr, srv) = mock_http(2, move |raw, body| {
+            n += 1;
+            let (m, st) = if n == 1 { ("HEAD", 404) } else { ("PUT", 200) };
+            assert!(raw.starts_with(&format!("{m} {key} HTTP/1.1")));
+            assert!(n == 1 || body == String::from_utf8_lossy(&exp));
+            (st, "application/octet-stream", String::new())
+        });
+        let args = "stack export --format k8s --package-bucket b -f gamja.toml";
+        assert!(cli(format!("http://{addr}"), args).status.success());
+        srv.join().unwrap();
+    };
+    let deny = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let out = cli(
+            format!("http://{}", l.local_addr().unwrap()),
+            "deploy --yes",
+        );
+        assert!(out.status.code() == Some(1) && l.accept().err().unwrap().kind() == K::WouldBlock);
+    };
+    let clr = || {
+        let _ = fs::remove_dir_all(&fdir);
+        fs::create_dir_all(&fdir).unwrap();
+    };
+    let sp = |n, l| fs::File::create(fdir.join(n)).unwrap().set_len(l).unwrap();
+    clr();
+    fs::create_dir_all(fdir.join("a")).unwrap();
+    let s = [("z.js", &b"z"[..]), ("empty", b""), ("a/i.js", b"a")];
+    for (p, c) in s {
+        fs::write(fdir.join(p), c).unwrap();
+    }
+    put(pack([s[2], s[0], s[1]]).unwrap());
+    clr();
+    let big = vec![b'x'; 32 << 20];
+    fs::write(fdir.join("a"), &big).unwrap();
+    put(pack([("a", big.as_slice())]).unwrap());
+    sp("a", (32 << 20) + 1);
+    deny();
+    sp("a", 32 << 20);
+    sp("b", (18 << 20) - 227);
+    deny(); // 50 MiB + 1 incl. 228B overhead
+    clr();
+    let names: Vec<String> = (0..4096).map(|i| format!("f{i:04}")).collect();
+    for n in &names {
+        fs::write(fdir.join(n), b"").unwrap();
+    }
+    put(pack(names.iter().map(|n| (n.as_str(), &[][..]))).unwrap());
+    fs::write(fdir.join("f4096"), b"").unwrap();
+    deny();
+    let re = [("z", &b"z"[..]), ("a", b"")];
+    let got = pack_readers(
+        re.into_iter()
+            .map(|(n, d)| (n, d.len() as u64, move || Ok(d))),
+    );
+    assert_eq!(got.unwrap().bytes, pack([re[1], re[0]]).unwrap().bytes);
+    for (len, d, w) in [
+        (4, Ok(&b"hi"[..]), K::UnexpectedEof),
+        (2, Ok(&b"hi!"[..]), K::InvalidData),
+        (1, Err(K::BrokenPipe), K::BrokenPipe),
+    ] {
+        let e = pack_readers([("a", len, || d.map_err(Into::into))]).err();
+        assert_eq!(e.unwrap().kind(), w);
+    }
+    #[cfg(unix)]
+    {
+        clr();
+        std::os::unix::fs::symlink("/etc/hosts", fdir.join("link")).unwrap();
+        deny();
+        fs::remove_file(fdir.join("link")).unwrap();
+        let fifo = Command::new("mkfifo").arg(fdir.join("pipe")).status();
+        assert!(fifo.unwrap().success());
+        deny();
+    }
+}

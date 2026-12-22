@@ -4,12 +4,12 @@ use http::{Request, StatusCode};
 use model::{Error, Result, fs::read_bounded};
 use serde_json::json;
 use stack::{
-    package::pack,
+    package::{MAX_ENTRIES, pack_readers},
     spec::{CodeSource, PreviewDuration, PreviewSpec, StackSpec, validate_preview},
     target::BranchName,
 };
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -151,11 +151,12 @@ impl Options {
 fn pack_local_function(file: &Path, path: &str) -> Result<stack::package::Package> {
     let root = file.parent().unwrap_or(Path::new(".")).join(path);
     let mut files = Vec::new();
-    collect(&root, &root, &mut files, &mut (50 << 20))?;
-    pack(
+    discover(&root, &mut files)?;
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    pack_readers(
         files
-            .iter()
-            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+            .into_iter()
+            .map(|(name, len, path)| (name, len, move || open_regular(&path))),
     )
     .map_err(Into::into)
 }
@@ -214,30 +215,56 @@ pub(super) async fn package(
     Ok(())
 }
 
-// Bound discovery before handing the sorted ZIP writer the file contents.
-fn collect(
-    root: &Path,
-    path: &Path,
-    files: &mut Vec<(String, Vec<u8>)>,
-    remaining: &mut usize,
-) -> Result<()> {
-    let kind = fs::symlink_metadata(path)?.file_type();
-    if kind.is_dir() {
-        for entry in fs::read_dir(path)? {
-            collect(root, &entry?.path(), files, remaining)?;
-        }
-    } else if kind.is_file() && files.len() < 4096 {
-        let name = if root == path {
-            path.file_name().and_then(|s| s.to_str())
+fn open_regular(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        fs::File::from(openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected regular function file",
+        ));
+    }
+    Ok(file)
+}
+
+// Bound metadata discovery; stack::package enforces byte limits and streams entries.
+fn discover(root: &Path, files: &mut Vec<(String, u64, PathBuf)>) -> Result<()> {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(path) = dirs.pop() {
+        let meta = fs::symlink_metadata(&path)?;
+        let kind = meta.file_type();
+        if kind.is_dir() {
+            for entry in fs::read_dir(&path)? {
+                dirs.push(entry?.path());
+            }
+        } else if kind.is_file() {
+            if files.len() > MAX_ENTRIES {
+                return Err(invalid("function package exceeds limits"));
+            }
+            let name = if root == path {
+                path.file_name().and_then(|s| s.to_str())
+            } else {
+                path.strip_prefix(root).ok().and_then(Path::to_str)
+            }
+            .ok_or_else(|| invalid("invalid package path"))?;
+            files.push((
+                name.replace(std::path::MAIN_SEPARATOR, "/"),
+                meta.len(),
+                path,
+            ));
         } else {
-            path.strip_prefix(root).ok().and_then(Path::to_str)
+            return Err(invalid("expected regular function files"));
         }
-        .ok_or_else(|| invalid("invalid package path"))?;
-        let data = read_bounded(path, (*remaining).min(32 << 20))?;
-        *remaining -= data.len();
-        files.push((name.replace(std::path::MAIN_SEPARATOR, "/"), data));
-    } else {
-        return Err(invalid("expected at most 4096 regular function files"));
     }
     Ok(())
 }

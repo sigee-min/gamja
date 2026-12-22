@@ -1,12 +1,17 @@
 //! Deterministic Function packages. The caller owns file discovery and upload.
 
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io};
+use std::{
+    borrow::Borrow,
+    collections::BTreeMap,
+    io::{self, Read},
+};
 
 // Match the Function runtime's entry limits and the direct/S3 ZIP size cap.
-const MAX_ENTRIES: usize = 4096;
+pub const MAX_ENTRIES: usize = 4096;
 const MAX_ENTRY: usize = 32 << 20;
 const MAX_ZIP: usize = 50 << 20;
+const SCRATCH_CAP: usize = 64 << 10;
 
 pub struct Package {
     pub bytes: Vec<u8>,
@@ -17,12 +22,30 @@ pub struct Package {
 /// Pack relative UTF-8 paths with '/' separators. STORE avoids compressor
 /// version differences and fixes the wire bytes independently of host metadata.
 pub fn pack<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> io::Result<Package> {
+    pack_readers(
+        files
+            .into_iter()
+            .map(|(name, data)| (name, data.len() as u64, move || Ok(data))),
+    )
+}
+
+/// Pack discovered entries by opening one bounded reader at a time so callers
+/// never need to buffer all source payloads simultaneously.
+pub fn pack_readers<S, F, R>(files: impl IntoIterator<Item = (S, u64, F)>) -> io::Result<Package>
+where
+    S: Borrow<str> + Ord,
+    F: FnOnce() -> io::Result<R>,
+    R: Read,
+{
     let mut sorted = BTreeMap::new();
     let mut remaining = MAX_ZIP - 22; // end of central directory
-    for (name, data) in files {
-        if name.len() > u16::MAX as usize
-            || name.contains(['\\', '\0', ':'])
-            || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+    let mut max_entry = 0usize;
+    let mut dir_len = 0usize;
+    for (name, len, open) in files {
+        let s = name.borrow();
+        if s.len() > u16::MAX as usize
+            || s.contains(['\\', '\0', ':'])
+            || s.split('/').any(|part| matches!(part, "" | "." | ".."))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -30,18 +53,22 @@ pub fn pack<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> io::Res
             ));
         }
         // Local header, data descriptor, central header and extended timestamp.
-        let overhead = 30 + 16 + 46 + 9 + 2 * name.len();
-        if sorted.len() >= MAX_ENTRIES
-            || data.len() > MAX_ENTRY
-            || data.len() + overhead > remaining
-        {
+        let overhead = 30 + 16 + 46 + 9 + 2 * s.len();
+        let bounded = usize::try_from(len)
+            .ok()
+            .filter(|&n| n <= MAX_ENTRY)
+            .and_then(|n| n.checked_add(overhead).map(|total| (n, total)))
+            .filter(|&(_, total)| total <= remaining);
+        let Some((size, total)) = (sorted.len() < MAX_ENTRIES).then_some(bounded).flatten() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "function package exceeds limits",
             ));
-        }
-        remaining -= data.len() + overhead;
-        if sorted.insert(name, data).is_some() {
+        };
+        remaining -= total;
+        max_entry = max_entry.max(size);
+        dir_len += 46 + 9 + s.len();
+        if sorted.insert(name, (size, open)).is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "duplicate function file",
@@ -58,11 +85,14 @@ pub fn pack<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> io::Res
     // A file cannot also be a directory. Look up the entire prefix range:
     // "lib.js" can sort between "lib" and "lib/index.js".
     for name in sorted.keys() {
-        let prefix = format!("{name}/");
+        let prefix = format!("{}/", name.borrow());
         if sorted
-            .range(prefix.as_str()..)
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
             .next()
-            .is_some_and(|(path, _)| path.starts_with(&prefix))
+            .is_some_and(|(path, _)| path.borrow().starts_with(&prefix))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -73,12 +103,13 @@ pub fn pack<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> io::Res
     // ZIP32 STORE. The limits above keep counts, offsets and lengths in range.
     let count = (sorted.len() as u16).to_le_bytes();
     let mut bytes = Vec::with_capacity(MAX_ZIP - remaining);
-    let mut directory = Vec::new();
-    for (name, data) in sorted {
+    let mut directory = Vec::with_capacity(dir_len);
+    let mut scratch = vec![0u8; max_entry.clamp(1, SCRATCH_CAP)];
+    for (name, (len, open)) in sorted {
+        let name = name.borrow();
         let offset = (bytes.len() as u32).to_le_bytes();
         let name_len = (name.len() as u16).to_le_bytes();
-        let size = (data.len() as u32).to_le_bytes();
-        let crc = crc32(data).to_le_bytes();
+        let size = (len as u32).to_le_bytes();
         // Version 2.0, trailing descriptor, UTF-8 for non-ASCII names,
         // stored data and DOS midnight on 1980-01-01.
         let fields = [
@@ -99,7 +130,41 @@ pub fn pack<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> io::Res
         bytes.extend(name_len);
         bytes.extend([0; 2]);
         bytes.extend_from_slice(name.as_bytes());
-        bytes.extend_from_slice(data);
+        let mut reader = open()?;
+        let mut crc = u32::MAX;
+        let mut read_total = 0usize;
+        while read_total < len {
+            let want = (len - read_total).min(scratch.len());
+            let n = match reader.read(&mut scratch[..want]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "function file shorter than expected",
+                    ));
+                }
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            let chunk = &scratch[..n];
+            crc = crc32_update(crc, chunk);
+            bytes.extend_from_slice(chunk);
+            read_total += n;
+        }
+        loop {
+            match reader.read(&mut scratch[..1]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "function file grew during packaging",
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let crc = (!crc).to_le_bytes();
         bytes.extend_from_slice(b"PK\x07\x08");
         bytes.extend(crc);
         bytes.extend(size);
@@ -134,7 +199,7 @@ pub fn pack<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> io::Res
 }
 
 // Reflected IEEE CRC-32 required by ZIP, distinct from CRC-32C.
-fn crc32(data: &[u8]) -> u32 {
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut i = 0;
@@ -150,7 +215,7 @@ fn crc32(data: &[u8]) -> u32 {
         }
         table
     };
-    !data.iter().fold(u32::MAX, |crc, &byte| {
+    data.iter().fold(crc, |crc, &byte| {
         (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ byte)]
     })
 }
