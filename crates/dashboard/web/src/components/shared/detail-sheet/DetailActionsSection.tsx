@@ -31,41 +31,29 @@ export function DetailActionsSection({
   onTableAction,
 }: DetailActionsSectionProps) {
   if (target.kind === 'node' && onNodeAction) {
+    const { node_id: node, node_state: state } = target.agent;
+    const cordoned = state === 'cordoned';
     return (
       <ActionBox>
         <Button
-          variant="secondary"
           size="sm"
-          onClick={() => onNodeAction('node_drain', target.agent.node_id)}
-         icon={ArrowDownToLine}>
-          {t('cluster.drain')}
+          onClick={() => onNodeAction(cordoned ? 'node_uncordon' : 'node_cordon', node)}
+          icon={cordoned ? CircleCheck : Ban}
+        >
+          {t(cordoned ? 'opsView.uncordon' : 'opsView.cordon')}
         </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => onNodeAction('gc_trigger', target.agent.node_id)}
-         icon={Recycle}>
-          {t('cluster.gc')}
+        <Button size="sm" onClick={() => onNodeAction('node_drain', node)} icon={ArrowDownToLine}>
+          {t('opsView.drain')}
         </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => onNodeAction('scrub', target.agent.node_id)}
-         icon={ScanSearch}>
+        <Button size="sm" onClick={() => onNodeAction('scrub', node)} icon={ScanSearch}>
           {t('cluster.scrub')}
         </Button>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() =>
-            onNodeAction(
-              target.agent.node_state === 'cordoned' ? 'node_uncordon' : 'node_cordon',
-              target.agent.node_id,
-            )
-          }
-         icon={target.agent.node_state === 'cordoned' ? CircleCheck : Ban}>
-          {target.agent.node_state === 'cordoned' ? t('cluster.uncordon') : t('cluster.cordon')}
+        <Button size="sm" onClick={() => onNodeAction('gc_trigger', node)} icon={Recycle}>
+          {t('cluster.gc')}
         </Button>
+        {state === 'draining' && (
+          <p className="basis-full text-xs text-ink2">{t('opsView.sheet.draining')}</p>
+        )}
       </ActionBox>
     );
   }

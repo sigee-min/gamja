@@ -148,13 +148,13 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
     expect(within(panel).getByText('Pending approval')).toBeInTheDocument();
-    expect(within(panel).getByRole('button', { name: 'confirm card-001' })).toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'Approve card-001' })).toBeInTheDocument();
 
-    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
     const drawer = await screen.findByRole('dialog');
     expect(within(drawer).getByText('Pending approval')).toBeInTheDocument();
-    expect(within(drawer).getByRole('button', { name: 'Approve Card' })).toBeInTheDocument();
-    expect(within(drawer).getByRole('button', { name: 'Reject Card' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: 'Approve' })).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: 'Reject' })).toBeInTheDocument();
     expect(within(drawer).getByText('Confidence 94%')).toBeInTheDocument();
 
     // Refresh status in-place (without closing Pilot or the inspector).
@@ -164,15 +164,15 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     // List row updates in place and drops confirm affordance.
     expect(within(panel).getByText('Drain degraded node-2 (updated)')).toBeInTheDocument();
     expect(within(panel).getByText('Approved')).toBeInTheDocument();
-    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
-    expect(within(panel).getByText(/Decision AI approve 99%/)).toBeInTheDocument();
+    expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
+    expect(within(panel).getByText(/^Approve, 99% sure$/)).toBeInTheDocument();
 
     // Open inspector updates in place without reopen and removes stale pending buttons.
     const openDrawer = screen.getByRole('dialog');
     expect(within(openDrawer).getByText('Approved')).toBeInTheDocument();
     expect(within(openDrawer).queryByText('Pending approval')).toBeNull();
-    expect(within(openDrawer).queryByRole('button', { name: 'Approve Card' })).toBeNull();
-    expect(within(openDrawer).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+    expect(within(openDrawer).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(openDrawer).queryByRole('button', { name: 'Reject' })).toBeNull();
     expect(within(openDrawer).getByText('ops-lead')).toBeInTheDocument();
     expect(within(openDrawer).getByText('Verified healthy quorum')).toBeInTheDocument();
     expect(within(openDrawer).getByText('Confidence 99%')).toBeInTheDocument();
@@ -211,8 +211,8 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     );
 
     const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
-    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
-    expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve Card' })).toBeInTheDocument();
+    await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
+    expect(within(screen.getByRole('dialog')).getByRole('button', { name: 'Approve' })).toBeInTheDocument();
 
     // Transition to in_flight hides Approve/Reject immediately.
     rerender(
@@ -233,8 +233,8 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     );
     const inFlightDrawer = screen.getByRole('dialog');
     expect(within(inFlightDrawer).getByText('In flight')).toBeInTheDocument();
-    expect(within(inFlightDrawer).queryByRole('button', { name: 'Approve Card' })).toBeNull();
-    expect(within(inFlightDrawer).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+    expect(within(inFlightDrawer).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(inFlightDrawer).queryByRole('button', { name: 'Reject' })).toBeNull();
 
     // Evicting both the prescription and card must NOT fall back to pending_approval.
     const evictedStatus: AutopilotStatus = {
@@ -263,8 +263,8 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     const evictedDrawer = screen.getByRole('dialog');
     expect(within(evictedDrawer).getByText('Unknown')).toBeInTheDocument();
     expect(within(evictedDrawer).queryByText('Pending approval')).toBeNull();
-    expect(within(evictedDrawer).queryByRole('button', { name: 'Approve Card' })).toBeNull();
-    expect(within(evictedDrawer).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+    expect(within(evictedDrawer).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(evictedDrawer).queryByRole('button', { name: 'Reject' })).toBeNull();
 
     // Verify row/inspector presentation SSOT under skewed card/prescription inputs.
     const skewedCard: AutopilotApprovalCard = {
@@ -396,7 +396,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     );
 
     // Open inspector also displays the stale warning while autopilotSync is in error.
-    await user.click(within(stalePanel).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(stalePanel).getByRole('button', { name: 'See evidence' }));
     const staleDrawer = await screen.findByRole('dialog');
     expect(within(staleDrawer).getByRole('status')).toHaveTextContent(
       /AI Ops pilot could not be refreshed/,
@@ -510,13 +510,13 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
 
     // Ask confirms card-001 -> transiently reconciles card status AND triggers status refresh,
     // which fails (503) and surfaces StaleNotice instead of hiding the error.
-    await user.click(within(panel).getByRole('button', { name: 'confirm card-001' }));
+    await user.click(within(panel).getByRole('button', { name: 'Approve card-001' }));
     await waitFor(() => expect(api.askAutopilot).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2));
     expect(within(panel).getByRole('status')).toHaveTextContent(
       /AI Ops pilot could not be refreshed/,
     );
-    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
+    expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).getByText('Approved')).toBeInTheDocument();
 
     // Retry via StaleNotice converges on getAutopilotStatus and clears stale state.
@@ -582,13 +582,13 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
 
     // While pending, reject chip is actionable in the input bar and row + inspector are pending.
     expect(within(panel).getByRole('button', { name: 'reject card-001' })).toBeInTheDocument();
-    expect(within(panel).getByRole('button', { name: 'confirm card-001' })).toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'Approve card-001' })).toBeInTheDocument();
 
-    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
     const openDrawer = await screen.findByRole('dialog');
     expect(within(openDrawer).getByText('Pending approval')).toBeInTheDocument();
-    expect(within(openDrawer).getByRole('button', { name: 'Approve Card' })).toBeInTheDocument();
-    expect(within(openDrawer).getByRole('button', { name: 'Reject Card' })).toBeInTheDocument();
+    expect(within(openDrawer).getByRole('button', { name: 'Approve' })).toBeInTheDocument();
+    expect(within(openDrawer).getByRole('button', { name: 'Reject' })).toBeInTheDocument();
 
     // Deliver a successful terminal-status refresh without issuing another ask.
     const terminalStatus = makeUpdatedStatus({ cardStatus: 'approved', rxStatus: 'approved' });
@@ -612,15 +612,15 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     // Row and open inspector reflect the terminal status with pending actions removed.
     const updatedDrawer = screen.getByRole('dialog');
     expect(within(updatedDrawer).getByText('Approved')).toBeInTheDocument();
-    expect(within(updatedDrawer).queryByRole('button', { name: 'Approve Card' })).toBeNull();
-    expect(within(updatedDrawer).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+    expect(within(updatedDrawer).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(updatedDrawer).queryByRole('button', { name: 'Reject' })).toBeNull();
 
     // Close the modal drawer so panel accessibility roles are active again.
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     // Input bar drops both confirm and reject suggestions while keeping non-decision suggestions.
-    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
+    expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
     expect(
       within(panel).getByRole('button', { name: 'Check cluster health and quorum status' }),
@@ -629,8 +629,8 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     expect(within(panel).queryByText('Pending approval')).toBeNull();
 
     // Collapsing the prescriptions section must still keep stale confirm/reject chips absent.
-    await user.click(within(panel).getByRole('button', { name: /Active Prescriptions/ }));
-    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
+    await user.click(within(panel).getByRole('button', { name: /Suggestions/ }));
+    expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
 
     // Verify localized confirm/reject verbs and evicted Explain suggestions are also reconciled.
@@ -707,9 +707,9 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     expect(api.askAutopilot).toHaveBeenCalledTimes(1);
 
     // Open the inspector while the ask is in flight.
-    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
     expect(
-      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Approve Card' }),
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Approve' }),
     ).toBeInTheDocument();
 
     // Before the ask settles, an independent poll delivers a newer approved status (generation 1).
@@ -774,15 +774,15 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     const drawerAfterAsk = screen.getByRole('dialog');
     expect(within(drawerAfterAsk).getByText('Approved')).toBeInTheDocument();
     expect(within(drawerAfterAsk).getByText('ops-lead')).toBeInTheDocument();
-    expect(within(drawerAfterAsk).queryByRole('button', { name: 'Approve Card' })).toBeNull();
-    expect(within(drawerAfterAsk).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+    expect(within(drawerAfterAsk).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(drawerAfterAsk).queryByRole('button', { name: 'Reject' })).toBeNull();
 
     // Close the drawer and verify row, chips, and stale notice on the panel.
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(within(panel).getByText('Approved')).toBeInTheDocument();
     expect(within(panel).queryByText('Pending approval')).toBeNull();
-    expect(within(panel).queryByRole('button', { name: 'confirm card-001' })).toBeNull();
+    expect(within(panel).queryByRole('button', { name: 'Approve card-001' })).toBeNull();
     expect(within(panel).queryByRole('button', { name: 'reject card-001' })).toBeNull();
     expect(within(panel).getByRole('status')).toHaveTextContent(
       /AI Ops pilot could not be refreshed/,
@@ -792,7 +792,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     await user.click(within(panel).getByRole('button', { name: 'Analyze' }));
     expect(api.runAutopilotDecide).toHaveBeenCalledTimes(1);
 
-    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
     expect(await screen.findByRole('dialog')).toBeInTheDocument();
 
     const executedStatus = makeUpdatedStatus({
@@ -851,7 +851,7 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     expect(within(panel).queryByText('Pending approval')).toBeNull();
     expect(within(updatedRow!).getByText('Executed')).toBeInTheDocument();
     expect(within(screen.getByRole('dialog')).getByText('Executed')).toBeInTheDocument();
-    expect(within(screen.getByRole('dialog')).queryByRole('button', { name: 'Approve Card' })).toBeNull();
+    expect(within(screen.getByRole('dialog')).queryByRole('button', { name: 'Approve' })).toBeNull();
   });
 
   it('applies identical card/prescription status and review precedence to extra-card rows whose linked prescription is outside the visible window', async () => {
@@ -929,19 +929,19 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
     // approved prescription supersedes skewed pending card and supplies review + fallback_reason.
     expect(within(extraRow!).getByText('Approved')).toBeInTheDocument();
     expect(within(extraRow!).queryByText('Pending approval')).toBeNull();
-    expect(within(extraRow!).getByText('Decision AI approve 96%')).toBeInTheDocument();
+    expect(within(extraRow!).getByText('Approve, 96% sure')).toBeInTheDocument();
     expect(
       within(extraRow!).getByText('Fallback review carried on prescription'),
     ).toBeInTheDocument();
 
     // Opening the inspector from the extra row resolves the identical non-pending presentation.
-    await user.click(within(extraRow!).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(extraRow!).getByRole('button', { name: 'See evidence' }));
     const drawer = await screen.findByRole('dialog');
     expect(within(drawer).getByText('Approved')).toBeInTheDocument();
     expect(within(drawer).queryByText('Pending approval')).toBeNull();
     expect(within(drawer).getByText('Confidence 96%')).toBeInTheDocument();
     expect(within(drawer).getByText('Fallback review carried on prescription')).toBeInTheDocument();
-    expect(within(drawer).queryByRole('button', { name: 'Approve Card' })).toBeNull();
-    expect(within(drawer).queryByRole('button', { name: 'Reject Card' })).toBeNull();
+    expect(within(drawer).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(within(drawer).queryByRole('button', { name: 'Reject' })).toBeNull();
   });
 });

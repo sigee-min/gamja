@@ -3,12 +3,14 @@ import type { AdminPage } from '@/components/layout/consoleNav';
 import { isAutopilotActive } from '@/components/pilot/pilotTypes';
 import { DetailSheet } from '@/components/shared/DetailSheet';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
+import { t } from '@/lib/i18n';
 import type {
   AdminOpExecuteReply,
   AutopilotStatus,
   ClusterSnapshot,
   Session,
 } from '@/lib/types';
+import { nodeIssues } from '@/views/admin/overview/clusterHealth';
 import { DoctorDialog } from './diagnostics/DoctorDialog';
 import type { AdminOverlayController } from './diagnostics/types';
 import { useAdminOverlays } from './diagnostics/useAdminOverlays';
@@ -36,6 +38,18 @@ export function DiagnosticsModals({
   onOpOutcomeUncertain,
   onRefreshAdminState,
 }: DiagnosticsModalsProps) {
+  // An open node sheet follows the node in the latest report, but only if exactly one matches.
+  const opened = overlays.detailTarget;
+  const matches =
+    (opened?.kind === 'node' &&
+      clusterSnapshot?.agents.filter(({ node_id }) => node_id === opened.agent.node_id)) ||
+    [];
+  const current = matches.length === 1 ? matches[0] : undefined;
+  const target = current ? ({ kind: 'node', agent: current } as const) : opened;
+  const problems =
+    current && clusterSnapshot
+      ? nodeIssues(current, clusterSnapshot.captured_at_ms).filter((i) => i.severity !== 'info')
+      : [];
   return (
     <>
       <AdminQuickOpenDialog
@@ -61,7 +75,7 @@ export function DiagnosticsModals({
           <DoctorDialog open={overlays.doctorOpen} onOpenChange={overlays.setDoctorOpen} />
 
           <DetailSheet
-            target={overlays.detailTarget}
+            target={target}
             open={overlays.detailOpen}
             onOpenChange={overlays.setDetailOpen}
             onNodeAction={overlays.handleDetailNodeAction}
@@ -69,7 +83,26 @@ export function DiagnosticsModals({
             onAskPilot={
               isAutopilotActive(autopilotStatus) ? overlays.handleAskPilotFromDetail : undefined
             }
-          />
+          >
+            {opened?.kind === 'node' && !current && (
+              <p className="rounded-lg border border-line bg-sunk px-4 py-3">
+                {t('opsView.sheet.not_in_report')}
+              </p>
+            )}
+            {problems.length > 0 && (
+              <ul
+                aria-label={t('opsView.sheet.problems')}
+                className="space-y-2 rounded-lg border border-warn bg-warn-soft px-4 py-3"
+              >
+                {problems.map((problem) => (
+                  <li key={problem.id} className="text-ink2">
+                    <span className="font-semibold text-ink">{problem.title}.</span>{' '}
+                    {problem.detail}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </DetailSheet>
 
           {overlays.pendingOp && overlays.pendingPreview && (
             <GuardedAdminDialog

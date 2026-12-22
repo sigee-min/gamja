@@ -1,12 +1,30 @@
-import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
-import type { ReadWriteChartPoint, ReadWriteChartSeries } from '@/components/admin/telemetry/ReadWriteDualChart';
-import type { CapacityWaterfall, ExtendedTelemetrySummary, QosPipeStats, WorkloadMix } from '@/components/admin/types';
+import { buildHeatmapSlots } from '@/components/admin/telemetry/MicroStoreHeatmap';
+import type { CapacityWaterfall, ExtendedTelemetrySummary, ReadWriteSeries, WorkloadMix } from '@/components/admin/types';
 import { percent } from '@/lib/format';
 import type { ClusterSnapshot, ClusterTelemetrySummary, Snapshot, TelemetrySample } from '@/lib/types';
 
+export type TimeRange = '15m' | '1h' | '6h';
+
+/** What a figure covers: all nodes together, one value per node, or one node. */
+export type Scope = 'cluster' | 'nodes' | 'node';
+
+export interface ReadWritePoint {
+  ts_ms: number;
+  read_bps: number | null;
+  write_bps: number | null;
+  read_iops: number | null;
+  write_iops: number | null;
+}
+
+/** Samples of one source with at least two different times; without one, no scope and no points. */
+export interface ReadWriteHistory {
+  scope: 'cluster' | 'node' | null;
+  points: readonly ReadWritePoint[];
+}
+
 /**
  * Overview figures derived only from measured sources. Unreported values are `null`
- * (or empty series) so the view renders "Not reported" without estimating or synthesizing.
+ * (or empty series) so the view says "Not measured" without estimating or synthesizing.
  */
 export interface OverviewMetrics {
   totalCap: number | null;
@@ -22,27 +40,25 @@ export interface OverviewMetrics {
   writeBps: number | null;
   totalBps: number | null;
   p50Ms: number | null;
+  p50Scope: Scope | null;
   p99Ms: number | null;
-  qos: QosPipeStats | null;
+  p99Scope: Scope | null;
+  /** Write and journal waiters of all nodes together. */
+  waiters: number | null;
   s3HitRate: number | null;
   memBudget: number | null;
   memUsed: number | null;
   memPct: number | null;
-  vecQueries: number;
-  vecRecall: number | null;
-  rwSeries: ReadWriteChartSeries;
-  iopsSpark: number[];
-  bwSpark: number[];
-  latSpark: number[];
+  history: Record<TimeRange, ReadWriteHistory>;
+  /** Latency and memory samples of the one node that serves this console. */
+  nodeHistory: Record<TimeRange, readonly TelemetrySample[]>;
   histogram: number[] | null;
   heatmapSlots: ReturnType<typeof buildHeatmapSlots>;
   waterfall: CapacityWaterfall | null;
-  deltaOverlayPct: number | null;
-  scrubPct: number | null;
+  waterfallScope: Scope | null;
   workloadMix: WorkloadMix | null;
 }
 
-const SPARK_POINTS = 16;
 const isPos = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
 const isNonNeg = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
 const hasIops = (s: TelemetrySample) => isNonNeg(s.read_iops) || isNonNeg(s.write_iops);
@@ -51,16 +67,26 @@ const firstNonNeg = (...xs: Array<number | null | undefined>) => {
   const v = xs.find(isNonNeg);
   return v === undefined ? null : v === 0 ? 0 : v;
 };
-const spark = (values: number[]) => (values.length >= 2 ? values : []);
 const avg = (xs: number[]) => (xs.length > 0 ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
-const mapPoints = (samples: TelemetrySample[]): ReadWriteChartPoint[] =>
+const mapPoints = (samples: readonly TelemetrySample[]): ReadWritePoint[] =>
   samples.filter(hasIops).map((s) => ({
     ts_ms: s.at_ms,
     read_bps: null,
     write_bps: null,
-    read_iops: isNonNeg(s.read_iops) ? s.read_iops : 0,
-    write_iops: isNonNeg(s.write_iops) ? s.write_iops : 0,
+    read_iops: isNonNeg(s.read_iops) ? s.read_iops : null,
+    write_iops: isNonNeg(s.write_iops) ? s.write_iops : null,
   }));
+/** One sample is a reading, not a history; a sample without any rate is neither. */
+const isHistory = (points: readonly ReadWritePoint[]) =>
+  new Set(
+    points
+      .filter((p) => [p.read_iops, p.write_iops, p.read_bps, p.write_bps].some(isNonNeg))
+      .map((p) => p.ts_ms)
+      .filter(Number.isFinite),
+  ).size >= 2;
+/** The first positive value with the scope it stands for. */
+const scoped = (...candidates: Array<[value: number | null | undefined, scope: Scope]>) =>
+  candidates.find(([value]) => isPos(value)) ?? [null, null];
 const totalRate = (read: number | null, write: number | null, rollup: number | undefined) => {
   const combined = read !== null || write !== null ? (read ?? 0) + (write ?? 0) : null;
   return firstNonNeg(read !== null && write !== null ? combined : null, firstPos(rollup), combined);
@@ -97,28 +123,38 @@ export function computeOverviewMetrics(
         isPos(agentTotalCap) ? sumOrNull(agents, (a) => a.disk.committed_bytes) : null,
         isPos(nodeSnap?.volume.capacity_bytes) ? nodeSnap?.volume.committed_bytes : null,
       );
+  const hasBandWaterfall = isPos(bandWaterfall?.logical);
+  const nodeDisk = nodeSnap?.volume.committed_bytes;
+  // One node's data is compared with that node's disk, never with the disks of the cluster.
   const waterfall: CapacityWaterfall | null =
-    bandWaterfall && bandWaterfall.logical > 0
+    bandWaterfall && hasBandWaterfall
       ? bandWaterfall
-      : analysis && analysis.referenced_logical_bytes > 0 && analysis.unique_logical_bytes > 0 && analysis.stored_payload_bytes > 0 && isPos(usedCap)
-        ? { logical: analysis.referenced_logical_bytes, fastcdc: analysis.unique_logical_bytes, zstd: analysis.stored_payload_bytes, physical: usedCap }
+      : analysis && analysis.referenced_logical_bytes > 0 && analysis.unique_logical_bytes > 0 && analysis.stored_payload_bytes > 0 && isPos(nodeDisk)
+        ? { logical: analysis.referenced_logical_bytes, fastcdc: analysis.unique_logical_bytes, zstd: analysis.stored_payload_bytes, physical: nodeDisk }
         : null;
 
-  const bandRw = [ext?.read_write_series, snapshot.read_write_series].find(
-    (s) => s && (s['15m'].length > 0 || s['1h'].length > 0 || s['6h'].length > 0),
-  );
-  const rwSeries: ReadWriteChartSeries = bandRw ?? {
-    '15m': mapPoints(nodeSnap?.history ?? []),
-    '1h': mapPoints(nodeSnap?.history_hour ?? []),
-    '6h': mapPoints(nodeSnap?.history_six_hours ?? []),
+  const nodeHistory = {
+    '15m': nodeSnap?.history ?? [],
+    '1h': nodeSnap?.history_hour ?? [],
+    '6h': nodeSnap?.history_six_hours ?? [],
   };
-  const latestRw = bandRw?.['15m'].at(-1) ?? bandRw?.['1h'].at(-1) ?? bandRw?.['6h'].at(-1);
-  // Keep raw nullable history samples for KPI selection so chart zero-fill does not look like measured idle rates.
-  const latestHist = latestRw === undefined
-    ? ([nodeSnap?.history, nodeSnap?.history_hour, nodeSnap?.history_six_hours]
-        .map((xs) => [...(xs ?? [])].reverse().find(hasIops))
-        .find(Boolean))
-    : undefined;
+  // Each window takes one whole source; the samples of two scopes are never joined.
+  const historyOf = (range: TimeRange): ReadWriteHistory => {
+    const bands: Array<ReadWriteSeries | undefined> = [ext?.read_write_series, snapshot.read_write_series];
+    const cluster = bands.map((series) => series?.[range] ?? []).find(isHistory);
+    if (cluster) return { scope: 'cluster', points: cluster };
+    const node = mapPoints(nodeHistory[range]);
+    return isHistory(node) ? { scope: 'node', points: node } : { scope: null, points: [] };
+  };
+  const history = { '15m': historyOf('15m'), '1h': historyOf('1h'), '6h': historyOf('6h') };
+  const windows = [history['15m'], history['1h'], history['6h']];
+  const latestRw = windows.find((w) => w.scope === 'cluster')?.points.at(-1);
+  const latestHist =
+    latestRw === undefined
+      ? Object.values(nodeHistory)
+          .map((samples) => [...samples].reverse().find(hasIops))
+          .find(Boolean)
+      : undefined;
 
   // Rollup rates are non-nullable on the wire and may default to 0 without measuring; only positive rollups count.
   const readIops = firstNonNeg(firstPos(sumOrNull(ext?.nodes, (n) => n.iops_read)), nodeSnap?.performance.read_iops, latestRw?.read_iops, latestHist?.read_iops);
@@ -139,11 +175,20 @@ export function computeOverviewMetrics(
         isPos(agentMemBudget) ? sumOrNull(agents, (a) => a.memory.used_bytes) : null,
         isPos(nodeSnap?.memory.budget_bytes) ? nodeSnap?.memory.accounted_bytes : null,
       );
-  const leasePressures = agents.map((a) => a.memory_lease?.pressure_pct).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-  const avgLease = avg(leasePressures);
   const bandMix = ext?.workload_mix ?? snapshot.workload_mix;
-  const bandHistogram = ext?.latency_histogram ?? snapshot.latency_histogram;
-  const recent = rwSeries['15m'].slice(-SPARK_POINTS);
+  const [p50Ms, p50Scope] = scoped(
+    [ext?.p50_ms, 'cluster'],
+    [snapshot.p50_ms, 'cluster'],
+    [avg(agents.map((a) => a.p50_ms).filter(isPos)), 'nodes'],
+    [nodeSnap?.performance.p50_ms, 'node'],
+  );
+  const [p99Ms, p99Scope] = scoped(
+    [ext?.p99_ms, 'cluster'],
+    [snapshot.p99_ms, 'cluster'],
+    [ext?.p99_latency_us ? ext.p99_latency_us / 1000 : null, 'cluster'],
+    [agentP99s.length > 0 ? Math.max(...agentP99s) : null, 'nodes'],
+    [nodeSnap?.performance.p99_ms, 'node'],
+  );
 
   return {
     totalCap,
@@ -158,24 +203,23 @@ export function computeOverviewMetrics(
     readBps,
     writeBps,
     totalBps: totalRate(readBps, writeBps, ext?.total_bandwidth_bps),
-    p50Ms: firstPos(ext?.p50_ms ?? snapshot.p50_ms, avg(agents.map((a) => a.p50_ms).filter(isPos)), nodeSnap?.performance.p50_ms),
-    p99Ms: firstPos(ext?.p99_ms ?? snapshot.p99_ms, ext?.p99_latency_us ? ext.p99_latency_us / 1000 : null, agentP99s.length > 0 ? Math.max(...agentP99s) : null, nodeSnap?.performance.p99_ms),
-    qos: ext?.qos_pipe ?? snapshot.qos_pipe ?? null,
+    p50Ms: p50Ms ?? null,
+    p50Scope,
+    p99Ms: p99Ms ?? null,
+    p99Scope,
+    waiters: (ext?.qos_pipe ?? snapshot.qos_pipe)?.credit_stalls ?? null,
     s3HitRate: s3Hits + s3Misses > 0 ? (s3Hits / (s3Hits + s3Misses)) * 100 : null,
     memBudget,
     memUsed,
     memPct: memBudget !== null && memUsed !== null ? percent(memUsed, memBudget) : null,
-    vecQueries: snapshot.table_telemetry?.vector_queries_total ?? snapshot.tables.reduce((acc, tbl) => acc + (tbl.metrics.vector_queries_total ?? 0), 0),
-    vecRecall: snapshot.table_telemetry?.vector_recall_ratio ?? null,
-    rwSeries,
-    iopsSpark: spark(recent.map((p) => p.read_iops + p.write_iops)),
-    bwSpark: spark(recent.filter((p) => isNonNeg(p.read_bps) || isNonNeg(p.write_bps)).map((p) => (p.read_bps ?? 0) + (p.write_bps ?? 0))),
-    latSpark: spark((nodeSnap?.history ?? []).map((h) => h.p99_ms).filter((v): v is number => typeof v === 'number' && Number.isFinite(v)).slice(-SPARK_POINTS)),
-    histogram: bandHistogram?.some((v) => v > 0) ? bandHistogram : null,
+    history,
+    nodeHistory,
+    // A controller that does not measure latency sends 64 zeros, which must not hide a real one.
+    histogram:
+      [ext?.latency_histogram, snapshot.latency_histogram].find((h) => h?.some((v) => v > 0)) ?? null,
     heatmapSlots: buildHeatmapSlots(ext?.micro_stores ?? snapshot.micro_stores ?? [], agents),
     waterfall,
-    deltaOverlayPct: ext?.delta_overlay_pressure_pct ?? snapshot.delta_overlay_pressure_pct ?? (avgLease !== null ? Math.min(100, avgLease) : null),
-    scrubPct: ext?.scrub_pct ?? snapshot.scrub_pct ?? null,
+    waterfallScope: waterfall && (hasBandWaterfall ? 'cluster' : 'node'),
     workloadMix: bandMix && bandMix.s3 + bandMix.table + bandMix.csi + bandMix.oci_nfs > 0 ? bandMix : null,
   };
 }

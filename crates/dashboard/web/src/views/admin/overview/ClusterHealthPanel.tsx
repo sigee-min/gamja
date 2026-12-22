@@ -1,148 +1,175 @@
-import { t } from '@/lib/i18n';
-import { AlertOctagon, AlertTriangle, CheckCircle2, ChevronRight, Info } from 'lucide-react';
+import * as React from 'react';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
-import { Card, CardContent } from '@/components/ui/card';
-import { cn } from '@/lib/utils';
-import type { ClusterHealth, HealthIssue, HealthLevel, HealthSeverity } from './clusterHealth';
+import { ageText } from '@/components/shared/state';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { timeLabel } from '@/lib/format';
+import { t } from '@/lib/i18n';
+import type { ClusterHealth, HealthIssue } from './clusterHealth';
 
-const MAX_VISIBLE_ISSUES = 5;
-
-const LEVEL_STYLE: Record<HealthLevel, { icon: typeof CheckCircle2; className: string; label: (n: number) => string }> = {
-  healthy: {
-    icon: CheckCircle2,
-    className: 'text-ok',
-    label: () => t('overview.health.healthy'),
-  },
-  warning: {
-    icon: AlertTriangle,
-    className: 'text-warn',
-    label: (n) => t(n === 1 ? 'overview.health.issues_one' : 'overview.health.issues_many', { n }),
-  },
-  critical: {
-    icon: AlertOctagon,
-    className: 'text-bad',
-    label: (n) => t(n === 1 ? 'overview.health.issues_one' : 'overview.health.issues_many', { n }),
-  },
-};
-
-const SEVERITY_STYLE: Record<HealthSeverity, { icon: typeof Info; className: string }> = {
-  critical: { icon: AlertOctagon, className: 'text-bad' },
-  warning: { icon: AlertTriangle, className: 'text-warn' },
-  info: { icon: Info, className: 'text-ink3' },
-};
-
-const PANEL_TONE: Record<HealthLevel, string> = {
-  healthy: 'border-ok',
-  warning: 'border-warn',
-  critical: 'border-bad',
-};
+const MAX_VISIBLE = 5;
 
 export interface ClusterHealthPanelProps {
   health: ClusterHealth;
+  capturedAtMs: number;
   onOpenDetail: (target: DetailTarget) => void;
   onNavigate: (page: AdminPage) => void;
 }
 
-function Stat({ label, value, bad }: { label: string; value: string; bad?: boolean }) {
-  return (
-    <div className="min-w-0">
-      <div className="text-xs font-medium text-ink3">{label}</div>
-      <div className={cn('text-sm font-semibold tabular-nums', bad ? 'text-bad' : 'text-ink')}>
-        {value}
-      </div>
-    </div>
-  );
+/** Issues of one subject, the worst first. */
+function bySubject(issues: HealthIssue[]): HealthIssue[][] {
+  const groups = new Map<string, HealthIssue[]>();
+  for (const issue of issues) {
+    const group = groups.get(issue.subject);
+    if (group) group.push(issue);
+    else groups.set(issue.subject, [issue]);
+  }
+  return [...groups.values()];
 }
 
-function IssueRow({ issue, onSelect }: { issue: HealthIssue; onSelect: () => void }) {
-  const { icon: Icon, className } = SEVERITY_STYLE[issue.severity];
-  return (
-    <li>
-      <button
-        type="button"
-        onClick={onSelect}
-        className="flex w-full items-start gap-3 rounded-md px-2 py-2 text-left transition hover:bg-sunk"
-      >
-        <Icon className={cn('mt-0.5 h-3.5 w-3.5 shrink-0', className)} aria-label={issue.severity} />
-        <span className="min-w-0 flex-1">
-          <span className="block text-sm font-medium text-ink">{issue.title}</span>
-          <span className="block text-xs text-ink3">{issue.detail}</span>
-        </span>
-        <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink3" />
-      </button>
-    </li>
-  );
-}
+/** First thing on Status: what is wrong, how bad it is and where to act on it. */
+export function ClusterHealthPanel({
+  health: { counts, issues },
+  capturedAtMs,
+  onOpenDetail,
+  onNavigate,
+}: ClusterHealthPanelProps) {
+  const [expanded, setExpanded] = React.useState(false);
+  const listRef = React.useRef<HTMLUListElement>(null);
+  // The button disappears, so focus goes to the first row it revealed.
+  React.useEffect(() => {
+    if (expanded) listRef.current?.children[MAX_VISIBLE]?.querySelector('button')?.focus();
+  }, [expanded]);
+  const urgent = issues.filter((issue) => issue.severity !== 'info');
+  const planned = issues.filter((issue) => issue.severity === 'info');
+  const rows = bySubject(urgent);
+  const hidden = rows.length - MAX_VISIBLE;
 
-/** First thing on the Overview: is the cluster healthy, and if not, what needs attention. */
-export function ClusterHealthPanel({ health, onOpenDetail, onNavigate }: ClusterHealthPanelProps) {
-  const { level, counts, issues } = health;
-  const actionable = issues.filter((i) => i.severity !== 'info').length;
-  const style = LEVEL_STYLE[level];
-  const LevelIcon = style.icon;
-  const visible = issues.slice(0, MAX_VISIBLE_ISSUES);
-  const hidden = issues.length - visible.length;
-
-  const select = (issue: HealthIssue) => {
-    if (issue.target.kind === 'node') onOpenDetail({ kind: 'node', agent: issue.target.agent });
-    else onNavigate('topology');
-  };
+  const open = ({ target }: HealthIssue) =>
+    target.kind === 'node'
+      ? onOpenDetail({ kind: 'node', agent: target.agent })
+      : onNavigate(target.page);
 
   return (
-    <Card className={cn('border', PANEL_TONE[level])} aria-label={t('overview.cluster_health')}>
-      <CardContent className="flex flex-col gap-4 p-4 lg:flex-row lg:items-start">
-        <div className="flex shrink-0 flex-col gap-3 lg:w-72">
-          <div className={cn('flex items-center gap-2 text-base font-semibold', style.className)}>
-            <LevelIcon className="h-5 w-5" />
-            <span>{style.label(actionable)}</span>
-          </div>
-          <div className="grid grid-cols-3 gap-3">
-            <Stat
-              label={t('overview.health.nodes_active')}
-              value={`${counts.nodesActive}/${counts.nodesTotal}`}
-              bad={counts.nodesTotal > 0 && counts.nodesActive === 0}
-            />
-            {counts.controllersTotal > 0 && (
-              <Stat
-                label={t('overview.health.controllers')}
-                value={`${counts.controllersReachable}/${counts.controllersTotal}`}
-                bad={counts.controllersReachable < counts.quorumSize}
-              />
-            )}
-            {counts.controllersTotal > 0 && (
-              <Stat
-                label={t('overview.health.leader')}
-                value={counts.hasLeader ? t('overview.health.elected') : t('overview.health.none')}
-                bad={!counts.hasLeader}
-              />
-            )}
-          </div>
-        </div>
-
-        <div className="min-w-0 flex-1">
-          {issues.length === 0 ? (
-            <p className="py-1 text-sm text-ink3">{t('overview.health.all_healthy')}</p>
-          ) : (
-            <ul className="space-y-0.5" aria-label={t('overview.health.issues_label')}>
-              {visible.map((issue) => (
-                <IssueRow key={issue.id} issue={issue} onSelect={() => select(issue)} />
-              ))}
-              {hidden > 0 && (
-                <li>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('topology')}
-                    className="px-2 py-1 text-sm font-medium text-ink3 hover:text-ink"
-                  >
-                    {t('overview.health.more_in_topology', { n: hidden })}
-                  </button>
-                </li>
-              )}
-            </ul>
+    <Card role="region" aria-label={t('overview.cluster_health')}>
+      <CardHeader className="last:border-b-0">
+        <CardTitle>
+          {urgent.length === 0
+            ? t(counts.nodesTotal > 0 ? 'opsView.health.healthy' : 'opsView.health.no_nodes')
+            : t(urgent.length === 1 ? 'overview.health.issues_one' : 'overview.health.issues_many', {
+                n: urgent.length,
+              })}
+        </CardTitle>
+        <span className="text-ink3 tabular-nums">
+          {t('opsView.health.nodes', { active: counts.nodesActive, total: counts.nodesTotal })}
+          {counts.controllersTotal > 0 && (
+            <>
+              {' · '}
+              {t('opsView.health.controllers', {
+                reachable: counts.controllersReachable,
+                total: counts.controllersTotal,
+              })}
+              {' · '}
+              {t(counts.hasLeader ? 'opsView.health.leader' : 'opsView.issue.no_leader')}
+            </>
           )}
+        </span>
+      </CardHeader>
+
+      {counts.nodesTotal === 0 && (
+        <CardContent className="flex flex-wrap items-center justify-between gap-3">
+          <p>{t('opsView.health.no_nodes_hint')}</p>
+          <Button onClick={() => onNavigate('topology')}>{t('opsView.health.open_nodes')}</Button>
+        </CardContent>
+      )}
+      {rows.length > 0 && (
+        <ul ref={listRef} className="divide-y divide-line" aria-label={t('overview.health.issues_label')}>
+          {(expanded ? rows : rows.slice(0, MAX_VISIBLE)).map((group) => (
+            <IssueRow
+              key={group[0]!.id}
+              group={group}
+              capturedAtMs={capturedAtMs}
+              onOpen={() => open(group[0]!)}
+            />
+          ))}
+        </ul>
+      )}
+      {hidden > 0 && !expanded && (
+        <div className="border-t border-line px-4 py-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="-ml-3"
+            onClick={() => setExpanded(true)}
+          >
+            {t('opsView.health.show_more', { n: hidden })}
+          </Button>
         </div>
-      </CardContent>
+      )}
+      {planned.length > 0 && (
+        <CardContent className="flex flex-wrap items-center gap-x-6 gap-y-1 border-t border-line py-2">
+          <span className="text-ink3">{t('opsView.health.planned')}</span>
+          {planned.map((issue) => (
+            <span key={issue.id} className="inline-flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => open(issue)}
+                className="min-h-7 font-code hover:underline phone:min-h-11"
+              >
+                {issue.subject}
+              </button>
+              <span className="text-ink2">{issue.title}</span>
+            </span>
+          ))}
+        </CardContent>
+      )}
     </Card>
+  );
+}
+
+function IssueRow({
+  group,
+  capturedAtMs,
+  onOpen,
+}: {
+  group: HealthIssue[];
+  capturedAtMs: number;
+  onOpen: () => void;
+}) {
+  const [worst] = group;
+  if (!worst) return null;
+  const since = Math.min(...group.map((issue) => issue.sinceMs ?? Infinity));
+  const destination =
+    worst.target.kind === 'node'
+      ? 'opsView.health.open_node'
+      : worst.target.page === 'topology/tiers'
+        ? 'opsView.health.open_placement'
+        : 'opsView.health.open_nodes';
+  return (
+    <li className="grid gap-x-4 gap-y-2 px-4 py-3 sm:grid-cols-[6rem_1fr_auto]">
+      <StatusLabel state={worst.severity} className="self-start" />
+      <div className="min-w-0 wrap-anywhere">
+        <span className="font-semibold">{worst.subject}</span>
+        {Number.isFinite(since) && (
+          <span className="ml-3 text-ink3 tabular-nums">
+            {t('opsView.health.since', { time: timeLabel(since), age: ageText(since, capturedAtMs) })}
+          </span>
+        )}
+        {group.map((issue) => (
+          <p key={issue.id} className="text-ink2">
+            <span className="font-medium text-ink">{issue.title}.</span> {issue.detail}
+          </p>
+        ))}
+      </div>
+      <Button
+        className="self-start justify-self-start"
+        aria-label={`${t(destination)}: ${worst.subject}`}
+        onClick={onOpen}
+      >
+        {t(destination)}
+      </Button>
+    </li>
   );
 }

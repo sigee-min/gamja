@@ -157,7 +157,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(panel.parentElement).toHaveClass(DOCK_CLASS.panel);
     expect(panel.parentElement).toHaveAttribute('data-dock-notifications', 'idle');
     expect(within(panel).getByText('device-00')).toBeInTheDocument();
-    expect(within(panel).getByText('하이브리드')).toBeInTheDocument();
+    expect(within(panel).getByText('규칙과 AI 모델')).toBeInTheDocument();
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
     expect(within(panel).getByText('92%')).toBeInTheDocument();
 
@@ -173,7 +173,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
       ),
     );
 
-    expect(await within(panel).findByText(/BLAKE3 #42/)).toBeInTheDocument();
+    expect(await within(panel).findByText(/감사 기록 42/)).toBeInTheDocument();
 
     // Zero <button> elements inside chat message bubbles
     const msgBubble = within(panel).getByText(/Approved and executed Tier 2 action/);
@@ -240,8 +240,8 @@ describe('Admin-only pure conversational PilotWidget', () => {
     );
 
     const panel = await screen.findByRole('region', { name: 'AI Ops pilot' });
-    expect(within(panel).getByText('Native')).toBeInTheDocument();
-    expect(within(panel).getByText('Active Prescriptions')).toBeInTheDocument();
+    expect(within(panel).getByText('Rules only')).toBeInTheDocument();
+    expect(within(panel).getByText('Suggestions')).toBeInTheDocument();
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
     expect(within(panel).getByText('Tier 2')).toBeInTheDocument();
     expect(within(panel).getByText('Pending approval')).toBeInTheDocument();
@@ -255,7 +255,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(explainBubble.querySelectorAll('button')).toHaveLength(0);
 
     // Confirm <card_id> chip
-    await user.click(within(panel).getByRole('button', { name: 'confirm card-001' }));
+    await user.click(within(panel).getByRole('button', { name: 'Approve card-001' }));
     await waitFor(() =>
       expect(api.askAutopilot).toHaveBeenCalledWith('confirm card-001', 'csrf-admin', null),
     );
@@ -327,11 +327,9 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(onAfterAction).toHaveBeenCalled();
 
     // Open DecisionAiCardDrawer for Tier-2 prescription/card
-    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
     const drawer = await screen.findByRole('dialog');
-    expect(
-      within(drawer).getByText('Decision AI Tier-2 Evidence Dossier & Review'),
-    ).toBeInTheDocument();
+    expect(within(drawer).getByText('Drain degraded node-2')).toBeInTheDocument();
     expect(within(drawer).getByText('T4 / R42 / Q3')).toBeInTheDocument();
     expect(within(drawer).getByText('No Conflict')).toBeInTheDocument();
     expect(within(drawer).getAllByText(SAMPLE_DOSSIER.evidence_hash)).toHaveLength(2);
@@ -389,12 +387,12 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(within(panel).getByText('0 / 12')).toBeInTheDocument();
     expect(within(panel).getByText('llm_unconfigured')).toBeInTheDocument();
 
-    await user.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    await user.click(within(panel).getByRole('button', { name: 'See evidence' }));
     const drawer = await screen.findByRole('dialog');
     expect(within(drawer).getByText('llm_unconfigured')).toBeInTheDocument();
-    expect(within(drawer).getByText('escalate_to_human')).toBeInTheDocument();
+    expect(within(drawer).getByText('A person should decide')).toBeInTheDocument();
 
-    await user.click(within(drawer).getByRole('button', { name: 'Approve Card' }));
+    await user.click(within(drawer).getByRole('button', { name: 'Approve' }));
     await waitFor(() =>
       expect(api.approveAutopilotCard).toHaveBeenCalledWith('card-001', 'csrf-admin', {
         signal: expect.any(AbortSignal),

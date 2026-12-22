@@ -238,7 +238,7 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     expect(existingNodesAfter[1]).toBe(existingNodesBefore[1]);
 
     // Toggling prescriptions drawer also must not re-sort unchanged prescriptions.
-    await user.click(within(panel).getByRole('button', { name: /Active Prescriptions/i }));
+    await user.click(within(panel).getByRole('button', { name: /Suggestions/i }));
     expect(createdAtReads).toBe(readsBeforeTyping);
   });
 

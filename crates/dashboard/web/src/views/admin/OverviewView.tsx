@@ -1,14 +1,17 @@
-import { t } from '@/lib/i18n';
 import * as React from 'react';
+import { MicroStoreHeatmap } from '@/components/admin/telemetry/MicroStoreHeatmap';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { StaleNotice } from '@/components/shared/state';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useResource } from '@/hooks/useResource';
 import { getSnapshot } from '@/lib/api';
+import { t } from '@/lib/i18n';
 import { ClusterHealthPanel } from './overview/ClusterHealthPanel';
 import { computeClusterHealth } from './overview/clusterHealth';
-import { OverviewChartsGrid } from './overview/OverviewChartsGrid';
-import { OverviewKpiGrid } from './overview/OverviewKpiGrid';
+import { LoadOverTime } from './overview/LoadOverTime';
 import { computeOverviewMetrics } from './overview/overviewMetrics';
+import { RoomCard } from './overview/RoomCard';
+import { clusterMarks } from './overview/timeMarks';
 
 export function OverviewView({
   snapshot,
@@ -26,10 +29,17 @@ export function OverviewView({
   );
 
   const health = React.useMemo(() => computeClusterHealth(snapshot), [snapshot]);
+  // The server names itself "Gamja (node-id)".
+  const serverName = nodeSnap.data?.runtime?.name;
 
   return (
-    <div className="space-y-4">
-      <ClusterHealthPanel health={health} onOpenDetail={onOpenDetail} onNavigate={onNavigate} />
+    <div className="space-y-6">
+      <ClusterHealthPanel
+        health={health}
+        capturedAtMs={snapshot.captured_at_ms}
+        onOpenDetail={onOpenDetail}
+        onNavigate={onNavigate}
+      />
       {telemetrySync.error && (
         <StaleNotice
           error={telemetrySync.error}
@@ -47,12 +57,28 @@ export function OverviewView({
           retrying={nodeSnap.refreshing}
         />
       )}
-      <OverviewKpiGrid metrics={metrics} />
-      <OverviewChartsGrid
+      <LoadOverTime
         metrics={metrics}
-        quorumSize={snapshot.quorum_size}
-        onOpenDetail={onOpenDetail}
+        capturedAtMs={snapshot.captured_at_ms}
+        nodeName={serverName ? (/\((.+)\)$/.exec(serverName)?.[1] ?? serverName) : null}
+        marks={clusterMarks(snapshot, health.issues)}
       />
+      <RoomCard metrics={metrics} agents={snapshot.agents} onOpenDetail={onOpenDetail} />
+      <Card>
+        <CardHeader>
+          <CardTitle>{t('opsView.load.title')}</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {metrics.heatmapSlots.length > 0 ? (
+            <MicroStoreHeatmap
+              slots={metrics.heatmapSlots}
+              onSelectSlot={(device, nodeId) => onOpenDetail({ kind: 'micro_store', device, nodeId })}
+            />
+          ) : (
+            <p className="text-ink3">{t('opsView.load.none')}</p>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

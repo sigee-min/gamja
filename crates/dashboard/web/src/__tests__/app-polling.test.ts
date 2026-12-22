@@ -239,7 +239,7 @@ describe('App polling & preload AbortController integration', () => {
       await Promise.resolve();
     });
 
-    expect(await screen.findByText('64 / 64 Micro-Stores active')).toBeInTheDocument();
+    expect(await screen.findByText('Devices shown: 64')).toBeInTheDocument();
 
     // Older slow response arrives late with a different micro-store count (1 cell).
     await act(async () => {
@@ -259,7 +259,7 @@ describe('App polling & preload AbortController integration', () => {
     });
 
     // State must still reflect the newer 64/64 snapshot, NOT overwritten by stale 1/1.
-    expect(screen.getByText('64 / 64 Micro-Stores active')).toBeInTheDocument();
+    expect(screen.getByText('Devices shown: 64')).toBeInTheDocument();
   });
   it('shows a retryable error instead of an endless loader when the first snapshot fails', async () => {
     vi.mocked(api.getClusterSnapshot)
@@ -274,7 +274,7 @@ describe('App polling & preload AbortController integration', () => {
 
     fireEvent.click(within(alert).getByRole('button', { name: /Try again/ }));
 
-    expect(await screen.findByText('Nodes active')).toBeInTheDocument();
+    expect(await screen.findByText(/^1 of 1 nodes active/)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText(/^Live, updated/)).toBeInTheDocument());
     expect(screen.queryByText('Cannot reach the cluster')).not.toBeInTheDocument();
   });
@@ -296,7 +296,7 @@ describe('App polling & preload AbortController integration', () => {
     });
 
     await waitFor(() => expect(screen.getByText(/^Connection lost, data from/)).toBeInTheDocument());
-    expect(screen.getByText('Capacity used')).toBeInTheDocument();
+    expect(screen.getByText('Space')).toBeInTheDocument();
     expect(screen.queryByText('Could not load the cluster snapshot')).not.toBeInTheDocument();
     // The drop from live raises one persistent notification with a retry action.
     const notice = screen.getByRole('alert');

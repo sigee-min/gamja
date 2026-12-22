@@ -1,122 +1,57 @@
-export interface SvgCoord {
-  x: number;
-  y: number;
+export interface TimeWindow {
+  start: number;
+  end: number;
 }
 
-export interface LinearChartBox {
-  width: number;
-  height: number;
-  padLeft: number;
-  padRight: number;
-  padTop: number;
-  padBottom: number;
+export interface TimedValue {
+  at: number;
+  /** `null` is a sample without this measurement, never zero. */
+  value: number | null;
 }
 
-export function buildSparklineCoords(
-  values: number[],
-  width: number,
-  height: number,
-  pad: number,
-): SvgCoord[] {
-  const safe = values.length >= 2 ? values : [0, 0];
-  const min = Math.min(...safe);
-  const max = Math.max(...safe);
-  const span = max - min || 1;
-  return safe.map((v, idx) => ({
-    x: pad + (idx / (safe.length - 1)) * (width - pad * 2),
-    y: height - pad - ((v - min) / span) * (height - pad * 2),
-  }));
-}
+/** A pause longer than this many usual sample steps is a gap, not a line. */
+const GAP_STEPS = 2.5;
 
-export function coordsToLinePath(coords: SvgCoord[]): string {
-  return coords
-    .map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-    .join(' ');
-}
-
-interface TimestampedPoint {
-  ts_ms: number;
-}
-
-interface LinearTimeTick {
-  timestamp: number;
-  x: number;
-  anchor: 'start' | 'middle' | 'end';
-}
-
-interface LinearTimeAxis {
-  x: (timestamp: number) => number;
-  ticks: LinearTimeTick[];
-}
-
-export function buildLinearTimeAxis(
-  points: readonly TimestampedPoint[],
-  box: LinearChartBox,
-): LinearTimeAxis {
-  let start = points[0]?.ts_ms ?? 0;
-  let end = start;
-  for (const { ts_ms } of points) {
-    start = Math.min(start, ts_ms);
-    end = Math.max(end, ts_ms);
-  }
-
-  const span = end - start;
-  const plotW = box.width - box.padLeft - box.padRight;
-  const x = (timestamp: number) =>
-    box.padLeft + (span === 0 ? 0.5 : (timestamp - start) / span) * plotW;
-  const tick = (timestamp: number, anchor: LinearTimeTick['anchor']): LinearTimeTick => ({
-    timestamp,
-    x: x(timestamp),
-    anchor,
-  });
-
-  if (points.length === 0) return { x, ticks: [] };
-  if (span === 0) return { x, ticks: [tick(start, 'middle')] };
-
-  // Choose an actual interior sample nearest the temporal midpoint.
-  const center = start + span / 2;
-  let midpoint: number | undefined;
-  for (const { ts_ms } of points) {
-    if (ts_ms <= start || ts_ms >= end) continue;
-    if (midpoint === undefined || Math.abs(ts_ms - center) <= Math.abs(midpoint - center)) {
-      midpoint = ts_ms;
+/**
+ * Splits samples into the runs a line may connect and the spans nobody measured. A missing
+ * value or a long pause ends a run; the window's edges count as pauses too.
+ */
+export function splitAtGaps(samples: readonly TimedValue[], window: TimeWindow) {
+  const inWindow = samples
+    .filter(({ at }) => at >= window.start && at <= window.end)
+    .sort((a, b) => a.at - b.at);
+  const steps = inWindow.slice(1).map(({ at }, i) => at - inWindow[i]!.at);
+  const usual = [...steps].sort((a, b) => a - b)[Math.floor(steps.length / 2)] ?? 0;
+  const runs: Array<Array<{ at: number; value: number }>> = [];
+  const gaps: TimeWindow[] = [];
+  let last = window.start;
+  let missing = false;
+  for (const { at, value } of inWindow) {
+    if (value === null || !Number.isFinite(value)) {
+      missing = true;
+      continue;
     }
+    const pause = at - last > usual * GAP_STEPS;
+    if (missing || pause) gaps.push({ start: last, end: at });
+    if (missing || pause || runs.length === 0) runs.push([]);
+    runs.at(-1)!.push({ at, value });
+    last = at;
+    missing = false;
   }
-
-  const ticks = [tick(start, 'start')];
-  if (midpoint !== undefined) ticks.push(tick(midpoint, 'middle'));
-  ticks.push(tick(end, 'end'));
-  return { x, ticks };
+  if (missing || window.end - last > usual * GAP_STEPS) gaps.push({ start: last, end: window.end });
+  return { runs, gaps };
 }
 
-export function buildLinearSeriesPath<T extends TimestampedPoint>(
-  points: readonly T[],
-  getter: (point: T) => number,
-  maxVal: number,
-  box: LinearChartBox,
-  axis: LinearTimeAxis,
-): string {
-  const plotH = box.height - box.padTop - box.padBottom;
-  const coords = points.map((p) => ({
-    x: axis.x(p.ts_ms),
-    y: box.padTop + plotH - (Math.max(0, getter(p)) / maxVal) * plotH,
-  }));
-  // A zero-length round-capped segment marks one sample without fabricating a time span.
-  if (coords.length === 1) coords.push(coords[0]);
-  return coordsToLinePath(coords);
+/** Position inside the window, 0 to 100. */
+export function windowPercent(at: number, { start, end }: TimeWindow): number {
+  return ((at - start) / (end - start)) * 100;
 }
 
-export function buildLinearYTicks(
-  maxVal: number,
-  box: LinearChartBox,
-  formatLabel: (val: number) => string,
-  fractions: number[] = [0, 0.5, 1],
-) {
-  const plotH = box.height - box.padTop - box.padBottom;
-  return fractions.map((frac) => ({
-    y: box.padTop + plotH * (1 - frac),
-    label: formatLabel(maxVal * frac),
-  }));
+/** The next 1, 2 or 5 times a power of ten, so a scale ends on a number people read. */
+export function niceMax(value: number): number {
+  if (!(value > 0)) return 1;
+  const unit = 10 ** Math.floor(Math.log10(value));
+  return ([1, 2, 5].find((step) => value <= step * unit) ?? 10) * unit;
 }
 
 export const LATENCY_BUCKET_COUNT = 64;
@@ -124,13 +59,14 @@ const NS_PER_MS = 1_000_000;
 
 // Mirror model::histogram::latency_bucket_index: inclusive integer-ns bounds,
 // with bucket 0 starting at zero and the last bucket saturating.
-export function formatBucketRange(index: number): { from: string; to: string } {
-  const from = index === 0 ? 0n : (1n << BigInt(index - 1)) + 1n;
-  // BigInt keeps the +1 exact even beyond Number.MAX_SAFE_INTEGER.
-  return {
-    from: `${from}ns`,
-    to: index === LATENCY_BUCKET_COUNT - 1 ? '∞' : `${1n << BigInt(index)}ns`,
-  };
+export function bucketUpperMs(index: number): number {
+  return index === LATENCY_BUCKET_COUNT - 1 ? Infinity : 2 ** index / NS_PER_MS;
+}
+
+/** Position on the drawing of all buckets, 0 to 100: a value lies inside the bar that counts it. */
+export function latencyPercent(ms: number): number {
+  const bars = Math.log2(Math.max(1, ms * NS_PER_MS)) + 1;
+  return (Math.min(LATENCY_BUCKET_COUNT, bars) / LATENCY_BUCKET_COUNT) * 100;
 }
 
 export function msToBucketIndex(ms: number): number {
@@ -138,5 +74,5 @@ export function msToBucketIndex(ms: number): number {
   const index = Math.max(0, Math.floor(Math.log2(ms * NS_PER_MS)));
   // Compare in milliseconds, as reported by latency_percentiles_ms, so
   // rounding during the ns conversion cannot move an inclusive upper edge.
-  return Math.min(LATENCY_BUCKET_COUNT - 1, ms > 2 ** index / NS_PER_MS ? index + 1 : index);
+  return Math.min(LATENCY_BUCKET_COUNT - 1, ms > bucketUpperMs(index) ? index + 1 : index);
 }

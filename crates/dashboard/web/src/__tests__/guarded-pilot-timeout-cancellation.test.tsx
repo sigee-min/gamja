@@ -365,13 +365,13 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
   it.each([
     {
       action: 'approve' as const,
-      buttonName: 'Approve Card',
+      buttonName: 'Approve',
       resolvedStatus: 'approved' as const,
       genericFailure: /^Approve failed/,
     },
     {
       action: 'reject' as const,
-      buttonName: 'Reject Card',
+      buttonName: 'Reject',
       resolvedStatus: 'rejected' as const,
       genericFailure: /^Reject failed/,
     },
@@ -435,8 +435,8 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
         />,
       );
 
-      expect(within(drawer).queryByRole('button', { name: 'Approve Card' })).not.toBeInTheDocument();
-      expect(within(drawer).queryByRole('button', { name: 'Reject Card' })).not.toBeInTheDocument();
+      expect(within(drawer).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+      expect(within(drawer).queryByRole('button', { name: 'Reject' })).not.toBeInTheDocument();
       expect(within(drawer).getByRole('alert')).toHaveTextContent(/timed out/i);
     },
   );
@@ -461,8 +461,8 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     };
     const { rerender } = render(<DecisionAiCardDrawer {...props} />);
     let drawer = screen.getByRole('dialog');
-    const approve = () => within(drawer).getByRole('button', { name: 'Approve Card' });
-    const reject = () => within(drawer).getByRole('button', { name: 'Reject Card' });
+    const approve = () => within(drawer).getByRole('button', { name: 'Approve' });
+    const reject = () => within(drawer).getByRole('button', { name: 'Reject' });
     fireEvent.click(approve());
     expect(await within(drawer).findByRole('alert')).toHaveTextContent(/timed out/i);
     expect(onAfterDecision).toHaveBeenCalledTimes(1);
@@ -526,9 +526,9 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     };
     const { rerender } = render(<PilotWidget {...props} open />);
     const panel = screen.getByRole('region', { name: 'AI Ops pilot' });
-    fireEvent.click(within(panel).getByRole('button', { name: 'Inspect Dossier' }));
+    fireEvent.click(within(panel).getByRole('button', { name: 'See evidence' }));
     const drawer = await screen.findByRole('dialog');
-    fireEvent.click(within(drawer).getByRole('button', { name: 'Approve Card' }));
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }));
     expect(await within(drawer).findByRole('alert')).toHaveTextContent(/timed out/i);
 
     rerender(<PilotWidget {...props} open={false} />);
@@ -537,14 +537,14 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     rerender(<PilotWidget {...props} open />);
     const reopened = await screen.findByRole('dialog');
     expect(within(reopened).getByRole('alert')).toHaveTextContent(/timed out/i);
-    expect(within(reopened).getByRole('button', { name: 'Approve Card' })).toBeDisabled();
+    expect(within(reopened).getByRole('button', { name: 'Approve' })).toBeDisabled();
 
     rerender(
       <PilotWidget {...props} open autopilotStatus={{ ...CONFIGURED_AUTOPILOT_STATUS }} autopilotSync={{
         ...LIVE_SYNC, requestOrder: { sequence: currentSequence, getCurrentSequence },
       }} />,
     );
-    expect(within(reopened).getByRole('button', { name: 'Approve Card' })).toBeEnabled();
+    expect(within(reopened).getByRole('button', { name: 'Approve' })).toBeEnabled();
     expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
     expect(onAfterAction).toHaveBeenCalledTimes(1);
   });
@@ -585,7 +585,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     }
 
     const { rerender } = render(<Harness open />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Approve Card' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
     const initialSync = publishedSync;
     expect(initialSync?.requestOrder?.sequence).toBe(1);
     expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
@@ -604,26 +604,26 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(publishedSync?.requestOrder?.sequence).toBe(2);
     expect(publishedSync?.updatedAt).toBe(initialSync?.updatedAt);
     expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
-    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Reject Card' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
 
     rerender(<Harness open={false} />);
     rerender(<Harness open />);
     expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
-    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     await act(async () => { reconciliation.reject(new Error('poll unavailable')); });
     expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
-    expect(screen.getByRole('button', { name: 'Reject Card' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(api.getAutopilotStatus).toHaveBeenCalledTimes(4);
-    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     await act(async () => { retry.resolve({ ...CONFIGURED_AUTOPILOT_STATUS }); });
     expect(publishedSync?.requestOrder?.sequence).toBe(4);
     expect(publishedSync?.updatedAt).toBe(initialSync?.updatedAt);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Reject Card' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled();
     expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
     expect(api.rejectAutopilotCard).not.toHaveBeenCalled();
   });
@@ -660,7 +660,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     );
 
     const drawer = screen.getByRole('dialog');
-    fireEvent.click(within(drawer).getByRole('button', { name: 'Approve Card' }));
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Approve' }));
     await waitFor(() => expect(capturedSignal).toBeInstanceOf(AbortSignal));
     expect(capturedSignal?.aborted).toBe(false);
 

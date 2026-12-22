@@ -1,8 +1,9 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentCardView, ClusterSnapshot } from '@/lib/types';
 import { ClusterHealthPanel } from '@/views/admin/overview/ClusterHealthPanel';
 import { computeClusterHealth, STALE_HEARTBEAT_MS } from '@/views/admin/overview/clusterHealth';
+import { ControllersCard } from '@/views/admin/topology/ControllersCard';
 import { FULL_CLUSTER_SNAPSHOT, SAMPLE_AGENT } from './fixtures';
 
 function agent(overrides: Partial<AgentCardView>): AgentCardView {
@@ -137,15 +138,16 @@ describe('ClusterHealthPanel', () => {
     render(
       <ClusterHealthPanel
         health={computeClusterHealth(snapshotWith({ agents: [agent({})] }))}
+        capturedAtMs={FULL_CLUSTER_SNAPSHOT.captured_at_ms}
         onOpenDetail={vi.fn()}
         onNavigate={vi.fn()}
       />,
     );
-    expect(screen.getByText('Healthy')).toBeInTheDocument();
+    expect(screen.getByText('Nothing needs attention')).toBeInTheDocument();
     expect(screen.queryByRole('list', { name: 'Health issues' })).not.toBeInTheDocument();
   });
 
-  it('lists issues by severity and routes node issues to the detail sheet and others to Topology', () => {
+  it('lists issues by severity and routes node issues to the detail sheet and replica groups to Placement', () => {
     const onOpenDetail = vi.fn();
     const onNavigate = vi.fn();
     const degraded = agent({ node_id: 'n-degraded', node_state: 'degraded' });
@@ -158,33 +160,50 @@ describe('ClusterHealthPanel', () => {
             replica_groups: [{ ...group, sub_quorum_fail_closed: true }],
           }),
         )}
+        capturedAtMs={FULL_CLUSTER_SNAPSHOT.captured_at_ms}
         onOpenDetail={onOpenDetail}
         onNavigate={onNavigate}
       />,
     );
 
     expect(screen.getByText('2 issues need attention')).toBeInTheDocument();
-    const items = within(screen.getByRole('list', { name: 'Health issues' })).getAllByRole('button');
-    expect(items[0]).toHaveTextContent('Replica group grp-1 below quorum');
-    expect(items[1]).toHaveTextContent('Node n-degraded degraded');
+    const items = within(screen.getByRole('list', { name: 'Health issues' })).getAllByRole('listitem');
+    expect(items[0]).toHaveTextContent(/Critical.*Replica group grp-1.*Below quorum/);
+    expect(items[1]).toHaveTextContent(/Warning.*n-degraded.*Degraded/);
 
-    fireEvent.click(items[1]);
+    fireEvent.click(screen.getByRole('button', { name: 'Open node: n-degraded' }));
     expect(onOpenDetail).toHaveBeenCalledWith({ kind: 'node', agent: degraded });
-    fireEvent.click(items[0]);
-    expect(onNavigate).toHaveBeenCalledWith('topology');
+    fireEvent.click(screen.getByRole('button', { name: 'Open placement: Replica group grp-1' }));
+    expect(onNavigate).toHaveBeenCalledWith('topology/tiers');
   });
 
-  it('caps the visible list and links the remainder to Topology', () => {
+  it('caps the visible list and expands the rest in place', async () => {
     const onNavigate = vi.fn();
     const agents = Array.from({ length: 7 }, (_, i) => agent({ node_id: `n${i}`, node_state: 'degraded' }));
     render(
       <ClusterHealthPanel
         health={computeClusterHealth(snapshotWith({ agents }))}
+        capturedAtMs={FULL_CLUSTER_SNAPSHOT.captured_at_ms}
         onOpenDetail={vi.fn()}
         onNavigate={onNavigate}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: '+2 more in Topology' }));
-    expect(onNavigate).toHaveBeenCalledWith('topology');
+    expect(screen.getAllByRole('listitem')).toHaveLength(5);
+    fireEvent.click(screen.getByRole('button', { name: 'Show 2 more' }));
+    expect(screen.getAllByRole('listitem')).toHaveLength(7);
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Open node: n5' })).toHaveFocus(),
+    );
+    expect(onNavigate).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  { name: 'a reachable leader', up: [true, true, false], expected: ['0', '2', 'Unknown'] },
+  { name: 'no reachable leader', up: [false, true, false], expected: Array(3).fill('Unknown') },
+])('shows the durable orders behind with $name', ({ up, expected }) => {
+  const peers = THREE_CONTROLLERS.map((c, i) => ({ ...c, reachable: up[i], durable_order: 10 - i * 2 }));
+  render(<ControllersCard controllers={peers} quorumSize={2} />);
+  const rows = screen.getAllByRole('row').slice(1);
+  expect(rows.map((row) => within(row).getAllByRole('cell')[3].textContent)).toEqual(expected);
 });
