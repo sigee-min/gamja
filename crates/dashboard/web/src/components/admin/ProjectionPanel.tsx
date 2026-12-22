@@ -1,3 +1,4 @@
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { Copy, Layers, Trash2 } from 'lucide-react';
@@ -170,17 +171,30 @@ export function ProjectionPanel({
                     {byteText(p.copied_bytes)}
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-muted hover:text-danger-strong"
-                      onClick={() => void handleUnmount(p.projection_id)}
+                    <ActionConfirmation
+                      action="projection"
+                      params={{
+                        id: p.projection_id,
+                        path: p.export_path,
+                        source: formatProjectionSource(p.source),
+                      }}
                       disabled={busy || !metadataReady}
-                      aria-label={t('projections.unmount_label', { id: p.projection_id })}
-                      icon={Trash2}
+                      onConfirm={() => void handleUnmount(p.projection_id)}
                     >
-                      {t('projections.unmount')}
-                    </Button>
+                      {(ask) => (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-muted hover:text-danger-strong"
+                          onClick={ask}
+                          disabled={busy || !metadataReady}
+                          aria-label={t('projections.unmount_label', { id: p.projection_id })}
+                          icon={Trash2}
+                        >
+                          {t('projections.unmount')}
+                        </Button>
+                      )}
+                    </ActionConfirmation>
                   </TableCell>
                 </TableRow>
               ))

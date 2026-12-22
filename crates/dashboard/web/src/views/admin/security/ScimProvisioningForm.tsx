@@ -1,5 +1,6 @@
 import { Check, Copy, KeyRound } from 'lucide-react';
 import type { NormalizedExternalAuthState } from '@/components/admin/types';
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import { Input } from '@/components/ui/input';
@@ -70,17 +71,26 @@ export function ScimProvisioningForm({
               value={scim.token_masked || t('security.no_active_token')}
               className="bg-canvas font-code"
             />
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={onRotate}
-              icon={KeyRound}
-              disabled={!editable}
-              loading={rotateBusy}
+            <ActionConfirmation
+              action="scim"
+              params={{ endpoint: scim.scim_endpoint }}
+              disabled={!editable || rotateBusy}
+              onConfirm={onRotate}
             >
-              {t('security.rotate_token')}
-            </Button>
+              {(ask) => (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={ask}
+                  icon={KeyRound}
+                  disabled={!editable}
+                  loading={rotateBusy}
+                >
+                  {t('security.rotate_token')}
+                </Button>
+              )}
+            </ActionConfirmation>
           </div>
         </div>
       </div>

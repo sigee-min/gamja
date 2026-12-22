@@ -366,6 +366,13 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
       expect(screen.queryByText('docs-bm25')).not.toBeInTheDocument();
       expect(screen.getByText('kb-hybrid')).toBeInTheDocument();
     });
+
+    await user.click(screen.getByRole('button', { name: 'Delete kb-hybrid' }));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(
+      HYBRID_DLQ_STATUS.policy.target_table,
+    );
+    await user.keyboard('{Escape}');
+    expect(api.deleteAdminAutoRag).not.toHaveBeenCalled();
   });
 
   it('filters each supported mode independently of whether the policy is enabled', async () => {

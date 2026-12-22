@@ -1,5 +1,6 @@
 import { Database, Pencil, RotateCcw, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
@@ -162,17 +163,30 @@ export function AutoRagPolicyTable({
                       >
                         {t('autorag.edit', undefined, locale)}
                       </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className="text-muted hover:text-danger-strong"
-                        onClick={() => onDelete(policy.policy_id)}
+                      <ActionConfirmation
+                        action="autorag"
+                        params={{
+                          id: policy.policy_id,
+                          bucket: policy.source_bucket,
+                          table: policy.target_table,
+                        }}
                         disabled={busy}
-                        aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
-                        icon={Trash2}
+                        onConfirm={() => onDelete(policy.policy_id)}
                       >
-                        {t('autorag.delete', undefined, locale)}
-                      </Button>
+                        {(ask) => (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="text-muted hover:text-danger-strong"
+                            onClick={ask}
+                            disabled={busy}
+                            aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
+                            icon={Trash2}
+                          >
+                            {t('autorag.delete', undefined, locale)}
+                          </Button>
+                        )}
+                      </ActionConfirmation>
                     </div>
                   </TableCell>
                 </TableRow>

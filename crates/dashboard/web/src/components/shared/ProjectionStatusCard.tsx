@@ -1,3 +1,4 @@
+import { ActionConfirmation } from '@/components/shared/ActionConfirmation';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -53,7 +54,7 @@ export function ProjectionStatusCard({
   const subject = t('projections.title', undefined, locale);
 
   return (
-    <Card className="overflow-hidden">
+    <Card tabIndex={-1} className="overflow-hidden">
       <CardHeader className="flex-wrap">
         <CardTitle className="flex items-center gap-2">
           <Layers className="h-4 w-4 text-muted" />
@@ -146,17 +147,30 @@ export function ProjectionStatusCard({
                   {byteText(p.copied_bytes)}
                 </TableCell>
                 <TableCell className="text-right">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="text-muted hover:text-danger-strong"
-                    onClick={() => onUnmount(p.projection_id)}
+                  <ActionConfirmation
+                    action="projection"
+                    params={{
+                      id: p.projection_id,
+                      path: p.export_path,
+                      source: formatProjectionSource(p.source),
+                    }}
                     disabled={busy || resource.status !== 'ready' || refreshing}
-                    aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}
-                    icon={Trash2}
+                    onConfirm={() => onUnmount(p.projection_id)}
                   >
-                    {t('projections.unmount', undefined, locale)}
-                  </Button>
+                    {(ask) => (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-muted hover:text-danger-strong"
+                        onClick={ask}
+                        disabled={busy || resource.status !== 'ready' || refreshing}
+                        aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}
+                        icon={Trash2}
+                      >
+                        {t('projections.unmount', undefined, locale)}
+                      </Button>
+                    )}
+                  </ActionConfirmation>
                 </TableCell>
               </TableRow>
             ))
