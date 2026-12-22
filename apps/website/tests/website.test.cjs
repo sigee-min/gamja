@@ -1,6 +1,6 @@
 // Run after npm run build with playwright-core and Chrome available.
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
+const { existsSync, globSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const test = require("node:test");
 const { buildSync } = require("esbuild");
@@ -24,8 +24,8 @@ test("landing and docs components", async (t) => {
   await t.test("both exported headers use the public mark", async () => {
     for (const path of ["/docs/", "/"]) {
       await page.goto(`http://website.test${path}`);
-      const mark = page.locator('span[style*="mark.svg"]:visible').first();
-      assert.equal(await mark.getAttribute("aria-hidden"), "true");
+      const mark = page.getByRole("link", { name: "gamja", exact: true }).first().locator('[aria-hidden="true"]');
+      assert.match(await mark.evaluate((node) => getComputedStyle(node).maskImage), /mark\.svg/);
       assert.ok((await mark.boundingBox()).width > 0);
       assert.equal(
         await page.evaluate(async () => (await fetch("/mark.svg")).text()),
@@ -45,7 +45,7 @@ test("landing and docs components", async (t) => {
       const row = page.locator("tr").filter({ hasText: label });
       assert.ok((await row.locator("td").nth(2).textContent()).includes(value));
       assert.ok((await row.locator("td").nth(3).textContent()).includes(speedup));
-      const chart = page.locator("svg g").filter({ hasText: label }).first();
+      const chart = page.locator("figure li").filter({ hasText: label }).first();
       assert.ok((await chart.textContent()).includes(speedup + " · " + value));
     }
     for (const [rowLabel, chartLabel, speedup] of [
@@ -55,17 +55,43 @@ test("landing and docs components", async (t) => {
     ]) {
       const row = page.locator("tr").filter({ hasText: rowLabel });
       assert.ok((await row.locator("td").nth(3).textContent()).includes(speedup));
-      const chart = page.locator("svg g").filter({ hasText: chartLabel });
+      const chart = page.locator("figure li").filter({ hasText: chartLabel });
       assert.ok((await chart.textContent()).includes(speedup));
     }
+    const conditions = await page.locator("figure").filter({ hasText: "Recall@10" }).locator("figcaption").textContent();
     await go("/docs/tables-vector-rag/");
-    await page.locator("svg").getByText("Hybrid · 242.9 µs p99").waitFor();
+    await page.locator("figure").getByText("Hybrid · 242.9 µs p99").waitFor();
     await go("/docs/architecture/");
     await page.getByText("Hybrid · 242.9 µs p99").waitFor();
     await page.getByText("Pushdown · 330.8 µs p99").waitFor();
     await go("/");
-    assert.equal(await page.locator(".g-spotlight-ms").textContent(), "242.9 µs p99");
-    await page.locator(".g-keynote-band").getByText("25.0 µs p99").waitFor();
+    const measured = page.getByRole("region", { name: /measured/ });
+    for (const [label, value] of [["Hybrid Dense + BM25", "242.9 µs p99"], ["Selective Payload Pre-Filter", "25.0 µs p99"]])
+      await measured.getByRole("listitem").filter({ hasText: label }).getByText(value, { exact: true }).waitFor();
+    assert.ok((await measured.textContent()).includes(conditions));
+    assert.equal(await measured.getByRole("link").getAttribute("href"), "/docs/benchmarks/");
+  });
+
+  await t.test("every command on the landing page is one from the documentation", async () => {
+    await page.goto("http://website.test/");
+    const guides = [...globSync("content/docs/*.mdx"), "../../tools/deploy/helm/charts/csi/README.md", "../../tools/deploy/docker/README.md"]
+      .map((file) => readFileSync(file, "utf8")).join("\n");
+    const commands = await page.locator(".hero code:not(p code), #branch pre, dd pre").allTextContents();
+    assert.equal(commands.length, 11);
+    for (const command of commands) assert.ok(guides.includes(command), command);
+  });
+
+  await t.test("a missing page has navigation, and shared links have a picture", async () => {
+    await page.goto("http://website.test/404.html");
+    await page.getByRole("heading", { level: 1 }).waitFor();
+    assert.ok(await page.getByRole("banner").getByRole("link", { name: "gamja", exact: true }).isVisible());
+    assert.equal(await page.getByRole("main").getByRole("link", { name: "Documentation" }).getAttribute("href"), "/docs/");
+    for (const path of ["/", "/docs/", "/404.html"]) {
+      await page.goto("http://website.test" + path);
+      const meta = (name) => page.locator(`meta[property="og:${name}"]`).getAttribute("content");
+      assert.ok(existsSync(join(out, await meta("image"))));
+      assert.ok((await meta("title")) && (await meta("description")));
+    }
   });
 
   const bundle = buildSync({
@@ -77,29 +103,28 @@ test("landing and docs components", async (t) => {
         import { retrieval } from "./lib/retrieval";
         import { createRoot } from "react-dom/client";
         import { InstallTabs, INSTALL_TARGETS } from "./app/components/docs/InstallTabs";
-        import { LandingNav } from "./app/components/landing/LandingNav";
-        import { HeroSection } from "./app/components/landing/HeroSection";
-        import { BranchStage, BRANCH_STATES } from "./app/components/landing/BranchStage";
+        import { SiteHeader } from "./app/components/SiteHeader";
+        import { BranchMap, VIEWS } from "./app/components/landing/BranchMap";
         import { CycleFrame, WriteReplicationCycle } from "./app/components/docs/cycles";
 
         // Only this isolated browser bundle sees the changed measurement.
         retrieval.pushdown.after = 4226;
         const root = createRoot(document.body);
-        const [prod, exp, past] = BRANCH_STATES;
-        const extra = { ...prod, id: "extra", label: "new", stat: "inserted" };
+        const [prod, exp, past] = VIEWS;
+        const extra = { ...prod, id: "extra", label: "new", words: "inserted" };
         window.render = (ids, reorder) => root.render(
-          <div className="landing-page">
-            <LandingNav /><HeroSection />
+          <div>
+            <SiteHeader />
             <section id="install">
               <InstallTabs targets={reorder
                 ? [{id:"new", label:"Extra", code:"example", title:"Added"}, ...INSTALL_TARGETS.slice().reverse()]
                 : INSTALL_TARGETS} />
             </section>
-            <BranchStage states={reorder ? [past, extra, exp, prod] : BRANCH_STATES} />
+            <section id="branch-map"><BranchMap views={reorder ? [past, extra, exp, prod] : VIEWS} /></section>
             <section id="fixture">
-              <CycleFrame title="Test" diagramLabel="Fixture"
+              <CycleFrame diagramLabel="Fixture"
                 steps={ids.map(id => ({id, title:id, headline:id, summary:""}))}
-                renderDiagram={step => <text>{step.id}</text>} />
+                renderDiagram={step => <output>{step.id}</output>} />
             </section>
             <section id="write"><WriteReplicationCycle /></section>
             <section id="retrieval-fixture">
@@ -122,44 +147,78 @@ test("landing and docs components", async (t) => {
   await t.test("changed pushdown QPS updates both the MDX metric and chart", async () => {
     const fixture = page.locator("#retrieval-fixture");
     assert.equal(await fixture.locator("code").textContent(), "2.00x");
-    const chart = fixture.locator("svg g").filter({ hasText: "Multi-Partition Pushdown" });
+    const chart = fixture.locator("li").filter({ hasText: "Multi-Partition Pushdown" });
     assert.ok((await chart.textContent()).includes("2.00x QPS"));
   });
 
   await t.test("open mobile, widen to desktop, return to mobile", async () => {
-    const toggle = page.locator(".g-nav-toggle");
-    await toggle.click();
-    assert.equal(await toggle.getAttribute("aria-expanded"), "true");
-    assert.equal(await toggle.getAttribute("aria-label"), "Close navigation menu");
-    await page.locator("#g-mobile-menu").waitFor();
-    await page.setViewportSize({ width: 641, height: 800 });
-    await page.locator(".g-nav-links").waitFor();
-    await page.locator("#g-mobile-menu").waitFor({ state: "detached" });
-    assert.equal(await toggle.isVisible(), false);
-    await page.setViewportSize({ width: 640, height: 800 });
-    await toggle.waitFor();
-    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-    assert.equal(await toggle.getAttribute("aria-label"), "Open navigation menu");
-    assert.equal(await page.locator("#g-mobile-menu").count(), 0);
+    const menu = page.getByRole("button", { name: "Menu" });
+    const links = page.getByRole("navigation", { name: "Main" });
+    assert.equal(await links.count(), 0);
+    await menu.click();
+    const close = page.getByRole("button", { name: "Close" });
+    assert.equal(await close.getAttribute("aria-expanded"), "true");
+    await links.getByRole("link", { name: "Benchmarks" }).waitFor();
+    await page.setViewportSize({ width: 721, height: 800 });
+    await page.locator("#site-menu").waitFor({ state: "detached" });
+    await links.getByRole("link", { name: "Benchmarks" }).waitFor();
+    assert.equal(await page.locator("[aria-controls=site-menu]").isVisible(), false);
+    await page.setViewportSize({ width: 720, height: 800 });
+    await menu.waitFor();
+    assert.equal(await menu.getAttribute("aria-expanded"), "false");
+    await menu.click();
+    await page.keyboard.press("Escape");
+    assert.equal(await menu.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await links.count(), 0);
   });
 
-  await t.test("initial and live reduced motion", async () => {
+  await t.test("the branch switch changes maps, words, numbers and command by keyboard and by pointer", async () => {
+    const map = page.locator("#branch-map");
+    const read = async () => {
+      const cells = await map.locator(".map-side").evaluateAll((sides) => sides.map((side) =>
+        [...side.querySelectorAll("[data-kind]")].map((cell) => [cell.dataset.kind, cell.textContent])));
+      const [left, right = []] = cells;
+      return {
+        words: await map.locator("[aria-live=polite]").textContent(),
+        numbers: (await map.locator("dd").allTextContents()).map(Number),
+        command: await map.locator("pre").textContent(),
+        // Counted from the drawn cells, so the numbers cannot drift from the picture.
+        drawn: [
+          left.filter(([kind]) => kind === "shared").length,
+          cells.flat().filter(([kind]) => kind === "written").length,
+          new Set(cells.flat().map(([, block]) => block)).size,
+        ],
+        shared: right.every(([kind, block], at) => (kind === "shared") === (left[at][1] === block)),
+      };
+    };
+    const motion = () => map.evaluate((node) => node.getAnimations({ subtree: true })
+      .filter((a) => a instanceof CSSAnimation).map((a) => a.effect.getTiming().iterations));
+    const exp = await read();
+    assert.match(exp.words, /second root pointer/);
+    assert.match(exp.command, /branch create exp-rag/);
+    await map.getByRole("radio", { name: "branch: exp" }).focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await map.getByRole("radio", { name: "5 minutes ago" }).isChecked(), true);
+    const past = await read();
+    assert.match(past.words, /five minutes ago, read-only/);
+    assert.match(past.command, /x-gamja-as-of/);
+    await map.getByRole("radio", { name: "prod only" }).click();
+    const prod = await read();
+    assert.match(prod.words, /no branch yet/);
+    for (const view of [exp, past, prod]) {
+      assert.deepEqual(view.numbers, view.drawn);
+      assert.ok(view.shared);
+    }
+    assert.ok(exp.numbers[1] > 0 && prod.numbers[1] === 0);
+    // The maps move once after a change, and not at all with reduced motion.
     for (const reducedMotion of ["reduce", "no-preference", "reduce"]) {
+      await map.getByRole("radio", { name: "prod only" }).click();
       await page.emulateMedia({ reducedMotion });
-      const moving = await page
-        .locator(".g-hero")
-        .evaluate((hero) =>
-          hero.getAnimations({ subtree: true }).some((a) => a.effect.getTiming().iterations === Infinity),
-        );
-      assert.equal(moving, reducedMotion === "no-preference");
-      if (!moving)
-        assert.ok(
-          await page
-            .locator(".g-h-word, .g-hero-sub, .g-hero-actions")
-            .evaluateAll(
-              (nodes) => nodes.length > 0 && nodes.every((node) => getComputedStyle(node).opacity === "1"),
-            ),
-        );
+      assert.deepEqual(await motion(), []);
+      await map.getByRole("radio", { name: "branch: exp" }).click();
+      const moving = await motion();
+      if (reducedMotion === "reduce") assert.deepEqual(moving, []);
+      else assert.ok(moving.length > 0 && moving.every((count) => count === 1));
     }
   });
 
@@ -226,7 +285,9 @@ test("landing and docs components", async (t) => {
     });
     await copy.click();
     assert.equal(await copy.textContent(), "Copying…");
-    await panel.getByText("Kubernetes Helm", { exact: true }).click();
+    await panel.getByRole("tab", { name: "Docker Compose" }).focus();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await panel.getByRole("tab", { selected: true }).textContent(), "Kubernetes Helm");
     await page.evaluate(() => window.finish());
     assert.equal(await copy.textContent(), "Copy");
   });
@@ -247,14 +308,14 @@ test("landing and docs components", async (t) => {
   });
 
   await t.test("branch insertion preserves selected ID", async () => {
-    const controls = page.locator(".g-light-segment button");
-    await controls.nth(1).click();
+    const cut = page.locator("#branch-map");
+    await cut.getByRole("radio", { name: "branch: exp" }).click();
     await page.evaluate(() => window.render(["a", "b"], true));
-    await controls.nth(3).waitFor();
-    assert.deepEqual(await controls.allTextContents(), ["t - 3 min", "new", "exp-rag", "prod"]);
-    assert.equal(await controls.nth(2).getAttribute("aria-pressed"), "true");
-    await controls.nth(1).click();
-    assert.equal(await page.locator(".g-branch-stat-line").textContent(), "inserted");
+    await cut.getByText("new", { exact: true }).waitFor();
+    assert.deepEqual(await cut.locator("label").allTextContents(), ["5 minutes ago", "new", "branch: exp", "prod only"]);
+    assert.equal(await cut.getByRole("radio", { name: "branch: exp" }).isChecked(), true);
+    await cut.getByRole("radio", { name: "new" }).click();
+    assert.equal(await cut.locator("[aria-live=polite]").textContent(), "inserted");
   });
 
   await t.test("cycle selectors, numbering, diagrams and wraparound", async () => {
@@ -268,19 +329,32 @@ test("landing and docs components", async (t) => {
       await frame.getByText(`1. ${ids[0]}`, { exact: true }).click();
       for (const [index, id] of ids.entries()) {
         await frame.getByText(`Step ${index + 1}/${ids.length} · ${id}`, { exact: true }).waitFor();
-        assert.equal(await frame.locator("svg text").textContent(), id);
+        assert.equal(await frame.locator("output").textContent(), id);
         await frame.getByText("Next ›").click();
       }
-      assert.equal(await frame.locator("svg text").textContent(), ids[0]);
+      assert.equal(await frame.locator("output").textContent(), ids[0]);
       await frame.getByText("‹ Prev").click();
-      assert.equal(await frame.locator("svg text").textContent(), ids.at(-1));
+      assert.equal(await frame.locator("output").textContent(), ids.at(-1));
     }
     const write = page.locator("#write");
     for (const packet of ["PUT 4 MB", "WAL SYNC", "200 OK", "LRC 1.33x", "PUT 4 MB"]) {
-      await write.locator("svg").getByText(packet, { exact: true }).waitFor();
+      await write.getByText(packet, { exact: true }).waitFor();
       await write.getByText("Next ›").click();
     }
   });
+});
+
+test("every internal link and anchor in the export has a target", () => {
+  const read = (file) => readFileSync(file, "utf8");
+  for (const file of globSync(join(out, "**/*.html"))) {
+    for (const [, href] of read(file).matchAll(/<a [^>]*?href="([^"]+)"/g)) {
+      const { host, pathname, hash } = new URL(href, "http://site/" + file.slice(out.length).replace(/^\/|index\.html$/g, ""));
+      if (host !== "site") continue;
+      const target = join(out, pathname.endsWith("/") ? pathname + "index.html" : pathname);
+      assert.ok(existsSync(target), file + " -> " + href);
+      if (hash) assert.ok(read(target).includes('id="' + decodeURIComponent(hash.slice(1)) + '"'), file + " -> " + href);
+    }
+  }
 });
 
 test("both Auto-RAG policies address the published table and hybrid query", () => {

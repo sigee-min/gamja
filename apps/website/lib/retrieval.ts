@@ -1,4 +1,10 @@
-// Seeded corpus at Recall@10 = 1.0, shared by the benchmark table and previews.
+// The one source of the measured numbers: the benchmark table, its chart and the landing page read it.
+export const benchmark = {
+  setup: "Release build on one Apple M1 Pro (aarch64), with a seeded set of 2,048 documents.",
+  recall: "Every search returned the same top 10 as an exact search (Recall@10 = 1.0).",
+  limits: "This says nothing about several hosts or millions of documents.",
+};
+
 function ratio(numerator: number, denominator: number) {
   return (numerator / denominator).toFixed(2) + "x";
 }
