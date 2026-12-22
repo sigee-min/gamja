@@ -36,96 +36,59 @@ pub const MAX_STACK_PAGE_LIMIT: u32 = 500;
 /// Lease duration (ms) after which a stuck `Creating` or `Deleting` stack saga is resumable.
 pub const STACK_SAGA_LEASE_MS: u64 = 15_000;
 
-/// Resource service kind participating in a stack branch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum MemberService {
-    S3,
-    Table,
-    Vector,
-    Rdb,
-    Kv,
-}
-
-impl MemberService {
-    /// Canonical lowercase service identifier.
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::S3 => "s3",
-            Self::Table => "table",
-            Self::Vector => "vector",
-            Self::Rdb => "rdb",
-            Self::Kv => "kv",
+macro_rules! string_enum {
+    ($(#[$meta:meta])* pub enum $name:ident ($err:ident, $msg:literal) {
+        $($variant:ident => $text:literal,)+
+    }) => {
+        $(#[$meta])*
+        pub enum $name {
+            $(#[serde(rename = $text)] $variant,)+
         }
-    }
-
-    /// Parses a lowercase service identifier.
-    pub fn parse(raw: &str) -> StackBranchResult<Self> {
-        match raw {
-            "s3" => Ok(Self::S3),
-            "table" => Ok(Self::Table),
-            "vector" => Ok(Self::Vector),
-            "rdb" => Ok(Self::Rdb),
-            "kv" => Ok(Self::Kv),
-            _ => Err(StackBranchError::InvalidArgument(format!(
-                "unknown stack member service '{raw}'"
-            ))),
+        impl $name {
+            /// Canonical string representation matching the Serde name.
+            #[inline]
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text,)+ }
+            }
+            /// Parses a canonical string representation (case-sensitive).
+            pub fn parse(raw: &str) -> StackBranchResult<Self> {
+                match raw {
+                    $($text => Ok(Self::$variant),)+
+                    _ => Err(StackBranchError::$err(format!(concat!($msg, " '{0}'"), raw))),
+                }
+            }
         }
-    }
-}
-
-impl fmt::Display for MemberService {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Lifecycle state of a stack branch row in `_gamja.branch.stacks`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum StackState {
-    Creating,
-    Merging,
-    RollingBack,
-    Ready,
-    Compensating,
-    Deleting,
-    Failed,
-}
-
-impl StackState {
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Merging => "Merging",
-            Self::RollingBack => "RollingBack",
-            Self::Creating => "Creating",
-            Self::Ready => "Ready",
-            Self::Compensating => "Compensating",
-            Self::Deleting => "Deleting",
-            Self::Failed => "Failed",
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
         }
-    }
+    };
+}
 
-    pub fn parse(raw: &str) -> StackBranchResult<Self> {
-        match raw {
-            "Merging" => Ok(Self::Merging),
-            "RollingBack" => Ok(Self::RollingBack),
-            "Creating" => Ok(Self::Creating),
-            "Ready" => Ok(Self::Ready),
-            "Compensating" => Ok(Self::Compensating),
-            "Deleting" => Ok(Self::Deleting),
-            "Failed" => Ok(Self::Failed),
-            _ => Err(StackBranchError::Internal(format!(
-                "corrupt stack state '{raw}'"
-            ))),
-        }
+string_enum! {
+    /// Resource service kind participating in a stack branch.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub enum MemberService(InvalidArgument, "unknown stack member service") {
+        S3 => "s3",
+        Table => "table",
+        Vector => "vector",
+        Rdb => "rdb",
+        Kv => "kv",
     }
 }
 
-impl fmt::Display for StackState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+string_enum! {
+    /// Lifecycle state of a stack branch row in `_gamja.branch.stacks`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum StackState(Internal, "corrupt stack state") {
+        Creating => "Creating",
+        Merging => "Merging",
+        RollingBack => "RollingBack",
+        Ready => "Ready",
+        Compensating => "Compensating",
+        Deleting => "Deleting",
+        Failed => "Failed",
     }
 }
 
@@ -713,4 +676,38 @@ pub fn stack_anchor_branch_id(stack_id: &str) -> StackBranchResult<BranchId> {
     let raw = format!("stk/{stack_id}/_anchor");
     BranchId::try_from(raw)
         .map_err(|e| StackBranchError::Internal(format!("anchor branch id: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MemberService as S, StackBranchError as E, StackState as T};
+
+    const SVCS: &str = "s3,table,vector,rdb,kv";
+    const STATES: &str = "Creating,Merging,RollingBack,Ready,Compensating,Deleting,Failed";
+
+    #[test]
+    fn vocab_oracle() {
+        let svcs = [S::S3, S::Table, S::Vector, S::Rdb, S::Kv];
+        for (i, s) in SVCS.split(',').enumerate() {
+            let (v, j) = (S::parse(s).unwrap(), format!("\"{s}\""));
+            assert_eq!((v, v as usize, v.as_str()), (svcs[i], i, s));
+            assert_eq!(v.to_string(), s);
+            assert_eq!(serde_json::to_string(&v).unwrap(), j);
+            assert_eq!(serde_json::from_str::<S>(&j).unwrap(), v);
+        }
+        for (i, s) in STATES.split(',').enumerate() {
+            let (v, j) = (T::parse(s).unwrap(), format!("\"{s}\""));
+            assert_eq!((v as usize, v.as_str(), v.to_string()), (i, s, s.into()));
+            assert_eq!(serde_json::to_string(&v).unwrap(), j);
+            assert_eq!(serde_json::from_str::<T>(&j).unwrap(), v);
+        }
+        let m = "unknown stack member service";
+        for b in ["S3", " s3", "s3 ", ""] {
+            assert_eq!(S::parse(b), Err(E::InvalidArgument(format!("{m} '{b}'"))));
+        }
+        let m = "corrupt stack state";
+        for b in ["creating", " ready", "Ready ", ""] {
+            assert_eq!(T::parse(b), Err(E::Internal(format!("{m} '{b}'"))));
+        }
+    }
 }
