@@ -271,10 +271,11 @@ appRole = "app"
     let key = format!("gamja/functions/{}.zip", package.sha256);
     let object = format!("/packages/{key}");
     let mut step = 0usize;
+    let miss_object = object.clone();
     let (addr, requests) = mock_http(2, move |raw, _| {
         step += 1;
         let method = if step == 1 { "HEAD" } else { "PUT" };
-        assert!(raw.starts_with(&format!("{method} {object} HTTP/1.1")));
+        assert!(raw.starts_with(&format!("{method} {miss_object} HTTP/1.1")));
         (
             if step == 1 { 404 } else { 200 },
             "application/octet-stream",
@@ -307,21 +308,58 @@ appRole = "app"
         "72h",
         "-f",
     ];
-    let exported = Command::new(env!("CARGO_BIN_EXE_gamja"))
-        .env_clear()
-        .env("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE123456789")
-        .env("AWS_SECRET_ACCESS_KEY", SECRET)
-        .env("GAMJA_ENDPOINT", format!("http://{addr}"))
-        .args(base_args)
-        .arg(&file)
-        .output()
-        .unwrap();
+    let run = |ep: Option<String>, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gamja"));
+        cmd.env_clear();
+        if let Some(ep) = ep {
+            cmd.env("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE123456789")
+                .env("AWS_SECRET_ACCESS_KEY", SECRET)
+                .env("GAMJA_ENDPOINT", ep);
+        }
+        cmd.args(args).arg(&file).output().unwrap()
+    };
+    let exported = run(Some(format!("http://{addr}")), &base_args);
     assert!(
         exported.status.success(),
         "{}",
         String::from_utf8_lossy(&exported.stderr)
     );
     requests.join().unwrap();
+
+    // Cache hit (HEAD 200) skips PUT and produces the exact same manifest.
+    let (hit_addr, hit_srv) = mock_http(1, move |raw, _| {
+        assert!(raw.starts_with(&format!("HEAD {object} HTTP/1.1")));
+        (200, "application/octet-stream", String::new())
+    });
+    let hit = run(Some(format!("http://{hit_addr}")), &base_args);
+    assert!(hit.status.success());
+    assert_eq!(hit.stdout, exported.stdout);
+    hit_srv.join().unwrap();
+
+    // Transfer failure (HEAD 500) fails without emitting a manifest.
+    let (fail_addr, fail_srv) = mock_http(1, |_, _| (500, "text/plain", "boom".into()));
+    let fail = run(Some(format!("http://{fail_addr}")), &base_args);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(fail.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("500"));
+    fail_srv.join().unwrap();
+
+    // Invalid preview (Bad_SA) fails before any client or HEAD/PUT request.
+    let bad_args = base_args.map(|a| if a == "shop-app" { "Bad_SA" } else { a });
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let bad_ep = format!("http://{}", listener.local_addr().unwrap());
+    for ep in [Some(bad_ep), None] {
+        let out = run(ep, &bad_args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("invalid preview (InvalidName)"), "{stderr}");
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 
     let doc: Value = serde_yaml_ng::from_slice(&exported.stdout).unwrap();
     let crd: Value = serde_yaml_ng::from_str(

@@ -53,6 +53,45 @@ pub(super) fn has_local_code(input: &StackSpec) -> bool {
         .any(|f| matches!(f.code, CodeSource::Path { .. }))
 }
 
+enum ExportSpec {
+    Stack(StackSpec),
+    Preview(PreviewSpec),
+}
+
+impl ExportSpec {
+    fn stack_mut(&mut self) -> &mut StackSpec {
+        match self {
+            Self::Stack(stack) => stack,
+            Self::Preview(preview) => &mut preview.stack,
+        }
+    }
+
+    fn render(&self, name: &str, namespace: &str) -> Result<serde_json::Value> {
+        match self {
+            Self::Stack(input) => {
+                let stack = validate(input)?;
+                Ok(json!({
+                    "apiVersion": stack.as_spec().api_version,
+                    "kind": "GamjaStack",
+                    "metadata": {"name": name, "namespace": namespace},
+                    "spec": stack.as_spec()
+                }))
+            }
+            Self::Preview(preview) => {
+                let validated = validate_preview(preview, name).map_err(|errors| {
+                    Error::InvalidArgument(format!("invalid preview ({:?})", errors[0].kind).into())
+                })?;
+                Ok(json!({
+                    "apiVersion": validated.stack.as_spec().api_version,
+                    "kind": "GamjaPreview",
+                    "metadata": {"name": name, "namespace": namespace},
+                    "spec": preview
+                }))
+            }
+        }
+    }
+}
+
 impl Options {
     pub async fn emit(
         self,
@@ -84,51 +123,32 @@ impl Options {
                 return Err(invalid("role ARN account mismatch"));
             }
         }
-        if has_local_code(&input) {
+        let mut target = match self.kind {
+            Kind::Stack => ExportSpec::Stack(input),
+            Kind::Preview => ExportSpec::Preview(PreviewSpec {
+                app_service_account: self
+                    .app_service_account
+                    .unwrap_or_else(|| input.name.clone()),
+                stack: input,
+                base: self.base,
+                branch: self.branch,
+                ttl: self.ttl,
+            }),
+        };
+        let mut doc = target.render(&name, namespace)?;
+        if has_local_code(target.stack_mut()) {
             let bucket = self
                 .bucket
                 .as_deref()
                 .ok_or_else(|| invalid("local function code requires --package-bucket"))?;
-            validate(&input)?;
             let api = if self.check.is_some() {
                 None
             } else {
                 Some(client(context, ca_file)?)
             };
-            package(&mut input, file, bucket, api.as_deref()).await?;
+            package(target.stack_mut(), file, bucket, api.as_deref()).await?;
+            doc = target.render(&name, namespace)?;
         }
-        let doc = match self.kind {
-            Kind::Stack => {
-                let stack = validate(&input)?;
-                json!({
-                    "apiVersion": stack.as_spec().api_version,
-                    "kind": "GamjaStack",
-                    "metadata": {"name": name, "namespace": namespace},
-                    "spec": stack.as_spec()
-                })
-            }
-            Kind::Preview => {
-                let app_service_account = self
-                    .app_service_account
-                    .unwrap_or_else(|| input.name.clone());
-                let preview = PreviewSpec {
-                    stack: input,
-                    base: self.base,
-                    branch: self.branch,
-                    app_service_account,
-                    ttl: self.ttl,
-                };
-                let validated = validate_preview(&preview, &name).map_err(|errors| {
-                    Error::InvalidArgument(format!("invalid preview ({:?})", errors[0].kind).into())
-                })?;
-                json!({
-                    "apiVersion": validated.stack.as_spec().api_version,
-                    "kind": "GamjaPreview",
-                    "metadata": {"name": name, "namespace": namespace},
-                    "spec": preview
-                })
-            }
-        };
         let rendered = contracts::yaml::emit_yaml(&doc);
         if let Some(check_path) = self.check {
             let existing = match read_bounded(&check_path, 4 << 20) {
