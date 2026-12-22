@@ -395,22 +395,32 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
             });
         }
     }
+    // A rest pattern keeps unnamed fields, above all observations, alive until this function returns.
     let EvaluatedPlan {
         prepared,
+        observations,
         plan,
         record,
         recovery,
         existing,
         detach,
         cleanup,
-        ..
     } = evaluated;
+    drop(observations);
+    // Take only the used fields and free the rest of the plan.
+    let (plan_digest, changes, errors) = {
+        let p = plan;
+        (p.plan_digest, p.changes, p.errors)
+    };
     let record = match record {
-        Cow::Owned(projected) => projected,
+        Cow::Owned(projected) => {
+            drop(original);
+            projected
+        }
         Cow::Borrowed(_) => original,
     };
-    if !plan.errors.is_empty() {
-        return Err(EngineError::PlanErrors(plan.errors));
+    if !errors.is_empty() {
+        return Err(EngineError::PlanErrors(errors));
     }
     for (addr, node) in &prepared {
         if graph
@@ -425,7 +435,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     }
 
     if let Some(addr) = conflict
-        && !plan.changes.iter().any(|c| {
+        && !changes.iter().any(|c| {
             &c.addr == addr
                 && matches!(
                     c.action,
@@ -447,7 +457,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     };
     let mut report = ApplyReport {
         generation: record.generation,
-        plan_digest: plan.plan_digest,
+        plan_digest,
         applied: Vec::new(),
         failed: None,
         resumed_pending: resumed + recovery.len(),
@@ -477,8 +487,7 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
 
     // Phase 1: reconcile desired levels. Keep each completed identity only while
     // unconsumed dependents remain, skipping sinks and moving the final use.
-    let mut actions: BTreeMap<_, _> = plan
-        .changes
+    let mut actions: BTreeMap<_, _> = changes
         .into_iter()
         .map(|c| (c.addr, (c.action, c.fields)))
         .collect();
@@ -567,6 +576,13 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
 
     // Phase 2: prune removed nodes and retire superseded identities in one reverse
     // physical-dependency order. A failed or interrupted wave leaves retirement durable.
+    let (generation, spec_changed) = (
+        record.generation,
+        record.spec_digest != *graph.spec_digest(),
+    );
+    // Cleanup, commit, and finalize need only generation and spec_changed.
+    drop(bound);
+    drop((prepared, existing, detached, actions, record));
     for wave in cleanup {
         let (completed, failed) =
             run_wave(wave, concurrency, |task| execute_cleanup(ctx, task)).await?;
@@ -580,27 +596,22 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
     if !report.applied.is_empty()
         || report.resumed_pending > 0
         || metadata_synced
-        || record.generation == 0
-        || record.spec_digest != *graph.spec_digest()
+        || generation == 0
+        || spec_changed
     {
         let committed = ctx
             .state
             .commit(
                 ctx.target,
                 &ctx.lease(),
-                record.generation.saturating_add(1),
+                generation.saturating_add(1),
                 graph.spec_digest(),
             )
             .await?;
         report.generation = committed.generation;
     } else {
         ctx.state
-            .finalize_unchanged(
-                ctx.target,
-                &ctx.lease(),
-                record.generation,
-                graph.spec_digest(),
-            )
+            .finalize_unchanged(ctx.target, &ctx.lease(), generation, graph.spec_digest())
             .await?;
     }
     Ok(AttemptOutcome::Done(report))
