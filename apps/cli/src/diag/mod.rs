@@ -4,9 +4,9 @@
 mod bundle;
 
 use crate::{
+    ArgCursor,
     output::{OutputFormat, print_output},
     remote::ConnectionFlags,
-    text,
 };
 use bundle::build_diag_bundle;
 use contracts::ops::{
@@ -53,59 +53,27 @@ pub fn run_doctor(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
 }
 
 pub fn run_diag(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut out_path: Option<PathBuf> = None;
-    let mut state_dir: Option<PathBuf> = None;
-    let mut config_path: Option<PathBuf> = None;
-    let mut ring_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match text(&args[i])? {
-            "--out" | "-o" => {
-                let v = args.get(i + 1).ok_or(Error::InvalidArgument(
-                    "--out requires <bundle.tar.zst>".into(),
-                ))?;
-                out_path = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--state-dir" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--state-dir requires a path".into()))?;
-                state_dir = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--config" => {
-                let v = args.get(i + 1).ok_or(Error::InvalidArgument(
-                    "--config requires a file path".into(),
-                ))?;
-                config_path = Some(PathBuf::from(v));
-                i += 2;
-            }
-            "--telemetry-ring" => {
-                let v = args.get(i + 1).ok_or(Error::InvalidArgument(
-                    "--telemetry-ring requires a path".into(),
-                ))?;
-                ring_path = Some(PathBuf::from(v));
-                i += 2;
-            }
+    let (mut out_path, mut state_dir, mut config_path, mut ring_path) = (None, None, None, None);
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        let (slot, missing) = match flag {
+            "--out" | "-o" => (&mut out_path, "--out requires <bundle.tar.zst>"),
+            "--state-dir" => (&mut state_dir, "--state-dir requires a path"),
+            "--config" => (&mut config_path, "--config requires a file path"),
+            "--telemetry-ring" => (&mut ring_path, "--telemetry-ring requires a path"),
             _ => {
                 return Err(Error::InvalidArgument(
                     "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>] [--telemetry-ring <dir-or-file>]".into(),
                 ));
             }
-        }
+        };
+        *slot = Some(Path::new(cursor.next_os(missing)?));
     }
     let out_path = out_path.ok_or(Error::InvalidArgument(
         "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]".into(),
     ))?;
 
-    let summary = build_diag_bundle(
-        conn,
-        &out_path,
-        state_dir.as_deref(),
-        config_path.as_deref(),
-        ring_path.as_deref(),
-    )?;
+    let summary = build_diag_bundle(conn, out_path, state_dir, config_path, ring_path)?;
     print_output(format, &summary)
 }
 
@@ -400,3 +368,32 @@ fn detect_hostname() -> String {
 }
 
 pub(super) use model::time::now_ms;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn run_diag_flag_contract() {
+        let (c, fmt) = (ConnectionFlags::default(), OutputFormat::Json);
+        let e = |a: &[OsString]| run_diag(&c, a, fmt).unwrap_err().to_string();
+        let u = "invalid argument: usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]";
+        let unk = format!("{u} [--telemetry-ring <dir-or-file>]");
+        assert_eq!((e(&[]), e(&["--x".into()])), (u.into(), unk.clone()));
+        assert_eq!(e(&["--state-dir".into(), "--out".into()]), u);
+        assert_eq!(e(&["--out".into(), "a".into(), "-o=b".into()]), unk);
+        for (f, m) in [
+            ("--out", "--out requires <bundle.tar.zst>"),
+            ("-o", "--out requires <bundle.tar.zst>"),
+            ("--state-dir", "--state-dir requires a path"),
+            ("--config", "--config requires a file path"),
+            ("--telemetry-ring", "--telemetry-ring requires a path"),
+        ] {
+            assert_eq!(e(&[f.into()]), format!("invalid argument: {m}"));
+        }
+        let d = env::temp_dir().join(format!("gd-{}", std::process::id()));
+        let (a, b) = (d.join("a"), d.join("b"));
+        let args = ["--out".into(), (&a).into(), "-o".into(), (&b).into()];
+        assert!(run_diag(&c, &args, fmt).is_ok() && b.exists() && !a.exists());
+        let _ = fs::remove_dir_all(d);
+    }
+}
