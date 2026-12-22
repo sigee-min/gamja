@@ -968,6 +968,69 @@ async fn replace_delete_before_create_detach_order_and_data_or_retained_blockers
     assert!(matches!(stale, Err(EngineError::PlanStale { .. })));
     let (settled, srep) = (rf.plan(&rg2).await, rf.apply_pinned(&rg2).await);
     assert!(!settled.has_changes() && srep.applied.is_empty() && srep.resumed_pending == 0);
+
+    // 6. Deduplicated wave addrs, multi-identity detach, retiring-only, and removed-only failure/recovery.
+    let (fx, d, f) = (RecoveryFixture::new(), Delete, ResourceKind::Function);
+    let q = |fifo| node(ResourceKind::Queue, "q", json!({"fifo": fifo}), vec![], d);
+    let fn_ = |n, v, deps| node(f, n, json!({"runtime": v}), deps, d);
+    let q0 = q(false);
+    let both = |v| fn_("both", v, vec![q0.addr.clone()]);
+    let rm = node(
+        ResourceKind::Trigger,
+        "rm",
+        json!({}),
+        vec![q0.addr.clone()],
+        d,
+    );
+    let g0 = graph_from(vec![
+        q0.clone(),
+        both("v1"),
+        fn_("ret", "v1", vec![q0.addr.clone()]),
+        rm.clone(),
+    ]);
+    assert!(fx.apply(&g0).await.is_success());
+    let old_inv = fx.record().await.inventory().clone();
+    let (ob, or) = (
+        old_inv[&both("v1").addr].id.clone(),
+        old_inv[&fn_("ret", "v1", vec![]).addr].id.clone(),
+    );
+    fx.cluster.fail_next_delete(ob.clone());
+    fx.cluster.fail_next_delete(or.clone());
+    let g1 = graph_from(vec![
+        q0.clone(),
+        both("v2"),
+        fn_("ret", "v2", vec![]),
+        rm.clone(),
+    ]);
+    assert!(fx.apply(&g1).await.failed.is_some());
+    let inv = fx.record().await.inventory().clone();
+    let (ba, ra, rid) = (
+        both("v2").addr,
+        fn_("ret", "v2", vec![]).addr,
+        inv[&rm.addr].id.clone(),
+    );
+    assert_eq!(fx.record().await.retiring().len(), 2);
+    let g2 = graph_from(vec![q(true), both("v2"), fn_("ret", "v2", vec![])]);
+    let p6 = fx.plan(&g2).await;
+    assert_eq!(
+        p6.detach,
+        vec![vec![ba.clone(), ra.clone(), rm.addr.clone()]]
+    );
+    fx.cluster.fail_next_delete(rid.clone());
+    let fr = fx
+        .apply_opts(&g2, &ApplyOptions::with_expected_plan(&p6))
+        .await
+        .unwrap();
+    assert!(fr.failed.is_some_and(|x| x.addr == rm.addr));
+    let cc = |a| fx.cluster.create_count(a);
+    assert_eq!((cc(&q0.addr), cc(&ba), cc(&ra)), (1, 2, 2));
+    fx.apply_pinned(&g2).await;
+    let (r6, lv) = (fx.record().await, fx.cluster.live_resources());
+    assert!(r6.pending().is_empty() && r6.retiring().is_empty());
+    assert!(!lv.contains_key(&ob) && !lv.contains_key(&or) && !lv.contains_key(&rid));
+    assert!(lv.contains_key(&inv[&ra].id) && !lv.contains_key(&inv[&ba].id));
+    assert_eq!((cc(&ba), cc(&ra)), (3, 2));
+    assert!(!fx.plan(&g2).await.has_changes());
 }
 
 #[tokio::test]

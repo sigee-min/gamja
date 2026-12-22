@@ -24,7 +24,7 @@ use observe::{observe_initial, verify_retained_bindings};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(crate) struct EvaluatedPlan<'a> {
     pub(crate) prepared: BTreeMap<ResourceAddr, super::ResourceNode>,
@@ -325,11 +325,10 @@ pub(crate) async fn plan_with_record<'a>(
     let detach: Vec<Vec<ResourceAddr>> = detach_waves
         .iter()
         .map(|wave| {
-            wave.iter()
-                .map(|task| task.addr.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
+            let mut addrs: Vec<&ResourceAddr> = wave.iter().map(|task| &task.addr).collect();
+            addrs.sort_unstable();
+            addrs.dedup();
+            addrs.into_iter().cloned().collect()
         })
         .collect();
     let changes: Vec<_> = changes.into_values().collect();
