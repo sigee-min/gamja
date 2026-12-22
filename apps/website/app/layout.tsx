@@ -23,7 +23,7 @@ export default function Layout({ children }: { children: ReactNode }) {
         <meta property="og:image" content="/og.png" />
         <meta property="og:image:width" content="1200" />
         <meta property="og:image:height" content="630" />
-        <meta property="og:image:alt" content="Storage that branches: the block map of prod beside the map of a branch that shares its blocks." />
+        <meta property="og:image:alt" content="Storage that branches: the status page of the gamja admin console, with example data." />
       </head>
       <body>
         <RootProvider search={{ enabled: false }} theme={{ hotKey: false }}>
