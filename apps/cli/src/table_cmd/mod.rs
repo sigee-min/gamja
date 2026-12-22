@@ -4,13 +4,13 @@
 mod vector;
 
 use crate::remote::{ConnectionFlags, RemoteTarget};
-use crate::{ArgCursor, decode_hex, number, output::OutputFormat, text};
+use crate::{ArgCursor, number, output::OutputFormat, text};
 use contracts::table::{
     AttributeType, CompactVectorsReq, KeyScalar, PartitionDirectoryPort,
     PartitionDirectorySnapshot, PartitionId, PartitionRange, TableId, TableMetricsSnapshot,
     TableName, TablePort, TableSchema, VectorSearchPort,
 };
-use model::{Error, Result};
+use model::{Error, Result, hex::decode_vec};
 use std::{collections::BTreeSet, ffi::OsString};
 use transport::{
     AgentPool, ControllerClient, DescribeTableReply, DescribeTableRequest, ListTablesRequest,
@@ -258,20 +258,14 @@ pub(super) fn encode_split_key_for_schema(schema: &TableSchema, raw: &str) -> Re
 }
 
 pub(super) fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
-    let trimmed = input.trim().strip_prefix("0x").unwrap_or(input.trim());
+    let trimmed = input.trim();
+    let trimmed = trimmed.strip_prefix("0x").unwrap_or(trimmed);
     if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) || !trimmed.is_ascii() {
         return Err(Error::InvalidArgument(
             "split key hex must be non-empty even-length ASCII hex".into(),
         ));
     }
-    let mut out = Vec::with_capacity(trimmed.len() / 2);
-    for pair in trimmed.as_bytes().as_chunks::<2>().0 {
-        let chunk_str = std::str::from_utf8(pair)
-            .map_err(|e| Error::invalid_input("invalid split key hex", e))?;
-        let byte = decode_hex::<1>(chunk_str, "invalid split key hex")?[0];
-        out.push(byte);
-    }
-    Ok(out)
+    decode_vec(trimmed).map_err(|_| Error::InvalidArgument("invalid split key hex".into()))
 }
 
 fn aggregate_group_metrics(

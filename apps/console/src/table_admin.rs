@@ -1,7 +1,6 @@
 //! Guarded Table & Vector admin operations (`table_split_partition`, `table_compact_vectors`)
 //! executed under `AdminGuard`'s 4-layer confirmation + audit pattern.
 
-use crate::decode_hex;
 use contracts::{
     controller::{AdminOpReply, AuditListRequest},
     table::{
@@ -9,7 +8,7 @@ use contracts::{
         TableName, VectorSearchPort, validate_table_selector_str,
     },
 };
-use model::{Error, Result};
+use model::{Error, Result, hex::decode_vec};
 use transport::{AgentPool, ControllerClient, DescribeTableRequest, SplitPartitionRequest};
 
 pub(crate) fn validate_split_args(
@@ -45,25 +44,19 @@ pub(crate) fn validate_compact_args(
 }
 
 fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
-    let trimmed = input.trim().strip_prefix("0x").unwrap_or(input.trim());
+    let trimmed = input.trim();
+    let trimmed = trimmed.strip_prefix("0x").unwrap_or(trimmed);
     if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) || !trimmed.is_ascii() {
         return Err(Error::InvalidArgument(
             "split_key_hex must be non-empty even-length ASCII hex".into(),
         ));
     }
-    let byte_len = trimmed.len() / 2;
-    if byte_len > MAX_BOUNDARY_BYTES {
+    if trimmed.len() / 2 > MAX_BOUNDARY_BYTES {
         return Err(Error::InvalidArgument(
             "split_key_hex exceeds 2048 byte boundary limit".into(),
         ));
     }
-    let mut out = Vec::with_capacity(byte_len);
-    for pair in trimmed.as_bytes().as_chunks::<2>().0 {
-        let chunk_str = std::str::from_utf8(pair)
-            .map_err(|_| Error::InvalidArgument("invalid split_key_hex".into()))?;
-        out.push(decode_hex::<1>(chunk_str, "invalid split_key_hex")?[0]);
-    }
-    Ok(out)
+    decode_vec(trimmed).map_err(|_| Error::InvalidArgument("invalid split_key_hex".into()))
 }
 
 fn resolve_controller_table_id(ctrl: &ControllerClient, table: &str) -> Result<TableId> {
