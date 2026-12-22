@@ -70,6 +70,9 @@ pub(super) async fn observe(
     id: Option<&PhysicalId>,
     fence: &dyn MutationFence,
 ) -> Result<Option<Function<Value>>> {
+    if node.addr.kind != ResourceKind::Function {
+        return Err(invalid());
+    }
     let _guard = fence.publication_guard().await;
     let read = Observe {
         target: fence.target().clone(),
@@ -302,5 +305,101 @@ pub(super) async fn delete(
     {
         ServiceReply::Published(actual) if actual == id.0 => Ok(()),
         _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::*, sync::atomic::*};
+    use transport::public_client::credentials::*;
+    struct Stub(StackTarget);
+    #[async_trait]
+    impl CredentialProvider for Stub {
+        async fn credentials(&self) -> std::result::Result<Credentials, CredentialError> {
+            Ok(Credentials {
+                access_key_id: "k".into(),
+                secret_access_key: "s".into(),
+                session_token: None,
+                expires_at: None,
+            })
+        }
+    }
+    #[async_trait]
+    impl MutationFence for Stub {
+        fn target(&self) -> &StackTarget {
+            &self.0
+        }
+        fn lease(&self) -> Lease {
+            serde_json::from_value(json!({"token":"v1.l.s","holder":"h","expiresAtMs":1})).unwrap()
+        }
+        async fn checkpoint(&self) -> std::result::Result<(), StateError> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn observe_verifies_function_identity_across_drivers() {
+        use {Kind as K, ResourceKind as R};
+        let t = StackTarget::new("root", "shop", "main");
+        let (fence, hits) = (Stub(t.clone()), Arc::new(AtomicUsize::new(0)));
+        let body = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = format!("http://{}", ln.local_addr().unwrap());
+        let (sb, sh) = (body.clone(), hits.clone());
+        std::thread::spawn(move || {
+            for mut s in ln.incoming().flatten() {
+                let _ = s.read(&mut [0u8; 4096]);
+                sh.fetch_add(1, Ordering::SeqCst);
+                let b = sb.lock().clone();
+                let h = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", b.len());
+                let _ = s.write_all(h.as_bytes()).and_then(|_| s.write_all(&b));
+            }
+        });
+        let http = transport::http_client::HttpClient::new(Default::default()).unwrap();
+        let (p, s) = (
+            Arc::new(Stub(t.clone())),
+            Arc::new(auth::sigv4::SigV4Signer),
+        );
+        let client = Arc::new(PublicClient::new(&ep, "us-east-1", p, s, http).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let arn = |k, ns| resolve_arn("us-east-1", ns, k, "worker").to_aws_arn();
+        let (ok, ek, ea) = (
+            arn(R::Function, "root"),
+            arn(R::Trigger, "root"),
+            arn(R::Function, "other"),
+        );
+        for (kind, pk, name, inst, id, fa, mode) in [
+            (K::Function, R::Function, "worker", "i1", None, &ok, 0),
+            (K::Trigger, R::Function, "worker", "i1", None, &ok, 0),
+            (K::Trigger, R::Trigger, "worker", "i1", None, &ok, 1),
+            (K::Trigger, R::Function, "worker", "i1", None, &ek, 2),
+            (K::Trigger, R::Function, "other", "i1", None, &ok, 2),
+            (K::Trigger, R::Function, "worker", "i1", None, &ea, 2),
+            (K::Trigger, R::Function, "worker", "i2", Some("i1"), &ok, 2),
+        ] {
+            let cfg = json!({"FunctionName": name, "FunctionArn": fa, "RevisionId": "r1", "CodeSha256": "abc", "Role": "arn:gamja:iam::root:role/exec"});
+            *body.lock() = stack_rpc::encode(&Some(json!({"target": t, "logical": "worker", "instance_id": inst, "configuration": cfg}))).unwrap();
+            let (spec, c) = (
+                DRIVERS.iter().find(|s| s.0 == kind).unwrap(),
+                client.clone(),
+            );
+            let d = Data {
+                client: c,
+                kind,
+                spec,
+            };
+            let (addr, del) = (ResourceAddr::new(pk, "worker"), DeletionPolicy::Delete);
+            let n = ResourceNode::new(addr, "worker", Value::Null, vec![], del, false).unwrap();
+            let (want, before) = (id.map(PhysicalId::from), hits.load(Ordering::SeqCst));
+            let res = rt.block_on(observe(&d, &n, want.as_ref(), &fence));
+            match mode {
+                0 => assert_eq!(res.unwrap().unwrap().instance_id, "i1"),
+                1 => assert!(res.is_err() && hits.load(Ordering::SeqCst) == before),
+                _ => assert!(matches!(res, Err(DriverError::Conflict))),
+            }
+        }
     }
 }
