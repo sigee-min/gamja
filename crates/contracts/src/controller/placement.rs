@@ -10,39 +10,7 @@ pub(crate) fn unknown_err(prefix: &str, q: &str, value: &str, names: &[&str]) ->
     model::Error::InvalidArgument(s.into())
 }
 
-macro_rules! placement_enum {
-    ($(#[$meta:meta])* pub enum $name:ident ($norm:expr, $prefix:literal, $quote:literal) {
-        $($(#[$vmeta:meta])* $variant:ident => $text:literal $(| $alias:literal)*,)+
-    }) => {
-        $(#[$meta])*
-        #[derive(
-            Clone, Copy, Debug, Default, ::serde::Deserialize, ::serde::Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
-        )]
-        pub enum $name {
-            $($(#[$vmeta])* #[serde(rename = $text)] $variant,)+
-        }
-        impl $name {
-            /// Canonical lowercase wire representation.
-            #[must_use]
-            pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$variant => $text,)+ }
-            }
-            /// Parse a value case-insensitively; fails closed on unknown or empty values.
-            pub fn parse_str(value: &str) -> ::model::Result<Self> {
-                let key = ($norm)(value);
-                $(if key.eq_ignore_ascii_case($text) $(|| key.eq_ignore_ascii_case($alias))* {
-                    return Ok(Self::$variant);
-                })+
-                Err($crate::controller::unknown_err($prefix, $quote, value, &[$($text, $($alias,)*)+]))
-            }
-        }
-        impl ::std::str::FromStr for $name {
-            type Err = ::model::Error;
-            fn from_str(s: &str) -> ::model::Result<Self> { Self::parse_str(s) }
-        }
-    };
-}
-pub(crate) use placement_enum;
+pub(crate) use crate::enum_names::wire_enum as placement_enum;
 
 placement_enum! {
     /// Preferred failure-domain spread granularity for multi-member placement.
@@ -82,7 +50,7 @@ mod tests {
         let ms = [M::Nvme, M::Ssd, M::Hdd];
         for (i, s) in "zone,rack,node,device".split(',').enumerate() {
             let (v, up, j) = (ds[i], s.to_ascii_uppercase(), format!("\"{s}\""));
-            assert_eq!((v as usize, v.as_str()), (i, s));
+            assert_eq!((v as usize, v.as_str(), v.to_string()), (i, s, s.into()));
             assert!(D::parse_str(s).ok() == Some(v) && D::from_str(&up).ok() == Some(v));
             assert_eq!(serde_json::to_string(&v).ok(), Some(j.clone()));
             assert_eq!(serde_json::from_str::<D>(&j).ok(), Some(v));
@@ -99,7 +67,7 @@ mod tests {
         }
         for (i, s) in "nvme,ssd,hdd".split(',').enumerate() {
             let (v, up, j) = (ms[i], s.to_ascii_uppercase(), format!("\"{s}\""));
-            assert_eq!((v as usize, v.as_str()), (i, s));
+            assert_eq!((v as usize, v.as_str(), v.to_string()), (i, s, s.into()));
             assert!(M::parse_str(s).ok() == Some(v) && M::from_str(&up).ok() == Some(v));
             assert_eq!(serde_json::to_string(&v).ok(), Some(j.clone()));
             assert_eq!(serde_json::from_str::<M>(&j).ok(), Some(v));
@@ -115,7 +83,7 @@ mod tests {
         assert_eq!(T::default(), T::Hybrid);
         for (i, s) in "hot,hybrid,cold".split(',').enumerate() {
             let (v, up, j) = (ts[i], s.to_ascii_uppercase(), format!("\"{s}\""));
-            assert_eq!((v as usize, v.as_str()), (i, s));
+            assert_eq!((v as usize, v.as_str(), v.to_string()), (i, s, s.into()));
             assert!(T::parse_str(s).ok() == Some(v) && T::from_str(&up).ok() == Some(v));
             assert_eq!(serde_json::to_string(&v).ok(), Some(j.clone()));
             assert_eq!(serde_json::from_str::<T>(&j).ok(), Some(v));
