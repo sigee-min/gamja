@@ -18,9 +18,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
-    borrow::Borrow,
     collections::{BTreeMap, HashMap},
-    hash::{Hash, Hasher},
     rc::Rc,
 };
 
@@ -134,15 +132,10 @@ impl AutoRagIndexer<'_> {
         }
 
         let by_sk = index_existing_items(existing_items, &req, &attrs, &mut body_index);
-        let BodyIndex {
-            by_text,
-            mut entries,
-            occurrence_ids,
-        } = body_index;
-        drop(by_text);
+        drop(body_index.by_text);
         if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
             populate_missing_embeddings(
-                &mut entries,
+                &mut body_index.entries,
                 self.embedder,
                 self.embed_batch_size,
                 *expected_dim,
@@ -150,15 +143,15 @@ impl AutoRagIndexer<'_> {
         }
         let requires_dense_emb = attrs.vec_attr_dim.is_some();
         let mut skipped_unchanged_chunks = 0u64;
-        for (chunk, body_id) in planned.iter_mut().zip(occurrence_ids) {
-            let entry = &entries[body_id];
+        for (chunk, body_id) in planned.iter_mut().zip(body_index.occurrence_ids) {
+            let entry = &body_index.entries[body_id];
             if entry.cache.is_reused(requires_dense_emb) {
                 skipped_unchanged_chunks += 1;
             }
             chunk.cached_emb = entry.cached_emb.clone();
         }
         // Release index Rc clones so build_chunk_write_ops can move unique payloads in place.
-        drop(entries);
+        drop(body_index.entries);
 
         let (ops, chunk_item_keys, indexed_chunks) =
             build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
@@ -268,28 +261,6 @@ pub(super) fn build_chunk_record(
     Ok(record)
 }
 
-struct BodyKey(Rc<String>);
-
-impl Borrow<str> for BodyKey {
-    fn borrow(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl PartialEq for BodyKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.as_str() == other.0.as_str()
-    }
-}
-
-impl Eq for BodyKey {}
-
-impl Hash for BodyKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.as_str().hash(state);
-    }
-}
-
 #[derive(Clone, Copy)]
 enum CacheState {
     Miss,
@@ -311,7 +282,7 @@ struct BodyEntry {
 }
 
 struct BodyIndex {
-    by_text: HashMap<BodyKey, usize>,
+    by_text: HashMap<Rc<String>, usize>,
     entries: Vec<BodyEntry>,
     occurrence_ids: Vec<usize>,
 }
@@ -347,7 +318,7 @@ fn plan_chunks<'src>(
             body_index.occurrence_ids.reserve(cap);
         }
         for tc in chunks {
-            let (id, text, chunk_hash) = match body_index.by_text.get(tc.text.as_str()) {
+            let (id, text, chunk_hash) = match body_index.by_text.get(&tc.text) {
                 Some(&id) => {
                     let entry = &body_index.entries[id];
                     (id, Rc::clone(&entry.text), Rc::clone(&entry.chunk_hash))
@@ -363,7 +334,7 @@ fn plan_chunks<'src>(
                         None => diff::blake3_hex(text.as_bytes()),
                     });
                     let id = body_index.entries.len();
-                    body_index.by_text.insert(BodyKey(Rc::clone(&text)), id);
+                    body_index.by_text.insert(Rc::clone(&text), id);
                     body_index.entries.push(BodyEntry {
                         text: Rc::clone(&text),
                         chunk_hash: Rc::clone(&chunk_hash),
@@ -564,13 +535,11 @@ fn index_existing_items(
         let matched_body = req
             .prev_record
             .and_then(|_| match item.get(&attrs.body_attr) {
-                Some(AttributeValue::S(body)) => body_index
-                    .by_text
-                    .get(body.as_str())
-                    .copied()
-                    .filter(|&id| {
+                Some(AttributeValue::S(body)) => {
+                    body_index.by_text.get(body).copied().filter(|&id| {
                         verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)
-                    }),
+                    })
+                }
                 _ => None,
             });
         let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
