@@ -283,6 +283,106 @@ fn deterministic_index_and_retrieval() {
             assert!(meas("rf", false, &rep, None, 1).0.indexed_chunks == 1000 && br < bd);
         }
     }
+    type Pg = model::Result<(Vec<Item>, Option<TableKey>)>;
+    type M<T> = parking_lot::Mutex<T>;
+    type Q<T> = std::collections::VecDeque<T>;
+    type E = table::engine::TableEngine;
+    type C = Vec<Option<TableKey>>;
+    type U = AtomicUsize;
+    struct P(Arc<E>, M<Q<Pg>>, M<C>, U, DeterministicV1, U);
+    macro_rules! st { ($s:ident; $($f:ident($($a:ident:$t:ty),*)->$r:ty $b:block)*) => { $(fn $f(&$s,$($a:$t),*)->model::Result<$r>$b)* }; }
+    impl TablePort for P {
+        st! { self;
+            put_item(_r:&PutItemReq)->PutItemResp{Err(model::Error::FeatureNotActive)} get_item(_r:&GetItemReq)->GetItemResp{Err(model::Error::FeatureNotActive)}
+            update_item(_r:&UpdateItemReq)->UpdateItemResp{Err(model::Error::FeatureNotActive)} delete_item(_r:&DeleteItemReq)->DeleteItemResp{Err(model::Error::FeatureNotActive)}
+            batch_get(_r:&BatchGetReq)->BatchGetResp{Err(model::Error::FeatureNotActive)} batch_write(_r:&BatchWriteReq)->BatchWriteResp{Err(model::Error::FeatureNotActive)}
+            transact_write(_r:&TransactWriteReq)->TransactWriteResp{Err(model::Error::FeatureNotActive)} prepare_transact_item(_r:&PrepareTransactReq)->PrepareTransactResp{Err(model::Error::FeatureNotActive)}
+            commit_transact(_r:&CommitTransactReq)->(){Err(model::Error::FeatureNotActive)} abort_transact(_r:&AbortTransactReq)->(){Err(model::Error::FeatureNotActive)} table_metrics(_t:TableId)->TableMetricsSnapshot{Err(model::Error::FeatureNotActive)}
+            query(r:&QueryReq)->QueryResp{{assert!(r.consistent_read && r.scan_index_forward && r.limit == MAX_QUERY_LIMIT);self.2.lock().push(r.exclusive_start_key.clone());let (items, last_evaluated_key)=self.1.lock().pop_front().unwrap()?;Ok(QueryResp{items,last_evaluated_key,scanned_count:0})}}
+        }
+    }
+    impl AutoRagTableTarget for P {
+        st! { self;
+            publication_owner()->&E{Ok(&self.0)}
+            target_revision(t:TableId,o:&[u8;32])->TargetRevision{self.0.target_revision(t,o)}
+            settle_publication(t:TableId,o:TargetRevision)->(){self.0.settle_publication(t,o)}
+            publish_object(c:TargetChange<'_>)->(){self.3.fetch_add(1,Ordering::SeqCst);self.0.publish_object(c)}
+            get_table_schema_by_name(n:&TableName)->TableSchema{AutoRagTableTarget::get_table_schema_by_name(&*self.0,n)}
+            get_table_schema_by_id(i:TableId)->TableSchema{AutoRagTableTarget::get_table_schema_by_id(&*self.0,i)}
+        }
+    }
+    impl Embedder for P {
+        fn spec(&self) -> &EmbeddingProviderSpec {
+            self.4.spec()
+        }
+        st! { self; embed(t:&[&str])->Vec<Vec<f32>>{self.5.fetch_add(t.len(),Ordering::SeqCst);self.4.embed(t)} }
+    }
+    let e = DeterministicV1::from_spec(EmbeddingProviderSpec::deterministic("det", 8, 42)).unwrap();
+    let (a, d) = (Arc::new(eng.clone()), M::default());
+    let pg = Arc::new(P(a, d, M::default(), 0.into(), e, 0.into()));
+    let w = AutoRagWorker::new(eng.clone(), pg.clone()).with_table_target(pg.clone());
+    w.upsert_policy(&pol).unwrap();
+    let ck = |s: &str| TableKey {
+        pk: KeyScalar::String("c".into()),
+        sk: Some(KeyScalar::String(s.into())),
+    };
+    let r = |v: &[&Item], k: Option<&str>| Ok((v.iter().copied().cloned().collect(), k.map(ck)));
+    let rp = |ps: Vec<Pg>, id: &str, k: &str, ch: Option<&[Vec<u8>]>| {
+        let kd = if ch.is_some() { "put" } else { "delete" };
+        let j = serde_json::json!({"event_id":id,"kind":kd,"bucket":"docs","object_key":k,"etag":"1","content_type":"text/plain","timestamp_ms":1,"source_chunks":ch});
+        *pg.1.lock() = ps.into();
+        pg.5.store(0, Ordering::SeqCst);
+        pg.2.lock().clear();
+        let w0 = pg.3.load(Ordering::SeqCst);
+        let ev = serde_json::from_value(j).unwrap();
+        let o = w.process_event_for_policy(&pol, &ev).unwrap().unwrap();
+        let (s, ec) = (pg.2.lock().clone(), pg.5.load(Ordering::SeqCst));
+        (o, s, ec, pg.3.load(Ordering::SeqCst) - w0)
+    };
+    let (ab, ba, aa, pk) = (vc(&[0, 1]), vc(&[1, 0]), vc(&[0, 0]), |k| {
+        object_partition_key("docs", k)
+    });
+    let (pk_k, pk_m) = (pk("pk"), pk("pm"));
+    let _ = rp(vec![r(&[], None)], "p0", "pk", Some(&ab));
+    let (r0, r1) = (get(&pk_k, 0).unwrap(), get(&pk_k, 1).unwrap());
+    let wi = |x: Item, k: &str, v| x.into_iter().chain([(k.into(), v)]).collect::<Item>();
+    use AttributeValue::*;
+    let (d0, mut bsk) = (wi(r0.clone(), "emb", V(vec![9.0; 8])), r0.clone());
+    bsk.remove("sk");
+    let bi = wi(r1.clone(), "chunk_index", N("00".into()));
+    let sk3 = wi(r0.clone(), "sk", S(chunk_sort_key(3)));
+    let fr = wi(r1.clone(), "policy_id", S("other".into()));
+    let q = r(&[&r0, &d0, &bsk, &bi, &sk3], Some("2"));
+    let p1 = vec![r(&[], Some("1")), q, r(&[], None)];
+    let (o, s, ec, wr) = rp(p1, "p1", "pk", Some(&ab));
+    assert!((o.indexed_chunks, o.skipped_unchanged_chunks, ec, wr) == (2, 2, 0, 1));
+    assert!(s == [None, Some(ck("1")), Some(ck("2"))] && get(&pk_k, 3).is_none());
+    assert_eq!(get(&pk_k, 0).unwrap().get("emb"), r0.get("emb"));
+    let (o, _, ec, _) = rp(vec![r(&[&r1, &r0], None)], "p2", "pk", Some(&ba));
+    assert!((o.indexed_chunks, o.skipped_unchanged_chunks, ec) == (2, 2, 0));
+    let er = || Err(model::Error::backend_message("tail"));
+    let f = |a: &Item, b| vec![r(&[a], Some("1")), b];
+    let sl = Some(&ab[..]);
+    for (id, ps, ch, m) in [
+        ("f0", f(&r0, r(&[&fr], None)), sl, "foreign"),
+        ("f1", f(&r0, er()), sl, "tail"),
+        ("f2", f(&bsk, r(&[&fr], None)), None, "foreign"),
+        ("f3", f(&fr, er()), None, "tail"),
+    ] {
+        let (o, s, ec, wr) = rp(ps, id, "pk", ch);
+        assert!(!o.succeeded && o.error.unwrap().contains(m) && ec == 0 && wr == 0 && s.len() == 2);
+    }
+    let pd = vec![r(&[], Some("1")), r(&[&r0, &r1], Some("2")), r(&[], None)];
+    let (o, s, _, wr) = rp(pd, "d0", "pk", None);
+    assert!(o.deleted_chunks == 2 && wr == 1 && s.len() == 3 && get(&pk_k, 0).is_none());
+    let _ = rp(vec![r(&[], None)], "m0", "pm", Some(&aa));
+    let m0 = get(&pk_m, 0).unwrap();
+    let m1 = wi(get(&pk_m, 1).unwrap(), "emb", V(vec![2.0; 8]));
+    let ex = wi(m0.clone(), "sk", S(chunk_sort_key(2)));
+    let pm = vec![r(&[&m0], Some("1")), r(&[&m1, &ex], None)];
+    let (o, s, ec, wr) = rp(pm, "m1", "pm", Some(&aa));
+    assert!((o.indexed_chunks, o.skipped_unchanged_chunks, ec, wr) == (1, 2, 0, 1));
+    assert!(s.len() == 2 && get(&pk_m, 1).unwrap().get("emb") == m0.get("emb"));
 }
 
 #[test]

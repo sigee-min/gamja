@@ -3,7 +3,7 @@
 
 use super::{
     AutoRagIndexer, Embedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
-    batch::{ExistingItem, build_chunk_write_ops, query_owned_items},
+    batch::{ExistingItem, build_chunk_fields, build_chunk_write_ops, fold_owned_items},
     chunk_sort_key, object_partition_key,
 };
 use crate::auto_rag::{
@@ -95,66 +95,66 @@ impl AutoRagIndexer<'_> {
         };
 
         let pk = object_partition_key(req.bucket, req.object_key);
-        let existing_items = query_owned_items(
+        let (mut planned, mut body_index) = plan_chunks(
+            &req,
+            &source_chunks,
+            attrs.vec_attr_dim.as_ref().map(|_| derivation),
+        );
+        let mut fast_path = FastPathTracker::new(&req, &attrs, &pk, &source_chunks, &planned);
+        let mut by_sk = BTreeMap::new();
+        fold_owned_items(
             self.target,
             schema,
             &pk,
             req.policy,
             req.bucket,
             req.object_key,
+            |mut item| {
+                if let Some(mut fp) = fast_path.take() {
+                    if fp.observe(&mut item, &attrs, &pk, &planned) {
+                        fast_path = Some(fp);
+                        return;
+                    }
+                    fp.drain_into(&req, &attrs, &pk, &planned, &mut body_index, &mut by_sk);
+                }
+                index_existing_item(item, &req, &attrs, &mut body_index, &mut by_sk);
+            },
         )?;
-
-        let (mut planned, mut body_index) = plan_chunks(
-            &req,
-            &source_chunks,
-            attrs.vec_attr_dim.as_ref().map(|_| derivation),
-        );
-        if let Some(prev) = req.prev_record
-            && diff::digests_match(&prev.source_chunk_hashes, &source_chunks)
-            && fast_path_matches_target(&req, &attrs, &pk, &planned, &existing_items)
+        let (ops, chunk_item_keys, indexed_chunks, skipped_unchanged_chunks) = if let Some(ref fp) =
+            fast_path
+            && fp.is_complete(planned.len())
         {
-            let chunk_item_keys = prev.chunk_item_keys.clone();
-            drop(body_index);
-            drop(planned);
-            return Ok((
-                Vec::new(),
-                IndexedObjectOutcome {
-                    record: build_chunk_record(
-                        &req,
-                        derivation,
-                        take_source_chunk_hashes(source_chunks),
-                        chunk_item_keys,
-                    )?,
-                    indexed_chunks: 0,
-                    skipped_unchanged_chunks: existing_items.len() as u64,
-                },
-            ));
-        }
-
-        let by_sk = index_existing_items(existing_items, &req, &attrs, &mut body_index);
-        drop(body_index.by_text);
-        if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
-            populate_missing_embeddings(
-                &mut body_index.entries,
-                self.embedder,
-                self.embed_batch_size,
-                *expected_dim,
-            )?;
-        }
-        let requires_dense_emb = attrs.vec_attr_dim.is_some();
-        let mut skipped_unchanged_chunks = 0u64;
-        for (chunk, body_id) in planned.iter_mut().zip(body_index.occurrence_ids) {
-            let entry = &body_index.entries[body_id];
-            if entry.cache.is_reused(requires_dense_emb) {
-                skipped_unchanged_chunks += 1;
+            let keys = fp.prev.chunk_item_keys.clone();
+            let skipped = planned.len() as u64;
+            drop((fast_path, body_index, planned));
+            (Vec::new(), keys, 0, skipped)
+        } else {
+            if let Some(fp) = fast_path {
+                fp.drain_into(&req, &attrs, &pk, &planned, &mut body_index, &mut by_sk);
             }
-            chunk.cached_emb = entry.cached_emb.clone();
-        }
-        // Release index Rc clones so build_chunk_write_ops can move unique payloads in place.
-        drop(body_index.entries);
-
-        let (ops, chunk_item_keys, indexed_chunks) =
-            build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
+            drop(body_index.by_text);
+            if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
+                populate_missing_embeddings(
+                    &mut body_index.entries,
+                    self.embedder,
+                    self.embed_batch_size,
+                    *expected_dim,
+                )?;
+            }
+            let requires_dense_emb = attrs.vec_attr_dim.is_some();
+            let mut skipped = 0u64;
+            for (chunk, body_id) in planned.iter_mut().zip(body_index.occurrence_ids) {
+                let entry = &body_index.entries[body_id];
+                if entry.cache.is_reused(requires_dense_emb) {
+                    skipped += 1;
+                }
+                chunk.cached_emb = entry.cached_emb.clone();
+            }
+            // Release index Rc clones so build_chunk_write_ops can move unique payloads in place.
+            drop(body_index.entries);
+            let (ops, keys, indexed) = build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
+            (ops, keys, indexed, skipped)
+        };
         Ok((
             ops,
             IndexedObjectOutcome {
@@ -419,51 +419,73 @@ fn is_canonical_usize(raw: &str, expected: usize) -> bool {
         && raw.parse::<usize>().ok() == Some(expected)
 }
 
-fn fast_path_matches_target(
-    req: &IndexObjectRequest<'_>,
-    attrs: &ResolvedRagTableAttrs,
-    pk: &str,
-    planned: &[PlannedChunk<'_>],
-    existing_items: &[Item],
-) -> bool {
-    if attrs.chunk_hash_proof != ChunkHashProof::Available {
-        return false;
-    }
-    let Some(prev) = req.prev_record else {
-        return false;
-    };
+struct FastPathTracker<'a> {
+    prev: &'a DocChunkIndexRecord,
+    expected_attr_count: usize,
+    writes_body: bool,
+    seen_slots: Vec<bool>,
+    matched: Vec<(usize, Option<Vec<f32>>)>,
+}
 
-    let expected_len = planned.len();
-    if prev.chunk_item_keys.len() != expected_len || existing_items.len() != expected_len {
-        return false;
-    }
-    if !prev
-        .chunk_item_keys
-        .iter()
-        .enumerate()
-        .all(|(idx, (rec_pk, rec_sk))| rec_pk == pk && *rec_sk == chunk_sort_key(idx))
-    {
-        return false;
+impl<'a> FastPathTracker<'a> {
+    fn new(
+        req: &IndexObjectRequest<'a>,
+        attrs: &ResolvedRagTableAttrs,
+        pk: &str,
+        source_chunks: &[SourceChunk<'_>],
+        planned: &[PlannedChunk<'_>],
+    ) -> Option<Self> {
+        if attrs.chunk_hash_proof != ChunkHashProof::Available {
+            return None;
+        }
+        let prev = req.prev_record?;
+        if !diff::digests_match(&prev.source_chunk_hashes, source_chunks) {
+            return None;
+        }
+        let expected_len = planned.len();
+        if prev.chunk_item_keys.len() != expected_len {
+            return None;
+        }
+        if !prev
+            .chunk_item_keys
+            .iter()
+            .enumerate()
+            .all(|(idx, (rec_pk, rec_sk))| rec_pk == pk && *rec_sk == chunk_sort_key(idx))
+        {
+            return None;
+        }
+        Some(Self {
+            prev,
+            expected_attr_count: expected_item_attr_count(attrs),
+            writes_body: attrs.writes_body(),
+            seen_slots: vec![false; expected_len],
+            matched: Vec::with_capacity(expected_len),
+        })
     }
 
-    let writes_body = attrs.writes_body();
-    let expected_attr_count = expected_item_attr_count(attrs);
+    fn is_complete(&self, expected_len: usize) -> bool {
+        self.matched.len() == expected_len
+    }
 
-    let mut seen_slots = vec![false; expected_len];
-    for item in existing_items {
-        if item.len() != expected_attr_count {
+    fn observe(
+        &mut self,
+        item: &mut Item,
+        attrs: &ResolvedRagTableAttrs,
+        pk: &str,
+        planned: &[PlannedChunk<'_>],
+    ) -> bool {
+        if self.matched.len() == planned.len() || item.len() != self.expected_attr_count {
             return false;
         }
         let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
             return false;
         };
-        let Some(idx) = parse_chunk_slot(sk, &prev.chunk_item_keys) else {
+        let Some(idx) = parse_chunk_slot(sk, &self.prev.chunk_item_keys) else {
             return false;
         };
-        if seen_slots[idx] {
+        if self.seen_slots[idx] {
             return false;
         }
-        seen_slots[idx] = true;
         let expected = &planned[idx];
         if !attrs.payload_overrides(&attrs.pk_attr)
             && !matches!(item.get(&attrs.pk_attr), Some(AttributeValue::S(v)) if v == pk)
@@ -478,7 +500,7 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        if writes_body
+        if self.writes_body
             && !matches!(item.get(&attrs.body_attr), Some(AttributeValue::S(body)) if body == &*expected.text)
         {
             return false;
@@ -499,9 +521,59 @@ fn fast_path_matches_target(
         {
             return false;
         }
+        self.seen_slots[idx] = true;
+        let emb =
+            attrs
+                .vec_attr_dim
+                .as_ref()
+                .and_then(|(vec_attr, _)| match item.remove(vec_attr) {
+                    Some(AttributeValue::V(v)) => Some(v),
+                    _ => None,
+                });
+        self.matched.push((idx, emb));
+        true
     }
 
-    true
+    fn drain_into(
+        self,
+        req: &IndexObjectRequest<'_>,
+        attrs: &ResolvedRagTableAttrs,
+        pk: &str,
+        planned: &[PlannedChunk<'_>],
+        body_index: &mut BodyIndex,
+        by_sk: &mut BTreeMap<String, ExistingItem>,
+    ) {
+        for (idx, emb) in self.matched {
+            let sk = self.prev.chunk_item_keys[idx].1.clone();
+            let chunk = &planned[idx];
+            let mut fields = build_chunk_fields(req, attrs, pk, &sk, idx, chunk);
+            if let Some((vec_attr, _)) = &attrs.vec_attr_dim {
+                fields.remove(vec_attr);
+            }
+            let emb = emb.map(Rc::new);
+            let body = self.writes_body.then(|| {
+                let valid = emb.is_some();
+                record_cached_body(
+                    &mut body_index.entries[body_index.occurrence_ids[idx]],
+                    emb.as_ref(),
+                    valid,
+                );
+                Rc::clone(&chunk.text)
+            });
+            by_sk.insert(sk, ExistingItem { fields, body, emb });
+        }
+    }
+}
+
+fn record_cached_body(entry: &mut BodyEntry, emb: Option<&Rc<Vec<f32>>>, valid_emb: bool) {
+    if entry.cached_emb.is_none() {
+        if let (true, Some(emb)) = (valid_emb, emb) {
+            entry.cache = CacheState::Vector;
+            entry.cached_emb = Some(Rc::clone(emb));
+        } else {
+            entry.cache = CacheState::Body;
+        }
+    }
 }
 
 /// Verify that `item` carries independent `chunk_hash` proof for `expected_hash`.
@@ -515,49 +587,41 @@ fn verify_chunk_hash(item: &Item, attrs: &ResolvedRagTableAttrs, expected_hash: 
         )
 }
 
-fn index_existing_items(
-    items: Vec<Item>,
+fn index_existing_item(
+    item: Item,
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     body_index: &mut BodyIndex,
-) -> BTreeMap<String, ExistingItem> {
+    by_sk: &mut BTreeMap<String, ExistingItem>,
+) {
     // A row may move to another slot after editing. Reuse a single deduplicated payload
     // template per exact planned text only when the row's source/policy identity and
     // independent chunk-hash proof both match the current request.
-    let mut by_sk = BTreeMap::new();
+    let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
+        return;
+    };
+    let sk = sk.clone();
     let vec_attr_dim = attrs.vec_attr_dim.as_ref();
-
-    for item in items {
-        let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
-            continue;
-        };
-        let sk = sk.clone();
-        let matched_body = req
-            .prev_record
-            .and_then(|_| match item.get(&attrs.body_attr) {
-                Some(AttributeValue::S(body)) => {
-                    body_index.by_text.get(body).copied().filter(|&id| {
-                        verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)
-                    })
-                }
-                _ => None,
-            });
-        let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
-        if let Some(id) = matched_body {
-            let entry = &mut body_index.entries[id];
-            if entry.cached_emb.is_none() {
-                if let Some(emb) = existing.emb.as_ref().filter(|v| {
-                    vec_attr_dim
-                        .is_some_and(|(_, dim)| v.len() == *dim && v.iter().all(|x| x.is_finite()))
-                }) {
-                    entry.cache = CacheState::Vector;
-                    entry.cached_emb = Some(Rc::clone(emb));
-                } else {
-                    entry.cache = CacheState::Body;
-                }
+    let matched_body = req
+        .prev_record
+        .and_then(|_| match item.get(&attrs.body_attr) {
+            Some(AttributeValue::S(body)) => {
+                body_index.by_text.get(body).copied().filter(|&id| {
+                    verify_chunk_hash(&item, attrs, &body_index.entries[id].chunk_hash)
+                })
             }
-        }
-        by_sk.insert(sk, existing);
+            _ => None,
+        });
+    let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
+    if let Some(id) = matched_body {
+        let valid_emb = existing.emb.as_deref().is_some_and(|v| {
+            vec_attr_dim.is_some_and(|(_, dim)| v.len() == *dim && v.iter().all(|x| x.is_finite()))
+        });
+        record_cached_body(
+            &mut body_index.entries[id],
+            existing.emb.as_ref(),
+            valid_emb,
+        );
     }
-    by_sk
+    by_sk.insert(sk, existing);
 }
