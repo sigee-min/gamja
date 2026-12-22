@@ -3,9 +3,9 @@
 
 use super::{
     AutoRagIndexer, AutoRagTableTarget, IndexObjectRequest, PlannedChunk, chunk_sort_key,
-    object_partition_key,
+    object_partition_key, pipeline::is_canonical_usize,
 };
-use crate::auto_rag::schema::{ResolvedRagTableAttrs, chunk_fields};
+use crate::auto_rag::schema::{ChunkHashProof, ResolvedRagTableAttrs, chunk_fields};
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
     table::{
@@ -128,10 +128,38 @@ pub(super) fn fold_owned_items(
 }
 
 /// A queried row with shareable payload buffers and the remaining attributes intact.
+/// An empty `fields` map marks a slot whose metadata was proven by `FastPathTracker::observe`
+/// (`is_owned_row` guarantees every owned row retains `bucket`, `object_key`, and `policy_id`).
 pub(super) struct ExistingItem {
     pub(super) fields: Item,
     pub(super) body: Option<Rc<String>>,
     pub(super) emb: Option<Rc<Vec<f32>>>,
+}
+
+enum Field<'a> {
+    S(&'a str),
+    N(usize),
+}
+
+fn chunk_meta_fields<'a>(
+    req: &'a IndexObjectRequest<'_>,
+    attrs: &'a ResolvedRagTableAttrs,
+    pk: &'a str,
+    sk: &'a str,
+    idx: usize,
+    chunk: &'a PlannedChunk<'_>,
+) -> [(&'a str, Field<'a>); 8] {
+    use chunk_fields::*;
+    [
+        (&attrs.pk_attr, Field::S(pk)),
+        (&attrs.sk_attr, Field::S(sk)),
+        (BUCKET, Field::S(req.bucket)),
+        (OBJECT_KEY, Field::S(req.object_key)),
+        (POLICY_ID, Field::S(&req.policy.policy_id)),
+        (CHUNK_INDEX, Field::N(idx)),
+        (CHUNK_HASH, Field::S(&chunk.chunk_hash)),
+        (SOURCE_CHUNK_HASH, Field::S(chunk.source_chunk_hash)),
+    ]
 }
 
 impl ExistingItem {
@@ -156,15 +184,9 @@ impl ExistingItem {
         });
         Self { fields, body, emb }
     }
-
-    fn matches(&self, fields: &Item, chunk: &PlannedChunk<'_>, writes_body: bool) -> bool {
-        self.fields == *fields
-            && self.body.as_deref() == writes_body.then_some(&*chunk.text)
-            && self.emb == chunk.cached_emb
-    }
 }
 
-pub(super) fn build_chunk_fields(
+fn build_chunk_fields(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     pk: &str,
@@ -173,32 +195,13 @@ pub(super) fn build_chunk_fields(
     chunk: &PlannedChunk<'_>,
 ) -> Item {
     let mut item = Item::new();
-    item.insert(attrs.pk_attr.clone(), AttributeValue::S(pk.to_owned()));
-    item.insert(attrs.sk_attr.clone(), AttributeValue::S(sk.to_owned()));
-    item.insert(
-        chunk_fields::BUCKET.to_owned(),
-        AttributeValue::S(req.bucket.to_owned()),
-    );
-    item.insert(
-        chunk_fields::OBJECT_KEY.to_owned(),
-        AttributeValue::S(req.object_key.to_owned()),
-    );
-    item.insert(
-        chunk_fields::POLICY_ID.to_owned(),
-        AttributeValue::S(req.policy.policy_id.clone()),
-    );
-    item.insert(
-        chunk_fields::CHUNK_INDEX.to_owned(),
-        AttributeValue::N(idx.to_string()),
-    );
-    item.insert(
-        chunk_fields::CHUNK_HASH.to_owned(),
-        AttributeValue::S((*chunk.chunk_hash).clone()),
-    );
-    item.insert(
-        chunk_fields::SOURCE_CHUNK_HASH.to_owned(),
-        AttributeValue::S(chunk.source_chunk_hash.to_owned()),
-    );
+    for (k, v) in chunk_meta_fields(req, attrs, pk, sk, idx, chunk) {
+        let val = match v {
+            Field::S(s) => AttributeValue::S(s.to_owned()),
+            Field::N(n) => AttributeValue::N(n.to_string()),
+        };
+        item.insert(k.to_owned(), val);
+    }
     // Preserve the insertion precedence of payload attributes on custom schemas.
     item.remove(&attrs.body_attr);
     if let Some((vec_attr, _)) = &attrs.vec_attr_dim
@@ -218,20 +221,39 @@ pub(super) fn build_chunk_write_ops(
 ) -> (Vec<BatchWriteOp>, Vec<(String, String)>, u64) {
     let mut changed = Vec::new();
     let mut chunk_item_keys: Vec<(String, String)> = Vec::with_capacity(planned.len());
+    // Distinct metadata/payload keys let ordinary schemas compare without an owned Item.
+    let distinct_meta = attrs.chunk_hash_proof == ChunkHashProof::Available;
 
     for (idx, chunk) in planned.into_iter().enumerate() {
         let sk = chunk_sort_key(idx);
-        let fields = build_chunk_fields(req, attrs, pk, &sk, idx, &chunk);
         let writes_body = !attrs
             .vec_attr_dim
             .as_ref()
             .is_some_and(|(attr, _)| attr == &attrs.body_attr && chunk.cached_emb.is_some());
-        let unchanged_at_slot = by_sk
-            .remove(&sk)
-            .is_some_and(|old| old.matches(&fields, &chunk, writes_body));
+        let fields = (!distinct_meta).then(|| build_chunk_fields(req, attrs, pk, &sk, idx, &chunk));
+        let unchanged_at_slot = by_sk.remove(&sk).is_some_and(|old| {
+            let meta_ok = match &fields {
+                None if old.fields.is_empty() => true,
+                None => {
+                    let meta = chunk_meta_fields(req, attrs, pk, &sk, idx, &chunk);
+                    old.fields.len() == meta.len()
+                        && meta.iter().all(|(k, v)| match (v, old.fields.get(*k)) {
+                            (Field::S(e), Some(AttributeValue::S(g))) => g == e,
+                            (Field::N(e), Some(AttributeValue::N(g))) => {
+                                is_canonical_usize(g, *e, 1)
+                            }
+                            _ => false,
+                        })
+                }
+                Some(expected) => &old.fields == expected,
+            };
+            meta_ok
+                && old.body.as_deref() == writes_body.then_some(&*chunk.text)
+                && old.emb == chunk.cached_emb
+        });
         chunk_item_keys.push((pk.to_owned(), sk));
         if !unchanged_at_slot {
-            changed.push((fields, chunk, writes_body));
+            changed.push((idx, fields, chunk, writes_body));
         }
     }
 
@@ -239,7 +261,10 @@ pub(super) fn build_chunk_write_ops(
     let stale_keys: Vec<_> = by_sk.into_keys().collect();
     let indexed_chunks = changed.len() as u64;
     let mut ops = Vec::with_capacity(changed.len() + stale_keys.len());
-    for (mut fields, chunk, writes_body) in changed {
+    for (idx, owned, chunk, writes_body) in changed {
+        let mut fields = owned.unwrap_or_else(|| {
+            build_chunk_fields(req, attrs, pk, &chunk_item_keys[idx].1, idx, &chunk)
+        });
         if writes_body {
             fields.insert(
                 attrs.body_attr.clone(),
