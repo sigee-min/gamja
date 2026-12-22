@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! `volume::Store` keyspace encoding and `SlabPort`-backed overflow persistence for Auto-RAG.
 
-use super::object_digest_hex;
 use crate::{
     engine::codec::{TaggedPayload, decode_tagged_or_slab, decode_tagged_payload_prefix},
     keys::prefix_end,
@@ -43,12 +42,20 @@ fn policy_prefix(prefix: &[u8], policy_id: &str) -> Vec<u8> {
 }
 
 fn generation_prefix(prefix: &[u8], policy_id: &str, generation: u64) -> Vec<u8> {
-    [
-        prefix,
-        policy_id.as_bytes(),
-        format!("/g{generation}/").as_bytes(),
-    ]
-    .concat()
+    use std::io::Write;
+    let mut out = Vec::with_capacity(prefix.len() + policy_id.len() + 23);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(policy_id.as_bytes());
+    let _ = write!(out, "/g{generation}/");
+    out
+}
+
+fn append_object_digest_hex(out: &mut Vec<u8>, bucket: &str, object_key: &str) {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(bucket.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(object_key.as_bytes());
+    out.extend_from_slice(hasher.finalize().to_hex().as_bytes());
 }
 
 pub(crate) fn policy_key(policy_id: &str) -> Vec<u8> {
@@ -71,7 +78,8 @@ pub(crate) fn idx_key_for_generation(
     object_key: &str,
 ) -> Vec<u8> {
     let mut out = idx_generation_prefix(policy_id, generation);
-    out.extend_from_slice(object_digest_hex(bucket, object_key).as_bytes());
+    out.reserve(blake3::OUT_LEN * 2);
+    append_object_digest_hex(&mut out, bucket, object_key);
     out
 }
 
@@ -246,6 +254,19 @@ pub(crate) fn encode_doc_meta_inline(meta: &AutoRagDocMeta) -> Result<Vec<u8>> {
     check_inline_bound(encode_doc_meta(meta)?)
 }
 
+pub(crate) fn load_idx_snap_with_key(
+    snap: &Snapshot,
+    slab: &dyn SlabPort,
+    key_buf: &mut Vec<u8>,
+    prefix_len: usize,
+    bucket: &str,
+    object_key: &str,
+) -> Result<Option<DocChunkIndexRecord>> {
+    key_buf.truncate(prefix_len);
+    append_object_digest_hex(key_buf, bucket, object_key);
+    snap.get_with(key_buf, |raw| read_tagged_index_snap(slab, raw))
+}
+
 pub(crate) fn load_idx_snap_for_generation(
     snap: &Snapshot,
     slab: &dyn SlabPort,
@@ -254,8 +275,10 @@ pub(crate) fn load_idx_snap_for_generation(
     bucket: &str,
     object_key: &str,
 ) -> Result<Option<DocChunkIndexRecord>> {
-    let key = idx_key_for_generation(policy_id, generation, bucket, object_key);
-    snap.get_with(&key, |raw| read_tagged_index_snap(slab, raw))
+    let mut key_buf = idx_generation_prefix(policy_id, generation);
+    let prefix_len = key_buf.len();
+    key_buf.reserve(blake3::OUT_LEN * 2);
+    load_idx_snap_with_key(snap, slab, &mut key_buf, prefix_len, bucket, object_key)
 }
 
 pub(crate) fn load_job_snap(

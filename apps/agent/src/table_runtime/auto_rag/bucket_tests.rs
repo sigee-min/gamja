@@ -1424,6 +1424,98 @@ mod scale {
         r.clear_read_fault("docs", "all/f.txt");
         Ok(())
     }
+
+    #[test]
+    fn c4r_backfill_page_selection_contract() -> Result<()> {
+        let (dir, r) = (tempfile::tempdir()?, Arc::new(InMemBucketReader::new()));
+        let emb = Arc::new(AtomicUsize::new(0));
+        let fx = SingleNodeFixture::create(&dir.path().join("c4r.img"), 1 << 30)?;
+        let (st, rt) = (fx.tr.engine().store(), fx.runtime(r.clone()));
+        rt.set_backfill_concurrency(2);
+        rt.calls.store(Some(Arc::clone(&emb)));
+        let (pid, bk) = ("bucket.docs", "docs");
+        let ik = |k: &str| {
+            let h = blake3::hash(format!("{bk}\0{k}").as_bytes()).to_hex();
+            [b"\x82rag_idx/bucket.docs/g0/".as_slice(), h.as_bytes()].concat()
+        };
+        let sl = "w0000 ".repeat(1800);
+        let slen = sl.len() as u64;
+        r.put(bk, "a.txt", "e1", b"in".into());
+        r.put(bk, "b.txt", "e2", sl.into_bytes());
+        r.put(bk, "c.txt", "e3", b"sm".into());
+        let mut req = put_req(bk, true);
+        req.sparse_bm25 = Some(false);
+        rt.put_bucket_auto_index(&req)?;
+        let w = rt.zero_egress_worker();
+        let mut p1 = w.get_policy(pid)?.unwrap();
+        let p0 = p1.clone();
+        (p1.chunk_tokens, p1.chunk_overlap) = (16, 0);
+        w.replace_policy(&p1, Some(&p0))?;
+        assert!(rt.step_bucket_jobs(16)? > 0);
+        assert_eq!(st.snapshot()?.get(&ik("a.txt"))?.unwrap()[0], 0x00);
+        assert_eq!(st.snapshot()?.get(&ik("b.txt"))?.unwrap()[0], 0x03);
+        let (mut saw, mut gens, mut saved) = (Vec::new(), Vec::new(), None);
+        let (dups, empty) = (["a.txt", "b.txt", "a.txt"], [&""[..0]; 0]);
+        w.visit_index_records_for_generation(pid, 0, bk, empty, |k| k, |_, _| Ok(()))?;
+        assert!(st.min_active_reader_gen().is_none());
+        let mut vis = |k, rec: Option<contracts::auto_rag::DocChunkIndexRecord>| {
+            gens.push(st.min_active_reader_gen());
+            if saw.is_empty() {
+                saved = st.snapshot()?.get(&ik("b.txt"))?.map(|b| b.to_vec());
+                st.put_kv(&ik("b.txt"), b"corrupt")?;
+            }
+            saw.push((k, rec.and_then(|x| x.source_etag)));
+            Ok(())
+        };
+        w.visit_index_records_for_generation(pid, 0, bk, dups, |k| k, &mut vis)?;
+        let want = [("a.txt", "e1"), ("b.txt", "e2"), ("a.txt", "e1")];
+        let want: Vec<_> = want.into_iter().map(|(k, e)| (k, Some(e.into()))).collect();
+        assert!(st.min_active_reader_gen().is_none() && gens[0].is_some());
+        assert!(gens.iter().all(|g| *g == gens[0]) && saw == want);
+        let rerun = || {
+            let mut j = w.get_bucket_job(bk)?.unwrap();
+            (j.backfill_done, j.backfill_cursor_after_key) = (false, None);
+            w.put_bucket_job(&j)
+        };
+        let rc = || r.read_calls.swap(0, Ordering::Relaxed);
+        let _ = rc();
+        rerun()?;
+        assert!(matches!(rt.step_bucket_jobs(16), Err(Error::Corruption(_))) && rc() == 0);
+        st.put_kv(&ik("b.txt"), saved.as_deref().unwrap())?;
+        let etag =
+            |x: Option<contracts::auto_rag::DocChunkIndexRecord>| x.and_then(|r| r.source_etag);
+        let got = w.get_index_records_for_generation(pid, 0, bk, &dups)?;
+        assert!(
+            got.into_iter()
+                .map(etag)
+                .eq(want.into_iter().map(|(_, e)| e))
+        );
+        let e0 = emb.load(Ordering::Relaxed);
+        rerun()?;
+        let n = rt.step_bucket_jobs(16)?;
+        assert_eq!((n, rc(), emb.load(Ordering::Relaxed)), (3, 0, e0));
+        r.put(bk, "c.txt", "e3", vec![b'z'; slen as usize + 1024]);
+        r.put(bk, "d.txt", "e4", b"new".into());
+        let mut p2 = p1.clone();
+        p2.max_object_bytes = slen + 512;
+        w.replace_policy(&p2, Some(&p1))?;
+        rerun()?;
+        assert!(rt.step_bucket_jobs(16)? == 3 && rc() == 1);
+        let g = |k| w.get_index_record_for_generation(pid, 0, bk, k);
+        assert!(g("c.txt")?.is_none() && g("d.txt")?.is_some());
+        r.put(bk, "z.txt", "ez", b"late".into());
+        r.set_read_fault(bk, "z.txt", ReadFault::Backend("boom"));
+        let sp = contracts::embedding::EmbeddingProviderSpec::deterministic("local-8d", 8, 9);
+        rt.install_provider("local", sp)?;
+        req.provider_id = Some("local-8d".into());
+        rt.put_bucket_auto_index(&req)?;
+        let _ = rt.step_bucket_jobs(16)?;
+        let j = w.get_bucket_job(bk)?.unwrap();
+        let pd = j.pending_generation.unwrap();
+        assert_eq!((j.active_generation, pd.failed), (0, 1));
+        assert!(pd.cursor_after_key.is_none());
+        Ok(())
+    }
 }
 
 fn check_embeddings(objects: usize, calls: usize) -> std::result::Result<(), usize> {
