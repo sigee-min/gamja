@@ -108,6 +108,8 @@ fn deterministic_index_and_retrieval() {
         AtomicUsize,
         parking_lot::Mutex<Vec<String>>,
         AtomicU8,
+        parking_lot::Mutex<Vec<usize>>,
+        AtomicUsize,
     );
     impl Embedder for CE<'_> {
         fn spec(&self) -> &EmbeddingProviderSpec {
@@ -116,7 +118,15 @@ fn deterministic_index_and_retrieval() {
         fn embed(&self, t: &[&str]) -> model::Result<Vec<Vec<f32>>> {
             self.1.fetch_add(t.len(), Ordering::SeqCst);
             self.2.lock().extend(t.iter().map(|s| (*s).into()));
-            match self.3.load(Ordering::SeqCst) {
+            let (mut lens, fa) = (self.4.lock(), self.5.load(Ordering::SeqCst));
+            lens.push(t.len());
+            let mode = if fa == 0 || lens.len() == fa {
+                self.3.load(Ordering::SeqCst)
+            } else {
+                0
+            };
+            drop(lens);
+            match mode {
                 1 => Err(model::Error::backend_message("down")),
                 2 => Ok(vec![]),
                 3 => Ok(vec![vec![0.0; 7]; t.len()]),
@@ -125,7 +135,14 @@ fn deterministic_index_and_retrieval() {
             }
         }
     }
-    let ce = CE(&emb, 0.into(), Default::default(), 0.into());
+    let ce = CE(
+        &emb,
+        0.into(),
+        Default::default(),
+        0.into(),
+        Default::default(),
+        0.into(),
+    );
     let cdc = model::cdc::FastCdcParams::new(64, 64, 64);
     let ix = AutoRagIndexer::new(&eng, Some(&ce), cdc).with_embed_batch_size(2);
     let no_e = AutoRagIndexer::new(&eng, None, cdc);
@@ -246,6 +263,34 @@ fn deterministic_index_and_retrieval() {
         assert!(e.to_string().contains(s));
     }
     ce.3.store(0, Ordering::SeqCst);
+    let bl = || std::mem::take(&mut *ce.4.lock());
+    let t65: Vec<_> = (0..65)
+        .map(|i| format!("c{i:05}{}", "x".repeat(58)))
+        .collect();
+    let c65: Vec<_> = t65.iter().map(|s| s.as_bytes().to_vec()).collect();
+    let ix_b = |n| AutoRagIndexer::new(&eng, Some(&ce), cdc).with_embed_batch_size(n);
+    let _ = (q(), bl());
+    let p65 = run(&ix_b(64), &pol, "c65", true, &c65, None).unwrap();
+    assert!(p65.indexed_chunks == 65 && bl() == [64, 1] && q() == t65);
+    let z65 = run(&no_e, &pol, "c65", true, &c65, Some(&p65.record)).unwrap();
+    assert!((z65.indexed_chunks, z65.skipped_unchanged_chunks) == (0, 65) && bl().is_empty());
+    for i in [0, 2, 64] {
+        drop_e(&object_partition_key("docs", "c65"), i);
+    }
+    let m65 = run(&ix_b(2), &pol, "c65", true, &c65, Some(&p65.record)).unwrap();
+    assert!((m65.indexed_chunks, m65.skipped_unchanged_chunks) == (3, 62));
+    assert!(bl() == [2, 1] && q() == [t65[0].as_str(), &t65[2], &t65[64]]);
+    let _ = run(&ix_b(usize::MAX), &pol, "c65m", true, &c65, None).unwrap();
+    assert!(bl() == [65] && q() == t65);
+    ce.5.store(2, Ordering::SeqCst);
+    for (m, s) in [(1, "down"), (2, "mismatch"), (3, "dim"), (4, "dim")] {
+        ce.3.store(m, Ordering::SeqCst);
+        let e = run(&ix_b(64), &pol, "lb", true, &c65, None).unwrap_err();
+        let none = get(&object_partition_key("docs", "lb"), 0).is_none();
+        assert!(e.to_string().contains(s) && bl() == [64, 1] && none);
+    }
+    ce.3.store(0, Ordering::SeqCst);
+    ce.5.store(0, Ordering::SeqCst);
     let mut sp: AutoRagPolicy = serde_json::from_str(r#"{"policy_id":"sp","source_bucket":"docs","target_table":"rag.sp","vector_index_name":"vec","chunk_tokens":32,"chunk_overlap":0,"sparse_bm25":true,"provider_dims":null,"provider_id":null,"max_object_bytes":1048576,"enabled":true,"created_at_ms":0,"updated_at_ms":0}"#).unwrap();
     sp.binding = pol.binding.clone();
     ensure_rag_table(&eng, TableId(8), &sp, "root").unwrap();

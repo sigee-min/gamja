@@ -18,6 +18,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap},
     rc::Rc,
 };
@@ -135,7 +136,7 @@ impl AutoRagIndexer<'_> {
             drop(body_index.by_text);
             if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
                 populate_missing_embeddings(
-                    &mut body_index.entries,
+                    &body_index.entries,
                     self.embedder,
                     self.embed_batch_size,
                     *expected_dim,
@@ -148,7 +149,7 @@ impl AutoRagIndexer<'_> {
                 if entry.cache.is_reused(requires_dense_emb) {
                     skipped += 1;
                 }
-                chunk.cached_emb = entry.cached_emb.clone();
+                chunk.cached_emb = entry.cached_emb.get().cloned();
             }
             // Release index Rc clones so build_chunk_write_ops can move unique payloads in place.
             drop(body_index.entries);
@@ -171,30 +172,38 @@ impl AutoRagIndexer<'_> {
     }
 }
 
-/// Embed each uncached distinct body in first-occurrence order using the request-local table.
+/// Embed each uncached distinct body in first-occurrence order using one reused batch.
 fn populate_missing_embeddings(
-    entries: &mut [BodyEntry],
+    entries: &[BodyEntry],
     embedder: Option<&dyn Embedder>,
     batch_size: usize,
     expected_dim: usize,
 ) -> Result<()> {
-    let missing: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(id, entry)| entry.cached_emb.is_none().then_some(id))
-        .collect();
-    for batch in missing.chunks(batch_size) {
-        let texts: Vec<&str> = batch.iter().map(|&id| entries[id].text.as_str()).collect();
-        let vecs = embedder
-            .ok_or_else(|| Error::InvalidArgument("embedding provider unavailable".into()))?
-            .embed(&texts)?;
-        assign_vectors(entries, batch, vecs, expected_dim)?;
+    let it = entries.iter().enumerate();
+    let mut missing = it.filter(|(_, e)| e.cached_emb.get().is_none()).peekable();
+    if missing.peek().is_none() {
+        return Ok(());
     }
-    Ok(())
+    let emb =
+        embedder.ok_or_else(|| Error::InvalidArgument("embedding provider unavailable".into()))?;
+    let cap = batch_size.min(entries.len());
+    let (mut batch, mut texts) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+    loop {
+        batch.clear();
+        texts.clear();
+        for (id, e) in missing.by_ref().take(batch_size) {
+            batch.push(id);
+            texts.push(e.text.as_str());
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        assign_vectors(entries, &batch, emb.embed(&texts)?, expected_dim)?;
+    }
 }
 
 fn assign_vectors(
-    entries: &mut [BodyEntry],
+    entries: &[BodyEntry],
     batch: &[usize],
     vecs: Vec<Vec<f32>>,
     expected_dim: usize,
@@ -210,7 +219,7 @@ fn assign_vectors(
                 "Embedder returned invalid dimension or non-finite vector".into(),
             ));
         }
-        entries[id].cached_emb = Some(Rc::new(vec));
+        let _ = entries[id].cached_emb.set(Rc::new(vec));
     }
     Ok(())
 }
@@ -278,7 +287,7 @@ struct BodyEntry {
     text: Rc<String>,
     chunk_hash: Rc<String>,
     cache: CacheState,
-    cached_emb: Option<Rc<Vec<f32>>>,
+    cached_emb: OnceCell<Rc<Vec<f32>>>,
 }
 
 struct BodyIndex {
@@ -339,7 +348,7 @@ fn plan_chunks<'src>(
                         text: Rc::clone(&text),
                         chunk_hash: Rc::clone(&chunk_hash),
                         cache: CacheState::Miss,
-                        cached_emb: None,
+                        cached_emb: OnceCell::new(),
                     });
                     (id, text, chunk_hash)
                 }
@@ -579,10 +588,10 @@ impl<'a> FastPathTracker<'a> {
 }
 
 fn record_cached_body(entry: &mut BodyEntry, emb: Option<&Rc<Vec<f32>>>, valid_emb: bool) {
-    if entry.cached_emb.is_none() {
+    if entry.cached_emb.get().is_none() {
         if let (true, Some(emb)) = (valid_emb, emb) {
             entry.cache = CacheState::Vector;
-            entry.cached_emb = Some(Rc::clone(emb));
+            let _ = entry.cached_emb.set(Rc::clone(emb));
         } else {
             entry.cache = CacheState::Body;
         }
