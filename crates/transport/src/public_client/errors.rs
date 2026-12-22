@@ -6,198 +6,119 @@ use contracts::public_api::ServiceId;
 use http::{HeaderMap, StatusCode};
 use std::fmt;
 
-// Wire error strings matching `contracts::sqs::SqsErrorCode::aws_code()` (keeps `public-client`
-// free of the `sqs`/`table` feature dependency).
-const SQS_NON_EXISTENT_QUEUE: &str = "AWS.SimpleQueueService.NonExistentQueue";
-const SQS_QUEUE_NAME_EXISTS: &str = "QueueAlreadyExists";
-const SQS_QUEUE_DELETED_RECENTLY: &str = "AWS.SimpleQueueService.QueueDeletedRecently";
-const SQS_PURGE_QUEUE_IN_PROGRESS: &str = "AWS.SimpleQueueService.PurgeQueueInProgress";
+// One grouped declaration owns variants, accepted wire spellings (including the SQS spellings
+// matching `contracts::sqs::SqsErrorCode::aws_code()`, keeping `public-client` free of the
+// `sqs`/`table` feature dependency), and const category predicates.
+macro_rules! aws_error_codes {
+    ($(
+        $(#[$doc:meta])*
+        $group:ident $(=> $pred:ident)? {
+            $($variant:ident $(| $alias:literal)?,)*
+        }
+    )*) => {
+        /// The error codes needed by reconciliation drivers. Unknown wire codes stay
+        /// opaque: never propagate an untrusted response body or message into logs.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum AwsErrorCode {
+            $($($variant,)*)*
+            Unknown,
+        }
 
-/// The error codes needed by reconciliation drivers. Unknown wire codes stay
-/// opaque: never propagate an untrusted response body or message into logs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AwsErrorCode {
-    // Absence / not-found codes
-    ResourceNotFoundException,
-    NotFoundException,
-    NotFound,
-    NoSuchBucket,
-    NoSuchKey,
-    NoSuchBucketPolicy,
-    QueueDoesNotExist,
-    RepositoryNotFoundException,
-    ImageNotFoundException,
-    LayersNotFoundException,
-    // Conflict / already-exists / precondition codes
-    ConflictException,
-    Conflict,
-    ResourceInUseException,
-    ResourceAlreadyExistsException,
-    ResourceExistsException,
-    AlreadyExistsException,
-    ResourceConflictException,
-    ConditionalCheckFailedException,
-    TransactionConflictException,
-    IdempotentParameterMismatchException,
-    PreconditionFailed,
-    PreconditionFailedException,
-    OperationAborted,
-    BucketAlreadyExists,
-    BucketAlreadyOwnedByYou,
-    BucketNotEmpty,
-    QueueNameExists,
-    QueueDeletedRecently,
-    PurgeQueueInProgress,
-    RepositoryAlreadyExistsException,
-    RepositoryNotEmptyException,
-    ImageTagAlreadyExistsException,
-    // Transaction cancellation (ambiguous without per-item reasons)
-    TransactionCanceledException,
-    // Throttling / capacity codes
-    Throttling,
-    ThrottlingException,
-    TooManyRequestsException,
-    RequestLimitExceeded,
-    ProvisionedThroughputExceededException,
-    SlowDown,
-    // Auth / validation codes
-    AccessDenied,
-    AccessDeniedException,
-    ExpiredToken,
-    InvalidIdentityToken,
-    UnrecognizedClientException,
-    InvalidSignatureException,
-    ValidationException,
-    InvalidParameterException,
-    InvalidParameterValueException,
-    InvalidParameterValue,
-    Unknown,
+        impl AwsErrorCode {
+            pub fn from_wire(raw: &str) -> Self {
+                #[allow(non_upper_case_globals)]
+                mod wire {
+                    $($(pub const $variant: &str = stringify!($variant);)*)*
+                }
+                let code = raw
+                    .trim()
+                    .rsplit('#')
+                    .next()
+                    .unwrap_or(raw)
+                    .split([':', ';'])
+                    .next()
+                    .unwrap_or(raw)
+                    .trim();
+                match code {
+                    $($(wire::$variant $(| $alias)? => Self::$variant,)*)*
+                    _ => Self::Unknown,
+                }
+            }
+
+            $(aws_error_codes!(@pred $(#[$doc])* $($pred)? { $($variant,)* });)*
+        }
+    };
+    (@pred $(#[$doc:meta])* $pred:ident { $($variant:ident,)* }) => {
+        $(#[$doc])*
+        pub const fn $pred(self) -> bool {
+            matches!(self, $(Self::$variant)|*)
+        }
+    };
+    (@pred $(#[$doc:meta])* { $($variant:ident,)* }) => {};
 }
 
-impl AwsErrorCode {
-    pub fn from_wire(raw: &str) -> Self {
-        let code = raw
-            .trim()
-            .rsplit('#')
-            .next()
-            .unwrap_or(raw)
-            .split([':', ';'])
-            .next()
-            .unwrap_or(raw)
-            .trim();
-        match code {
-            "ResourceNotFoundException" => Self::ResourceNotFoundException,
-            "NotFoundException" => Self::NotFoundException,
-            "NotFound" => Self::NotFound,
-            "NoSuchBucket" => Self::NoSuchBucket,
-            "NoSuchKey" => Self::NoSuchKey,
-            "NoSuchBucketPolicy" => Self::NoSuchBucketPolicy,
-            "QueueDoesNotExist" | SQS_NON_EXISTENT_QUEUE => Self::QueueDoesNotExist,
-            "RepositoryNotFoundException" => Self::RepositoryNotFoundException,
-            "ImageNotFoundException" => Self::ImageNotFoundException,
-            "LayersNotFoundException" => Self::LayersNotFoundException,
-            "ConflictException" => Self::ConflictException,
-            "Conflict" => Self::Conflict,
-            "ResourceInUseException" => Self::ResourceInUseException,
-            "ResourceAlreadyExistsException" => Self::ResourceAlreadyExistsException,
-            "ResourceExistsException" => Self::ResourceExistsException,
-            "AlreadyExistsException" => Self::AlreadyExistsException,
-            "ResourceConflictException" => Self::ResourceConflictException,
-            "ConditionalCheckFailedException" => Self::ConditionalCheckFailedException,
-            "TransactionCanceledException" => Self::TransactionCanceledException,
-            "TransactionConflictException" => Self::TransactionConflictException,
-            "IdempotentParameterMismatchException" => Self::IdempotentParameterMismatchException,
-            "PreconditionFailed" => Self::PreconditionFailed,
-            "PreconditionFailedException" => Self::PreconditionFailedException,
-            "OperationAborted" => Self::OperationAborted,
-            "BucketAlreadyExists" => Self::BucketAlreadyExists,
-            "BucketAlreadyOwnedByYou" => Self::BucketAlreadyOwnedByYou,
-            "BucketNotEmpty" => Self::BucketNotEmpty,
-            "QueueNameExists" | SQS_QUEUE_NAME_EXISTS => Self::QueueNameExists,
-            "QueueDeletedRecently" | SQS_QUEUE_DELETED_RECENTLY => Self::QueueDeletedRecently,
-            "PurgeQueueInProgress" | SQS_PURGE_QUEUE_IN_PROGRESS => Self::PurgeQueueInProgress,
-            "RepositoryAlreadyExistsException" => Self::RepositoryAlreadyExistsException,
-            "RepositoryNotEmptyException" => Self::RepositoryNotEmptyException,
-            "ImageTagAlreadyExistsException" => Self::ImageTagAlreadyExistsException,
-            "Throttling" => Self::Throttling,
-            "ThrottlingException" => Self::ThrottlingException,
-            "TooManyRequestsException" => Self::TooManyRequestsException,
-            "RequestLimitExceeded" => Self::RequestLimitExceeded,
-            "ProvisionedThroughputExceededException" => {
-                Self::ProvisionedThroughputExceededException
-            }
-            "SlowDown" => Self::SlowDown,
-            "AccessDenied" => Self::AccessDenied,
-            "AccessDeniedException" => Self::AccessDeniedException,
-            "ExpiredToken" => Self::ExpiredToken,
-            "InvalidIdentityToken" => Self::InvalidIdentityToken,
-            "UnrecognizedClientException" => Self::UnrecognizedClientException,
-            "InvalidSignatureException" => Self::InvalidSignatureException,
-            "ValidationException" => Self::ValidationException,
-            "InvalidParameterException" => Self::InvalidParameterException,
-            "InvalidParameterValueException" => Self::InvalidParameterValueException,
-            "InvalidParameterValue" => Self::InvalidParameterValue,
-            _ => Self::Unknown,
-        }
+aws_error_codes! {
+    not_found => is_not_found {
+        ResourceNotFoundException,
+        NotFoundException,
+        NotFound,
+        NoSuchBucket,
+        NoSuchKey,
+        NoSuchBucketPolicy,
+        QueueDoesNotExist | "AWS.SimpleQueueService.NonExistentQueue",
+        RepositoryNotFoundException,
+        ImageNotFoundException,
+        LayersNotFoundException,
     }
-
-    pub const fn is_not_found(self) -> bool {
-        matches!(
-            self,
-            Self::ResourceNotFoundException
-                | Self::NotFoundException
-                | Self::NotFound
-                | Self::NoSuchBucket
-                | Self::NoSuchKey
-                | Self::NoSuchBucketPolicy
-                | Self::QueueDoesNotExist
-                | Self::RepositoryNotFoundException
-                | Self::ImageNotFoundException
-                | Self::LayersNotFoundException
-        )
-    }
-
     /// Whether this top-level code unambiguously identifies a conflict.
     /// Transaction cancellation can also indicate validation or throughput failures,
     /// so its top-level code remains unclassified.
-    pub const fn is_conflict(self) -> bool {
-        matches!(
-            self,
-            Self::ConflictException
-                | Self::Conflict
-                | Self::ResourceInUseException
-                | Self::ResourceAlreadyExistsException
-                | Self::ResourceExistsException
-                | Self::AlreadyExistsException
-                | Self::ResourceConflictException
-                | Self::ConditionalCheckFailedException
-                | Self::TransactionConflictException
-                | Self::IdempotentParameterMismatchException
-                | Self::PreconditionFailed
-                | Self::PreconditionFailedException
-                | Self::OperationAborted
-                | Self::BucketAlreadyExists
-                | Self::BucketAlreadyOwnedByYou
-                | Self::BucketNotEmpty
-                | Self::QueueNameExists
-                | Self::QueueDeletedRecently
-                | Self::PurgeQueueInProgress
-                | Self::RepositoryAlreadyExistsException
-                | Self::RepositoryNotEmptyException
-                | Self::ImageTagAlreadyExistsException
-        )
+    conflict => is_conflict {
+        ConflictException,
+        Conflict,
+        ResourceInUseException,
+        ResourceAlreadyExistsException,
+        ResourceExistsException,
+        AlreadyExistsException,
+        ResourceConflictException,
+        ConditionalCheckFailedException,
+        TransactionConflictException,
+        IdempotentParameterMismatchException,
+        PreconditionFailed,
+        PreconditionFailedException,
+        OperationAborted,
+        BucketAlreadyExists,
+        BucketAlreadyOwnedByYou,
+        BucketNotEmpty,
+        QueueNameExists | "QueueAlreadyExists",
+        QueueDeletedRecently | "AWS.SimpleQueueService.QueueDeletedRecently",
+        PurgeQueueInProgress | "AWS.SimpleQueueService.PurgeQueueInProgress",
+        RepositoryAlreadyExistsException,
+        RepositoryNotEmptyException,
+        ImageTagAlreadyExistsException,
     }
-
-    pub const fn is_throttling(self) -> bool {
-        matches!(
-            self,
-            Self::Throttling
-                | Self::ThrottlingException
-                | Self::TooManyRequestsException
-                | Self::RequestLimitExceeded
-                | Self::ProvisionedThroughputExceededException
-                | Self::SlowDown
-        )
+    ambiguous {
+        TransactionCanceledException,
+    }
+    throttling => is_throttling {
+        Throttling,
+        ThrottlingException,
+        TooManyRequestsException,
+        RequestLimitExceeded,
+        ProvisionedThroughputExceededException,
+        SlowDown,
+    }
+    other {
+        AccessDenied,
+        AccessDeniedException,
+        ExpiredToken,
+        InvalidIdentityToken,
+        UnrecognizedClientException,
+        InvalidSignatureException,
+        ValidationException,
+        InvalidParameterException,
+        InvalidParameterValueException,
+        InvalidParameterValue,
     }
 }
 
