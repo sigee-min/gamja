@@ -239,13 +239,23 @@ pub struct SourceChunkDiff {
     pub unchanged_count: usize,
 }
 
+/// Return `true` when `new_chunks` carry the exact same ordered BLAKE3 digests as `old_hashes`.
+pub(crate) fn digests_match(old_hashes: &[String], new_chunks: &[SourceChunk<'_>]) -> bool {
+    old_hashes.len() == new_chunks.len()
+        && old_hashes
+            .iter()
+            .zip(new_chunks)
+            .all(|(old, new)| old == &new.blake3_hex)
+}
+
 /// Diff `new_chunks` BLAKE3 digests against stored `old_hashes`.
 pub fn diff_source_chunks(
     old_hashes: &[String],
     new_chunks: &[SourceChunk<'_>],
 ) -> SourceChunkDiff {
+    let exact_match = digests_match(old_hashes, new_chunks);
     let new_hashes: Vec<String> = new_chunks.iter().map(|c| c.blake3_hex.clone()).collect();
-    if old_hashes == new_hashes.as_slice() {
+    if exact_match {
         let len = new_hashes.len();
         return SourceChunkDiff {
             exact_match: true,
