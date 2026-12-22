@@ -75,8 +75,8 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
   const modeLabel = !autopilotStatus
     ? ''
     : isLlmEnabled
-      ? t('autopilot.mode_hybrid', undefined, locale)
-      : t('autopilot.mode_native', undefined, locale);
+      ? t('opsView.pilot.mode_model', undefined, locale)
+      : t('opsView.pilot.mode_rules', undefined, locale);
 
   // Keep the inspector session (including unresolved outcomes) alive while the
   // panel is closed, but close its action lifetime.
@@ -166,7 +166,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
         <>
           <PrescriptionsSection
             open={session.prescriptionsOpen}
-            totalCount={session.activePrescriptions.length}
+            talking={session.messages.length > 0}
             visiblePrescriptions={session.visiblePrescriptions}
             extraCards={session.extraCards}
             cardsById={session.cardsById}

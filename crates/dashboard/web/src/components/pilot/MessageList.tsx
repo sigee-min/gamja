@@ -12,7 +12,26 @@ interface MessageListProps {
   scrollEndRef: React.RefObject<HTMLDivElement | null>;
 }
 
-const MessageRow = React.memo(function MessageRow({ msg }: { msg: PilotMessage }) {
+/** Where an answer came from: the model, its effort, and the audit entry that proves it. */
+function sourceLine(msg: PilotMessage, locale: Locale): string {
+  return [
+    msg.model,
+    msg.escalated && t('opsView.pilot.deep', undefined, locale),
+    msg.steps && t('opsView.pilot.steps', { n: msg.steps }, locale),
+    msg.auditSeq != null && t('opsView.pilot.audit', { seq: msg.auditSeq }, locale),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+const MessageRow = React.memo(function MessageRow({
+  msg,
+  locale,
+}: {
+  msg: PilotMessage;
+  locale: Locale;
+}) {
+  const source = msg.role === 'assistant' ? sourceLine(msg, locale) : '';
   return (
     <div
       data-pilot-message-id={msg.id}
@@ -23,28 +42,13 @@ const MessageRow = React.memo(function MessageRow({ msg }: { msg: PilotMessage }
     >
       <div
         className={cn(
-          'max-w-[88%] rounded-lg px-3 py-2 text-sm leading-relaxed whitespace-pre-wrap',
-          msg.role === 'user'
-            ? 'bg-ink text-onaction'
-            : 'border border-line bg-card text-ink',
+          'whitespace-pre-wrap wrap-anywhere',
+          msg.role === 'user' && 'max-w-[88%] rounded-lg bg-accent-soft px-3 py-2',
         )}
       >
         {msg.text}
       </div>
-      {msg.role === 'assistant' &&
-        (msg.model || msg.auditSeq != null || msg.decisionStatus) && (
-          <span className="px-1 font-code text-xs text-ink3">
-            {[
-              msg.model || null,
-              msg.escalated ? 'deep' : null,
-              typeof msg.steps === 'number' && msg.steps > 0 ? `${msg.steps} steps` : null,
-              msg.decisionStatus ? msg.decisionStatus : null,
-              msg.auditSeq != null ? `BLAKE3 #${msg.auditSeq}` : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </span>
-        )}
+      {source && <span className="text-xs text-ink3">{source}</span>}
     </div>
   );
 });
@@ -59,22 +63,20 @@ export const MessageList = React.memo(function MessageList({
     <div
       className={cn(
         DOCK_CLASS.panelMessages,
-        'min-h-0 flex-1 space-y-3 overflow-y-auto bg-bg p-4',
+        'min-h-0 flex-1 space-y-3 overflow-y-auto p-4',
       )}
     >
       {messages.length === 0 ? (
-        <p className="px-1 pt-1 text-sm text-ink3">
+        <p className="text-ink3">
           {t('autopilot.empty_conversation', undefined, locale)}
         </p>
       ) : (
-        messages.map((msg) => <MessageRow key={msg.id} msg={msg} />)
+        messages.map((msg) => <MessageRow key={msg.id} msg={msg} locale={locale} />)
       )}
       {loading && (
-        <div className="flex items-start">
-          <div className="rounded-lg border border-line bg-card px-3 py-2 text-sm text-ink3">
-            {t('pilot.analyzing_cluster', undefined, locale)}
-          </div>
-        </div>
+        <p role="status" className="text-ink3">
+          {t('pilot.analyzing_cluster', undefined, locale)}
+        </p>
       )}
       <div ref={scrollEndRef} />
     </div>

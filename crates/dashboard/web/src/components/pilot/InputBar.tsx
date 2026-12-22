@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { CornerDownRight, Send } from 'lucide-react';
+import { Send } from 'lucide-react';
 import { DOCK_CLASS } from '@/components/shared/notifications';
 import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
@@ -71,7 +71,7 @@ export const InputBar = React.memo(function InputBar({
     <div
       className={cn(
         DOCK_CLASS.panelInput,
-        'flex min-w-0 shrink-0 flex-col gap-2 border-t border-line bg-card p-3',
+        'flex min-w-0 shrink-0 flex-col gap-2 border-t border-line px-4 py-3',
       )}
     >
       {suggestedChips.length > 0 && (
@@ -82,9 +82,8 @@ export const InputBar = React.memo(function InputBar({
               type="button"
               disabled={disabled}
               onClick={() => handleChipClick(chip)}
-              className="group inline-flex items-center gap-2 rounded-md px-1 py-0.5 text-sm text-ink3 transition hover:text-ink disabled:opacity-50"
+              className="min-h-7 text-left text-accent hover:underline disabled:text-ink3 phone:min-h-11"
             >
-              <CornerDownRight className="h-3 w-3 text-ink3 transition group-hover:translate-x-0.5 group-hover:text-ink" />
               {chip}
             </button>
           ))}
@@ -104,7 +103,7 @@ export const InputBar = React.memo(function InputBar({
           icon={Send}
           label={t('autopilot.ask_submit', undefined, locale)}
           type="submit"
-          variant="primary"
+          variant="secondary"
           size="md"
           disabled={disabled || !input.trim()}
         />

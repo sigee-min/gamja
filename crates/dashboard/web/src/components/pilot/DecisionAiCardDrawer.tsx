@@ -22,6 +22,7 @@ import {
 import { t } from '@/lib/i18n';
 import type { AutopilotApprovalCard, DecisionPrescription, Locale } from '@/lib/types';
 import { DossierPanel } from './decision-ai/DossierPanel';
+import { Fact } from './decision-ai/Fact';
 import { ReviewPanel } from './decision-ai/ReviewPanel';
 import { resolveDecisionPresentation } from './pilotDerivedState';
 
@@ -87,7 +88,11 @@ export function DecisionAiCardDrawer({
   const errorMsg = unresolvedMessage ?? decisionAction.error;
   const outcomeUncertain = Boolean(unresolvedMessage) || decisionAction.timedOut;
   const canSubmit = canConfirm && !busy && !unresolvedMessage;
-  const titleText = prescription?.title ?? card?.action_name ?? t('decision_ai.card_fallback_title', undefined, locale);
+  const titleText = prescription?.title ?? card?.action_name ?? t('opsView.pilot.evidence', undefined, locale);
+  const rootCause = prescription?.root_cause ?? card?.evidence_summary;
+  const reach = dossier?.blast_radius ?? card?.blast_radius;
+  const undo = dossier?.rollback_plan ?? prescription?.rollback_hint ?? card?.rollback_hint;
+  const headingId = React.useId();
 
   async function handleDecision(kind: 'approve' | 'reject') {
     if (!cardId || !canSubmit) return;
@@ -139,26 +144,20 @@ export function DecisionAiCardDrawer({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full max-w-4xl">
         <SheetHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <SheetTitle>{t('decision_ai.drawer_title', undefined, locale)}</SheetTitle>
+          <SheetTitle className="wrap-anywhere">{titleText}</SheetTitle>
+          <SheetDescription className="flex flex-wrap items-center gap-x-3">
             <StatusLabel state={status} />
-            {cardId && (
-              <span className="font-code text-xs text-ink3">{cardId}</span>
-            )}
-          </div>
-          <SheetDescription>
-            {`${titleText} (${t('decision_ai.drawer_desc', undefined, locale)})`}
+            {cardId && <span className="font-code text-xs">{cardId}</span>}
           </SheetDescription>
         </SheetHeader>
 
-        <SheetBody>
+        <SheetBody className="space-y-6">
           {autopilotSync?.status === 'error' && autopilotSync.error && (
             <StaleNotice
               error={autopilotSync.error}
               subject={t('autopilot.title', undefined, locale)}
               updatedAt={autopilotSync.updatedAt}
               onRetry={unresolvedMessage ? undefined : onAfterDecision}
-              className="mb-3"
             />
           )}
           {errorMsg && (
@@ -166,8 +165,8 @@ export function DecisionAiCardDrawer({
               role="alert"
               className={
                 outcomeUncertain
-                  ? 'mb-3 rounded-lg border border-warn bg-warn-soft px-3 py-2 text-xs text-warn'
-                  : 'mb-3 rounded-lg border border-bad bg-bad-soft px-3 py-2 text-xs text-bad'
+                  ? 'rounded-lg border border-warn bg-warn-soft px-4 py-3 text-ink'
+                  : 'rounded-lg border border-bad bg-bad-soft px-4 py-3 text-bad'
               }
             >
               {errorMsg}
@@ -176,7 +175,7 @@ export function DecisionAiCardDrawer({
                   type="button"
                   variant="secondary"
                   size="sm"
-                  className="mt-2"
+                  className="mt-2 flex"
                   onClick={onAfterDecision}
                 >
                   {t('nav.refresh', undefined, locale)}
@@ -185,19 +184,31 @@ export function DecisionAiCardDrawer({
             </div>
           )}
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <section aria-label={t('decision_ai.dossier_section', undefined, locale)} className="space-y-2">
-              <h3 className="text-sm font-semibold text-ink3">
-                {t('decision_ai.dossier_section', undefined, locale)}
-              </h3>
-              <DossierPanel dossier={dossier} locale={locale} />
-            </section>
+          <dl className="space-y-3">
+            {rootCause && (
+              <Fact label={t('opsView.pilot.why', undefined, locale)}>{rootCause}</Fact>
+            )}
+            <Fact label={t('opsView.pilot.runs', undefined, locale)} className="font-code">
+              {prescription?.recommended_action ?? card?.action_name}
+            </Fact>
+            {reach && (
+              <Fact label={t('decision_ai.blast_radius', undefined, locale)}>{reach}</Fact>
+            )}
+            {undo && <Fact label={t('decision_ai.rollback_plan', undefined, locale)}>{undo}</Fact>}
+          </dl>
 
-            <section aria-label={t('decision_ai.review_section', undefined, locale)} className="space-y-2">
-              <h3 className="text-sm font-semibold text-ink3">
+          <div className="grid grid-cols-1 gap-6 border-t border-line pt-6 md:grid-cols-2">
+            <section aria-labelledby={`${headingId}-review`} className="space-y-3">
+              <h3 id={`${headingId}-review`} className="font-semibold">
                 {t('decision_ai.review_section', undefined, locale)}
               </h3>
               <ReviewPanel review={review} card={card} locale={locale} />
+            </section>
+            <section aria-labelledby={`${headingId}-evidence`} className="space-y-3">
+              <h3 id={`${headingId}-evidence`} className="font-semibold">
+                {t('opsView.pilot.evidence', undefined, locale)}
+              </h3>
+              <DossierPanel dossier={dossier} locale={locale} />
             </section>
           </div>
         </SheetBody>
@@ -207,20 +218,18 @@ export function DecisionAiCardDrawer({
             <Button
               type="button"
               variant="secondary"
-              size="sm"
               disabled={!canSubmit}
               onClick={() => void handleDecision('reject')}
             >
-              {t('decision_ai.reject_card', undefined, locale)}
+              {t('opsView.pilot.reject', undefined, locale)}
             </Button>
             <Button
               type="button"
               variant="primary"
-              size="sm"
               disabled={!canSubmit}
               onClick={() => void handleDecision('approve')}
             >
-              {t('decision_ai.approve_card', undefined, locale)}
+              {t('opsView.pilot.approve', undefined, locale)}
             </Button>
           </SheetFooter>
         )}

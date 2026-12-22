@@ -43,7 +43,7 @@ export function Header({
     <header
       className={cn(
         DOCK_CLASS.panelHeader,
-        'flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2',
+        'flex shrink-0 items-center justify-between gap-2 border-b border-line px-4 py-2',
       )}
     >
       <div className="flex min-w-0 items-center gap-2">
@@ -57,9 +57,9 @@ export function Header({
               type="button"
               onClick={onClearAttachedTarget}
               aria-label={t('pilot.detach_target', undefined, locale)}
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:text-ink"
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-sunk hover:text-ink phone:h-11 phone:w-11"
             >
-              <X className="h-3 w-3" />
+              <X aria-hidden className="h-4 w-4" />
             </button>
           </span>
         )}
@@ -71,7 +71,6 @@ export function Header({
           disabled={busy}
           loading={analyzing}
           onClick={onRunAnalyze}
-          title={t('autopilot.run_native_decision', undefined, locale)}
         >
           {analyzing
             ? t('autopilot.analyzing', undefined, locale)
@@ -113,13 +112,13 @@ export function PilotDecisionBar({
       tabIndex={-1}
       className={cn(
         DOCK_CLASS.panelDecisionBar,
-        'shrink-0 border-b border-line px-3 py-2',
+        'shrink-0 border-b border-line px-4 py-2',
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold text-ink3">
-            {t('decision_ai.brand', undefined, locale)}
+          <span className="text-xs text-ink3">
+            {t('opsView.pilot.risky_actions', undefined, locale)}
           </span>
           <div className="w-36">
             <ActionConfirmation
@@ -159,25 +158,17 @@ export function PilotDecisionBar({
             </ActionConfirmation>
           </div>
         </div>
-        <span
-          aria-label={t('decision_ai.breaker_label', undefined, locale)}
-          className={cn(
-            'inline-flex items-baseline gap-2 text-xs',
-            breaker.tripped ? 'text-bad' : 'text-ink3',
-          )}
-        >
-          <span>{t('decision_ai.breaker_label', undefined, locale)}</span>
-          <span className="font-medium tabular-nums text-ink2">{`${breaker.count} / ${breaker.limit}`}</span>
+        <span className={cn('text-xs', breaker.tripped ? 'font-semibold text-bad' : 'text-ink3')}>
+          {t(
+            breaker.tripped ? 'opsView.pilot.hourly_limit_reached' : 'opsView.pilot.hourly_limit',
+            undefined,
+            locale,
+          )}{' '}
+          <span className="text-ink2 tabular-nums">{`${breaker.count} / ${breaker.limit}`}</span>
         </span>
       </div>
       {modeError && (
-        <div
-          role="alert"
-          className={cn(
-            'mt-1 text-xs',
-            modeTimedOut ? 'text-warn' : 'text-bad',
-          )}
-        >
+        <div role="alert" className={cn('mt-1', modeTimedOut ? 'text-warn' : 'text-bad')}>
           {modeError}
         </div>
       )}
