@@ -3,12 +3,16 @@
 
 use super::ContentFormat;
 
-pub(super) fn segment_text(text: &str, format: ContentFormat) -> Vec<(usize, usize)> {
+pub(super) fn for_each_segment(
+    text: &str,
+    format: ContentFormat,
+    emit: &mut impl FnMut(usize, usize),
+) {
     match format {
-        ContentFormat::Markdown => segment_markdown(text),
-        ContentFormat::Json => segment_json(text),
-        ContentFormat::Code => segment_code(text),
-        ContentFormat::PlainText => segment_plain(text),
+        ContentFormat::Markdown => for_each_markdown(text, emit),
+        ContentFormat::Json => for_each_json(text, emit),
+        ContentFormat::Code => for_each_code(text, emit),
+        ContentFormat::PlainText => for_each_plain(text, emit),
     }
 }
 
@@ -193,8 +197,7 @@ impl MarkdownFenceState {
     }
 }
 
-fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+fn for_each_markdown(text: &str, emit: &mut impl FnMut(usize, usize)) {
     let mut seg_start = 0usize;
     let mut offset = 0usize;
     let mut fence_state = MarkdownFenceState::default();
@@ -208,18 +211,17 @@ fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
             && trimmed.trim_start_matches('#').starts_with(' ');
 
         if is_heading && offset > seg_start {
-            spans.push((seg_start, offset));
+            emit(seg_start, offset);
             seg_start = offset;
         } else if !in_fence && trimmed.is_empty() && offset > seg_start {
-            spans.push((seg_start, offset));
+            emit(seg_start, offset);
             seg_start = offset + raw_line.len();
         }
         offset += raw_line.len();
     }
     if seg_start < text.len() {
-        spans.push((seg_start, text.len()));
+        emit(seg_start, text.len());
     }
-    spans
 }
 
 #[derive(Default)]
@@ -233,16 +235,16 @@ struct JsonScanState {
 }
 
 impl JsonScanState {
-    fn flush(&mut self, spans: &mut Vec<(usize, usize)>) {
+    fn flush(&mut self, emit: &mut impl FnMut(usize, usize)) {
         if let Some(st) = self.item_start.take()
             && self.item_end > st
         {
-            spans.push((st, self.item_end));
+            emit(st, self.item_end);
             self.empty_container_start = None;
         }
     }
 
-    fn step(&mut self, abs_idx: usize, ch: char, spans: &mut Vec<(usize, usize)>) {
+    fn step(&mut self, abs_idx: usize, ch: char, emit: &mut impl FnMut(usize, usize)) {
         let end = abs_idx + ch.len_utf8();
         if self.in_string {
             if self.item_start.is_some() {
@@ -255,7 +257,7 @@ impl JsonScanState {
             } else if ch == '"' {
                 self.in_string = false;
                 if self.depth == 0 {
-                    self.flush(spans);
+                    self.flush(emit);
                 }
             }
             return;
@@ -263,7 +265,7 @@ impl JsonScanState {
         match ch {
             '"' => {
                 if self.depth == 0 {
-                    self.flush(spans);
+                    self.flush(emit);
                     self.item_start = Some(abs_idx);
                 } else if self.depth == 1 && self.item_start.is_none() {
                     self.item_start = Some(abs_idx);
@@ -273,7 +275,7 @@ impl JsonScanState {
             }
             '{' | '[' => {
                 if self.depth == 0 {
-                    self.flush(spans);
+                    self.flush(emit);
                     self.empty_container_start = Some(abs_idx);
                 } else if self.depth == 1 && self.item_start.is_none() {
                     self.item_start = Some(abs_idx);
@@ -285,9 +287,9 @@ impl JsonScanState {
             }
             '}' | ']' => {
                 if self.depth <= 1 {
-                    self.flush(spans);
+                    self.flush(emit);
                     if let Some(start) = self.empty_container_start.take() {
-                        spans.push((start, end));
+                        emit(start, end);
                     }
                     self.depth = 0;
                 } else {
@@ -297,14 +299,14 @@ impl JsonScanState {
             }
             ',' => {
                 if self.depth <= 1 {
-                    self.flush(spans);
+                    self.flush(emit);
                 } else {
                     self.item_end = end;
                 }
             }
             c if c.is_whitespace() => {
                 if self.depth == 0 {
-                    self.flush(spans);
+                    self.flush(emit);
                 }
             }
             _ => {
@@ -317,21 +319,23 @@ impl JsonScanState {
     }
 }
 
-fn segment_json(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+fn for_each_json(text: &str, emit: &mut impl FnMut(usize, usize)) {
+    let mut emitted = false;
     let mut state = JsonScanState::default();
+    let mut emit_one = |s, e| {
+        emitted = true;
+        emit(s, e);
+    };
     for (idx, ch) in text.char_indices() {
-        state.step(idx, ch, &mut spans);
+        state.step(idx, ch, &mut emit_one);
     }
-    state.flush(&mut spans);
-    if spans.is_empty() {
-        return segment_plain(text);
+    state.flush(&mut emit_one);
+    if !emitted {
+        for_each_plain(text, emit);
     }
-    spans
 }
 
-fn segment_code(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+fn for_each_code(text: &str, emit: &mut impl FnMut(usize, usize)) {
     let mut seg_start = 0usize;
     let mut offset = 0usize;
 
@@ -352,47 +356,60 @@ fn segment_code(text: &str) -> Vec<(usize, usize)> {
             || trimmed.starts_with("function ");
 
         if is_decl && offset > seg_start {
-            spans.push((seg_start, offset));
+            emit(seg_start, offset);
             seg_start = offset;
         } else if trimmed.is_empty() && offset > seg_start {
-            spans.push((seg_start, offset));
+            emit(seg_start, offset);
             seg_start = offset + raw_line.len();
         }
         offset += raw_line.len();
     }
     if seg_start < text.len() {
-        spans.push((seg_start, text.len()));
+        emit(seg_start, text.len());
     }
-    spans
 }
 
-fn segment_plain(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
+fn for_each_plain(text: &str, emit: &mut impl FnMut(usize, usize)) {
     let mut seg_start = 0usize;
     let mut offset = 0usize;
+    let mut saw_newline = false;
+    let mut first_span: Option<(usize, usize)> = None;
+    let mut multi_para = false;
 
     for raw_line in text.split_inclusive('\n') {
-        if raw_line.trim().is_empty() {
+        saw_newline |= raw_line.ends_with('\n');
+        if raw_line.trim_start().is_empty() {
             if offset > seg_start {
-                spans.push((seg_start, offset));
+                if multi_para {
+                    emit(seg_start, offset);
+                } else {
+                    first_span = Some((seg_start, offset));
+                }
             }
             seg_start = offset + raw_line.len();
+        } else if let Some((s, e)) = first_span.take() {
+            emit(s, e);
+            multi_para = true;
         }
         offset += raw_line.len();
     }
     if seg_start < text.len() {
-        spans.push((seg_start, text.len()));
-    }
-    if spans.len() <= 1 && text.contains('\n') {
-        spans.clear();
-        let mut off = 0usize;
-        for raw_line in text.split_inclusive('\n') {
-            let end = off + raw_line.len();
-            if !raw_line.trim().is_empty() {
-                spans.push((off, end));
-            }
-            off = end;
+        if multi_para {
+            emit(seg_start, text.len());
+        } else {
+            first_span = Some((seg_start, text.len()));
         }
     }
-    spans
+    if !multi_para && let Some((s, e)) = first_span {
+        if saw_newline {
+            let mut off = s;
+            for raw_line in text[s..e].split_inclusive('\n') {
+                let end = off + raw_line.len();
+                emit(off, end);
+                off = end;
+            }
+        } else {
+            emit(s, e);
+        }
+    }
 }
