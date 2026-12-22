@@ -389,6 +389,103 @@ async fn plan_rules_drift_and_expected_plan_digest() {
     let res = apply(&target(), &gm, fm.state.as_ref(), &dr, &o).await;
     assert!(matches!(res, Err(ED { addr, source: DE::Conflict }) if addr == mn.addr));
     assert_eq!(r.load(SeqCst), 1);
+
+    use ChangeAction::{NoOp as N, Replace as R, Update as U};
+    use ChangeReason::{DependencyChanged as Dc, ImmutableFieldChanged as Ic, InSync as Sy};
+    let (fk, ba) = (ResourceKind::Function, |n: &str| ResourceAddr::new(k, n));
+    let (b0, b1, fa, bx) = (ba("b0"), ba("b1"), ResourceAddr::new(fk, "f0"), ba("x"));
+    let (i0, i1, ad) = ("bucket:b0", "bucket:b1", [&b0, &b1, &fa, &bx]);
+    let ex = [(0, i0), (1, i1), (2, "f0"), (3, "x")];
+    let m = [
+        ("c", false, 0, &[][..], N, Sy),
+        ("c", true, 0, &ex[..3], N, Sy),
+        ("c", true, 0, &[(2, "f0"), (1, i1), (0, i0)], N, Sy),
+        ("c", true, 1, &ex[..2], U, Dc),
+        ("c", true, 0, &[(0, i1), (1, i0), (2, "f0")], U, Dc),
+        ("c", true, 0, &ex[..2], U, Dc),
+        ("c", true, 0, &ex, U, Dc),
+        ("c", true, 0, &[(0, "bad"), (1, i1), (2, "f0")], U, Dc),
+        ("c", true, 0, &[(0, i0), (1, i1), (2, "bad")], U, Dc),
+        ("c", true, 2, &ex[..3], U, Dc),
+        ("imm", true, 0, &[(0, "bad"), (1, i1), (2, "f0")], R, Ic),
+        ("imm", true, 1, &ex[..2], R, Ic),
+        ("imm", true, 2, &ex[..3], R, Ic),
+    ];
+    for (i, &(nm, hd, fm, bds, ea, er)) in m.iter().enumerate() {
+        let (fx, ta, t) = (RecoveryFixture::new(), ba(nm), target());
+        let deps = if hd {
+            vec![b0.clone(), b1.clone(), fa.clone()]
+        } else {
+            vec![]
+        };
+        let lb = bds
+            .iter()
+            .map(|&(j, id)| DB {
+                addr: ad[j].clone(),
+                id: id.into(),
+            })
+            .collect();
+        let lm = TM::new(LiveMap::from([
+            (b0.clone(), (Some(b0.to_key()), vec![])),
+            (b1.clone(), (Some(b1.to_key()), vec![])),
+            (ta.clone(), (Some(ta.to_key()), lb)),
+        ]));
+        let l = fx
+            .state
+            .acquire_lease(&t, "t", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+            .await
+            .unwrap();
+        let cid = format!("bucket:{nm}");
+        let mut sd = vec![
+            (&b0, i0, &[][..], "retain"),
+            (&b1, i1, &[], "retain"),
+            (&ta, cid.as_str(), &deps, "retain"),
+        ];
+        if fm != 1 {
+            fx.cluster
+                .seed_live(fk, "phys-f0", "f0", json!({"runtime": "v1"}));
+            sd.push((&fa, "f0", &[], "delete"));
+        }
+        for (a, id, ds, del) in sd {
+            let e = json!({"entry":"committed","addr":a,"id":id,"digest":"","physical":format!("phys-{}", a.logical),"deletion":del,"deps":ds,"bindings":[]});
+            fx.state
+                .journal(&t, &l, serde_json::from_value(e).unwrap())
+                .await
+                .unwrap();
+        }
+        fx.state.release_lease(&t, &l).await.unwrap();
+        let rt = if fm == 2 { "v2" } else { "v1" };
+        let g = graph_from(vec![
+            node(k, "b0", json!({}), vec![], Retain),
+            node(k, "b1", json!({}), vec![], Retain),
+            node(fk, "f0", json!({"runtime": rt}), vec![], Delete),
+            node(k, nm, json!({}), deps, Retain),
+        ]);
+        let w = Wave(0, Default::default(), lm, fx.clock.clone());
+        let dr = fx
+            .cluster
+            .registry(fx.state.as_ref())
+            .with_driver(Arc::new(FailRead(r.clone(), None, Some(w))));
+        let p = plan(&t, &g, fx.state.as_ref(), &dr, &opts).await.unwrap();
+        let ch = p.changes.iter().find(|c| c.addr == ta).unwrap();
+        let ic_e = (nm == "imm").then(|| PlanError::ImmutableChange {
+            addr: ta,
+            fields: vec!["/dependencies".into()],
+        });
+        assert_eq!(
+            (ch.action, ch.reason, p.errors),
+            (ea, er, ic_e.into_iter().collect()),
+            "row {i}"
+        );
+        if nm == "imm" {
+            assert!(
+                matches!(
+                    apply(&t, &g, fx.state.as_ref(), &dr, &o).await,
+                    Err(EngineError::PlanErrors(_))
+                ) && fx.cluster.total_mutations() == 0
+            );
+        }
+    }
 }
 
 use stack::engine::{
@@ -438,8 +535,8 @@ impl stack::engine::Driver for FailRead {
     fn replace_strategy(&self) -> RS {
         RS::DeleteBeforeCreate
     }
-    fn binding_change_requires_replacement(&self, _: &RN) -> bool {
-        false
+    fn binding_change_requires_replacement(&self, n: &RN) -> bool {
+        n.addr.logical == "imm"
     }
     async fn create(&self, n: &RN, b: &[DB], _: &D, _: &dyn MF) -> Result<PI, DE> {
         let Some(w) = &self.2 else {

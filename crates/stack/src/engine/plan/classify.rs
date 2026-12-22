@@ -5,8 +5,7 @@ use crate::engine::error::{EngineError, PlanError};
 use crate::engine::graph::ResourceGraph;
 use crate::engine::state::{DeploymentRecord, InventoryItem};
 use crate::engine::types::{
-    Change, ChangeAction, ChangeReason, DeletionPolicy, DependencyBinding, FieldDiff, Live,
-    ResourceAddr,
+    Change, ChangeAction, ChangeReason, DeletionPolicy, FieldDiff, Live, ResourceAddr,
 };
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,17 +99,10 @@ pub(super) fn classify(
                     let diff = FieldDiff::from_changes(driver.diff(node, observed).changes);
                     let owned = inv.is_some_and(|i| i.id == *id);
                     let physical_changed = owned && existing[addr].physical != node.physical;
-                    let expected_bindings: Vec<_> = node
+                    let binding_changed = !bindings.iter().map(|b| (&b.addr, &b.id)).eq(node
                         .deps
                         .iter()
-                        .filter_map(|dep| {
-                            existing.get(dep).map(|item| DependencyBinding {
-                                addr: dep.clone(),
-                                id: item.id.clone(),
-                            })
-                        })
-                        .collect();
-                    let binding_changed = *bindings != expected_bindings
+                        .filter_map(|dep| existing.get(dep).map(|item| (dep, &item.id))))
                         || node.deps.iter().any(|d| changing_ids.contains(d));
                     let immutable_binding =
                         binding_changed && driver.binding_change_requires_replacement(node);
@@ -145,7 +137,7 @@ pub(super) fn classify(
                 }
             };
             if matches!(action, ChangeAction::Create | ChangeAction::Replace) {
-                changing_ids.insert(addr.clone());
+                changing_ids.insert(addr);
             }
             changes.insert(
                 addr.clone(),
