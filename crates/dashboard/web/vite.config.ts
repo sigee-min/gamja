@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { type Connect, defineConfig, type Plugin } from 'vite';
+import { type Connect, defineConfig, type Plugin, type ResolvedConfig } from 'vite';
 
 type ConsoleAppTarget = 'user' | 'admin';
 
@@ -15,14 +15,10 @@ function resolveAppTarget(): ConsoleAppTarget {
 
 /**
  * Static console assets the Rust server embeds from `../ui` (crates/dashboard/src/assets).
- * The dev server mirrors the same routes so `vite` shows the brand marks; builds are untouched.
+ * The dev server mirrors the same routes so `vite` shows the icon; builds are untouched.
  */
 const UI_STATIC_ASSETS: Record<string, string> = {
   '/console/assets/favicon.svg': 'favicon.svg',
-  '/console/assets/brand/logo.svg': 'brand/logo.svg',
-  '/console/assets/brand/logo-inverse.svg': 'brand/logo-inverse.svg',
-  '/console/assets/brand/mark.svg': 'brand/mark.svg',
-  '/console/assets/brand/mark-inverse.svg': 'brand/mark-inverse.svg',
 };
 
 function serveUiStaticAssets(entryHtml: string): Plugin {
@@ -70,6 +66,36 @@ function renameHtmlToIndex(sourceHtml: string): Plugin {
   };
 }
 
+/**
+ * Loads `src/theme-init.ts` as a blocking external script, so a stored theme is set before
+ * first paint without an inline script (CSP `script-src 'self'`).
+ */
+function themeInitScript(): Plugin {
+  const fileName = 'assets/console-theme.js';
+  let config: ResolvedConfig;
+  return {
+    name: 'gamja-theme-init',
+    configResolved(resolved) {
+      config = resolved;
+    },
+    buildStart() {
+      if (config.command === 'build') {
+        this.emitFile({ type: 'chunk', id: resolve(__dirname, 'src/theme-init.ts'), fileName });
+      }
+    },
+    transformIndexHtml: () => [
+      {
+        tag: 'script',
+        attrs:
+          config.command === 'build'
+            ? { src: `${config.base}${fileName}` }
+            : { type: 'module', src: `${config.base}src/theme-init.ts` },
+        injectTo: 'head-prepend',
+      },
+    ],
+  };
+}
+
 const target = resolveAppTarget();
 const entryHtml = target === 'user' ? 'user.html' : 'admin.html';
 const outDir = target === 'user' ? '../ui/dist-user' : '../ui/dist-admin';
@@ -81,6 +107,7 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    themeInitScript(),
     serveUiStaticAssets(entryHtml),
     renameHtmlToIndex(entryHtml),
   ],
