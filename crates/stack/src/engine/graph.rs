@@ -313,6 +313,282 @@ pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
     found
 }
 
+struct NodeState<'a, K> {
+    remaining: usize,
+    source: Option<usize>,
+    target: Option<usize>,
+    deps: &'a BTreeSet<K>,
+    anc: SourceSet,
+}
+
+impl<'a, K> NodeState<'a, K> {
+    fn new(source: Option<usize>, deps: &'a BTreeSet<K>) -> Self {
+        Self {
+            remaining: 0,
+            source,
+            target: None,
+            deps,
+            anc: SourceSet::Empty,
+        }
+    }
+}
+
+/// Calls `on_pair(source_idx, target_idx)` for every `(sources[source_idx], targets[target_idx])`
+/// pair where the target transitively depends on the source along `edges` (acyclic, ordered by
+/// `reverse_waves`). `sources` must be sorted ascending.
+///
+/// Only nodes upstream of `targets` participate, and each node's ancestor set is freed
+/// once its last relevant dependent has consumed it.
+pub(crate) fn for_each_upstream_pair<'a, K: Ord + 'a>(
+    edges: &'a BTreeMap<K, BTreeSet<K>>,
+    ordered: &'a [Vec<K>],
+    sources: &[&'a K],
+    targets: &[&'a K],
+    mut on_pair: impl FnMut(usize, usize),
+) {
+    if sources.is_empty() || targets.is_empty() {
+        return;
+    }
+    let upstream = reachable(targets.iter().copied(), |id| {
+        edges.get(id).into_iter().flatten()
+    });
+    let mut live: BTreeMap<&K, NodeState<'a, K>> = BTreeMap::new();
+    let mut any_source = false;
+    for &key in &upstream {
+        if let Some(deps) = edges.get(key) {
+            let source = sources.binary_search(&key).ok();
+            any_source |= source.is_some();
+            live.insert(key, NodeState::new(source, deps));
+        }
+    }
+    if !any_source {
+        return;
+    }
+    let mut leaf_targets: Vec<(usize, &'a BTreeSet<K>)> = Vec::new();
+    for (ti, &key) in targets.iter().enumerate() {
+        if let Some(state) = live.get_mut(key) {
+            state.target = Some(ti);
+        } else if let Some(deps) = edges.get(key) {
+            leaf_targets.push((ti, deps));
+        }
+    }
+    drop(upstream);
+    let keys: Vec<&K> = live.keys().copied().collect();
+    for key in keys {
+        for dep in live[key].deps {
+            if let Some(slot) = live.get_mut(dep) {
+                slot.remaining += 1;
+            }
+        }
+    }
+    for &(_, deps) in &leaf_targets {
+        for dep in deps {
+            if let Some(slot) = live.get_mut(dep) {
+                slot.remaining += 1;
+            }
+        }
+    }
+    let mut pending = live.len();
+    for wave in ordered.iter().rev() {
+        if pending == 0 {
+            break;
+        }
+        for key in wave {
+            let Some((deps, target, source, remove_now)) = live
+                .get(key)
+                .map(|s| (s.deps, s.target, s.source, s.remaining == 0))
+            else {
+                continue;
+            };
+            pending -= 1;
+            if deps.is_empty() {
+                if remove_now {
+                    live.remove(key);
+                } else if let Some(idx) = source
+                    && let Some(slot) = live.get_mut(key)
+                {
+                    slot.anc = SourceSet::One(idx);
+                }
+                continue;
+            }
+            let mut anc = consume_deps(&mut live, deps);
+            if let Some(ti) = target {
+                anc.for_each(|si| on_pair(si, ti));
+            }
+            if remove_now {
+                live.remove(key);
+            } else if let Some(slot) = live.get_mut(key) {
+                if let Some(idx) = source {
+                    anc.insert(idx);
+                }
+                slot.anc = anc;
+            }
+        }
+    }
+    for (ti, deps) in leaf_targets {
+        consume_deps(&mut live, deps).for_each(|si| on_pair(si, ti));
+    }
+}
+
+fn consume_deps<'a, K: Ord>(
+    live: &mut BTreeMap<&'a K, NodeState<'a, K>>,
+    deps: &'a BTreeSet<K>,
+) -> SourceSet {
+    let mut anc = SourceSet::Empty;
+    for dep in deps {
+        #[cfg(debug_assertions)]
+        super::work::count(|counts| counts.edges += 1);
+        if let Entry::Occupied(mut occ) = live.entry(dep) {
+            let entry = occ.get_mut();
+            entry.remaining -= 1;
+            if entry.remaining == 0 {
+                anc.merge_owned(occ.remove().anc);
+            } else {
+                anc.merge_ref(&entry.anc);
+            }
+        }
+    }
+    anc
+}
+
+/// Compact sorted set of source indices: inline for a single source or `<= 64` sources,
+/// falling back to strictly ascending `(word_index, non_zero_mask)` chunks otherwise.
+#[derive(Default)]
+enum SourceSet {
+    #[default]
+    Empty,
+    One(usize),
+    Mask(u64),
+    Words(Vec<(usize, u64)>),
+}
+
+impl SourceSet {
+    fn insert(&mut self, idx: usize) {
+        self.merge_word(idx / 64, 1u64 << (idx % 64), idx);
+    }
+
+    fn merge_word(&mut self, word: usize, bit: u64, raw: usize) {
+        match self {
+            Self::Empty => *self = Self::One(raw),
+            Self::One(prev) if *prev == raw => {}
+            Self::One(prev) if *prev < 64 && word == 0 => {
+                *self = Self::Mask((1u64 << *prev) | bit);
+            }
+            Self::One(prev) => {
+                let (pw, pb) = (*prev / 64, 1u64 << (*prev % 64));
+                let words = match pw.cmp(&word) {
+                    std::cmp::Ordering::Less => vec![(pw, pb), (word, bit)],
+                    std::cmp::Ordering::Equal => vec![(word, pb | bit)],
+                    std::cmp::Ordering::Greater => vec![(word, bit), (pw, pb)],
+                };
+                *self = Self::Words(words);
+            }
+            Self::Mask(m) if word == 0 => *m |= bit,
+            Self::Mask(m) => *self = Self::Words(vec![(0, *m), (word, bit)]),
+            Self::Words(ws) => match ws.binary_search_by_key(&word, |&(w, _)| w) {
+                Ok(pos) => ws[pos].1 |= bit,
+                Err(pos) => ws.insert(pos, (word, bit)),
+            },
+        }
+    }
+
+    fn merge_owned(&mut self, other: Self) {
+        let swap = match (&*self, &other) {
+            (Self::Empty, _) => {
+                *self = other;
+                return;
+            }
+            (_, Self::Empty) => return,
+            (Self::One(_), _) | (Self::Mask(_), Self::Words(_)) => true,
+            (Self::Words(a), Self::Words(b)) => b.len() > a.len(),
+            _ => false,
+        };
+        if swap {
+            let prev = std::mem::replace(self, other);
+            self.merge_ref(&prev);
+        } else {
+            self.merge_ref(&other);
+        }
+    }
+
+    fn merge_ref(&mut self, other: &Self) {
+        match other {
+            Self::Empty => {}
+            Self::One(idx) => self.insert(*idx),
+            Self::Mask(m) => match self {
+                Self::Empty => *self = Self::Mask(*m),
+                Self::One(idx) if *idx < 64 => *self = Self::Mask((1u64 << *idx) | *m),
+                Self::Mask(dst) => *dst |= *m,
+                _ => self.merge_word(0, *m, 0),
+            },
+            Self::Words(src) => match self {
+                Self::Words(dst) => merge_sorted_words(dst, src),
+                _ => {
+                    let mut next = Self::Words(src.clone());
+                    next.merge_ref(self);
+                    *self = next;
+                }
+            },
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        let mut emit = |word: usize, mut mask: u64| {
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                f(word * 64 + bit);
+            }
+        };
+        match self {
+            Self::Empty => {}
+            Self::One(idx) => f(*idx),
+            Self::Mask(m) => emit(0, *m),
+            Self::Words(ws) => ws.iter().for_each(|&(w, m)| emit(w, m)),
+        }
+    }
+}
+
+fn merge_sorted_words(dst: &mut Vec<(usize, u64)>, src: &[(usize, u64)]) {
+    let (mut i, mut j) = (0, 0);
+    while i < dst.len() && j < src.len() {
+        match dst[i].0.cmp(&src[j].0) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Equal => {
+                dst[i].1 |= src[j].1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                let mut merged = Vec::with_capacity(dst.len() + src.len() - j);
+                merged.extend_from_slice(&dst[..i]);
+                while i < dst.len() && j < src.len() {
+                    match dst[i].0.cmp(&src[j].0) {
+                        std::cmp::Ordering::Less => {
+                            merged.push(dst[i]);
+                            i += 1;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            merged.push((dst[i].0, dst[i].1 | src[j].1));
+                            i += 1;
+                            j += 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            merged.push(src[j]);
+                            j += 1;
+                        }
+                    }
+                }
+                merged.extend_from_slice(&dst[i..]);
+                merged.extend_from_slice(&src[j..]);
+                *dst = merged;
+                return;
+            }
+        }
+    }
+    dst.extend_from_slice(&src[j..]);
+}
+
 /// Deterministic iterative cycle extraction over nodes unplaced after Kahn's algorithm.
 fn extract_cycle(ordered: &[&ResourceNode], in_degree: &[usize]) -> Vec<ResourceAddr> {
     let n = ordered.len();
