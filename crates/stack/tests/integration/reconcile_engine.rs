@@ -1787,4 +1787,33 @@ async fn apply_releases_identities_across_shapes_and_rejects_prepared_dep_drift(
             id: rec.inventory()[&qa(0)].id.clone(),
         }]
     );
+
+    // Out-of-order levels with NoOp, Update, Create, and pruned nodes together.
+    use stack::engine::ChangeAction::{Create as Cr, Delete as Dl, Update as Up};
+    let fx = RecoveryFixture::new();
+    let k = [ResourceKind::Trigger, ResourceKind::Bucket, Q];
+    let mk = |i: usize, p, d| node(k[i % 3], &format!("n{i}"), json!({"p": p}), d, Del);
+    let a = |i: usize| mk(i, "0", vec![]).addr;
+    let init = (0..6)
+        .map(|i| mk(i, "0", if i < 3 { vec![] } else { vec![a((i + 1) % 3)] }))
+        .collect();
+    assert_eq!(fx.apply_pinned(&graph_from(init)).await.applied.len(), 6);
+    let g1 = graph_from(vec![
+        mk(0, "1", vec![]),
+        mk(1, "0", vec![]),
+        mk(2, "0", vec![]),
+        mk(4, "1", vec![a(2)]),
+        mk(7, "2", vec![a(0)]),
+    ]);
+    let rep = fx.apply_pinned(&g1).await;
+    let mut got: Vec<_> = rep
+        .applied
+        .iter()
+        .map(|c| (c.addr.clone(), c.action))
+        .collect();
+    got.sort();
+    let mut exp = vec![(a(0), Up), (a(3), Dl), (a(4), Up), (a(5), Dl), (a(7), Cr)];
+    exp.sort();
+    assert_eq!(got, exp);
+    assert!(!fx.plan(&g1).await.has_changes());
 }

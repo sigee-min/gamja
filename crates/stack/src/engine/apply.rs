@@ -477,11 +477,17 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
 
     // Phase 1: reconcile desired levels. Keep each completed identity only while
     // unconsumed dependents remain, skipping sinks and moving the final use.
-    let mut actions: BTreeMap<_, _> = plan
+    // `plan.changes` and `graph.nodes()` are both in address order.
+    let mut actions: Vec<_> = plan
         .changes
         .into_iter()
-        .map(|c| (c.addr, (c.action, c.fields)))
+        .filter_map(|c| {
+            let (addr, _) = graph.nodes().get_key_value(&c.addr)?;
+            Some((addr, Some((c.action, c.fields))))
+        })
         .collect();
+    actions.shrink_to_fit();
+    debug_assert!(actions.windows(2).all(|w| w[0].0 < w[1].0));
     let mut bound: BTreeMap<&ResourceAddr, (PhysicalId, usize)> = BTreeMap::new();
     let mut metadata_synced = false;
     let mut dep_counts = graph.dependent_counts();
@@ -510,7 +516,9 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
                 });
             }
             let (action, fields) = actions
-                .remove(addr)
+                .binary_search_by(|(candidate, _)| (*candidate).cmp(addr))
+                .ok()
+                .and_then(|idx| actions[idx].1.take())
                 .ok_or_else(|| StateError::Storage(format!("missing planned action for {addr}")))?;
             inputs.push((
                 addr,
