@@ -1,148 +1,115 @@
+import { number } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import { compact, latency, number } from '@/lib/format';
-import { cn } from '@/lib/utils';
-import { formatBucketRange, LATENCY_BUCKET_COUNT, msToBucketIndex } from './svgScale';
+import { bucketUpperMs, LATENCY_BUCKET_COUNT, latencyPercent, msToBucketIndex } from './svgScale';
 
+const UNITS = [
+  ['min', 60_000],
+  ['s', 1_000],
+  ['ms', 1],
+  ['us', 1e-3],
+  ['ns', 1e-6],
+] as const;
+
+/** At most three digits, in the largest unit that does not start with a zero. */
+function latencyText(ms: number): string {
+  const inUnit = (size: number) => Number((ms / size).toPrecision(3));
+  const [unit, size] = UNITS.find(([, size]) => inUnit(size) >= 1) ?? UNITS.at(-1)!;
+  return t(`opsView.latency.${unit}`, { n: inUnit(size) });
+}
+
+/** The list keeps its own row for each bucket from 1 µs to 1 minute and joins those outside. */
+const FIRST_ROW = msToBucketIndex(0.001);
+const LAST_ROW = msToBucketIndex(60_000);
+
+function listRows(buckets: readonly number[]) {
+  const sum = (counts: readonly number[]) => counts.reduce((total, count) => total + count, 0);
+  const upTo = (index: number) => t('opsView.latency.up_to', { limit: latencyText(bucketUpperMs(index)) });
+  return [
+    { label: upTo(FIRST_ROW - 1), count: sum(buckets.slice(0, FIRST_ROW)) },
+    ...buckets
+      .slice(FIRST_ROW, LAST_ROW + 1)
+      .map((count, i) => ({ label: upTo(FIRST_ROW + i), count })),
+    {
+      label: t('opsView.latency.longer_than', { limit: latencyText(bucketUpperMs(LAST_ROW)) }),
+      count: sum(buckets.slice(LAST_ROW + 1)),
+    },
+  ].filter(({ count }) => count > 0);
+}
+
+/** How many operations took how long: 64 buckets, each twice as wide as the one before. */
 export function LatencyHistogramSvg({
   histogram,
   p50Ms,
   p99Ms,
 }: {
   histogram: number[];
-  /** Percentile markers are drawn only when reported. */
+  /** Marked on the drawing; `null` was not measured for the same requests. */
   p50Ms: number | null;
+  /** Buckets from here on are the slow tail. */
   p99Ms: number | null;
 }) {
   const buckets = Array.from({ length: LATENCY_BUCKET_COUNT }, (_, i) => histogram[i] ?? 0);
-  const maxCount = Math.max(1, ...buckets);
-  const totalSamples = buckets.reduce((acc, n) => acc + n, 0);
-
-  const w = 512;
-  const h = 152;
-  const padT = 18;
-  const padB = 22;
-  const plotH = h - padT - padB;
-  const barSlot = w / LATENCY_BUCKET_COUNT;
-  const bucketX = (index: number) => (index + 0.5) * barSlot;
-
-  const p50X = p50Ms !== null ? bucketX(msToBucketIndex(p50Ms)) : null;
-  const p99Idx = p99Ms !== null ? msToBucketIndex(p99Ms) : null;
-  const p99X = p99Idx !== null ? bucketX(p99Idx) : null;
+  const highest = Math.max(1, ...buckets);
+  const tail = p99Ms !== null ? msToBucketIndex(p99Ms) : LATENCY_BUCKET_COUNT;
+  // A bucket with any operation stays visible next to a much taller one.
+  const height = (count: number) => (count > 0 ? Math.max(3, (count / highest) * 100) : 0);
+  // One line of text each, so labels of close values do not cover each other.
+  const marks = [
+    { name: 'p50', ms: p50Ms, top: 0 },
+    { name: 'p99', ms: p99Ms, top: 16 },
+  ].flatMap(({ name, ms, top }) =>
+    ms === null ? [] : [{ x: `${latencyPercent(ms)}%`, top, text: `${name} ${latencyText(ms)}` }],
+  );
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-        <div className="flex items-center gap-3">
-          <span className="inline-flex items-center gap-2 tabular-nums text-ink">
-            <span className="h-2.5 w-0.5 bg-read" />
-            p50 {latency(p50Ms)} ms
-          </span>
-          <span className="inline-flex items-center gap-2 tabular-nums text-ink">
-            <span className="h-2.5 w-0.5 bg-bad" />
-            p99 {latency(p99Ms)} ms
-          </span>
-        </div>
-        <span className="tabular-nums text-ink3">
-          {compact(totalSamples)} samples / {LATENCY_BUCKET_COUNT} buckets
-        </span>
+      <div className="relative border-b border-control pt-9">
+        <svg
+          viewBox="0 0 64 100"
+          preserveAspectRatio="none"
+          className="block h-20 w-full"
+          role="img"
+          aria-label={[t('opsView.latency.histogram'), ...marks.map(({ text }) => text)].join('. ')}
+        >
+          {buckets.map((count, index) => (
+            <rect
+              key={index}
+              x={index + 0.1}
+              y={100 - height(count)}
+              width="0.8"
+              height={height(count)}
+              className={index >= tail ? 'fill-warn' : 'fill-ink3'}
+            />
+          ))}
+        </svg>
+        <svg aria-hidden className="absolute inset-0 h-full w-full overflow-visible">
+          {marks.map(({ x, top, text }) => (
+            <g key={text}>
+              <line x1={x} x2={x} y1={top} y2="100%" className="stroke-ink" />
+              <text x={x} y={top + 12} dx="5" className="fill-ink text-xs tabular-nums">
+                {text}
+              </text>
+            </g>
+          ))}
+        </svg>
       </div>
-
-      <svg
-        viewBox={`0 0 ${w} ${h}`}
-        className="h-40 w-full"
-        role="img"
-        aria-label={t('telemetry.histogram')}
-      >
-        <line x1="0" y1={padT + plotH} x2={w} y2={padT + plotH} className="stroke-line" strokeWidth="1" />
-        {buckets.map((count, idx) => {
-          const barH = count > 0 ? Math.max(3, (count / maxCount) * plotH) : 1;
-          const x = idx * barSlot + 1;
-          const y = padT + plotH - barH;
-          const fillClass =
-            p99Idx !== null && idx >= p99Idx && count > 0
-              ? 'fill-bad'
-              : count > 0
-                ? 'fill-ink'
-                : 'fill-line';
-          return (
-            <Tooltip key={idx}>
-              <TooltipTrigger asChild>
-                <rect
-                  x={x}
-                  y={y}
-                  width={Math.max(2, barSlot - 2)}
-                  height={barH}
-                  rx="1"
-                  className={cn('cursor-pointer transition-opacity hover:opacity-80', fillClass)}
-                />
-              </TooltipTrigger>
-              <TooltipContent>
-                <div className="font-code tabular-nums">
-                  <div>
-                    {t('telemetry.bucket_range', {
-                      idx,
-                      ...formatBucketRange(idx),
-                    })}
-                  </div>
-                  <div>{t('telemetry.ops_count', { n: number(count) })}</div>
-                </div>
-              </TooltipContent>
-            </Tooltip>
-          );
+      <ul className="columns-[13rem] gap-x-6 tabular-nums">
+        {listRows(buckets).map(({ label, count }) => (
+          <li
+            key={label}
+            className="flex break-inside-avoid justify-between gap-4 border-b border-line py-1"
+          >
+            <span className="text-ink3">{label}</span>
+            <span>{number(count)}</span>
+          </li>
+        ))}
+      </ul>
+      <p className="text-xs text-ink3">
+        {t('opsView.latency.empty_bars', {
+          n: buckets.filter((count) => count === 0).length,
+          total: LATENCY_BUCKET_COUNT,
         })}
-
-        {totalSamples > 0 && p50X !== null && (
-          <>
-            <line
-              x1={p50X}
-              y1={padT - 4}
-              x2={p50X}
-              y2={padT + plotH}
-              className="stroke-read"
-              strokeWidth="1.5"
-              strokeDasharray="3 2"
-            />
-            <text
-              x={Math.min(w - 24, p50X + 3)}
-              y={11}
-              className="fill-read tabular-nums text-xs font-semibold"
-            >
-              p50
-            </text>
-          </>
-        )}
-        {totalSamples > 0 && p99X !== null && (
-          <>
-            <line
-              x1={p99X}
-              y1={padT - 4}
-              x2={p99X}
-              y2={padT + plotH}
-              className="stroke-bad"
-              strokeWidth="1.5"
-              strokeDasharray="3 2"
-            />
-            <text
-              x={Math.min(w - 24, p99X + 3)}
-              y={11}
-              className="fill-bad tabular-nums text-xs font-semibold"
-            >
-              p99
-            </text>
-          </>
-        )}
-
-        <text x={bucketX(msToBucketIndex(0.000001))} y={h - 5} className="fill-ink3 tabular-nums text-xs">
-          1ns
-        </text>
-        <text x={bucketX(msToBucketIndex(1))} y={h - 5} textAnchor="middle" className="fill-ink3 tabular-nums text-xs">
-          1ms
-        </text>
-        <text x={w - 2} y={h - 5} textAnchor="end" className="fill-ink3 font-code text-xs">
-          {LATENCY_BUCKET_COUNT}-bucket log2(ns)
-        </text>
-      </svg>
+      </p>
     </div>
   );
 }

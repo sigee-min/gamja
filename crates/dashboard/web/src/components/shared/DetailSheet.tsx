@@ -1,3 +1,4 @@
+import type * as React from 'react';
 import { Bot, Cpu, HardDrive, Layers } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { Button } from '@/components/ui/button';
@@ -20,11 +21,12 @@ import {
   type DetailSheetProps,
   type DetailTarget,
 } from './detail-sheet/detailTypes';
-import { NodeDetailBody } from './detail-sheet/NodeDetailBody';
+import { NodeDetailBody, NodeIdentity } from './detail-sheet/NodeDetailBody';
 import { MicroStoreDetailBody, TableDetailBody } from './detail-sheet/ResourceDetailBodies';
 
 export type { DetailNodeAction, DetailTarget };
 
+/** `children` say what is wrong with a node; they stand between its identity and its actions. */
 export function DetailSheet({
   target,
   open,
@@ -32,7 +34,8 @@ export function DetailSheet({
   onNodeAction,
   onTableAction,
   onAskPilot,
-}: DetailSheetProps) {
+  children,
+}: React.PropsWithChildren<DetailSheetProps>) {
   if (!target) {
     return (
       <Sheet open={open} onOpenChange={onOpenChange}>
@@ -46,6 +49,13 @@ export function DetailSheet({
   }
 
   const pilotContext = buildPilotContext(target);
+  const actions = (
+    <DetailActionsSection
+      target={target}
+      onNodeAction={onNodeAction}
+      onTableAction={onTableAction}
+    />
+  );
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -63,17 +73,17 @@ export function DetailSheet({
                   : target.table.name}
             </SheetTitle>
           </div>
-          <SheetDescription className="flex items-center gap-2 font-code">
+          <SheetDescription className="flex items-center gap-2">
             {target.kind === 'node' && (
               <>
                 <StatusLabel state={target.agent.node_state} />
-                <span>{target.agent.rpc_addr}</span>
+                <span className="font-code">{target.agent.rpc_addr}</span>
               </>
             )}
             {target.kind === 'micro_store' && (
               <>
                 <StatusLabel state={target.device.state} />
-                <span>{target.device.uuid}</span>
+                <span className="font-code">{target.device.uuid}</span>
               </>
             )}
             {target.kind === 'table' && (
@@ -89,22 +99,24 @@ export function DetailSheet({
         </SheetHeader>
 
         <SheetBody className="space-y-4">
-          {target.kind === 'node' && <NodeDetailBody agent={target.agent} />}
+          {target.kind === 'node' && (
+            <>
+              <NodeIdentity agent={target.agent} />
+              {children}
+              {actions}
+              <NodeDetailBody agent={target.agent} />
+            </>
+          )}
           {target.kind === 'micro_store' && (
             <MicroStoreDetailBody device={target.device} nodeId={target.nodeId} />
           )}
           {target.kind === 'table' && <TableDetailBody table={target.table} />}
-
-          <DetailActionsSection
-            target={target}
-            onNodeAction={onNodeAction}
-            onTableAction={onTableAction}
-          />
+          {target.kind !== 'node' && actions}
         </SheetBody>
 
         <SheetFooter className="justify-between">
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-            {t('op.cancel')}
+            {t('common.close')}
           </Button>
           {onAskPilot && (
             <Button variant="primary" size="sm" onClick={() => onAskPilot(pilotContext)} icon={Bot}>

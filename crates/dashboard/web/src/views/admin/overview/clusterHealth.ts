@@ -1,3 +1,6 @@
+import type { AdminPage } from '@/components/layout/consoleNav';
+import { ageText } from '@/components/shared/state';
+import { byteText, number, percent } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { AgentCardView, ClusterSnapshot } from '@/lib/types';
 
@@ -5,13 +8,20 @@ export type HealthSeverity = 'critical' | 'warning' | 'info';
 export type HealthLevel = 'healthy' | 'warning' | 'critical';
 
 /** Where an operator goes to act on an issue. */
-export type HealthIssueTarget = { kind: 'node'; agent: AgentCardView } | { kind: 'topology' };
+export type HealthIssueTarget =
+  | { kind: 'node'; agent: AgentCardView }
+  | { kind: 'page'; page: AdminPage };
 
 export interface HealthIssue {
   id: string;
   severity: HealthSeverity;
+  /** What is affected, e.g. "Replica group grp-1". Issues with one subject belong together. */
+  subject: string;
+  /** What is wrong with it, short enough for a label. */
   title: string;
   detail: string;
+  /** When it started, only where the cluster reports that time. */
+  sinceMs?: number;
   target: HealthIssueTarget;
 }
 
@@ -25,42 +35,43 @@ export interface ClusterHealth {
     quorumSize: number;
     hasLeader: boolean;
   };
-  /** Sorted critical → warning → info, then by title. */
+  /** Sorted critical → warning → info, then by subject. */
   issues: HealthIssue[];
 }
 
 /** A node whose last heartbeat trails the snapshot by more than this is flagged. */
 export const STALE_HEARTBEAT_MS = 30_000;
 
+/** The store itself treats a disk as under high pressure from here on. */
+export const NEARLY_FULL_PCT = 90;
+
 const SEVERITY_RANK: Record<HealthSeverity, number> = { critical: 0, warning: 1, info: 2 };
 
-function controllerIssues(snapshot: ClusterSnapshot): HealthIssue[] {
-  const controllers = snapshot.controllers;
+function controllerIssues({ controllers, quorum_size: quorum }: ClusterSnapshot): HealthIssue[] {
   if (controllers.length === 0) return [];
   const issues: HealthIssue[] = [];
   const reachable = controllers.filter((c) => c.reachable).length;
-  const topology = { kind: 'topology' } as const;
+  const subject = t('opsView.controllers');
+  const target = { kind: 'page', page: 'topology' } as const;
 
-  if (reachable < snapshot.quorum_size) {
+  if (reachable < quorum) {
     issues.push({
       id: 'controllers:quorum',
       severity: 'critical',
-      title: t('overview.issue.quorum_lost'),
-      detail: t('overview.issue.quorum_lost_detail', {
-        reachable,
-        total: controllers.length,
-        quorum: snapshot.quorum_size,
-      }),
-      target: topology,
+      subject,
+      title: t('opsView.issue.quorum_lost'),
+      detail: t('opsView.issue.quorum_lost_detail', { reachable, total: controllers.length, quorum }),
+      target,
     });
-  } else if (reachable < controllers.length) {
-    for (const c of controllers.filter((peer) => !peer.reachable)) {
+  } else {
+    for (const peer of controllers.filter((c) => !c.reachable)) {
       issues.push({
-        id: `controller:${c.node_id}`,
+        id: `controller:${peer.node_id}`,
         severity: 'warning',
-        title: t('overview.issue.controller_unreachable', { node: c.node_id }),
-        detail: t('overview.issue.controller_unreachable_detail', { addr: c.addr }),
-        target: topology,
+        subject: t('opsView.issue.controller', { node: peer.node_id }),
+        title: t('opsView.issue.unreachable'),
+        detail: t('opsView.issue.unreachable_detail', { addr: peer.addr }),
+        target,
       });
     }
   }
@@ -68,109 +79,108 @@ function controllerIssues(snapshot: ClusterSnapshot): HealthIssue[] {
     issues.push({
       id: 'controllers:leader',
       severity: 'critical',
-      title: t('overview.issue.no_leader'),
-      detail: t('overview.issue.no_leader_detail'),
-      target: topology,
+      subject,
+      title: t('opsView.issue.no_leader'),
+      detail: t('opsView.issue.no_leader_detail'),
+      target,
     });
   }
   return issues;
 }
 
-function nodeStateIssue(agent: AgentCardView): HealthIssue | null {
-  const target = { kind: 'node', agent } as const;
-  const id = `node:${agent.node_id}:state`;
-  switch (agent.node_state) {
-    case 'fenced':
-      return {
-        id,
-        severity: 'critical',
-        title: t('overview.issue.node_fenced', { node: agent.node_id }),
-        detail: t('overview.issue.node_fenced_detail'),
-        target,
-      };
-    case 'degraded':
-      return {
-        id,
-        severity: 'warning',
-        title: t('overview.issue.node_degraded', { node: agent.node_id }),
-        detail: t('overview.issue.node_degraded_detail'),
-        target,
-      };
-    case 'cordoned':
-    case 'draining':
-    case 'maintenance':
-      return {
-        id,
-        severity: 'info',
-        title: t('overview.issue.node_state', { node: agent.node_id, state: agent.node_state }),
-        detail: t('overview.issue.node_state_detail'),
-        target,
-      };
-    default:
-      return null;
-  }
-}
+const STATE_SEVERITY: Partial<Record<AgentCardView['node_state'], HealthSeverity>> = {
+  fenced: 'critical',
+  degraded: 'warning',
+  cordoned: 'info',
+  draining: 'info',
+  maintenance: 'info',
+};
 
-function nodeIssues(snapshot: ClusterSnapshot): HealthIssue[] {
+/** Everything wrong with one node, as of `atMs`. */
+export function nodeIssues(agent: AgentCardView, atMs: number): HealthIssue[] {
   const issues: HealthIssue[] = [];
-  for (const agent of snapshot.agents) {
-    const target = { kind: 'node', agent } as const;
-    const stateIssue = nodeStateIssue(agent);
-    if (stateIssue) issues.push(stateIssue);
+  const add = (
+    kind: string,
+    severity: HealthSeverity,
+    title: string,
+    detail: string,
+    sinceMs?: number,
+  ) =>
+    issues.push({
+      id: `node:${agent.node_id}:${kind}`,
+      severity,
+      subject: agent.node_id,
+      title,
+      detail,
+      sinceMs,
+      target: { kind: 'node', agent },
+    });
 
-    const lagMs = snapshot.captured_at_ms - agent.last_heartbeat_ms;
-    if (agent.last_heartbeat_ms > 0 && lagMs > STALE_HEARTBEAT_MS) {
-      issues.push({
-        id: `node:${agent.node_id}:heartbeat`,
-        severity: 'warning',
-        title: t('overview.issue.heartbeat_stale', { node: agent.node_id }),
-        detail: t('overview.issue.heartbeat_stale_detail', { secs: Math.round(lagMs / 1000) }),
-        target,
-      });
-    }
+  const stateSeverity = STATE_SEVERITY[agent.node_state];
+  if (stateSeverity) {
+    add(
+      'state',
+      stateSeverity,
+      t(`opsView.issue.state.${agent.node_state}`),
+      t(`opsView.issue.state.${agent.node_state}_detail`),
+    );
+  }
+  const heartbeat = agent.last_heartbeat_ms;
+  if (heartbeat > 0 && atMs - heartbeat > STALE_HEARTBEAT_MS) {
+    add(
+      'heartbeat',
+      'warning',
+      t('opsView.issue.silent'),
+      t('opsView.issue.silent_detail', { age: ageText(heartbeat, atMs) }),
+      heartbeat,
+    );
+  }
+  const { committed_bytes: used, capacity_bytes: capacity } = agent.disk;
+  const usedPct = percent(used, capacity);
+  if (usedPct >= NEARLY_FULL_PCT) {
+    add(
+      'space',
+      'warning',
+      t('opsView.issue.nearly_full'),
+      t('opsView.issue.nearly_full_detail', {
+        pct: number(usedPct),
+        total: byteText(capacity),
+        free: byteText(Math.max(0, capacity - used)),
+      }),
+    );
+  }
 
-    const repl = agent.replication;
-    if (!repl) continue;
-    if (repl.fenced) {
-      issues.push({
-        id: `node:${agent.node_id}:replica-fenced`,
-        severity: 'critical',
-        title: t('overview.issue.replica_fenced', { node: agent.node_id }),
-        detail: repl.group
-          ? t('overview.issue.replica_fenced_group_detail', { term: repl.term, group: repl.group })
-          : t('overview.issue.replica_fenced_detail', { term: repl.term }),
-        target,
-      });
-    }
-    const reconcile = repl.last_reconcile;
-    if (reconcile?.stripes_unrecoverable) {
-      issues.push({
-        id: `node:${agent.node_id}:unrecoverable`,
-        severity: 'critical',
-        title: t('overview.issue.unrecoverable', { node: agent.node_id }),
-        detail: t('overview.issue.unrecoverable_detail', { n: reconcile.stripes_unrecoverable }),
-        target,
-      });
-    }
-    if (reconcile && reconcile.stripes_degraded > 0) {
-      issues.push({
-        id: `node:${agent.node_id}:degraded-stripes`,
-        severity: 'warning',
-        title: t('overview.issue.degraded_stripes', { node: agent.node_id }),
-        detail: t('overview.issue.degraded_stripes_detail', { n: reconcile.stripes_degraded }),
-        target,
-      });
-    }
-    if (reconcile?.brake_triggered) {
-      const brake = reconcile.brake_triggered;
-      issues.push({
-        id: `node:${agent.node_id}:brake`,
-        severity: 'warning',
-        title: t('overview.issue.self_heal_throttled', { node: agent.node_id }),
-        detail: typeof brake === 'string' ? brake : brake.reason,
-        target,
-      });
-    }
+  const repl = agent.replication;
+  if (repl?.fenced) {
+    add(
+      'replica-fenced',
+      'critical',
+      t('opsView.issue.replica_fenced'),
+      repl.group
+        ? t('opsView.issue.replica_fenced_group_detail', { term: repl.term, group: repl.group })
+        : t('opsView.issue.replica_fenced_detail', { term: repl.term }),
+    );
+  }
+  const reconcile = repl?.last_reconcile;
+  if (reconcile?.stripes_unrecoverable) {
+    add(
+      'unrecoverable',
+      'critical',
+      t('opsView.issue.unrecoverable'),
+      t('opsView.issue.unrecoverable_detail', { n: number(reconcile.stripes_unrecoverable) }),
+    );
+  }
+  if (reconcile && reconcile.stripes_degraded > 0) {
+    add(
+      'degraded-stripes',
+      'warning',
+      t('opsView.issue.degraded_stripes'),
+      t('opsView.issue.degraded_stripes_detail', { n: number(reconcile.stripes_degraded) }),
+    );
+  }
+  const brake = reconcile?.brake_triggered;
+  if (brake) {
+    add('brake', 'warning', t('opsView.issue.repair_limited'), typeof brake === 'string' ? brake : brake.reason);
   }
   return issues;
 }
@@ -181,16 +191,24 @@ function replicaGroupIssues(snapshot: ClusterSnapshot): HealthIssue[] {
     .map((g) => ({
       id: `group:${g.group_id}:sub-quorum`,
       severity: 'critical' as const,
-      title: t('overview.issue.group_below_quorum', { group: g.group_id }),
-      detail: t('overview.issue.group_below_quorum_detail'),
-      target: { kind: 'topology' } as const,
+      subject: t('opsView.issue.group', { group: g.group_id }),
+      title: t('opsView.issue.below_quorum'),
+      detail: t('opsView.issue.below_quorum_detail'),
+      target: { kind: 'page', page: 'topology/tiers' } as const,
     }));
 }
 
 /** Pure health summary derived from the cluster snapshot; no backend health API involved. */
 export function computeClusterHealth(snapshot: ClusterSnapshot): ClusterHealth {
-  const issues = [...controllerIssues(snapshot), ...replicaGroupIssues(snapshot), ...nodeIssues(snapshot)].sort(
-    (a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || a.title.localeCompare(b.title),
+  const issues = [
+    ...controllerIssues(snapshot),
+    ...replicaGroupIssues(snapshot),
+    ...snapshot.agents.flatMap((agent) => nodeIssues(agent, snapshot.captured_at_ms)),
+  ].sort(
+    (a, b) =>
+      SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] ||
+      a.subject.localeCompare(b.subject) ||
+      a.title.localeCompare(b.title),
   );
   const level: HealthLevel = issues.some((i) => i.severity === 'critical')
     ? 'critical'

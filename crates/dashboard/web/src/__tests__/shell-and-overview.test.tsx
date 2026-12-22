@@ -2,12 +2,13 @@ import * as React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
-import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
+import { buildHeatmapSlots } from '@/components/admin/telemetry/MicroStoreHeatmap';
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { ADMIN_PAGES, USER_PAGES } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
+import { DiagnosticsModals } from '@/components/modals/DiagnosticsModals';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
 import { DetailActionsSection } from '@/components/shared/detail-sheet/DetailActionsSection';
 import { buildPilotContext } from '@/components/shared/detail-sheet/detailTypes';
@@ -15,7 +16,6 @@ import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar'
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { OverviewView } from '@/views/admin/OverviewView';
 import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
-import { OverviewChartsGrid } from '@/views/admin/overview/OverviewChartsGrid';
 import {
   ADMIN_SESSION,
   FULL_CLUSTER_SNAPSHOT,
@@ -219,7 +219,7 @@ describe('ConsoleShell & QuickOpenDialog', () => {
 });
 
 describe('OverviewView 3-band visuals & DetailSheet', () => {
-  it('renders 6 KPI cards, switchable Dual Line chart, 64-bucket histogram, 64-cell heatmap -> 452px DetailSheet, waterfall, 3 donut rings & workload mix', async () => {
+  it('renders the current readings, switchable charts, 64-bucket histogram, 64 device squares -> 452px DetailSheet, space & workload mix', async () => {
     const user = userEvent.setup();
 
     function OverviewWithDetail() {
@@ -254,40 +254,46 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
 
     render(<OverviewWithDetail />);
 
-    // 6 KPI cards
-    expect(screen.getByText('Capacity used')).toBeInTheDocument();
-    expect(screen.getByText('IOPS')).toBeInTheDocument();
-    expect(screen.getByText('Throughput', { selector: 'div' })).toBeInTheDocument();
-    expect(screen.getByText('p99 latency')).toBeInTheDocument();
-    expect(screen.getByText('Cache hit rate')).toBeInTheDocument();
-    expect(screen.getByText('Vector queries')).toBeInTheDocument();
+    // Current readings
+    expect(screen.getByText('Space')).toBeInTheDocument();
+    expect(screen.getByText('Operations')).toBeInTheDocument();
+    expect(screen.getByText('Throughput', { selector: 'h4' })).toBeInTheDocument();
+    expect(screen.getByText('p99 latency', { selector: 'h4' })).toBeInTheDocument();
+    expect(screen.getByText('98.0% of reads from cache')).toBeInTheDocument();
+    expect(screen.getByText('p50 0.42 ms')).toBeInTheDocument();
 
-    // Dual Line chart 15m -> 1h -> 6h switchable
-    expect(screen.getByText(/12k ops\/s/)).toBeInTheDocument();
-    await user.click(screen.getByRole('tab', { name: '1h' }));
-    await waitFor(() => expect(screen.getByText(/9\.5k ops\/s/)).toBeInTheDocument());
-    await user.click(screen.getByRole('tab', { name: '6h' }));
-    await waitFor(() => expect(screen.getByText(/6\.2k ops\/s/)).toBeInTheDocument());
+    // Charts 15m -> 1h -> 6h switchable
+    expect(screen.getByText(/high 12k\/s/)).toBeInTheDocument();
+    await user.click(screen.getByRole('tab', { name: '1 hour' }));
+    await waitFor(() => expect(screen.getByText(/high 9\.5k\/s/)).toBeInTheDocument());
+    await user.click(screen.getByRole('tab', { name: '6 hours' }));
+    await waitFor(() => expect(screen.getByText(/high 6\.2k\/s/)).toBeInTheDocument());
 
     // 64-bucket latency histogram
-    const histSvg = screen.getByRole('img', { name: '64-bucket latency distribution histogram' });
+    await user.click(screen.getByText('How the requests are spread'));
+    const histSvg = screen.getByRole('img', { name: /by latency\. p50 420 µs\. p99 4\.5 ms$/ });
     expect(histSvg.querySelectorAll('rect')).toHaveLength(64);
+    // Joined or not, the rows count every request: 62 buckets of 10, one of 400 and one of 120.
+    const rows = within(histSvg.closest('details')!).getAllByRole('listitem');
+    expect(rows.reduce((sum, row) => sum + Number(row.lastChild!.textContent), 0)).toBe(1140);
+    expect(rows[0]).toHaveTextContent('up to 512 ns100');
+    expect(rows.at(-1)).toHaveTextContent('longer than 1.15 min270');
 
-    // 64-cell Micro-Store heatmap
-    expect(screen.getByText('64 / 64 Micro-Stores active')).toBeInTheDocument();
-    const firstCellBtn = screen.getByRole('button', { name: 'Inspect node-1:disk-0' });
-    const heatmap = screen.getByRole('grid', { name: '64-cell Micro-Store heatmap' });
+    // 64 device squares
+    expect(screen.getByText('Devices shown: 64')).toBeInTheDocument();
+    const firstCellBtn = screen.getByRole('button', { name: 'node-1:disk-0: 25%, Normal' });
+    const heatmap = screen.getByRole('list', { name: 'Devices by memory load' });
     expect(within(heatmap).getAllByRole('button')).toHaveLength(64);
-    expect(within(heatmap).getAllByRole('button', { name: /^Inspect node-1:disk-/ })).toHaveLength(1);
+    expect(heatmap.querySelectorAll('button:not([aria-disabled])')).toHaveLength(1);
     expect(heatmap.querySelectorAll('[aria-disabled="true"]')).toHaveLength(63);
 
-    // Capacity waterfall, 3 donut rings & workload mix (check before opening modal DetailSheet)
-    expect(screen.getByText('Data Reduction Pipeline')).toBeInTheDocument();
-    expect(screen.getByText('LRC(12,2,2) Physical')).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Memory used' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Overlay pressure' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Scrub progress' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Workload mix stacked bar' })).toBeInTheDocument();
+    // Stored data, memory & workload mix (check before opening modal DetailSheet)
+    expect(screen.getByText('Stored data and disk')).toBeInTheDocument();
+    expect(screen.getByText('120 GiB of data takes 40.0 GiB on disk')).toBeInTheDocument();
+    expect(screen.getByText('512 MiB of 1.0 GiB')).toBeInTheDocument();
+    expect(screen.getByText('60.0 GiB free, 40% of 100 GiB used')).toBeInTheDocument();
+    expect(screen.getByText('By service, 120 GiB measured')).toBeInTheDocument();
+    expect(screen.getByText('60.0 GiB · 50%')).toBeInTheDocument();
 
     // Clicking a cell opens the 452px right DetailSheet
     await user.click(firstCellBtn);
@@ -295,6 +301,33 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(dialog).toHaveClass('max-w-[452px]');
     expect(within(dialog).getByText('device-00')).toBeInTheDocument();
     expect(within(dialog).getByText('Ask Pilot')).toBeInTheDocument();
+  });
+
+  it('keeps an open node sheet on the node of the latest report', () => {
+    type Props = React.ComponentProps<typeof DiagnosticsModals>;
+    const opened = { ...SAMPLE_AGENT, last_heartbeat_ms: 1_700_000_000_000 };
+    const detailTarget = { kind: 'node', agent: opened };
+    const overlays = { detailOpen: true, detailTarget } as Props['overlays'];
+    const sheet = (agents: (typeof opened)[]) => (
+      <DiagnosticsModals
+        {...({ session: ADMIN_SESSION, autopilotStatus: null } as Props)}
+        clusterSnapshot={{ ...FULL_CLUSTER_SNAPSHOT, captured_at_ms: 1_700_000_600_000, agents }}
+        overlays={overlays}
+      />
+    );
+    const fresh = { ...opened, last_heartbeat_ms: 1_700_000_600_000 };
+    const { rerender } = render(sheet([fresh]));
+    expect(screen.queryByRole('list', { name: 'Open problems' })).toBeNull();
+
+    rerender(sheet([{ ...fresh, node_state: 'fenced' }]));
+    const problems = screen.getByRole('list', { name: 'Open problems' });
+    expect(within(problems).getAllByRole('listitem')).toHaveLength(1);
+    expect(problems).toHaveTextContent('Fenced.');
+
+    for (const agents of [[], [fresh, fresh]]) {
+      rerender(sheet(agents));
+      expect(screen.getByText(/^The latest report has no single node/)).toBeInTheDocument();
+    }
   });
 
   it('requires an owner for every micro-store detail target', () => {
@@ -351,22 +384,32 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
       in_flight_maintenance: [],
       memory_lease_bytes: 1024,
     }));
-    const metrics = computeOverviewMetrics(
-      snapshot,
-      { ...FULL_TELEMETRY, micro_stores: cells },
-      null,
-    );
+    const telemetry = { ...FULL_TELEMETRY, micro_stores: cells };
+    const metrics = computeOverviewMetrics(snapshot, telemetry, null);
     const onOpenDetail = vi.fn();
     const user = userEvent.setup();
     render(
       <TooltipProvider delayDuration={0}>
-        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={onOpenDetail} />
+        <OverviewView
+          snapshot={snapshot}
+          telemetry={telemetry}
+          csrfToken="csrf"
+          onOpenDetail={onOpenDetail}
+          onTriggerAdminOp={vi.fn()}
+          onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC}
+          onNavigate={vi.fn()}
+        />
       </TooltipProvider>,
     );
 
-    const heatmap = within(screen.getByRole('grid', { name: '64-cell Micro-Store heatmap' }));
-    expect(screen.getByText('5 / 64 Micro-Stores active')).toBeInTheDocument();
-    expect(metrics.heatmapSlots.slice(0, 5)).toEqual([
+    const heatmap = within(screen.getByRole('list', { name: 'Devices by memory load' }));
+    expect(screen.getByText('Devices shown: 5')).toBeInTheDocument();
+    const label = (id: string) => {
+      const pct = cells.find((cell) => cell.id === id)!.pressure_pct;
+      return `${id}: ${pct}%, ${pct >= 85 ? 'Very high' : pct >= 65 ? 'High' : 'Normal'}`;
+    };
+    expect(metrics.heatmapSlots).toEqual([
       { slotIndex: 0, kind: 'telemetry-only', cell: cells[0] },
       { slotIndex: 1, kind: 'device', cell: cells[1], device: device0, nodeId: 'node-1' },
       { slotIndex: 2, kind: 'device', cell: cells[2], device: device7, nodeId: 'node-1' },
@@ -375,7 +418,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     ]);
 
     for (const id of ['node-empty', 'node-2:disk-9']) {
-      const button = heatmap.getByRole('button', { name: id });
+      const button = heatmap.getByRole('button', { name: label(id) });
       expect(button).toHaveAttribute('aria-disabled', 'true');
       await user.hover(button);
       expect(within(await screen.findByRole('tooltip')).getByText(id)).toBeInTheDocument();
@@ -386,7 +429,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(onOpenDetail).not.toHaveBeenCalled();
 
     for (const id of ['node-1:disk-0', 'node-1:disk-7', 'node-2:disk-0']) {
-      const button = heatmap.getByRole('button', { name: `Inspect ${id}` });
+      const button = heatmap.getByRole('button', { name: label(id) });
       await user.hover(button);
       expect(within(await screen.findByRole('tooltip')).getByText(id)).toBeInTheDocument();
       await user.click(button);
@@ -426,9 +469,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
         nodeId: 'node-1',
       })),
     );
-    expect(buildHeatmapSlots([], [agent])).toEqual(
-      Array.from({ length: 64 }, (_, slotIndex) => ({ slotIndex, kind: 'empty' })),
-    );
+    expect(buildHeatmapSlots([], [agent])).toEqual([]);
     const ambiguousAgent = {
       ...agent,
       devices: [devices[0], { ...devices[0], uuid: 'ambiguous' }],
@@ -436,6 +477,8 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     const telemetryOnly = { slotIndex: 0, kind: 'telemetry-only', cell: cells[0] };
     expect(buildHeatmapSlots([cells[0]], [ambiguousAgent])[0]).toEqual(telemetryOnly);
     expect(buildHeatmapSlots([cells[0]], [])[0]).toEqual(telemetryOnly);
+    const idle = { ...cells[0]!, pressure_pct: 0, latency_ms: 0 };
+    expect(buildHeatmapSlots([idle], [])).toEqual([{ ...telemetryOnly, cell: idle }]);
   });
 
   it('renders measured idle rates but does not let provider rollup placeholders hide positive series rates', () => {
@@ -487,9 +530,9 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
       </TooltipProvider>,
     );
 
-    expect(screen.getByText('0 B/s')).toBeInTheDocument();
-    expect(screen.getByText('0 B/s read · 0 B/s write')).toBeInTheDocument();
-    expect(screen.getByText('0 read · 0 write')).toBeInTheDocument();
+    expect(screen.getByText('0 B/s', { selector: 'p' })).toBeInTheDocument();
+    for (const idle of ['Read: 0 B/s', 'Write: 0 B/s', 'Read: 0/s', 'Write: 0/s'])
+      expect(screen.getByText(idle)).toBeInTheDocument();
     expect(screen.queryByText('450 MB/s')).toBeNull();
 
     // Provider fallback keeps its nonempty nodes and default-only rollup, attaching the live bands.
@@ -509,10 +552,10 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     );
 
     expect(screen.getByText('450 MB/s')).toBeInTheDocument();
-    expect(screen.getByText('300 MB/s read · 150 MB/s write')).toBeInTheDocument();
-    expect(screen.getByText('12k read · 6.5k write')).toBeInTheDocument();
-    expect(screen.queryByText('0 B/s read · 0 B/s write')).toBeNull();
-    expect(screen.queryByText('0 read · 0 write')).toBeNull();
+    for (const rate of ['Read: 300 MB/s', 'Write: 150 MB/s', 'Read: 12k/s', 'Write: 6.5k/s'])
+      expect(screen.getByText(rate)).toBeInTheDocument();
+    for (const idle of ['Read: 0 B/s', 'Write: 0 B/s', 'Read: 0/s', 'Write: 0/s'])
+      expect(screen.queryByText(idle)).toBeNull();
   });
 });
 

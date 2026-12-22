@@ -1,13 +1,14 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '@/lib/api';
+import { splitAtGaps } from '@/components/admin/telemetry/svgScale';
 import { computePageWindow, paginateSlice } from '@/components/shared/PaginationBar';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import type { ClusterSnapshot, Snapshot } from '@/lib/types';
 import { OverviewView } from '@/views/admin/OverviewView';
-import { OverviewChartsGrid } from '@/views/admin/overview/OverviewChartsGrid';
-import { OverviewKpiGrid } from '@/views/admin/overview/OverviewKpiGrid';
-import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
+import { LoadOverTime } from '@/views/admin/overview/LoadOverTime';
+import { computeOverviewMetrics, type OverviewMetrics } from '@/views/admin/overview/overviewMetrics';
+import { RoomCard } from '@/views/admin/overview/RoomCard';
 import { FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, SAMPLE_AGENT, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -24,6 +25,14 @@ const EMPTY_CLUSTER_SNAPSHOT: ClusterSnapshot = {
   tables: [],
   table_telemetry: undefined,
 };
+
+const NO_HISTORY = { scope: null, points: [] };
+
+function Load({ metrics }: { metrics: OverviewMetrics }) {
+  return (
+    <LoadOverTime metrics={metrics} capturedAtMs={1_700_000_060_000} nodeName="node-1" marks={[]} />
+  );
+}
 
 function makeNodeSnapshot(): Snapshot {
   return {
@@ -83,22 +92,22 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(metrics.totalBps).toBeNull();
     expect(metrics.p99Ms).toBeNull();
     expect(metrics.p50Ms).toBeNull();
-    expect(metrics.qos).toBeNull();
+    expect(metrics.waiters).toBeNull();
     expect(metrics.s3HitRate).toBeNull();
     expect(metrics.memPct).toBeNull();
-    expect(metrics.deltaOverlayPct).toBeNull();
-    expect(metrics.scrubPct).toBeNull();
+    expect(metrics.p50Scope).toBeNull();
+    expect(metrics.p99Scope).toBeNull();
     expect(metrics.histogram).toBeNull();
     expect(metrics.waterfall).toBeNull();
     expect(metrics.workloadMix).toBeNull();
-    expect(metrics.iopsSpark).toEqual([]);
-    expect(metrics.bwSpark).toEqual([]);
-    expect(metrics.latSpark).toEqual([]);
-    expect(metrics.vecQueries).toBe(0);
-    expect(metrics.vecRecall).toBeNull();
+    expect(metrics.history['15m']).toEqual(NO_HISTORY);
+    expect(metrics.history['1h']).toEqual(NO_HISTORY);
+    expect(metrics.history['6h']).toEqual(NO_HISTORY);
+    expect(metrics.nodeHistory['15m']).toEqual([]);
+    expect(metrics.waterfallScope).toBeNull();
   });
 
-  it('never derives p50, QoS lanes or a histogram from p99 alone', () => {
+  it('never derives p50, waiters or a histogram from p99 alone', () => {
     const snap: ClusterSnapshot = {
       ...EMPTY_CLUSTER_SNAPSHOT,
       agents: [{ ...SAMPLE_AGENT, p50_ms: null, p99_ms: 7.5 }],
@@ -107,11 +116,11 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
 
     expect(metrics.p99Ms).toBe(7.5);
     expect(metrics.p50Ms).toBeNull();
-    expect(metrics.qos).toBeNull();
+    expect(metrics.waiters).toBeNull();
     expect(metrics.histogram).toBeNull();
   });
 
-  it('derives capacity, waterfall, latency, history sparklines, and workload mix from nodeSnap when telemetry is null', () => {
+  it('derives capacity, waterfall, latency, history, and workload mix from nodeSnap when telemetry is null', () => {
     const nodeSnap = makeNodeSnapshot();
     const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, nodeSnap);
 
@@ -134,8 +143,8 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     });
     // No workload band reported: the CSI share would only be a remainder guess.
     expect(metrics.workloadMix).toBeNull();
-    expect(metrics.rwSeries['15m']).toHaveLength(2);
-    expect(metrics.rwSeries['15m']).toEqual([
+    expect(metrics.history['15m'].scope).toBe('node');
+    expect(metrics.history['15m'].points).toEqual([
       {
         ts_ms: 1_700_000_000_000,
         read_bps: null,
@@ -151,9 +160,10 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
         write_iops: 1500,
       },
     ]);
-    expect(metrics.iopsSpark).toEqual([3000, 4500]);
-    expect(metrics.bwSpark).toEqual([]);
-    expect(metrics.latSpark).toEqual([2.5, 3.2]);
+    // One sample in the hour is a reading, not a history.
+    expect(metrics.history['1h']).toEqual(NO_HISTORY);
+    expect(metrics.history['6h']).toEqual(NO_HISTORY);
+    expect(metrics.nodeHistory['15m'].map((s) => s.p99_ms)).toEqual([2.5, 3.2]);
     // No measured histogram: none is synthesized from p50/p99.
     expect(metrics.histogram).toBeNull();
   });
@@ -181,8 +191,8 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(metrics.p50Ms).toBeCloseTo((0.42 + 1.58) / 2, 5);
     // (9800 + 200) / (9800 + 200 + 200 + 800) = 10000 / 11000
     expect(metrics.s3HitRate).toBeCloseTo((10000 / 11000) * 100, 3);
-    // Scrub progress comes only from the reported band, never from agent health.
-    expect(metrics.scrubPct).toBe(FULL_CLUSTER_SNAPSHOT.scrub_pct ?? null);
+    // Neither is a percentile of the cluster.
+    expect([metrics.p50Scope, metrics.p99Scope]).toEqual(['nodes', 'nodes']);
   });
 
   it('renders OverviewView cleanly with null telemetry and handles late nodeSnap resolution after unmount', async () => {
@@ -209,9 +219,9 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
       </TooltipProvider>,
     );
 
-    expect(screen.getByText('Capacity used')).toBeInTheDocument();
-    expect(screen.getByText('IOPS')).toBeInTheDocument();
-    expect(screen.getByText('0 / 64 Micro-Stores active')).toBeInTheDocument();
+    expect(screen.getByText('Space')).toBeInTheDocument();
+    expect(screen.getByText('Operations')).toBeInTheDocument();
+    expect(screen.getByText('No device has reported its load yet.')).toBeInTheDocument();
 
     unmount();
     await act(async () => {
@@ -239,11 +249,17 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('3.0k read · 1.5k write')).toBeInTheDocument();
+      expect(screen.getByText('Read: 3.0k/s')).toBeInTheDocument();
     });
+    expect(screen.getByText('Write: 1.5k/s')).toBeInTheDocument();
     expect(screen.getByText('180 MB/s')).toBeInTheDocument();
-    expect(screen.getAllByText('50.0 GiB').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('25% of 200 GiB · 2.0x dedup · 1.5x compression')).toBeInTheDocument();
+    expect(screen.getByText('150 GiB free, 25% of 200 GiB used')).toBeInTheDocument();
+    expect(
+      screen.getByText('This node only: 150 GiB of data takes 50.0 GiB on disk'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('This node: deduplication 2.0x, compression 1.5x'),
+    ).toBeInTheDocument();
   });
 
   it('uses explicit telemetry latency_histogram and read_write_series over fallbacks', () => {
@@ -253,55 +269,67 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
       makeNodeSnapshot(),
     );
     expect(metrics.histogram).toBe(FULL_TELEMETRY.latency_histogram);
-    expect(metrics.rwSeries).toBe(FULL_TELEMETRY.read_write_series);
+    for (const range of ['15m', '1h', '6h'] as const) {
+      expect(metrics.history[range].scope).toBe('cluster');
+      expect(metrics.history[range].points).toBe(FULL_TELEMETRY.read_write_series?.[range]);
+    }
     expect(metrics.totalIops).toBe(18500);
     expect(metrics.readBps).toBe(300_000_000);
     expect(metrics.writeBps).toBe(150_000_000);
     expect(metrics.totalBps).toBe(450_000_000);
-    expect(metrics.iopsSpark).toEqual([17_000, 18_500]);
-    expect(metrics.bwSpark).toEqual([420_000_000, 450_000_000]);
+  });
+
+  it('does not let placeholders of the controller hide measured samples', () => {
+    const point = { ts_ms: 1_700_000_060_000, read_bps: 0, write_bps: 0, read_iops: 0, write_iops: 9 };
+    const placeholder = {
+      ...FULL_TELEMETRY,
+      latency_histogram: Array.from({ length: 64 }, () => 0),
+      read_write_series: { '15m': [point], '1h': [point], '6h': [point] },
+    };
+    const measured = Array.from({ length: 64 }, (_, i) => (i === 20 ? 7 : 0));
+    const snapshot = {
+      ...EMPTY_CLUSTER_SNAPSHOT,
+      latency_histogram: measured,
+      read_write_series: { ...FULL_TELEMETRY.read_write_series!, '15m': [] },
+    };
+    const metrics = computeOverviewMetrics(snapshot, placeholder, makeNodeSnapshot());
+
+    expect(metrics.histogram).toBe(measured);
+    // Each window takes one whole source: here the node, then the cluster twice.
+    expect(metrics.history['15m'].scope).toBe('node');
+    expect(metrics.history['15m'].points.map((p) => p.read_iops)).toEqual([2000, 3000]);
+    expect(metrics.history['1h'].points).toBe(snapshot.read_write_series['1h']);
+    expect(metrics.history['6h'].points).toBe(snapshot.read_write_series['6h']);
   });
 
   it.each([0, 1, 2, 15, 16, 17, 40])(
-    'projects only the trailing 16 points of a %i-point throughput series',
+    'keeps every sample of a %i-point throughput series, but only draws a real history',
     (length) => {
-      const readOutsideWindow = vi.fn();
-      const points = Array.from({ length }, (_, i) => {
-        const point = {
-          ts_ms: 1_700_000_000_000 + i * 1000,
-          read_iops: i,
-          write_iops: i * 2,
-          read_bps: i * 100,
-          write_bps: i * 200,
-        };
-        // Instrument the discarded prefix, not the array/map implementation.
-        return i < length - 16
-          ? new Proxy(point, {
-              get(target, key, receiver) {
-                readOutsideWindow(key);
-                return Reflect.get(target, key, receiver);
-              },
-            })
-          : point;
-      });
+      const points = Array.from({ length }, (_, i) => ({
+        ts_ms: 1_700_000_000_000 + i * 1000,
+        read_iops: i,
+        write_iops: i * 2,
+        read_bps: i * 100,
+        write_bps: i * 200,
+      }));
       const telemetry = {
         ...FULL_TELEMETRY,
         read_write_series: { '15m': points, '1h': [], '6h': [] },
       };
 
       const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, telemetry, null);
-      const indices = length >= 2 ? Array.from({ length }, (_, i) => i).slice(-16) : [];
+      const { scope, points: drawn } = metrics.history['15m'];
 
-      expect(readOutsideWindow).not.toHaveBeenCalled();
-      expect(metrics.iopsSpark).toEqual(indices.map((i) => i * 3));
-      expect(metrics.bwSpark).toEqual(indices.map((i) => i * 300));
-      // The full chart must still retain all of its samples.
-      expect(metrics.rwSeries['15m']).toHaveLength(length);
-      if (length > 0) expect(metrics.rwSeries['15m']).toBe(points);
+      expect(scope).toBe(length >= 2 ? 'cluster' : null);
+      if (length >= 2) expect(drawn).toBe(points);
+      else expect(drawn).toEqual([]);
+      const samples = drawn.map((p) => ({ at: p.ts_ms, value: p.read_bps }));
+      const window = { start: 1_700_000_000_000, end: 1_700_000_000_000 + (length - 1) * 1000 };
+      expect(splitAtGaps(samples, window)).toEqual({ runs: length >= 2 ? [samples] : [], gaps: [] });
     },
   );
 
-  it.each([0, 1, 2])('uses only %i measured bandwidth samples in the recent window', (measured) => {
+  it.each([0, 1, 2])('keeps the gap before %i measured bandwidth samples', (measured) => {
     const points = Array.from({ length: 24 }, (_, i) => {
       const rate = i < 8 ? 100 : i >= 24 - measured ? (i - 22) * 14 : Number.NaN;
       return {
@@ -318,12 +346,21 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
       null,
     );
 
-    expect(metrics.iopsSpark).toEqual(Array.from({ length: 16 }, (_, i) => (i + 8) * 2));
-    expect(metrics.bwSpark).toEqual(measured === 2 ? [0, 42] : []);
+    const { runs, gaps } = splitAtGaps(
+      metrics.history['15m'].points.map((p) => ({ at: p.ts_ms, value: p.write_bps })),
+      { start: 1_700_000_000_000, end: 1_700_000_023_000 },
+    );
+    expect(runs.map((run) => run.map(({ value }) => value))).toEqual([
+      Array.from({ length: 8 }, () => 200),
+      ...(measured > 0 ? [[0, 28].slice(-measured)] : []),
+    ]);
+    expect(gaps).toEqual([
+      { start: 1_700_000_007_000, end: 1_700_000_023_000 - Math.max(0, measured - 1) * 1000 },
+    ]);
   });
 
   it.each([0, 1, 2, 18])(
-    'preserves the latest finite latency samples with %i measured points',
+    'preserves every finite latency sample and its gaps with %i measured points',
     (measured) => {
       const base = makeNodeSnapshot();
       const values = Array.from({ length: measured }, (_, i) => i - 3);
@@ -336,11 +373,15 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
       );
       const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, { ...base, history });
 
-      expect(metrics.latSpark).toEqual(measured >= 2 ? values.slice(-16) : []);
+      const { runs } = splitAtGaps(
+        metrics.nodeHistory['15m'].map((s) => ({ at: s.at_ms, value: s.p99_ms })),
+        { start: 1_700_000_000_000, end: 1_700_000_100_000 },
+      );
+      expect(runs.map((run) => run.map(({ value }) => value))).toEqual(values.map((v) => [v]));
     },
   );
 
-  it('keeps bandwidth unavailable and omits bandwidth sparkline when node history only reports IOPS', () => {
+  it('keeps bandwidth unavailable and omits the throughput chart when node history only reports IOPS', () => {
     const base = makeNodeSnapshot();
     const iopsOnlySnap: Snapshot = {
       ...base,
@@ -355,31 +396,29 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(metrics.readIops).toBe(3000);
     expect(metrics.writeIops).toBe(1500);
     expect(metrics.totalIops).toBe(4500);
-    expect(metrics.iopsSpark).toEqual([3000, 4500]);
+    expect(metrics.history['15m'].points.map((p) => p.write_iops)).toEqual([1000, 1500]);
     expect(metrics.readBps).toBeNull();
     expect(metrics.writeBps).toBeNull();
     expect(metrics.totalBps).toBeNull();
-    expect(metrics.bwSpark).toEqual([]);
-    expect(metrics.rwSeries['15m'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(
-      true,
-    );
-    expect(metrics.rwSeries['1h'].every((p) => p.read_bps === null && p.write_bps === null)).toBe(
-      true,
-    );
+    expect(metrics.history['15m'].scope).toBe('node');
+    expect(
+      metrics.history['15m'].points.every((p) => p.read_bps === null && p.write_bps === null),
+    ).toBe(true);
+    expect(metrics.history['1h']).toEqual(NO_HISTORY);
 
-    render(
-      <TooltipProvider>
-        <OverviewKpiGrid metrics={metrics} />
-        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={vi.fn()} />
-      </TooltipProvider>,
-    );
+    render(<Load metrics={metrics} />);
 
-    expect(screen.getByText('3.0k read · 1.5k write')).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'IOPS trend' })).toBeInTheDocument();
-    expect(screen.queryByRole('img', { name: 'Throughput trend' })).not.toBeInTheDocument();
+    expect(screen.getByText('Read: 3.0k/s')).toBeInTheDocument();
+    expect(screen.getByText('Write: 1.5k/s')).toBeInTheDocument();
+    expect(
+      screen.getByRole('img', { name: /^Operations\. This node only \(node-1\)\./ }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: /^Throughput/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/MB\/s|KB\/s|B\/s/)).not.toBeInTheDocument();
-    expect(screen.getByText('3.0k ops/s')).toBeInTheDocument();
-    expect(screen.getByText('1.5k ops/s')).toBeInTheDocument();
+    // Throughput and memory have no samples here.
+    expect(
+      screen.getAllByText('Not enough history in this window to draw a line.'),
+    ).toHaveLength(2);
   });
 
   it('distinguishes measured zero byte rates from unavailable bandwidth and positive byte rates', () => {
@@ -396,7 +435,7 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(zeroSnapMetrics.readBps).toBe(0);
     expect(zeroSnapMetrics.writeBps).toBe(0);
     expect(zeroSnapMetrics.totalBps).toBe(0);
-    expect(zeroSnapMetrics.bwSpark).toEqual([]);
+    expect(zeroSnapMetrics.history['15m'].points.map((p) => p.read_bps)).toEqual([null, null]);
 
     const zeroTelemetry = {
       ...FULL_TELEMETRY,
@@ -425,29 +464,23 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(zeroTelMetrics.readBps).toBe(0);
     expect(zeroTelMetrics.writeBps).toBe(0);
     expect(zeroTelMetrics.totalBps).toBe(0);
-    expect(zeroTelMetrics.bwSpark).toEqual([0, 0]);
+    expect(zeroTelMetrics.history['15m'].points.map((p) => p.read_bps)).toEqual([0, 0]);
 
-    const { rerender } = render(
-      <TooltipProvider>
-        <OverviewKpiGrid metrics={zeroSnapMetrics} />
-      </TooltipProvider>,
-    );
+    const { rerender } = render(<Load metrics={zeroSnapMetrics} />);
     expect(screen.getByText('0 B/s')).toBeInTheDocument();
-    expect(screen.getByText('0 B/s read · 0 B/s write')).toBeInTheDocument();
-    expect(screen.queryByRole('img', { name: 'Throughput trend' })).not.toBeInTheDocument();
+    expect(screen.getByText('Read: 0 B/s')).toBeInTheDocument();
+    expect(screen.getByText('Write: 0 B/s')).toBeInTheDocument();
+    expect(screen.queryByRole('img', { name: /^Throughput/ })).not.toBeInTheDocument();
 
     const positiveMetrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, null);
-    rerender(
-      <TooltipProvider>
-        <OverviewKpiGrid metrics={positiveMetrics} />
-      </TooltipProvider>,
-    );
+    rerender(<Load metrics={positiveMetrics} />);
     expect(screen.getByText('450 MB/s')).toBeInTheDocument();
-    expect(screen.getByText('300 MB/s read · 150 MB/s write')).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Throughput trend' })).toBeInTheDocument();
+    expect(screen.getByText('Read: 300 MB/s')).toBeInTheDocument();
+    expect(screen.getByText('Write: 150 MB/s')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /^Throughput\. All nodes\./ })).toBeInTheDocument();
   });
 
-  it('keeps ReadWriteDualChart in IOPS mode when IOPS-only history samples are zero', () => {
+  it('draws measured zero operations and no throughput when history only reports IOPS', () => {
     const base = makeNodeSnapshot();
     const zeroIopsOnlySnap: Snapshot = {
       ...base,
@@ -483,15 +516,13 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
 
     expect(metrics.totalIops).toBe(0);
     expect(metrics.totalBps).toBeNull();
-    expect(metrics.bwSpark).toEqual([]);
+    expect(metrics.history['15m'].points.map((p) => p.read_bps)).toEqual([null, null]);
 
-    render(
-      <TooltipProvider>
-        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={vi.fn()} />
-      </TooltipProvider>,
-    );
+    render(<Load metrics={metrics} />);
 
-    expect(screen.getAllByText('0 ops/s')).toHaveLength(2);
+    expect(screen.getByText('Read: 0/s')).toBeInTheDocument();
+    expect(screen.getByText('Write: 0/s')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: /^Operations\..*Low 0\/s, high 0\/s\./ })).toBeInTheDocument();
     expect(screen.queryByText(/B\/s/)).not.toBeInTheDocument();
   });
 
@@ -770,12 +801,20 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
 
     render(
       <TooltipProvider>
-        <OverviewKpiGrid metrics={metrics} />
-        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={vi.fn()} />
+        <Load metrics={metrics} />
+        <RoomCard metrics={metrics} agents={[]} onOpenDetail={vi.fn()} />
       </TooltipProvider>,
     );
     expect(screen.queryByText('0 B')).not.toBeInTheDocument();
     expect(screen.queryByText('0 B/s')).not.toBeInTheDocument();
+  });
+
+  it('names unmeasured block volumes instead of showing an empty share', () => {
+    const band = { ...FULL_TELEMETRY, workload_mix: { ...FULL_TELEMETRY.workload_mix!, csi: 0 } };
+    const metrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, band, null);
+    render(<RoomCard metrics={metrics} agents={[]} onOpenDetail={vi.fn()} />);
+    expect(screen.getByText('By service, 90.0 GiB measured')).toBeInTheDocument();
+    expect(screen.getByText('Block volumes').nextElementSibling).toHaveTextContent(/^Not measured$/);
   });
 
   it('keeps positive-only denominator guards intact across zero and fallback sources', () => {
@@ -884,7 +923,7 @@ describe('OverviewView node snapshot failure visibility', () => {
 
     expect(await screen.findByText('Node telemetry is unavailable.')).toBeInTheDocument();
     expect(screen.getByText(/temporarily unavailable/)).toBeInTheDocument();
-    expect(screen.getByText('Capacity used')).toBeInTheDocument();
+    expect(screen.getByText('Space')).toBeInTheDocument();
 
     vi.mocked(api.getSnapshot).mockResolvedValueOnce(makeNodeSnapshot());
     await act(async () => {
