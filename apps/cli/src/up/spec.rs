@@ -224,134 +224,90 @@ impl StackProfile {
     }
 }
 
-/// Optional Compose gateway/service profiles enabled via `--with`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OptionalService {
-    Nfs,
-    Registry,
-    Webdav,
-    Table,
-    Sqs,
-    Function,
-    Rdb,
-    IdVault,
-    Kvstore,
+/// Canonical declaration for a single `--with` optional Compose service.
+pub(crate) struct OptionalServiceDef {
+    pub service: OptionalService,
+    pub profile: &'static str,
+    pub aliases: &'static [&'static str],
+    pub spec: ServiceSpec,
 }
 
-impl OptionalService {
-    pub const ALL: &'static [Self] = &[
-        Self::Nfs,
-        Self::Registry,
-        Self::Webdav,
-        Self::Table,
-        Self::Sqs,
-        Self::Function,
-        Self::Rdb,
-        Self::IdVault,
-        Self::Kvstore,
-    ];
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "nfs" => Ok(Self::Nfs),
-            "registry" => Ok(Self::Registry),
-            "webdav" => Ok(Self::Webdav),
-            "table" => Ok(Self::Table),
-            "sqs" => Ok(Self::Sqs),
-            "function" => Ok(Self::Function),
-            "rdb" => Ok(Self::Rdb),
-            "id-vault" | "id" | "vault" => Ok(Self::IdVault),
-            "kvstore" => Ok(Self::Kvstore),
-            other => Err(Error::InvalidArgument(
-                format!(
-                    "unknown --with service `{other}` (expected one of: nfs, registry, webdav, table, sqs, function, rdb, id-vault, kvstore)"
-                )
-                .into(),
-            )),
+macro_rules! optional_services {
+    ($($variant:ident => ($slug:literal, $role:ident $(, aliases: $aliases:expr)? $(, service: $svc:literal, node: $node:literal, pki: $pki:literal)? $(, root_tls: $root:expr)?)),* $(,)?) => {
+        /// Optional Compose gateway/service profiles enabled via `--with`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum OptionalService {
+            $($variant,)*
         }
+
+        impl OptionalService {
+            pub(crate) const CATALOG: &'static [OptionalServiceDef] = &[
+                $(OptionalServiceDef {
+                    service: Self::$variant,
+                    profile: $slug,
+                    aliases: optional_services!(@pick &[] $(, $aliases)?),
+                    spec: ServiceSpec::new(
+                        optional_services!(@pick concat!("gamja-gw-", $slug) $(, $svc)?),
+                        PeerRole::$role,
+                        optional_services!(@pick concat!("gamja-gw-", $slug, "-1") $(, $node)?),
+                        optional_services!(@pick concat!("gw-", $slug, "-pki") $(, $pki)?),
+                        optional_services!(@pick false $(, $root)?),
+                    ),
+                },)*
+            ];
+        }
+    };
+    (@pick $default:expr) => { $default };
+    (@pick $default:expr, $val:expr) => { $val };
+}
+
+optional_services! {
+    Nfs      => ("nfs", GatewayNfs, root_tls: true),
+    Registry => ("registry", GatewayRegistry),
+    Webdav   => ("webdav", GatewayWebdav),
+    Table    => ("table", GatewayTable),
+    Sqs      => ("sqs", GatewaySqs),
+    Function => ("function", GatewayFunction),
+    Rdb      => ("rdb", GatewayRdb),
+    IdVault  => ("id-vault", IdVault, aliases: &["id", "vault"], service: "gamja-id", node: "gamja-id-vault-1", pki: "id-vault-pki"),
+    Kvstore  => ("kvstore", GatewayKvstore),
+}
+
+const _: () = assert!(OptionalService::CATALOG.len() <= u16::BITS as usize);
+
+impl OptionalService {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        for def in Self::CATALOG {
+            if trimmed.eq_ignore_ascii_case(def.profile)
+                || def.aliases.iter().any(|a| trimmed.eq_ignore_ascii_case(a))
+            {
+                return Ok(def.service);
+            }
+        }
+        let mut msg = String::with_capacity(128 + trimmed.len());
+        msg.push_str("unknown --with service `");
+        msg.extend(trimmed.chars().map(|c| c.to_ascii_lowercase()));
+        msg.push_str("` (expected one of: ");
+        for (i, d) in Self::CATALOG.iter().enumerate() {
+            msg.push_str(if i == 0 { "" } else { ", " });
+            msg.push_str(d.profile);
+        }
+        msg.push(')');
+        Err(Error::InvalidArgument(msg.into()))
+    }
+
+    const fn def(self) -> &'static OptionalServiceDef {
+        &Self::CATALOG[self as usize]
     }
 
     pub const fn compose_profile(self) -> &'static str {
-        match self {
-            Self::Nfs => "nfs",
-            Self::Registry => "registry",
-            Self::Webdav => "webdav",
-            Self::Table => "table",
-            Self::Sqs => "sqs",
-            Self::Function => "function",
-            Self::Rdb => "rdb",
-            Self::IdVault => "id-vault",
-            Self::Kvstore => "kvstore",
-        }
+        self.def().profile
     }
 
     pub const fn service_spec(self) -> ServiceSpec {
-        match self {
-            Self::Nfs => ServiceSpec::new(
-                "gamja-gw-nfs",
-                PeerRole::GatewayNfs,
-                "gamja-gw-nfs-1",
-                "gw-nfs-pki",
-                true,
-            ),
-            Self::Registry => ServiceSpec::new(
-                "gamja-gw-registry",
-                PeerRole::GatewayRegistry,
-                "gamja-gw-registry-1",
-                "gw-registry-pki",
-                false,
-            ),
-            Self::Webdav => ServiceSpec::new(
-                "gamja-gw-webdav",
-                PeerRole::GatewayWebdav,
-                "gamja-gw-webdav-1",
-                "gw-webdav-pki",
-                false,
-            ),
-            Self::Table => ServiceSpec::new(
-                "gamja-gw-table",
-                PeerRole::GatewayTable,
-                "gamja-gw-table-1",
-                "gw-table-pki",
-                false,
-            ),
-            Self::Sqs => ServiceSpec::new(
-                "gamja-gw-sqs",
-                PeerRole::GatewaySqs,
-                "gamja-gw-sqs-1",
-                "gw-sqs-pki",
-                false,
-            ),
-            Self::Function => ServiceSpec::new(
-                "gamja-gw-function",
-                PeerRole::GatewayFunction,
-                "gamja-gw-function-1",
-                "gw-function-pki",
-                false,
-            ),
-            Self::Rdb => ServiceSpec::new(
-                "gamja-gw-rdb",
-                PeerRole::GatewayRdb,
-                "gamja-gw-rdb-1",
-                "gw-rdb-pki",
-                false,
-            ),
-            Self::IdVault => ServiceSpec::new(
-                "gamja-id",
-                PeerRole::IdVault,
-                "gamja-id-vault-1",
-                "id-vault-pki",
-                false,
-            ),
-            Self::Kvstore => ServiceSpec::new(
-                "gamja-gw-kvstore",
-                PeerRole::GatewayKvstore,
-                "gamja-gw-kvstore-1",
-                "gw-kvstore-pki",
-                false,
-            ),
-        }
+        self.def().spec
     }
 }
 
@@ -413,8 +369,6 @@ pub use super::compose_yaml::{
 /// Compute all non-controller workloads enabled for `(profile, with)`.
 pub fn enabled_workloads(profile: StackProfile, with: &[OptionalService]) -> Vec<ServiceSpec> {
     let mut services = profile.base_workloads();
-    for &extra in with {
-        services.push(extra.service_spec());
-    }
+    services.extend(with.iter().map(|&extra| extra.service_spec()));
     services
 }
