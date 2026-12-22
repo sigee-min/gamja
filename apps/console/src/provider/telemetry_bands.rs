@@ -35,7 +35,7 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
         build_capacity_waterfall(inp.analysis, inp.usage, agents.disk_committed);
     let delta_overlay_pressure_pct = clamp_pct(agents.mem_used, agents.mem_budget);
     let scrub_pct = clamp_pct(agents.scrub_healthy, agents.scrub_total);
-    let workload_mix = build_workload_mix(&inp, &io);
+    let workload_mix = build_workload_mix(&inp);
 
     OverviewTelemetryBands {
         read_write_series,
@@ -248,33 +248,22 @@ fn build_capacity_waterfall(
     }
 }
 
-fn build_workload_mix(inp: &TelemetryInputs<'_>, io: &LiveIoAggregate) -> WorkloadMix {
-    let table = inp
-        .table_telemetry
-        .map(|t| {
-            t.read_ops_total
-                .saturating_add(t.write_ops_total)
-                .saturating_add(t.vector_queries_total)
-        })
-        .unwrap_or(0);
-    let s3 = inp
-        .usage
-        .and_then(|u| u.bucket_logical_bytes)
-        .unwrap_or(0)
-        .max(io.total_reads.saturating_add(io.total_writes));
-    let oci_nfs = inp
-        .usage
+/// Measured, attributable logical bytes per protocol; unmeasured services report 0.
+fn build_workload_mix(inp: &TelemetryInputs<'_>) -> WorkloadMix {
+    let usage = inp.usage;
+    let s3 = usage.and_then(|u| u.bucket_logical_bytes).unwrap_or(0);
+    let table = inp.table_telemetry.map(|t| t.total_bytes).unwrap_or(0);
+    let oci_nfs = usage
         .map(|u| {
             u.share_logical_bytes
                 .unwrap_or(0)
                 .saturating_add(u.registry_logical_bytes.unwrap_or(0))
         })
         .unwrap_or(0);
-    let csi = inp.agents.iter().map(|a| a.disk.gc_runs_total).sum::<u64>();
     WorkloadMix {
         s3,
         table,
-        csi,
+        csi: 0,
         oci_nfs,
     }
 }
@@ -301,4 +290,96 @@ fn map_history_points(samples: &[Sample], fallback: Option<ReadWritePoint>) -> V
             write_iops: s.write_iops.unwrap_or(0.0),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table_view::TableClusterTelemetry;
+    use contracts::{agent::AgentAdmin, ops::ClusterTelemetrySummary};
+    use contracts_test_support::StaticAgentTelemetry;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn workload_mix_counts_only_measured_logical_bytes() {
+        let mut live = StaticAgentTelemetry::new("n1", "127.0.0.1:0")
+            .telemetry()
+            .unwrap();
+        let d = json!(live.status.disk);
+        let mem = json!(live.status.memory);
+        let mut card: AgentCardView = from_value(json!({
+            "replica_id": live.status.replica_id.to_hex(), "group_id": null, "node_id": "n1",
+            "pool_id": "p", "rack": "r", "rpc_addr": "127.0.0.1:0", "metrics_addr": null,
+            "role": "standalone", "node_state": live.status.node_state, "generation": 0,
+            "uptime_secs": 0, "version": "", "last_heartbeat_ms": 0, "snapshot_pin_ttl_secs": 0,
+            "disk": d, "memory": mem, "replication": null, "devices": [],
+        }))
+        .unwrap();
+        let mix = |s3, table, oci_nfs| WorkloadMix {
+            s3,
+            table,
+            csi: 0,
+            oci_nfs,
+        };
+        let u = |b: u64, sh: u64, r: u64| json!({"bucket_logical_bytes": b, "share_logical_bytes": sh, "registry_logical_bytes": r});
+        // (usage_json, [reads, writes, tr, tw, tq, gc], table_bytes, expected)
+        let cases = [
+            (
+                Some(u(100, 50, 0)),
+                [200, 0, 30, 0, 0, 10],
+                Some(0),
+                mix(100, 0, 50),
+            ),
+            (
+                Some(u(100, 50, 0)),
+                [900, 400, 77, 88, 99, 55],
+                Some(0),
+                mix(100, 0, 50),
+            ),
+            (
+                Some(u(100, 50, 25)),
+                [500, 50, 30, 10, 5, 10],
+                Some(40),
+                mix(100, 40, 75),
+            ),
+            (None, [200, 100, 30, 20, 10, 10], Some(0), mix(0, 0, 0)),
+            (None, [200, 100, 0, 0, 0, 10], None, mix(0, 0, 0)),
+            (
+                Some(u(0, 0, 0)),
+                [200, 100, 30, 20, 10, 10],
+                Some(0),
+                mix(0, 0, 0),
+            ),
+            (Some(u(0, u64::MAX, 10)), [0; 6], None, mix(0, 0, u64::MAX)),
+        ];
+        for (us, [reads, writes, tr, tw, tq, gc], tbytes, expected) in cases {
+            (live.io.reads, live.io.writes, card.disk.gc_runs_total) = (reads, writes, gc);
+            let us: Option<StorageUsageSummary> = us.map(|v| from_value(v).unwrap());
+            let tbl = tbytes.map(|total_bytes| TableClusterTelemetry {
+                read_ops_total: tr,
+                write_ops_total: tw,
+                vector_queries_total: tq,
+                total_bytes,
+                ..Default::default()
+            });
+            let bands = build_overview_telemetry_bands(TelemetryInputs {
+                agents: std::slice::from_ref(&card),
+                live_io: std::slice::from_ref(&live),
+                analysis: None,
+                table_telemetry: tbl.as_ref(),
+                usage: us.as_ref(),
+                history_15m: &[],
+                history_1h: &[],
+                history_6h: &[],
+                now_ms: 1,
+            });
+            assert_eq!(bands.workload_mix, expected);
+            assert_eq!(bands.qos_pipe.p0, reads + writes);
+            let mut ops = ClusterTelemetrySummary::default();
+            ops.apply_overview_bands(bands.clone());
+            let want = json!({"s3": expected.s3, "table": expected.table, "csi": 0, "oci_nfs": expected.oci_nfs});
+            assert_eq!(to_value(&bands).unwrap()["workload_mix"], want);
+            assert_eq!(to_value(&ops).unwrap()["workload_mix"], want);
+        }
+    }
 }
