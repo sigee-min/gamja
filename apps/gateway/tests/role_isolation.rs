@@ -10,14 +10,21 @@ fn os(args: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn unknown_role_rejected_at_startup() {
-    let args = os(&["--role", "bogus", "check-config"]);
-    let err = resolve_role_and_args(&args, None).expect_err("unknown role must fail closed");
-    assert!(err.to_string().contains("unknown gateway role"), "{err}");
-
-    let args = os(&["check-config"]);
-    let err =
-        resolve_role_and_args(&args, Some("bogus")).expect_err("unknown env role must fail closed");
-    assert!(err.to_string().contains("unknown gateway role"), "{err}");
+    for (args, env, want) in [
+        (
+            &["--role", "  BoGuS  ", "check-config"][..],
+            None,
+            "unknown gateway role 'bogus' (expected one of: s3, sqs, function, rdb, kvstore, table, nfs, registry, webdav)",
+        ),
+        (&["check-config"], Some("bogus"), "unknown gateway role"),
+        (&["--role", "   ", "check-config"], None, "role ''"),
+        (&["--role"], None, "missing value for --role <role>"),
+        (&["--role="], None, "missing value for --role=<role>"),
+        (&["--role", "bogus", "serve"], Some("s3"), "role 'bogus'"),
+    ] {
+        let err = resolve_role_and_args(&os(args), env).expect_err("invalid role must fail closed");
+        assert!(err.to_string().contains(want), "{err}");
+    }
 }
 
 #[test]
@@ -46,6 +53,13 @@ fn missing_role_rejected_in_multi_role_build_and_accepted_in_single_role_build()
 
 #[test]
 fn uncompiled_roles_are_rejected_fail_closed() {
+    let slugs: Vec<_> = Protocol::ALL.iter().map(|p| p.slug()).collect();
+    let names: Vec<_> = Protocol::ALL.iter().map(|p| p.service_name()).collect();
+    let expected = [
+        "s3", "sqs", "function", "rdb", "kvstore", "table", "nfs", "registry", "webdav",
+    ];
+    assert_eq!(slugs, expected);
+    assert_eq!(names, expected.map(|s| format!("gamja-gw-{s}")));
     for &proto in Protocol::ALL {
         let args = os(&["--role", proto.slug(), "check-config"]);
         let res = resolve_role_and_args(&args, None);
@@ -83,19 +97,40 @@ fn sandbox_worker_rejected_via_cli_dispatch() {
 #[test]
 fn compiled_roles_accept_cli_and_env_selection_with_preserved_service_identity() {
     for &proto in Protocol::COMPILED {
-        assert!(proto.service_name().starts_with("gamja-gw-"));
-        let cli_args = os(&["--role", proto.slug(), "serve"]);
-        let (role, rest) =
-            resolve_role_and_args(&cli_args, None).expect("explicit --role must resolve");
-        assert_eq!(role, Some(proto));
-        assert_eq!(rest, &os(&["serve"])[..]);
-
-        let env_args = os(&["serve"]);
-        let (role, rest) =
-            resolve_role_and_args(&env_args, Some(proto.slug())).expect("env role must resolve");
-        assert_eq!(role, Some(proto));
-        assert_eq!(rest, &os(&["serve"])[..]);
+        assert_eq!(proto.service_name(), format!("gamja-gw-{}", proto.slug()));
+        let spaced = format!("  {}  ", proto.slug().to_ascii_uppercase());
+        let eq_flag = format!("--role={}", proto.slug());
+        for (args, env) in [
+            (os(&["--role", proto.slug(), "serve"]), None),
+            (os(&[&eq_flag, "serve"]), Some("bogus")),
+            (os(&["--role", &spaced, "serve"]), None),
+            (os(&["serve"]), Some(spaced.as_str())),
+        ] {
+            let (role, rest) = resolve_role_and_args(&args, env).expect("role must resolve");
+            assert_eq!(role, Some(proto));
+            assert_eq!(rest, &os(&["serve"])[..]);
+        }
+        let err = run_with_env(&os(&["--role", proto.slug(), "invalid"]), None)
+            .expect_err("invalid subcommand must reach run_cli");
+        assert!(err.to_string().contains("usage: gamja-gateway"), "{err}");
     }
+    let args = os(&["check-config"]);
+    let blank = resolve_role_and_args(&args, Some("  "));
+    let unset = resolve_role_and_args(&args, None);
+    assert_eq!(
+        blank.map_err(|e| e.to_string()),
+        unset.map_err(|e| e.to_string())
+    );
+    #[cfg(feature = "nfs")]
+    assert_eq!(
+        <gamja_gateway::nfs::NfsGatewayNode as gateway_kit::SyncGateway>::SERVICE_NAME,
+        "gamja-gw-nfs"
+    );
+    #[cfg(feature = "s3")]
+    assert_eq!(
+        <gamja_gateway::s3::S3GatewayNode as gateway_kit::AsyncGateway>::SERVICE_NAME,
+        "gamja-gw-s3"
+    );
 }
 
 #[cfg(any(
