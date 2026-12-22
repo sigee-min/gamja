@@ -85,33 +85,7 @@ impl AdminRouterState {
                 q.validate()?;
                 to_val(run_controller(&self.ops, move |c| c.upsert_tenant_quota(&q)).await?)
             }
-            IlmList => {
-                let (list, profiles, bindings) = run_controller(&self.ops, |c| {
-                    Ok((
-                        c.list_ilm_policies()?,
-                        c.list_storage_profiles().unwrap_or_default(),
-                        c.list_bucket_profile_bindings().unwrap_or_default(),
-                    ))
-                })
-                .await?;
-                let rf1_profiles: Vec<serde_json::Value> = profiles
-                    .iter()
-                    .filter(|p| p.is_explicit_cold_rf1())
-                    .map(|p| {
-                        serde_json::json!({
-                            "profile_id": p.profile_id,
-                            "revision": p.revision,
-                            "warning": contracts::ops::COLD_RF1_RISK_STATEMENT,
-                        })
-                    })
-                    .collect();
-                Ok(serde_json::json!({
-                    "policies": list,
-                    "storage_profiles": profiles,
-                    "bucket_bindings": bindings,
-                    "rf1_warnings": rf1_profiles,
-                }))
-            }
+            IlmList => list_ilm_inventory(&self.ops).await,
             IlmUpsert => {
                 let p: IlmPolicy = parse_json(body)?;
                 p.validate()?;
@@ -191,5 +165,134 @@ impl AdminRouterState {
                 to_val(resp)
             }
         }
+    }
+}
+
+async fn list_ilm_inventory(
+    ops: &Arc<crate::ops_proxy::OpsProxyService>,
+) -> Result<serde_json::Value> {
+    let (list, profiles, bindings) = run_controller(ops, |c| {
+        Ok((
+            c.list_ilm_policies()?,
+            c.list_storage_profiles()?,
+            c.list_bucket_profile_bindings()?,
+        ))
+    })
+    .await?;
+    let rf1_profiles: Vec<serde_json::Value> = profiles
+        .iter()
+        .filter(|p| p.is_explicit_cold_rf1())
+        .map(|p| {
+            serde_json::json!({
+                "profile_id": p.profile_id,
+                "revision": p.revision,
+                "warning": contracts::ops::COLD_RF1_RISK_STATEMENT,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "policies": list,
+        "storage_profiles": profiles,
+        "bucket_bindings": bindings,
+        "rf1_warnings": rf1_profiles,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ops_proxy::OpsProxyService, provider::ClusterProvider, shared::hooks_client::HooksClient,
+    };
+    use contracts::controller::ControllerRoute;
+    use model::ErrorKind;
+    use parking_lot::Mutex;
+    use pki::{PeerRole, test_support::TestPki};
+    use transport::{
+        AgentPool, AgentPoolConfig, ControllerClient, ControllerHttpResponse, MultiplexServices,
+        ServerConfig, http_json::encode_status_error_body, start_controller_tls,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ilm_inventory_propagates_controller_failures_and_serializes_empty_arrays() {
+        let pki = TestPki::generate("ilm-test").unwrap();
+        let ca = pki.ca_bytes();
+        let (cc, ck) = pki.issue_bytes(PeerRole::Controller, "ctrl-1").unwrap();
+        let (nc, nk) = pki.issue_bytes(PeerRole::Console, "console-1").unwrap();
+        let replies = Arc::new(Mutex::new([(200u16, "[]"); 3]));
+        let state = Arc::clone(&replies);
+        let srv = start_controller_tls(
+            ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+            MultiplexServices::default().with_controller_api(Arc::new(move |req| {
+                let cur = *state.lock();
+                Box::pin(async move {
+                    let (code, body) = match ControllerRoute::from_path(&req.path) {
+                        Some(ControllerRoute::OpsIlmList) => cur[0],
+                        Some(ControllerRoute::OpsStorageProfileList) => cur[1],
+                        Some(ControllerRoute::OpsStorageProfileBindingsList) => cur[2],
+                        _ => (404, "not found"),
+                    };
+                    let bytes = if code == 200 {
+                        body.as_bytes().to_vec()
+                    } else {
+                        encode_status_error_body(code, body)
+                    };
+                    ControllerHttpResponse::json(code, bytes)
+                })
+            })),
+            &cc,
+            &ck,
+            ca,
+        )
+        .unwrap();
+        let url = format!("https://{}", srv.address());
+        let ctrl = ControllerClient::connect_mtls(vec![url], ca, &nc, &nk).unwrap();
+        let pool = AgentPool::new(vec![], AgentPoolConfig::mtls(ca, &nc, &nk).unwrap()).unwrap();
+        let ops = Arc::new(OpsProxyService::new(
+            Arc::new(ClusterProvider::new(pool, Some(ctrl.clone()))),
+            Some(ctrl.clone()),
+            Arc::new(HooksClient::new(Some(ctrl), true).unwrap()),
+        ));
+        let ok_row = (200, "[]");
+        for (name, r, want) in [
+            ("empty", [ok_row; 3], None),
+            (
+                "policies-fail",
+                [(500, "policies-boom"), ok_row, ok_row],
+                Some((ErrorKind::Backend, 503, "policies-boom")),
+            ),
+            (
+                "profiles-fail",
+                [ok_row, (503, "profiles-down"), ok_row],
+                Some((ErrorKind::ResourceExhausted, 429, "profiles-down")),
+            ),
+            (
+                "bindings-fail",
+                [ok_row, ok_row, (403, "bindings-denied")],
+                Some((ErrorKind::Unauthorized, 401, "unauthorized")),
+            ),
+        ] {
+            *replies.lock() = r;
+            match (list_ilm_inventory(&ops).await, want) {
+                (Ok(v), None) => assert_eq!(
+                    serde_json::to_string(&v).unwrap(),
+                    r#"{"bucket_bindings":[],"policies":[],"rf1_warnings":[],"storage_profiles":[]}"#,
+                    "{name}"
+                ),
+                (Err(e), Some((kind, status, msg))) => {
+                    assert!(
+                        e.kind() == kind && e.to_string().contains(msg),
+                        "{name}: {e}"
+                    );
+                    assert_eq!(
+                        crate::router::codec::map_error_response(&e).status(),
+                        status,
+                        "{name}"
+                    );
+                }
+                (got, want) => panic!("{name}: got {got:?}, want {want:?}"),
+            }
+        }
+        srv.shutdown().unwrap();
     }
 }
