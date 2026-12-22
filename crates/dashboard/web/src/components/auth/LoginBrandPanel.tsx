@@ -1,4 +1,5 @@
 import { GamjaMark } from '@/components/brand/GamjaMark';
+import { brandAsset } from '@/lib/brandAssets';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 
@@ -13,7 +14,7 @@ export function LoginBrandPanel({ locale }: { locale: Locale }) {
   return (
     <aside className="login-brand relative m-3 hidden overflow-hidden rounded-3xl bg-rail p-8 text-rail-ink lg:flex lg:flex-col">
       <img
-        src="/console/assets/brand/logo-inverse.svg"
+        src={brandAsset('logo-inverse.svg')}
         alt="Gamja"
         className="login-enter relative h-7 w-fit"
       />

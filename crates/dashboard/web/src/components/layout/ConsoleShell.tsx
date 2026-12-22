@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Menu, Search, Stethoscope } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
+import { brandAsset } from '@/lib/brandAssets';
 import { t } from '@/lib/i18n';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import type { SyncState } from '@/hooks/useConsolePolling';
@@ -54,14 +55,10 @@ export function ConsoleShell({
   const mobileTriggerRef = React.useRef<HTMLButtonElement>(null);
   // The header title is the active page's own metadata label, never a separately supplied string.
   const activeItem = navItems.find((item) => item.id === activePage);
-  const [brandSrc, setBrandSrc] = React.useState('/console/assets/brand/logo-inverse.svg');
+  const [brandSrc, setBrandSrc] = React.useState(() => brandAsset('logo-inverse.svg'));
 
   const handleBrandError = React.useCallback(() => {
-    setBrandSrc((prev) =>
-      prev !== '/console/assets/brand/mark-inverse.svg'
-        ? '/console/assets/brand/mark-inverse.svg'
-        : prev,
-    );
+    setBrandSrc(brandAsset('mark-inverse.svg'));
   }, []);
 
   const handleMobileNavigate = React.useCallback(

@@ -40,7 +40,7 @@ function serveUiStaticAssets(entryHtml: string): Plugin {
           req.url = `/console/${entryHtml}`;
           return next();
         }
-        const file = UI_STATIC_ASSETS[cleanUrl];
+        const file = UI_STATIC_ASSETS[cleanUrl.replace(server.config.base, '/console/')];
         if (!file) return next();
         res.setHeader('content-type', 'image/svg+xml');
         res.end(readFileSync(resolve(__dirname, '../ui', file), 'utf8'));
