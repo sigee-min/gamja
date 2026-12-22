@@ -14,17 +14,11 @@ use crate::{
     remote::{ConnectionFlags, RemoteTarget},
     text,
 };
-use contracts::{
-    events::EventSeverity,
-    ops::{ClusterTelemetrySummary, RollupWindow},
-};
+use contracts::{events::EventSeverity, ops::RollupWindow};
 use model::{Error, Result};
 use serde_json::{Value, json};
 use std::{ffi::OsString, thread, time::Duration};
 
-/// The CLI's one statement of the controller heartbeat's I/O rate gap.
-const UNMEASURED_RATES: &str =
-    "The controller does not measure I/O rates. Zeros in these fields do not mean idle.";
 /// Cluster and node rates that heartbeats fill with zero placeholders.
 const RATE_FIELDS: [&str; 6] = [
     "total_iops",
@@ -35,10 +29,13 @@ const RATE_FIELDS: [&str; 6] = [
     "throughput_write_bps",
 ];
 
-/// The one source decision: only the controller serves this type, rolled up from heartbeats, so
-/// holding a summary settles it. No number is consulted.
-pub(crate) fn heartbeat_rate_note(_: &ClusterTelemetrySummary) -> String {
-    format!("{UNMEASURED_RATES} Fields: {}.", RATE_FIELDS.join(", "))
+/// The CLI's one statement of the controller heartbeat's I/O rate gap.
+pub(crate) fn heartbeat_rate_note() -> String {
+    format!(
+        "The controller does not measure I/O rates. Zeros in these fields do not mean idle. \
+         Fields: {}.",
+        RATE_FIELDS.join(", ")
+    )
 }
 
 /// Words replace zero placeholders only; a rate that arrives non-zero is printed.
@@ -91,7 +88,7 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
             let mut noted = false;
             poll_repeat(max_iters, interval_ms, || {
                 let summary = ctrl.cluster_telemetry(window)?;
-                let note = heartbeat_rate_note(&summary);
+                let note = heartbeat_rate_note();
                 if format != OutputFormat::Table {
                     if !std::mem::replace(&mut noted, true) {
                         eprintln!("note: {note}");

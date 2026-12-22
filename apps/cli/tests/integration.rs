@@ -381,7 +381,7 @@ fn slim_cli_storage_bootstrap_and_live_agent_admin_mtls_commands_work() {
             .output()
             .unwrap();
         assert!(
-            out.status.success(),
+            out.status.success() && out.stderr.is_empty(),
             "gamja {args:?} failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -456,16 +456,11 @@ fn slim_cli_storage_bootstrap_and_live_agent_admin_mtls_commands_work() {
         ]
     );
 
-    for line in ["top --once --output json", "diag --out bundle.zst"] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gamja"));
-        cmd.args(line.split_whitespace()).current_dir(dir.path());
-        cmd.env("GAMJA_AGENT", &agent_addr)
-            .env("GAMJA_PKI_DIR", &pki_dir);
-        let out = cmd.output().unwrap();
-        assert!(out.status.success() && out.stderr.is_empty(), "{line}");
-    }
-    let tar = std::fs::File::open(dir.path().join("bundle.zst")).unwrap();
-    let tar = String::from_utf8_lossy(&zstd::decode_all(tar).unwrap()).into_owned();
+    let bundle = dir.path().join("bundle.zst").display().to_string();
+    run_live(&["top", "--once", "--output", "json"]);
+    run_live(&["diag", "--out", &bundle, "--output", "json"]);
+    let tar = zstd::decode_all(std::fs::File::open(bundle).unwrap()).unwrap();
+    let tar = String::from_utf8_lossy(&tar);
     assert!(tar.contains("direct_agent") && !tar.contains(UNMEASURED));
 
     handle.shutdown().unwrap();
@@ -1278,7 +1273,11 @@ roles:
                     }
                     (200, if p.ends_with("/list") { format!("[{prof}]") } else { prof.into() })
                 }
-                other => (404, format!("unexpected controller mTLS request: {other}")),
+                // The rest of what `diag` probes; it records each failure and carries on.
+                "/v1/ctrl/ops/preflight" | "/v1/ctrl/ops/doctor" | "/v1/ctrl/cluster/snapshot"
+                | "/v1/ctrl/erasure-status" | "/v1/ctrl/hooks/list" | "/v1/ctrl/events/outbox"
+                | "/v1/ctrl/ops/quotas/list" | "/v1/ctrl/ops/ilm/list" => (404, String::new()),
+                other => panic!("unexpected controller mTLS request: {other}"),
             };
             transport::ControllerHttpResponse::json(st, reply.into_bytes())
         })
