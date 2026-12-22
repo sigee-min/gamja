@@ -3,15 +3,16 @@
 //! strictly over Controller `:7443` mTLS (`ControllerClient`).
 
 mod parse;
-mod remote;
 
 use crate::{
     extract_subcommand,
     output::{OutputFormat, format_aligned_grid},
     remote::ConnectionFlags,
 };
-use contracts::security_shield::{ShieldPolicy, ShieldStatusReply};
+use contracts::security_shield::{ShieldPolicy, ShieldPolicyUpdate, ShieldStatusReply};
 use model::{Error, Result};
+use parse::{ShieldCommand, apply_policy_edits, parse_command};
+use serde_json::json;
 use std::ffi::OsString;
 
 pub const SHIELD_USAGE: &str = "Usage:
@@ -31,141 +32,93 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     else {
         return Ok(());
     };
-    match sub_str.as_str() {
-        "status" => cmd_status(conn, &rest, effective_fmt),
-        "policy" => cmd_policy(conn, &rest, effective_fmt),
-        "quarantine" => cmd_quarantine(conn, &rest, effective_fmt),
-        "unquarantine" => cmd_unquarantine(conn, &rest, effective_fmt),
-        "worm-list" => cmd_worm_list(conn, &rest, effective_fmt),
-        "worm-seal" => cmd_worm_seal(conn, &rest, effective_fmt),
-        "worm-restore" => cmd_worm_restore(conn, &rest, effective_fmt),
-        _ => Err(Error::InvalidArgument(SHIELD_USAGE.into())),
+    let (out_fmt, cmd) = parse_command(conn, &sub_str, &rest, effective_fmt)?;
+    let client = conn.connect_controller()?;
+    match cmd {
+        ShieldCommand::Status => present_status(out_fmt, &client.shield_status()?),
+        ShieldCommand::Policy(edits) => {
+            let observed = client.shield_status()?;
+            let mut policy = observed.policy;
+            if !edits.is_empty() {
+                apply_policy_edits(&edits, &mut policy);
+                policy.validate()?;
+                policy = client
+                    .shield_update_policy(&ShieldPolicyUpdate {
+                        expected_policy_revision: observed.policy_revision,
+                        policy,
+                    })?
+                    .policy;
+            }
+            present_policy(out_fmt, &policy)
+        }
+        ShieldCommand::WormList => {
+            let st = client.shield_status()?;
+            out_fmt.present(&json!({ "active_worm_locks": st.active_worm_locks }))
+        }
+        ShieldCommand::Quarantine(req) => out_fmt.present(&client.shield_quarantine(&req)?),
+        ShieldCommand::Unquarantine(id) => out_fmt.present(&client.shield_unquarantine(&id)?),
+        ShieldCommand::WormSeal(req) => out_fmt.present(&client.shield_seal_worm(&req)?),
+        ShieldCommand::WormRestore(req) => out_fmt.present(&client.shield_restore_worm(&req)?),
     }
 }
 
-pub(super) use model::time::now_ms;
+fn kv_grid(rows: &[Vec<String>]) -> String {
+    format_aligned_grid(&["FIELD".to_owned(), "VALUE".to_owned()], rows)
+}
 
-fn effective_output_format(json_flag: bool, format: OutputFormat) -> OutputFormat {
-    if json_flag {
-        OutputFormat::Json
-    } else {
-        format
+fn append_section(out: &mut String, title: &str, headers: &[&str], rows: Vec<Vec<String>>) {
+    if rows.is_empty() {
+        return;
     }
+    let hdrs: Vec<String> = headers.iter().map(|&h| h.to_owned()).collect();
+    out.push_str(title);
+    out.push_str(&format_aligned_grid(&hdrs, &rows));
 }
 
-fn cmd_status(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let json_flag = parse::parse_common_flags(args)?;
-    let out_fmt = effective_output_format(json_flag, format);
-    remote::status(conn, out_fmt)
-}
-
-fn cmd_policy(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (json_flag, updates) = parse::parse_policy_args(args)?;
-    let out_fmt = effective_output_format(json_flag, format);
-    remote::policy(conn, &updates, out_fmt)
-}
-
-fn cmd_worm_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let json_flag = parse::parse_common_flags(args)?;
-    let out_fmt = effective_output_format(json_flag, format);
-    remote::worm_list(conn, out_fmt)
-}
-
-fn cmd_quarantine(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (json_flag, req) = parse::parse_quarantine_args(conn, args)?;
-    let out_fmt = effective_output_format(json_flag, format);
-    remote::quarantine(conn, &req, out_fmt)
-}
-
-fn cmd_unquarantine(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (json_flag, principal_id) = parse::parse_unquarantine_args(args)?;
-    let out_fmt = effective_output_format(json_flag, format);
-    remote::unquarantine(conn, &principal_id, out_fmt)
-}
-
-fn cmd_worm_seal(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (json_flag, req) = parse::parse_worm_seal_args(conn, args)?;
-    let out_fmt = effective_output_format(json_flag, format);
-    remote::worm_seal(conn, &req, out_fmt)
-}
-
-fn cmd_worm_restore(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let (json_flag, req) = parse::parse_worm_restore_args(args)?;
-    let out_fmt = effective_output_format(json_flag, format);
-    remote::worm_restore(conn, &req, out_fmt)
-}
-
-fn format_exempt_list(items: &[String]) -> String {
-    if items.is_empty() {
-        "(none)".to_owned()
-    } else {
-        items.join(", ")
-    }
-}
-
-fn policy_table_rows(policy: &ShieldPolicy) -> Vec<Vec<String>> {
-    vec![
-        vec!["enabled".to_owned(), policy.enabled.to_string()],
-        vec![
-            "compression_ratio_floor".to_owned(),
-            policy.compression_ratio_floor.to_string(),
-        ],
-        vec!["min_burst_ops".to_owned(), policy.min_burst_ops.to_string()],
-        vec![
-            "min_burst_bytes".to_owned(),
-            policy.min_burst_bytes.to_string(),
-        ],
-        vec!["window_secs".to_owned(), policy.window_secs.to_string()],
-        vec![
-            "auto_worm_freeze".to_owned(),
-            policy.auto_worm_freeze.to_string(),
-        ],
-        vec![
-            "auto_quarantine_principal".to_owned(),
-            policy.auto_quarantine_principal.to_string(),
-        ],
-        vec![
-            "worm_retain_secs".to_owned(),
-            policy.worm_retain_secs.to_string(),
-        ],
-        vec![
-            "exempt_principals".to_owned(),
-            format_exempt_list(&policy.exempt_principals),
-        ],
-        vec![
-            "exempt_buckets".to_owned(),
-            format_exempt_list(&policy.exempt_buckets),
-        ],
+fn policy_table_rows(p: &ShieldPolicy) -> Vec<Vec<String>> {
+    let list = |xs: &[String]| {
+        if xs.is_empty() {
+            "(none)".to_owned()
+        } else {
+            xs.join(", ")
+        }
+    };
+    [
+        ("enabled", p.enabled.to_string()),
+        (
+            "compression_ratio_floor",
+            p.compression_ratio_floor.to_string(),
+        ),
+        ("min_burst_ops", p.min_burst_ops.to_string()),
+        ("min_burst_bytes", p.min_burst_bytes.to_string()),
+        ("window_secs", p.window_secs.to_string()),
+        ("auto_worm_freeze", p.auto_worm_freeze.to_string()),
+        (
+            "auto_quarantine_principal",
+            p.auto_quarantine_principal.to_string(),
+        ),
+        ("worm_retain_secs", p.worm_retain_secs.to_string()),
+        ("exempt_principals", list(&p.exempt_principals)),
+        ("exempt_buckets", list(&p.exempt_buckets)),
     ]
+    .into_iter()
+    .map(|(k, v)| vec![k.to_owned(), v])
+    .collect()
 }
 
-pub(super) fn present_policy(out_fmt: OutputFormat, policy: &ShieldPolicy) -> Result<()> {
+fn present_policy(out_fmt: OutputFormat, policy: &ShieldPolicy) -> Result<()> {
     if out_fmt == OutputFormat::Table {
-        print_policy_table(policy);
+        println!("{}", kv_grid(&policy_table_rows(policy)));
         Ok(())
     } else {
         out_fmt.present(policy)
     }
 }
 
-fn print_policy_table(policy: &ShieldPolicy) {
-    let rows = policy_table_rows(policy);
-    println!(
-        "{}",
-        format_aligned_grid(&["FIELD".to_owned(), "VALUE".to_owned()], &rows)
-    );
-}
-
-pub(super) fn present_status(out_fmt: OutputFormat, reply: &ShieldStatusReply) -> Result<()> {
-    if out_fmt == OutputFormat::Table {
-        print_status_table(reply);
-        Ok(())
-    } else {
-        out_fmt.present(reply)
+fn present_status(out_fmt: OutputFormat, reply: &ShieldStatusReply) -> Result<()> {
+    if out_fmt != OutputFormat::Table {
+        return out_fmt.present(reply);
     }
-}
-
-fn print_status_table(reply: &ShieldStatusReply) {
     let mut rows = vec![vec![
         "suspected_alerts_total".to_owned(),
         reply.suspected_alerts_total.to_string(),
@@ -179,9 +132,12 @@ fn print_status_table(reply: &ShieldStatusReply) {
         "quarantined_principals".to_owned(),
         reply.quarantined_principals.len().to_string(),
     ]);
-    let mut out = format_aligned_grid(&["FIELD".to_owned(), "VALUE".to_owned()], &rows);
-    if !reply.active_worm_locks.is_empty() {
-        let lock_rows: Vec<Vec<String>> = reply
+    let mut out = kv_grid(&rows);
+    append_section(
+        &mut out,
+        "\n\n[active_worm_locks]\n",
+        &["LOCK_ID", "SCOPE", "SNAPSHOT_ID", "GEN", "PRINCIPAL"],
+        reply
             .active_worm_locks
             .iter()
             .map(|l| {
@@ -193,21 +149,13 @@ fn print_status_table(reply: &ShieldStatusReply) {
                     l.target.principal_id.clone(),
                 ]
             })
-            .collect();
-        out.push_str("\n\n[active_worm_locks]\n");
-        out.push_str(&format_aligned_grid(
-            &[
-                "LOCK_ID".to_owned(),
-                "SCOPE".to_owned(),
-                "SNAPSHOT_ID".to_owned(),
-                "GEN".to_owned(),
-                "PRINCIPAL".to_owned(),
-            ],
-            &lock_rows,
-        ));
-    }
-    if !reply.quarantined_principals.is_empty() {
-        let quar_rows: Vec<Vec<String>> = reply
+            .collect(),
+    );
+    append_section(
+        &mut out,
+        "\n\n[quarantined_principals]\n",
+        &["PRINCIPAL", "INCIDENT", "WORM_LOCK", "REASON"],
+        reply
             .quarantined_principals
             .iter()
             .map(|q| {
@@ -218,17 +166,12 @@ fn print_status_table(reply: &ShieldStatusReply) {
                     q.target.reason.clone(),
                 ]
             })
-            .collect();
-        out.push_str("\n\n[quarantined_principals]\n");
-        out.push_str(&format_aligned_grid(
-            &[
-                "PRINCIPAL".to_owned(),
-                "INCIDENT".to_owned(),
-                "WORM_LOCK".to_owned(),
-                "REASON".to_owned(),
-            ],
-            &quar_rows,
-        ));
-    }
+            .collect(),
+    );
     println!("{out}");
+    Ok(())
+}
+
+fn usage_err() -> Error {
+    Error::InvalidArgument(SHIELD_USAGE.into())
 }
