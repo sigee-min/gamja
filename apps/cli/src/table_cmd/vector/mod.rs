@@ -5,16 +5,10 @@ mod parse;
 mod specs;
 
 use self::parse::{CmdKind, VectorCmd, parse_vector_cmd};
-use super::{
-    build_controller_agent_pool, build_direct_pool, resolve_agent_schema, resolve_controller_table,
-};
-use crate::{
-    output::OutputFormat,
-    remote::{ConnectionFlags, RemoteTarget},
-    text,
-};
+use super::{TableBackend, resolve_table};
+use crate::{output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::table::{
-    MultiVectorIndexSpec, PayloadIndexSpec, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
+    MultiVectorIndexSpec, PayloadIndexSpec, SparseIndexSpec, TableId, VectorIndexSpec,
     VectorSearchPort,
 };
 use model::{Error, Result};
@@ -62,28 +56,19 @@ pub(super) fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
         VectorCmd::Create(req, false) => {
             format.present(&conn.connect_controller()?.create_table(&req)?)
         }
-        VectorCmd::Hybrid(mut req) => {
-            let (schema, client) = resolve_pooled_client(conn, table)?;
-            req.table_id = schema.id;
-            req.table_id.validate()?;
-            format.present(&client.hybrid_query(&req)?)
-        }
-        VectorCmd::Multivec(mut req) => {
-            let (schema, client) = resolve_pooled_client(conn, table)?;
-            req.table_id = schema.id;
-            req.table_id.validate()?;
-            format.present(&client.multi_vector_query(&req)?)
-        }
+        VectorCmd::Hybrid(mut req) => run_vector_query(conn, table, |id, c| {
+            req.table_id = id;
+            format.present(&c.hybrid_query(&req)?)
+        }),
+        VectorCmd::Multivec(mut req) => run_vector_query(conn, table, |id, c| {
+            req.table_id = id;
+            format.present(&c.multi_vector_query(&req)?)
+        }),
     }
 }
 
 fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Result<()> {
-    let schema = match conn.connect_target()? {
-        RemoteTarget::Controller(ctrl) => resolve_controller_table(&ctrl, table)?.schema,
-        RemoteTarget::Agent(_) => {
-            resolve_agent_schema(&build_direct_pool(conn)?.table_client()?, table)?
-        }
-    };
+    let (schema, _) = resolve_table(conn, table)?;
     format.present(&VectorDescribeView {
         table_id: schema.id.get(),
         name: schema.name,
@@ -94,22 +79,22 @@ fn cmd_describe(conn: &ConnectionFlags, table: &str, format: OutputFormat) -> Re
     })
 }
 
-fn resolve_pooled_client(
+fn run_vector_query(
     conn: &ConnectionFlags,
     table: &str,
-) -> Result<(TableSchema, PooledTableClient)> {
-    match conn.connect_target()? {
-        RemoteTarget::Controller(ctrl) => {
-            let desc = resolve_controller_table(&ctrl, table)?;
-            let client =
-                build_controller_agent_pool(conn, &ctrl)?.pooled_table_with_controller(ctrl);
-            client.put_cached_directory(desc.directory)?;
-            Ok((desc.schema, client))
+    exec: impl FnOnce(TableId, &PooledTableClient) -> Result<()>,
+) -> Result<()> {
+    let (schema, backend) = resolve_table(conn, table)?;
+    schema.id.validate()?;
+    let client = match backend {
+        TableBackend::Controller(ctrl, dir) => {
+            let client = conn
+                .build_controller_agent_pool(&ctrl)?
+                .pooled_table_with_controller(ctrl);
+            client.put_cached_directory(dir)?;
+            client
         }
-        RemoteTarget::Agent(_) => {
-            let client = build_direct_pool(conn)?.pooled_table();
-            let schema = resolve_agent_schema(&client, table)?;
-            Ok((schema, client))
-        }
-    }
+        TableBackend::Agent(pool) => pool.pooled_table(),
+    };
+    exec(schema.id, &client)
 }
