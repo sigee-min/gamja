@@ -127,7 +127,11 @@ pub(super) fn validate_detach(
         }
     }
     let mut to_detach = BTreeSet::new();
-    for key in reachable(roots.keys(), |key| reverse.get(key).into_iter().flatten()) {
+    for key in reachable(
+        roots.keys(),
+        |key| roots.contains_key(key),
+        |key| reverse.get(key).into_iter().flatten(),
+    ) {
         let Some(task) = owners.get(key) else {
             continue;
         };
@@ -143,7 +147,11 @@ pub(super) fn validate_detach(
         }
 
         // Walk back only from actual blockers to enumerate every affected root.
-        for ancestor in reachable([key], |id| old_edges.get(id).into_iter().flatten()) {
+        for ancestor in reachable(
+            [key],
+            |id| id == key,
+            |id| old_edges.get(id).into_iter().flatten(),
+        ) {
             for &root in roots.get(ancestor).into_iter().flatten() {
                 errors.push(if data {
                     PlanError::DataDependentDetach {

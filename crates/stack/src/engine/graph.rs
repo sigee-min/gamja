@@ -316,24 +316,29 @@ pub(crate) fn old_dependency_edges<'a>(
     edges
 }
 
-/// Non-empty paths from any root. A root is itself reachable only if
+/// Non-empty paths from unique roots. A root is itself reachable only if
 /// another root leads to it or it participates in a cycle.
 pub(crate) fn reachable<'a, K: Ord + 'a, I: IntoIterator<Item = &'a K>>(
     roots: impl IntoIterator<Item = &'a K>,
+    is_root: impl Fn(&K) -> bool,
     adjacent: impl Fn(&K) -> I,
 ) -> BTreeSet<&'a K> {
     let mut found = BTreeSet::new();
-    let mut expanded = BTreeSet::new();
-    let mut todo: Vec<_> = roots.into_iter().collect();
-    while let Some(key) = todo.pop() {
-        if expanded.insert(key) {
+    let mut todo = Vec::new();
+    for mut key in roots {
+        debug_assert!(is_root(key));
+        loop {
             for next in adjacent(key) {
                 #[cfg(debug_assertions)]
                 super::work::count(|counts| counts.edges += 1);
-                if found.insert(next) {
+                if found.insert(next) && !is_root(next) {
                     todo.push(next);
                 }
             }
+            let Some(next_key) = todo.pop() else {
+                break;
+            };
+            key = next_key;
         }
     }
     found
