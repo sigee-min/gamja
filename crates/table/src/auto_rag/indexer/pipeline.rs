@@ -4,7 +4,7 @@
 use super::{
     AutoRagIndexer, Embedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
     batch::{ExistingItem, build_chunk_fields, build_chunk_write_ops, fold_owned_items},
-    chunk_sort_key, object_partition_key,
+    object_partition_key,
 };
 use crate::auto_rag::{
     chunker::{self, ContentFormat},
@@ -125,10 +125,10 @@ impl AutoRagIndexer<'_> {
             fast_path
             && fp.is_complete(planned.len())
         {
-            let keys = fp.prev.chunk_item_keys.clone();
+            let prev = fp.prev;
             let skipped = planned.len() as u64;
             drop((fast_path, body_index, planned));
-            (Vec::new(), keys, 0, skipped)
+            (Vec::new(), prev.chunk_item_keys.clone(), 0, skipped)
         } else {
             if let Some(fp) = fast_path {
                 fp.drain_into(&req, &attrs, &pk, &planned, &mut body_index, &mut by_sk);
@@ -420,9 +420,10 @@ fn parse_chunk_slot(sk: &str, expected_keys: &[(String, String)]) -> Option<usiz
     (expected_sk == sk).then_some(idx)
 }
 
-fn is_canonical_usize(raw: &str, expected: usize) -> bool {
+fn is_canonical_usize(raw: &str, expected: usize, min_width: usize) -> bool {
     raw.bytes().all(|b| b.is_ascii_digit())
-        && (raw.len() == 1 || !raw.starts_with('0'))
+        && raw.len() >= min_width
+        && (raw.len() == min_width || !raw.starts_with('0'))
         && raw.parse::<usize>().ok() == Some(expected)
 }
 
@@ -458,7 +459,12 @@ impl<'a> FastPathTracker<'a> {
             .chunk_item_keys
             .iter()
             .enumerate()
-            .all(|(idx, (rec_pk, rec_sk))| rec_pk == pk && *rec_sk == chunk_sort_key(idx))
+            .all(|(idx, (rec_pk, rec_sk))| {
+                rec_pk == pk
+                    && rec_sk
+                        .strip_prefix("chunk#")
+                        .is_some_and(|raw| is_canonical_usize(raw, idx, 6))
+            })
         {
             return None;
         }
@@ -507,7 +513,7 @@ impl<'a> FastPathTracker<'a> {
         if !attrs.payload_overrides("chunk_index")
             && !matches!(
                 item.get("chunk_index"),
-                Some(AttributeValue::N(n)) if is_canonical_usize(n, idx)
+                Some(AttributeValue::N(n)) if is_canonical_usize(n, idx, 1)
             )
         {
             return false;
