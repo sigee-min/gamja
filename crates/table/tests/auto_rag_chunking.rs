@@ -1,8 +1,8 @@
 use contracts::{auto_rag::*, embedding::EmbeddingProviderSpec, table::*};
 use std::sync::Arc;
 use table::auto_rag::{
-    AutoRagIndexer, ContentFormat as F, DeterministicV1, IndexObjectRequest, chunk_sort_key,
-    chunk_text, ensure_rag_table, object_partition_key,
+    AutoRagIndexer, ContentFormat as F, DeterministicV1, Embedder, IndexObjectRequest,
+    chunk_sort_key, chunk_text, ensure_rag_table, object_partition_key,
 };
 use volume::{Store, device::Group};
 
@@ -96,5 +96,71 @@ fn deterministic_index_and_retrieval() {
         let get: GetItemReq = serde_json::from_str(&j).unwrap();
         let item = eng.get_item_branch(&get, None).unwrap().item.unwrap();
         assert_eq!(item.get("body"), Some(&AttributeValue::S(c.text.clone())));
+    }
+}
+
+#[test]
+fn frozen_deterministic_embeddings_and_batch_scratch() {
+    let inputs = [
+        "",
+        "   ... --- \n\t ",
+        "a",
+        "ab",
+        "abc",
+        "alpha beta",
+        "alpha beta",
+        "",
+        "alpha beta",
+        "ﬁle ² ½ ﬃ ① ＡＢＣ ｶﾀｶﾅ 𝚺",
+        "Σ",
+        "ΟΣ",
+        "ΣΟΦΟΣ",
+        "Ο\u{0301}Σ",
+        "Σ\u{0301}Α",
+        "Α\u{0301}Σ",
+        "Σ. Σ",
+        "Α\u{0345}Σ",
+        "𝚺𝚶𝚽𝚶𝚺",
+        "aΣb",
+        "Σa",
+        "İ ǅ ß straße K",
+        "안녕 세계! 🚀 日本語 😀 Café naïve résumé Москва العربية ελληνικά",
+        "Mixed Case ASCII With Numbers 12345 And Symbols! @#$%",
+    ];
+    let mut h = blake3::Hasher::new();
+    for seed in [0u64, 42, u64::MAX] {
+        for dims in [1usize, 8, 64, 1536] {
+            let e =
+                DeterministicV1::from_spec(EmbeddingProviderSpec::deterministic("d", dims, seed))
+                    .unwrap();
+            let batch = e.embed(&inputs).unwrap();
+            assert_eq!(batch.len(), inputs.len());
+            for (s, v) in inputs.iter().zip(&batch) {
+                let one = e.embed(&[*s]).unwrap();
+                assert_eq!(
+                    one[0].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    v.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                );
+                h.update(&(v.len() as u64).to_le_bytes());
+                for &x in v {
+                    h.update(&x.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+    let exp = "c0f0d7e6565d879b5f5d14179c1a41d4d54513593b463c740fcee434e92a4616";
+    assert_eq!(h.finalize().to_hex().as_str(), exp);
+    let mut spec = EmbeddingProviderSpec::deterministic("d", 128, 42);
+    spec.max_input_tokens = 4;
+    let e = DeterministicV1::from_spec(spec).unwrap();
+    assert!(e.embed(&[]).unwrap().is_empty());
+    assert!(e.embed(&["ok", "one two three four five six"]).is_err());
+    let e = DeterministicV1::from_spec(EmbeddingProviderSpec::deterministic("d", 128, 42)).unwrap();
+    for (s, overhead) in [("alpha beta gamma delta", 2), ("Alpha Beta Gamma Delta", 3)] {
+        for n in [1usize, 16, 128] {
+            let batch = vec![s; n];
+            let m = allocation_counter::measure(|| drop(e.embed(&batch).unwrap())).count_total;
+            assert_eq!(m - n as u64, overhead, "n={n} s={s}");
+        }
     }
 }
