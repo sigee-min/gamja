@@ -9,91 +9,65 @@ use crate::{
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
 use dashboard::{
-    data_source::{
-        Collection, CollectionSchema, Container, DataSource, DataSourceError, ItemKey,
-        MAX_PAGE_LIMIT, PageRequest, PageResult, Value,
-    },
+    data_source::{Collection, DataSource, DataSourceError, ItemKey, MAX_PAGE_LIMIT, PageRequest},
     rdb::{
-        HttpRdsDataApiClient, HttpRdsDataApiConfig, RdbBrowser, RdbSigningCredential,
-        RdbSqlRunnerResult, RdbTarget,
+        HttpRdsDataApiClient, HttpRdsDataApiConfig, RdbBrowser, RdbSigningCredential, RdbTarget,
     },
 };
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::Deserialize;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct RdbConfigResponse {
     pub configured: bool,
     pub region: String,
     pub max_page_limit: u32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct RdbTargetRequest {
-    pub resource_arn: String,
-    pub secret_arn: String,
-    #[serde(default)]
-    pub database: Option<String>,
-    #[serde(default)]
-    pub schema: Option<String>,
+macro_rules! rdb_req {
+    ($name:ident { $($(#[$m:meta])* $f:ident: $t:ty),* $(,)? }) => {
+        #[derive(Deserialize)]
+        struct $name {
+            resource_arn: String,
+            secret_arn: String,
+            $($(#[$m])* $f: $t,)*
+        }
+    };
+    (table $name:ident { $($(#[$m:meta])* $f:ident: $t:ty),* $(,)? }) => {
+        rdb_req!($name {
+            database: String,
+            schema: Option<String>,
+            table: String,
+            $($(#[$m])* $f: $t,)*
+        });
+    };
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct RdbCollectionsRequest {
-    pub resource_arn: String,
-    pub secret_arn: String,
-    pub database: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RdbDescribeRequest {
-    pub resource_arn: String,
-    pub secret_arn: String,
-    pub database: String,
-    #[serde(default)]
-    pub schema: Option<String>,
-    pub table: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RdbPageRequest {
-    pub resource_arn: String,
-    pub secret_arn: String,
-    pub database: String,
-    #[serde(default)]
-    pub schema: Option<String>,
-    pub table: String,
-    #[serde(default)]
-    pub cursor: Option<String>,
-    #[serde(default = "default_page_limit")]
-    pub limit: u32,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RdbGetItemRequest {
-    pub resource_arn: String,
-    pub secret_arn: String,
-    pub database: String,
-    #[serde(default)]
-    pub schema: Option<String>,
-    pub table: String,
-    pub key: ItemKey,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RdbQueryRequest {
-    pub resource_arn: String,
-    pub secret_arn: String,
-    #[serde(default)]
-    pub database: Option<String>,
-    #[serde(default)]
-    pub schema: Option<String>,
-    pub sql: String,
-}
+rdb_req!(ContainersReq { database: Option<String>, schema: Option<String> });
+rdb_req!(CollectionsReq { database: String });
+rdb_req!(table DescribeReq {});
+rdb_req!(table PageReq { cursor: Option<String>, #[serde(default = "default_page_limit")] limit: u32 });
+rdb_req!(table ItemReq { key: ItemKey });
+rdb_req!(QueryReq { database: Option<String>, schema: Option<String>, sql: String });
 
 fn default_page_limit() -> u32 {
     50
+}
+
+fn finish<T: serde::Serialize>(
+    res: Result<T, DataSourceError>,
+    key: Option<&'static str>,
+) -> ApiResult<serde_json::Value> {
+    let val =
+        serde_json::to_value(res.map_err(map_data_source_error)?).map_err(model::Error::backend)?;
+    Ok(match key {
+        Some(k) => {
+            let mut m = serde_json::Map::new();
+            m.insert(k.to_owned(), val);
+            serde_json::Value::Object(m)
+        }
+        None => val,
+    })
 }
 
 /// Mint once per browser so all calls, including rollback, share a principal.
@@ -154,12 +128,12 @@ pub(crate) fn map_data_source_error(err: DataSourceError) -> UserApiError {
         | DataSourceError::NotFound(message)
         | DataSourceError::Backend { message, .. } => message.clone(),
     };
-    let mut body = json!({
+    let mut body = serde_json::json!({
         "error": message,
         "code": code,
     });
     if let Some(req_id) = &request_id {
-        body["request_id"] = json!(req_id);
+        body["request_id"] = serde_json::json!(req_id);
     }
     UserApiError::Json {
         status,
@@ -177,42 +151,47 @@ impl UserOpsService {
         }
     }
 
-    async fn build_rdb_browser(
+    async fn open_rdb(
         &self,
         auth: &UserHttpAuth,
         resource_arn: String,
         secret_arn: String,
         database: Option<String>,
         schema: Option<String>,
-    ) -> Result<RdbBrowser, DataSourceError> {
-        let endpoint = self
-            .endpoints
-            .rdb
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                DataSourceError::InvalidArgument("RDB Data API endpoint is not configured".into())
-            })?;
-        if resource_arn.trim().is_empty() || secret_arn.trim().is_empty() {
-            return Err(DataSourceError::InvalidArgument(
-                "resource_arn and secret_arn are required".into(),
-            ));
-        }
-        let creds = resolve_rdb_signing_credential(&self.authority, auth).await?;
-        let mut cfg = HttpRdsDataApiConfig::new(endpoint, &self.rdb_region);
-        cfg.allow_insecure_http = self.rdb_allow_insecure_http;
-        let client = HttpRdsDataApiClient::new(cfg, creds)?;
-        let target = RdbTarget {
-            resource_arn,
-            secret_arn,
-            database: database
+    ) -> ApiResult<RdbBrowser> {
+        let open = async {
+            let endpoint = self
+                .endpoints
+                .rdb
+                .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "postgres".to_owned()),
-            schema: schema
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "public".to_owned()),
+                .ok_or_else(|| {
+                    DataSourceError::InvalidArgument(
+                        "RDB Data API endpoint is not configured".into(),
+                    )
+                })?;
+            if resource_arn.trim().is_empty() || secret_arn.trim().is_empty() {
+                return Err(DataSourceError::InvalidArgument(
+                    "resource_arn and secret_arn are required".into(),
+                ));
+            }
+            let creds = resolve_rdb_signing_credential(&self.authority, auth).await?;
+            let mut cfg = HttpRdsDataApiConfig::new(endpoint, &self.rdb_region);
+            cfg.allow_insecure_http = self.rdb_allow_insecure_http;
+            let client = HttpRdsDataApiClient::new(cfg, creds)?;
+            let target = RdbTarget {
+                resource_arn,
+                secret_arn,
+                database: database
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "postgres".to_owned()),
+                schema: schema
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "public".to_owned()),
+            };
+            Ok(RdbBrowser::new(Arc::new(client), target))
         };
-        Ok(RdbBrowser::new(Arc::new(client), target))
+        open.await.map_err(map_data_source_error)
     }
 
     async fn open_rdb_table(
@@ -222,159 +201,123 @@ impl UserOpsService {
         secret_arn: String,
         database: String,
         schema: Option<String>,
-        table: String,
+        name: String,
     ) -> ApiResult<(RdbBrowser, Collection)> {
-        let schema_name = schema
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "public".to_owned());
         let browser = self
-            .build_rdb_browser(
+            .open_rdb(
                 auth,
                 resource_arn,
                 secret_arn,
                 Some(database.clone()),
-                Some(schema_name.clone()),
+                schema,
             )
-            .await
-            .map_err(map_data_source_error)?;
-        let collection = Collection {
-            id: format!("{schema_name}.{table}"),
+            .await?;
+        let ns = browser.target().schema.clone();
+        let col = Collection {
+            id: format!("{ns}.{name}"),
             container_id: database,
-            namespace: Some(schema_name),
-            name: table,
+            namespace: Some(ns),
+            name,
             kind: "BASE TABLE".to_owned(),
         };
-        Ok((browser, collection))
+        Ok((browser, col))
     }
 
-    pub async fn rdb_list_containers(
+    pub(crate) async fn rdb_request(
         &self,
         auth: &UserHttpAuth,
-        req: RdbTargetRequest,
-    ) -> ApiResult<Vec<Container>> {
-        let browser = self
-            .build_rdb_browser(
-                auth,
-                req.resource_arn,
-                req.secret_arn,
-                req.database,
-                req.schema,
-            )
-            .await
-            .map_err(map_data_source_error)?;
-        browser
-            .list_containers()
-            .await
-            .map_err(map_data_source_error)
-    }
-
-    pub async fn rdb_list_collections(
-        &self,
-        auth: &UserHttpAuth,
-        req: RdbCollectionsRequest,
-    ) -> ApiResult<Vec<Collection>> {
-        let browser = self
-            .build_rdb_browser(
-                auth,
-                req.resource_arn,
-                req.secret_arn,
-                Some(req.database.clone()),
-                None,
-            )
-            .await
-            .map_err(map_data_source_error)?;
-        browser
-            .list_collections(&req.database)
-            .await
-            .map_err(map_data_source_error)
-    }
-
-    pub async fn rdb_describe(
-        &self,
-        auth: &UserHttpAuth,
-        req: RdbDescribeRequest,
-    ) -> ApiResult<CollectionSchema> {
-        let (browser, collection) = self
-            .open_rdb_table(
-                auth,
-                req.resource_arn,
-                req.secret_arn,
-                req.database,
-                req.schema,
-                req.table,
-            )
-            .await?;
-        browser
-            .describe(&collection)
-            .await
-            .map_err(map_data_source_error)
-    }
-
-    pub async fn rdb_page(
-        &self,
-        auth: &UserHttpAuth,
-        req: RdbPageRequest,
-    ) -> ApiResult<PageResult> {
-        let (browser, collection) = self
-            .open_rdb_table(
-                auth,
-                req.resource_arn,
-                req.secret_arn,
-                req.database,
-                req.schema,
-                req.table,
-            )
-            .await?;
-        browser
-            .page(&PageRequest {
-                collection,
-                cursor: req.cursor,
-                limit: req.limit,
-            })
-            .await
-            .map_err(map_data_source_error)
-    }
-
-    pub async fn rdb_get_item(
-        &self,
-        auth: &UserHttpAuth,
-        req: RdbGetItemRequest,
-    ) -> ApiResult<Option<Vec<Value>>> {
-        let (browser, collection) = self
-            .open_rdb_table(
-                auth,
-                req.resource_arn,
-                req.secret_arn,
-                req.database,
-                req.schema,
-                req.table,
-            )
-            .await?;
-        browser
-            .get_item(&collection, &req.key)
-            .await
-            .map_err(map_data_source_error)
-    }
-
-    pub async fn rdb_query(
-        &self,
-        auth: &UserHttpAuth,
-        req: RdbQueryRequest,
-    ) -> ApiResult<RdbSqlRunnerResult> {
-        let browser = self
-            .build_rdb_browser(
-                auth,
-                req.resource_arn,
-                req.secret_arn,
-                req.database.clone(),
-                req.schema.clone(),
-            )
-            .await
-            .map_err(map_data_source_error)?;
-        browser
-            .run_sql_readonly(req.database.as_deref(), req.schema.as_deref(), &req.sql)
-            .await
-            .map_err(map_data_source_error)
+        seg: Option<&str>,
+        body: &[u8],
+    ) -> ApiResult<serde_json::Value> {
+        use crate::shared::http::parse_json;
+        match seg {
+            Some("containers") => {
+                let r: ContainersReq = parse_json(body)?;
+                let b = self
+                    .open_rdb(auth, r.resource_arn, r.secret_arn, r.database, r.schema)
+                    .await?;
+                finish(b.list_containers().await, Some("containers"))
+            }
+            Some("collections") => {
+                let r: CollectionsReq = parse_json(body)?;
+                let b = self
+                    .open_rdb(
+                        auth,
+                        r.resource_arn,
+                        r.secret_arn,
+                        Some(r.database.clone()),
+                        None,
+                    )
+                    .await?;
+                finish(b.list_collections(&r.database).await, Some("collections"))
+            }
+            Some("describe") => {
+                let r: DescribeReq = parse_json(body)?;
+                let (b, c) = self
+                    .open_rdb_table(
+                        auth,
+                        r.resource_arn,
+                        r.secret_arn,
+                        r.database,
+                        r.schema,
+                        r.table,
+                    )
+                    .await?;
+                finish(b.describe(&c).await, None)
+            }
+            Some("page") => {
+                let r: PageReq = parse_json(body)?;
+                let (b, c) = self
+                    .open_rdb_table(
+                        auth,
+                        r.resource_arn,
+                        r.secret_arn,
+                        r.database,
+                        r.schema,
+                        r.table,
+                    )
+                    .await?;
+                finish(
+                    b.page(&PageRequest {
+                        collection: c,
+                        cursor: r.cursor,
+                        limit: r.limit,
+                    })
+                    .await,
+                    None,
+                )
+            }
+            Some("item") => {
+                let r: ItemReq = parse_json(body)?;
+                let (b, c) = self
+                    .open_rdb_table(
+                        auth,
+                        r.resource_arn,
+                        r.secret_arn,
+                        r.database,
+                        r.schema,
+                        r.table,
+                    )
+                    .await?;
+                finish(b.get_item(&c, &r.key).await, Some("item"))
+            }
+            Some("query") => {
+                let r: QueryReq = parse_json(body)?;
+                let b = self
+                    .open_rdb(auth, r.resource_arn, r.secret_arn, r.database, r.schema)
+                    .await?;
+                finish(
+                    b.run_sql_readonly(
+                        Some(&b.target().database),
+                        Some(&b.target().schema),
+                        &r.sql,
+                    )
+                    .await,
+                    None,
+                )
+            }
+            _ => Err(model::Error::NotFound.into()),
+        }
     }
 }
 
@@ -407,7 +350,7 @@ mod tests {
         let cli = HttpRdsDataApiClient::new(cfg, RdbSigningCredential::new("AK", "SK", None))
             .expect("client");
         let req = DataApiExecuteRequest {
-            request: serde_json::from_value(json!({
+            request: serde_json::from_value(serde_json::json!({
                 "resourceArn": "arn:gamja:rdb:us-east-1:ns:cluster:c1",
                 "secretArn": "arn:s",
                 "sql": "SELECT 1"

@@ -106,6 +106,8 @@ fn rdb_records(sql: &str) -> Value {
         json!([[{"stringValue":"id"},{"longValue":1}]])
     } else if sql.contains("\"public\".\"items\"") {
         json!([[{"longValue":42}]])
+    } else if sql == "SELECT 1" {
+        json!([[{"longValue":1}]])
     } else {
         json!([])
     }
@@ -120,9 +122,23 @@ async fn browser_five_stores_one_session() -> Result<()> {
         let payload: Value =
             serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap();
         let sql = payload["sql"].as_str().unwrap_or_default();
+        if path == "/Execute" && sql.starts_with("DELETE") {
+            return common::json_http(
+                400,
+                json!({"message":"[25006] cannot execute DELETE in a read-only transaction"})
+                    .to_string(),
+            );
+        }
+        if path == "/Execute" && sql.contains("ORDER BY") && sql.contains("LIMIT ") {
+            assert!(sql.ends_with("LIMIT 51"), "{sql}");
+        }
         let response = match path.as_str() {
             "/BeginTransaction" => json!({"transactionId":"read"}),
             "/RollbackTransaction" => json!({"transactionStatus":"Rollback Complete"}),
+            "/Execute" if sql == "SELECT 1" => json!({
+                "columnMetadata":[{"name":"ok","label":"ok","typeName":"int4","nullable":0}],
+                "records":rdb_records(sql),"numberOfRecordsUpdated":0
+            }),
             "/Execute" => {
                 let records = rdb_records(sql);
                 json!({"records":records,"numberOfRecordsUpdated":0})
@@ -232,21 +248,77 @@ async fn browser_five_stores_one_session() -> Result<()> {
         .await;
     assert_eq!(denied.status, 403);
     assert!(denied.json::<Value>().unwrap()["request_id"].is_string());
-    let target = json!({"resource_arn":"arn:gamja:rdb:us-east-1:root:cluster:orders","secret_arn":"arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db","database":"appdb","schema":"public","table":"items"});
-    for operation in ["containers", "collections", "page", "item"] {
-        let mut body = target.clone();
-        body["key"] = json!({"values":[["id",{"type":"int","value":"42"}]]});
-        let response = a
-            .post_j(
-                &format!("/console/api/user/rdb/{operation}"),
-                &body.to_string(),
-            )
+    let base = r#""resource_arn":"arn:gamja:rdb:us-east-1:root:cluster:orders","secret_arn":"arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db""#;
+    let tbl = format!(r#"{base},"database":"appdb","table":"items""#);
+    for (op, body) in [
+        ("containers", format!(r#"{{{base},"key":123}}"#)),
+        ("collections", format!(r#"{{{base},"database":"appdb"}}"#)),
+        ("describe", format!(r#"{{{tbl}}}"#)),
+        ("page", format!(r#"{{{tbl},"cursor":null}}"#)),
+        (
+            "item",
+            format!(r#"{{{tbl},"key":{{"values":[["id",{{"type":"int","value":"42"}}]]}}}}"#),
+        ),
+        ("query", format!(r#"{{{base},"sql":"SELECT 1"}}"#)),
+    ] {
+        let r = a
+            .post_j(&format!("/console/api/user/rdb/{op}"), &body)
             .await;
-        match operation {
-            "containers" => assert_eq!(response["containers"][1]["name"], "appdb"),
-            "collections" => assert_eq!(response["collections"][0]["name"], "items"),
-            "page" => assert_eq!(response["rows"][0][0]["value"], "42"),
-            _ => assert_eq!(response["item"][0]["value"], "42"),
+        match op {
+            "containers" => assert_eq!(r["containers"][1]["name"], "appdb"),
+            "collections" => assert_eq!(r["collections"][0]["name"], "items"),
+            "describe" => assert_eq!(r["key_fields"], json!(["id"])),
+            "page" => assert_eq!(r["rows"][0][0]["value"], "42"),
+            "item" => assert_eq!(r["item"][0]["value"], "42"),
+            _ => assert_eq!(r["rows"][0][0]["value"], "1"),
+        }
+    }
+    for (op, body, st, code) in [
+        ("collections", format!(r#"{{{base}}}"#), 400, ""),
+        (
+            "describe",
+            format!(r#"{{{base},"database":"appdb"}}"#),
+            400,
+            "",
+        ),
+        ("page", format!(r#"{{{tbl},"limit":null}}"#), 400, ""),
+        (
+            "page",
+            format!(r#"{{{tbl},"cursor":"bad"}}"#),
+            400,
+            "InvalidArgument",
+        ),
+        ("item", format!(r#"{{{tbl}}}"#), 400, ""),
+        ("query", format!(r#"{{{base}}}"#), 400, ""),
+        (
+            "containers",
+            r#"{"resource_arn":"","secret_arn":"s"}"#.into(),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "collections",
+            format!(r#"{{{base},"database":"  "}}"#),
+            400,
+            "InvalidArgument",
+        ),
+        (
+            "query",
+            format!(r#"{{{base},"sql":"DELETE FROM items"}}"#),
+            400,
+            "ReadOnlyTransaction",
+        ),
+        ("nope", "{}".into(), 404, ""),
+    ] {
+        let r = a.post(&format!("/console/api/user/rdb/{op}"), &body).await;
+        assert_eq!(r.status, st, "{op}: {:?}", r.body);
+        if !code.is_empty() {
+            assert_eq!(
+                r.json::<Value>().unwrap()["code"],
+                code,
+                "{op}: {:?}",
+                r.body
+            );
         }
     }
     for (op, body) in [
