@@ -24,7 +24,12 @@ use contracts::{
 };
 use model::{Error, Result};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
+
+const REGISTRY_PAGE_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UserHookCategory {
@@ -124,6 +129,50 @@ async fn shares_of(s: &Arc<impl Storage + 'static>, label: &'static str) -> Resu
         Ok(s.shares()?.into_iter().map(|s| s.name).collect())
     })
     .await
+}
+
+async fn collect_registry_subjects<F, Fut>(
+    port: Arc<dyn contracts::registry::Registry>,
+    mut authorize_page: F,
+) -> ApiResult<Vec<String>>
+where
+    F: FnMut(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = ApiResult<Vec<String>>>,
+{
+    let mut after: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+    let mut subjects = BTreeSet::new();
+    loop {
+        let page_port = Arc::clone(&port);
+        let cursor = after.clone();
+        let page = run_blocking("list repositories for webhook scope failed", move || {
+            page_port.repositories("", cursor.as_deref(), REGISTRY_PAGE_LIMIT)
+        })
+        .await?;
+        if page.items.len() > REGISTRY_PAGE_LIMIT {
+            return Err(Error::backend_message("registry page exceeded requested limit").into());
+        }
+        if page.items.is_empty() {
+            if page.next_cursor.is_some() {
+                return Err(Error::backend_message("registry pagination stalled").into());
+            }
+            break;
+        }
+        for subj in authorize_page(page.items).await? {
+            subjects.insert(subj);
+            if subjects.len() > MAX_HOOK_FILTER_PATTERNS {
+                return Ok(subjects.into_iter().collect());
+            }
+        }
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        if next.is_empty() || !seen_cursors.insert(next.clone()) {
+            return Err(Error::backend_message("registry pagination stalled").into());
+        }
+        after = Some(next);
+    }
+    Ok(subjects.into_iter().collect())
 }
 
 impl UserOpsService {
@@ -341,8 +390,6 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         category: UserHookCategory,
     ) -> ApiResult<Vec<String>> {
-        let (_, expand_action, _) = category.policy();
-        let mut ns = String::new();
         let names = match category {
             UserHookCategory::Object => {
                 shares_of(
@@ -368,18 +415,7 @@ impl UserOpsService {
                 })
                 .await?
             }
-            UserHookCategory::Registry => {
-                let Some(port) = self.user_registry.clone() else {
-                    return Ok(Vec::new());
-                };
-                ns = resolve_caller_namespace(&self.authority, auth).await?;
-                run_blocking("list repositories for webhook scope failed", move || {
-                    Ok(port
-                        .repositories("", None, MAX_HOOK_FILTER_PATTERNS + 1)?
-                        .items)
-                })
-                .await?
-            }
+            UserHookCategory::Registry => return self.resolve_registry_subjects(auth).await,
             UserHookCategory::Volume => {
                 let names = self
                     .list_volumes(auth)
@@ -391,12 +427,34 @@ impl UserOpsService {
                 return Ok(category.project(names, None));
             }
         };
+        self.authorize_projected(auth, category, "", names).await
+    }
+
+    async fn resolve_registry_subjects(&self, auth: &UserHttpAuth) -> ApiResult<Vec<String>> {
+        let Some(port) = self.user_registry.clone() else {
+            return Ok(Vec::new());
+        };
+        let ns = resolve_caller_namespace(&self.authority, auth).await?;
+        collect_registry_subjects(port as Arc<dyn contracts::registry::Registry>, |items| {
+            self.authorize_projected(auth, UserHookCategory::Registry, &ns, items)
+        })
+        .await
+    }
+
+    async fn authorize_projected(
+        &self,
+        auth: &UserHttpAuth,
+        category: UserHookCategory,
+        ns: &str,
+        names: Vec<String>,
+    ) -> ApiResult<Vec<String>> {
+        let (_, expand_action, _) = category.policy();
         let checks: Vec<_> = names
             .iter()
             .map(|n| {
                 (
                     expand_action.to_owned(),
-                    category.arn(&self.registry_region, &ns, n, Some("*")),
+                    category.arn(&self.registry_region, ns, n, Some("*")),
                 )
             })
             .collect();
@@ -450,5 +508,71 @@ impl UserOpsService {
         };
         let arn = category.arn(&self.registry_region, &ns, name, rest);
         self.require_authz(auth, action, &arn, denied_msg).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::registry::{Image, Manifest, Page, Registry};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    struct Stub(&'static str, AtomicUsize);
+    impl Registry for Stub {
+        fn repositories(&self, _: &str, _: Option<&str>, limit: usize) -> Result<Page<String>> {
+            let p = self.0.split(',').nth(self.1.fetch_add(1, Relaxed)).unwrap();
+            assert!((1..=64).contains(&limit), "invalid limit {limit}");
+            let (b, cur) = p
+                .split_once(':')
+                .map_or((p, None), |(b, c)| (b, Some(c.into())));
+            if b == "e" {
+                return Err(Error::backend_message("down"));
+            }
+            let items = b
+                .split('+')
+                .filter(|s| !s.is_empty())
+                .flat_map(|t| match t {
+                    "d" => (0..64).map(|n| format!("aa-{n:02}")).collect(),
+                    "a" => (0..64).map(|n| format!("team-a/r{n:02}")).collect(),
+                    "x" => vec!["aa-64".into()],
+                    _ => vec![format!("team-a/{t}")],
+                })
+                .collect();
+            Ok(Page {
+                items,
+                next_cursor: cur,
+            })
+        }
+        fn images(&self, _: &str, _: bool, _: Option<&str>, _: usize) -> Result<Page<Image>> {
+            Err(Error::NotFound)
+        }
+        fn manifest(&self, _: &str, _: &str) -> Result<Manifest> {
+            Err(Error::NotFound)
+        }
+        fn create_repository(&self, _: &str) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Err(Error::NotFound)
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_subject_discovery_pages_dedups_and_fails_closed() {
+        for l in "d:c1,x|0|2\nd:c1,r00|1|2\na:c1,r00+x|64|2\na:c1,r64:c2,r65|65|2\nr00:c1,e|-|2\nr00:c1,r01:c1|-|2\nr00:c1,r01:c2,r02:c1|-|3\n:c1|-|1\na+r64|-|1".lines() {
+            let mut f = l.split('|');
+            let (spec, want) = (f.next().unwrap(), f.next().unwrap().parse::<usize>().ok());
+            let calls: usize = f.next().unwrap().parse().unwrap();
+            let (port, peak) = (Arc::new(Stub(spec, AtomicUsize::new(0))), AtomicUsize::new(0));
+            let res = collect_registry_subjects(port.clone(), |items| {
+                peak.fetch_max(items.len(), Relaxed);
+                let ok = items.iter().map(|s| s.starts_with("team-a/")).collect();
+                async move { Ok(UserHookCategory::Registry.project(items, Some(ok))) }
+            })
+            .await;
+            let b = peak.load(Relaxed);
+            assert!(b <= 64 && (spec != "a+r64" || b == 0), "{spec}");
+            assert_eq!((port.1.load(Relaxed), res.ok().map(|v| v.len())), (calls, want), "{spec}");
+        }
     }
 }
