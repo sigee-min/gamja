@@ -623,6 +623,70 @@ fn deterministic_index_and_retrieval() {
         (mr.indexed_chunks, mr.skipped_unchanged_chunks),
         (0, want.len() as u64)
     );
+    let ws = b"   \t\n".to_vec();
+    let (mut sp_f, mut sp_l) = (vec![ws.clone(); 256], vec![ws.clone(); 256]);
+    (sp_f[0], sp_l[255]) = (b"alpha beta\n".to_vec(), b"alpha beta\n".to_vec());
+    let han = "안녕 world\n".as_bytes();
+    let sp_u = vec![ws.clone(), han[..1].to_vec(), han[1..].to_vec(), ws.clone()];
+    let sp_b = vec![ws.clone(), b"\0bin".to_vec(), ws.clone()];
+    let sp_z = vec![ws.clone(); 3];
+    for (tag, ch) in [
+        ("sf", sp_f),
+        ("sl", sp_l),
+        ("su", sp_u),
+        ("sb", sp_b),
+        ("sz", sp_z),
+    ] {
+        for ex in [true, false] {
+            let k = format!("{tag}_{ex}");
+            let j: Vec<u8> = ch.iter().flat_map(|x| x.iter().copied()).collect();
+            let srcs = if ex {
+                from_exact_source_chunks(&ch)
+            } else {
+                split_fastcdc_source_chunks(&j, cdc)
+            };
+            let want_h: Vec<String> = srcs.iter().map(|c| c.blake3_hex.clone()).collect();
+            let want_c: Vec<_> = srcs
+                .iter()
+                .filter_map(|c| c.as_text())
+                .flat_map(|t| chunk_text(t, F::PlainText, pol.chunk_tokens, pol.chunk_overlap))
+                .collect();
+            let exp_n = want_c.len() as u64;
+            ce.2.lock().clear();
+            ce.1.store(0, Ordering::SeqCst);
+            let o = run(&ix, &pol, &k, ex, &ch, None).unwrap();
+            assert_eq!(
+                (
+                    o.indexed_chunks,
+                    o.skipped_unchanged_chunks,
+                    ce.1.swap(0, Ordering::SeqCst),
+                    &o.record.source_chunk_hashes,
+                ),
+                (exp_n, 0, want_c.len(), &want_h)
+            );
+            let calls = std::mem::take(&mut *ce.2.lock());
+            assert_eq!(
+                calls,
+                want_c.iter().map(|c| c.text.as_str()).collect::<Vec<_>>()
+            );
+            let r = run(&no_e, &pol, &k, ex, &ch, Some(&o.record)).unwrap();
+            assert_eq!(
+                (r.indexed_chunks, r.skipped_unchanged_chunks, &r.record),
+                (0, exp_n, &o.record)
+            );
+            if !want_c.is_empty() {
+                let kpk = object_partition_key("docs", &k);
+                let row0 = get(&kpk, 0).unwrap();
+                assert_eq!(row0["body"], S(want_c[0].text.clone()));
+                let dj = serde_json::json!({"table_id":7,"key":{"pk":{"String":kpk},"sk":{"String":chunk_sort_key(0)}},"condition":null,"return_values":"None"});
+                eng.delete_item_branch(&serde_json::from_value(dj).unwrap(), None)
+                    .unwrap();
+                let rep = run(&ix, &pol, &k, ex, &ch, Some(&o.record)).unwrap();
+                assert_eq!((rep.indexed_chunks, &rep.record), (1, &o.record));
+                assert_eq!(get(&kpk, 0).unwrap(), row0);
+            }
+        }
+    }
     let (lk, ldata) = ("k".repeat(192), vc(&[0, 1]));
     let lpk = object_partition_key("docs", &lk);
     let lw = AutoRagWorker::new(

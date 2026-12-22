@@ -330,11 +330,7 @@ fn plan_chunks<'src>(
             req.policy.chunk_tokens,
             req.policy.chunk_overlap,
             |_, slice, _, _| {
-                if body_index.entries.is_empty() {
-                    let cap = source_chunks.len();
-                    planned.reserve(cap);
-                    body_index.occurrence_ids.reserve(cap);
-                }
+                // Source chunk count is not emission capacity: non-emitting slices still emit digests.
                 let (id, text, chunk_hash) = match body_index.by_text.get(slice) {
                     Some(&id) => {
                         let entry = &body_index.entries[id];
