@@ -14,10 +14,43 @@ use crate::{
     remote::{ConnectionFlags, RemoteTarget},
     text,
 };
-use contracts::{events::EventSeverity, ops::RollupWindow};
+use contracts::{
+    events::EventSeverity,
+    ops::{ClusterTelemetrySummary, RollupWindow},
+};
 use model::{Error, Result};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{ffi::OsString, thread, time::Duration};
+
+/// The CLI's one statement of the controller heartbeat's I/O rate gap.
+const UNMEASURED_RATES: &str =
+    "The controller does not measure I/O rates. Zeros in these fields do not mean idle.";
+/// Cluster and node rates that heartbeats fill with zero placeholders.
+const RATE_FIELDS: [&str; 6] = [
+    "total_iops",
+    "total_bandwidth_bps",
+    "iops_read",
+    "iops_write",
+    "throughput_read_bps",
+    "throughput_write_bps",
+];
+
+/// The one source decision: only the controller serves this type, rolled up from heartbeats, so
+/// holding a summary settles it. No number is consulted.
+pub(crate) fn heartbeat_rate_note(_: &ClusterTelemetrySummary) -> String {
+    format!("{UNMEASURED_RATES} Fields: {}.", RATE_FIELDS.join(", "))
+}
+
+/// Words replace zero placeholders only; a rate that arrives non-zero is printed.
+fn label_placeholders(row: &mut Value) {
+    for field in RATE_FIELDS {
+        if let Some(rate) = row.get_mut(field)
+            && *rate == 0
+        {
+            *rate = "not measured".into();
+        }
+    }
+}
 
 pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut window = RollupWindow::OneMin;
@@ -54,9 +87,25 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     };
 
     match conn.connect_target()? {
-        RemoteTarget::Controller(ctrl) => poll_repeat(max_iters, interval_ms, || {
-            format.present(&ctrl.cluster_telemetry(window)?)
-        }),
+        RemoteTarget::Controller(ctrl) => {
+            let mut noted = false;
+            poll_repeat(max_iters, interval_ms, || {
+                let summary = ctrl.cluster_telemetry(window)?;
+                let note = heartbeat_rate_note(&summary);
+                if format != OutputFormat::Table {
+                    if !std::mem::replace(&mut noted, true) {
+                        eprintln!("note: {note}");
+                    }
+                    return format.present(&summary);
+                }
+                let mut view = serde_json::to_value(&summary).map_err(Error::backend)?;
+                label_placeholders(&mut view);
+                let nodes = view["nodes"].as_array_mut().into_iter().flatten();
+                nodes.for_each(label_placeholders);
+                view["io_rates"] = note.into();
+                format.present(&view)
+            })
+        }
         RemoteTarget::Agent(agent) => {
             use contracts::agent::AgentAdmin;
             poll_repeat(max_iters, interval_ms, || format.present(&agent.status()?))

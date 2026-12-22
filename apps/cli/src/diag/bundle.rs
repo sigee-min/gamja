@@ -1,5 +1,5 @@
 use super::{build_doctor_report, build_preflight_report, collect_host_info, now_ms};
-use crate::{context::ContextsFile, remote::ConnectionFlags};
+use crate::{context::ContextsFile, ops_cmd::heartbeat_rate_note, remote::ConnectionFlags};
 use contracts::{ops::RollupWindow, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
 use pool::{TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer};
@@ -180,11 +180,11 @@ fn collect_cluster_diag(conn: &ConnectionFlags) -> serde_json::Value {
     let mut entry = serde_json::json!({"mode": "controller"});
     let out = &mut entry;
     record_probe(out, "cluster_snapshot", ctrl.cluster_snapshot());
-    record_probe(
-        out,
-        "telemetry_1m",
-        ctrl.cluster_telemetry(RollupWindow::OneMin),
-    );
+    let telemetry = ctrl.cluster_telemetry(RollupWindow::OneMin);
+    if let Ok(summary) = &telemetry {
+        out["telemetry_1m_io_rates"] = heartbeat_rate_note(summary).into();
+    }
+    record_probe(out, "telemetry_1m", telemetry);
     record_probe(out, "erasure_status", ctrl.get_erasure_status());
     record_probe(out, "hooks", ctrl.list_hooks());
     record_probe(out, "outbox_events", ctrl.list_outbox_events(0, 64));
