@@ -16,7 +16,7 @@ pub use tree::HierarchicalTree;
 use crate::policy::{PlacementPolicy, SelectionState};
 use crate::replication::{ReplicaTarget, validate_targets};
 use contracts::replication::{MAX_REPLICAS_PER_GROUP, ReplicaGroupId, ReplicaId};
-use filter::{record_leaf, validate_override_member};
+use filter::validate_override_member;
 use model::{ChunkId, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -272,9 +272,8 @@ impl ClusterMap {
         out.push(primary_leaf.target_idx as usize);
         if count > 1 {
             let mut state = SelectionState::new();
-            let devices = &self.state.tree.leaf_devices[primary_leaf.dev_start as usize
-                ..primary_leaf.dev_start as usize + usize::from(primary_leaf.dev_len)];
-            record_leaf(&mut state, primary_leaf_idx as u32, primary_leaf, devices);
+            state.nodes.insert(primary_leaf.node_id);
+            self.state.tree.record_leaf(&mut state, primary_leaf_idx);
             self.state.tree.select_disjoint_indices_into(
                 lookup::DisjointSelectRequest {
                     key,
@@ -311,15 +310,7 @@ impl ClusterMap {
                 state.nodes.insert(node_id);
             }
             if let Some(l_idx) = self.state.tree.leaf_index(ReplicaId(shard.replica)) {
-                state.excluded.insert(l_idx as u32);
-                let leaf = &self.state.tree.leaves[l_idx];
-                for &dev_id in &self.state.tree.leaf_devices
-                    [leaf.dev_start as usize..leaf.dev_start as usize + usize::from(leaf.dev_len)]
-                {
-                    state.devices.insert(dev_id);
-                }
-                state.zones.bump(leaf.zone_id);
-                state.racks.bump(leaf.rack_id);
+                self.state.tree.record_leaf(&mut state, l_idx);
             }
         }
         let mut out = Vec::with_capacity(missing.len());

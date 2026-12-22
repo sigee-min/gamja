@@ -1,5 +1,5 @@
 use super::MAX_TREE_RETRIES;
-use super::filter::{ProbeCtx, record_leaf};
+use super::filter::ProbeCtx;
 use super::tree::HierarchicalTree;
 use crate::policy::{
     FailureDomain, PlacementPolicy, SelectionState, build_tier_passes, compute_label_bloom,
@@ -171,13 +171,8 @@ impl HierarchicalTree {
             };
             let leaf = &self.leaves[leaf_idx];
             if slot + 1 < count {
-                record_leaf(
-                    state,
-                    leaf_idx as u32,
-                    leaf,
-                    &self.leaf_devices[leaf.dev_start as usize
-                        ..leaf.dev_start as usize + usize::from(leaf.dev_len)],
-                );
+                state.nodes.insert(leaf.node_id);
+                self.record_leaf(state, leaf_idx);
             }
             chosen.push(leaf.target_idx as usize);
         }
