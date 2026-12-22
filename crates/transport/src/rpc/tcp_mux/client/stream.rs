@@ -23,8 +23,8 @@ use std::{
 use tokio::sync::mpsc;
 
 /// On a dropped request, remove its queued upload frames and send the existing
-/// reset frame. A received FIN has already removed the entry; only a still
-/// running uploader needs a reset in that case.
+/// reset frame. A received FIN removes the entry; an upload that has not yet
+/// reached a terminal transition under the shard lock still needs one reset.
 struct InFlightGuard {
     stream_id: u32,
     inner: Arc<TcpMuxInner>,
@@ -47,15 +47,14 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let unfinished = self.upload.take().and_then(|(upload, reset_sent)| {
-            let unfinished = !upload.is_finished();
+        let upload_done = self.upload.take().map(|(upload, done)| {
             upload.abort();
-            unfinished.then_some(reset_sent)
+            done
         });
         let mut map = self.inner.shard_for(self.stream_id).lock();
         let removed = map.remove(&self.stream_id).is_some();
-        let needs_reset = unfinished.is_some_and(|sent| !sent.load(Ordering::Acquire));
-        if removed || needs_reset {
+        let unfinished = upload_done.is_some_and(|done| !done.load(Ordering::Acquire));
+        if removed || unfinished {
             reset_upload(&self.inner, self.qos, self.opcode, self.stream_id);
         }
     }
@@ -205,13 +204,13 @@ async fn send_request(
         .await?;
         inner.sched.push(qos, first_parts)?;
         if !eof {
-            let reset_sent = Arc::new(AtomicBool::new(false));
+            let upload_done = Arc::new(AtomicBool::new(false));
             let upload = UploadStream {
                 inner: inner.clone(),
                 qos,
                 opcode,
                 stream_id,
-                reset_sent: reset_sent.clone(),
+                upload_done: upload_done.clone(),
             };
             let handle = tokio::spawn(async move {
                 if let Some(chunk) = overflow
@@ -245,7 +244,7 @@ async fn send_request(
                     Err(err) => upload.fail(err),
                 }
             });
-            return Ok(Some((handle, reset_sent)));
+            return Ok(Some((handle, upload_done)));
         }
         return Ok(None);
     }
@@ -272,7 +271,7 @@ struct UploadStream {
     qos: QosTier,
     opcode: u8,
     stream_id: u32,
-    reset_sent: Arc<AtomicBool>,
+    upload_done: Arc<AtomicBool>,
 }
 
 impl UploadStream {
@@ -306,6 +305,7 @@ impl UploadStream {
     /// Serialize a producer's enqueue with cancellation so no data can be
     /// appended after a reset that discarded the stream's queued frames.
     fn push_frame(&self, parts: FrameParts) -> bool {
+        let is_fin = parts.header.is_fin();
         let mut map = self.inner.shard_for(self.stream_id).lock();
         if !map.contains_key(&self.stream_id) {
             return false;
@@ -313,6 +313,9 @@ impl UploadStream {
         if let Err(err) = self.inner.sched.push(self.qos, parts) {
             self.fail_locked(&mut map, err);
             return false;
+        }
+        if is_fin {
+            self.upload_done.store(true, Ordering::Release);
         }
         true
     }
@@ -330,34 +333,28 @@ impl UploadStream {
         let Some(entry) = map.remove(&self.stream_id) else {
             return;
         };
-        self.reset_sent.store(true, Ordering::Release);
+        self.upload_done.store(true, Ordering::Release);
         reset_upload(&self.inner, self.qos, self.opcode, self.stream_id);
         let _ = entry.tx.try_send(Err(err));
     }
 }
 
 fn reset_upload(inner: &TcpMuxInner, qos: QosTier, opcode: u8, stream_id: u32) {
-    let Ok(reset) = FrameHeader::new(
+    if let Ok(reset) = FrameHeader::new(
         qos,
         FLAG_FIN | FLAG_ERROR,
         opcode,
         stream_id,
         0,
         inner.credit_gate.window_units(),
-    ) else {
-        inner.sched.close();
-        return;
-    };
-    if inner
-        .sched
-        .push_reset_replacing(qos, FrameParts::empty(reset), |f| {
-            f.header.stream_id == stream_id
-        })
-        .is_err()
-    {
-        // Reset headroom is bounded. When no reset fits, closing the
-        // connection is the only way to cancel the server-side request.
-        inner.sched.close();
+    ) {
+        // Reset headroom is bounded; a failed admission must not tear down
+        // healthy sibling streams on the same multiplexed connection.
+        let _ = inner
+            .sched
+            .push_reset_replacing(qos, FrameParts::empty(reset), |f| {
+                f.header.stream_id == stream_id
+            });
     }
 }
 

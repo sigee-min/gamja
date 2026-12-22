@@ -441,7 +441,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
             }
             if let Some((tx, rx)) = self.3.take() {
                 tx.send(()).unwrap();
-                rx.recv().unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(2));
                 buf[..2].copy_from_slice(b"34");
                 return Ok(2);
             }
@@ -504,6 +504,93 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
     let exact = cur
         .put_object_bytes(ds, "exact", b"1234", ObjectCondition::Missing, &[])?
         .into_info();
+    // Verify wire flags on a constrained loopback mux peer: 1 FIN/0 resets on success, 1 reset on failure.
+    {
+        let (ch, to) = (std::sync::mpsc::channel, Duration::from_secs(2));
+        let ln = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let (waddr, (stx, srx), (etx, erx), (ctx, crx)) = (ln.local_addr()?, ch(), ch(), ch());
+        let (oe, ab) = (
+            model::encode_publication_result(&exact)?,
+            b"\x00\x03\x00\xc8\x00GJRPCRSP\x01\x00\x00\x00",
+        );
+        let ob = [&ab[..16], &(oe.len() as u32).to_le_bytes(), &oe].concat();
+        let peer = std::thread::spawn(move || {
+            let (mut s, _) = ln.accept().unwrap();
+            let _ = s.set_read_timeout(Some(to));
+            let wf = |s: &mut TcpStream, fl, op, sid: u32, b: &[u8]| {
+                let mut h = *b"GJR1\0\0\0\0\0\0\0\0\0\0\x00\x01"; // 4 KiB window
+                (h[4], h[5]) = (fl, op);
+                h[6..10].copy_from_slice(&sid.to_be_bytes());
+                h[10..14].copy_from_slice(&(b.len() as u32).to_be_bytes());
+                let _ = s.write_all(&h).and_then(|_| s.write_all(b));
+            };
+            let mut seen = std::collections::BTreeMap::<u32, (u8, Vec<u8>)>::new();
+            let (mut sib, mut ok_sid, mut n, mut h) = (None, 0u32, 0u8, [0u8; 16]);
+            while s.read_exact(&mut h).is_ok() {
+                let (fl, op, sid) = (h[4], h[5], u32::from_be_bytes(h[6..10].try_into().unwrap()));
+                let mut pay = vec![0u8; u32::from_be_bytes(h[10..14].try_into().unwrap()) as usize];
+                if !pay.is_empty() && s.read_exact(&mut pay).is_err() {
+                    break;
+                }
+                if fl & 0x20 != 0 {
+                    continue;
+                }
+                let fs = &mut seen.entry(sid).or_insert((op, vec![])).1;
+                let first = fs.is_empty();
+                fs.push(fl);
+                if op == 0x26 && fl & 0x10 != 0 {
+                    if sib.is_none() && ok_sid == 0 {
+                        sib = Some(sid);
+                        _ = stx.send(());
+                    } else {
+                        wf(&mut s, 0x15, op, sid, ab);
+                    }
+                } else if op == 0x25 {
+                    n += u8::from(first);
+                    if n == 1 && fl == 0x11 {
+                        ok_sid = sid;
+                        wf(&mut s, 0x15, op, sid, &ob);
+                        if let Some(ss) = sib.take() {
+                            wf(&mut s, 0x15, 0x26, ss, ab);
+                        }
+                    } else if n == 2 && first {
+                        wf(&mut s, 0x1d, op, sid, &[0, 3, 1, 145, 0]);
+                    } else if n == 2 && fl == 0x19 {
+                        _ = etx.send(());
+                    } else if n == 4 && fl == 0x19 {
+                        _ = ctx.send(());
+                    }
+                }
+            }
+            (seen, ok_sid)
+        });
+        let mut wcfg = ClientConfig::new(waddr, TOKEN);
+        wcfg.timeout = Duration::from_millis(250);
+        let wc = ObjectClient::with_config(wcfg, epoch)?;
+        let sc = wc.clone();
+        let st = std::thread::spawn(move || sc.activation_digest());
+        srx.recv_timeout(to).unwrap();
+        let ((d1, _r1), (d2, _r2)) = (ch(), ch());
+        let put = |k, r: &mut dyn Read| wc.put_object(ds, k, r, ms, &[]);
+        let mut okr = StepReader(false, false, None, Some(ch()));
+        assert_eq!(put("exact", &mut okr)?.into_info().size, 4);
+        assert!(st.join().unwrap()?.is_none() && wc.activation_digest()?.is_none());
+        let ee = put("e", &mut StepReader(false, false, None, Some((d1, erx))));
+        let mut sr = StepReader(false, true, None, None);
+        let ef = put("f", &mut sr);
+        let ec = put("c", &mut StepReader(false, false, None, Some((d2, crx))));
+        assert!(matches!(ee, Err(Error::Unauthorized)) && matches!(ef, Err(Error::Io(_))));
+        assert!(matches!(ec, Err(Error::OutcomeUnknown(_))) && sr.2.unwrap().elapsed() < lim);
+        drop(wc);
+        let (mut seen, ok_sid) = peer.join().unwrap();
+        assert_eq!(seen.remove(&ok_sid).unwrap().1, [0x01, 0x01, 0x01, 0x11]);
+        let mut bad = 0;
+        for (_, fs) in seen.into_values().filter(|(o, _)| *o == 0x25) {
+            bad += 1;
+            assert!(fs.iter().filter(|&&f| f == 0x19).count() == 1 && !fs.contains(&0x11));
+        }
+        assert_eq!(bad, 3);
+    }
     assert!(
         exact.size == 4
             && matches!(stale.head_object(ds, "exact"), Err(Error::Conflict(_)))
