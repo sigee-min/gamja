@@ -825,6 +825,91 @@ mod durability {
         }
     }
 
+    fn prove_scan_lease_release_isolated(
+        policy: &contracts::auto_rag::AutoRagPolicy,
+        schema: &contracts::table::TableSchema,
+        k4_store: &volume::Store,
+    ) -> Result<()> {
+        use contracts::auto_rag::{
+            AUTO_RAG_DLQ_PREFIX as DP, AutoRagObjectEvent, DLQ_PAGE_SIZE as N,
+        };
+        use table::auto_rag::AutoRagWorker;
+        let dir = tempfile::tempdir()?;
+        let limits = volume::Limits {
+            memory_bytes: volume::Limits::min_memory_bytes(),
+            cache_bytes: 0,
+            max_read_views: 4,
+            max_write_waiters: 4,
+            max_write_operations: 512,
+            max_write_bytes: 1024 * 1024,
+            max_result_bytes: 1024 * 1024,
+            max_transfer_bytes: 256 * 1024,
+        };
+        let group = volume::device::Group::create_image(dir.path().join("iso.img"), 64 << 20)?;
+        let iso = Arc::new(volume::Store::new(group, limits)?);
+        let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
+            iso.block_container(),
+            Some(iso.clone()),
+        )?);
+        let eng = table::engine::TableEngine::new(iso.clone(), slab);
+        eng.create_table(schema)?;
+        let reader = Arc::new(Reader(RwLock::new(Source {
+            dataset: DatasetId(42),
+            object: Some((9, b"tmp".to_vec())),
+            fail_read: true,
+            fail_key: None,
+            heads: 0,
+            replace_after_check: None,
+            stop_before_ack: false,
+            on_head: None,
+        })));
+        let w = AutoRagWorker::zero_egress(eng)
+            .with_source(reader.clone())
+            .with_dataset(Some(DatasetId(42)));
+        w.upsert_policy(policy)?;
+        let pid = &policy.policy_id;
+        for i in 0..=N {
+            let mut ev =
+                make_put_event(&format!("p{i:02}"), "harvest", &format!("fruit/{i:02}"), 0);
+            ev.event_type = "io.gamja.storage.object.delete".into();
+            w.process_event_for_policy(policy, &AutoRagObjectEvent::from_cloud_event(&ev, None)?)?;
+        }
+        let used = |s: &volume::Store| s.memory_telemetry().budget.used_bytes;
+        let pfx = [DP, pid.as_bytes(), b"/"].concat();
+        let entry0 = w.list_dlq(Some(pid), 1, None)?.entries[0].entry_id.clone();
+        let key0 = [pfx.as_slice(), entry0.as_bytes()].concat();
+        let (_k4_noise, _iso_noise) = (k4_store.reserve_memory(4304)?, iso.reserve_memory(4304)?);
+        let idle = used(&iso);
+        let _ = k4_store.snapshot()?.get(&key0)?;
+        assert_eq!(used(&iso), idle);
+        iso.flush_delta_overlay()?;
+        // Includes only `_iso_noise` and the single current DLQ record lease (overlay flushed empty).
+        let rec = iso.snapshot()?.get(&key0)?.unwrap();
+        let want = used(&iso);
+        drop(rec);
+        let held = iso.snapshot()?.scan_prefix(&pfx, None, N)?;
+        assert_ne!(used(&iso), want);
+        drop(held);
+        let (st, heads) = (iso.clone(), Arc::new(RwLock::new(0usize)));
+        let hc = heads.clone();
+        reader.0.write().on_head = Some(Arc::new(move |hk| {
+            let n = {
+                let mut g = hc.write();
+                *g += 1;
+                *g
+            };
+            st.flush_delta_overlay().unwrap();
+            assert_eq!(used(&st), want, "head #{n} ({hk})");
+        }));
+        let rep = w.replay_dlq(Some(pid), N + 1)?;
+        assert_eq!(*heads.read(), N + 1);
+        assert_eq!(
+            (rep.attempted, rep.recovered, rep.still_failing),
+            (N + 1, 0, N + 1)
+        );
+        Ok(())
+    }
+
     #[test]
     fn source_replay_survives_promotion_and_reconciles_replacements() -> Result<()> {
         use super::super::replicated_pair::K4ReplicatedAgentPair;
@@ -1146,8 +1231,8 @@ mod durability {
                 table::workers::GsiApplier::new(&engine).reclaim_expired_cdc(id, count)?,
                 count
             );
-            // Paged DLQ replay: scan order, in-replay disappearance, scan-lease release.
-            use contracts::auto_rag::{AUTO_RAG_DLQ_PREFIX as DP, DLQ_PAGE_SIZE as N};
+            // Paged DLQ replay: scan order, in-replay disappearance, continuation.
+            use contracts::auto_rag::DLQ_PAGE_SIZE as N;
             let (store, seen) = (rt.engine().store(), Arc::new(RwLock::new(Vec::new())));
             (rw().object, rw().fail_read) = (Some((9, b"tmp".to_vec())), true);
             for i in 0..=N {
@@ -1158,19 +1243,13 @@ mod durability {
             let p1 = rag.list_dlq(Some(pid), N, None)?;
             let p2 = rag.list_dlq(Some(pid), N, p1.next_cursor.as_deref())?;
             let mut entries: Vec<_> = p1.entries.into_iter().chain(p2.entries).collect();
-            let key0 = [DP, pid.as_bytes(), b"/", entries[0].entry_id.as_bytes()].concat();
             let gone = entries.remove(N - 1).entry_id;
             let exp: Vec<_> = entries.into_iter().map(|e| e.object_key).collect();
-            let used = |s: &volume::Store| s.memory_telemetry().budget.used_bytes;
-            let val = store.snapshot()?.get(&key0)?.unwrap();
-            let want = used(store);
-            drop(val);
-            let (sv, st, pc, gc) = (seen.clone(), store.clone(), pid.clone(), gone.clone());
+            let (sv, pc, gc) = (seen.clone(), pid.clone(), gone.clone());
             let rc = reader.clone();
             rw().on_head = Some(Arc::new(move |hk| {
                 sv.write().push(hk.to_owned());
                 if sv.read().len() == 1 {
-                    assert_eq!(used(&st), want);
                     let o = rc.0.write().object.take();
                     w2.replay_dlq_filtered(Some(&pc), Some(&gc), 1).unwrap();
                     rc.0.write().object = o;
@@ -1181,6 +1260,11 @@ mod durability {
             assert_eq!(*seen.read(), exp);
             assert_eq!((rep.attempted, rep.recovered, rep.still_failing), (N, 0, N));
             assert_eq!(w.replay_dlq(Some(pid), N)?.recovered, N);
+            prove_scan_lease_release_isolated(
+                &w.get_policy(pid)?.unwrap(),
+                &router.get_table_schema(id)?,
+                store,
+            )?;
         }
         let drained = |pair: &K4ReplicatedAgentPair| -> Result<()> {
             use contracts::auto_rag::{
