@@ -12,7 +12,7 @@ use crate::{
     ArgCursor,
     context::ContextsFile,
     decode_hex, encode_hex,
-    output::{OutputFormat, env_non_empty, print_json_str, print_output},
+    output::{OutputFormat, env_non_empty, print_output},
     read_tls_dir, split_csv, text,
 };
 pub(crate) use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
@@ -629,20 +629,17 @@ pub(crate) fn cmd_topology(
 ) -> Result<()> {
     match args {
         [sub] if (sub == "plan" || sub == "cluster") && conn.has_controller() => {
-            let ctrl = conn.connect_controller()?;
-            format.present(&ctrl.topology_plan()?)
+            format.present(&conn.connect_controller()?.topology_plan()?)
         }
-        [sub, inventory] if sub == "plan" || sub == "plan-placement" => {
-            print_json_str(format, &placement::plan_json(Path::new(inventory))?)
+        [sub, inv] if sub == "plan" || sub == "plan-placement" => {
+            format.present(&placement::plan_file(Path::new(inv))?)
         }
-        [sub, inventory] if sub == "plan-quorum" => print_json_str(
-            format,
-            &placement::replication::plan_quorum_json(Path::new(inventory))?,
-        ),
-        [sub, inventory] if sub == "plan-stripe" => print_json_str(
-            format,
-            &placement::replication::plan_stripe_json(Path::new(inventory))?,
-        ),
+        [sub, inv] if sub == "plan-quorum" => {
+            format.present(&placement::replication::plan_quorum_file(Path::new(inv))?)
+        }
+        [sub, inv] if sub == "plan-stripe" => {
+            format.present(&placement::replication::plan_stripe_file(Path::new(inv))?)
+        }
         _ => Err(Error::InvalidArgument(
             "usage: gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]".into(),
         )),

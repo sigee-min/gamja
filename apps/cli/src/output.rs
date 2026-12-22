@@ -115,12 +115,6 @@ pub fn print_output<T: Serialize>(format: OutputFormat, value: &T) -> Result<()>
     Ok(())
 }
 
-/// Parse a JSON string and present it using `format` (`table`, `json`, or `yaml`).
-pub fn print_json_str(format: OutputFormat, raw: &str) -> Result<()> {
-    let val: Value = serde_json::from_str(raw).map_err(Error::backend)?;
-    print_output(format, &val)
-}
-
 /// Parse a JSON byte payload and present it using `format` (`table`, `json`, or `yaml`).
 pub fn print_json_bytes(format: OutputFormat, raw: &[u8], invalid_msg: &'static str) -> Result<()> {
     let val: Value =
@@ -318,5 +312,11 @@ mod tests {
             assert!((f.output, &f.context, &f.ca_file) == (None, &None, &Some(ca.into())));
             assert!(r.is_empty());
         }
+        use placement::{plan_file, replication as r};
+        let p = ".".as_ref();
+        let m = "invalid argument: placement inventory must be a regular file";
+        assert_eq!(plan_file(p).unwrap_err().to_string(), m);
+        assert_eq!(r::plan_quorum_file(p).unwrap_err().to_string(), m);
+        assert_eq!(r::plan_stripe_file(p).unwrap_err().to_string(), m);
     }
 }
