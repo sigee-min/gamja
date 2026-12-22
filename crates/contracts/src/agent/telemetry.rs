@@ -7,33 +7,21 @@ use crate::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus},
 };
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
-/// Operational lifecycle state of one `gamja-agent` storage node.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeState {
-    #[default]
-    Active,
-    Cordoned,
-    Draining,
-    Maintenance,
-    Fenced,
-    Degraded,
+crate::enum_names::wire_enum! {
+    /// Operational lifecycle state of one `gamja-agent` storage node.
+    #[derive(Default)]
+    pub enum NodeState {
+        #[default] Active => "active",
+        Cordoned => "cordoned",
+        Draining => "draining",
+        Maintenance => "maintenance",
+        Fenced => "fenced",
+        Degraded => "degraded",
+    }
 }
 
 impl NodeState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Degraded => "degraded",
-            Self::Cordoned => "cordoned",
-            Self::Draining => "draining",
-            Self::Maintenance => "maintenance",
-            Self::Fenced => "fenced",
-        }
-    }
-
     /// Stable numeric gauge encoding for Prometheus `gamja_agent_node_state`.
     pub const fn code(self) -> u8 {
         match self {
@@ -47,38 +35,15 @@ impl NodeState {
     }
 }
 
-impl fmt::Display for NodeState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Active background maintenance task kind reported by an agent to guard against conflicting work.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum MaintenanceKind {
-    AutoSealer,
-    Rebalance,
-    Scrub,
-    OnlineGc,
-    VectorCompact,
-}
-
-impl MaintenanceKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AutoSealer => "auto_sealer",
-            Self::Rebalance => "rebalance",
-            Self::Scrub => "scrub",
-            Self::OnlineGc => "online_gc",
-            Self::VectorCompact => "vector_compact",
-        }
-    }
-}
-
-impl fmt::Display for MaintenanceKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+crate::enum_names::wire_enum! {
+    /// Active background maintenance task kind reported by an agent to guard against conflicting work.
+    #[derive(PartialOrd, Ord)]
+    pub enum MaintenanceKind {
+        AutoSealer => "auto_sealer",
+        Rebalance => "rebalance",
+        Scrub => "scrub",
+        OnlineGc => "online_gc",
+        VectorCompact => "vector_compact",
     }
 }
 
