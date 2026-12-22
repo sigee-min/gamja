@@ -1,9 +1,6 @@
 use contracts::{auto_rag::*, embedding::EmbeddingProviderSpec, table::*};
-use std::sync::Arc;
-use table::auto_rag::{
-    AutoRagIndexer, ContentFormat as F, DeterministicV1, Embedder, IndexObjectRequest,
-    chunk_sort_key, chunk_text, ensure_rag_table, object_partition_key,
-};
+use std::sync::{Arc, atomic::*};
+use table::auto_rag::{ContentFormat as F, *};
 use volume::{Store, device::Group};
 
 #[test]
@@ -87,16 +84,106 @@ fn deterministic_index_and_retrieval() {
         })
         .unwrap();
     assert_eq!(out.indexed_chunks, exp.len() as u64);
+    let get = |k: &str, i| {
+        let j = format!(
+            r#"{{"table_id":7,"key":{{"pk":{{"String":"{k}"}},"sk":{{"String":"{}"}}}},"consistent_read":true,"projection_expr":null,"expr_attr_names":{{}}}}"#,
+            chunk_sort_key(i)
+        );
+        eng.get_item_branch(&serde_json::from_str::<GetItemReq>(&j).unwrap(), None)
+            .unwrap()
+            .item
+    };
     let pk = object_partition_key("docs", "g.md");
     for c in &exp {
-        let sk = chunk_sort_key(c.index);
-        let j = format!(
-            r#"{{"table_id":7,"key":{{"pk":{{"String":"{pk}"}},"sk":{{"String":"{sk}"}}}},"consistent_read":true,"projection_expr":null,"expr_attr_names":{{}}}}"#
-        );
-        let get: GetItemReq = serde_json::from_str(&j).unwrap();
-        let item = eng.get_item_branch(&get, None).unwrap().item.unwrap();
-        assert_eq!(item.get("body"), Some(&AttributeValue::S(c.text.clone())));
+        let body = get(&pk, c.index).unwrap().remove("body");
+        assert_eq!(body, Some(AttributeValue::S(c.text.clone())));
     }
+    struct CE<'a>(&'a DeterministicV1, AtomicUsize);
+    impl Embedder for CE<'_> {
+        fn spec(&self) -> &EmbeddingProviderSpec {
+            self.0.spec()
+        }
+        fn embed(&self, t: &[&str]) -> model::Result<Vec<Vec<f32>>> {
+            self.1.fetch_add(t.len(), Ordering::SeqCst);
+            self.0.embed(t)
+        }
+    }
+    let ce = CE(&emb, AtomicUsize::new(0));
+    let cdc = model::cdc::FastCdcParams::new(64, 64, 64);
+    let ix = AutoRagIndexer::new(&eng, Some(&ce), cdc);
+    let no_e = AutoRagIndexer::new(&eng, None, cdc);
+    (pol.chunk_tokens, pol.chunk_overlap) = (32, 0);
+    let run = |i: &AutoRagIndexer<'_>, k, ex, ch: &[Vec<u8>], pr: Option<&DocChunkIndexRecord>| {
+        let j: Vec<u8> = ch.iter().flat_map(|x| x.iter().copied()).collect();
+        let req = IndexObjectRequest {
+            policy: &pol,
+            bucket: "docs",
+            object_key: k,
+            etag: Some("e"),
+            content_type: Some("text/plain"),
+            payload: if ex { b"" } else { &j },
+            exact_source_chunks: ex.then_some(ch),
+            prev_record: pr,
+            now_ms: 2,
+        };
+        i.index_object(req)
+    };
+    let u = [b"alpha ", b"beta  ", b"gamma "].map(|p| [p, &[b'x'; 57][..], b"\n"].concat());
+    let seq: &[&[usize]] = &[&[0, 1], &[1, 0], &[0, 0, 1], &[0, 1, 0], &[0, 2, 1], &[0]];
+    let vc = |ids: &[usize]| ids.iter().map(|&i| u[i].clone()).collect::<Vec<_>>();
+    for (k, ex) in [("e.txt", true), ("f.txt", false)] {
+        let pk = object_partition_key("docs", k);
+        let mut pr = run(&ix, k, ex, &vc(seq[0]), None).unwrap().record;
+        for (i, ids) in seq.iter().enumerate() {
+            ce.1.store(0, Ordering::SeqCst);
+            let o = run(&ix, k, ex, &vc(ids), Some(&pr)).unwrap();
+            let (got, oh, ph) = (
+                (o.indexed_chunks, ce.1.load(Ordering::SeqCst)),
+                &o.record.source_chunk_hashes,
+                &pr.source_chunk_hashes,
+            );
+            match (i, ex) {
+                (0, _) => assert_eq!((got, oh), ((0, 0), ph)),
+                (1 | 3, _) => assert_ne!(oh, ph),
+                (4, true) => assert_eq!(got, (2, 1)),
+                (5, true) => assert_eq!(got, (0, 0)),
+                _ => {}
+            }
+            if i == 0 {
+                assert_eq!(o.record.chunk_item_keys, pr.chunk_item_keys);
+            }
+            pr = o.record;
+        }
+        assert!(get(&pk, 1).is_none() && get(&pk, 0).is_some());
+        assert!(run(&no_e, k, ex, &vc(&[2]), Some(&pr)).is_err());
+        let dj = format!(
+            r#"{{"table_id":7,"key":{{"pk":{{"String":"{pk}"}},"sk":{{"String":"{}"}}}},"condition":null,"return_values":"None"}}"#,
+            chunk_sort_key(0)
+        );
+        eng.delete_item_branch(&serde_json::from_str(&dj).unwrap(), None)
+            .unwrap();
+        let rep = run(&ix, k, ex, &vc(seq[5]), Some(&pr)).unwrap();
+        assert_eq!((rep.indexed_chunks, get(&pk, 0).is_some()), (1, true));
+    }
+    let sc = [b"aaa".to_vec(), b"aaa".to_vec(), b"bbb".to_vec()];
+    let d = diff_source_chunks(&[blake3_hex(b"aaa")], &from_exact_source_chunks(&sc));
+    assert!(!d.exact_match && d.unchanged_count == 1 && d.changed_count == 2);
+    let mk = |n| {
+        (0..n)
+            .map(|i| [format!("\0{i:05}").as_bytes(), &[b'x'; 58]].concat())
+            .collect::<Vec<_>>()
+    };
+    let (c1, c128) = (mk(1), mk(128));
+    let p1 = run(&ix, "b1", true, &c1, None).unwrap().record;
+    let p128 = run(&ix, "b128", true, &c128, None).unwrap().record;
+    let a1 = allocation_counter::measure(|| drop(run(&ix, "b1", true, &c1, Some(&p1)))).count_total;
+    let mut o128 = None;
+    let a128 = allocation_counter::measure(|| {
+        o128 = Some(run(&ix, "b128", true, &c128, Some(&p128)).unwrap())
+    })
+    .count_total;
+    assert_eq!(o128.unwrap().record.source_chunk_hashes.capacity(), 128);
+    assert!(a128 - a1 < 620, "edit-plan alloc: {a1} -> {a128}");
 }
 
 #[test]

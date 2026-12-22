@@ -93,11 +93,6 @@ impl AutoRagIndexer<'_> {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
             None => diff::split_fastcdc_source_chunks(req.payload, self.fastcdc),
         };
-        let old_hashes = req
-            .prev_record
-            .map(|r| r.source_chunk_hashes.as_slice())
-            .unwrap_or(&[]);
-        let diff_res = diff::diff_source_chunks(old_hashes, &source_chunks);
 
         let pk = object_partition_key(req.bucket, req.object_key);
         let existing_items = query_owned_items(
@@ -114,21 +109,19 @@ impl AutoRagIndexer<'_> {
             &source_chunks,
             attrs.vec_attr_dim.as_ref().map(|_| derivation),
         );
-        if req.prev_record.is_some()
-            && diff_res.exact_match
+        if let Some(prev) = req.prev_record
+            && diff::digests_match(&prev.source_chunk_hashes, &source_chunks)
             && fast_path_matches_target(&req, &attrs, &pk, &planned, &existing_items)
         {
-            let chunk_item_keys = req
-                .prev_record
-                .map(|r| r.chunk_item_keys.clone())
-                .unwrap_or_default();
+            let chunk_item_keys = prev.chunk_item_keys.clone();
+            drop(planned);
             return Ok((
                 Vec::new(),
                 IndexedObjectOutcome {
                     record: build_chunk_record(
                         &req,
                         derivation,
-                        diff_res.new_hashes,
+                        take_source_chunk_hashes(source_chunks),
                         chunk_item_keys,
                     )?,
                     indexed_chunks: 0,
@@ -155,7 +148,12 @@ impl AutoRagIndexer<'_> {
         Ok((
             ops,
             IndexedObjectOutcome {
-                record: build_chunk_record(&req, derivation, diff_res.new_hashes, chunk_item_keys)?,
+                record: build_chunk_record(
+                    &req,
+                    derivation,
+                    take_source_chunk_hashes(source_chunks),
+                    chunk_item_keys,
+                )?,
                 indexed_chunks,
                 skipped_unchanged_chunks,
             },
@@ -239,6 +237,15 @@ fn validate_object_request(req: &IndexObjectRequest<'_>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn take_source_chunk_hashes(source_chunks: Vec<SourceChunk<'_>>) -> Vec<String> {
+    // Avoid `into_iter().map().collect()` in-place reuse leaving `SourceChunk`-sized slack capacity.
+    let mut hashes = Vec::with_capacity(source_chunks.len());
+    for chunk in source_chunks {
+        hashes.push(chunk.blake3_hex);
+    }
+    hashes
 }
 
 pub(super) fn build_chunk_record(
