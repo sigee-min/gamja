@@ -26,11 +26,11 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) struct EvaluatedPlan {
+pub(crate) struct EvaluatedPlan<'a> {
     pub(crate) prepared: BTreeMap<ResourceAddr, super::ResourceNode>,
     pub(crate) observations: BTreeMap<ResourceAddr, Live>,
     pub(crate) plan: Plan,
-    pub(crate) record: DeploymentRecord,
+    pub(crate) record: Cow<'a, DeploymentRecord>,
     pub(crate) recovery: Vec<JournalEntry>,
     pub(crate) existing: BTreeMap<ResourceAddr, InventoryItem>,
     pub(crate) detach: Vec<Vec<Cleanup>>,
@@ -166,7 +166,7 @@ struct PlanDigestInput<'a, R: Serialize> {
     branch_nodes: Option<BranchNodes<'a>>,
 }
 
-impl EvaluatedPlan {
+impl EvaluatedPlan<'_> {
     pub(crate) fn digest_for(
         &self,
         original: &DeploymentRecord,
@@ -271,14 +271,14 @@ pub async fn drift<S: StackStatePort + Clone + 'static>(
     Ok(DriftReport::from_plan(plan))
 }
 
-pub(crate) async fn plan_with_record(
+pub(crate) async fn plan_with_record<'a>(
     graph: &ResourceGraph,
-    original: &DeploymentRecord,
+    original: &'a DeploymentRecord,
     drivers: &DriverRegistry,
     concurrency: usize,
     fence: Option<&dyn super::MutationFence>,
     branch: Option<&BranchPlanContext>,
-) -> Result<EvaluatedPlan, EngineError> {
+) -> Result<EvaluatedPlan<'a>, EngineError> {
     let recovery = project_pending(original, drivers, fence).await?;
     let record = recovery.record;
     let mut errors = Vec::new();

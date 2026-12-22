@@ -4,51 +4,52 @@ use crate::engine::driver::DriverRegistry;
 use crate::engine::error::EngineError;
 use crate::engine::state::{DeploymentRecord, JournalEntry, Pending, PendingOp};
 use crate::engine::types::{Live, PhysicalId, ReplaceStrategy, ResourceNode};
+use std::borrow::Cow;
 
-pub(crate) struct Recovery {
-    pub(crate) record: DeploymentRecord,
+pub(crate) struct Recovery<'a> {
+    pub(crate) record: Cow<'a, DeploymentRecord>,
     pub(crate) entries: Vec<JournalEntry>,
-}
-
-impl Recovery {
-    fn project(&mut self, entry: JournalEntry) -> Result<(), EngineError> {
-        self.record.apply_journal(entry.clone())?;
-        self.entries.push(entry);
-        Ok(())
-    }
 }
 
 /// Both public planning and apply project precisely the same recovery transitions. Only
 /// apply, after validating the resulting digest and errors, persists these transitions.
-pub(crate) async fn project_pending(
-    record: &DeploymentRecord,
+pub(crate) async fn project_pending<'a>(
+    record: &'a DeploymentRecord,
     drivers: &DriverRegistry,
     fence: Option<&dyn super::MutationFence>,
-) -> Result<Recovery, EngineError> {
-    let mut projected = Recovery {
-        record: record.clone(),
-        entries: Vec::new(),
-    };
+) -> Result<Recovery<'a>, EngineError> {
+    if record.pending().is_empty() && record.retiring().is_empty() {
+        return Ok(Recovery {
+            record: Cow::Borrowed(record),
+            entries: Vec::new(),
+        });
+    }
+    let mut projected = record.clone();
+    let mut entries = Vec::new();
     let names = std::cell::LazyCell::new(|| super::state::binding_names(record.inventory()));
     for pending in record.pending().values() {
         let entry = resolve_one(pending, record, drivers, fence, &names).await?;
-        projected.project(entry)?;
+        projected.apply_journal(entry.clone())?;
+        entries.push(entry);
     }
     // Defer removals until the ordered pass releases its mutable borrow.
-    let start = projected.entries.len();
-    for (probe, id, recorded) in projected.record.retirement_probes() {
+    let start = entries.len();
+    for (probe, id, recorded) in projected.retirement_probes() {
         match describe(&probe, id, drivers, record, &names, fence).await? {
-            Live::Absent => projected.entries.push(JournalEntry::Retired {
+            Live::Absent => entries.push(JournalEntry::Retired {
                 addr: probe.addr,
                 id: id.clone(),
             }),
             Live::Present { bindings, .. } => *recorded = bindings,
         }
     }
-    for entry in &projected.entries[start..] {
-        projected.record.apply_journal(entry.clone())?;
+    for entry in &entries[start..] {
+        projected.apply_journal(entry.clone())?;
     }
-    Ok(projected)
+    Ok(Recovery {
+        record: Cow::Owned(projected),
+        entries,
+    })
 }
 
 async fn describe(

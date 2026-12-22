@@ -20,6 +20,7 @@ use crate::target::BranchMemberEntry;
 use contracts::branch_stack::{MemberService, StackRef, StackState};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -103,7 +104,7 @@ impl OwnedBranchTransition {
 
     fn prior_digest_matches(
         &self,
-        evaluated: &EvaluatedPlan,
+        evaluated: &EvaluatedPlan<'_>,
         original: &DeploymentRecord,
         graph: &ResourceGraph,
         branch_plan: Option<&BranchPlanContext>,
@@ -404,6 +405,10 @@ async fn apply_attempt<S: StackStatePort + ?Sized>(
         cleanup,
         ..
     } = evaluated;
+    let record = match record {
+        Cow::Owned(projected) => projected,
+        Cow::Borrowed(_) => original,
+    };
     if !plan.errors.is_empty() {
         return Err(EngineError::PlanErrors(plan.errors));
     }
