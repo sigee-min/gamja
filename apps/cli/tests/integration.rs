@@ -30,6 +30,10 @@ use transport::{
     bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
+const UNMEASURED: &str =
+    "The controller does not measure I/O rates. Zeros in these fields do not mean idle.";
+const TELEMETRY: &str = r#"{"captured_at_ms":1,"total_nodes":1,"healthy_nodes":1,"degraded_nodes":0,"total_capacity_bytes":0,"used_capacity_bytes":0,"total_iops":0,"total_bandwidth_bps":512,"p99_latency_us":0,"nodes":[{"node_id":"n1","captured_at_ms":1,"cpu_usage_pct":0.0,"memory_used_bytes":0,"memory_total_bytes":0,"disk_used_bytes":0,"disk_total_bytes":0,"iops_read":0,"iops_write":7,"throughput_read_bps":0,"throughput_write_bps":0,"p99_latency_us":0}]}"#;
+
 fn cli(line: &str, env: Option<(&str, &Path)>) -> String {
     let args: Vec<&str> = line.split_whitespace().collect();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_gamja"));
@@ -451,6 +455,18 @@ fn slim_cli_storage_bootstrap_and_live_agent_admin_mtls_commands_work() {
             },
         ]
     );
+
+    for line in ["top --once --output json", "diag --out bundle.zst"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gamja"));
+        cmd.args(line.split_whitespace()).current_dir(dir.path());
+        cmd.env("GAMJA_AGENT", &agent_addr)
+            .env("GAMJA_PKI_DIR", &pki_dir);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{line}");
+    }
+    let tar = std::fs::File::open(dir.path().join("bundle.zst")).unwrap();
+    let tar = String::from_utf8_lossy(&zstd::decode_all(tar).unwrap()).into_owned();
+    assert!(tar.contains("direct_agent") && !tar.contains(UNMEASURED));
 
     handle.shutdown().unwrap();
 }
@@ -1250,6 +1266,7 @@ roles:
                 "/v1/ctrl/ops/shield/unquarantine" => (200, r#"{"unquarantined":true,"principal":{"principal_id":"user:mallory","reason":"remote","incident_id":"inc-1","quarantined_at_ms":1700000000000,"quarantined_by":"gamja-cli"}}"#.into()),
                 "/v1/ctrl/ops/shield/worm/seal" => (200, lock_json.into()),
                 "/v1/ctrl/ops/shield/worm/restore" => (200, format!(r#"{{"restored":true,"lock":{lock_json},"target_scope":"bucket:ml","target_generation":4,"restored_at_ms":1700000000001}}"#)),
+                "/v1/ctrl/ops/telemetry" => (code_h.swap(200, SeqCst), TELEMETRY.into()),
                 "/v1/ctrl/hooks/test" => (200, r#"{"delivery_id":"del-1","hook_id":"hook-1","event_id":"evt-test","event_type":"io.gamja.hook.test","status":"delivered","attempt":1,"http_status":200,"error":null,"updated_at_ms":1700000000000}"#.into()),
                 "/v1/ctrl/ops/ilm/upsert" => {
                     w_h.lock().push((req.path.clone(), serde_json::from_str(&body).unwrap()));
@@ -1261,7 +1278,7 @@ roles:
                     }
                     (200, if p.ends_with("/list") { format!("[{prof}]") } else { prof.into() })
                 }
-                other => panic!("unexpected controller mTLS request: {other}"),
+                other => (404, format!("unexpected controller mTLS request: {other}")),
             };
             transport::ControllerHttpResponse::json(st, reply.into_bytes())
         })
@@ -1535,6 +1552,45 @@ roles:
         json!([{"id":"r1","prefix":"a/","action":{"action":"transition_cold","after_days":30,"target_profile_id":"cold1","target_profile_revision":2},"enabled":true},{"id":"r2","prefix":"b/","action":{"action":"expire","after_days":7},"enabled":true}])
     );
     assert_eq!(got[2].1, json!({"expected_revision":7,"profile":exp_prof}));
+
+    // Heartbeat rates are unmeasured: label zeros, keep non-zero values and machine stdout.
+    let top = |flags: &str, fmt: &str| {
+        let line = format!("top {flags} --output {fmt} {cflags}");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gamja"));
+        let out = cmd.args(line.split_whitespace()).output().unwrap();
+        let text = |b| String::from_utf8(b).unwrap();
+        (text(out.stdout), text(out.stderr))
+    };
+    let sent: contracts::ops::ClusterTelemetrySummary = serde_json::from_str(TELEMETRY).unwrap();
+    let sent = serde_json::to_value(sent).unwrap();
+    for (flags, polls) in [("--once", 1), ("--iterations 2 --interval-ms 100", 2)] {
+        let (table, err) = top(flags, "table");
+        let count = |words| table.matches(words).count();
+        assert_eq!(
+            (count("not measured"), count(UNMEASURED)),
+            (4 * polls, polls)
+        );
+        assert!(table.contains(" 512\n") && table.contains(" 7 ") && err.is_empty());
+        for (fmt, one) in [
+            ("json", format!("{sent:#}\n")),
+            ("yaml", serde_yaml_ng::to_string(&sent).unwrap()),
+        ] {
+            let (out, err) = top(flags, fmt);
+            assert_eq!(
+                (out, err.matches(UNMEASURED).count()),
+                (one.repeat(polls), 1)
+            );
+        }
+    }
+    for (status, noted) in [(200, true), (409, false)] {
+        code.store(status, SeqCst);
+        cli(
+            &format!("diag --state-dir {ip}.d --out {ip}.zst {cflags}"),
+            None,
+        );
+        let tar = zstd::decode_all(std::fs::File::open(format!("{ip}.zst")).unwrap()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&tar).contains(UNMEASURED), noted);
+    }
     ctrl_srv.shutdown().unwrap();
 }
 
