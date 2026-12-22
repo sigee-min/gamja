@@ -1852,9 +1852,61 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         assert_ne!(s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", "/photos/blk.txt", b"no").await.0, 200);
 
         let (gh, sh, ps) = (grp.to_hex(), rids[sidx].to_hex(), pki.to_str().unwrap());
-        assert!(!Command::new(SiblingBin::Cli.path()).args(["repl", "force-recover", "--group", &gh, "--target", &sh, "--controller", &co, "--pki-dir", ps]).output().unwrap().status.success());
+        let (snode, saddr, bad_g) = (format!("agent-{}", sidx + 1), ag_a[sidx].to_string(), id_group(99).to_hex());
+        let cli_raw = |args: &[&str]| Command::new(SiblingBin::Cli.path()).args(args).env_remove("GAMJA_CONTROLLER").env_remove("GAMJA_AGENT").env_remove("GAMJA_PKI_DIR").env_remove("GAMJA_TLS_DIR").output().unwrap();
+        let aud_before = cc.list_audit(&AuditListRequest { after_seq: 0, limit: 128 }).unwrap().head_seq;
+        for (args, msg) in [
+            (vec!["node", "cordon", &snode], "set GAMJA_CONTROLLER"),
+            (vec!["repl", "status"], "set GAMJA_CONTROLLER"),
+            (vec!["gc", &snode], "direct agent mode requires"),
+            (vec!["repl", "reconcile", &snode], "direct agent mode requires"),
+            (vec!["repl", "step-down", &snode, &gh, "2"], "direct agent mode requires"),
+            (vec!["repl", "promote", &snode, &gh, "3", "9"], "direct agent mode requires"),
+            (vec!["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--agent", &saddr, "--pki-dir", ps], "command requires GAMJA_CONTROLLER"),
+            (vec!["repl", "force-recover", "--group", &gh, "--target", &sh, "--controller", &co, "--pki-dir", ps], "confirm-subquorum-recovery"),
+            (vec!["repl", "promote", "bad node!", "bad", "x", "y", "z", "--agent", &saddr, "--pki-dir", ps], "usage: gamja repl"),
+            (vec!["repl", "step-down", &snode, &gh, "bad", "--agent", &saddr, "--pki-dir", ps], "invalid numeric argument"),
+            (vec!["node", "bogus", &snode, "--agent", &saddr, "--pki-dir", ps], "node action must be"),
+            (vec!["gc", &snode, "--timeout-ms", "0", "--agent", &saddr, "--pki-dir", ps], "bounds"),
+            (vec!["repl", "step-down", &snode, &gh, "2", "--timeout-ms", "0", "--agent", &saddr, "--pki-dir", ps], "bounds"),
+        ] {
+            let out = cli_raw(&args);
+            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(msg), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert_eq!(cc.list_audit(&AuditListRequest { after_seq: 0, limit: 128 }).unwrap().head_seq, aud_before);
+        let dead = format!("https://127.0.0.1:{}", reserve_loopback_addrs(1)[0].port());
+        assert!(!cli_raw(&["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--controller", &dead, "--agent", &saddr, "--pki-dir", ps]).status.success());
         let rec: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--reason", "e2e", "--controller", &co, "--pki-dir", ps], &[]).stdout).unwrap();
         assert!(rec["ok"] == true && rec["group"]["sub_quorum_fail_closed"] == false && rec["group"]["leader_replica"] == sh);
+        let dn: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["node", "cordon", &snode, "maint", "--agent", &saddr, "--pki-dir", ps], &[]).stdout).unwrap();
+        assert_eq!(dn, json!({"node_id": snode, "node_state": "cordoned"}));
+        let cn: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["node", "uncordon", &snode, "--controller", &co, "--pki-dir", ps], &[]).stdout).unwrap();
+        assert_eq!(cn["ok"], true);
+        for args in [vec!["gc", &snode, "--dry-run"], vec!["repl", "reconcile", &snode], vec!["repl", "status"]] {
+            let (mut d, mut c) = (args.clone(), args);
+            d.extend(["--agent", &saddr, "--pki-dir", ps]);
+            c.extend(["--controller", &co, "--pki-dir", ps]);
+            assert!(run_bin_ok(SiblingBin::Cli, &d, &[]).status.success() && run_bin_ok(SiblingBin::Cli, &c, &[]).status.success());
+        }
+        for args in [vec!["repl", "step-down", &snode, &bad_g, "2"], vec!["repl", "promote", &snode, &bad_g, "3", "9"]] {
+            let (mut d, mut c) = (args.clone(), args);
+            d.extend(["--agent", &saddr, "--pki-dir", ps]);
+            c.extend(["--controller", &co, "--pki-dir", ps]);
+            for a in [d, c] {
+                let err = String::from_utf8_lossy(&cli_raw(&a).stderr).into_owned();
+                assert!(!err.contains("usage:") && !err.contains("direct agent mode") && !err.contains("invalid numeric"), "{a:?}: {err}");
+            }
+        }
+        let conc: Vec<_> = (0..16).map(|_| {
+            let (n, a, p) = (snode.clone(), saddr.clone(), ps.to_owned());
+            thread::spawn(move || {
+                let out = Command::new(SiblingBin::Cli.path()).args(["gc", &n, "--dry-run", "--agent", &a, "--pki-dir", &p]).output().unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success() || err.contains("RPC workers are busy"), "{err}");
+                out.status.success()
+            })
+        }).collect();
+        assert!(conc.into_iter().filter_map(|h| h.join().unwrap().then_some(())).count() >= 1);
         let af = cc.list_audit(&AuditListRequest { after_seq: 0, limit: 128 }).unwrap();
         verify_audit_chain(&af.entries, Some([0; 32])).unwrap();
         assert!(af.entries.iter().any(|e| e.action == "force_recover_subquorum" && e.confirmation_digest.is_some()));
