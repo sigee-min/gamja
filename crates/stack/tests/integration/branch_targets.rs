@@ -1544,6 +1544,76 @@ trust = { kubernetesServiceAccount = { namespace = "shop", name = "worker" } }
         assert!(matches!(r, Err(EngineError::PlanStale { .. })));
     }
     assert_eq!(client.live_ids(ResourceKind::IamPolicy).len(), pol0);
+    // Receipt binding and plan-member equivalence: duplicates, wrong service/prefix, missing IDs, shuffled, >64.
+    let bm = rb.branch_members().to_vec();
+    let (mut db, mut dk, mut wp) = (sbb.clone(), sbb.clone(), sbb.clone());
+    db.members[1].branch_id = db.members[0].branch_id.clone();
+    (dk.members[1].service, dk.members[1].resource) =
+        (dk.members[0].service, dk.members[0].resource.clone());
+    wp.members[0].branch_id = BranchId::parse(format!("stk/{sid}/table/00")).unwrap();
+    let (mut da, mut ws, mut wm, mut sh) = (bm.clone(), bm.clone(), bm.clone(), bm.clone());
+    (da[1].addr, ws[0].service) = (da[0].addr.clone(), MemberService::Table);
+    wm[0].branch_id = Some(wp.members[0].branch_id.as_str().into());
+    sh.reverse();
+    let (mut dss, mut dsn, mut dns, mut nkm) = (bm.clone(), bm.clone(), bm.clone(), bm.clone());
+    for v in [&mut dss, &mut dsn, &mut dns] {
+        (v[1].service, v[1].physical) = (v[0].service, v[0].physical.clone());
+    }
+    dss[1].branch_id = dss[0].branch_id.clone();
+    (dsn[1].branch_id, dns[0].branch_id, dns[1].branch_id) = (None, None, bm[0].branch_id.clone());
+    (nkm[0].physical, nkm[0].branch_id) = ("missing".into(), None);
+    let big_m: Vec<_> = (0..65)
+        .map(|i| MemberSpec::new(MemberService::S3, format!("b{i}")))
+        .collect();
+    let big_r = fake_stack_ref_with_id(n, sid, &big_m);
+    let big_e: Vec<_> = big_r
+        .members
+        .iter()
+        .map(|sm| stack::target::BranchMemberEntry {
+            addr: addr(ResourceKind::Bucket, &sm.resource),
+            physical: sm.resource.clone(),
+            service: sm.service,
+            branch_id: Some(sm.branch_id.as_str().into()),
+        })
+        .collect();
+    let mut big_d = big_e.clone();
+    big_d[64].addr = big_d[0].addr.clone();
+    for (r, e, ok) in [
+        (&sbb, sh, true),
+        (&db, bm.clone(), false),
+        (&dk, bm.clone(), false),
+        (&sbb, da, false),
+        (&sbb, ws, false),
+        (&wp, wm, false),
+        (&sbb, dss, false),
+        (&sbb, dsn, true),
+        (&sbb, dns, false),
+        (&sbb, nkm, true),
+        (&big_r, big_e, true),
+        (&big_r, big_d, false),
+    ] {
+        let got = OwnedBranchTransition::new(None, r.name.clone(), r.stack_id.clone())
+            .and_then(|t| t.with_receipt(r, REGION, e));
+        assert_eq!(got.is_some(), ok);
+    }
+    let (mut bad_m, mut dup_m) = (m.clone(), m.clone());
+    bad_m[0].service = MemberService::Table;
+    dup_m[1] = dup_m[0].clone();
+    for ms in [bad_m, dup_m] {
+        let plan = BranchPlanContext {
+            target: tb.clone(),
+            main_generation: main_rec.generation,
+            members: ms,
+        };
+        let c = BranchApplyContext {
+            plan,
+            transition: bc.transition.clone(),
+        };
+        assert!(matches!(
+            apply_with_branch(&tb, &gb, st, dr, &opts, Some(&c)).await,
+            Err(EngineError::PlanStale { .. })
+        ));
+    }
     // No-member branch, PendingCreate replay, foreign branch, and stale matrix.
     let (nm, c1) = (validated(&stack_toml("shop", "[queues.jobs]\n")), c());
     assert!(dp(&pl(&nm, &b2).await.unwrap(), &nm, &b2).await.is_ok() && c() == c1);

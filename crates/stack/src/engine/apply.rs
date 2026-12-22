@@ -21,9 +21,23 @@ use contracts::branch_stack::{MemberService, StackRef, StackState};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+
+fn has_branch_prefix(branch_id: &str, stack_id: &str, service: MemberService) -> bool {
+    branch_id
+        .strip_prefix("stk/")
+        .and_then(|s| s.strip_prefix(stack_id))
+        .and_then(|s| s.strip_prefix('/'))
+        .and_then(|s| s.strip_prefix(service.as_str()))
+        .is_some_and(|s| s.starts_with('/'))
+}
+
+fn distinct<T: Ord>(mut values: Vec<T>) -> bool {
+    values.sort_unstable();
+    values.windows(2).all(|w| w[0] != w[1])
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BranchCreateReceipt {
@@ -76,21 +90,30 @@ impl OwnedBranchTransition {
         {
             return None;
         }
-        let mut by_key: BTreeMap<(MemberService, &str), &str> = BTreeMap::new();
-        let mut seen_ids = BTreeSet::new();
-        for sm in &receipt.members {
-            let bid = sm.branch_id.as_str();
-            if !bid.starts_with(&format!("stk/{}/{}/", self.stack_id, sm.service.as_str()))
-                || !seen_ids.insert(bid)
-                || by_key.insert((sm.service, &sm.resource), bid).is_some()
-            {
-                return None;
-            }
+        let rm = &receipt.members;
+        if rm
+            .iter()
+            .any(|m| !has_branch_prefix(m.branch_id.as_str(), &self.stack_id, m.service))
+            || !distinct(rm.iter().map(|m| m.branch_id.as_str()).collect())
+            || !distinct(members.iter().map(|m| &m.addr).collect())
+        {
+            return None;
         }
-        let mut seen_addrs = BTreeSet::new();
+        let mut by_key = Vec::with_capacity(rm.len());
+        for m in rm {
+            by_key.push((m.service, m.resource.as_str(), Some(m.branch_id.as_str())));
+        }
+        by_key.sort_unstable_by_key(|&(s, r, _)| (s, r));
+        if by_key
+            .windows(2)
+            .any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1))
+        {
+            return None;
+        }
         for m in &members {
-            let key = (m.service, m.physical.as_str());
-            if !seen_addrs.insert(&m.addr) || by_key.remove(&key) != m.branch_id.as_deref() {
+            let k = (m.service, m.physical.as_str());
+            let i = by_key.binary_search_by_key(&k, |&(s, r, _)| (s, r)).ok();
+            if i.and_then(|i| by_key[i].2.take()) != m.branch_id.as_deref() {
                 return None;
             }
         }
@@ -146,17 +169,23 @@ impl OwnedBranchTransition {
         };
         if let Some(receipt) = &self.receipt {
             let plan = branch_plan?;
-            let r: BTreeSet<_> = receipt
+            if receipt.account != plan.target.account {
+                return None;
+            }
+            let mut r: Vec<_> = receipt
                 .members
                 .iter()
                 .map(|m| (m.service, m.physical.as_str()))
                 .collect();
-            let p: BTreeSet<_> = plan
+            r.sort_unstable();
+            r.dedup();
+            let mut p: Vec<_> = plan
                 .members
                 .iter()
                 .map(|m| (m.service, m.resource.as_str()))
                 .collect();
-            if receipt.account != plan.target.account || r.len() != plan.members.len() || r != p {
+            p.sort_unstable();
+            if r != p {
                 return None;
             }
         }
